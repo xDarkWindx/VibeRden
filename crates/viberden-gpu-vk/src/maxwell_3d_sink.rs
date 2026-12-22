@@ -8979,7 +8979,12 @@ fn worker_tess_stages<'a>(
     }
 }
 
-fn make_draw_kind(kind: &WorkerDrawKind, instance_count: u32, first_instance: u32) -> DrawKind<'_> {
+fn make_draw_kind(
+    kind: &WorkerDrawKind,
+    instance_count: u32,
+    first_instance: u32,
+    instance_id_offset: u32,
+) -> DrawKind<'_> {
     match kind {
         WorkerDrawKind::Arrays {
             vertex_count,
@@ -8989,6 +8994,7 @@ fn make_draw_kind(kind: &WorkerDrawKind, instance_count: u32, first_instance: u3
             instance_count,
             first_vertex: *first_vertex,
             first_instance,
+            instance_id_offset,
         },
         WorkerDrawKind::Indexed {
             indices,
@@ -9004,12 +9010,18 @@ fn make_draw_kind(kind: &WorkerDrawKind, instance_count: u32, first_instance: u3
             first_index: *first_index,
             vertex_offset: *vertex_offset,
             first_instance,
+            instance_id_offset,
         },
     }
 }
 
 fn worker_draw_kind_to_draw_kind(req: &WorkerDrawReq) -> DrawKind<'_> {
-    make_draw_kind(&req.kind, req.instance_count, req.first_instance)
+    make_draw_kind(
+        &req.kind,
+        req.instance_count,
+        req.first_instance,
+        req.instance_id_offset,
+    )
 }
 
 struct WorkerDrawReq {
@@ -9049,6 +9061,7 @@ struct WorkerDrawReq {
     rasterizer_state: RasterizerState,
     instance_count: u32,
     first_instance: u32,
+    instance_id_offset: u32,
     xfb_config: Option<Arc<XfbConfig>>,
     xfb_buffers: Vec<XfbBufferTarget>,
     kind: WorkerDrawKind,
@@ -9369,6 +9382,7 @@ struct WorkerResidentDrawReq {
     rasterizer_state: RasterizerState,
     instance_count: u32,
     first_instance: u32,
+    instance_id_offset: u32,
     xfb_config: Option<Arc<XfbConfig>>,
     xfb_buffers: Vec<XfbBufferTarget>,
     kind: WorkerDrawKind,
@@ -10457,7 +10471,12 @@ impl WorkerState {
         } else {
             map_worker_storage_images(&req.storage_images)
         };
-        let kind = make_draw_kind(&req.kind, req.instance_count, req.first_instance);
+        let kind = make_draw_kind(
+            &req.kind,
+            req.instance_count,
+            req.first_instance,
+            req.instance_id_offset,
+        );
         let req_rts: &[Option<ResidentRtAttachmentReq>] = req
             .cached_rt_zeta
             .as_deref()
@@ -29898,6 +29917,7 @@ impl VkMaxwell3dSink {
                     rasterizer_state,
                     instance_count: cmd.instance_count,
                     first_instance: cmd.base_instance,
+                    instance_id_offset: cmd.draw_instance_offset,
                     xfb_config: xfb_config.clone(),
                     xfb_buffers: xfb_buffers.clone(),
                     kind: kind.clone(),
@@ -30056,6 +30076,7 @@ impl VkMaxwell3dSink {
             req.rasterizer_state = rasterizer_state;
             req.instance_count = cmd.instance_count;
             req.first_instance = cmd.base_instance;
+            req.instance_id_offset = cmd.draw_instance_offset;
             req.xfb_config = xfb_config;
             req.xfb_buffers = xfb_buffers;
             req.kind = kind;
@@ -30159,6 +30180,7 @@ impl VkMaxwell3dSink {
                 rasterizer_state,
                 instance_count: cmd.instance_count,
                 first_instance: cmd.base_instance,
+                instance_id_offset: cmd.draw_instance_offset,
                 xfb_config,
                 xfb_buffers,
                 kind,
@@ -31861,6 +31883,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             rasterizer_state,
             instance_count: cmd.instance_count,
             first_instance: cmd.base_instance,
+            instance_id_offset: cmd.draw_instance_offset,
             xfb_config,
             xfb_buffers: xfb_targets
                 .iter()
@@ -33559,6 +33582,7 @@ mod tests {
             instance_count: 1,
             base_vertex: 0,
             base_instance: 0,
+            draw_instance_offset: 0,
             cull_test_enable: false,
             front_face: 0x0901,
             cull_face: 0x0405,
@@ -38875,7 +38899,17 @@ mod tests {
 
     #[test]
     fn rtx_w13_delta_b2_instance_sequence_arrays_and_indexed() {
-        let mut bus = SparseBus::default();
+        for mode in [
+            viberden_policy::GpuResidencyMode::Exact,
+            viberden_policy::GpuResidencyMode::Resident,
+            viberden_policy::GpuResidencyMode::Verify,
+        ] {
+            check_instance_sequence(mode);
+        }
+    }
+
+    fn check_instance_sequence(residency_mode: viberden_policy::GpuResidencyMode) {
+        let mut bus = ResidentTestBus::new(0x8_0000_0000);
         let (prog_va, vb_va, ib_va, rt_va, cmd_va) = (
             0x0010_0000u64,
             0x0020_0000u64,
@@ -38883,7 +38917,7 @@ mod tests {
             0x0030_0000u64,
             0x0040_0000u64,
         );
-        // SR_INSTANCE_ID is 0-based per draw: the base instance (3) never shows up in it.
+        // SR_INSTANCE_ID counts on across Subsequent draws, but never includes the base instance (3).
         // VS reads pos (attr 0) and BuiltIn InstanceIndex (ALD 0x2F8 -> r4), outputs r4 to generic 0.
         let vs = build_shader_stream(
             MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[(0, 0x1)]),
@@ -38906,8 +38940,8 @@ mod tests {
                 enc_exit(),
             ],
         );
-        bus.write_bytes(prog_va, &vs);
-        bus.write_bytes(prog_va + 0x400, &fs);
+        bus.inner.write_bytes(prog_va, &vs);
+        bus.inner.write_bytes(prog_va + 0x400, &fs);
 
         let mut verts = Vec::new();
         for f in [
@@ -38919,9 +38953,9 @@ mod tests {
             .into_iter()
             .flat_map(u16::to_le_bytes)
             .collect();
-        bus.write_bytes(vb_va, &verts);
-        bus.write_bytes(ib_va, &ib_bytes);
-        bus.map_zero(rt_va, 4 * 4 * 4);
+        bus.inner.write_bytes(vb_va, &verts);
+        bus.inner.write_bytes(ib_va, &ib_bytes);
+        bus.inner.map_zero(rt_va, 4 * 4 * 4);
 
         let mut exec = MaxwellChannelExecutor::new(
             ChannelHandle::from_raw_parts(1, 46).unwrap(),
@@ -38930,11 +38964,12 @@ mod tests {
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
             validation: true,
+            residency_mode,
             ..VkMaxwell3dSinkConfig::default()
         });
         let mut seq = 1u64;
-        let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
-            bus.write_words(cmd_va, pb);
+        let mut submit = |pb: &[u32], bus: &mut ResidentTestBus, sink: &mut VkMaxwell3dSink| {
+            bus.inner.write_words(cmd_va, pb);
             exec.submit_gpfifo_with_3d_sink(
                 WorkSeq::new(seq),
                 &[make_gpfifo_entry(cmd_va, pb.len())],
@@ -38942,6 +38977,7 @@ mod tests {
                 sink,
             )
             .unwrap();
+            sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
             seq += 1;
         };
 
@@ -38965,29 +39001,39 @@ mod tests {
         );
         submit(&pb_init, &mut bus, &mut sink);
 
-        // DrawArrays: First(0)->0, Subsequent(1)->1, Unchanged(2)->1, First(0)->0.
-        for (inst_mode, expected) in [(0u32, 0u32), (1, 1), (2, 1), (0, 0)] {
-            bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
+        // DrawArrays: Subsequent(1)->1 (also as the very first draw), First(0)->0, Unchanged(2) keeps it.
+        for (inst_mode, expected) in [(1u32, 1u32), (2, 1), (0, 0), (1, 1), (0, 0)] {
+            bus.cpu_write(rt_va, &[0u8; 4 * 4 * 4]);
             let mut pb = Vec::new();
             push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, (inst_mode << 26) | 4);
             push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
             push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
             push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
             submit(&pb, &mut bus, &mut sink);
-            assert_eq!(bus.read_bytes(rt_va, 4), expected.to_le_bytes().to_vec());
+            assert_eq!(
+                bus.inner.read_bytes(rt_va, 4),
+                expected.to_le_bytes(),
+                "{residency_mode:?} mode {inst_mode}"
+            );
         }
 
         // DrawIndexed: First(0)->0, Subsequent(1)->1, Unchanged(2)->1, First(0)->0.
         for (inst_mode, expected) in [(0u32, 0u32), (1, 1), (2, 1), (0, 0)] {
-            bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
+            bus.cpu_write(rt_va, &[0u8; 4 * 4 * 4]);
             let mut pb = Vec::new();
             push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, (inst_mode << 26) | 4);
             push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_COUNT, 3);
             push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
             submit(&pb, &mut bus, &mut sink);
-            assert_eq!(bus.read_bytes(rt_va, 4), expected.to_le_bytes().to_vec());
+            assert_eq!(
+                bus.inner.read_bytes(rt_va, 4),
+                expected.to_le_bytes(),
+                "{residency_mode:?} mode {inst_mode}"
+            );
         }
 
+        assert_eq!(sink.rt_verify_mismatches(), 0);
+        assert_eq!(sink.rt_verify_skipped(), 0);
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);

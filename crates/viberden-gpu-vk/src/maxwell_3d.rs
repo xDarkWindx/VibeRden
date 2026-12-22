@@ -27,10 +27,11 @@ use viberden_policy::{DepthD24EarlyZMode, GpuResidencyMode, PolicyId, PolicySet}
 use viberden_session::{DisplayConfig, Extent2D, ResolutionScale};
 use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
-    DeviceCaps as ShaderDeviceCaps, GeometryInputTopology, MAX_SSBO_BIND_RANGE,
-    MAXWELL_HEADER_BYTES, MaxwellHeader, ResourceAccess, ShaderBytecodeDigest, ShaderCacheKey,
-    ShaderError, ShaderIsa, ShaderStage, SsboBinding, TranslateConfig, TranslateResult, XfbConfig,
-    build_binding_plan, resolve_descriptor_binding, translate_to_spirv, validate_spirv_structure,
+    DRAW_INSTANCE_OFFSET_PUSH_CONSTANT, DeviceCaps as ShaderDeviceCaps, GeometryInputTopology,
+    MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES, MaxwellHeader, ResourceAccess, ShaderBytecodeDigest,
+    ShaderCacheKey, ShaderError, ShaderIsa, ShaderStage, SsboBinding, TranslateConfig,
+    TranslateResult, XfbConfig, build_binding_plan, resolve_descriptor_binding, translate_to_spirv,
+    validate_spirv_structure,
 };
 use viberden_types::{ContentEpoch, GpuFenceSeq, ImageHandle, PageIndex};
 
@@ -2455,6 +2456,9 @@ pub struct Maxwell3dVkPipeline {
     pub(crate) ssbo_bindings: Vec<SsboBindingSpec>,
     pub(crate) tex2d_bindings: Vec<Tex2dBindingSpec>,
     pub(crate) storage_image_bindings: Vec<StorageImageBindingSpec>,
+    /// The vertex stage reads the instance ID, so each draw pushes its
+    /// [`DRAW_INSTANCE_OFFSET_PUSH_CONSTANT`].
+    pub(crate) reads_instance_id: bool,
 }
 
 impl fmt::Debug for Maxwell3dVkPipeline {
@@ -4770,7 +4774,20 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         .into_iter()
         .filter(|l| *l != vk::DescriptorSetLayout::null())
         .collect();
-    let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    let reads_instance_id = pre
+        .vs
+        .resources
+        .sys_vals
+        .contains(&viberden_shader::SysVal::InstanceIndex);
+    let push_ranges = [vk::PushConstantRange {
+        stage_flags: vk::ShaderStageFlags::VERTEX,
+        offset: DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.offset,
+        size: DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.size,
+    }];
+    let mut pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    if reads_instance_id {
+        pl_info = pl_info.push_constant_ranges(&push_ranges);
+    }
     // SAFETY: `dev` is live and `set_layouts` contains only valid layouts created on `dev`.
     let pipeline_layout = match unsafe { dev.create_pipeline_layout(&pl_info, None) } {
         Ok(pl) => pl,
@@ -4804,6 +4821,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         ssbo_bindings: merged.ssbo,
         tex2d_bindings: merged.tex2d,
         storage_image_bindings: merged.storage_img,
+        reads_instance_id,
     })
 }
 
@@ -5452,25 +5470,46 @@ fn validate_and_index_cbufs<'a>(
 fn record_draw_invocation(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
+    pipe: &Maxwell3dVkPipeline,
     kind: DrawKind<'_>,
     transient: &DrawTransient,
 ) -> Res<()> {
-    record_draw_invocation_cached(dev, cb, kind, transient, None)
+    record_draw_invocation_cached(dev, cb, pipe, kind, transient, None)
 }
 
 fn record_draw_invocation_cached(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
+    pipe: &Maxwell3dVkPipeline,
     kind: DrawKind<'_>,
     transient: &DrawTransient,
     bound_ib: Option<&mut Option<(vk::Buffer, u64, vk::IndexType)>>,
 ) -> Res<()> {
+    if pipe.reads_instance_id {
+        let (DrawKind::Arrays {
+            instance_id_offset, ..
+        }
+        | DrawKind::Indexed {
+            instance_id_offset, ..
+        }) = kind;
+        // SAFETY: `cb` is recording and `pipe.pipeline_layout` declares this vertex-stage range.
+        unsafe {
+            dev.cmd_push_constants(
+                cb,
+                pipe.pipeline_layout,
+                vk::ShaderStageFlags::VERTEX,
+                DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.offset,
+                &instance_id_offset.to_ne_bytes(),
+            );
+        }
+    }
     match kind {
         DrawKind::Arrays {
             vertex_count,
             instance_count,
             first_vertex,
             first_instance,
+            ..
         } => {
             // SAFETY: Pipeline, viewport, scissor, descriptors, and VB are bound inside rendering.
             unsafe {
@@ -7269,6 +7308,8 @@ pub(crate) enum DrawKind<'a> {
         instance_count: u32,
         first_vertex: u32,
         first_instance: u32,
+        /// Guest instance ID of `first_instance`.
+        instance_id_offset: u32,
     },
     Indexed {
         indices: &'a [u8],
@@ -7278,6 +7319,8 @@ pub(crate) enum DrawKind<'a> {
         first_index: u32,
         vertex_offset: i32,
         first_instance: u32,
+        /// Guest instance ID of `first_instance`.
+        instance_id_offset: u32,
     },
 }
 
@@ -13155,6 +13198,7 @@ impl Maxwell3dVkSession {
                 instance_count,
                 first_vertex,
                 first_instance,
+                instance_id_offset: 0,
             },
         )
     }
@@ -13390,6 +13434,7 @@ impl Maxwell3dVkSession {
                 first_index,
                 vertex_offset,
                 first_instance,
+                instance_id_offset: 0,
             },
         )
     }
@@ -13426,6 +13471,7 @@ impl Maxwell3dVkSession {
                 instance_count,
                 first_vertex,
                 first_instance,
+                ..
             } => {
                 if vertex_count == 0 || instance_count == 0 {
                     return Ok(Maxwell3dResourceReadbacks::default());
@@ -13450,6 +13496,7 @@ impl Maxwell3dVkSession {
                 first_index,
                 vertex_offset,
                 first_instance,
+                ..
             } => {
                 if index_count == 0 || instance_count == 0 {
                     return Ok(Maxwell3dResourceReadbacks::default());
@@ -13670,7 +13717,7 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
-            record_draw_invocation(dev, cb, kind, transient)?;
+            record_draw_invocation(dev, cb, pipe, kind, transient)?;
             // SAFETY: Dynamic rendering pass was opened in this function.
             unsafe { dev.cmd_end_rendering(cb) };
             cmd_ssbo_write_barrier_if_needed(dev, cb, &transient.ssbos);
@@ -13824,6 +13871,7 @@ impl Maxwell3dVkSession {
                 instance_count,
                 first_vertex,
                 first_instance,
+                ..
             } => {
                 if vertex_count == 0 || instance_count == 0 {
                     return Ok((None, true));
@@ -13848,6 +13896,7 @@ impl Maxwell3dVkSession {
                 first_index,
                 vertex_offset,
                 first_instance,
+                ..
             } => {
                 if index_count == 0 || instance_count == 0 {
                     return Ok((None, true));
@@ -13936,6 +13985,7 @@ impl Maxwell3dVkSession {
                 instance_count,
                 first_vertex,
                 first_instance,
+                ..
             } => {
                 if vertex_count == 0 || instance_count == 0 {
                     return Ok((None, true));
@@ -13956,6 +14006,7 @@ impl Maxwell3dVkSession {
                 first_index,
                 vertex_offset,
                 first_instance,
+                ..
             } => {
                 if index_count == 0 || instance_count == 0 {
                     return Ok((None, true));
@@ -15063,7 +15114,7 @@ impl Maxwell3dVkSession {
             let tfb = tfb_dev.ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
             cmd_begin_xfb(tfb, cb, xfb);
         }
-        let draw_res = record_draw_invocation(dev, cb, req.kind, transient);
+        let draw_res = record_draw_invocation(dev, cb, pipe, req.kind, transient);
         if let Some(ref xfb) = transient.xfb {
             let tfb = tfb_dev.ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
             cmd_end_xfb(tfb, cb, xfb);
@@ -19149,6 +19200,7 @@ impl Maxwell3dVkSession {
                 let draw_inv_res = record_draw_invocation_cached(
                     &dev,
                     cb,
+                    p,
                     req.kind,
                     transient,
                     Some(&mut self.bound_ib),
@@ -34270,6 +34322,7 @@ mod tests {
                     instance_count: 1,
                     first_vertex: 0,
                     first_instance: 0,
+                    instance_id_offset: 0,
                 },
                 readback_color_count: 1,
                 readback_depth: true,
@@ -34378,6 +34431,7 @@ mod tests {
                 instance_count: 1,
                 first_vertex: 0,
                 first_instance: 0,
+                instance_id_offset: 0,
             },
             readback_color_count: 0,
             readback_depth: false,
@@ -34412,6 +34466,7 @@ mod tests {
                     instance_count: 1,
                     first_vertex: 0,
                     first_instance: 0,
+                    instance_id_offset: 0,
                 },
                 readback_color_count: 1,
                 readback_depth: false,
@@ -34603,6 +34658,7 @@ mod tests {
                     instance_count: 1,
                     first_vertex: 0,
                     first_instance: 0,
+                    instance_id_offset: 0,
                 },
                 readback_color_count: 1,
                 readback_depth: false,
@@ -34717,6 +34773,7 @@ mod tests {
                     instance_count: 1,
                     first_vertex: 0,
                     first_instance: 0,
+                    instance_id_offset: 0,
                 },
                 readback_color_count: 1,
                 readback_depth: false,

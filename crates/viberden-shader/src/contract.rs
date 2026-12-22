@@ -10,7 +10,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 34;
+pub const TRANSLATOR_REVISION: u32 = 35;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -39,7 +39,19 @@ pub const MAX_STORAGE_IMAGES_PER_STAGE: u32 = 32;
 pub const MAX_PUSH_CONSTANT_BYTES: u32 = 128;
 
 /// Versioned Push Constant ABI revision included in [`ShaderCacheKey`] (§8.3.1).
-pub const PUSH_CONSTANT_ABI_VERSION: u32 = 1;
+pub const PUSH_CONSTANT_ABI_VERSION: u32 = 2;
+
+/// `u32` instance ID of the draw's first instance (`Subsequent` draws continue the previous count).
+/// Present only in pipelines whose vertex stage reads [`SysVal::InstanceIndex`](crate::ir::SysVal).
+pub const DRAW_INSTANCE_OFFSET_PUSH_CONSTANT: PushConstantField = PushConstantField {
+    offset: 0,
+    size: 4,
+    align: 4,
+    stage_mask: 1 << ShaderStage::Vertex.as_u8(),
+};
+
+/// Every field of the graphics push constant block (§8.3.1).
+pub const GRAPHICS_PUSH_CONSTANTS: [PushConstantField; 1] = [DRAW_INSTANCE_OFFSET_PUSH_CONSTANT];
 
 /// Versioned `DescriptorSet 0` binding plan revision included in [`ShaderCacheKey`] and
 /// graphics/compute `PipelineKey` (§8.3.1, `#239 [B1]`).
@@ -1907,6 +1919,10 @@ mod tests {
 
     #[test]
     fn push_constant_layout_validation_enforces_128_byte_abi() {
+        assert_eq!(
+            validate_push_constant_layout(&GRAPHICS_PUSH_CONSTANTS),
+            Ok(4)
+        );
         // Push constant 128 B ABI validation.
         assert_eq!(
             validate_push_constant_layout(&[

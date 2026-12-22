@@ -250,8 +250,12 @@ pub struct Maxwell3dDrawSnapshot {
     pub instance_count: u32,
     /// Signed base vertex offset (`GLOBAL_BASE_VERTEX_INDEX`, `0x050D`).
     pub base_vertex: i32,
-    /// Unsigned base instance offset (`GLOBAL_BASE_INSTANCE_INDEX`, `0x050E`).
+    /// First instance fetched: `GLOBAL_BASE_INSTANCE_INDEX` (`0x050E`) plus
+    /// [`Self::draw_instance_offset`].
     pub base_instance: u32,
+    /// Instance ID the guest shader sees for this draw's first instance: `Subsequent` draws keep
+    /// counting from the previous one, and the base instance is not part of it.
+    pub draw_instance_offset: u32,
     /// Whether face culling is enabled (`GL_CULL_TEST_ENABLED`, `0x0646`).
     pub cull_test_enable: bool,
     /// Raw Maxwell/GL front-face winding (`GL_FRONT_FACE`, `0x0647`).
@@ -629,6 +633,7 @@ fn build_draw_snapshot_common(
         instance_count: state.instance_count,
         base_vertex: state.base_vertex,
         base_instance: state.base_instance,
+        draw_instance_offset: state.draw_instance_offset,
         cull_test_enable: state.cull_test_enable,
         front_face: state.front_face,
         cull_face: state.cull_face,
@@ -1638,6 +1643,63 @@ mod tests {
         assert!(sink.clears[2].zeta.is_none());
         let sc = sink.clears[2].scissor.unwrap();
         assert_eq!((sc.min_x, sc.max_x, sc.min_y, sc.max_y), (4, 32, 2, 16));
+    }
+
+    #[test]
+    fn subsequent_draws_reach_the_sink_with_their_instance_id() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+        push_one(&mut w, 0, maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, 3);
+        push_one(&mut w, 0, maxwell3d_reg::INDEX_BUFFER_BASE + 1, 0x0090_0000);
+        push_one(&mut w, 0, maxwell3d_reg::INDEX_BUFFER_BASE + 3, 0x0090_0017);
+        push_one(&mut w, 0, maxwell3d_reg::INDEX_BUFFER_BASE + 4, 1);
+        // Nothing but the instance mode changes between draws, so later ones reuse the snapshot.
+        for count_reg in [
+            maxwell3d_reg::VERTEX_BUFFER_COUNT,
+            maxwell3d_reg::INDEX_BUFFER_COUNT,
+        ] {
+            for inst_mode in [1u32, 1, 2, 0] {
+                push_one(&mut w, 0, maxwell3d_reg::DRAW_BEGIN, (inst_mode << 26) | 4);
+                push_one(&mut w, 0, count_reg, 3);
+                push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+            }
+        }
+        bus.write_words(pb_va, &w);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = Recording3dSink::default();
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(pb_va, w.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        let seen: Vec<_> = sink
+            .draws
+            .iter()
+            .map(|d| {
+                (
+                    d.index_buffer.is_some(),
+                    d.base_instance,
+                    d.draw_instance_offset,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (false, 4, 1),
+                (false, 5, 2),
+                (false, 5, 2),
+                (false, 3, 0),
+                (true, 4, 1),
+                (true, 5, 2),
+                (true, 5, 2),
+                (true, 3, 0),
+            ]
+        );
     }
 
     #[test]

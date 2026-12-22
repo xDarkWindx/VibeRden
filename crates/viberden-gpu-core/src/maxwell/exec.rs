@@ -2655,6 +2655,7 @@ impl MaxwellChannelExecutor {
                     snap.index_buffer = None;
                     snap.base_vertex = state.base_vertex;
                     snap.base_instance = state.base_instance;
+                    snap.draw_instance_offset = state.draw_instance_offset;
                     snap.instance_count = state.instance_count;
                     if cached.vertex_stream_range_gen != vs_gen {
                         snap.vertex_streams.clear();
@@ -2735,6 +2736,7 @@ impl MaxwellChannelExecutor {
                     });
                     snap.base_vertex = state.base_vertex;
                     snap.base_instance = state.base_instance;
+                    snap.draw_instance_offset = state.draw_instance_offset;
                     snap.instance_count = state.instance_count;
                     if cached.vertex_stream_range_gen != vs_gen {
                         snap.vertex_streams.clear();

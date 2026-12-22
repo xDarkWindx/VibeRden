@@ -1280,6 +1280,11 @@ storage e extensões de amostragem (Wave 22B/22C).
   (ex.: altura de viewport para `WINDOW_ORIGIN::LowerLeft`, `alpha_ref` para `ALPHA_TEST` quando
   dinamizado); campos especulativos não reservam espaço. Exceder 128 B falha fechado na validação da
   ABI.
+- **Campo atual (`GRAPHICS_PUSH_CONSTANTS`):** `DRAW_INSTANCE_OFFSET_PUSH_CONSTANT` (`u32`, offset
+  `0`, só `VERTEX`), presente apenas em pipelines cujo vertex shader lê `SysVal::InstanceIndex`. O
+  `firstInstance` do Vulkan leva base + contagem de draws `Subsequent` (é o que os atributos
+  instanciados precisam); o guest só deve ver a contagem, daí
+  `(InstanceIndex - BaseInstance) + draw_instance_offset`.
 
 ##### 3. Modelo de memória global (`LDG`/`STG`/`ATOM`/`RED`) — Modelo `(a)` (SSBO por faixa resolvida)
 - **Resolução estática de faixa (Modelo `(a)`):** acessos globais (`LDG`, `STG`, `ATOM`, `RED`) são

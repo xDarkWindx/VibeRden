@@ -648,17 +648,22 @@ fn emit_vertex_instance_sysval(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, 
         push_op(&mut b.body, OP_LOAD, &[b.ty_u32, id, var_id]);
         return Ok(id);
     }
-    // Maxwell/Ampere ALD 0x2F8 (`SR_INSTANCE_ID` / GL `gl_InstanceID`) is 0-based per
-    // draw; Vulkan `BuiltIn InstanceIndex` includes `firstInstance`, so subtract
-    // `BuiltIn BaseInstance` to avoid double-adding base_instance from CB0.
+    // Maxwell/Ampere ALD 0x2F8 (`SR_INSTANCE_ID` / GL `gl_InstanceID`) excludes the base instance
+    // (the guest adds it from CB0) but keeps counting across `Subsequent` draws. Vulkan
+    // `InstanceIndex` includes `firstInstance`, which holds both, so drop it and add the count back.
     let idx_var = b.declare_io_var(VarKey::InputInstanceIndex)?;
     let base_var = b.declare_io_var(VarKey::InputBaseInstance)?;
     let idx_id = b.alloc_id();
     let base_id = b.alloc_id();
-    let id = b.alloc_id();
+    let local_id = b.alloc_id();
     push_op(&mut b.body, OP_LOAD, &[b.ty_u32, idx_id, idx_var]);
     push_op(&mut b.body, OP_LOAD, &[b.ty_u32, base_id, base_var]);
-    push_op(&mut b.body, OP_ISUB, &[b.ty_u32, id, idx_id, base_id]);
+    push_op(&mut b.body, OP_ISUB, &[b.ty_u32, local_id, idx_id, base_id]);
+    let offset_ptr = b.draw_instance_offset_ptr();
+    let offset_id = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, offset_id, offset_ptr]);
+    let id = b.alloc_id();
+    push_op(&mut b.body, OP_IADD, &[b.ty_u32, id, local_id, offset_id]);
     Ok(id)
 }
 

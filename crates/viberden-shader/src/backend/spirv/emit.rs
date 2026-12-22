@@ -37,14 +37,16 @@ use crate::backend::spirv::ops::{
     OP_VECTOR_EXTRACT_DYNAMIC, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM,
     STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
-use crate::backend::spirv::ops::{OP_BITWISE_AND, OP_SAMPLED_IMAGE, OP_SHIFT_RIGHT_LOGICAL};
+use crate::backend::spirv::ops::{
+    OP_BITWISE_AND, OP_SAMPLED_IMAGE, OP_SHIFT_RIGHT_LOGICAL, STORAGE_PUSH_CONSTANT,
+};
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{
-    ColorOutputType, DeviceCaps, GeometryInputTopology, GeometryOutputTopology,
-    MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage, TessellationDomain, TessellationSpacing,
-    TessellationWinding, TranslateConfig, VertexInputType, XfbConfig, XfbVarying,
-    cbuf_descriptor_binding,
+    ColorOutputType, DRAW_INSTANCE_OFFSET_PUSH_CONSTANT, DeviceCaps, GeometryInputTopology,
+    GeometryOutputTopology, MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage, TessellationDomain,
+    TessellationSpacing, TessellationWinding, TranslateConfig, VertexInputType, XfbConfig,
+    XfbVarying, cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
 use crate::ir::{
@@ -145,6 +147,8 @@ pub(super) struct SpirvBuilder<'a> {
     pub(super) consts_i32: BTreeMap<i32, u32>,
     pub(super) consts_f32: BTreeMap<u32, u32>,
     pub(super) io_vars: BTreeMap<VarKey, u32>,
+    /// Push constant block variable and its `u32` member pointer type, once a load needs them.
+    push_constant_block: Option<(u32, u32)>,
     pub(super) split_output_generics: BTreeMap<u8, [SplitOutputSlot; 4]>,
     pub(super) interface_order: Vec<u32>,
     pub(super) cbuf_vars: BTreeMap<u32, (u32, u32)>,
@@ -204,6 +208,7 @@ impl<'a> SpirvBuilder<'a> {
             consts_i32: BTreeMap::new(),
             consts_f32: BTreeMap::new(),
             io_vars: BTreeMap::new(),
+            push_constant_block: None,
             split_output_generics: BTreeMap::new(),
             interface_order: Vec::new(),
             cbuf_vars: BTreeMap::new(),
@@ -1769,6 +1774,60 @@ impl<'a> SpirvBuilder<'a> {
             &[ptr_ty, var_id, STORAGE_UNIFORM],
         );
         self.cbuf_vars.insert(guest_slot, (var_id, vec4_count));
+    }
+
+    /// Emits a pointer to the [`DRAW_INSTANCE_OFFSET_PUSH_CONSTANT`] member. The block is declared on
+    /// first use, so shaders that never read the instance ID need no push constant range.
+    pub(super) fn draw_instance_offset_ptr(&mut self) -> u32 {
+        let (var_id, member_ptr_ty) = if let Some(ids) = self.push_constant_block {
+            ids
+        } else {
+            let struct_ty = self.alloc_id();
+            let ptr_ty = self.alloc_id();
+            let member_ptr_ty = self.alloc_id();
+            let var_id = self.alloc_id();
+            push_op(
+                &mut self.annotations,
+                OP_MEMBER_DECORATE,
+                &[
+                    struct_ty,
+                    0,
+                    DEC_OFFSET,
+                    DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.offset,
+                ],
+            );
+            push_op(&mut self.annotations, OP_DECORATE, &[struct_ty, DEC_BLOCK]);
+            push_op(
+                &mut self.types_consts_vars,
+                OP_TYPE_STRUCT,
+                &[struct_ty, self.ty_u32],
+            );
+            push_op(
+                &mut self.types_consts_vars,
+                OP_TYPE_POINTER,
+                &[ptr_ty, STORAGE_PUSH_CONSTANT, struct_ty],
+            );
+            push_op(
+                &mut self.types_consts_vars,
+                OP_TYPE_POINTER,
+                &[member_ptr_ty, STORAGE_PUSH_CONSTANT, self.ty_u32],
+            );
+            push_op(
+                &mut self.types_consts_vars,
+                OP_VARIABLE,
+                &[ptr_ty, var_id, STORAGE_PUSH_CONSTANT],
+            );
+            self.push_constant_block = Some((var_id, member_ptr_ty));
+            (var_id, member_ptr_ty)
+        };
+        let member = self.const_u32(0);
+        let id = self.alloc_id();
+        push_op(
+            &mut self.body,
+            OP_ACCESS_CHAIN,
+            &[member_ptr_ty, id, var_id, member],
+        );
+        id
     }
 }
 
@@ -3714,8 +3773,16 @@ mod tests {
             .find(|&w| (w & 0xFFFF) == u32::from(OP_ENTRY_POINT))
             .unwrap();
         // 5 fixed words + Position, Generic(0), VertexIndex, InstanceIndex and BaseInstance (guest
-        // instance IDs are 0-based per draw, so the emitter subtracts the base).
+        // instance IDs exclude the base, so the emitter subtracts it). SPIR-V 1.3 interfaces list
+        // only Input/Output variables, so the push constant block is not among them.
         assert_eq!(ep_word >> 16, 10);
+        assert_eq!(
+            d_insts
+                .iter()
+                .filter(|&&(op, ops)| op == OP_VARIABLE && ops[2] == STORAGE_PUSH_CONSTANT)
+                .count(),
+            1
+        );
         assert!(d_insts.iter().any(|&(op, ops)| {
             op == OP_DECORATE && ops[1] == DEC_BUILT_IN && ops[2] == BUILTIN_BASE_INSTANCE
         }));

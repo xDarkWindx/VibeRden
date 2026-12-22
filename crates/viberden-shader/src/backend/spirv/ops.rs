@@ -156,6 +156,7 @@ pub(super) const STORAGE_OUTPUT: u32 = 3;
 pub(super) const STORAGE_WORKGROUP: u32 = 4;
 pub(super) const STORAGE_PRIVATE: u32 = 6;
 pub(super) const STORAGE_FUNCTION: u32 = 7;
+pub(super) const STORAGE_PUSH_CONSTANT: u32 = 9;
 pub(super) const STORAGE_IMAGE: u32 = 11;
 pub(super) const STORAGE_STORAGE_BUFFER: u32 = 12;
 pub(super) const CAP_SHADER: u32 = 1;

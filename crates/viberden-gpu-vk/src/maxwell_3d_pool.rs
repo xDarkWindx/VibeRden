@@ -805,6 +805,7 @@ mod tests {
             ssbo_bindings: Vec::new(),
             tex2d_bindings: Vec::new(),
             storage_image_bindings: Vec::new(),
+            reads_instance_id: false,
         });
         let held = Arc::clone(&dummy);
         st.retired.push(dummy);

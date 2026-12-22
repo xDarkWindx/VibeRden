@@ -84,7 +84,8 @@ pub enum AttrId {
 pub enum SysVal {
     /// Vertex index (`ALD` `0x2FC` -> SPIR-V `BuiltIn VertexIndex`).
     VertexIndex,
-    /// 0-based instance ID (`ALD` `0x2F8` -> SPIR-V `BuiltIn InstanceIndex - BuiltIn BaseInstance`).
+    /// Guest instance ID (`ALD` `0x2F8` -> SPIR-V `InstanceIndex - BaseInstance` plus the
+    /// `DRAW_INSTANCE_OFFSET_PUSH_CONSTANT` of the draw).
     InstanceIndex,
     /// Subgroup lane index (`S2R SR_LANEID` -> SPIR-V `BuiltIn SubgroupLocalInvocationId`).
     SubgroupLocalInvocationId,

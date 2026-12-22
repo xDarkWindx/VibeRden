@@ -1415,8 +1415,12 @@ pub struct Maxwell3dDrawState {
     pub shader_offsets: [Option<u32>; NUM_SHADER_STAGES],
     /// Signed base vertex offset (`GLOBAL_BASE_VERTEX_INDEX`, `0x050D`).
     pub base_vertex: i32,
-    /// Unsigned base instance offset (`GLOBAL_BASE_INSTANCE_INDEX`, `0x050E`).
+    /// First instance fetched: `GLOBAL_BASE_INSTANCE_INDEX` (`0x050E`) plus
+    /// [`Self::draw_instance_offset`].
     pub base_instance: u32,
+    /// Instance ID the guest shader sees for this draw's first instance: `Subsequent` draws keep
+    /// counting from the previous one, and the base instance is not part of it.
+    pub draw_instance_offset: u32,
     /// Number of consecutive instances coalesced into this draw (`>= 1`).
     pub instance_count: u32,
     /// Whether face culling is enabled (`GL_CULL_TEST_ENABLED`, `0x0646`).
@@ -4695,6 +4699,7 @@ impl Maxwell3dEngine {
                     cached.state.topology = topology;
                     cached.state.base_vertex = base_vertex;
                     cached.state.base_instance = base_instance;
+                    cached.state.draw_instance_offset = self.draw_instance_offset;
                     cached.state.instance_count = 1;
                     if cached.vertex_stream_range_gen != cur_vs_gen {
                         let mut prev_meta = [(0u8, 0u16, false, 0u32); NUM_VERTEX_STREAMS];
@@ -4914,6 +4919,7 @@ impl Maxwell3dEngine {
             shader_offsets,
             base_vertex,
             base_instance,
+            draw_instance_offset: self.draw_instance_offset,
             instance_count: 1,
             cull_test_enable,
             front_face,
@@ -7526,9 +7532,9 @@ mod tests {
             else {
                 return Err("expected DrawArrays".into());
             };
-            arrays_seq.push(state.base_instance);
+            arrays_seq.push((state.base_instance, state.draw_instance_offset));
         }
-        assert_eq!(arrays_seq, vec![3, 4, 4, 3]);
+        assert_eq!(arrays_seq, [(3, 0), (4, 1), (4, 1), (3, 0)]);
 
         // 2) DrawIndexed: First(0) -> 3, Subsequent(1) -> 4, Unchanged(2) -> 4, First(0) -> 3.
         let mut indexed_seq = Vec::new();
@@ -7551,9 +7557,9 @@ mod tests {
             else {
                 return Err("expected DrawIndexed".into());
             };
-            indexed_seq.push(state.base_instance);
+            indexed_seq.push((state.base_instance, state.draw_instance_offset));
         }
-        assert_eq!(indexed_seq, vec![3, 4, 4, 3]);
+        assert_eq!(indexed_seq, [(3, 0), (4, 1), (4, 1), (3, 0)]);
 
         // 3) Reserved instance_id == 3 fails closed with InvalidEnumField.
         assert_eq!(
@@ -7587,14 +7593,16 @@ mod tests {
             draw_arg,
             &mut ops,
         )?;
-        let inst_vals: Vec<u32> = ops
+        let inst_vals: Vec<(u32, u32)> = ops
             .iter()
             .filter_map(|o| match &o.kind {
-                Maxwell3dOpKind::DrawArrays { state, .. } => Some(state.base_instance),
+                Maxwell3dOpKind::DrawArrays { state, .. } => {
+                    Some((state.base_instance, state.draw_instance_offset))
+                }
                 _ => None,
             })
             .collect();
-        assert_eq!(inst_vals, vec![3, 4, 5]);
+        assert_eq!(inst_vals, [(3, 0), (4, 1), (5, 2)]);
 
         // 5) Overflow on GLOBAL_BASE_INSTANCE_INDEX = u32::MAX + offset > 0 fails closed.
         write_reg(
@@ -7613,6 +7621,99 @@ mod tests {
             Err(MaxwellFrontError::InvalidEngineConfig(
                 "base_instance overflow"
             ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn macro_draws_starting_at_subsequent_continue_the_instance_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const FIRST: u32 = 4;
+        const SUBSEQUENT: u32 = (1 << 26) | 4;
+        // (first instance fetched, guest instance ID of it, instance count)
+        fn instances(op: &Maxwell3dOp) -> (u32, u32, u32) {
+            match &op.kind {
+                Maxwell3dOpKind::DrawArrays { state, .. }
+                | Maxwell3dOpKind::DrawIndexed { state, .. } => (
+                    state.base_instance,
+                    state.draw_instance_offset,
+                    state.instance_count,
+                ),
+                other => panic!("expected a draw, got {other:?}"),
+            }
+        }
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        let mut setup = vec![
+            (maxwell3d_reg::RT_BASE, 0),
+            (maxwell3d_reg::RT_BASE + 1, 0x0010_0000),
+            (maxwell3d_reg::RT_BASE + 2, 16),
+            (maxwell3d_reg::RT_BASE + 3, 4),
+            (maxwell3d_reg::RT_BASE + 4, 0xD5),
+            (maxwell3d_reg::RT_BASE + 5, 1 << 12),
+            (maxwell3d_reg::RT_CONTROL, 1),
+            (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+            (maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, 3),
+        ];
+        setup.extend([
+            (maxwell3d_reg::DRAW_BEGIN, FIRST),
+            (maxwell3d_reg::DRAW_END, 0),
+        ]);
+        for (m, v) in setup {
+            write_reg(&mut eng, m, v, &mut ops)?;
+        }
+        assert_eq!(ops.iter().map(instances).collect::<Vec<_>>(), [(3, 0, 1)]);
+
+        // 1) Three `Subsequent` draws emitted by one macro coalesce into one instanced draw.
+        let mme_prog = [
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_BEGIN, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_END, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_BEGIN, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_END, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_BEGIN, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_END, true),
+            mme_nop(),
+        ];
+        upload_macro(&mut eng, 0, 0, &mme_prog, &mut ops)?;
+        ops.clear();
+        run_macro(
+            &mut eng,
+            0,
+            &[0, SUBSEQUENT, 0, SUBSEQUENT, 0, SUBSEQUENT, 0],
+            &mut ops,
+        )?;
+        assert_eq!(ops.iter().map(instances).collect::<Vec<_>>(), [(4, 1, 3)]);
+
+        // 2) The draw after the macro counts on from its last instance.
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, SUBSEQUENT, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert_eq!(ops.iter().map(instances).collect::<Vec<_>>(), [(7, 4, 1)]);
+
+        // 3) So do the draw macros the engine runs natively; the second brings its own base (9).
+        for (m, v) in [
+            (maxwell3d_reg::AMPERE_INDEX_BUFFER_SIZE_BASE + 1, 6),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 1, 0x0020_0000),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 4, 1),
+        ] {
+            write_reg(&mut eng, m, v, &mut ops)?;
+        }
+        ops.clear();
+        for (id, params) in [
+            (
+                crate::maxwell::mme_turing_hle::NativeMacroHleId::IndexedDraw,
+                &[SUBSEQUENT, 0, 0x0020_0000, 1, 3][..],
+            ),
+            (
+                crate::maxwell::mme_turing_hle::NativeMacroHleId::InstancedIndexedDraw,
+                &[SUBSEQUENT, 3, 2, 0, 0, 9][..],
+            ),
+        ] {
+            assert!(eng.try_run_direct_turing_hle(id, pos(0), ch()?, params, None, &mut ops,));
+        }
+        assert_eq!(
+            ops.iter().map(instances).collect::<Vec<_>>(),
+            [(8, 5, 1), (15, 6, 2)]
         );
         Ok(())
     }

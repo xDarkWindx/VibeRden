@@ -261,6 +261,7 @@ pub struct VkMaxwell3dSink {
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     last_vk_error: Option<String>,
     shader_watchdog_reports: u64,
+    shaders_ignoring_shading_rate: u64,
     last_shader_watchdog: Option<String>,
     shader_dump: Option<ShaderDumpTarget>,
     failed_shader_dump_errors: u64,
@@ -516,6 +517,7 @@ impl VkMaxwell3dSink {
             depth_fallback_logs: Arc::new(Mutex::new(Vec::new())),
             last_vk_error: None,
             shader_watchdog_reports: 0,
+            shaders_ignoring_shading_rate: 0,
             last_shader_watchdog: None,
             shader_dump: None,
             failed_shader_dump_errors: 0,
@@ -942,6 +944,12 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn last_vk_error(&self) -> Option<&str> {
         self.last_vk_error.as_deref()
+    }
+
+    /// Shaders that pick a coarse shading rate, which this backend draws at one sample per pixel.
+    #[must_use]
+    pub const fn shaders_ignoring_shading_rate(&self) -> u64 {
+        self.shaders_ignoring_shading_rate
     }
 
     /// Returns the cumulative count of shader translation watchdog alerts observed by this sink.

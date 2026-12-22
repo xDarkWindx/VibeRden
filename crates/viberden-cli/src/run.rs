@@ -4231,6 +4231,7 @@ struct CliGpuExecDiagnostics {
     pipeline_cache_save_errors: u64,
     last_pipeline_cache_save_error: Option<String>,
     shader_watchdog_reports: u64,
+    shaders_ignoring_shading_rate: u64,
     last_shader_watchdog: Option<String>,
     failed_shader_dump_errors: u64,
     last_failed_shader_dump_error: Option<String>,
@@ -4318,6 +4319,7 @@ impl CliGpuExecDiagnostics {
         self.pipeline_cache_save_errors = sink_3d.pipeline_cache_save_errors();
         self.last_pipeline_cache_save_error = sink_3d.last_pipeline_cache_save_error();
         self.shader_watchdog_reports = sink_3d.shader_watchdog_reports();
+        self.shaders_ignoring_shading_rate = sink_3d.shaders_ignoring_shading_rate();
         self.last_shader_watchdog = sink_3d.last_shader_watchdog().map(str::to_owned);
         self.failed_shader_dump_errors = sink_3d.failed_shader_dump_errors();
         self.last_failed_shader_dump_error =
@@ -14993,6 +14995,13 @@ fn append_text_gpu_exec_diag(
             {
                 let _ = writeln!(out, "last_shader_watchdog: {last}");
             }
+            if diag.shaders_ignoring_shading_rate > 0 {
+                let _ = writeln!(
+                    out,
+                    "shaders_ignoring_shading_rate: {}",
+                    diag.shaders_ignoring_shading_rate
+                );
+            }
             if diag.failed_shader_dump_errors > 0
                 && let Some(ref last) = diag.last_failed_shader_dump_error
             {
@@ -15206,6 +15215,13 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
         && let Some(ref last) = diag.last_shader_watchdog
     {
         let _ = write!(out, ",\"last_shader_watchdog\":\"{}\"", json_escape(last));
+    }
+    if diag.shaders_ignoring_shading_rate > 0 {
+        let _ = write!(
+            out,
+            ",\"shaders_ignoring_shading_rate\":{}",
+            diag.shaders_ignoring_shading_rate
+        );
     }
     if diag.failed_shader_dump_errors > 0
         && let Some(ref last) = diag.last_failed_shader_dump_error
@@ -21140,6 +21156,7 @@ mod tests {
         gpu_diag.pipeline_cache_save_errors = 1;
         gpu_diag.last_pipeline_cache_save_error = Some(String::from("disk full"));
         gpu_diag.shader_watchdog_reports = 2;
+        gpu_diag.shaders_ignoring_shading_rate = 191;
         gpu_diag.last_shader_watchdog =
             Some(String::from("pass=lower elapsed_ms=250 ir_nodes=9000"));
         gpu_diag.ssbo_probed_bytes = 512;
@@ -21181,7 +21198,7 @@ mod tests {
         assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
         assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4,\"cheats_loaded\":0,\"cheat_files_unmatched\":0}"));
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"oob_vertex_index_draws\":0,\"volatile_promotions\":0,\"epoch_fast_hits\":0,\"epoch_fallback_hits\":0,\"texture_verify_mismatches\":0,\"resident_rt_hits\":0,\"resident_rt_misses\":0,\"resident_rt_landings\":0,\"resident_rt_as_tex_hits\":0,\"resident_rt_feedback_copies\":0,\"resident_2d_blits\":0,\"rt_verify_mismatches\":0,\"rt_verify_skipped\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"oob_vertex_index_draws\":0,\"volatile_promotions\":0,\"epoch_fast_hits\":0,\"epoch_fallback_hits\":0,\"texture_verify_mismatches\":0,\"resident_rt_hits\":0,\"resident_rt_misses\":0,\"resident_rt_landings\":0,\"resident_rt_as_tex_hits\":0,\"resident_rt_feedback_copies\":0,\"resident_2d_blits\":0,\"rt_verify_mismatches\":0,\"rt_verify_skipped\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"shaders_ignoring_shading_rate\":191,\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
         assert!(json_diag.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
@@ -21198,6 +21215,7 @@ mod tests {
             "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 blits_2d_cpu_fallback=2 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 pipeline_cache_save_errors=1 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 null_texture_bindings=0 zero_cbuf_bindings=0 oob_vertex_index_draws=0 volatile_promotions=0 epoch_fast_hits=0 epoch_fallback_hits=0 texture_verify_mismatches=0 resident_rt_hits=0 resident_rt_misses=0 resident_rt_landings=0 resident_rt_as_tex_hits=0 resident_rt_feedback_copies=0 resident_2d_blits=0 rt_verify_mismatches=0 rt_verify_skipped=0 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
         ));
         assert!(text_diag.contains("last_pipeline_cache_save_error: disk full\n"));
+        assert!(text_diag.contains("shaders_ignoring_shading_rate: 191\n"));
         assert!(
             text_diag.contains("last_shader_watchdog: pass=lower elapsed_ms=250 ir_nodes=9000\n")
         );
@@ -21237,6 +21255,7 @@ mod tests {
         let mut zero_gpu = super::CliGpuExecDiagnostics::new(false);
         zero_gpu.pipelines_evicted = 9;
         zero_gpu.shader_watchdog_reports = 5;
+        zero_gpu.shaders_ignoring_shading_rate = 5;
         zero_gpu.last_shader_watchdog = Some(String::from("stale"));
         zero_gpu.ssbo_probed_bytes = 99;
         zero_gpu.ssbo_alias_rejects = 7;
@@ -21254,6 +21273,7 @@ mod tests {
         assert_eq!(zero_gpu.pipeline_cache_save_errors, 0);
         assert!(zero_gpu.last_pipeline_cache_save_error.is_none());
         assert_eq!(zero_gpu.shader_watchdog_reports, 0);
+        assert_eq!(zero_gpu.shaders_ignoring_shading_rate, 0);
         assert_eq!(zero_gpu.last_shader_watchdog, None);
         assert_eq!(zero_gpu.ssbo_probed_bytes, 0);
         assert_eq!(zero_gpu.ssbo_alias_rejects, 0);

@@ -399,6 +399,55 @@ impl AmpereLowerCtx<'_> {
         (final_lo, final_hi)
     }
 
+    /// `F2IP.U8.F32 Rd, Ra, Rb`: `Rb` as an unsigned byte in bits `0..8` and `Ra` in bits `8..16`.
+    pub(super) fn lower_f2ip_u8(
+        &mut self,
+        insn: &AmpereInsn,
+        guard: Option<ValueId>,
+    ) -> Result<(), ShaderError> {
+        // Everything but the rounding: a third register of RZ and unsigned bytes from F32.
+        if insn.bits(40, 24) != 0 || insn.bits(64, 14) != 0x4FF || insn.bits(80, 16) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere F2IP only supports F32 to packed U8",
+            });
+        }
+        let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
+        let reg_a = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
+        let reg_b = u8::try_from(insn.bits(32, 8)).unwrap_or(REG_RZ);
+        let rounding = insn.bits(78, 2);
+        let mut packed = self.f32_reg_to_saturated_u8(reg_b, rounding);
+        if reg_a != REG_RZ {
+            let high = self.f32_reg_to_saturated_u8(reg_a, rounding);
+            let c8 = self.const_u32(8);
+            let shifted = self.emit(Some(IrType::U32), Inst::Shl(high, c8));
+            packed = self.emit(Some(IrType::U32), Inst::BitOr(packed, shifted));
+        }
+        self.write_u32(dst, packed, guard);
+        Ok(())
+    }
+
+    /// Rounds a float, clamps it to `0..=255` and maps `NaN` to `0`.
+    fn f32_reg_to_saturated_u8(&mut self, reg: u8, rounding: u32) -> ValueId {
+        let raw = self.read_f32(reg);
+        let is_nan = self.is_nan_f32(raw);
+        let zero = self.const_f32(0.0f32.to_bits());
+        let number = self.emit(
+            Some(IrType::F32),
+            Inst::Select {
+                cond: is_nan,
+                if_true: zero,
+                if_false: raw,
+                ty: IrType::F32,
+            },
+        );
+        let rounded = self.round_f32(number, rounding);
+        let max = self.const_f32(255.0f32.to_bits());
+        let above = self.emit(Some(IrType::F32), Inst::FMax(rounded, zero));
+        let clamped = self.emit(Some(IrType::F32), Inst::FMin(above, max));
+        self.emit(Some(IrType::U32), Inst::ConvertFToU(clamped))
+    }
+
     pub(super) fn lower_f2i(
         &mut self,
         insn: &AmpereInsn,

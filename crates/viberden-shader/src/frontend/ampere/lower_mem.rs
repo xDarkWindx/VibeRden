@@ -741,6 +741,10 @@ impl AmpereLowerCtx<'_> {
                 insn.bits(72, 1) != 0,
                 insn.bits(70, 1) != 0,
             )
+        } else if reduction && reg == REG_RZ && insn.bits(91, 1) != 0 {
+            // `RED [URn]`: the whole address is a uniform register pair.
+            let base = u8::try_from(insn.bits(64, 6)).unwrap_or(UREG_URZ);
+            (true, base, insn.bits(72, 1) != 0, false)
         } else {
             (false, UREG_URZ, false, insn.bits(72, 1) != 0)
         };
@@ -750,7 +754,7 @@ impl AmpereLowerCtx<'_> {
         } else {
             insn.bits(87, 4)
         };
-        let op = if mem_type == 5 && atom_code == 0 {
+        let op = if mem_type == 3 && atom_code == 0 {
             AtomicOp::F32Add
         } else if mem_type <= 1 {
             decode_atomic_op(atom_code, mem_type == 1, insn.offset)?

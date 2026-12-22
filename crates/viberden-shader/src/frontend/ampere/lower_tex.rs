@@ -413,10 +413,6 @@ impl AmpereLowerCtx<'_> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "TLD decodes one instruction word field by field"
-    )]
     pub(super) fn lower_tld(
         &mut self,
         insn: &AmpereInsn,
@@ -557,6 +553,38 @@ impl AmpereLowerCtx<'_> {
         Ok(())
     }
 
+    /// The four texel offsets of `TLD4.PTP`: signed 6-bit x and y in the bytes of two registers.
+    fn constant_ptp_offsets(
+        &mut self,
+        words: [u8; 2],
+        target: TexTarget,
+        insn_offset: u32,
+    ) -> Result<[[i32; 2]; 4], ShaderError> {
+        if matches!(target, TexTarget::ColorCube | TexTarget::ColorArrayCube) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn_offset,
+                detail: "Ampere texel offset is illegal on cube textures",
+            });
+        }
+        let mut offsets = [[0i32; 2]; 4];
+        for (pair, reg) in offsets.chunks_mut(2).zip(words) {
+            let value = self.read_u32(reg);
+            let Some(Inst::ConstU32(packed)) = self.program.get_inst(value).map(|n| &n.inst) else {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: insn_offset,
+                    detail: "Ampere TLD4.PTP requires compile-time constant offsets",
+                });
+            };
+            let bytes = packed
+                .to_le_bytes()
+                .map(|b| i32::from(b.cast_signed() << 2 >> 2));
+            for (texel, xy) in pair.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                texel.copy_from_slice(xy);
+            }
+        }
+        Ok(offsets)
+    }
+
     pub(super) fn lower_tld4(
         &mut self,
         insn: &AmpereInsn,
@@ -572,7 +600,7 @@ impl AmpereLowerCtx<'_> {
         let offset_mode = insn.bits(76, 2);
         let depth_compare = insn.bits(78, 1) != 0;
         let component = u8::try_from(insn.bits(87, 2)).unwrap_or(0);
-        if mask == 0 || offset_mode > 1 {
+        if mask == 0 || offset_mode > 2 {
             return Err(ShaderError::UnsupportedFeature {
                 offset: insn.offset,
                 detail: "Ampere TLD4 unsupported mask or offset mode",
@@ -599,7 +627,8 @@ impl AmpereLowerCtx<'_> {
         };
 
         let count = coord_count
-            .saturating_add(usize::from(offset_mode == 1))
+            // One register for a shared offset, two for one offset per gathered texel (PTP).
+            .saturating_add(usize::try_from(offset_mode).unwrap_or(0))
             .saturating_add(usize::from(depth_compare));
         let mut regs = [REG_RZ; 8];
         for (k, slot) in regs.iter_mut().take(count).enumerate() {
@@ -642,6 +671,13 @@ impl AmpereLowerCtx<'_> {
                 });
             }
         };
+        let texel_offsets = if offset_mode == 2 {
+            let words = [reg_at(next), reg_at(next.saturating_add(1))];
+            next = next.saturating_add(2);
+            Some(self.constant_ptp_offsets(words, target, insn.offset)?)
+        } else {
+            None
+        };
         let offset = if offset_mode == 1 {
             let packed = self.read_u32(reg_at(next));
             next = next.saturating_add(1);
@@ -675,8 +711,18 @@ impl AmpereLowerCtx<'_> {
         } else {
             None
         };
-        let sample = self.emit(
-            Some(IrType::Vec4F32),
+        let gather = if let Some(ptp_offsets) = texel_offsets {
+            Inst::GatherTexPtp {
+                cbuf_binding,
+                cbuf_byte_offset,
+                heap_handle,
+                target,
+                coords,
+                component,
+                dref,
+                ptp_offsets,
+            }
+        } else {
             Inst::GatherTex {
                 cbuf_binding,
                 cbuf_byte_offset,
@@ -686,8 +732,9 @@ impl AmpereLowerCtx<'_> {
                 component,
                 dref,
                 offset,
-            },
-        );
+            }
+        };
+        let sample = self.emit(Some(IrType::Vec4F32), gather);
         self.write_tex_results(dest, dest_b, mask, false, false, sample, guard);
         Ok(())
     }

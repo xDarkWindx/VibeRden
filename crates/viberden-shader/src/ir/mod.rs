@@ -1076,6 +1076,10 @@ pub struct BindlessMeta {
 pub const DYNAMIC_CBUF_MAX_BYTE_OFFSET: u32 = 0x3FF0;
 
 /// Summary of all shader I/O and descriptor resources used by an [`IrProgram`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent fact read from the shader"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResourceInfo {
     /// Heap bindings (`TexTarget::heap_binding`, bit `binding`) read through the bindless texture
@@ -1101,6 +1105,8 @@ pub struct ResourceInfo {
     pub input_generic_imap: BTreeMap<u8, PixelImap>,
     pub sys_vals: Vec<SysVal>,
     pub uses_discard: bool,
+    /// The shader picks a shading rate per primitive (`AST a[0x5c]`). The host shades every pixel.
+    pub ignores_shading_rate: bool,
     pub bindless: BindlessMeta,
 }
 

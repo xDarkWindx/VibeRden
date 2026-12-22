@@ -159,6 +159,9 @@ impl VkMaxwell3dSink {
             }
             GpuExecError::InvalidSurface(err_tag)
         })?;
+        self.shaders_ignoring_shading_rate = self
+            .shaders_ignoring_shading_rate
+            .saturating_add(u64::from(res.resources.ignores_shading_rate));
         for alert in &res.stats.watchdog_alerts {
             self.shader_watchdog_reports = self.shader_watchdog_reports.saturating_add(1);
             let h = alert.shader_hash.0;

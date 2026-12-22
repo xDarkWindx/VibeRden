@@ -1426,7 +1426,7 @@ impl<'a> AmpereLowerCtx<'a> {
             // Warp / Subgroup
             0x806 => return self.lower_vote(insn, false, guard),
             0x886 => return self.lower_vote(insn, true, guard),
-            0x589 | 0xF89 => {
+            0x389 | 0x589 | 0x989 | 0xF89 => {
                 self.lower_shfl(insn, guard);
                 return Ok(());
             }
@@ -1440,12 +1440,14 @@ impl<'a> AmpereLowerCtx<'a> {
                 self.lower_fswzadd(insn, guard);
                 return Ok(());
             }
+            // Packed float to byte exact form
+            0x243 => return self.lower_f2ip_u8(insn, guard),
             // Bit reverse exact form
             0x301 => return self.lower_brev(insn, false, guard),
             // Attributes / Geometry / I/O
             0x321 => return self.lower_ald(insn, guard),
             0x322 => return self.lower_ast(insn, guard),
-            0x326 => return self.lower_ipa(insn, guard),
+            0x326 | 0x526 => return self.lower_ipa(insn, guard),
             0x324 | 0x524 | 0x724 | 0x924 | 0xB24 | 0xD24 | 0xF24 => {
                 self.lower_out(insn, guard);
                 return Ok(());

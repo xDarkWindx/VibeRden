@@ -14,6 +14,10 @@ use crate::frontend::ampere::lower::AmpereLowerCtx;
 use crate::header::PixelImap;
 use crate::ir::{AttrId, CmpOp, Inst, IrType, ShuffleMode, SysVal, ValueId, VoteOp};
 
+/// Index into the shading-rate table of the primitive (`VprsTableIndex`). It only chooses how
+/// coarsely fragments are shaded; shading every pixel is the finest rate the guest could ask for.
+const SHADING_RATE_TABLE_INDEX: u32 = 0x5C;
+
 fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, ShaderError> {
     if !byte_offset.is_multiple_of(4) {
         return Err(ShaderError::UnsupportedFeature {
@@ -508,14 +512,10 @@ impl AmpereLowerCtx<'_> {
     }
 
     pub(super) fn lower_shfl(&mut self, insn: &AmpereInsn, guard: Option<ValueId>) {
-        let reg_lane = insn.op12() == 0x589;
+        let reg_lane = matches!(insn.op12(), 0x389 | 0x589);
+        let reg_mask = matches!(insn.op12(), 0x389 | 0x989);
         let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
         let src = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
-        let mask_imm = insn.bits(40, 13);
-        let clamp_imm = mask_imm & 0x1F;
-        let seg_mask_imm = (mask_imm >> 8) & 0x1F;
-        let not_seg_mask_imm = !seg_mask_imm;
-        let clamp_masked_imm = clamp_imm & not_seg_mask_imm;
 
         let lane_val = if reg_lane {
             let r = u8::try_from(insn.bits(32, 8)).unwrap_or(REG_RZ);
@@ -533,9 +533,27 @@ impl AmpereLowerCtx<'_> {
         let val = self.read_u32(src);
 
         let c31 = self.const_u32(31);
-        let seg_mask = self.const_u32(seg_mask_imm);
-        let not_seg_mask = self.const_u32(not_seg_mask_imm);
-        let clamp_masked = self.const_u32(clamp_masked_imm);
+        // The mask holds the clamp in bits 0..=4 and the segment in bits 8..=12.
+        let (seg_mask, not_seg_mask, clamp_masked) = if reg_mask {
+            let r = u8::try_from(insn.bits(64, 8)).unwrap_or(REG_RZ);
+            let mask = self.read_u32(r);
+            let c8 = self.const_u32(8);
+            let clamp = self.emit(Some(IrType::U32), Inst::BitAnd(mask, c31));
+            let shifted = self.emit(Some(IrType::U32), Inst::ShrU(mask, c8));
+            let seg = self.emit(Some(IrType::U32), Inst::BitAnd(shifted, c31));
+            let ones = self.const_u32(u32::MAX);
+            let not_seg = self.emit(Some(IrType::U32), Inst::BitXor(seg, ones));
+            let clamp_masked = self.emit(Some(IrType::U32), Inst::BitAnd(clamp, not_seg));
+            (seg, not_seg, clamp_masked)
+        } else {
+            let mask = insn.bits(40, 13);
+            let seg = (mask >> 8) & 0x1F;
+            (
+                self.const_u32(seg),
+                self.const_u32(!seg),
+                self.const_u32((mask & 0x1F) & !seg),
+            )
+        };
         let raw_lane_id = self.emit(
             Some(IrType::U32),
             Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
@@ -873,8 +891,14 @@ impl AmpereLowerCtx<'_> {
         let attr_idx = insn.bits(64, 8);
         let byte_offset = attr_idx.saturating_mul(4);
 
-        if offset_reg != REG_RZ {
-            let dyn_off = self.read_u32(offset_reg);
+        // 0x526 takes the byte offset into the attributes from a uniform register.
+        let dyn_off = if insn.op12() == 0x526 {
+            let index = u8::try_from(insn.bits(24, 6)).unwrap_or(UREG_URZ);
+            Some(self.read_ur(index))
+        } else {
+            (offset_reg != REG_RZ).then(|| self.read_u32(offset_reg))
+        };
+        if let Some(dyn_off) = dyn_off {
             let eff_off = if byte_offset == 0 {
                 dyn_off
             } else {
@@ -979,6 +1003,10 @@ impl AmpereLowerCtx<'_> {
         let mut stores: Vec<(AttrId, ValueId)> = Vec::with_capacity(usize::from(components));
         for c in 0..components {
             let byte_off = address.saturating_add(u32::from(c).saturating_mul(4));
+            if !is_patch && byte_off == SHADING_RATE_TABLE_INDEX {
+                self.program.resources.ignores_shading_rate = true;
+                continue;
+            }
             let attr = if is_patch {
                 patch_from_byte_offset(byte_off, insn.offset)?
             } else {

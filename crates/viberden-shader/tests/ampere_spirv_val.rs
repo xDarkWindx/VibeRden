@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use viberden_shader::frontend::ampere::pack_instructions;
+use viberden_shader::ir::{Inst, IrProgram, ValueId};
 use viberden_shader::{
     GeometryOutputTopology, MAXWELL_HEADER_BYTES, MaxwellHeader, PixelImap, ShaderCacheKey,
     ShaderError, ShaderIsa, ShaderStage, ShaderUnknownOpcodePolicy, TexTarget, TranslateConfig,
@@ -1783,7 +1784,7 @@ const fn enc_sts_typed(addr_reg: u8, data_reg: u8, offset24: i32, mem_type: u8) 
 fn ampere_desc_ur_ldg_stg_guarded_origin_and_atomic_subword_stores_validate() {
     use viberden_shader::MaxwellSphType;
     use viberden_shader::frontend::ampere::lower_ampere;
-    use viberden_shader::ir::{AtomicOp, Inst};
+    use viberden_shader::ir::AtomicOp;
 
     let insns: &[[u32; 4]] = &[
         // UR8:UR9 = L2 cache descriptor c[0][0x118]
@@ -2077,6 +2078,10 @@ fn ampere_tex_vector_extra_regs_and_tld_aoffi_validate_with_spirv_val() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of operand layouts and the checks each row goes through"
+)]
 fn ampere_tex_offset_has_one_component_per_axis_and_follows_the_lod() {
     use viberden_shader::frontend::ampere::lower_ampere;
     use viberden_shader::ir::{Inst, TexLodMode, ValueId};
@@ -2154,7 +2159,7 @@ fn ampere_tex_offset_has_one_component_per_axis_and_follows_the_lod() {
     for case in cases {
         let mask = if case.depth { 1 } else { 0xF };
         // 0xB60 bound TEX: bank 0, word 8; second destination R2.
-        let w1 = 20u32 | (8 << 8) | (u32::from(case.scalar) << 28) | (case.dim << 29);
+        let w1 = 0x14_u32 | (8 << 8) | (u32::from(case.scalar) << 28) | (case.dim << 29);
         let w2 = 2u32
             | (mask << 8)
             | (1 << 12)
@@ -2225,7 +2230,7 @@ fn ampere_tex_offset_has_one_component_per_axis_and_follows_the_lod() {
         assert_eq!(got, want, "{}: coordinates", case.label);
         let lod = match lod {
             TexLodMode::Bias(v) | TexLodMode::ExplicitLod(v) => value_of(*v),
-            _ => None,
+            TexLodMode::Implicit => None,
         };
         assert_eq!(lod, case.lod, "{}: LOD", case.label);
         assert_eq!(dref.and_then(value_of), case.dref, "{}: dref", case.label);
@@ -2236,4 +2241,324 @@ fn ampere_tex_offset_has_one_component_per_axis_and_follows_the_lod() {
             case.label
         );
     }
+}
+
+/// Lowers a compute program to IR.
+fn lower_compute(
+    insns: &[[u32; 4]],
+) -> Result<viberden_shader::frontend::ampere::AmpereLowerOutput, ShaderError> {
+    let mut header = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0, &[]))?;
+    header.stage = ShaderStage::Compute;
+    viberden_shader::frontend::ampere::lower_ampere(
+        &header,
+        &pack_instructions(insns),
+        &TranslateConfig::default(),
+    )
+}
+
+/// Instructions of `program` in block order.
+fn ir_insts(program: &IrProgram) -> Vec<&Inst> {
+    program
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter().map(|n| &n.inst))
+        .collect()
+}
+
+#[test]
+fn ampere_shading_rate_index_write_is_reported_and_keeps_the_other_outputs() {
+    // 191 of the 394 vertex shaders Ocarina (0400486024DEC000) builds in its first area write
+    // a[0x5c], the shading-rate table index. Refusing them removed most of the world.
+    let hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]);
+    let translate = |insns: &[[u32; 4]]| {
+        translate_ampere_to_spirv(
+            &build_ampere_stream(hdr, insns),
+            &TranslateConfig::default(),
+        )
+        .expect("translate")
+    };
+    let with_rate = translate(&[enc_ast(255, 0x5C, 1), enc_ast(0, 0x70, 4), enc_exit()]);
+    assert!(with_rate.resources.ignores_shading_rate);
+    assert_spirv_val_passes("ampere_shading_rate_index", &with_rate.spirv);
+    let without = translate(&[enc_ast(0, 0x70, 4), enc_exit()]);
+    assert!(!without.resources.ignores_shading_rate);
+    assert_eq!(
+        with_rate.resources.output_attrs,
+        without.resources.output_attrs
+    );
+}
+
+#[test]
+fn ampere_red_type_three_is_the_float_add() {
+    use viberden_shader::ir::AtomicOp;
+    // Game word: RED.ADD.F32.FTZ.RN [UR4], R9 (type 3). Type 5 is a 64-bit integer.
+    let red = |kind: u32| [0xFF00_798E, 9, 0x0C10_E104 | (kind << 9), 0x0021_E800];
+    let lower = |kind: u32| lower_compute(&[enc_uldc(4, 24, 0x00, 5), red(kind), enc_exit()]);
+    let lowered = lower(3).expect("float add");
+    assert!(ir_insts(&lowered.program).iter().any(|i| matches!(
+        i,
+        Inst::AtomicGlobalU32 {
+            op: AtomicOp::F32Add,
+            ..
+        }
+    )));
+    for kind in [2, 4, 5, 6] {
+        assert!(lower(kind).is_err(), "RED type {kind}");
+    }
+}
+
+#[test]
+fn ampere_ipa_reads_the_attribute_offset_from_a_uniform_register() {
+    // Game word: IPA.PASS R39, a[UR4 + 0x84].
+    let hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
+    let ipa = [0x0427_7526, 0x0000_00FF, 0x080E_0021, 0x000E_6200];
+    let insns = [enc_uldc(4, 1, 0x10, 4), ipa, enc_exit()];
+    let header = MaxwellHeader::parse(&hdr).expect("fragment header");
+    let program = viberden_shader::frontend::ampere::lower_ampere(
+        &header,
+        &pack_instructions(&insns),
+        &TranslateConfig::default(),
+    )
+    .expect("lower")
+    .program;
+    let lowered = ir_insts(&program);
+    let offset = lowered
+        .iter()
+        .find_map(|i| match i {
+            Inst::LoadAttrIndexed { byte_offset, .. } => Some(*byte_offset),
+            _ => None,
+        })
+        .expect("indexed load");
+    let Some(Inst::IAdd(base, addend)) = program.get_inst(offset).map(|n| &n.inst) else {
+        panic!("offset is not a sum");
+    };
+    assert!(matches!(
+        program.get_inst(*base).map(|n| &n.inst),
+        Some(Inst::LoadCbuf { .. })
+    ));
+    assert!(matches!(
+        program.get_inst(*addend).map(|n| &n.inst),
+        Some(Inst::ConstU32(0x84))
+    ));
+    let res = translate_ampere_to_spirv(
+        &build_ampere_stream(hdr, &insns),
+        &TranslateConfig::default(),
+    )
+    .expect("translate");
+    assert_spirv_val_passes("ampere_ipa_uniform_offset", &res.spirv);
+}
+
+#[test]
+fn ampere_f2ip_packs_rb_low_and_ra_high_with_the_encoded_rounding() {
+    // Game word: F2IP.U8.F32.TRUNC R9, R9, R9 (mesh program). Distinct registers tell the bytes apart.
+    let lower = |word2: u32, ra: u8| {
+        lower_compute(&[
+            enc_uldc(0, 24, 0x00, 5),
+            enc_mov32i(1, 0x4120_0000), // 10.0
+            enc_mov32i(2, 0x42C8_0000), // 100.0
+            [pt_w0(0x243, 9, ra), 2, word2, 0],
+            enc_stg_uniform(255, 9, 0, 0, 4),
+            enc_exit(),
+        ])
+    };
+    let source_of = |program: &IrProgram, mut id: ValueId| loop {
+        match program.get_inst(id).map(|n| &n.inst) {
+            Some(Inst::ConstF32(bits) | Inst::ConstU32(bits)) => return *bits,
+            Some(
+                Inst::ConvertFToU(v)
+                | Inst::FMin(v, _)
+                | Inst::FMax(v, _)
+                | Inst::FTrunc(v)
+                | Inst::BitcastU32ToF32(v)
+                | Inst::Select { if_false: v, .. },
+            ) => id = *v,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let program = lower(0x0000_C4FF, 1).expect("packed bytes").program;
+    let packed = ir_insts(&program).into_iter().find_map(|i| match i {
+        Inst::BitOr(low, high) => Some((*low, *high)),
+        _ => None,
+    });
+    let (low, high) = packed.expect("two bytes");
+    assert_eq!(source_of(&program, low), 0x42C8_0000);
+    let Some(Inst::Shl(high, by)) = program.get_inst(high).map(|n| &n.inst) else {
+        panic!("Ra is not shifted");
+    };
+    assert_eq!(source_of(&program, *by), 8);
+    assert_eq!(source_of(&program, *high), 0x4120_0000);
+    // Ra = RZ leaves the high byte clear.
+    let single = lower(0x0000_C4FF, 255).expect("one byte").program;
+    assert!(
+        !ir_insts(&single)
+            .iter()
+            .any(|i| matches!(i, Inst::BitOr(..)))
+    );
+    // Any other form (here a signed destination) stays refused.
+    assert!(lower(0x0000_C5FF, 1).is_err());
+}
+
+#[test]
+fn ampere_shfl_takes_the_segment_mask_from_a_register() {
+    // Game word: SHFL.UP PT, R12, R12, 0x1, RZ. RZ is the all-zero mask of the immediate form.
+    let translate = |shfl: [u32; 4]| {
+        let code = pack_instructions(&[
+            enc_uldc(0, 24, 0x00, 5),
+            enc_s2r(12, 33),
+            enc_mov32i(3, 0x0F07),
+            shfl,
+            enc_stg_uniform(255, 12, 0, 0, 4),
+            enc_exit(),
+        ]);
+        translate_ampere_compute_to_spirv(&code, 256, &TranslateConfig::default())
+    };
+    let from_register = translate([0x130C_7989, 0x0420_0000, 0x000E_00FF, 0]).expect("0x989");
+    assert_spirv_val_passes("ampere_shfl_register_mask", &from_register.spirv);
+    let program = |shfl: [u32; 4]| {
+        lower_compute(&[enc_mov32i(3, 0x0F07), shfl, enc_exit()])
+            .expect("lower")
+            .program
+    };
+    // Segment 0xF and clamp 0x7 & !0xF == 0, computed from the register.
+    let masked = program([0x130C_7989, 0x0420_0000, 0x000E_0003, 0]);
+    let insts = ir_insts(&masked);
+    assert!(insts.iter().any(|i| matches!(i, Inst::ShrU(mask, _)
+        if matches!(masked.get_inst(*mask).map(|n| &n.inst), Some(Inst::ConstU32(0x0F07))))));
+    assert!(insts.iter().any(|i| matches!(
+        i,
+        Inst::SubgroupShuffle {
+            mode: viberden_shader::ir::ShuffleMode::Up,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn ampere_tld4_ptp_gives_every_gathered_texel_its_own_offset() {
+    // Game word: TLD4.R.PTP R13:R12, R10, R0, 0x0 (2D), with offsets in R0:R1.
+    let gather = [0x0A0C_7B63, 0x3000_3000, 0x001E_AF0D, 0x000F_C200];
+    let insns = |offsets: [u32; 2]| {
+        [
+            enc_mov32i(10, 0x3F00_0000),
+            enc_mov32i(11, 0x3E80_0000),
+            enc_mov32i(0, offsets[0]),
+            enc_mov32i(1, offsets[1]),
+            gather,
+            enc_exit(),
+        ]
+    };
+    let program = lower_compute(&insns([0x0102_3F00, 0x203F_1F01]))
+        .expect("lower")
+        .program;
+    let found = ir_insts(&program).into_iter().find_map(|i| match i {
+        Inst::GatherTexPtp { ptp_offsets, .. } => Some(*ptp_offsets),
+        _ => None,
+    });
+    assert_eq!(found, Some([[0, -1], [2, 1], [1, 31], [-1, -32]]));
+}
+
+#[test]
+fn ampere_tld4_refuses_an_empty_mask_and_the_reserved_offset_mode() {
+    let gather = |mask: u32, offset_mode: u32| {
+        let ctl = 0x001E_000D | (mask << 8) | (offset_mode << 12);
+        lower_compute(&[[0x0A0C_7B63, 0x3000_3000, ctl, 0x000F_C200], enc_exit()])
+    };
+    assert!(gather(0xF, 0).is_ok());
+    for (mask, offset_mode) in [(0, 0), (0xF, 3)] {
+        assert!(
+            matches!(
+                gather(mask, offset_mode),
+                Err(ShaderError::UnsupportedFeature { detail, .. })
+                    if detail.contains("mask or offset mode")
+            ),
+            "mask {mask:#x}, offset mode {offset_mode}"
+        );
+    }
+}
+
+#[test]
+fn ampere_shfl_splits_the_immediate_mask_into_segment_and_clamp() {
+    // SHFL.IDX PT, R12, R12, 0x1, mask: segment 0x12 in bits 8..=12, clamp 0x0F in bits 0..=4.
+    let shfl = [0x130C_7F89, 0x0032_0F00, 0x000E_0000, 0];
+    let program = lower_compute(&[shfl, enc_exit()]).expect("lower").program;
+    let constant = |id: &viberden_shader::ir::ValueId| match program.get_inst(*id).map(|n| &n.inst)
+    {
+        Some(Inst::ConstU32(v)) => Some(*v),
+        _ => None,
+    };
+    let (mut ands, mut ors) = (Vec::new(), Vec::new());
+    for inst in ir_insts(&program) {
+        match inst {
+            Inst::BitAnd(_, rhs) => ands.extend(constant(rhs)),
+            Inst::BitOr(_, rhs) => ors.extend(constant(rhs)),
+            _ => {}
+        }
+    }
+    assert!(ands.contains(&0x12), "segment of the lane: {ands:x?}");
+    assert!(ands.contains(&!0x12), "requested lane: {ands:x?}");
+    assert_eq!(ors, [0x0D], "last lane of the segment");
+}
+
+#[test]
+fn ampere_uvote_writes_the_ballot_to_a_uniform_register() {
+    // UVOTE.ANY UPT, UR4, UPT, then the uniform register is stored.
+    let uvote = [0x0004_7886, 0, 0x038E_0100, 0];
+    let program = lower_compute(&[
+        enc_uldc(8, 24, 0x00, 5),
+        uvote,
+        // MOV R12, UR4.
+        [0x000C_7C02, 4, 0x0800_0F00, 0],
+        enc_stg_uniform(255, 12, 8, 0, 4),
+        enc_exit(),
+    ])
+    .expect("lower")
+    .program;
+    let stored = ir_insts(&program).into_iter().find_map(|i| match i {
+        Inst::StoreGlobalU32 { value, .. } => Some(*value),
+        _ => None,
+    });
+    let stored = stored.expect("store");
+    assert!(matches!(
+        program.get_inst(stored).map(|n| &n.inst),
+        Some(Inst::SubgroupBallot { .. })
+    ));
+}
+
+#[test]
+fn ampere_ipa_without_an_offset_register_reads_a_fixed_attribute() {
+    let hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
+    let header = MaxwellHeader::parse(&hdr).expect("fragment header");
+    let indexed = |offset_reg: u32| {
+        let ipa = [0xFF27_7326, offset_reg, 0x080E_0021, 0x000E_6200];
+        let program = viberden_shader::frontend::ampere::lower_ampere(
+            &header,
+            &pack_instructions(&[ipa, enc_exit()]),
+            &TranslateConfig::default(),
+        )
+        .expect("lower")
+        .program;
+        ir_insts(&program)
+            .iter()
+            .any(|i| matches!(i, Inst::LoadAttrIndexed { .. }))
+    };
+    assert!(!indexed(0xFF), "RZ is no offset");
+    assert!(indexed(5));
+}
+
+#[test]
+fn ampere_red_finds_the_buffer_from_the_high_word_of_a_uniform_pair() {
+    // UR4 is not a plain cbuf word any more, UR5 still is the pointer's high word c[0][0x1c].
+    let red = |pair: u32| [0xFF00_798E, 9, 0x0C10_E604 | (pair << 8), 0x0021_E800];
+    let lower = |pair: u32| lower_compute(&[enc_uldc(5, 0, 0x1C, 4), red(pair), enc_exit()]);
+    let lowered = lower(1).expect("64-bit address");
+    assert!(ir_insts(&lowered.program).iter().any(|i| matches!(
+        i,
+        Inst::AtomicGlobalU32 {
+            cbuf_byte_offset: 0x18,
+            ..
+        }
+    )));
+    assert!(lower(0).is_err(), "a 32-bit address has no high word");
 }

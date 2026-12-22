@@ -96,3 +96,8 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | `sokdak/NX-MemTest` como suíte da Fase 1 | Só repete ~6 instruções triviais (NEON load/store + XOR/shift/mul 64-bit), pula `svcGetInfo`, sem GPU/DMA e sem CLI; `nxdiag` + `amberlith` + `viberden-cpu-oracle` cobrem muito mais |
 | Botões extras na UI (`"Copiar Log"`) ou `.console.log` separado para contornar log incompleto | Mascara sintoma e polui a UI; a causa raiz foi corrigida no único `.log` (`[Host]` + `[Stop]` pré-teardown + `[Crash]` + `[Process]` + `[Panic]`) |
 | Criar worktree fria do zero por micro-lote + `cargo-mutants` sem filtro em `viberden-cli` | Paga ~12 min de recompilação C++20 do `dynarmic` + ~10 min rodando todos os 194 testes por mutante; reaproveitar worktree quente e filtrar testes (`--no-default-features` quando `dynarmic` não muda) |
+| Tirar a espera do `Front` no acquire de semáforo (conferir no `Back`) | Teto medido na Praça: `32,96` contra `32,03 FPS` (1 par), dentro do ruído; o custo está na CPU do `Back`, não na espera |
+| Expandir macros de compute no `Front` para anotar releases de QMD | `32,03` contra `31,89 FPS`: os QMDs reais trazem dependente e release `ADD`, que a anotação não cobria, e o teto da linha acima não paga o contrato extra |
+| Uma `Condvar` por núcleo do guest e thread de prazos com precisão de µs | As esperas do núcleo 0 caem de 58 mil para 18 mil, mas o FPS não sobe (levemente menor nos pares); os prazos atrasados em `~1 ms` também não limitam a Praça |
+| Cache L1 de cbuf de `256` para `2048` posições | Os erros por conflito são baratos: `Back` em `23,6` contra `23,1 ms/f` |
+| LTO para fechar a distância | Excluído por decisão do usuário: o Vibeden de referência também é sem LTO |

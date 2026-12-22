@@ -194,3 +194,24 @@ Com `GPUBack` (`3o + cp + 2d`) já em **`~21–22 ms/f`** (limpo) e `GPUFront` (
 6. **Comparação determinística `exact` vs. `split`:**
    - `gpu_threading=exact` mantém a execução síncrona na mesma thread (chamada direta do mesmo consumidor `Back`, zero fila) como oráculo inalterado.
    - `gpu_threading=split` liga o anel SPSC `Front → Back` entre exatamente o mesmo produtor e o mesmo consumidor; validação obrigatória por replay de `.vrtrace` (`exact` vs. `split`, incluindo atrasos artificiais no consumidor para testar ordem de efeitos, `docs/architecture.md §5`), `verify_mismatches=0` e paridade visual na Praça.
+
+---
+
+## 8. Rodada pós-P16: alvo, medidas e gargalo atual (`85346907`)
+
+- **Alvo:** 20% acima do Vibeden na Praça. O teto real do Vibeden, sem limitador e com o mod `60 FPS`, é **`60,2 FPS`**; logo **`≥ 72 FPS`** (`13,9 ms/f` em **cada** thread). Nos dois emuladores: mod `60 FPS` ligado, sem LTO, SSE2 genérico (`MSVC /O2` e `release` padrão do cargo).
+- **Como medir:** Praça headless com `--policy gpu_front_back=on` (a política padrão roda tudo no `viberden-gpu-puller`; medida sem ela não vale para o P16). O ruído do FPS entre rodadas é de `±5%`: para ganho pequeno, comparar CPU por thread e por quadro (`GetThreadTimes`).
+- **Medidas exploratórias (árvore `-dirty`, não servem como A/B de promoção):**
+
+| Praça | Vibeden | VibeRden `85346907` |
+| --- | ---: | ---: |
+| Mod `60 FPS` | `60,2 FPS` | **`32,0 FPS`** (8 rodadas, `30,3–33,6`) |
+| Mod `120 FPS` (cópia local) | `55,3 FPS` | `33,5 FPS` (1 rodada) |
+| Back | `14,8 ms/f` | `23–27 ms/f` |
+| Render + VulkanWorker | `17,0 ms/f` em 2 threads | `~19 ms/f` em 1 thread |
+| Front | `10,8 ms/f` | `10,5–13 ms/f` |
+| Núcleo 0 do guest | `11,8 ms/f` | `17–20 ms/f` |
+
+- O mod não limita nenhum dos dois: com `120`, a `GPUBack` do Vibeden fica `87–88%` ocupada e o quadro não encurta.
+- **Gargalo:** o `Back` custa `~1,8×` o do Vibeden, com perfil espalhado. Blocos maiores: draws `~59%` (cbufs `~16%`, com `~450` comparações por submit de bytes que não mudaram) e **compute `~20%` (`~5 ms/f` para `~200` dispatches, contra `~1,25 ms/f` no Vibeden)**, a maior desproporção e o próximo alvo. Baratear só o `Back` não basta: a `VulkanWorker` (`~19 ms/f`) e o núcleo 0 também passam de `13,9 ms/f`.
+- **Testado e descartado (nada commitado):** ver `docs/status.md` §4.

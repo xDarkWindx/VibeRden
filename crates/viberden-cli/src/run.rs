@@ -4027,19 +4027,43 @@ fn bytes_to_mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
-impl CliPerfTiming {
+/// Milliseconds with one decimal, or `-` when nothing was timed. Most timers only run with the
+/// `perf` group (`--stats perf`), and a printed `0.0` read as "this stage is free".
+struct Millis(u64);
+
+impl std::fmt::Display for Millis {
     #[expect(
         clippy::cast_precision_loss,
         reason = "log output, exact far beyond any session total"
     )]
-    fn ns_to_ms(ns: u64) -> f64 {
-        (ns as f64) / 1_000_000.0
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == 0 {
+            return f.write_str("-");
+        }
+        write!(f, "{:.1}", self.0 as f64 / 1_000_000.0)
     }
+}
 
+/// Guest steps, or `-` on the backends that do not count them (the clock ran, the counter did not).
+struct GuestSteps {
+    steps: u64,
+    ticks: u64,
+}
+
+impl std::fmt::Display for GuestSteps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.steps == 0 && self.ticks > 0 {
+            return f.write_str("-");
+        }
+        write!(f, "{}", self.steps)
+    }
+}
+
+impl CliPerfTiming {
     fn format_cli_line(&self) -> String {
         let mut line = format!(
             "timing_ms: gpfifo={:.1} (calls={} ent={} sync={} acq={} mrd={} db={} dd={} pb_w={} cb_u={} i2m={} s3d={:.1} core=fe:{:.1}/3f:{:.1}/3o:{:.1}/cb:{:.1}/di:{:.1}/2d:{:.1}/cp:{:.1}/af:{:.1}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
-            Self::ns_to_ms(self.gpfifo_ns),
+            Millis(self.gpfifo_ns),
             self.gpfifo_calls,
             self.gpfifo_entries,
             self.gpfifo_sync_entries,
@@ -4050,23 +4074,23 @@ impl CliPerfTiming {
             self.gpfifo_pb_words,
             self.gpfifo_cbuf_updates,
             self.gpfifo_i2m_uploads,
-            Self::ns_to_ms(self.sink3d_ns),
-            Self::ns_to_ms(self.core_fetch_ns),
-            Self::ns_to_ms(self.core_3d_front_ns),
-            Self::ns_to_ms(self.core_3d_op_ns),
-            Self::ns_to_ms(self.core_cbuf_flush_ns),
-            Self::ns_to_ms(self.core_dma_i2m_ns),
-            Self::ns_to_ms(self.core_2d_ns),
-            Self::ns_to_ms(self.core_comp_ns),
-            Self::ns_to_ms(self.async_flush_ns),
-            Self::ns_to_ms(self.compute_ns),
-            Self::ns_to_ms(self.compute_land_ns),
-            Self::ns_to_ms(self.blit2d_ns),
-            Self::ns_to_ms(self.present_total_ns),
-            Self::ns_to_ms(self.present_vram_ns),
-            Self::ns_to_ms(self.present_fallback_read_ns),
-            Self::ns_to_ms(self.present_fallback_decode_ns),
-            Self::ns_to_ms(self.present_fallback_upload_ns),
+            Millis(self.sink3d_ns),
+            Millis(self.core_fetch_ns),
+            Millis(self.core_3d_front_ns),
+            Millis(self.core_3d_op_ns),
+            Millis(self.core_cbuf_flush_ns),
+            Millis(self.core_dma_i2m_ns),
+            Millis(self.core_2d_ns),
+            Millis(self.core_comp_ns),
+            Millis(self.async_flush_ns),
+            Millis(self.compute_ns),
+            Millis(self.compute_land_ns),
+            Millis(self.blit2d_ns),
+            Millis(self.present_total_ns),
+            Millis(self.present_vram_ns),
+            Millis(self.present_fallback_read_ns),
+            Millis(self.present_fallback_decode_ns),
+            Millis(self.present_fallback_upload_ns),
             self.present_fallback_crop,
             self.present_fallback_transform,
             self.present_fallback_phys_miss,
@@ -4076,8 +4100,8 @@ impl CliPerfTiming {
             let _ = write!(
                 line,
                 " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={} acqw={}(p={}/d={}/c={}/o={}/eq={}) fland={})",
-                Self::ns_to_ms(self.front_ns),
-                Self::ns_to_ms(self.front_wait_ns),
+                Millis(self.front_ns),
+                Millis(self.front_wait_ns),
                 self.front_batches,
                 self.front_sync_pb_waits,
                 self.front_macro_read_waits,
@@ -4097,22 +4121,22 @@ impl CliPerfTiming {
         format!(
             "cp_ms: n={} sh={:.1} cb={:.1} ({:.1}M h={} m={} d={}) ssbo={:.1} (ro={:.1}M rw={:.1}M) simg={:.1} ({:.1}M) tex={:.1} ({:.1}M) alias={:.1} wk={:.1} wb={:.1} (ss={:.1}M img={:.1}M) def={}/s={}/{}/{} bl={}/hl={}",
             c.dispatches,
-            Self::ns_to_ms(c.shader_ns),
-            Self::ns_to_ms(c.cbuf_ns),
+            Millis(c.shader_ns),
+            Millis(c.cbuf_ns),
             bytes_to_mib(c.cbuf_read_bytes),
             c.cbuf_hits,
             c.cbuf_misses,
             c.cbuf_dirty_bypasses,
-            Self::ns_to_ms(c.ssbo_ns),
+            Millis(c.ssbo_ns),
             bytes_to_mib(c.ssbo_ro_bytes),
             bytes_to_mib(c.ssbo_rw_bytes),
-            Self::ns_to_ms(c.simg_ns),
+            Millis(c.simg_ns),
             bytes_to_mib(c.simg_bytes),
-            Self::ns_to_ms(c.tex_ns),
+            Millis(c.tex_ns),
             bytes_to_mib(c.tex_bytes),
-            Self::ns_to_ms(c.alias_ns),
-            Self::ns_to_ms(c.wk_ns),
-            Self::ns_to_ms(c.wb_ns),
+            Millis(c.alias_ns),
+            Millis(c.wk_ns),
+            Millis(c.wb_ns),
             bytes_to_mib(c.wb_ssbo_bytes),
             bytes_to_mib(c.wb_img_bytes),
             c.deferred_dispatches,
@@ -4127,23 +4151,23 @@ impl CliPerfTiming {
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
             "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={}) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} fb={:.1} n={} mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1}",
-            Self::ns_to_ms(p.draw_ns),
-            Self::ns_to_ms(p.draw_pre_ns),
-            Self::ns_to_ms(p.draw_sh_ns),
-            Self::ns_to_ms(p.draw_cbuf_ns),
-            Self::ns_to_ms(p.draw_simg_ns),
-            Self::ns_to_ms(p.draw_geom_ns),
-            Self::ns_to_ms(p.draw_rt_ns),
-            Self::ns_to_ms(p.draw_send_ns),
-            Self::ns_to_ms(p.draw_post_ns),
-            Self::ns_to_ms(p.clear_ns),
-            Self::ns_to_ms(p.rblit_ns),
-            Self::ns_to_ms(p.shader_tr_ns),
+            Millis(p.draw_ns),
+            Millis(p.draw_pre_ns),
+            Millis(p.draw_sh_ns),
+            Millis(p.draw_cbuf_ns),
+            Millis(p.draw_simg_ns),
+            Millis(p.draw_geom_ns),
+            Millis(p.draw_rt_ns),
+            Millis(p.draw_send_ns),
+            Millis(p.draw_post_ns),
+            Millis(p.clear_ns),
+            Millis(p.rblit_ns),
+            Millis(p.shader_tr_ns),
             p.shader_tr_hits,
             p.shader_tr_misses,
             p.shader_tr_evicts,
-            Self::ns_to_ms(p.tex_fetch_ns),
-            Self::ns_to_ms(p.bindless_heap_ns),
+            Millis(p.tex_fetch_ns),
+            Millis(p.bindless_heap_ns),
             p.heap_hits,
             p.heap_res_hits,
             p.heap_misses_mirror,
@@ -4153,20 +4177,20 @@ impl CliPerfTiming {
             p.heap_misses_tic,
             p.heap_misses_watch,
             p.heap_misses_other,
-            Self::ns_to_ms(p.ssbo_fetch_ns),
+            Millis(p.ssbo_fetch_ns),
             p.ssbo_ro_hits,
             p.ssbo_ro_misses,
             p.ssbo_rw_count,
-            Self::ns_to_ms(p.phys_range_ns),
+            Millis(p.phys_range_ns),
             p.phys_range_hits,
             p.phys_range_misses,
             p.phys_range_clears,
-            Self::ns_to_ms(p.res_query_ns),
+            Millis(p.res_query_ns),
             p.res_query_roundtrips,
-            Self::ns_to_ms(p.pre_land_ns),
+            Millis(p.pre_land_ns),
             p.pre_land_evicts,
-            Self::ns_to_ms(p.worker_wait_ns),
-            Self::ns_to_ms(p.vk_submit_wait_ns),
+            Millis(p.worker_wait_ns),
+            Millis(p.vk_submit_wait_ns),
             p.vk_submits,
             p.vk_batch_flushes,
             p.vk_defer_reject_cap,
@@ -4174,39 +4198,39 @@ impl CliPerfTiming {
             p.vk_defer_reject_pool,
             p.vk_defer_reject_writable,
             p.vk_defer_reject_force,
-            Self::ns_to_ms(p.vk_bindless_ns),
+            Millis(p.vk_bindless_ns),
             p.vk_bindless_flushes,
-            Self::ns_to_ms(p.vk_land_ns),
+            Millis(p.vk_land_ns),
             p.vk_land_calls,
             p.land_pre_calls,
             p.land_tic_calls,
             p.land_rblit_calls,
             p.land_bus_calls,
             p.land_host_calls,
-            Self::ns_to_ms(p.wk_draw_ns),
-            Self::ns_to_ms(p.wk_tex_ns),
-            Self::ns_to_ms(p.wk_surf_ns),
+            Millis(p.wk_draw_ns),
+            Millis(p.wk_tex_ns),
+            Millis(p.wk_surf_ns),
             p.wk_overlap_evicts,
-            Self::ns_to_ms(p.wk_fb_ns),
+            Millis(p.wk_fb_ns),
             p.wk_fb_copies,
             p.wk_mc_copies,
             p.wk_mc_misses,
             p.wk_mc_evicts,
             p.heap_mc_slots,
             p.heap_mc_slices,
-            Self::ns_to_ms(p.wk_pipe_ns),
-            Self::ns_to_ms(p.wk_desc_ns),
-            Self::ns_to_ms(p.wk_vb_ns),
+            Millis(p.wk_pipe_ns),
+            Millis(p.wk_desc_ns),
+            Millis(p.wk_vb_ns),
             bytes_to_mib(p.wk_vb_bytes),
-            Self::ns_to_ms(p.wk_cb_ns),
-            Self::ns_to_ms(p.wk_ssbo_ns),
-            Self::ns_to_ms(p.wk_simg_ns),
-            Self::ns_to_ms(p.wk_dset_ns),
-            Self::ns_to_ms(p.wk_rec_ns),
-            Self::ns_to_ms(p.wk_retain_ns),
-            Self::ns_to_ms(p.wk_blit_ns),
-            Self::ns_to_ms(p.wk_pres_ns),
-            Self::ns_to_ms(p.wk_retire_ns),
+            Millis(p.wk_cb_ns),
+            Millis(p.wk_ssbo_ns),
+            Millis(p.wk_simg_ns),
+            Millis(p.wk_dset_ns),
+            Millis(p.wk_rec_ns),
+            Millis(p.wk_retain_ns),
+            Millis(p.wk_blit_ns),
+            Millis(p.wk_pres_ns),
+            Millis(p.wk_retire_ns),
         )
     }
 }
@@ -16172,7 +16196,11 @@ impl PeriodicStatsState {
                 false,
                 &format!(
                     "steps={} ticks={} elapsed_ms={elapsed_ms:.3}",
-                    progress.total_steps, progress.total_ticks
+                    GuestSteps {
+                        steps: progress.total_steps,
+                        ticks: progress.total_ticks
+                    },
+                    progress.total_ticks
                 ),
             ) {
                 writer.record_deferred_error(err);
@@ -17463,7 +17491,11 @@ fn finish_run_session_artifacts(
             false,
             &format!(
                 "steps={} ticks={} elapsed_ms={duration_ms:.3}",
-                summary.report.total_steps, summary.report.total_ticks
+                GuestSteps {
+                    steps: summary.report.total_steps,
+                    ticks: summary.report.total_ticks
+                },
+                summary.report.total_ticks
             ),
         )?;
         let _ = writer.emit_stats_line(
@@ -24676,46 +24708,23 @@ mod tests {
     }
 
     #[test]
-    fn cli_gpu_exec_diagnostics_caps_error_kinds_and_formats_vk_backend_detail() {
-        use viberden_gpu_core::maxwell::{GpuExecError, SubmitStats};
-
-        let mut diag = super::CliGpuExecDiagnostics::new(false);
-        assert!(!diag.vk_validation);
-        diag.record_ok(SubmitStats {
-            clears_3d: 1,
-            draws_3d: 2,
-            blits_2d: 3,
-            blits_2d_cpu_fallback: 2,
-            dma_copies: 4,
-            dma_clears: 5,
-            i2m_uploads: 6,
+    fn perf_lines_tell_not_timed_apart_from_free() {
+        let line = super::CliPerfTiming {
+            gpfifo_ns: 1_250_000,
             ..Default::default()
-        });
-        assert_eq!(diag.submits_ok, 1);
-        assert_eq!(diag.clears_3d, 1);
-        assert_eq!(diag.draws_3d, 2);
-        assert_eq!(diag.blits_2d, 3);
-        assert_eq!(diag.blits_2d_cpu_fallback, 2);
-        assert_eq!(diag.dma_ops, 9);
-        assert_eq!(diag.i2m_uploads, 6);
-
-        for i in 0..super::MAX_GPU_EXEC_ERROR_KINDS {
-            diag.record_err(format!("err_{i}"));
         }
-        assert_eq!(diag.exec_errors.len(), super::MAX_GPU_EXEC_ERROR_KINDS);
-        assert_eq!(diag.exec_errors_overflow, 0);
+        .format_cli_line();
+        assert!(line.contains("gpfifo=1.2 (calls=0"), "{line}");
+        assert!(line.contains("s3d=- core=fe:-/3f:-"), "{line}");
+        assert_eq!(super::Millis(40_000).to_string(), "0.0");
+        let steps = |steps, ticks| super::GuestSteps { steps, ticks }.to_string();
+        assert_eq!(steps(0, 100), "-");
+        assert_eq!(steps(0, 0), "0");
+        assert_eq!(steps(7, 100), "7");
+    }
 
-        // Existing key increments without overflowing.
-        diag.record_err(String::from("err_0"));
-        assert_eq!(diag.exec_errors.get("err_0").copied(), Some(2));
-        assert_eq!(diag.exec_errors_overflow, 0);
-
-        // New keys past MAX_GPU_EXEC_ERROR_KINDS increment exec_errors_overflow.
-        diag.record_err(String::from("overflow_1"));
-        diag.record_err(String::from("overflow_2"));
-        assert_eq!(diag.exec_errors.len(), super::MAX_GPU_EXEC_ERROR_KINDS);
-        assert_eq!(diag.exec_errors_overflow, 2);
-
+    #[test]
+    fn cli_gpu_exec_diagnostics_group_errors_that_differ_only_in_place() {
         // Occurrences that only differ in address and length are one kind: they count on the first
         // detail and leave room for other errors.
         let mut unmapped = super::CliGpuExecDiagnostics::new(false);
@@ -24756,6 +24765,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 1, 2]
         );
+    }
+
+    #[test]
+    fn cli_gpu_exec_diagnostics_caps_error_kinds_and_formats_vk_backend_detail() {
+        use viberden_gpu_core::maxwell::{GpuExecError, SubmitStats};
+
+        let mut diag = super::CliGpuExecDiagnostics::new(false);
+        assert!(!diag.vk_validation);
+        diag.record_ok(SubmitStats {
+            clears_3d: 1,
+            draws_3d: 2,
+            blits_2d: 3,
+            blits_2d_cpu_fallback: 2,
+            dma_copies: 4,
+            dma_clears: 5,
+            i2m_uploads: 6,
+            ..Default::default()
+        });
+        assert_eq!(diag.submits_ok, 1);
+        assert_eq!(diag.clears_3d, 1);
+        assert_eq!(diag.draws_3d, 2);
+        assert_eq!(diag.blits_2d, 3);
+        assert_eq!(diag.blits_2d_cpu_fallback, 2);
+        assert_eq!(diag.dma_ops, 9);
+        assert_eq!(diag.i2m_uploads, 6);
+
+        for i in 0..super::MAX_GPU_EXEC_ERROR_KINDS {
+            diag.record_err(format!("err_{i}"));
+        }
+        assert_eq!(diag.exec_errors.len(), super::MAX_GPU_EXEC_ERROR_KINDS);
+        assert_eq!(diag.exec_errors_overflow, 0);
+
+        // Existing key increments without overflowing.
+        diag.record_err(String::from("err_0"));
+        assert_eq!(diag.exec_errors.get("err_0").copied(), Some(2));
+        assert_eq!(diag.exec_errors_overflow, 0);
+
+        // New keys past MAX_GPU_EXEC_ERROR_KINDS increment exec_errors_overflow.
+        diag.record_err(String::from("overflow_1"));
+        diag.record_err(String::from("overflow_2"));
+        assert_eq!(diag.exec_errors.len(), super::MAX_GPU_EXEC_ERROR_KINDS);
+        assert_eq!(diag.exec_errors_overflow, 2);
 
         // format_gpu_exec_error_label routes 3D errors to vk_3d_error, compute errors to
         // vk_compute_error, and 2D errors to vk_2d_error without cross-sink masking.

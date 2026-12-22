@@ -306,13 +306,12 @@ def parse_log_file(
                             fv = _parse_float(kvs[key])
                             if fv is not None:
                                 data.gpu_timing_ms[key] = fv
-                    m_core = re.search(
-                        r"core=fe:([0-9.]+)/3f:([0-9.]+)/3o:([0-9.]+)/2d:([0-9.]+)/cp:([0-9.]+)",
-                        line,
-                    )
+                    # `-` is "not timed at this stats level": the key is left out, never read as 0.
+                    m_core = re.search(r"core=([^\s)]+)", line)
                     if m_core:
-                        for name, grp in zip(("fe", "3f", "3o", "2d", "cp"), m_core.groups()):
-                            fv = _parse_float(grp)
+                        for part in m_core.group(1).split("/"):
+                            name, _, value = part.partition(":")
+                            fv = _parse_float(value)
                             if fv is not None:
                                 data.gpu_timing_ms[f"core_{name}"] = fv
                 elif "vk3d_ms:" in line:
@@ -1071,7 +1070,7 @@ def run_self_test() -> int:
             "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
             "[Stats][perf] steps=0 ticks=100 elapsed_ms=1000.0\n"
             "[Stats][gpu] submits_ok=10 clears_3d=20 draws_3d=500 blits_2d=5 compute_dispatches=30 ssbo_alias_rejects=0\n"
-            "[Stats][perf] timing_ms: gpfifo=400.0 (calls=10 core=fe:5.0/3f:100.0/3o:200.0/2d:15.0/cp:80.0)\n"
+            "[Stats][perf] timing_ms: gpfifo=400.0 (calls=10 core=fe:-/3f:100.0/3o:200.0/cb:7.0/di:3.0/2d:15.0/cp:80.0/af:-)\n"
             "[Stats][perf] vk3d_ms: draw=180.0 (pre=90.0 cb=40.0 gm=20.0) tex=30.0 heap=25.0 ssbo=15.0 wwait=10.0 vk_wait=50.0 | wk_ms: draw=60.0 (desc=20.0 rec=15.0)\n"
             "[Stats][perf] cp_ms: n=30 cb=25.0 wb=35.0 ssbo=10.0\n"
             + full_health_zero
@@ -1088,6 +1087,8 @@ def run_self_test() -> int:
         assert m_sib.frame_count == 2
         assert m_sib.mean_draws is not None and abs(m_sib.mean_draws - 60.0) < 0.01
         assert m_sib.gpu_timing_ms["gpfifo"] == 400.0
+        assert m_sib.gpu_timing_ms["core_cp"] == 80.0
+        assert "core_fe" not in m_sib.gpu_timing_ms
         assert m_sib.gpu_timing_ms["core_3f"] == 100.0
         assert m_sib.gpu_timing_ms["wk_draw"] == 60.0
         assert m_sib.gpu_timing_ms["cp_wb"] == 35.0

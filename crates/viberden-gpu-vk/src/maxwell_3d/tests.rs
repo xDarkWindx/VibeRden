@@ -15,6 +15,13 @@ use super::formats::{
     Maxwell3dClearColor, is_astc_2d_tic_format, is_bc_vk_format, tic_format_aspect,
 };
 use super::limits::{DepthFormatSupport, Maxwell3dDeviceLimits};
+use super::pipeline::{
+    AsyncPipelineCompileMode, PipelineCompileRequest, compute_pipeline_key,
+    resolve_pipeline_depth_contract, select_last_geo_output_attrs, validate_depth_bias_params,
+    validate_depth_bounds, validate_fixed_point_size, validate_fs_clip_distance_inputs,
+    validate_programmable_point_size, validate_rasterizer_extras,
+    validate_vs_inputs_against_layout,
+};
 use super::pipeline_disk_cache::{
     MAX_PIPELINE_CACHE_BYTES, fnv1a_128_fast, load_pipeline_cache_from_disk_with_limit,
     reject_reparse_or_symlink_entry, save_pipeline_cache_to_disk_with_limit,
@@ -30,19 +37,15 @@ use super::viewport::{
     needs_scaled_readback,
 };
 use super::{
-    AsyncPipelineCompileMode, DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG,
-    DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind, FusedDrawRequest, MAX_RESIDENT_SAMPLERS,
-    Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession, PipelineCompileRequest,
-    SsboBindingSpec, StorageImageBindingSpec, blend_reads_dst_alpha, compute_pipeline_key,
+    DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind,
+    FusedDrawRequest, MAX_RESIDENT_SAMPLERS, Maxwell3dDrawDesc, Maxwell3dSessionConfig,
+    Maxwell3dVkSession, SsboBindingSpec, StorageImageBindingSpec, blend_reads_dst_alpha,
     host_readback_buffer_barrier, make_readback_host_barrier, merge_cbuf_bindings,
-    record_depth_fallback_if_emulated, resolve_pipeline_depth_contract,
-    select_last_geo_output_attrs, target_reconfigure_flags, validate_and_index_cbufs,
-    validate_cbuf_upload_range, validate_depth_bias_params, validate_depth_bounds,
-    validate_fixed_point_size, validate_fs_clip_distance_inputs, validate_programmable_point_size,
-    validate_rasterizer_extras, validate_rt_blend_support, validate_shared_ssbo_group_bounds,
+    record_depth_fallback_if_emulated, target_reconfigure_flags, validate_and_index_cbufs,
+    validate_cbuf_upload_range, validate_rt_blend_support, validate_shared_ssbo_group_bounds,
     validate_spirv_subgroup_caps, validate_ssbo_feature_gates,
     validate_storage_image_feature_gates, validate_texture_view_geometry,
-    validate_vs_inputs_against_layout, verify_color_target_format_supported,
+    verify_color_target_format_supported,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
@@ -6270,7 +6273,7 @@ fn w22c_delta1_b2_validate_texture_view_geometry_invariants() {
 #[test]
 fn w22b_device_limits_ssbo_caps_merge_and_pipeline_key() {
     use super::limits::DepthFormatSupport;
-    use super::merge_ssbo_bindings;
+    use super::pipeline::merge_ssbo_bindings;
     use viberden_shader::SsboBinding;
 
     let mut vk_lim = vk::PhysicalDeviceLimits::default();
@@ -8182,9 +8185,9 @@ fn w23a_compressed_format_component_and_srgb_guards() {
 
 #[test]
 fn w25a_graphics_storage_image_binding_and_feature_gates() {
+    use super::pipeline::merge_storage_image_bindings;
     use super::{
-        SsboBindingSpec, merge_storage_image_bindings, validate_ssbo_feature_gates,
-        validate_storage_image_feature_gates,
+        SsboBindingSpec, validate_ssbo_feature_gates, validate_storage_image_feature_gates,
     };
     use viberden_shader::ir::{
         StorageImageBinding, StorageImageDim, StorageImageFormat, StorageImageHandle,
@@ -9034,7 +9037,7 @@ fn rtx_w25a_msaa_4x_draw_and_resolve() {
 
 #[test]
 fn w25a_geometry_shader_topology_key_and_feature_gate() {
-    use super::compute_pipeline_key_with_depth_policy;
+    use super::pipeline::compute_pipeline_key_with_depth_policy;
     use crate::Maxwell3dSampleCount;
     use viberden_policy::DepthD24EarlyZMode;
     use viberden_shader::{GeometryInputTopology, GeometryOutputTopology, TranslateConfig};
@@ -9740,7 +9743,7 @@ fn rtx_w26a1_shared_backing_ssbo_aliasing() {
 
 #[test]
 fn w26a1_d2_last_geo_stage_and_tess_validation() {
-    use super::{resolve_last_geometry_stage, stage_translate_config};
+    use super::pipeline::{resolve_last_geometry_stage, stage_translate_config};
     use viberden_shader::{GeometryInputTopology, TranslateConfig};
 
     // 1) Last active pre-rasterization geometry stage selection (#304 [D2]).
@@ -9827,7 +9830,7 @@ fn w26a1_d2_last_geo_stage_and_tess_validation() {
 
 #[test]
 fn w26a1_d2_tess_and_subgroup_stage_validation() {
-    use super::validate_tessellation_pair;
+    use super::pipeline::validate_tessellation_pair;
 
     // 3) Tessellation pair + topology + control points + device feature fail-closed gates.
     assert_eq!(
@@ -10046,7 +10049,7 @@ fn w26a1_b3_b4_shared_ssbo_alignment_and_tess_vpsa_gates() {
 
 #[test]
 fn rtx_w26a1_tessellation_tcs_tes_and_clip_distance() {
-    use super::Maxwell3dTessellationStages;
+    use super::pipeline::Maxwell3dTessellationStages;
 
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation: true,

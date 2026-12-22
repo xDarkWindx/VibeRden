@@ -1,0 +1,2111 @@
+//! Graphics pipeline keys, validation and creation.
+
+use std::fmt;
+use std::sync::Arc;
+
+use ash::vk;
+use viberden_hw_spec::maxwell::MaxwellRtFormat;
+use viberden_policy::{DepthD24EarlyZMode, PolicyId, PolicySet};
+use viberden_shader::{
+    AttrId, BINDING_PLAN_VERSION, BindingClass, DRAW_INSTANCE_OFFSET_PUSH_CONSTANT,
+    MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest, ShaderCacheKey, ShaderError,
+    ShaderIsa, ShaderStage, SsboBinding, TranslateConfig, TranslateResult, XfbConfig,
+    resolve_descriptor_binding, translate_to_spirv, validate_spirv_structure,
+};
+
+use super::formats::{color_output_type_for_rt, map_rt_format_to_vk};
+use super::limits::Maxwell3dDeviceLimits;
+use super::vertex::{Maxwell3dTopology, Maxwell3dVertexLayout};
+use super::{
+    CbufBindingSpec, LocalPipelineCacheEntry, MAX_COLOR_ATTACHMENTS, MAX_DYNAMIC_UBOS,
+    Maxwell3dVkSession, Res, SsboBindingSpec, StorageImageBindingSpec, blend_reads_dst_alpha,
+    create_graphics_set_layouts, finished_err, merge_cbuf_bindings_stages,
+    record_d24_early_z_unquantized_fallback, validate_graphics_subgroup_caps,
+    validate_rt_blend_support, validate_ssbo_feature_gates, validate_storage_image_feature_gates,
+    verify_color_target_format_supported,
+};
+use crate::VkBackendError as E;
+use crate::context_probe::vk_err;
+use crate::maxwell_3d_state::{
+    BlendFactor, BlendOp, BlendState, DepthBiasMode, DepthBiasParams, DepthState,
+    Maxwell3dSampleCount, MaxwellDepthFormat, PolygonMode, PrimitiveRestartMode, RasterizerState,
+    StencilState, Tex2dBindingSpec, merge_tex2d_bindings_stages, resolve_host_depth_vk_format,
+};
+use crate::resources::dev_handles;
+use crate::shaders::validate_spirv_words;
+
+/// Resolved background pipeline compilation policy (`PolicyId::AsyncPipelineCompile`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AsyncPipelineCompileMode {
+    /// Synchronous compilation on the calling thread (`async_pipeline_compile=off`).
+    #[default]
+    Off,
+    /// Background prewarm on bounded worker threads with per-key condvar wait (`async_pipeline_compile=graphics`).
+    Graphics,
+}
+
+impl AsyncPipelineCompileMode {
+    /// Resolves [`AsyncPipelineCompileMode`] from an immutable [`PolicySet`] snapshot.
+    #[must_use]
+    pub fn from_policy_set(policies: &PolicySet) -> Self {
+        if policies.mode_name(PolicyId::AsyncPipelineCompile) == "graphics" {
+            Self::Graphics
+        } else {
+            Self::Off
+        }
+    }
+}
+
+/// Borrowed Tessellation Control (TCS) + Tessellation Evaluation (TES) shader bytecodes.
+#[derive(Debug, Clone, Copy)]
+pub struct Maxwell3dTessellationStages<'a> {
+    pub tcs_bytecode: &'a [u8],
+    pub tes_bytecode: &'a [u8],
+}
+
+/// Content-addressed pipeline cache key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Maxwell3dPipelineKey {
+    pub binding_plan_version: u32,
+    pub isa: ShaderIsa,
+    pub vs_cache_key: ShaderCacheKey,
+    pub tcs_cache_key: Option<ShaderCacheKey>,
+    pub tes_cache_key: Option<ShaderCacheKey>,
+    pub gs_cache_key: Option<ShaderCacheKey>,
+    pub fs_cache_key: ShaderCacheKey,
+    pub target_formats: Vec<MaxwellRtFormat>,
+    pub depth_format: MaxwellDepthFormat,
+    /// `true` when `depth_format == D24UnormS8Uint` is emulated on `VK_FORMAT_D32_SFLOAT_S8_UINT`.
+    pub depth_emulated_via_d32: bool,
+    pub topology: Maxwell3dTopology,
+    pub vertex_layout: Maxwell3dVertexLayout,
+    pub depth_state: DepthState,
+    pub stencil_state: StencilState,
+    pub blend_states: Vec<BlendState>,
+    pub rasterizer_state: RasterizerState,
+    pub sample_count: Maxwell3dSampleCount,
+}
+
+/// Owned compilation request suitable for synchronous or background pipeline compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineCompileRequest {
+    pub vs_bytecode: Vec<u8>,
+    pub gs_bytecode: Option<Vec<u8>>,
+    pub fs_bytecode: Vec<u8>,
+    pub target_format: MaxwellRtFormat,
+    pub depth_format: MaxwellDepthFormat,
+    pub topology: Maxwell3dTopology,
+    pub vertex_layout: Maxwell3dVertexLayout,
+    pub depth_state: DepthState,
+    pub stencil_state: StencilState,
+    pub blend_state: BlendState,
+    pub rasterizer_state: RasterizerState,
+}
+
+/// Compiled Vulkan graphics pipeline + layouts + merged descriptor set 0 resource specs.
+pub struct Maxwell3dVkPipeline {
+    pub(crate) pipeline: vk::Pipeline,
+    pub(crate) pipeline_layout: vk::PipelineLayout,
+    pub(crate) descriptor_set_layout: vk::DescriptorSetLayout,
+    /// Set 1 layout when a stage reads the bindless texture heap, else null.
+    pub(crate) heap_set_layout: vk::DescriptorSetLayout,
+    pub(crate) cbuf_bindings: Vec<CbufBindingSpec>,
+    /// True when set 0 UBO bindings use `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC`.
+    pub(crate) use_dynamic_ubos: bool,
+    pub(crate) ssbo_bindings: Vec<SsboBindingSpec>,
+    pub(crate) tex2d_bindings: Vec<Tex2dBindingSpec>,
+    pub(crate) storage_image_bindings: Vec<StorageImageBindingSpec>,
+    /// The vertex stage reads the instance ID, so each draw pushes its
+    /// [`DRAW_INSTANCE_OFFSET_PUSH_CONSTANT`].
+    pub(crate) reads_instance_id: bool,
+}
+
+impl fmt::Debug for Maxwell3dVkPipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Maxwell3dVkPipeline")
+            .field("cbuf_count", &self.cbuf_bindings.len())
+            .field("tex2d_count", &self.tex2d_bindings.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Maxwell3dVkPipeline {
+    pub(crate) fn destroy(&self, dev: &ash::Device) {
+        if self.pipeline != vk::Pipeline::null() {
+            // SAFETY: Caller ensures GPU work referencing `self.pipeline` has completed.
+            unsafe { dev.destroy_pipeline(self.pipeline, None) };
+        }
+        if self.pipeline_layout != vk::PipelineLayout::null() {
+            // SAFETY: `self.pipeline` is destroyed and `self.pipeline_layout` belongs to `dev`.
+            unsafe { dev.destroy_pipeline_layout(self.pipeline_layout, None) };
+        }
+        if self.descriptor_set_layout != vk::DescriptorSetLayout::null() {
+            // SAFETY: `self.pipeline_layout` is destroyed and `self.descriptor_set_layout` belongs to `dev`.
+            unsafe { dev.destroy_descriptor_set_layout(self.descriptor_set_layout, None) };
+        }
+        if self.heap_set_layout != vk::DescriptorSetLayout::null() {
+            // SAFETY: `self.pipeline_layout` is destroyed and `self.heap_set_layout` belongs to `dev`.
+            unsafe { dev.destroy_descriptor_set_layout(self.heap_set_layout, None) };
+        }
+    }
+
+    /// Whether a stage of this pipeline reads the bindless texture heap (set 1).
+    pub(crate) fn uses_bindless_heap(&self) -> bool {
+        self.heap_set_layout != vk::DescriptorSetLayout::null()
+    }
+}
+
+pub(super) fn validate_vs_inputs_against_layout(
+    input_attrs: &[AttrId],
+    vertex_layout: &Maxwell3dVertexLayout,
+) -> Res<()> {
+    for attr in input_attrs {
+        if let AttrId::Generic(slot, _) = *attr {
+            let loc = u32::from(slot);
+            if !vertex_layout.attributes.iter().any(|a| a.location == loc) {
+                return Err(E::RecorderStateViolation(
+                    "vs_input_missing_from_vertex_layout",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn translate_config_for_rts(
+    base: &TranslateConfig,
+    target_formats: &[MaxwellRtFormat],
+) -> TranslateConfig {
+    let mut cfg = base.clone();
+    for (idx, &fmt) in target_formats.iter().enumerate() {
+        if let Some(slot) = cfg.color_output_types.get_mut(idx) {
+            *slot = color_output_type_for_rt(fmt);
+        }
+    }
+    cfg
+}
+
+pub(crate) fn compute_shader_cache_key(
+    header_and_code: &[u8],
+    expected_stage: ShaderStage,
+    config: &TranslateConfig,
+) -> Res<ShaderCacheKey> {
+    let header = MaxwellHeader::parse(header_and_code).map_err(E::Shader)?;
+    if header.stage != expected_stage {
+        return Err(E::Shader(ShaderError::UnsupportedStage(header.stage)));
+    }
+    let code = header_and_code
+        .get(MAXWELL_HEADER_BYTES..)
+        .ok_or(E::Shader(ShaderError::TruncatedStream {
+            expected_min: MAXWELL_HEADER_BYTES,
+            actual: header_and_code.len(),
+        }))?;
+    Ok(ShaderCacheKey::compute_for_config(
+        code,
+        header.stage,
+        &header.raw,
+        config,
+    ))
+}
+
+const fn canonical_blend_state(b: BlendState) -> BlendState {
+    let mask = b.color_write_mask & 0x0F;
+    if b.enable {
+        BlendState {
+            color_write_mask: mask,
+            ..b
+        }
+    } else {
+        BlendState {
+            enable: false,
+            src_color: BlendFactor::One,
+            dst_color: BlendFactor::Zero,
+            color_op: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::Zero,
+            alpha_op: BlendOp::Add,
+            color_write_mask: mask,
+        }
+    }
+}
+
+fn validate_mrt_blend_attachments(
+    target_formats: &[MaxwellRtFormat],
+    blend_states: &[BlendState],
+    device_limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if target_formats.is_empty()
+        || target_formats.len() > MAX_COLOR_ATTACHMENTS
+        || target_formats.len() != blend_states.len()
+    {
+        return Err(E::RecorderStateViolation("invalid_color_attachment_count"));
+    }
+    if blend_states
+        .iter()
+        .copied()
+        .any(blend_state_uses_dual_source)
+    {
+        if !device_limits.dual_src_blend {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_dual_src_blend_unsupported",
+            ));
+        }
+        let max_dual_src =
+            usize::try_from(device_limits.max_fragment_dual_src_attachments).unwrap_or(0);
+        if target_formats.len() > max_dual_src {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_dual_src_attachments_exceeded",
+            ));
+        }
+    }
+    if !device_limits.independent_blend
+        && let Some((&first, rest)) = blend_states.split_first()
+    {
+        let first_norm = canonical_blend_state(first);
+        if rest.iter().any(|&b| canonical_blend_state(b) != first_norm) {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_independent_blend_unsupported",
+            ));
+        }
+    }
+    for (&fmt, &blend) in target_formats.iter().zip(blend_states) {
+        if blend.enable && fmt.numeric().is_integer() {
+            return Err(E::UnsupportedPacket("blend_on_integer_rt"));
+        }
+        if blend.enable && fmt.has_ignored_alpha() && blend_reads_dst_alpha(blend) {
+            return Err(E::UnsupportedPacket("blend_dst_alpha_on_ignored_alpha_rt"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_fixed_point_size(
+    fixed_point_size_bits: Option<u32>,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if let Some(bits) = fixed_point_size_bits {
+        let ps = f32::from_bits(bits);
+        if !ps.is_finite() || ps <= 0.0 {
+            return Err(E::RecorderStateViolation("invalid_point_size"));
+        }
+        if bits != 1.0_f32.to_bits() && !limits.large_points {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_large_points_unsupported",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_programmable_point_size(
+    topology: Maxwell3dTopology,
+    fixed_point_size_bits: Option<u32>,
+    vs_output_attrs: &[viberden_shader::AttrId],
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if topology == Maxwell3dTopology::PointList
+        && fixed_point_size_bits.is_none()
+        && vs_output_attrs.contains(&viberden_shader::AttrId::PointSize)
+        && !limits.large_points
+    {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_large_points_unsupported",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_depth_bounds(
+    depth_state: DepthState,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if !depth_state.bounds_test_enable {
+        return Ok(());
+    }
+    if !limits.depth_bounds {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_depth_bounds_unsupported",
+        ));
+    }
+    let min_d = f32::from_bits(depth_state.min_depth_bounds_bits);
+    let max_d = f32::from_bits(depth_state.max_depth_bounds_bits);
+    if !(0.0..=1.0).contains(&min_d) || !(0.0..=1.0).contains(&max_d) {
+        return Err(E::RecorderStateViolation("invalid_depth_bounds"));
+    }
+    Ok(())
+}
+
+/// Single source of truth resolving the physical depth-stencil `VkFormat`, whether `D24UnormS8Uint`
+/// is emulated via `D32_SFLOAT_S8_UINT`, and whether the Fragment shader must emit UNORM24
+/// `FragDepth` quantization. Shared across key computation, synchronous compile, and async pool.
+///
+/// Honors `PolicyId::DepthD24EarlyZ` (`D-W22P1-3`):
+/// - [`DepthD24EarlyZMode::EarlyZPreserved`]: preserves `EarlyFragmentTests` on emulated D24-via-D32
+///   and omits only the synthetic host UNORM24 `FragDepth` quantization (with `[VkDepthFallback]`
+///   logging).
+/// - [`DepthD24EarlyZMode::FailOnConflict`]: fails closed with
+///   `UnsupportedDeviceFeature("maxwell3d_mandated_early_z_conflict_on_emulated_d24")` whenever
+///   emulated D24-via-D32 collides with `mandated_early_z` on an active depth attachment.
+pub(crate) fn resolve_pipeline_depth_contract(
+    depth_format: MaxwellDepthFormat,
+    limits: &Maxwell3dDeviceLimits,
+    depth_state: DepthState,
+    rasterizer_state: &RasterizerState,
+    depth_d24_early_z: DepthD24EarlyZMode,
+) -> Res<(vk::Format, bool, bool)> {
+    let (depth_vk_format, depth_emulated_via_d32) = resolve_host_depth_vk_format(
+        depth_format,
+        limits.d24_unorm_s8_supported,
+        limits.d32_sfloat_s8_supported,
+    )?;
+    if depth_emulated_via_d32
+        && rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled
+        && !limits.depth_bias_force_unorm
+        && depth_d24_early_z == DepthD24EarlyZMode::FailOnConflict
+    {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_depth_bias_unsupported_on_emulated_d24",
+        ));
+    }
+    let active_emulated_d24 = depth_emulated_via_d32
+        && (depth_state.test_enable || depth_state.write_enable)
+        && !rasterizer_state.rasterizer_discard_enable;
+    if active_emulated_d24
+        && rasterizer_state.mandated_early_z
+        && depth_d24_early_z == DepthD24EarlyZMode::FailOnConflict
+    {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_mandated_early_z_conflict_on_emulated_d24",
+        ));
+    }
+    let quantize_frag_depth_unorm24 = active_emulated_d24 && !rasterizer_state.mandated_early_z;
+    Ok((
+        depth_vk_format,
+        depth_emulated_via_d32,
+        quantize_frag_depth_unorm24,
+    ))
+}
+
+const fn effective_polygon_mode(topology: Maxwell3dTopology, mode: PolygonMode) -> PolygonMode {
+    match topology {
+        Maxwell3dTopology::PointList
+        | Maxwell3dTopology::LineList
+        | Maxwell3dTopology::LineStrip => PolygonMode::Fill,
+        Maxwell3dTopology::TriangleList
+        | Maxwell3dTopology::TriangleStrip
+        | Maxwell3dTopology::TriangleFan
+        | Maxwell3dTopology::Patches => mode,
+    }
+}
+
+pub(super) fn validate_rasterizer_extras(
+    topology: Maxwell3dTopology,
+    rasterizer_state: &RasterizerState,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if effective_polygon_mode(topology, rasterizer_state.polygon_mode) != PolygonMode::Fill
+        && !limits.fill_mode_non_solid()
+    {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_fill_mode_non_solid_unsupported",
+        ));
+    }
+    if rasterizer_state.logic_op.is_some() && !limits.logic_op() {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_logic_op_unsupported",
+        ));
+    }
+    if rasterizer_state.depth_clamp_enable && !limits.depth_clamp() {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_depth_clamp_unsupported",
+        ));
+    }
+    if rasterizer_state.primitive_restart_mode == PrimitiveRestartMode::Enabled
+        && !matches!(
+            topology,
+            Maxwell3dTopology::LineStrip
+                | Maxwell3dTopology::TriangleStrip
+                | Maxwell3dTopology::TriangleFan
+        )
+    {
+        return Err(E::RecorderStateViolation(
+            "primitive_restart_non_strip_topology",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_depth_bias_params(
+    mode: DepthBiasMode,
+    params: DepthBiasParams,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<(f32, f32, f32)> {
+    if mode == DepthBiasMode::Disabled {
+        return Ok((0.0, 0.0, 0.0));
+    }
+    let constant = f32::from_bits(params.constant_factor_bits);
+    let clamp = f32::from_bits(params.clamp_bits);
+    let slope = f32::from_bits(params.slope_factor_bits);
+    if !constant.is_finite() || !clamp.is_finite() || !slope.is_finite() {
+        return Err(E::RecorderStateViolation("invalid_depth_bias"));
+    }
+    if clamp != 0.0 && !limits.depth_bias_clamp() {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_depth_bias_clamp_unsupported",
+        ));
+    }
+    Ok((constant, clamp, slope))
+}
+
+pub(super) fn cmd_set_depth_bias_with_repr(
+    depth_bias_ctrl: Option<&ash::ext::depth_bias_control::Device>,
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    depth_bias: (f32, f32, f32),
+    force_unorm: bool,
+) {
+    if force_unorm && let Some(ext) = depth_bias_ctrl {
+        let mut repr = vk::DepthBiasRepresentationInfoEXT::default()
+            .depth_bias_representation(
+                vk::DepthBiasRepresentationEXT::LEAST_REPRESENTABLE_VALUE_FORCE_UNORM,
+            )
+            .depth_bias_exact(false);
+        let info = vk::DepthBiasInfoEXT::default()
+            .depth_bias_constant_factor(depth_bias.0)
+            .depth_bias_clamp(depth_bias.1)
+            .depth_bias_slope_factor(depth_bias.2)
+            .push_next(&mut repr);
+        // SAFETY: `cb` is recording, pipeline enables `DynamicState::DEPTH_BIAS`, and
+        // `VK_EXT_depth_bias_control` (`depthBiasControl` +
+        // `leastRepresentableValueForceUnormRepresentation`) is enabled on the device.
+        unsafe { (ext.fp().cmd_set_depth_bias2_ext)(cb, &raw const info) };
+    } else {
+        // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
+        unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pipeline key builder groups all content-addressed state fields"
+)]
+pub(crate) fn compute_pipeline_key(
+    vs_bytecode: &[u8],
+    fs_bytecode: &[u8],
+    target_formats: &[MaxwellRtFormat],
+    depth_format: MaxwellDepthFormat,
+    topology: Maxwell3dTopology,
+    vertex_layout: &Maxwell3dVertexLayout,
+    depth_state: DepthState,
+    stencil_state: StencilState,
+    blend_states: &[BlendState],
+    rasterizer_state: &RasterizerState,
+    device_limits: &Maxwell3dDeviceLimits,
+    translate_config: &TranslateConfig,
+) -> Res<Maxwell3dPipelineKey> {
+    compute_pipeline_key_with_depth_policy(
+        vs_bytecode,
+        None,
+        None,
+        None,
+        fs_bytecode,
+        target_formats,
+        depth_format,
+        topology,
+        vertex_layout,
+        depth_state,
+        stencil_state,
+        blend_states,
+        rasterizer_state,
+        device_limits,
+        translate_config,
+        DepthD24EarlyZMode::EarlyZPreserved,
+        Maxwell3dSampleCount::S1,
+    )
+}
+
+/// Resolves the last pre-rasterization geometry stage (`GS` if active, else `TES` if active,
+/// else `VS`) so clip-space adjustments (`convert_depth_mode_minus_one_to_one`, `viewport_swizzle`,
+/// `fixed_state_point_size`, `user_clip_enable`) apply ONLY to the final geometry stage (`#304 [D2]`).
+pub(crate) const fn resolve_last_geometry_stage(has_tes: bool, has_gs: bool) -> ShaderStage {
+    if has_gs {
+        ShaderStage::Geometry
+    } else if has_tes {
+        ShaderStage::TessEval
+    } else {
+        ShaderStage::Vertex
+    }
+}
+
+pub(crate) fn blend_state_uses_dual_source(b: BlendState) -> bool {
+    if !b.enable {
+        return false;
+    }
+    let is_src1 = |f: BlendFactor| {
+        matches!(
+            f,
+            BlendFactor::Src1Color
+                | BlendFactor::OneMinusSrc1Color
+                | BlendFactor::Src1Alpha
+                | BlendFactor::OneMinusSrc1Alpha
+        )
+    };
+    is_src1(b.src_color) || is_src1(b.dst_color) || is_src1(b.src_alpha) || is_src1(b.dst_alpha)
+}
+
+pub(crate) fn build_vertex_input_types_from_layout(
+    layout: &Maxwell3dVertexLayout,
+) -> [viberden_shader::VertexInputType; 32] {
+    let mut out = [viberden_shader::VertexInputType::Constant; 32];
+    for attr in &layout.attributes {
+        if let Ok(loc) = usize::try_from(attr.location)
+            && let Some(slot) = out.get_mut(loc)
+        {
+            *slot = attr.format.to_shader_input_type();
+        }
+    }
+    out
+}
+
+pub(crate) const fn canonical_alpha_test(
+    alpha_test: Option<viberden_shader::AlphaTestConfig>,
+) -> Option<viberden_shader::AlphaTestConfig> {
+    match alpha_test {
+        None
+        | Some(viberden_shader::AlphaTestConfig {
+            func: viberden_shader::AlphaTestFunc::Always,
+            ..
+        }) => None,
+        Some(viberden_shader::AlphaTestConfig {
+            func: viberden_shader::AlphaTestFunc::Never,
+            ..
+        }) => Some(viberden_shader::AlphaTestConfig {
+            func: viberden_shader::AlphaTestFunc::Never,
+            ref_bits: 0,
+        }),
+        Some(cfg) => Some(cfg),
+    }
+}
+
+/// Builds a per-stage [`TranslateConfig`] for Vertex, `TessControl`, `TessEval`, or Geometry stages,
+/// applying last-geometry-stage clip/depth/swizzle/point-size adjustments ONLY when
+/// `stage == last_geo_stage` (`#304 [D2]`).
+#[cfg(test)]
+pub(crate) fn stage_translate_config(
+    base: &TranslateConfig,
+    stage: ShaderStage,
+    last_geo_stage: ShaderStage,
+    rast: &RasterizerState,
+    topology: Maxwell3dTopology,
+) -> TranslateConfig {
+    stage_translate_config_with_xfb(base, stage, last_geo_stage, rast, topology, None)
+}
+
+pub(crate) fn stage_translate_config_with_xfb(
+    base: &TranslateConfig,
+    stage: ShaderStage,
+    last_geo_stage: ShaderStage,
+    rast: &RasterizerState,
+    topology: Maxwell3dTopology,
+    xfb: Option<&Arc<XfbConfig>>,
+) -> TranslateConfig {
+    let mut cfg = base.clone();
+    cfg.isa = rast.shader_isa;
+    cfg.y_negate = rast.y_negate;
+    cfg.unnormalized_tex_mask = match stage {
+        ShaderStage::Vertex => rast.vs_unnormalized_tex_mask,
+        ShaderStage::TessControl => rast.tcs_unnormalized_tex_mask,
+        ShaderStage::TessEval => rast.tes_unnormalized_tex_mask,
+        ShaderStage::Geometry => rast.gs_unnormalized_tex_mask,
+        _ => 0,
+    };
+    cfg.sampled_buffer_tex_mask = match stage {
+        ShaderStage::Vertex => rast.vs_sampled_buffer_tex_mask,
+        ShaderStage::TessControl => rast.tcs_sampled_buffer_tex_mask,
+        ShaderStage::TessEval => rast.tes_sampled_buffer_tex_mask,
+        ShaderStage::Geometry => rast.gs_sampled_buffer_tex_mask,
+        _ => 0,
+    };
+    if stage == ShaderStage::Vertex {
+        cfg.uint_tex_mask = rast.vs_uint_tex_mask;
+        cfg.sint_tex_mask = rast.vs_sint_tex_mask;
+    }
+    if stage == ShaderStage::Geometry {
+        cfg.geometry_input_topology = topology.to_geometry_input_topology();
+    }
+    if stage == last_geo_stage {
+        cfg.fixed_state_point_size = rast.fixed_point_size_bits;
+        cfg.viewport_swizzle = rast.viewport_swizzle;
+        cfg.convert_depth_mode_minus_one_to_one = rast.convert_depth_mode_minus_one_to_one;
+        cfg.user_clip_enable = rast.user_clip_enable;
+        cfg.xfb = xfb.cloned();
+    } else {
+        cfg.fixed_state_point_size = None;
+        cfg.viewport_swizzle = viberden_shader::ViewportSwizzle::IDENTITY;
+        cfg.convert_depth_mode_minus_one_to_one = false;
+        cfg.user_clip_enable = 0;
+        cfg.xfb = None;
+    }
+    cfg
+}
+
+pub(super) fn validate_tessellation_pair(
+    ctrl_bytecode: Option<&[u8]>,
+    eval_bytecode: Option<&[u8]>,
+    topology: Maxwell3dTopology,
+    patch_control_points: u32,
+    device_limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if ctrl_bytecode.is_none() && eval_bytecode.is_none() {
+        if topology == Maxwell3dTopology::Patches {
+            return Err(E::RecorderStateViolation("patches_without_tessellation"));
+        }
+        return Ok(());
+    }
+    if ctrl_bytecode.is_none() || eval_bytecode.is_none() {
+        return Err(E::RecorderStateViolation(
+            "tessellation_requires_both_tcs_and_tes",
+        ));
+    }
+    if !device_limits.tessellation_shader {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 tessellationShader required for TCS/TES stages",
+        ));
+    }
+    if topology != Maxwell3dTopology::Patches {
+        return Err(E::RecorderStateViolation(
+            "tessellation_requires_patch_list_topology",
+        ));
+    }
+    if patch_control_points == 0 || patch_control_points > 32 {
+        return Err(E::RecorderStateViolation("invalid_patch_control_points"));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes content-addressed pipeline key from all active stages and graphics state"
+)]
+pub(crate) fn compute_pipeline_key_with_depth_policy(
+    vs_bytecode: &[u8],
+    ctrl_bytecode: Option<&[u8]>,
+    eval_bytecode: Option<&[u8]>,
+    gs_bytecode: Option<&[u8]>,
+    fs_bytecode: &[u8],
+    target_formats: &[MaxwellRtFormat],
+    depth_format: MaxwellDepthFormat,
+    topology: Maxwell3dTopology,
+    vertex_layout: &Maxwell3dVertexLayout,
+    depth_state: DepthState,
+    stencil_state: StencilState,
+    blend_states: &[BlendState],
+    rasterizer_state: &RasterizerState,
+    device_limits: &Maxwell3dDeviceLimits,
+    translate_config: &TranslateConfig,
+    depth_d24_early_z: DepthD24EarlyZMode,
+    sample_count: Maxwell3dSampleCount,
+) -> Res<Maxwell3dPipelineKey> {
+    compute_pipeline_key_with_depth_policy_and_digests(
+        vs_bytecode,
+        None,
+        ctrl_bytecode,
+        eval_bytecode,
+        gs_bytecode,
+        fs_bytecode,
+        None,
+        target_formats,
+        depth_format,
+        topology,
+        vertex_layout,
+        depth_state,
+        stencil_state,
+        blend_states,
+        rasterizer_state,
+        device_limits,
+        translate_config,
+        depth_d24_early_z,
+        sample_count,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes content-addressed pipeline key using optional precomputed bytecode digests"
+)]
+pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
+    vs_bytecode: &[u8],
+    vs_digest: Option<ShaderBytecodeDigest>,
+    ctrl_bytecode: Option<&[u8]>,
+    eval_bytecode: Option<&[u8]>,
+    gs_bytecode: Option<&[u8]>,
+    fs_bytecode: &[u8],
+    fs_digest: Option<ShaderBytecodeDigest>,
+    target_formats: &[MaxwellRtFormat],
+    depth_format: MaxwellDepthFormat,
+    topology: Maxwell3dTopology,
+    vertex_layout: &Maxwell3dVertexLayout,
+    depth_state: DepthState,
+    stencil_state: StencilState,
+    blend_states: &[BlendState],
+    rasterizer_state: &RasterizerState,
+    device_limits: &Maxwell3dDeviceLimits,
+    translate_config: &TranslateConfig,
+    depth_d24_early_z: DepthD24EarlyZMode,
+    sample_count: Maxwell3dSampleCount,
+    xfb: Option<&Arc<XfbConfig>>,
+) -> Res<Maxwell3dPipelineKey> {
+    validate_mrt_blend_attachments(target_formats, blend_states, device_limits)?;
+    validate_fixed_point_size(rasterizer_state.fixed_point_size_bits, device_limits)?;
+    validate_depth_bounds(depth_state, device_limits)?;
+    validate_tessellation_pair(
+        ctrl_bytecode,
+        eval_bytecode,
+        topology,
+        rasterizer_state.patch_control_points,
+        device_limits,
+    )?;
+    let (_depth_vk_format, depth_emulated_via_d32, quantize_frag_depth_unorm24) =
+        resolve_pipeline_depth_contract(
+            depth_format,
+            device_limits,
+            depth_state,
+            rasterizer_state,
+            depth_d24_early_z,
+        )?;
+    validate_rasterizer_extras(topology, rasterizer_state, device_limits)?;
+    vertex_layout.validate_against(device_limits)?;
+    let last_geo = resolve_last_geometry_stage(eval_bytecode.is_some(), gs_bytecode.is_some());
+    let mut vs_cfg = stage_translate_config_with_xfb(
+        translate_config,
+        ShaderStage::Vertex,
+        last_geo,
+        rasterizer_state,
+        topology,
+        xfb,
+    );
+    vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(vertex_layout);
+    let vs_cache_key = match vs_digest {
+        Some(d) if d.stage == ShaderStage::Vertex => {
+            ShaderCacheKey::compute_from_digest(d, &vs_cfg)
+        }
+        _ => compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?,
+    };
+    let ctrl_cache_key = match ctrl_bytecode {
+        Some(ctrl_bytes) => {
+            let ctrl_cfg = stage_translate_config_with_xfb(
+                translate_config,
+                ShaderStage::TessControl,
+                last_geo,
+                rasterizer_state,
+                topology,
+                xfb,
+            );
+            Some(compute_shader_cache_key(
+                ctrl_bytes,
+                ShaderStage::TessControl,
+                &ctrl_cfg,
+            )?)
+        }
+        None => None,
+    };
+    let eval_cache_key = match eval_bytecode {
+        Some(eval_bytes) => {
+            let eval_cfg = stage_translate_config_with_xfb(
+                translate_config,
+                ShaderStage::TessEval,
+                last_geo,
+                rasterizer_state,
+                topology,
+                xfb,
+            );
+            Some(compute_shader_cache_key(
+                eval_bytes,
+                ShaderStage::TessEval,
+                &eval_cfg,
+            )?)
+        }
+        None => None,
+    };
+    let gs_cache_key = match gs_bytecode {
+        Some(gs_bytes) => {
+            if !device_limits.geometry_shader {
+                return Err(E::MissingBaselineFeature(
+                    "Vulkan 1.0 geometryShader required for Geometry stage",
+                ));
+            }
+            let gs_cfg = stage_translate_config_with_xfb(
+                translate_config,
+                ShaderStage::Geometry,
+                last_geo,
+                rasterizer_state,
+                topology,
+                xfb,
+            );
+            Some(compute_shader_cache_key(
+                gs_bytes,
+                ShaderStage::Geometry,
+                &gs_cfg,
+            )?)
+        }
+        None => None,
+    };
+    let canonical_at = canonical_alpha_test(rasterizer_state.alpha_test);
+    let mut fs_cfg = translate_config_for_rts(translate_config, target_formats);
+    fs_cfg.isa = rasterizer_state.shader_isa;
+    fs_cfg.invert_point_coord_y = rasterizer_state.invert_point_coord_y;
+    fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
+    fs_cfg.alpha_test = canonical_at;
+    fs_cfg.lower_left_frag_coord_height_bits = rasterizer_state.lower_left_frag_coord_height_bits;
+    fs_cfg.y_negate = rasterizer_state.y_negate;
+    fs_cfg.mandated_early_z = rasterizer_state.mandated_early_z;
+    fs_cfg.unnormalized_tex_mask = rasterizer_state.fs_unnormalized_tex_mask;
+    fs_cfg.uint_tex_mask = rasterizer_state.fs_uint_tex_mask;
+    fs_cfg.sint_tex_mask = rasterizer_state.fs_sint_tex_mask;
+    fs_cfg.sampled_buffer_tex_mask = rasterizer_state.fs_sampled_buffer_tex_mask;
+    fs_cfg.user_clip_enable = rasterizer_state.user_clip_enable;
+    fs_cfg.dual_source_blend = device_limits.dual_src_blend
+        && blend_states
+            .iter()
+            .copied()
+            .any(blend_state_uses_dual_source);
+    fs_cfg.demote_to_helper_invocation = device_limits.shader_demote_to_helper_invocation;
+    let fs_cache_key = match fs_digest {
+        Some(d) if d.stage == ShaderStage::Fragment => {
+            ShaderCacheKey::compute_from_digest(d, &fs_cfg)
+        }
+        _ => compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?,
+    };
+    Ok(Maxwell3dPipelineKey {
+        binding_plan_version: BINDING_PLAN_VERSION,
+        isa: rasterizer_state.shader_isa,
+        vs_cache_key,
+        tcs_cache_key: ctrl_cache_key,
+        tes_cache_key: eval_cache_key,
+        gs_cache_key,
+        fs_cache_key,
+        target_formats: target_formats.to_vec(),
+        depth_format,
+        depth_emulated_via_d32,
+        topology,
+        vertex_layout: vertex_layout.clone(),
+        depth_state: depth_state.normalized_for_key(),
+        stencil_state: stencil_state.normalized_for_key(),
+        blend_states: blend_states
+            .iter()
+            .map(|b| b.normalized_for_key())
+            .collect(),
+        rasterizer_state: RasterizerState {
+            polygon_mode: effective_polygon_mode(topology, rasterizer_state.polygon_mode),
+            alpha_test: canonical_at,
+            ..*rasterizer_state
+        },
+        sample_count,
+    })
+}
+
+fn create_shader_module(dev: &ash::Device, words: &[u32]) -> Res<vk::ShaderModule> {
+    validate_spirv_words(words)?;
+    let info = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `dev` is live and `words` is a validated aligned SPIR-V 1.3 slice.
+    unsafe { dev.create_shader_module(&info, None) }.map_err(|e| vk_err("vkCreateShaderModule", e))
+}
+
+pub(crate) struct CompilePipelineInputs<'a> {
+    pub(crate) vs_bytecode: &'a [u8],
+    pub(crate) tcs_bytecode: Option<&'a [u8]>,
+    pub(crate) tes_bytecode: Option<&'a [u8]>,
+    pub(crate) gs_bytecode: Option<&'a [u8]>,
+    pub(crate) fs_bytecode: &'a [u8],
+    pub(crate) target_formats: &'a [MaxwellRtFormat],
+    pub(crate) depth_format: MaxwellDepthFormat,
+    pub(crate) topology: Maxwell3dTopology,
+    pub(crate) vertex_layout: &'a Maxwell3dVertexLayout,
+    pub(crate) depth_state: DepthState,
+    pub(crate) stencil_state: StencilState,
+    pub(crate) blend_states: &'a [BlendState],
+    pub(crate) rasterizer_state: RasterizerState,
+    pub(crate) device_limits: &'a Maxwell3dDeviceLimits,
+    pub(crate) translate_config: &'a TranslateConfig,
+    pub(crate) depth_d24_early_z: DepthD24EarlyZMode,
+    pub(crate) sample_count: Maxwell3dSampleCount,
+    pub(crate) isa: ShaderIsa,
+    pub(crate) xfb: Option<&'a Arc<XfbConfig>>,
+}
+
+pub(super) fn stage_to_vk_flags(stage: ShaderStage) -> vk::ShaderStageFlags {
+    match stage {
+        ShaderStage::Vertex => vk::ShaderStageFlags::VERTEX,
+        ShaderStage::TessControl => vk::ShaderStageFlags::TESSELLATION_CONTROL,
+        ShaderStage::TessEval => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+        ShaderStage::Geometry => vk::ShaderStageFlags::GEOMETRY,
+        ShaderStage::Fragment => vk::ShaderStageFlags::FRAGMENT,
+        ShaderStage::Compute => vk::ShaderStageFlags::COMPUTE,
+        ShaderStage::Task => vk::ShaderStageFlags::TASK_EXT,
+        ShaderStage::Mesh => vk::ShaderStageFlags::MESH_EXT,
+    }
+}
+
+pub(super) fn merge_ssbo_bindings(
+    stage_lists: &[(ShaderStage, &[SsboBinding])],
+) -> Res<Vec<SsboBindingSpec>> {
+    let mut out = Vec::new();
+    for &(stage, list) in stage_lists {
+        for (idx, ssbo) in list.iter().enumerate() {
+            let slot =
+                u32::try_from(idx).map_err(|_| E::RecorderStateViolation("ssbo_slot_overflow"))?;
+            let expected =
+                resolve_descriptor_binding(stage, BindingClass::Ssbo, slot).map_err(E::Shader)?;
+            if ssbo.binding != expected {
+                return Err(E::Shader(ShaderError::ResourceBindingError {
+                    reason: "SSBO binding does not match deterministic binding plan",
+                }));
+            }
+            out.push(SsboBindingSpec {
+                stage,
+                slot,
+                descriptor_binding: ssbo.binding,
+                writable: ssbo.writable,
+                min_bytes: u64::from(ssbo.min_byte_range).max(4),
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn merge_storage_image_bindings(
+    stage_lists: &[(ShaderStage, &[viberden_shader::ir::StorageImageBinding])],
+) -> Res<Vec<StorageImageBindingSpec>> {
+    let mut out = Vec::new();
+    for &(stage, list) in stage_lists {
+        for (idx, img) in list.iter().enumerate() {
+            if img.dim == viberden_shader::ir::StorageImageDim::Buffer1D {
+                return Err(E::Shader(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "graphics storage image Buffer1D dimension is unsupported",
+                }));
+            }
+            let slot = u32::try_from(idx)
+                .map_err(|_| E::RecorderStateViolation("storage_image_slot_overflow"))?;
+            let expected = resolve_descriptor_binding(stage, BindingClass::StorageImage, slot)
+                .map_err(E::Shader)?;
+            if img.binding != expected {
+                return Err(E::Shader(ShaderError::ResourceBindingError {
+                    reason: "storage image binding does not match deterministic binding plan",
+                }));
+            }
+            out.push(StorageImageBindingSpec {
+                stage,
+                slot,
+                descriptor_binding: img.binding,
+                format: img.format,
+                readable: img.readable,
+                writable: img.writable,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub(super) struct StageSpirvSet<'a> {
+    pub(super) vs: &'a [u32],
+    pub(super) tcs: Option<&'a [u32]>,
+    pub(super) tes: Option<&'a [u32]>,
+    pub(super) gs: Option<&'a [u32]>,
+    pub(super) fs: &'a [u32],
+}
+
+fn destroy_shader_modules(dev: &ash::Device, mods: &[vk::ShaderModule]) {
+    for &m in mods {
+        // SAFETY: Shader module is owned by this builder and unreferenced by any live pipeline.
+        unsafe { dev.destroy_shader_module(m, None) };
+    }
+}
+
+type GraphicsStageModules = (
+    vk::ShaderModule,
+    Option<vk::ShaderModule>,
+    Option<vk::ShaderModule>,
+    Option<vk::ShaderModule>,
+    vk::ShaderModule,
+);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal shader-module + pipeline creation helper with deterministic rollback"
+)]
+fn create_modules_and_build_pipeline(
+    dev: &ash::Device,
+    vk_pipeline_cache: vk::PipelineCache,
+    pipeline_layout: vk::PipelineLayout,
+    desc_set_layout: vk::DescriptorSetLayout,
+    spirv: &StageSpirvSet<'_>,
+    vk_formats: &[vk::Format],
+    depth_vk_format: vk::Format,
+    inputs: &CompilePipelineInputs<'_>,
+) -> Res<vk::Pipeline> {
+    let mut created = Vec::with_capacity(5);
+    let mut create_stage = |words: &[u32]| -> Res<vk::ShaderModule> {
+        let m = create_shader_module(dev, words)?;
+        created.push(m);
+        Ok(m)
+    };
+    let build_mods = (|| -> Res<GraphicsStageModules> {
+        let vert_mod = create_stage(spirv.vs)?;
+        let ctrl_mod = match spirv.tcs {
+            Some(w) => Some(create_stage(w)?),
+            None => None,
+        };
+        let eval_mod = match spirv.tes {
+            Some(w) => Some(create_stage(w)?),
+            None => None,
+        };
+        let geom_mod = match spirv.gs {
+            Some(w) => Some(create_stage(w)?),
+            None => None,
+        };
+        let frag_mod = create_stage(spirv.fs)?;
+        Ok((vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod))
+    })();
+    let (vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod) = match build_mods {
+        Ok(m) => m,
+        Err(e) => {
+            destroy_shader_modules(dev, &created);
+            destroy_layouts(dev, pipeline_layout, desc_set_layout);
+            return Err(e);
+        }
+    };
+
+    let pipe_res = build_graphics_pipeline(
+        dev,
+        vk_pipeline_cache,
+        pipeline_layout,
+        (vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod),
+        vk_formats,
+        depth_vk_format,
+        inputs.topology,
+        inputs.vertex_layout,
+        inputs.depth_state,
+        inputs.stencil_state,
+        inputs.blend_states,
+        &inputs.rasterizer_state,
+        inputs.sample_count,
+    );
+    destroy_shader_modules(dev, &created);
+
+    match pipe_res {
+        Ok(p) => Ok(p),
+        Err(e) => {
+            destroy_layouts(dev, pipeline_layout, desc_set_layout);
+            Err(e)
+        }
+    }
+}
+
+fn translate_optional_stage(
+    bytecode: Option<&[u8]>,
+    expected_stage: ShaderStage,
+    cfg: &TranslateConfig,
+) -> Res<Option<viberden_shader::TranslateResult>> {
+    let Some(bytes) = bytecode else {
+        return Ok(None);
+    };
+    let res = translate_to_spirv(bytes, cfg).map_err(E::Shader)?;
+    if res.stage != expected_stage {
+        return Err(E::Shader(ShaderError::UnsupportedStage(res.stage)));
+    }
+    validate_spirv_structure(&res.spirv).map_err(E::Shader)?;
+    Ok(Some(res))
+}
+
+pub(super) struct MergedStageBindings {
+    pub(super) cbuf: Vec<CbufBindingSpec>,
+    pub(super) ssbo: Vec<SsboBindingSpec>,
+    pub(super) storage_img: Vec<StorageImageBindingSpec>,
+    pub(super) tex2d: Vec<Tex2dBindingSpec>,
+}
+
+fn merge_all_graphics_stage_bindings(
+    vs_r: &viberden_shader::ResourceInfo,
+    ctrl_r: Option<&viberden_shader::ResourceInfo>,
+    eval_r: Option<&viberden_shader::ResourceInfo>,
+    gs_r: Option<&viberden_shader::ResourceInfo>,
+    fs_r: &viberden_shader::ResourceInfo,
+    rast: &RasterizerState,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<MergedStageBindings> {
+    let cbuf = merge_cbuf_bindings_stages(&[
+        (
+            ShaderStage::Vertex,
+            vk::ShaderStageFlags::VERTEX,
+            &vs_r.cbufs,
+        ),
+        (
+            ShaderStage::TessControl,
+            vk::ShaderStageFlags::TESSELLATION_CONTROL,
+            ctrl_r.map_or(&[][..], |r| &r.cbufs),
+        ),
+        (
+            ShaderStage::TessEval,
+            vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+            eval_r.map_or(&[][..], |r| &r.cbufs),
+        ),
+        (
+            ShaderStage::Geometry,
+            vk::ShaderStageFlags::GEOMETRY,
+            gs_r.map_or(&[][..], |r| &r.cbufs),
+        ),
+        (
+            ShaderStage::Fragment,
+            vk::ShaderStageFlags::FRAGMENT,
+            &fs_r.cbufs,
+        ),
+    ])?;
+    let ssbo = merge_ssbo_bindings(&[
+        (ShaderStage::Vertex, &vs_r.ssbos),
+        (
+            ShaderStage::TessControl,
+            ctrl_r.map_or(&[][..], |r| &r.ssbos),
+        ),
+        (ShaderStage::TessEval, eval_r.map_or(&[][..], |r| &r.ssbos)),
+        (ShaderStage::Geometry, gs_r.map_or(&[][..], |r| &r.ssbos)),
+        (ShaderStage::Fragment, &fs_r.ssbos),
+    ])?;
+    validate_ssbo_feature_gates(&ssbo, limits)?;
+    let storage_img = merge_storage_image_bindings(&[
+        (ShaderStage::Vertex, &vs_r.storage_images),
+        (
+            ShaderStage::TessControl,
+            ctrl_r.map_or(&[][..], |r| &r.storage_images),
+        ),
+        (
+            ShaderStage::TessEval,
+            eval_r.map_or(&[][..], |r| &r.storage_images),
+        ),
+        (
+            ShaderStage::Geometry,
+            gs_r.map_or(&[][..], |r| &r.storage_images),
+        ),
+        (ShaderStage::Fragment, &fs_r.storage_images),
+    ])?;
+    validate_storage_image_feature_gates(&storage_img, limits)?;
+    let tex2d = merge_tex2d_bindings_stages(
+        &[
+            (
+                ShaderStage::Vertex,
+                vk::ShaderStageFlags::VERTEX,
+                &vs_r.textures_2d,
+                rast.vs_sampled_buffer_tex_mask,
+            ),
+            (
+                ShaderStage::TessControl,
+                vk::ShaderStageFlags::TESSELLATION_CONTROL,
+                ctrl_r.map_or(&[][..], |r| &r.textures_2d),
+                rast.tcs_sampled_buffer_tex_mask,
+            ),
+            (
+                ShaderStage::TessEval,
+                vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+                eval_r.map_or(&[][..], |r| &r.textures_2d),
+                rast.tes_sampled_buffer_tex_mask,
+            ),
+            (
+                ShaderStage::Geometry,
+                vk::ShaderStageFlags::GEOMETRY,
+                gs_r.map_or(&[][..], |r| &r.textures_2d),
+                rast.gs_sampled_buffer_tex_mask,
+            ),
+            (
+                ShaderStage::Fragment,
+                vk::ShaderStageFlags::FRAGMENT,
+                &fs_r.textures_2d,
+                rast.fs_sampled_buffer_tex_mask,
+            ),
+        ],
+        limits.max_per_stage_combined_image_samplers(),
+    )?;
+    Ok(MergedStageBindings {
+        cbuf,
+        ssbo,
+        storage_img,
+        tex2d,
+    })
+}
+
+struct TranslatedPreFragStages {
+    vs: viberden_shader::TranslateResult,
+    ctrl: Option<viberden_shader::TranslateResult>,
+    eval: Option<viberden_shader::TranslateResult>,
+    gs: Option<viberden_shader::TranslateResult>,
+}
+
+/// Selects the `output_attrs` slice of the last active pre-rasterization geometry stage
+/// (`GS > TES > VS`) for programmable `PointSize` validation (`[B3]`).
+pub(super) fn select_last_geo_output_attrs<'a, T>(
+    last_geo: ShaderStage,
+    vs_outputs: &'a [T],
+    eval_outputs: Option<&'a [T]>,
+    gs_outputs: Option<&'a [T]>,
+) -> &'a [T] {
+    match last_geo {
+        ShaderStage::Geometry => gs_outputs.unwrap_or(vs_outputs),
+        ShaderStage::TessEval => eval_outputs.unwrap_or(vs_outputs),
+        _ => vs_outputs,
+    }
+}
+
+type PretranslatedStage = Option<(ShaderCacheKey, Arc<TranslateResult>)>;
+type PretranslatedStagePair = Option<(PretranslatedStage, PretranslatedStage)>;
+
+std::thread_local! {
+    static PRETRANSLATED_DRAW_STAGES: std::cell::RefCell<PretranslatedStagePair> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn with_pretranslated_draw_stages<R>(
+    vs: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
+    fs: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            PRETRANSLATED_DRAW_STAGES.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    PRETRANSLATED_DRAW_STAGES.with(|cell| {
+        *cell.borrow_mut() = Some((vs, fs));
+    });
+    let _guard = ResetGuard;
+    f()
+}
+
+fn lookup_pretranslated_stage(
+    bytecode: &[u8],
+    stage: ShaderStage,
+    config: &TranslateConfig,
+) -> Option<TranslateResult> {
+    let key = compute_shader_cache_key(bytecode, stage, config).ok()?;
+    PRETRANSLATED_DRAW_STAGES.with(|cell| {
+        let borrow = cell.borrow();
+        let (vs_opt, fs_opt) = borrow.as_ref()?;
+        let hit = match stage {
+            ShaderStage::Vertex => vs_opt.as_ref().filter(|(k, _)| *k == key),
+            ShaderStage::Fragment => fs_opt.as_ref().filter(|(k, _)| *k == key),
+            _ => None,
+        };
+        hit.map(|(_, tr)| (**tr).clone())
+    })
+}
+
+fn translate_pre_frag_stages(
+    inputs: &CompilePipelineInputs<'_>,
+    last_geo: ShaderStage,
+) -> Res<TranslatedPreFragStages> {
+    let mut vs_cfg = stage_translate_config_with_xfb(
+        inputs.translate_config,
+        ShaderStage::Vertex,
+        last_geo,
+        &inputs.rasterizer_state,
+        inputs.topology,
+        inputs.xfb,
+    );
+    vs_cfg.isa = inputs.isa;
+    vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(inputs.vertex_layout);
+    let vs = match lookup_pretranslated_stage(inputs.vs_bytecode, ShaderStage::Vertex, &vs_cfg) {
+        Some(tr) => tr,
+        None => translate_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?,
+    };
+    if vs.stage != ShaderStage::Vertex {
+        return Err(E::Shader(ShaderError::UnsupportedStage(vs.stage)));
+    }
+    validate_spirv_structure(&vs.spirv).map_err(E::Shader)?;
+    let mut ctrl_cfg = stage_translate_config_with_xfb(
+        inputs.translate_config,
+        ShaderStage::TessControl,
+        last_geo,
+        &inputs.rasterizer_state,
+        inputs.topology,
+        inputs.xfb,
+    );
+    ctrl_cfg.isa = inputs.isa;
+    let ctrl = translate_optional_stage(inputs.tcs_bytecode, ShaderStage::TessControl, &ctrl_cfg)?;
+    let mut eval_cfg = stage_translate_config_with_xfb(
+        inputs.translate_config,
+        ShaderStage::TessEval,
+        last_geo,
+        &inputs.rasterizer_state,
+        inputs.topology,
+        inputs.xfb,
+    );
+    eval_cfg.isa = inputs.isa;
+    let eval = translate_optional_stage(inputs.tes_bytecode, ShaderStage::TessEval, &eval_cfg)?;
+    let mut gs_cfg = stage_translate_config_with_xfb(
+        inputs.translate_config,
+        ShaderStage::Geometry,
+        last_geo,
+        &inputs.rasterizer_state,
+        inputs.topology,
+        inputs.xfb,
+    );
+    gs_cfg.isa = inputs.isa;
+    let gs = translate_optional_stage(inputs.gs_bytecode, ShaderStage::Geometry, &gs_cfg)?;
+    // Validate programmable PointSize on the last active geometry stage (`GS > TES > VS`, [B3]).
+    let last_geo_outputs = select_last_geo_output_attrs(
+        last_geo,
+        &vs.resources.output_attrs,
+        eval.as_ref().map(|s| s.resources.output_attrs.as_slice()),
+        gs.as_ref().map(|s| s.resources.output_attrs.as_slice()),
+    );
+    validate_programmable_point_size(
+        inputs.topology,
+        inputs.rasterizer_state.fixed_point_size_bits,
+        last_geo_outputs,
+        inputs.device_limits,
+    )?;
+    Ok(TranslatedPreFragStages { vs, ctrl, eval, gs })
+}
+
+/// Compiles Maxwell VS (+ optional TCS/TES/GS) + FS bytecode to SPIR-V 1.3 and builds a Vulkan
+/// graphics pipeline completely outside any cache lock (`docs/architecture.md` §8.3, §8.6.1).
+pub(super) fn validate_fs_clip_distance_inputs(
+    input_attrs: &[viberden_shader::ir::AttrId],
+    user_clip_enable: u8,
+) -> Res<()> {
+    for &attr in input_attrs {
+        if let viberden_shader::ir::AttrId::ClipDistance(idx) = attr
+            && (idx >= 8 || (user_clip_enable & (1_u8 << idx)) == 0)
+        {
+            return Err(E::Shader(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "fragment shader reads disabled ClipDistance plane",
+            }));
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "fills the chain of Vulkan pipeline state structs in one place"
+)]
+pub(crate) fn compile_maxwell_pipeline_unlocked(
+    dev: &ash::Device,
+    vk_pipeline_cache: vk::PipelineCache,
+    inputs: &CompilePipelineInputs<'_>,
+) -> Res<Maxwell3dVkPipeline> {
+    validate_mrt_blend_attachments(
+        inputs.target_formats,
+        inputs.blend_states,
+        inputs.device_limits,
+    )?;
+    validate_fixed_point_size(
+        inputs.rasterizer_state.fixed_point_size_bits,
+        inputs.device_limits,
+    )?;
+    validate_depth_bounds(inputs.depth_state, inputs.device_limits)?;
+    validate_tessellation_pair(
+        inputs.tcs_bytecode,
+        inputs.tes_bytecode,
+        inputs.topology,
+        inputs.rasterizer_state.patch_control_points,
+        inputs.device_limits,
+    )?;
+    if inputs.gs_bytecode.is_some() && !inputs.device_limits.geometry_shader {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 geometryShader required for Geometry stage",
+        ));
+    }
+    let (depth_vk_format, _depth_emulated_via_d32, quantize_frag_depth_unorm24) =
+        resolve_pipeline_depth_contract(
+            inputs.depth_format,
+            inputs.device_limits,
+            inputs.depth_state,
+            &inputs.rasterizer_state,
+            inputs.depth_d24_early_z,
+        )?;
+    validate_rasterizer_extras(
+        inputs.topology,
+        &inputs.rasterizer_state,
+        inputs.device_limits,
+    )?;
+    let vk_formats: Vec<vk::Format> = inputs
+        .target_formats
+        .iter()
+        .map(|&f| map_rt_format_to_vk(f))
+        .collect();
+    inputs
+        .vertex_layout
+        .validate_against(inputs.device_limits)?;
+
+    let last_geo =
+        resolve_last_geometry_stage(inputs.tes_bytecode.is_some(), inputs.gs_bytecode.is_some());
+    let pre = translate_pre_frag_stages(inputs, last_geo)?;
+
+    let mut fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
+    fs_cfg.isa = inputs.isa;
+    fs_cfg.unnormalized_tex_mask = inputs.rasterizer_state.fs_unnormalized_tex_mask;
+    fs_cfg.uint_tex_mask = inputs.rasterizer_state.fs_uint_tex_mask;
+    fs_cfg.sint_tex_mask = inputs.rasterizer_state.fs_sint_tex_mask;
+    fs_cfg.sampled_buffer_tex_mask = inputs.rasterizer_state.fs_sampled_buffer_tex_mask;
+    fs_cfg.invert_point_coord_y = inputs.rasterizer_state.invert_point_coord_y;
+    fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
+    fs_cfg.alpha_test = canonical_alpha_test(inputs.rasterizer_state.alpha_test);
+    fs_cfg.lower_left_frag_coord_height_bits =
+        inputs.rasterizer_state.lower_left_frag_coord_height_bits;
+    fs_cfg.y_negate = inputs.rasterizer_state.y_negate;
+    fs_cfg.mandated_early_z = inputs.rasterizer_state.mandated_early_z;
+    fs_cfg.user_clip_enable = inputs.rasterizer_state.user_clip_enable;
+    fs_cfg.dual_source_blend = inputs.device_limits.dual_src_blend
+        && inputs
+            .blend_states
+            .iter()
+            .copied()
+            .any(blend_state_uses_dual_source);
+    fs_cfg.demote_to_helper_invocation = inputs.device_limits.shader_demote_to_helper_invocation;
+    let fs_res =
+        match lookup_pretranslated_stage(inputs.fs_bytecode, ShaderStage::Fragment, &fs_cfg) {
+            Some(tr) => tr,
+            None => translate_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?,
+        };
+    if fs_res.stage != ShaderStage::Fragment {
+        return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
+    }
+    validate_spirv_structure(&fs_res.spirv).map_err(E::Shader)?;
+    validate_fs_clip_distance_inputs(
+        &fs_res.resources.input_attrs,
+        inputs.rasterizer_state.user_clip_enable,
+    )?;
+    let spirv_set = StageSpirvSet {
+        vs: &pre.vs.spirv,
+        tcs: pre.ctrl.as_ref().map(|r| r.spirv.as_slice()),
+        tes: pre.eval.as_ref().map(|r| r.spirv.as_slice()),
+        gs: pre.gs.as_ref().map(|r| r.spirv.as_slice()),
+        fs: &fs_res.spirv,
+    };
+    validate_graphics_subgroup_caps(&spirv_set, inputs.device_limits)?;
+    validate_vs_inputs_against_layout(&pre.vs.resources.input_attrs, inputs.vertex_layout)?;
+
+    let merged = merge_all_graphics_stage_bindings(
+        &pre.vs.resources,
+        pre.ctrl.as_ref().map(|r| &r.resources),
+        pre.eval.as_ref().map(|r| &r.resources),
+        pre.gs.as_ref().map(|r| &r.resources),
+        &fs_res.resources,
+        &inputs.rasterizer_state,
+        inputs.device_limits,
+    )?;
+    let uses_heap = [
+        Some(&pre.vs.resources),
+        pre.ctrl.as_ref().map(|r| &r.resources),
+        pre.eval.as_ref().map(|r| &r.resources),
+        pre.gs.as_ref().map(|r| &r.resources),
+        Some(&fs_res.resources),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|r| r.bindless_heap_bindings != 0);
+    let use_dynamic_ubos = !merged.cbuf.is_empty()
+        && merged.cbuf.len() <= MAX_DYNAMIC_UBOS
+        && u32::try_from(merged.cbuf.len()).unwrap_or(u32::MAX)
+            <= inputs
+                .device_limits
+                .max_descriptor_set_uniform_buffers_dynamic;
+    let (desc_set_layout, heap_set_layout) =
+        create_graphics_set_layouts(dev, &merged, use_dynamic_ubos, uses_heap)?;
+    let set_layouts: Vec<vk::DescriptorSetLayout> = [desc_set_layout, heap_set_layout]
+        .into_iter()
+        .filter(|l| *l != vk::DescriptorSetLayout::null())
+        .collect();
+    let reads_instance_id = pre
+        .vs
+        .resources
+        .sys_vals
+        .contains(&viberden_shader::SysVal::InstanceIndex);
+    let push_ranges = [vk::PushConstantRange {
+        stage_flags: vk::ShaderStageFlags::VERTEX,
+        offset: DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.offset,
+        size: DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.size,
+    }];
+    let mut pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    if reads_instance_id {
+        pl_info = pl_info.push_constant_ranges(&push_ranges);
+    }
+    // SAFETY: `dev` is live and `set_layouts` contains only valid layouts created on `dev`.
+    let pipeline_layout = match unsafe { dev.create_pipeline_layout(&pl_info, None) } {
+        Ok(pl) => pl,
+        Err(e) => {
+            for layout in set_layouts {
+                // SAFETY: Pipeline layout creation failed; `layout` is unreferenced.
+                unsafe { dev.destroy_descriptor_set_layout(layout, None) };
+            }
+            return Err(vk_err("vkCreatePipelineLayout", e));
+        }
+    };
+
+    let pipeline = create_modules_and_build_pipeline(
+        dev,
+        vk_pipeline_cache,
+        pipeline_layout,
+        desc_set_layout,
+        &spirv_set,
+        &vk_formats,
+        depth_vk_format,
+        inputs,
+    )?;
+
+    Ok(Maxwell3dVkPipeline {
+        pipeline,
+        pipeline_layout,
+        descriptor_set_layout: desc_set_layout,
+        heap_set_layout,
+        cbuf_bindings: merged.cbuf,
+        use_dynamic_ubos,
+        ssbo_bindings: merged.ssbo,
+        tex2d_bindings: merged.tex2d,
+        storage_image_bindings: merged.storage_img,
+        reads_instance_id,
+    })
+}
+
+fn destroy_layouts(
+    dev: &ash::Device,
+    pipeline_layout: vk::PipelineLayout,
+    desc_set_layout: vk::DescriptorSetLayout,
+) {
+    if pipeline_layout != vk::PipelineLayout::null() {
+        // SAFETY: No pipeline references `pipeline_layout`.
+        unsafe { dev.destroy_pipeline_layout(pipeline_layout, None) };
+    }
+    if desc_set_layout != vk::DescriptorSetLayout::null() {
+        // SAFETY: `pipeline_layout` is destroyed; `desc_set_layout` is unreferenced.
+        unsafe { dev.destroy_descriptor_set_layout(desc_set_layout, None) };
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper groups validated Vulkan graphics pipeline creation inputs"
+)]
+fn build_graphics_pipeline(
+    dev: &ash::Device,
+    vk_pipeline_cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    mods: (
+        vk::ShaderModule,
+        Option<vk::ShaderModule>,
+        Option<vk::ShaderModule>,
+        Option<vk::ShaderModule>,
+        vk::ShaderModule,
+    ),
+    color_vk_formats: &[vk::Format],
+    depth_vk_format: vk::Format,
+    topology: Maxwell3dTopology,
+    vertex_layout: &Maxwell3dVertexLayout,
+    depth_state: DepthState,
+    stencil_state: StencilState,
+    blend_states: &[BlendState],
+    rasterizer_state: &RasterizerState,
+    sample_count: Maxwell3dSampleCount,
+) -> Res<vk::Pipeline> {
+    let (vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod) = mods;
+    let mut stages = Vec::with_capacity(5);
+    stages.push(
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert_mod)
+            .name(c"main"),
+    );
+    if let Some(tc) = ctrl_mod {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::TESSELLATION_CONTROL)
+                .module(tc)
+                .name(c"main"),
+        );
+    }
+    if let Some(te) = eval_mod {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::TESSELLATION_EVALUATION)
+                .module(te)
+                .name(c"main"),
+        );
+    }
+    if let Some(gm) = geom_mod {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::GEOMETRY)
+                .module(gm)
+                .name(c"main"),
+        );
+    }
+    // VUID-VkGraphicsPipelineCreateInfo-pStages-06894: omit FRAGMENT stage when rasterizerDiscardEnable is true.
+    if !rasterizer_state.rasterizer_discard_enable {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_mod)
+                .name(c"main"),
+        );
+    }
+    let bindings: Vec<vk::VertexInputBindingDescription> = if vertex_layout.attributes.is_empty() {
+        Vec::new()
+    } else {
+        vertex_layout
+            .streams
+            .iter()
+            .map(|s| {
+                vk::VertexInputBindingDescription::default()
+                    .binding(s.binding)
+                    .stride(s.stride)
+                    .input_rate(s.input_rate.to_vk())
+            })
+            .collect()
+    };
+    let attrs: Vec<vk::VertexInputAttributeDescription> = vertex_layout
+        .attributes
+        .iter()
+        .map(|a| {
+            vk::VertexInputAttributeDescription::default()
+                .location(a.location)
+                .binding(a.binding)
+                .format(a.format.to_vk())
+                .offset(a.offset)
+        })
+        .collect();
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(topology.to_vk())
+        .primitive_restart_enable(
+            rasterizer_state.primitive_restart_mode == PrimitiveRestartMode::Enabled,
+        );
+    let vp = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(rasterizer_state.depth_clamp_enable)
+        .rasterizer_discard_enable(rasterizer_state.rasterizer_discard_enable)
+        .polygon_mode(effective_polygon_mode(topology, rasterizer_state.polygon_mode).to_vk())
+        .cull_mode(rasterizer_state.cull_mode.to_vk())
+        .front_face(rasterizer_state.front_face.to_vk())
+        .depth_bias_enable(rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(sample_count.to_vk());
+    let depth_state = depth_state.normalized_for_key();
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(depth_state.test_enable)
+        .depth_write_enable(depth_state.write_enable)
+        .depth_compare_op(depth_state.compare_op.to_vk())
+        .depth_bounds_test_enable(depth_state.bounds_test_enable)
+        .min_depth_bounds(f32::from_bits(depth_state.min_depth_bounds_bits))
+        .max_depth_bounds(f32::from_bits(depth_state.max_depth_bounds_bits))
+        .stencil_test_enable(stencil_state.enable)
+        .front(stencil_state.front.to_vk())
+        .back(stencil_state.back.to_vk());
+    let blend_atts: Vec<vk::PipelineColorBlendAttachmentState> = blend_states
+        .iter()
+        .map(|&b| canonical_blend_state(b).to_vk_attachment())
+        .collect();
+    let cb = vk::PipelineColorBlendStateCreateInfo::default()
+        .logic_op_enable(rasterizer_state.logic_op.is_some())
+        .logic_op(rasterizer_state.logic_op.unwrap_or_default().to_vk())
+        .attachments(&blend_atts);
+    let dyn_states = [
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::BLEND_CONSTANTS,
+        vk::DynamicState::DEPTH_BIAS,
+    ];
+    let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(color_vk_formats)
+        .depth_attachment_format(depth_vk_format)
+        .stencil_attachment_format(depth_vk_format);
+    let tess_state = vk::PipelineTessellationStateCreateInfo::default()
+        .patch_control_points(rasterizer_state.patch_control_points);
+    let mut gp = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp)
+        .rasterization_state(&rs)
+        .multisample_state(&ms)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&cb)
+        .dynamic_state(&ds)
+        .layout(layout)
+        .push_next(&mut rendering);
+    if eval_mod.is_some() {
+        gp = gp.tessellation_state(&tess_state);
+    }
+    // SAFETY: `dev` has `dynamicRendering` enabled, `vk_pipeline_cache` is internally synchronized
+    // per Vulkan 1.3 spec, and all referenced slices/structs live across `vkCreateGraphicsPipelines`.
+    let pipes = unsafe {
+        dev.create_graphics_pipelines(vk_pipeline_cache, std::slice::from_ref(&gp), None)
+    }
+    .map_err(|(_, e)| vk_err("vkCreateGraphicsPipelines", e))?;
+    pipes.first().copied().ok_or_else(|| {
+        vk_err(
+            "vkCreateGraphicsPipelines",
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+        )
+    })
+}
+
+pub(super) fn create_vk_pipeline_cache(
+    dev: &ash::Device,
+    initial_data: Option<&[u8]>,
+) -> Res<vk::PipelineCache> {
+    let mut info = vk::PipelineCacheCreateInfo::default();
+    if let Some(bytes) = initial_data
+        && !bytes.is_empty()
+    {
+        info = info.initial_data(bytes);
+    }
+    // SAFETY: `dev` is live and `initial_data` (if present) stays alive across `vkCreatePipelineCache`.
+    unsafe { dev.create_pipeline_cache(&info, None) }
+        .map_err(|e| vk_err("vkCreatePipelineCache", e))
+}
+
+impl Maxwell3dVkSession {
+    pub(super) fn cached_rt_format_supports_blend(
+        &mut self,
+        rt_format: MaxwellRtFormat,
+    ) -> Res<bool> {
+        let vk_format = map_rt_format_to_vk(rt_format);
+        if let Some(&supports_blend) = self.format_blend_cache.get(&vk_format) {
+            return Ok(supports_blend);
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let supports_blend = verify_color_target_format_supported(ctx, vk_format)?;
+        self.format_blend_cache.insert(vk_format, supports_blend);
+        Ok(supports_blend)
+    }
+
+    pub(super) fn cached_format_supports_storage(&mut self, vk_format: vk::Format) -> Res<bool> {
+        if let Some(&supports) = self.format_storage_cache.get(&vk_format) {
+            return Ok(supports);
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (h, _) = dev_handles(ctx)?;
+        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
+        let props = unsafe {
+            h.instance
+                .get_physical_device_format_properties(h.physical_device, vk_format)
+        };
+        let supports = props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+        self.format_storage_cache.insert(vk_format, supports);
+        Ok(supports)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pipeline lookup takes explicit attachment formats, shader stages, and rasterizer state"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds the pipeline key and handles the hit, pending and compile cases"
+    )]
+    pub(super) fn get_or_compile_pipeline_for_formats(
+        &mut self,
+        target_formats: &[(MaxwellRtFormat, bool)],
+        depth_format: MaxwellDepthFormat,
+        emulated_d24: bool,
+        vs_bytecode: &[u8],
+        vs_digest: Option<ShaderBytecodeDigest>,
+        tessellation: Option<Maxwell3dTessellationStages<'_>>,
+        gs_bytecode: Option<&[u8]>,
+        fs_bytecode: &[u8],
+        fs_digest: Option<ShaderBytecodeDigest>,
+        topology: Maxwell3dTopology,
+        vertex_layout: &Maxwell3dVertexLayout,
+        depth_state: DepthState,
+        stencil_state: StencilState,
+        blend_states: &[BlendState],
+        rasterizer_state: &RasterizerState,
+        xfb: Option<&Arc<XfbConfig>>,
+    ) -> Res<Arc<Maxwell3dVkPipeline>> {
+        let _ = self.context.as_ref().ok_or_else(finished_err)?;
+        if target_formats.is_empty() {
+            return Err(finished_err());
+        }
+        let max_att = usize::try_from(self.device_limits.max_color_attachments)
+            .unwrap_or(MAX_COLOR_ATTACHMENTS)
+            .min(MAX_COLOR_ATTACHMENTS);
+        if target_formats.len() > max_att {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_max_color_attachments_exceeded",
+            ));
+        }
+        if blend_states.len() != target_formats.len() {
+            return Err(E::RecorderStateViolation("mrt_blend_state_count_mismatch"));
+        }
+        let mut formats_arr = [MaxwellRtFormat::A8B8G8R8Unorm; MAX_COLOR_ATTACHMENTS];
+        let mut norm_blends_arr = [BlendState::default(); MAX_COLOR_ATTACHMENTS];
+        let fmt_len = target_formats.len();
+        for (idx, (&(rt_format, supports_blend), &blend)) in
+            target_formats.iter().zip(blend_states.iter()).enumerate()
+        {
+            validate_rt_blend_support(blend.enable, rt_format, supports_blend)?;
+            if let Some(slot) = formats_arr.get_mut(idx) {
+                *slot = rt_format;
+            }
+            if let Some(slot) = norm_blends_arr.get_mut(idx) {
+                *slot = blend.normalized_for_key();
+            }
+        }
+        let formats_only = formats_arr.get(..fmt_len).unwrap_or(&formats_arr);
+        let norm_blends = norm_blends_arr.get(..fmt_len).unwrap_or(&norm_blends_arr);
+
+        // Zero-alloc session-local pipeline lookup fast path for standard VS+FS draws with
+        // precomputed digests: avoids 7 per-draw Vec allocations, TranslateConfig builds,
+        // ShaderCacheKey hashing, and the shared pool mutex on hits.
+        let fast_lookup_meta = if tessellation.is_none()
+            && gs_bytecode.is_none()
+            && xfb.is_none()
+            && let (Some(vs_d), Some(fs_d)) = (vs_digest, fs_digest)
+            && vs_d.stage == ShaderStage::Vertex
+            && fs_d.stage == ShaderStage::Fragment
+        {
+            let cur_evicted = self.pool.pipelines_evicted();
+            if cur_evicted != self.local_pipe_evicted_seen {
+                self.local_pipeline_cache.clear();
+                self.last_local_pipeline = None;
+                self.local_pipe_count = 0;
+                self.local_pipe_evicted_seen = cur_evicted;
+            }
+            let norm_depth = depth_state.normalized_for_key();
+            let norm_stencil = stencil_state.normalized_for_key();
+            let norm_rast = RasterizerState {
+                polygon_mode: effective_polygon_mode(topology, rasterizer_state.polygon_mode),
+                alpha_test: canonical_alpha_test(rasterizer_state.alpha_test),
+                ..*rasterizer_state
+            };
+            if let Some(ref e) = self.last_local_pipeline
+                && e.vs_digest == vs_d
+                && e.fs_digest == fs_d
+                && usize::from(e.target_format_len) == fmt_len
+                && e.target_formats.get(..fmt_len) == Some(formats_only)
+                && e.depth_format == depth_format
+                && e.emulated_d24 == emulated_d24
+                && e.topology == topology
+                && e.depth_state == norm_depth
+                && e.stencil_state == norm_stencil
+                && usize::from(e.blend_state_len) == fmt_len
+                && e.blend_states.get(..fmt_len) == Some(norm_blends)
+                && e.rasterizer_state == norm_rast
+                && e.vertex_layout == *vertex_layout
+            {
+                self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
+                record_d24_early_z_unquantized_fallback(
+                    emulated_d24,
+                    depth_state,
+                    rasterizer_state,
+                    &mut self.d24_early_z_unquantized_fallback_count,
+                    &mut self.depth_fallback_logs,
+                );
+                return Ok(Arc::clone(&e.pipe));
+            }
+            let hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = crate::resident_surfaces::FxHasher::default();
+                vs_d.hash(&mut h);
+                fs_d.hash(&mut h);
+                formats_only.hash(&mut h);
+                depth_format.hash(&mut h);
+                emulated_d24.hash(&mut h);
+                topology.hash(&mut h);
+                vertex_layout.hash(&mut h);
+                norm_depth.hash(&mut h);
+                norm_stencil.hash(&mut h);
+                norm_blends.hash(&mut h);
+                norm_rast.hash(&mut h);
+                h.finish()
+            };
+            if let Some(bucket) = self.local_pipeline_cache.get(&hash)
+                && let Some(entry) = bucket.iter().find(|e| {
+                    e.vs_digest == vs_d
+                        && e.fs_digest == fs_d
+                        && usize::from(e.target_format_len) == fmt_len
+                        && e.target_formats.get(..fmt_len) == Some(formats_only)
+                        && e.depth_format == depth_format
+                        && e.emulated_d24 == emulated_d24
+                        && e.topology == topology
+                        && e.depth_state == norm_depth
+                        && e.stencil_state == norm_stencil
+                        && usize::from(e.blend_state_len) == fmt_len
+                        && e.blend_states.get(..fmt_len) == Some(norm_blends)
+                        && e.rasterizer_state == norm_rast
+                        && e.vertex_layout == *vertex_layout
+                })
+            {
+                let hit_entry = entry.clone();
+                let pipe_out = Arc::clone(&hit_entry.pipe);
+                self.last_local_pipeline = Some(hit_entry);
+                self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
+                record_d24_early_z_unquantized_fallback(
+                    emulated_d24,
+                    depth_state,
+                    rasterizer_state,
+                    &mut self.d24_early_z_unquantized_fallback_count,
+                    &mut self.depth_fallback_logs,
+                );
+                return Ok(pipe_out);
+            }
+            Some((hash, vs_d, fs_d, norm_depth, norm_stencil, norm_rast))
+        } else {
+            None
+        };
+
+        let pipe = self.pool.get_or_compile_with_digests(
+            vs_bytecode,
+            vs_digest,
+            tessellation.map(|t| t.tcs_bytecode),
+            tessellation.map(|t| t.tes_bytecode),
+            gs_bytecode,
+            fs_bytecode,
+            fs_digest,
+            formats_only,
+            depth_format,
+            topology,
+            vertex_layout,
+            depth_state,
+            stencil_state,
+            blend_states,
+            rasterizer_state,
+            xfb,
+        )?;
+        if let Some((hash, vs_d, fs_d, norm_depth, norm_stencil, norm_rast)) = fast_lookup_meta {
+            const MAX_LOCAL_PIPE_CACHE_ENTRIES: usize = 4096;
+            if self.local_pipe_count >= MAX_LOCAL_PIPE_CACHE_ENTRIES {
+                self.local_pipeline_cache.clear();
+                self.last_local_pipeline = None;
+                self.local_pipe_count = 0;
+            }
+            if let Ok(len_u8) = u8::try_from(fmt_len) {
+                let entry = LocalPipelineCacheEntry {
+                    vs_digest: vs_d,
+                    fs_digest: fs_d,
+                    target_formats: formats_arr,
+                    target_format_len: len_u8,
+                    depth_format,
+                    emulated_d24,
+                    topology,
+                    vertex_layout: vertex_layout.clone(),
+                    depth_state: norm_depth,
+                    stencil_state: norm_stencil,
+                    blend_states: norm_blends_arr,
+                    blend_state_len: len_u8,
+                    rasterizer_state: norm_rast,
+                    pipe: Arc::clone(&pipe),
+                };
+                self.last_local_pipeline = Some(entry.clone());
+                self.local_pipeline_cache
+                    .entry(hash)
+                    .or_default()
+                    .push(entry);
+                self.local_pipe_count = self.local_pipe_count.saturating_add(1);
+            }
+        }
+        record_d24_early_z_unquantized_fallback(
+            emulated_d24,
+            depth_state,
+            rasterizer_state,
+            &mut self.d24_early_z_unquantized_fallback_count,
+            &mut self.depth_fallback_logs,
+        );
+        Ok(pipe)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pipeline lookup takes all optional shader stages and rasterizer state"
+    )]
+    pub(super) fn get_or_compile_pipeline(
+        &mut self,
+        vs_bytecode: &[u8],
+        tessellation: Option<Maxwell3dTessellationStages<'_>>,
+        gs_bytecode: Option<&[u8]>,
+        fs_bytecode: &[u8],
+        topology: Maxwell3dTopology,
+        vertex_layout: &Maxwell3dVertexLayout,
+        depth_state: DepthState,
+        stencil_state: StencilState,
+        blend_states: &[BlendState],
+        rasterizer_state: &RasterizerState,
+    ) -> Res<Arc<Maxwell3dVkPipeline>> {
+        self.get_or_compile_pipeline_with_xfb(
+            vs_bytecode,
+            tessellation,
+            gs_bytecode,
+            fs_bytecode,
+            topology,
+            vertex_layout,
+            depth_state,
+            stencil_state,
+            blend_states,
+            rasterizer_state,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pipeline lookup takes all optional shader stages, rasterizer state, and optional XFB"
+    )]
+    pub(super) fn get_or_compile_pipeline_with_xfb(
+        &mut self,
+        vs_bytecode: &[u8],
+        tessellation: Option<Maxwell3dTessellationStages<'_>>,
+        gs_bytecode: Option<&[u8]>,
+        fs_bytecode: &[u8],
+        topology: Maxwell3dTopology,
+        vertex_layout: &Maxwell3dVertexLayout,
+        depth_state: DepthState,
+        stencil_state: StencilState,
+        blend_states: &[BlendState],
+        rasterizer_state: &RasterizerState,
+        xfb: Option<&Arc<XfbConfig>>,
+    ) -> Res<Arc<Maxwell3dVkPipeline>> {
+        if self.targets.is_empty() {
+            return Err(finished_err());
+        }
+        let target_formats: Vec<(MaxwellRtFormat, bool)> = self
+            .targets
+            .iter()
+            .map(|t| (t.rt_format, t.supports_blend))
+            .collect();
+        let (depth_format, emulated_d24) = {
+            let depth_ref = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (depth_ref.format, depth_ref.emulated_d24_via_d32)
+        };
+        self.get_or_compile_pipeline_for_formats(
+            &target_formats,
+            depth_format,
+            emulated_d24,
+            vs_bytecode,
+            None,
+            tessellation,
+            gs_bytecode,
+            fs_bytecode,
+            None,
+            topology,
+            vertex_layout,
+            depth_state,
+            stencil_state,
+            blend_states,
+            rasterizer_state,
+            xfb,
+        )
+    }
+}

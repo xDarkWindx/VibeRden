@@ -2066,7 +2066,7 @@ struct CliGpuMemoryBus<'a, 'h, 'g> {
     syncpoints: &'a mut SyncpointTable,
     published_syncpoints: Option<&'a PublishedSyncpoints>,
     gpu_time_ns: u64,
-    land_handle: Option<VkMaxwell3dLandHandle>,
+    land_handle: Option<&'a VkMaxwell3dLandHandle>,
     scratch: RefCell<CliBusScratch>,
 }
 
@@ -2242,7 +2242,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             }
         };
         if let (Some((phys_ranges, land_surfaces, land_ssbos)), Some(handle)) =
-            (to_land, self.land_handle.clone())
+            (to_land, self.land_handle)
         {
             if self.guards.is_empty() {
                 if land_surfaces {
@@ -2267,7 +2267,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             } else {
                 land_phys_ranges_with_guards(
                     self.guards,
-                    &handle,
+                    handle,
                     &phys_ranges,
                     land_surfaces,
                     land_ssbos,
@@ -4931,7 +4931,7 @@ impl CliMaxwellGpuBackend {
                 syncpoints,
                 published_syncpoints: self.published_syncpoints.as_deref(),
                 gpu_time_ns,
-                land_handle: self.land_handle.clone(),
+                land_handle: self.land_handle.as_ref(),
                 scratch: RefCell::new(std::mem::take(&mut self.bus_scratch)),
             },
             recorder: self.trace_recorder.as_ref(),
@@ -6069,13 +6069,26 @@ impl AsyncGpuPipelineBackend {
                 let mut current_stats = SubmitStats::default();
                 let mut current_error: Option<(GpuExecError, &'static str)> = None;
                 let mut current_back_ns = 0_u64;
+                let mut current_submit_start: Option<Instant> = None;
                 let mut current_sink3d_ns = 0_u64;
                 let mut current_compute_ns = 0_u64;
                 let mut current_blit2d_ns = 0_u64;
                 let mut pending_resume_outcomes: Vec<(i32, SyncpointTable, Result<usize, NvResult>)> =
                     Vec::new();
 
-                while let Ok(msg) = back_rx.recv() {
+                let recv_back_msg = || -> Option<BackStageMsg> {
+                    const BACK_RECV_SPIN_ITERS: usize = 512;
+                    for _ in 0..BACK_RECV_SPIN_ITERS {
+                        match back_rx.try_recv() {
+                            Ok(msg) => return Some(msg),
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                        }
+                    }
+                    back_rx.recv().ok()
+                };
+
+                while let Some(msg) = recv_back_msg() {
                     match msg {
                         BackStageMsg::EnsureChannel {
                             channel_fd,
@@ -6105,7 +6118,11 @@ impl AsyncGpuPipelineBackend {
                             }
                             if current_error.is_none() {
                                 if let Some(back_exec) = back_executors.get_mut(&channel_fd) {
-                                    let t_batch = Instant::now();
+                                    let t_batch = inner.perf_timing_enabled.then(Instant::now);
+                                    if !inner.perf_timing_enabled && current_submit_start.is_none()
+                                    {
+                                        current_submit_start = Some(Instant::now());
+                                    }
                                     let mut temp_guards = Vec::new();
                                     let guards_ok = if use_persistent {
                                         true
@@ -6133,7 +6150,7 @@ impl AsyncGpuPipelineBackend {
                                                 .published_syncpoints
                                                 .as_deref(),
                                             gpu_time_ns,
-                                            land_handle: inner.land_handle.clone(),
+                                            land_handle: inner.land_handle.as_ref(),
                                             scratch: RefCell::new(std::mem::take(
                                                 &mut inner.bus_scratch,
                                             )),
@@ -6180,24 +6197,6 @@ impl AsyncGpuPipelineBackend {
                                                         Some((err, back_exec.last_op_tag()));
                                                     break;
                                                 }
-                                                while let Some(s) =
-                                                    back_exec.take_recycled_draw_state()
-                                                {
-                                                    let _ = ret_tx
-                                                        .try_send(BackReturnItem::DrawState(s));
-                                                }
-                                                while let Some(d) =
-                                                    back_exec.take_recycled_draw_delta()
-                                                {
-                                                    let _ = ret_tx
-                                                        .try_send(BackReturnItem::DrawDelta(d));
-                                                }
-                                                while let Some(c) =
-                                                    back_exec.take_recycled_cbuf_batch()
-                                                {
-                                                    let _ = ret_tx
-                                                        .try_send(BackReturnItem::CbufBatch(c));
-                                                }
                                             }
                                             while let Some(s) = back_exec.take_recycled_draw_state()
                                             {
@@ -6221,10 +6220,13 @@ impl AsyncGpuPipelineBackend {
                                             )
                                         };
                                         inner.bus_scratch = bus.scratch.into_inner();
-                                        let batch_ns =
-                                            u64::try_from(t_batch.elapsed().as_nanos())
-                                                .unwrap_or(u64::MAX);
-                                        current_back_ns = current_back_ns.saturating_add(batch_ns);
+                                        if let Some(t0) = t_batch {
+                                            let batch_ns =
+                                                u64::try_from(t0.elapsed().as_nanos())
+                                                    .unwrap_or(u64::MAX);
+                                            current_back_ns =
+                                                current_back_ns.saturating_add(batch_ns);
+                                        }
                                         current_sink3d_ns =
                                             current_sink3d_ns.saturating_add(sink3d_ns);
                                         current_compute_ns =
@@ -6317,7 +6319,15 @@ impl AsyncGpuPipelineBackend {
                             let mut stats = end.front_stats;
                             stats.merge_from(&std::mem::take(&mut current_stats));
                             let back_err = current_error.take();
-                            let back_ns = std::mem::take(&mut current_back_ns);
+                            let submit_wall_ns = current_submit_start.take().map_or(0, |t0| {
+                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                            });
+                            let back_ns = if inner.perf_timing_enabled {
+                                std::mem::take(&mut current_back_ns)
+                            } else {
+                                current_back_ns = 0;
+                                submit_wall_ns
+                            };
                             let sink3d_ns = std::mem::take(&mut current_sink3d_ns);
                             let compute_ns = std::mem::take(&mut current_compute_ns);
                             let blit2d_ns = std::mem::take(&mut current_blit2d_ns);
@@ -6424,7 +6434,15 @@ impl AsyncGpuPipelineBackend {
                             let mut stats = end.front_stats;
                             stats.merge_from(&std::mem::take(&mut current_stats));
                             let back_err = current_error.take();
-                            let back_ns = std::mem::take(&mut current_back_ns);
+                            let submit_wall_ns = current_submit_start.take().map_or(0, |t0| {
+                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                            });
+                            let back_ns = if inner.perf_timing_enabled {
+                                std::mem::take(&mut current_back_ns)
+                            } else {
+                                current_back_ns = 0;
+                                submit_wall_ns
+                            };
                             let sink3d_ns = std::mem::take(&mut current_sink3d_ns);
                             let compute_ns = std::mem::take(&mut current_compute_ns);
                             let blit2d_ns = std::mem::take(&mut current_blit2d_ns);

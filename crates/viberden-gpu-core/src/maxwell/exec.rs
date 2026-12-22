@@ -2749,20 +2749,20 @@ impl MaxwellBackExecutor {
     }
 
     fn recycle_draw_state_box(&mut self, state: Box<Maxwell3dDrawState>) {
-        if self.free_draw_states.len() < 8 {
+        if self.free_draw_states.len() < 64 {
             self.free_draw_states.push(state);
         }
     }
 
     fn recycle_draw_delta_box(&mut self, mut delta: Box<BackDrawDelta>) {
-        if self.free_draw_deltas.len() < 8 {
+        if self.free_draw_deltas.len() < 64 {
             delta.clear_for_recycle();
             self.free_draw_deltas.push(delta);
         }
     }
 
     fn recycle_cbuf_batch_box(&mut self, mut batch: Box<InlineCbufBatch>) {
-        if self.free_cbuf_batches.len() < 16 {
+        if self.free_cbuf_batches.len() < 64 {
             batch.clear();
             self.free_cbuf_batches.push(batch);
         }

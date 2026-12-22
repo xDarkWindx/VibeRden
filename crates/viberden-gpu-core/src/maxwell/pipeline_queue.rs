@@ -129,8 +129,18 @@ impl BackStageProgress {
     /// Blocks until `consumed_seq >= target_seq`, returning `Err` immediately if `GPUBack`
     /// disconnects before reaching `target_seq`.
     pub fn wait_for(&self, target_seq: u64) -> Result<(), GpuExecError> {
+        const WAIT_SPIN_ITERS: usize = 512;
         if target_seq == 0 || self.consumed_seq.load(Ordering::Acquire) >= target_seq {
             return Ok(());
+        }
+        for _ in 0..WAIT_SPIN_ITERS {
+            std::hint::spin_loop();
+            if self.consumed_seq.load(Ordering::Acquire) >= target_seq {
+                return Ok(());
+            }
+            if self.disconnected.load(Ordering::Acquire) {
+                return Err(GpuExecError::InvalidSurface("gpu_back_stage_disconnected"));
+            }
         }
         if self.disconnected.load(Ordering::Acquire) {
             return Err(GpuExecError::InvalidSurface("gpu_back_stage_disconnected"));
@@ -397,11 +407,11 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         self.pending_ops.push(op);
         self.diag.ops_enqueued = self.diag.ops_enqueued.saturating_add(1);
         // Adaptive primer batch: when `GPUBack` has already drained everything published so far,
-        // flush a small primer batch (up to 8 ops) so `GPUBack` wakes immediately instead of
+        // flush a tiny primer batch (up to 4 ops) so `GPUBack` wakes immediately instead of
         // idling while `GPUFront` fills a full 64-op batch. Once `GPUBack` is busy, coalesce up
         // to `batch_limit` for minimal channel overhead.
         let effective_limit = if self.bridge.back_consumed_seq() >= self.last_flushed_seq {
-            (self.batch_limit / 8).clamp(1, 8)
+            (self.batch_limit / 16).clamp(1, 4)
         } else {
             self.batch_limit
         };
@@ -2246,14 +2256,14 @@ mod tests {
         let mut seq = 0_u64;
         {
             let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
-            // Push 72 ops while `consumed` stays 0:
-            // - First 8 ops trigger primer flush (`consumed (0) >= last_flushed_seq (0)`) -> batch len 8.
-            // - Next 64 ops see Back busy (`consumed (0) < last_flushed_seq (8)`) -> batch len 64.
-            for _ in 0..72 {
+            // Push 68 ops while `consumed` stays 0:
+            // - First 4 ops trigger primer flush (`consumed (0) >= last_flushed_seq (0)`) -> batch len 4.
+            // - Next 64 ops see Back busy (`consumed (0) < last_flushed_seq (4)`) -> batch len 64.
+            for _ in 0..68 {
                 let _ = sink.push_op(BackOp::SyncpointIncrement { id: 1 }).unwrap();
             }
             let _ = sink.finish().unwrap();
         }
-        assert_eq!(bridge.batch_sizes, vec![8, 64]);
+        assert_eq!(bridge.batch_sizes, vec![4, 64]);
     }
 }

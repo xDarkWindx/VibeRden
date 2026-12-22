@@ -17,6 +17,10 @@ pub(crate) trait RunValue: Clone + Eq {
 /// One maximal piece of a queried range: `(start, len, value)`, `None` for a hole.
 pub(crate) type RunPiece<V> = (u64, u64, Option<V>);
 
+/// Value a page held before it changed, `None` for a hole.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Replaced<V>(pub(crate) Option<V>);
+
 /// Disjoint, coalesced runs `start -> (len, value of page start)`.
 #[derive(Debug, Clone)]
 pub(crate) struct RunMap<V> {
@@ -101,8 +105,8 @@ impl<V: RunValue> RunMap<V> {
     }
 
     /// Zero-allocation single-page update. Returns `None` when page `key` already held `value`
-    /// (no-op), or `Some(previous_value)` when changed.
-    pub(crate) fn set_single(&mut self, key: u64, value: Option<V>) -> Option<Option<V>> {
+    /// (no-op), or the previous value when changed.
+    pub(crate) fn set_single(&mut self, key: u64, value: Option<V>) -> Option<Replaced<V>> {
         let end = key.saturating_add(1);
         if end == key {
             return None;
@@ -137,7 +141,7 @@ impl<V: RunValue> RunMap<V> {
         }
         self.coalesce_into_previous(end);
         self.coalesce_into_previous(key);
-        Some(prev)
+        Some(Replaced(prev))
     }
 
     /// Maximal pieces covering `[start, start + len)`, holes included, in ascending order.

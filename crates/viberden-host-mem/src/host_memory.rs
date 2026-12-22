@@ -721,6 +721,10 @@ fn apply_shared_fastmem_backing_updates(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single pass that groups the page changes into runs and applies them"
+)]
 fn sync_shared_fastmem_for_physical_pages(
     binding: &FastmemBinding,
     device_memory: &DeviceMemory,
@@ -815,17 +819,17 @@ fn sync_shared_fastmem_for_physical_pages(
     // Coalesce contiguous `(vpage, eff, contiguous_pa)` runs so bulk arm/disarm (e.g. 16 MiB SSBO)
     // updates `HostPageProtectionTable` in O(runs) instead of 4096 single-page BTreeMap mutations.
     let mut va_runs: Vec<(u64, u64, VmProtect, u64)> = Vec::new();
-    let mut cached_va_run: Option<(u64, u64, VaTarget)> = None;
+    let mut last_target_run: Option<(u64, u64, VaTarget)> = None;
     for vpage in updated_vas {
         let vp = vpage.get();
-        let target_opt = if let Some((rs, re, rv)) = cached_va_run
+        let target_opt = if let Some((rs, re, rv)) = last_target_run
             && vp >= rs
             && vp < re
         {
             Some(rv.advance(vp.saturating_sub(rs)))
         } else if let Some((rs, rl, rv)) = mirror.va_mappings.get_run(vp) {
             let rv_copy = *rv;
-            cached_va_run = Some((rs, rs.saturating_add(rl), rv_copy));
+            last_target_run = Some((rs, rs.saturating_add(rl), rv_copy));
             Some(rv_copy.advance(vp.saturating_sub(rs)))
         } else {
             None
@@ -2551,6 +2555,10 @@ impl<T, L> HostMemory<T, L> {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single ordered landing with its rollback"
+    )]
     fn commit_ssbo_producer_landing_bytes_inner(
         &self,
         image_handle: ImageHandle,
@@ -2850,7 +2858,7 @@ impl<T, L> HostMemory<T, L> {
     pub fn try_write_physical_gpu_inline_batch<F: FnMut() -> bool>(
         &self,
         writes: &[(GuestPAddr, &[u8])],
-        writer: WriterId,
+        origin: WriterId,
         skip_if_equal: bool,
         mut verify_mapping: F,
     ) -> Result<bool, HostMemoryError> {
@@ -2862,7 +2870,7 @@ impl<T, L> HostMemory<T, L> {
             return self.try_write_physical_gpu_inline(
                 paddr,
                 src,
-                writer,
+                origin,
                 skip_if_equal,
                 verify_mapping,
             );
@@ -2935,7 +2943,7 @@ impl<T, L> HostMemory<T, L> {
         }
         let discard_log = self.write_log_discard.load(Ordering::Relaxed);
         if !discard_log {
-            let Ok(queued) = state.write_log.queue_len(writer) else {
+            let Ok(queued) = state.write_log.queue_len(origin) else {
                 return Ok(false);
             };
             if state.write_log_capacity_per_writer.saturating_sub(queued) < dirty_count {
@@ -2949,7 +2957,7 @@ impl<T, L> HostMemory<T, L> {
             }
         }
 
-        let write_kind = emulator_write_kind_for_writer(writer);
+        let write_kind = emulator_write_kind_for_writer(origin);
         let frame_id = state.current_frame_id;
         for &(paddr, len, _, _, idx) in dirty_slice {
             let Some(&(_, src)) = writes.get(idx) else {
@@ -2992,7 +3000,7 @@ impl<T, L> HostMemory<T, L> {
             if !discard_log {
                 let _ = state
                     .write_log
-                    .push(writer, paddr, len, latest_content_epoch);
+                    .push(origin, paddr, len, latest_content_epoch);
             }
         }
         self.sync_armed_invalidation_epoch(&state.ledger);
@@ -3718,7 +3726,9 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                             .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
                         match snap.protection_state {
                             PageProtectionState::Producer => {
-                                if let Some(slice) = seg_bytes.get(seg_off..seg_off + chunk_len) {
+                                if let Some(slice) =
+                                    seg_bytes.get(seg_off..seg_off.saturating_add(chunk_len))
+                                {
                                     producer_slices.push((GuestPAddr::new(cur_pa), slice));
                                 }
                             }

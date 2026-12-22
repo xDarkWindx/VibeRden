@@ -445,7 +445,14 @@ impl DeviceMemory {
         // `start + 4` bytes; `start` is 4-byte aligned, so `base.add(start)` is valid, non-null,
         // 4-byte aligned, and within bounds. `DeviceMemory` never creates `&mut` references over
         // its backing, and concurrent fastmem/host accesses operate atomically on the same RAM.
-        let atomic = unsafe { AtomicU32::from_ptr(base.add(start).cast::<u32>().cast_mut()) };
+        let cell_ptr = unsafe { base.add(start) };
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the caller validates the alignment of the physical address, and the backing is page aligned"
+        )]
+        let typed = cell_ptr.cast::<u32>().cast_mut();
+        // SAFETY: as above, `typed` is valid, aligned and never aliased by a `&mut` reference.
+        let atomic = unsafe { AtomicU32::from_ptr(typed) };
         Ok(u32::from_le(atomic.load(Ordering::SeqCst)))
     }
 
@@ -463,7 +470,14 @@ impl DeviceMemory {
         // `start + 8` bytes; `start` is 8-byte aligned, so `base.add(start)` is valid, non-null,
         // 8-byte aligned, and within bounds. `DeviceMemory` never creates `&mut` references over
         // its backing, and concurrent fastmem/host accesses operate atomically on the same RAM.
-        let atomic = unsafe { AtomicU64::from_ptr(base.add(start).cast::<u64>().cast_mut()) };
+        let cell_ptr = unsafe { base.add(start) };
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the caller validates the alignment of the physical address, and the backing is page aligned"
+        )]
+        let typed = cell_ptr.cast::<u64>().cast_mut();
+        // SAFETY: as above, `typed` is valid, aligned and never aliased by a `&mut` reference.
+        let atomic = unsafe { AtomicU64::from_ptr(typed) };
         Ok(u64::from_le(atomic.load(Ordering::SeqCst)))
     }
 
@@ -488,7 +502,14 @@ impl DeviceMemory {
         // 4-byte aligned, and within bounds. `DeviceMemory` never creates `&mut` references over
         // its backing, so a hardware `AtomicU32::compare_exchange` (`lock cmpxchg`) synchronizes
         // coherently with concurrent fastmem guest CPU cores.
-        let atomic = unsafe { AtomicU32::from_ptr(base.add(start).cast::<u32>().cast_mut()) };
+        let cell_ptr = unsafe { base.add(start) };
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the caller validates the alignment of the physical address, and the backing is page aligned"
+        )]
+        let typed = cell_ptr.cast::<u32>().cast_mut();
+        // SAFETY: as above, `typed` is valid, aligned and never aliased by a `&mut` reference.
+        let atomic = unsafe { AtomicU32::from_ptr(typed) };
         match atomic.compare_exchange(
             expected.to_le(),
             desired.to_le(),
@@ -517,7 +538,7 @@ impl DeviceMemory {
         let len_usize = desired.len();
         if expected.len() != len_usize
             || !matches!(len_usize, 1 | 2 | 4 | 8 | 16)
-            || (paddr.get() & (u64::try_from(len_usize).unwrap_or(1) - 1)) != 0
+            || (paddr.get() & u64::try_from(len_usize).unwrap_or(1).saturating_sub(1)) != 0
         {
             return Err(HostMemoryError::PhysicalRangeOverflow {
                 paddr,
@@ -549,9 +570,14 @@ impl DeviceMemory {
                 else {
                     return Ok(false);
                 };
+                #[expect(
+                    clippy::cast_ptr_alignment,
+                    reason = "the address was checked against the access size above, and the backing is page aligned"
+                )]
+                let typed = cell_ptr.cast::<u16>().cast_mut();
                 // SAFETY: `cell_ptr` is 2-byte aligned and valid for 2 bytes; `DeviceMemory`
                 // never creates `&mut` references over its backing.
-                let atomic = unsafe { AtomicU16::from_ptr(cell_ptr.cast::<u16>().cast_mut()) };
+                let atomic = unsafe { AtomicU16::from_ptr(typed) };
                 atomic
                     .compare_exchange(
                         u16::from_ne_bytes(exp_b),
@@ -567,9 +593,14 @@ impl DeviceMemory {
                 else {
                     return Ok(false);
                 };
+                #[expect(
+                    clippy::cast_ptr_alignment,
+                    reason = "the address was checked against the access size above, and the backing is page aligned"
+                )]
+                let typed = cell_ptr.cast::<u32>().cast_mut();
                 // SAFETY: `cell_ptr` is 4-byte aligned and valid for 4 bytes; `DeviceMemory`
                 // never creates `&mut` references over its backing.
-                let atomic = unsafe { AtomicU32::from_ptr(cell_ptr.cast::<u32>().cast_mut()) };
+                let atomic = unsafe { AtomicU32::from_ptr(typed) };
                 atomic
                     .compare_exchange(
                         u32::from_ne_bytes(exp_b),
@@ -585,9 +616,14 @@ impl DeviceMemory {
                 else {
                     return Ok(false);
                 };
+                #[expect(
+                    clippy::cast_ptr_alignment,
+                    reason = "the address was checked against the access size above, and the backing is page aligned"
+                )]
+                let typed = cell_ptr.cast::<u64>().cast_mut();
                 // SAFETY: `cell_ptr` is 8-byte aligned and valid for 8 bytes; `DeviceMemory`
                 // never creates `&mut` references over its backing.
-                let atomic = unsafe { AtomicU64::from_ptr(cell_ptr.cast::<u64>().cast_mut()) };
+                let atomic = unsafe { AtomicU64::from_ptr(typed) };
                 atomic
                     .compare_exchange(
                         u64::from_ne_bytes(exp_b),
@@ -608,11 +644,16 @@ impl DeviceMemory {
                 {
                     let exp_val = u128::from_ne_bytes(exp_b);
                     let des_val = u128::from_ne_bytes(des_b);
-                    // SAFETY: `cell_ptr` is 16-byte aligned and valid for 16 bytes inside
+                    #[expect(
+                        clippy::cast_ptr_alignment,
+                        reason = "the address was checked against the access size above, and the backing is page aligned"
+                    )]
+                    let typed = cell_ptr.cast::<u128>().cast_mut();
+                    // SAFETY: `typed` is 16-byte aligned and valid for 16 bytes inside
                     // `DeviceMemory`, and `cmpxchg16b` is enabled by target_feature.
                     let prev = unsafe {
                         std::arch::x86_64::cmpxchg16b(
-                            cell_ptr.cast::<u128>().cast_mut(),
+                            typed,
                             exp_val,
                             des_val,
                             Ordering::SeqCst,

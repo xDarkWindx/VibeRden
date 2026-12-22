@@ -28,7 +28,7 @@ use crate::os_vm::{
     release_virtual_range, reserve_virtual_range, to_usize, uncommit_virtual_range,
     validate_address_space_bits, validate_aligned_range, validate_byte_range,
 };
-use crate::run_map::{RunMap, RunValue};
+use crate::run_map::{Replaced, RunMap, RunValue};
 
 static ARENA_RELEASE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static LIVE_ARENA_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -1395,7 +1395,7 @@ impl HostPageProtectionTable {
         protect: Option<VmProtect>,
     ) -> Option<HostPageTransition> {
         if self.subpages_per_host_page() == 1 {
-            let old_opt = self.subpages.set_single(guest_page.get(), protect)?;
+            let Replaced(old_opt) = self.subpages.set_single(guest_page.get(), protect)?;
             let old_protect = old_opt.unwrap_or(VmProtect::NoAccess);
             let new_protect = protect.unwrap_or(VmProtect::NoAccess);
             return (old_protect != new_protect).then_some(HostPageTransition {

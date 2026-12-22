@@ -320,6 +320,213 @@ impl Drop for HighResTimerGuard {
     }
 }
 
+/// Discovered host physical-core topology intersected with the current process affinity mask.
+///
+/// Each entry in [`Self::primary_core_masks`] is a single-bit logical-CPU mask for the primary
+/// thread of one distinct physical core (avoiding SMT sibling contention). When multiple L3 cache
+/// domains exist (e.g. dual-CCD Ryzen), cores in the largest L3 domain are placed at the end of
+/// [`Self::primary_core_masks`] so GPU pipeline stages assigned from the tail share L3 cache.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhysicalCoreTopology {
+    /// One single-bit logical CPU mask per usable physical core, ordered with the largest L3
+    /// domain at the end.
+    pub primary_core_masks: Vec<usize>,
+    /// Bitwise OR of all entries in [`Self::primary_core_masks`].
+    pub all_primary_mask: usize,
+}
+
+/// Pure selection logic extracting one primary logical CPU per physical core inside `process_mask`,
+/// grouping the largest L3 cache domain at the tail so GPU stages co-locate inside one L3 CCD.
+#[must_use]
+pub fn select_physical_core_masks(
+    core_masks: &[usize],
+    l3_masks: &[usize],
+    process_mask: usize,
+) -> PhysicalCoreTopology {
+    if process_mask == 0 {
+        return PhysicalCoreTopology::default();
+    }
+    let mut primaries: Vec<usize> = Vec::new();
+    for &mask in core_masks {
+        let usable = mask & process_mask;
+        if usable == 0 {
+            continue;
+        }
+        let lowest = usable.isolate_lowest_one();
+        if !primaries.contains(&lowest) {
+            primaries.push(lowest);
+        }
+    }
+    primaries.sort_unstable();
+
+    if l3_masks.len() >= 2 && primaries.len() >= 2 {
+        let mut best_l3 = 0_usize;
+        let mut best_count = 0_usize;
+        for &l3 in l3_masks {
+            let cnt = primaries.iter().filter(|&&bit| (bit & l3) != 0).count();
+            if cnt > best_count {
+                best_count = cnt;
+                best_l3 = l3;
+            }
+        }
+        if best_l3 != 0 && best_count < primaries.len() {
+            let mut others = Vec::with_capacity(primaries.len());
+            let mut preferred = Vec::with_capacity(best_count);
+            for bit in primaries {
+                if (bit & best_l3) != 0 {
+                    preferred.push(bit);
+                } else {
+                    others.push(bit);
+                }
+            }
+            others.extend(preferred);
+            primaries = others;
+        }
+    }
+
+    let mut all_primary_mask = 0_usize;
+    for &bit in &primaries {
+        all_primary_mask |= bit;
+    }
+    PhysicalCoreTopology {
+        primary_core_masks: primaries,
+        all_primary_mask,
+    }
+}
+
+/// Probes usable physical cores in the current process affinity mask (Group 0 on Windows).
+/// Returns an empty topology on non-Windows targets or if the OS query fails.
+#[must_use]
+pub fn probe_physical_core_topology() -> PhysicalCoreTopology {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::mem::{MaybeUninit, size_of};
+        use std::ptr;
+
+        const RELATION_PROCESSOR_CORE: u32 = 0;
+        const RELATION_CACHE: u32 = 2;
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SystemLogicalProcessorInformation {
+            processor_mask: usize,
+            relationship: u32,
+            _pad: u32,
+            payload: [u8; 16],
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetProcessAffinityMask(
+                h_process: *mut c_void,
+                lp_process_affinity_mask: *mut usize,
+                lp_system_affinity_mask: *mut usize,
+            ) -> i32;
+            fn GetLogicalProcessorInformation(
+                buffer: *mut SystemLogicalProcessorInformation,
+                returned_length: *mut u32,
+            ) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        let mut proc_mask: usize = 0;
+        let mut sys_mask: usize = 0;
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the calling process.
+        let current_proc = unsafe { GetCurrentProcess() };
+        // SAFETY: `current_proc` is the process pseudo-handle and `proc_mask`/`sys_mask` are valid
+        // aligned out-pointers.
+        let aff_ok =
+            unsafe { GetProcessAffinityMask(current_proc, &raw mut proc_mask, &raw mut sys_mask) };
+        if aff_ok == 0 || proc_mask == 0 {
+            return PhysicalCoreTopology::default();
+        }
+
+        let mut byte_len: u32 = 0;
+        // SAFETY: Passing null buffer with `byte_len = 0` queries the required buffer size.
+        let rc0 = unsafe { GetLogicalProcessorInformation(ptr::null_mut(), &raw mut byte_len) };
+        if rc0 != 0 {
+            return PhysicalCoreTopology::default();
+        }
+        // SAFETY: `GetLastError` reads thread-local Win32 error state with no pointer arguments.
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || byte_len == 0 {
+            return PhysicalCoreTopology::default();
+        }
+        let elem_size = size_of::<SystemLogicalProcessorInformation>();
+        let count = usize::try_from(byte_len)
+            .unwrap_or(0)
+            .checked_div(elem_size)
+            .unwrap_or(0);
+        if count == 0 || count > 4096 {
+            return PhysicalCoreTopology::default();
+        }
+        let mut buf: Vec<MaybeUninit<SystemLogicalProcessorInformation>> =
+            vec![MaybeUninit::uninit(); count];
+        let mut actual_len = u32::try_from(count.saturating_mul(elem_size)).unwrap_or(0);
+        // SAFETY: `buf` has capacity for `count` `SystemLogicalProcessorInformation` structs
+        // matching `actual_len` bytes.
+        let rc1 = unsafe {
+            GetLogicalProcessorInformation(buf.as_mut_ptr().cast(), &raw mut actual_len)
+        };
+        if rc1 == 0 {
+            return PhysicalCoreTopology::default();
+        }
+        let written = usize::try_from(actual_len)
+            .unwrap_or(0)
+            .checked_div(elem_size)
+            .unwrap_or(0)
+            .min(buf.len());
+        let mut core_masks = Vec::new();
+        let mut l3_masks = Vec::new();
+        for slot in buf.iter().take(written) {
+            // SAFETY: First `written` entries were initialized by `GetLogicalProcessorInformation`.
+            let info = unsafe { slot.assume_init() };
+            if info.relationship == RELATION_PROCESSOR_CORE {
+                core_masks.push(info.processor_mask);
+            } else if info.relationship == RELATION_CACHE && info.payload[0] == 3 {
+                l3_masks.push(info.processor_mask);
+            }
+        }
+        select_physical_core_masks(&core_masks, &l3_masks, proc_mask)
+    }
+    #[cfg(not(windows))]
+    {
+        PhysicalCoreTopology::default()
+    }
+}
+
+/// Pins the calling thread to `mask` (intersected with the process affinity mask by Windows).
+/// Returns `true` if the OS accepted the affinity mask, `false` otherwise or on non-Windows.
+#[must_use]
+pub fn pin_current_thread_to_mask(mask: usize) -> bool {
+    if mask == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadAffinityMask(h_thread: *mut c_void, dw_thread_affinity_mask: usize)
+            -> usize;
+        }
+        // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for the calling thread.
+        let current_thread = unsafe { GetCurrentThread() };
+        // SAFETY: `current_thread` is the calling thread pseudo-handle; `SetThreadAffinityMask`
+        // fails cleanly (returning 0) if `mask` is not a subset of the process affinity mask.
+        unsafe { SetThreadAffinityMask(current_thread, mask) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mask;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,6 +631,34 @@ mod tests {
                 "unexpected Windows cpu_name: {:?}",
                 info.cpu_name
             );
+            let topo = probe_physical_core_topology();
+            assert!(
+                !topo.primary_core_masks.is_empty(),
+                "Windows physical core probe must find >= 1 core"
+            );
+            assert_ne!(topo.all_primary_mask, 0);
         }
+    }
+
+    #[test]
+    fn select_physical_core_masks_avoids_smt_and_groups_largest_l3_at_tail() {
+        let smt_8c = [0x0003, 0x000C, 0x0030, 0x00C0, 0x0300, 0x0C00, 0x3000, 0xC000];
+        let topo = select_physical_core_masks(&smt_8c, &[0xFFFF], 0xFFFF);
+        assert_eq!(
+            topo.primary_core_masks,
+            vec![0x0001, 0x0004, 0x0010, 0x0040, 0x0100, 0x0400, 0x1000, 0x4000]
+        );
+        assert_eq!(topo.all_primary_mask, 0x5555);
+
+        let restricted = select_physical_core_masks(&smt_8c, &[0xFFFF], 0x00AA);
+        assert_eq!(restricted.primary_core_masks, vec![0x0002, 0x0008, 0x0020, 0x0080]);
+        assert_eq!(restricted.all_primary_mask, 0x00AA);
+
+        let dual_ccd = [0x0003, 0x000C, 0x0030, 0x00C0, 0x0300, 0x0C00];
+        let grouped = select_physical_core_masks(&dual_ccd, &[0x00FF, 0x0F00], 0x0FFF);
+        assert_eq!(
+            grouped.primary_core_masks,
+            vec![0x0100, 0x0400, 0x0001, 0x0004, 0x0010, 0x0040]
+        );
     }
 }

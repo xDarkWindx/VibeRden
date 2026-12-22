@@ -96,7 +96,8 @@ use viberden_host_mem::{DeviceMemory, FastmemArena};
 use viberden_host_mem::{
     GuestAddressTranslator, GuestMappedSegment, GuestPagePerms, HostCpuMemoryAdapter, HostMemory,
     HostMemoryAccessGuard, HostMemoryConfig, HostMemoryError, LandOutcome, LandRequest,
-    PendingIcacheOp, ProducerLander, VaBackingUpdate, probe_host_page_size,
+    PendingIcacheOp, PhysicalCoreTopology, ProducerLander, VaBackingUpdate,
+    pin_current_thread_to_mask, probe_host_page_size, probe_physical_core_topology,
 };
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
@@ -1316,11 +1317,51 @@ impl GuestRunnerEnv for HostRunnerEnv<'_> {
 /// Per-core execution environment for `cpu_threading=multicore`: owns one
 /// `WriterId::CpuCore(core_id)` SPSC memory view and reads live monotonic `CNTPCT_EL0`
 /// from the shared [`SharedGuestClock`].
+/// Physical-core affinity masks preventing SMT sibling contention among the GPU pipeline stages
+/// (`viberden-gpu-front`, `viberden-gpu-back`, `viberden-vk-maxwell3d`) and guest CPU cores.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HostThreadPlacement {
+    gpu_back: usize,
+    vk_worker: usize,
+    gpu_front: usize,
+    guest_cpu_pool: usize,
+}
+
+impl HostThreadPlacement {
+    fn from_topology(topo: &PhysicalCoreTopology) -> Self {
+        let cores = &topo.primary_core_masks;
+        let n = cores.len();
+        if n < 4 {
+            return Self::default();
+        }
+        let gpu_back = cores.get(n.saturating_sub(1)).copied().unwrap_or(0);
+        let vk_worker = cores.get(n.saturating_sub(2)).copied().unwrap_or(0);
+        let gpu_front = cores.get(n.saturating_sub(3)).copied().unwrap_or(0);
+        let gpu_union = gpu_back | vk_worker | gpu_front;
+        let guest_cpu_pool = if n >= 7 {
+            topo.all_primary_mask & !gpu_union
+        } else {
+            topo.all_primary_mask
+        };
+        Self {
+            gpu_back,
+            vk_worker,
+            gpu_front,
+            guest_cpu_pool,
+        }
+    }
+
+    fn current_host() -> Self {
+        Self::from_topology(&probe_physical_core_topology())
+    }
+}
+
 #[cfg(feature = "dynarmic")]
 struct HostMultiCoreCpuEnv<'a> {
     cpu: HostCpuMemoryAdapter<'a, PublishedTranslator, DynamicGpuProducerLander>,
     clock: Arc<SharedGuestClock>,
     icache_scratch: Vec<PendingIcacheOp>,
+    worker_affinity_mask: usize,
 }
 
 #[cfg(feature = "dynarmic")]
@@ -1330,12 +1371,14 @@ impl<'a> HostMultiCoreCpuEnv<'a> {
         core_id: u8,
         cntfrq_el0: u32,
         clock: Arc<SharedGuestClock>,
+        worker_affinity_mask: usize,
     ) -> Result<Self, HostMemoryError> {
         let cpu = HostCpuMemoryAdapter::new(host, core_id, 0, cntfrq_el0)?;
         Ok(Self {
             cpu,
             clock,
             icache_scratch: Vec::new(),
+            worker_affinity_mask,
         })
     }
 }
@@ -1473,6 +1516,11 @@ impl MultiCoreCpuEnv for HostMultiCoreCpuEnv<'_> {
     fn drain_icache_invalidation(&mut self) -> IcacheDrain {
         let full_clear = self.cpu.drain_icache_ops(&mut self.icache_scratch);
         convert_icache_ops(full_clear, &self.icache_scratch)
+    }
+    fn on_worker_thread_start(&mut self, _core_id: u8) {
+        if self.worker_affinity_mask != 0 {
+            let _ = pin_current_thread_to_mask(self.worker_affinity_mask);
+        }
     }
 }
 
@@ -4672,6 +4720,13 @@ impl CliMaxwellGpuBackend {
                 ));
             }
         }
+        let placement = HostThreadPlacement::current_host();
+        if placement.vk_worker != 0 {
+            let mask = placement.vk_worker;
+            sink_3d.set_worker_thread_init(Arc::new(move || {
+                let _ = pin_current_thread_to_mask(mask);
+            }));
+        }
         sink_3d.set_perf_timing_enabled(perf_timing_enabled);
         sink_3d.set_shader_dump(shader_dump.clone());
         sink_3d.set_rdc_capture(
@@ -5298,9 +5353,13 @@ impl AsyncGpuPullerBackend {
         let pending_resume_worker = Arc::clone(&pending_resume);
         let resume_queue_full_retries = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (tx, rx) = std::sync::mpsc::sync_channel::<PullerMsg>(queue_capacity.max(1));
+        let placement = HostThreadPlacement::current_host();
         let thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-puller"))
             .spawn(move || {
+                if placement.gpu_back != 0 {
+                    let _ = pin_current_thread_to_mask(placement.gpu_back);
+                }
                 let _gpu_stage_guard = GpuStageThreadGuard::enter();
                 let mut persistent_guards = Vec::with_capacity(puller_hosts.len());
                 for host in &puller_hosts {
@@ -5983,9 +6042,13 @@ impl AsyncGpuPipelineBackend {
         let (ret_tx, ret_rx) =
             std::sync::mpsc::sync_channel::<BackReturnItem>(Self::DEFAULT_RETURN_QUEUE_CAP);
 
+        let placement = HostThreadPlacement::current_host();
         let back_thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-back"))
             .spawn(move || {
+                if placement.gpu_back != 0 {
+                    let _ = pin_current_thread_to_mask(placement.gpu_back);
+                }
                 let _gpu_stage_guard = GpuStageThreadGuard::enter();
                 let _disconnect_guard = BackProgressDisconnectGuard {
                     progress: Arc::clone(&back_progress),
@@ -6501,6 +6564,9 @@ impl AsyncGpuPipelineBackend {
         let front_thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-front"))
             .spawn(move || {
+                if placement.gpu_front != 0 {
+                    let _ = pin_current_thread_to_mask(placement.gpu_front);
+                }
                 let _gpu_stage_guard = GpuStageThreadGuard::enter();
                 let back_tx_guard = FrontBackTxShutdownGuard { back_tx };
                 let mut persistent_guards = Vec::with_capacity(front_hosts.len());
@@ -12094,6 +12160,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     ));
     let raw_cores = make_cores(platform_facts, core_count)?;
     let mut core_pairs = Vec::with_capacity(usize::from(core_count));
+    let guest_cpu_mask = HostThreadPlacement::current_host().guest_cpu_pool;
     for (idx, core) in raw_cores.into_iter().enumerate() {
         let core_id = u8::try_from(idx).unwrap_or(0);
         let env = HostMultiCoreCpuEnv::new(
@@ -12101,6 +12168,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
             core_id,
             platform_facts.cntfrq_hz,
             Arc::clone(&clock),
+            guest_cpu_mask,
         )
         .map_err(|err| format!("failed to open HostMultiCoreCpuEnv({core_id}): {err}"))?;
         core_pairs.push((core, env));

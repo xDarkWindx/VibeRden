@@ -140,6 +140,10 @@ pub trait MultiCoreCpuEnv: CpuEnv {
 
     /// Drains any pending `IC *` maintenance operations recorded by this core.
     fn drain_icache_invalidation(&mut self) -> IcacheDrain;
+
+    /// Optional hook invoked once at the start of the OS worker thread running `core_id`
+    /// (e.g., to apply host physical-core thread placement).
+    fn on_worker_thread_start(&mut self, _core_id: u8) {}
 }
 
 #[derive(Debug, Default)]
@@ -788,6 +792,7 @@ fn run_core_worker<C, E, P, I, H>(
     I: IpcBridge,
     H: GuestMemoryAccess,
 {
+    env.on_worker_thread_start(core_id);
     let core_idx = usize::from(core_id);
     let mut loaded_thread: Option<KernelObjectHandle> = None;
     // This core runs a thread that only borrows it while the owner's IPC request is served.

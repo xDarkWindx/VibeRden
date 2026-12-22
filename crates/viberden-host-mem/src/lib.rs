@@ -33,7 +33,10 @@ pub use fastmem::{
     FastmemArena, FastmemBackingMode, HostPageProtectionTable, HostPageRangeTransition,
     HostPageTransition, arena_release_failures, live_arena_count,
 };
-pub use host_info::{HighResTimerGuard, HostSystemInfo, probe_host_system_info};
+pub use host_info::{
+    HighResTimerGuard, HostSystemInfo, PhysicalCoreTopology, pin_current_thread_to_mask,
+    probe_host_system_info, probe_physical_core_topology, select_physical_core_masks,
+};
 pub use host_memory::{HostMemory, HostMemoryAccessGuard};
 pub use os_vm::{
     MAX_ADDRESS_SPACE_BITS, MIN_ADDRESS_SPACE_BITS, OsVmError, VmProtect,

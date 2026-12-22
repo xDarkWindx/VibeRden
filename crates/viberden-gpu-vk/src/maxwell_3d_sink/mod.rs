@@ -210,6 +210,7 @@ impl Default for VkMaxwell3dSinkConfig {
 )]
 pub struct VkMaxwell3dSink {
     rdc_capture: Option<Arc<RdcCapture>>,
+    worker_thread_init: Option<Arc<dyn Fn() + Send + Sync>>,
     config: VkMaxwell3dSinkConfig,
     #[cfg(test)]
     allow_d24_unorm_s8: bool,
@@ -456,6 +457,7 @@ impl VkMaxwell3dSink {
         };
         let mut sink = Self {
             rdc_capture: None,
+            worker_thread_init: None,
             config,
             #[cfg(test)]
             allow_d24_unorm_s8: true,
@@ -613,6 +615,15 @@ impl VkMaxwell3dSink {
             let _ = sink.ensure_worker();
         }
         sink
+    }
+
+    /// Attaches a one-shot initialization hook executed on the `viberden-vk-maxwell3d` owner
+    /// thread (immediately via `WorkerMsg::RunInitHook` if already running, or on thread startup).
+    pub fn set_worker_thread_init(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(ref worker) = self.worker {
+            let _ = worker.tx.send(WorkerMsg::RunInitHook(Arc::clone(&hook)));
+        }
+        self.worker_thread_init = Some(hook);
     }
 
     /// Returns cumulative resident GPU-to-GPU 2D blits executed via [`Self::try_resident_blit_2d`].
@@ -1275,9 +1286,13 @@ impl VkMaxwell3dSink {
             let worker_cbuf_arc_pool = Arc::clone(&self.cbuf_arc_pool);
             let worker_preamble_arc_pool = Arc::clone(&self.preamble_arc_pool);
             let worker_pending_async = Arc::clone(&self.pending_async);
+            let worker_init_hook = self.worker_thread_init.clone();
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
+                    if let Some(hook) = worker_init_hook {
+                        hook();
+                    }
                     let state = WorkerState {
                         recording: None,
                         config: cfg,

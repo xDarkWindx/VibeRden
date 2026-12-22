@@ -751,6 +751,9 @@ pub(super) enum WorkerMsg {
     /// Signals end of a GPFIFO submit that wrote a history-predicted SSBO so the worker submits
     /// one eager DMA copy and arms asynchronous early landing on fence retirement.
     EndSubmitEagerLand,
+    /// Executes a one-shot host initialization callback on the Vulkan worker thread (e.g. thread
+    /// placement / affinity) when configured after eager worker startup.
+    RunInitHook(Arc<dyn Fn() + Send + Sync>),
     Batch(Vec<WorkerMsg>),
     Shutdown {
         reply: SyncSender<Result<ValidationReport, VkBackendError>>,
@@ -2500,6 +2503,9 @@ impl WorkerState {
                 if !keep_running {
                     return false;
                 }
+            }
+            WorkerMsg::RunInitHook(hook) => {
+                hook();
             }
             WorkerMsg::Shutdown { reply } => {
                 let _ = reply.send(self.handle_shutdown());

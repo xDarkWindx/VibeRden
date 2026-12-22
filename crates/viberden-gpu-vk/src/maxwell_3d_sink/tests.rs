@@ -26,6 +26,7 @@ use viberden_shader::{
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::cbufs::{fetch_stage_cbufs, fetch_stage_cbufs_with_counter};
+use super::exact_draw::validate_draw_preconditions;
 use super::geometry::resolve_worker_draw_kind;
 use super::ranges::PhysRangeCache;
 use super::shader_code::{
@@ -81,8 +82,7 @@ use super::worker::{
     should_publish_resident_snapshot, worker_tess_stages,
 };
 use super::{
-    BIND_GROUP_STAGE_FRAGMENT, VkMaxwell3dSink, VkMaxwell3dSinkConfig, validate_draw_preconditions,
-    vk_err_to_exec_err,
+    BIND_GROUP_STAGE_FRAGMENT, VkMaxwell3dSink, VkMaxwell3dSinkConfig, vk_err_to_exec_err,
 };
 use crate::VkBackendError;
 use crate::maxwell_3d::{
@@ -5141,8 +5141,8 @@ fn b1_window_origin_lower_left_flips_zeta_and_rtx_color_clear_scissor() {
 
 #[test]
 fn backing_ranges_overlap_and_aliased_bus_reject_rt_zeta_alias_without_mutation() {
+    use super::exact_draw::validate_draw_preconditions;
     use super::ranges::backing_ranges_overlap;
-    use super::validate_draw_preconditions;
 
     struct AliasBus {
         backing_map: BTreeMap<u64, Vec<(u64, u64)>>,

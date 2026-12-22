@@ -26,6 +26,7 @@ use super::bindless_heap::{
     try_build_heap_mip_chain_candidate,
 };
 use super::cbufs::stage_const_buffers;
+use super::exact_draw::{ValidatedDrawContext, span_to_gpu_range};
 use super::geometry::{
     GeomEpochSnapshot, fetch_draw_vertex_buffers_cached_into, resolve_worker_draw_kind_cached,
 };
@@ -60,10 +61,7 @@ use super::worker::{
     OptionalDrawStages, ResidentDrawInputs, WorkerDrawReq, WorkerMsg, WorkerResidentDrawReq,
     WorkerSsboSlice, empty_bytes_arc, empty_page_stamps,
 };
-use super::{
-    BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, ValidatedDrawContext, VkMaxwell3dSink,
-    span_to_gpu_range,
-};
+use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
 use crate::maxwell_3d::{
     MAX_COLOR_ATTACHMENTS, Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexLayout,
     Maxwell3dViewport, ResidentRtAttachmentReq, ResidentSurfaceSnapshot, ResidentTexBinding,

@@ -9,7 +9,7 @@ use viberden_gpu_core::maxwell::{
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat};
 use viberden_types::{ByteLen, GpuVAddr};
 
-use super::span_to_gpu_range;
+use super::exact_draw::span_to_gpu_range;
 use super::ssbos::{SsboWritebackEntry, for_each_changed_byte_span};
 use super::state::map_maxwell_rt_format;
 use super::texture_cache::DrawScratchBuffers;

@@ -13,13 +13,14 @@ use viberden_shader::{
 };
 
 use super::cbufs::stage_const_buffers;
+use super::exact_draw::{ValidatedDrawContext, build_vertex_input_types_from_attribs};
 use super::worker::{
     ActiveSessionKey, CachedShaderTranslation, CachedStageTranslation, OptionalDrawStages,
     WorkerMsg,
 };
 use super::{
     BIND_GROUP_STAGE_GEOMETRY, BIND_GROUP_STAGE_TESS_CONTROL, BIND_GROUP_STAGE_TESS_EVAL,
-    TranslatedStage, ValidatedDrawContext, VkMaxwell3dSink, build_vertex_input_types_from_attribs,
+    TranslatedStage, VkMaxwell3dSink,
 };
 use crate::maxwell_3d::{Maxwell3dTopology, Vk3dPerfAtomics, translate_config_for_rts};
 use crate::maxwell_3d_state::Maxwell3dSampleCount;

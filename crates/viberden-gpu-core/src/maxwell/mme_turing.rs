@@ -1416,6 +1416,10 @@ fn execute_program<R: MmeRegisterFile>(
     })
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "part of the per-instruction dispatch loop, kept flattened"
+)]
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -1608,6 +1612,10 @@ fn exec_alu_op<R: MmeRegisterFile>(
     Ok(value)
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "part of the per-instruction dispatch loop, kept flattened"
+)]
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -1668,6 +1676,10 @@ fn emit_mme64_value<R: MmeRegisterFile>(
     Ok(())
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "part of the per-instruction dispatch loop, kept flattened"
+)]
 #[inline(always)]
 fn get_source(
     reg: u8,
@@ -1696,6 +1708,10 @@ fn get_source(
     }
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "part of the per-instruction dispatch loop, kept flattened"
+)]
 #[inline(always)]
 fn get_output(
     selector: u8,
@@ -1717,6 +1733,10 @@ fn get_output(
     }
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "part of the per-instruction dispatch loop, kept flattened"
+)]
 #[inline(always)]
 const fn eval_condition(comparison: u8, x: u32, y: u32) -> bool {
     match comparison {

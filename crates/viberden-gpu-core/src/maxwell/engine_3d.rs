@@ -479,10 +479,12 @@ impl NativeRootTables {
 
     /// Incrementally copies only banks whose monotonic generation counter differs from `src`.
     pub(crate) fn sync_from(&mut self, src: &Self) {
-        for idx in 0..Self::COUNT {
-            if self.generations[idx] != src.generations[idx] {
-                self.tables[idx] = src.tables[idx];
-                self.generations[idx] = src.generations[idx];
+        let ours = self.generations.iter_mut().zip(&mut self.tables);
+        let theirs = src.generations.iter().zip(&src.tables);
+        for ((generation, table), (src_generation, src_table)) in ours.zip(theirs) {
+            if generation != src_generation {
+                *table = *src_table;
+                *generation = *src_generation;
             }
         }
         self.selected = src.selected;
@@ -1646,13 +1648,6 @@ impl Maxwell3dOp {
     }
 }
 
-#[cfg(test)]
-struct CapturedProgramAndRootTables {
-    program_region: GpuVAddr,
-    ampere_shader_addresses: [Option<GpuVAddr>; NUM_SHADER_STAGES],
-    native_root_tables: Option<Box<NativeRootTables>>,
-}
-
 #[derive(Debug, Clone)]
 struct CachedDrawState {
     draw_state_gen: u64,
@@ -1685,6 +1680,10 @@ pub struct Maxwell3dEngine {
     provisional_scratch: ProvisionalRegScratch,
     draw_indexed: bool,
     draw_instance_offset: u32,
+    #[expect(
+        clippy::vec_box,
+        reason = "the boxes are recycled as they are, moving the large state would defeat the pool"
+    )]
     draw_state_pool: Vec<Box<Maxwell3dDrawState>>,
     cached_draw_state: Option<CachedDrawState>,
     in_flight_fast_draw: Option<(u64, u64, u64, bool)>,
@@ -1980,6 +1979,10 @@ impl Maxwell3dEngine {
     /// Pure register writes (no side effects or triggers) take 1 register write and zero
     /// `Maxwell3dOp` buffer touches.
     #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per value the caller already decoded"
+    )]
     pub(crate) fn call_single_3d_fast(
         &mut self,
         pos: WritePos,
@@ -2385,6 +2388,10 @@ impl Maxwell3dEngine {
         res
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single sequence from the macro result to its committed state"
+    )]
     fn finish_macro_dispatch_with_params(
         &mut self,
         pos: WritePos,
@@ -2898,9 +2905,7 @@ impl Maxwell3dEngine {
                     };
                     let prev_inst_off = self.draw_instance_offset;
                     self.draw_instance_offset = next_inst_off;
-                    let state = if let Ok(s) = self.capture_draw_state_boxed(topology) {
-                        s
-                    } else {
+                    let Ok(state) = self.capture_draw_state_boxed(topology) else {
                         self.draw_instance_offset = prev_inst_off;
                         return false;
                     };
@@ -3705,23 +3710,23 @@ impl Maxwell3dEngine {
                     else {
                         return false;
                     };
-                    let prev_50d = self.regs.read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX);
-                    let prev_50e = self.regs.read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX);
+                    let prev_base_vertex = self.regs.read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX);
+                    let prev_base_instance =
+                        self.regs.read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX);
                     let prev_inst_off = self.draw_instance_offset;
                     let _ = self.regs.write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, p4);
                     let _ = self
                         .regs
                         .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, p5);
                     self.draw_instance_offset = first_inst_off;
-                    let mut state = if let Ok(s) = self.capture_draw_state_boxed(topology) {
-                        s
-                    } else {
+                    let Ok(mut state) = self.capture_draw_state_boxed(topology) else {
                         let _ = self
                             .regs
-                            .write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, prev_50d);
-                        let _ = self
-                            .regs
-                            .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, prev_50e);
+                            .write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, prev_base_vertex);
+                        let _ = self.regs.write(
+                            maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX,
+                            prev_base_instance,
+                        );
                         self.draw_instance_offset = prev_inst_off;
                         return false;
                     };
@@ -3799,8 +3804,12 @@ impl Maxwell3dEngine {
     }
 
     /// Coalesces consecutive identical MME instanced-draw loop iterations (`DRAW_BEGIN(Subsequent)`
-    /// + matching count + `DRAW_END`, or `VERTEX_ARRAY_INSTANCE_SUBSEQUENT`) into a single draw op
+    /// then matching count and `DRAW_END`, or `VERTEX_ARRAY_INSTANCE_SUBSEQUENT`) into a single draw op
     /// with `state.instance_count > 1`, preserving exact final register state and overflow checks.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "recognises the whole loop pattern before touching any state"
+    )]
     fn coalesce_instanced_macro_draws(
         &mut self,
         trigger_method: u16,
@@ -4649,7 +4658,7 @@ impl Maxwell3dEngine {
         }
         render_target_slots.clear();
         if render_target_slots.capacity() < raw_rt_count {
-            render_target_slots.reserve(raw_rt_count - render_target_slots.capacity());
+            render_target_slots.reserve(raw_rt_count);
         }
         let mut seen_slots = 0u8;
         for i in 0..raw_rt_count {
@@ -4667,15 +4676,10 @@ impl Maxwell3dEngine {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn decode_render_target_slots(
-        &self,
-    ) -> Result<Vec<Option<Maxwell3dRenderTarget>>, MaxwellFrontError> {
-        let mut render_target_slots = Vec::new();
-        self.decode_render_target_slots_into(&mut render_target_slots)?;
-        Ok(render_target_slots)
-    }
-
+    #[expect(
+        clippy::too_many_lines,
+        reason = "captures the full draw state in register order"
+    )]
     fn capture_draw_state_boxed(
         &mut self,
         topology: u32,
@@ -4985,31 +4989,6 @@ impl Maxwell3dEngine {
             };
         }
         Ok(out_box)
-    }
-
-    #[cfg(test)]
-    fn capture_program_and_root_tables(
-        &self,
-    ) -> Result<CapturedProgramAndRootTables, MaxwellFrontError> {
-        if self.ampere_mode {
-            Ok(CapturedProgramAndRootTables {
-                program_region: GpuVAddr::ZERO,
-                ampere_shader_addresses: self.decode_ampere_shader_addresses(),
-                native_root_tables: Some(Box::new(self.native_root_tables.clone())),
-            })
-        } else {
-            let program_region = combine_gpu_va_40(
-                self.regs.read(maxwell3d_reg::PROGRAM_REGION_BASE),
-                self.regs
-                    .read(maxwell3d_reg::PROGRAM_REGION_BASE.wrapping_add(1)),
-                "maxwell3d_program_region",
-            )?;
-            Ok(CapturedProgramAndRootTables {
-                program_region,
-                ampere_shader_addresses: [None; NUM_SHADER_STAGES],
-                native_root_tables: None,
-            })
-        }
     }
 
     fn decode_transform_feedback(
@@ -5771,9 +5750,8 @@ const fn build_special_3d_method_mask() -> [u64; SPECIAL_3D_METHOD_MASK_WORDS] {
     const fn mark(mask: &mut [u64; SPECIAL_3D_METHOD_MASK_WORDS], method: u16) {
         let idx = method as usize;
         let word = idx >> 6;
-        let bit = (idx & 63) as u32;
         if word < SPECIAL_3D_METHOD_MASK_WORDS {
-            mask[word] |= 1_u64 << bit;
+            mask[word] |= 1_u64 << (method & 63);
         }
     }
     const fn mark_range(mask: &mut [u64; SPECIAL_3D_METHOD_MASK_WORDS], start: u16, end: u16) {
@@ -9161,8 +9139,8 @@ mod tests {
             panic!("expected DrawArrays op");
         };
         assert_eq!(state.blend_state.color_write_mask, 0x0F);
-        for rt in 0..8 {
-            assert_eq!(state.blend_states[rt].color_write_mask, 0x0F);
+        for blend in &state.blend_states {
+            assert_eq!(blend.color_write_mask, 0x0F);
         }
         assert_eq!(state.depth_state.compare_func, 0x0207);
         for vp in 0u16..16 {

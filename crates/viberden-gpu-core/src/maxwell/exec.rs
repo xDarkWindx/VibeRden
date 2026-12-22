@@ -1863,6 +1863,10 @@ impl MaxwellChannelExecutor {
 
     /// Executes `work` in order until it ends or an acquire is not met, which parks the rest.
     /// Returns the number of submits that completed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single interpreter loop over parked work"
+    )]
     fn run(
         &mut self,
         mut work: ParkedWork,
@@ -2338,9 +2342,9 @@ impl MaxwellChannelExecutor {
             .ok_or(GpuExecError::InvalidSurface("GPFIFO byte length overflow"))?;
         self.raw_bytes_scratch.resize(byte_len, 0u8);
         self.last_op_tag = "gpfifo_fetch";
-        bus.read_gpu(entry.addr, &mut self.raw_bytes_scratch[..byte_len])?;
+        bus.read_gpu(entry.addr, &mut self.raw_bytes_scratch)?;
 
-        let (word_chunks, _) = self.raw_bytes_scratch[..byte_len].as_chunks::<4>();
+        let (word_chunks, _) = self.raw_bytes_scratch.as_chunks::<4>();
         out_words.clear();
         out_words.reserve(word_count);
         out_words.extend(word_chunks.iter().copied().map(u32::from_le_bytes));
@@ -2348,6 +2352,7 @@ impl MaxwellChannelExecutor {
         Ok(())
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per engine operation")]
     fn execute_op(
         &mut self,
         op: MaxwellOp,
@@ -2542,6 +2547,7 @@ impl MaxwellChannelExecutor {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per 3D operation")]
     fn execute_3d_op(
         &mut self,
         op: Maxwell3dOp,
@@ -2672,7 +2678,9 @@ impl MaxwellChannelExecutor {
                             state.native_root_tables.as_deref(),
                         ) {
                             (Some(dst), Some(src)) => dst.sync_from(src),
-                            _ => snap.native_root_tables = state.native_root_tables.clone(),
+                            _ => snap
+                                .native_root_tables
+                                .clone_from(&state.native_root_tables),
                         }
                     }
                     let done = sink.draw_with_state_epoch(snap, state_epoch, bus);
@@ -2753,7 +2761,9 @@ impl MaxwellChannelExecutor {
                             state.native_root_tables.as_deref(),
                         ) {
                             (Some(dst), Some(src)) => dst.sync_from(src),
-                            _ => snap.native_root_tables = state.native_root_tables.clone(),
+                            _ => snap
+                                .native_root_tables
+                                .clone_from(&state.native_root_tables),
                         }
                     }
                     let done = sink.draw_with_state_epoch(snap, state_epoch, bus);
@@ -4102,7 +4112,7 @@ fn decode_f16_to_f64(bits: u16) -> f64 {
 fn encode_f64_to_f16(v: f64) -> u16 {
     let bits = (v as f32).to_bits();
     let sign = ((bits.wrapping_shr(16)) & 0x8000) as u16;
-    let exp = ((bits.wrapping_shr(23)) & 0xFF) as i32;
+    let exp = (bits.wrapping_shr(23) & 0xFF).cast_signed();
     let frac = bits & 0x007F_FFFF;
     if exp == 255 {
         let payload = if frac != 0 {
@@ -4184,7 +4194,7 @@ fn encode_f64_to_ufloat(v: f64, mant_bits: u32) -> u32 {
     }
     let max_finite = 30_u32.wrapping_shl(mant_bits) | mant_mask;
     let bits = vf.to_bits();
-    let exp = ((bits.wrapping_shr(23)) & 0xFF) as i32;
+    let exp = (bits.wrapping_shr(23) & 0xFF).cast_signed();
     let frac = bits & 0x007F_FFFF;
     let unbiased = exp.wrapping_sub(127);
     if unbiased > 15 {
@@ -4204,12 +4214,14 @@ fn encode_f64_to_ufloat(v: f64, mant_bits: u32) -> u32 {
         let u_frac = rounded.wrapping_shr(shift_from_23) & mant_mask;
         return u_exp.wrapping_shl(mant_bits) | u_frac;
     }
-    let min_subnorm_exp = (-14_i32).wrapping_sub(mant_bits as i32).wrapping_sub(1);
+    let min_subnorm_exp = (-14_i32)
+        .wrapping_sub(mant_bits.cast_signed())
+        .wrapping_sub(1);
     if unbiased >= min_subnorm_exp {
         let mant = 0x0080_0000_u32 | frac;
         let shift = (-14_i32)
             .wrapping_sub(unbiased)
-            .wrapping_add(shift_from_23 as i32) as u32;
+            .wrapping_add(shift_from_23.cast_signed()) as u32;
         if shift < 32 {
             let half = 1_u32.wrapping_shl(shift.wrapping_sub(1));
             let mask = 1_u32.wrapping_shl(shift).wrapping_sub(1);
@@ -4287,6 +4299,7 @@ fn quantize_unorm_u32(v: f64) -> [u8; 4] {
         .to_le_bytes()
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per render target format")]
 fn decode_pixel_rgba(format: u32, px: &[u8]) -> Result<[f64; 4], GpuExecError> {
     match format {
         // A8R8G8B8_UNORM (0xCF), A8R8G8B8_SRGB (0xD0): LE bytes [B, G, R, A].
@@ -4701,6 +4714,7 @@ fn quantize_bits(v: f64, max_val: f64) -> u16 {
     clippy::cast_possible_truncation,
     reason = "single flat match encoding all supported Maxwell RenderTargetFormat codes with explicit f64-to-f32 narrowing"
 )]
+#[expect(clippy::too_many_lines, reason = "one arm per render target format")]
 fn encode_pixel_rgba(format: u32, rgba: [f64; 4], out: &mut [u8]) -> Result<(), GpuExecError> {
     let [r, g, b, a] = rgba;
     match format {
@@ -6691,7 +6705,7 @@ mod tests {
     fn work_after_an_unmet_acquire_waits_in_order_and_runs_on_resume() {
         let mut bus = MockGpuBus::new(0);
         let pb_va = 0x1000u64;
-        let pb2_va = 0x1800u64;
+        let second_pb_va = 0x1800u64;
         let sem_va = 0x2000u64;
         let out_va = 0x3000u64;
         bus.map_region(pb_va, 0x1000);
@@ -6722,7 +6736,7 @@ mod tests {
         // Submit 2: release 3.
         let mut pb2 = Vec::new();
         semaphore(&mut pb2, out_va, 3, 2);
-        bus.write_words(pb2_va, &pb2);
+        bus.write_words(second_pb_va, &pb2);
 
         exec.submit_gpfifo(
             WorkSeq::new(1),
@@ -6739,7 +6753,7 @@ mod tests {
         let queued = exec
             .submit_gpfifo(
                 WorkSeq::new(2),
-                &[make_gpfifo_entry(pb2_va, pb2.len())],
+                &[make_gpfifo_entry(second_pb_va, pb2.len())],
                 &mut bus,
             )
             .unwrap();

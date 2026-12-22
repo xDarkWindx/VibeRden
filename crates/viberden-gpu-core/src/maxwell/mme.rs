@@ -145,6 +145,10 @@ struct NoopMmeRegisterFile;
 impl MmeRegisterFile for NoopMmeRegisterFile {
     const PROVISIONAL_ONLY_FOR_READS: bool = true;
 
+    #[expect(
+        clippy::inline_always,
+        reason = "part of the per-method dispatch loop, kept flattened"
+    )]
     #[inline(always)]
     fn read_reg(&mut self, _method: u16) -> u32 {
         0
@@ -742,9 +746,9 @@ impl MaxwellMmeState {
                         .saturating_add(u64::try_from(t.emits.len()).unwrap_or(u64::MAX));
                     return Ok(());
                 }
-                CompiledMmeMacro::Straight(_) => {}
+                CompiledMmeMacro::Straight(_) | CompiledMmeMacro::Fallback => {}
                 CompiledMmeMacro::FastVm(vm) => {
-                    let (steps, emitted, res) =
+                    let (steps, emitted, outcome) =
                         if !vm.reads_registers && R::PROVISIONAL_ONLY_FOR_READS {
                             let mut noop = NoopMmeRegisterFile;
                             run_fast_vm(vm, self.limits, params, &mut noop, out)
@@ -759,9 +763,8 @@ impl MaxwellMmeState {
                         .counters
                         .methods_emitted
                         .saturating_add(u64::try_from(emitted).unwrap_or(u64::MAX));
-                    return res;
+                    return outcome;
                 }
-                CompiledMmeMacro::Fallback => {}
             }
         }
         let Some(&first_param) = params.first() else {
@@ -795,6 +798,10 @@ impl MaxwellMmeState {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per predecoded instruction kind"
+)]
 fn compile_mme32_macro(code_ram: &[u32], start_pc: usize) -> CompiledMmeMacro {
     let mut worklist: Vec<(usize, bool)> = Vec::with_capacity(32);
     let mut visited_normal: Vec<usize> = Vec::with_capacity(32);
@@ -973,6 +980,29 @@ enum SymVal {
     Dynamic,
 }
 
+fn emit_sym(
+    method_known: bool,
+    method_address: &mut MmeMethodAddress,
+    emits: &mut Vec<StraightEmit>,
+    val: SymVal,
+) -> Option<()> {
+    if !method_known {
+        return None;
+    }
+    let method = method_address.address;
+    match val {
+        SymVal::Const(arg) => emits.push(StraightEmit::Const { method, arg }),
+        SymVal::Param(param_idx) => emits.push(StraightEmit::Param { method, param_idx }),
+        SymVal::Dynamic => return None,
+    }
+    method_address.advance();
+    Some(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per instruction the straight-line template accepts"
+)]
 fn try_compile_straight_template(
     insns: &[PredecodedMmeInsn],
     entry_rel: usize,
@@ -1002,8 +1032,7 @@ fn try_compile_straight_template(
             .unwrap_or(SymVal::Const(0));
 
         let result = match insn.kind {
-            OP_KIND_NOP => SymVal::Const(0),
-            OP_KIND_FETCH_PARAM => SymVal::Const(0),
+            OP_KIND_NOP | OP_KIND_FETCH_PARAM => SymVal::Const(0),
             OP_KIND_SET_METHOD_CONST
             | OP_KIND_SET_METHOD_SEND_PARAM
             | OP_KIND_SET_METHOD_SEND_IMM
@@ -1083,24 +1112,6 @@ fn try_compile_straight_template(
             min_params = min_params.max(next_param);
             Some(SymVal::Param(idx))
         };
-        fn emit_sym(
-            method_known: bool,
-            method_address: &mut MmeMethodAddress,
-            emits: &mut Vec<StraightEmit>,
-            val: SymVal,
-        ) -> Option<()> {
-            if !method_known {
-                return None;
-            }
-            let method = method_address.address;
-            match val {
-                SymVal::Const(arg) => emits.push(StraightEmit::Const { method, arg }),
-                SymVal::Param(param_idx) => emits.push(StraightEmit::Param { method, param_idx }),
-                SymVal::Dynamic => return None,
-            }
-            method_address.advance();
-            Some(())
-        }
 
         let dst = usize::from(insn.dst);
         match insn.res_op {
@@ -1211,11 +1222,19 @@ fn try_compile_straight_template(
     }
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "part of the per-method dispatch loop, kept flattened"
+)]
 #[inline(always)]
 fn fast_get_reg(regs: &[u32; MME_REGISTER_COUNT], id: u8) -> u32 {
     regs.get(usize::from(id & 7)).copied().unwrap_or(0)
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "part of the per-method dispatch loop, kept flattened"
+)]
 #[inline(always)]
 fn fast_set_reg(regs: &mut [u32; MME_REGISTER_COUNT], id: u8, val: u32) {
     if id != 0

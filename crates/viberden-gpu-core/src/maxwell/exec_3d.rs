@@ -456,37 +456,6 @@ pub fn resolve_optional_stage_programs(
     ])
 }
 
-/// Converts a decoded non-indexed `DrawArrays` state into a [`Maxwell3dDrawSnapshot`].
-#[cfg(test)]
-pub(crate) fn build_draw_arrays_snapshot(
-    first_vertex: u32,
-    vertex_count: u32,
-    mut state: Maxwell3dDrawState,
-) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
-    build_draw_snapshot_common(&mut state, None, first_vertex, vertex_count)
-}
-
-/// Converts a decoded `DrawIndexed` state into a [`Maxwell3dDrawSnapshot`].
-#[cfg(test)]
-pub(crate) fn build_draw_indexed_snapshot(
-    first_index: u32,
-    index_count: u32,
-    index_format_bytes: u8,
-    index_buffer: GpuVAddrRange,
-    mut state: Maxwell3dDrawState,
-) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
-    let limit = GpuVAddr::new(index_buffer.end_exclusive().get().wrapping_sub(1));
-    let ib = Maxwell3dIndexBufferSnapshot {
-        gpu_va: index_buffer.gpu_va(),
-        limit,
-        format_bytes: index_format_bytes,
-        first: first_index,
-        count: index_count,
-        range: index_buffer,
-    };
-    build_draw_snapshot_common(&mut state, Some(ib), 0, 0)
-}
-
 /// Converts a decoded non-indexed `DrawArrays` state into a [`Maxwell3dDrawSnapshot`], moving
 /// reusable heap allocations out of `state` so [`restore_draw_state_scratch`] can recycle them.
 pub(crate) fn build_draw_arrays_snapshot_into(
@@ -557,7 +526,7 @@ fn build_draw_snapshot_common(
                 op: "maxwell3d_msaa_mode_reserved",
             }
         })?;
-    let (vertex_program, tcs_program, tes_program, gs_program, fragment_program) =
+    let (vertex_program, tcs_program, eval_program, gs_program, fragment_program) =
         if state.is_ampere_shader {
             (
                 resolve_ampere_shader_program(state.ampere_shader_addresses[1]),
@@ -618,7 +587,7 @@ fn build_draw_snapshot_common(
         blend_color_bits: state.blend_color_bits,
         vertex_program,
         tcs_program,
-        tes_program,
+        tes_program: eval_program,
         gs_program,
         fragment_program,
         const_buffers: state.const_buffers,
@@ -2446,6 +2415,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one macro draw checked end to end")]
     fn ampere_3d_mme64_root_tables_and_64bit_shader_va_snapshot() {
         // Encode a 2-instruction Turing MME64 macro that sets VERTEX_BUFFER_COUNT (0x035E) = load[0]
         // and triggers DRAW_END (0x0585) = 0 in the delay slot.

@@ -236,6 +236,7 @@ static DRAW_VOLATILE_MASK: [u64; MAXWELL_3D_DIRTY_WORDS] = build_draw_volatile_m
 
 /// Returns `true` for Maxwell/Ampere 3D registers that carry vertex-stream start addresses or
 /// byte sizes/limits (updated per mesh without altering pipeline/preamble state).
+#[expect(clippy::inline_always, reason = "runs on every register write")]
 #[inline(always)]
 const fn is_vertex_stream_range_reg(idx: usize) -> bool {
     (idx >= 0x0180 && idx <= 0x01BF)
@@ -246,6 +247,7 @@ const fn is_vertex_stream_range_reg(idx: usize) -> bool {
 /// Returns `true` for Maxwell 3D registers that do not affect the cached decoded fields of
 /// `Maxwell3dDrawState` (either never read during draw state capture or always refreshed
 /// explicitly on the draw-state cache fast path).
+#[expect(clippy::inline_always, reason = "runs on every register write")]
 #[inline(always)]
 fn is_draw_volatile_reg(idx: usize) -> bool {
     let word_idx = idx.wrapping_shr(6);
@@ -965,14 +967,20 @@ impl MmeRegisterFile for FastMaxwell3dProvisionalView<'_> {
 ///
 /// Allows MME `READ` instructions to observe provisional in-macro writes, mirrored side effects,
 /// and provisional `ShadowRamControl` transitions without mutating the underlying register bank.
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "reference the fast view is tested against")
+)]
 #[derive(Debug)]
 pub(crate) struct Maxwell3dProvisionalView<'a> {
     bank: &'a RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
     delta: ProvisionalRegisterDelta,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "reference the fast view is tested against")
+)]
 impl<'a> Maxwell3dProvisionalView<'a> {
     #[must_use]
     pub(crate) fn new(

@@ -749,6 +749,7 @@ impl NativeQmdScheduler {
             }
             let state = self.states.entry(request.address).or_default();
             let mut descriptor = [0_u32; QMD_WORDS];
+            let mut already_fetched = false;
 
             match request.action {
                 2 | 3 => {
@@ -756,6 +757,7 @@ impl NativeQmdScheduler {
                         if !read_qmd(ctx, request.address, &mut descriptor) {
                             return Err("unmapped QMD");
                         }
+                        already_fetched = true;
                         if (descriptor[18] & 0xFF) != 0x30 || (descriptor[4] & 0x100) != 0 {
                             return Err("unsupported QMD version or queue");
                         }
@@ -792,12 +794,15 @@ impl NativeQmdScheduler {
                 return Err("QMD dependency underflow");
             }
 
-            // Re-fetch at execution because the guest SDK may patch release payloads while waiting.
-            if !read_qmd(ctx, request.address, &mut descriptor) {
-                return Err("unmapped QMD");
-            }
-            if (descriptor[18] & 0xFF) != 0x30 || (descriptor[4] & 0x100) != 0 {
-                return Err("unsupported QMD version or queue");
+            // Re-fetch at execution only when the QMD was loaded on an earlier signal, because the
+            // guest SDK may patch release payloads while waiting for dependencies.
+            if !already_fetched {
+                if !read_qmd(ctx, request.address, &mut descriptor) {
+                    return Err("unmapped QMD");
+                }
+                if (descriptor[18] & 0xFF) != 0x30 || (descriptor[4] & 0x100) != 0 {
+                    return Err("unsupported QMD version or queue");
+                }
             }
 
             // Validate every enabled release slot before making any write visible.
@@ -2585,5 +2590,110 @@ mod tests {
             Some(7)
         );
         assert_eq!(engine.turing_mme().counters().macros_executed, 1);
+    }
+
+    #[test]
+    fn native_qmd_scheduler_reads_once_on_immediate_launch_and_refetches_on_deferred() {
+        let mut sched = super::NativeQmdScheduler::default();
+        let make_qmd = |deps: u32, payload: u32| -> [u32; QMD_WORDS] {
+            let mut w = [0_u32; QMD_WORDS];
+            w[4] = (deps & 0xFFFF) << 14;
+            w[12] = 1;
+            w[13] = 1;
+            w[14] = 1;
+            w[18] = 0x30 | (1 << 16);
+            w[19] = 1 | (1 << 16);
+            w[24] = 0x4000;
+            w[25] = (1 << 23) | (1 << 30);
+            w[26] = payload;
+            w
+        };
+
+        // 1. Immediate launch (`action = 3`, `deps = 0`): must call `read_qmd` exactly ONCE.
+        let mut reads = 0_usize;
+        let mut dispatches = 0_usize;
+        let mut released_payload = 0_u32;
+        let qmd_imm = make_qmd(0, 0x1111);
+        let outcome = sched
+            .signal(
+                &mut (&mut reads, &mut dispatches, &mut released_payload),
+                0x1_0000,
+                3,
+                |(r, _, _), _, dst| {
+                    **r += 1;
+                    *dst = qmd_imm;
+                    true
+                },
+                |(_, _, rp), _, payload, _| {
+                    **rp = payload;
+                    true
+                },
+                |(_, d, _), _, _| {
+                    **d += 1;
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(reads, 1);
+        assert_eq!(dispatches, 1);
+        assert_eq!(released_payload, 0x1111);
+        assert_eq!(outcome.dispatches_executed, 1);
+        assert_eq!(outcome.releases_executed, 1);
+
+        // 2. Deferred launch (`action = 2`, `deps = 1`, then patched before `action = 7`):
+        // must re-fetch on execution (2 reads total) and observe patched release payload!
+        let mut def_reads = 0_usize;
+        let mut def_dispatches = 0_usize;
+        let mut def_payload = 0_u32;
+        let mut live_qmd = make_qmd(1, 0x2222);
+        let out_load = sched
+            .signal(
+                &mut (&mut def_reads, &mut def_dispatches, &mut def_payload, &live_qmd),
+                0x2_0000,
+                2,
+                |(r, _, _, q), _, dst| {
+                    **r += 1;
+                    *dst = **q;
+                    true
+                },
+                |(_, _, rp, _), _, payload, _| {
+                    **rp = payload;
+                    true
+                },
+                |(_, d, _, _), _, _| {
+                    **d += 1;
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(def_reads, 1);
+        assert_eq!(def_dispatches, 0);
+        assert_eq!(out_load.dispatches_executed, 0);
+
+        live_qmd[26] = 0x3333;
+        let out_fire = sched
+            .signal(
+                &mut (&mut def_reads, &mut def_dispatches, &mut def_payload, &live_qmd),
+                0x2_0000,
+                7,
+                |(r, _, _, q), _, dst| {
+                    **r += 1;
+                    *dst = **q;
+                    true
+                },
+                |(_, _, rp, _), _, payload, _| {
+                    **rp = payload;
+                    true
+                },
+                |(_, d, _, _), _, _| {
+                    **d += 1;
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(def_reads, 2);
+        assert_eq!(def_dispatches, 1);
+        assert_eq!(def_payload, 0x3333);
+        assert_eq!(out_fire.dispatches_executed, 1);
     }
 }

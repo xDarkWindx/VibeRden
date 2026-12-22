@@ -207,19 +207,39 @@ pub(super) fn heap_texture_uploads(
     })
 }
 
-/// Reads `count` 32-byte descriptors of `pool`, zero-filling unmapped pages (the hardware reads
-/// an unmapped descriptor as zero, which is a null header/sampler).
-fn read_descriptor_pool(
+/// Reads `count` 32-byte descriptors of `pool` into reusable byte buffer `raw`, zero-filling
+/// unmapped pages (the hardware reads an unmapped descriptor as zero, which is a null
+/// header/sampler).
+fn read_descriptor_pool_into(
     pool: Maxwell3dDescriptorPool,
     count: u32,
     bus: &mut dyn GpuMemoryBus,
-) -> Result<Vec<[u32; 8]>, GpuExecError> {
+    raw: &mut Vec<u8>,
+) -> Result<usize, GpuExecError> {
     let len = usize::try_from(u64::from(count).saturating_mul(DESCRIPTOR_BYTES))
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_descriptor_oob"))?;
-    let mut raw = vec![0u8; len];
-    bus.read_gpu_zero_unmapped(pool.address, &mut raw)?;
-    Ok(raw
-        .as_chunks::<32>()
+    if raw.len() < len {
+        raw.resize(len, 0);
+    }
+    if let Some(dst) = raw.get_mut(..len) {
+        bus.read_gpu_zero_unmapped(pool.address, dst)?;
+    }
+    Ok(len)
+}
+
+fn words_to_le_bytes(words: &[[u32; 8]], out: &mut Vec<u8>) {
+    let total = words.len().saturating_mul(32);
+    out.clear();
+    out.reserve(total);
+    for w in words {
+        for &word in w {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+}
+
+fn decode_pool_words_from_bytes(raw: &[u8]) -> Vec<[u32; 8]> {
+    raw.as_chunks::<32>()
         .0
         .iter()
         .map(|d| {
@@ -229,7 +249,19 @@ fn read_descriptor_pool(
             }
             words
         })
-        .collect())
+        .collect()
+}
+
+/// Reads `count` 32-byte descriptors of `pool`, zero-filling unmapped pages (the hardware reads
+/// an unmapped descriptor as zero, which is a null header/sampler).
+fn read_descriptor_pool(
+    pool: Maxwell3dDescriptorPool,
+    count: u32,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<[u32; 8]>, GpuExecError> {
+    let mut raw = Vec::new();
+    let len = read_descriptor_pool_into(pool, count, bus, &mut raw)?;
+    Ok(decode_pool_words_from_bytes(raw.get(..len).unwrap_or(&[])))
 }
 
 /// Whether a TIC can be viewed through the heap (Vibeden `IsBindlessHeapCandidate`): a sampled,
@@ -1020,11 +1052,29 @@ pub(super) struct CachedBindlessHeapState {
     /// Independent `armed_invalidation_epoch` snapshot for `tic_page_stamps` so an unarmed
     /// texture or TSC pool never forces per-draw TIC validation.
     pub(super) tic_armed_epoch: Option<u64>,
+    /// Submit sequence and global write epoch at which an unarmed TIC pool was last validated.
+    pub(super) tic_checked_submit_seq: u64,
+    pub(super) tic_checked_global: Option<u64>,
+    /// Submit sequence before which `arm_ro_gpu_range` is skipped on an unarmable TIC pool.
+    pub(super) tic_arm_retry_submit: u64,
+    /// Cached little-endian byte mirror of `tic_words` and single-span physical base for zero-copy
+    /// `bytes_equal_physical` validation when TIC pages are unarmed.
+    pub(super) tic_raw_bytes: Vec<u8>,
+    pub(super) tic_phys_addr: Option<u64>,
     pub(super) tsc_epoch: u64,
     pub(super) tsc_region_epochs: ArmedRegionEpochs,
     pub(super) tsc_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     /// Independent `armed_invalidation_epoch` snapshot for `tsc_page_stamps`.
     pub(super) tsc_armed_epoch: Option<u64>,
+    /// Submit sequence and global write epoch at which an unarmed TSC pool was last validated.
+    pub(super) tsc_checked_submit_seq: u64,
+    pub(super) tsc_checked_global: Option<u64>,
+    /// Submit sequence before which `arm_ro_gpu_range` is skipped on an unarmable TSC pool.
+    pub(super) tsc_arm_retry_submit: u64,
+    /// Cached little-endian byte mirror of `tsc_words` and single-span physical base for zero-copy
+    /// `bytes_equal_physical` validation when TSC pages are unarmed.
+    pub(super) tsc_raw_bytes: Vec<u8>,
+    pub(super) tsc_phys_addr: Option<u64>,
     pub(super) global_write_epoch: Option<u64>,
     /// Snapshot of `GpuMemoryBus::armed_invalidation_epoch` when every TIC, TSC, and watched
     /// texture page in this heap is RO-armed (`None` if any range lacks RO page stamps).
@@ -1072,6 +1122,8 @@ pub(super) struct CachedBindlessHeapState {
     /// Reusable bitsets avoiding 4 KiB stack memsets on every `check_cache` hit.
     pub(super) scratch_changed_tic_bits: Box<[u64; HEAP_SLOT_BITSET_WORDS]>,
     pub(super) scratch_resolved_slot_bits: Box<[u64; HEAP_SLOT_BITSET_WORDS]>,
+    /// Reusable raw descriptor pool read buffer avoiding per-check heap allocations.
+    pub(super) scratch_pool_bytes: Vec<u8>,
 }
 
 #[expect(
@@ -1310,6 +1362,7 @@ impl CachedBindlessHeapState {
         snapshots: &[ResidentSurfaceSnapshot],
         active_write_ranges: &[(u64, u64)],
         general_feedback: bool,
+        submit_seq: u64,
         bus: &mut dyn GpuMemoryBus,
     ) -> HeapCacheOutcome {
         if self.header_pool != header_pool
@@ -1387,6 +1440,10 @@ impl CachedBindlessHeapState {
                     || page_stamps_overlap_phys(&self.tic_page_stamps, &inval_phys));
             let tic_armed = !self.tic_page_stamps.is_empty() || cur_armed.is_none();
             if header_pool.address.get() != 0 {
+                if tic_mapping_changed {
+                    self.tic_phys_addr = None;
+                }
+                let tic_same_submit = submit_seq != 0 && self.tic_checked_submit_seq == submit_seq;
                 if !tic_mapping_changed
                     && tic_armed
                     && ((self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
@@ -1396,6 +1453,18 @@ impl CachedBindlessHeapState {
                     if cur_armed.is_some() && !self.tic_page_stamps.is_empty() {
                         self.tic_armed_epoch = cur_armed;
                     }
+                } else if !tic_mapping_changed
+                    && !tic_armed
+                    && tic_same_submit
+                    && ((cur_global.is_some() && cur_global == self.tic_checked_global)
+                        || bus.region_write_epoch_for_gpu_range(
+                            header_pool.address,
+                            ByteLen::new(tic_bytes),
+                        ) == Some(self.tic_epoch))
+                {
+                    // Unarmed TIC pool already validated in this GPFIFO submit and untouched by
+                    // any GPU write since then.
+                    self.tic_checked_global = cur_global;
                 } else {
                     let cur_tic = bus.region_write_epoch_for_gpu_range(
                         header_pool.address,
@@ -1415,58 +1484,132 @@ impl CachedBindlessHeapState {
                             self.tic_region_epochs =
                                 ArmedRegionEpochs::capture(bus, &self.tic_page_stamps);
                             self.tic_armed_epoch = cur_armed;
-                        } else if let Ok(headers) =
-                            read_descriptor_pool(header_pool, tic_count, bus)
-                            && headers.len() == self.tic_words.len()
-                        {
-                            let mut can_patch = true;
-                            for (idx, (&old_w, &new_w)) in
-                                self.tic_words.iter().zip(headers.iter()).enumerate()
+                        } else {
+                            let expected_bytes = self.tic_words.len().saturating_mul(32);
+                            if !tic_mapping_changed
+                                && expected_bytes == usize::try_from(tic_bytes).unwrap_or(usize::MAX)
                             {
-                                if old_w != new_w {
-                                    if let Ok(slot) = u32::try_from(idx) {
-                                        let _ = mark_changed_tic(
-                                            &mut self.scratch_changed_tic_bits,
-                                            slot,
-                                        );
-                                        changed_tics.push((slot, new_w));
-                                    }
-                                    if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
-                                        can_patch = false;
-                                        break;
-                                    }
+                                if self.tic_raw_bytes.len() != expected_bytes {
+                                    words_to_le_bytes(&self.tic_words, &mut self.tic_raw_bytes);
+                                }
+                                if self.tic_phys_addr.is_none() {
+                                    self.tic_phys_addr = bus.resolve_single_span_phys(
+                                        header_pool.address,
+                                        ByteLen::new(tic_bytes),
+                                    );
                                 }
                             }
-                            if !can_patch {
-                                clear_slot_bits_from_tics(
-                                    &mut self.scratch_changed_tic_bits,
-                                    &changed_tics,
-                                );
-                                return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
-                            }
-                            if changed_tics.is_empty() {
-                                // TIC words are unchanged across the epoch/mapping bump; re-arm RO
-                                // stamps in place instead of throwing away the whole bindless heap.
-                                let pre_tic_arm = bus.armed_invalidation_epoch();
-                                self.tic_page_stamps = bus
-                                    .arm_ro_gpu_range(header_pool.address, ByteLen::new(tic_bytes))
-                                    .ok()
-                                    .flatten()
-                                    .map_or_else(|| Arc::from([]), Arc::from);
-                                self.tic_region_epochs =
-                                    ArmedRegionEpochs::capture(bus, &self.tic_page_stamps);
-                                self.tic_armed_epoch = (!self.tic_page_stamps.is_empty())
-                                    .then_some(pre_tic_arm)
-                                    .flatten();
+                            let phys_unchanged = !tic_mapping_changed
+                                && self.tic_raw_bytes.len() == expected_bytes
+                                && self.tic_phys_addr.is_some_and(|pa| {
+                                    bus.bytes_equal_physical(pa, &self.tic_raw_bytes) == Some(true)
+                                });
+                            if phys_unchanged {
+                                self.tic_checked_submit_seq = submit_seq;
+                                self.tic_checked_global = cur_global;
                                 if let Some(ep) = cur_tic {
                                     self.tic_epoch = ep;
                                 }
+                                if submit_seq == 0 || submit_seq >= self.tic_arm_retry_submit {
+                                    let pre_tic_arm = bus.armed_invalidation_epoch();
+                                    self.tic_page_stamps = bus
+                                        .arm_ro_gpu_range(
+                                            header_pool.address,
+                                            ByteLen::new(tic_bytes),
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .map_or_else(|| Arc::from([]), Arc::from);
+                                    if self.tic_page_stamps.is_empty() {
+                                        self.tic_arm_retry_submit = submit_seq.saturating_add(64);
+                                    } else {
+                                        self.tic_region_epochs =
+                                            ArmedRegionEpochs::capture(bus, &self.tic_page_stamps);
+                                        self.tic_armed_epoch = pre_tic_arm;
+                                    }
+                                }
+                            } else if let Ok(raw_len) = read_descriptor_pool_into(
+                                header_pool,
+                                tic_count,
+                                bus,
+                                &mut self.scratch_pool_bytes,
+                            ) && raw_len == expected_bytes
+                            {
+                                let raw_slice =
+                                    self.scratch_pool_bytes.get(..raw_len).unwrap_or(&[]);
+                                let mut can_patch = true;
+                                for (idx, (&old_w, chunk32)) in self
+                                    .tic_words
+                                    .iter()
+                                    .zip(raw_slice.as_chunks::<32>().0.iter())
+                                    .enumerate()
+                                {
+                                    let mut new_w = [0u32; 8];
+                                    for (dst, c4) in new_w.iter_mut().zip(chunk32.as_chunks::<4>().0)
+                                    {
+                                        *dst = u32::from_le_bytes(*c4);
+                                    }
+                                    if old_w != new_w {
+                                        if let Ok(slot) = u32::try_from(idx) {
+                                            let _ = mark_changed_tic(
+                                                &mut self.scratch_changed_tic_bits,
+                                                slot,
+                                            );
+                                            changed_tics.push((slot, new_w));
+                                        }
+                                        if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
+                                            can_patch = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !can_patch {
+                                    clear_slot_bits_from_tics(
+                                        &mut self.scratch_changed_tic_bits,
+                                        &changed_tics,
+                                    );
+                                    return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
+                                }
+                                if changed_tics.is_empty() {
+                                    // TIC words are unchanged across the epoch/mapping bump; re-arm
+                                    // RO stamps in place (with backoff if unarmable) instead of
+                                    // throwing away the whole bindless heap.
+                                    self.tic_checked_submit_seq = submit_seq;
+                                    self.tic_checked_global = cur_global;
+                                    if self.tic_raw_bytes.len() != raw_len {
+                                        self.tic_raw_bytes.clear();
+                                        self.tic_raw_bytes.extend_from_slice(raw_slice);
+                                    }
+                                    if submit_seq == 0 || submit_seq >= self.tic_arm_retry_submit {
+                                        let pre_tic_arm = bus.armed_invalidation_epoch();
+                                        self.tic_page_stamps = bus
+                                            .arm_ro_gpu_range(
+                                                header_pool.address,
+                                                ByteLen::new(tic_bytes),
+                                            )
+                                            .ok()
+                                            .flatten()
+                                            .map_or_else(|| Arc::from([]), Arc::from);
+                                        if self.tic_page_stamps.is_empty() {
+                                            self.tic_arm_retry_submit =
+                                                submit_seq.saturating_add(64);
+                                        }
+                                        self.tic_region_epochs =
+                                            ArmedRegionEpochs::capture(bus, &self.tic_page_stamps);
+                                        self.tic_armed_epoch = (!self.tic_page_stamps.is_empty())
+                                            .then_some(pre_tic_arm)
+                                            .flatten();
+                                    }
+                                    if let Some(ep) = cur_tic {
+                                        self.tic_epoch = ep;
+                                    }
+                                } else {
+                                    new_tic_words = Some(decode_pool_words_from_bytes(raw_slice));
+                                    new_tic_epoch = cur_tic;
+                                }
                             } else {
-                                new_tic_words = Some(headers);
-                                new_tic_epoch = cur_tic;
+                                return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                             }
-                        } else {
-                            return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                         }
                     } else if !self.tic_page_stamps.is_empty() {
                         self.tic_region_epochs =
@@ -1494,6 +1637,10 @@ impl CachedBindlessHeapState {
                     || page_stamps_overlap_phys(&self.tsc_page_stamps, &inval_phys));
             let tsc_armed = !self.tsc_page_stamps.is_empty() || cur_armed.is_none();
             if sampler_pool.address.get() != 0 {
+                if tsc_mapping_changed {
+                    self.tsc_phys_addr = None;
+                }
+                let tsc_same_submit = submit_seq != 0 && self.tsc_checked_submit_seq == submit_seq;
                 if !tsc_mapping_changed
                     && tsc_armed
                     && ((self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
@@ -1503,6 +1650,18 @@ impl CachedBindlessHeapState {
                     if cur_armed.is_some() && !self.tsc_page_stamps.is_empty() {
                         self.tsc_armed_epoch = cur_armed;
                     }
+                } else if !tsc_mapping_changed
+                    && !tsc_armed
+                    && tsc_same_submit
+                    && ((cur_global.is_some() && cur_global == self.tsc_checked_global)
+                        || bus.region_write_epoch_for_gpu_range(
+                            sampler_pool.address,
+                            ByteLen::new(tsc_bytes),
+                        ) == Some(self.tsc_epoch))
+                {
+                    // Unarmed TSC pool already validated in this GPFIFO submit and untouched by
+                    // any GPU write since then.
+                    self.tsc_checked_global = cur_global;
                 } else {
                     let cur_tsc = bus.region_write_epoch_for_gpu_range(
                         sampler_pool.address,
@@ -1522,56 +1681,129 @@ impl CachedBindlessHeapState {
                             self.tsc_region_epochs =
                                 ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps);
                             self.tsc_armed_epoch = cur_armed;
-                        } else if let Ok(samplers) =
-                            read_descriptor_pool(sampler_pool, tsc_count, bus)
-                            && samplers.len() == self.tsc_words.len()
-                        {
-                            let mut can_patch = true;
-                            for (idx, (&old_w, &new_w)) in
-                                self.tsc_words.iter().zip(samplers.iter()).enumerate()
+                        } else {
+                            let expected_bytes = self.tsc_words.len().saturating_mul(32);
+                            if !tsc_mapping_changed
+                                && expected_bytes == usize::try_from(tsc_bytes).unwrap_or(usize::MAX)
                             {
-                                if old_w != new_w {
-                                    if new_w == [0u32; 8] && old_w != [0u32; 8] {
-                                        can_patch = false;
-                                        break;
-                                    }
-                                    if let Ok(slot) = u32::try_from(idx) {
-                                        changed_tscs.push((slot, new_w));
-                                    }
-                                    if changed_tscs.len() > MAX_INCREMENTAL_HEAP_PATCH {
-                                        can_patch = false;
-                                        break;
-                                    }
+                                if self.tsc_raw_bytes.len() != expected_bytes {
+                                    words_to_le_bytes(&self.tsc_words, &mut self.tsc_raw_bytes);
+                                }
+                                if self.tsc_phys_addr.is_none() {
+                                    self.tsc_phys_addr = bus.resolve_single_span_phys(
+                                        sampler_pool.address,
+                                        ByteLen::new(tsc_bytes),
+                                    );
                                 }
                             }
-                            if !can_patch {
-                                clear_slot_bits_from_tics(
-                                    &mut self.scratch_changed_tic_bits,
-                                    &changed_tics,
-                                );
-                                return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
-                            }
-                            if changed_tscs.is_empty() {
-                                let pre_tsc_arm = bus.armed_invalidation_epoch();
-                                self.tsc_page_stamps = bus
-                                    .arm_ro_gpu_range(sampler_pool.address, ByteLen::new(tsc_bytes))
-                                    .ok()
-                                    .flatten()
-                                    .map_or_else(|| Arc::from([]), Arc::from);
-                                self.tsc_region_epochs =
-                                    ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps);
-                                self.tsc_armed_epoch = (!self.tsc_page_stamps.is_empty())
-                                    .then_some(pre_tsc_arm)
-                                    .flatten();
+                            let phys_unchanged = !tsc_mapping_changed
+                                && self.tsc_raw_bytes.len() == expected_bytes
+                                && self.tsc_phys_addr.is_some_and(|pa| {
+                                    bus.bytes_equal_physical(pa, &self.tsc_raw_bytes) == Some(true)
+                                });
+                            if phys_unchanged {
+                                self.tsc_checked_submit_seq = submit_seq;
+                                self.tsc_checked_global = cur_global;
                                 if let Some(ep) = cur_tsc {
                                     self.tsc_epoch = ep;
                                 }
+                                if submit_seq == 0 || submit_seq >= self.tsc_arm_retry_submit {
+                                    let pre_tsc_arm = bus.armed_invalidation_epoch();
+                                    self.tsc_page_stamps = bus
+                                        .arm_ro_gpu_range(
+                                            sampler_pool.address,
+                                            ByteLen::new(tsc_bytes),
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .map_or_else(|| Arc::from([]), Arc::from);
+                                    if self.tsc_page_stamps.is_empty() {
+                                        self.tsc_arm_retry_submit = submit_seq.saturating_add(64);
+                                    } else {
+                                        self.tsc_region_epochs =
+                                            ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps);
+                                        self.tsc_armed_epoch = pre_tsc_arm;
+                                    }
+                                }
+                            } else if let Ok(raw_len) = read_descriptor_pool_into(
+                                sampler_pool,
+                                tsc_count,
+                                bus,
+                                &mut self.scratch_pool_bytes,
+                            ) && raw_len == expected_bytes
+                            {
+                                let raw_slice =
+                                    self.scratch_pool_bytes.get(..raw_len).unwrap_or(&[]);
+                                let mut can_patch = true;
+                                for (idx, (&old_w, chunk32)) in self
+                                    .tsc_words
+                                    .iter()
+                                    .zip(raw_slice.as_chunks::<32>().0.iter())
+                                    .enumerate()
+                                {
+                                    let mut new_w = [0u32; 8];
+                                    for (dst, c4) in new_w.iter_mut().zip(chunk32.as_chunks::<4>().0)
+                                    {
+                                        *dst = u32::from_le_bytes(*c4);
+                                    }
+                                    if old_w != new_w {
+                                        if new_w == [0u32; 8] && old_w != [0u32; 8] {
+                                            can_patch = false;
+                                            break;
+                                        }
+                                        if let Ok(slot) = u32::try_from(idx) {
+                                            changed_tscs.push((slot, new_w));
+                                        }
+                                        if changed_tscs.len() > MAX_INCREMENTAL_HEAP_PATCH {
+                                            can_patch = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !can_patch {
+                                    clear_slot_bits_from_tics(
+                                        &mut self.scratch_changed_tic_bits,
+                                        &changed_tics,
+                                    );
+                                    return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
+                                }
+                                if changed_tscs.is_empty() {
+                                    self.tsc_checked_submit_seq = submit_seq;
+                                    self.tsc_checked_global = cur_global;
+                                    if self.tsc_raw_bytes.len() != raw_len {
+                                        self.tsc_raw_bytes.clear();
+                                        self.tsc_raw_bytes.extend_from_slice(raw_slice);
+                                    }
+                                    if submit_seq == 0 || submit_seq >= self.tsc_arm_retry_submit {
+                                        let pre_tsc_arm = bus.armed_invalidation_epoch();
+                                        self.tsc_page_stamps = bus
+                                            .arm_ro_gpu_range(
+                                                sampler_pool.address,
+                                                ByteLen::new(tsc_bytes),
+                                            )
+                                            .ok()
+                                            .flatten()
+                                            .map_or_else(|| Arc::from([]), Arc::from);
+                                        if self.tsc_page_stamps.is_empty() {
+                                            self.tsc_arm_retry_submit =
+                                                submit_seq.saturating_add(64);
+                                        }
+                                        self.tsc_region_epochs =
+                                            ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps);
+                                        self.tsc_armed_epoch = (!self.tsc_page_stamps.is_empty())
+                                            .then_some(pre_tsc_arm)
+                                            .flatten();
+                                    }
+                                    if let Some(ep) = cur_tsc {
+                                        self.tsc_epoch = ep;
+                                    }
+                                } else {
+                                    new_tsc_words = Some(decode_pool_words_from_bytes(raw_slice));
+                                    new_tsc_epoch = cur_tsc;
+                                }
                             } else {
-                                new_tsc_words = Some(samplers);
-                                new_tsc_epoch = cur_tsc;
+                                return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                             }
-                        } else {
-                            return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                         }
                     } else if !self.tsc_page_stamps.is_empty() {
                         self.tsc_region_epochs =
@@ -1762,8 +1994,12 @@ impl CachedBindlessHeapState {
                     || self.global_write_epoch.is_none()
                     || cur_global != self.global_write_epoch)
             {
-                let mut keep = Vec::with_capacity(self.unarmed_watch_indices.len());
-                for w_idx in self.unarmed_watch_indices.drain(..) {
+                let mut write_pos = 0usize;
+                let total_unarmed = self.unarmed_watch_indices.len();
+                for read_pos in 0..total_unarmed {
+                    let Some(&w_idx) = self.unarmed_watch_indices.get(read_pos) else {
+                        break;
+                    };
                     let Some((slot, va, len, expected_epoch, _)) =
                         self.watched_ranges.get_mut(w_idx)
                     else {
@@ -1774,7 +2010,10 @@ impl CachedBindlessHeapState {
                     }
                     let cur_ep = bus.region_write_epoch_for_gpu_range(*va, *len);
                     if !mapping_changed && cur_ep == Some(*expected_epoch) {
-                        keep.push(w_idx);
+                        if let Some(dst) = self.unarmed_watch_indices.get_mut(write_pos) {
+                            *dst = w_idx;
+                        }
+                        write_pos = write_pos.saturating_add(1);
                     } else if let Some(&words) = new_tic_words
                         .as_ref()
                         .unwrap_or(&self.tic_words)
@@ -1800,7 +2039,7 @@ impl CachedBindlessHeapState {
                         return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                     }
                 }
-                self.unarmed_watch_indices = keep;
+                self.unarmed_watch_indices.truncate(write_pos);
             }
             if changed_tics.is_empty() && changed_tscs.is_empty() {
                 self.global_write_epoch = cur_global;
@@ -2422,10 +2661,20 @@ mod tests {
             tic_region_epochs: ArmedRegionEpochs::default(),
             tic_page_stamps: Arc::from([]),
             tic_armed_epoch: None,
+            tic_checked_submit_seq: 0,
+            tic_checked_global: None,
+            tic_arm_retry_submit: 0,
+            tic_raw_bytes: Vec::new(),
+            tic_phys_addr: None,
             tsc_epoch: 1,
             tsc_region_epochs: ArmedRegionEpochs::default(),
             tsc_page_stamps: Arc::from([]),
             tsc_armed_epoch: None,
+            tsc_checked_submit_seq: 0,
+            tsc_checked_global: None,
+            tsc_arm_retry_submit: 0,
+            tsc_raw_bytes: Vec::new(),
+            tsc_phys_addr: None,
             global_write_epoch: Some(1),
             armed_invalidation_epoch: Some(1),
             watched_armed_epoch: Some(1),
@@ -2451,6 +2700,7 @@ mod tests {
             skipped: 0,
             scratch_changed_tic_bits: Box::new([0u64; HEAP_SLOT_BITSET_WORDS]),
             scratch_resolved_slot_bits: Box::new([0u64; HEAP_SLOT_BITSET_WORDS]),
+            scratch_pool_bytes: Vec::new(),
         };
         heap.refresh_has_crop_slots();
         heap
@@ -2665,6 +2915,7 @@ mod tests {
             &[],
             &[],
             true,
+            0,
             &mut bus,
         );
         assert!(matches!(out, HeapCacheOutcome::HitNone));
@@ -2683,6 +2934,7 @@ mod tests {
             &[],
             &[],
             true,
+            0,
             &mut bus,
         );
         match out2 {
@@ -2845,6 +3097,7 @@ mod tests {
             &[],
             &[],
             true,
+            0,
             &mut bus,
         );
         assert!(matches!(out1, HeapCacheOutcome::HitNone));
@@ -2865,6 +3118,7 @@ mod tests {
             &[],
             &[],
             true,
+            0,
             &mut bus,
         );
         assert!(matches!(out2, HeapCacheOutcome::HitNone));
@@ -2884,6 +3138,7 @@ mod tests {
             &[],
             &[],
             true,
+            0,
             &mut bus,
         );
         match out3 {
@@ -2896,5 +3151,201 @@ mod tests {
         }
         assert_eq!(heap.unmapped_tic_slots, Vec::<u32>::new());
         assert_eq!(bus.validate_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies unarmed TIC same-submit skip, zero-copy bytes_equal_physical, arm_ro backoff, and cross-submit patch"
+    )]
+    fn unarmed_tic_pool_uses_same_submit_skip_zero_copy_phys_and_arm_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use viberden_gpu_core::maxwell::GpuMemoryReader;
+
+        struct UnarmedTicBus {
+            ram: Vec<u8>,
+            tic_va: u64,
+            global_ep: u64,
+            region_ep: u64,
+            read_gpu_calls: AtomicUsize,
+            bytes_eq_calls: AtomicUsize,
+            arm_calls: AtomicUsize,
+        }
+        impl GpuMemoryReader for UnarmedTicBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_gpu_calls.fetch_add(1, Ordering::Relaxed);
+                let off =
+                    usize::try_from(gpu_va.get().saturating_sub(self.tic_va)).unwrap_or(usize::MAX);
+                let src = self
+                    .ram
+                    .get(off..off.saturating_add(dst.len()))
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(dst.len() as u64),
+                    })?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for UnarmedTicBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn timestamp_ns(&self) -> u64 {
+                0
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+                self.arm_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+            fn region_write_epoch_for_gpu_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Option<u64> {
+                Some(self.region_ep)
+            }
+            fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+                let off = gpu_va.get().checked_sub(self.tic_va)?;
+                (off.checked_add(len.get())? <= self.ram.len() as u64).then_some(off)
+            }
+            fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+                self.bytes_eq_calls.fetch_add(1, Ordering::Relaxed);
+                let off = usize::try_from(phys).ok()?;
+                let src = self.ram.get(off..off.checked_add(expected.len())?)?;
+                Some(src == expected)
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+                Some((1, 1))
+            }
+        }
+
+        let mut bus = UnarmedTicBus {
+            ram: vec![0u8; 64],
+            tic_va: 0x1000,
+            global_ep: 1,
+            region_ep: 1,
+            read_gpu_calls: AtomicUsize::new(0),
+            bytes_eq_calls: AtomicUsize::new(0),
+            arm_calls: AtomicUsize::new(0),
+        };
+        let mut heap = make_test_heap(Vec::new(), Vec::new());
+        heap.header_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(0x1000),
+            limit: 1,
+        };
+        heap.sampler_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(0),
+            limit: 0,
+        };
+        heap.armed_invalidation_epoch = None;
+        heap.tic_words = vec![[0u32; 8]; 2];
+        heap.tic_checked_submit_seq = 1;
+        heap.tic_checked_global = Some(1);
+        heap.tic_arm_retry_submit = 65;
+
+        // 1. Same submit (submit_seq = 1) even after unrelated inline cbuf global bump:
+        // zero `read_gpu`, zero `bytes_equal_physical`, zero `arm_ro_gpu_range`!
+        bus.global_ep = 2;
+        let out1 = heap.check_cache(
+            heap.header_pool,
+            heap.sampler_pool,
+            false,
+            1,
+            1,
+            1,
+            &[],
+            &[],
+            true,
+            1,
+            &mut bus,
+        );
+        assert!(matches!(out1, HeapCacheOutcome::HitNone));
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.arm_calls.load(Ordering::Relaxed), 0);
+
+        // 2. Next submit (submit_seq = 2) with unchanged DRAM: validates via zero-copy
+        // `bytes_equal_physical` with ZERO `read_gpu` and ZERO `arm_ro` (still in backoff).
+        let out2 = heap.check_cache(
+            heap.header_pool,
+            heap.sampler_pool,
+            false,
+            1,
+            1,
+            1,
+            &[],
+            &[],
+            true,
+            2,
+            &mut bus,
+        );
+        assert!(matches!(out2, HeapCacheOutcome::HitNone));
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.arm_calls.load(Ordering::Relaxed), 0);
+
+        // 3. After backoff expires (submit_seq = 65), probes `arm_ro_gpu_range` once and backs off again.
+        let out3 = heap.check_cache(
+            heap.header_pool,
+            heap.sampler_pool,
+            false,
+            1,
+            1,
+            1,
+            &[],
+            &[],
+            true,
+            65,
+            &mut bus,
+        );
+        assert!(matches!(out3, HeapCacheOutcome::HitNone));
+        assert_eq!(bus.arm_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(heap.tic_arm_retry_submit, 129);
+
+        // 4. Next submit (submit_seq = 66) with modified slot 1: detects diff via
+        // `bytes_equal_physical == Some(false)` and emits exact `IncrementalPatch`!
+        bus.ram[32..36].copy_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
+        let out4 = heap.check_cache(
+            heap.header_pool,
+            heap.sampler_pool,
+            false,
+            1,
+            1,
+            1,
+            &[],
+            &[],
+            true,
+            66,
+            &mut bus,
+        );
+        match out4 {
+            HeapCacheOutcome::IncrementalPatch(patch) => {
+                assert_eq!(patch.changed_tics.len(), 1);
+                assert_eq!(patch.changed_tics[0].0, 1);
+                assert_eq!(patch.changed_tics[0].1[0], 0xDEAD_BEEF);
+            }
+            _ => panic!("expected incremental patch for modified unarmed TIC slot"),
+        }
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 1);
     }
 }

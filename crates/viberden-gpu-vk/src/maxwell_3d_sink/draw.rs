@@ -1366,6 +1366,7 @@ impl VkMaxwell3dSink {
                     &snapshots,
                     &active_write_ranges,
                     general_feedback,
+                    self.submit_seq,
                     bus,
                 ),
                 None => HeapCacheOutcome::Miss(HeapMissReason::Other),
@@ -1970,6 +1971,10 @@ impl VkMaxwell3dSink {
                         }
                         if let Some(tw) = patch.new_tic_words {
                             cached.tic_words = tw;
+                            cached.tic_raw_bytes.clear();
+                            cached.tic_phys_addr = None;
+                            cached.tic_checked_submit_seq = self.submit_seq;
+                            cached.tic_checked_global = patch.new_global_epoch;
                             let tic_bytes = u64::from(
                                 cmd.tic_pool
                                     .limit
@@ -1986,6 +1991,9 @@ impl VkMaxwell3dSink {
                                 .ok()
                                 .flatten()
                                 .map_or_else(|| Arc::from([]), Arc::from);
+                            if cached.tic_page_stamps.is_empty() {
+                                cached.tic_arm_retry_submit = self.submit_seq.saturating_add(64);
+                            }
                             cached.tic_region_epochs =
                                 ArmedRegionEpochs::capture(bus, &cached.tic_page_stamps);
                             cached.tic_armed_epoch = (!cached.tic_page_stamps.is_empty())
@@ -1994,6 +2002,10 @@ impl VkMaxwell3dSink {
                         }
                         if let Some(sw) = patch.new_tsc_words {
                             cached.tsc_words = sw;
+                            cached.tsc_raw_bytes.clear();
+                            cached.tsc_phys_addr = None;
+                            cached.tsc_checked_submit_seq = self.submit_seq;
+                            cached.tsc_checked_global = patch.new_global_epoch;
                             let sampler_limit = if ctx.via_header_index {
                                 cmd.tic_pool.limit
                             } else {
@@ -2014,6 +2026,9 @@ impl VkMaxwell3dSink {
                                 .ok()
                                 .flatten()
                                 .map_or_else(|| Arc::from([]), Arc::from);
+                            if cached.tsc_page_stamps.is_empty() {
+                                cached.tsc_arm_retry_submit = self.submit_seq.saturating_add(64);
+                            }
                             cached.tsc_region_epochs =
                                 ArmedRegionEpochs::capture(bus, &cached.tsc_page_stamps);
                             cached.tsc_armed_epoch = (!cached.tsc_page_stamps.is_empty())
@@ -2412,10 +2427,28 @@ impl VkMaxwell3dSink {
                                 tic_region_epochs,
                                 tic_page_stamps,
                                 tic_armed_epoch,
+                                tic_checked_submit_seq: self.submit_seq,
+                                tic_checked_global: pre_global,
+                                tic_arm_retry_submit: if tic_armed_epoch.is_none() {
+                                    self.submit_seq.saturating_add(64)
+                                } else {
+                                    0
+                                },
+                                tic_raw_bytes: Vec::new(),
+                                tic_phys_addr: None,
                                 tsc_epoch,
                                 tsc_region_epochs,
                                 tsc_page_stamps,
                                 tsc_armed_epoch,
+                                tsc_checked_submit_seq: self.submit_seq,
+                                tsc_checked_global: pre_global,
+                                tsc_arm_retry_submit: if tsc_armed_epoch.is_none() {
+                                    self.submit_seq.saturating_add(64)
+                                } else {
+                                    0
+                                },
+                                tsc_raw_bytes: Vec::new(),
+                                tsc_phys_addr: None,
                                 global_write_epoch: pre_global,
                                 armed_invalidation_epoch,
                                 watched_armed_epoch,
@@ -2443,6 +2476,7 @@ impl VkMaxwell3dSink {
                                 scratch_resolved_slot_bits: Box::new(
                                     [0u64; HEAP_SLOT_BITSET_WORDS],
                                 ),
+                                scratch_pool_bytes: Vec::new(),
                             };
                             cached_state.refresh_has_crop_slots();
                             self.perf.heap_mc_slots.store(

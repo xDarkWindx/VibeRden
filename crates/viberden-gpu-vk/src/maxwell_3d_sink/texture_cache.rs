@@ -8,14 +8,12 @@ use viberden_policy::GpuResidencyMode;
 use viberden_shader::TexTarget;
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
 
+use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode};
 use super::tic::{
     MAX_CACHEABLE_TEXTURE_BYTES, TicDecodedData, compute_tic_cache_footprint, read_from_snapshot,
     read_tic_texture_data_with_gob_swap, read_tic_texture_data_with_reader,
 };
-use super::{
-    BatchTexPrepare, DirtySsboIndex, PendingBatchTexDecode, effective_mapping_epochs,
-    empty_page_stamps,
-};
+use super::{DirtySsboIndex, effective_mapping_epochs, empty_page_stamps};
 use crate::cache_budget::{CacheBudget, collect_lru};
 use crate::maxwell_3d::MAX_COLOR_ATTACHMENTS;
 use crate::resident_surfaces::{FxHashMap, FxHashSet};

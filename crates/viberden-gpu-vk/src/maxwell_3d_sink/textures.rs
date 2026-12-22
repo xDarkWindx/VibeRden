@@ -15,6 +15,7 @@ use viberden_hw_spec::maxwell::{
 use viberden_shader::{ShaderStage, TexTarget, Texture2dBinding, texture_2d_descriptor_binding};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
+use super::bindless_heap::{CachedHeapCandidateSlot, CachedHeapMipChainCandidate};
 use super::descriptor_cache::{
     CachedResidentTexFast, CachedResidentTexFastSource, CachedStaticTexFast, CachedTicSlot,
     DescriptorPoolCache, tic_raw_address_is_unmapped,
@@ -28,10 +29,9 @@ use super::tic::{
     tic_format_info, tic_host_swizzle, tic_is_stencil_sampling, vk_formats_alias_compatible,
 };
 use super::{
-    BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, CachedHeapCandidateSlot,
-    CachedHeapMipChainCandidate, CbufData, OptionalDrawStages, PhysRangeCache, PhysRangeList,
-    VkMaxwell3dLandHandle, empty_bytes_arc, read_cbuf_word, read_native_root_table_word,
-    stage_const_buffers,
+    BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, CbufData, OptionalDrawStages,
+    PhysRangeCache, PhysRangeList, VkMaxwell3dLandHandle, empty_bytes_arc, read_cbuf_word,
+    read_native_root_table_word, stage_const_buffers,
 };
 use crate::maxwell_3d::{
     MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,

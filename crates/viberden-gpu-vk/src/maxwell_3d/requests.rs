@@ -10,12 +10,13 @@ use viberden_types::{ContentEpoch, ImageHandle, PageIndex};
 use super::descriptors::Maxwell3dStorageImageInput;
 use super::formats::Maxwell3dClearColor;
 use super::pipeline::Maxwell3dTessellationStages;
+use super::ssbos::ResidentComputeSsboDiff;
 use super::vertex::Maxwell3dIndexType;
 use super::viewport::Maxwell3dScissor;
 use super::xfb::XfbBufferTarget;
 use super::{
     DirtySurfaceRanges, MAX_COLOR_ATTACHMENTS, MaxIndexScan, Maxwell3dDrawDesc,
-    Maxwell3dSharedSsboGroup, MipChainSlice, ResidentComputeSsboDiff,
+    Maxwell3dSharedSsboGroup, MipChainSlice,
 };
 use crate::maxwell_3d_state::{
     BlendState, Maxwell3dSamplerConfig, Maxwell3dTextureUpload, MaxwellDepthFormat,

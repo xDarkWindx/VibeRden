@@ -16,11 +16,12 @@ use viberden_shader::{
 
 use super::limits::Maxwell3dDeviceLimits;
 use super::pipeline::{Maxwell3dVkPipeline, MergedStageBindings, StageSpirvSet, stage_to_vk_flags};
+use super::ssbos::ResidentSsboBuffers;
 use super::targets::TransientGraphicsStorageImage;
 use super::vertex::{
     DUMMY_ZERO_VERTEX_INDEX_BYTES, Maxwell3dVertexLayout, find_vertex_buffer_bytes,
 };
-use super::{DrawTransient, Maxwell3dSharedSsboGroup, Res, ResidentSsboBuffers, Vk3dPerfAtomics};
+use super::{DrawTransient, Maxwell3dSharedSsboGroup, Res, Vk3dPerfAtomics};
 use crate::bindless_heap::BindlessHeap;
 use crate::context_probe::vk_err;
 use crate::kepler_compute_sink::{

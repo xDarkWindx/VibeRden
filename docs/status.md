@@ -4,7 +4,7 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-16 · branch `dev` (`origin/dev` pós-Wave 29; `main` em `d5f069c`; Waves 1–29 + Delta-1/2 + A32 + GUI integradas; `cargo xtask check` GREEN: `2394` testes em 42 suítes na época; em 2026-12-22 a `dev` em `8a61e5a` **não** está verde, ver D8 e D9)
+Atualizado: 2026-12-16 · branch `dev` (`origin/dev` pós-Wave 29; `main` em `d5f069c`; Waves 1–29 + Delta-1/2 + A32 + GUI integradas; `cargo xtask check` GREEN: `2394` testes em 42 suítes na época; em 2026-12-22 a `dev` em `8a61e5a` **não** está verde, ver D9)
 
 ---
 
@@ -43,7 +43,6 @@ Atualizado: 2026-12-16 · branch `dev` (`origin/dev` pós-Wave 29; `main` em `d5
 | **D4** | Onde rodam os traces reais (§9, §13) | **Aberta (não bloqueia Fase 1)** | Fechar antes do primeiro trace comercial (fim da Fase 1 / Pokopia): armazenamento privado acessível às sessões na nuvem vs runner na máquina Windows do usuário, mais teto para itens aguardando validação no alvo. |
 | **D5** | Lastro de buffer do guest na GPU (§8.5) | **Aberta (não bloqueia Fase 1)** | Manter a cópia no consumo como referência. Medir custo por draw no primeiro trace pesado. Só testar espelho ou importação se houver ganho plausível e prova de estabilidade até a última leitura (§8.5 e §9). |
 | **D6** | Ritmo de iteração no bring-up de jogos | **Aberta** | Alinhar com o usuário: continuar direto na `dev` (otimizado com worktree quente + `cargo-mutants` filtrado) ou iterar bring-up rápido numa branch `exp/bringup` (`AGENTS.md` §4) promovendo em lotes revisados para a `dev`. |
-| **D8** | `libc` em `viberden-hos` no alvo Android | **Aberta: reprova o estágio 1 do `xtask check`** | Entra por `aes → cpufeatures` desde `faeec93`. Liberar no guard (`find_forbidden_pure_deps`) ou restringir `aes` ao x86_64 e manter uma AES própria nos demais alvos. |
 | **D9** | Clippy `-D warnings` e `viberden-gui` no Linux | **Aberta: reprovam os estágios 3 e 4 do `xtask check`** | Restam ~870 avisos, a maioria `indexing_slicing` e `arithmetic_side_effects` em caminho quente: corrigir por lote ou rever o lint. A GUI não compila no Linux (`winit` sem `x11`/`wayland`): habilitar a feature ou tirá-la do estágio. |
 
 ---

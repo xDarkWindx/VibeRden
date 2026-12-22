@@ -10,13 +10,16 @@ repository.workspace = true
 test-fixtures = []
 
 [dependencies]
-aes = { version = "0.8.4", default-features = false }
 viberden-video-core = { path = "../viberden-video-core" }
 ruzstd-zbic = { path = "../../third_party/ruzstd-zbic", default-features = false, features = ["std"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 viberden-hw-spec = { path = "../viberden-hw-spec" }
 viberden-memory-model = { path = "../viberden-memory-model" }
 viberden-types = { path = "../viberden-types" }
+
+# Elsewhere the crate falls back to software anyway and pulls `libc` on Android (see `soft_aes`).
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+aes = { version = "0.8.4", default-features = false }
 
 [lints]
 workspace = true

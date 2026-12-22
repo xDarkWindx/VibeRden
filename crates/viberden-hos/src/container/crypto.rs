@@ -2,13 +2,43 @@
 //!
 //! Implements FIPS-197 AES-128, big-endian NCA AES-128-CTR, Nintendo Switch
 //! AES-128-XTS (`0x200`-byte sectors with big-endian sector index tweak),
-//! and FIPS 180-4 SHA-256 without `unsafe` code of its own. AES comes from the `aes` crate, which
-//! uses the CPU's instructions: everything a game reads from an encrypted package goes through it.
+//! and FIPS 180-4 SHA-256 without `unsafe` code of its own. On x86, AES comes from the `aes`
+//! crate, which uses the CPU's instructions: everything a game reads from an encrypted package goes
+//! through it. Other hosts use the `soft_aes` module.
 
 use std::error::Error;
 use std::fmt;
 
-use aes::cipher::{BlockDecrypt as _, BlockEncrypt as _, KeyInit as _};
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+use super::soft_aes as backend;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod backend {
+    use aes::cipher::{BlockDecrypt as _, BlockEncrypt as _, KeyInit as _};
+
+    pub(super) use aes::Block;
+
+    #[derive(Clone)]
+    pub(super) struct Cipher(aes::Aes128);
+
+    impl Cipher {
+        pub(super) fn new(key: &[u8; super::AES_BLOCK_SIZE]) -> Self {
+            Self(aes::Aes128::new(key.into()))
+        }
+
+        pub(super) fn encrypt_blocks(&self, blocks: &mut [Block]) {
+            self.0.encrypt_blocks(blocks);
+        }
+
+        pub(super) fn encrypt_block(&self, block: &mut [u8; super::AES_BLOCK_SIZE]) {
+            self.0.encrypt_block(block.into());
+        }
+
+        pub(super) fn decrypt_block(&self, block: &mut [u8; super::AES_BLOCK_SIZE]) {
+            self.0.decrypt_block(block.into());
+        }
+    }
+}
 
 /// AES-128 block size in bytes.
 pub const AES_BLOCK_SIZE: usize = 16;
@@ -50,7 +80,7 @@ impl Error for CryptoError {}
 /// [`fmt::Debug`] always redacts round-key material.
 #[derive(Clone)]
 pub struct Aes128 {
-    cipher: aes::Aes128,
+    cipher: backend::Cipher,
 }
 
 impl fmt::Debug for Aes128 {
@@ -66,24 +96,24 @@ impl Aes128 {
     #[must_use]
     pub fn new(key: &[u8; AES_BLOCK_SIZE]) -> Self {
         Self {
-            cipher: aes::Aes128::new(key.into()),
+            cipher: backend::Cipher::new(key),
         }
     }
 
     /// Encrypts a single 16-byte block with AES-128-ECB.
     #[must_use]
     pub fn encrypt_block(&self, input: &[u8; AES_BLOCK_SIZE]) -> [u8; AES_BLOCK_SIZE] {
-        let mut block = (*input).into();
+        let mut block = *input;
         self.cipher.encrypt_block(&mut block);
-        block.into()
+        block
     }
 
     /// Decrypts a single 16-byte block with AES-128-ECB.
     #[must_use]
     pub fn decrypt_block(&self, input: &[u8; AES_BLOCK_SIZE]) -> [u8; AES_BLOCK_SIZE] {
-        let mut block = (*input).into();
+        let mut block = *input;
         self.cipher.decrypt_block(&mut block);
-        block.into()
+        block
     }
 }
 
@@ -102,12 +132,12 @@ pub fn aes_128_ctr_apply(
         return;
     }
 
-    let cipher = aes::Aes128::new(key.into());
+    let cipher = backend::Cipher::new(key);
     let mut block_index = byte_offset >> 4;
     let mut offset_in_block = usize::from(byte_offset.to_le_bytes()[0] & 0x0f);
     let mut remaining = data;
     // The CPU works on several blocks at once; one at a time leaves most of its speed unused.
-    let mut keystream = [aes::Block::default(); CTR_BATCH_BLOCKS];
+    let mut keystream = [backend::Block::default(); CTR_BATCH_BLOCKS];
 
     while !remaining.is_empty() {
         for block in &mut keystream {

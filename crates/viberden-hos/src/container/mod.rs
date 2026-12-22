@@ -12,6 +12,8 @@ pub mod nsp;
 pub mod nup;
 pub mod patch;
 pub mod pfs0;
+#[cfg(any(test, not(any(target_arch = "x86", target_arch = "x86_64"))))]
+mod soft_aes;
 pub mod xci;
 
 use std::error::Error;

@@ -21,3 +21,6 @@ rustc-dep-of-std = []
 
 [package.metadata.viberden]
 layer = "pure"
+
+# Its own root: cargo would otherwise look for one above a nested git worktree.
+[workspace]

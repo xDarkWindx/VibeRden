@@ -149,7 +149,8 @@ const MAX_EXEFS_MODULE_BYTES: u64 = 0x1000_0000;
 const MAX_EXEFS_TOTAL_BYTES: u64 = 0x2000_0000;
 /// Upper bound passed to [`plan_exefs_load`] before sizing the exact `2 MiB`-aligned code region (`4 GiB`).
 const MAX_EXEFS_CODE_REGION_BYTES: u64 = 0x1_0000_0000;
-/// Default physical guest DRAM pool allocated for Phase 1 homebrew execution (`128 MiB`).
+/// Guest DRAM pool of a session that names no size (`128 MiB`): synthetic programs only, since a
+/// real run gets the whole [`DramLayout`].
 const DEFAULT_CLI_DRAM_BYTES: u64 = 128 * 1024 * 1024;
 /// Reserved headroom inside physical DRAM for dynamic TLS / `TransferMemory` pages (`4 MiB`).
 const DYNAMIC_BOOT_RESERVE_BYTES: u64 = 4 * 1024 * 1024;
@@ -14577,8 +14578,7 @@ fn apply_program_platform(
             out.dram_layout = dram_layout_for_platform(detected, &out.policies)?;
         }
     }
-    let dram =
-        dram_override.unwrap_or_else(|| resolve_target_dram_bytes(&args.target, out.dram_layout));
+    let dram = dram_override.unwrap_or_else(|| resolve_dram_bytes(out.dram_layout));
     Ok((out, dram))
 }
 
@@ -15419,14 +15419,8 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
     Ok(())
 }
 
-const fn resolve_target_dram_bytes(target: &RunTarget, dram_layout: DramLayout) -> u64 {
-    match target {
-        RunTarget::Nsp { .. }
-        | RunTarget::Xci { .. }
-        | RunTarget::Exefs { .. }
-        | RunTarget::Nup(_) => dram_layout.total_bytes().get(),
-        RunTarget::Nro(_) => DEFAULT_CLI_DRAM_BYTES,
-    }
+const fn resolve_dram_bytes(dram_layout: DramLayout) -> u64 {
+    dram_layout.total_bytes().get()
 }
 
 /// Executes `viberden-cli run (<file.nro> | <file.nsp> [--keys <prod.keys>] | --exefs-dir <dir> [--romfs-dir <dir>]) ...`
@@ -15448,8 +15442,7 @@ pub(crate) fn run_nro_with_dram_override(
     validate_headless_run_options(args)?;
     let _high_res_timer = viberden_host_mem::HighResTimerGuard::acquire();
     let resolved = resolve_run_config(args, env_policy)?;
-    let effective_dram = dram_override
-        .unwrap_or_else(|| resolve_target_dram_bytes(&args.target, resolved.dram_layout));
+    let effective_dram = dram_override.unwrap_or_else(|| resolve_dram_bytes(resolved.dram_layout));
 
     let (sd_fs, sd_display): (Box<dyn VirtualSdFs>, String) = match args.sd_dir.as_deref() {
         Some(dir) => {
@@ -18886,7 +18879,7 @@ mod tests {
     use super::{
         GuestImage, HostMappingPublisher, PublishedTranslator, ResolvedRunConfig, VerifyOutcome,
         boot_nro_guest, create_host_memory, execute_single_cpu_on_host,
-        execute_verify_dual_cpu_on_hosts, resolve_run_config, run_nro, run_nro_bytes,
+        execute_verify_dual_cpu_on_hosts, resolve_run_config, run_nro_bytes,
         run_nro_with_dram_override, run_with_dual_hosts, run_with_single_host,
         teardown_host_memory,
     };
@@ -18894,6 +18887,18 @@ mod tests {
     use crate::host_sd_fs::HostSdFs;
 
     const TEST_DRAM_BYTES: u64 = 32 * 1024 * 1024;
+
+    /// [`super::run_nro`] with a small DRAM pool for homebrews: these tests run in parallel, and
+    /// each real session commits the console's whole memory.
+    fn run_nro(
+        args: &RunArgs,
+        env_policy: Result<Option<String>, super::PolicyProblem>,
+    ) -> Result<super::RunCommandOutput, String> {
+        let dram =
+            matches!(args.target, RunTarget::Nro(_)).then_some(super::DEFAULT_CLI_DRAM_BYTES);
+        run_nro_with_dram_override(args, env_policy, dram)
+    }
+
     static RUN_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct RunTempDir(PathBuf);
@@ -29099,7 +29104,7 @@ mod tests {
         let nro_path = tmp.0.join("ret.nro");
         fs::write(&nro_path, &nro_bytes).unwrap();
 
-        let text_out = super::run_nro(
+        let text_out = run_nro(
             &RunArgs {
                 target: RunTarget::Nro(nro_path.clone()),
                 platform: Some(Platform::Switch1),
@@ -29124,7 +29129,7 @@ mod tests {
             text_out.text
         );
 
-        let json_out = super::run_nro(
+        let json_out = run_nro(
             &RunArgs {
                 target: RunTarget::Nro(nro_path),
                 platform: Some(Platform::Switch1),
@@ -30273,7 +30278,7 @@ mod tests {
         fs::write(&nro_path, &nro_bytes).unwrap();
 
         // 1. Target path is an existing directory -> fail closed before execution.
-        let dir_err = super::run_nro(
+        let dir_err = run_nro(
             &RunArgs {
                 target: RunTarget::Nro(nro_path.clone()),
                 platform: Some(Platform::Switch1),
@@ -30300,7 +30305,7 @@ mod tests {
 
         // 2. Zero presented frames -> fail closed without creating a partial trace file.
         let zero_path = tmp.0.join("zero.vrtrace");
-        let zero_err = super::run_nro(
+        let zero_err = run_nro(
             &RunArgs {
                 target: RunTarget::Nro(nro_path),
                 platform: Some(Platform::Switch1),
@@ -33852,36 +33857,63 @@ mod tests {
     }
 
     #[test]
-    fn dram_layout_resolve_target_dram_bytes_matches_target_and_layout() {
-        let nsp = RunTarget::Nsp {
-            nsp_path: PathBuf::from("game.nsp"),
-            keys_path: None,
-        };
-        let xci = RunTarget::Xci {
-            xci_path: PathBuf::from("game.xci"),
-            keys_path: None,
-        };
-        let exefs = RunTarget::Exefs {
-            exefs_dir: PathBuf::from("exefs"),
-            romfs_dir: None,
-        };
-        let nro = RunTarget::Nro(PathBuf::from("hb.nro"));
-
+    fn a_run_gets_the_whole_dram_of_its_layout() {
         for (layout, expected_gb) in [
-            (DramLayout::Gb4, 4u64),
-            (DramLayout::Gb6, 6u64),
-            (DramLayout::Gb8, 8u64),
-            (DramLayout::Gb12, 12u64),
+            (DramLayout::Gb4, 4_u64),
+            (DramLayout::Gb6, 6),
+            (DramLayout::Gb8, 8),
+            (DramLayout::Gb12, 12),
         ] {
-            let expected = expected_gb * 1024 * 1024 * 1024;
-            assert_eq!(super::resolve_target_dram_bytes(&nsp, layout), expected);
-            assert_eq!(super::resolve_target_dram_bytes(&xci, layout), expected);
-            assert_eq!(super::resolve_target_dram_bytes(&exefs, layout), expected);
-            assert_eq!(
-                super::resolve_target_dram_bytes(&nro, layout),
-                super::DEFAULT_CLI_DRAM_BYTES
-            );
+            assert_eq!(super::resolve_dram_bytes(layout), expected_gb << 30);
         }
+    }
+
+    /// `SetHeapSize(256 MiB)` followed by a clean exit, or `BRK #1` when the heap was refused.
+    const HEAP_256_MIB_THEN_EXIT: [u32; 5] = [
+        0xD2A2_0001, // MOVZ X1, #0x1000, LSL #16
+        0xD400_0021, // SVC  #0x01 (SetHeapSize)
+        0xB500_0040, // CBNZ X0, +8
+        0xD400_00E1, // SVC  #0x07 (ExitProcess)
+        0xD420_0020, // BRK  #1
+    ];
+
+    #[test]
+    fn a_homebrew_gets_the_memory_of_the_console() {
+        let tmp = RunTempDir::new("homebrew_full_dram");
+        let nro_path = tmp.0.join("heap256.nro");
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &HEAP_256_MIB_THEN_EXIT,
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x25; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        fs::write(&nro_path, &nro_bytes).unwrap();
+        let out = super::run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path),
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
+                platform: Some(Platform::Switch1),
+                platform_explicit: false,
+                no_config: false,
+                json: false,
+                log: RunLogArgs::default(),
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, ExitCode::SUCCESS, "out={}", out.text);
+        assert!(
+            out.text.contains("stop_reason: process_exited"),
+            "out={}",
+            out.text
+        );
     }
 
     #[test]
@@ -33921,23 +33953,11 @@ mod tests {
     fn dram_layout_run_nro_exefs_uses_full_gb4_without_override() {
         let tmp = RunTempDir::new("dram_layout_gb4_exefs");
         let npdm = build_synthetic_npdm_64bit(0x0100_0000_0000_4444, 0x20_0000);
-        // Request a 256 MiB heap via SVC #0x01 (SetHeapSize) — succeeds on DramLayout::Gb4
-        // (4 GiB) and fails closed if `run_nro` falls back to 128 MiB `DEFAULT_CLI_DRAM_BYTES`.
-        //   MOVZ X1, #0x1000, LSL #16  (0x1000_0000 = 256 MiB)
-        //   SVC  #0x01                 (SetHeapSize)
-        //   CBNZ X0, +8                (branch to BRK #1 if SetHeapSize failed)
-        //   SVC  #0x07                 (ExitProcess)
-        //   BRK  #1
-        let heap256_code: Vec<u8> = [
-            0xD2A2_0001_u32,
-            0xD400_0021,
-            0xB500_0040,
-            0xD400_00E1,
-            0xD420_0020,
-        ]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
+        // The 256 MiB heap fits `DramLayout::Gb4` (4 GiB) and not a 128 MiB pool.
+        let heap256_code: Vec<u8> = HEAP_256_MIB_THEN_EXIT
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
         let heap256_nso = build_uncompressed_nso(&heap256_code, &[], &[], 0);
         let exefs_dir = tmp.0.join("exefs");
         fs::create_dir_all(&exefs_dir).unwrap();

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+//! Captures git, compiler and profile facts for `viberden_build_info::CURRENT`.
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;

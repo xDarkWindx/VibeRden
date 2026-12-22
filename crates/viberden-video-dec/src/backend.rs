@@ -1,3 +1,5 @@
+//! Native decoders behind the `VideoBackend` contract of `viberden-video-core`.
+
 use crate::{Decoder, Frame, PixelLayout, Received, SendOutcome};
 use viberden_video_core::{
     backend::{BackendError, Picture, PicturePlanes, StreamDecoder, VideoBackend},

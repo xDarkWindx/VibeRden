@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+//! Captures the profile and flags of this binary for its `BuildIdentity`.
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;

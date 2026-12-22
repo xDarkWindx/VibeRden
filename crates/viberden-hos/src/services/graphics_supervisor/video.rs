@@ -1,3 +1,5 @@
+//! Video codec service: decode requests, their guest writeback and output fence waits.
+
 use super::{
     Arc, BTreeMap, GuestVAddr, ImageLayout, IpcContext, IpcRequest, IpcResponse,
     KernelObjectHandle, Mutex, NativeImageRegistry, NvDrvState, OutObject, ResolvedHandle,

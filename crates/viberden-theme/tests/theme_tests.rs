@@ -1,3 +1,5 @@
+//! Theme parsing, package discovery and launcher settings.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

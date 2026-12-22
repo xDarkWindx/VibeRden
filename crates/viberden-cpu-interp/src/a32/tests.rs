@@ -1,3 +1,5 @@
+//! A32 interpreter tests: ARM and Thumb coverage, exclusives, CP15 and fail-closed states.
+
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
     Cpsr, CpuContextA32, CpuCoreA32, CpuEnv, CpuMemoryFault, CpuStateError, DataCacheOp,

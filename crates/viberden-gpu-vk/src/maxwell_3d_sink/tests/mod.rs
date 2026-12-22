@@ -1,3 +1,5 @@
+//! Sink tests by subject, with the fake buses and pushbuffer builders they share.
+
 mod buffers;
 mod clear;
 mod draw;

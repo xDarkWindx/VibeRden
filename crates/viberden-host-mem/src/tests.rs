@@ -1,3 +1,5 @@
+//! Host memory tests: admission, coherence, exclusives, landings and fastmem.
+
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};

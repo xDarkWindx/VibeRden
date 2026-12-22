@@ -1,3 +1,5 @@
+//! Video codec session tests over a synthetic decoder.
+
 use super::tests::{build_tipc_req, send_tipc};
 use super::*;
 use crate::ipc::{IpcBridge, IpcRouter, wire::BufferDescriptorABW};

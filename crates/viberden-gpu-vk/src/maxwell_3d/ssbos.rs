@@ -11,12 +11,11 @@ use ash::vk::{
 use viberden_shader::{MAX_SSBO_BIND_RANGE, ShaderStage};
 use viberden_types::GpuFenceSeq;
 
+use super::batch::MAX_EAGER_STAGING_POOL;
 use super::descriptors::alloc_transient_buffer;
 use super::perf::Vk3dPerfAtomics;
 use super::requests::ResidentSsboUpdate;
-use super::{
-    DrawTransient, MAX_EAGER_STAGING_POOL, Maxwell3dVkSession, Res, SsboReadback, finished_err,
-};
+use super::{DrawTransient, Maxwell3dVkSession, Res, SsboReadback, finished_err};
 use crate::cache_budget::{CacheBudget, collect_lru};
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context_probe::vk_err;

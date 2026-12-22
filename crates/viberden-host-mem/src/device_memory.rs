@@ -261,7 +261,8 @@ impl DeviceMemory {
         };
         // SAFETY: `src` is a validated `start..end` subslice of `self.atomic_slice()` with
         // length `expected.len()`, and `expected` is a live `&[u8]` slice of the same length.
-        let eq = unsafe { atomic_bytes_equal_backing(src.as_ptr(), expected.as_ptr(), expected.len()) };
+        let eq =
+            unsafe { atomic_bytes_equal_backing(src.as_ptr(), expected.as_ptr(), expected.len()) };
         Ok(eq)
     }
 
@@ -1388,7 +1389,8 @@ mod tests {
     }
 
     #[test]
-    fn bytes_equal_physical_detects_every_byte_position_and_length() -> Result<(), HostMemoryError> {
+    fn bytes_equal_physical_detects_every_byte_position_and_length() -> Result<(), HostMemoryError>
+    {
         let mem = test_device_memory(2)?;
         for &offset in &[0_u64, 1, 3, 7, 13, 64] {
             for &len in &[
@@ -1396,7 +1398,9 @@ mod tests {
                 300, 4096,
             ] {
                 let mut data: Vec<u8> = (0..len)
-                    .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(11)) & 0xFF).unwrap_or(0))
+                    .map(|i| {
+                        u8::try_from((i.wrapping_mul(37).wrapping_add(11)) & 0xFF).unwrap_or(0)
+                    })
                     .collect();
                 let pa = GuestPAddr::new(offset);
                 mem.write_physical(pa, &data)?;

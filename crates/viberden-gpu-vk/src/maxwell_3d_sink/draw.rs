@@ -701,8 +701,7 @@ impl VkMaxwell3dSink {
                     } else if m.topology_epoch == cur_topology_for_memo
                         && m.land_epoch == cur_land_for_memo
                         && (m.all_resident_dirty
-                            || (m.res_armed_epoch.is_some()
-                                && m.res_armed_epoch == cur_armed_tex)
+                            || (m.res_armed_epoch.is_some() && m.res_armed_epoch == cur_armed_tex)
                             || (!m.res_region_epochs.is_empty()
                                 && m.res_region_epochs.is_valid(bus))
                             || (cur_armed_tex.is_none()
@@ -1548,7 +1547,8 @@ impl VkMaxwell3dSink {
                          resolved: Result<Option<DecodedTexture2d>, GpuExecError>,
                          patch_textures: &mut Vec<DecodedTexture2d>,
                          cleared_tics: &mut Vec<u32>,
-                         patch_unmapped_slots: &mut Vec<u32>| match resolved {
+                         patch_unmapped_slots: &mut Vec<u32>| match resolved
+                        {
                             Ok(Some(tex))
                                 if tex.content_id != 0
                                     && !is_uint_vk_format(tex.vk_format)
@@ -2512,12 +2512,10 @@ impl VkMaxwell3dSink {
                                 .wrapping_add(self.local_mirror_bumps);
                             let post_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
                             let post_land_epoch = self.land_epoch.load(Ordering::Acquire);
-                            let tic_armed_epoch = (!tic_page_stamps.is_empty())
-                                .then_some(pre_armed)
-                                .flatten();
-                            let tsc_armed_epoch = (!tsc_page_stamps.is_empty())
-                                .then_some(pre_armed)
-                                .flatten();
+                            let tic_armed_epoch =
+                                (!tic_page_stamps.is_empty()).then_some(pre_armed).flatten();
+                            let tsc_armed_epoch =
+                                (!tsc_page_stamps.is_empty()).then_some(pre_armed).flatten();
                             let watched_armed_epoch = pre_armed;
                             let all_armed = (cmd.tic_pool.address.get() == 0
                                 || !tic_page_stamps.is_empty())

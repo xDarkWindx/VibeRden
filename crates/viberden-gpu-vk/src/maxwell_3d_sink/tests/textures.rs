@@ -3,9 +3,9 @@
 use ash::vk;
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, MAX_CONST_BUFFER_SLOTS,
-    Maxwell3dConstBufferBinding,
-    Maxwell3dDescriptorPool, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, MaxwellChannelExecutor,
-    block_linear_footprint_bytes, maxwell3d_reg, swizzle_subrect,
+    Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool, Maxwell3dRenderTarget,
+    Maxwell3dSurfaceLayout, MaxwellChannelExecutor, block_linear_footprint_bytes, maxwell3d_reg,
+    swizzle_subrect,
 };
 use viberden_gpu_core::pipeline::GpuVAddrRange;
 use viberden_hw_spec::maxwell::TicDescriptor;

@@ -2440,13 +2440,7 @@ impl WorkerState {
                         *slot = Some(err.to_string());
                     }
                 }
-                self.finish_resident_op(
-                    before_rev,
-                    before_topo_rev,
-                    before_epoch,
-                    is_err,
-                    None,
-                );
+                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err, None);
                 self.recycle_compute_req_local(req, false);
             }
             WorkerMsg::PreloadTexturesAsync {

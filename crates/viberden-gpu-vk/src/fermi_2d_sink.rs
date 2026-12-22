@@ -1264,9 +1264,8 @@ mod tests {
     use viberden_gpu_core::maxwell::{
         BlockLinearSubrect, BlockLinearSurfaceDesc, Fermi2dBlitSink, Fermi2dFilter,
         Fermi2dOperation, Fermi2dOrigin, Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout,
-        GpuExecError, GpuMemoryBus, GpuMemoryReader, Maxwell2dBlitOp,
-        block_linear_footprint_bytes, swizzle_subrect,
-        unswizzle_subrect,
+        GpuExecError, GpuMemoryBus, GpuMemoryReader, Maxwell2dBlitOp, block_linear_footprint_bytes,
+        swizzle_subrect, unswizzle_subrect,
     };
     use viberden_hw_spec::maxwell::MaxwellRtFormat;
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};

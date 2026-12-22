@@ -3097,7 +3097,8 @@ impl<T, L> HostMemory<T, L> {
 
         let write_kind = emulator_write_kind_for_writer(origin);
         let frame_id = state.current_frame_id;
-        for (dirty_pos, &(paddr, len, start_page, end_page, idx)) in dirty_slice.iter().enumerate() {
+        for (dirty_pos, &(paddr, len, start_page, end_page, idx)) in dirty_slice.iter().enumerate()
+        {
             let Some(&(_, src)) = writes.get(idx) else {
                 return Ok(None);
             };
@@ -3669,8 +3670,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     .map_err(|kind| fault(addr, len, kind))?
             };
             if let Some(req) = land_req {
-                if !shadow_verify
-                    && self.try_bypass_producer_read_segments(&state.ledger, segments)
+                if !shadow_verify && self.try_bypass_producer_read_segments(&state.ledger, segments)
                 {
                     // Clean sub-page bytes on an SSBO Producer page can be read directly from RAM.
                 } else {
@@ -4016,8 +4016,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 scan_read_producers(&state.ledger, state.read_trap_mode, segments)
                     .map_err(|kind| fault(addr, len, kind))?;
             if let Some(req) = land_req {
-                if !shadow_verify
-                    && self.try_bypass_producer_read_segments(&state.ledger, segments)
+                if !shadow_verify && self.try_bypass_producer_read_segments(&state.ledger, segments)
                 {
                     // Clean sub-page bytes on an SSBO Producer page can be read directly from RAM.
                 } else {
@@ -4086,8 +4085,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 scan_read_producers(&state.ledger, state.read_trap_mode, segments)
                     .map_err(|kind| fault(addr, len, kind))?;
             if let Some(req) = land_req {
-                if !shadow_verify
-                    && self.try_bypass_producer_read_segments(&state.ledger, segments)
+                if !shadow_verify && self.try_bypass_producer_read_segments(&state.ledger, segments)
                 {
                     // Clean sub-page bytes on an SSBO Producer page can be read directly from RAM.
                 } else {

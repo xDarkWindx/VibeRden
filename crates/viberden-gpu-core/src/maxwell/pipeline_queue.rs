@@ -993,7 +993,11 @@ mod tests {
             dst: &mut [u8],
             _waited_seq: u64,
         ) -> Result<(), GpuExecError> {
-            let needs_land = self.ram.lock().unwrap().overlaps_dirty(gpu_va.get(), dst.len());
+            let needs_land = self
+                .ram
+                .lock()
+                .unwrap()
+                .overlaps_dirty(gpu_va.get(), dst.len());
             if needs_land {
                 self.ram.lock().unwrap().front_land_requests += 1;
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -1191,7 +1195,13 @@ mod tests {
         mut sink_cp: Scp,
         gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
         per_batch_delay: Duration,
-    ) -> std::thread::JoinHandle<(Vec<MaxwellBackExecutor>, S3d, Scp, SubmitStats, Vec<GpuExecError>)>
+    ) -> std::thread::JoinHandle<(
+        Vec<MaxwellBackExecutor>,
+        S3d,
+        Scp,
+        SubmitStats,
+        Vec<GpuExecError>,
+    )>
     where
         S3d: Maxwell3dDrawSink + Send + 'static,
         Scp: KeplerComputeSink + Send + 'static,
@@ -1204,7 +1214,11 @@ mod tests {
             let mut errors = Vec::new();
             while let Ok(msg) = rx.recv() {
                 match msg {
-                    TestBackMsg::Batch { ch, mut ops, end_seq } => {
+                    TestBackMsg::Batch {
+                        ch,
+                        mut ops,
+                        end_seq,
+                    } => {
                         if let Some(ref g) = gate {
                             let (mu, cv) = &**g;
                             let mut open = mu.lock().unwrap();
@@ -1325,12 +1339,7 @@ mod tests {
         ];
 
         let mut pb = vec![
-            hdr(
-                0,
-                SubmissionMode::Increasing,
-                puller_method::SET_OBJECT,
-                1,
-            ),
+            hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
             MaxwellEngineClass::AmpereCompute as u32,
             // Upload prog_a at PC 0 and bind macro 0 -> PC 0.
             hdr(
@@ -1418,7 +1427,11 @@ mod tests {
         {
             let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 8, false);
             front
-                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .submit_gpfifo(
+                    WorkSeq::new(1),
+                    &[gpfifo(pb_va, pb.len(), false)],
+                    &mut sink,
+                )
                 .unwrap();
             sink.finish().unwrap();
         }
@@ -1432,7 +1445,11 @@ mod tests {
 
         // Also test nested MME upload emitted from INSIDE a compute macro (queued -> explicit error).
         let prog_nested = [
-            encode_mme64_emit_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER, 0, true),
+            encode_mme64_emit_method(
+                ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER,
+                0,
+                true,
+            ),
             encode_mme64_nop(false),
         ];
         let mut pb2 = Vec::new();
@@ -1512,7 +1529,11 @@ mod tests {
             MaxwellEngineClass::AmpereCompute as u32,
         ];
         pb_exact.extend_from_slice(&pb2);
-        exact_ram.ram.lock().unwrap().write_words_va(nested_pb_va, &pb_exact);
+        exact_ram
+            .ram
+            .lock()
+            .unwrap()
+            .write_words_va(nested_pb_va, &pb_exact);
         let mut fail3d = FailClosed3dSink;
         let mut cp_sink = NoopComputeSink;
         let exact_stats = exact_exec
@@ -1689,7 +1710,12 @@ mod tests {
             hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
             MaxwellEngineClass::Ampere3d as u32,
             // Upload MME64 DMA macro into graphics store at PC 0, slot 0.
-            hdr(0, SubmissionMode::Increasing, LOAD_MME_INSTRUCTION_RAM_POINTER, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                LOAD_MME_INSTRUCTION_RAM_POINTER,
+                1,
+            ),
             0,
             hdr(
                 0,
@@ -1702,14 +1728,24 @@ mod tests {
             pb.extend_from_slice(inst);
         }
         pb.extend_from_slice(&[
-            hdr(0, SubmissionMode::Increasing, LOAD_MME_START_ADDRESS_RAM_POINTER, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                LOAD_MME_START_ADDRESS_RAM_POINTER,
+                1,
+            ),
             0,
             hdr(0, SubmissionMode::Increasing, LOAD_MME_START_ADDRESS_RAM, 1),
             0,
             // Trigger a DrawArrays on Back (writes 0xCAFE_4242 into dirty_gpu[ssbo_va]).
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
             0,
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::VERTEX_BUFFER_COUNT,
+                1,
+            ),
             3,
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
             0,
@@ -1758,7 +1794,11 @@ mod tests {
         let fstats = {
             let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
             let s = front
-                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .submit_gpfifo(
+                    WorkSeq::new(1),
+                    &[gpfifo(pb_va, pb.len(), false)],
+                    &mut sink,
+                )
                 .unwrap();
             let diag = sink.finish().unwrap();
             assert_eq!(diag.macro_read_waits, 1);
@@ -1766,7 +1806,10 @@ mod tests {
         };
         assert_eq!(fstats.macro_reads, 1);
         assert_eq!(
-            front.maxwell_3d().regs().read(maxwell3d_reg::SHADOW_SCRATCH_BASE),
+            front
+                .maxwell_3d()
+                .regs()
+                .read(maxwell3d_reg::SHADOW_SCRATCH_BASE),
             0xCAFE_4242
         );
         assert_eq!(ram.lock().unwrap().front_land_requests, 1);
@@ -1823,21 +1866,41 @@ mod tests {
         let pb = [
             hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
             MaxwellEngineClass::Maxwell3d as u32,
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::CONST_BUFFER_SIZE, 4),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::CONST_BUFFER_SIZE,
+                4,
+            ),
             0x100,
             (cb_va >> 32) as u32,
             cb_va as u32,
             0,
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::CONST_BUFFER_DATA_FIRST, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+                1,
+            ),
             0xAAAA_1111,
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
             0,
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::VERTEX_BUFFER_COUNT,
+                1,
+            ),
             3,
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
             0,
             // Rewrite same address before Draw 2.
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::CONST_BUFFER_OFFSET, 2),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::CONST_BUFFER_OFFSET,
+                2,
+            ),
             0,
             0xBBBB_2222,
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
@@ -1876,7 +1939,11 @@ mod tests {
         {
             let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
             front
-                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .submit_gpfifo(
+                    WorkSeq::new(1),
+                    &[gpfifo(pb_va, pb.len(), false)],
+                    &mut sink,
+                )
                 .unwrap();
             sink.finish().unwrap();
         }
@@ -1953,7 +2020,12 @@ mod tests {
                 point_size,
                 hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
                 0,
-                hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+                hdr(
+                    0,
+                    SubmissionMode::Increasing,
+                    maxwell3d_reg::VERTEX_BUFFER_COUNT,
+                    1,
+                ),
                 vcount,
                 hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
                 0,
@@ -1963,7 +2035,12 @@ mod tests {
             vec![
                 hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
                 0,
-                hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+                hdr(
+                    0,
+                    SubmissionMode::Increasing,
+                    maxwell3d_reg::VERTEX_BUFFER_COUNT,
+                    1,
+                ),
                 vcount,
                 hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
                 0,
@@ -2122,22 +2199,42 @@ mod tests {
         // batch_limit=64, on a capacity-1 queue!
         let mut pb = Vec::new();
         for i in 0..10_u32 {
-            pb.push(hdr(0, SubmissionMode::Increasing, puller_method::SYNCPOINT_ACTION, 1));
+            pb.push(hdr(
+                0,
+                SubmissionMode::Increasing,
+                puller_method::SYNCPOINT_ACTION,
+                1,
+            ));
             pb.push((i << 8) | 1);
         }
         pb.extend_from_slice(&[
-            hdr(0, SubmissionMode::Increasing, puller_method::SEMAPHORE_ADDRESS_HIGH, 4),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                puller_method::SEMAPHORE_ADDRESS_HIGH,
+                4,
+            ),
             (sem_va >> 32) as u32,
             sem_va as u32,
             1,
             // Release (op=2), 4-byte short report (bit 28 = 1)
             (1_u32 << 28) | 2,
             // Acquire Equal (op=1) on same address
-            hdr(0, SubmissionMode::Increasing, puller_method::SEMAPHORE_TRIGGER, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                puller_method::SEMAPHORE_TRIGGER,
+                1,
+            ),
             1,
         ]);
         for i in 10..20_u32 {
-            pb.push(hdr(0, SubmissionMode::Increasing, puller_method::SYNCPOINT_ACTION, 1));
+            pb.push(hdr(
+                0,
+                SubmissionMode::Increasing,
+                puller_method::SYNCPOINT_ACTION,
+                1,
+            ));
             pb.push((i << 8) | 1);
         }
         ram.lock().unwrap().write_words_va(pb_va, &pb);
@@ -2169,7 +2266,11 @@ mod tests {
         let diag = {
             let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
             front
-                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .submit_gpfifo(
+                    WorkSeq::new(1),
+                    &[gpfifo(pb_va, pb.len(), false)],
+                    &mut sink,
+                )
                 .unwrap();
             sink.finish().unwrap()
         };
@@ -2208,7 +2309,9 @@ mod tests {
             ) -> Result<(), GpuExecError> {
                 self.call += 1;
                 if self.call == 2 {
-                    return Err(GpuExecError::UnsupportedOp { op: "injected_fail" });
+                    return Err(GpuExecError::UnsupportedOp {
+                        op: "injected_fail",
+                    });
                 }
                 self.observed_point_sizes.push(cmd.point_size_bits);
                 Ok(())
@@ -2238,7 +2341,12 @@ mod tests {
             1.0_f32.to_bits(),
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
             0,
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::VERTEX_BUFFER_COUNT,
+                1,
+            ),
             3,
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
             0,
@@ -2252,7 +2360,12 @@ mod tests {
             // Draw 3 (Delta against Base B: point_size unchanged, vertex_count=6) -> MUST see 7.0!
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
             0,
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::VERTEX_BUFFER_COUNT,
+                1,
+            ),
             6,
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
             0,
@@ -2288,7 +2401,11 @@ mod tests {
         {
             let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
             front
-                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .submit_gpfifo(
+                    WorkSeq::new(1),
+                    &[gpfifo(pb_va, pb.len(), false)],
+                    &mut sink,
+                )
                 .unwrap();
             sink.finish().unwrap();
         }
@@ -2442,43 +2559,93 @@ mod tests {
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::POINT_SIZE, 1),
             3.0_f32.to_bits(),
             // Root table burst
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::SET_ROOT_TABLE_SELECTOR,
+                1,
+            ),
             0,
-            hdr(0, SubmissionMode::NonIncreasing, maxwell3d_reg::SET_ROOT_TABLE_DATA, 3),
+            hdr(
+                0,
+                SubmissionMode::NonIncreasing,
+                maxwell3d_reg::SET_ROOT_TABLE_DATA,
+                3,
+            ),
             0x11,
             0x22,
             0x33,
             // Const buffer burst
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::CONST_BUFFER_SIZE, 4),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::CONST_BUFFER_SIZE,
+                4,
+            ),
             0x100,
             (cb_va >> 32) as u32,
             cb_va as u32,
             0,
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::CONST_BUFFER_DATA_FIRST, 2),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+                2,
+            ),
             0xDEAD_BEEF,
             0xCAFE_BABE,
             // DrawBase
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
             0,
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::VERTEX_BUFFER_COUNT,
+                1,
+            ),
             3,
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
             0,
             // Update root table bank 0 + DrawDelta
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::SET_ROOT_TABLE_SELECTOR,
+                1,
+            ),
             0,
-            hdr(0, SubmissionMode::NonIncreasing, maxwell3d_reg::SET_ROOT_TABLE_DATA, 1),
+            hdr(
+                0,
+                SubmissionMode::NonIncreasing,
+                maxwell3d_reg::SET_ROOT_TABLE_DATA,
+                1,
+            ),
             0x44,
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
             0,
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::VERTEX_BUFFER_COUNT,
+                1,
+            ),
             6,
             hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
             0,
             // Barrier + Syncpoint
-            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::WAIT_FOR_IDLE, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::WAIT_FOR_IDLE,
+                1,
+            ),
             0,
-            hdr(0, SubmissionMode::Increasing, puller_method::SYNCPOINT_ACTION, 1),
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                puller_method::SYNCPOINT_ACTION,
+                1,
+            ),
             (5_u32 << 16) | 1,
         ];
 
@@ -2630,7 +2797,10 @@ mod tests {
             // Fast path 1: Syncpoint shim `Gequal` uses `published(5) + local(2) = 7 >= 7` with 0 waits.
             let _ = sink.push_op(BackOp::SyncpointIncrement { id: 0 }).unwrap();
             let _ = sink.push_op(BackOp::SyncpointIncrement { id: 0 }).unwrap();
-            assert!(sink.check_acquire(shim, 7, SemaphoreAcquireOp::Gequal).unwrap());
+            assert!(
+                sink.check_acquire(shim, 7, SemaphoreAcquireOp::Gequal)
+                    .unwrap()
+            );
             assert_eq!(sink.diag().acquire_waits, 0);
 
             // Fast path 2: Same-channel `SemaphoreReportRelease(sem_a, 8654)` -> `Acquire Gequal 8654`
@@ -2649,12 +2819,18 @@ mod tests {
                     byte_len: 16,
                 })
                 .unwrap();
-            assert!(sink.check_acquire(sem_a, 8654, SemaphoreAcquireOp::Gequal).unwrap());
+            assert!(
+                sink.check_acquire(sem_a, 8654, SemaphoreAcquireOp::Gequal)
+                    .unwrap()
+            );
             assert_eq!(sink.diag().acquire_waits, 0);
 
             // Fast path 3: Clean unconsumed prefix (`consumed == 0 >= last_unknown_mem_write_seq == 0`)
             // and `sem_b` is untouched by pending releases -> reads 4599 >= 4585 with 0 waits.
-            assert!(sink.check_acquire(sem_b, 4585, SemaphoreAcquireOp::Gequal).unwrap());
+            assert!(
+                sink.check_acquire(sem_b, 4585, SemaphoreAcquireOp::Gequal)
+                    .unwrap()
+            );
             assert_eq!(sink.diag().acquire_waits, 0);
 
             // Overlapping `InlineCbufBatch` invalidates `sem_a`'s pending release so a subsequent
@@ -2663,7 +2839,11 @@ mod tests {
             cbuf.runs.push((sem_a.get(), 0, 4));
             cbuf.bytes.extend_from_slice(&10u32.to_le_bytes());
             let _ = sink.push_op(BackOp::InlineCbufBatch(cbuf)).unwrap();
-            assert!(!sink.check_acquire(sem_a, 8654, SemaphoreAcquireOp::Gequal).unwrap());
+            assert!(
+                !sink
+                    .check_acquire(sem_a, 8654, SemaphoreAcquireOp::Gequal)
+                    .unwrap()
+            );
             assert_eq!(sink.diag().acquire_waits, 1);
 
             sink.finish().unwrap()
@@ -2834,7 +3014,11 @@ mod tests {
         {
             let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
             front
-                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .submit_gpfifo(
+                    WorkSeq::new(1),
+                    &[gpfifo(pb_va, pb.len(), false)],
+                    &mut sink,
+                )
                 .unwrap();
             let _ = sink.finish().unwrap();
         }
@@ -2847,8 +3031,14 @@ mod tests {
             .iter()
             .filter(|op| matches!(op, BackOp::DrawDelta(d) if d.blend_changed))
             .count();
-        assert_eq!(base_count, 1, "blend-only change must NOT emit a second DrawBase");
-        assert_eq!(delta_count, 1, "blend-only change must emit DrawDelta with blend_changed=true");
+        assert_eq!(
+            base_count, 1,
+            "blend-only change must NOT emit a second DrawBase"
+        );
+        assert_eq!(
+            delta_count, 1,
+            "blend-only change must emit DrawDelta with blend_changed=true"
+        );
 
         let mut stats = SubmitStats::default();
         for op in collected {

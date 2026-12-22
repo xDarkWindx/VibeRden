@@ -250,8 +250,8 @@ impl VkMaxwell3dSink {
         self.cached_dirty_snap_indices.clear();
         let mut total_bytes = 0u64;
         for (idx, s) in self.cached_snapshots.iter().enumerate() {
-            total_bytes = total_bytes
-                .saturating_add(u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX));
+            total_bytes =
+                total_bytes.saturating_add(u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX));
             if s.dirty_on_gpu {
                 self.cached_dirty_snap_indices.push(idx);
             }

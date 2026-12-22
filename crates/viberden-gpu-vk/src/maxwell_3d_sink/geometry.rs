@@ -668,11 +668,9 @@ impl GeomBufferCache {
                                     }
                                 }
                             }
-                            let would_exceed_hot_cap = entry
-                                .hot_pages
-                                .len()
-                                .saturating_add(promote_to_hot.len())
-                                > GEOM_MAX_HOT_PAGES_PER_ENTRY;
+                            let would_exceed_hot_cap =
+                                entry.hot_pages.len().saturating_add(promote_to_hot.len())
+                                    > GEOM_MAX_HOT_PAGES_PER_ENTRY;
                             if (entry.byte_len <= GEOM_VOLATILE_MAX_BYTES
                                 && entry.volatile_strikes >= GEOM_VOLATILE_STRIKE_LIMIT)
                                 || would_exceed_hot_cap
@@ -787,18 +785,19 @@ impl GeomBufferCache {
                                                 }
                                             }
                                             let had_existing_hot = !entry.hot_pages.is_empty();
-                                            let pre_new_hot_regions =
-                                                if ok && !had_existing_hot && !hot_chunks.is_empty()
-                                                {
-                                                    RegionEpochs::capture_from_phys_spans(
-                                                        bus,
-                                                        hot_chunks
-                                                            .iter()
-                                                            .map(|&(pa, _, clen)| (pa, clen as u64)),
-                                                    )
-                                                } else {
-                                                    RegionEpochs::None
-                                                };
+                                            let pre_new_hot_regions = if ok
+                                                && !had_existing_hot
+                                                && !hot_chunks.is_empty()
+                                            {
+                                                RegionEpochs::capture_from_phys_spans(
+                                                    bus,
+                                                    hot_chunks
+                                                        .iter()
+                                                        .map(|&(pa, _, clen)| (pa, clen as u64)),
+                                                )
+                                            } else {
+                                                RegionEpochs::None
+                                            };
                                             if ok {
                                                 for &(pa, off, chunk_len) in &hot_chunks {
                                                     let mut chunk_buf = vec![0u8; chunk_len];
@@ -973,10 +972,7 @@ impl GeomBufferCache {
                         let pre_hot_global = bus.global_write_epoch().unwrap_or(cur_global);
                         let pre_hot_regions = RegionEpochs::capture_from_phys_spans(
                             bus,
-                            entry
-                                .hot_pages
-                                .iter()
-                                .map(|h| (h.phys_addr, h.len as u64)),
+                            entry.hot_pages.iter().map(|h| (h.phys_addr, h.len as u64)),
                         );
                         let mut hot_patches: Vec<(u64, Vec<u8>)> = Vec::new();
                         let mut hot_ok = true;
@@ -999,9 +995,8 @@ impl GeomBufferCache {
                                 }
                                 None => {
                                     let mut fresh = vec![0u8; hot.len];
-                                    let va = GpuVAddr::new(
-                                        entry_base.saturating_add(hot.va_off as u64),
-                                    );
+                                    let va =
+                                        GpuVAddr::new(entry_base.saturating_add(hot.va_off as u64));
                                     if bus.read_gpu(va, &mut fresh).is_err() {
                                         hot_ok = false;
                                         break;
@@ -2035,13 +2030,12 @@ mod geom_cache_tests {
                 },
             )?)
             .unwrap_or(usize::MAX);
-            let src = self
-                .ram
-                .get(off..off.saturating_add(dst.len()))
-                .ok_or(GpuExecError::UnmappedGpuVa {
+            let src = self.ram.get(off..off.saturating_add(dst.len())).ok_or(
+                GpuExecError::UnmappedGpuVa {
                     gpu_va,
                     len: ByteLen::new(dst.len() as u64),
-                })?;
+                },
+            )?;
             dst.copy_from_slice(src);
             Ok(())
         }
@@ -2107,10 +2101,8 @@ mod geom_cache_tests {
                 .checked_sub(self.va_base)
                 .ok_or(GpuExecError::UnmappedGpuVa { gpu_va, len })?;
             let start_pg = usize::try_from(off >> 12).unwrap_or(0);
-            let end_pg = usize::try_from(
-                off.saturating_add(len.get()).saturating_sub(1) >> 12,
-            )
-            .unwrap_or(0);
+            let end_pg =
+                usize::try_from(off.saturating_add(len.get()).saturating_sub(1) >> 12).unwrap_or(0);
             let mut stamps = Vec::new();
             for (pg, &ep) in self
                 .page_epochs
@@ -2170,7 +2162,11 @@ mod geom_cache_tests {
         let va = bus.va_base;
 
         // Two observations promote the 32 KiB (> 16 KiB) streaming VB into the resident cache.
-        assert!(cache.observe_inline(va, bus.ram.clone(), None, &mut bus).is_err());
+        assert!(
+            cache
+                .observe_inline(va, bus.ram.clone(), None, &mut bus)
+                .is_err()
+        );
         let cid = cache
             .observe_inline(va, bus.ram.clone(), None, &mut bus)
             .expect("second observe promotes");
@@ -2249,7 +2245,11 @@ mod geom_cache_tests {
             ..GeomBufferCache::default()
         };
         let va = bus.va_base;
-        assert!(cache.observe_inline(va, vec![1u8; 4096], None, &mut bus).is_err());
+        assert!(
+            cache
+                .observe_inline(va, vec![1u8; 4096], None, &mut bus)
+                .is_err()
+        );
         let cid1 = cache
             .observe_inline(va, vec![1u8; 4096], None, &mut bus)
             .expect("promote");
@@ -2288,7 +2288,11 @@ mod geom_cache_tests {
             ..GeomBufferCache::default()
         };
         let va = bus.va_base;
-        assert!(cache.observe_inline(va, bus.ram.clone(), None, &mut bus).is_err());
+        assert!(
+            cache
+                .observe_inline(va, bus.ram.clone(), None, &mut bus)
+                .is_err()
+        );
         let cid = cache
             .observe_inline(va, bus.ram.clone(), None, &mut bus)
             .expect("promote");
@@ -2324,7 +2328,16 @@ mod geom_cache_tests {
             Some((cid, 0x100))
         );
         let hit_res = cache
-            .try_get_resident(va + 0x100, 1024, None, ep_inline, false, Some(0), None, &mut bus)
+            .try_get_resident(
+                va + 0x100,
+                1024,
+                None,
+                ep_inline,
+                false,
+                Some(0),
+                None,
+                &mut bus,
+            )
             .expect("resident")
             .expect("hit");
         assert_eq!(hit_res.0, cid);
@@ -2337,9 +2350,22 @@ mod geom_cache_tests {
         bus.global_ep = bus.global_ep.saturating_add(1);
         bus.region_ep = bus.region_ep.saturating_add(1);
         let ep_same_reg = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
-        assert!(cache.try_get_vb_memo(0, va + 0x100, 1024, ep_same_reg, &bus).is_none());
+        assert!(
+            cache
+                .try_get_vb_memo(0, va + 0x100, 1024, ep_same_reg, &bus)
+                .is_none()
+        );
         let hit_after = cache
-            .try_get_resident(va + 0x100, 1024, None, ep_same_reg, false, Some(0), None, &mut bus)
+            .try_get_resident(
+                va + 0x100,
+                1024,
+                None,
+                ep_same_reg,
+                false,
+                Some(0),
+                None,
+                &mut bus,
+            )
             .expect("resident")
             .expect("hit");
         assert_eq!(hit_after.0, cid);

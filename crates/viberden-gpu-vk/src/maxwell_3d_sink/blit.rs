@@ -15,9 +15,7 @@ use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::VkMaxwell3dSink;
 use super::residency::build_fermi2d_resident_key;
-use super::worker::{
-    ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg, WorkerResidentBlit2dReq,
-};
+use super::worker::{ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg, WorkerResidentBlit2dReq};
 use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, read_fermi2d_surface_layer,
     read_fermi2d_surface_layer_with_gob_swap, write_fermi2d_surface_layer,
@@ -379,10 +377,7 @@ impl VkMaxwell3dSink {
         });
         let dst_already_dirty = dst_snap.is_some_and(|s| s.dirty_on_gpu);
         let src_already_present = src_snap.is_some();
-        if !is_verify
-            && dst_already_dirty
-            && src_already_present
-            && superseded_image_ids.is_empty()
+        if !is_verify && dst_already_dirty && src_already_present && superseded_image_ids.is_empty()
         {
             self.check_async_error()?;
             self.send_async_worker_msg(WorkerMsg::ResidentBlit2dAsync {

@@ -14754,10 +14754,7 @@ mod tests {
                 true
             }
 
-            fn kick_resume_parked(
-                &mut self,
-                _channels: Vec<(i32, OwnedNvGpuAsView, u64)>,
-            ) -> bool {
+            fn kick_resume_parked(&mut self, _channels: Vec<(i32, OwnedNvGpuAsView, u64)>) -> bool {
                 if !self.accept {
                     return false;
                 }
@@ -14791,7 +14788,11 @@ mod tests {
                 NvResult::Success
             }
 
-            fn read_guest_bytes(&mut self, _va: GuestVAddr, _dst: &mut [u8]) -> Result<(), NvResult> {
+            fn read_guest_bytes(
+                &mut self,
+                _va: GuestVAddr,
+                _dst: &mut [u8],
+            ) -> Result<(), NvResult> {
                 Ok(())
             }
         }

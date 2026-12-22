@@ -743,8 +743,10 @@ pub(super) fn fetch_bindless_heap(
                         if decode_batch.len() >= DECODE_BATCH_COUNT
                             || decode_batch_raw_bytes >= DECODE_BATCH_RAW_BYTES
                         {
-                            let mut finished: Vec<(u32, Result<Option<DecodedTexture2d>, GpuExecError>)> =
-                                Vec::with_capacity(decode_batch.len());
+                            let mut finished: Vec<(
+                                u32,
+                                Result<Option<DecodedTexture2d>, GpuExecError>,
+                            )> = Vec::with_capacity(decode_batch.len());
                             if let Some(c) = cache.as_deref_mut() {
                                 flush_heap_decode_batch(
                                     &mut decode_batch,
@@ -1487,7 +1489,8 @@ impl CachedBindlessHeapState {
                         } else {
                             let expected_bytes = self.tic_words.len().saturating_mul(32);
                             if !tic_mapping_changed
-                                && expected_bytes == usize::try_from(tic_bytes).unwrap_or(usize::MAX)
+                                && expected_bytes
+                                    == usize::try_from(tic_bytes).unwrap_or(usize::MAX)
                             {
                                 if self.tic_raw_bytes.len() != expected_bytes {
                                     words_to_le_bytes(&self.tic_words, &mut self.tic_raw_bytes);
@@ -1545,7 +1548,8 @@ impl CachedBindlessHeapState {
                                     .enumerate()
                                 {
                                     let mut new_w = [0u32; 8];
-                                    for (dst, c4) in new_w.iter_mut().zip(chunk32.as_chunks::<4>().0)
+                                    for (dst, c4) in
+                                        new_w.iter_mut().zip(chunk32.as_chunks::<4>().0)
                                     {
                                         *dst = u32::from_le_bytes(*c4);
                                     }
@@ -1684,7 +1688,8 @@ impl CachedBindlessHeapState {
                         } else {
                             let expected_bytes = self.tsc_words.len().saturating_mul(32);
                             if !tsc_mapping_changed
-                                && expected_bytes == usize::try_from(tsc_bytes).unwrap_or(usize::MAX)
+                                && expected_bytes
+                                    == usize::try_from(tsc_bytes).unwrap_or(usize::MAX)
                             {
                                 if self.tsc_raw_bytes.len() != expected_bytes {
                                     words_to_le_bytes(&self.tsc_words, &mut self.tsc_raw_bytes);
@@ -1742,7 +1747,8 @@ impl CachedBindlessHeapState {
                                     .enumerate()
                                 {
                                     let mut new_w = [0u32; 8];
-                                    for (dst, c4) in new_w.iter_mut().zip(chunk32.as_chunks::<4>().0)
+                                    for (dst, c4) in
+                                        new_w.iter_mut().zip(chunk32.as_chunks::<4>().0)
                                     {
                                         *dst = u32::from_le_bytes(*c4);
                                     }
@@ -2948,7 +2954,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::too_many_lines, reason = "unit test covering pure-map, unmap, and newly-mapped TIC paths")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test covering pure-map, unmap, and newly-mapped TIC paths"
+    )]
     fn unmapped_tic_keeps_incremental_inval_and_probes_only_unmapped_slots() {
         use std::sync::atomic::AtomicUsize;
 
@@ -3176,13 +3185,12 @@ mod tests {
                 self.read_gpu_calls.fetch_add(1, Ordering::Relaxed);
                 let off =
                     usize::try_from(gpu_va.get().saturating_sub(self.tic_va)).unwrap_or(usize::MAX);
-                let src = self
-                    .ram
-                    .get(off..off.saturating_add(dst.len()))
-                    .ok_or(GpuExecError::UnmappedGpuVa {
+                let src = self.ram.get(off..off.saturating_add(dst.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
                         gpu_va,
                         len: ByteLen::new(dst.len() as u64),
-                    })?;
+                    },
+                )?;
                 dst.copy_from_slice(src);
                 Ok(())
             }

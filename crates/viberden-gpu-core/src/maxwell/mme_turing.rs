@@ -1760,9 +1760,8 @@ mod tests {
     };
     use crate::maxwell::{
         GpuExecError, GpuMemoryBus, GpuMemoryReader, LOAD_MME_INSTRUCTION_RAM,
-        LOAD_MME_INSTRUCTION_RAM_POINTER,
-        LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MmeEmittedMethod,
-        MmeRegisterFile,
+        LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+        LOAD_MME_START_ADDRESS_RAM_POINTER, MmeEmittedMethod, MmeRegisterFile,
     };
 
     #[derive(Default)]

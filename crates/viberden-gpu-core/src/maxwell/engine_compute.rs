@@ -1115,7 +1115,9 @@ impl MaxwellComputeEngine {
                 | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM => {
                     if !front_applied_mme_upload {
                         let mut ctx = self.turing_shared.lock().map_err(|_| {
-                            GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
+                            GpuExecError::InvalidSurface(
+                                "Turing MME64 shared context lock poisoned",
+                            )
                         })?;
                         ctx.write_compute_upload_method(dispatch.method, dispatch.argument)
                             .map_err(MaxwellFrontError::from)?;
@@ -2672,7 +2674,12 @@ mod tests {
         let mut live_qmd = make_qmd(1, 0x2222);
         let out_load = sched
             .signal(
-                &mut (&mut def_reads, &mut def_dispatches, &mut def_payload, &live_qmd),
+                &mut (
+                    &mut def_reads,
+                    &mut def_dispatches,
+                    &mut def_payload,
+                    &live_qmd,
+                ),
                 0x2_0000,
                 2,
                 |(r, _, _, q), _, dst| {
@@ -2697,7 +2704,12 @@ mod tests {
         live_qmd[26] = 0x3333;
         let out_fire = sched
             .signal(
-                &mut (&mut def_reads, &mut def_dispatches, &mut def_payload, &live_qmd),
+                &mut (
+                    &mut def_reads,
+                    &mut def_dispatches,
+                    &mut def_payload,
+                    &live_qmd,
+                ),
                 0x2_0000,
                 7,
                 |(r, _, _, q), _, dst| {

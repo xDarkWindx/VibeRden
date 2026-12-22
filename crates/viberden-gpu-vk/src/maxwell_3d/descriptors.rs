@@ -918,7 +918,8 @@ fn prepare_ssbo_descriptors_into(
     }
     for spec in specs {
         if has_shared_ssbos
-            && let Some(&info) = shared_member_map.get(&(spec.stage.as_u8(), spec.descriptor_binding))
+            && let Some(&info) =
+                shared_member_map.get(&(spec.stage.as_u8(), spec.descriptor_binding))
         {
             push_ssbo!((spec.descriptor_binding, info));
             continue;

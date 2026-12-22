@@ -1196,10 +1196,9 @@ impl PageLedger {
                 total_pages: total_guest_pages,
             })?;
 
-        let region_count =
-            usize::try_from(total_guest_pages.div_ceil(512))
-                .unwrap_or(1)
-                .max(1);
+        let region_count = usize::try_from(total_guest_pages.div_ceil(512))
+            .unwrap_or(1)
+            .max(1);
 
         Ok(Self {
             total_guest_pages,
@@ -1237,7 +1236,9 @@ impl PageLedger {
     /// (`page >> 9`), or `None` when out of bounds.
     #[must_use]
     pub fn region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
-        self.region_armed_invalidation_epochs.get(region_idx).copied()
+        self.region_armed_invalidation_epochs
+            .get(region_idx)
+            .copied()
     }
 
     /// Drains all `(region_idx, latest_epoch)` pairs updated since the previous call so
@@ -3136,7 +3137,6 @@ impl PageLedger {
         frame_id: Option<FrameId>,
         next_epoch: ContentEpoch,
     ) -> CpuWriteOutcome {
-
         let mut affected_buffers = false;
         let mut affected_images = false;
         let rewatch = self.rewatch;

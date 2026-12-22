@@ -324,10 +324,7 @@ impl DirtySsboIndex {
         self.read_history_gen.load(Ordering::Acquire)
     }
 
-    fn recompute_read_history_probe_deadline(
-        &self,
-        leases: &FxHashMap<u64, ReadHistoryLease>,
-    ) {
+    fn recompute_read_history_probe_deadline(&self, leases: &FxHashMap<u64, ReadHistoryLease>) {
         let mut next = u64::MAX;
         let mut any_active = false;
         for lease in leases.values() {
@@ -617,8 +614,7 @@ impl DirtySsboIndex {
             ));
         }
         merge_disjoint_dirty_spans(&mut rec.exact_dirty_spans, &[exact_span]);
-        rec.exact_phys_ranges =
-            clip_segments_to_spans(&rec.phys_segments, &rec.exact_dirty_spans);
+        rec.exact_phys_ranges = clip_segments_to_spans(&rec.phys_segments, &rec.exact_dirty_spans);
         let exact_clone = rec.exact_dirty_spans.clone();
         let next_gen = self
             .mutation_gen
@@ -1252,7 +1248,10 @@ mod tests {
         assert!(idx.overlaps_exact_phys(&[(0x50_0100, 4)]));
         assert!(!idx.overlaps_exact_phys(&[(0x50_02D0, 4)]));
         assert!(!idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
-        assert!(idx.take_overlapping_exact_phys(&[(0x50_0E30, 4)]).is_empty());
+        assert!(
+            idx.take_overlapping_exact_phys(&[(0x50_0E30, 4)])
+                .is_empty()
+        );
 
         let mut va_spans = Vec::new();
         let _ = idx.snapshot_exact_va_spans(&mut va_spans);

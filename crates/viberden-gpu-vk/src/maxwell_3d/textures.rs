@@ -1419,7 +1419,9 @@ impl Maxwell3dVkSession {
                     .ok_or_else(finished_err)?;
                 *slot = (entry.image_id, entry.producer_gen);
             }
-            src_gens_stack.get(..slices.len()).unwrap_or(&src_gens_stack)
+            src_gens_stack
+                .get(..slices.len())
+                .unwrap_or(&src_gens_stack)
         } else {
             src_gens_heap.reserve(slices.len());
             for (slice_key, _, _, _, _) in slices {

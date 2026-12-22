@@ -18,8 +18,7 @@ use super::ram::{GuestSparseRam, MaterializationBudget, resolve_mapped_backing, 
 use super::{RecordFromConfig, ReplayLimits};
 use crate::maxwell::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus, GpuMemoryReader,
-    Maxwell3dDrawSink,
-    MaxwellChannelExecutor, unswizzle_subrect,
+    Maxwell3dDrawSink, MaxwellChannelExecutor, unswizzle_subrect,
 };
 use crate::pipeline::PipelineError as E;
 use crate::synthetic::SYNTHETIC_ENGINE_CLASS;

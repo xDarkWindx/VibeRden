@@ -547,8 +547,8 @@ impl VkMaxwell3dSink {
                     let _ = bus.discard_gpu_image_producer(*old_id);
                 }
             }
-            let (expected_surface_count, expected_dirty_count) =
-                self.apply_optimistic_surface_updates(added_snaps, &removed_ids, added_unknown_storage);
+            let (expected_surface_count, expected_dirty_count) = self
+                .apply_optimistic_surface_updates(added_snaps, &removed_ids, added_unknown_storage);
             if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentClearAsync {
                 target,
                 color: color_req,

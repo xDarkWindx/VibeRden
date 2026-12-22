@@ -17,9 +17,7 @@ use crate::maxwell_3d_state::{
     BlendFactor, BlendState, Maxwell3dSampleCount, MaxwellDepthFormat, MaxwellDepthTarget,
     verify_msaa_image_format_sample_count,
 };
-use crate::resident_surfaces::{
-    FxHashMap, ResidentSurfacePackingMeta, ResidentSurfaceViewKey,
-};
+use crate::resident_surfaces::{FxHashMap, ResidentSurfacePackingMeta, ResidentSurfaceViewKey};
 use crate::resources::{
     VkBufferEntry, create_2d_image_and_mem, create_2d_image_and_mem_with_samples, dev_handles,
 };
@@ -400,7 +398,10 @@ pub(super) fn reclaim_transient_pools(
     for surf in transient.retired_surfaces.drain(..) {
         let poolable = !surf.key.is_3d
             && surf.key.depth <= 1
-            && !matches!(surf.packing_meta, ResidentSurfacePackingMeta::StorageImage { .. });
+            && !matches!(
+                surf.packing_meta,
+                ResidentSurfacePackingMeta::StorageImage { .. }
+            );
         if poolable
             && resident_surface_pool.len() < MAX_POOLED_SURFACES
             && resident_surface_pool_bytes.saturating_add(surf.footprint_bytes)

@@ -3306,7 +3306,11 @@ mod tests {
         let off = PolicySet::resolve(&[], Some("gpu_front_back=off"));
         assert_eq!(off.problems.len(), 0);
         assert!(!off.effective.experiment_enabled("gpu_front_back"));
-        assert!(!off.effective.format_effective_log().contains("gpu_front_back"));
+        assert!(
+            !off.effective
+                .format_effective_log()
+                .contains("gpu_front_back")
+        );
 
         let bad = PolicySet::resolve(&[], Some("gpu_front_back=maybe"));
         assert_ne!(bad.problems.len(), 0);

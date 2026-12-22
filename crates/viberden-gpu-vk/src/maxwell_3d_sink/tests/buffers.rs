@@ -2,9 +2,8 @@
 
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, Maxwell3dConstBufferBinding,
-    Maxwell3dDrawSink,
-    Maxwell3dRenderTarget, Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceLayout,
-    MaxwellChannelExecutor, maxwell3d_reg,
+    Maxwell3dDrawSink, Maxwell3dRenderTarget, Maxwell3dShaderProgramSnapshot,
+    Maxwell3dSurfaceLayout, MaxwellChannelExecutor, maxwell3d_reg,
 };
 use viberden_gpu_core::pipeline::GpuVAddrRange;
 use viberden_policy::PolicySet;

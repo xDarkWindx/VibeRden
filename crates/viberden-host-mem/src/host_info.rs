@@ -467,9 +467,8 @@ pub fn probe_physical_core_topology() -> PhysicalCoreTopology {
         let mut actual_len = u32::try_from(count.saturating_mul(elem_size)).unwrap_or(0);
         // SAFETY: `buf` has capacity for `count` `SystemLogicalProcessorInformation` structs
         // matching `actual_len` bytes.
-        let rc1 = unsafe {
-            GetLogicalProcessorInformation(buf.as_mut_ptr().cast(), &raw mut actual_len)
-        };
+        let rc1 =
+            unsafe { GetLogicalProcessorInformation(buf.as_mut_ptr().cast(), &raw mut actual_len) };
         if rc1 == 0 {
             return PhysicalCoreTopology::default();
         }
@@ -511,8 +510,10 @@ pub fn pin_current_thread_to_mask(mask: usize) -> bool {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetCurrentThread() -> *mut c_void;
-            fn SetThreadAffinityMask(h_thread: *mut c_void, dw_thread_affinity_mask: usize)
-            -> usize;
+            fn SetThreadAffinityMask(
+                h_thread: *mut c_void,
+                dw_thread_affinity_mask: usize,
+            ) -> usize;
         }
         // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for the calling thread.
         let current_thread = unsafe { GetCurrentThread() };
@@ -642,16 +643,23 @@ mod tests {
 
     #[test]
     fn select_physical_core_masks_avoids_smt_and_groups_largest_l3_at_tail() {
-        let smt_8c = [0x0003, 0x000C, 0x0030, 0x00C0, 0x0300, 0x0C00, 0x3000, 0xC000];
+        let smt_8c = [
+            0x0003, 0x000C, 0x0030, 0x00C0, 0x0300, 0x0C00, 0x3000, 0xC000,
+        ];
         let topo = select_physical_core_masks(&smt_8c, &[0xFFFF], 0xFFFF);
         assert_eq!(
             topo.primary_core_masks,
-            vec![0x0001, 0x0004, 0x0010, 0x0040, 0x0100, 0x0400, 0x1000, 0x4000]
+            vec![
+                0x0001, 0x0004, 0x0010, 0x0040, 0x0100, 0x0400, 0x1000, 0x4000
+            ]
         );
         assert_eq!(topo.all_primary_mask, 0x5555);
 
         let restricted = select_physical_core_masks(&smt_8c, &[0xFFFF], 0x00AA);
-        assert_eq!(restricted.primary_core_masks, vec![0x0002, 0x0008, 0x0020, 0x0080]);
+        assert_eq!(
+            restricted.primary_core_masks,
+            vec![0x0002, 0x0008, 0x0020, 0x0080]
+        );
         assert_eq!(restricted.all_primary_mask, 0x00AA);
 
         let dual_ccd = [0x0003, 0x000C, 0x0030, 0x00C0, 0x0300, 0x0C00];

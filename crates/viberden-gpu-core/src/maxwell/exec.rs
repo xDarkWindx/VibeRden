@@ -905,11 +905,7 @@ impl PendingCbufWrite {
             let last_len_u64 = u64::try_from(last_len).unwrap_or(u64::MAX);
             if last_va.checked_add(last_len_u64) == Some(start_va)
                 && self.batch.bytes.len().saturating_add(byte_len) <= MAX_PENDING_CBUF_BYTES
-                && !self.overlaps_prefix(
-                    self.batch.runs.len().saturating_sub(1),
-                    start_va,
-                    end_va,
-                )
+                && !self.overlaps_prefix(self.batch.runs.len().saturating_sub(1), start_va, end_va)
             {
                 self.batch.bytes.reserve(byte_len);
                 for &w in words {
@@ -1908,7 +1904,9 @@ impl MaxwellFrontExecutor {
         Ok((stats, completed))
     }
 
-    fn capture_compute_mme_snapshot(&mut self) -> Result<Arc<TuringMmeProgramSnapshot>, GpuExecError> {
+    fn capture_compute_mme_snapshot(
+        &mut self,
+    ) -> Result<Arc<TuringMmeProgramSnapshot>, GpuExecError> {
         let cur_ver = self.turing_version.load(Ordering::Acquire);
         if let Some((cached_ver, ref cached_snap)) = self.compute_turing_snapshot_cache
             && cached_ver == cur_ver
@@ -2055,10 +2053,8 @@ impl MaxwellFrontExecutor {
                                             self.last_op_tag = "engine_3d_method";
                                             ops_3d.clear();
                                             let call_res = {
-                                                let mut lazy_bus = LazyFlushMacroBus::new(
-                                                    sink,
-                                                    &mut pending_cbuf,
-                                                );
+                                                let mut lazy_bus =
+                                                    LazyFlushMacroBus::new(sink, &mut pending_cbuf);
                                                 let r = self.maxwell_3d.call_single_3d_fast(
                                                     pos,
                                                     channel,
@@ -2416,8 +2412,7 @@ impl MaxwellFrontExecutor {
                 Front3dOp::ClearSurface(snap) => {
                     self.last_op_tag = "3d_clear";
                     // A depth/stencil clear without a bound depth buffer has nothing to write.
-                    let clears_color =
-                        snap.clear_r || snap.clear_g || snap.clear_b || snap.clear_a;
+                    let clears_color = snap.clear_r || snap.clear_g || snap.clear_b || snap.clear_a;
                     if clears_color || snap.clear_z || snap.clear_s {
                         let _ = sink.push_op(BackOp::ClearSurface(snap))?;
                     }
@@ -2628,16 +2623,14 @@ impl MaxwellFrontExecutor {
                             Some(&mut lazy_bus),
                             ops_3d,
                         );
-                        stats.macro_reads =
-                            stats.macro_reads.saturating_add(lazy_bus.macro_reads);
+                        stats.macro_reads = stats.macro_reads.saturating_add(lazy_bus.macro_reads);
                         if let Some(err) = lazy_bus.flush_err {
                             return Err(err);
                         }
                         r?;
                     }
                     if !ops_3d.is_empty() {
-                        let gob_swap =
-                            native_ampere_mode || self.maxwell_3d.is_ampere_mode();
+                        let gob_swap = native_ampere_mode || self.maxwell_3d.is_ampere_mode();
                         self.drain_3d_ops(ops_3d, pending_cbuf, gob_swap, sink, stats)?;
                     }
                     Ok(())
@@ -2864,7 +2857,9 @@ impl MaxwellBackExecutor {
                     BackDrawKind::Arrays {
                         first_vertex,
                         vertex_count,
-                    } => build_draw_arrays_snapshot_into(first_vertex, vertex_count, &mut base.state),
+                    } => {
+                        build_draw_arrays_snapshot_into(first_vertex, vertex_count, &mut base.state)
+                    }
                     BackDrawKind::Indexed {
                         first_index,
                         index_count,
@@ -3168,7 +3163,8 @@ impl MaxwellBackExecutor {
             BackOp::DmaQueryReport(report) => {
                 self.last_op_tag = "dma_query_report";
                 let t = self.timing_enabled.then(std::time::Instant::now);
-                let res = write_semaphore_release(bus, report.addr, report.payload, report.byte_len);
+                let res =
+                    write_semaphore_release(bus, report.addr, report.payload, report.byte_len);
                 if let Some(t0) = t {
                     stats.dma_i2m_ns = stats
                         .dma_i2m_ns
@@ -5869,8 +5865,7 @@ mod tests {
     use super::{
         BlockLinearSubrect, BlockLinearSurfaceDesc, FIXED_32_32_ONE, GpuExecError, GpuExecLimits,
         GpuMemoryBus, GpuMemoryReader, MaxwellChannelExecutor, SignedBlitRect, SignedPitchedCopy,
-        SubmitStats,
-        block_linear_byte_offset, execute_blit2d_rect, execute_pitched_copy_signed,
+        SubmitStats, block_linear_byte_offset, execute_blit2d_rect, execute_pitched_copy_signed,
         swizzle_subrect, unswizzle_subrect,
     };
     use crate::maxwell::{

@@ -226,15 +226,16 @@ impl Maxwell3dVkSession {
             crate::kepler_compute_sink::storage_image_linear_vk_format(vk_format);
         let supports_storage = self.cached_format_supports_storage(storage_alias_fmt)?;
         let layers = key.array_layers.max(1);
-        let (image, memory, views) = if let Some(pos) = self.resident_surface_pool.iter().position(|p| {
-            !p.is_depth_stencil
-                && p.width == key.width
-                && p.height == key.height
-                && p.array_layers == layers
-                && p.base_format == vk_format
-                && p.sample_count == key.sample_count
-                && p.supports_storage == supports_storage
-        }) {
+        let (image, memory, views) = if let Some(pos) =
+            self.resident_surface_pool.iter().position(|p| {
+                !p.is_depth_stencil
+                    && p.width == key.width
+                    && p.height == key.height
+                    && p.array_layers == layers
+                    && p.base_format == vk_format
+                    && p.sample_count == key.sample_count
+                    && p.supports_storage == supports_storage
+            }) {
             let pooled = self.resident_surface_pool.swap_remove(pos);
             self.resident_surface_pool_bytes = self
                 .resident_surface_pool_bytes
@@ -489,14 +490,15 @@ impl Maxwell3dVkSession {
                 .saturating_mul(u64::from(key.bpp_bytes)),
         )
         .unwrap_or(usize::MAX);
-        let (image, memory, views) = if let Some(pos) = self.resident_surface_pool.iter().position(|p| {
-            p.is_depth_stencil
-                && p.width == key.width
-                && p.height == key.height
-                && p.array_layers == 1
-                && p.base_format == vk_format
-                && p.sample_count == key.sample_count
-        }) {
+        let (image, memory, views) = if let Some(pos) =
+            self.resident_surface_pool.iter().position(|p| {
+                p.is_depth_stencil
+                    && p.width == key.width
+                    && p.height == key.height
+                    && p.array_layers == 1
+                    && p.base_format == vk_format
+                    && p.sample_count == key.sample_count
+            }) {
             let pooled = self.resident_surface_pool.swap_remove(pos);
             self.resident_surface_pool_bytes = self
                 .resident_surface_pool_bytes

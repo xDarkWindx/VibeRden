@@ -1423,21 +1423,20 @@ impl VkMaxwell3dSink {
         req.uses_bindless_heap = tr.resources.bindless_heap_bindings != 0;
         req.ssbo_updates = ssbo_updates;
         req.shared_ssbos = fetched_ssbos.shared_groups;
-        let writable_simg_phys: Vec<Arc<[(u64, u64)]>> = if any_resident_write
-            && self.cached_bindless_heap.is_some()
-        {
-            storage_images
-                .iter()
-                .filter(|img| img.writable)
-                .filter_map(|img| {
-                    img.resident_surface
-                        .as_ref()
-                        .map(|k| Arc::clone(&k.phys_ranges))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let writable_simg_phys: Vec<Arc<[(u64, u64)]>> =
+            if any_resident_write && self.cached_bindless_heap.is_some() {
+                storage_images
+                    .iter()
+                    .filter(|img| img.writable)
+                    .filter_map(|img| {
+                        img.resident_surface
+                            .as_ref()
+                            .map(|k| Arc::clone(&k.phys_ranges))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         req.storage_images = storage_images;
         req.sampled_textures = sampled_textures;
         req.evict_texture_content_ids = evict_texture_content_ids;

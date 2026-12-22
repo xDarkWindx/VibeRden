@@ -4,10 +4,9 @@ use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{
     GpuMemoryBus, GpuMemoryReader, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding,
-    Maxwell3dDescriptorPool,
-    Maxwell3dDrawSink, Maxwell3dRenderTarget, Maxwell3dScissor as CoreScissor,
-    Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib, Maxwell3dVertexStream,
-    Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
+    Maxwell3dDescriptorPool, Maxwell3dDrawSink, Maxwell3dRenderTarget,
+    Maxwell3dScissor as CoreScissor, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
+    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
 };
 use viberden_gpu_core::pipeline::GpuVAddrRange;
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, TicDescriptor};

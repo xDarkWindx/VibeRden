@@ -697,8 +697,7 @@ mod tests {
     use crate::{
         maxwell::{
             EngineMethodDispatch, GpuExecError, GpuMemoryBus, GpuMemoryReader,
-            LOAD_MME_INSTRUCTION_RAM,
-            LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+            LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
             LOAD_MME_START_ADDRESS_RAM_POINTER, Maxwell3dConstBufferBinding, Maxwell3dEngine,
             Maxwell3dOp, Maxwell3dOpKind, Maxwell3dSurfaceLayout, MaxwellChannelExecutor,
             MaxwellFrontError, MmeLimits, maxwell3d_reg,

@@ -4869,7 +4869,15 @@ impl Maxwell3dEngine {
             guest_memory_writes.push(range);
         }
 
-        out.push_cbuf(pos, channel, base_addr, size, offset, word, guest_memory_writes);
+        out.push_cbuf(
+            pos,
+            channel,
+            base_addr,
+            size,
+            offset,
+            word,
+            guest_memory_writes,
+        );
         Ok(())
     }
 
@@ -5165,7 +5173,9 @@ impl Maxwell3dEngine {
                 _ => (Vec::new(), Vec::new()),
             }
         };
-        out.push_semaphore_report(pos, channel, addr, payload, byte_len, operation, reads, writes);
+        out.push_semaphore_report(
+            pos, channel, addr, payload, byte_len, operation, reads, writes,
+        );
         Ok(())
     }
 

@@ -1968,7 +1968,7 @@ mod inline_coherence_tests {
             Self {
                 ram,
                 va_a: 0x1_0000_0100,
-                va_b: 0x2_0000_0100,     // Physical alias of va_a (both map to PA 0x100, page 0)
+                va_b: 0x2_0000_0100, // Physical alias of va_a (both map to PA 0x100, page 0)
                 va_other: 0x1_0000_1200, // Unrelated cbuf on page 1 in the SAME 2 MiB region (PA 0x1200)
                 global_ep: 1,
                 non_inline_ep: 1,
@@ -1995,18 +1995,21 @@ mod inline_coherence_tests {
     impl GpuMemoryReader for AliasedInlineBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             self.reads = self.reads.saturating_add(1);
-            let pa = self
-                .map_va_to_pa(gpu_va.get(), dst.len() as u64)
+            let pa = self.map_va_to_pa(gpu_va.get(), dst.len() as u64).ok_or(
+                GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(dst.len() as u64),
+                },
+            )?;
+            let start = usize::try_from(pa).unwrap_or(usize::MAX);
+            let end = start.saturating_add(dst.len());
+            let src = self
+                .ram
+                .get(start..end)
                 .ok_or(GpuExecError::UnmappedGpuVa {
                     gpu_va,
                     len: ByteLen::new(dst.len() as u64),
                 })?;
-            let start = usize::try_from(pa).unwrap_or(usize::MAX);
-            let end = start.saturating_add(dst.len());
-            let src = self.ram.get(start..end).ok_or(GpuExecError::UnmappedGpuVa {
-                gpu_va,
-                len: ByteLen::new(dst.len() as u64),
-            })?;
             dst.copy_from_slice(src);
             Ok(())
         }
@@ -2014,12 +2017,12 @@ mod inline_coherence_tests {
 
     impl GpuMemoryBus for AliasedInlineBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
-            let pa = self
-                .map_va_to_pa(gpu_va.get(), src.len() as u64)
-                .ok_or(GpuExecError::UnmappedGpuVa {
+            let pa = self.map_va_to_pa(gpu_va.get(), src.len() as u64).ok_or(
+                GpuExecError::UnmappedGpuVa {
                     gpu_va,
                     len: ByteLen::new(src.len() as u64),
-                })?;
+                },
+            )?;
             let start = usize::try_from(pa).unwrap_or(usize::MAX);
             let end = start.saturating_add(src.len());
             if let Some(dst) = self.ram.get_mut(start..end) {
@@ -2075,13 +2078,34 @@ mod inline_coherence_tests {
         let epochs = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
 
         let (primary_before, primary_id_before, _, primary_hit_before, _) = cache
-            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_a), 64, 64, epochs, Some(false), &mut bus)
+            .read_cached_tracked_with_epochs(
+                GpuVAddr::new(bus.va_a),
+                64,
+                64,
+                epochs,
+                Some(false),
+                &mut bus,
+            )
             .expect("read va_a");
         let (alias_before, alias_id_before, _, alias_hit_before, _) = cache
-            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_b), 64, 64, epochs, Some(false), &mut bus)
+            .read_cached_tracked_with_epochs(
+                GpuVAddr::new(bus.va_b),
+                64,
+                64,
+                epochs,
+                Some(false),
+                &mut bus,
+            )
             .expect("read va_b");
         let (other_before, other_id_before, _, other_hit_before, _) = cache
-            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_other), 64, 64, epochs, Some(false), &mut bus)
+            .read_cached_tracked_with_epochs(
+                GpuVAddr::new(bus.va_other),
+                64,
+                64,
+                epochs,
+                Some(false),
+                &mut bus,
+            )
             .expect("read va_other");
         assert!(!primary_hit_before && !alias_hit_before && !other_hit_before);
         assert_eq!(primary_before.as_slice(), &[0x11; 64]);
@@ -2099,13 +2123,34 @@ mod inline_coherence_tests {
 
         let epochs2 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         let (primary_after, primary_id_after, _, primary_hit_after, _) = cache
-            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_a), 64, 64, epochs2, Some(false), &mut bus)
+            .read_cached_tracked_with_epochs(
+                GpuVAddr::new(bus.va_a),
+                64,
+                64,
+                epochs2,
+                Some(false),
+                &mut bus,
+            )
             .expect("re-read va_a");
         let (alias_after, alias_id_after, _, alias_hit_after, _) = cache
-            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_b), 64, 64, epochs2, Some(false), &mut bus)
+            .read_cached_tracked_with_epochs(
+                GpuVAddr::new(bus.va_b),
+                64,
+                64,
+                epochs2,
+                Some(false),
+                &mut bus,
+            )
             .expect("re-read va_b");
         let (other_after, other_id_after, _, other_hit_after, _) = cache
-            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_other), 64, 64, epochs2, Some(false), &mut bus)
+            .read_cached_tracked_with_epochs(
+                GpuVAddr::new(bus.va_other),
+                64,
+                64,
+                epochs2,
+                Some(false),
+                &mut bus,
+            )
             .expect("re-read va_other");
 
         // Both va_a and physical alias va_b re-read updated bytes with fresh IDs; unrelated
@@ -2143,7 +2188,14 @@ mod inline_coherence_tests {
             .expect("non-inline write");
         let epochs3 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         let (other_reloaded, other_id_reloaded, _, other_hit_reloaded, _) = cache
-            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_other), 64, 64, epochs3, Some(false), &mut bus)
+            .read_cached_tracked_with_epochs(
+                GpuVAddr::new(bus.va_other),
+                64,
+                64,
+                epochs3,
+                Some(false),
+                &mut bus,
+            )
             .expect("re-read va_other after non-inline write");
         assert!(!other_hit_reloaded);
         assert_ne!(other_id_reloaded, other_id_before);
@@ -2168,15 +2220,14 @@ mod inline_coherence_tests {
         impl viberden_gpu_core::maxwell::GpuMemoryReader for DirectPhysCbufBus {
             fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 self.read_gpu_calls.fetch_add(1, Ordering::Relaxed);
-                let off =
-                    usize::try_from(gpu_va.get().saturating_sub(self.va_base)).unwrap_or(usize::MAX);
-                let src = self
-                    .ram
-                    .get(off..off.saturating_add(dst.len()))
-                    .ok_or(GpuExecError::UnmappedGpuVa {
+                let off = usize::try_from(gpu_va.get().saturating_sub(self.va_base))
+                    .unwrap_or(usize::MAX);
+                let src = self.ram.get(off..off.saturating_add(dst.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
                         gpu_va,
                         len: ByteLen::new(dst.len() as u64),
-                    })?;
+                    },
+                )?;
                 dst.copy_from_slice(src);
                 Ok(())
             }
@@ -2313,8 +2364,8 @@ mod inline_coherence_tests {
         impl viberden_gpu_core::maxwell::GpuMemoryReader for PrefixZeroBus {
             fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 self.read_gpu_calls.fetch_add(1, Ordering::Relaxed);
-                let off =
-                    usize::try_from(gpu_va.get().saturating_sub(self.va_base)).unwrap_or(usize::MAX);
+                let off = usize::try_from(gpu_va.get().saturating_sub(self.va_base))
+                    .unwrap_or(usize::MAX);
                 let end = off.saturating_add(dst.len());
                 if end > self.mapped_len {
                     return Err(GpuExecError::UnmappedGpuVa {
@@ -2444,7 +2495,14 @@ mod inline_coherence_tests {
         assert_eq!(&p1.as_slice()[0x1000..0x2000], &[0u8; 0x1000]);
 
         let (u1, uid1, u_zero1, _, _) = cache
-            .read_cached_tracked_with_epochs(va_unmapped, 0x1000, 0x1000, ep1, Some(false), &mut bus)
+            .read_cached_tracked_with_epochs(
+                va_unmapped,
+                0x1000,
+                0x1000,
+                ep1,
+                Some(false),
+                &mut bus,
+            )
             .expect("unmapped cold");
         assert!(u_zero1);
         assert_eq!(u1.as_slice(), &[0u8; 0x1000]);
@@ -2461,7 +2519,10 @@ mod inline_coherence_tests {
             .read_cached_tracked_with_epochs(va_prefix, 0x2000, 0x2000, ep2, Some(false), &mut bus)
             .expect("prefix span_clean");
         assert!(p_hit2 && p_zero2 && pid2 == pid1);
-        assert_eq!(bus.phys_reg_calls.load(Ordering::Relaxed), phys_reg_after_cold);
+        assert_eq!(
+            bus.phys_reg_calls.load(Ordering::Relaxed),
+            phys_reg_after_cold
+        );
         assert_eq!(bus.reg_walk_calls.load(Ordering::Relaxed), 0);
 
         // Inline write in the SAME 2 MiB region (region 0) on a different page (PA 0x0000_1000,
@@ -2480,7 +2541,14 @@ mod inline_coherence_tests {
         );
 
         let (_, uid2, u_zero2, u_hit2, _) = cache
-            .read_cached_tracked_with_epochs(va_unmapped, 0x1000, 0x1000, ep2b, Some(false), &mut bus)
+            .read_cached_tracked_with_epochs(
+                va_unmapped,
+                0x1000,
+                0x1000,
+                ep2b,
+                Some(false),
+                &mut bus,
+            )
             .expect("unmapped fast hit");
         assert!(u_hit2 && u_zero2 && uid2 == uid1);
         assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), reads_after_cold);
@@ -2519,7 +2587,14 @@ mod inline_coherence_tests {
         assert_eq!(&p5.as_slice()[0x1000..0x2000], &[0xAA; 0x1000]);
 
         let (u3, uid3, u_zero3, _, _) = cache
-            .read_cached_tracked_with_epochs(va_unmapped, 0x1000, 0x1000, ep3, Some(false), &mut bus)
+            .read_cached_tracked_with_epochs(
+                va_unmapped,
+                0x1000,
+                0x1000,
+                ep3,
+                Some(false),
+                &mut bus,
+            )
             .expect("unmapped newly mapped");
         assert!(!u_zero3 && uid3 != uid1);
         assert_eq!(u3.as_slice(), &[0xAA; 0x1000]);
@@ -2545,15 +2620,14 @@ mod inline_coherence_tests {
         }
         impl viberden_gpu_core::maxwell::GpuMemoryReader for ArmableCbufBus {
             fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
-                let off =
-                    usize::try_from(gpu_va.get().saturating_sub(self.va_base)).unwrap_or(usize::MAX);
-                let src = self
-                    .ram
-                    .get(off..off.saturating_add(dst.len()))
-                    .ok_or(GpuExecError::UnmappedGpuVa {
+                let off = usize::try_from(gpu_va.get().saturating_sub(self.va_base))
+                    .unwrap_or(usize::MAX);
+                let src = self.ram.get(off..off.saturating_add(dst.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
                         gpu_va,
                         len: ByteLen::new(dst.len() as u64),
-                    })?;
+                    },
+                )?;
                 dst.copy_from_slice(src);
                 Ok(())
             }
@@ -2589,9 +2663,7 @@ mod inline_coherence_tests {
                 )]))
             }
             fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
-                stamps
-                    .iter()
-                    .all(|&(_, ep)| ep.get() == self.page_epoch)
+                stamps.iter().all(|&(_, ep)| ep.get() == self.page_epoch)
             }
             fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
                 (region_idx == 0).then_some(self.region_ep_0)
@@ -2742,15 +2814,14 @@ mod inline_coherence_tests {
         }
         impl viberden_gpu_core::maxwell::GpuMemoryReader for RegionArmedCbufBus {
             fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
-                let off =
-                    usize::try_from(gpu_va.get().saturating_sub(self.va_base)).unwrap_or(usize::MAX);
-                let src = self
-                    .ram
-                    .get(off..off.saturating_add(dst.len()))
-                    .ok_or(GpuExecError::UnmappedGpuVa {
+                let off = usize::try_from(gpu_va.get().saturating_sub(self.va_base))
+                    .unwrap_or(usize::MAX);
+                let src = self.ram.get(off..off.saturating_add(dst.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
                         gpu_va,
                         len: ByteLen::new(dst.len() as u64),
-                    })?;
+                    },
+                )?;
                 dst.copy_from_slice(src);
                 Ok(())
             }
@@ -2793,9 +2864,7 @@ mod inline_coherence_tests {
             }
             fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
                 self.validate_calls.fetch_add(1, Ordering::Relaxed);
-                stamps
-                    .iter()
-                    .all(|&(_, ep)| ep.get() == self.page_epoch)
+                stamps.iter().all(|&(_, ep)| ep.get() == self.page_epoch)
             }
             fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
                 let off = gpu_va.get().checked_sub(self.va_base)?;

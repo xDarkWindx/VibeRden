@@ -16,11 +16,10 @@ use std::collections::BTreeMap;
 
 use viberden_gpu_core::maxwell::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus, GpuMemoryReader,
-    MAX_CONST_BUFFER_SLOTS,
-    Maxwell3dBlendState, Maxwell3dDepthState, Maxwell3dDescriptorPool, Maxwell3dDrawSnapshot,
-    Maxwell3dRenderTarget, Maxwell3dScissor as CoreScissor, Maxwell3dShaderProgramSnapshot,
-    Maxwell3dSurfaceClip, Maxwell3dViewport as CoreViewport, Maxwell3dViewportSnapshot,
-    Maxwell3dWindowOrigin, NUM_BIND_GROUP_STAGES, maxwell3d_reg,
+    MAX_CONST_BUFFER_SLOTS, Maxwell3dBlendState, Maxwell3dDepthState, Maxwell3dDescriptorPool,
+    Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dScissor as CoreScissor,
+    Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceClip, Maxwell3dViewport as CoreViewport,
+    Maxwell3dViewportSnapshot, Maxwell3dWindowOrigin, NUM_BIND_GROUP_STAGES, maxwell3d_reg,
 };
 use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_types::{ByteLen, GpuVAddr, WorkSeq};

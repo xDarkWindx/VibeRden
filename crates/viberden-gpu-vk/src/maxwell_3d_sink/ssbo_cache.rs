@@ -346,10 +346,7 @@ impl SsboContentCache {
                 continue;
             }
             let start_pg = pa >> 12;
-            let end_pg = pa
-                .saturating_add(slice.len() as u64)
-                .saturating_sub(1)
-                >> 12;
+            let end_pg = pa.saturating_add(slice.len() as u64).saturating_sub(1) >> 12;
             for pg in start_pg..=end_pg {
                 let ((w1, b1), (w2, b2)) = bloom_bits(pg);
                 if self.hot_pages_bloom.get(w1).is_some_and(|v| (*v & b1) != 0)
@@ -2089,9 +2086,9 @@ impl SsboContentCache {
             Err(GpuExecError::UnmappedGpuVa { .. }) => None,
             Err(err) => return Err(err),
         };
-        let pre_region_epochs = stamps
-            .as_deref()
-            .map_or(ArmedRegionEpochs::NONE, |st| ArmedRegionEpochs::capture(bus, st));
+        let pre_region_epochs = stamps.as_deref().map_or(ArmedRegionEpochs::NONE, |st| {
+            ArmedRegionEpochs::capture(bus, st)
+        });
         let total_usize = usize::try_from(len_u64)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
         let rel_off = usize::try_from(prefix_u64)
@@ -2410,7 +2407,11 @@ mod ssbo_fastpath_tests {
         assert!(cache.take_pending_updates().is_empty());
         assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), 0);
         assert_eq!(
-            cache.entries.get(&base).expect("entry").hot_global_write_epoch,
+            cache
+                .entries
+                .get(&base)
+                .expect("entry")
+                .hot_global_write_epoch,
             2
         );
 

@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, MAX_CONST_BUFFER_SLOTS,
-    Maxwell3dClearSnapshot,
-    Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool, Maxwell3dDrawSink, Maxwell3dRenderTarget,
-    Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
-    MaxwellChannelExecutor, block_linear_footprint_bytes, maxwell3d_reg,
+    Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool,
+    Maxwell3dDrawSink, Maxwell3dRenderTarget, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
+    Maxwell3dWindowOrigin, Maxwell3dZetaTarget, MaxwellChannelExecutor,
+    block_linear_footprint_bytes, maxwell3d_reg,
 };
 use viberden_gpu_core::pipeline::GpuVAddrRange;
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat, i2m_reg};

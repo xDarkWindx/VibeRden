@@ -1130,7 +1130,7 @@ impl VkMaxwell3dSink {
                 uploaded_cp_textures.push((t.content_id, t.target));
             }
         }
-        let evict_texture_content_ids = self.texture_cache.take_pending_evictions();
+        let evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
         req.eager_readback_ids.clear();
         let eager_history_enabled = self.config.policies.readback_eager_mode()
             == viberden_policy::ReadbackEagerMode::History;

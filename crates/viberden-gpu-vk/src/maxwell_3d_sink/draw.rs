@@ -3232,7 +3232,7 @@ impl VkMaxwell3dSink {
                 }
             }
         }
-        let evict_texture_content_ids = self.texture_cache.take_pending_evictions();
+        let evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
         let recycled_req = if let Some(req) = self.local_draw_req_pool.pop() {
             Some(req)
         } else if let Ok(mut g) = self.draw_req_pool.lock() {

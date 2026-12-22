@@ -2343,3 +2343,115 @@ fn probe25_tic_formats_z32_x24s8_x8b8g8r8_uint_and_diag_logging() {
     assert!(msg.contains("raw=0x3f"), "unexpected diag: {msg}");
     assert!(msg.contains("components="), "unexpected diag: {msg}");
 }
+
+/// Resident cache plus guest memory holding one small texture, already handed to the worker.
+fn uploaded_texture_cache() -> (
+    super::super::texture_cache::TextureDecodeCache,
+    SparseBus,
+    [u32; 8],
+    u64,
+) {
+    let tex_va = 0x0040_0000_u64;
+    let mut bus = SparseBus::default();
+    bus.write_bytes(tex_va, &[7_u8; 64]);
+    let words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
+    let mut cache = super::super::texture_cache::TextureDecodeCache::with_residency_mode(
+        viberden_policy::GpuResidencyMode::Resident,
+    );
+    let tex = decode_resident(&mut cache, &mut bus, words);
+    cache.mark_uploaded(tex.0, tex.1);
+    assert!(cache.is_uploaded(tex.0, tex.1));
+    (cache, bus, words, tex.0)
+}
+
+fn decode_resident(
+    cache: &mut super::super::texture_cache::TextureDecodeCache,
+    bus: &mut SparseBus,
+    words: [u32; 8],
+) -> (u64, TexTarget) {
+    let tic = TicDescriptor::decode(words).unwrap();
+    let mut scratch = DrawScratchBuffers::default();
+    let tex = cache.get_or_decode(&tic, words, bus, &mut scratch).unwrap();
+    (tex.content_id, tex.target)
+}
+
+#[test]
+fn a_worker_error_drops_the_images_the_cache_forgets() {
+    // Ocarina of Time: every worker error made the cache forget the 3.7k textures of the heap, and
+    // the worker kept them, so each draw added 2.7 GiB of copies until the PC ran out of memory.
+    let (mut cache, mut bus, words, first) = uploaded_texture_cache();
+    cache.pin_content_id(first);
+    cache.on_worker_error();
+    assert_eq!(cache.take_evictions_for_draw(), vec![first]);
+    let (second, _) = decode_resident(&mut cache, &mut bus, words);
+    assert_ne!(
+        second, first,
+        "the texture is uploaded again under a new id"
+    );
+
+    // A fresh worker holds nothing, so there is nothing to tell it.
+    let (mut cache, mut bus, words, first) = uploaded_texture_cache();
+    cache.on_worker_reset();
+    assert_eq!(cache.take_evictions_for_draw(), []);
+    let (second, _) = decode_resident(&mut cache, &mut bus, words);
+    assert_ne!(second, first, "the fresh worker needs its own upload");
+}
+
+#[test]
+fn a_replaced_pinned_texture_leaves_after_the_draw_that_rebinds_it() {
+    let (mut cache, mut bus, words, old) = uploaded_texture_cache();
+    cache.pin_content_id(old);
+    bus.write_bytes(0x0040_0000, &[9_u8; 64]);
+    let (new, _) = decode_resident(&mut cache, &mut bus, words);
+    assert_ne!(new, old);
+    assert_eq!(
+        cache.take_evictions_for_draw(),
+        [],
+        "the draw being built may still name the old id"
+    );
+    assert_eq!(cache.take_evictions_for_draw(), vec![old]);
+    assert_eq!(cache.take_evictions_for_draw(), []);
+
+    // An unpinned one leaves at once, and one the worker never got is not mentioned.
+    let (mut cache, mut bus, words, old) = uploaded_texture_cache();
+    bus.write_bytes(0x0040_0000, &[9_u8; 64]);
+    decode_resident(&mut cache, &mut bus, words);
+    assert_eq!(cache.take_evictions_for_draw(), vec![old]);
+    bus.write_bytes(0x0040_0000, &[5_u8; 64]);
+    decode_resident(&mut cache, &mut bus, words);
+    assert_eq!(cache.take_evictions_for_draw(), []);
+}
+
+#[test]
+fn twin_descriptors_in_one_batch_share_a_content_id() {
+    use super::super::bindless_heap::BatchTexPrepare;
+    use super::super::texture_cache::TextureDecodeCache;
+    let tex_va = 0x0040_0000_u64;
+    let mut bus = SparseBus::default();
+    bus.write_bytes(tex_va, &[7_u8; 64]);
+    let words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
+    let tic = TicDescriptor::decode(words).unwrap();
+    let mut cache =
+        TextureDecodeCache::with_residency_mode(viberden_policy::GpuResidencyMode::Resident);
+    let prepare = |cache: &mut TextureDecodeCache, bus: &mut SparseBus| {
+        let Ok(BatchTexPrepare::Pending(p)) = cache.prepare_batch_decode(&tic, words, bus, false)
+        else {
+            panic!("an unseen texture must be decoded");
+        };
+        (p, read_tic_texture_data(&tic, bus).unwrap())
+    };
+    let (first, first_data) = prepare(&mut cache, &mut bus);
+    let (twin, twin_data) = prepare(&mut cache, &mut bus);
+    bus.write_bytes(tex_va, &[8_u8; 64]);
+    let (changed, changed_data) = prepare(&mut cache, &mut bus);
+
+    let a = cache.commit_batch_decode(first, first_data);
+    let b = cache.commit_batch_decode(twin, twin_data);
+    assert_eq!(a.content_id, b.content_id);
+    assert_eq!((cache.misses, cache.hits), (1, 1));
+    let c = cache.commit_batch_decode(changed, changed_data);
+    assert_ne!(
+        c.content_id, a.content_id,
+        "other bytes are another texture"
+    );
+}

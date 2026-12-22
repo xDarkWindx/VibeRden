@@ -1232,7 +1232,7 @@ impl VkMaxwell3dSink {
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();
         self.stage_tex_bank_memo[1].clear();
-        self.texture_cache.on_worker_reset();
+        self.texture_cache.on_worker_error();
     }
 
     fn finish_worker_reply<T>(

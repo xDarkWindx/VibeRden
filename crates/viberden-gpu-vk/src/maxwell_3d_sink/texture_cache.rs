@@ -475,6 +475,9 @@ pub(super) struct TextureDecodeCache {
     content_id_to_key: FxHashMap<u64, TextureDecodeCacheKey>,
     pinned_content_ids: FxHashSet<u64>,
     pending_evictions: Vec<u64>,
+    /// Pinned content ids whose entry is gone: the draw being built may still name them, so the
+    /// worker is told to drop them only with the message after that draw.
+    evict_after_next_draw: Vec<u64>,
     content_stamps: FxHashMap<u64, Arc<[(PageIndex, ContentEpoch)]>>,
     pub(super) eviction_gen: u64,
     pub(super) total_bytes: usize,
@@ -517,6 +520,7 @@ impl TextureDecodeCache {
             content_id_to_key: FxHashMap::default(),
             pinned_content_ids: FxHashSet::default(),
             pending_evictions: Vec::new(),
+            evict_after_next_draw: Vec::new(),
             content_stamps: FxHashMap::default(),
             eviction_gen: 0,
             total_bytes: 0,
@@ -554,8 +558,33 @@ impl TextureDecodeCache {
         std::mem::take(&mut self.pending_evictions)
     }
 
+    /// Evictions that travel with a draw or dispatch. Once it is queued, every heap slot has been
+    /// rebound, so the replaced pinned textures may leave with the next message.
+    pub(super) fn take_evictions_for_draw(&mut self) -> Vec<u64> {
+        std::mem::replace(
+            &mut self.pending_evictions,
+            std::mem::take(&mut self.evict_after_next_draw),
+        )
+    }
+
     pub(super) fn clear_pinned_content_ids(&mut self) {
         self.pinned_content_ids.clear();
+        self.pending_evictions
+            .append(&mut self.evict_after_next_draw);
+    }
+
+    /// Tells the worker to drop the image of an entry this cache no longer tracks. The worker never
+    /// evicts these images by itself, so a missed notice keeps the image in VRAM for good.
+    fn release_uploaded(&mut self, gone: &TextureDecodeCacheEntry) {
+        let content_id = gone.decoded.content_id;
+        if !gone.ever_uploaded || content_id == 0 {
+            return;
+        }
+        if self.pinned_content_ids.contains(&content_id) {
+            self.evict_after_next_draw.push(content_id);
+        } else {
+            self.pending_evictions.push(content_id);
+        }
     }
 
     pub(super) fn pin_content_id(&mut self, content_id: u64) {
@@ -602,9 +631,22 @@ impl TextureDecodeCache {
 
     /// Drops entries whose host pixels were elided when a fresh Vulkan worker starts.
     pub(super) fn on_worker_reset(&mut self) {
+        self.forget_uploaded_entries();
+        self.pending_evictions.clear();
+    }
+
+    /// Forgets every texture handed to a worker that reported an error, since any of them may have
+    /// failed to upload. The worker lives on and still holds the others: it is told to drop them,
+    /// or each error would leave one more copy of the whole texture table in VRAM.
+    pub(super) fn on_worker_error(&mut self) {
+        self.forget_uploaded_entries();
+    }
+
+    fn forget_uploaded_entries(&mut self) {
+        self.clear_pinned_content_ids();
         let mut stale_keys = Vec::new();
         for (k, e) in &self.entries {
-            if e.uploaded_target.is_some() || e.decoded.pixels.is_empty() {
+            if e.uploaded_target.is_some() {
                 stale_keys.push(*k);
             }
         }
@@ -614,10 +656,9 @@ impl TextureDecodeCache {
                 self.content_id_to_key.remove(&removed.decoded.content_id);
                 self.content_stamps.remove(&removed.decoded.content_id);
                 self.eviction_gen = self.eviction_gen.wrapping_add(1);
+                self.release_uploaded(&removed);
             }
         }
-        self.pinned_content_ids.clear();
-        self.pending_evictions.clear();
         self.eviction_gen = self.eviction_gen.wrapping_add(1);
     }
 
@@ -707,9 +748,7 @@ impl TextureDecodeCache {
             self.content_id_to_key.remove(&prev.decoded.content_id);
             self.content_stamps.remove(&prev.decoded.content_id);
             self.eviction_gen = self.eviction_gen.wrapping_add(1);
-            if prev.ever_uploaded && !self.pinned_content_ids.contains(&prev.decoded.content_id) {
-                self.pending_evictions.push(prev.decoded.content_id);
-            }
+            self.release_uploaded(&prev);
         }
         let victims = collect_lru(
             self.budget,
@@ -732,9 +771,7 @@ impl TextureDecodeCache {
                 self.content_id_to_key.remove(&removed.decoded.content_id);
                 self.content_stamps.remove(&removed.decoded.content_id);
                 self.eviction_gen = self.eviction_gen.wrapping_add(1);
-                if removed.ever_uploaded {
-                    self.pending_evictions.push(removed.decoded.content_id);
-                }
+                self.release_uploaded(&removed);
             }
         }
         self.next_content_id = self.next_content_id.wrapping_add(1);
@@ -1235,6 +1272,17 @@ impl TextureDecodeCache {
         pending: PendingBatchTexDecode,
         mut decoded: TicDecodedData,
     ) -> TicDecodedData {
+        // Two heap slots with the same descriptor in one batch both miss. The second keeps the
+        // content id of the first; a new one would upload a second image that nothing tracks.
+        if let Some(entry) = self.entries.get_mut(&pending.key)
+            && entry.footprint == pending.footprint
+            && entry.content_hash == pending.content_hash
+            && !entry.decoded.pixels.is_empty()
+        {
+            entry.last_used = pending.seq;
+            self.hits = self.hits.saturating_add(1);
+            return entry.decoded.clone();
+        }
         self.misses = self.misses.saturating_add(1);
         self.insert_entry(
             pending.key,
@@ -1285,6 +1333,7 @@ impl TextureDecodeCache {
                         self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
                         self.content_id_to_key.remove(&removed.decoded.content_id);
                         self.content_stamps.remove(&removed.decoded.content_id);
+                        self.release_uploaded(&removed);
                     }
                     return Ok(exact);
                 }

@@ -11,6 +11,7 @@ use viberden_shader::{
     AttrId, CbufBinding, MAX_SSBO_BIND_RANGE, MaxwellHeader, PixelImap, ShaderError, ShaderStage,
 };
 
+use super::barriers::make_readback_host_barrier;
 use super::descriptors::{
     SsboBindingSpec, StorageImageBindingSpec, host_readback_buffer_barrier, merge_cbuf_bindings,
     validate_and_index_cbufs, validate_cbuf_upload_range, validate_shared_ssbo_group_bounds,
@@ -49,8 +50,7 @@ use super::viewport::{
 use super::{
     DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind,
     FusedDrawRequest, MAX_RESIDENT_SAMPLERS, Maxwell3dDrawDesc, Maxwell3dSessionConfig,
-    Maxwell3dVkSession, make_readback_host_barrier, record_depth_fallback_if_emulated,
-    validate_texture_view_geometry,
+    Maxwell3dVkSession, record_depth_fallback_if_emulated, validate_texture_view_geometry,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,

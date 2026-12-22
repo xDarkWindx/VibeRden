@@ -5,6 +5,7 @@
 //! All `ash::vk::*` handles remain private or `pub(crate)`; every `unsafe` block holds at most
 //! one Vulkan operation with an explicit `// SAFETY:` invariant.
 
+mod barriers;
 mod descriptors;
 mod formats;
 mod limits;
@@ -74,6 +75,11 @@ use crate::swapchain::WindowSwapchainParams;
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats, WindowSwapchainCore};
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
+use barriers::{
+    cmd_post_render_pass_general_barrier, cmd_resident_surface_barrier,
+    cmd_resident_surface_barrier_layers, cmd_resident_surface_barrier_mip,
+    make_readback_host_barrier,
+};
 pub use descriptors::Maxwell3dStorageImageInput;
 use descriptors::{
     DescSetCacheKey, MAX_POOLED_BUFFERS, MAX_POOLED_IMAGES, PreparedSet0, UNKEYED_ID_BIT,
@@ -318,18 +324,6 @@ impl Maxwell3dSessionConfig {
     pub const fn with_resolution_scale(mut self, resolution_scale: ResolutionScale) -> Self {
         self.resolution_scale = resolution_scale;
         self
-    }
-}
-
-fn make_readback_host_barrier(buffer: vk::Buffer, size: u64) -> vk::BufferMemoryBarrier<'static> {
-    vk::BufferMemoryBarrier {
-        src_access_mask: Acc::TRANSFER_WRITE,
-        dst_access_mask: Acc::HOST_READ,
-        src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-        dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-        buffer,
-        size,
-        ..Default::default()
     }
 }
 
@@ -595,184 +589,6 @@ fn record_draw_invocation_cached(
         }
     }
     Ok(())
-}
-
-fn resident_layout_sync(layout: Lay) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
-    match layout {
-        Lay::UNDEFINED => (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE),
-        Lay::COLOR_ATTACHMENT_OPTIMAL => (
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-        ),
-        Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
-            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-        ),
-        Lay::SHADER_READ_ONLY_OPTIMAL => (
-            vk::PipelineStageFlags2::VERTEX_SHADER
-                | vk::PipelineStageFlags2::FRAGMENT_SHADER
-                | vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-        ),
-        Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
-            vk::PipelineStageFlags2::VERTEX_SHADER
-                | vk::PipelineStageFlags2::FRAGMENT_SHADER
-                | vk::PipelineStageFlags2::COMPUTE_SHADER
-                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
-        ),
-        Lay::TRANSFER_SRC_OPTIMAL => (
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_READ,
-        ),
-        Lay::TRANSFER_DST_OPTIMAL => (
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        ),
-        Lay::GENERAL => (
-            vk::PipelineStageFlags2::COMPUTE_SHADER
-                | vk::PipelineStageFlags2::FRAGMENT_SHADER
-                | vk::PipelineStageFlags2::VERTEX_SHADER
-                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::SHADER_STORAGE_READ
-                | vk::AccessFlags2::SHADER_STORAGE_WRITE
-                | vk::AccessFlags2::SHADER_SAMPLED_READ
-                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
-                | vk::AccessFlags2::TRANSFER_READ
-                | vk::AccessFlags2::TRANSFER_WRITE,
-        ),
-        _ => (
-            vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-        ),
-    }
-}
-
-fn cmd_post_render_pass_general_barrier(dev: &ash::Device, cb: vk::CommandBuffer) {
-    let mem_barrier = [vk::MemoryBarrier2::default()
-        .src_stage_mask(
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-        )
-        .src_access_mask(
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-        )
-        .dst_stage_mask(
-            vk::PipelineStageFlags2::VERTEX_SHADER
-                | vk::PipelineStageFlags2::FRAGMENT_SHADER
-                | vk::PipelineStageFlags2::COMPUTE_SHADER
-                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::TRANSFER,
-        )
-        .dst_access_mask(
-            vk::AccessFlags2::SHADER_SAMPLED_READ
-                | vk::AccessFlags2::SHADER_STORAGE_READ
-                | vk::AccessFlags2::SHADER_STORAGE_WRITE
-                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
-                | vk::AccessFlags2::TRANSFER_READ
-                | vk::AccessFlags2::TRANSFER_WRITE,
-        )];
-    let dep_info = vk::DependencyInfo::default().memory_barriers(&mem_barrier);
-    // SAFETY: `dev` enables Vulkan 1.3 `synchronization2` and `cb` is outside dynamic rendering.
-    unsafe { dev.cmd_pipeline_barrier2(cb, &dep_info) };
-}
-
-fn cmd_resident_surface_barrier(
-    dev: &ash::Device,
-    cb: vk::CommandBuffer,
-    image: vk::Image,
-    aspect_mask: vk::ImageAspectFlags,
-    old_layout: Lay,
-    new_layout: Lay,
-) {
-    cmd_resident_surface_barrier_layers(dev, cb, image, aspect_mask, 1, old_layout, new_layout);
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one field of the image barrier"
-)]
-fn cmd_resident_surface_barrier_mip(
-    dev: &ash::Device,
-    cb: vk::CommandBuffer,
-    image: vk::Image,
-    aspect_mask: vk::ImageAspectFlags,
-    base_mip_level: u32,
-    base_array_layer: u32,
-    old_layout: Lay,
-    new_layout: Lay,
-) {
-    let (src_stage, src_access) = resident_layout_sync(old_layout);
-    let (dst_stage, dst_access) = resident_layout_sync(new_layout);
-    let img_barrier = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(src_stage)
-        .src_access_mask(src_access)
-        .dst_stage_mask(dst_stage)
-        .dst_access_mask(dst_access)
-        .old_layout(old_layout)
-        .new_layout(new_layout)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image)
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask,
-            base_mip_level,
-            level_count: 1,
-            base_array_layer,
-            layer_count: 1,
-        })];
-    let dep_info = vk::DependencyInfo::default().image_memory_barriers(&img_barrier);
-    // SAFETY: `dev` enables Vulkan 1.3 `synchronization2` and `cb` is outside dynamic rendering.
-    unsafe { dev.cmd_pipeline_barrier2(cb, &dep_info) };
-}
-
-fn cmd_resident_surface_barrier_layers(
-    dev: &ash::Device,
-    cb: vk::CommandBuffer,
-    image: vk::Image,
-    aspect_mask: vk::ImageAspectFlags,
-    layer_count: u32,
-    old_layout: Lay,
-    new_layout: Lay,
-) {
-    let (src_stage, src_access) = resident_layout_sync(old_layout);
-    let (dst_stage, dst_access) = resident_layout_sync(new_layout);
-    let img_barrier = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(src_stage)
-        .src_access_mask(src_access)
-        .dst_stage_mask(dst_stage)
-        .dst_access_mask(dst_access)
-        .old_layout(old_layout)
-        .new_layout(new_layout)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image)
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: layer_count.max(1),
-        })];
-    let dep_info = vk::DependencyInfo::default().image_memory_barriers(&img_barrier);
-    // SAFETY: `dev` enables Vulkan 1.3 `synchronization2` and `cb` is outside dynamic rendering.
-    unsafe { dev.cmd_pipeline_barrier2(cb, &dep_info) };
 }
 
 #[derive(Clone, Copy)]

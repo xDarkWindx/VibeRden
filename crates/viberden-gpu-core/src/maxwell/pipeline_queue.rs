@@ -1,0 +1,2190 @@
+//! Bounded `GPUFront -> GPUBack` batching queue, position-based wait progress, and allocation
+//! return channel (`P16`).
+//!
+//! Pure Layer 1 (`#![forbid(unsafe_code)]`): owns zero Vulkan or HOS dependencies so the exact
+//! same queue, barrier, and recycling primitives run both in deterministic Layer 1 contract tests
+//! and in the 3-stage `viberden-gpu-front || viberden-gpu-back || viberden-vk-worker` runtime.
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+
+use viberden_types::GpuVAddr;
+
+use super::{
+    BackDrawDelta, BackOp, BackOpSink, GpuExecError, InlineCbufBatch, Maxwell3dDrawState,
+};
+
+/// Default maximum [`BackOp`]s buffered on `GPUFront` before publishing a batch to `GPUBack`.
+pub const DEFAULT_FRONT_BATCH_LIMIT: usize = 64;
+
+/// Recycled allocation returned non-blockingly from `GPUBack` back to `GPUFront`.
+#[derive(Debug)]
+pub enum BackReturnItem {
+    /// Cleared `Vec<BackOp>` batch container retaining capacity.
+    OpBatch(Vec<BackOp>),
+    /// Untagged free [`Maxwell3dDrawState`] allocation retaining inner `Vec`/`Box` capacities.
+    DrawState(Box<Maxwell3dDrawState>),
+    /// Cleared [`BackDrawDelta`] allocation retaining inner `Vec` capacities.
+    DrawDelta(Box<BackDrawDelta>),
+    /// Cleared [`InlineCbufBatch`] allocation retaining `runs`/`bytes` capacities.
+    CbufBatch(Box<InlineCbufBatch>),
+}
+
+/// Diagnostic counters recorded by [`QueuedBackOpSink`] for front-end batching and waits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QueuedFrontDiag {
+    /// Number of non-empty [`BackOp`] batches sent to `GPUBack`.
+    pub batches_sent: u64,
+    /// Total [`BackOp`]s emitted into the queue.
+    pub ops_enqueued: u64,
+    /// Number of GPFIFO `sync` pushbuffer reads that had to wait for `GPUBack`.
+    pub sync_pb_waits: u64,
+    /// Number of 3D macro memory reads that waited for `GPUBack`.
+    pub macro_read_waits: u64,
+    /// Number of Puller semaphore acquires that waited for `GPUBack`.
+    pub acquire_waits: u64,
+    /// Cumulative nanoseconds spent waiting for `GPUBack` progress or batch sends (when timed).
+    pub wait_ns: u64,
+}
+
+impl QueuedFrontDiag {
+    /// Accumulates counters from `other` into `self` with saturating addition.
+    pub fn merge_from(&mut self, other: &Self) {
+        self.batches_sent = self.batches_sent.saturating_add(other.batches_sent);
+        self.ops_enqueued = self.ops_enqueued.saturating_add(other.ops_enqueued);
+        self.sync_pb_waits = self.sync_pb_waits.saturating_add(other.sync_pb_waits);
+        self.macro_read_waits = self.macro_read_waits.saturating_add(other.macro_read_waits);
+        self.acquire_waits = self.acquire_waits.saturating_add(other.acquire_waits);
+        self.wait_ns = self.wait_ns.saturating_add(other.wait_ns);
+    }
+}
+
+/// Shared monotonic completion progress published by `GPUBack` and waited on by `GPUFront`.
+///
+/// Uses a lock-free fast path (`consumed_seq >= target_seq` and `waiter_count == 0`) with a
+/// Dekker-ordered `SeqCst` handshake so `advance_to` never locks when nobody is waiting and
+/// `wait_for` can never miss a wakeup or hang after `mark_disconnected`.
+#[derive(Debug, Default)]
+pub struct BackStageProgress {
+    consumed_seq: AtomicU64,
+    waiter_count: AtomicUsize,
+    disconnected: AtomicBool,
+    wait_mu: Mutex<()>,
+    wait_cv: Condvar,
+}
+
+impl BackStageProgress {
+    /// Creates a fresh progress tracker starting at sequence `0`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            consumed_seq: AtomicU64::new(0),
+            waiter_count: AtomicUsize::new(0),
+            disconnected: AtomicBool::new(false),
+            wait_mu: Mutex::new(()),
+            wait_cv: Condvar::new(),
+        }
+    }
+
+    /// Returns the highest [`BackOp`] sequence number completely consumed by `GPUBack`.
+    #[inline]
+    #[must_use]
+    pub fn consumed_seq(&self) -> u64 {
+        self.consumed_seq.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` after `GPUBack` has disconnected or shut down.
+    #[inline]
+    #[must_use]
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    /// Advances `consumed_seq` monotonically to at least `seq` and wakes any waiting `GPUFront`
+    /// thread. Lock-free when no waiter is parked.
+    #[inline]
+    pub fn advance_to(&self, seq: u64) {
+        self.consumed_seq.fetch_max(seq, Ordering::SeqCst);
+        if self.waiter_count.load(Ordering::SeqCst) > 0 {
+            let _guard = self
+                .wait_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.wait_cv.notify_all();
+        }
+    }
+
+    /// Marks `GPUBack` as disconnected and wakes every waiter immediately so `GPUFront` returns an
+    /// explicit error instead of hanging.
+    pub fn mark_disconnected(&self) {
+        self.disconnected.store(true, Ordering::SeqCst);
+        let _guard = self
+            .wait_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.wait_cv.notify_all();
+    }
+
+    /// Blocks until `consumed_seq >= target_seq`, returning `Err` immediately if `GPUBack`
+    /// disconnects before reaching `target_seq`.
+    pub fn wait_for(&self, target_seq: u64) -> Result<(), GpuExecError> {
+        if target_seq == 0 || self.consumed_seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        if self.disconnected.load(Ordering::Acquire) {
+            return Err(GpuExecError::InvalidSurface("gpu_back_stage_disconnected"));
+        }
+        let mut guard = self
+            .wait_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.waiter_count.fetch_add(1, Ordering::SeqCst);
+        let res = loop {
+            if self.consumed_seq.load(Ordering::SeqCst) >= target_seq {
+                break Ok(());
+            }
+            if self.disconnected.load(Ordering::SeqCst) {
+                break Err(GpuExecError::InvalidSurface("gpu_back_stage_disconnected"));
+            }
+            guard = self
+                .wait_cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        };
+        self.waiter_count.fetch_sub(1, Ordering::Release);
+        drop(guard);
+        res
+    }
+}
+
+/// Transport and read-only coherent guest-memory bridge used by [`QueuedBackOpSink`].
+///
+/// Enforces the `GPUFront` ownership boundary: `GPUFront` may publish [`BackOp`] batches, wait for
+/// `GPUBack` to reach a sequence number, request `GPUBack` to land dirty GPU ranges or read
+/// syncpoint shim state, and read guest RAM — it never writes guest RAM or lands surfaces itself.
+pub trait FrontReadBridge {
+    /// Sends a non-empty batch of [`BackOp`]s ending at `end_seq` to `GPUBack`.
+    fn send_batch(&mut self, ops: Vec<BackOp>, end_seq: u64) -> Result<(), GpuExecError>;
+
+    /// Returns the currently known `GPUBack` consumed sequence without blocking.
+    fn back_consumed_seq(&self) -> u64;
+
+    /// Blocks until `GPUBack` has consumed at least `target_seq` (or errors on disconnect).
+    fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError>;
+
+    /// Reads `dst.len()` bytes starting at `gpu_va` after `GPUBack` has consumed at least
+    /// `waited_seq`.
+    ///
+    /// Implementations must:
+    /// 1. Route syncpoint shim reads to `GPUBack` (after flushing/waiting all prior ops).
+    /// 2. Check `DirtySurfaceIndex`/`DirtySsboIndex` (complete up to `waited_seq`); on overlap,
+    ///    request `GPUBack` to land those ranges rather than landing on `GPUFront`.
+    /// 3. Read guest RAM and revalidate `invalidation_epoch`, retrying on concurrent unmap/remap.
+    fn read_gpu_coherent(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+        waited_seq: u64,
+    ) -> Result<(), GpuExecError>;
+
+    /// Non-blockingly polls one recycled allocation returned by `GPUBack`.
+    fn try_recv_recycled(&mut self) -> Option<BackReturnItem> {
+        None
+    }
+}
+
+/// Reusable allocation pools retained on `GPUFront` across submits/channels.
+#[derive(Debug, Default)]
+pub struct FrontRecyclePools {
+    op_batches: Vec<Vec<BackOp>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "untagged recycled boxes keep inner Vec/Box allocations intact across submits"
+    )]
+    draw_states: Vec<Box<Maxwell3dDrawState>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled delta boxes keep inner Vec capacities intact across draws"
+    )]
+    draw_deltas: Vec<Box<BackDrawDelta>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled inline cbuf batches keep runs/bytes capacities intact across draws"
+    )]
+    cbuf_batches: Vec<Box<InlineCbufBatch>>,
+}
+
+impl FrontRecyclePools {
+    /// Creates empty pools.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            op_batches: Vec::new(),
+            draw_states: Vec::new(),
+            draw_deltas: Vec::new(),
+            cbuf_batches: Vec::new(),
+        }
+    }
+
+    /// Drains all currently queued recycled items from `bridge` into local pools without blocking.
+    pub fn drain_from_bridge<B: FrontReadBridge>(&mut self, bridge: &mut B) {
+        while let Some(item) = bridge.try_recv_recycled() {
+            match item {
+                BackReturnItem::OpBatch(mut batch) => {
+                    if self.op_batches.len() < 16 {
+                        batch.clear();
+                        self.op_batches.push(batch);
+                    }
+                }
+                BackReturnItem::DrawState(state) => {
+                    if self.draw_states.len() < 16 {
+                        self.draw_states.push(state);
+                    }
+                }
+                BackReturnItem::DrawDelta(mut delta) => {
+                    if self.draw_deltas.len() < 16 {
+                        delta.clear_for_recycle();
+                        self.draw_deltas.push(delta);
+                    }
+                }
+                BackReturnItem::CbufBatch(mut batch) => {
+                    if self.cbuf_batches.len() < 32 {
+                        batch.clear();
+                        self.cbuf_batches.push(batch);
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_op_batch(&mut self, cap: usize) -> Vec<BackOp> {
+        self.op_batches
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(cap))
+    }
+
+    fn take_draw_state(&mut self) -> Option<Box<Maxwell3dDrawState>> {
+        self.draw_states.pop()
+    }
+
+    fn take_draw_delta(&mut self) -> Option<Box<BackDrawDelta>> {
+        self.draw_deltas.pop()
+    }
+
+    fn take_cbuf_batch(&mut self) -> Option<Box<InlineCbufBatch>> {
+        self.cbuf_batches.pop()
+    }
+}
+
+/// Queued [`BackOpSink`] connecting `MaxwellFrontExecutor` to an asynchronous `GPUBack` thread.
+///
+/// Buffers [`BackOp`]s in a recycled `Vec<BackOp>` up to `batch_limit` and guarantees partial-batch
+/// publication before every position-based read barrier (`GPFIFO.sync`, macro DMA, semaphore
+/// acquire), eliminating circular stalls even on a capacity-1 channel.
+pub struct QueuedBackOpSink<'a, B: FrontReadBridge> {
+    bridge: &'a mut B,
+    pools: &'a mut FrontRecyclePools,
+    seq: &'a mut u64,
+    last_flushed_seq: u64,
+    batch_limit: usize,
+    pending_ops: Vec<BackOp>,
+    timing_enabled: bool,
+    diag: QueuedFrontDiag,
+}
+
+impl<B: FrontReadBridge> fmt::Debug for QueuedBackOpSink<'_, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueuedBackOpSink")
+            .field("seq", &*self.seq)
+            .field("last_flushed_seq", &self.last_flushed_seq)
+            .field("batch_limit", &self.batch_limit)
+            .field("pending_ops_len", &self.pending_ops.len())
+            .field("timing_enabled", &self.timing_enabled)
+            .field("diag", &self.diag)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
+    /// Creates a new queued sink sharing persistent `seq` and `pools` on the `GPUFront` thread.
+    pub fn new(
+        bridge: &'a mut B,
+        pools: &'a mut FrontRecyclePools,
+        seq: &'a mut u64,
+        batch_limit: usize,
+        timing_enabled: bool,
+    ) -> Self {
+        let cap = batch_limit.max(1);
+        let pending_ops = pools.take_op_batch(cap);
+        let last_flushed_seq = *seq;
+        Self {
+            bridge,
+            pools,
+            seq,
+            last_flushed_seq,
+            batch_limit: cap,
+            pending_ops,
+            timing_enabled,
+            diag: QueuedFrontDiag::default(),
+        }
+    }
+
+    /// Publishes any currently buffered [`BackOp`]s to `GPUBack` immediately.
+    pub fn flush_pending(&mut self) -> Result<(), GpuExecError> {
+        if self.pending_ops.is_empty() {
+            return Ok(());
+        }
+        self.pools.drain_from_bridge(self.bridge);
+        let next_batch = self.pools.take_op_batch(self.batch_limit);
+        let batch = std::mem::replace(&mut self.pending_ops, next_batch);
+        let end_seq = *self.seq;
+        let t0 = self.timing_enabled.then(std::time::Instant::now);
+        let res = self.bridge.send_batch(batch, end_seq);
+        if let Some(t) = t0 {
+            self.diag.wait_ns = self
+                .diag
+                .wait_ns
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        res?;
+        self.last_flushed_seq = end_seq;
+        self.diag.batches_sent = self.diag.batches_sent.saturating_add(1);
+        Ok(())
+    }
+
+    /// Flushes remaining ops, returns the empty scratch batch to `pools`, and returns diagnostics.
+    pub fn finish(mut self) -> Result<QueuedFrontDiag, GpuExecError> {
+        self.flush_pending()?;
+        let empty = std::mem::take(&mut self.pending_ops);
+        if empty.capacity() > 0 && self.pools.op_batches.len() < 16 {
+            self.pools.op_batches.push(empty);
+        }
+        Ok(self.diag)
+    }
+
+    /// Returns diagnostic counters accumulated so far.
+    #[must_use]
+    pub const fn diag(&self) -> QueuedFrontDiag {
+        self.diag
+    }
+
+    fn wait_until(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+        if target_seq == 0 || self.bridge.back_consumed_seq() >= target_seq {
+            return Ok(());
+        }
+        let t0 = self.timing_enabled.then(std::time::Instant::now);
+        let res = self.bridge.wait_for_back_seq(target_seq);
+        if let Some(t) = t0 {
+            self.diag.wait_ns = self
+                .diag
+                .wait_ns
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        res
+    }
+}
+
+impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
+    fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+        *self.seq = self.seq.saturating_add(1);
+        let op_seq = *self.seq;
+        self.pending_ops.push(op);
+        self.diag.ops_enqueued = self.diag.ops_enqueued.saturating_add(1);
+        if self.pending_ops.len() >= self.batch_limit {
+            self.flush_pending()?;
+        }
+        Ok(op_seq)
+    }
+
+    #[inline]
+    fn current_seq(&self) -> u64 {
+        *self.seq
+    }
+
+    fn take_recycled_draw_state(&mut self) -> Option<Box<Maxwell3dDrawState>> {
+        self.pools.drain_from_bridge(self.bridge);
+        self.pools.take_draw_state()
+    }
+
+    fn take_recycled_draw_delta(&mut self) -> Option<Box<BackDrawDelta>> {
+        self.pools.drain_from_bridge(self.bridge);
+        self.pools.take_draw_delta()
+    }
+
+    fn take_recycled_cbuf_batch(&mut self) -> Option<Box<InlineCbufBatch>> {
+        self.pools.drain_from_bridge(self.bridge);
+        self.pools.take_cbuf_batch()
+    }
+
+    fn read_pushbuffer(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+        wait_seq: u64,
+    ) -> Result<(), GpuExecError> {
+        if wait_seq > 0 {
+            if wait_seq > self.last_flushed_seq {
+                self.flush_pending()?;
+            }
+            if self.bridge.back_consumed_seq() < wait_seq {
+                self.diag.sync_pb_waits = self.diag.sync_pb_waits.saturating_add(1);
+                self.wait_until(wait_seq)?;
+            }
+        }
+        self.bridge.read_gpu_coherent(gpu_va, dst, wait_seq)
+    }
+
+    fn read_macro(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        self.flush_pending()?;
+        let target = *self.seq;
+        if target > 0 {
+            self.diag.macro_read_waits = self.diag.macro_read_waits.saturating_add(1);
+            self.wait_until(target)?;
+        }
+        self.bridge.read_gpu_coherent(gpu_va, dst, target)
+    }
+
+    fn read_acquire_u32(&mut self, gpu_va: GpuVAddr) -> Result<u32, GpuExecError> {
+        self.flush_pending()?;
+        let target = *self.seq;
+        if target > 0 {
+            self.diag.acquire_waits = self.diag.acquire_waits.saturating_add(1);
+            self.wait_until(target)?;
+        }
+        let mut raw = [0_u8; 4];
+        self.bridge.read_gpu_coherent(gpu_va, &mut raw, target)?;
+        Ok(u32::from_le_bytes(raw))
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "deterministic Layer 1 P16 contract tests"
+)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use viberden_hw_spec::maxwell::{
+        GpfifoEntry, MaxwellEngineClass, MethodHeader, SubmissionMode, ampere_compute_reg, dma_reg,
+        puller_method,
+    };
+    use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WordCount, WorkSeq};
+
+    use super::{
+        BackReturnItem, BackStageProgress, FrontReadBridge, FrontRecyclePools, QueuedBackOpSink,
+    };
+    use crate::maxwell::{
+        BackDrawKind, BackOp, BackOpSink, FailClosed3dSink, GpuExecError, GpuExecLimits,
+        GpuMemoryBus, GpuMemoryReader, KeplerComputeDispatchSnapshot, KeplerComputeSink,
+        LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+        LOAD_MME_START_ADDRESS_RAM_POINTER, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
+        Maxwell3dDrawSnapshot, MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor,
+        NativeQmdScheduler, SubmitStats, TuringMmeSharedContext, maxwell_compute_reg,
+        maxwell3d_reg,
+    };
+
+    /// Shared mock guest RAM with optional GPU VA physical-alias mapping and simulated dirty
+    /// GPU range tracking (verifying `GPUFront` never lands dirty ranges itself).
+    #[derive(Default)]
+    struct SharedTestRam {
+        phys: BTreeMap<u64, u8>,
+        /// Optional `(va_start, va_len, phys_start)` alias overrides.
+        aliases: Vec<(u64, u64, u64)>,
+        /// Simulated GPU-dirty physical address -> pending bytes not yet landed to `phys`.
+        dirty_gpu: BTreeMap<u64, Vec<u8>>,
+        front_land_requests: u64,
+        syncpoints: Vec<u32>,
+    }
+
+    impl SharedTestRam {
+        fn translate(&self, va: u64) -> u64 {
+            for &(start, len, phys_base) in &self.aliases {
+                if va >= start && va < start + len {
+                    return phys_base + (va - start);
+                }
+            }
+            va
+        }
+
+        fn write_phys(&mut self, phys: u64, bytes: &[u8]) {
+            for (i, &b) in bytes.iter().enumerate() {
+                self.phys.insert(phys + i as u64, b);
+            }
+        }
+
+        fn write_u32_va(&mut self, va: u64, word: u32) {
+            let p = self.translate(va);
+            self.write_phys(p, &word.to_le_bytes());
+        }
+
+        fn write_words_va(&mut self, va: u64, words: &[u32]) {
+            for (i, &w) in words.iter().enumerate() {
+                self.write_u32_va(va + (i as u64) * 4, w);
+            }
+        }
+
+        fn read_u32_va(&self, va: u64) -> u32 {
+            let mut raw = [0_u8; 4];
+            for (i, slot) in raw.iter_mut().enumerate() {
+                let p = self.translate(va + i as u64);
+                *slot = *self.phys.get(&p).unwrap_or(&0);
+            }
+            u32::from_le_bytes(raw)
+        }
+
+        fn overlaps_dirty(&self, va: u64, len: usize) -> bool {
+            let p_start = self.translate(va);
+            let p_end = p_start + len as u64;
+            self.dirty_gpu.iter().any(|(&d_start, bytes)| {
+                let d_end = d_start + bytes.len() as u64;
+                p_start < d_end && d_start < p_end
+            })
+        }
+
+        fn land_overlapping(&mut self, va: u64, len: usize) {
+            let p_start = self.translate(va);
+            let p_end = p_start + len as u64;
+            let keys: Vec<u64> = self
+                .dirty_gpu
+                .iter()
+                .filter_map(|(&d_start, bytes)| {
+                    let d_end = d_start + bytes.len() as u64;
+                    (p_start < d_end && d_start < p_end).then_some(d_start)
+                })
+                .collect();
+            for k in keys {
+                if let Some(bytes) = self.dirty_gpu.remove(&k) {
+                    self.write_phys(k, &bytes);
+                }
+            }
+        }
+    }
+
+    struct SharedRamBus {
+        ram: Arc<Mutex<SharedTestRam>>,
+    }
+
+    impl GpuMemoryReader for SharedRamBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            let mut ram = self.ram.lock().unwrap();
+            let len = dst.len();
+            ram.land_overlapping(gpu_va.get(), len);
+            for (i, slot) in dst.iter_mut().enumerate() {
+                let p = ram.translate(gpu_va.get() + i as u64);
+                *slot = *ram.phys.get(&p).ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(len as u64),
+                })?;
+            }
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for SharedRamBus {
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            let mut ram = self.ram.lock().unwrap();
+            ram.land_overlapping(gpu_va.get(), src.len());
+            for (i, &b) in src.iter().enumerate() {
+                let p = ram.translate(gpu_va.get() + i as u64);
+                ram.phys.insert(p, b);
+            }
+            Ok(())
+        }
+
+        fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+            self.ram.lock().unwrap().syncpoints.push(id);
+            Ok(())
+        }
+
+        fn timestamp_ns(&self) -> u64 {
+            42_000
+        }
+    }
+
+    enum TestBackMsg {
+        Batch {
+            ch: usize,
+            ops: Vec<BackOp>,
+            end_seq: u64,
+        },
+        LandRange {
+            va: GpuVAddr,
+            len: usize,
+            reply: SyncSender<Result<(), GpuExecError>>,
+        },
+        Shutdown,
+    }
+
+    struct TestFrontBridge {
+        ch: usize,
+        tx: SyncSender<TestBackMsg>,
+        ret_rx: Receiver<BackReturnItem>,
+        progress: Arc<BackStageProgress>,
+        ram: Arc<Mutex<SharedTestRam>>,
+    }
+
+    impl FrontReadBridge for TestFrontBridge {
+        fn send_batch(&mut self, ops: Vec<BackOp>, end_seq: u64) -> Result<(), GpuExecError> {
+            self.tx
+                .send(TestBackMsg::Batch {
+                    ch: self.ch,
+                    ops,
+                    end_seq,
+                })
+                .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))
+        }
+
+        fn back_consumed_seq(&self) -> u64 {
+            self.progress.consumed_seq()
+        }
+
+        fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+            self.progress.wait_for(target_seq)
+        }
+
+        fn read_gpu_coherent(
+            &mut self,
+            gpu_va: GpuVAddr,
+            dst: &mut [u8],
+            _waited_seq: u64,
+        ) -> Result<(), GpuExecError> {
+            let needs_land = self.ram.lock().unwrap().overlaps_dirty(gpu_va.get(), dst.len());
+            if needs_land {
+                self.ram.lock().unwrap().front_land_requests += 1;
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                self.tx
+                    .send(TestBackMsg::LandRange {
+                        va: gpu_va,
+                        len: dst.len(),
+                        reply: reply_tx,
+                    })
+                    .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))?;
+                reply_rx
+                    .recv()
+                    .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))??;
+            }
+            let len = dst.len();
+            let ram = self.ram.lock().unwrap();
+            for (i, slot) in dst.iter_mut().enumerate() {
+                let p = ram.translate(gpu_va.get() + i as u64);
+                *slot = *ram.phys.get(&p).ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(len as u64),
+                })?;
+            }
+            Ok(())
+        }
+
+        fn try_recv_recycled(&mut self) -> Option<BackReturnItem> {
+            self.ret_rx.try_recv().ok()
+        }
+    }
+
+    fn hdr(subchannel: u8, mode: SubmissionMode, method: u16, count: u16) -> u32 {
+        MethodHeader {
+            method,
+            subchannel,
+            arg_or_count: count,
+            mode,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn gpfifo(addr: u64, words: usize, sync: bool) -> u64 {
+        GpfifoEntry {
+            addr: GpuVAddr::new(addr),
+            word_count: WordCount::new(words as u64),
+            sync,
+            allow_flush: false,
+            is_push_buffer: false,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// Packs a 96-bit Turing MME64 instruction (same layout as `mme_turing.rs` tests).
+    fn encode_mme64_emit_method(method: u16, arg: u32, end_next: bool) -> [u32; 3] {
+        // ALU0: op=0 (ADD), dst=r1, srcA=Zero(24), srcB=Imm(25), imm=method
+        // ALU1: op=0 (ADD), dst=r2, srcA=Zero(24), srcB=Imm(25), imm=arg (low 16)
+        // Method0=Alu0(1), Emit0=Alu1(2). Keep arg <= u16::MAX for compact test instructions.
+        let mut bits: u128 = 0;
+        let put = |b: &mut u128, shift: u32, width: u32, val: u32| {
+            let mask = (1_u128 << width) - 1;
+            *b |= (u128::from(val) & mask) << shift;
+        };
+        put(&mut bits, 0, 1, u32::from(end_next));
+        put(&mut bits, 1, 4, 0); // pred_mode = UUUU (always)
+        put(&mut bits, 5, 5, 24); // pred_reg = Zero
+        // ALU0: ADD r1 = Zero + Imm(method)
+        put(&mut bits, 10, 5, 0); // op0 = ADD
+        put(&mut bits, 15, 5, 1); // dst0 = r1
+        put(&mut bits, 20, 5, 24); // src_a0 = Zero
+        put(&mut bits, 25, 5, 25); // src_b0 = Imm
+        put(&mut bits, 30, 16, u32::from(method));
+        // ALU1: ADD r2 = Zero + Imm(arg)
+        put(&mut bits, 46, 5, 0); // op1 = ADD
+        put(&mut bits, 51, 5, 2); // dst1 = r2
+        put(&mut bits, 56, 5, 24); // src_a1 = Zero
+        put(&mut bits, 61, 5, 25); // src_b1 = Imm
+        put(&mut bits, 66, 16, arg & 0xFFFF);
+        // Output 0: method = Alu0 (1), emit = Alu1 (2)
+        put(&mut bits, 82, 3, 1);
+        put(&mut bits, 85, 3, 2);
+        // Output 1: None
+        put(&mut bits, 88, 3, 0);
+        put(&mut bits, 91, 3, 0);
+        let w0 = (bits & 0xFFFF_FFFF) as u32;
+        let w1 = ((bits >> 32) & 0xFFFF_FFFF) as u32;
+        let w2 = ((bits >> 64) & 0xFFFF_FFFF) as u32;
+        [w2, w1, w0]
+    }
+
+    fn encode_mme64_nop(end_next: bool) -> [u32; 3] {
+        let mut bits: u128 = 0;
+        let put = |b: &mut u128, shift: u32, width: u32, val: u32| {
+            let mask = (1_u128 << width) - 1;
+            *b |= (u128::from(val) & mask) << shift;
+        };
+        put(&mut bits, 0, 1, u32::from(end_next));
+        put(&mut bits, 5, 5, 24);
+        put(&mut bits, 15, 5, 24);
+        put(&mut bits, 20, 5, 24);
+        put(&mut bits, 25, 5, 24);
+        put(&mut bits, 51, 5, 24);
+        put(&mut bits, 56, 5, 24);
+        put(&mut bits, 61, 5, 24);
+        let w0 = (bits & 0xFFFF_FFFF) as u32;
+        let w1 = ((bits >> 32) & 0xFFFF_FFFF) as u32;
+        let w2 = ((bits >> 64) & 0xFFFF_FFFF) as u32;
+        [w2, w1, w0]
+    }
+
+    /// Packs a Turing MME64 DMA `op 7` instruction (`x=0x1000, y=1`) reading 1 word from GPU VA
+    /// `(p0 << 32) | p1` into FIFO and emitting it to `out_method`.
+    fn encode_mme64_dma_read_and_emit(out_method: u16) -> Vec<[u32; 3]> {
+        let pack = |f: &dyn Fn(&mut dyn FnMut(u32, u32, u32))| -> [u32; 3] {
+            let mut bits: u128 = 0;
+            let mut put = |shift: u32, width: u32, val: u32| {
+                let mask = (1_u128 << width) - 1;
+                bits |= (u128::from(val) & mask) << shift;
+            };
+            f(&mut put);
+            [
+                ((bits >> 64) & 0xFFFF_FFFF) as u32,
+                ((bits >> 32) & 0xFFFF_FFFF) as u32,
+                (bits & 0xFFFF_FFFF) as u32,
+            ]
+        };
+        // i0: emit 0x154 (DMA addr_high) = load[0], 0x155 (DMA addr_low) = load[1] (inc=1)
+        let i0 = pack(&|put| {
+            put(5, 5, 24);
+            put(15, 5, 24);
+            put(20, 5, 24);
+            put(25, 5, 24);
+            put(30, 16, 0x1154); // method 0x154, inc 1
+            put(51, 5, 24);
+            put(56, 5, 24);
+            put(61, 5, 24);
+            put(82, 3, 5); // out0 method = imm0
+            put(85, 4, 3); // out0 emit = load[0]
+            put(89, 3, 0); // out1 method = none
+            put(92, 4, 4); // out1 emit = load[1]
+        });
+        // i1: emit 0x158 (DMA count) = 1
+        let i1 = pack(&|put| {
+            put(5, 5, 24);
+            put(15, 5, 24);
+            put(20, 5, 24);
+            put(25, 5, 24);
+            put(30, 16, 0x0158);
+            put(51, 5, 24);
+            put(56, 5, 24);
+            put(61, 5, 24);
+            put(66, 16, 1);
+            put(82, 3, 5); // out0 method = imm0 (0x158)
+            put(85, 4, 6); // out0 emit = imm1 (1)
+        });
+        // i2: op 7 EXTENDED with x=0x1000 (imm0), y=1 (imm1) -> reads 1 word into DMA FIFO
+        let i2 = pack(&|put| {
+            put(5, 5, 24);
+            put(10, 5, 7); // EXTENDED
+            put(15, 5, 24);
+            put(20, 5, 25); // imm0
+            put(25, 5, 26); // imm1
+            put(30, 16, 0x1000);
+            put(51, 5, 24);
+            put(56, 5, 24);
+            put(61, 5, 24);
+            put(66, 16, 1);
+        });
+        // i3 (end_next=1): emit out_method = load[0] (word read from DMA FIFO)
+        let i3 = pack(&|put| {
+            put(0, 1, 1); // end_next
+            put(5, 5, 24);
+            put(15, 5, 24);
+            put(20, 5, 24);
+            put(25, 5, 24);
+            put(30, 16, u32::from(out_method));
+            put(51, 5, 24);
+            put(56, 5, 24);
+            put(61, 5, 24);
+            put(82, 3, 5); // out0 method = imm0
+            put(85, 4, 3); // out0 emit = load[0]
+        });
+        let i4_delay = encode_mme64_nop(false);
+        vec![i0, i1, i2, i3, i4_delay]
+    }
+
+    fn spawn_back_thread<S3d, Scp>(
+        mut backs: Vec<MaxwellBackExecutor>,
+        rx: Receiver<TestBackMsg>,
+        ret_tx: SyncSender<BackReturnItem>,
+        progress: Arc<BackStageProgress>,
+        ram: Arc<Mutex<SharedTestRam>>,
+        mut sink_3d: S3d,
+        mut sink_cp: Scp,
+        gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+        per_batch_delay: Duration,
+    ) -> std::thread::JoinHandle<(Vec<MaxwellBackExecutor>, S3d, Scp, SubmitStats, Vec<GpuExecError>)>
+    where
+        S3d: Maxwell3dDrawSink + Send + 'static,
+        Scp: KeplerComputeSink + Send + 'static,
+    {
+        std::thread::spawn(move || {
+            let mut bus = SharedRamBus {
+                ram: Arc::clone(&ram),
+            };
+            let mut stats = SubmitStats::default();
+            let mut errors = Vec::new();
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    TestBackMsg::Batch { ch, mut ops, end_seq } => {
+                        if let Some(ref g) = gate {
+                            let (mu, cv) = &**g;
+                            let mut open = mu.lock().unwrap();
+                            while !*open {
+                                open = cv.wait(open).unwrap();
+                            }
+                        }
+                        if !per_batch_delay.is_zero() {
+                            std::thread::sleep(per_batch_delay);
+                        }
+                        let back = &mut backs[ch];
+                        for op in ops.drain(..) {
+                            if let Err(err) = back.execute_op(
+                                op,
+                                &mut bus,
+                                &mut sink_3d,
+                                Some(&mut sink_cp),
+                                None,
+                                &mut stats,
+                            ) {
+                                errors.push(err);
+                            }
+                            while let Some(s) = back.take_recycled_draw_state() {
+                                let _ = ret_tx.try_send(BackReturnItem::DrawState(s));
+                            }
+                            while let Some(d) = back.take_recycled_draw_delta() {
+                                let _ = ret_tx.try_send(BackReturnItem::DrawDelta(d));
+                            }
+                            while let Some(c) = back.take_recycled_cbuf_batch() {
+                                let _ = ret_tx.try_send(BackReturnItem::CbufBatch(c));
+                            }
+                        }
+                        let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
+                        progress.advance_to(end_seq);
+                    }
+                    TestBackMsg::LandRange { va, len, reply } => {
+                        ram.lock().unwrap().land_overlapping(va.get(), len);
+                        let _ = reply.send(Ok(()));
+                    }
+                    TestBackMsg::Shutdown => break,
+                }
+            }
+            progress.mark_disconnected();
+            (backs, sink_3d, sink_cp, stats, errors)
+        })
+    }
+
+    struct NoopComputeSink;
+    impl KeplerComputeSink for NoopComputeSink {
+        fn dispatch(
+            &mut self,
+            _snapshot: &KeplerComputeDispatchSnapshot,
+            _bus: &mut dyn GpuMemoryBus,
+        ) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+    }
+
+    /// Contract Test #1 + §2.7: Compute macro queued before a later MME64 upload executes with the
+    /// snapshot captured at queue time; nested MME64 upload inside a compute macro fails explicitly
+    /// in queued mode while continuing to work in `exact` mode.
+    #[test]
+    fn contract_01_compute_macro_snapshot_and_nested_upload_policy() {
+        let turing_ctx = TuringMmeSharedContext::new_shared();
+        let qmd_sched = Arc::new(Mutex::new(NativeQmdScheduler::default()));
+        let ch = ChannelHandle::from_raw_parts(1, 1).unwrap();
+        let mut front = MaxwellFrontExecutor::with_shared_turing_context(
+            ch,
+            GpuExecLimits::default(),
+            Arc::clone(&turing_ctx),
+        )
+        .unwrap();
+        let back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            Arc::clone(&turing_ctx),
+            Arc::clone(&qmd_sched),
+            true,
+        )
+        .unwrap();
+
+        let ram = Arc::new(Mutex::new(SharedTestRam::default()));
+        let progress = Arc::new(BackStageProgress::new());
+        let (tx, rx) = mpsc::sync_channel(64);
+        let (ret_tx, ret_rx) = mpsc::sync_channel(64);
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+
+        let back_handle = spawn_back_thread(
+            vec![back],
+            rx,
+            ret_tx,
+            Arc::clone(&progress),
+            Arc::clone(&ram),
+            FailClosed3dSink,
+            NoopComputeSink,
+            Some(Arc::clone(&gate)),
+            Duration::ZERO,
+        );
+
+        let mut bridge = TestFrontBridge {
+            ch: 0,
+            tx: tx.clone(),
+            ret_rx,
+            progress: Arc::clone(&progress),
+            ram: Arc::clone(&ram),
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+
+        // Upload macro 0 writing compute native reg 0x0080 = 0x1111, invoke macro 0, THEN overwrite
+        // macro 0 to write reg 0x0081 = 0x2222 and invoke macro 0 again — all while Back is gated!
+        let prog_a = [
+            encode_mme64_emit_method(0x0080, 0x1111, true),
+            encode_mme64_nop(false),
+        ];
+        let prog_b = [
+            encode_mme64_emit_method(0x0081, 0x2222, true),
+            encode_mme64_nop(false),
+        ];
+
+        let mut pb = vec![
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                puller_method::SET_OBJECT,
+                1,
+            ),
+            MaxwellEngineClass::AmpereCompute as u32,
+            // Upload prog_a at PC 0 and bind macro 0 -> PC 0.
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER,
+                1,
+            ),
+            0,
+            hdr(
+                0,
+                SubmissionMode::NonIncreasing,
+                ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM,
+                6,
+            ),
+        ];
+        for inst in prog_a {
+            pb.extend_from_slice(&inst);
+        }
+        pb.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER,
+            1,
+        ));
+        pb.push(0);
+        pb.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM,
+            1,
+        ));
+        pb.push(0);
+        // Invoke macro 0 (method 0x0E00) while Back is still blocked at gate!
+        pb.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            maxwell_compute_reg::MACRO_REGISTERS_START,
+            1,
+        ));
+        pb.push(0);
+
+        // Now overwrite macro 0 with prog_b at PC 0 BEFORE Back has consumed the first invocation!
+        pb.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER,
+            1,
+        ));
+        pb.push(0);
+        pb.push(hdr(
+            0,
+            SubmissionMode::NonIncreasing,
+            ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM,
+            6,
+        ));
+        for inst in prog_b {
+            pb.extend_from_slice(&inst);
+        }
+        pb.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER,
+            1,
+        ));
+        pb.push(0);
+        pb.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM,
+            1,
+        ));
+        pb.push(0);
+        // Invoke macro 0 again (must execute prog_b).
+        pb.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            maxwell_compute_reg::MACRO_REGISTERS_START,
+            1,
+        ));
+        pb.push(0);
+
+        let pb_va = 0x0010_0000_u64;
+        ram.lock().unwrap().write_words_va(pb_va, &pb);
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 8, false);
+            front
+                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .unwrap();
+            sink.finish().unwrap();
+        }
+        // Release Back gate so both queued macro calls execute now.
+        {
+            let (mu, cv) = &*gate;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        progress.wait_for(seq).unwrap();
+
+        // Also test nested MME upload emitted from INSIDE a compute macro (queued -> explicit error).
+        let prog_nested = [
+            encode_mme64_emit_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER, 0, true),
+            encode_mme64_nop(false),
+        ];
+        let mut pb2 = Vec::new();
+        pb2.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER,
+            1,
+        ));
+        pb2.push(0);
+        pb2.push(hdr(
+            0,
+            SubmissionMode::NonIncreasing,
+            ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM,
+            6,
+        ));
+        for inst in prog_nested {
+            pb2.extend_from_slice(&inst);
+        }
+        pb2.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER,
+            1,
+        ));
+        pb2.push(0);
+        pb2.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM,
+            1,
+        ));
+        pb2.push(0);
+        pb2.push(hdr(
+            0,
+            SubmissionMode::Increasing,
+            maxwell_compute_reg::MACRO_REGISTERS_START,
+            1,
+        ));
+        pb2.push(0);
+        let nested_pb_va = 0x0011_0000_u64;
+        ram.lock().unwrap().write_words_va(nested_pb_va, &pb2);
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 8, false);
+            front
+                .submit_gpfifo(
+                    WorkSeq::new(2),
+                    &[gpfifo(nested_pb_va, pb2.len(), false)],
+                    &mut sink,
+                )
+                .unwrap();
+            sink.finish().unwrap();
+        }
+        progress.wait_for(seq).unwrap();
+        tx.send(TestBackMsg::Shutdown).unwrap();
+        let (backs, _, _, back_stats, back_errors) = back_handle.join().unwrap();
+
+        // First macro ran with prog_a (wrote 0x0080=0x1111); second ran with prog_b (0x0081=0x2222).
+        assert_eq!(backs[0].maxwell_compute().read_reg(0x0080), Some(0x1111));
+        assert_eq!(backs[0].maxwell_compute().read_reg(0x0081), Some(0x2222));
+        // Nested upload inside macro failed explicitly with counter in queued mode.
+        assert_eq!(back_stats.queued_compute_macro_mme_upload_errors, 1);
+        assert_eq!(
+            back_errors,
+            vec![GpuExecError::UnsupportedOp {
+                op: "queued_compute_macro_mme_upload",
+            }]
+        );
+
+        // Verify the exact same nested macro upload still SUCCEEDS in synchronous `exact` mode.
+        let mut exact_exec = MaxwellChannelExecutor::with_defaults(ch).unwrap();
+        let mut exact_ram = SharedRamBus {
+            ram: Arc::new(Mutex::new(SharedTestRam::default())),
+        };
+        let mut pb_exact = vec![
+            hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
+            MaxwellEngineClass::AmpereCompute as u32,
+        ];
+        pb_exact.extend_from_slice(&pb2);
+        exact_ram.ram.lock().unwrap().write_words_va(nested_pb_va, &pb_exact);
+        let mut fail3d = FailClosed3dSink;
+        let mut cp_sink = NoopComputeSink;
+        let exact_stats = exact_exec
+            .submit_gpfifo_with_sinks(
+                WorkSeq::new(1),
+                &[gpfifo(nested_pb_va, pb_exact.len(), false)],
+                &mut exact_ram,
+                &mut fail3d,
+                &mut cp_sink,
+            )
+            .unwrap();
+        assert_eq!(exact_stats.queued_compute_macro_mme_upload_errors, 0);
+    }
+
+    /// Contract Test #2: DMA writes next pushbuffer entry via physical alias; GPFIFO `sync` bit
+    /// (both on the entry itself and on a preceding zero-length `sync` entry) forces Front to wait
+    /// for Back before reading the aliased pushbuffer bytes.
+    #[test]
+    fn contract_02_dma_writes_next_pushbuffer_via_physical_alias_with_sync_bit() {
+        let ch = ChannelHandle::from_raw_parts(2, 1).unwrap();
+        let mut front = MaxwellFrontExecutor::new(ch, GpuExecLimits::default()).unwrap();
+        let back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            front.shared_turing_context(),
+            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            true,
+        )
+        .unwrap();
+
+        let ram = Arc::new(Mutex::new(SharedTestRam::default()));
+        let src_va = 0x0010_0000_u64;
+        let dst_va = 0x0020_0000_u64;
+        let alias_pb_va = 0x0030_0000_u64;
+        let pb0_va = 0x0040_0000_u64;
+        {
+            let mut r = ram.lock().unwrap();
+            // Alias `alias_pb_va` -> same physical backing as `dst_va`!
+            r.aliases.push((alias_pb_va, 0x1000, dst_va));
+            // Initially `dst_va` holds NOP/zeros (old pushbuffer); `src_va` holds the NEW
+            // pushbuffer that increments syncpoint 7.
+            let new_pb = [
+                hdr(
+                    0,
+                    SubmissionMode::Increasing,
+                    puller_method::SYNCPOINT_PAYLOAD,
+                    1,
+                ),
+                0,
+                hdr(
+                    0,
+                    SubmissionMode::Increasing,
+                    puller_method::SYNCPOINT_ACTION,
+                    1,
+                ),
+                (7_u32 << 8) | 1, // id=7, incr=1
+            ];
+            r.write_words_va(src_va, &new_pb);
+            r.write_words_va(dst_va, &[0_u32; 4]);
+
+            // Entry 0: Maxwell DMA 1D linear copy (16 bytes) from `src_va` -> `dst_va`.
+            let pb0 = [
+                hdr(1, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
+                MaxwellEngineClass::MaxwellDma as u32,
+                hdr(1, SubmissionMode::Increasing, dma_reg::OFFSET_IN_HIGH, 4),
+                (src_va >> 32) as u32,
+                src_va as u32,
+                (dst_va >> 32) as u32,
+                dst_va as u32,
+                hdr(1, SubmissionMode::Increasing, dma_reg::LINE_LENGTH_IN, 2),
+                16,
+                1,
+                hdr(1, SubmissionMode::Increasing, dma_reg::LAUNCH_DMA, 1),
+                0x182, // data_transfer_type=non_pipelined(2), src_linear(1<<7), dst_linear(1<<8)
+            ];
+            r.write_words_va(pb0_va, &pb0);
+        }
+
+        let progress = Arc::new(BackStageProgress::new());
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (ret_tx, ret_rx) = mpsc::sync_channel(16);
+        let back_handle = spawn_back_thread(
+            vec![back],
+            rx,
+            ret_tx,
+            Arc::clone(&progress),
+            Arc::clone(&ram),
+            FailClosed3dSink,
+            NoopComputeSink,
+            None,
+            Duration::from_millis(15), // artificial Back delay
+        );
+        let mut bridge = TestFrontBridge {
+            ch: 0,
+            tx: tx.clone(),
+            ret_rx,
+            progress: Arc::clone(&progress),
+            ram: Arc::clone(&ram),
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+
+        // Test BOTH: zero-length sync entry followed by non-sync aliased entry!
+        let entries = [
+            gpfifo(pb0_va, 12, false),
+            gpfifo(0x0010_0000, 0, true), // zero-word sync fence!
+            gpfifo(alias_pb_va, 4, false),
+        ];
+        let diag = {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            let fstats = front
+                .submit_gpfifo(WorkSeq::new(1), &entries, &mut sink)
+                .unwrap();
+            assert_eq!(fstats.gpfifo_sync_entries, 1);
+            sink.finish().unwrap()
+        };
+        assert_eq!(diag.sync_pb_waits, 1);
+        progress.wait_for(seq).unwrap();
+        tx.send(TestBackMsg::Shutdown).unwrap();
+        let (_, _, _, back_stats, errors) = back_handle.join().unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(back_stats.dma_copies, 1);
+        assert_eq!(back_stats.syncpoint_increments, 1);
+        assert_eq!(ram.lock().unwrap().syncpoints, vec![7]);
+    }
+
+    /// Contract Test #3: Draw/Compute writes a GPU-dirty SSBO, followed immediately by an Ampere
+    /// MME64 DMA `op 7` read on Front -> Front waits for Back, detects dirty overlap, asks Back
+    /// to land the range (Front never lands itself), and reads the new bytes.
+    #[test]
+    fn contract_03_dirty_ssbo_write_visible_to_mme64_dma_read_via_back_land() {
+        struct DirtySsboWritingDrawSink {
+            ram: Arc<Mutex<SharedTestRam>>,
+            ssbo_va: u64,
+            value: u32,
+        }
+        impl Maxwell3dDrawSink for DirtySsboWritingDrawSink {
+            fn clear(
+                &mut self,
+                _cmd: &Maxwell3dClearSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn draw(
+                &mut self,
+                _cmd: &Maxwell3dDrawSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                // Simulate GPU-resident dirty SSBO write (not yet landed to guest RAM!).
+                let mut r = self.ram.lock().unwrap();
+                let p = r.translate(self.ssbo_va);
+                r.dirty_gpu.insert(p, self.value.to_le_bytes().to_vec());
+                Ok(())
+            }
+        }
+
+        let ch = ChannelHandle::from_raw_parts(3, 1).unwrap();
+        let mut front = MaxwellFrontExecutor::new(ch, GpuExecLimits::default()).unwrap();
+        let back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            front.shared_turing_context(),
+            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            true,
+        )
+        .unwrap();
+
+        let ram = Arc::new(Mutex::new(SharedTestRam::default()));
+        let ssbo_va = 0x0050_0000_u64;
+        let pb_va = 0x0060_0000_u64;
+        ram.lock().unwrap().write_u32_va(ssbo_va, 0xDEAD_0000); // stale RAM value
+
+        let dma_prog = encode_mme64_dma_read_and_emit(maxwell3d_reg::SHADOW_SCRATCH_BASE);
+        let mut pb = vec![
+            hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
+            MaxwellEngineClass::Ampere3d as u32,
+            // Upload MME64 DMA macro into graphics store at PC 0, slot 0.
+            hdr(0, SubmissionMode::Increasing, LOAD_MME_INSTRUCTION_RAM_POINTER, 1),
+            0,
+            hdr(
+                0,
+                SubmissionMode::NonIncreasing,
+                LOAD_MME_INSTRUCTION_RAM,
+                (dma_prog.len() * 3) as u16,
+            ),
+        ];
+        for inst in &dma_prog {
+            pb.extend_from_slice(inst);
+        }
+        pb.extend_from_slice(&[
+            hdr(0, SubmissionMode::Increasing, LOAD_MME_START_ADDRESS_RAM_POINTER, 1),
+            0,
+            hdr(0, SubmissionMode::Increasing, LOAD_MME_START_ADDRESS_RAM, 1),
+            0,
+            // Trigger a DrawArrays on Back (writes 0xCAFE_4242 into dirty_gpu[ssbo_va]).
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+            0,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            3,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+            0,
+            // Immediately invoke MME64 macro 0 with (ssbo_va >> 32, ssbo_va as u32) -> writes
+            // read word to SHADOW_SCRATCH_BASE!
+            hdr(
+                0,
+                SubmissionMode::IncreasingOnce,
+                maxwell3d_reg::MACRO_REGISTERS_START,
+                2,
+            ),
+            (ssbo_va >> 32) as u32,
+            ssbo_va as u32,
+        ]);
+        ram.lock().unwrap().write_words_va(pb_va, &pb);
+
+        let progress = Arc::new(BackStageProgress::new());
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (ret_tx, ret_rx) = mpsc::sync_channel(16);
+        let sink_3d = DirtySsboWritingDrawSink {
+            ram: Arc::clone(&ram),
+            ssbo_va,
+            value: 0xCAFE_4242,
+        };
+        let back_handle = spawn_back_thread(
+            vec![back],
+            rx,
+            ret_tx,
+            Arc::clone(&progress),
+            Arc::clone(&ram),
+            sink_3d,
+            NoopComputeSink,
+            None,
+            Duration::from_millis(15),
+        );
+        let mut bridge = TestFrontBridge {
+            ch: 0,
+            tx: tx.clone(),
+            ret_rx,
+            progress: Arc::clone(&progress),
+            ram: Arc::clone(&ram),
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+
+        let fstats = {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            let s = front
+                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .unwrap();
+            let diag = sink.finish().unwrap();
+            assert_eq!(diag.macro_read_waits, 1);
+            s
+        };
+        assert_eq!(fstats.macro_reads, 1);
+        assert_eq!(
+            front.maxwell_3d().regs().read(maxwell3d_reg::SHADOW_SCRATCH_BASE),
+            0xCAFE_4242
+        );
+        assert_eq!(ram.lock().unwrap().front_land_requests, 1);
+
+        tx.send(TestBackMsg::Shutdown).unwrap();
+        let (_, _, _, back_stats, errors) = back_handle.join().unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(back_stats.draws_3d, 1);
+    }
+
+    /// Contract Test #4: `InlineCbufBatch -> Draw -> InlineCbufBatch -> Draw` on the exact same
+    /// constant buffer address preserves strict per-draw visibility.
+    #[test]
+    fn contract_04_inline_cbuf_draw_inline_cbuf_draw_same_address() {
+        struct CbufObservingDrawSink {
+            cb_va: u64,
+            observed: Vec<u32>,
+        }
+        impl Maxwell3dDrawSink for CbufObservingDrawSink {
+            fn clear(
+                &mut self,
+                _cmd: &Maxwell3dClearSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn draw(
+                &mut self,
+                _cmd: &Maxwell3dDrawSnapshot,
+                bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                let mut raw = [0_u8; 4];
+                bus.read_gpu(GpuVAddr::new(self.cb_va), &mut raw)?;
+                self.observed.push(u32::from_le_bytes(raw));
+                Ok(())
+            }
+        }
+
+        let ch = ChannelHandle::from_raw_parts(4, 1).unwrap();
+        let mut front = MaxwellFrontExecutor::new(ch, GpuExecLimits::default()).unwrap();
+        let back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            front.shared_turing_context(),
+            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            true,
+        )
+        .unwrap();
+
+        let ram = Arc::new(Mutex::new(SharedTestRam::default()));
+        let cb_va = 0x0070_0000_u64;
+        let pb_va = 0x0071_0000_u64;
+        ram.lock().unwrap().write_u32_va(cb_va, 0);
+
+        let pb = [
+            hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
+            MaxwellEngineClass::Maxwell3d as u32,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::CONST_BUFFER_SIZE, 4),
+            0x100,
+            (cb_va >> 32) as u32,
+            cb_va as u32,
+            0,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::CONST_BUFFER_DATA_FIRST, 1),
+            0xAAAA_1111,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+            0,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            3,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+            0,
+            // Rewrite same address before Draw 2.
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::CONST_BUFFER_OFFSET, 2),
+            0,
+            0xBBBB_2222,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+            0,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+            0,
+        ];
+        ram.lock().unwrap().write_words_va(pb_va, &pb);
+
+        let progress = Arc::new(BackStageProgress::new());
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (ret_tx, ret_rx) = mpsc::sync_channel(16);
+        let back_handle = spawn_back_thread(
+            vec![back],
+            rx,
+            ret_tx,
+            Arc::clone(&progress),
+            Arc::clone(&ram),
+            CbufObservingDrawSink {
+                cb_va,
+                observed: Vec::new(),
+            },
+            NoopComputeSink,
+            None,
+            Duration::from_millis(5),
+        );
+        let mut bridge = TestFrontBridge {
+            ch: 0,
+            tx: tx.clone(),
+            ret_rx,
+            progress: Arc::clone(&progress),
+            ram: Arc::clone(&ram),
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            front
+                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .unwrap();
+            sink.finish().unwrap();
+        }
+        progress.wait_for(seq).unwrap();
+        tx.send(TestBackMsg::Shutdown).unwrap();
+        let (_, sink_3d, _, back_stats, errors) = back_handle.join().unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(sink_3d.observed, vec![0xAAAA_1111, 0xBBBB_2222]);
+        assert_eq!(back_stats.draw_bases, 1);
+        assert_eq!(back_stats.draw_deltas, 1);
+    }
+
+    /// Contract Test #5: Two channels alternating draws with identical numeric `draw_state_gen`
+    /// emit distinct `state_epoch` values and maintain isolated per-channel base/delta snapshots.
+    #[test]
+    fn contract_05_two_channels_alternating_draws_identical_numeric_gens() {
+        #[derive(Default)]
+        struct EpochRecorderSink {
+            draws: Vec<(u64, u32, u32)>, // (state_epoch, vertex_count, point_size_bits)
+        }
+        impl Maxwell3dDrawSink for EpochRecorderSink {
+            fn clear(
+                &mut self,
+                _cmd: &Maxwell3dClearSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn draw(
+                &mut self,
+                cmd: &Maxwell3dDrawSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                self.draws.push((0, cmd.vertex_count, cmd.point_size_bits));
+                Ok(())
+            }
+            fn draw_with_state_epoch(
+                &mut self,
+                cmd: &Maxwell3dDrawSnapshot,
+                state_epoch: u64,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                self.draws
+                    .push((state_epoch, cmd.vertex_count, cmd.point_size_bits));
+                Ok(())
+            }
+        }
+
+        let ch_a = ChannelHandle::from_raw_parts(10, 1).unwrap();
+        let ch_b = ChannelHandle::from_raw_parts(11, 1).unwrap();
+        let mut front_a = MaxwellFrontExecutor::new(ch_a, GpuExecLimits::default()).unwrap();
+        let mut front_b = MaxwellFrontExecutor::new(ch_b, GpuExecLimits::default()).unwrap();
+        let back_a = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            front_a.shared_turing_context(),
+            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            true,
+        )
+        .unwrap();
+        let back_b = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            front_b.shared_turing_context(),
+            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            true,
+        )
+        .unwrap();
+
+        let ram = Arc::new(Mutex::new(SharedTestRam::default()));
+        let make_pb = |point_size: u32, vcount: u32| -> Vec<u32> {
+            vec![
+                hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
+                MaxwellEngineClass::Maxwell3d as u32,
+                hdr(0, SubmissionMode::Increasing, maxwell3d_reg::POINT_SIZE, 1),
+                point_size,
+                hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+                0,
+                hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+                vcount,
+                hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+                0,
+            ]
+        };
+        let make_delta_pb = |vcount: u32| -> Vec<u32> {
+            vec![
+                hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+                0,
+                hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+                vcount,
+                hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+                0,
+            ]
+        };
+        let first_base = make_pb(0x3F80_0000, 3);
+        let second_base = make_pb(0x4000_0000, 6);
+        let first_delta = make_delta_pb(9);
+        let second_delta = make_delta_pb(12);
+        {
+            let mut r = ram.lock().unwrap();
+            r.write_words_va(0x1000, &first_base);
+            r.write_words_va(0x2000, &second_base);
+            r.write_words_va(0x3000, &first_delta);
+            r.write_words_va(0x4000, &second_delta);
+        }
+
+        let progress = Arc::new(BackStageProgress::new());
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (ret_tx, ret_rx) = mpsc::sync_channel(16);
+        let back_handle = spawn_back_thread(
+            vec![back_a, back_b],
+            rx,
+            ret_tx,
+            Arc::clone(&progress),
+            Arc::clone(&ram),
+            EpochRecorderSink::default(),
+            NoopComputeSink,
+            None,
+            Duration::ZERO,
+        );
+        let mut bridge = TestFrontBridge {
+            ch: 0,
+            tx: tx.clone(),
+            ret_rx,
+            progress: Arc::clone(&progress),
+            ram: Arc::clone(&ram),
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+
+        // Interleave ch0 Base -> ch1 Base -> ch0 Delta -> ch1 Delta.
+        for (ch_idx, va, len, wseq) in [
+            (0usize, 0x1000_u64, first_base.len(), 1_u64),
+            (1usize, 0x2000_u64, second_base.len(), 2_u64),
+            (0usize, 0x3000_u64, first_delta.len(), 3_u64),
+            (1usize, 0x4000_u64, second_delta.len(), 4_u64),
+        ] {
+            bridge.ch = ch_idx;
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            let f = if ch_idx == 0 {
+                &mut front_a
+            } else {
+                &mut front_b
+            };
+            f.submit_gpfifo(WorkSeq::new(wseq), &[gpfifo(va, len, false)], &mut sink)
+                .unwrap();
+            sink.finish().unwrap();
+        }
+        progress.wait_for(seq).unwrap();
+        tx.send(TestBackMsg::Shutdown).unwrap();
+        let (_, sink_3d, _, back_stats, errors) = back_handle.join().unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(back_stats.draw_bases, 2);
+        assert_eq!(back_stats.draw_deltas, 2);
+        assert_eq!(sink_3d.draws.len(), 4);
+        // Channel A's Base & Delta share epoch_a and point_size 0x3F80_0000; Channel B's share epoch_b and 0x4000_0000.
+        assert_ne!(sink_3d.draws[0].0, 0);
+        assert_ne!(sink_3d.draws[1].0, 0);
+        assert_ne!(sink_3d.draws[0].0, sink_3d.draws[1].0);
+        assert_eq!(sink_3d.draws[0].0, sink_3d.draws[2].0);
+        assert_eq!(sink_3d.draws[1].0, sink_3d.draws[3].0);
+        assert_eq!(sink_3d.draws[0].2, 0x3F80_0000);
+        assert_eq!(sink_3d.draws[2].2, 0x3F80_0000);
+        assert_eq!(sink_3d.draws[1].2, 0x4000_0000);
+        assert_eq!(sink_3d.draws[3].2, 0x4000_0000);
+        assert_eq!(
+            sink_3d.draws.iter().map(|d| d.1).collect::<Vec<_>>(),
+            vec![3, 6, 9, 12]
+        );
+    }
+
+    /// Contract Test #7: Disconnected Back with full queue AND pending barrier returns an explicit
+    /// error immediately without hanging.
+    #[test]
+    fn contract_07_disconnected_back_with_full_queue_and_pending_barrier_errors_without_hang() {
+        // Part A: Full capacity-1 queue -> receiver dropped -> next send errors immediately.
+        let progress = Arc::new(BackStageProgress::new());
+        let (tx, rx) = mpsc::sync_channel::<TestBackMsg>(1);
+        let (_ret_tx, ret_rx) = mpsc::sync_channel::<BackReturnItem>(1);
+        let ram = Arc::new(Mutex::new(SharedTestRam::default()));
+        let mut bridge = TestFrontBridge {
+            ch: 0,
+            tx,
+            ret_rx,
+            progress: Arc::clone(&progress),
+            ram,
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 1, false);
+            // Fills the capacity-1 channel.
+            sink.push_op(BackOp::SyncpointIncrement { id: 1 }).unwrap();
+            // Drop Back receiver while queue is full.
+            drop(rx);
+            let err = sink
+                .push_op(BackOp::SyncpointIncrement { id: 2 })
+                .unwrap_err();
+            assert_eq!(
+                err,
+                GpuExecError::InvalidSurface("gpu_back_stage_disconnected")
+            );
+        }
+
+        // Part B: Front parked inside `BackStageProgress::wait_for(10)` wakes immediately when
+        // Back disconnects.
+        let p2 = Arc::new(BackStageProgress::new());
+        let p2_waiter = Arc::clone(&p2);
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = p2_waiter.wait_for(10);
+            let _ = done_tx.send(res);
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        p2.mark_disconnected();
+        let res = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            res,
+            Err(GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))
+        );
+        handle.join().unwrap();
+    }
+
+    /// Contract Test #9: Queue capacity = 1 with `batch_limit = 64` proves partial flush executes
+    /// before every barrier (semaphore acquire + macro read) with zero circular stall.
+    #[test]
+    fn contract_09_capacity_one_queue_partial_flush_before_barrier() {
+        let ch = ChannelHandle::from_raw_parts(9, 1).unwrap();
+        let mut front = MaxwellFrontExecutor::new(ch, GpuExecLimits::default()).unwrap();
+        let back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            front.shared_turing_context(),
+            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            true,
+        )
+        .unwrap();
+
+        let ram = Arc::new(Mutex::new(SharedTestRam::default()));
+        let sem_va = 0x0080_0000_u64;
+        let pb_va = 0x0081_0000_u64;
+        ram.lock().unwrap().write_u32_va(sem_va, 0);
+
+        // Build a single entry containing: 10 syncpoint increments, semaphore release (sem=1),
+        // semaphore acquire (sem==1), and 10 more syncpoint increments — all well under
+        // batch_limit=64, on a capacity-1 queue!
+        let mut pb = Vec::new();
+        for i in 0..10_u32 {
+            pb.push(hdr(0, SubmissionMode::Increasing, puller_method::SYNCPOINT_ACTION, 1));
+            pb.push((i << 8) | 1);
+        }
+        pb.extend_from_slice(&[
+            hdr(0, SubmissionMode::Increasing, puller_method::SEMAPHORE_ADDRESS_HIGH, 4),
+            (sem_va >> 32) as u32,
+            sem_va as u32,
+            1,
+            // Release (op=2), 4-byte short report (bit 28 = 1)
+            (1_u32 << 28) | 2,
+            // Acquire Equal (op=1) on same address
+            hdr(0, SubmissionMode::Increasing, puller_method::SEMAPHORE_TRIGGER, 1),
+            1,
+        ]);
+        for i in 10..20_u32 {
+            pb.push(hdr(0, SubmissionMode::Increasing, puller_method::SYNCPOINT_ACTION, 1));
+            pb.push((i << 8) | 1);
+        }
+        ram.lock().unwrap().write_words_va(pb_va, &pb);
+
+        let progress = Arc::new(BackStageProgress::new());
+        // Queue capacity = 1!
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (ret_tx, ret_rx) = mpsc::sync_channel(4);
+        let back_handle = spawn_back_thread(
+            vec![back],
+            rx,
+            ret_tx,
+            Arc::clone(&progress),
+            Arc::clone(&ram),
+            FailClosed3dSink,
+            NoopComputeSink,
+            None,
+            Duration::from_millis(5),
+        );
+        let mut bridge = TestFrontBridge {
+            ch: 0,
+            tx: tx.clone(),
+            ret_rx,
+            progress: Arc::clone(&progress),
+            ram: Arc::clone(&ram),
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+        let diag = {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            front
+                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .unwrap();
+            sink.finish().unwrap()
+        };
+        assert_eq!(diag.acquire_waits, 1);
+        assert!(!front.is_parked());
+        progress.wait_for(seq).unwrap();
+        tx.send(TestBackMsg::Shutdown).unwrap();
+        let (_, _, _, back_stats, errors) = back_handle.join().unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(back_stats.syncpoint_increments, 20);
+        assert_eq!(back_stats.semaphore_releases, 1);
+        assert_eq!(ram.lock().unwrap().read_u32_va(sem_va), 1);
+    }
+
+    /// Contract Test #10: A `DrawBase` whose sink draw fails (with `skip_failed == true`) still
+    /// installs its base snapshot so a subsequent `DrawDelta` binds to the NEW base rather than an
+    /// older base; and a bare `DrawDelta` with no matching base fails explicitly with counter.
+    #[test]
+    fn contract_10_failing_draw_followed_by_delta_uses_installed_base() {
+        struct FailSecondDrawSink {
+            call: usize,
+            observed_point_sizes: Vec<u32>,
+        }
+        impl Maxwell3dDrawSink for FailSecondDrawSink {
+            fn clear(
+                &mut self,
+                _cmd: &Maxwell3dClearSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn draw(
+                &mut self,
+                cmd: &Maxwell3dDrawSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                self.call += 1;
+                if self.call == 2 {
+                    return Err(GpuExecError::UnsupportedOp { op: "injected_fail" });
+                }
+                self.observed_point_sizes.push(cmd.point_size_bits);
+                Ok(())
+            }
+            fn skip_failed(&mut self, _err: &GpuExecError) -> bool {
+                true
+            }
+        }
+
+        let ch = ChannelHandle::from_raw_parts(12, 1).unwrap();
+        let mut front = MaxwellFrontExecutor::new(ch, GpuExecLimits::default()).unwrap();
+        let back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            front.shared_turing_context(),
+            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            true,
+        )
+        .unwrap();
+
+        let ram = Arc::new(Mutex::new(SharedTestRam::default()));
+        let pb_va = 0x0090_0000_u64;
+        let pb = [
+            hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
+            MaxwellEngineClass::Maxwell3d as u32,
+            // Draw 1 (Base A: point_size = 1.0) -> succeeds
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::POINT_SIZE, 1),
+            1.0_f32.to_bits(),
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+            0,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            3,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+            0,
+            // Draw 2 (Base B: point_size = 7.0) -> fails in sink with skip_failed=true!
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::POINT_SIZE, 1),
+            7.0_f32.to_bits(),
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+            0,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+            0,
+            // Draw 3 (Delta against Base B: point_size unchanged, vertex_count=6) -> MUST see 7.0!
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+            0,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            6,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+            0,
+        ];
+        ram.lock().unwrap().write_words_va(pb_va, &pb);
+
+        let progress = Arc::new(BackStageProgress::new());
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (ret_tx, ret_rx) = mpsc::sync_channel(16);
+        let back_handle = spawn_back_thread(
+            vec![back],
+            rx,
+            ret_tx,
+            Arc::clone(&progress),
+            Arc::clone(&ram),
+            FailSecondDrawSink {
+                call: 0,
+                observed_point_sizes: Vec::new(),
+            },
+            NoopComputeSink,
+            None,
+            Duration::ZERO,
+        );
+        let mut bridge = TestFrontBridge {
+            ch: 0,
+            tx: tx.clone(),
+            ret_rx,
+            progress: Arc::clone(&progress),
+            ram: Arc::clone(&ram),
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            front
+                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .unwrap();
+            sink.finish().unwrap();
+        }
+        progress.wait_for(seq).unwrap();
+        tx.send(TestBackMsg::Shutdown).unwrap();
+        let (mut backs, sink_3d, _, back_stats, errors) = back_handle.join().unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(back_stats.draw_bases, 2);
+        assert_eq!(back_stats.draw_deltas, 1);
+        assert_eq!(back_stats.draws_3d, 2); // Draw 1 + Draw 3 succeeded; Draw 2 skipped.
+        assert_eq!(
+            sink_3d.observed_point_sizes,
+            vec![1.0_f32.to_bits(), 7.0_f32.to_bits()]
+        );
+
+        // Bare DrawDelta against mismatched/missing base fails explicitly and increments counter.
+        let mut bus = SharedRamBus {
+            ram: Arc::clone(&ram),
+        };
+        let mut fail_sink = FailClosed3dSink;
+        let mut miss_stats = SubmitStats::default();
+        let mut orphan_delta = Box::new(crate::maxwell::BackDrawDelta::empty());
+        orphan_delta.gens.draw_state_gen = 999_999;
+        let err = backs[0]
+            .execute_op(
+                BackOp::DrawDelta(orphan_delta),
+                &mut bus,
+                &mut fail_sink,
+                None,
+                None,
+                &mut miss_stats,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            GpuExecError::InvalidSurface("maxwell3d_draw_delta_without_base")
+        );
+        assert_eq!(miss_stats.draw_delta_missing_base_errors, 1);
+    }
+
+    /// Contract Test #13: Submitting the exact same command stream as a single burst GPFIFO entry
+    /// vs split into 1-word GPFIFO entries produces an equivalent `BackOp` stream and identical
+    /// guest RAM / draw state.
+    #[test]
+    fn contract_13_word_by_word_vs_burst_emits_identical_backop_sequence() {
+        struct RecordingOpSink {
+            ram: Arc<Mutex<SharedTestRam>>,
+            seq: u64,
+            tags: Vec<String>,
+        }
+        impl BackOpSink for RecordingOpSink {
+            fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+                self.seq += 1;
+                let tag = match op {
+                    BackOp::InlineCbufBatch(b) => {
+                        // Normalize by flattening word writes so boundary-coalesced batches compare
+                        // identically against exact RAM effect; also record total words.
+                        let mut ram = self.ram.lock().unwrap();
+                        for &(va, off, len) in &b.runs {
+                            let p = ram.translate(va);
+                            ram.write_phys(p, &b.bytes[off..off + len]);
+                        }
+                        format!("cbuf({})", b.bytes.len())
+                    }
+                    BackOp::DrawBase(b) => {
+                        let kind = match b.kind {
+                            BackDrawKind::Arrays {
+                                first_vertex,
+                                vertex_count,
+                            } => format!("arr({first_vertex},{vertex_count})"),
+                            BackDrawKind::Indexed {
+                                first_index,
+                                index_count,
+                                ..
+                            } => format!("idx({first_index},{index_count})"),
+                        };
+                        format!(
+                            "DrawBase(gen={},vs={},cb={},amp={},{},pt={})",
+                            b.gens.draw_state_gen,
+                            b.gens.vertex_stream_range_gen,
+                            b.gens.const_buffers_gen,
+                            b.gens.ampere_mode,
+                            kind,
+                            b.state.point_size_bits
+                        )
+                    }
+                    BackOp::DrawDelta(d) => {
+                        let kind = match d.kind {
+                            BackDrawKind::Arrays {
+                                first_vertex,
+                                vertex_count,
+                            } => format!("arr({first_vertex},{vertex_count})"),
+                            BackDrawKind::Indexed {
+                                first_index,
+                                index_count,
+                                ..
+                            } => format!("idx({first_index},{index_count})"),
+                        };
+                        format!(
+                            "DrawDelta(gen={},vs={},cb={},amp={},{},cbu={},rtu={})",
+                            d.gens.draw_state_gen,
+                            d.gens.vertex_stream_range_gen,
+                            d.gens.const_buffers_gen,
+                            d.gens.ampere_mode,
+                            kind,
+                            d.const_buffer_updates.len(),
+                            d.root_table_updates.len()
+                        )
+                    }
+                    BackOp::SyncpointIncrement { id } => format!("Sync({id})"),
+                    BackOp::SemaphoreRelease {
+                        addr,
+                        payload,
+                        byte_len,
+                    } => format!("SemRel(0x{:x},{payload},{byte_len})", addr.get()),
+                    BackOp::Barrier3d { method } => format!("Barrier(0x{method:x})"),
+                    other => format!("{other:?}"),
+                };
+                self.tags.push(tag);
+                Ok(self.seq)
+            }
+            fn current_seq(&self) -> u64 {
+                self.seq
+            }
+            fn read_pushbuffer(
+                &mut self,
+                gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _wait_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                let ram = self.ram.lock().unwrap();
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    *slot = *ram.phys.get(&(gpu_va.get() + i as u64)).unwrap_or(&0);
+                }
+                Ok(())
+            }
+            fn read_macro(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_pushbuffer(gpu_va, dst, 0)
+            }
+            fn read_acquire_u32(&mut self, gpu_va: GpuVAddr) -> Result<u32, GpuExecError> {
+                Ok(self.ram.lock().unwrap().read_u32_va(gpu_va.get()))
+            }
+        }
+
+        let cb_va = 0x00A0_0000_u64;
+        let pb_va = 0x00A1_0000_u64;
+        let pb = [
+            hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
+            MaxwellEngineClass::Ampere3d as u32,
+            // Plain reg burst
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::POINT_SIZE, 1),
+            3.0_f32.to_bits(),
+            // Root table burst
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, 1),
+            0,
+            hdr(0, SubmissionMode::NonIncreasing, maxwell3d_reg::SET_ROOT_TABLE_DATA, 3),
+            0x11,
+            0x22,
+            0x33,
+            // Const buffer burst
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::CONST_BUFFER_SIZE, 4),
+            0x100,
+            (cb_va >> 32) as u32,
+            cb_va as u32,
+            0,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::CONST_BUFFER_DATA_FIRST, 2),
+            0xDEAD_BEEF,
+            0xCAFE_BABE,
+            // DrawBase
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+            0,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            3,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+            0,
+            // Update root table bank 0 + DrawDelta
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, 1),
+            0,
+            hdr(0, SubmissionMode::NonIncreasing, maxwell3d_reg::SET_ROOT_TABLE_DATA, 1),
+            0x44,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+            0,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1),
+            6,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+            0,
+            // Barrier + Syncpoint
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::WAIT_FOR_IDLE, 1),
+            0,
+            hdr(0, SubmissionMode::Increasing, puller_method::SYNCPOINT_ACTION, 1),
+            (5_u32 << 16) | 1,
+        ];
+
+        let run_stream = |split_words: bool| -> (Vec<String>, Vec<u32>) {
+            let ch = ChannelHandle::from_raw_parts(13, 1).unwrap();
+            let mut front = MaxwellFrontExecutor::new(ch, GpuExecLimits::default()).unwrap();
+            let ram = Arc::new(Mutex::new(SharedTestRam::default()));
+            ram.lock().unwrap().write_words_va(pb_va, &pb);
+            let mut sink = RecordingOpSink {
+                ram: Arc::clone(&ram),
+                seq: 0,
+                tags: Vec::new(),
+            };
+            let entries: Vec<u64> = if split_words {
+                (0..pb.len())
+                    .map(|i| gpfifo(pb_va + (i as u64) * 4, 1, false))
+                    .collect()
+            } else {
+                vec![gpfifo(pb_va, pb.len(), false)]
+            };
+            front
+                .submit_gpfifo(WorkSeq::new(1), &entries, &mut sink)
+                .unwrap();
+            let r = ram.lock().unwrap();
+            let cb_words = vec![r.read_u32_va(cb_va), r.read_u32_va(cb_va + 4)];
+            // Strip cbuf batch boundaries (1-word entries flush at entry boundary) while checking
+            // exact non-cbuf op sequence + exact final RAM bytes!
+            let non_cbuf: Vec<String> = sink
+                .tags
+                .into_iter()
+                .filter(|t| !t.starts_with("cbuf("))
+                .collect();
+            (non_cbuf, cb_words)
+        };
+
+        let (burst_ops, burst_cb) = run_stream(false);
+        let (word_ops, word_cb) = run_stream(true);
+        assert_eq!(burst_ops, word_ops);
+        assert_eq!(burst_cb, vec![0xDEAD_BEEF, 0xCAFE_BABE]);
+        assert_eq!(burst_cb, word_cb);
+        let unique_ops: BTreeSet<&str> = burst_ops.iter().map(String::as_str).collect();
+        assert!(unique_ops.iter().any(|s| s.starts_with("DrawBase(")));
+        assert!(unique_ops.iter().any(|s| s.starts_with("DrawDelta(")));
+    }
+}

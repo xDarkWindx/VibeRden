@@ -25,6 +25,7 @@ pub mod exec_3d;
 pub mod mme;
 pub mod mme_turing;
 mod mme_turing_hle;
+pub mod pipeline_queue;
 pub mod puller;
 pub mod reg_file;
 
@@ -94,6 +95,10 @@ pub use mme_turing::{
     TURING_MME_MAX_INSTRUCTIONS, TuringMmeCounters, TuringMmeError, TuringMmeExecReport,
     TuringMmeInstruction, TuringMmeInterpreter, TuringMmeLimits, TuringMmeProgramSnapshot,
     TuringMmeProgramStore, TuringMmeSharedContext,
+};
+pub use pipeline_queue::{
+    BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT, FrontReadBridge,
+    FrontRecyclePools, QueuedBackOpSink, QueuedFrontDiag,
 };
 pub use puller::{
     EngineMethodDispatch, Puller, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,

@@ -38978,7 +38978,7 @@ mod tests {
             )
             .unwrap();
             sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
-            seq += 1;
+            seq = seq.saturating_add(1);
         };
 
         let mut pb_init = Vec::new();
@@ -48079,7 +48079,7 @@ mod tests {
         /// Guest CPU write: unlike `inner.write_bytes`, it is visible to epoch-validated caches.
         fn cpu_write(&mut self, va: u64, bytes: &[u8]) {
             self.inner.write_bytes(va, bytes);
-            self.write_epoch += 1;
+            self.write_epoch = self.write_epoch.saturating_add(1);
             for (page, _) in self.page_stamps(va, bytes.len() as u64) {
                 self.page_epochs.insert(page.get(), self.write_epoch);
             }
@@ -48090,7 +48090,7 @@ mod tests {
             va: u64,
             len: u64,
         ) -> Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)> {
-            let last = va + len.max(1) - 1;
+            let last = va.saturating_add(len.saturating_sub(1));
             (va / 4096..=last / 4096)
                 .map(|page| {
                     let epoch = self.page_epochs.get(&page).copied().unwrap_or(1);

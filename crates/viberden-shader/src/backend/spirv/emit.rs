@@ -3739,6 +3739,27 @@ mod tests {
     }
 
     #[test]
+    fn push_constant_block_exists_once_and_only_for_the_instance_id() {
+        for (loads, blocks) in [
+            (&[SysVal::VertexIndex][..], 0),
+            (&[SysVal::InstanceIndex, SysVal::InstanceIndex][..], 1),
+        ] {
+            let mut prog = IrProgram::new(ShaderStage::Vertex);
+            let block = prog.new_block();
+            for &sv in loads {
+                let _ = prog.emit(block, Some(IrType::U32), Inst::LoadSysVal(sv));
+            }
+            let _ = prog.emit(block, None, Inst::Return);
+            let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
+            let declared = spv_insts(&spv)
+                .iter()
+                .filter(|&&(op, ops)| op == OP_VARIABLE && ops[2] == STORAGE_PUSH_CONSTANT)
+                .count();
+            assert_eq!(declared, blocks, "{loads:?}");
+        }
+    }
+
+    #[test]
     fn emit_spirv_direct_entrypoint_compute_stage_and_bounds_errors() {
         let mut direct = IrProgram::new(ShaderStage::Vertex);
         let db = direct.new_block();
@@ -3776,13 +3797,6 @@ mod tests {
         // instance IDs exclude the base, so the emitter subtracts it). SPIR-V 1.3 interfaces list
         // only Input/Output variables, so the push constant block is not among them.
         assert_eq!(ep_word >> 16, 10);
-        assert_eq!(
-            d_insts
-                .iter()
-                .filter(|&&(op, ops)| op == OP_VARIABLE && ops[2] == STORAGE_PUSH_CONSTANT)
-                .count(),
-            1
-        );
         assert!(d_insts.iter().any(|&(op, ops)| {
             op == OP_DECORATE && ops[1] == DEC_BUILT_IN && ops[2] == BUILTIN_BASE_INSTANCE
         }));

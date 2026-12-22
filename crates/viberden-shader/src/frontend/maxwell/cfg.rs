@@ -861,6 +861,10 @@ impl MaxwellStructEmitter<'_> {
     }
 
     /// Emits `stmts` starting in `ctx.cur_block()`. Returns `(fell_through, broke_loop)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per structured statement kind"
+    )]
     fn emit_stmts(
         &mut self,
         ctx: &mut LowerCtx<'_>,

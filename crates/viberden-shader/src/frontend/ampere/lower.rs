@@ -145,6 +145,10 @@ pub fn lower_ampere(
     })
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts gathered while lowering, not one state"
+)]
 pub(super) struct AmpereLowerCtx<'a> {
     pub(super) header: &'a MaxwellHeader,
     pub(super) config: &'a TranslateConfig,

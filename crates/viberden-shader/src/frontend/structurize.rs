@@ -344,8 +344,8 @@ fn analyze_cfg(terms: &[CfgShapeTerm]) -> Option<CfgAnalysis> {
             }
         }
     }
-    let (_, _, ipdom) = compute_idom(n.saturating_add(1), exit_node, &rev_succs);
-    analysis.ipdom = ipdom;
+    let (_, _, post_dominators) = compute_idom(n.saturating_add(1), exit_node, &rev_succs);
+    analysis.ipdom = post_dominators;
 
     Some(analysis)
 }

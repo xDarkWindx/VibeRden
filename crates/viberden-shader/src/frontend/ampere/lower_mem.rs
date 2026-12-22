@@ -1553,10 +1553,6 @@ impl AmpereLowerCtx<'_> {
     /// subgroup shuffles + FP32/FP16 arithmetic (no cooperative-matrix extension required).
     ///
     /// Bitfields verified against `Vibeden/src/shader_recompiler/frontend/ampere/{ops_half.cpp:315,ampere_isa_table.h:54}`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single warp-wide HMMA.1688/.16816 FP16/FP32 matrix multiply-accumulate lowering"
-    )]
     pub(super) fn lower_hmma(
         &mut self,
         insn: &AmpereInsn,

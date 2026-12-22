@@ -1309,6 +1309,10 @@ impl<'a> SpirvBuilder<'a> {
         Ok(slots)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per input/output slot kind, each a handful of decorations"
+    )]
     pub(super) fn declare_io_var(&mut self, key: VarKey) -> Result<u32, ShaderError> {
         if let Some(&id) = self.io_vars.get(&key) {
             return Ok(id);
@@ -2705,6 +2709,10 @@ fn declare_program_resources(
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat list of per-stage metadata checks"
+)]
 fn validate_stage_metadata(
     b: &mut SpirvBuilder<'_>,
     program: &IrProgram,
@@ -2901,6 +2909,10 @@ fn validate_stage_metadata(
 /// Emits a valid SPIR-V 1.3 binary (`Vec<u32>`) from an [`IrProgram`] using all stage-relevant
 /// options in [`TranslateConfig`] (Fragment `color_output_types`, `invert_point_coord_y`,
 /// `quantize_frag_depth_unorm24`, Vertex `fixed_state_point_size`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "module assembly follows the section order SPIR-V mandates"
+)]
 pub fn emit_spirv_with_config(
     program: &IrProgram,
     caps: &DeviceCaps,
@@ -5578,6 +5590,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one transform feedback program checked end to end"
+    )]
     fn xfb_split_generic_outputs_emit_valid_spirv_and_distinct_cache_keys() {
         use std::sync::Arc;
 

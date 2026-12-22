@@ -119,6 +119,7 @@ fn emit_mul_hi(
     Ok(hi_id)
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per ALU instruction")]
 pub(super) fn emit_alu_inst(
     b: &mut SpirvBuilder<'_>,
     inst: &Inst,
@@ -572,6 +573,10 @@ fn emit_pack_half_2x16(
 ///
 /// Keeping the shuffle/unpack/FMA loop out-of-line avoids blowing out SPIR-V size, compiler time,
 /// and GPU instruction cache on DLSS / tensor compute shaders with hundreds of HMMA instructions.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one straight-line SPIR-V helper function"
+)]
 pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, ShaderError> {
     b.capabilities.enable(SpvCapabilities::GROUP_NON_UNIFORM);
     b.capabilities
@@ -579,7 +584,7 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
     let lane_var = b.declare_io_var(VarKey::InputSubgroupLocalInvocationId)?;
 
     let ty_u32 = b.ty_u32;
-    let ty_f32 = b.ty_f32;
+    let ty_float = b.ty_f32;
     let ty_bool = b.ty_bool;
     let ty_v2f = b.ty_vec2_f32();
     let ty_v4f = b.ty_vec4_f32;
@@ -656,7 +661,7 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
     let mut c_f32 = [0u32; 4];
     for (dst_id, src_u) in c_f32.iter_mut().zip([c0_p, c1_p, c2_p, c3_p]) {
         let id = b.alloc_id();
-        push_op(&mut b.body, OP_BITCAST, &[ty_f32, id, src_u]);
+        push_op(&mut b.body, OP_BITCAST, &[ty_float, id, src_u]);
         *dst_id = id;
     }
     let c0_v2 = b.alloc_id();
@@ -672,16 +677,16 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
         &[ty_v2f, c1_v2, b.glsl_ext_id, GLSL_UNPACK_HALF_2X16, c1_p],
     );
     let mut init_acc = [0u32; 4];
-    for (i, slot) in init_acc.iter_mut().enumerate() {
+    for ((i, slot), &c_val) in init_acc.iter_mut().enumerate().zip(&c_f32) {
         let vec_id = if i < 2 { c0_v2 } else { c1_v2 };
         let comp = u32::try_from(i & 1).unwrap_or(0);
         let h_val = b.alloc_id();
         push_op(
             &mut b.body,
             OP_COMPOSITE_EXTRACT,
-            &[ty_f32, h_val, vec_id, comp],
+            &[ty_float, h_val, vec_id, comp],
         );
-        *slot = spv_sel(b, ty_f32, is_c_f32, c_f32[i], h_val);
+        *slot = spv_sel(b, ty_float, is_c_f32, c_val, h_val);
     }
     push_op(&mut b.body, OP_BRANCH, &[lbl_loop_hdr]);
 
@@ -697,25 +702,25 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, acc0, init_acc[0], lbl_entry, m0, lbl_loop_cont],
+        &[ty_float, acc0, init_acc[0], lbl_entry, m0, lbl_loop_cont],
     );
     let acc1 = b.alloc_id();
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, acc1, init_acc[1], lbl_entry, m1, lbl_loop_cont],
+        &[ty_float, acc1, init_acc[1], lbl_entry, m1, lbl_loop_cont],
     );
     let acc2 = b.alloc_id();
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, acc2, init_acc[2], lbl_entry, m2, lbl_loop_cont],
+        &[ty_float, acc2, init_acc[2], lbl_entry, m2, lbl_loop_cont],
     );
     let acc3 = b.alloc_id();
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, acc3, init_acc[3], lbl_entry, m3, lbl_loop_cont],
+        &[ty_float, acc3, init_acc[3], lbl_entry, m3, lbl_loop_cont],
     );
     let loop_cond = spv_bin(b, OP_ULESS_THAN, ty_bool, pair, pair_count);
     // LoopControlMask::DontUnroll (0x2).
@@ -775,8 +780,8 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
         );
         let lo = b.alloc_id();
         let hi = b.alloc_id();
-        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, lo, v2, 0]);
-        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, hi, v2, 1]);
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_float, lo, v2, 0]);
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_float, hi, v2, 1]);
         (lo, hi)
     };
     let (a0_lo, a0_hi) = unpack2(a_row0);
@@ -789,7 +794,7 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
         push_op(
             &mut b.body,
             OP_EXT_INST,
-            &[ty_f32, id, b.glsl_ext_id, GLSL_FMA, x, y, z],
+            &[ty_float, id, b.glsl_ext_id, GLSL_FMA, x, y, z],
         );
         id
     };
@@ -825,8 +830,8 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
         );
         let lo = b.alloc_id();
         let hi = b.alloc_id();
-        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, lo, v2, 0]);
-        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, hi, v2, 1]);
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_float, lo, v2, 0]);
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_float, hi, v2, 1]);
         (lo, hi)
     };
     let (r2, r3) = {
@@ -838,8 +843,8 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
         );
         let lo = b.alloc_id();
         let hi = b.alloc_id();
-        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, lo, v2, 0]);
-        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, hi, v2, 1]);
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_float, lo, v2, 0]);
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_float, hi, v2, 1]);
         (lo, hi)
     };
     push_op(&mut b.body, OP_BRANCH, &[lbl_mid_merge]);
@@ -848,22 +853,22 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, m0, u0, lbl_loop_body, r0, lbl_mid_round],
+        &[ty_float, m0, u0, lbl_loop_body, r0, lbl_mid_round],
     );
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, m1, u1, lbl_loop_body, r1, lbl_mid_round],
+        &[ty_float, m1, u1, lbl_loop_body, r1, lbl_mid_round],
     );
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, m2, u2, lbl_loop_body, r2, lbl_mid_round],
+        &[ty_float, m2, u2, lbl_loop_body, r2, lbl_mid_round],
     );
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, m3, u3, lbl_loop_body, r3, lbl_mid_round],
+        &[ty_float, m3, u3, lbl_loop_body, r3, lbl_mid_round],
     );
     push_op(&mut b.body, OP_BRANCH, &[lbl_loop_cont]);
 
@@ -885,8 +890,8 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
     let d1_u = emit_pack_half_pair_ids(b, acc2, acc3);
     let d0_f = b.alloc_id();
     let d1_f = b.alloc_id();
-    push_op(&mut b.body, OP_BITCAST, &[ty_f32, d0_f, d0_u]);
-    push_op(&mut b.body, OP_BITCAST, &[ty_f32, d1_f, d1_u]);
+    push_op(&mut b.body, OP_BITCAST, &[ty_float, d0_f, d0_u]);
+    push_op(&mut b.body, OP_BITCAST, &[ty_float, d1_f, d1_u]);
     push_op(&mut b.body, OP_BRANCH, &[lbl_ret_merge]);
 
     push_op(&mut b.body, OP_LABEL, &[lbl_ret_merge]);
@@ -897,22 +902,22 @@ pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, Shad
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, out0, acc0, lbl_loop_merge, d0_f, lbl_pack_dst],
+        &[ty_float, out0, acc0, lbl_loop_merge, d0_f, lbl_pack_dst],
     );
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, out1, acc1, lbl_loop_merge, d1_f, lbl_pack_dst],
+        &[ty_float, out1, acc1, lbl_loop_merge, d1_f, lbl_pack_dst],
     );
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, out2, acc2, lbl_loop_merge, zero_f, lbl_pack_dst],
+        &[ty_float, out2, acc2, lbl_loop_merge, zero_f, lbl_pack_dst],
     );
     push_op(
         &mut b.body,
         OP_PHI,
-        &[ty_f32, out3, acc3, lbl_loop_merge, zero_f, lbl_pack_dst],
+        &[ty_float, out3, acc3, lbl_loop_merge, zero_f, lbl_pack_dst],
     );
     let res_vec = b.alloc_id();
     push_op(

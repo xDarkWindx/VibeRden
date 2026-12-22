@@ -954,10 +954,14 @@ fn emit_float_coord_vec(
                 && let Some(off_vid) = aoffi_arr.get(i).copied().flatten()
             {
                 let u_id = lookup_val(off_vid, val_map)?;
-                let s_id = b.alloc_id();
-                push_op(&mut b.body, OP_BITCAST, &[ty_i32, s_id, u_id]);
+                let signed_id = b.alloc_id();
+                push_op(&mut b.body, OP_BITCAST, &[ty_i32, signed_id, u_id]);
                 let off_f = b.alloc_id();
-                push_op(&mut b.body, OP_CONVERT_S_TO_F, &[b.ty_f32, off_f, s_id]);
+                push_op(
+                    &mut b.body,
+                    OP_CONVERT_S_TO_F,
+                    &[b.ty_f32, off_f, signed_id],
+                );
                 if is_unnorm {
                     let sum = b.alloc_id();
                     push_op(&mut b.body, OP_FADD, &[b.ty_f32, sum, *coord_slot, off_f]);

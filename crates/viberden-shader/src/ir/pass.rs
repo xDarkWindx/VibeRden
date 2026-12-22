@@ -1004,6 +1004,10 @@ struct LocalStoreIndex {
 impl LocalStoreIndex {
     const MAX_ITERS: usize = 32;
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single walk that builds every table of the analysis"
+    )]
     fn build(program: &IrProgram) -> Self {
         let n_blocks = program.blocks.len();
         let mut block_idx_by_id: BTreeMap<BlockId, usize> = BTreeMap::new();
@@ -1238,6 +1242,10 @@ impl WriteExtentEval<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per instruction the extent analysis folds"
+    )]
     fn eval_inner(&mut self, id: ValueId, depth: u32) -> Option<WriteExtentTerm> {
         let inst = &self.program.get_inst(id)?.inst;
         match *inst {

@@ -43,6 +43,10 @@ impl AmpereLowerCtx<'_> {
         (sum, carry)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "IADD3 folds the pointer arithmetic idioms of its three operand forms in one place"
+    )]
     pub(super) fn lower_iadd3(
         &mut self,
         insn: &AmpereInsn,

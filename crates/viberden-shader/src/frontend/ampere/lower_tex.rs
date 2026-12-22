@@ -434,6 +434,10 @@ impl AmpereLowerCtx<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "TLD decodes one instruction word field by field"
+    )]
     pub(super) fn lower_tld(
         &mut self,
         insn: &AmpereInsn,

@@ -863,8 +863,8 @@ mod tests {
         assert_eq!(pt_selects, 2, "PT must emit only the 2 lane ReLU selects");
 
         // 3) bits[90:87] = 0 (P0): ReLU emits 2 clamp selects + 2 predicate-gated selects = 4.
-        let prog_p0 = lower_compute(&[[base_w0, base_w1, base_w2, 0]]);
-        let p0_selects = all_insts(&prog_p0)
+        let prog_never_pred = lower_compute(&[[base_w0, base_w1, base_w2, 0]]);
+        let selects_with_p0 = all_insts(&prog_never_pred)
             .iter()
             .filter(|(_, i)| {
                 matches!(
@@ -877,7 +877,7 @@ mod tests {
             })
             .count();
         assert_eq!(
-            p0_selects, 4,
+            selects_with_p0, 4,
             "P0 must emit 2 ReLU clamp selects plus 2 predicate-gated selects"
         );
     }

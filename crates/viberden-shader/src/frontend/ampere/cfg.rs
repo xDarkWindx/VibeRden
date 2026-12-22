@@ -645,19 +645,19 @@ fn apply_summary(entry: &BlockOriginSnapshot, summary: &BlockOriginSummary) -> B
     for (&k, &v) in &summary.gen_uregs {
         out_u.insert(k, v);
     }
-    let mut out_gr = entry.guarded_regs.clone();
-    out_gr.retain(|r, (g, _)| {
+    let mut out_guarded_regs = entry.guarded_regs.clone();
+    out_guarded_regs.retain(|r, (g, _)| {
         !summary.killed_regs.contains(r) && !summary.killed_preds.contains(&g.index)
     });
     for (&k, &v) in &summary.gen_guarded_regs {
-        out_gr.insert(k, v);
+        out_guarded_regs.insert(k, v);
     }
-    let mut out_gu = entry.guarded_uregs.clone();
-    out_gu.retain(|u, (g, _)| {
+    let mut out_guarded_uniform = entry.guarded_uregs.clone();
+    out_guarded_uniform.retain(|u, (g, _)| {
         !summary.killed_uregs.contains(u) && !summary.killed_upreds.contains(&g.index)
     });
     for (&k, &v) in &summary.gen_guarded_uregs {
-        out_gu.insert(k, v);
+        out_guarded_uniform.insert(k, v);
     }
     let mut out_sgr = entry.sole_guarded_regs.clone();
     for k in &summary.killed_regs {
@@ -669,8 +669,8 @@ fn apply_summary(entry: &BlockOriginSnapshot, summary: &BlockOriginSummary) -> B
     BlockOriginSnapshot {
         regs: out_r,
         uregs: out_u,
-        guarded_regs: out_gr,
-        guarded_uregs: out_gu,
+        guarded_regs: out_guarded_regs,
+        guarded_uregs: out_guarded_uniform,
         sole_guarded_regs: out_sgr,
     }
 }
@@ -698,72 +698,6 @@ fn propagate_block_origins(
     }
     let mut work: VecDeque<usize> = VecDeque::new();
     work.push_back(0);
-
-    fn merge_origin_map(
-        dst: &mut BTreeMap<u8, CbufOrigin>,
-        src: &BTreeMap<u8, CbufOrigin>,
-    ) -> bool {
-        let mut changed = false;
-        let updates: Vec<(u8, Option<CbufOrigin>)> = dst
-            .iter()
-            .filter_map(|(&k, &v)| match src.get(&k) {
-                Some(&sv) => {
-                    let merged = merge_origin(v, sv);
-                    if merged == Some(v) {
-                        None
-                    } else {
-                        Some((k, merged))
-                    }
-                }
-                None => Some((k, None)),
-            })
-            .collect();
-        for (k, next) in updates {
-            match next {
-                Some(v) => {
-                    dst.insert(k, v);
-                }
-                None => {
-                    dst.remove(&k);
-                }
-            }
-            changed = true;
-        }
-        changed
-    }
-
-    fn merge_guarded_origin_map(
-        dst: &mut BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
-        src: &BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
-    ) -> bool {
-        let mut changed = false;
-        let updates: Vec<(u8, Option<(AmpereGuard, CbufOrigin)>)> = dst
-            .iter()
-            .filter_map(|(&k, &(g, v))| match src.get(&k) {
-                Some(&(sg, sv)) if sg == g => {
-                    let merged = merge_origin(v, sv).map(|m| (g, m));
-                    if merged == Some((g, v)) {
-                        None
-                    } else {
-                        Some((k, merged))
-                    }
-                }
-                _ => Some((k, None)),
-            })
-            .collect();
-        for (k, next) in updates {
-            match next {
-                Some(v) => {
-                    dst.insert(k, v);
-                }
-                None => {
-                    dst.remove(&k);
-                }
-            }
-            changed = true;
-        }
-        changed
-    }
 
     let mut iterations = 0usize;
     let max_iters = n.saturating_mul(16).max(64);
@@ -850,21 +784,14 @@ pub(super) fn lower_general_cfg(
     )?;
 
     let structured = try_structurize_cfg(&cfg_blocks);
-    let empty_origins: Vec<BlockOriginSnapshot> = vec![Default::default(); cfg_blocks.len()];
+    let empty_origins: Vec<BlockOriginSnapshot> =
+        vec![BlockOriginSnapshot::default(); cfg_blocks.len()];
     let mut known_ssbos: BTreeSet<(u32, u32)> = BTreeSet::new();
     let run_pass = |origins: &[BlockOriginSnapshot],
                     ssbos: &BTreeSet<(u32, u32)>,
                     probing: bool,
                     suppress_live_in_cbuf: bool|
-     -> Result<
-        (
-            AmpereLowerOutput,
-            Vec<BlockOriginSummary>,
-            bool,
-            BTreeSet<(u32, u32)>,
-        ),
-        ShaderError,
-    > {
+     -> Result<ProgramPass, ShaderError> {
         if let Some(ref ast) = structured {
             emit_structured_program(
                 header,
@@ -937,10 +864,78 @@ pub(super) fn lower_general_cfg(
     Ok(final_out)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CFG lowering threads origin snapshots, proven SSBO bases, and two-phase probe flags"
-)]
+fn merge_origin_map(dst: &mut BTreeMap<u8, CbufOrigin>, src: &BTreeMap<u8, CbufOrigin>) -> bool {
+    let mut changed = false;
+    let updates: Vec<(u8, Option<CbufOrigin>)> = dst
+        .iter()
+        .filter_map(|(&k, &v)| match src.get(&k) {
+            Some(&sv) => {
+                let merged = merge_origin(v, sv);
+                if merged == Some(v) {
+                    None
+                } else {
+                    Some((k, merged))
+                }
+            }
+            None => Some((k, None)),
+        })
+        .collect();
+    for (k, next) in updates {
+        match next {
+            Some(v) => {
+                dst.insert(k, v);
+            }
+            None => {
+                dst.remove(&k);
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn merge_guarded_origin_map(
+    dst: &mut BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
+    src: &BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
+) -> bool {
+    let mut changed = false;
+    let updates: Vec<(u8, Option<(AmpereGuard, CbufOrigin)>)> = dst
+        .iter()
+        .filter_map(|(&k, &(g, v))| match src.get(&k) {
+            Some(&(sg, sv)) if sg == g => {
+                let merged = merge_origin(v, sv).map(|m| (g, m));
+                if merged == Some((g, v)) {
+                    None
+                } else {
+                    Some((k, merged))
+                }
+            }
+            _ => Some((k, None)),
+        })
+        .collect();
+    for (k, next) in updates {
+        match next {
+            Some(v) => {
+                dst.insert(k, v);
+            }
+            None => {
+                dst.remove(&k);
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// One lowering pass over a whole program: its output, what each block does to the tracked origins,
+/// whether a live-in cbuf origin was read, and the SSBO bases proven so far.
+pub(super) type ProgramPass = (
+    AmpereLowerOutput,
+    Vec<BlockOriginSummary>,
+    bool,
+    BTreeSet<(u32, u32)>,
+);
+
 fn emit_cfg_program(
     header: &MaxwellHeader,
     cfg_blocks: &[CfgBlock],
@@ -949,19 +944,11 @@ fn emit_cfg_program(
     known_ssbos: &BTreeSet<(u32, u32)>,
     probing: bool,
     suppress_live_in_cbuf: bool,
-) -> Result<
-    (
-        AmpereLowerOutput,
-        Vec<BlockOriginSummary>,
-        bool,
-        BTreeSet<(u32, u32)>,
-    ),
-    ShaderError,
-> {
+) -> Result<ProgramPass, ShaderError> {
     let mut ctx = AmpereLowerCtx::new_for_cfg(header, config);
     ctx.probing_origins = probing;
     ctx.suppress_live_in_cbuf = suppress_live_in_cbuf;
-    ctx.known_ssbos = known_ssbos.clone();
+    ctx.known_ssbos.clone_from(known_ssbos);
 
     let entry_block = ctx.cur_block;
     let pc_local = ctx.program.new_local(IrType::U32);

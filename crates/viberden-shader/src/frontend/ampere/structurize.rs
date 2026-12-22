@@ -61,6 +61,10 @@ impl EmitState<'_> {
     }
 
     /// Emits `stmts` starting in `ctx.cur_block`. Returns `(fell_through, broke_loop)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per structured statement kind"
+    )]
     fn emit_stmts(
         &mut self,
         ctx: &mut AmpereLowerCtx<'_>,
@@ -314,19 +318,11 @@ pub(super) fn emit_structured_program(
     known_ssbos: &std::collections::BTreeSet<(u32, u32)>,
     probing: bool,
     suppress_live_in_cbuf: bool,
-) -> Result<
-    (
-        AmpereLowerOutput,
-        Vec<BlockOriginSummary>,
-        bool,
-        std::collections::BTreeSet<(u32, u32)>,
-    ),
-    ShaderError,
-> {
+) -> Result<super::cfg::ProgramPass, ShaderError> {
     let mut ctx = AmpereLowerCtx::new_for_cfg(header, config);
     ctx.probing_origins = probing;
     ctx.suppress_live_in_cbuf = suppress_live_in_cbuf;
-    ctx.known_ssbos = known_ssbos.clone();
+    ctx.known_ssbos.clone_from(known_ssbos);
 
     let entry_block = ctx.cur_block;
     let body_start = ctx.program.reserve_block_id();

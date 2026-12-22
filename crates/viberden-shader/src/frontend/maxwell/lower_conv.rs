@@ -689,6 +689,10 @@ impl LowerCtx<'_> {
         self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(out_bits))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per I2F source and destination width"
+    )]
     pub(super) fn lower_i2f(
         &mut self,
         form: SrcForm,
@@ -2201,18 +2205,22 @@ mod tests {
         let i2f_u64 =
             lower_fs(&[(0x5CB8u64 << 48) | PT | (3u64 << 10) | (2u64 << 8), EXIT]).unwrap();
         assert!(i2f_u64.iter().any(|i| matches!(i, Inst::FindUMsb(_))));
-        let i2f_s64 = lower_fs(&[
+        let signed_to_f32 = lower_fs(&[
             (0x5CB8u64 << 48) | (1u64 << 45) | PT | (1u64 << 13) | (3u64 << 10) | (2u64 << 8),
             EXIT,
         ])
         .unwrap();
-        assert!(i2f_s64.iter().any(|i| matches!(i, Inst::FNeg(_))));
-        let i2f_f64 = lower_fs(&[
+        assert!(signed_to_f32.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        let unsigned_to_f64 = lower_fs(&[
             (0x5CB8u64 << 48) | PT | (1u64 << 13) | (2u64 << 10) | (3u64 << 8),
             EXIT,
         ])
         .unwrap();
-        assert!(i2f_f64.iter().any(|i| matches!(i, Inst::ConvertSToF(_))));
+        assert!(
+            unsigned_to_f64
+                .iter()
+                .any(|i| matches!(i, Inst::ConvertSToF(_)))
+        );
         let i2f_cc = lower_fs(&[
             (0x5CB8u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
             EXIT,

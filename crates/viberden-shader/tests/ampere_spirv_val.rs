@@ -1738,6 +1738,10 @@ const fn enc_imad_wide_cbuf_pred(
     [w0(0x625, pred, neg, dst, a), w1, w2, 0]
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per encoded instruction field"
+)]
 const fn enc_iadd3_cbuf_pred(
     pred: u8,
     neg: bool,
@@ -1841,25 +1845,25 @@ fn ampere_desc_ur_ldg_stg_guarded_origin_and_atomic_subword_stores_validate() {
         raw: [0u8; MAXWELL_HEADER_BYTES],
     };
     let prog = lower_ampere(&header, &code, &cfg).expect("lower").program;
-    let insts: Vec<&Inst> = prog
+    let lowered: Vec<&Inst> = prog
         .blocks
         .iter()
         .flat_map(|b| b.insts.iter().map(|n| &n.inst))
         .collect();
     assert!(
-        !insts
+        !lowered
             .iter()
             .any(|i| matches!(i, Inst::StoreGlobalU32 { .. })),
         "STG.U16 must use atomic And+Or, not non-atomic StoreGlobalU32"
     );
     assert!(
-        insts.iter().any(|i| matches!(
+        lowered.iter().any(|i| matches!(
             i,
             Inst::AtomicGlobalU32 {
                 op: AtomicOp::And,
                 ..
             }
-        )) && insts.iter().any(|i| matches!(
+        )) && lowered.iter().any(|i| matches!(
             i,
             Inst::AtomicGlobalU32 {
                 op: AtomicOp::Or,
@@ -1869,13 +1873,13 @@ fn ampere_desc_ur_ldg_stg_guarded_origin_and_atomic_subword_stores_validate() {
         "STG.U16 must emit AtomicGlobalU32 And+Or"
     );
     assert!(
-        insts.iter().any(|i| matches!(
+        lowered.iter().any(|i| matches!(
             i,
             Inst::AtomicSharedU32 {
                 op: AtomicOp::And,
                 ..
             }
-        )) && insts.iter().any(|i| matches!(
+        )) && lowered.iter().any(|i| matches!(
             i,
             Inst::AtomicSharedU32 {
                 op: AtomicOp::Or,
@@ -1975,7 +1979,7 @@ fn ampere_tex_vector_extra_regs_and_tld_aoffi_validate_with_spirv_val() {
     let tex_drop_hi = enc_tex_bindless_ur(0, 255, 10, 11, 2, 1, 0xF, 0);
     let tex_vec_lod_dref = {
         // Non-scalar (bit 60 = 0), 2D (dim=1), mask=1, dref (bit 78 = 1), explicit LOD (lod_mode=3)
-        let w1 = 12u32 | ((2u32 & 0x3F) << 8) | (1u32 << 29);
+        let w1 = 0x0Cu32 | ((2u32 & 0x3F) << 8) | (1u32 << 29);
         let w2 = 255u32 | (1u32 << 8) | (1u32 << 14) | (7u32 << 17) | (3u32 << 23) | (1u32 << 27);
         [pt_w0(0xF60, 14, 10), w1, w2, 0]
     };
@@ -1983,8 +1987,8 @@ fn ampere_tex_vector_extra_regs_and_tld_aoffi_validate_with_spirv_val() {
         // 0xB66 bound TLD 2D.LL.AOFFI: bank=0, off=0x20 (word 8), bit 60=1, dim=1,
         // dest=16, dest_b=22 (channels 0..1 -> R16..R17, channels 2..3 -> R22..R23),
         // mask=0xF, bit 76 (AOFFI)=1, lod_mode=3
-        let w1 = 20u32 | (8u32 << 8) | (1u32 << 28) | (1u32 << 29);
-        let w2 = 22u32 | (0xFu32 << 8) | (1u32 << 12) | (7u32 << 17) | (3u32 << 23);
+        let w1 = 0x14u32 | (8u32 << 8) | (1u32 << 28) | (1u32 << 29);
+        let w2 = 0x16u32 | (0xFu32 << 8) | (1u32 << 12) | (7u32 << 17) | (3u32 << 23);
         [pt_w0(0xB66, 16, 18), w1, w2, 0]
     };
     let insns: &[[u32; 4]] = &[
@@ -2018,13 +2022,13 @@ fn ampere_tex_vector_extra_regs_and_tld_aoffi_validate_with_spirv_val() {
     let prog = lower_ampere(&header, &code, &TranslateConfig::default())
         .expect("lower")
         .program;
-    let insts: Vec<&Inst> = prog
+    let lowered: Vec<&Inst> = prog
         .blocks
         .iter()
         .flat_map(|b| b.insts.iter().map(|n| &n.inst))
         .collect();
     assert!(
-        insts.iter().any(|i| matches!(
+        lowered.iter().any(|i| matches!(
             i,
             Inst::FetchTex {
                 offset: [Some(_), Some(_), None],
@@ -2034,7 +2038,7 @@ fn ampere_tex_vector_extra_regs_and_tld_aoffi_validate_with_spirv_val() {
         "TLD.AOFFI must populate 2D texel offset in FetchTex"
     );
     // Vector TEX with explicit LOD (1.0 in R12) + dref (0.5 in R13) must read distinct values.
-    let vec_dref_distinct = insts.iter().any(|i| {
+    let vec_dref_distinct = lowered.iter().any(|i| {
         matches!(
             i,
             Inst::SampleTex {
@@ -2050,7 +2054,7 @@ fn ampere_tex_vector_extra_regs_and_tld_aoffi_validate_with_spirv_val() {
     );
     // Output color target 0 channel 0 (from R2) must still come from the constant 1.0f sentinel,
     // proving `dest_b == RZ` discarded channels 2..3 without clobbering R2.
-    let rt0_r_val = insts.iter().find_map(|i| match i {
+    let rt0_r_val = lowered.iter().find_map(|i| match i {
         Inst::StoreAttr {
             attr: viberden_shader::ir::AttrId::ColorTarget(0, 0),
             value,

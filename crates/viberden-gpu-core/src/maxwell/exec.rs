@@ -294,15 +294,18 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     /// exact modified physical ranges `(phys_start, slice)` into `out_written_phys`.
     ///
     /// Returns `Ok(true)` only when every dirty write in `writes` was committed without advancing
-    /// [`Self::non_inline_write_epoch`] and was recorded in `out_written_phys`. Returns `Ok(false)`
-    /// when a fallback path ran (in which case [`Self::non_inline_write_epoch`] advanced).
+    /// Writes a batch of inline constant-buffer updates without advancing
+    /// [`Self::non_inline_write_epoch`], returning `Ok(Some(count))` when every changed run was
+    /// committed through the tracked inline path and written to `out_written_phys[..count]`.
+    /// Returns `Ok(None)` when a fallback path ran (in which case [`Self::non_inline_write_epoch`]
+    /// advanced).
     fn write_inline_cbuf_batch<'a>(
         &mut self,
         writes: &[(GpuVAddr, &'a [u8])],
-        _out_written_phys: &mut Vec<(u64, &'a [u8])>,
-    ) -> Result<bool, GpuExecError> {
+        _out_written_phys: &mut [(u64, &'a [u8])],
+    ) -> Result<Option<usize>, GpuExecError> {
         self.write_gpu_batch(writes)?;
-        Ok(false)
+        Ok(None)
     }
 
     /// Reads like [`Self::read_gpu`], but GPU pages that are not mapped read as zero instead of
@@ -950,10 +953,12 @@ fn flush_cbuf_batch_to_bus(
         }
     }
     let slice = writes.get(..n).unwrap_or(&[]);
-    let mut dirty_phys: Vec<(u64, &[u8])> = Vec::new();
-    let tracked = bus.write_inline_cbuf_batch(slice, &mut dirty_phys)?;
-    if tracked && !dirty_phys.is_empty() {
-        sink_3d.notify_inline_cbuf_writes(&dirty_phys);
+    let mut dirty_phys = [(0_u64, &[][..]); MAX_PENDING_CBUF_RUNS];
+    if let Some(written) = bus.write_inline_cbuf_batch(slice, &mut dirty_phys)?
+        && written > 0
+        && let Some(dirty_slice) = dirty_phys.get(..written)
+    {
+        sink_3d.notify_inline_cbuf_writes(dirty_slice);
     }
     Ok(())
 }

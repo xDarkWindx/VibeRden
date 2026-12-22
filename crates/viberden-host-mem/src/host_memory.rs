@@ -2882,9 +2882,9 @@ impl<T, L> HostMemory<T, L> {
             .exclusive_monitor
             .invalidate_physical_range_returning_cleared(paddr, len);
         let frame_id = state.current_frame_id;
-        let outcome = state.ledger.record_guest_ram_write(
-            paddr,
-            len,
+        let outcome = state.ledger.record_guest_ram_write_verified_non_producer(
+            PageIndex::new(start_page),
+            PageIndex::new(end_page),
             emulator_write_kind_for_writer(writer),
             frame_id,
         )?;
@@ -2911,7 +2911,9 @@ impl<T, L> HostMemory<T, L> {
                 &self.fastmem_protection_updates,
             );
         }
-        self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+        if !cleared_pages.is_empty() {
+            self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+        }
         self.bump_region_write_epochs(paddr, len);
         self.sync_armed_invalidation_epoch(&mut state.ledger);
         if bump_non_inline {
@@ -3095,7 +3097,7 @@ impl<T, L> HostMemory<T, L> {
 
         let write_kind = emulator_write_kind_for_writer(origin);
         let frame_id = state.current_frame_id;
-        for (dirty_pos, &(paddr, len, _, _, idx)) in dirty_slice.iter().enumerate() {
+        for (dirty_pos, &(paddr, len, start_page, end_page, idx)) in dirty_slice.iter().enumerate() {
             let Some(&(_, src)) = writes.get(idx) else {
                 return Ok(None);
             };
@@ -3103,9 +3105,12 @@ impl<T, L> HostMemory<T, L> {
             let cleared_pages = self
                 .exclusive_monitor
                 .invalidate_physical_range_returning_cleared(paddr, len);
-            let outcome = state
-                .ledger
-                .record_guest_ram_write(paddr, len, write_kind, frame_id)?;
+            let outcome = state.ledger.record_guest_ram_write_verified_non_producer(
+                PageIndex::new(start_page),
+                PageIndex::new(end_page),
+                write_kind,
+                frame_id,
+            )?;
             let CpuWriteOutcome::Applied {
                 latest_content_epoch,
                 protection_batch,

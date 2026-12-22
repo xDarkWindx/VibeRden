@@ -2838,13 +2838,16 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
     fn write_inline_cbuf_batch<'a>(
         &mut self,
         writes: &[(GpuVAddr, &'a [u8])],
-        out_written_phys: &mut Vec<(u64, &'a [u8])>,
-    ) -> Result<bool, GpuExecError> {
+        out_written_phys: &mut [(u64, &'a [u8])],
+    ) -> Result<Option<usize>, GpuExecError> {
         const MAX_BATCH: usize = 64;
         if writes.is_empty() {
-            return Ok(true);
+            return Ok(Some(0));
         }
-        if self.guards.len() == 1 && writes.len() <= MAX_BATCH {
+        if self.guards.len() == 1
+            && writes.len() <= MAX_BATCH
+            && writes.len() <= out_written_phys.len()
+        {
             let shim_va = self.as_space.syncpoint_shim_va();
             let mut phys_writes = [(GuestPAddr::new(0), &[][..]); MAX_BATCH];
             let mut phys_ranges = [(0_u64, 0_u64); MAX_BATCH];
@@ -2899,7 +2902,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             }
             if fast_ok {
                 if n == 0 {
-                    return Ok(true);
+                    return Ok(Some(0));
                 }
                 if let (Some(host_inval), Some(pr_slice), Some(pw_slice)) = (
                     common_host_inval,
@@ -2923,20 +2926,23 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                                 || primary.host().translator().invalidation_epoch() == host_inval,
                             )
                         {
-                            out_written_phys.reserve(dirty_count);
+                            let mut out_n = 0_usize;
                             for &idx in dirty_indices.get(..dirty_count).unwrap_or(&[]) {
-                                if let Some(&(pa, slice)) = pw_slice.get(idx) {
-                                    out_written_phys.push((pa.get(), slice));
+                                if let Some(&(pa, slice)) = pw_slice.get(idx)
+                                    && let Some(slot) = out_written_phys.get_mut(out_n)
+                                {
+                                    *slot = (pa.get(), slice);
+                                    out_n = out_n.saturating_add(1);
                                 }
                             }
-                            return Ok(true);
+                            return Ok(Some(out_n));
                         }
                     }
                 }
             }
         }
         self.write_gpu_batch(writes)?;
-        Ok(false)
+        Ok(None)
     }
 
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
@@ -3645,8 +3651,8 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
     fn write_inline_cbuf_batch<'a>(
         &mut self,
         writes: &[(GpuVAddr, &'a [u8])],
-        out_written_phys: &mut Vec<(u64, &'a [u8])>,
-    ) -> Result<bool, GpuExecError> {
+        out_written_phys: &mut [(u64, &'a [u8])],
+    ) -> Result<Option<usize>, GpuExecError> {
         let tracked = self
             .inner
             .write_inline_cbuf_batch(writes, out_written_phys)?;

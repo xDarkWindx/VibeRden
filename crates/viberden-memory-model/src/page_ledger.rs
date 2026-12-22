@@ -3086,6 +3086,22 @@ impl PageLedger {
     /// Refuses non-landing writes onto `Producer`/`Landing` pages (`BlockedByProducer`) without
     /// modifying any page, bumps `ContentEpoch`, reports per-domain watch hits, and updates
     /// `Armed -> Quiet` (or `Volatile` in [`PageRewatchConfig::Learned`] mode).
+    /// Records a guest RAM write on `[start_page, end_page)` after the caller has already verified
+    /// under the same coherence gate that the range is in-bounds and contains no `Producer` or
+    /// `Landing` pages (e.g. via [`Self::first_producer_or_landing_in_range`]).
+    ///
+    /// Avoids repeating range validation and producer scanning on hot GPU inline write batches.
+    pub fn record_guest_ram_write_verified_non_producer(
+        &mut self,
+        start_page: PageIndex,
+        end_page: PageIndex,
+        kind: EmulatorWriteKind,
+        frame_id: Option<FrameId>,
+    ) -> Result<CpuWriteOutcome, PageLedgerError> {
+        let next_epoch = self.content_epoch_clock.advance()?;
+        Ok(self.apply_guest_ram_write_pages(start_page, end_page, kind, frame_id, next_epoch))
+    }
+
     pub fn record_guest_ram_write(
         &mut self,
         paddr: GuestPAddr,
@@ -3109,6 +3125,17 @@ impl PageLedger {
             });
         }
         let next_epoch = self.content_epoch_clock.advance()?;
+        Ok(self.apply_guest_ram_write_pages(start_page, end_page, kind, frame_id, next_epoch))
+    }
+
+    fn apply_guest_ram_write_pages(
+        &mut self,
+        start_page: PageIndex,
+        end_page: PageIndex,
+        kind: EmulatorWriteKind,
+        frame_id: Option<FrameId>,
+        next_epoch: ContentEpoch,
+    ) -> CpuWriteOutcome {
 
         let mut affected_buffers = false;
         let mut affected_images = false;
@@ -3160,12 +3187,12 @@ impl PageLedger {
         } else {
             self.noop_protection_batch_for_range(start_page, end_page)
         };
-        Ok(CpuWriteOutcome::Applied {
+        CpuWriteOutcome::Applied {
             affected_buffers,
             affected_images,
             latest_content_epoch: next_epoch,
             protection_batch,
-        })
+        }
     }
 
     /// Records a CPU write overlay on a range that may contain active `Producer` pages

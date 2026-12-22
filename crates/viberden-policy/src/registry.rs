@@ -7,9 +7,10 @@
 //! - Automatic changes move strictly toward `Exact` (`SafeDowngrade`), never toward relaxed modes.
 //! - [`read_env_policy`] is the sole authorized production reader of `VIBERDEN_POLICY`.
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 
-use crate::experiments::RETIRED_KEY_NAMES;
+use crate::experiments::{ACTIVE_EXPERIMENTS, RETIRED_KEY_NAMES};
 use crate::spec::{
     ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,
     PolicySpec, ProblemSeverity,
@@ -1299,6 +1300,8 @@ pub const fn decide_requirement_action(
 pub struct PolicySet {
     selections: PolicyMap<PolicySelection>,
     safe_downgrades: u64,
+    enabled_experiments: BTreeSet<&'static str>,
+    experiment_downgrades: Vec<(&'static str, String)>,
 }
 
 impl Default for PolicySet {
@@ -1326,6 +1329,8 @@ impl PolicySet {
         Self {
             selections,
             safe_downgrades: 0,
+            enabled_experiments: BTreeSet::new(),
+            experiment_downgrades: Vec::new(),
         }
     }
 
@@ -1637,6 +1642,29 @@ impl PolicySet {
         )
     }
 
+    /// Returns `true` when the active experimental key `name` is explicitly enabled (`on`).
+    #[must_use]
+    pub fn experiment_enabled(&self, name: &str) -> bool {
+        self.enabled_experiments.contains(name)
+    }
+
+    /// Disables an active experimental key toward exact behavior and records a safe-downgrade
+    /// entry logged in `[Policy] effective:`. Idempotent when `name` is already disabled.
+    pub fn disable_experiment(&mut self, name: &str, reason: &str) {
+        if let Some(spec) = ACTIVE_EXPERIMENTS.iter().find(|spec| spec.name == name)
+            && self.enabled_experiments.remove(spec.name)
+        {
+            let clean_reason = if reason.trim().is_empty() {
+                "unspecified safe downgrade"
+            } else {
+                reason.trim()
+            };
+            self.safe_downgrades = self.safe_downgrades.saturating_add(1);
+            self.experiment_downgrades
+                .push((spec.name, String::from(clean_reason)));
+        }
+    }
+
     /// Deterministic 64-bit FNV-1a digest over all active policies with `affects_shader_cache == true`.
     ///
     /// Changing any shader-affecting policy produces a different digest; changing unrelated
@@ -1701,6 +1729,9 @@ impl PolicySet {
                 sel.origin.as_str()
             );
         }
+        for &exp_name in &self.enabled_experiments {
+            let _ = write!(out, " exp:{exp_name}=on(env)");
+        }
         let _ = write!(
             out,
             " guest_arch={guest_arch} safe_downgrades={} benchmark_compatible={} shader_policy_bits=0x{:016x}",
@@ -1728,6 +1759,12 @@ impl PolicySet {
                 );
             }
         }
+        for (exp_name, reason) in &self.experiment_downgrades {
+            let _ = write!(
+                out,
+                "\n[Policy] safe_downgrade: exp:{exp_name}=off: {reason}"
+            );
+        }
 
         out
     }
@@ -1747,6 +1784,12 @@ impl PolicySet {
                 out.push_str(", ");
             }
             let _ = write!(out, "{}={active}", spec.name);
+        }
+        for &exp_name in &self.enabled_experiments {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "exp:{exp_name}=on");
         }
         out
     }
@@ -1829,6 +1872,7 @@ impl PolicySet {
         problems: &mut Vec<PolicyProblem>,
     ) {
         let mut seen = PolicyMap::from_fn(|_| SeenEntry::Unseen);
+        let mut seen_experiments: BTreeSet<&'static str> = BTreeSet::new();
         for segment in raw.split(',') {
             let item = segment.trim();
             if item.is_empty() {
@@ -1861,6 +1905,38 @@ impl PolicySet {
                 continue;
             }
             let Some(id) = PolicyId::from_name(key) else {
+                if let Some(exp) = ACTIVE_EXPERIMENTS.iter().find(|spec| spec.name == key) {
+                    if !seen_experiments.insert(exp.name) {
+                        problems.push(PolicyProblem {
+                            severity: ProblemSeverity::Error,
+                            policy: String::from(exp.name),
+                            message: String::from("duplicate experimental key in VIBERDEN_POLICY"),
+                        });
+                        continue;
+                    }
+                    match mode_name {
+                        "on" => {
+                            if !matches!(scope, EnvScope::ProcessBoot) {
+                                let _ = self.enabled_experiments.insert(exp.name);
+                            }
+                        }
+                        "off" => {
+                            if !matches!(scope, EnvScope::ProcessBoot) {
+                                let _ = self.enabled_experiments.remove(exp.name);
+                            }
+                        }
+                        _ => {
+                            problems.push(PolicyProblem {
+                                severity: ProblemSeverity::Error,
+                                policy: String::from(exp.name),
+                                message: format!(
+                                    "unknown mode `{mode_name}` for experimental key (expected `on` or `off`)"
+                                ),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 problems.push(PolicyProblem {
                     severity: ProblemSeverity::Error,
                     policy: String::from(key),
@@ -3211,6 +3287,42 @@ mod tests {
         assert!(
             desc.contains("never drops draws or dispatches"),
             "graphics mode must declare the §8.6.1 no-drop contract: {desc}"
+        );
+    }
+
+    #[test]
+    fn gpu_front_back_experimental_key_parses_logs_and_downgrades() {
+        let on = PolicySet::resolve(&[], Some("gpu_threading=split,gpu_front_back=on"));
+        assert!(on.problems.is_empty(), "{:?}", on.problems);
+        assert!(on.effective.experiment_enabled("gpu_front_back"));
+        let log = on.effective.format_effective_log();
+        assert!(log.contains("exp:gpu_front_back=on(env)"), "log={log}");
+        assert!(
+            on.effective
+                .format_non_default_summary()
+                .contains("exp:gpu_front_back=on")
+        );
+
+        let off = PolicySet::resolve(&[], Some("gpu_front_back=off"));
+        assert!(off.problems.is_empty());
+        assert!(!off.effective.experiment_enabled("gpu_front_back"));
+        assert!(!off.effective.format_effective_log().contains("gpu_front_back"));
+
+        let bad = PolicySet::resolve(&[], Some("gpu_front_back=maybe"));
+        assert!(!bad.problems.is_empty());
+
+        let dup = PolicySet::resolve(&[], Some("gpu_front_back=on,gpu_front_back=off"));
+        assert!(!dup.problems.is_empty());
+
+        let mut downgraded = on.effective;
+        downgraded.disable_experiment("gpu_front_back", "record_trace requires exact");
+        assert!(!downgraded.experiment_enabled("gpu_front_back"));
+        let dg_log = downgraded.format_effective_log();
+        assert!(
+            dg_log.contains(
+                "[Policy] safe_downgrade: exp:gpu_front_back=off: record_trace requires exact"
+            ),
+            "dg_log={dg_log}"
         );
     }
 }

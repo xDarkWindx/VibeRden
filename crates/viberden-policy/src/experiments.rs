@@ -148,9 +148,20 @@ pub struct ExperimentalKeySpec {
     pub reason: &'static str,
 }
 
+/// Experimental key enabling the 3-stage `GPUFront || GPUBack || VulkanWorker` pipeline (`P16`).
+pub const EXP_GPU_FRONT_BACK: &str = "gpu_front_back";
+
 /// Active temporary experiments on this branch. Must stay empty on `dev`/`main` except for
 /// explicitly dated, short-lived experiments.
-pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[];
+pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[ExperimentalKeySpec {
+    name: EXP_GPU_FRONT_BACK,
+    owner_branch: "marco-p16",
+    expires_on: match CalendarDate::new(2027, 2, 1) {
+        Some(date) => date,
+        None => unreachable!(),
+    },
+    reason: "validate 3-stage GPUFront || GPUBack || VulkanWorker pipeline before promoting gpu_threading=split",
+}];
 
 /// Retired experimental or policy key names that must never be reused (`docs/architecture.md` §10.1).
 pub const RETIRED_KEY_NAMES: &[&str] = &[];

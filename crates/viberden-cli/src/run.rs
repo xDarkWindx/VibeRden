@@ -12165,7 +12165,7 @@ pub(crate) fn resolve_run_config(
             combined_overrides.push(format!("present_filter={cli_filter}"));
         }
     }
-    let policies = if combined_overrides.is_empty() {
+    let mut policies = if combined_overrides.is_empty() {
         base_res.effective
     } else {
         let joined = combined_overrides.join(",");
@@ -12175,6 +12175,18 @@ pub(crate) fn resolve_run_config(
         }
         cli_res.effective
     };
+    if args.log.record_trace.is_some() {
+        // Live `.vrtrace` recording logs memory reads/writes in arrival order; asynchronous GPU
+        // stages could read guest bytes ahead of execution (`docs/architecture.md §5.2`).
+        let _ = policies.downgrade_to_exact(
+            PolicyId::GpuThreading,
+            "record_trace requires synchronous exact GPU execution",
+        );
+        policies.disable_experiment(
+            viberden_policy::EXP_GPU_FRONT_BACK,
+            "record_trace requires synchronous exact GPU execution",
+        );
+    }
 
     for &id in PolicyId::ALL {
         let selected = policies.mode_name(id);
@@ -33667,5 +33679,45 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("non-GPU thread must wake once drain_pending finishes");
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn record_trace_forces_exact_gpu_threading_and_disables_gpu_front_back() {
+        let run_args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("dummy.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: None,
+            max_frames: None,
+            platform: Some(Platform::Switch1),
+            platform_explicit: false,
+            no_config: false,
+            json: false,
+            log: crate::args::RunLogArgs {
+                record_trace: Some(crate::args::RecordArgs {
+                    out_trace: PathBuf::from("dummy.vrtrace"),
+                    from_frame: NonZeroU64::new(1).unwrap(),
+                }),
+                ..crate::args::RunLogArgs::default()
+            },
+        };
+        let resolved = super::resolve_run_config(
+            &run_args,
+            Ok(Some(String::from("gpu_threading=split,gpu_front_back=on"))),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved
+                .policies
+                .mode_name(viberden_policy::PolicyId::GpuThreading),
+            "exact"
+        );
+        assert!(!resolved.policies.experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK));
+        let log = resolved.policies.format_effective_log();
+        assert!(
+            log.contains("record_trace requires synchronous exact GPU execution"),
+            "log={log}"
+        );
     }
 }

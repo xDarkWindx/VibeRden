@@ -18,24 +18,27 @@ use super::vertex::{
     slice_indexed_draw_buffer, validate_indexed_vertex_bounds,
     validate_indexed_vertex_bounds_with_restart, validate_vertex_bounds,
 };
+use super::viewport::{
+    Maxwell3dScissor, Maxwell3dViewport, effective_vk_viewport_for_depth_clamp,
+    needs_scaled_readback,
+};
 use super::{
     AsyncPipelineCompileMode, DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG,
     DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind, FusedDrawRequest, MAX_PIPELINE_CACHE_BYTES,
-    MAX_RESIDENT_SAMPLERS, Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dScissor,
-    Maxwell3dSessionConfig, Maxwell3dViewport, Maxwell3dVkSession, PipelineCompileRequest,
-    SsboBindingSpec, StorageImageBindingSpec, blend_reads_dst_alpha, compute_pipeline_key,
-    effective_vk_viewport_for_depth_clamp, fnv1a_128_fast, host_readback_buffer_barrier,
+    MAX_RESIDENT_SAMPLERS, Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dSessionConfig,
+    Maxwell3dVkSession, PipelineCompileRequest, SsboBindingSpec, StorageImageBindingSpec,
+    blend_reads_dst_alpha, compute_pipeline_key, fnv1a_128_fast, host_readback_buffer_barrier,
     is_astc_2d_tic_format, is_bc_vk_format, load_pipeline_cache_from_disk_with_limit,
-    make_readback_host_barrier, merge_cbuf_bindings, needs_scaled_readback,
-    record_depth_fallback_if_emulated, reject_reparse_or_symlink_entry,
-    resolve_pipeline_depth_contract, save_pipeline_cache_to_disk_with_limit,
-    select_last_geo_output_attrs, target_reconfigure_flags, tic_format_aspect,
-    validate_and_index_cbufs, validate_cbuf_upload_range, validate_depth_bias_params,
-    validate_depth_bounds, validate_fixed_point_size, validate_fs_clip_distance_inputs,
-    validate_programmable_point_size, validate_rasterizer_extras, validate_rt_blend_support,
-    validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps, validate_ssbo_feature_gates,
-    validate_storage_image_feature_gates, validate_texture_view_geometry,
-    validate_vs_inputs_against_layout, verify_color_target_format_supported,
+    make_readback_host_barrier, merge_cbuf_bindings, record_depth_fallback_if_emulated,
+    reject_reparse_or_symlink_entry, resolve_pipeline_depth_contract,
+    save_pipeline_cache_to_disk_with_limit, select_last_geo_output_attrs, target_reconfigure_flags,
+    tic_format_aspect, validate_and_index_cbufs, validate_cbuf_upload_range,
+    validate_depth_bias_params, validate_depth_bounds, validate_fixed_point_size,
+    validate_fs_clip_distance_inputs, validate_programmable_point_size, validate_rasterizer_extras,
+    validate_rt_blend_support, validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps,
+    validate_ssbo_feature_gates, validate_storage_image_feature_gates,
+    validate_texture_view_geometry, validate_vs_inputs_against_layout,
+    verify_color_target_format_supported,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
@@ -10281,7 +10284,7 @@ fn w26e_d1_fs_clip_distance_disabled_plane_fails_closed() {
 
 #[test]
 fn w27a_resolution_scale_helpers_and_limit_guards() {
-    use super::{
+    use super::viewport::{
         scale_scissor_for_resolution, scale_session_extent, scale_viewport_for_resolution,
     };
     use viberden_session::ResolutionScale;
@@ -10521,10 +10524,8 @@ fn rtx_w27a_resolution_scale_2x_and_half_x() {
 
 #[test]
 fn w27a_b2_b5_b6_readback_format_native_scissor_and_clear_rect_guards() {
-    use super::{
-        resolve_draw_viewport_and_scissor, resolve_scaled_clear_rect,
-        validate_readback_rgba_vk_format, validate_scaled_readback_blit_features,
-    };
+    use super::viewport::{resolve_draw_viewport_and_scissor, resolve_scaled_clear_rect};
+    use super::{validate_readback_rgba_vk_format, validate_scaled_readback_blit_features};
     use viberden_session::ResolutionScale;
 
     // [B2] readback_rgba format & linear blit feature validators.

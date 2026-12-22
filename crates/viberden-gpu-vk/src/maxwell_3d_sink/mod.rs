@@ -247,6 +247,8 @@ pub struct VkMaxwell3dSink {
     d24_emulated_via_d32_count: Arc<AtomicU64>,
     d24_emulated_via_d32: Arc<AtomicBool>,
     d24_unorm_s8_supported: Arc<AtomicBool>,
+    format_storage_support: Arc<Mutex<FxHashMap<ash::vk::Format, bool>>>,
+    local_format_storage_cache: FxHashMap<ash::vk::Format, bool>,
     dual_src_blend_supported: Arc<AtomicBool>,
     demote_supported: Arc<AtomicBool>,
     storage_image_extended_formats_supported: Arc<AtomicBool>,
@@ -499,6 +501,8 @@ impl VkMaxwell3dSink {
             d24_emulated_via_d32_count: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32: Arc::new(AtomicBool::new(false)),
             d24_unorm_s8_supported: Arc::new(AtomicBool::new(false)),
+            format_storage_support: Arc::new(Mutex::new(FxHashMap::default())),
+            local_format_storage_cache: FxHashMap::default(),
             dual_src_blend_supported: Arc::new(AtomicBool::new(false)),
             demote_supported: Arc::new(AtomicBool::new(false)),
             storage_image_extended_formats_supported: Arc::new(AtomicBool::new(true)),
@@ -676,6 +680,28 @@ impl VkMaxwell3dSink {
 
     pub(super) fn alloc_image_id(&self) -> u64 {
         self.shared_next_image_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Returns whether `vk_format`'s linear storage-image alias supports `STORAGE_IMAGE` on the
+    /// live Vulkan device (`None` if the format wasn't pre-queried at session open).
+    pub(super) fn lookup_color_supports_storage(
+        &mut self,
+        vk_format: ash::vk::Format,
+    ) -> Option<bool> {
+        let alias = crate::kepler_compute_sink::storage_image_linear_vk_format(vk_format);
+        if let Some(&v) = self.local_format_storage_cache.get(&alias) {
+            return Some(v);
+        }
+        let shared = self
+            .format_storage_support
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !shared.is_empty() {
+            for (&fmt, &sup) in shared.iter() {
+                self.local_format_storage_cache.insert(fmt, sup);
+            }
+        }
+        self.local_format_storage_cache.get(&alias).copied()
     }
 
     pub(super) fn next_pre_mark_seq(&mut self) -> u64 {
@@ -1290,6 +1316,7 @@ impl VkMaxwell3dSink {
             let worker_d24_emulated_count = Arc::clone(&self.d24_emulated_via_d32_count);
             let worker_d24_emulated = Arc::clone(&self.d24_emulated_via_d32);
             let worker_d24_unorm_s8_supported = Arc::clone(&self.d24_unorm_s8_supported);
+            let worker_format_storage_support = Arc::clone(&self.format_storage_support);
             let worker_dual_src_blend = Arc::clone(&self.dual_src_blend_supported);
             let worker_demote = Arc::clone(&self.demote_supported);
             let worker_si_ext_fmts = Arc::clone(&self.storage_image_extended_formats_supported);
@@ -1339,6 +1366,7 @@ impl VkMaxwell3dSink {
                         d24_emulated_via_d32_count: worker_d24_emulated_count,
                         d24_emulated_via_d32: worker_d24_emulated,
                         d24_unorm_s8_supported: worker_d24_unorm_s8_supported,
+                        format_storage_support: worker_format_storage_support,
                         dual_src_blend_supported: worker_dual_src_blend,
                         demote_supported: worker_demote,
                         storage_image_extended_formats_supported: worker_si_ext_fmts,

@@ -15,12 +15,14 @@ use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::VkMaxwell3dSink;
 use super::residency::build_fermi2d_resident_key;
-use super::worker::{ActiveSessionKey, WorkerMsg, WorkerResidentBlit2dReq};
+use super::worker::{
+    ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg, WorkerResidentBlit2dReq,
+};
 use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, read_fermi2d_surface_layer,
     read_fermi2d_surface_layer_with_gob_swap, write_fermi2d_surface_layer,
 };
-use crate::maxwell_3d::Vk3dPerfAtomics;
+use crate::maxwell_3d::{ResidentSurfaceSnapshot, Vk3dPerfAtomics};
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{
     ResidentSurfaceKey, ResidentSurfacePackingMeta, normalize_phys_ranges, ranges_overlap,
@@ -195,9 +197,6 @@ impl VkMaxwell3dSink {
         ];
         let superseded_image_ids =
             self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
-        if !superseded_image_ids.is_empty() {
-            self.cached_mirror_epoch = 0;
-        }
 
         let src_snap = snapshots.iter().find(|s| s.key == src_key);
         let src_hit = src_snap.is_some_and(|s| {
@@ -357,7 +356,7 @@ impl VkMaxwell3dSink {
                 bpp_bytes: dst_bpp,
             }
         };
-        let req = Box::new(WorkerResidentBlit2dReq {
+        let mut req = Box::new(WorkerResidentBlit2dReq {
             target,
             src_key,
             src_vk_format,
@@ -375,11 +374,21 @@ impl VkMaxwell3dSink {
             dst_offsets,
             filter,
             force_flush: is_verify,
+            pre_assigned_src_image_id: None,
+            pre_assigned_dst_image_id: None,
         });
         let dst_already_dirty = dst_snap.is_some_and(|s| s.dirty_on_gpu);
-        if !is_verify && dst_already_dirty {
+        let src_already_present = src_snap.is_some();
+        if !is_verify
+            && dst_already_dirty
+            && src_already_present
+            && superseded_image_ids.is_empty()
+        {
             self.check_async_error()?;
-            self.send_async_worker_msg(WorkerMsg::ResidentBlit2dAsync { req })?;
+            self.send_async_worker_msg(WorkerMsg::ResidentBlit2dAsync {
+                req,
+                optimistic_sync: None,
+            })?;
             self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             if let Some(ref mut heap) = self.cached_bindless_heap {
@@ -387,6 +396,193 @@ impl VkMaxwell3dSink {
             }
             Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
             return Ok(true);
+        }
+        let self_overlap = ranges_overlap(&src_phys, &dst_phys);
+        if !is_verify
+            && !self_overlap
+            && self.device_caps_synced
+            && self.worker.is_some()
+            && self.cached_mirror_epoch != 0
+            && Arc::ptr_eq(&snapshots, &self.cached_snapshots)
+            && snapshots.len()
+                < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
+        {
+            self.check_async_error()?;
+            let mut removed_ids = superseded_image_ids.clone();
+            let mut added_snaps: Vec<ResidentSurfaceSnapshot> = Vec::with_capacity(2);
+            let mut pre_mark_ranges: Vec<(u64, u64)> = Vec::new();
+            let mut added_unknown_storage = false;
+
+            let src_existing = self
+                .cached_snap_by_key
+                .get(&req.src_key)
+                .and_then(|&idx| snapshots.get(idx));
+            let src_img_id = if let Some(s) = src_existing {
+                if req.initial_src.is_some()
+                    || req.src_region_write_epoch.is_some()
+                    || !req.src_page_stamps.is_empty()
+                {
+                    let mut next = s.clone();
+                    if req.initial_src.is_some() {
+                        next.region_write_epoch = None;
+                        next.page_stamps = Arc::from([]);
+                    }
+                    if req.src_region_write_epoch.is_some() || !req.src_page_stamps.is_empty() {
+                        next.region_write_epoch = req.src_region_write_epoch;
+                        next.page_stamps = Arc::clone(&req.src_page_stamps);
+                    }
+                    added_snaps.push(next);
+                }
+                s.image_id
+            } else {
+                for s in snapshots.iter() {
+                    if !s.dirty_on_gpu
+                        && s.key != req.src_key
+                        && ranges_overlap(&s.key.phys_ranges, &req.src_key.phys_ranges)
+                        && !removed_ids.contains(&s.image_id)
+                    {
+                        removed_ids.push(s.image_id);
+                    }
+                }
+                let new_id = self.alloc_image_id();
+                req.pre_assigned_src_image_id = Some(new_id);
+                let supports_storage = if src_is_depth_copy {
+                    false
+                } else if let Some(sup) = self.lookup_color_supports_storage(req.src_vk_format) {
+                    sup
+                } else {
+                    added_unknown_storage = true;
+                    false
+                };
+                let footprint_bytes = usize::try_from(
+                    u64::from(req.src_key.width)
+                        .saturating_mul(u64::from(req.src_key.height))
+                        .saturating_mul(u64::from(req.src_key.bpp_bytes)),
+                )
+                .unwrap_or(usize::MAX);
+                added_snaps.push(ResidentSurfaceSnapshot {
+                    handle: None,
+                    key: req.src_key.clone(),
+                    image_id: new_id,
+                    base_format: req.src_vk_format,
+                    supports_storage,
+                    dirty_on_gpu: false,
+                    region_write_epoch: req.src_region_write_epoch,
+                    page_stamps: Arc::clone(&req.src_page_stamps),
+                    footprint_bytes,
+                    last_used_seq: 0,
+                });
+                new_id
+            };
+
+            let dst_existing = self
+                .cached_snap_by_key
+                .get(&req.dst_key)
+                .and_then(|&idx| snapshots.get(idx));
+            let (dst_img_id, mut dst_snap_next) = if let Some(s) = dst_existing {
+                let mut next = s.clone();
+                if req.initial_dst.is_some() {
+                    next.region_write_epoch = None;
+                    next.page_stamps = Arc::from([]);
+                }
+                if req.dst_region_write_epoch.is_some() || !req.dst_page_stamps.is_empty() {
+                    next.region_write_epoch = req.dst_region_write_epoch;
+                    next.page_stamps = Arc::clone(&req.dst_page_stamps);
+                }
+                (s.image_id, next)
+            } else {
+                for s in snapshots.iter() {
+                    if !s.dirty_on_gpu
+                        && s.key != req.dst_key
+                        && ranges_overlap(&s.key.phys_ranges, &req.dst_key.phys_ranges)
+                        && !removed_ids.contains(&s.image_id)
+                    {
+                        removed_ids.push(s.image_id);
+                    }
+                }
+                let new_id = self.alloc_image_id();
+                req.pre_assigned_dst_image_id = Some(new_id);
+                let supports_storage = if dst_is_depth_copy {
+                    false
+                } else if let Some(sup) = self.lookup_color_supports_storage(req.dst_vk_format) {
+                    sup
+                } else {
+                    added_unknown_storage = true;
+                    false
+                };
+                let footprint_bytes = usize::try_from(
+                    u64::from(req.dst_key.width)
+                        .saturating_mul(u64::from(req.dst_key.height))
+                        .saturating_mul(u64::from(req.dst_key.bpp_bytes)),
+                )
+                .unwrap_or(usize::MAX);
+                (
+                    new_id,
+                    ResidentSurfaceSnapshot {
+                        handle: None,
+                        key: req.dst_key.clone(),
+                        image_id: new_id,
+                        base_format: req.dst_vk_format,
+                        supports_storage,
+                        dirty_on_gpu: false,
+                        region_write_epoch: req.dst_region_write_epoch,
+                        page_stamps: Arc::clone(&req.dst_page_stamps),
+                        footprint_bytes,
+                        last_used_seq: 0,
+                    },
+                )
+            };
+            let dst_newly_dirty = !dst_snap_next.dirty_on_gpu;
+            if dst_newly_dirty {
+                pre_mark_ranges.extend_from_slice(&dst_phys);
+            }
+            dst_snap_next.dirty_on_gpu = true;
+            added_snaps.push(dst_snap_next);
+
+            let pre_seq = self.next_pre_mark_seq();
+            if !pre_mark_ranges.is_empty() {
+                self.dirty_surfaces
+                    .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
+            }
+            if dst_newly_dirty {
+                let work_seq = self.next_work_seq();
+                if let Err(err) =
+                    bus.mark_gpu_image_producer_ranges(dst_img_id, &dst_phys, work_seq)
+                {
+                    self.dirty_surfaces.retire_pre_marks(pre_seq);
+                    self.cached_mirror_epoch = 0;
+                    return Err(err);
+                }
+            }
+            for old_id in &superseded_image_ids {
+                if *old_id != dst_img_id && *old_id != src_img_id {
+                    let _ = bus.discard_gpu_image_producer(*old_id);
+                }
+            }
+            let (expected_surface_count, expected_dirty_count) = self
+                .apply_optimistic_surface_updates(added_snaps, &removed_ids, added_unknown_storage);
+            if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentBlit2dAsync {
+                req,
+                optimistic_sync: Some(OptimisticSurfaceSync {
+                    pre_mark_seq: pre_seq,
+                    expected_surface_count,
+                    expected_dirty_count,
+                }),
+            }) {
+                self.dirty_surfaces.retire_pre_marks(pre_seq);
+                self.cached_mirror_epoch = 0;
+                return Err(err);
+            }
+            self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
+            self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+            if let Some(ref mut heap) = self.cached_bindless_heap {
+                heap.mark_crop_dirty_for_ranges(&dst_phys);
+            }
+            Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
+            return Ok(true);
+        }
+        if !superseded_image_ids.is_empty() {
+            self.cached_mirror_epoch = 0;
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self

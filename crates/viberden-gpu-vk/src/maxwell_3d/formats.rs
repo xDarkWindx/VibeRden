@@ -88,6 +88,57 @@ pub const fn map_rt_format_to_vk(format: MaxwellRtFormat) -> vk::Format {
     }
 }
 
+/// Standard color render-target / `Fermi2D` Vulkan formats pre-queried for `STORAGE_IMAGE` feature
+/// support once when the Vulkan session opens, so optimistic async clear/blit snapshots record
+/// exact `supports_storage` without forcing a `QueryResidentSurfaces` roundtrip before compute.
+pub(crate) const STANDARD_COLOR_RT_VK_FORMATS: &[vk::Format] = &[
+    vk::Format::R32G32B32A32_SFLOAT,
+    vk::Format::R32G32B32A32_SINT,
+    vk::Format::R32G32B32A32_UINT,
+    vk::Format::R16G16B16A16_UNORM,
+    vk::Format::R16G16B16A16_SNORM,
+    vk::Format::R16G16B16A16_SINT,
+    vk::Format::R16G16B16A16_UINT,
+    vk::Format::R16G16B16A16_SFLOAT,
+    vk::Format::R32G32_SFLOAT,
+    vk::Format::R32G32_SINT,
+    vk::Format::R32G32_UINT,
+    vk::Format::B8G8R8A8_UNORM,
+    vk::Format::B8G8R8A8_SRGB,
+    vk::Format::R8G8B8A8_UNORM,
+    vk::Format::R8G8B8A8_SRGB,
+    vk::Format::R8G8B8A8_SNORM,
+    vk::Format::R8G8B8A8_SINT,
+    vk::Format::R8G8B8A8_UINT,
+    vk::Format::A2B10G10R10_UNORM_PACK32,
+    vk::Format::A2B10G10R10_UINT_PACK32,
+    vk::Format::A2R10G10B10_UNORM_PACK32,
+    vk::Format::B10G11R11_UFLOAT_PACK32,
+    vk::Format::R16G16_UNORM,
+    vk::Format::R16G16_SNORM,
+    vk::Format::R16G16_SINT,
+    vk::Format::R16G16_UINT,
+    vk::Format::R16G16_SFLOAT,
+    vk::Format::R32_SINT,
+    vk::Format::R32_UINT,
+    vk::Format::R32_SFLOAT,
+    vk::Format::R5G6B5_UNORM_PACK16,
+    vk::Format::A1R5G5B5_UNORM_PACK16,
+    vk::Format::R8G8_UNORM,
+    vk::Format::R8G8_SNORM,
+    vk::Format::R8G8_SINT,
+    vk::Format::R8G8_UINT,
+    vk::Format::R16_UNORM,
+    vk::Format::R16_SNORM,
+    vk::Format::R16_SINT,
+    vk::Format::R16_UINT,
+    vk::Format::R16_SFLOAT,
+    vk::Format::R8_UNORM,
+    vk::Format::R8_SNORM,
+    vk::Format::R8_SINT,
+    vk::Format::R8_UINT,
+];
+
 /// Explicit reason why a guest Maxwell format from `viberden-hw-spec` has no host Vulkan mapping yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnsupportedHostFormatReason {

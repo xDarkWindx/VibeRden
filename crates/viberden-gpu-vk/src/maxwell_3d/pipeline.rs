@@ -1812,6 +1812,19 @@ impl Maxwell3dVkSession {
         Ok(supports)
     }
 
+    pub(crate) fn query_standard_format_storage_support(
+        &mut self,
+    ) -> crate::resident_surfaces::FxHashMap<vk::Format, bool> {
+        let mut out = crate::resident_surfaces::FxHashMap::default();
+        for &fmt in super::formats::STANDARD_COLOR_RT_VK_FORMATS {
+            let alias = crate::kepler_compute_sink::storage_image_linear_vk_format(fmt);
+            if let Ok(supported) = self.cached_format_supports_storage(alias) {
+                out.insert(alias, supported);
+            }
+        }
+        out
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal pipeline lookup takes explicit attachment formats, shader stages, and rasterizer state"

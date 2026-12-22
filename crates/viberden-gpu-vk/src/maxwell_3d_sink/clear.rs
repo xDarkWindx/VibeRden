@@ -388,7 +388,7 @@ impl VkMaxwell3dSink {
             let mut added_snaps: Vec<ResidentSurfaceSnapshot> = Vec::with_capacity(2);
             let mut pre_mark_ranges: Vec<(u64, u64)> = Vec::new();
             let mut newly_dirty_producers = Vec::with_capacity(2);
-            let mut added_new_color = false;
+            let mut added_unknown_storage = false;
             let mut color_id_opt: Option<u64> = None;
             let mut zeta_id_opt: Option<u64> = None;
 
@@ -420,7 +420,13 @@ impl VkMaxwell3dSink {
                     }
                     let new_id = self.alloc_image_id();
                     c.pre_assigned_image_id = Some(new_id);
-                    added_new_color = true;
+                    let supports_storage =
+                        if let Some(sup) = self.lookup_color_supports_storage(c.vk_format) {
+                            sup
+                        } else {
+                            added_unknown_storage = true;
+                            false
+                        };
                     let footprint_bytes = usize::try_from(
                         u64::from(c.key.width)
                             .saturating_mul(u64::from(c.key.height))
@@ -434,7 +440,7 @@ impl VkMaxwell3dSink {
                             key: c.key.clone(),
                             image_id: new_id,
                             base_format: c.vk_format,
-                            supports_storage: false,
+                            supports_storage,
                             dirty_on_gpu: false,
                             region_write_epoch: c.region_write_epoch,
                             page_stamps: Arc::clone(&c.page_stamps),
@@ -542,7 +548,7 @@ impl VkMaxwell3dSink {
                 }
             }
             let (expected_surface_count, expected_dirty_count) =
-                self.apply_optimistic_surface_updates(added_snaps, &removed_ids, added_new_color);
+                self.apply_optimistic_surface_updates(added_snaps, &removed_ids, added_unknown_storage);
             if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentClearAsync {
                 target,
                 color: color_req,

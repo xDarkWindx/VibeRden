@@ -340,6 +340,8 @@ pub(super) struct WorkerResidentBlit2dReq {
     pub(super) dst_offsets: [vk::Offset3D; 2],
     pub(super) filter: vk::Filter,
     pub(super) force_flush: bool,
+    pub(super) pre_assigned_src_image_id: Option<u64>,
+    pub(super) pre_assigned_dst_image_id: Option<u64>,
 }
 
 pub(super) enum WorkerSsboSlice {
@@ -690,6 +692,7 @@ pub(super) enum WorkerMsg {
     },
     ResidentBlit2dAsync {
         req: Box<WorkerResidentBlit2dReq>,
+        optimistic_sync: Option<OptimisticSurfaceSync>,
     },
     ResidentCompute {
         target: ActiveSessionKey,
@@ -959,6 +962,8 @@ pub(super) struct WorkerState {
     pub(super) d24_emulated_via_d32_count: Arc<AtomicU64>,
     pub(super) d24_emulated_via_d32: Arc<AtomicBool>,
     pub(super) d24_unorm_s8_supported: Arc<AtomicBool>,
+    pub(super) format_storage_support:
+        Arc<Mutex<crate::resident_surfaces::FxHashMap<vk::Format, bool>>>,
     pub(super) dual_src_blend_supported: Arc<AtomicBool>,
     pub(super) demote_supported: Arc<AtomicBool>,
     pub(super) storage_image_extended_formats_supported: Arc<AtomicBool>,
@@ -1213,6 +1218,11 @@ impl WorkerState {
                 session.device_limits().d24_unorm_s8_supported,
                 Ordering::Release,
             );
+            *self
+                .format_storage_support
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) =
+                session.query_standard_format_storage_support();
             self.dual_src_blend_supported
                 .store(session.device_limits().dual_src_blend, Ordering::Release);
             self.demote_supported.store(
@@ -1858,6 +1868,8 @@ impl WorkerState {
                 src_offsets: req.src_offsets,
                 dst_offsets: req.dst_offsets,
                 filter: req.filter,
+                pre_assigned_src_image_id: req.pre_assigned_src_image_id,
+                pre_assigned_dst_image_id: req.pre_assigned_dst_image_id,
             },
             req.force_flush,
         )
@@ -2363,13 +2375,16 @@ impl WorkerState {
                 );
                 self.recycle_draw_req_local(req, false);
             }
-            WorkerMsg::ResidentBlit2dAsync { req } => {
+            WorkerMsg::ResidentBlit2dAsync {
+                req,
+                optimistic_sync,
+            } => {
                 self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_blit_2d(*req);
-                let is_err = res.is_err();
+                let force_bump = !matches!(res, Ok(Some(_)));
                 if let Err(err) = res {
                     let mut slot = self
                         .async_error
@@ -2383,8 +2398,8 @@ impl WorkerState {
                     before_rev,
                     before_topo_rev,
                     before_epoch,
-                    is_err,
-                    None,
+                    force_bump,
+                    optimistic_sync,
                 );
             }
             WorkerMsg::ResidentCompute { target, req, reply } => {

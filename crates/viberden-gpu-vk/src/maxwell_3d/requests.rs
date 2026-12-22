@@ -194,6 +194,8 @@ pub(crate) struct ResidentBlit2dReq<'a> {
     pub(crate) src_offsets: [vk::Offset3D; 2],
     pub(crate) dst_offsets: [vk::Offset3D; 2],
     pub(crate) filter: vk::Filter,
+    pub(crate) pre_assigned_src_image_id: Option<u64>,
+    pub(crate) pre_assigned_dst_image_id: Option<u64>,
 }
 
 /// Outcome of [`Maxwell3dVkSession::mark_resident_surface_clean`] after landing a dirty surface.

@@ -110,7 +110,7 @@ impl Maxwell3dVkSession {
             if let Some(h) = self.resident_surfaces.handle_for_key(&req.dst_key) {
                 protected_handles.push(h);
             }
-            self.ensure_resident_zeta_entry(
+            self.ensure_resident_zeta_entry_with_id(
                 None,
                 &req.src_key,
                 depth_fmt,
@@ -118,8 +118,9 @@ impl Maxwell3dVkSession {
                 req.initial_src.is_some(),
                 false,
                 &protected_handles,
+                req.pre_assigned_src_image_id,
             )?;
-            self.ensure_resident_zeta_entry(
+            self.ensure_resident_zeta_entry_with_id(
                 None,
                 &req.dst_key,
                 depth_fmt,
@@ -127,6 +128,7 @@ impl Maxwell3dVkSession {
                 req.initial_dst.is_some(),
                 dst_full_overwrite,
                 &protected_handles,
+                req.pre_assigned_dst_image_id,
             )?;
         } else if is_depth_to_color {
             let depth_fmt = MaxwellDepthFormat::D32SfloatS8Uint;
@@ -137,7 +139,7 @@ impl Maxwell3dVkSession {
             if let Some(h) = self.resident_surfaces.handle_for_key(&req.dst_key) {
                 protected_handles.push(h);
             }
-            self.ensure_resident_zeta_entry(
+            self.ensure_resident_zeta_entry_with_id(
                 None,
                 &req.src_key,
                 depth_fmt,
@@ -145,8 +147,9 @@ impl Maxwell3dVkSession {
                 req.initial_src.is_some(),
                 false,
                 &protected_handles,
+                req.pre_assigned_src_image_id,
             )?;
-            self.ensure_resident_color_entry(
+            self.ensure_resident_color_entry_with_id(
                 None,
                 &req.dst_key,
                 dst_format,
@@ -154,6 +157,7 @@ impl Maxwell3dVkSession {
                 req.initial_dst.is_some(),
                 dst_full_overwrite,
                 &protected_handles,
+                req.pre_assigned_dst_image_id,
             )?;
         } else {
             let mut protected_handles = Vec::new();
@@ -163,7 +167,7 @@ impl Maxwell3dVkSession {
             if let Some(h) = self.resident_surfaces.handle_for_key(&req.dst_key) {
                 protected_handles.push(h);
             }
-            self.ensure_resident_color_entry(
+            self.ensure_resident_color_entry_with_id(
                 None,
                 &req.src_key,
                 src_format,
@@ -171,8 +175,9 @@ impl Maxwell3dVkSession {
                 req.initial_src.is_some(),
                 false,
                 &protected_handles,
+                req.pre_assigned_src_image_id,
             )?;
-            self.ensure_resident_color_entry(
+            self.ensure_resident_color_entry_with_id(
                 None,
                 &req.dst_key,
                 dst_format,
@@ -180,6 +185,7 @@ impl Maxwell3dVkSession {
                 req.initial_dst.is_some(),
                 dst_full_overwrite,
                 &protected_handles,
+                req.pre_assigned_dst_image_id,
             )?;
         }
 

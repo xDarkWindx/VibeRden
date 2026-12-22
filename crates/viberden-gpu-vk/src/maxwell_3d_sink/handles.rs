@@ -10,7 +10,8 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_session::DisplayConfig;
 use viberden_types::{ContentEpoch, PageIndex};
 
-use super::dirty_ssbo::{DirtySsboIndex, merge_pending_overlays, ssbo_producer_id};
+use super::dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays, ssbo_producer_id};
+use super::lands_in_flight::InFlightLand;
 use super::surface_io::{pack_dirty_storage_image_layers, pack_dirty_surface_for_guest};
 use super::vk_err_to_exec_err;
 use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
@@ -180,6 +181,19 @@ pub type EarlySsboLandCallback = dyn Fn(u64, &[(u64, u64, u64)], &[(usize, Vec<u
     + Send
     + Sync;
 
+/// Producer id, cache entry base, backing `(va_offset, paddr, len)` segments and changed spans.
+pub type LandedSsbo = (u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>);
+
+/// GPU-written storage buffers read back and ready to commit to guest RAM.
+#[derive(Debug)]
+#[must_use = "the bytes are lost unless the caller commits them"]
+pub struct LandedSsbos {
+    /// Buffers to commit.
+    pub entries: Vec<LandedSsbo>,
+    /// Keeps other threads off these bytes. Drop it only after committing every entry.
+    pub in_flight: Option<InFlightLand>,
+}
+
 #[derive(Clone)]
 pub struct VkMaxwell3dLandHandle {
     pub(super) worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
@@ -246,6 +260,12 @@ impl VkMaxwell3dLandHandle {
     #[must_use]
     pub fn dirty_ssbo_count(&self) -> u64 {
         self.dirty_ssbos.count()
+    }
+
+    /// Times a thread waited for another thread to finish landing the bytes it needed.
+    #[must_use]
+    pub fn ssbo_land_waits(&self) -> u64 {
+        self.dirty_ssbos.land_waits()
     }
 
     /// Returns `true` if any GPU-dirty resident SSBO overlaps `phys_ranges` at 4 KiB page
@@ -329,44 +349,40 @@ impl VkMaxwell3dLandHandle {
     /// returning `(producer_id, entry_base, phys_ranges, spans)` so the caller commits changed
     /// spans to guest RAM, disarms the producer ownership on `phys_ranges`, and calls
     /// [`Self::record_landed_ssbo_sync`].
-    #[expect(
-        clippy::type_complexity,
-        reason = "returns producer_id, entry_base, backing phys_ranges, and sparse byte diff spans"
-    )]
     pub fn readback_overlapping_dirty_ssbos(
         &self,
         phys_ranges: &[(u64, u64)],
         from_host: bool,
-    ) -> Result<Vec<(u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
-        let matched = self.dirty_ssbos.take_overlapping_phys(phys_ranges);
-        self.readback_dirty_ssbo_records(matched, from_host)
+    ) -> Result<LandedSsbos, GpuExecError> {
+        let taken = self.dirty_ssbos.take_overlapping_phys(phys_ranges);
+        self.readback_dirty_ssbo_records(taken, from_host)
     }
 
     /// Lands all GPU-dirty resident SSBOs whose exact compute-written byte spans overlap
     /// `phys_ranges` (read-only bus path).
-    #[expect(
-        clippy::type_complexity,
-        reason = "returns producer_id, entry_base, backing phys_ranges, and sparse byte diff spans"
-    )]
     pub fn readback_overlapping_dirty_ssbos_exact(
         &self,
         phys_ranges: &[(u64, u64)],
-    ) -> Result<Vec<(u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
-        let matched = self.dirty_ssbos.take_overlapping_exact_phys(phys_ranges);
-        self.readback_dirty_ssbo_records(matched, false)
+    ) -> Result<LandedSsbos, GpuExecError> {
+        let taken = self.dirty_ssbos.take_overlapping_exact_phys(phys_ranges);
+        self.readback_dirty_ssbo_records(taken, false)
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "returns producer_id, entry_base, backing phys_ranges, and sparse byte diff spans"
-    )]
     fn readback_dirty_ssbo_records(
         &self,
-        matched: Vec<super::dirty_ssbo::DirtySsboRecord>,
+        taken: TakenSsbos,
         from_host: bool,
-    ) -> Result<Vec<(u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
+    ) -> Result<LandedSsbos, GpuExecError> {
+        // On every early return the landing ends after its records are back in the index.
+        let TakenSsbos {
+            records: matched,
+            in_flight,
+        } = taken;
         if matched.is_empty() {
-            return Ok(Vec::new());
+            return Ok(LandedSsbos {
+                entries: Vec::new(),
+                in_flight,
+            });
         }
         if from_host {
             self.dirty_ssbos.host_lands.fetch_add(1, Ordering::Relaxed);
@@ -428,7 +444,10 @@ impl VkMaxwell3dLandHandle {
                 spans,
             ));
         }
-        Ok(out)
+        Ok(LandedSsbos {
+            entries: out,
+            in_flight,
+        })
     }
 
     /// Records a bus-landed dirty SSBO so `SsboContentCache` mirrors its host copy & RO stamps.

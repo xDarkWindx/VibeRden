@@ -18,6 +18,7 @@ mod draw;
 mod exact_draw;
 mod geometry;
 mod handles;
+mod lands_in_flight;
 mod ranges;
 mod residency;
 mod shader_code;
@@ -73,15 +74,16 @@ use bindless_heap::CachedBindlessHeapState;
 use cbufs::CbufReadCache;
 use descriptor_cache::DescriptorPoolCache;
 pub(crate) use descriptor_cache::tic_raw_address_is_unmapped;
-use dirty_ssbo::{DirtySsboIndex, merge_pending_overlays};
+use dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays};
 use draw::{LastDrawShadersCache, RtZetaMemo, StageTexBankMemo};
 use exact_draw::RtAliasValidKey;
 pub(crate) use exact_draw::span_to_gpu_range;
 use geometry::GeomBufferCache;
 pub use handles::{
-    EarlySsboLandCallback, ResidentLandCommitFn, ResidentRearmFn, VkMaxwell3dLandHandle,
-    VkMaxwell3dPresentHandle,
+    EarlySsboLandCallback, LandedSsbo, LandedSsbos, ResidentLandCommitFn, ResidentRearmFn,
+    VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
+pub use lands_in_flight::InFlightLand;
 use ranges::PhysRangeCache;
 pub(crate) use shader_code::ShaderBytecodeCache;
 #[cfg(test)]
@@ -806,7 +808,10 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(u64, u64), GpuExecError> {
         self.ssbo_content_cache.sync_landed_ssbos(bus);
-        let dirty = self.dirty_ssbos.take_all();
+        let TakenSsbos {
+            records: dirty,
+            in_flight: _in_flight,
+        } = self.dirty_ssbos.take_all();
         if dirty.is_empty() {
             return Ok((0, 0));
         }

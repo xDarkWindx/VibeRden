@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use viberden_types::PageIndex;
 
+use super::lands_in_flight::{InFlightLand, LandsInFlight};
 use crate::maxwell_3d::SsboReadback;
 use crate::resident_surfaces::{
     FxHashMap, FxHashSet, PhysBlockBitmap, normalize_phys_ranges, ranges_overlap,
@@ -197,6 +198,13 @@ struct ReadHistoryLease {
     probe_started_at: u64,
 }
 
+/// Records taken out of the index, plus the landing that keeps other threads off their bytes.
+/// Keep `in_flight` until the bytes are in guest RAM or the records are restored.
+pub(super) struct TakenSsbos {
+    pub(super) records: Vec<DirtySsboRecord>,
+    pub(super) in_flight: Option<InFlightLand>,
+}
+
 pub(super) struct DirtySsboIndex {
     pub(super) count: AtomicU64,
     pub(super) mutation_gen: AtomicU64,
@@ -218,6 +226,8 @@ pub(super) struct DirtySsboIndex {
     overlay_hits: AtomicU64,
     pub(super) overlay_fallbacks: AtomicU64,
     records: Mutex<Vec<DirtySsboRecord>>,
+    /// Records taken by a landing that has not written guest RAM yet.
+    in_flight: Arc<LandsInFlight>,
     pending_host_syncs: Mutex<Vec<SsboReadback>>,
     read_history_leases: Mutex<FxHashMap<u64, ReadHistoryLease>>,
 }
@@ -245,6 +255,7 @@ impl Default for DirtySsboIndex {
             overlay_hits: AtomicU64::new(0),
             overlay_fallbacks: AtomicU64::new(0),
             records: Mutex::new(Vec::new()),
+            in_flight: Arc::default(),
             pending_host_syncs: Mutex::new(Vec::new()),
             read_history_leases: Mutex::new(FxHashMap::default()),
         }
@@ -296,8 +307,16 @@ impl DirtySsboIndex {
         }
     }
 
+    /// Buffers whose GPU writes are not in guest RAM yet, counting landings in flight.
     pub(super) fn count(&self) -> u64 {
-        self.count.load(Ordering::Acquire)
+        // Records first: a landing is registered before its record leaves the index.
+        let records = self.count.load(Ordering::Acquire);
+        records.saturating_add(self.in_flight.count())
+    }
+
+    /// Times a thread waited for another thread's landing.
+    pub(super) fn land_waits(&self) -> u64 {
+        self.in_flight.waits()
     }
 
     pub(super) fn bus_lands(&self) -> u64 {
@@ -862,7 +881,15 @@ impl DirtySsboIndex {
         found
     }
 
+    /// Whether the GPU wrote bytes on these pages that are not in guest RAM yet, including those
+    /// that another thread is landing right now.
     pub(super) fn overlaps_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        // Records first: a landing is registered before its record leaves the index.
+        self.overlaps_record_pages(phys_ranges)
+            || self.in_flight.overlaps_other_thread(phys_ranges, false)
+    }
+
+    fn overlaps_record_pages(&self, phys_ranges: &[(u64, u64)]) -> bool {
         if phys_ranges.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             return false;
         }
@@ -894,8 +921,14 @@ impl DirtySsboIndex {
     }
 
     /// Returns `true` if `phys_ranges` overlaps the exact compute-written byte spans of any
-    /// GPU-dirty SSBO (avoiding sub-page false sharing on read-only bus accesses).
+    /// GPU-dirty SSBO (avoiding sub-page false sharing on read-only bus accesses), including
+    /// those that another thread is landing right now.
     pub(super) fn overlaps_exact_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.overlaps_record_bytes(phys_ranges)
+            || self.in_flight.overlaps_other_thread(phys_ranges, true)
+    }
+
+    fn overlaps_record_bytes(&self, phys_ranges: &[(u64, u64)]) -> bool {
         if phys_ranges.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             return false;
         }
@@ -937,6 +970,9 @@ impl DirtySsboIndex {
             return false;
         }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.in_flight.overlaps_other_thread(phys_ranges, false) {
+            return false;
+        }
         for &(start, len) in phys_ranges {
             if len == 0 {
                 continue;
@@ -1006,26 +1042,33 @@ impl DirtySsboIndex {
         });
     }
 
-    pub(super) fn take_overlapping_phys(&self, phys_ranges: &[(u64, u64)]) -> Vec<DirtySsboRecord> {
+    /// Takes the records on these pages. Returns nothing when another thread was already landing
+    /// them, and only after that landing reached guest RAM.
+    pub(super) fn take_overlapping_phys(&self, phys_ranges: &[(u64, u64)]) -> TakenSsbos {
         self.take_overlapping_phys_inner(phys_ranges, false)
     }
 
-    pub(super) fn take_overlapping_exact_phys(
-        &self,
-        phys_ranges: &[(u64, u64)],
-    ) -> Vec<DirtySsboRecord> {
+    /// Like [`Self::take_overlapping_phys`], for the exact bytes the GPU wrote.
+    pub(super) fn take_overlapping_exact_phys(&self, phys_ranges: &[(u64, u64)]) -> TakenSsbos {
         self.take_overlapping_phys_inner(phys_ranges, true)
     }
 
-    fn take_overlapping_phys_inner(
-        &self,
-        phys_ranges: &[(u64, u64)],
-        exact: bool,
-    ) -> Vec<DirtySsboRecord> {
-        if phys_ranges.is_empty() || self.count.load(Ordering::Acquire) == 0 {
-            return Vec::new();
+    fn take_overlapping_phys_inner(&self, phys_ranges: &[(u64, u64)], exact: bool) -> TakenSsbos {
+        let nothing = TakenSsbos {
+            records: Vec::new(),
+            in_flight: None,
+        };
+        if phys_ranges.is_empty() || self.count() == 0 {
+            return nothing;
         }
-        let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = loop {
+            let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.in_flight.overlaps_other_thread(phys_ranges, exact) {
+                break guard;
+            }
+            drop(guard);
+            self.in_flight.wait_for_other_threads(phys_ranges, exact);
+        };
         let mut matched = Vec::new();
         let mut i = 0;
         while let Some(record) = guard.get(i) {
@@ -1040,24 +1083,42 @@ impl DirtySsboIndex {
                 i = i.saturating_add(1);
             }
         }
-        if !matched.is_empty() {
-            self.recompute_bboxes(&guard);
+        if matched.is_empty() {
+            return nothing;
         }
+        let in_flight = Some(self.begin_land(&matched));
+        self.recompute_bboxes(&guard);
         self.count.store(guard.len() as u64, Ordering::Release);
         let any_left = guard.iter().any(|r| !r.pending_overlays.is_empty());
         self.has_pending_overlays.store(any_left, Ordering::Release);
         let any_early = guard.iter().any(|r| r.block_overlays);
         self.early_landing_active
             .store(any_early, Ordering::Release);
-        matched
+        TakenSsbos {
+            records: matched,
+            in_flight,
+        }
     }
 
-    pub(super) fn take_all(&self) -> Vec<DirtySsboRecord> {
+    fn begin_land(&self, records: &[DirtySsboRecord]) -> InFlightLand {
+        self.in_flight.begin(
+            records
+                .iter()
+                .map(|r| (Arc::clone(&r.phys_ranges), Arc::clone(&r.exact_phys_ranges)))
+                .collect(),
+        )
+    }
+
+    pub(super) fn take_all(&self) -> TakenSsbos {
         if self.count.load(Ordering::Acquire) == 0 {
-            return Vec::new();
+            return TakenSsbos {
+                records: Vec::new(),
+                in_flight: None,
+            };
         }
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let taken = std::mem::take(&mut *guard);
+        let in_flight = (!taken.is_empty()).then(|| self.begin_land(&taken));
         if !taken.is_empty() {
             self.mutation_gen.fetch_add(1, Ordering::Release);
         }
@@ -1070,7 +1131,10 @@ impl DirtySsboIndex {
         self.va_bitmap.clear_all();
         self.has_pending_overlays.store(false, Ordering::Release);
         self.early_landing_active.store(false, Ordering::Release);
-        taken
+        TakenSsbos {
+            records: taken,
+            in_flight,
+        }
     }
 
     /// Restores dirty SSBO records taken by `take_overlapping_phys` or `take_all` when the
@@ -1144,6 +1208,8 @@ impl DirtySsboIndex {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::{DirtySsboIndex, EarlyLandWriteSeqStatus};
 
     #[test]
@@ -1183,6 +1249,109 @@ mod tests {
         ));
     }
 
+    fn dirty_page(idx: &DirtySsboIndex) {
+        // The GPU wrote bytes [0, 0x100) of one page.
+        let _ = idx.insert_dirty_spans(
+            0x10_0000,
+            42,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x100)],
+            &[(0, 0x50_0000, 0x1000)],
+        );
+    }
+
+    /// Runs `other` on a second thread while this thread is landing the page, and returns whether
+    /// the bytes had been committed when `other` returned, plus its result.
+    fn while_landing<T: Send>(
+        idx: &DirtySsboIndex,
+        other: impl FnOnce(&DirtySsboIndex) -> T + Send,
+    ) -> (bool, T) {
+        let taken = idx.take_overlapping_phys(&[(0x50_0000, 4)]);
+        assert_eq!(taken.records.len(), 1);
+        let committed = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waits_before = idx.land_waits();
+            let second = scope.spawn(|| {
+                let out = other(idx);
+                (committed.load(Ordering::SeqCst), out)
+            });
+            while idx.land_waits() == waits_before && !second.is_finished() {
+                std::thread::yield_now();
+            }
+            committed.store(true, Ordering::SeqCst);
+            drop(taken);
+            second.join().expect("second thread")
+        })
+    }
+
+    #[test]
+    fn second_reader_waits_until_the_landing_reaches_guest_ram() {
+        // Ocarina (0400486024DEC000): two guest cores read one GPU-written page. The second found
+        // no dirty record, was told "landed" at once and used up its retries before the first one
+        // had written guest RAM, which stopped the game with a memory fault.
+        for exact in [false, true] {
+            let idx = DirtySsboIndex::default();
+            dirty_page(&idx);
+            let (committed, records) = while_landing(&idx, |idx| {
+                let ranges = [(0x50_0000, 4)];
+                let taken = if exact {
+                    idx.take_overlapping_exact_phys(&ranges)
+                } else {
+                    idx.take_overlapping_phys(&ranges)
+                };
+                taken.records.len()
+            });
+            assert!(committed, "exact={exact}: returned before the commit");
+            assert_eq!(records, 0);
+            assert_eq!(idx.count(), 0);
+        }
+    }
+
+    #[test]
+    fn bytes_being_landed_stay_dirty_for_other_threads_only() {
+        let idx = DirtySsboIndex::default();
+        dirty_page(&idx);
+        let (_, seen) = while_landing(&idx, |idx| {
+            (
+                idx.count(),
+                idx.overlaps_phys(&[(0x50_0800, 4)]),
+                idx.overlaps_exact_phys(&[(0x50_0080, 4)]),
+                idx.overlaps_exact_phys(&[(0x50_0800, 4)]),
+                idx.overlaps_phys(&[(0x50_1000, 4)]),
+                // Nothing to wait for on the neighbouring page.
+                idx.take_overlapping_phys(&[(0x50_1000, 4)]).records.len(),
+            )
+        });
+        assert_eq!(seen, (1, true, true, false, false, 0));
+
+        // A second buffer on the same page does not let a read go to RAM behind the landing.
+        dirty_page(&idx);
+        let (_, bypass) = while_landing(&idx, |idx| {
+            let _ = idx.insert_dirty_spans(
+                0x20_0000,
+                43,
+                2,
+                &[(0, 0x1000)],
+                &[(0x800, 0x900)],
+                &[(0, 0x50_0000, 0x1000)],
+            );
+            idx.can_bypass_exact_read(&[(0x50_0010, 4)])
+        });
+        assert!(!bypass);
+
+        // The landing thread commits through the same memory paths, so it must not see itself.
+        let taken = idx.take_overlapping_phys(&[(0x50_0000, 4)]);
+        assert!(!idx.overlaps_phys(&[(0x50_0000, 4)]));
+        assert!(
+            idx.take_overlapping_phys(&[(0x50_0000, 4)])
+                .records
+                .is_empty()
+        );
+        drop(taken);
+        assert_eq!(idx.count(), 0);
+    }
+
     #[test]
     fn dirty_ssbo_bitmap_tracks_insert_remove_restore_and_take_all() {
         let idx = DirtySsboIndex::default();
@@ -1211,18 +1380,18 @@ mod tests {
 
         // Remove record 1; its bitmap bit clears while record 2 remains set.
         let taken = idx.take_overlapping_phys(&[(0x100_0000, 0x1000)]);
-        assert_eq!(taken.len(), 1);
+        assert_eq!(taken.records.len(), 1);
         assert!(!idx.overlaps_phys(&[(0x100_0000, 0x1000)]));
         assert!(idx.overlaps_phys(&[(0x900_0000, 0x1000)]));
 
         // Restoring record 1 re-sets its bitmap bits.
-        idx.restore_records(taken);
+        idx.restore_records(taken.records);
         assert!(idx.overlaps_phys(&[(0x100_0000, 0x1000)]));
         assert!(idx.overlaps_va(0x100_0000, 0x1000));
 
         // `take_all` clears both bitmaps.
         let all = idx.take_all();
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.records.len(), 2);
         assert!(!idx.overlaps_phys(&[(0x100_0000, 0x1000)]));
         assert!(!idx.overlaps_va(0x900_0000, 0x1000));
     }
@@ -1250,6 +1419,7 @@ mod tests {
         assert!(!idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
         assert!(
             idx.take_overlapping_exact_phys(&[(0x50_0E30, 4)])
+                .records
                 .is_empty()
         );
 
@@ -1274,11 +1444,11 @@ mod tests {
         );
 
         let taken = idx.take_overlapping_exact_phys(&[(0x50_0E30, 4)]);
-        assert_eq!(taken.len(), 1);
+        assert_eq!(taken.records.len(), 1);
         assert!(!idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
 
         // Restoring the record preserves exact sub-page ranges without widening to the full page.
-        idx.restore_records(taken);
+        idx.restore_records(taken.records);
         assert!(idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
         assert!(!idx.overlaps_exact_phys(&[(0x50_0F30, 4)]));
 

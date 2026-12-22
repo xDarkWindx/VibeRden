@@ -421,7 +421,7 @@ impl DynamicGpuProducerLander {
                     let landed_ssbos = cb_handle
                         .readback_overlapping_dirty_ssbos(&page_range, true)
                         .map_err(|err| fail("ssbo readback", &err))?;
-                    for (producer_id, entry_base, phys_segments, spans) in landed_ssbos {
+                    for (producer_id, entry_base, phys_segments, spans) in landed_ssbos.entries {
                         commit_ssbo_landing_to_host(&host, producer_id, &phys_segments, &spans)
                             .map_err(|err| fail("ssbo commit", &err))?;
                         cb_handle.record_landed_ssbo_sync(entry_base, spans);
@@ -2253,7 +2253,7 @@ fn land_phys_ranges_with_guards(
         } else {
             handle.readback_overlapping_dirty_ssbos(phys_ranges, false)?
         };
-        for (producer_id, entry_base, phys_segments, spans) in landed_ssbos {
+        for (producer_id, entry_base, phys_segments, spans) in landed_ssbos.entries {
             for guard in guards {
                 commit_ssbo_landing_to_host(guard.host(), producer_id, &phys_segments, &spans)?;
             }
@@ -2333,7 +2333,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     } else {
                         handle.readback_overlapping_dirty_ssbos_exact(&phys_ranges)?
                     };
-                    for (_producer_id, entry_base, _phys_segments, spans) in landed_ssbos {
+                    for (_producer_id, entry_base, _phys_segments, spans) in landed_ssbos.entries {
                         for (off, data) in &spans {
                             if !data.is_empty() {
                                 let va = GpuVAddr::new(entry_base.saturating_add(*off as u64));
@@ -17195,9 +17195,10 @@ fn log_run_stop_with_swapchain(
 fn format_host_memory_diag_line(
     counters: &viberden_host_mem::HostMemoryCounters,
     failures: &LandFailures,
+    waits: u64,
 ) -> String {
     let mut line = format!(
-        "mem_diag: lands={} remap_retries={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} land_failures={}",
+        "mem_diag: lands={} land_waits={waits} remap_retries={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} land_failures={}",
         counters.land_first_retries,
         counters.remap_revalidations,
         counters.max_revalidation_retries_exceeded,
@@ -17219,7 +17220,13 @@ fn log_host_memory_stop(session_log: Option<&Arc<Mutex<SessionLogWriter>>>, host
     let Ok(mut writer) = log_arc.lock() else {
         return;
     };
-    let line = format_host_memory_diag_line(&host.counters(), &host.lander().failures());
+    let line = format_host_memory_diag_line(
+        &host.counters(),
+        &host.lander().failures(),
+        host.lander()
+            .land_handle()
+            .map_or(0, |handle| handle.ssbo_land_waits()),
+    );
     if let Err(err) = writer
         .write_config_line(&format!("[Stop] {line}"))
         .and_then(|()| writer.flush())
@@ -34488,8 +34495,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            super::format_host_memory_diag_line(&counters, &lander.failures()),
-            "mem_diag: lands=7 remap_retries=0 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 land_failures=0"
+            super::format_host_memory_diag_line(&counters, &lander.failures(), 3),
+            "mem_diag: lands=7 land_waits=3 remap_retries=0 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 land_failures=0"
         );
         for cause in ["device lost", "later"] {
             assert_eq!(
@@ -34498,7 +34505,7 @@ mod tests {
             );
         }
         assert!(
-            super::format_host_memory_diag_line(&counters, &lander.failures())
+            super::format_host_memory_diag_line(&counters, &lander.failures(), 3)
                 .ends_with(" land_failures=2 first_land_failure=\"surface: device lost\"")
         );
     }

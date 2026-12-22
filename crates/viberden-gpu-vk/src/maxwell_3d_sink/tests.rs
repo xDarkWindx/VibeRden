@@ -37,6 +37,10 @@ use super::state::{
     resolve_fixed_point_size_bits, resolve_lower_left_frag_coord_height_bits,
     validate_zeta_matches,
 };
+use super::texture_cache::{
+    DrawScratchBuffers, TEXTURE_VOLATILE_COOLDOWN_HITS, TEXTURE_VOLATILE_PROMOTION_THRESHOLD,
+    is_cacheable_texture_footprint,
+};
 use super::tic::{
     DecodedTexture2d, MAX_CACHEABLE_TEXTURE_BYTES, adjust_tile_size, build_sampler_from_tsc,
     ceil_div_u32, check_surface_limit, compute_block_linear_mip_layout,
@@ -45,9 +49,8 @@ use super::tic::{
     read_tic_texture_data_with_gob_swap_diag,
 };
 use super::{
-    ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, DrawScratchBuffers, OwnedSharedSsboGroup,
-    PhysRangeCache, ResidentTexLookupCtx, SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc,
-    TEXTURE_VOLATILE_COOLDOWN_HITS, TEXTURE_VOLATILE_PROMOTION_THRESHOLD, VkMaxwell3dSink,
+    ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, OwnedSharedSsboGroup, PhysRangeCache,
+    ResidentTexLookupCtx, SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc, VkMaxwell3dSink,
     VkMaxwell3dSinkConfig, WorkerDrawKind, WorkerHandle, WorkerMsg, apply_zeta_clear_rect_ds,
     check_cross_class_storage_image_aliases,
     check_cross_class_storage_image_aliases_with_extra_tex, compute_unnormalized_tex_masks,
@@ -56,10 +59,10 @@ use super::{
     fetch_maxwell_textures_2d, fetch_maxwell_textures_2d_inner,
     fetch_maxwell_textures_2d_with_cache, fetch_stage_cbufs, fetch_stage_cbufs_with_counter,
     fetch_stage_graphics_storage_images, fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables,
-    is_cacheable_texture_footprint, is_full_target_rect, map_worker_shared_ssbos,
-    map_worker_storage_images, merge_depth_fallback_logs, merge_masked_color_rect,
-    pack_zeta_depth_stencil, read_rt_pixels_from_bus, read_rt_pixels_with_swizzled,
-    read_zeta_d32_from_bus, read_zeta_raw_from_bus, resolve_clear_rect, resolve_worker_draw_kind,
+    is_full_target_rect, map_worker_shared_ssbos, map_worker_storage_images,
+    merge_depth_fallback_logs, merge_masked_color_rect, pack_zeta_depth_stencil,
+    read_rt_pixels_from_bus, read_rt_pixels_with_swizzled, read_zeta_d32_from_bus,
+    read_zeta_raw_from_bus, resolve_clear_rect, resolve_worker_draw_kind,
     rt_pixel_width_and_format, session_needs_recreate_for_samples,
     should_publish_resident_snapshot, supports_partial_clear_format,
     trim_greedy_draw_ssbos_against_non_ssbos, try_resolve_resident_tex_binding,
@@ -12413,7 +12416,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
 
 #[test]
 fn w26a1_astc_4k_budget_and_texture_decode_cache_coherency() {
-    use super::TextureDecodeCache;
+    use super::texture_cache::TextureDecodeCache;
     use super::tic::{MAX_ASTC_DECODED_SURFACE_BYTES, check_astc_decoded_limit};
     use viberden_hw_spec::maxwell::TicDescriptor;
     struct CountingBus<'a> {
@@ -14932,8 +14935,9 @@ fn lote3b_resident_ro_texture_epoch_fast_hit_fallback_invalidation_volatile_and_
     bus.inner.write_bytes(tex_va, &raw_pixels);
     let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
     let tic = TicDescriptor::decode(header_words).unwrap();
-    let mut cache =
-        super::TextureDecodeCache::with_residency_mode(viberden_policy::GpuResidencyMode::Resident);
+    let mut cache = super::texture_cache::TextureDecodeCache::with_residency_mode(
+        viberden_policy::GpuResidencyMode::Resident,
+    );
     let mut scratch = DrawScratchBuffers::default();
 
     // 1) Miss: arm_ro_gpu_range -> read_gpu -> decode -> store epoch & stamps.
@@ -15081,8 +15085,9 @@ fn b2_gmmu_remap_invalidates_resident_ro_cache_without_physical_writes() {
 
     let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
     let tic = TicDescriptor::decode(header_words).unwrap();
-    let mut cache =
-        super::TextureDecodeCache::with_residency_mode(viberden_policy::GpuResidencyMode::Resident);
+    let mut cache = super::texture_cache::TextureDecodeCache::with_residency_mode(
+        viberden_policy::GpuResidencyMode::Resident,
+    );
     let mut scratch = DrawScratchBuffers::default();
 
     let d0 = cache
@@ -15173,8 +15178,9 @@ fn d1_pitch_texture_unmapped_tail_falls_through_to_read_tic_texture_data() {
 
     let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 64, 1);
     let tic = TicDescriptor::decode(header_words).unwrap();
-    let mut cache =
-        super::TextureDecodeCache::with_residency_mode(viberden_policy::GpuResidencyMode::Resident);
+    let mut cache = super::texture_cache::TextureDecodeCache::with_residency_mode(
+        viberden_policy::GpuResidencyMode::Resident,
+    );
     let mut scratch = DrawScratchBuffers::default();
 
     let decoded = cache
@@ -15254,8 +15260,9 @@ fn d3_epoch_and_gmmu_gen_read_before_arm_ro_gpu_range() {
     bus.inner.write_bytes(tex_va, &[7u8; 64]);
     let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
     let tic = TicDescriptor::decode(header_words).unwrap();
-    let mut cache =
-        super::TextureDecodeCache::with_residency_mode(viberden_policy::GpuResidencyMode::Resident);
+    let mut cache = super::texture_cache::TextureDecodeCache::with_residency_mode(
+        viberden_policy::GpuResidencyMode::Resident,
+    );
     let mut scratch = DrawScratchBuffers::default();
 
     let _ = cache
@@ -15332,8 +15339,9 @@ fn d5_d6_residency_modes_exact_and_verify() {
         read_calls: 0,
     };
     bus_exact.inner.write_bytes(tex_va, &[5u8; 64]);
-    let mut cache_exact =
-        super::TextureDecodeCache::with_residency_mode(viberden_policy::GpuResidencyMode::Exact);
+    let mut cache_exact = super::texture_cache::TextureDecodeCache::with_residency_mode(
+        viberden_policy::GpuResidencyMode::Exact,
+    );
     let _ = cache_exact
         .get_or_decode(&tic, header_words, &mut bus_exact, &mut scratch)
         .unwrap();
@@ -15354,8 +15362,9 @@ fn d5_d6_residency_modes_exact_and_verify() {
         read_calls: 0,
     };
     bus_verify.inner.write_bytes(tex_va, &[5u8; 64]);
-    let mut cache_verify =
-        super::TextureDecodeCache::with_residency_mode(viberden_policy::GpuResidencyMode::Verify);
+    let mut cache_verify = super::texture_cache::TextureDecodeCache::with_residency_mode(
+        viberden_policy::GpuResidencyMode::Verify,
+    );
     let d0 = cache_verify
         .get_or_decode(&tic, header_words, &mut bus_verify, &mut scratch)
         .unwrap();
@@ -15454,8 +15463,9 @@ fn o3_volatile_cooldown_resets_invalidation_count_and_exits_volatile() {
     bus.inner.write_bytes(tex_va, &raw);
     let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
     let tic = TicDescriptor::decode(header_words).unwrap();
-    let mut cache =
-        super::TextureDecodeCache::with_residency_mode(viberden_policy::GpuResidencyMode::Resident);
+    let mut cache = super::texture_cache::TextureDecodeCache::with_residency_mode(
+        viberden_policy::GpuResidencyMode::Resident,
+    );
     let mut scratch = DrawScratchBuffers::default();
 
     // Initial miss.

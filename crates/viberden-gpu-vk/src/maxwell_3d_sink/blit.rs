@@ -13,8 +13,9 @@ use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
+use super::VkMaxwell3dSink;
+use super::residency::build_fermi2d_resident_key;
 use super::worker::{ActiveSessionKey, WorkerMsg, WorkerResidentBlit2dReq};
-use super::{VkMaxwell3dSink, build_fermi2d_resident_key};
 use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, read_fermi2d_surface_layer,
     read_fermi2d_surface_layer_with_gob_swap, write_fermi2d_surface_layer,

@@ -1,0 +1,475 @@
+//! Resident surface keys, landing and readback.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
+
+use ash::vk;
+use viberden_gpu_core::maxwell::{
+    Fermi2dSurface, Fermi2dSurfaceLayout, GpuExecError, GpuMemoryBus, Maxwell3dRenderTarget,
+    Maxwell3dSurfaceLayout, block_linear_footprint_bytes,
+};
+use viberden_hw_spec::maxwell::MaxwellRtFormat;
+use viberden_policy::GpuResidencyMode;
+use viberden_types::ByteLen;
+
+use super::VkMaxwell3dSink;
+use super::ranges::PhysRangeCache;
+use super::surface_io::{rt_pixel_width_and_format, validate_zeta_surface};
+use super::worker::{
+    ActiveSessionKey, CachedDrawPreamblePayload, LastDrawPreambleCache, MAX_RECYCLED_PREAMBLE_ARCS,
+    WorkerMsg, empty_bytes_arc,
+};
+use crate::cache_budget::CacheBudget;
+use crate::maxwell_3d::{
+    ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, Vk3dPerfAtomics, map_rt_format_to_vk,
+};
+use crate::maxwell_3d_state::Maxwell3dSampleCount;
+use crate::resident_surfaces::{
+    ResidentSurfaceKey, ResidentSurfaceLayout, canonical_resident_color_format,
+    normalize_phys_ranges, ranges_overlap,
+};
+
+impl VkMaxwell3dSink {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "selects, orders and lands the surfaces under one budget"
+    )]
+    pub(super) fn pre_land_for_resident_keys(
+        &mut self,
+        target_keys: &[(&ResidentSurfaceKey, bool)],
+        snapshots: &mut Arc<[ResidentSurfaceSnapshot]>,
+        target: &ActiveSessionKey,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<Vec<u64>, GpuExecError> {
+        let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
+        let cur_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
+        if !is_verify
+            && cur_mirror_epoch != 0
+            && cur_mirror_epoch == self.last_pre_land_mirror_epoch
+            && self.pre_land_under_budget
+            && target_keys
+                .iter()
+                .all(|&(k, _)| self.pre_land_clean_keys.contains(k))
+        {
+            return Ok(Vec::new());
+        }
+        let t_pre_land = self.perf.start_timer();
+        let mut landed_any = false;
+        let mut superseded_image_ids: Vec<u64> = Vec::new();
+        let mut clean_now: Vec<usize> = Vec::new();
+        let land_handle = &self.cached_land_handle;
+        let use_dirty_index =
+            self.cached_mirror_epoch != 0 && Arc::ptr_eq(snapshots, &self.cached_snapshots);
+        for (tk_idx, &(key, full_overwrite)) in target_keys.iter().enumerate() {
+            if !is_verify
+                && cur_mirror_epoch != 0
+                && cur_mirror_epoch == self.last_pre_land_mirror_epoch
+                && self.pre_land_clean_keys.contains(key)
+            {
+                continue;
+            }
+            let mut needs_land = false;
+            let mut has_alias = false;
+            let mut skipped_covered = false;
+            let mut check_snap = |snap: &ResidentSurfaceSnapshot| {
+                if !snap.dirty_on_gpu
+                    || snap.key == *key
+                    || !ranges_overlap(&snap.key.phys_ranges, &key.phys_ranges)
+                {
+                    return;
+                }
+                if full_overwrite
+                    && !is_verify
+                    && crate::resident_surfaces::ranges_cover(
+                        &key.phys_ranges,
+                        &snap.key.phys_ranges,
+                    )
+                {
+                    // The upcoming GPU op unconditionally overwrites 100% of `snap`'s physical
+                    // pages; the worker discards `snap` without a CPU readback + swizzle.
+                    skipped_covered = true;
+                    if !superseded_image_ids.contains(&snap.image_id) {
+                        superseded_image_ids.push(snap.image_id);
+                    }
+                    return;
+                }
+                needs_land = true;
+                has_alias = true;
+            };
+            if use_dirty_index {
+                for &idx in &self.cached_dirty_snap_indices {
+                    if let Some(snap) = snapshots.get(idx) {
+                        check_snap(snap);
+                    }
+                }
+            } else {
+                for snap in snapshots.iter() {
+                    check_snap(snap);
+                }
+            }
+            if skipped_covered && !needs_land {
+                self.cached_mirror_epoch = 0;
+            }
+            if has_alias {
+                self.perf.land_pre_calls.fetch_add(1, Ordering::Relaxed);
+                if land_handle.land_overlapping_phys_ranges(&key.phys_ranges, bus)? > 0 {
+                    landed_any = true;
+                }
+            } else if !skipped_covered {
+                clean_now.push(tk_idx);
+            }
+        }
+        let mut rem_count = snapshots.len();
+        let mut rem_bytes: u64 = if use_dirty_index {
+            self.cached_snapshot_total_bytes
+        } else {
+            snapshots
+                .iter()
+                .map(|s| u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX))
+                .sum()
+        };
+        let budget = CacheBudget::surfaces_from_device_local(
+            self.device_local_bytes.load(Ordering::Acquire),
+        );
+        let high_count = crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64);
+        let low_count = (high_count / 4).saturating_mul(3);
+        if rem_count >= high_count || rem_bytes >= budget.expected {
+            let mut candidates: Vec<&ResidentSurfaceSnapshot> = snapshots
+                .iter()
+                .filter(|s| !target_keys.iter().any(|&(k, _)| k == &s.key))
+                .collect();
+            candidates.sort_by_key(|s| s.last_used_seq);
+            let mut victim_keys = Vec::new();
+            let mut dirty_victim_phys = Vec::new();
+            for s in candidates {
+                if rem_count <= low_count && rem_bytes <= budget.minimum {
+                    break;
+                }
+                victim_keys.push(s.key.clone());
+                if s.dirty_on_gpu {
+                    dirty_victim_phys.extend_from_slice(&s.key.phys_ranges);
+                }
+                rem_count = rem_count.saturating_sub(1);
+                rem_bytes =
+                    rem_bytes.saturating_sub(u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX));
+            }
+            if !dirty_victim_phys.is_empty() {
+                normalize_phys_ranges(&mut dirty_victim_phys);
+                if land_handle.land_overlapping_phys_ranges(&dirty_victim_phys, bus)? > 0 {
+                    landed_any = true;
+                }
+            }
+            if !victim_keys.is_empty() {
+                self.perf.pre_land_evicts.fetch_add(
+                    u64::try_from(victim_keys.len()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+                let (evict_tx, evict_rx) = mpsc::sync_channel(1);
+                let send_res =
+                    self.ensure_worker_flushed()?
+                        .send(WorkerMsg::EvictResidentSurfaces {
+                            keys: victim_keys,
+                            reply: evict_tx,
+                        });
+                if send_res.is_err() {
+                    self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                    return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+                }
+                let _ = evict_rx.recv();
+                landed_any = true;
+            }
+        }
+        if landed_any {
+            self.last_pre_land_mirror_epoch = 0;
+            self.pre_land_under_budget = false;
+            self.pre_land_clean_keys.clear();
+            *snapshots = self.query_resident_surfaces(target)?;
+        } else if !is_verify
+            && cur_mirror_epoch != 0
+            && cur_mirror_epoch == self.mirror_epoch.load(Ordering::Acquire)
+        {
+            if self.last_pre_land_mirror_epoch != cur_mirror_epoch {
+                self.last_pre_land_mirror_epoch = cur_mirror_epoch;
+                self.pre_land_clean_keys.clear();
+            }
+            self.pre_land_under_budget = rem_count < high_count && rem_bytes < budget.expected;
+            if self.pre_land_clean_keys.len() >= 512 {
+                self.pre_land_clean_keys.clear();
+            }
+            for tk_idx in clean_now {
+                if let Some(&(k, _)) = target_keys.get(tk_idx) {
+                    self.pre_land_clean_keys.insert(k.clone());
+                }
+            }
+        } else {
+            self.last_pre_land_mirror_epoch = 0;
+            self.pre_land_under_budget = false;
+            self.pre_land_clean_keys.clear();
+        }
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.pre_land_ns, t_pre_land);
+        Ok(superseded_image_ids)
+    }
+
+    pub(super) fn query_resident_surfaces(
+        &mut self,
+        target: &ActiveSessionKey,
+    ) -> Result<Arc<[ResidentSurfaceSnapshot]>, GpuExecError> {
+        let cur_epoch = self.mirror_epoch.load(Ordering::Acquire);
+        if self.cached_mirror_epoch == cur_epoch
+            && self.cached_snapshots.len()
+                < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
+        {
+            return Ok(Arc::clone(&self.cached_snapshots));
+        }
+        let t_q = self.perf.start_timer();
+        self.perf
+            .res_query_roundtrips
+            .fetch_add(1, Ordering::Relaxed);
+        // Ensure worker is alive before querying.
+        let _ = self.sync_device_caps(target);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self
+            .ensure_worker_flushed()?
+            .send(WorkerMsg::QueryResidentSurfaces { reply: reply_tx });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        let snaps = self.finish_worker_reply(reply_rx.recv())?;
+        if self.mirror_epoch.load(Ordering::Acquire) == cur_epoch {
+            self.cached_snapshots = Arc::clone(&snaps);
+            self.cached_snap_by_key.clear();
+            self.cached_snapshot_first_phys.clear();
+            self.cached_snapshot_phys_ranges.clear();
+            self.cached_dirty_snap_indices.clear();
+            let mut total_bytes = 0u64;
+            for (idx, s) in snaps.iter().enumerate() {
+                total_bytes = total_bytes
+                    .saturating_add(u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX));
+                if s.dirty_on_gpu {
+                    self.cached_dirty_snap_indices.push(idx);
+                }
+                self.cached_snap_by_key.insert(s.key.clone(), idx);
+                self.cached_snapshot_phys_ranges
+                    .extend_from_slice(&s.key.phys_ranges);
+                if let Some(&(first_phys, _)) = s.key.phys_ranges.first() {
+                    self.cached_snapshot_first_phys
+                        .entry(first_phys)
+                        .or_default()
+                        .push(idx);
+                }
+            }
+            normalize_phys_ranges(&mut self.cached_snapshot_phys_ranges);
+            let (smin, smax) = match (
+                self.cached_snapshot_phys_ranges.first(),
+                self.cached_snapshot_phys_ranges.last(),
+            ) {
+                (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
+                _ => (u64::MAX, 0),
+            };
+            self.cached_snapshot_phys_min = smin;
+            self.cached_snapshot_phys_max = smax;
+            self.cached_snapshot_total_bytes = total_bytes;
+            self.cached_mirror_epoch = cur_epoch;
+        }
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
+        Ok(snaps)
+    }
+
+    pub(super) fn readback_resident_surface_for_verify(
+        &mut self,
+        key: &ResidentSurfaceKey,
+    ) -> Result<Option<ResidentSurfaceReadbackBytes>, GpuExecError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self
+            .ensure_worker_flushed()?
+            .send(WorkerMsg::ReadbackResidentSurface {
+                key: key.clone(),
+                reply: reply_tx,
+            });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        self.finish_worker_reply(reply_rx.recv())
+    }
+}
+
+pub(super) fn build_rt_resident_key(
+    rt: &Maxwell3dRenderTarget,
+    format: MaxwellRtFormat,
+    phys_cache: &mut PhysRangeCache,
+    bus: &dyn GpuMemoryBus,
+) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
+    let (pixel_width, _) = rt_pixel_width_and_format(rt)?;
+    let bpp = format.bytes_per_pixel();
+    let row_bytes = pixel_width
+        .checked_mul(bpp)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    let footprint = match rt.layout {
+        Maxwell3dSurfaceLayout::Linear => u64::from(rt.width)
+            .checked_mul(u64::from(rt.height))
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?,
+        Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => block_linear_footprint_bytes(
+            row_bytes,
+            rt.height,
+            1,
+            block_height_log2,
+            block_depth_log2,
+        )?
+        .get(),
+    };
+    let phys_ranges = phys_cache.resolve(rt.address, ByteLen::new(footprint), bus)?;
+    let vk_format = map_rt_format_to_vk(format);
+    Ok((
+        ResidentSurfaceKey {
+            phys_ranges,
+            width: pixel_width,
+            height: rt.height,
+            depth: 1,
+            is_3d: false,
+            array_layers: 1,
+            bpp_bytes: bpp,
+            layout: ResidentSurfaceLayout::from_guest(rt.layout, rt.width),
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil: false,
+            canonical_format: canonical_resident_color_format(vk_format),
+            zeta_guest_format: None,
+        },
+        footprint,
+    ))
+}
+
+pub(super) fn build_zeta_resident_key(
+    zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
+    depth_vk_format: vk::Format,
+    phys_cache: &mut PhysRangeCache,
+    bus: &dyn GpuMemoryBus,
+) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
+    let (zfmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
+    let bpp = zfmt.bytes_per_pixel();
+    let footprint = match zeta.layout {
+        Maxwell3dSurfaceLayout::Linear => u64::try_from(total_usize)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?,
+        Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => block_linear_footprint_bytes(
+            row_bytes,
+            zeta.height,
+            1,
+            block_height_log2,
+            block_depth_log2,
+        )?
+        .get(),
+    };
+    let phys_ranges = phys_cache.resolve(zeta.address, ByteLen::new(footprint), bus)?;
+    Ok((
+        ResidentSurfaceKey {
+            phys_ranges,
+            width: zeta.width,
+            height: zeta.height,
+            depth: 1,
+            is_3d: false,
+            array_layers: 1,
+            bpp_bytes: bpp,
+            layout: ResidentSurfaceLayout::from_guest(zeta.layout, row_bytes),
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil: true,
+            canonical_format: depth_vk_format,
+            zeta_guest_format: Some(zeta.format),
+        },
+        footprint,
+    ))
+}
+
+pub(super) fn build_fermi2d_resident_key(
+    surf: &Fermi2dSurface,
+    vk_format: vk::Format,
+    bpp: u32,
+    phys_cache: &mut PhysRangeCache,
+    bus: &dyn GpuMemoryBus,
+) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
+    let row_bytes = surf
+        .width
+        .checked_mul(bpp)
+        .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
+    let footprint = match surf.layout {
+        Fermi2dSurfaceLayout::Linear { pitch } => u64::from(pitch)
+            .checked_mul(u64::from(surf.height))
+            .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow"))?,
+        Fermi2dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => block_linear_footprint_bytes(
+            row_bytes,
+            surf.height,
+            1,
+            block_height_log2,
+            block_depth_log2,
+        )?
+        .get(),
+    };
+    let phys_ranges = phys_cache.resolve(surf.address, ByteLen::new(footprint), bus)?;
+    Ok((
+        ResidentSurfaceKey {
+            phys_ranges,
+            width: surf.width,
+            height: surf.height,
+            depth: 1,
+            is_3d: false,
+            array_layers: 1,
+            bpp_bytes: bpp,
+            layout: ResidentSurfaceLayout::from_fermi2d_layout(surf.layout),
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil: false,
+            canonical_format: canonical_resident_color_format(vk_format),
+            zeta_guest_format: None,
+        },
+        footprint,
+    ))
+}
+
+impl VkMaxwell3dSink {
+    pub(super) fn recycle_missed_preamble(&mut self, mut cached: Box<LastDrawPreambleCache>) {
+        cached.ctx.rts.clear();
+        if cached.ctx.rts.capacity() > self.scratch_ctx_rts.capacity() {
+            std::mem::swap(&mut self.scratch_ctx_rts, &mut cached.ctx.rts);
+        }
+        cached.ctx.formats.clear();
+        if cached.ctx.formats.capacity() > self.scratch_ctx_formats.capacity() {
+            std::mem::swap(&mut self.scratch_ctx_formats, &mut cached.ctx.formats);
+        }
+        if let Some(mut arc) = cached.payload.take()
+            && self.local_preamble_arc_pool.len() < MAX_RECYCLED_PREAMBLE_ARCS
+            && let Some(p) = Arc::get_mut(&mut arc)
+        {
+            p.vs_key = None;
+            p.fs_key = None;
+            p.vs_bytecode = empty_bytes_arc();
+            p.fs_bytecode = empty_bytes_arc();
+            p.vertex_layout.streams.clear();
+            p.vertex_layout.attributes.clear();
+            p.blend_states.clear();
+            self.local_preamble_arc_pool.push(arc);
+        }
+        if self.recycled_preamble_box.is_none() {
+            self.recycled_preamble_box = Some(cached);
+        }
+    }
+
+    pub(super) fn take_recycled_preamble_arc(&mut self) -> Option<Arc<CachedDrawPreamblePayload>> {
+        if let Some(arc) = self.local_preamble_arc_pool.pop() {
+            return Some(arc);
+        }
+        if let Ok(mut guard) = self.preamble_arc_pool.try_lock()
+            && !guard.is_empty()
+        {
+            self.local_preamble_arc_pool.extend(guard.drain(..));
+        }
+        self.local_preamble_arc_pool.pop()
+    }
+}

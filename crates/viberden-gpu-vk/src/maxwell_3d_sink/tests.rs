@@ -45,6 +45,12 @@ use super::state::{
     resolve_fixed_point_size_bits, resolve_lower_left_frag_coord_height_bits,
     validate_zeta_matches,
 };
+use super::storage_images::{
+    StageStorageImageAcc, check_cross_class_storage_image_aliases,
+    check_cross_class_storage_image_aliases_with_extra_tex, fetch_all_draw_storage_images,
+    fetch_all_draw_storage_images_with_gob_swap, fetch_stage_graphics_storage_images,
+    write_storage_image_readbacks_to_bus,
+};
 use super::surface_io::{
     apply_zeta_clear_rect_ds, decode_supported_zeta_format, fetch_initial_zeta_for_draw,
     is_full_target_rect, merge_masked_color_rect, pack_zeta_depth_stencil, read_rt_pixels_from_bus,
@@ -75,11 +81,8 @@ use super::worker::{
     should_publish_resident_snapshot, worker_tess_stages,
 };
 use super::{
-    BIND_GROUP_STAGE_FRAGMENT, StageStorageImageAcc, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
-    check_cross_class_storage_image_aliases,
-    check_cross_class_storage_image_aliases_with_extra_tex, fetch_all_draw_storage_images,
-    fetch_all_draw_storage_images_with_gob_swap, fetch_stage_graphics_storage_images,
-    validate_draw_preconditions, vk_err_to_exec_err, write_storage_image_readbacks_to_bus,
+    BIND_GROUP_STAGE_FRAGMENT, VkMaxwell3dSink, VkMaxwell3dSinkConfig, validate_draw_preconditions,
+    vk_err_to_exec_err,
 };
 use crate::VkBackendError;
 use crate::maxwell_3d::{

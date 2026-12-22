@@ -6,9 +6,9 @@ use std::sync::Arc;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
-use super::SsboContentCache;
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::{effective_mapping_epochs, set_page_stamp};
+use super::ssbo_cache::SsboContentCache;
 use super::state::is_emulated_topology;
 use super::texture_cache::RegionEpochs;
 use super::tic::check_surface_limit;

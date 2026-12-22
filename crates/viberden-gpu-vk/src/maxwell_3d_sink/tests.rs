@@ -11845,9 +11845,8 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
 
 #[test]
 fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
-    use super::{
-        SSBO_BIND_RANGE_CAP_LOG, probe_contiguous_mapped_ssbo, record_ssbo_bind_range_cap_hit,
-    };
+    use super::probe_contiguous_mapped_ssbo;
+    use super::ssbo_cache::{SSBO_BIND_RANGE_CAP_LOG, record_ssbo_bind_range_cap_hit};
     struct VirtualWideBus {
         base: u64,
         len: u64,

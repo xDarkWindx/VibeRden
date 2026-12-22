@@ -12,12 +12,13 @@ use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::effective_mapping_epochs;
+use super::ssbo_cache::SsboContentCache;
 use super::tic::check_surface_limit;
 use super::worker::{
     CbufArcPool, CbufData, INLINE_CBUF_CAP, MAX_LOCAL_CBUF_ARCS_PER_LEN, MAX_LOCAL_CBUF_ARCS_TOTAL,
     MAX_RECYCLED_CBUF_LEN, OptionalDrawStages,
 };
-use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, SsboContentCache};
+use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
 
 /// Pages just armed, with the armed and global epochs read before arming.

@@ -257,3 +257,43 @@ com a janela serial de `~5 ms`. O alvo exige também cortar custo total e encurt
 **O que derruba este desenho:** esperas `Dados → Imagens` frequentes na etapa 0; `Dados` acima de
 `15 ms/f` na etapa 2 (nesse caso, a geometria pode passar para `Imagens` antes de desistir); ou cortes de
 custo que levem o `Back` sozinho a `~19 ms/f`, o que daria o mesmo quadro sem contrato novo.
+
+---
+
+## 10. Ocarina (`04004860224DEC000`), homebrews e confiança nas medidas (`1441d5c1`)
+
+AMD RX 9070 XT, build controlada limpa, `--stats medium`, sem captura de quadros. Referência de velocidade:
+Vibeden `e6822ae5` na mesma máquina, que tem artefatos no mundo. Referência de imagem do mundo: Vibeden em
+NVIDIA.
+
+| Cena | VibeRden | Vibeden | Grau |
+| --- | --- | --- | --- |
+| Cutscene inicial, sem apertar nada | **`44,3 / 44,8 / 44,4 FPS`** (antes: `8,6`) | `~48–51` | medido, 3 rodadas de `87 s` |
+| Menu de carregar | `~58` (antes: `~5`) | — | medido, 1 rodada |
+| Mundo do save | `~1,5`, tela preta, `benchmark_valid=false` | `~57` | **não comparável**: `~9–33` mil comandos recusados |
+| FE, Praça (controle) | `33,4 / 31,4 / 33,1` | `60,2` | medido, sem mudança |
+
+- **Causa dos `8,6 FPS`:** cinco janelas de `16 MiB` sobrepostas do mesmo SSBO, cada uma com seu buffer;
+  gravar em uma obrigava a ler as outras de volta (`~5` esperas de GPU por quadro). Corrigido em `81c75d20`.
+- **Gargalo atual da cutscene:** espera em série pela GPU (motor 3D `~67%`, todas as threads de CPU
+  `< 26%`). Próximo custo visível: texturas do compute (`cp_ms tex`), `~2,5 ms` por quadro.
+- **Imagem:** cutscene e menu conferem a olho com a referência. O mundo falha por recursos ausentes:
+  `maxwell3d_mrt_rt_overlap`; atributos de VS nos offsets `0x40f0` e `0x0150`; endereço global que não resolve para
+  um cbuf (VS `0x90`, FS `0x7a0`, CS `0x2f0`/`0x740`); tabela `BRX` em `0x9910`; `TLD4.PTP` com offset variável
+  (CS `0x480`); opcode `0x59f` (CS `0x5040`); registrador especial de `S2R` no FS `0x37c0`.
+- **Aberto em `81c75d20`:** a primeira escrita numa janela já guardada só para leitura não junta as vizinhas.
+
+**Homebrews.** Rodavam com `128 MiB` de memória, e o OpenGL não iniciava (`1441d5c1`). O `argv` padrão também não
+aponta para o arquivo, e o `romfsInit` falha: ver `--argv` em [`tools.md`](../tools.md).
+
+| Homebrew | Resultado | Serve de benchmark? |
+| --- | --- | --- |
+| `Furmark-NX`, Furmark | `600 FPS`, o teto de `--speed-limit 1000`; imagem certa | Só como teste de fumaça |
+| `Furmark-NX`, PathTracing | tela lisa: `2D blit source rect empty or exceeds surface bounds` | Não, defeito aberto |
+| `dk_probe` | `0,053–0,065 µs` por draw na CPU do guest; `10.000` draws em `~21 ms` por quadro | Sim, para custo por draw |
+| `TegraBurn`, Bandwidth | CPU ok; **os números de GPU são falsos**: `1285` dispatches recusados (`LD`/`ST` genéricos, que o Vibeden também não traduz) | Só a parte de CPU |
+| `amberlith-1.31.0` | `724` casos, `0` falhas, até o corte em `75 s` | É conformidade, não FPS |
+
+**As medidas são confiáveis** (medido): FPS do log, do relógio externo e do CSV concordam; a soma das threads é igual ao
+total do processo; por thread, o tempo de CPU difere do contador de ciclos em até `~3` pontos. `--stats perf` baixa o
+FE de `~32` para `27,2 FPS`: serve para repartir custo, nunca para comparar FPS.

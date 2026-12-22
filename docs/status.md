@@ -4,7 +4,7 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-16 · branch `dev` (`origin/dev` pós-Wave 29; `main` em `d5f069c`; Waves 1–29 + Delta-1/2 + A32 + GUI integradas; `cargo xtask check` GREEN: `2394` testes em 42 suítes na época; em 2026-12-22 a `dev` em `8a61e5a` **não** está verde, ver D9)
+Atualizado: 2026-12-22 (paridade com o Vibeden) · branch `dev` (`origin/dev` pós-Wave 29; `main` em `d5f069c`; Waves 1–29 + Delta-1/2 + A32 + GUI integradas; `cargo xtask check` GREEN: `2394` testes em 42 suítes na época; em 2026-12-22 a `dev` em `8a61e5a` **não** está verde, ver D9)
 
 ---
 
@@ -83,7 +83,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Jogo | Cena de referência | Âncora | Meta inicial |
 | --- | --- | --- | --- |
 | **Pokopia** (`0400A3A01EE4C000`) | Cena leve (primeiro alvo NX2) | A fixar após abrir em `exact` | 60 FPS estáveis, imagem certa |
-| **Ocarina** (`0400486024DEC000`) | Embaixo da sacada | A fixar após abrir em `exact` | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
+| **Ocarina** (`0400486024DEC000`) | Embaixo da sacada (mundo ainda preto; por ora, a cutscene inicial) | Cutscene: `~44,5 FPS`, contra `~48–51` do Vibeden ([medidas](tasks/vibeden-parity.md)) | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
 | **FE** (`04007EF01F8AE000`) | Praça | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 | **Bananza** (`040074A01BF12000`) | Caverna | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 

@@ -265,6 +265,11 @@ A lista canônica e sempre atualizada de subcomandos e flags é impressa por `vi
 ligados, 12 execuções por segundo de tempo do guest; o resumo final traz a linha `cheats:`. Não rodam
 sob `--cpu verify*`. `--speed-limit <N>` vale também headless e mede acima do limite do jogo.
 
+**Homebrew com recursos internos (`romfs`):** o programa reabre o próprio arquivo pelo caminho em `argv`,
+e o padrão (`homebrew`) não existe no SD. Copie o `.nro` para `<sd-dir>/switch/<nome>/` e passe
+`--argv sdmc:/switch/<nome>/<nome>.nro`; sem isso, `romfsInit` devolve `0x202`. Homebrews recebem a mesma
+memória que os jogos (`memory_layout`).
+
 **Decodificação de vídeo (`viberden-video-dec`):** o crate liga um `FFmpeg` estático (libavcodec com
 libdav1d) apontado por `VIBERDEN_FFMPEG_DIR` (pastas `include/` e `lib/` com `avcodec`, `swresample` e
 `avutil`; hoje a build 9.0.2 `Takoroka/ffmpeg-av1` `9.0.2-av1-1` do cache do Vibeden em

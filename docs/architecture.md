@@ -1415,6 +1415,10 @@ storage e extensões de amostragem (Wave 22B/22C).
      protegendo tanto o prefixo `[0 .. sub_off)` contra offsets negativos quanto o limite superior em
      acessos decompostos `64`/`128` bits (leitura/atômico OOB retorna `0`; escrita/`RED` OOB é
      descartada integralmente), acompanhado de **`ssbo_conservative_dirty_bytes`** por draw/sessão.
+     **Janelas sobrepostas entre comandos:** quando um shader que escreve pede uma janela ainda não
+     guardada, o cache a une às vizinhas que ela cobre, num buffer só de até `64 MiB`
+     (`plan_join`, `ssbo_cache.rs`). Sem isso, cada escrita obrigava a ler as outras janelas de volta.
+     Janelas só de leitura não são unidas, e cada ligação ao shader continua limitada a `16 MiB`.
   3. **Tempo de vida do buffer de host:** o rastreador de submissão de `viberden-gpu-vk` retém
      posse/referência do `VkBuffer` e de sua alocação até a conclusão do `GpuFenceSeq` associado na
      timeline semaphore, impedindo liberação ou reuso enquanto o `VkCommandBuffer` estiver em voo.

@@ -23058,6 +23058,7 @@ pub(crate) fn resident_blit_is_raw_alias_copy(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -23079,7 +23080,8 @@ mod tests {
         PipelineCompileRequest, blend_reads_dst_alpha, compute_pipeline_key, is_bc_vk_format,
         merge_cbuf_bindings, tic_format_aspect, validate_and_index_cbufs,
         validate_cbuf_upload_range, validate_indexed_vertex_bounds, validate_rt_blend_support,
-        validate_vs_inputs_against_layout, verify_color_target_format_supported,
+        validate_vertex_bounds, validate_vs_inputs_against_layout,
+        verify_color_target_format_supported,
     };
     use crate::maxwell_3d_state::{
         BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, MAX_TEXTURE_2D_SLOTS,
@@ -24027,6 +24029,8 @@ mod tests {
 
     fn test_device_limits() -> Maxwell3dDeviceLimits {
         Maxwell3dDeviceLimits {
+            shader_float16: true,
+            shader_fp32_denorm_flush: true,
             max_vertex_input_attributes: 16,
             max_vertex_input_bindings: 16,
             max_vertex_input_attribute_offset: 2047,
@@ -26560,11 +26564,11 @@ mod tests {
         );
         assert_eq!(zero_stride.validate(), Ok(()));
         assert_eq!(
-            validate_non_indexed_vertex_bounds(&zero_stride, &[(0, vec![0u8; 4])], 0, 12, 0, 1),
+            validate_vertex_bounds(&zero_stride, &[(0, &[0u8; 4][..])], 0, 12, 0, 1),
             Ok(true)
         );
         assert_eq!(
-            validate_non_indexed_vertex_bounds(&zero_stride, &[(0, vec![0u8; 3])], 0, 12, 0, 1),
+            validate_vertex_bounds(&zero_stride, &[(0, &[0u8; 3][..])], 0, 12, 0, 1),
             Ok(false)
         );
 
@@ -29065,6 +29069,7 @@ mod tests {
             buffer_image_height: 0,
         }]);
         let base_up = Maxwell3dTextureUpload {
+            is_texel_buffer: false,
             vk_format: vk::Format::R8G8B8A8_UNORM,
             is_bc: false,
             aspect: vk::ImageAspectFlags::COLOR,
@@ -30592,6 +30597,7 @@ mod tests {
         data: &[u8],
     ) -> Maxwell3dTextureUpload<'_> {
         Maxwell3dTextureUpload {
+            is_texel_buffer: false,
             vk_format,
             is_bc,
             aspect,
@@ -30756,7 +30762,7 @@ mod tests {
         sampler.min_lod_bits = 1.0_f32.to_bits();
         sampler.max_lod_bits = 1.0_f32.to_bits();
         let upload_clamped = Maxwell3dTextureUpload {
-            mip_regions,
+            mip_regions: Arc::from(mip_regions),
             sampler,
             ..upload_mip
         };
@@ -32360,6 +32366,7 @@ mod tests {
             .is_ok()
         );
         let tex_up = Maxwell3dTextureUpload {
+            is_texel_buffer: false,
             vk_format: vk::Format::R8G8B8A8_UNORM,
             is_bc: false,
             aspect: vk::ImageAspectFlags::COLOR,
@@ -34038,6 +34045,7 @@ mod tests {
         let mut session = new_session(4, 4, PixelFormat::Rgba8Unorm);
         let pixels = [0xFFu8; 16];
         let mut upload = Maxwell3dTextureUpload {
+            is_texel_buffer: false,
             vk_format: vk::Format::R8G8B8A8_UNORM,
             is_bc: false,
             aspect: vk::ImageAspectFlags::COLOR,
@@ -34213,6 +34221,8 @@ mod tests {
         let init_stencil = vec![0x11u8; 16];
         let out = session
             .execute_draw_fused(super::FusedDrawRequest {
+                xfb_config: None,
+                xfb_buffers: &[],
                 initial_rt_pixels: &[init_color],
                 depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                 initial_depth: Some(&init_depth),
@@ -34264,6 +34274,7 @@ mod tests {
         let layout = pos_uv_layout();
         let tex_pixels = [64u8, 192, 128, 255].repeat(4);
         let tex_upload = Maxwell3dTextureUpload {
+            is_texel_buffer: false,
             vk_format: vk::Format::R8G8B8A8_UNORM,
             is_bc: false,
             aspect: vk::ImageAspectFlags::COLOR,
@@ -34318,6 +34329,8 @@ mod tests {
         // Draw 1: `initial_rt_pixels` empty on uninitialized RT -> fails AFTER `prepare_fused_texture_uploads`
         // and BEFORE `submit_and_wait`. Texture with `content_id = 42` must NOT be marked cached.
         let err = session.execute_draw_fused(super::FusedDrawRequest {
+            xfb_config: None,
+            xfb_buffers: &[],
             initial_rt_pixels: &[],
             depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
             initial_depth: None,
@@ -34350,6 +34363,8 @@ mod tests {
         let init_color = vec![0u8; 2 * 2 * 4];
         let out = session
             .execute_draw_fused(super::FusedDrawRequest {
+                xfb_config: None,
+                xfb_buffers: &[],
                 initial_rt_pixels: &[init_color],
                 depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                 initial_depth: None,
@@ -34504,6 +34519,7 @@ mod tests {
         };
         let tex_pixels = [11u8, 22, 33, 255].repeat(4);
         let tex_upload = Maxwell3dTextureUpload {
+            is_texel_buffer: false,
             width: 2,
             height: 2,
             depth: 1,
@@ -34535,6 +34551,8 @@ mod tests {
         let init_color = vec![0u8; 2 * 2 * 4];
         session
             .execute_draw_fused(super::FusedDrawRequest {
+                xfb_config: None,
+                xfb_buffers: &[],
                 initial_rt_pixels: &[init_color],
                 depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                 initial_depth: None,
@@ -34609,6 +34627,7 @@ mod tests {
         };
         let tex_pixels = [44u8, 55, 66, 255].repeat(4);
         let tex_upload = Maxwell3dTextureUpload {
+            is_texel_buffer: false,
             width: 2,
             height: 2,
             depth: 1,
@@ -34649,6 +34668,8 @@ mod tests {
         let init_color = vec![0u8; 2 * 2 * 4];
         session
             .execute_draw_fused(super::FusedDrawRequest {
+                xfb_config: None,
+                xfb_buffers: &[],
                 initial_rt_pixels: &[init_color],
                 depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                 initial_depth: None,
@@ -34688,6 +34709,7 @@ mod tests {
         let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);
         let tex_pixels = [10u8, 20, 30, 255].repeat(4);
         let tex_upload = Maxwell3dTextureUpload {
+            is_texel_buffer: false,
             width: 2,
             height: 2,
             depth: 1,
@@ -34749,6 +34771,7 @@ mod tests {
         session.bound_textures.insert(
             (ShaderStage::Fragment.as_u8(), 0),
             crate::maxwell_3d_state::BoundTextureSlot {
+                buffer_view: vk::BufferView::null(),
                 image: vk::Image::null(),
                 view: vk::ImageView::null(),
                 sampler: bound_sampler,
@@ -34951,23 +34974,23 @@ mod tests {
     #[test]
     fn present_sample_view_format_aliases_srgb_rts_to_unorm() {
         assert_eq!(
-            VkMaxwell3dSession::present_sample_view_format(vk::Format::R8G8B8A8_SRGB),
+            Maxwell3dVkSession::present_sample_view_format(vk::Format::R8G8B8A8_SRGB),
             vk::Format::R8G8B8A8_UNORM
         );
         assert_eq!(
-            VkMaxwell3dSession::present_sample_view_format(vk::Format::B8G8R8A8_SRGB),
+            Maxwell3dVkSession::present_sample_view_format(vk::Format::B8G8R8A8_SRGB),
             vk::Format::B8G8R8A8_UNORM
         );
         assert_eq!(
-            VkMaxwell3dSession::present_sample_view_format(vk::Format::R8G8B8A8_UNORM),
+            Maxwell3dVkSession::present_sample_view_format(vk::Format::R8G8B8A8_UNORM),
             vk::Format::R8G8B8A8_UNORM
         );
         assert_eq!(
-            VkMaxwell3dSession::present_sample_view_format(vk::Format::B8G8R8A8_UNORM),
+            Maxwell3dVkSession::present_sample_view_format(vk::Format::B8G8R8A8_UNORM),
             vk::Format::B8G8R8A8_UNORM
         );
         assert_eq!(
-            VkMaxwell3dSession::present_sample_view_format(vk::Format::A2B10G10R10_UNORM_PACK32),
+            Maxwell3dVkSession::present_sample_view_format(vk::Format::A2B10G10R10_UNORM_PACK32),
             vk::Format::A2B10G10R10_UNORM_PACK32
         );
     }
@@ -34975,19 +34998,19 @@ mod tests {
     #[test]
     fn normalize_present_crop_elides_full_surface_identity_crop() {
         assert_eq!(
-            VkMaxwell3dSession::normalize_present_crop(Some([0, 0, 2560, 1440]), 2560, 1440),
+            Maxwell3dVkSession::normalize_present_crop(Some([0, 0, 2560, 1440]), 2560, 1440),
             None
         );
         assert_eq!(
-            VkMaxwell3dSession::normalize_present_crop(Some([0, 0, 1920, 1080]), 2560, 1440),
+            Maxwell3dVkSession::normalize_present_crop(Some([0, 0, 1920, 1080]), 2560, 1440),
             Some([0, 0, 1920, 1080])
         );
         assert_eq!(
-            VkMaxwell3dSession::normalize_present_crop(Some([16, 0, 2544, 1440]), 2560, 1440),
+            Maxwell3dVkSession::normalize_present_crop(Some([16, 0, 2544, 1440]), 2560, 1440),
             Some([16, 0, 2544, 1440])
         );
         assert_eq!(
-            VkMaxwell3dSession::normalize_present_crop(None, 2560, 1440),
+            Maxwell3dVkSession::normalize_present_crop(None, 2560, 1440),
             None
         );
     }

@@ -23521,6 +23521,7 @@ fn fetch_all_draw_ssbos_recorded<C: AsRef<[u8]>>(
     fetch_all_draw_ssbos_recorded_into(
         vs_ssbos,
         fs_ssbos,
+        None,
         cbufs,
         native_root_tables,
         effective_align,
@@ -23563,6 +23564,8 @@ fn fetch_all_draw_ssbos(
         bus,
         &mut probed,
         &mut rejects,
+        None,
+        None,
         None,
         None,
     )?;
@@ -24600,7 +24603,7 @@ fn fetch_all_draw_storage_images(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<FetchedDrawStorageImages, GpuExecError> {
-    fetch_all_draw_storage_images_with_gob_swap(vs_imgs, fs_imgs, cmd, false, true, bus, None)
+    fetch_all_draw_storage_images_with_gob_swap(vs_imgs, fs_imgs, None, cmd, false, true, bus, None)
 }
 
 fn fetch_all_draw_storage_images_with_gob_swap(
@@ -32207,7 +32210,7 @@ type ZetaWritebackState = (
     reason = "writes back color, depth/stencil, and SSBO readbacks with min-extent subrect merging"
 )]
 fn write_draw_readbacks_to_bus(
-    rts: &[Maxwell3dRenderTarget],
+    rts: &[Option<Maxwell3dRenderTarget>],
     full_rt_pixels: &mut [Option<Vec<u8>>],
     swizzled_rt_pixels: &mut [Option<Vec<u8>>],
     fb_w: u32,
@@ -33528,6 +33531,8 @@ mod tests {
         let rt_va = 0x2_0000u64;
         bus.map_zero(rt_va, 16);
         let rt_lin = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: 8,
@@ -33686,6 +33691,8 @@ mod tests {
 
         let mut bus = SparseBus::default();
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x1000),
             width: 16,
@@ -33742,6 +33749,8 @@ mod tests {
         bad.clear_z = true;
         assert!(sink.clear(&bad, &mut bus).is_err());
         bad.zeta = Some(Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(0x2000),
             width: 4,
             height: 4,
@@ -34713,6 +34722,8 @@ mod tests {
             size: 4,
         });
         let mut rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x1000),
             width: 4,
@@ -34854,6 +34865,8 @@ mod tests {
             Err(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))
         );
         c_depth.zeta = Some(Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(0x2000),
             width: 4,
             height: 4,
@@ -34891,6 +34904,8 @@ mod tests {
         let mut bus = SparseBus::default();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
         let valid_rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x1000),
             width: 16,
@@ -35455,6 +35470,8 @@ mod tests {
         )
         .unwrap();
         let bl_rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_bl_va),
             width: w,
@@ -36227,6 +36244,8 @@ mod tests {
         // #128 [B3] invalid sampler_binding = 2 fails closed in draw().
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x1000),
             width: 16,
@@ -36311,6 +36330,8 @@ mod tests {
             ))
         );
         let mut z = Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(0x8000),
             width: 2,
             height: 2,
@@ -36362,6 +36383,8 @@ mod tests {
             bus.write_bytes(va, &[sentinel; 512]);
 
             let rt_8x8 = Maxwell3dRenderTarget {
+                layer_stride: 0,
+                is_volume: false,
                 slot: 0,
                 address: GpuVAddr::new(va),
                 width: 8,
@@ -36403,6 +36426,8 @@ mod tests {
             bus.write_bytes(va, &[sentinel; 512]);
 
             let zeta_8x8 = Maxwell3dZetaTarget {
+                layer_stride: 0,
+                is_volume: false,
                 address: GpuVAddr::new(va),
                 width: 8,
                 height: 8,
@@ -36466,6 +36491,8 @@ mod tests {
         let rt_va = 0x0001_0000u64;
         bus.map_zero(rt_va, 16);
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: 8,
@@ -36897,6 +36924,8 @@ mod tests {
         let mut bus = SparseBus::default();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x1000),
             width: 16,
@@ -36907,6 +36936,8 @@ mod tests {
             range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(64)).unwrap(),
         };
         let zeta = Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(0x2000),
             width: 4,
             height: 4,
@@ -37052,6 +37083,8 @@ mod tests {
 
         let lin_bytes = bus.read_bytes(lin_va, 16 * 16 * 4);
         let bl_rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(bl_va),
             width: w,
@@ -37305,6 +37338,8 @@ mod tests {
         // 1. validate_zeta_matches rejects overlapping RT0/ZETA ranges and accepts adjacent ones.
         let mut bus = SparseBus::default();
         let mk_zeta = |va: u64| Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(va),
             width: 4,
             height: 4,
@@ -37361,6 +37396,8 @@ mod tests {
         let rt_va = 0x0001_0000u64;
         bus.map_zero(rt_va, 16);
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: 8,
@@ -37640,6 +37677,8 @@ mod tests {
         bus.backing_map.insert(0x30_0000, vec![(0x1020, 64)]);
 
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x10_0000),
             width: 16,
@@ -37650,6 +37689,8 @@ mod tests {
             range: GpuVAddrRange::new(GpuVAddr::new(0x10_0000), ByteLen::new(64)).unwrap(),
         };
         let aliased_zeta = Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(0x20_0000),
             width: 4,
             height: 4,
@@ -37968,6 +38009,8 @@ mod tests {
         bus.map_zero(rt_va, 4 * 4 * 4);
 
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: 16,
@@ -38611,6 +38654,8 @@ mod tests {
         bus.write_words(ib_va, &[0, 1, 2]);
         bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: 16,
@@ -39462,6 +39507,8 @@ mod tests {
         let mut bus = SparseBus::default();
         bus.map_zero(0x4000, 16);
         let z_s8 = Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(0x4000),
             width: 2,
             height: 2,
@@ -40335,6 +40382,8 @@ mod tests {
     fn mrt_precondition_rejects_dim_mismatch_and_aliasing() {
         let mut bus = SparseBus::default();
         let rt0 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x1000),
             width: 16, // 4 pixels * 4 B/px
@@ -40378,6 +40427,8 @@ mod tests {
         cmd.render_targets = vec![Some(rt0), Some(rt1_ok)];
         cmd.depth_state.test_enable = true;
         cmd.zeta = Some(Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(0x2000), // overlaps RT1
             width: 4,
             height: 4,
@@ -41526,6 +41577,8 @@ mod tests {
     #[test]
     fn resolve_fixed_point_size_bits_covers_topology_and_program_override() {
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x1000),
             width: 16,
@@ -42761,6 +42814,8 @@ mod tests {
 
         // Verify resolve_draw_rasterizer_and_bias propagates all fields cleanly.
         let mut snap = sample_draw_snapshot(Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x1000),
             width: 16,
@@ -43453,6 +43508,8 @@ mod tests {
 
         // resolve_lower_left_frag_coord_height_bits covers UpperLeft, Position(0)-only, scaled, and unscaled.
         let mut cmd = sample_draw_snapshot(Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x1000),
             width: 16,
@@ -44104,6 +44161,8 @@ mod tests {
 
         // resolve_draw_rasterizer_and_bias propagates mandated_early_z.
         let mut snap = sample_draw_snapshot(Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x1_0000),
             width: 16,
@@ -44650,6 +44709,7 @@ mod tests {
             let err = sink.fetch_draw_ssbos_recorded(
                 &[],
                 &ssbo_pair(w0, w1),
+                None,
                 &make_cbuf(a, b),
                 None,
                 &mut bus,
@@ -44673,6 +44733,7 @@ mod tests {
             .fetch_draw_ssbos_recorded(
                 &[],
                 &ssbo_pair(true, true),
+                None,
                 &make_cbuf(0x1_0000, 0x1_0000),
                 None,
                 &mut bus,
@@ -44688,6 +44749,7 @@ mod tests {
             .fetch_draw_ssbos_recorded(
                 &[],
                 &ssbo_pair(true, false),
+                None,
                 &make_cbuf(0x1_0000, 0x1_0004),
                 None,
                 &mut bus,
@@ -44703,6 +44765,7 @@ mod tests {
             .fetch_draw_ssbos_recorded(
                 &[],
                 &ssbo_pair(false, false),
+                None,
                 &make_cbuf(0x1_0000, 0x5_0000),
                 None,
                 &mut bus,
@@ -44719,6 +44782,7 @@ mod tests {
             .fetch_draw_ssbos_recorded(
                 &[],
                 &both_writable,
+                None,
                 &make_cbuf(0x1_0000, 0x2_0000),
                 None,
                 &mut bus,
@@ -44880,6 +44944,7 @@ mod tests {
             TextureDecodeCache::read_and_hash_guest_bytes(
                 GpuVAddr::new(tex_va),
                 0,
+                false,
                 &mut bus,
                 &mut scratch,
             ),
@@ -44889,6 +44954,7 @@ mod tests {
             TextureDecodeCache::read_and_hash_guest_bytes(
                 GpuVAddr::new(tex_va),
                 (super::MAX_CACHEABLE_TEXTURE_BYTES as u64) + 1,
+                false,
                 &mut bus,
                 &mut scratch,
             ),
@@ -45019,6 +45085,7 @@ mod tests {
             viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(va), ByteLen::new(len)).unwrap()
         };
         let adj_acc = super::StageSsboAcc {
+            dirty_spans: Vec::new(),
             null_slices: Vec::new(),
             slices: vec![
                 (ShaderStage::Fragment, 10, vec![0u8; 16].into()),
@@ -45053,6 +45120,7 @@ mod tests {
         // [B4]/[D5]: Aligned overlapping RO (0x1_0000..0x1_0020) + RW (0x1_0010..0x1_0030)
         // picks RW binding 11 and preserves min_logical_va = 0x1_0010 (sub_offset = 16)!
         let ro_rw_acc = super::StageSsboAcc {
+            dirty_spans: Vec::new(),
             null_slices: Vec::new(),
             slices: vec![
                 (ShaderStage::Fragment, 10, vec![0u8; 32].into()),
@@ -45084,6 +45152,7 @@ mod tests {
         // Overlapping RW (0x1_0000, binding 10) + RW (0x1_0010, binding 11) keeps FIRST writable
         // binding (10) as readback_binding and min_logical_va = 0x1_0000 (sub_offset = 0).
         let dual_writable_acc = super::StageSsboAcc {
+            dirty_spans: Vec::new(),
             null_slices: Vec::new(),
             slices: vec![
                 (ShaderStage::Fragment, 10, vec![0u8; 32].into()),
@@ -45714,6 +45783,7 @@ mod tests {
 
         // compute_unnormalized_tex_masks tracks VS/FS bits and ignores normalized / slot >= 128.
         let make_tex = |stage, slot, normalized_coords| super::DecodedTexture2d {
+            is_texel_buffer: false,
             stage,
             slot,
             format: viberden_gpu_core::PixelFormat::Rgba8Unorm,
@@ -45985,7 +46055,8 @@ mod tests {
             buffer_image_height: 0,
         }];
         let err =
-            super::decode_astc_2d_mip_chain(&[], &oversized_region, 1, 12, 12, false).unwrap_err();
+            super::decode_astc_2d_mip_chain(&[], &oversized_region, 1, 12, 12, false, false, false)
+                .unwrap_err();
         assert!(
             matches!(err, GpuExecError::LimitExceeded { .. }),
             "expected pre-decode LimitExceeded, got {err:?}"
@@ -45998,6 +46069,8 @@ mod tests {
         let rt_range =
             viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(0x2000), ByteLen::new(64)).unwrap();
         let mk_zeta = |w: u32, h: u32| viberden_gpu_core::Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(0x4000),
             width: w,
             height: h,
@@ -46091,6 +46164,8 @@ mod tests {
         }
 
         let dummy_rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x0050_0000),
             width: 8,
@@ -46256,6 +46331,8 @@ mod tests {
         );
         assert_eq!(alias_rejects, 1);
         let overlap_rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(img_va + 48),
             width: 8,
@@ -46270,7 +46347,7 @@ mod tests {
                 &ranges,
                 &[],
                 &[],
-                &[overlap_rt],
+                &[Some(overlap_rt)],
                 None,
                 &bus,
                 &mut alias_rejects,
@@ -46279,6 +46356,8 @@ mod tests {
         );
         assert_eq!(alias_rejects, 2);
         let overlap_zeta = viberden_gpu_core::Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(img_va + 48),
             width: 2,
             height: 2,
@@ -46311,6 +46390,8 @@ mod tests {
         let z_va = 0x0040_0000u64;
         bus.map_zero(z_va, 64);
         let dummy_rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x0050_0000),
             width: 8,
@@ -46328,6 +46409,8 @@ mod tests {
         cmd.rt0 = None;
         cmd.render_targets.clear();
         cmd.zeta = Some(viberden_gpu_core::Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(z_va),
             width: 2,
             height: 2,
@@ -46422,6 +46505,8 @@ mod tests {
             viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(shared_va), ByteLen::new(64))
                 .unwrap();
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(shared_va),
             width: 16,
@@ -46438,7 +46523,7 @@ mod tests {
                 &[(img_range, false)],
                 &[(shared_range, false)],
                 &[],
-                &[rt],
+                &[Some(rt)],
                 None,
                 &bus,
                 &mut alias_rejects,
@@ -47233,6 +47318,8 @@ mod tests {
         // 2x2 RGBA8 block-linear (1 GOB = 512 bytes) with 0xAA sentinel padding.
         bus.write_bytes(rt_va, &[0xAAu8; 512]);
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: 2,
@@ -48081,6 +48168,8 @@ mod tests {
         let rt_bytes = (w * h * 4) as usize;
 
         let make_rt = |va: u64| Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(va),
             width: w * 4,
@@ -48185,6 +48274,8 @@ mod tests {
             ..VkMaxwell3dSinkConfig::default()
         });
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: w * 4,
@@ -48240,6 +48331,8 @@ mod tests {
             ..VkMaxwell3dSinkConfig::default()
         });
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: w * 4,
@@ -48250,6 +48343,8 @@ mod tests {
             range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(bytes as u64)).unwrap(),
         };
         let zeta = Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(zeta_va),
             width: w,
             height: h,
@@ -48322,6 +48417,8 @@ mod tests {
             ..VkMaxwell3dSinkConfig::default()
         });
         let rt0 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt0_va),
             width: w * 4,
@@ -48333,6 +48430,8 @@ mod tests {
                 .unwrap(),
         };
         let rt1 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt1_va),
             width: w * 4,
@@ -48423,10 +48522,12 @@ mod tests {
                 0,
                 TexTarget::Color2D,
                 Maxwell3dSamplerConfig::default(),
+                false,
                 &mut lookup_direct,
                 &mut bus,
             )
             .unwrap()
+            .0
         );
         assert_eq!(sink.resident_rt_as_tex_hits(), 1);
         assert_eq!(sink.resident_rt_feedback_copies(), 0);
@@ -48457,10 +48558,12 @@ mod tests {
                 0,
                 TexTarget::Color2D,
                 Maxwell3dSamplerConfig::default(),
+                false,
                 &mut lookup_feedback,
                 &mut bus,
             )
             .unwrap()
+            .0
         );
         assert_eq!(sink.resident_rt_feedback_copies(), 1);
         assert_eq!(bus.land_calls, 0);
@@ -48511,6 +48614,8 @@ mod tests {
             ..VkMaxwell3dSinkConfig::default()
         });
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: w * 4,
@@ -48521,6 +48626,8 @@ mod tests {
             range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(bytes as u64)).unwrap(),
         };
         let zeta = Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(zeta_va),
             width: w,
             height: h,
@@ -48658,6 +48765,8 @@ mod tests {
         bus.inner.write_bytes(cbuf_va, &0u32.to_le_bytes());
 
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: w * 4,
@@ -48885,6 +48994,8 @@ mod tests {
         };
 
         let rt0 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt0_va),
             width: w * 4,
@@ -48895,6 +49006,8 @@ mod tests {
             range: GpuVAddrRange::new(GpuVAddr::new(rt0_va), ByteLen::new(bytes as u64)).unwrap(),
         };
         let rt1 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt1_va),
             width: w * 4,
@@ -48905,6 +49018,8 @@ mod tests {
             range: GpuVAddrRange::new(GpuVAddr::new(rt1_va), ByteLen::new(bytes as u64)).unwrap(),
         };
         let zeta = viberden_gpu_core::Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(zeta_va),
             width: w,
             height: h,
@@ -49128,6 +49243,8 @@ mod tests {
             ..VkMaxwell3dSinkConfig::default()
         });
         let mk_rt = |fmt: u32| Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(va),
             width: w * 4,
@@ -49181,6 +49298,8 @@ mod tests {
             ..VkMaxwell3dSinkConfig::default()
         });
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: w * 4,
@@ -49252,10 +49371,12 @@ mod tests {
                 0,
                 TexTarget::Color2D,
                 Maxwell3dSamplerConfig::default(),
+                false,
                 &mut ctx,
                 &mut bus,
             )
-            .unwrap(),
+            .unwrap()
+            .0,
             "[B4] mip-1 view must NOT alias mip-0 resident surface"
         );
         assert_eq!(sink.finish().unwrap().error_count, 0);
@@ -49275,6 +49396,8 @@ mod tests {
             let va = 0x0040_0000 + i * 0x1000;
             bus.inner.map_zero(va, bytes);
             let rt = Maxwell3dRenderTarget {
+                layer_stride: 0,
+                is_volume: false,
                 slot: 0,
                 address: GpuVAddr::new(va),
                 width: w * 4,
@@ -49333,6 +49456,8 @@ mod tests {
         bus.inner.map_zero(rt_va, bytes);
 
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: w * 4,
@@ -49449,6 +49574,8 @@ mod tests {
         bus.inner.write_bytes(cbuf_va, &0u32.to_le_bytes());
 
         let rt0 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt0_va),
             width: w * 4,
@@ -49459,6 +49586,8 @@ mod tests {
             range: GpuVAddrRange::new(GpuVAddr::new(rt0_va), ByteLen::new(bytes as u64)).unwrap(),
         };
         let rt1 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt1_va),
             width: w * 4,
@@ -49737,6 +49866,8 @@ mod tests {
         bus.inner.map_zero(dst_va, bytes);
 
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: w * 4,
@@ -49848,6 +49979,8 @@ mod tests {
         bus.inner.map_zero(dst_va, bytes);
 
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: w * 4,
@@ -49973,6 +50106,8 @@ mod tests {
             rt_index: 0,
             layer: 0,
             rt: Some(Maxwell3dRenderTarget {
+                layer_stride: 0,
+                is_volume: false,
                 slot: 0,
                 address: GpuVAddr::new(va),
                 width: w * 4,
@@ -50106,6 +50241,8 @@ mod tests {
             rt_index: 0,
             layer: 0,
             rt: Some(Maxwell3dRenderTarget {
+                layer_stride: 0,
+                is_volume: false,
                 slot: 0,
                 address: GpuVAddr::new(shared_va),
                 width: pitch,
@@ -50465,6 +50602,8 @@ mod tests {
         };
 
         let rt64 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt64_va),
             width: 64 * 4,
@@ -50476,6 +50615,8 @@ mod tests {
                 .unwrap(),
         };
         let rt32_f16 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt32_va),
             width: 32 * 8,
@@ -50487,6 +50628,8 @@ mod tests {
                 .unwrap(),
         };
         let rt96 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt96_va),
             width: 96 * 4,
@@ -50498,6 +50641,8 @@ mod tests {
                 .unwrap(),
         };
         let zeta64 = viberden_gpu_core::Maxwell3dZetaTarget {
+            layer_stride: 0,
+            is_volume: false,
             address: GpuVAddr::new(zeta64_va),
             width: 64,
             height: 64,
@@ -50765,6 +50910,8 @@ mod tests {
         bus.inner.write_bytes(vb_va, &vb);
 
         let rt0 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt0_va),
             width: 32 * 4,
@@ -50776,6 +50923,8 @@ mod tests {
                 .unwrap(),
         };
         let rt1 = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt1_va),
             width: 16 * 8,
@@ -51007,11 +51156,13 @@ mod tests {
                 writable: false,
                 write_extent: Default::default(),
             }],
-            &[],
+            &[] as &[(ShaderStage, u32, Vec<u8>)],
             Some(&rt),
             16,
             &mut bus,
             &mut ssbo_acc,
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -51259,6 +51410,8 @@ mod tests {
         bus.inner.write_bytes(vb_va, &vb_bytes);
 
         let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(rt_va),
             width: w,
@@ -51446,6 +51599,8 @@ mod tests {
             bus.inner.map_zero(vbuf_va, 64);
 
             let dummy_rt = Maxwell3dRenderTarget {
+                layer_stride: 0,
+                is_volume: false,
                 slot: 0,
                 address: GpuVAddr::new(0x20_0000),
                 width: 16,
@@ -51612,6 +51767,7 @@ mod tests {
         let va0 = 0x2000_0000u64;
         let va1 = va0 + 10 * 1024 * 1024;
         let acc = super::StageSsboAcc {
+            dirty_spans: Vec::new(),
             null_slices: Vec::new(),
             slices: vec![
                 (
@@ -51769,6 +51925,8 @@ mod tests {
         bus.write_bytes(cb_va, &cb_bytes);
 
         let dummy_rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
             slot: 0,
             address: GpuVAddr::new(0x50_0000),
             width: 16,
@@ -51851,6 +52009,7 @@ mod tests {
         let (images, writebacks, _) = super::fetch_all_draw_storage_images_with_gob_swap(
             &[],
             &bindings,
+            None,
             &cmd,
             false,
             true,
@@ -51917,6 +52076,7 @@ mod tests {
         let err = super::fetch_all_draw_storage_images_with_gob_swap(
             &[],
             &[buf_img],
+            None,
             &cmd,
             false,
             true,

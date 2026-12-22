@@ -979,6 +979,8 @@ mod tests {
             page_stamps: Arc::from([]),
             packing_meta: ResidentSurfacePackingMeta::Color {
                 rt: Maxwell3dRenderTarget {
+                    layer_stride: 0,
+                    is_volume: false,
                     slot: 0,
                     address: GpuVAddr::new(0x1000_0000),
                     width: 256,

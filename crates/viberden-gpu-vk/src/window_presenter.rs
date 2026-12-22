@@ -1838,7 +1838,7 @@ mod tests {
     use viberden_session::{DisplayConfig, PresentAaMode, VSyncMode};
 
     use super::{
-        PresentedScreenshot, SwapchainPresentConfig, VkSwapchainPresenter,
+        PresentedScreenshot, SwapchainPresentConfig, VkSwapchainPresenter, external_crop_plan,
         swizzle_bgra8_to_rgba8_in_place,
     };
     use crate::VkBackendError;

@@ -728,6 +728,9 @@ mod tests {
             ]
         );
         assert_eq!(diff.samplers, vec![(2, s(52)), (3, s(999))]);
-        assert!(heap.diff(&heap.images, &heap.samplers).is_empty());
+        assert!(
+            heap.diff(&heap.slots[0].images, &heap.slots[0].samplers)
+                .is_empty()
+        );
     }
 }

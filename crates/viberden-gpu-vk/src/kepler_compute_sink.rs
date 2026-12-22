@@ -41,6 +41,8 @@ use crate::maxwell_3d::{
 #[cfg(test)]
 use crate::maxwell_3d_sink::fetch_maxwell_sass_bundles;
 #[cfg(test)]
+use crate::maxwell_3d_sink::fetch_stage_ssbos;
+#[cfg(test)]
 use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos;
 #[cfg(test)]
 use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos_diag;
@@ -4748,7 +4750,7 @@ pub struct ComputePerfSnapshot {
     pub host_ssbo_lands: u64,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct CachedComputeTranslation {
     pub(crate) spirv: Arc<[u32]>,
     pub(crate) spirv_hash: [u8; 32],
@@ -6926,7 +6928,7 @@ mod tests {
             fetch_compute_textures_2d(&[tex_b], &cb1, &oob_snap, &limits, &mut bus).unwrap();
         assert_eq!(oob_fetched.len(), 1);
         assert_eq!((oob_fetched[0].width, oob_fetched[0].height), (1, 1));
-        assert_eq!(oob_fetched[0].pixels, vec![0, 0, 0, 0]);
+        assert_eq!(&*oob_fetched[0].pixels, &[0, 0, 0, 0]);
         assert_eq!(oob_ranges, []);
 
         // [B4] Zeroed TIC/TSC ([0u32; 8]) checked before decode -> null texture + default sampler.
@@ -6961,7 +6963,7 @@ mod tests {
         .unwrap();
         assert_eq!(null_count, 1);
         assert_eq!(zero_fetched.len(), 1);
-        assert_eq!(zero_fetched[0].pixels, vec![0, 0, 0, 0]);
+        assert_eq!(&*zero_fetched[0].pixels, &[0, 0, 0, 0]);
         assert_eq!(zero_fetched[0].sampler, Maxwell3dSamplerConfig::default());
         assert_eq!(zero_ranges, []);
     }
@@ -7081,9 +7083,9 @@ mod tests {
             array_layers: 1,
             mip_levels: 1,
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
-            mip_regions: Vec::new(),
+            mip_regions: Arc::from([]),
             guest_footprint: 16,
-            guest_ranges: Vec::new(),
+            guest_ranges: Arc::from([]),
             pixels: Arc::from(vec![0u8; 16]),
             content_id: 0,
             astc_gpu_block_dims: None,
@@ -8536,6 +8538,7 @@ mod tests {
         let va0 = 0x1000_0000u64;
         let va1 = va0 + 12 * 1024 * 1024;
         let acc = StageSsboAcc {
+            dirty_spans: Vec::new(),
             null_slices: Vec::new(),
             slices: vec![
                 (ShaderStage::Compute, 32, vec![0u8; 16 * 1024 * 1024].into()),

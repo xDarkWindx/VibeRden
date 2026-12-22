@@ -8,8 +8,8 @@ use viberden_policy::GpuResidencyMode;
 use viberden_shader::TexTarget;
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
 
-use super::DirtySsboIndex;
 use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode};
+use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::effective_mapping_epochs;
 use super::tic::{
     MAX_CACHEABLE_TEXTURE_BYTES, TicDecodedData, compute_tic_cache_footprint, read_from_snapshot,

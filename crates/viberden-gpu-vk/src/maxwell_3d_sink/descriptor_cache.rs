@@ -10,7 +10,7 @@ use viberden_types::{
     ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
 };
 
-use super::DirtySsboIndex;
+use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::{
     PhysRangeList, effective_mapping_epochs, page_stamps_overlap_phys, va_range_overlaps_any,
 };

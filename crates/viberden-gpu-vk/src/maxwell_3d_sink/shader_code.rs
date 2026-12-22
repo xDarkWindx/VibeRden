@@ -12,8 +12,9 @@ use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
 use viberden_shader::{MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest, ShaderStage};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
+use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::effective_mapping_epochs;
-use super::{DirtySsboIndex, read_cbuf_word, read_native_root_table_word};
+use super::{read_cbuf_word, read_native_root_table_word};
 use crate::resident_surfaces::FxHashMap;
 
 /// A `ShaderBytecode` and its hash.

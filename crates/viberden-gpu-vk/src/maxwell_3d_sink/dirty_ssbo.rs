@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use viberden_types::PageIndex;
 
 use crate::maxwell_3d::SsboReadback;
-use crate::resident_surfaces::{FxHashSet, PhysBlockBitmap, normalize_phys_ranges, ranges_overlap};
+use crate::resident_surfaces::{
+    FxHashMap, FxHashSet, PhysBlockBitmap, normalize_phys_ranges, ranges_overlap,
+};
 
 /// Cache entry and physical segments an SSBO is landed into.
 type EarlyLandTarget = (u64, Arc<[(u64, u64, u64)]>);
@@ -184,6 +186,17 @@ pub(super) const fn ssbo_producer_id(content_id: u64) -> u64 {
     (0x8000_0000u64 << 32) | (content_id & 0xFFFF_FFFF)
 }
 
+const READ_HISTORY_INITIAL_LEASE_SUBMITS: u64 = 64;
+const READ_HISTORY_MAX_LEASE_SUBMITS: u64 = 512;
+const READ_HISTORY_PROBE_WINDOW_SUBMITS: u64 = 16;
+
+#[derive(Debug, Clone, Copy)]
+struct ReadHistoryLease {
+    lease_submits: u64,
+    probe_at_submit: u64,
+    probe_started_at: u64,
+}
+
 pub(super) struct DirtySsboIndex {
     pub(super) count: AtomicU64,
     pub(super) mutation_gen: AtomicU64,
@@ -197,12 +210,16 @@ pub(super) struct DirtySsboIndex {
     pub(super) host_lands: AtomicU64,
     pub(super) has_pending_syncs: AtomicBool,
     pub(super) has_pending_overlays: AtomicBool,
+    early_landing_active: AtomicBool,
     has_read_history: AtomicBool,
+    read_history_gen: AtomicU64,
+    current_submit_seq: AtomicU64,
+    next_probe_submit: AtomicU64,
     overlay_hits: AtomicU64,
     pub(super) overlay_fallbacks: AtomicU64,
     records: Mutex<Vec<DirtySsboRecord>>,
     pending_host_syncs: Mutex<Vec<SsboReadback>>,
-    read_history_bases: Mutex<FxHashSet<u64>>,
+    read_history_leases: Mutex<FxHashMap<u64, ReadHistoryLease>>,
 }
 
 impl Default for DirtySsboIndex {
@@ -220,12 +237,16 @@ impl Default for DirtySsboIndex {
             host_lands: AtomicU64::new(0),
             has_pending_syncs: AtomicBool::new(false),
             has_pending_overlays: AtomicBool::new(false),
+            early_landing_active: AtomicBool::new(false),
             has_read_history: AtomicBool::new(false),
+            read_history_gen: AtomicU64::new(1),
+            current_submit_seq: AtomicU64::new(0),
+            next_probe_submit: AtomicU64::new(u64::MAX),
             overlay_hits: AtomicU64::new(0),
             overlay_fallbacks: AtomicU64::new(0),
             records: Mutex::new(Vec::new()),
             pending_host_syncs: Mutex::new(Vec::new()),
-            read_history_bases: Mutex::new(FxHashSet::default()),
+            read_history_leases: Mutex::new(FxHashMap::default()),
         }
     }
 }
@@ -295,25 +316,138 @@ impl DirtySsboIndex {
         self.has_pending_overlays.load(Ordering::Acquire)
     }
 
-    pub(super) fn record_read_history(&self, entry_base: u64) {
-        let mut guard = self
-            .read_history_bases
+    pub(super) fn early_landing_active(&self) -> bool {
+        self.early_landing_active.load(Ordering::Acquire)
+    }
+
+    pub(super) fn read_history_gen(&self) -> u64 {
+        self.read_history_gen.load(Ordering::Acquire)
+    }
+
+    fn recompute_read_history_probe_deadline(
+        &self,
+        leases: &FxHashMap<u64, ReadHistoryLease>,
+    ) {
+        let mut next = u64::MAX;
+        let mut any_active = false;
+        for lease in leases.values() {
+            if lease.probe_started_at == 0 {
+                any_active = true;
+                next = next.min(lease.probe_at_submit);
+            } else {
+                next = next.min(
+                    lease
+                        .probe_started_at
+                        .saturating_add(READ_HISTORY_PROBE_WINDOW_SUBMITS),
+                );
+            }
+        }
+        self.next_probe_submit.store(next, Ordering::Release);
+        self.has_read_history.store(any_active, Ordering::Release);
+    }
+
+    /// Advances decaying eager-readback leases at each GPFIFO submit boundary.
+    ///
+    /// Fast path is lock-free (`submit_seq < next_probe_submit`). When a lease reaches its probe
+    /// deadline, eager early-landing pauses for `16` submits (`~2+` frames): active CPU-read
+    /// SSBOs trigger one synchronous land that immediately doubles their lease (up to `512`
+    /// submits), while one-shot boot/load SSBOs expire cleanly out of `read_history`.
+    pub(super) fn on_submit_boundary(&self, submit_seq: u64) {
+        self.current_submit_seq.store(submit_seq, Ordering::Relaxed);
+        if submit_seq < self.next_probe_submit.load(Ordering::Acquire) {
+            return;
+        }
+        let mut leases = self
+            .read_history_leases
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if guard.insert(entry_base) {
-            self.has_read_history.store(true, Ordering::Release);
+        let mut changed = false;
+        leases.retain(|_, lease| {
+            if lease.probe_started_at == 0 {
+                if submit_seq >= lease.probe_at_submit {
+                    lease.probe_started_at = submit_seq.max(1);
+                    changed = true;
+                }
+                true
+            } else if submit_seq
+                >= lease
+                    .probe_started_at
+                    .saturating_add(READ_HISTORY_PROBE_WINDOW_SUBMITS)
+            {
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        self.recompute_read_history_probe_deadline(&leases);
+        if changed {
+            self.read_history_gen.fetch_add(1, Ordering::Release);
         }
     }
 
+    pub(super) fn record_read_history(&self, entry_base: u64) {
+        let cur_sub = self.current_submit_seq.load(Ordering::Relaxed);
+        let mut leases = self
+            .read_history_leases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let active_changed = if let Some(lease) = leases.get_mut(&entry_base) {
+            let was_probing = lease.probe_started_at != 0;
+            lease.lease_submits = lease.lease_submits.saturating_mul(2).clamp(
+                READ_HISTORY_INITIAL_LEASE_SUBMITS,
+                READ_HISTORY_MAX_LEASE_SUBMITS,
+            );
+            lease.probe_at_submit = cur_sub.saturating_add(lease.lease_submits);
+            lease.probe_started_at = 0;
+            was_probing
+        } else {
+            leases.insert(
+                entry_base,
+                ReadHistoryLease {
+                    lease_submits: READ_HISTORY_INITIAL_LEASE_SUBMITS,
+                    probe_at_submit: cur_sub.saturating_add(READ_HISTORY_INITIAL_LEASE_SUBMITS),
+                    probe_started_at: 0,
+                },
+            );
+            true
+        };
+        self.recompute_read_history_probe_deadline(&leases);
+        if active_changed {
+            self.read_history_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(super) fn snapshot_active_read_history(&self, out: &mut FxHashSet<u64>) -> u64 {
+        if !self.has_read_history.load(Ordering::Acquire) {
+            out.clear();
+            return self.read_history_gen.load(Ordering::Acquire);
+        }
+        let leases = self
+            .read_history_leases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        out.clear();
+        for (&base, lease) in leases.iter() {
+            if lease.probe_started_at == 0 {
+                out.insert(base);
+            }
+        }
+        self.read_history_gen.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(super) fn is_in_read_history(&self, entry_base: u64) -> bool {
         if !self.has_read_history.load(Ordering::Acquire) {
             return false;
         }
         let guard = self
-            .read_history_bases
+            .read_history_leases
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.contains(&entry_base)
+        guard
+            .get(&entry_base)
+            .is_some_and(|lease| lease.probe_started_at == 0)
     }
 
     pub(super) fn try_record_overlays(&self, writes: &[(u64, &[u8])]) -> bool {
@@ -520,10 +654,14 @@ impl DirtySsboIndex {
     ) -> Option<EarlyLandTarget> {
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let rec = guard.iter_mut().find(|r| r.content_id == content_id)?;
-        if rec.write_seq != expected_write_seq || !rec.pending_overlays.is_empty() {
+        if rec.write_seq != expected_write_seq
+            || !rec.pending_overlays.is_empty()
+            || rec.block_overlays
+        {
             return None;
         }
         rec.block_overlays = true;
+        self.early_landing_active.store(true, Ordering::Release);
         Some((rec.entry_base, Arc::clone(&rec.phys_segments)))
     }
 
@@ -545,6 +683,9 @@ impl DirtySsboIndex {
                 } else if let Some(slot) = guard.get_mut(pos) {
                     slot.block_overlays = false;
                 }
+                let any_early = guard.iter().any(|r| r.block_overlays);
+                self.early_landing_active
+                    .store(any_early, Ordering::Release);
             }
         }
         if let Some(entry_base) = landed_base {
@@ -909,6 +1050,9 @@ impl DirtySsboIndex {
         self.count.store(guard.len() as u64, Ordering::Release);
         let any_left = guard.iter().any(|r| !r.pending_overlays.is_empty());
         self.has_pending_overlays.store(any_left, Ordering::Release);
+        let any_early = guard.iter().any(|r| r.block_overlays);
+        self.early_landing_active
+            .store(any_early, Ordering::Release);
         matched
     }
 
@@ -929,6 +1073,7 @@ impl DirtySsboIndex {
         self.phys_bitmap.clear_all();
         self.va_bitmap.clear_all();
         self.has_pending_overlays.store(false, Ordering::Release);
+        self.early_landing_active.store(false, Ordering::Release);
         taken
     }
 
@@ -974,6 +1119,9 @@ impl DirtySsboIndex {
         let any_overlays = guard.iter().any(|r| !r.pending_overlays.is_empty());
         self.has_pending_overlays
             .store(any_overlays, Ordering::Release);
+        let any_early = guard.iter().any(|r| r.block_overlays);
+        self.early_landing_active
+            .store(any_early, Ordering::Release);
     }
 
     pub(super) fn push_host_sync(&self, entry_base: u64, spans: Vec<(usize, Vec<u8>)>) {
@@ -1142,8 +1290,52 @@ mod tests {
         assert!(!idx.can_bypass_exact_read(&[(0x50_0100, 4)]));
         assert!(!idx.can_bypass_exact_read(&[(0x60_0000, 4)]));
         assert!(idx.begin_early_land(48, 1).is_some());
+        assert!(idx.early_landing_active());
         assert!(!idx.can_bypass_exact_read(&[(0x50_0F30, 4)]));
         idx.finish_early_land(48, 1, false);
+        assert!(!idx.early_landing_active());
         assert!(idx.can_bypass_exact_read(&[(0x50_0F30, 4)]));
+    }
+
+    #[test]
+    fn read_history_lease_probes_expires_unused_and_extends_active() {
+        let idx = DirtySsboIndex::default();
+        idx.on_submit_boundary(10);
+        idx.record_read_history(0x1000_0000);
+        idx.record_read_history(0x2000_0000);
+        let mut active = crate::resident_surfaces::FxHashSet::default();
+        let g1 = idx.snapshot_active_read_history(&mut active);
+        assert!(active.contains(&0x1000_0000));
+        assert!(active.contains(&0x2000_0000));
+        assert!(idx.is_in_read_history(0x1000_0000));
+
+        // Before 64 submits elapse (`10 + 64 = 74`), both leases stay active with unchanged gen.
+        idx.on_submit_boundary(73);
+        assert_eq!(idx.read_history_gen(), g1);
+        assert!(idx.is_in_read_history(0x1000_0000));
+        assert!(idx.is_in_read_history(0x2000_0000));
+
+        // At submit 74, probe window opens: both pause eager early-landing.
+        idx.on_submit_boundary(74);
+        let g2 = idx.snapshot_active_read_history(&mut active);
+        assert!(g2 > g1);
+        assert!(active.is_empty());
+
+        // Base 0x1000_0000 is confirmed read during probe -> immediately reactivated with 128-submit lease!
+        idx.on_submit_boundary(76);
+        idx.record_read_history(0x1000_0000);
+        let g3 = idx.snapshot_active_read_history(&mut active);
+        assert!(g3 > g2);
+        assert!(active.contains(&0x1000_0000));
+        assert!(!active.contains(&0x2000_0000));
+
+        // After 16 un-read probe submits (`74 + 16 = 90`), 0x2000_0000 expires while 0x1000_0000 stays active until `76 + 128 = 204`.
+        idx.on_submit_boundary(90);
+        assert!(idx.is_in_read_history(0x1000_0000));
+        assert!(!idx.is_in_read_history(0x2000_0000));
+        idx.on_submit_boundary(203);
+        assert!(idx.is_in_read_history(0x1000_0000));
+        idx.on_submit_boundary(204);
+        assert!(!idx.is_in_read_history(0x1000_0000));
     }
 }

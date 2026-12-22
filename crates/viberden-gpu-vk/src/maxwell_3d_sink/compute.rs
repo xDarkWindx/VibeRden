@@ -1134,6 +1134,14 @@ impl VkMaxwell3dSink {
         req.eager_readback_ids.clear();
         let eager_history_enabled = self.config.policies.readback_eager_mode()
             == viberden_policy::ReadbackEagerMode::History;
+        if eager_history_enabled {
+            let cur_rh_gen = self.dirty_ssbos.read_history_gen();
+            if self.local_read_history_gen != cur_rh_gen {
+                self.local_read_history_gen = self
+                    .dirty_ssbos
+                    .snapshot_active_read_history(&mut self.local_read_history_bases);
+            }
+        }
         let t_wb_pre = (can_async && timers_enabled).then(Instant::now);
         let mut newly_dirty_ssbos = std::mem::take(&mut self.scratch_compute_newly_dirty_ssbos);
         newly_dirty_ssbos.clear();
@@ -1163,12 +1171,13 @@ impl VkMaxwell3dSink {
                     if off_pg >= end_pg {
                         continue;
                     }
-                    let is_eager =
-                        eager_history_enabled && self.dirty_ssbos.is_in_read_history(entry_base);
+                    let is_eager = eager_history_enabled
+                        && self.local_read_history_bases.contains(&entry_base);
                     let producer_id = ssbo_producer_id(content_id);
                     let cur_ssbo_gen = self.dirty_ssbos.mutation_gen();
                     if self.local_dirty_ssbo_gen != cur_ssbo_gen {
                         self.local_dirty_ssbo_spans.clear();
+                        self.local_eager_submit_ws.clear();
                         self.local_dirty_ssbo_gen = cur_ssbo_gen;
                     }
                     let (page_covered, exact_covered) = self
@@ -1200,26 +1209,51 @@ impl VkMaxwell3dSink {
                             }
                         } else {
                             self.local_dirty_ssbo_spans.clear();
+                            self.local_eager_submit_ws.clear();
                             self.local_dirty_ssbo_gen = new_gen;
                         }
                         fast_covered = true;
                     }
                     if fast_covered {
                         if is_eager {
+                            // When no early landing is active and this submit already stamped a
+                            // `write_seq` on `content_id` in `DirtySsboIndex`, reuse it lock-free:
+                            // `EndSubmitEagerLand` only arms after all dispatches in this submit.
+                            if !self.dirty_ssbos.early_landing_active()
+                                && let Some(&(cached_sub, cached_ws)) =
+                                    self.local_eager_submit_ws.get(&content_id)
+                                && cached_sub == self.submit_seq
+                            {
+                                if let Some(slot) = req
+                                    .eager_readback_ids
+                                    .iter_mut()
+                                    .find(|(cid, _)| *cid == content_id)
+                                {
+                                    slot.1 = slot.1.max(cached_ws);
+                                } else {
+                                    req.eager_readback_ids.push((content_id, cached_ws));
+                                }
+                                continue;
+                            }
                             let ws = self.next_work_seq();
                             if let Some(status) = self
                                 .dirty_ssbos
                                 .set_write_seq_if_early_landing(content_id, ws.get())
                             {
-                                if let super::dirty_ssbo::EarlyLandWriteSeqStatus::EarlyLandingActive(
-                                    existing_phys,
-                                ) = status
-                                {
-                                    bus.advance_gpu_image_producer_work_seq(
-                                        producer_id,
-                                        &existing_phys,
-                                        ws,
-                                    )?;
+                                match status {
+                                    super::dirty_ssbo::EarlyLandWriteSeqStatus::EarlyLandingActive(
+                                        existing_phys,
+                                    ) => {
+                                        bus.advance_gpu_image_producer_work_seq(
+                                            producer_id,
+                                            &existing_phys,
+                                            ws,
+                                        )?;
+                                    }
+                                    super::dirty_ssbo::EarlyLandWriteSeqStatus::Updated => {
+                                        self.local_eager_submit_ws
+                                            .insert(content_id, (self.submit_seq, ws.get()));
+                                    }
                                 }
                                 if let Some(slot) = req
                                     .eager_readback_ids
@@ -1252,6 +1286,7 @@ impl VkMaxwell3dSink {
                                     && self.local_dirty_ssbo_gen.wrapping_add(1) != new_gen
                                 {
                                     self.local_dirty_ssbo_spans.clear();
+                                    self.local_eager_submit_ws.clear();
                                 }
                                 self.local_dirty_ssbo_gen = new_gen;
                                 live_exact = updated_exact;
@@ -1270,15 +1305,20 @@ impl VkMaxwell3dSink {
                                     .dirty_ssbos
                                     .set_write_seq_if_early_landing(content_id, ws.get())
                                 {
-                                    if let super::dirty_ssbo::EarlyLandWriteSeqStatus::EarlyLandingActive(
-                                        existing_phys,
-                                    ) = status
-                                    {
-                                        bus.advance_gpu_image_producer_work_seq(
-                                            producer_id,
-                                            &existing_phys,
-                                            ws,
-                                        )?;
+                                    match status {
+                                        super::dirty_ssbo::EarlyLandWriteSeqStatus::EarlyLandingActive(
+                                            existing_phys,
+                                        ) => {
+                                            bus.advance_gpu_image_producer_work_seq(
+                                                producer_id,
+                                                &existing_phys,
+                                                ws,
+                                            )?;
+                                        }
+                                        super::dirty_ssbo::EarlyLandWriteSeqStatus::Updated => {
+                                            self.local_eager_submit_ws
+                                                .insert(content_id, (self.submit_seq, ws.get()));
+                                        }
                                     }
                                     if let Some(slot) = req
                                         .eager_readback_ids
@@ -1338,11 +1378,14 @@ impl VkMaxwell3dSink {
                                 .insert(content_id, (updated_spans, updated_exact));
                         } else {
                             self.local_dirty_ssbo_spans.clear();
+                            self.local_eager_submit_ws.clear();
                             self.local_dirty_ssbo_gen = new_gen;
                             self.local_dirty_ssbo_spans
                                 .insert(content_id, (updated_spans, updated_exact));
                         }
                         if is_eager {
+                            self.local_eager_submit_ws
+                                .insert(content_id, (self.submit_seq, ws.get()));
                             if let Some(slot) = req
                                 .eager_readback_ids
                                 .iter_mut()
@@ -1358,7 +1401,7 @@ impl VkMaxwell3dSink {
             }
         } else if eager_history_enabled {
             for &(entry_base, content_id, _, _) in &dirty_rw_targets {
-                if self.dirty_ssbos.is_in_read_history(entry_base)
+                if self.local_read_history_bases.contains(&entry_base)
                     && !req.eager_readback_ids.iter().any(|&(c, _)| c == content_id)
                 {
                     req.eager_readback_ids.push((content_id, 0));

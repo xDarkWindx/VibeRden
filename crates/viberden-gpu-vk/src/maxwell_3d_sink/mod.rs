@@ -368,6 +368,9 @@ pub struct VkMaxwell3dSink {
     last_draw_preamble: Option<Box<LastDrawPreambleCache>>,
     local_dirty_ssbo_spans: FxHashMap<u64, dirty_ssbo::DirtySsboSpanPair>,
     local_dirty_ssbo_gen: u64,
+    local_eager_submit_ws: FxHashMap<u64, (u64, u64)>,
+    local_read_history_bases: FxHashSet<u64>,
+    local_read_history_gen: u64,
     descriptor_pool_cache: DescriptorPoolCache,
     submit_seq: u64,
     scratch_tex_handles: Vec<(u32, u32)>,
@@ -615,6 +618,9 @@ impl VkMaxwell3dSink {
             last_draw_preamble: None,
             local_dirty_ssbo_spans: FxHashMap::default(),
             local_dirty_ssbo_gen: 0,
+            local_eager_submit_ws: FxHashMap::default(),
+            local_read_history_bases: FxHashSet::default(),
+            local_read_history_gen: 0,
             descriptor_pool_cache: DescriptorPoolCache::default(),
             submit_seq: 0,
             scratch_tex_handles: Vec::new(),
@@ -667,6 +673,7 @@ impl VkMaxwell3dSink {
     /// submit boundary.
     pub fn flush_pending_async_msgs(&mut self) -> Result<(), GpuExecError> {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
+        self.dirty_ssbos.on_submit_boundary(self.submit_seq);
         self.ssbo_content_cache.on_submit_boundary();
         self.cbuf_read_cache.on_submit_boundary();
         self.geom_buffer_cache.on_submit_boundary();

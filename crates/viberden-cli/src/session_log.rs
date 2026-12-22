@@ -196,10 +196,6 @@ impl SessionLogWriter {
     }
 
     /// Returns the resolved [`LogSelection`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "queried by tests and control status")
-    )]
     pub(crate) const fn selection(&self) -> LogSelection {
         self.selection
     }

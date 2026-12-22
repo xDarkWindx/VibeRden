@@ -939,6 +939,10 @@ mod win_pipe {
 /// Background local control-plane server handle.
 pub(crate) struct ControlServerHandle {
     thread: Option<JoinHandle<Result<(), String>>>,
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows shutdown waits on it")
+    )]
     finished: Arc<AtomicBool>,
     last_error: Option<String>,
     #[cfg(windows)]
@@ -1207,8 +1211,8 @@ mod tests {
     #[cfg(windows)]
     use std::fs::OpenOptions;
     #[cfg(windows)]
-    use std::io::BufReader;
-    use std::io::{BufRead, Cursor, Write};
+    use std::io::{BufRead, BufReader};
+    use std::io::{Cursor, Write};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1223,10 +1227,12 @@ mod tests {
 
     static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(windows)]
     struct ScriptedReader {
         step: usize,
     }
 
+    #[cfg(windows)]
     impl std::io::Read for ScriptedReader {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             self.step = self.step.saturating_add(1);

@@ -227,7 +227,7 @@ impl std::fmt::Debug for DynamicGpuProducerLander {
         f.debug_struct("DynamicGpuProducerLander")
             .field("attached", &attached)
             .field("land_handle", &has_land_handle)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -298,14 +298,11 @@ fn commit_ssbo_landing_to_host_if_work_seq(
             if cur_off >= seg_start && cur_off < seg_end && !rem.is_empty() {
                 let in_seg = cur_off.saturating_sub(seg_start);
                 let avail = usize::try_from(seg_len.saturating_sub(in_seg)).unwrap_or(usize::MAX);
-                let take = avail.min(rem.len());
-                if take > 0 {
-                    paddr_writes.push((
-                        GuestPAddr::new(seg_paddr.saturating_add(in_seg)),
-                        &rem[..take],
-                    ));
-                    cur_off = cur_off.saturating_add(take as u64);
-                    rem = &rem[take..];
+                let (head, tail) = rem.split_at(avail.min(rem.len()));
+                if !head.is_empty() {
+                    paddr_writes.push((GuestPAddr::new(seg_paddr.saturating_add(in_seg)), head));
+                    cur_off = cur_off.saturating_add(head.len() as u64);
+                    rem = tail;
                 }
             }
             if rem.is_empty() {
@@ -512,12 +509,12 @@ impl ProducerLander for DynamicGpuProducerLander {
         let Some(handle) = handle else {
             return Ok(false);
         };
-        if writes.len() <= 8 {
-            let mut raw = [(0u64, &[][..]); 8];
+        let mut raw = [(0u64, &[][..]); 8];
+        if let Some(raw) = raw.get_mut(..writes.len()) {
             for (slot, &(pa, bytes)) in raw.iter_mut().zip(writes.iter()) {
                 *slot = (pa.get(), bytes);
             }
-            return Ok(handle.try_overlay_cpu_writes(&raw[..writes.len()]));
+            return Ok(handle.try_overlay_cpu_writes(raw));
         }
         let raw: Vec<(u64, &[u8])> = writes
             .iter()
@@ -527,7 +524,15 @@ impl ProducerLander for DynamicGpuProducerLander {
     }
 }
 
+/// Physical `(start, len)` runs a guest access needs landed, then whether it reads and writes them.
+type LandingRequest = (Vec<(u64, u64)>, bool, bool);
+
+/// What a session returned, with its fastmem and producer access counters.
+type HostSessionOutcome<T> = (T, FastmemSessionDiag, (u64, u64, u64, u64));
+
 type CliHostMemory = HostMemory<PublishedTranslator, DynamicGpuProducerLander>;
+
+const GPU_PAGE: u64 = 0x1000;
 
 const HOST_INVALIDATION_LOG_CAP: usize = 32;
 
@@ -601,8 +606,8 @@ impl PublishedTranslator {
     }
 
     #[inline]
-    fn current_epoch(&self) -> Option<MappingEpoch> {
-        Some(MappingEpoch::new(self.epoch.load(Ordering::Acquire)))
+    fn current_epoch(&self) -> MappingEpoch {
+        MappingEpoch::new(self.epoch.load(Ordering::Acquire))
     }
 
     #[inline]
@@ -1776,7 +1781,7 @@ impl Default for CliBusScratch {
 fn cli_bus_tlb_slot(gpu_va: u64, len: u64) -> usize {
     let h = (gpu_va >> GUEST_PAGE_SHIFT).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ len.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    ((h ^ (h >> 32)) as usize) & (CLI_BUS_TLB_ENTRIES - 1)
+    usize::try_from((h ^ (h >> 32)) & (CLI_BUS_TLB_ENTRIES as u64).saturating_sub(1)).unwrap_or(0)
 }
 
 #[inline]
@@ -1826,7 +1831,7 @@ fn lookup_or_fill_span_tlb(
     let fast_slot = ((gpu_va >> CLI_BUS_FAST_TLB_SHIFT) as usize) & (CLI_BUS_FAST_TLB_ENTRIES - 1);
 
     // O(1) direct-mapped 64 KiB-chunk fast path (single cache line, zero linear scan).
-    let fe = state.fast_tlb[fast_slot];
+    let fe = *state.fast_tlb.get(fast_slot)?;
     if (fe.epoch_flags & FAST_TLB_EPOCH_MASK) == cur_epoch
         && gpu_va >= fe.gpu_start
         && gpu_end <= fe.gpu_end
@@ -1842,26 +1847,24 @@ fn lookup_or_fill_span_tlb(
 
     // Check MRU slot first.
     let mru = state.last_hit;
-    if mru < CLI_BUS_SPAN_TLB_ENTRIES {
-        let e = state.span_tlb[mru];
-        if e.gmmu_gen == gmmu_inval
-            && e.host_epoch == host_inval
-            && gpu_va >= e.gpu_start
-            && gpu_end <= e.gpu_end
-        {
-            state.fast_tlb[fast_slot] = CliBusFastSpanEntry {
-                gpu_start: e.gpu_start,
-                gpu_end: e.gpu_end,
-                phys_start: e.phys_start,
-                epoch_flags: fast_tlb_flags(cur_epoch, e.readable, e.writable),
-            };
-            return Some((
-                e.phys_start.wrapping_add(gpu_va.wrapping_sub(e.gpu_start)),
-                e.readable,
-                e.writable,
-                host_inval,
-            ));
-        }
+    if let Some(&e) = state.span_tlb.get(mru)
+        && e.gmmu_gen == gmmu_inval
+        && e.host_epoch == host_inval
+        && gpu_va >= e.gpu_start
+        && gpu_end <= e.gpu_end
+    {
+        *state.fast_tlb.get_mut(fast_slot)? = CliBusFastSpanEntry {
+            gpu_start: e.gpu_start,
+            gpu_end: e.gpu_end,
+            phys_start: e.phys_start,
+            epoch_flags: fast_tlb_flags(cur_epoch, e.readable, e.writable),
+        };
+        return Some((
+            e.phys_start.wrapping_add(gpu_va.wrapping_sub(e.gpu_start)),
+            e.readable,
+            e.writable,
+            host_inval,
+        ));
     }
     for (idx, e) in state.span_tlb.iter().enumerate() {
         if e.gmmu_gen == gmmu_inval
@@ -1870,7 +1873,7 @@ fn lookup_or_fill_span_tlb(
             && gpu_end <= e.gpu_end
         {
             state.last_hit = idx;
-            state.fast_tlb[fast_slot] = CliBusFastSpanEntry {
+            *state.fast_tlb.get_mut(fast_slot)? = CliBusFastSpanEntry {
                 gpu_start: e.gpu_start,
                 gpu_end: e.gpu_end,
                 phys_start: e.phys_start,
@@ -1910,7 +1913,7 @@ fn lookup_or_fill_span_tlb(
     let span_phys_start = run_paddr.checked_add(inter_guest_start.checked_sub(run_va_start)?)?;
     let slot = state.cursor & (CLI_BUS_SPAN_TLB_ENTRIES - 1);
     state.cursor = state.cursor.wrapping_add(1);
-    state.span_tlb[slot] = CliBusSpanTlbEntry {
+    *state.span_tlb.get_mut(slot)? = CliBusSpanTlbEntry {
         gpu_start: span_gpu_start,
         gpu_end: span_gpu_end,
         phys_start: span_phys_start,
@@ -1921,7 +1924,7 @@ fn lookup_or_fill_span_tlb(
     };
     state.last_hit = slot;
     let store_epoch = fast_tlb_sync_epoch(state, gmmu_inval, post_host_inval);
-    state.fast_tlb[fast_slot] = CliBusFastSpanEntry {
+    *state.fast_tlb.get_mut(fast_slot)? = CliBusFastSpanEntry {
         gpu_start: span_gpu_start,
         gpu_end: span_gpu_end,
         phys_start: span_phys_start,
@@ -1963,13 +1966,14 @@ fn resolve_backing_ranges_cached(
     let gmmu_gen = as_space.mapping_generation();
     let host_epoch = guards
         .first()
-        .and_then(|p| p.host().translator().current_epoch())
-        .map(MappingEpoch::get);
-    let slot = cli_bus_tlb_slot(gpu_va.get(), len);
+        .map(|p| p.host().translator().current_epoch().get());
+    // The slot is always in range; a miss only means that nothing is cached.
+    let mut entry = tlb.get_mut(cli_bus_tlb_slot(gpu_va.get(), len));
     if len > 0
         && let Some(he) = host_epoch
+        && let Some(entry) = entry.as_deref()
     {
-        let e = tlb[slot];
+        let e = *entry;
         if e.len == len && e.gpu_va == gpu_va.get() && e.gmmu_gen == gmmu_gen && e.host_epoch == he
         {
             out.push((e.phys_start, len));
@@ -1979,15 +1983,16 @@ fn resolve_backing_ranges_cached(
     let start_len = out.len();
     resolve_backing_ranges_into(guards, as_space, gpu_va, len, phys_segs, out)?;
     if let Some(he) = host_epoch
-        && out.len() == start_len + 1
-        && out[start_len].1 == len
+        && let Some(&[(phys_start, run_len)]) = out.get(start_len..)
+        && run_len == len
+        && let Some(entry) = entry.as_mut()
     {
-        tlb[slot] = CliBusTlbEntry {
+        **entry = CliBusTlbEntry {
             gpu_va: gpu_va.get(),
             len,
             gmmu_gen,
             host_epoch: he,
-            phys_start: out[start_len].0,
+            phys_start,
         };
     }
     Ok(())
@@ -2094,7 +2099,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                 len: ByteLen::new(u64::MAX),
             });
         };
-        let to_land: Option<(Vec<(u64, u64)>, bool, bool)> = {
+        let to_land: Option<LandingRequest> = {
             let scratch = self.scratch.get_mut();
             scratch.phys_ranges.clear();
             if resolve_backing_ranges_cached(
@@ -2535,7 +2540,6 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         }
         // Segment-granular walk using GMMU `dma_segment`: reads each contiguous mapped VMA in one
         // call and zero-fills each unmapped gap in one `fill(0)` instead of 4 KiB page loops.
-        const GPU_PAGE: u64 = 0x1000;
         let mut zeroed = 0u64;
         let mut va = gpu_va.get();
         let mut rest = dst;
@@ -2914,7 +2918,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
     fn host_mapping_epoch(&self) -> Option<u64> {
         self.guards
             .first()
-            .and_then(|primary| primary.host().translator().current_epoch())
+            .map(|primary| primary.host().translator().current_epoch())
             .map(MappingEpoch::get)
     }
 
@@ -3546,7 +3550,19 @@ struct CliPerfTiming {
     present_fallback_vram_miss: u64,
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "log output, exact far beyond any session total"
+)]
+fn bytes_to_mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 impl CliPerfTiming {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "log output, exact far beyond any session total"
+    )]
     fn ns_to_ms(ns: u64) -> f64 {
         (ns as f64) / 1_000_000.0
     }
@@ -3586,22 +3602,22 @@ impl CliPerfTiming {
             c.dispatches,
             Self::ns_to_ms(c.shader_ns),
             Self::ns_to_ms(c.cbuf_ns),
-            c.cbuf_read_bytes as f64 / (1024.0 * 1024.0),
+            bytes_to_mib(c.cbuf_read_bytes),
             c.cbuf_hits,
             c.cbuf_misses,
             c.cbuf_dirty_bypasses,
             Self::ns_to_ms(c.ssbo_ns),
-            c.ssbo_ro_bytes as f64 / (1024.0 * 1024.0),
-            c.ssbo_rw_bytes as f64 / (1024.0 * 1024.0),
+            bytes_to_mib(c.ssbo_ro_bytes),
+            bytes_to_mib(c.ssbo_rw_bytes),
             Self::ns_to_ms(c.simg_ns),
-            c.simg_bytes as f64 / (1024.0 * 1024.0),
+            bytes_to_mib(c.simg_bytes),
             Self::ns_to_ms(c.tex_ns),
-            c.tex_bytes as f64 / (1024.0 * 1024.0),
+            bytes_to_mib(c.tex_bytes),
             Self::ns_to_ms(c.alias_ns),
             Self::ns_to_ms(c.wk_ns),
             Self::ns_to_ms(c.wb_ns),
-            c.wb_ssbo_bytes as f64 / (1024.0 * 1024.0),
-            c.wb_img_bytes as f64 / (1024.0 * 1024.0),
+            bytes_to_mib(c.wb_ssbo_bytes),
+            bytes_to_mib(c.wb_img_bytes),
             c.deferred_dispatches,
             c.sync_wr_ssbo_dispatches,
             c.sync_wr_simg_dispatches,
@@ -3679,7 +3695,7 @@ impl CliPerfTiming {
             Self::ns_to_ms(p.wk_pipe_ns),
             Self::ns_to_ms(p.wk_desc_ns),
             Self::ns_to_ms(p.wk_vb_ns),
-            p.wk_vb_bytes as f64 / (1024.0 * 1024.0),
+            bytes_to_mib(p.wk_vb_bytes),
             Self::ns_to_ms(p.wk_cb_ns),
             Self::ns_to_ms(p.wk_ssbo_ns),
             Self::ns_to_ms(p.wk_simg_ns),
@@ -4649,6 +4665,7 @@ impl CliMaxwellGpuBackend {
 }
 
 /// What a channel run does: execute a new submit, or retry the work a parked channel holds.
+#[derive(Clone, Copy)]
 enum ChannelRun<'a> {
     Submit(WorkSeq, &'a [u64]),
     Resume,
@@ -4683,10 +4700,6 @@ impl CliMaxwellGpuBackend {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "reuses persistent GPU puller HostMemoryAccessGuards across GPFIFO submits"
-    )]
     fn run_channel_with_guards(
         &mut self,
         channel_fd: i32,
@@ -5022,7 +5035,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
 }
 
 enum PullerMsg {
-    Submit(viberden_hos::services::nvdrv::AsyncGpuSubmitJob),
+    Submit(Box<viberden_hos::services::nvdrv::AsyncGpuSubmitJob>),
     ResumeParked(Vec<(i32, OwnedNvGpuAsView, u64)>),
     BindTsg {
         channel_fd: i32,
@@ -5202,7 +5215,7 @@ impl NvGpuChannelBackend for AsyncGpuPullerBackend {
         let Some(ref tx) = self.tx else {
             return NvResult::InvalidState;
         };
-        if tx.send(PullerMsg::Submit(job)).is_ok() {
+        if tx.send(PullerMsg::Submit(Box::new(job))).is_ok() {
             NvResult::Success
         } else {
             NvResult::InvalidState
@@ -7036,7 +7049,7 @@ fn create_dynarmic_multicore_set<E: CpuEnv>(
     mode: CoreExecutionMode,
     allow_unsafe: bool,
     enable_cycle_counting: bool,
-    fastmem_arena: Option<Arc<FastmemArena>>,
+    fastmem_arena: Option<&Arc<FastmemArena>>,
     gpu_residency_mode: GpuResidencyMode,
     fault_site_policy: viberden_policy::FastmemFaultSiteMode,
     fault_site_is_default: bool,
@@ -7119,7 +7132,7 @@ fn create_dynarmic_multicore_set<E: CpuEnv>(
             fastmem_fault_site_mode: fault_mode,
             config_flags: flags,
         };
-        let core = if let Some(ref arena) = fastmem_arena {
+        let core = if let Some(arena) = fastmem_arena {
             let owner = fastmem_arena_owner(Arc::clone(arena))
                 .map_err(|err| format!("failed to wrap FastmemArenaOwner: {err}"))?;
             DynarmicA64::new_with_fastmem(image.clone(), &monitor, &config, mode, owner)
@@ -9625,6 +9638,10 @@ where
     clippy::too_many_arguments,
     reason = "mirrors execute_single_cpu_on_host_with_resources for static-dispatch A32 cores"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single setup sequence for one guest core"
+)]
 fn execute_single_cpu_a32_on_host_with_resources<'a, C>(
     host: &'a Arc<CliHostMemory>,
     image: &GuestImage<'_>,
@@ -9860,6 +9877,10 @@ where
     clippy::too_many_arguments,
     reason = "binds host memory, guest image, platform, DRAM layout, policy set, CLI args, SD FS, host resources, control/log hooks, and CPU constructor"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single setup sequence for one guest core"
+)]
 fn execute_single_cpu_on_host_with_resources<'a, C>(
     host: &'a Arc<CliHostMemory>,
     image: &GuestImage<'_>,
@@ -10071,7 +10092,7 @@ fn run_with_multicore_host_fastmem<T, F>(
     rewatch: PageRewatchConfig,
     cpu_core_count: u8,
     f: F,
-) -> Result<(T, FastmemSessionDiag, (u64, u64, u64, u64)), String>
+) -> Result<HostSessionOutcome<T>, String>
 where
     F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
 {
@@ -10096,6 +10117,10 @@ where
 #[expect(
     clippy::too_many_arguments,
     reason = "binds host memory, guest image, platform, DRAM layout, policies, CLI args, SD FS, host resources, runtime hooks, and multicore constructor"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single setup sequence for the guest cores"
 )]
 fn execute_multicore_cpu_on_host_with_resources<'a>(
     host: &'a Arc<CliHostMemory>,
@@ -10338,7 +10363,7 @@ fn run_with_single_host_fastmem_bits<T, F>(
     rewatch: PageRewatchConfig,
     address_space_bits: u32,
     f: F,
-) -> Result<(T, FastmemSessionDiag, (u64, u64, u64, u64)), String>
+) -> Result<HostSessionOutcome<T>, String>
 where
     F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
 {
@@ -10365,7 +10390,7 @@ fn run_with_single_host_fastmem<T, F>(
     dram_bytes: u64,
     rewatch: PageRewatchConfig,
     f: F,
-) -> Result<(T, FastmemSessionDiag, (u64, u64, u64, u64)), String>
+) -> Result<HostSessionOutcome<T>, String>
 where
     F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
 {
@@ -11833,6 +11858,10 @@ fn merge_policy_layer(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolves every setting in precedence order"
+)]
 pub(crate) fn resolve_run_config(
     args: &RunArgs,
     env_result: Result<Option<String>, PolicyProblem>,
@@ -14301,6 +14330,10 @@ struct PresentQueueJob {
     clippy::too_many_arguments,
     reason = "shared present execution body used by both synchronous and async PresentQueue paths"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single present, in the order the layers are composed"
+)]
 fn execute_vi_present_job(
     info: viberden_hos::PresentedFrameInfo,
     steps: u64,
@@ -15265,6 +15298,10 @@ struct GuestBackendRunOutput {
     producer_access_diag: Option<(u64, u64, u64, u64)>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single setup sequence for the A32 backend"
+)]
 fn execute_run_guest_backend_a32(
     params: GuestBackendExecParams<'_>,
     sd_fs: Box<dyn VirtualSdFs>,
@@ -15436,6 +15473,10 @@ fn execute_run_guest_backend_a32(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single setup sequence for the A64 backend"
+)]
 fn execute_run_guest_backend(
     params: GuestBackendExecParams<'_>,
     sd_fs: Box<dyn VirtualSdFs>,
@@ -15552,7 +15593,7 @@ fn execute_run_guest_backend(
                                     mode,
                                     allow_unsafe,
                                     use_cycle_counting,
-                                    arena,
+                                    arena.as_ref(),
                                     residency,
                                     fault_site_policy,
                                     fault_site_is_default,
@@ -15813,7 +15854,7 @@ fn run_guest_image_with_meta(
     let host_audio_cfg = args.log.host_audio_config();
     let host_audio = match args.log.effective_audio() {
         crate::args::AudioSelection::Wasapi => Some(
-            viberden_audio_host::HostAudioOutput::open_with_config(host_audio_cfg.clone()),
+            viberden_audio_host::HostAudioOutput::open_with_config(&host_audio_cfg),
         ),
         crate::args::AudioSelection::Null => Some(
             viberden_audio_host::HostAudioOutput::open_null_with_config(&host_audio_cfg),
@@ -25424,6 +25465,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one present stream checked end to end"
+    )]
     fn install_vi_present_hook_streams_real_unswizzled_bgra_and_flipv_frames_over_tcp() {
         let (ret_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
             text_insns: &[0xD65F_03C0],
@@ -27675,6 +27720,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one recorded submit replayed end to end"
+    )]
     fn recording_gpu_bus_captures_real_gpfifo_dma_and_replays_identically() {
         use viberden_hos::ipc::IpcBridge as _;
         let (ret_nro, _) = build_synthetic_nro(&SyntheticNroSpec {

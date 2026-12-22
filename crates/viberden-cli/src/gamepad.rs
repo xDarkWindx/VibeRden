@@ -384,6 +384,10 @@ impl XInputPoller {
     }
 
     /// Polls the configured controller slot(s) and maps onto a Switch Pro Controller sample.
+    #[cfg_attr(
+        not(windows),
+        expect(clippy::unused_self, reason = "only Windows has controllers to read")
+    )]
     pub(crate) fn poll(
         &self,
         selection: GamepadSelection,

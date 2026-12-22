@@ -2,6 +2,7 @@
 //! that no vectored handler claims (dynarmic fastmem claims its own guest faults first) is written
 //! to `--log-file` as `[HostCrash]` lines before the process dies, so it never fails in silence.
 
+#[cfg(any(windows, test))]
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -9,6 +10,7 @@ use std::sync::OnceLock;
 static CRASH_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// Formats the `[HostCrash]` header for one native exception.
+#[cfg(any(windows, test))]
 pub(crate) fn format_crash_header(
     code: u32,
     pc: usize,

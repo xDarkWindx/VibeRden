@@ -117,14 +117,14 @@ impl HostAudioOutput {
     /// Opens real-time host audio playback on the default endpoint with `100%` volume.
     #[must_use]
     pub fn open_default() -> Self {
-        Self::open_with_config(HostAudioConfig::default())
+        Self::open_with_config(&HostAudioConfig::default())
     }
 
     /// Opens real-time host audio playback using `config`, falling back cleanly to the default
     /// endpoint if a requested device is unavailable, or to a silent null sink if no endpoint
     /// can be opened.
     #[must_use]
-    pub fn open_with_config(config: HostAudioConfig) -> Self {
+    pub fn open_with_config(config: &HostAudioConfig) -> Self {
         let mixer = Arc::new(HostAudioMixer::new());
         mixer.set_master_volume(config.effective_gain());
         #[cfg(windows)]
@@ -255,7 +255,7 @@ mod tests {
         assert_eq!(muted.effective_gain(), 0.0);
 
         let devices = enumerate_output_devices();
-        let fallback_out = HostAudioOutput::open_with_config(HostAudioConfig {
+        let fallback_out = HostAudioOutput::open_with_config(&HostAudioConfig {
             device_id: Some(String::from("{0.0.0.00000000}.{nonexistent-device-id}")),
             volume_percent: 80,
             muted: false,

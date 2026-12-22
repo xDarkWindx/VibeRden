@@ -492,6 +492,7 @@ fn parse_present_hwnd(raw: &str) -> Result<u64, String> {
     Ok(val)
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per option")]
 fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     if let [only] = rest
         && matches!(only.as_str(), "-h" | "--help")

@@ -214,8 +214,11 @@ fn decode_wide_ptr(ptr: *const u16) -> String {
     }
     let mut len = 0_usize;
     while len < MAX_WIDE_STR_LEN {
-        // SAFETY: scanning a NUL-terminated UTF-16 string allocated by COM until the first 0 unit.
-        let ch = unsafe { *ptr.add(len) };
+        // SAFETY: every unit before `len` was nonzero, so `len` is still inside the NUL-terminated
+        // string COM allocated.
+        let unit = unsafe { ptr.add(len) };
+        // SAFETY: `unit` points to an initialised, aligned unit of that string.
+        let ch = unsafe { *unit };
         if ch == 0 {
             break;
         }
@@ -306,7 +309,9 @@ fn read_device_friendly_name(device: &ComPtr) -> Option<String> {
         return None;
     }
     // SAFETY: `vt == VT_LPWSTR` guarantees `pwszVal` holds the NUL-terminated UTF-16 string pointer.
-    let ptr = unsafe { pv.0.Anonymous.Anonymous.Anonymous.pwszVal };
+    let value = unsafe { pv.0.Anonymous.Anonymous.Anonymous };
+    // SAFETY: as above, `pwszVal` is the active field.
+    let ptr = unsafe { value.pwszVal };
     let name = decode_wide_ptr(ptr);
     (!name.is_empty()).then_some(name)
 }
@@ -390,13 +395,14 @@ fn enumerate_output_devices_in_com() -> Vec<AudioOutputDevice> {
     let capped = count.min(64);
     let mut devices = Vec::with_capacity(usize::try_from(capped).unwrap_or(0));
     for idx in 0..capped {
-        let mut dev_raw: *mut c_void = null_mut();
+        let mut item_raw: *mut c_void = null_mut();
         // SAFETY: fetches endpoint `idx` (`< count`) from `IMMDeviceCollection`.
-        if !succeeded(unsafe { item_fn(coll.as_raw(), idx, &raw mut dev_raw) }) || dev_raw.is_null()
+        if !succeeded(unsafe { item_fn(coll.as_raw(), idx, &raw mut item_raw) })
+            || item_raw.is_null()
         {
             continue;
         }
-        let dev = ComPtr(dev_raw);
+        let dev = ComPtr(item_raw);
         let Some(id) = read_device_id(&dev) else {
             continue;
         };

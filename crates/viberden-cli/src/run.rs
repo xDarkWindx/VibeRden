@@ -3125,6 +3125,42 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         readable.then_some(phys_start)
     }
 
+    fn resolve_single_span_phys_mapped_prefix(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Option<(u64, usize)> {
+        let len_usize = usize::try_from(len.get()).ok()?;
+        if len_usize == 0 {
+            return None;
+        }
+        let va = gpu_va.get();
+        let (chunk0, mapped0) = self.as_space.dma_segment(va, len_usize)?;
+        if chunk0 == 0 {
+            return None;
+        }
+        if !mapped0 {
+            return (chunk0 == len_usize).then_some((0, 0));
+        }
+        if chunk0 < len_usize {
+            let tail_va = va.checked_add(chunk0 as u64)?;
+            let tail_len = len_usize.saturating_sub(chunk0);
+            let (tail_chunk, tail_mapped) = self.as_space.dma_segment(tail_va, tail_len)?;
+            if tail_mapped || tail_chunk != tail_len {
+                return None;
+            }
+        }
+        let mut scratch = self.scratch.try_borrow_mut().ok()?;
+        let (phys_start, readable, _, _) = lookup_or_fill_span_tlb(
+            self.guards,
+            self.as_space,
+            va,
+            chunk0 as u64,
+            &mut scratch.span,
+        )?;
+        readable.then_some((phys_start, chunk0))
+    }
+
     fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
         let len_u64 = u64::try_from(expected.len()).ok()?;
         if len_u64 == 0 {
@@ -3705,6 +3741,15 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
         self.inner.resolve_single_span_phys(gpu_va, len)
+    }
+
+    fn resolve_single_span_phys_mapped_prefix(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Option<(u64, usize)> {
+        self.inner
+            .resolve_single_span_phys_mapped_prefix(gpu_va, len)
     }
 
     fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {

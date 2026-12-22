@@ -393,6 +393,19 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         None
     }
 
+    /// Fast lookup for partially-mapped ranges `[gpu_va, gpu_va + len)` whose mapped portion is
+    /// either empty (`Some((0, 0))`, meaning 100% unmapped zero-read) or a single readable
+    /// contiguous physical prefix `[gpu_va, gpu_va + mapped_len)` followed by an entirely unmapped
+    /// tail (`Some((phys_start, mapped_len))`). Returns `None` when unsupported or when multiple
+    /// disconnected mapped spans exist.
+    fn resolve_single_span_phys_mapped_prefix(
+        &self,
+        _gpu_va: GpuVAddr,
+        _len: ByteLen,
+    ) -> Option<(u64, usize)> {
+        None
+    }
+
     /// Zero-copy comparison of `[phys, phys + expected.len())` directly against host physical
     /// backing when the caller has validated mapping stability and no unlanded GPU producer
     /// overlaps the range. Returns `None` when unsupported, overlapping a dirty GPU producer, or

@@ -136,19 +136,24 @@ fn alloc_shared_cbuf_arc_cold(
 
 const INLINE_PAGE_EPOCH_SLOTS: usize = 1024;
 const INLINE_PAGE_EPOCH_MASK_U64: u64 = (INLINE_PAGE_EPOCH_SLOTS as u64) - 1;
+const INLINE_REGION_EPOCH_SLOTS: usize = 256;
+const INLINE_REGION_EPOCH_MASK_USIZE: usize = INLINE_REGION_EPOCH_SLOTS - 1;
 const MAX_INLINE_TRACKED_PAGES: u64 = 16;
 
 /// L1-resident direct-mapped table recording the latest monotonic sequence number of tracked
-/// `BackOp::InlineCbufBatch` writes touching each 4 KiB physical page bucket (`(pa >> 12) & 1023`).
+/// `BackOp::InlineCbufBatch` writes touching each 4 KiB physical page bucket (`(pa >> 12) & 1023`)
+/// and each 2 MiB physical region bucket (`(pa >> 21) & 255`).
 ///
-/// Recording an inline write performs one L1 store per touched 4 KiB page (`O(1)`, zero `HashMap`
-/// probes or allocations). Cache readers combine `bus.non_inline_write_epoch()` with
+/// Recording an inline write performs one L1 store per touched 4 KiB page and 2 MiB region (`O(1)`,
+/// zero `HashMap` probes or allocations). Cache readers combine `bus.non_inline_write_epoch()` with
 /// [`Self::span_clean`] to validate untouched entries in O(pages) even when inline constant-buffer
-/// updates share the same 2 MiB physical region. Hash collisions mod 1024 are strictly conservative
-/// (fall through to normal revalidation, never false hits).
+/// updates share the same 2 MiB physical region, and use [`Self::region_touched_since`] to skip
+/// refreshing `physical_region_write_epoch` when inline writes only touched other 2 MiB regions.
+/// Hash collisions are strictly conservative (fall through to normal revalidation, never false hits).
 pub(crate) struct InlinePageEpochTable {
     seq: u64,
     slots: Box<[u64; INLINE_PAGE_EPOCH_SLOTS]>,
+    region_slots: Box<[u64; INLINE_REGION_EPOCH_SLOTS]>,
 }
 
 impl Default for InlinePageEpochTable {
@@ -156,6 +161,7 @@ impl Default for InlinePageEpochTable {
         Self {
             seq: 0,
             slots: Box::new([0u64; INLINE_PAGE_EPOCH_SLOTS]),
+            region_slots: Box::new([0u64; INLINE_REGION_EPOCH_SLOTS]),
         }
     }
 }
@@ -172,6 +178,11 @@ impl InlinePageEpochTable {
     }
 
     #[inline]
+    fn region_slot_index(reg_idx: usize) -> usize {
+        reg_idx & INLINE_REGION_EPOCH_MASK_USIZE
+    }
+
+    #[inline]
     pub(crate) fn record_writes(&mut self, writes: &[(u64, &[u8])]) {
         if writes.is_empty() {
             return;
@@ -182,14 +193,20 @@ impl InlinePageEpochTable {
             if slice.is_empty() {
                 continue;
             }
+            let end_incl = pa.saturating_add(slice.len() as u64).saturating_sub(1);
             let start_pg = pa >> 12;
-            let end_pg = pa
-                .saturating_add(slice.len() as u64)
-                .saturating_sub(1)
-                >> 12;
+            let end_pg = end_incl >> 12;
             for pg in start_pg..=end_pg {
                 if let Some(slot) = self.slots.get_mut(Self::slot_index(pg)) {
                     *slot = next;
+                }
+            }
+            let start_reg = pa >> 21;
+            let end_reg = end_incl >> 21;
+            for reg in start_reg..=end_reg {
+                let idx = usize::try_from(reg).unwrap_or(0) & INLINE_REGION_EPOCH_MASK_USIZE;
+                if let Some(rslot) = self.region_slots.get_mut(idx) {
+                    *rslot = next;
                 }
             }
         }
@@ -210,6 +227,44 @@ impl InlinePageEpochTable {
             }
         }
         true
+    }
+
+    #[inline]
+    pub(crate) fn region_touched_since(&self, region_idx: usize, since_seq: u64) -> bool {
+        if self.seq == since_seq {
+            return false;
+        }
+        self.region_slots
+            .get(Self::region_slot_index(region_idx))
+            .copied()
+            .unwrap_or(u64::MAX)
+            > since_seq
+    }
+}
+
+#[inline]
+fn resolve_cbuf_phys_span(
+    bus: &dyn GpuMemoryBus,
+    address: GpuVAddr,
+    read_usize: usize,
+    zeroed_any: bool,
+) -> (Option<u64>, usize, u64, u8, Option<usize>) {
+    if read_usize == 0 {
+        return (None, 0, 0, 0, None);
+    }
+    if !zeroed_any {
+        let phys = bus.resolve_single_span_phys(address, ByteLen::new(read_usize as u64));
+        let phys_len = if phys.is_some() { read_usize } else { 0 };
+        let (spg, pcnt, ridx) = phys_span_meta(phys, phys_len);
+        return (phys, phys_len, spg, pcnt, ridx);
+    }
+    match bus.resolve_single_span_phys_mapped_prefix(address, ByteLen::new(read_usize as u64)) {
+        Some((0, 0)) => (Some(0), 0, 0, 0, None),
+        Some((pa, plen)) if plen > 0 && plen <= read_usize => {
+            let (spg, pcnt, ridx) = phys_span_meta(Some(pa), plen);
+            (Some(pa), plen, spg, pcnt, ridx)
+        }
+        _ => (None, 0, 0, 0, None),
     }
 }
 
@@ -272,6 +327,7 @@ pub(super) struct CbufCacheEntry {
     non_inline_write_epoch: u64,
     inline_page_seq: u64,
     phys_addr: Option<u64>,
+    phys_len: usize,
     phys_start_pg: u64,
     phys_page_count: u8,
     phys_region_idx: Option<usize>,
@@ -290,24 +346,42 @@ pub(super) struct CbufCacheEntry {
 struct CbufEpochSnapshot {
     gmmu: Option<u64>,
     host: Option<u64>,
+    raw_gmmu: Option<u64>,
+    raw_host: Option<u64>,
     global: Option<u64>,
     non_inline: Option<u64>,
     armed: Option<u64>,
+    has_dirty_ssbos: bool,
 }
 
 impl CbufEpochSnapshot {
     #[inline]
-    fn capture(bus: &dyn GpuMemoryBus) -> Self {
-        let (gmmu, host) = effective_mapping_epochs(bus);
+    fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
+        let (gmmu, host, raw_gmmu, raw_host) =
+            if let Some((gmmu_inval, host_inval)) = bus.mapping_invalidation_epoch() {
+                (
+                    Some(gmmu_inval),
+                    Some(host_inval),
+                    bus.gmmu_mapping_generation(),
+                    bus.host_mapping_epoch(),
+                )
+            } else {
+                let (g, h) = effective_mapping_epochs(bus);
+                (g, h, g, h)
+            };
         let global = bus.global_write_epoch();
         let non_inline = bus.non_inline_write_epoch();
         let armed = bus.armed_invalidation_epoch();
+        let has_dirty_ssbos = dirty_ssbos.count.load(Ordering::Acquire) != 0;
         Self {
             gmmu,
             host,
+            raw_gmmu,
+            raw_host,
             global,
             non_inline,
             armed,
+            has_dirty_ssbos,
         }
     }
 }
@@ -441,8 +515,9 @@ impl CbufReadCache {
         let cur_armed = epochs.armed;
         let cur_submit_seq = self.submit_seq;
         let key = (address.get(), read_usize, len_usize);
-        let overlaps_dirty_ssbo = known_overlaps_dirty
-            .unwrap_or_else(|| self.overlaps_dirty_va(address.get(), read_usize as u64));
+        let overlaps_dirty_ssbo = known_overlaps_dirty.unwrap_or_else(|| {
+            epochs.has_dirty_ssbos && self.overlaps_dirty_va(address.get(), read_usize as u64)
+        });
         let mut checked_reg_ep: Option<Option<u64>> = None;
 
         // Single-probe fast path when this `(va, read, len)` already exists in `self.entries`.
@@ -451,8 +526,8 @@ impl CbufReadCache {
             && let Some(entry) = self.entries.get_mut(&key)
         {
             let map_ok = if entry.zeroed_any {
-                bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen)
-                    && bus.host_mapping_epoch() == entry.host_mapping_epoch
+                epochs.raw_gmmu == Some(entry.gmmu_mapping_gen)
+                    && epochs.raw_host == entry.host_mapping_epoch
             } else {
                 entry.gmmu_mapping_gen == inval_gmmu && entry.host_mapping_epoch == cur_host
             };
@@ -464,6 +539,18 @@ impl CbufReadCache {
             // unarmed entries remain O(1) within the same submit and re-read once per submit.
             let can_trust_epochs = cur_armed.is_none() || is_armed || same_submit;
             let cur_inline_seq = self.inline_page_epochs.seq();
+            if map_ok && entry.zeroed_any && entry.phys_addr == Some(0) && entry.phys_len == 0 {
+                // 100% unmapped zero-filled cbuf: with `raw_gmmu` and `raw_host` unchanged, no
+                // guest mapping exists in this range across writes or submits.
+                entry.global_write_epoch = global_ep;
+                if let Some(ni) = cur_non_inline {
+                    entry.non_inline_write_epoch = ni;
+                }
+                entry.inline_page_seq = cur_inline_seq;
+                entry.submit_seq = cur_submit_seq;
+                entry.consecutive_misses = 0;
+                return Ok((entry.bytes.clone(), entry.cbuf_id, true, true, false));
+            }
             if map_ok && can_trust_epochs {
                 if entry.global_write_epoch == global_ep {
                     if let Some(ni) = cur_non_inline {
@@ -488,11 +575,16 @@ impl CbufReadCache {
                         entry.inline_page_seq,
                     )
                 {
+                    let prev_inline_seq = entry.inline_page_seq;
                     entry.global_write_epoch = global_ep;
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
-                    if let Some(reg_idx) = entry.phys_region_idx {
+                    if let Some(reg_idx) = entry.phys_region_idx
+                        && self
+                            .inline_page_epochs
+                            .region_touched_since(reg_idx, prev_inline_seq)
+                    {
                         entry.region_write_epoch = bus.physical_region_write_epoch(reg_idx);
                     }
                     return Ok((
@@ -593,7 +685,7 @@ impl CbufReadCache {
                     ));
                 }
             }
-            // Promote truly static >= 1-page constant buffers (unchanged across >= 120 submits,
+            // Promote truly static >= 64-byte constant buffers (unchanged across >= 120 submits,
             // i.e. ~20+ frames) to RO-armed tracking BEFORE reading RAM. Never arm dynamic or
             // per-frame CBs (which can stay clean for 5+ submits within a single multi-submit
             // frame), and permanently block re-arming once a CB's page is written by the CPU so
@@ -604,7 +696,7 @@ impl CbufReadCache {
                 && !entry.zeroed_any
                 && cur_armed.is_some()
                 && !same_submit
-                && read_usize >= 4096
+                && read_usize >= 64
                 && entry.clean_submits >= 120
                 && entry.consecutive_misses == 0
             {
@@ -620,18 +712,18 @@ impl CbufReadCache {
                     Err(_) => {}
                 }
             }
-            // Zero-copy physical fast path when the entry's single-span mapping is still valid and
-            // contained no unmapped holes: compares directly against physical guest DRAM via
-            // `bytes_equal_physical` (skipping GMMU walks and `read_scratch` copies on all ~3k/f
-            // cross-submit unchanged revalidations), and reads directly via `read_physical_bytes`
-            // when bytes did change. Falls back to `read_into_scratch` if overlapping a dirty GPU
-            // producer or unsupported by the bus.
+            // Zero-copy physical fast path when the entry's single-span mapping (full range or
+            // mapped prefix + unmapped zero tail) is still valid: compares directly against
+            // physical guest DRAM via `bytes_equal_physical` (skipping GMMU walks and
+            // `read_scratch` copies on all cross-submit unchanged revalidations), and reads
+            // directly via `read_physical_bytes` when bytes did change. Falls back to
+            // `read_into_scratch` if overlapping a dirty GPU producer or unsupported by the bus.
             let mut direct_phys_changed = false;
+            let mut direct_phys_zeroed = false;
             if map_ok
-                && !entry.zeroed_any
-                && read_usize > 0
+                && entry.phys_len > 0
                 && let Some(phys) = entry.phys_addr
-                && let Some(cached_head) = entry.bytes.as_slice().get(..read_usize)
+                && let Some(cached_head) = entry.bytes.as_slice().get(..entry.phys_len)
                 && let Some(eq) = bus.bytes_equal_physical(phys, cached_head)
             {
                 if eq {
@@ -668,6 +760,11 @@ impl CbufReadCache {
                     entry.region_write_epoch = checked_reg_ep.unwrap_or_else(|| {
                         if let Some(reg_idx) = entry.phys_region_idx {
                             bus.physical_region_write_epoch(reg_idx)
+                        } else if entry.zeroed_any {
+                            bus.region_write_epoch_for_gpu_range_mapped(
+                                address,
+                                ByteLen::new(read_usize as u64),
+                            )
                         } else {
                             bus.region_write_epoch_for_gpu_range(
                                 address,
@@ -675,28 +772,38 @@ impl CbufReadCache {
                             )
                         }
                     });
-                    return Ok((entry.bytes.clone(), entry.cbuf_id, false, false, false));
+                    return Ok((
+                        entry.bytes.clone(),
+                        entry.cbuf_id,
+                        entry.zeroed_any,
+                        false,
+                        false,
+                    ));
                 }
                 if self.read_scratch.len() < len_usize {
                     self.read_scratch.resize(len_usize, 0);
                 }
                 if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
-                    let (data_part, tail_part) = buf.split_at_mut(read_usize.min(len_usize));
+                    let (data_part, tail_part) = buf.split_at_mut(entry.phys_len.min(len_usize));
                     tail_part.fill(0);
                     if bus.read_physical_bytes(phys, data_part) {
                         direct_phys_changed = true;
+                        direct_phys_zeroed = entry.zeroed_any;
                     }
                 }
             }
             // Existing entry missed epoch/submit validation: read directly into `read_scratch` and
             // update the entry in place with zero extra HashMap probes.
             let (fresh_slice, zeroed_any) = if direct_phys_changed {
-                (self.read_scratch.get(..len_usize).unwrap_or(&[]), false)
+                (
+                    self.read_scratch.get(..len_usize).unwrap_or(&[]),
+                    direct_phys_zeroed,
+                )
             } else {
                 read_into_scratch(&mut self.read_scratch, bus, address, read_usize, len_usize)?
             };
             let (store_gmmu, store_host) = if zeroed_any {
-                (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+                (epochs.raw_gmmu, epochs.raw_host)
             } else {
                 (cur_gmmu, cur_host)
             };
@@ -711,14 +818,14 @@ impl CbufReadCache {
             } else {
                 cur_non_inline.unwrap_or(post_global)
             };
-            if !map_ok || (entry.phys_page_count == 0 && !zeroed_any && read_usize > 0) {
-                let phys = if !zeroed_any && read_usize > 0 {
-                    bus.resolve_single_span_phys(address, ByteLen::new(read_usize as u64))
-                } else {
-                    None
-                };
-                let (spg, pcnt, ridx) = phys_span_meta(phys, read_usize);
+            if !map_ok
+                || entry.zeroed_any != zeroed_any
+                || (entry.phys_addr.is_none() && read_usize > 0)
+            {
+                let (phys, plen, spg, pcnt, ridx) =
+                    resolve_cbuf_phys_span(bus, address, read_usize, zeroed_any);
                 entry.phys_addr = phys;
+                entry.phys_len = plen;
                 entry.phys_start_pg = spg;
                 entry.phys_page_count = pcnt;
                 entry.phys_region_idx = ridx;
@@ -862,7 +969,7 @@ impl CbufReadCache {
             read_into_scratch(&mut self.read_scratch, bus, address, read_usize, len_usize)?;
         let inline_data = (len_usize <= INLINE_CBUF_CAP).then(|| CbufData::from_slice(fresh_slice));
         let (store_gmmu, store_host) = if zeroed_any {
-            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+            (epochs.raw_gmmu, epochs.raw_host)
         } else {
             (cur_gmmu, cur_host)
         };
@@ -883,16 +990,11 @@ impl CbufReadCache {
         };
         let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global) {
             let cid = self.alloc_id();
-            let phys_start = if !zeroed_any && read_usize > 0 {
-                bus.resolve_single_span_phys(address, ByteLen::new(read_usize as u64))
-            } else {
-                None
-            };
-            let (phys_start_pg, phys_page_count, phys_region_idx) =
-                phys_span_meta(phys_start, read_usize);
+            let (phys_start, phys_len, phys_start_pg, phys_page_count, phys_region_idx) =
+                resolve_cbuf_phys_span(bus, address, read_usize, zeroed_any);
             // Capture `region_write_epoch` immediately via a single O(1) atomic load whenever the
             // cbuf lies within one 2 MiB region, avoiding GMMU walks on subsequent validations.
-            let region_write_epoch = if read_usize == 0 {
+            let region_write_epoch = if read_usize == 0 || (zeroed_any && phys_start == Some(0) && phys_len == 0) {
                 Some(0)
             } else if let Some(reg_idx) = phys_region_idx {
                 bus.physical_region_write_epoch(reg_idx)
@@ -928,6 +1030,7 @@ impl CbufReadCache {
                     non_inline_write_epoch: post_non_inline.unwrap_or(global_ep),
                     inline_page_seq: cur_inline_seq,
                     phys_addr: phys_start,
+                    phys_len,
                     phys_start_pg,
                     phys_page_count,
                     phys_region_idx,
@@ -1020,7 +1123,7 @@ pub(super) fn fetch_compute_cbufs_cached_into(
     );
     let dynamic_mask = resources.dynamic_cbuf_mask;
     let max_cb = crate::kepler_compute_sink::MAX_COMPUTE_CBUF_BYTES;
-    let epochs = CbufEpochSnapshot::capture(bus);
+    let epochs = CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos);
     let mut fetch_one = |slot: u32, min_bytes: u32| -> Result<(), GpuExecError> {
         let min_aligned = min_bytes.max(16).div_ceil(16).saturating_mul(16);
         let bound = usize::try_from(slot)
@@ -1063,7 +1166,8 @@ pub(super) fn fetch_compute_cbufs_cached_into(
             .is_none_or(|bit| (cpu_read_cbuf_mask & bit) != 0);
         let mut known_overlaps_dirty: Option<bool> = None;
         if !is_cpu_read && read_len == clamped_len && clamped_len >= 16 {
-            let overlaps = cbuf_cache.overlaps_dirty_va(cb.address.get(), read_len as u64);
+            let overlaps = epochs.has_dirty_ssbos
+                && cbuf_cache.overlaps_dirty_va(cb.address.get(), read_len as u64);
             known_overlaps_dirty = Some(overlaps);
             if overlaps
                 && let Some((content_id, buf_offset)) = ssbo_cache.try_get_dirty_resident_ubo_slice(
@@ -1287,7 +1391,8 @@ fn fetch_stage_cbufs_cached(
             && len_usize >= 16
             && let Some((ssbo_cache, dirty_surfaces, out_res_ubos)) = resident_ubo_ctx.as_mut()
         {
-            let overlaps = cbuf_cache.overlaps_dirty_va(bound.address.get(), read_usize as u64);
+            let overlaps = epochs.has_dirty_ssbos
+                && cbuf_cache.overlaps_dirty_va(bound.address.get(), read_usize as u64);
             known_overlaps_dirty = Some(overlaps);
             if overlaps
                 && let Some((content_id, buf_offset)) = ssbo_cache.try_get_dirty_resident_ubo_slice(
@@ -1477,7 +1582,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         }
     }
     let root_tables = cmd.native_root_tables.as_deref();
-    let epochs = CbufEpochSnapshot::capture(bus);
+    let epochs = CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos);
     fetch_stage_cbufs_cached(
         ShaderStage::Vertex,
         &vs_tr.resources.cbufs,
@@ -1668,7 +1773,7 @@ mod inline_coherence_tests {
     fn inline_cbuf_write_invalidates_aliases_and_keeps_unrelated_same_region_entries_o1_hit() {
         let mut bus = AliasedInlineBus::new();
         let mut cache = CbufReadCache::default();
-        let epochs = CbufEpochSnapshot::capture(&bus);
+        let epochs = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
 
         let (primary_before, primary_id_before, _, primary_hit_before, _) = cache
             .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_a), 64, 64, epochs, Some(false), &mut bus)
@@ -1693,7 +1798,7 @@ mod inline_coherence_tests {
         bus.region_ep_0 = bus.region_ep_0.saturating_add(1);
         cache.on_inline_cbuf_writes(&[(0x110, &patch)]);
 
-        let epochs2 = CbufEpochSnapshot::capture(&bus);
+        let epochs2 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         let (primary_after, primary_id_after, _, primary_hit_after, _) = cache
             .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_a), 64, 64, epochs2, Some(false), &mut bus)
             .expect("re-read va_a");
@@ -1719,7 +1824,7 @@ mod inline_coherence_tests {
         // region_ep_0: va_other still validates via O(1) cached `phys_region_idx`!
         bus.global_ep = bus.global_ep.saturating_add(1);
         bus.non_inline_ep = bus.non_inline_ep.saturating_add(1);
-        let epochs_other_reg = CbufEpochSnapshot::capture(&bus);
+        let epochs_other_reg = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         let (_, other_id_reg, _, other_hit_reg, _) = cache
             .read_cached_tracked_with_epochs(
                 GpuVAddr::new(bus.va_other),
@@ -1737,7 +1842,7 @@ mod inline_coherence_tests {
         // Non-inline write to va_other itself MUST invalidate va_other and re-read from DRAM.
         bus.write_gpu(GpuVAddr::new(bus.va_other), &[0xCD; 64])
             .expect("non-inline write");
-        let epochs3 = CbufEpochSnapshot::capture(&bus);
+        let epochs3 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         let (other_reloaded, other_id_reloaded, _, other_hit_reloaded, _) = cache
             .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_other), 64, 64, epochs3, Some(false), &mut bus)
             .expect("re-read va_other after non-inline write");
@@ -1848,7 +1953,7 @@ mod inline_coherence_tests {
         let va = GpuVAddr::new(bus.va_base + 0x100);
 
         // Initial cold insert calls `read_gpu` once and caches `phys_addr`.
-        let ep1 = CbufEpochSnapshot::capture(&bus);
+        let ep1 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         let (d1, id1, _, _, _) = cache
             .read_cached_tracked_with_epochs(va, 64, 80, ep1, Some(false), &mut bus)
             .expect("initial insert");
@@ -1882,5 +1987,242 @@ mod inline_coherence_tests {
         assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 1);
         assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 2);
         assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end test covering mapped-prefix zeroed, unmapped zeroed, cross-submit phys, and remapping"
+    )]
+    fn mapped_prefix_and_unmapped_zeroed_cbufs_fast_validate_and_invalidate_on_map() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PrefixZeroBus {
+            ram: Vec<u8>,
+            va_base: u64,
+            mapped_len: usize,
+            gmmu_gen: u64,
+            global_ep: u64,
+            non_inline_ep: u64,
+            region_ep_0: u64,
+            read_gpu_calls: AtomicUsize,
+            reg_walk_calls: AtomicUsize,
+            phys_reg_calls: AtomicUsize,
+            bytes_eq_calls: AtomicUsize,
+            read_phys_calls: AtomicUsize,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for PrefixZeroBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_gpu_calls.fetch_add(1, Ordering::Relaxed);
+                let off =
+                    usize::try_from(gpu_va.get().saturating_sub(self.va_base)).unwrap_or(usize::MAX);
+                let end = off.saturating_add(dst.len());
+                if end > self.mapped_len {
+                    return Err(GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(dst.len() as u64),
+                    });
+                }
+                let src = self.ram.get(off..end).ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(dst.len() as u64),
+                })?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for PrefixZeroBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn timestamp_ns(&self) -> u64 {
+                0
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn non_inline_write_epoch(&self) -> Option<u64> {
+                Some(self.non_inline_ep)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+                self.phys_reg_calls.fetch_add(1, Ordering::Relaxed);
+                (region_idx == 0).then_some(self.region_ep_0)
+            }
+            fn region_write_epoch_for_gpu_range_mapped(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Option<u64> {
+                self.reg_walk_calls.fetch_add(1, Ordering::Relaxed);
+                Some(self.region_ep_0)
+            }
+            fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+                let off = gpu_va.get().checked_sub(self.va_base)?;
+                (off.checked_add(len.get())? <= self.mapped_len as u64).then_some(off)
+            }
+            fn resolve_single_span_phys_mapped_prefix(
+                &self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+            ) -> Option<(u64, usize)> {
+                let off = gpu_va.get().checked_sub(self.va_base)?;
+                if off >= self.mapped_len as u64 {
+                    return Some((0, 0));
+                }
+                let avail = usize::try_from((self.mapped_len as u64).saturating_sub(off)).ok()?;
+                let req = usize::try_from(len.get()).ok()?;
+                Some((off, avail.min(req)))
+            }
+            fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+                self.bytes_eq_calls.fetch_add(1, Ordering::Relaxed);
+                let off = usize::try_from(phys).ok()?;
+                let end = off.checked_add(expected.len())?;
+                if end > self.mapped_len {
+                    return None;
+                }
+                let src = self.ram.get(off..end)?;
+                Some(src == expected)
+            }
+            fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+                self.read_phys_calls.fetch_add(1, Ordering::Relaxed);
+                let Some(off) = usize::try_from(phys).ok() else {
+                    return false;
+                };
+                let Some(end) = off.checked_add(dst.len()) else {
+                    return false;
+                };
+                if end > self.mapped_len {
+                    return false;
+                }
+                let Some(src) = self.ram.get(off..end) else {
+                    return false;
+                };
+                dst.copy_from_slice(src);
+                true
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(self.gmmu_gen)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+                Some((1, 1))
+            }
+        }
+
+        let mut bus = PrefixZeroBus {
+            ram: vec![0x33; 0x3000],
+            va_base: 0x3_0000_0000,
+            mapped_len: 0x1000,
+            gmmu_gen: 1,
+            global_ep: 1,
+            non_inline_ep: 1,
+            region_ep_0: 1,
+            read_gpu_calls: AtomicUsize::new(0),
+            reg_walk_calls: AtomicUsize::new(0),
+            phys_reg_calls: AtomicUsize::new(0),
+            bytes_eq_calls: AtomicUsize::new(0),
+            read_phys_calls: AtomicUsize::new(0),
+        };
+        let mut cache = CbufReadCache::default();
+        let va_prefix = GpuVAddr::new(bus.va_base);
+        let va_unmapped = GpuVAddr::new(bus.va_base + 0x2000);
+
+        // Cold inserts: 8 KiB read over 4 KiB mapped prefix + 4 KiB unmapped tail, and 100% unmapped 4 KiB.
+        let ep1 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (p1, pid1, p_zero1, _, _) = cache
+            .read_cached_tracked_with_epochs(va_prefix, 0x2000, 0x2000, ep1, Some(false), &mut bus)
+            .expect("prefix cold");
+        assert!(p_zero1);
+        assert_eq!(&p1.as_slice()[..0x1000], &[0x33; 0x1000]);
+        assert_eq!(&p1.as_slice()[0x1000..0x2000], &[0u8; 0x1000]);
+
+        let (u1, uid1, u_zero1, _, _) = cache
+            .read_cached_tracked_with_epochs(va_unmapped, 0x1000, 0x1000, ep1, Some(false), &mut bus)
+            .expect("unmapped cold");
+        assert!(u_zero1);
+        assert_eq!(u1.as_slice(), &[0u8; 0x1000]);
+        let reads_after_cold = bus.read_gpu_calls.load(Ordering::Relaxed);
+        let phys_reg_after_cold = bus.phys_reg_calls.load(Ordering::Relaxed);
+
+        // Inline write in a DIFFERENT 2 MiB region and non-colliding page bucket (PA 0x0020_1000,
+        // region 1, page 513): `span_clean` hits for prefix cbuf with ZERO
+        // `physical_region_write_epoch` and ZERO `read_gpu` calls, and unmapped cbuf hits O(1).
+        bus.global_ep = 2;
+        cache.on_inline_cbuf_writes(&[(0x0020_1000, &[0x77; 16])]);
+        let ep2 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (_, pid2, p_zero2, p_hit2, _) = cache
+            .read_cached_tracked_with_epochs(va_prefix, 0x2000, 0x2000, ep2, Some(false), &mut bus)
+            .expect("prefix span_clean");
+        assert!(p_hit2 && p_zero2 && pid2 == pid1);
+        assert_eq!(bus.phys_reg_calls.load(Ordering::Relaxed), phys_reg_after_cold);
+        assert_eq!(bus.reg_walk_calls.load(Ordering::Relaxed), 0);
+
+        // Inline write in the SAME 2 MiB region (region 0) on a different page (PA 0x0000_1000,
+        // page 1): `span_clean` still hits AND refreshes `region_write_epoch` via O(1) atomic load.
+        bus.global_ep = 3;
+        bus.region_ep_0 = 2;
+        cache.on_inline_cbuf_writes(&[(0x0000_1000, &[0x88; 16])]);
+        let ep2b = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (_, pid2b, p_zero2b, p_hit2b, _) = cache
+            .read_cached_tracked_with_epochs(va_prefix, 0x2000, 0x2000, ep2b, Some(false), &mut bus)
+            .expect("prefix span_clean same region");
+        assert!(p_hit2b && p_zero2b && pid2b == pid1);
+        assert_eq!(
+            bus.phys_reg_calls.load(Ordering::Relaxed),
+            phys_reg_after_cold + 1
+        );
+
+        let (_, uid2, u_zero2, u_hit2, _) = cache
+            .read_cached_tracked_with_epochs(va_unmapped, 0x1000, 0x1000, ep2b, Some(false), &mut bus)
+            .expect("unmapped fast hit");
+        assert!(u_hit2 && u_zero2 && uid2 == uid1);
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), reads_after_cold);
+
+        // Cross-submit revalidation of mapped-prefix zeroed cbuf: unchanged uses `bytes_equal_physical`
+        // (zero `read_gpu`), changed uses `read_physical_bytes` (zero `read_gpu`, keeps `zeroed_any`).
+        cache.on_submit_boundary();
+        let (_, pid3, p_zero3, _, _) = cache
+            .read_cached_tracked_with_epochs(va_prefix, 0x2000, 0x2000, ep2b, Some(false), &mut bus)
+            .expect("prefix cross-submit eq");
+        assert!(p_zero3 && pid3 == pid1);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), reads_after_cold);
+
+        bus.ram[0..16].fill(0x55);
+        cache.on_submit_boundary();
+        let (p4, pid4, p_zero4, _, _) = cache
+            .read_cached_tracked_with_epochs(va_prefix, 0x2000, 0x2000, ep2b, Some(false), &mut bus)
+            .expect("prefix cross-submit changed");
+        assert!(p_zero4 && pid4 != pid1);
+        assert_eq!(&p4.as_slice()[..16], &[0x55; 16]);
+        assert_eq!(&p4.as_slice()[0x1000..0x2000], &[0u8; 0x1000]);
+        assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), reads_after_cold);
+
+        // Guest maps the previously unmapped tail -> `gmmu_gen` bumps (even while `inval_gen` stays 1).
+        // Both entries MUST invalidate and read the newly mapped bytes!
+        bus.ram[0x1000..0x3000].fill(0xAA);
+        bus.mapped_len = 0x3000;
+        bus.gmmu_gen = 2;
+        let ep3 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (p5, pid5, p_zero5, _, _) = cache
+            .read_cached_tracked_with_epochs(va_prefix, 0x2000, 0x2000, ep3, Some(false), &mut bus)
+            .expect("prefix newly mapped");
+        assert!(!p_zero5 && pid5 != pid4);
+        assert_eq!(&p5.as_slice()[0x1000..0x2000], &[0xAA; 0x1000]);
+
+        let (u3, uid3, u_zero3, _, _) = cache
+            .read_cached_tracked_with_epochs(va_unmapped, 0x1000, 0x1000, ep3, Some(false), &mut bus)
+            .expect("unmapped newly mapped");
+        assert!(!u_zero3 && uid3 != uid1);
+        assert_eq!(u3.as_slice(), &[0xAA; 0x1000]);
     }
 }

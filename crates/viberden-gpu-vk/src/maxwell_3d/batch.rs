@@ -15,9 +15,10 @@ use super::barriers::{cmd_post_render_pass_general_barrier, cmd_resident_surface
 use super::descriptors::create_reusable_descriptor_pool;
 use super::fused_draw::DrawTransient;
 use super::perf::Vk3dPerfAtomics;
+use super::present::LastPresentedSource;
 use super::ssbos::{EagerReadbackJob, EagerSkip, PendingEagerSsboReadback, StagedEagerReadback};
 use super::targets::{PooledFeedbackImage, reclaim_transient_pools};
-use super::{LastPresentedSource, Maxwell3dVkSession, Res, finished_err};
+use super::{Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context_probe::vk_err;

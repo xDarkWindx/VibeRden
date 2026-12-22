@@ -54,6 +54,8 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
   estágio `[6/7] replay` exigem driver Vulkan em software (llvmpipe) e Validation Layers instalados
   no sistema (em Ubuntu/Debian:
   `sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers spirv-tools`).
+  A layer `1.3.275` do Ubuntu 24.04 acusa `SYNC-HAZARD` falso nos testes de `viberden-gpu-vk`; use uma
+  recente (conferido com a `1.4.357` do conda-forge) apontada por `VK_LAYER_PATH` + `LD_LIBRARY_PATH`.
 - **Windows (GPUs físicas NVIDIA/AMD):** driver Vulkan 1.3+, LunarG Vulkan SDK (para
   `VK_LAYER_KHRONOS_validation`) e targets `rustup target add x86_64-pc-windows-msvc aarch64-linux-android`.
   O script [`tools/windows/viberden.ps1`](../tools/windows/viberden.ps1) oferece menu interativo e

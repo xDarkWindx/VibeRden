@@ -1333,8 +1333,8 @@ impl Maxwell3dVkSession {
             transient.pooled_feedback_images.push(old.fb);
         }
         if !self.mip_chain_cache.contains_key(&cache_key) {
-            self.perf.wk_mc_misses.fetch_add(1, Ordering::Relaxed);
             const MAX_CACHED_MIP_CHAINS: usize = 256;
+            self.perf.wk_mc_misses.fetch_add(1, Ordering::Relaxed);
             if self.mip_chain_cache.len() >= MAX_CACHED_MIP_CHAINS {
                 let heap_ref = self.bindless_heap.as_ref();
                 if let Some(victim_key) = self

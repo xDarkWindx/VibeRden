@@ -108,7 +108,6 @@ struct FastYuv709Table {
 
 impl FastYuv709Table {
     #[expect(
-        clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         reason = "Q16.16 BT.709 coefficients fit comfortably in i32"
     )]
@@ -124,25 +123,26 @@ impl FastYuv709Table {
             g_cr: [0; 256],
             b_cb: [0; 256],
         };
-        for i in 0..256_usize {
-            t.luma_biased[i] = to_q16(base.luma[i]).saturating_add(32_768);
-            t.r_cr[i] = to_q16(base.r_cr[i]);
-            t.g_cb[i] = to_q16(base.g_cb[i]);
-            t.g_cr[i] = to_q16(base.g_cr[i]);
-            t.b_cb[i] = to_q16(base.b_cb[i]);
-        }
+        let q16 = |src: &[f32; 256]| src.map(to_q16);
+        t.luma_biased = q16(&base.luma).map(|v| v.saturating_add(32_768));
+        t.r_cr = q16(&base.r_cr);
+        t.g_cb = q16(&base.g_cb);
+        t.g_cr = q16(&base.g_cr);
+        t.b_cb = q16(&base.b_cb);
         t
     }
 
     #[inline]
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to 0..=255 before cast to u8"
-    )]
+    #[expect(clippy::cast_sign_loss, reason = "clamped to 0..=255 before the cast")]
     fn clamp_u8(q16: i32) -> u8 {
         (q16 >> 16).clamp(0, 255) as u8
     }
+}
+
+/// A byte always lands inside the 256 entries, so the compiler drops the bounds check.
+#[inline]
+fn lut(table: &[i32; 256], index: u8) -> i32 {
+    table.get(usize::from(index)).copied().unwrap_or(0)
 }
 
 /// Reusable scratch for [`write_picture`] (kept between frames: avoids per-frame large
@@ -171,6 +171,10 @@ impl ConvertScratch {
 #[expect(
     clippy::arithmetic_side_effects,
     reason = "indices bounded by validated 4:2:0 dimensions and plane lengths on 64-bit hosts"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per output layout and chroma arrangement"
 )]
 pub fn write_picture(
     picture: &Picture,
@@ -309,13 +313,13 @@ pub fn write_picture(
                         .zip(y_row.as_chunks::<2>().0)
                         .zip(cb_row.as_chunks::<2>().0)
                     {
-                        let u = usize::from(uv2[0]);
-                        let v = usize::from(uv2[1]);
-                        let r_d = table.r_cr[v];
-                        let g_d = table.g_cb[u] + table.g_cr[v];
-                        let b_d = table.b_cb[u];
-                        let l0 = table.luma_biased[usize::from(y2[0])];
-                        let l1 = table.luma_biased[usize::from(y2[1])];
+                        let u = uv2[0];
+                        let v = uv2[1];
+                        let r_d = lut(&table.r_cr, v);
+                        let g_d = lut(&table.g_cb, u) + lut(&table.g_cr, v);
+                        let b_d = lut(&table.b_cb, u);
+                        let l0 = lut(&table.luma_biased, y2[0]);
+                        let l1 = lut(&table.luma_biased, y2[1]);
                         dst8[0] = FastYuv709Table::clamp_u8(l0 + r_d);
                         dst8[1] = FastYuv709Table::clamp_u8(l0 - g_d);
                         dst8[2] = FastYuv709Table::clamp_u8(l0 + b_d);
@@ -334,13 +338,13 @@ pub fn write_picture(
                         .zip(cb_row)
                         .zip(red_row)
                     {
-                        let u = usize::from(cb);
-                        let v = usize::from(cr);
-                        let r_d = table.r_cr[v];
-                        let g_d = table.g_cb[u] + table.g_cr[v];
-                        let b_d = table.b_cb[u];
-                        let l0 = table.luma_biased[usize::from(y2[0])];
-                        let l1 = table.luma_biased[usize::from(y2[1])];
+                        let u = cb;
+                        let v = cr;
+                        let r_d = lut(&table.r_cr, v);
+                        let g_d = lut(&table.g_cb, u) + lut(&table.g_cr, v);
+                        let b_d = lut(&table.b_cb, u);
+                        let l0 = lut(&table.luma_biased, y2[0]);
+                        let l1 = lut(&table.luma_biased, y2[1]);
                         dst8[0] = FastYuv709Table::clamp_u8(l0 + r_d);
                         dst8[1] = FastYuv709Table::clamp_u8(l0 - g_d);
                         dst8[2] = FastYuv709Table::clamp_u8(l0 + b_d);
@@ -365,13 +369,16 @@ pub fn write_picture(
                             red_row.get(c).copied().unwrap_or(128),
                         )
                     };
-                    let u = usize::from(cb);
-                    let v = usize::from(cr);
-                    let l = table.luma_biased[usize::from(y_row[x])];
-                    if let Some(px) = out_row.get_mut(x * 4..x * 4 + 4) {
-                        px[0] = FastYuv709Table::clamp_u8(l + table.r_cr[v]);
-                        px[1] = FastYuv709Table::clamp_u8(l - table.g_cb[u] - table.g_cr[v]);
-                        px[2] = FastYuv709Table::clamp_u8(l + table.b_cb[u]);
+                    let l = lut(&table.luma_biased, y_row.get(x).copied().unwrap_or(0));
+                    if let Some(px) = out_row
+                        .get_mut(x * 4..)
+                        .and_then(<[u8]>::first_chunk_mut::<4>)
+                    {
+                        px[0] = FastYuv709Table::clamp_u8(l + lut(&table.r_cr, cr));
+                        px[1] = FastYuv709Table::clamp_u8(
+                            l - lut(&table.g_cb, cb) - lut(&table.g_cr, cr),
+                        );
+                        px[2] = FastYuv709Table::clamp_u8(l + lut(&table.b_cb, cb));
                         px[3] = 255;
                     }
                 }

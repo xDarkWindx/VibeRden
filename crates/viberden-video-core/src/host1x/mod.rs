@@ -268,8 +268,6 @@ impl Host1xVideoEngine {
 
 #[cfg(test)]
 #[expect(
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
     reason = "unit tests construct fixed synthetic Host1x memory buffers"
 )]
@@ -420,8 +418,8 @@ mod tests {
         let mut cfg = [0u8; 0x610];
         let w_m1 = width - 1;
         let h_m1 = height - 1;
-        let cw_m1 = (width / 2) - 1;
-        let ch_m1 = (height / 2) - 1;
+        let chroma_last_column = (width / 2) - 1;
+        let chroma_last_row = (height / 2) - 1;
 
         // OutputConfig target_rect (offset 0x18..0x20)
         cfg[0x18..0x1C].copy_from_slice(&(w_m1 << 16).to_le_bytes());
@@ -431,7 +429,7 @@ mod tests {
         let os_w0 =
             (pixel_format & 0x7F) | ((block_kind & 0xF) << 11) | ((block_height & 0xF) << 15);
         let os_w1 = (w_m1 & 0x3FFF) | ((h_m1 & 0x3FFF) << 14);
-        let os_w3 = (cw_m1 & 0x3FFF) | ((ch_m1 & 0x3FFF) << 14);
+        let os_w3 = (chroma_last_column & 0x3FFF) | ((chroma_last_row & 0x3FFF) << 14);
         cfg[0x20..0x24].copy_from_slice(&os_w0.to_le_bytes());
         cfg[0x24..0x28].copy_from_slice(&os_w1.to_le_bytes());
         cfg[0x28..0x2C].copy_from_slice(&os_w1.to_le_bytes());
@@ -466,6 +464,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one NVDEC to VIC frame checked end to end"
+    )]
     fn host1x_nvdec_h264_and_vic_compose_pitch_block_linear_and_nv12() {
         let base = 0x1000_0000u64;
         let pic_info_iova = base;
@@ -480,7 +482,8 @@ mod tests {
         let slice_bytes = [0x00u8, 0x00, 0x01, 0x65, 0xAA];
         mem.write_raw(bitstream_iova, &slice_bytes);
         let mut h264_ctx = [0u8; 0x2FC];
-        h264_ctx[0x48..0x4C].copy_from_slice(&(slice_bytes.len() as u32).to_le_bytes());
+        h264_ctx[0x48..0x4C]
+            .copy_from_slice(&u32::try_from(slice_bytes.len()).unwrap().to_le_bytes());
         let p = 0x58usize;
         h264_ctx[p + 0x08..p + 0x0C].copy_from_slice(&1i32.to_le_bytes()); // frame_mbs_only_flag
         h264_ctx[p + 0x0C..p + 0x10].copy_from_slice(&4u32.to_le_bytes()); // pic_width_in_mbs = 4 (64px)
@@ -511,7 +514,7 @@ mod tests {
                 .write_nvdec_method(
                     1,
                     nvdec::reg::PICTURE_INFO_OFFSET,
-                    (pic_info_iova >> 8) as u32,
+                    u32::try_from(pic_info_iova >> 8).unwrap(),
                     &mut mem
                 )
                 .unwrap()
@@ -521,7 +524,7 @@ mod tests {
                 .write_nvdec_method(
                     1,
                     nvdec::reg::FRAME_BITSTREAM_OFFSET,
-                    (bitstream_iova >> 8) as u32,
+                    u32::try_from(bitstream_iova >> 8).unwrap(),
                     &mut mem
                 )
                 .unwrap()
@@ -531,7 +534,7 @@ mod tests {
                 .write_nvdec_method(
                     1,
                     nvdec::reg::SURFACE_LUMA_BASE + 2,
-                    (dpb_luma_iova >> 8) as u32,
+                    u32::try_from(dpb_luma_iova >> 8).unwrap(),
                     &mut mem
                 )
                 .unwrap()
@@ -556,7 +559,7 @@ mod tests {
                 .write_vic_method(
                     2,
                     vic::reg::CONFIG_STRUCT_OFFSET,
-                    (vic_cfg_iova >> 8) as u32,
+                    u32::try_from(vic_cfg_iova >> 8).unwrap(),
                     &mut mem
                 )
                 .unwrap()
@@ -566,7 +569,7 @@ mod tests {
                 .write_vic_method(
                     2,
                     vic::reg::SURFACES_BASE,
-                    (dpb_luma_iova >> 8) as u32,
+                    u32::try_from(dpb_luma_iova >> 8).unwrap(),
                     &mut mem
                 )
                 .unwrap()
@@ -576,7 +579,7 @@ mod tests {
                 .write_vic_method(
                     2,
                     vic::reg::OUTPUT_SURFACE_LUMA,
-                    (out_luma_iova >> 8) as u32,
+                    u32::try_from(out_luma_iova >> 8).unwrap(),
                     &mut mem
                 )
                 .unwrap()
@@ -629,7 +632,7 @@ mod tests {
                 .write_vic_method(
                     2,
                     vic::reg::OUTPUT_SURFACE_CHROMA_U,
-                    (out_chroma_iova >> 8) as u32,
+                    u32::try_from(out_chroma_iova >> 8).unwrap(),
                     &mut mem
                 )
                 .unwrap()

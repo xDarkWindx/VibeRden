@@ -330,6 +330,10 @@ struct H264Composer {
 }
 
 impl H264Composer {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "writes the H.264 headers field by field in bitstream order"
+    )]
     fn compose(
         &mut self,
         pic_info_addr: u64,

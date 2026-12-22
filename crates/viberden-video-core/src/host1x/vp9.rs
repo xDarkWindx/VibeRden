@@ -50,6 +50,10 @@ impl Default for Vp9EntropyProbs {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent VP9 bitstream flags"
+)]
 struct Vp9Segmentation {
     enabled: bool,
     update_map: bool,
@@ -62,6 +66,10 @@ struct Vp9Segmentation {
 }
 
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent VP9 bitstream flags"
+)]
 struct Vp9PictureInfo {
     frame_offsets: [u64; 4],
     ref_frame_sign_bias: [i8; 4],
@@ -139,7 +147,7 @@ impl Vp9Composer {
         mem: &dyn Host1xMemory,
         out: &mut Vec<u8>,
     ) -> Result<FrameOffsets, Host1xVideoError> {
-        let mut current = self.read_current_frame(
+        let mut current = Self::read_current_frame(
             pic_info_addr,
             bitstream_addr,
             prob_tab_addr,
@@ -185,7 +193,6 @@ impl Vp9Composer {
     }
 
     fn read_current_frame(
-        &self,
         pic_info_addr: u64,
         bitstream_addr: u64,
         prob_tab_addr: u64,
@@ -294,6 +301,10 @@ impl Vp9Composer {
         Ok(Vp9FrameContainer { info, bitstream })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "writes the header field by field in bitstream order"
+    )]
     fn compose_uncompressed_header(&mut self, info: &mut Vp9PictureInfo) -> VpxBitStreamWriter {
         let mut w = VpxBitStreamWriter::new();
         w.write_u(2, 2); // frame_marker
@@ -521,6 +532,10 @@ impl Vp9Composer {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "writes the header field by field in bitstream order"
+    )]
     fn compose_compressed_header(&mut self, info: &Vp9PictureInfo) -> Vec<u8> {
         let mut w = VpxRangeEncoder::new();
         let update_probs = !info.is_key_frame && info.show_frame;
@@ -891,17 +906,15 @@ fn write_prob_slice(w: &mut VpxRangeEncoder, new_probs: &[u8], old_probs: &[u8])
 }
 
 fn write_prob_aligned4(w: &mut VpxRangeEncoder, new_probs: &[u8], old_probs: &[u8]) {
-    for (nc, oc) in new_probs
+    for ([n0, n1, n2, _], [o0, o1, o2, _]) in new_probs
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(old_probs.chunks_exact(4))
+        .zip(old_probs.as_chunks::<4>().0)
     {
-        if let ([n0, n1, n2, _], [o0, o1, o2, _]) = (nc, oc) {
-            write_prob_update(w, *n0, *o0);
-            write_prob_update(w, *n1, *o1);
-            write_prob_update(w, *n2, *o2);
-        }
+        write_prob_update(w, *n0, *o0);
+        write_prob_update(w, *n1, *o1);
+        write_prob_update(w, *n2, *o2);
     }
 }
 

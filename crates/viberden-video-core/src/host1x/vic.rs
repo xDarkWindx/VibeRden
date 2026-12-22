@@ -73,6 +73,10 @@ struct Matrix3x4 {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "names follow the hardware target rectangle"
+)]
 struct OutputConfig {
     target_left: u32,
     target_right: u32,
@@ -283,9 +287,9 @@ impl VicChannel {
         validate_dim(out_w, out_h)?;
 
         let out_w_us = usize::try_from(out_w).unwrap_or(0);
-        let out_h_us = usize::try_from(out_h).unwrap_or(0);
+        let out_rows = usize::try_from(out_h).unwrap_or(0);
         let total = out_w_us
-            .checked_mul(out_h_us)
+            .checked_mul(out_rows)
             .ok_or(Host1xVideoError::InvalidDimensions {
                 width: out_w,
                 height: out_h,
@@ -295,7 +299,7 @@ impl VicChannel {
         let in_w = usize::try_from(frame.width.min(out_w)).unwrap_or(0);
         let in_h = usize::try_from(frame.height.min(out_h)).unwrap_or(0);
         let frame_w = usize::try_from(frame.width).unwrap_or(0);
-        let frame_cw = usize::try_from(frame.chroma_width()).unwrap_or(0);
+        let chroma_stride = usize::try_from(frame.chroma_width()).unwrap_or(0);
         let alpha = slot.planar_alpha;
 
         match slot.frame_format {
@@ -305,7 +309,7 @@ impl VicChannel {
                 let max_y = usize::try_from(frame.chroma_height())
                     .unwrap_or(0)
                     .saturating_mul(2)
-                    .min(out_h_us);
+                    .min(out_rows);
                 let mut y = start_y;
                 while y < max_y {
                     let dst_row = y.saturating_mul(out_w_us);
@@ -315,7 +319,7 @@ impl VicChannel {
                         in_w,
                         y,
                         frame_w,
-                        frame_cw,
+                        chroma_stride,
                         alpha,
                         &frame.planes,
                     );
@@ -324,7 +328,7 @@ impl VicChannel {
                     } else {
                         y.saturating_sub(1)
                     };
-                    if other_y < out_h_us {
+                    if other_y < out_rows {
                         let other_row = other_y.saturating_mul(out_w_us);
                         for x in 0..in_w {
                             if let Some(px) =
@@ -348,7 +352,7 @@ impl VicChannel {
                         in_w,
                         y,
                         frame_w,
-                        frame_cw,
+                        chroma_stride,
                         alpha,
                         &frame.planes,
                     );
@@ -395,18 +399,18 @@ impl VicChannel {
         let in_w = usize::try_from(slot.surface_width).unwrap_or(0);
         let out_w = usize::try_from(out_surf.surface_width).unwrap_or(0);
         let src_l_us = usize::try_from(src_l).unwrap_or(0);
-        let src_r_us = usize::try_from(src_r).unwrap_or(0);
-        let src_t_us = usize::try_from(src_t).unwrap_or(0);
-        let src_b_us = usize::try_from(src_b).unwrap_or(0);
+        let src_right = usize::try_from(src_r).unwrap_or(0);
+        let src_top = usize::try_from(src_t).unwrap_or(0);
+        let src_bottom = usize::try_from(src_b).unwrap_or(0);
         let rect_l_us = usize::try_from(rect_l).unwrap_or(0);
-        let width_us = src_r_us.saturating_sub(src_l_us);
+        let width_us = src_right.saturating_sub(src_l_us);
 
         if slot.color_matrix.enable {
-            let m = slot.color_matrix;
+            let matrix = slot.color_matrix;
             let clamp_lo = i32::from(slot.soft_clamp_low);
             let clamp_hi = i32::from(slot.soft_clamp_high);
-            let r_shift = m.r_shift.min(31);
-            for y in src_t_us..src_b_us {
+            let r_shift = matrix.r_shift.min(31);
+            for y in src_top..src_bottom {
                 let src_base = y.saturating_mul(in_w).saturating_add(src_l_us);
                 let dst_base = y.saturating_mul(out_w).saturating_add(rect_l_us);
                 let Some(src_slice) = self
@@ -426,20 +430,20 @@ impl VicChannel {
                     let g_in = i32::from(src_px.g);
                     let b_in = i32::from(src_px.b);
                     let mut r = r_in
-                        .wrapping_mul(m.c[0][0])
-                        .wrapping_add(g_in.wrapping_mul(m.c[0][1]))
-                        .wrapping_add(b_in.wrapping_mul(m.c[0][2]));
+                        .wrapping_mul(matrix.c[0][0])
+                        .wrapping_add(g_in.wrapping_mul(matrix.c[0][1]))
+                        .wrapping_add(b_in.wrapping_mul(matrix.c[0][2]));
                     let mut g = r_in
-                        .wrapping_mul(m.c[1][0])
-                        .wrapping_add(g_in.wrapping_mul(m.c[1][1]))
-                        .wrapping_add(b_in.wrapping_mul(m.c[1][2]));
+                        .wrapping_mul(matrix.c[1][0])
+                        .wrapping_add(g_in.wrapping_mul(matrix.c[1][1]))
+                        .wrapping_add(b_in.wrapping_mul(matrix.c[1][2]));
                     let mut b = r_in
-                        .wrapping_mul(m.c[2][0])
-                        .wrapping_add(g_in.wrapping_mul(m.c[2][1]))
-                        .wrapping_add(b_in.wrapping_mul(m.c[2][2]));
-                    r = (r >> r_shift).wrapping_add(m.c[0][3]) >> 8;
-                    g = (g >> r_shift).wrapping_add(m.c[1][3]) >> 8;
-                    b = (b >> r_shift).wrapping_add(m.c[2][3]) >> 8;
+                        .wrapping_mul(matrix.c[2][0])
+                        .wrapping_add(g_in.wrapping_mul(matrix.c[2][1]))
+                        .wrapping_add(b_in.wrapping_mul(matrix.c[2][2]));
+                    r = (r >> r_shift).wrapping_add(matrix.c[0][3]) >> 8;
+                    g = (g >> r_shift).wrapping_add(matrix.c[1][3]) >> 8;
+                    b = (b >> r_shift).wrapping_add(matrix.c[2][3]) >> 8;
                     let a = i32::from(src_px.a).clamp(clamp_lo, clamp_hi);
                     *dst_px = Pixel10 {
                         r: u16::try_from(r.clamp(clamp_lo, clamp_hi)).unwrap_or(0),
@@ -451,7 +455,7 @@ impl VicChannel {
             }
         } else {
             let copy_w = width_us.min(usize::try_from(rect_r.saturating_sub(rect_l)).unwrap_or(0));
-            for y in src_t_us..src_b_us {
+            for y in src_top..src_bottom {
                 let src_base = y.saturating_mul(in_w).saturating_add(src_l_us);
                 let dst_base = y.saturating_mul(out_w).saturating_add(rect_l_us);
                 if let (Some(src_slice), Some(dst_slice)) = (
@@ -695,7 +699,7 @@ impl VicChannel {
 
         let luma_iova = self.reg_addr(reg::OUTPUT_SURFACE_LUMA);
         let chroma_u_iova = self.reg_addr(reg::OUTPUT_SURFACE_CHROMA_U);
-        let chroma_v_iova = self.reg_addr(reg::OUTPUT_SURFACE_CHROMA_V);
+        let second_chroma_iova = self.reg_addr(reg::OUTPUT_SURFACE_CHROMA_V);
         write_plane(
             mem,
             luma_iova,
@@ -720,7 +724,7 @@ impl VicChannel {
         )?;
         write_plane(
             mem,
-            chroma_v_iova,
+            second_chroma_iova,
             &self.chroma_v_scratch,
             &mut self.swizzle_scratch,
             cfg.chroma_width,
@@ -742,7 +746,7 @@ fn fill_slot_row(
     in_w: usize,
     y: usize,
     frame_w: usize,
-    frame_cw: usize,
+    chroma_stride: usize,
     alpha: u16,
     planes: &PicturePlanes,
 ) {
@@ -753,7 +757,7 @@ fn fill_slot_row(
             u: up,
             v: vp,
         } => {
-            let src_c_row = (y >> 1).saturating_mul(frame_cw);
+            let src_c_row = (y >> 1).saturating_mul(chroma_stride);
             for x in 0..in_w {
                 let luma = yp
                     .get(src_luma_row.saturating_add(x))
@@ -773,7 +777,7 @@ fn fill_slot_row(
             }
         }
         PicturePlanes::Nv12 { y: yp, uv } => {
-            let src_c_row = (y >> 1).saturating_mul(frame_cw.saturating_mul(2));
+            let src_c_row = (y >> 1).saturating_mul(chroma_stride.saturating_mul(2));
             for x in 0..in_w {
                 let luma = yp
                     .get(src_luma_row.saturating_add(x))

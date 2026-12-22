@@ -1180,9 +1180,14 @@ pub struct HostMemory<T, L> {
     producer_read_lands: AtomicU64,
     producer_overlay_hits: AtomicU64,
     producer_overlay_fallbacks: AtomicU64,
-    /// Global monotonic write-epoch bumped whenever CPU/HLE/fastmem-disarm writes to guest
+    /// Global monotonic write-epoch bumped whenever CPU/HLE/GPU/fastmem-disarm writes to guest
     /// physical memory or disarms an `Armed` page (`Lote 3B`).
     pub write_epoch: AtomicU64,
+    /// Monotonic write-epoch bumped on every guest physical write EXCEPT tracked GPU inline
+    /// constant-buffer batches (`try_write_physical_gpu_inline_cbuf_batch`), allowing
+    /// `CbufReadCache` to stay O(1) coherent across unrelated inline cbuf updates while still
+    /// observing CPU/HLE/DMA/I2M/landing writes and physical aliases.
+    non_inline_write_epoch: AtomicU64,
     /// Monotonic mirror of [`PageLedger::armed_invalidation_epoch`], bumped only when a
     /// `PageProtectionState::Armed` page is written, unwatched, or marked GPU producer.
     armed_invalidation_epoch: AtomicU64,
@@ -1350,6 +1355,7 @@ impl<T, L> HostMemory<T, L> {
             producer_overlay_hits: AtomicU64::new(0),
             producer_overlay_fallbacks: AtomicU64::new(0),
             write_epoch: AtomicU64::new(0),
+            non_inline_write_epoch: AtomicU64::new(0),
             armed_invalidation_epoch: AtomicU64::new(0),
             region_write_epochs,
         })
@@ -1586,6 +1592,19 @@ impl<T, L> HostMemory<T, L> {
     #[must_use]
     pub fn global_write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the monotonic write-epoch bumped on all guest RAM writes except tracked GPU inline
+    /// constant-buffer batches (`try_write_physical_gpu_inline_cbuf_batch`).
+    #[must_use]
+    pub fn non_inline_write_epoch(&self) -> u64 {
+        self.non_inline_write_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_all_write_epochs(&self) {
+        self.write_epoch.fetch_add(1, Ordering::Release);
+        self.non_inline_write_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Enables or disables discarding per-writer `CpuWriteLogBank` entries for single-host
@@ -2199,7 +2218,7 @@ impl<T, L> HostMemory<T, L> {
         )?;
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         self.sync_armed_invalidation_epoch(&state.ledger);
-        self.write_epoch.fetch_add(1, Ordering::Release);
+        self.bump_all_write_epochs();
         Ok(result)
     }
 
@@ -2333,7 +2352,7 @@ impl<T, L> HostMemory<T, L> {
                 );
             }
             self.sync_armed_invalidation_epoch(&state.ledger);
-            self.write_epoch.fetch_add(1, Ordering::Release);
+            self.bump_all_write_epochs();
         }
         Ok(())
     }
@@ -2507,7 +2526,7 @@ impl<T, L> HostMemory<T, L> {
             )?;
         }
         self.sync_armed_invalidation_epoch(&state.ledger);
-        self.write_epoch.fetch_add(1, Ordering::Release);
+        self.bump_all_write_epochs();
         Ok(true)
     }
 
@@ -2725,7 +2744,7 @@ impl<T, L> HostMemory<T, L> {
         }
         self.sync_armed_invalidation_epoch(&state.ledger);
         if non_empty_u64 > 0 {
-            self.write_epoch.fetch_add(1, Ordering::Release);
+            self.bump_all_write_epochs();
         }
         Ok(true)
     }
@@ -2760,17 +2779,37 @@ impl<T, L> HostMemory<T, L> {
         src: &[u8],
         writer: WriterId,
         skip_if_equal: bool,
-        mut verify_mapping: F,
+        verify_mapping: F,
     ) -> Result<bool, HostMemoryError> {
+        self.try_write_physical_gpu_inline_inner(
+            paddr,
+            src,
+            writer,
+            skip_if_equal,
+            true,
+            verify_mapping,
+        )
+        .map(|outcome| outcome.is_some())
+    }
+
+    fn try_write_physical_gpu_inline_inner<F: FnMut() -> bool>(
+        &self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        writer: WriterId,
+        skip_if_equal: bool,
+        bump_non_inline: bool,
+        mut verify_mapping: F,
+    ) -> Result<Option<bool>, HostMemoryError> {
         if src.is_empty() {
-            return Ok(true);
+            return Ok(Some(false));
         }
         let Some(_admission) = self.admission.try_enter() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::SessionClosing);
         };
         if skip_if_equal && self.device_memory.bytes_equal_physical(paddr, src)? {
-            return Ok(verify_mapping());
+            return Ok(verify_mapping().then_some(false));
         }
         let len_u64 =
             u64::try_from(src.len()).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
@@ -2783,22 +2822,22 @@ impl<T, L> HostMemory<T, L> {
         };
         let mut state = self.lock_gate()?;
         if !verify_mapping() {
-            return Ok(false);
+            return Ok(None);
         }
         prevalidate_ledger_range(&state.ledger, paddr, len)?;
         if !has_content_epoch_headroom(state.ledger.current_content_epoch(), 1) {
-            return Ok(false);
+            return Ok(None);
         }
         if scan_write_producers(&state.ledger, start_page, end_page)?.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         let discard_log = self.write_log_discard.load(Ordering::Relaxed);
         if !discard_log {
             let Ok(queued) = state.write_log.queue_len(writer) else {
-                return Ok(false);
+                return Ok(None);
             };
             if state.write_log_capacity_per_writer.saturating_sub(queued) < 1 {
-                return Ok(false);
+                return Ok(None);
             }
         }
         self.device_memory.write_physical(paddr, src)?;
@@ -2818,7 +2857,7 @@ impl<T, L> HostMemory<T, L> {
             ..
         } = outcome
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if !protection_batch.is_empty()
             && let Some(binding) = &self.fastmem
@@ -2838,13 +2877,17 @@ impl<T, L> HostMemory<T, L> {
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         self.bump_region_write_epochs(paddr, len);
         self.sync_armed_invalidation_epoch(&state.ledger);
-        self.write_epoch.fetch_add(1, Ordering::Release);
+        if bump_non_inline {
+            self.bump_all_write_epochs();
+        } else {
+            self.write_epoch.fetch_add(1, Ordering::Release);
+        }
         if !discard_log {
             let _ = state
                 .write_log
                 .push(writer, paddr, len, latest_content_epoch);
         }
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// Batched direct-physical GPU inline writes (e.g. multiple `CONST_BUFFER_DATA` runs), with
@@ -2860,23 +2903,79 @@ impl<T, L> HostMemory<T, L> {
         writes: &[(GuestPAddr, &[u8])],
         origin: WriterId,
         skip_if_equal: bool,
-        mut verify_mapping: F,
+        verify_mapping: F,
     ) -> Result<bool, HostMemoryError> {
+        self.try_write_physical_gpu_inline_batch_inner(
+            writes,
+            origin,
+            skip_if_equal,
+            true,
+            None,
+            verify_mapping,
+        )
+        .map(|dirty_opt| dirty_opt.is_some())
+    }
+
+    /// Like [`Self::try_write_physical_gpu_inline_batch`], but for GPU inline constant-buffer
+    /// batches whose dirty physical writes are explicitly forwarded to `CbufReadCache`: leaves
+    /// `non_inline_write_epoch` unchanged on success and fills `out_dirty_indices[..count]` with
+    /// the indices in `writes` that actually modified guest DRAM.
+    pub fn try_write_physical_gpu_inline_cbuf_batch<F: FnMut() -> bool>(
+        &self,
+        writes: &[(GuestPAddr, &[u8])],
+        origin: WriterId,
+        skip_if_equal: bool,
+        out_dirty_indices: &mut [usize; 64],
+        verify_mapping: F,
+    ) -> Result<Option<usize>, HostMemoryError> {
+        self.try_write_physical_gpu_inline_batch_inner(
+            writes,
+            origin,
+            skip_if_equal,
+            false,
+            Some(out_dirty_indices),
+            verify_mapping,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "shared fast-path batch commit keeps equal-skip, gate validation, and ledger updates atomic in one function"
+    )]
+    fn try_write_physical_gpu_inline_batch_inner<F: FnMut() -> bool>(
+        &self,
+        writes: &[(GuestPAddr, &[u8])],
+        origin: WriterId,
+        skip_if_equal: bool,
+        bump_non_inline: bool,
+        mut out_dirty_indices: Option<&mut [usize; 64]>,
+        mut verify_mapping: F,
+    ) -> Result<Option<usize>, HostMemoryError> {
         const MAX_BATCH: usize = 64;
         if writes.is_empty() {
-            return Ok(true);
+            return Ok(Some(0));
         }
         if let &[(paddr, src)] = writes {
-            return self.try_write_physical_gpu_inline(
+            return match self.try_write_physical_gpu_inline_inner(
                 paddr,
                 src,
                 origin,
                 skip_if_equal,
+                bump_non_inline,
                 verify_mapping,
-            );
+            )? {
+                None => Ok(None),
+                Some(false) => Ok(Some(0)),
+                Some(true) => {
+                    if let Some(out) = out_dirty_indices.as_deref_mut() {
+                        out[0] = 0;
+                    }
+                    Ok(Some(1))
+                }
+            };
         }
         if writes.len() > MAX_BATCH {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(_admission) = self.admission.try_enter() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
@@ -2908,7 +3007,7 @@ impl<T, L> HostMemory<T, L> {
             if let Some(prev_slice) = seen_phys.get(..seen_count) {
                 for &(prev_start, prev_end) in prev_slice {
                     if start_pa < prev_end && prev_start < end_pa {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
             }
@@ -2929,39 +3028,39 @@ impl<T, L> HostMemory<T, L> {
         }
 
         if dirty_count == 0 {
-            return Ok(verify_mapping());
+            return Ok(verify_mapping().then_some(0));
         }
 
         let dirty_slice = dirty_entries.get(..dirty_count).unwrap_or(&[]);
         let mut state = self.lock_gate()?;
         if !verify_mapping() {
-            return Ok(false);
+            return Ok(None);
         }
         let dirty_u64 = u64::try_from(dirty_count).unwrap_or(u64::MAX);
         if !has_content_epoch_headroom(state.ledger.current_content_epoch(), dirty_u64) {
-            return Ok(false);
+            return Ok(None);
         }
         let discard_log = self.write_log_discard.load(Ordering::Relaxed);
         if !discard_log {
             let Ok(queued) = state.write_log.queue_len(origin) else {
-                return Ok(false);
+                return Ok(None);
             };
             if state.write_log_capacity_per_writer.saturating_sub(queued) < dirty_count {
-                return Ok(false);
+                return Ok(None);
             }
         }
         for &(paddr, len, start_page, end_page, _) in dirty_slice {
             prevalidate_ledger_range(&state.ledger, paddr, len)?;
             if scan_write_producers(&state.ledger, start_page, end_page)?.is_some() {
-                return Ok(false);
+                return Ok(None);
             }
         }
 
         let write_kind = emulator_write_kind_for_writer(origin);
         let frame_id = state.current_frame_id;
-        for &(paddr, len, _, _, idx) in dirty_slice {
+        for (dirty_pos, &(paddr, len, _, _, idx)) in dirty_slice.iter().enumerate() {
             let Some(&(_, src)) = writes.get(idx) else {
-                return Ok(false);
+                return Ok(None);
             };
             self.device_memory.write_physical(paddr, src)?;
             let cleared_pages = self
@@ -2976,7 +3075,7 @@ impl<T, L> HostMemory<T, L> {
                 ..
             } = outcome
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if !protection_batch.is_empty()
                 && let Some(binding) = &self.fastmem
@@ -3002,10 +3101,19 @@ impl<T, L> HostMemory<T, L> {
                     .write_log
                     .push(origin, paddr, len, latest_content_epoch);
             }
+            if let Some(out) = out_dirty_indices.as_deref_mut()
+                && let Some(slot) = out.get_mut(dirty_pos)
+            {
+                *slot = idx;
+            }
         }
         self.sync_armed_invalidation_epoch(&state.ledger);
-        self.write_epoch.fetch_add(1, Ordering::Release);
-        Ok(true)
+        if bump_non_inline {
+            self.bump_all_write_epochs();
+        } else {
+            self.write_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(Some(dirty_count))
     }
 
     fn lock_gate(&self) -> Result<std::sync::MutexGuard<'_, CoherenceState>, HostMemoryError> {
@@ -3239,7 +3347,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(paddr, len);
             self.sync_armed_invalidation_epoch(&state.ledger);
-            self.write_epoch.fetch_add(1, Ordering::Release);
+            self.bump_all_write_epochs();
             if !discard_log {
                 state
                     .write_log
@@ -3337,7 +3445,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(paddr, len);
             self.sync_armed_invalidation_epoch(&state.ledger);
-            self.write_epoch.fetch_add(1, Ordering::Release);
+            self.bump_all_write_epochs();
             if !discard_log {
                 state
                     .write_log
@@ -3976,7 +4084,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         self.bump_region_write_epochs(seg.paddr, seg.len);
         self.sync_armed_invalidation_epoch(&state.ledger);
-        self.write_epoch.fetch_add(1, Ordering::Release);
+        self.bump_all_write_epochs();
         if !self.write_log_discard.load(Ordering::Relaxed) {
             state
                 .write_log
@@ -4114,7 +4222,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(seg.paddr, seg.len);
             self.sync_armed_invalidation_epoch(&state.ledger);
-            self.write_epoch.fetch_add(1, Ordering::Release);
+            self.bump_all_write_epochs();
             if !self.write_log_discard.load(Ordering::Relaxed) {
                 state
                     .write_log
@@ -4269,7 +4377,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             }
             self.bump_region_write_epochs(seg.paddr, seg.len);
             self.sync_armed_invalidation_epoch(&state.ledger);
-            self.write_epoch.fetch_add(1, Ordering::Release);
+            self.bump_all_write_epochs();
             if !self.write_log_discard.load(Ordering::Relaxed) {
                 state
                     .write_log
@@ -4423,6 +4531,25 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
             writes,
             self.writer,
             skip_if_equal,
+            verify_mapping,
+        )
+    }
+
+    /// Batched direct-physical GPU inline constant-buffer writes reporting exact dirty indices
+    /// while preserving `non_inline_write_epoch` (see
+    /// [`HostMemory::try_write_physical_gpu_inline_cbuf_batch`]).
+    pub fn try_write_physical_gpu_inline_cbuf_batch<F: FnMut() -> bool>(
+        &self,
+        writes: &[(GuestPAddr, &[u8])],
+        skip_if_equal: bool,
+        out_dirty_indices: &mut [usize; 64],
+        verify_mapping: F,
+    ) -> Result<Option<usize>, HostMemoryError> {
+        self.host.try_write_physical_gpu_inline_cbuf_batch(
+            writes,
+            self.writer,
+            skip_if_equal,
+            out_dirty_indices,
             verify_mapping,
         )
     }

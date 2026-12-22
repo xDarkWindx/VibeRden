@@ -486,6 +486,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         Ok(())
     }
 
+    fn notify_inline_cbuf_writes(&mut self, writes: &[(u64, &[u8])]) {
+        self.cbuf_read_cache.on_inline_cbuf_writes(writes);
+    }
+
     fn draw(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,

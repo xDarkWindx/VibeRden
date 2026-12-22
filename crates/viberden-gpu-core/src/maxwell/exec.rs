@@ -290,6 +290,21 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         Ok(())
     }
 
+    /// Writes an inline constant-buffer batch (`CONST_BUFFER_DATA`) and optionally reports the
+    /// exact modified physical ranges `(phys_start, slice)` into `out_written_phys`.
+    ///
+    /// Returns `Ok(true)` only when every dirty write in `writes` was committed without advancing
+    /// [`Self::non_inline_write_epoch`] and was recorded in `out_written_phys`. Returns `Ok(false)`
+    /// when a fallback path ran (in which case [`Self::non_inline_write_epoch`] advanced).
+    fn write_inline_cbuf_batch<'a>(
+        &mut self,
+        writes: &[(GpuVAddr, &'a [u8])],
+        _out_written_phys: &mut Vec<(u64, &'a [u8])>,
+    ) -> Result<bool, GpuExecError> {
+        self.write_gpu_batch(writes)?;
+        Ok(false)
+    }
+
     /// Reads like [`Self::read_gpu`], but GPU pages that are not mapped read as zero instead of
     /// failing, as the GPU memory manager does for unmapped VA (Vibeden `ReadBlockImpl`).
     ///
@@ -360,6 +375,18 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     /// Returns the host-memory global monotonic write-epoch when backed by a coherent
     /// [`HostMemory`](viberden_host_mem::HostMemory) session (`Lote 3B`).
     fn global_write_epoch(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns the monotonic write-epoch bumped on every guest physical write except tracked
+    /// inline constant-buffer batches committed via [`Self::write_inline_cbuf_batch`].
+    fn non_inline_write_epoch(&self) -> Option<u64> {
+        self.global_write_epoch()
+    }
+
+    /// Fast O(1) lookup returning the physical start address when `[gpu_va, gpu_va + len)` is
+    /// covered by a single readable contiguous physical span, or `None` otherwise.
+    fn resolve_single_span_phys(&self, _gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {
         None
     }
 
@@ -885,17 +912,10 @@ impl PendingCbufWrite {
 fn flush_cbuf_batch_to_bus(
     batch: &InlineCbufBatch,
     bus: &mut dyn GpuMemoryBus,
+    sink_3d: &mut dyn Maxwell3dDrawSink,
 ) -> Result<(), GpuExecError> {
     let count = batch.runs.len();
     if count == 0 {
-        return Ok(());
-    }
-    if count == 1 {
-        if let Some(&(va, off, len)) = batch.runs.first()
-            && let Some(slice) = batch.bytes.get(off..off.saturating_add(len))
-        {
-            return bus.write_gpu(GpuVAddr::new(va), slice);
-        }
         return Ok(());
     }
     let mut writes = [(GpuVAddr::new(0), &[][..]); MAX_PENDING_CBUF_RUNS];
@@ -908,7 +928,13 @@ fn flush_cbuf_batch_to_bus(
             n = n.saturating_add(1);
         }
     }
-    bus.write_gpu_batch(writes.get(..n).unwrap_or(&[]))
+    let slice = writes.get(..n).unwrap_or(&[]);
+    let mut dirty_phys: Vec<(u64, &[u8])> = Vec::new();
+    let tracked = bus.write_inline_cbuf_batch(slice, &mut dirty_phys)?;
+    if tracked && !dirty_phys.is_empty() {
+        sink_3d.notify_inline_cbuf_writes(&dirty_phys);
+    }
+    Ok(())
 }
 
 /// Read-only bus wrapper passed into Maxwell 3D macro execution on `GPUFront` that flushes
@@ -2783,7 +2809,7 @@ impl MaxwellBackExecutor {
             BackOp::InlineCbufBatch(batch) => {
                 self.last_op_tag = "3d_cbuf_update";
                 let t = self.timing_enabled.then(std::time::Instant::now);
-                let res = flush_cbuf_batch_to_bus(&batch, bus);
+                let res = flush_cbuf_batch_to_bus(&batch, bus, sink_3d);
                 if let Some(t0) = t {
                     stats.cbuf_flush_ns = stats
                         .cbuf_flush_ns

@@ -68,6 +68,10 @@ pub trait Maxwell3dDrawSink {
     fn barrier(&mut self, _method: u16) -> Result<(), GpuExecError> {
         Ok(())
     }
+
+    /// Notifies the 3D sink that tracked inline `CONST_BUFFER_DATA` writes modified the exact
+    /// `(phys_start, bytes)` physical spans without bumping `non_inline_write_epoch`.
+    fn notify_inline_cbuf_writes(&mut self, _writes: &[(u64, &[u8])]) {}
 }
 
 /// Default fail-closed [`Maxwell3dDrawSink`] rejecting all Maxwell 3D clears and draws with

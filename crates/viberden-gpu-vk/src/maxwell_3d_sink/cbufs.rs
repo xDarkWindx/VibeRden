@@ -137,6 +137,10 @@ fn alloc_shared_cbuf_arc_cold(
 #[derive(Default)]
 pub(crate) struct CbufReadCache {
     pub(super) entries: FxHashMap<(u64, usize, usize), CbufCacheEntry>,
+    /// Physical 4 KiB page index (`pa >> 12`) -> cache keys of single-span entries overlapping
+    /// that physical page, enabling `O(touched_entries)` invalidation/in-place patching on tracked
+    /// `BackOp::InlineCbufBatch` writes (including across physically aliased GPU VAs).
+    pub(super) by_phys_page: FxHashMap<u64, Vec<(u64, usize, usize)>>,
     pub(super) zero_cbufs: FxHashMap<usize, (Arc<[u8]>, u64)>,
     pub(super) native_root_cache: Vec<(
         u32,
@@ -162,6 +166,9 @@ pub(super) struct CbufCacheEntry {
     cbuf_id: u64,
     zeroed_any: bool,
     global_write_epoch: u64,
+    non_inline_write_epoch: u64,
+    phys_start: Option<u64>,
+    inline_dirty: bool,
     region_write_epoch: Option<u64>,
     armed_invalidation_epoch: Option<u64>,
     page_stamps: Option<Arc<[(PageIndex, ContentEpoch)]>>,
@@ -178,6 +185,7 @@ struct CbufEpochSnapshot {
     gmmu: Option<u64>,
     host: Option<u64>,
     global: Option<u64>,
+    non_inline: Option<u64>,
     armed: Option<u64>,
 }
 
@@ -186,11 +194,13 @@ impl CbufEpochSnapshot {
     fn capture(bus: &dyn GpuMemoryBus) -> Self {
         let (gmmu, host) = effective_mapping_epochs(bus);
         let global = bus.global_write_epoch();
+        let non_inline = bus.non_inline_write_epoch();
         let armed = bus.armed_invalidation_epoch();
         Self {
             gmmu,
             host,
             global,
+            non_inline,
             armed,
         }
     }
@@ -199,6 +209,138 @@ impl CbufEpochSnapshot {
 impl CbufReadCache {
     pub(crate) fn on_submit_boundary(&mut self) {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
+    }
+
+    fn register_phys_pages(
+        by_phys_page: &mut FxHashMap<u64, Vec<(u64, usize, usize)>>,
+        key: (u64, usize, usize),
+        phys_start: u64,
+        read_usize: usize,
+    ) {
+        if read_usize == 0 {
+            return;
+        }
+        let start_pg = phys_start >> 12;
+        let end_pg = phys_start
+            .saturating_add(read_usize as u64)
+            .saturating_sub(1)
+            >> 12;
+        for pg in start_pg..=end_pg {
+            let bucket = by_phys_page.entry(pg).or_default();
+            if !bucket.contains(&key) {
+                bucket.push(key);
+            }
+        }
+    }
+
+    fn unregister_phys_pages(
+        by_phys_page: &mut FxHashMap<u64, Vec<(u64, usize, usize)>>,
+        key: (u64, usize, usize),
+        phys_start: u64,
+        read_usize: usize,
+    ) {
+        if read_usize == 0 {
+            return;
+        }
+        let start_pg = phys_start >> 12;
+        let end_pg = phys_start
+            .saturating_add(read_usize as u64)
+            .saturating_sub(1)
+            >> 12;
+        for pg in start_pg..=end_pg {
+            if let Some(bucket) = by_phys_page.get_mut(&pg) {
+                bucket.retain(|&k| k != key);
+                if bucket.is_empty() {
+                    by_phys_page.remove(&pg);
+                }
+            }
+        }
+    }
+
+    /// Updates or invalidates only the cached constant-buffer entries whose physical pages
+    /// overlap tracked `BackOp::InlineCbufBatch` writes (`(phys_start, slice)`).
+    ///
+    /// Entries whose bytes are fully contained and writable in place (`CbufData::Inline` or
+    /// uniquely owned `Arc<[u8]>`) are patched directly without a subsequent DRAM re-read;
+    /// shared or partially overlapping entries are marked `inline_dirty` so their next read
+    /// refreshes from guest RAM. Any RO-armed entry sharing a 4 KiB page with an inline write
+    /// has its armed stamps cleared so disarm transitions remain strictly coherent.
+    pub(crate) fn on_inline_cbuf_writes(&mut self, writes: &[(u64, &[u8])]) {
+        if self.by_phys_page.is_empty() {
+            return;
+        }
+        for &(pa, slice) in writes {
+            if slice.is_empty() {
+                continue;
+            }
+            let write_len = slice.len() as u64;
+            let write_end = pa.saturating_add(write_len);
+            let start_pg = pa >> 12;
+            let end_pg = write_end.saturating_sub(1) >> 12;
+            for pg in start_pg..=end_pg {
+                let Some(keys) = self.by_phys_page.get(&pg) else {
+                    continue;
+                };
+                for &key in keys {
+                    let Some(entry) = self.entries.get_mut(&key) else {
+                        continue;
+                    };
+                    // An inline write to any byte of this 4 KiB page disarms the page in
+                    // `PageLedger`; clear RO-armed tracking on every co-located entry.
+                    if entry.page_stamps.is_some() {
+                        entry.page_stamps = None;
+                        entry.armed_invalidation_epoch = None;
+                        entry.clean_submits = 0;
+                        entry.arm_blocked = true;
+                    }
+                    let Some(entry_pa) = entry.phys_start else {
+                        continue;
+                    };
+                    let entry_read_u64 = key.1 as u64;
+                    let entry_end = entry_pa.saturating_add(entry_read_u64);
+                    if pa >= entry_end || write_end <= entry_pa {
+                        continue;
+                    }
+                    // When the write falls completely within `[entry_pa, entry_end)` and the
+                    // cached buffer is uniquely writable in place, patch directly and assign a
+                    // fresh `cbuf_id` to skip the next draw's DRAM read + memcmp completely.
+                    if !entry.inline_dirty && pa >= entry_pa && write_end <= entry_end {
+                        let rel = usize::try_from(pa.saturating_sub(entry_pa)).unwrap_or(usize::MAX);
+                        let rel_end = rel.saturating_add(slice.len());
+                        let patched = match &mut entry.bytes {
+                            CbufData::Inline { len, data } if rel_end <= usize::from(*len) => {
+                                if let Some(dst) = data.get_mut(rel..rel_end) {
+                                    dst.copy_from_slice(slice);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            CbufData::Shared(arc) => {
+                                if let Some(buf) = Arc::get_mut(arc)
+                                    && let Some(dst) = buf.get_mut(rel..rel_end)
+                                {
+                                    dst.copy_from_slice(slice);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            CbufData::Inline { .. } => false,
+                        };
+                        if patched {
+                            self.next_cbuf_id = self.next_cbuf_id.wrapping_add(1);
+                            if self.next_cbuf_id == 0 {
+                                self.next_cbuf_id = 1;
+                            }
+                            entry.cbuf_id = self.next_cbuf_id;
+                            continue;
+                        }
+                    }
+                    entry.inline_dirty = true;
+                }
+            }
+        }
     }
     #[inline]
     fn alloc_id(&mut self) -> u64 {
@@ -310,6 +452,7 @@ impl CbufReadCache {
         let cur_gmmu = epochs.gmmu;
         let cur_host = epochs.host;
         let cur_global = epochs.global;
+        let cur_non_inline = epochs.non_inline;
         let cur_armed = epochs.armed;
         let cur_submit_seq = self.submit_seq;
         let key = (address.get(), read_usize, len_usize);
@@ -335,10 +478,9 @@ impl CbufReadCache {
             // validation across GPFIFO submits when the backing pages are actually RO-armed;
             // unarmed entries remain O(1) within the same submit and re-read once per submit.
             let can_trust_epochs = cur_armed.is_none() || is_armed || same_submit;
-            if map_ok && can_trust_epochs {
-                if is_armed
-                    && entry.armed_invalidation_epoch.is_some()
-                    && entry.armed_invalidation_epoch == cur_armed
+            if map_ok && can_trust_epochs && !entry.inline_dirty {
+                if entry.phys_start.is_some()
+                    && cur_non_inline == Some(entry.non_inline_write_epoch)
                 {
                     entry.global_write_epoch = global_ep;
                     entry.submit_seq = cur_submit_seq;
@@ -351,7 +493,28 @@ impl CbufReadCache {
                         false,
                     ));
                 }
+                if is_armed
+                    && entry.armed_invalidation_epoch.is_some()
+                    && entry.armed_invalidation_epoch == cur_armed
+                {
+                    entry.global_write_epoch = global_ep;
+                    if let Some(ni) = cur_non_inline {
+                        entry.non_inline_write_epoch = ni;
+                    }
+                    entry.submit_seq = cur_submit_seq;
+                    entry.consecutive_misses = 0;
+                    return Ok((
+                        entry.bytes.clone(),
+                        entry.cbuf_id,
+                        entry.zeroed_any,
+                        true,
+                        false,
+                    ));
+                }
                 if entry.global_write_epoch == global_ep {
+                    if let Some(ni) = cur_non_inline {
+                        entry.non_inline_write_epoch = ni;
+                    }
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
                     return Ok((
@@ -380,6 +543,9 @@ impl CbufReadCache {
                     checked_reg_ep = Some(cur_reg);
                     if cur_reg == Some(reg_ep) {
                         entry.global_write_epoch = global_ep;
+                        if let Some(ni) = cur_non_inline {
+                            entry.non_inline_write_epoch = ni;
+                        }
                         entry.submit_seq = cur_submit_seq;
                         if is_armed {
                             entry.armed_invalidation_epoch = cur_armed;
@@ -398,6 +564,9 @@ impl CbufReadCache {
                     && bus.validate_gpu_page_epochs(stamps)
                 {
                     entry.global_write_epoch = global_ep;
+                    if let Some(ni) = cur_non_inline {
+                        entry.non_inline_write_epoch = ni;
+                    }
                     entry.armed_invalidation_epoch = cur_armed;
                     entry.submit_seq = cur_submit_seq;
                     if read_usize > 0 {
@@ -459,6 +628,30 @@ impl CbufReadCache {
             } else {
                 global_ep
             };
+            let post_non_inline = if newly_armed.is_some() {
+                bus.non_inline_write_epoch()
+                    .unwrap_or_else(|| cur_non_inline.unwrap_or(post_global))
+            } else {
+                cur_non_inline.unwrap_or(post_global)
+            };
+            let new_phys_start = if !zeroed_any && read_usize > 0 {
+                if map_ok && entry.phys_start.is_some() {
+                    entry.phys_start
+                } else {
+                    bus.resolve_single_span_phys(address, ByteLen::new(read_usize as u64))
+                }
+            } else {
+                None
+            };
+            if entry.phys_start != new_phys_start {
+                if let Some(old_pa) = entry.phys_start {
+                    Self::unregister_phys_pages(&mut self.by_phys_page, key, old_pa, read_usize);
+                }
+                if let Some(new_pa) = new_phys_start {
+                    Self::register_phys_pages(&mut self.by_phys_page, key, new_pa, read_usize);
+                }
+                entry.phys_start = new_phys_start;
+            }
             if let Some(gmmu) = store_gmmu {
                 if entry.gmmu_mapping_gen == gmmu
                     && entry.host_mapping_epoch == store_host
@@ -484,6 +677,8 @@ impl CbufReadCache {
                         entry.arm_blocked = true;
                     }
                     entry.global_write_epoch = post_global;
+                    entry.non_inline_write_epoch = post_non_inline;
+                    entry.inline_dirty = false;
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
                     entry.region_write_epoch = if read_usize > 0 {
@@ -566,6 +761,8 @@ impl CbufReadCache {
                 entry.cbuf_id = cid;
                 entry.zeroed_any = zeroed_any;
                 entry.global_write_epoch = post_global;
+                entry.non_inline_write_epoch = post_non_inline;
+                entry.inline_dirty = false;
                 entry.region_write_epoch = region_write_epoch;
                 entry.armed_invalidation_epoch = None;
                 entry.page_stamps = None;
@@ -599,6 +796,11 @@ impl CbufReadCache {
         } else {
             cur_global
         };
+        let post_non_inline = if overlaps_dirty_ssbo {
+            bus.non_inline_write_epoch()
+        } else {
+            cur_non_inline
+        };
         let data = if let Some(inline_data) = inline_data {
             inline_data
         } else {
@@ -606,6 +808,11 @@ impl CbufReadCache {
         };
         let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global) {
             let cid = self.alloc_id();
+            let phys_start = if !zeroed_any && read_usize > 0 {
+                bus.resolve_single_span_phys(address, ByteLen::new(read_usize as u64))
+            } else {
+                None
+            };
             // Capture `region_write_epoch` immediately for large cbufs (>= 512 B) so 4 KiB-64 KiB
             // dynamic UBOs validate in O(1) on their second access instead of re-reading RAM;
             // keep deferring small one-shot ring-buffer cbufs until reuse.
@@ -626,11 +833,15 @@ impl CbufReadCache {
             if self.entries.len() >= 16_384 && !self.entries.contains_key(&key) {
                 let drained: Vec<CbufCacheEntry> =
                     self.entries.drain().map(|(_, entry)| entry).collect();
+                self.by_phys_page.clear();
                 for entry in drained {
                     if let CbufData::Shared(arc) = entry.bytes {
                         self.recycle_local_arc(arc);
                     }
                 }
+            }
+            if let Some(pa) = phys_start {
+                Self::register_phys_pages(&mut self.by_phys_page, key, pa, read_usize);
             }
             self.entries.insert(
                 key,
@@ -639,6 +850,9 @@ impl CbufReadCache {
                     cbuf_id: cid,
                     zeroed_any,
                     global_write_epoch: global_ep,
+                    non_inline_write_epoch: post_non_inline.unwrap_or(global_ep),
+                    phys_start,
+                    inline_dirty: false,
                     region_write_epoch,
                     armed_invalidation_epoch: None,
                     page_stamps: None,
@@ -1246,4 +1460,180 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         Some(zero_cbuf_counter),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod inline_coherence_tests {
+    use super::*;
+    use viberden_gpu_core::maxwell::GpuMemoryReader;
+
+    struct AliasedInlineBus {
+        ram: Vec<u8>,
+        va_a: u64,
+        va_b: u64,
+        va_other: u64,
+        global_ep: u64,
+        non_inline_ep: u64,
+        reads: usize,
+    }
+
+    impl AliasedInlineBus {
+        fn new() -> Self {
+            let mut ram = vec![0u8; 0x4000];
+            ram[0x100..0x140].fill(0x11);
+            ram[0x200..0x240].fill(0x22);
+            Self {
+                ram,
+                va_a: 0x1_0000_0100,
+                va_b: 0x2_0000_0100, // Physical alias of va_a (both map to PA 0x100)
+                va_other: 0x1_0000_0200, // Unrelated cbuf in the same 2 MiB region (PA 0x200)
+                global_ep: 1,
+                non_inline_ep: 1,
+                reads: 0,
+            }
+        }
+
+        fn map_va_to_pa(&self, va: u64, len: u64) -> Option<u64> {
+            let pairs = [(self.va_a, 0x100_u64), (self.va_b, 0x100_u64), (self.va_other, 0x200_u64)];
+            for (base, pa_base) in pairs {
+                if va >= base && va.saturating_add(len) <= base.saturating_add(0x100) {
+                    return Some(pa_base.saturating_add(va.saturating_sub(base)));
+                }
+            }
+            None
+        }
+    }
+
+    impl GpuMemoryReader for AliasedInlineBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            self.reads = self.reads.saturating_add(1);
+            let pa = self
+                .map_va_to_pa(gpu_va.get(), dst.len() as u64)
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(dst.len() as u64),
+                })?;
+            let start = usize::try_from(pa).unwrap_or(usize::MAX);
+            let end = start.saturating_add(dst.len());
+            let src = self.ram.get(start..end).ok_or(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: ByteLen::new(dst.len() as u64),
+            })?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for AliasedInlineBus {
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            let pa = self
+                .map_va_to_pa(gpu_va.get(), src.len() as u64)
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(src.len() as u64),
+                })?;
+            let start = usize::try_from(pa).unwrap_or(usize::MAX);
+            let end = start.saturating_add(src.len());
+            if let Some(dst) = self.ram.get_mut(start..end) {
+                dst.copy_from_slice(src);
+            }
+            self.global_ep = self.global_ep.saturating_add(1);
+            self.non_inline_ep = self.non_inline_ep.saturating_add(1);
+            Ok(())
+        }
+
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+
+        fn timestamp_ns(&self) -> u64 {
+            0
+        }
+
+        fn global_write_epoch(&self) -> Option<u64> {
+            Some(self.global_ep)
+        }
+
+        fn non_inline_write_epoch(&self) -> Option<u64> {
+            Some(self.non_inline_ep)
+        }
+
+        fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+            self.map_va_to_pa(gpu_va.get(), len.get())
+        }
+
+        fn gmmu_mapping_generation(&self) -> Option<u64> {
+            Some(1)
+        }
+
+        fn host_mapping_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+
+        fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+            Some((1, 1))
+        }
+    }
+
+    #[test]
+    fn inline_cbuf_write_patches_aliases_in_place_and_keeps_unrelated_entries_o1_hit() {
+        let mut bus = AliasedInlineBus::new();
+        let mut cache = CbufReadCache::default();
+        let epochs = CbufEpochSnapshot::capture(&bus);
+
+        let (primary_before, primary_id_before, _, primary_hit_before, _) = cache
+            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_a), 64, 64, epochs, Some(false), &mut bus)
+            .expect("read va_a");
+        let (alias_before, alias_id_before, _, alias_hit_before, _) = cache
+            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_b), 64, 64, epochs, Some(false), &mut bus)
+            .expect("read va_b");
+        let (other_before, other_id_before, _, other_hit_before, _) = cache
+            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_other), 64, 64, epochs, Some(false), &mut bus)
+            .expect("read va_other");
+        assert!(!primary_hit_before && !alias_hit_before && !other_hit_before);
+        assert_eq!(primary_before.as_slice(), &[0x11; 64]);
+        assert_eq!(alias_before.as_slice(), &[0x11; 64]);
+        assert_eq!(other_before.as_slice(), &[0x22; 64]);
+        assert_eq!(bus.reads, 3);
+
+        // Simulate a tracked inline cbuf write to PA 0x110..0x120 (bumps global_ep ONLY, not non_inline_ep).
+        let patch = [0xAB_u8; 16];
+        bus.ram[0x110..0x120].copy_from_slice(&patch);
+        bus.global_ep = bus.global_ep.saturating_add(1);
+        cache.on_inline_cbuf_writes(&[(0x110, &patch)]);
+
+        let epochs2 = CbufEpochSnapshot::capture(&bus);
+        let (primary_after, primary_id_after, _, primary_hit_after, _) = cache
+            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_a), 64, 64, epochs2, Some(false), &mut bus)
+            .expect("re-read va_a");
+        let (alias_after, alias_id_after, _, alias_hit_after, _) = cache
+            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_b), 64, 64, epochs2, Some(false), &mut bus)
+            .expect("re-read va_b");
+        let (other_after, other_id_after, _, other_hit_after, _) = cache
+            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_other), 64, 64, epochs2, Some(false), &mut bus)
+            .expect("re-read va_other");
+
+        // Zero extra DRAM reads: va_a and physical alias va_b were patched in place with new IDs,
+        // while unrelated va_other stayed an O(1) hit with the same ID!
+        assert_eq!(bus.reads, 3);
+        assert!(primary_hit_after && alias_hit_after && other_hit_after);
+        assert_ne!(primary_id_after, primary_id_before);
+        assert_ne!(alias_id_after, alias_id_before);
+        assert_eq!(other_id_after, other_id_before);
+        assert_eq!(&primary_after.as_slice()[0x10..0x20], &patch);
+        assert_eq!(&alias_after.as_slice()[0x10..0x20], &patch);
+        assert_eq!(other_after.as_slice(), &[0x22; 64]);
+
+        // Non-inline write (bumps non_inline_ep) MUST invalidate va_other and re-read from DRAM.
+        bus.write_gpu(GpuVAddr::new(bus.va_other), &[0xCD; 64])
+            .expect("non-inline write");
+        let epochs3 = CbufEpochSnapshot::capture(&bus);
+        let (other_reloaded, other_id_reloaded, _, other_hit_reloaded, _) = cache
+            .read_cached_tracked_with_epochs(GpuVAddr::new(bus.va_other), 64, 64, epochs3, Some(false), &mut bus)
+            .expect("re-read va_other after non-inline write");
+        assert!(!other_hit_reloaded);
+        assert_ne!(other_id_reloaded, other_id_before);
+        assert_eq!(other_reloaded.as_slice(), &[0xCD; 64]);
+        assert_eq!(bus.reads, 4);
+    }
 }

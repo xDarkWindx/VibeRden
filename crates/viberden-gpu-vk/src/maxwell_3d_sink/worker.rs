@@ -352,8 +352,9 @@ pub(super) fn empty_bytes_arc() -> Arc<[u8]> {
 
 pub(super) const INLINE_CBUF_CAP: usize = 128;
 
-/// Constant-buffer payload stored inline on the stack up to 256 bytes to avoid cross-thread heap
-/// allocations and frees on per-draw dynamic UBOs, falling back to `Arc<[u8]>` for larger buffers.
+/// Constant-buffer payload stored inline on the stack up to 128 bytes to avoid cross-thread heap
+/// allocations and frees on per-draw dynamic UBOs, falling back to pooled `Arc<[u8]>` for larger
+/// buffers.
 #[derive(Clone)]
 pub(crate) enum CbufData {
     Inline {

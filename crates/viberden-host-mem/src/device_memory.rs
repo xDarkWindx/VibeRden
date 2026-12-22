@@ -249,34 +249,20 @@ impl DeviceMemory {
         if expected.is_empty() {
             return Ok(true);
         }
-        let mut scratch = [0u8; 256];
-        let mut off = 0usize;
-        while off < expected.len() {
-            let chunk = expected.len().saturating_sub(off).min(scratch.len());
-            let off_u64 =
-                u64::try_from(off).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
-                    paddr,
-                    len: ByteLen::new(u64::MAX),
-                })?;
-            let pa = paddr.checked_add(ByteLen::new(off_u64)).ok_or(
-                HostMemoryError::PhysicalRangeOverflow {
-                    paddr,
-                    len: ByteLen::new(u64::try_from(expected.len()).unwrap_or(u64::MAX)),
-                },
-            )?;
-            let Some(dst) = scratch.get_mut(..chunk) else {
-                return Ok(false);
-            };
-            let Some(exp) = expected.get(off..off.saturating_add(chunk)) else {
-                return Ok(false);
-            };
-            self.read_physical(pa, dst)?;
-            if dst != exp {
-                return Ok(false);
+        let len = ByteLen::new(u64::try_from(expected.len()).map_err(|_| {
+            HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(u64::MAX),
             }
-            off = off.saturating_add(chunk);
-        }
-        Ok(true)
+        })?);
+        let (start, end) = self.validate_physical_range(paddr, len)?;
+        let Some(src) = self.atomic_slice().get(start..end) else {
+            return Ok(false);
+        };
+        // SAFETY: `src` is a validated `start..end` subslice of `self.atomic_slice()` with
+        // length `expected.len()`, and `expected` is a live `&[u8]` slice of the same length.
+        let eq = unsafe { atomic_bytes_equal_backing(src.as_ptr(), expected.as_ptr(), expected.len()) };
+        Ok(eq)
     }
 
     fn is_page_dirty_usize(&self, page: usize) -> bool {
@@ -759,6 +745,83 @@ impl DeviceMemory {
         }
 
         Ok(())
+    }
+}
+
+/// Compares `len` bytes from relaxed-atomic `DeviceMemory` backing against `exp` without
+/// copying into an intermediate buffer or creating `&[u8]`/`&mut [u8]` over the backing.
+///
+/// # Safety
+///
+/// - `src` must be valid for reading `len` `AtomicU8` bytes (`start..end` validated by
+///   `validate_physical_range`).
+/// - `exp` must be valid for reading `len` bytes.
+unsafe fn atomic_bytes_equal_backing(src: *const AtomicU8, exp: *const u8, len: usize) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        let src_ptr = src.cast::<u8>();
+        let exp_ptr = exp;
+        let count = len;
+        let mut eq: u64 = 1;
+        // SAFETY: `src_ptr` and `exp_ptr` are valid, non-null for `count` bytes (`start..end`
+        // validated by `validate_physical_range`); x86-64 GPR loads perform relaxed byte-atomic
+        // loads without constructing `&[u8]` over `DeviceMemory` backing.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "cmp {cnt}, 8",
+                "jb 3f",
+                "mov {a}, qword ptr [{src}]",
+                "cmp {a}, qword ptr [{exp}]",
+                "jne 8f",
+                "add {src}, 8",
+                "add {exp}, 8",
+                "sub {cnt}, 8",
+                "jmp 2b",
+                "3:",
+                "test {cnt}, 4",
+                "jz 4f",
+                "mov {a:e}, dword ptr [{src}]",
+                "cmp {a:e}, dword ptr [{exp}]",
+                "jne 8f",
+                "add {src}, 4",
+                "add {exp}, 4",
+                "4:",
+                "and {cnt}, 3",
+                "jz 9f",
+                "5:",
+                "mov {a:l}, byte ptr [{src}]",
+                "cmp {a:l}, byte ptr [{exp}]",
+                "jne 8f",
+                "inc {src}",
+                "inc {exp}",
+                "dec {cnt}",
+                "jnz 5b",
+                "jmp 9f",
+                "8:",
+                "xor {eq:e}, {eq:e}",
+                "9:",
+                src = inout(reg) src_ptr => _,
+                exp = inout(reg) exp_ptr => _,
+                cnt = inout(reg) count => _,
+                eq = inout(reg) eq,
+                a = out(reg) _,
+                options(nostack, readonly),
+            );
+        }
+        eq != 0
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        // SAFETY: Caller guarantees `src` is valid for `len` `AtomicU8` reads.
+        let src_slice = unsafe { slice::from_raw_parts(src, len) };
+        // SAFETY: Caller guarantees `exp` is valid for `len` `u8` reads.
+        let exp_slice = unsafe { slice::from_raw_parts(exp, len) };
+        src_slice
+            .iter()
+            .zip(exp_slice.iter())
+            .all(|(s, &e)| s.load(Ordering::Relaxed) == e)
     }
 }
 
@@ -1281,6 +1344,34 @@ mod tests {
                 &mut buf,
             )?;
             assert!(buf.iter().all(|&b| b == 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bytes_equal_physical_detects_every_byte_position_and_length() -> Result<(), HostMemoryError> {
+        let mem = test_device_memory(2)?;
+        for &offset in &[0_u64, 1, 3, 7, 13, 64] {
+            for &len in &[0_usize, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 31, 64, 300] {
+                let mut data: Vec<u8> = (0..len)
+                    .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(11)) & 0xFF).unwrap_or(0))
+                    .collect();
+                let pa = GuestPAddr::new(offset);
+                mem.write_physical(pa, &data)?;
+                assert!(mem.bytes_equal_physical(pa, &data)?);
+                if len > 0 {
+                    for &pos in &[0, len / 2, len.saturating_sub(1)] {
+                        if let Some(b) = data.get_mut(pos) {
+                            *b ^= 0x01;
+                        }
+                        assert!(!mem.bytes_equal_physical(pa, &data)?);
+                        if let Some(b) = data.get_mut(pos) {
+                            *b ^= 0x01;
+                        }
+                    }
+                    assert!(mem.bytes_equal_physical(pa, &data)?);
+                }
+            }
         }
         Ok(())
     }

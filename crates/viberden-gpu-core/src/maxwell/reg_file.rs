@@ -199,12 +199,16 @@ const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
     set_mask_bit(&mut mask, 0x0368); // CLEAR_STENCIL
     set_mask_bit(&mut mask, 0x0378); // FRAGMENT_BARRIER
     set_mask_bit(&mut mask, 0x03DF); // TILED_CACHE_BARRIER
+    set_mask_bit(&mut mask, 0x03E4); // COLOR_MASK_COMMON (tracked via blend_state_gen)
     set_mask_bit(&mut mask, 0x043E); // CLEAR_CONTROL
     set_mask_bit(&mut mask, 0x0446); // VERTEX_ID_BASE (draw state reads 0x050D)
     set_mask_range(&mut mask, 0x047C, 0x047D); // BIT_MASK_SELECT / TRIGGER_FLAG (unused by draw state)
     set_mask_range(&mut mask, 0x0485, 0x0486); // VERTEX_ARRAY_INSTANCE_{FIRST,SUBSEQUENT}
     set_mask_range(&mut mask, 0x0490, 0x0497); // VIEWPORT_GUARD_BOUNDS (unused by draw state)
     set_mask_bit(&mut mask, 0x04B2); // INVALIDATE_SHADER_CACHES_NO_WFI
+    set_mask_bit(&mut mask, 0x04B9); // BLEND_PER_TARGET_ENABLED (tracked via blend_state_gen)
+    set_mask_range(&mut mask, 0x04C7, 0x04CA); // BLEND_COLOR[0..4] (tracked via blend_state_gen)
+    set_mask_range(&mut mask, 0x04CF, 0x04DF); // BLEND_BASE[0..8] + BLEND_ENABLE[0..8] (blend_state_gen)
     set_mask_range(&mut mask, 0x050D, 0x050E); // GLOBAL_BASE_{VERTEX,INSTANCE}_INDEX
     set_mask_bit(&mut mask, 0x0556); // RENDER_ENABLE_OVERRIDE (unused by draw state)
     set_mask_range(&mut mask, 0x0585, 0x0586); // DRAW_{END,BEGIN}
@@ -212,6 +216,7 @@ const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
     set_mask_bit(&mut mask, 0x0652); // PRIMITIVE_TOPOLOGY_CONTROL
     set_mask_bit(&mut mask, 0x065C); // TOPOLOGY_OVERRIDE
     set_mask_bit(&mut mask, 0x0674); // CLEAR_SURFACE
+    set_mask_range(&mut mask, 0x0680, 0x0687); // COLOR_MASK[0..8] (tracked via blend_state_gen)
     set_mask_range(&mut mask, 0x06C0, 0x06C3); // REPORT_SEMAPHORE_*
     let mut vs_i = 0usize;
     while vs_i < 32 {
@@ -220,6 +225,7 @@ const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
         set_mask_bit(&mut mask, base.wrapping_add(2)); // VERTEX_STREAMS[i].START_B
         vs_i = vs_i.wrapping_add(1);
     }
+    set_mask_range(&mut mask, 0x0780, 0x07BF); // BLEND_PER_TARGET[0..8] (tracked via blend_state_gen)
     set_mask_range(&mut mask, 0x07C0, 0x07FF); // VERTEX_STREAM_LIMITS[0..32]
     set_mask_bit(&mut mask, 0x08C4); // FALCON_FIRMWARE_CALL4
     set_mask_range(&mut mask, 0x08E0, 0x08F3); // CONST_BUFFER_{SIZE,ADDR_HI,ADDR_LO,OFFSET,DATA[0..16]}
@@ -244,6 +250,19 @@ const fn is_vertex_stream_range_reg(idx: usize) -> bool {
         || ((idx & !0x7F) == 0x0700 && ((idx & 3) == 1 || (idx & 3) == 2))
 }
 
+/// Returns `true` for Maxwell/Ampere 3D blend and color write-mask registers tracked via
+/// `blend_state_gen` so per-draw blend changes stay on the `DrawDelta` + preamble-cache hit path.
+#[expect(clippy::inline_always, reason = "runs on every register write")]
+#[inline(always)]
+const fn is_blend_state_reg(idx: usize) -> bool {
+    (idx >= 0x0780 && idx <= 0x07BF)
+        || (idx >= 0x04CF && idx <= 0x04DF)
+        || (idx >= 0x0680 && idx <= 0x0687)
+        || (idx >= 0x04C7 && idx <= 0x04CA)
+        || idx == 0x04B9
+        || idx == 0x03E4
+}
+
 /// Returns `true` for Maxwell 3D registers that do not affect the cached decoded fields of
 /// `Maxwell3dDrawState` (either never read during draw state capture or always refreshed
 /// explicitly on the draw-state cache fast path).
@@ -265,6 +284,7 @@ pub struct RegisterBank<const N: usize, const DIRTY_WORDS: usize> {
     generation: u64,
     draw_state_gen: u64,
     vertex_stream_range_gen: u64,
+    blend_state_gen: u64,
     dirty: DirtyMask<DIRTY_WORDS>,
 }
 
@@ -288,6 +308,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             generation: 0,
             draw_state_gen: 1,
             vertex_stream_range_gen: 1,
+            blend_state_gen: 1,
             dirty: DirtyMask::new(),
         }
     }
@@ -361,6 +382,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         self.draw_state_gen = draw_state_gen;
         if !entries.is_empty() {
             self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
+            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
         }
     }
 
@@ -381,6 +403,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                     self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
                 } else if is_vertex_stream_range_reg(idx) {
                     self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
+                } else if is_blend_state_reg(idx) {
+                    self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
                 }
             }
             *reg_slot = value;
@@ -405,6 +429,12 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     #[must_use]
     pub const fn vertex_stream_range_gen(&self) -> u64 {
         self.vertex_stream_range_gen
+    }
+
+    /// Returns the blend/color-mask register generation counter.
+    #[must_use]
+    pub const fn blend_state_gen(&self) -> u64 {
+        self.blend_state_gen
     }
 
     /// Explicitly advances `draw_state_gen` (e.g. when a volatile stream-range write toggles
@@ -455,6 +485,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                 self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
             } else if is_vertex_stream_range_reg(idx) {
                 self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
+            } else if is_blend_state_reg(idx) {
+                self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
             }
         }
         Ok(resolved)
@@ -510,6 +542,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                 self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
             } else if is_vertex_stream_range_reg(idx) {
                 self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
+            } else if is_blend_state_reg(idx) {
+                self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
             }
         }
         Ok((
@@ -540,6 +574,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                 self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
             } else if is_vertex_stream_range_reg(idx) {
                 self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
+            } else if is_blend_state_reg(idx) {
+                self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
             }
         }
         Ok(())
@@ -583,6 +619,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                         } else if is_vertex_stream_range_reg(idx) {
                             self.vertex_stream_range_gen =
                                 self.vertex_stream_range_gen.wrapping_add(1);
+                        } else if is_blend_state_reg(idx) {
+                            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
                         }
                     }
                 }
@@ -601,6 +639,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                         } else if is_vertex_stream_range_reg(idx) {
                             self.vertex_stream_range_gen =
                                 self.vertex_stream_range_gen.wrapping_add(1);
+                        } else if is_blend_state_reg(idx) {
+                            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
                         }
                     }
                 }
@@ -619,6 +659,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                         } else if is_vertex_stream_range_reg(idx) {
                             self.vertex_stream_range_gen =
                                 self.vertex_stream_range_gen.wrapping_add(1);
+                        } else if is_blend_state_reg(idx) {
+                            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
                         }
                     }
                 }
@@ -637,6 +679,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         };
         let volatile = is_draw_volatile_reg(idx);
         let vs_range = volatile && is_vertex_stream_range_reg(idx);
+        let blend_reg = volatile && !vs_range && is_blend_state_reg(idx);
         match self.shadow_control {
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
                 for &arg in words {
@@ -650,6 +693,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                         } else if vs_range {
                             self.vertex_stream_range_gen =
                                 self.vertex_stream_range_gen.wrapping_add(1);
+                        } else if blend_reg {
+                            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
                         }
                     }
                 }
@@ -665,6 +710,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                         } else if vs_range {
                             self.vertex_stream_range_gen =
                                 self.vertex_stream_range_gen.wrapping_add(1);
+                        } else if blend_reg {
+                            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
                         }
                     }
                 }
@@ -679,6 +726,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                         self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
                     } else if vs_range {
                         self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
+                    } else if blend_reg {
+                        self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
                     }
                 }
             }

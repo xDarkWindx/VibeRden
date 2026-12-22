@@ -3107,11 +3107,21 @@ impl VkMaxwell3dSink {
             self.scratch_normal_textures = normal_textures;
             req.evict_texture_content_ids = evict_texture_content_ids;
             match inputs {
-                ResidentDrawInputs::Cached { payload, .. } => {
+                ResidentDrawInputs::Cached {
+                    payload,
+                    blend_override,
+                    ..
+                } => {
                     req.cached_preamble = Some(payload);
                     req.tcs_bytecode = None;
                     req.tes_bytecode = None;
                     req.gs_bytecode = None;
+                    if let Some(mut bo) = blend_override {
+                        std::mem::swap(&mut req.blend_states, &mut bo);
+                        self.scratch_blend_states = bo;
+                    } else {
+                        req.blend_states.clear();
+                    }
                 }
                 ResidentDrawInputs::Owned {
                     mut blend_states,
@@ -3189,7 +3199,11 @@ impl VkMaxwell3dSink {
                 vertex_layout,
                 blend_states,
             ) = match inputs {
-                ResidentDrawInputs::Cached { payload, .. } => (
+                ResidentDrawInputs::Cached {
+                    payload,
+                    blend_override,
+                    ..
+                } => (
                     Some(payload),
                     empty_bytes_arc(),
                     None,
@@ -3201,7 +3215,7 @@ impl VkMaxwell3dSink {
                     None,
                     None,
                     Maxwell3dVertexLayout::default(),
-                    Vec::new(),
+                    blend_override.unwrap_or_default(),
                 ),
                 ResidentDrawInputs::Owned {
                     blend_states,

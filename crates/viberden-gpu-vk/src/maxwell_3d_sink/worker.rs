@@ -511,6 +511,7 @@ pub(super) enum ResidentDrawInputs {
     },
     Cached {
         payload: Arc<CachedDrawPreamblePayload>,
+        blend_override: Option<Vec<BlendState>>,
         base_rasterizer_state: RasterizerState,
         depth_bias: DepthBiasParams,
     },
@@ -539,6 +540,12 @@ pub(super) struct LastDrawPreambleCache {
     pub(super) device_caps_synced: bool,
     pub(super) demote: bool,
     pub(super) dual_src_supported: bool,
+    pub(super) wants_dual_src: bool,
+    pub(super) base_guest_blends:
+        [viberden_gpu_core::Maxwell3dBlendState; viberden_gpu_core::maxwell::NUM_RENDER_TARGETS],
+    pub(super) last_guest_blends:
+        [viberden_gpu_core::Maxwell3dBlendState; viberden_gpu_core::maxwell::NUM_RENDER_TARGETS],
+    pub(super) override_blends: Vec<BlendState>,
     pub(super) ctx: ValidatedDrawContext,
     pub(super) viewport: Maxwell3dViewport,
     pub(super) scissor: Maxwell3dScissor,
@@ -1618,13 +1625,18 @@ impl WorkerState {
             vertex_layout_ref,
             blend_slice,
         ): DrawPreambleRefs<'_> = if let Some(ref p) = req.cached_preamble {
+            let blends = if req.blend_states.is_empty() {
+                p.blend_states.as_slice()
+            } else {
+                req.blend_states.as_slice()
+            };
             (
                 &p.vs_bytecode,
                 &p.fs_bytecode,
                 p.vs_digest,
                 p.fs_digest,
                 &p.vertex_layout,
-                &p.blend_states,
+                blends,
             )
         } else {
             (

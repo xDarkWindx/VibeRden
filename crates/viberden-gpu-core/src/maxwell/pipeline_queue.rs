@@ -2575,4 +2575,203 @@ mod tests {
         assert_eq!(diag.acquire_waits, 1);
         assert_eq!(bridge.wait_calls, 1);
     }
+
+    #[test]
+    fn blend_only_change_emits_draw_delta_and_updates_back_snapshot() {
+        use crate::maxwell::Maxwell3dDrawSnapshot;
+
+        #[derive(Default)]
+        struct CaptureBlendSink {
+            blends: Vec<(bool, u32, [u32; 4])>,
+        }
+        impl Maxwell3dDrawSink for CaptureBlendSink {
+            fn clear(
+                &mut self,
+                _cmd: &Maxwell3dClearSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn draw(
+                &mut self,
+                cmd: &Maxwell3dDrawSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                self.blends.push((
+                    cmd.blend_states[0].enable,
+                    cmd.blend_states[0].src_color_factor,
+                    cmd.blend_color_bits,
+                ));
+                Ok(())
+            }
+        }
+
+        struct CollectBridge {
+            ram: Arc<Mutex<SharedTestRam>>,
+            ops: Vec<BackOp>,
+        }
+        impl FrontReadBridge for CollectBridge {
+            fn send_batch(&mut self, ops: Vec<BackOp>, _end_seq: u64) -> Result<(), GpuExecError> {
+                self.ops.extend(ops);
+                Ok(())
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                0
+            }
+            fn wait_for_back_seq(&mut self, _target_seq: u64) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn read_gpu_coherent(
+                &mut self,
+                gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _waited_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                let ram = self.ram.lock().unwrap();
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    let p = ram.translate(gpu_va.get() + i as u64);
+                    *slot = *ram.phys.get(&p).unwrap_or(&0);
+                }
+                Ok(())
+            }
+        }
+
+        let ch = ChannelHandle::from_raw_parts(12, 1).unwrap();
+        let mut front = MaxwellFrontExecutor::new(ch, GpuExecLimits::default()).unwrap();
+        let mut back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            front.shared_turing_context(),
+            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            true,
+        )
+        .unwrap();
+
+        let ram = Arc::new(Mutex::new(SharedTestRam::default()));
+        let pb_va = 0x0082_0000_u64;
+        let pb = vec![
+            // Bind Maxwell 3D on subchannel 0.
+            hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
+            MaxwellEngineClass::Maxwell3d as u32,
+            // Draw 1: blend enabled with src_color_factor = 2 (One).
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::BLEND_PER_TARGET_ENABLED,
+                1,
+            ),
+            1,
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::BLEND_ENABLE_BASE,
+                1,
+            ),
+            1,
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::BLEND_PER_TARGET_BASE + 2,
+                1,
+            ),
+            2,
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::BLEND_COLOR_BASE,
+                1,
+            ),
+            0x3F80_0000,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+            4,
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::VERTEX_BUFFER_FIRST,
+                2,
+            ),
+            0,
+            3,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+            0,
+            // Draw 2: ONLY blend registers change (src_color_factor = 5, blend_color[0] = 0.5).
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::BLEND_PER_TARGET_BASE + 2,
+                1,
+            ),
+            5,
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::BLEND_COLOR_BASE,
+                1,
+            ),
+            0x3F00_0000,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_BEGIN, 1),
+            4,
+            hdr(
+                0,
+                SubmissionMode::Increasing,
+                maxwell3d_reg::VERTEX_BUFFER_FIRST,
+                2,
+            ),
+            0,
+            3,
+            hdr(0, SubmissionMode::Increasing, maxwell3d_reg::DRAW_END, 1),
+            0,
+        ];
+        ram.lock().unwrap().write_words_va(pb_va, &pb);
+
+        let mut bus = SharedRamBus {
+            ram: Arc::clone(&ram),
+        };
+        let mut sink_3d = CaptureBlendSink::default();
+        let mut sink_compute = NoopComputeSink;
+        let mut collected: Vec<BackOp> = Vec::new();
+        let mut bridge = CollectBridge {
+            ram: Arc::clone(&ram),
+            ops: Vec::new(),
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            front
+                .submit_gpfifo(WorkSeq::new(1), &[gpfifo(pb_va, pb.len(), false)], &mut sink)
+                .unwrap();
+            let _ = sink.finish().unwrap();
+        }
+        collected.append(&mut bridge.ops);
+        let base_count = collected
+            .iter()
+            .filter(|op| matches!(op, BackOp::DrawBase(_)))
+            .count();
+        let delta_count = collected
+            .iter()
+            .filter(|op| matches!(op, BackOp::DrawDelta(d) if d.blend_changed))
+            .count();
+        assert_eq!(base_count, 1, "blend-only change must NOT emit a second DrawBase");
+        assert_eq!(delta_count, 1, "blend-only change must emit DrawDelta with blend_changed=true");
+
+        let mut stats = SubmitStats::default();
+        for op in collected {
+            back.execute_op(
+                op,
+                &mut bus,
+                &mut sink_3d,
+                Some(&mut sink_compute),
+                None,
+                &mut stats,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            sink_3d.blends,
+            vec![
+                (true, 2, [0x3F80_0000, 0, 0, 0]),
+                (true, 5, [0x3F00_0000, 0, 0, 0]),
+            ]
+        );
+    }
 }

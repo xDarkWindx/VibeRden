@@ -443,6 +443,7 @@ impl VkMaxwell3dSink {
         if cached.ctx.formats.capacity() > self.scratch_ctx_formats.capacity() {
             std::mem::swap(&mut self.scratch_ctx_formats, &mut cached.ctx.formats);
         }
+        cached.override_blends.clear();
         if let Some(mut arc) = cached.payload.take()
             && self.local_preamble_arc_pool.len() < MAX_RECYCLED_PREAMBLE_ARCS
             && let Some(p) = Arc::get_mut(&mut arc)

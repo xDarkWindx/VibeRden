@@ -2957,6 +2957,13 @@ impl MaxwellBackExecutor {
                     snap.vertex_streams.extend_from_slice(&delta.vertex_streams);
                     cached.gens.vertex_stream_range_gen = delta.gens.vertex_stream_range_gen;
                 }
+                if delta.blend_changed {
+                    snap.color_mask_common = delta.color_mask_common;
+                    snap.blend_states = delta.blend_states;
+                    snap.blend_state = delta.blend_states[0];
+                    snap.blend_color_bits = delta.blend_color_bits;
+                    cached.gens.blend_state_gen = delta.gens.blend_state_gen;
+                }
                 if !delta.const_buffer_updates.is_empty() {
                     for &(stage_u8, slot_u8, binding) in &delta.const_buffer_updates {
                         if let Some(stage_slots) = snap.const_buffers.get_mut(usize::from(stage_u8))

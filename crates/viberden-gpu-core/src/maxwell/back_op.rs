@@ -12,8 +12,9 @@ use crate::pipeline::GpuVAddrRange;
 use super::exec::evaluate_acquire_word;
 use super::{
     DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError, I2mUploadOp,
-    Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDrawState, Maxwell3dVertexStream,
-    NativeRootTables, SemaphoreAcquireOp, TuringMmeProgramSnapshot,
+    Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDrawState,
+    Maxwell3dVertexStream, NUM_RENDER_TARGETS, NativeRootTables, SemaphoreAcquireOp,
+    TuringMmeProgramSnapshot,
 };
 
 /// Monotonic draw-state generation tuple captured by `GPUFront` for a 3D draw.
@@ -25,6 +26,8 @@ pub struct DrawStateGens {
     pub const_buffers_gen: u64,
     /// Vertex-stream address/limit range generation.
     pub vertex_stream_range_gen: u64,
+    /// Blend and color write-mask register generation.
+    pub blend_state_gen: u64,
     /// Whether Ampere 3D (`0xC797`) mode was active for this draw.
     pub ampere_mode: bool,
 }
@@ -104,6 +107,15 @@ pub struct BackDrawDelta {
     pub vertex_streams_changed: bool,
     /// Reused storage for updated vertex streams when `vertex_streams_changed` is `true`.
     pub vertex_streams: Vec<Maxwell3dVertexStream>,
+    /// When `true`, `blend_states`, `blend_color_bits`, and `color_mask_common` carry updated
+    /// blend state for `gens.blend_state_gen`.
+    pub blend_changed: bool,
+    /// Updated per-attachment blend states when `blend_changed` is `true`.
+    pub blend_states: [Maxwell3dBlendState; NUM_RENDER_TARGETS],
+    /// Updated constant blend color bits when `blend_changed` is `true`.
+    pub blend_color_bits: [u32; 4],
+    /// Updated `COLOR_MASK_COMMON` flag when `blend_changed` is `true`.
+    pub color_mask_common: bool,
     /// Sparse changed constant-buffer bindings `(stage, slot, binding)` when `const_buffers_gen` changed.
     pub const_buffer_updates: Vec<(u8, u8, Option<Maxwell3dConstBufferBinding>)>,
     /// Sparse changed Ampere root-table banks when `ampere_mode` is active.
@@ -119,6 +131,7 @@ impl BackDrawDelta {
                 draw_state_gen: 0,
                 const_buffers_gen: 0,
                 vertex_stream_range_gen: 0,
+                blend_state_gen: 0,
                 ampere_mode: false,
             },
             state_epoch: 0,
@@ -133,6 +146,10 @@ impl BackDrawDelta {
             instance_count: 1,
             vertex_streams_changed: false,
             vertex_streams: Vec::new(),
+            blend_changed: false,
+            blend_states: [Maxwell3dBlendState::default(); NUM_RENDER_TARGETS],
+            blend_color_bits: [0; 4],
+            color_mask_common: false,
             const_buffer_updates: Vec::new(),
             root_table_updates: Vec::new(),
         }
@@ -142,6 +159,7 @@ impl BackDrawDelta {
     pub fn clear_for_recycle(&mut self) {
         self.vertex_streams_changed = false;
         self.vertex_streams.clear();
+        self.blend_changed = false;
         self.const_buffer_updates.clear();
         self.root_table_updates.clear();
     }

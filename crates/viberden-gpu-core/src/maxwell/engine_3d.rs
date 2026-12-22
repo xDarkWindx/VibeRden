@@ -776,7 +776,7 @@ impl Default for Maxwell3dAlphaTestState {
 }
 
 /// Decoded Maxwell 3D RT[0] blend and color write-mask state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dBlendState {
     /// Whether RT[0] blending is enabled (`BLEND.enable[0]`).
     pub enable: bool,
@@ -1666,6 +1666,7 @@ struct CachedDrawState {
     draw_state_gen: u64,
     const_buffers_gen: u64,
     vertex_stream_range_gen: u64,
+    blend_state_gen: u64,
     ampere_mode: bool,
     state: Box<Maxwell3dDrawState>,
 }
@@ -1677,6 +1678,7 @@ struct LastFrontDrawState {
     draw_state_gen: u64,
     const_buffers_gen: u64,
     vertex_stream_range_gen: u64,
+    blend_state_gen: u64,
     ampere_mode: bool,
     vs_meta_len: usize,
     vs_meta: [(u8, u16, bool, u32); NUM_VERTEX_STREAMS],
@@ -2284,7 +2286,7 @@ pub struct Maxwell3dEngine {
     last_front_draw: Option<LastFrontDrawState>,
     front_vs_scratch: Vec<Maxwell3dVertexStream>,
     exec_id: u64,
-    in_flight_fast_draw: Option<(u64, u64, u64, bool)>,
+    in_flight_fast_draw: Option<DrawStateGens>,
     in_flight_fast_draw_count: u32,
     root_tables_pool: Option<Box<NativeRootTables>>,
     fast_draw_capture: bool,
@@ -2526,14 +2528,14 @@ impl Maxwell3dEngine {
         let tag = self.in_flight_fast_draw.take();
         if restored
             && self.in_flight_fast_draw_count == 0
-            && let Some((draw_state_gen, const_buffers_gen, vertex_stream_range_gen, ampere_mode)) =
-                tag
+            && let Some(gens) = tag
         {
             if let Some(prev) = self.cached_draw_state.replace(CachedDrawState {
-                draw_state_gen,
-                const_buffers_gen,
-                vertex_stream_range_gen,
-                ampere_mode,
+                draw_state_gen: gens.draw_state_gen,
+                const_buffers_gen: gens.const_buffers_gen,
+                vertex_stream_range_gen: gens.vertex_stream_range_gen,
+                blend_state_gen: gens.blend_state_gen,
+                ampere_mode: gens.ampere_mode,
                 state,
             }) {
                 let mut prev_state = prev.state;
@@ -5228,6 +5230,7 @@ impl Maxwell3dEngine {
     ) -> Result<Front3dOp, MaxwellFrontError> {
         let cur_draw_gen = self.regs.draw_state_gen();
         let cur_vs_gen = self.regs.vertex_stream_range_gen();
+        let cur_blend_gen = self.regs.blend_state_gen();
 
         let try_delta = self.last_front_draw.as_ref().is_some_and(|last| {
             last.draw_state_gen == cur_draw_gen && last.ampere_mode == self.ampere_mode
@@ -5277,6 +5280,22 @@ impl Maxwell3dEngine {
                 }
             }
 
+            let blend_update = if layout_matches
+                && self
+                    .last_front_draw
+                    .as_ref()
+                    .is_some_and(|last| last.blend_state_gen != cur_blend_gen)
+            {
+                let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
+                Some((
+                    color_mask_common,
+                    self.decode_blend_states(color_mask_common),
+                    self.decode_blend_color_bits(),
+                ))
+            } else {
+                None
+            };
+
             if layout_matches && let Some(ref mut last) = self.last_front_draw {
                 let mut delta = self
                     .draw_delta_pool
@@ -5286,6 +5305,7 @@ impl Maxwell3dEngine {
                     draw_state_gen: cur_draw_gen,
                     const_buffers_gen: self.const_buffers_gen,
                     vertex_stream_range_gen: cur_vs_gen,
+                    blend_state_gen: cur_blend_gen,
                     ampere_mode: self.ampere_mode,
                 };
                 delta.state_epoch = if cur_draw_gen < (1_u64 << 40) && self.exec_id < (1_u64 << 24)
@@ -5306,6 +5326,15 @@ impl Maxwell3dEngine {
                     last.vertex_stream_range_gen = cur_vs_gen;
                 } else {
                     delta.vertex_streams_changed = false;
+                }
+                if let Some((color_mask_common, blend_states, blend_color_bits)) = blend_update {
+                    delta.blend_changed = true;
+                    delta.color_mask_common = color_mask_common;
+                    delta.blend_states = blend_states;
+                    delta.blend_color_bits = blend_color_bits;
+                    last.blend_state_gen = cur_blend_gen;
+                } else {
+                    delta.blend_changed = false;
                 }
                 delta.const_buffer_updates.clear();
                 if last.const_buffers_gen != self.const_buffers_gen {
@@ -5366,6 +5395,7 @@ impl Maxwell3dEngine {
             draw_state_gen: final_draw_gen,
             const_buffers_gen: self.const_buffers_gen,
             vertex_stream_range_gen: cur_vs_gen,
+            blend_state_gen: cur_blend_gen,
             ampere_mode: self.ampere_mode,
         };
         let state_epoch = self.state_epoch_for(final_draw_gen);
@@ -5387,6 +5417,7 @@ impl Maxwell3dEngine {
             draw_state_gen: final_draw_gen,
             const_buffers_gen: self.const_buffers_gen,
             vertex_stream_range_gen: cur_vs_gen,
+            blend_state_gen: cur_blend_gen,
             ampere_mode: self.ampere_mode,
             vs_meta_len,
             vs_meta,
@@ -5408,6 +5439,7 @@ impl Maxwell3dEngine {
     ) -> Result<Box<Maxwell3dDrawState>, MaxwellFrontError> {
         let mut cur_draw_gen = self.regs.draw_state_gen();
         let cur_vs_gen = self.regs.vertex_stream_range_gen();
+        let cur_blend_gen = self.regs.blend_state_gen();
         let pooled = if self.fast_draw_capture {
             if let Some(mut cached) = self.cached_draw_state.take() {
                 if cached.draw_state_gen == cur_draw_gen && cached.ampere_mode == self.ampere_mode {
@@ -5454,6 +5486,15 @@ impl Maxwell3dEngine {
                             cur_draw_gen = self.regs.draw_state_gen();
                         }
                     }
+                    if cached.blend_state_gen != cur_blend_gen {
+                        let color_mask_common =
+                            self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
+                        let blend_states = self.decode_blend_states(color_mask_common);
+                        cached.state.color_mask_common = color_mask_common;
+                        cached.state.blend_state = blend_states[0];
+                        cached.state.blend_states = blend_states;
+                        cached.state.blend_color_bits = self.decode_blend_color_bits();
+                    }
                     if cached.const_buffers_gen != self.const_buffers_gen {
                         cached.state.const_buffers = self.const_buffers;
                     }
@@ -5468,12 +5509,13 @@ impl Maxwell3dEngine {
                     self.in_flight_fast_draw_count =
                         self.in_flight_fast_draw_count.saturating_add(1);
                     self.in_flight_fast_draw = if self.in_flight_fast_draw_count == 1 {
-                        Some((
-                            cur_draw_gen,
-                            self.const_buffers_gen,
-                            cur_vs_gen,
-                            self.ampere_mode,
-                        ))
+                        Some(DrawStateGens {
+                            draw_state_gen: cur_draw_gen,
+                            const_buffers_gen: self.const_buffers_gen,
+                            vertex_stream_range_gen: cur_vs_gen,
+                            blend_state_gen: cur_blend_gen,
+                            ampere_mode: self.ampere_mode,
+                        })
                     } else {
                         None
                     };
@@ -5492,12 +5534,13 @@ impl Maxwell3dEngine {
         if self.fast_draw_capture {
             self.in_flight_fast_draw_count = self.in_flight_fast_draw_count.saturating_add(1);
             self.in_flight_fast_draw = if self.in_flight_fast_draw_count == 1 {
-                Some((
-                    cur_draw_gen,
-                    self.const_buffers_gen,
-                    cur_vs_gen,
-                    self.ampere_mode,
-                ))
+                Some(DrawStateGens {
+                    draw_state_gen: cur_draw_gen,
+                    const_buffers_gen: self.const_buffers_gen,
+                    vertex_stream_range_gen: cur_vs_gen,
+                    blend_state_gen: cur_blend_gen,
+                    ampere_mode: self.ampere_mode,
+                })
             } else {
                 None
             };

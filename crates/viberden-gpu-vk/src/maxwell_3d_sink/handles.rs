@@ -1,0 +1,632 @@
+//! Handles other threads use to present and to land GPU writes.
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Instant;
+
+use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
+use viberden_session::DisplayConfig;
+use viberden_types::{ContentEpoch, PageIndex};
+
+use super::dirty_ssbo::{DirtySsboIndex, merge_pending_overlays, ssbo_producer_id};
+use super::surface_io::{pack_dirty_storage_image_layers, pack_dirty_surface_for_guest};
+use super::vk_err_to_exec_err;
+use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
+use crate::VkBackendError;
+use crate::maxwell_3d::Vk3dPerfAtomics;
+use crate::maxwell_3d_pool::{ShaderBuildCounters, ShaderBuildSnapshot};
+use crate::resident_surfaces::{
+    DirtySurfaceIndex, ResidentSurfacePackingMeta, normalize_phys_ranges,
+};
+use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
+
+/// Thread-safe handle for zero-copy VRAM-to-swapchain presentation hosted on [`VkMaxwell3dSink`]'s
+/// single Vulkan owner thread.
+#[derive(Clone)]
+pub struct VkMaxwell3dPresentHandle {
+    pub(super) worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
+    pub(super) shader_builds: Arc<ShaderBuildCounters>,
+    pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
+}
+
+impl fmt::Debug for VkMaxwell3dPresentHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VkMaxwell3dPresentHandle")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VkMaxwell3dPresentHandle {
+    fn current_worker_tx(&self) -> Option<SyncSender<WorkerMsg>> {
+        self.worker_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Attempts to present a live resident Color RT covering `phys_ranges` (`width x height`)
+    /// directly from VRAM onto the hosted swapchain without CPU readback or swizzle.
+    ///
+    /// Returns `Ok(true)` if presented from VRAM (or cleanly skipped on `0x0` minimized window),
+    /// or `Ok(false)` when no matching live resident Color RT exists so the caller can fall back
+    /// to CPU upload via [`Self::present_rgba8_fallback`].
+    pub fn try_present_resident(
+        &self,
+        phys_ranges: Vec<(u64, u64)>,
+        width: u32,
+        height: u32,
+        flip_v: bool,
+    ) -> Result<bool, VkBackendError> {
+        self.try_present_resident_cropped(phys_ranges, width, height, None, flip_v)
+    }
+
+    /// Attempts to present a live resident Color RT covering `phys_ranges` (`width x height`),
+    /// optionally cropped to `[x, y, crop_w, crop_h]` in GPU VRAM before present passes.
+    pub fn try_present_resident_cropped(
+        &self,
+        mut phys_ranges: Vec<(u64, u64)>,
+        width: u32,
+        height: u32,
+        crop: Option<[u32; 4]>,
+        flip_v: bool,
+    ) -> Result<bool, VkBackendError> {
+        normalize_phys_ranges(&mut phys_ranges);
+        if phys_ranges.is_empty() || width == 0 || height == 0 {
+            return Ok(false);
+        }
+        let Some(tx) = self.current_worker_tx() else {
+            return Ok(false);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::TryPresentResident {
+            phys_ranges,
+            width,
+            height,
+            crop,
+            flip_v,
+            reply: reply_tx,
+        })
+        .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?
+    }
+
+    /// Uploads canonical `RGBA8` pixels from CPU RAM onto the hosted swapchain (fallback path when
+    /// the presented surface is not resident in VRAM).
+    pub fn present_rgba8_fallback(
+        &self,
+        src_rgba: Vec<u8>,
+        src_w: u32,
+        src_h: u32,
+        flip_v: bool,
+    ) -> Result<(), VkBackendError> {
+        let tx = self
+            .current_worker_tx()
+            .ok_or(VkBackendError::SwapchainStateViolation(
+                "vk_worker_disconnected",
+            ))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::PresentRgba8Fallback {
+            src_rgba,
+            src_w,
+            src_h,
+            flip_v,
+            reply: reply_tx,
+        })
+        .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?
+    }
+
+    /// Changes filter, anti-aliasing, sharpness and aspect ratio of the hosted window while the
+    /// game runs, and repaints the last frame with them.
+    pub fn set_display(&self, display: DisplayConfig) -> Result<(), VkBackendError> {
+        let tx = self
+            .current_worker_tx()
+            .ok_or(VkBackendError::SwapchainStateViolation(
+                "vk_worker_disconnected",
+            ))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::SetWindowDisplay {
+            display,
+            reply: reply_tx,
+        })
+        .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?
+    }
+
+    /// Returns how many shader pipelines are building and were built in this session.
+    #[must_use]
+    pub fn shader_builds(&self) -> ShaderBuildSnapshot {
+        self.shader_builds.snapshot()
+    }
+
+    /// Captures a canonical `RGBA8` screenshot of the most recently presented swapchain frame.
+    pub fn capture_screenshot(&self) -> Result<PresentedScreenshot, VkBackendError> {
+        let tx = self
+            .current_worker_tx()
+            .ok_or(VkBackendError::SwapchainStateViolation(
+                "vk_worker_disconnected",
+            ))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::CaptureWindowScreenshot { reply: reply_tx })
+            .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?
+    }
+
+    /// Returns a snapshot of cumulative presentation telemetry for the hosted swapchain.
+    #[must_use]
+    pub fn stats(&self) -> SwapchainPresentStats {
+        self.swapchain_stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Thread-safe handle for on-demand landing of dirty resident GPU surfaces (`Lote 3C-1`).
+/// Callback invoked by `VulkanWorker` on timeline fence retirement to asynchronously land
+/// completed history-predicted eager SSBO readbacks into `HostMemory` iff `work_seq <= max_work_seq`.
+pub type EarlySsboLandCallback = dyn Fn(u64, &[(u64, u64, u64)], &[(usize, Vec<u8>)], u64) -> Result<bool, GpuExecError>
+    + Send
+    + Sync;
+
+#[derive(Clone)]
+pub struct VkMaxwell3dLandHandle {
+    pub(super) worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
+    pub(super) pending_async: Arc<PendingAsyncMsgs>,
+    pub(super) dirty_surfaces: Arc<DirtySurfaceIndex>,
+    pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
+    pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
+    pub(super) has_early_ssbo_lander: Arc<AtomicBool>,
+    pub(super) resident_rt_landings: Arc<AtomicU64>,
+    pub(super) turing_gob_swap: bool,
+    pub(super) perf: Arc<Vk3dPerfAtomics>,
+}
+
+impl fmt::Debug for VkMaxwell3dLandHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VkMaxwell3dLandHandle")
+            .field("dirty_surface_count", &self.dirty_surface_count())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Callback type for committing landed dirty surface bytes `(image_id, phys_writes, still_current)`.
+pub type ResidentLandCommitFn<'a> =
+    dyn FnMut(u64, &[(u64, &[u8])], bool) -> Result<bool, GpuExecError> + 'a;
+
+/// Callback type for re-arming host RO tracking on landed physical ranges, returning
+/// `(fresh_page_stamps, fresh_region_write_epoch)` (`#381 [O2]`).
+pub type ResidentRearmFn<'a> =
+    dyn FnMut(&[(u64, u64)]) -> (Vec<(PageIndex, ContentEpoch)>, Option<u64>) + 'a;
+
+impl VkMaxwell3dLandHandle {
+    /// Attaches an asynchronous early-landing callback invoked by `VulkanWorker` when a
+    /// history-predicted eager SSBO readback fence retires.
+    pub fn attach_early_ssbo_lander(&self, cb: Arc<EarlySsboLandCallback>) {
+        *self
+            .early_ssbo_lander
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cb);
+        self.has_early_ssbo_lander.store(true, Ordering::Release);
+    }
+
+    /// Detaches the asynchronous early-landing callback (called on session teardown).
+    pub fn detach_early_ssbo_lander(&self) {
+        self.has_early_ssbo_lander.store(false, Ordering::Release);
+        *self
+            .early_ssbo_lander
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Returns the current dirty-surface publication generation (lock-free atomic).
+    #[must_use]
+    pub fn dirty_surface_generation(&self) -> u64 {
+        self.dirty_surfaces.generation()
+    }
+
+    /// Returns the current number of dirty resident surfaces on the GPU (lock-free atomic).
+    #[must_use]
+    pub fn dirty_surface_count(&self) -> u64 {
+        self.dirty_surfaces.count()
+    }
+
+    /// Returns the current number of GPU-dirty resident compute SSBOs (lock-free atomic).
+    #[must_use]
+    pub fn dirty_ssbo_count(&self) -> u64 {
+        self.dirty_ssbos.count()
+    }
+
+    /// Returns `true` if any GPU-dirty resident SSBO overlaps `phys_ranges`.
+    #[must_use]
+    pub fn overlaps_dirty_ssbo_phys_ranges(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.dirty_ssbos.overlaps_phys(phys_ranges)
+    }
+
+    /// Records CPU writes targeting live GPU-dirty SSBO bytes as pending overlays so the next
+    /// GPU bind patches them in place instead of forcing a synchronous readback stall.
+    /// Returns `false` if any write touches a dirty resident surface, misses tracked dirty SSBO
+    /// ranges, aliases multiple dirty SSBOs, or exceeds the overlay cap.
+    #[must_use]
+    pub fn try_overlay_cpu_writes(&self, writes: &[(u64, &[u8])]) -> bool {
+        if writes.is_empty() || self.dirty_ssbos.count() == 0 {
+            return false;
+        }
+        let mut phys_ranges: Vec<(u64, u64)> = Vec::with_capacity(writes.len());
+        for &(pa, bytes) in writes {
+            if !bytes.is_empty() {
+                phys_ranges.push((pa, bytes.len() as u64));
+            }
+        }
+        if phys_ranges.is_empty() {
+            return false;
+        }
+        if self.dirty_surfaces.overlaps(&phys_ranges) {
+            self.dirty_ssbos
+                .overlay_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.dirty_ssbos.try_record_overlays(writes)
+    }
+
+    /// Lands all GPU-dirty resident SSBOs whose physical backing overlaps `phys_ranges`,
+    /// returning `(producer_id, entry_base, phys_ranges, spans)` so the caller commits changed
+    /// spans to guest RAM, disarms the producer ownership on `phys_ranges`, and calls
+    /// [`Self::record_landed_ssbo_sync`].
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns producer_id, entry_base, backing phys_ranges, and sparse byte diff spans"
+    )]
+    pub fn readback_overlapping_dirty_ssbos(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        from_host: bool,
+    ) -> Result<Vec<(u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
+        let matched = self.dirty_ssbos.take_overlapping_phys(phys_ranges);
+        if matched.is_empty() {
+            return Ok(Vec::new());
+        }
+        if from_host {
+            self.dirty_ssbos.host_lands.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.dirty_ssbos.bus_lands.fetch_add(1, Ordering::Relaxed);
+        }
+        let ids: Vec<u64> = matched.iter().map(|r| r.content_id).collect();
+        if let Err(err) = self.pending_async.flush_with_shared_tx(&self.worker_tx) {
+            self.dirty_ssbos.restore_records(matched);
+            return Err(err);
+        }
+        let tx = {
+            let guard = self
+                .worker_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            self.dirty_ssbos.restore_records(matched);
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx
+            .send(WorkerMsg::ReadbackDirtySsbos {
+                content_ids: Some(ids),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.dirty_ssbos.restore_records(matched);
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        let diffs = match reply_rx.recv() {
+            Ok(Ok(diffs)) => diffs,
+            Ok(Err(err)) => {
+                self.dirty_ssbos.restore_records(matched);
+                return Err(vk_err_to_exec_err(&err));
+            }
+            Err(_) => {
+                self.dirty_ssbos.restore_records(matched);
+                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+            }
+        };
+        let mut out = Vec::with_capacity(matched.len());
+        for rec in &matched {
+            // Record read history for both CPU host reads (`hl`) and GPU bus reads (`bl`) so
+            // `readback_eager=history` prefetches DMA copies ahead of recurring per-frame lands.
+            self.dirty_ssbos.record_read_history(rec.entry_base);
+            let gpu_spans = diffs
+                .iter()
+                .find(|(cid, _)| *cid == rec.content_id)
+                .map_or_else(Vec::new, |(_, s)| s.clone());
+            let spans = merge_pending_overlays(gpu_spans, &rec.pending_overlays);
+            out.push((
+                ssbo_producer_id(rec.content_id),
+                rec.entry_base,
+                Arc::clone(&rec.phys_segments),
+                spans,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Records a bus-landed dirty SSBO so `SsboContentCache` mirrors its host copy & RO stamps.
+    pub fn record_landed_ssbo_sync(&self, entry_base: u64, spans: Vec<(usize, Vec<u8>)>) {
+        self.dirty_ssbos.push_host_sync(entry_base, spans);
+    }
+
+    /// Returns `true` if any dirty resident surface overlaps `phys_ranges` (fast bbox pre-check).
+    #[must_use]
+    pub fn overlaps_dirty_phys_ranges(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.dirty_surfaces.overlaps(phys_ranges)
+    }
+
+    /// Non-destructively reads back a live resident Color RT matching `phys_ranges` directly
+    /// into linear `RGBA8888` pixels without clearing `dirty_on_gpu` or landing to guest RAM.
+    pub fn try_readback_resident_rgba8(
+        &self,
+        mut phys_ranges: Vec<(u64, u64)>,
+        width: u32,
+        height: u32,
+        crop: Option<[u32; 4]>,
+        flip_v: bool,
+        force_opaque_alpha: bool,
+    ) -> Result<Option<PresentPixels>, VkBackendError> {
+        normalize_phys_ranges(&mut phys_ranges);
+        if phys_ranges.is_empty() || width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let _ = self.pending_async.flush_with_shared_tx(&self.worker_tx);
+        let tx = {
+            let guard = self
+                .worker_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return Ok(None);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::ReadbackResidentRgba8 {
+            phys_ranges,
+            width,
+            height,
+            crop,
+            flip_v,
+            force_opaque_alpha,
+            reply: reply_tx,
+        })
+        .map_err(|_| VkBackendError::RecorderStateViolation("vk_worker_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| VkBackendError::RecorderStateViolation("vk_worker_disconnected"))?
+    }
+
+    /// Records a bus-initiated dirty-surface landing for perf diagnostics.
+    pub fn record_bus_land_call(&self) {
+        self.perf.land_bus_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_host_land_call(&self) {
+        self.perf.land_host_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Lands all dirty resident surfaces whose physical backing overlaps `phys_ranges`,
+    /// committing guest writes via `commit(image_id, writes, still_current)`.
+    pub fn land_overlapping_phys_ranges_with(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        commit: &mut ResidentLandCommitFn<'_>,
+    ) -> Result<u64, GpuExecError> {
+        if !self.dirty_surfaces.overlaps(phys_ranges) {
+            return Ok(0);
+        }
+        self.land_filtered_with(Some(phys_ranges.to_vec()), commit, None)
+    }
+
+    /// Lands all dirty resident surfaces whose physical backing overlaps `phys_ranges`,
+    /// committing guest writes via `commit` and renewing RO tracking via `rearm` (`#381 [O2]`).
+    pub fn land_overlapping_phys_ranges_with_rearm(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        commit: &mut ResidentLandCommitFn<'_>,
+        rearm: &mut ResidentRearmFn<'_>,
+    ) -> Result<u64, GpuExecError> {
+        if phys_ranges.is_empty() || !self.dirty_surfaces.overlaps(phys_ranges) {
+            return Ok(0);
+        }
+        self.land_filtered_with(Some(phys_ranges.to_vec()), commit, Some(rearm))
+    }
+
+    /// Lands all dirty resident surfaces to guest RAM via `commit(image_id, writes, still_current)`.
+    pub fn land_all_dirty_surfaces_with(
+        &self,
+        commit: &mut ResidentLandCommitFn<'_>,
+    ) -> Result<u64, GpuExecError> {
+        if self.dirty_surface_count() == 0 {
+            return Ok(0);
+        }
+        self.land_filtered_with(None, commit, None)
+    }
+
+    /// Lands all dirty resident surfaces to guest RAM via `commit` and renews RO tracking via
+    /// `rearm` (`#381 [O2]`).
+    pub fn land_all_dirty_surfaces_with_rearm(
+        &self,
+        commit: &mut ResidentLandCommitFn<'_>,
+        rearm: &mut ResidentRearmFn<'_>,
+    ) -> Result<u64, GpuExecError> {
+        if self.dirty_surface_count() == 0 {
+            return Ok(0);
+        }
+        self.land_filtered_with(None, commit, Some(rearm))
+    }
+
+    /// Lands all dirty resident surfaces whose physical backing overlaps `ranges`.
+    pub fn land_overlapping_phys_ranges(
+        &self,
+        ranges: &[(u64, u64)],
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<u64, GpuExecError> {
+        self.land_overlapping_phys_ranges_with(ranges, &mut |id, writes, still_current| {
+            bus.land_gpu_image_producer_ranges(id, writes, still_current)
+        })
+    }
+
+    /// Lands all dirty resident surfaces to guest RAM.
+    pub fn land_all_dirty_surfaces(&self, bus: &mut dyn GpuMemoryBus) -> Result<u64, GpuExecError> {
+        self.land_all_dirty_surfaces_with(&mut |id, writes, still_current| {
+            bus.land_gpu_image_producer_ranges(id, writes, still_current)
+        })
+    }
+
+    fn land_filtered_with(
+        &self,
+        phys_ranges: Option<Vec<(u64, u64)>>,
+        commit: &mut ResidentLandCommitFn<'_>,
+        rearm: Option<&mut ResidentRearmFn<'_>>,
+    ) -> Result<u64, GpuExecError> {
+        let t_land = Instant::now();
+        self.perf.vk_land_calls.fetch_add(1, Ordering::Relaxed);
+        let res = self.land_filtered_with_inner(phys_ranges, commit, rearm);
+        Vk3dPerfAtomics::add_ns(&self.perf.vk_land_ns, t_land);
+        res
+    }
+
+    fn land_filtered_with_inner(
+        &self,
+        phys_ranges: Option<Vec<(u64, u64)>>,
+        commit: &mut ResidentLandCommitFn<'_>,
+        mut rearm: Option<&mut ResidentRearmFn<'_>>,
+    ) -> Result<u64, GpuExecError> {
+        self.pending_async.flush_with_shared_tx(&self.worker_tx)?;
+        let tx = {
+            let guard = self
+                .worker_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return Ok(0);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx
+            .send(WorkerMsg::ReadbackDirtySurfaces {
+                phys_ranges,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Ok(0);
+        }
+        let readbacks = reply_rx
+            .recv()
+            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
+            .map_err(|e| vk_err_to_exec_err(&e))?;
+
+        let mut landed = 0u64;
+        for rb in readbacks {
+            let mut single_buf = Vec::new();
+            let mut multi_bufs: Vec<Vec<u8>> = Vec::new();
+            let mut writes: Vec<(u64, &[u8])> = Vec::new();
+            if let ResidentSurfacePackingMeta::StorageImage {
+                layer_phys_ranges, ..
+            } = &rb.packing_meta
+            {
+                multi_bufs = pack_dirty_storage_image_layers(&rb, self.turing_gob_swap)?;
+                for (layer_bytes, phys_list) in multi_bufs.iter().zip(layer_phys_ranges.iter()) {
+                    let mut offset = 0usize;
+                    for &(phys_start, range_len) in phys_list {
+                        if offset >= layer_bytes.len() {
+                            break;
+                        }
+                        let take = usize::try_from(range_len)
+                            .unwrap_or(usize::MAX)
+                            .min(layer_bytes.len().saturating_sub(offset));
+                        if take > 0
+                            && let Some(end) = offset.checked_add(take)
+                            && let Some(slice) = layer_bytes.get(offset..end)
+                        {
+                            writes.push((phys_start, slice));
+                            offset = end;
+                        }
+                    }
+                }
+            } else {
+                single_buf = pack_dirty_surface_for_guest(&rb, self.turing_gob_swap)?;
+                writes.reserve(rb.key.phys_ranges.len());
+                let mut offset = 0usize;
+                for &(phys_start, range_len) in rb.key.phys_ranges.iter() {
+                    if offset >= single_buf.len() {
+                        break;
+                    }
+                    let take = usize::try_from(range_len)
+                        .unwrap_or(usize::MAX)
+                        .min(single_buf.len().saturating_sub(offset));
+                    if take > 0
+                        && let Some(end) = offset.checked_add(take)
+                        && let Some(slice) = single_buf.get(offset..end)
+                    {
+                        writes.push((phys_start, slice));
+                        offset = end;
+                    }
+                }
+            }
+            let _ = (&single_buf, &multi_bufs);
+            let (gen_tx, gen_rx) = mpsc::sync_channel(1);
+            let still_current = if tx
+                .send(WorkerMsg::CheckProducerGen {
+                    image_id: rb.image_id,
+                    reply: gen_tx,
+                })
+                .is_ok()
+            {
+                gen_rx.recv().ok().flatten() == Some(rb.producer_gen)
+            } else {
+                false
+            };
+            let committed = commit(rb.image_id, &writes, still_current)?;
+            if committed && still_current {
+                let (fresh_page_stamps, fresh_region_write_epoch) =
+                    if let Some(rearm_fn) = rearm.as_deref_mut() {
+                        let (stamps, epoch) = rearm_fn(&rb.key.phys_ranges);
+                        (Arc::from(stamps), epoch)
+                    } else {
+                        (Arc::from([]), None)
+                    };
+                let (clean_tx, clean_rx) = mpsc::sync_channel(1);
+                if tx
+                    .send(WorkerMsg::MarkSurfaceClean {
+                        image_id: rb.image_id,
+                        expected_producer_gen: rb.producer_gen,
+                        fresh_page_stamps,
+                        fresh_region_write_epoch,
+                        reply: clean_tx,
+                    })
+                    .is_ok()
+                {
+                    let _ = clean_rx.recv();
+                }
+                // Single-thread submit/guest invariant: guest memory writes happen on the same
+                // emulation thread that submits GPU work, so `producer_gen` cannot advance between
+                // `CheckProducerGen` above and `MarkSurfaceClean` here.
+                self.resident_rt_landings.fetch_add(1, Ordering::Relaxed);
+                landed = landed.saturating_add(1);
+            }
+        }
+        Ok(landed)
+    }
+}

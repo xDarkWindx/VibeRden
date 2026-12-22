@@ -20,6 +20,7 @@ use super::descriptor_cache::{
     CachedResidentTexFast, CachedResidentTexFastSource, CachedStaticTexFast, CachedTicSlot,
     DescriptorPoolCache, tic_raw_address_is_unmapped,
 };
+use super::handles::VkMaxwell3dLandHandle;
 use super::ranges::{PhysRangeCache, PhysRangeList};
 use super::texture_cache::{DrawScratchBuffers, RegionEpochs, TextureDecodeCache};
 use super::tic::{
@@ -31,7 +32,7 @@ use super::tic::{
 };
 use super::worker::{CbufData, OptionalDrawStages, empty_bytes_arc};
 use super::{
-    BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dLandHandle, read_cbuf_word,
+    BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, read_cbuf_word,
     read_native_root_table_word, stage_const_buffers,
 };
 use crate::maxwell_3d::{

@@ -228,6 +228,15 @@ struct DynamicGpuProducerLander {
     callback: Arc<Mutex<Option<Arc<ProducerLandCallback>>>>,
     land_handle: Arc<Mutex<Option<VkMaxwell3dLandHandle>>>,
     puller_drain: Arc<Mutex<Option<Arc<PullerDrainCallback>>>>,
+    failures: Arc<Mutex<LandFailures>>,
+}
+
+/// GPU results that could not be returned to guest RAM. The guest thread only sees an opaque
+/// memory fault, so the cause is kept here for the session log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LandFailures {
+    count: u64,
+    first: Option<String>,
 }
 
 impl std::fmt::Debug for DynamicGpuProducerLander {
@@ -352,19 +361,46 @@ fn commit_ssbo_landing_to_host(
 }
 
 impl DynamicGpuProducerLander {
+    /// Counts a failed landing, keeps the first cause and returns the fault the guest access gets.
+    fn note_failure(
+        failures: &Mutex<LandFailures>,
+        step: &str,
+        cause: &dyn std::fmt::Display,
+    ) -> CoherenceFaultKind {
+        let mut failures = failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        failures.count = failures.count.saturating_add(1);
+        if failures.first.is_none() {
+            failures.first = Some(format!("{step}: {cause}"));
+        }
+        CoherenceFaultKind::ReadbackFailed
+    }
+
+    fn failures(&self) -> LandFailures {
+        self.failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn attach_land_handle(
         &self,
         handle: VkMaxwell3dLandHandle,
         host_weak: std::sync::Weak<CliHostMemory>,
     ) {
         let cb_handle = handle.clone();
+        let failures = Arc::clone(&self.failures);
         if let Ok(mut guard) = self.callback.lock() {
             *guard = Some(Arc::new(move |req| {
+                let fail = |step: &str, cause: &dyn std::fmt::Display| {
+                    Self::note_failure(&failures, step, cause)
+                };
                 let Some(host) = host_weak.upgrade() else {
-                    return Err(CoherenceFaultKind::ReadbackFailed);
+                    return Err(fail("host", &"guest memory already closed"));
                 };
                 let Some(paddr) = req.page.base_paddr() else {
-                    return Err(CoherenceFaultKind::ReadbackFailed);
+                    return Err(fail("page", &"physical address overflow"));
                 };
                 let page_range = [(paddr.get(), GUEST_PAGE_SIZE)];
                 let surf_n = cb_handle
@@ -375,7 +411,7 @@ impl DynamicGpuProducerLander {
                         },
                         &mut |ranges| rearm_landed_phys_ranges(&host, ranges),
                     )
-                    .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
+                    .map_err(|err| fail("surface", &err))?;
                 if surf_n > 0 {
                     cb_handle.record_host_land_call();
                 }
@@ -384,10 +420,10 @@ impl DynamicGpuProducerLander {
                 {
                     let landed_ssbos = cb_handle
                         .readback_overlapping_dirty_ssbos(&page_range, true)
-                        .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
+                        .map_err(|err| fail("ssbo readback", &err))?;
                     for (producer_id, entry_base, phys_segments, spans) in landed_ssbos {
                         commit_ssbo_landing_to_host(&host, producer_id, &phys_segments, &spans)
-                            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
+                            .map_err(|err| fail("ssbo commit", &err))?;
                         cb_handle.record_landed_ssbo_sync(entry_base, spans);
                     }
                 }
@@ -4231,6 +4267,9 @@ struct CliGpuExecDiagnostics {
     /// Distinct `exec_errors` details in first-seen order (the first one is usually the cause).
     exec_error_order: Vec<String>,
     exec_errors_overflow: u64,
+    /// First detail seen of each error kind ([`gpu_exec_error_kind`]); later details of the same
+    /// kind count on it, so one failing loop cannot use up the table and hide other errors.
+    exec_error_first_of_kind: BTreeMap<String, String>,
     /// First-seen reason why a Fermi 2D blit fell back to the Layer 1 CPU path.
     first_2d_cpu_fallback: Option<String>,
     /// Optional weak sink to flush each distinct GPU execution error immediately on first occurrence.
@@ -4457,7 +4496,12 @@ impl CliGpuExecDiagnostics {
     }
 
     fn record_err(&mut self, label: String) {
-        if let Some(count) = self.exec_errors.get_mut(&label) {
+        let kind = gpu_exec_error_kind(&label);
+        if let Some(count) = self
+            .exec_error_first_of_kind
+            .get(&kind)
+            .and_then(|first| self.exec_errors.get_mut(first))
+        {
             *count = count.saturating_add(1);
         } else if self.exec_errors.len() < MAX_GPU_EXEC_ERROR_KINDS {
             let first_rank = self.exec_error_order.len().saturating_add(1);
@@ -4477,12 +4521,30 @@ impl CliGpuExecDiagnostics {
                     writer.record_deferred_error(err);
                 }
             }
+            let _ = self.exec_error_first_of_kind.insert(kind, label.clone());
             self.exec_error_order.push(label.clone());
             let _ = self.exec_errors.insert(label, 1);
         } else {
             self.exec_errors_overflow = self.exec_errors_overflow.saturating_add(1);
         }
     }
+}
+
+/// Error label without what changes between occurrences of the same problem: the GPU address and
+/// length, the offset of the instruction in its shader and the raw instruction word.
+fn gpu_exec_error_kind(label: &str) -> String {
+    const RAW_WORD_CHARS: usize = "0x0123456789abcdef".len();
+    let mut kind = String::with_capacity(label.len());
+    let mut after_offset = false;
+    for word in label.split_inclusive(' ') {
+        let varies = word.starts_with("va=")
+            || word.starts_with("len=")
+            || (word.starts_with("0x")
+                && (after_offset || word.trim_end().len() >= RAW_WORD_CHARS));
+        kind.push_str(if varies { "* " } else { word });
+        after_offset = word == "offset ";
+    }
+    kind
 }
 
 fn format_gpu_exec_error_label(
@@ -12187,6 +12249,7 @@ where
         swapchain_stop.as_ref().map(|(s, d)| (s, *d)),
     );
     watch.write_pending("stop");
+    log_host_memory_stop(opts.session_log.as_ref(), host);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
@@ -12421,6 +12484,7 @@ where
         swapchain_stop.as_ref().map(|(s, d)| (s, *d)),
     );
     watch.write_pending("stop");
+    log_host_memory_stop(opts.session_log.as_ref(), host);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
@@ -12716,6 +12780,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         swapchain_stop.as_ref().map(|(s, d)| (s, *d)),
     );
     watch.write_pending("stop");
+    log_host_memory_stop(opts.session_log.as_ref(), host);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
@@ -17122,6 +17187,43 @@ fn log_run_stop_with_swapchain(
         }
     }
     if let Err(err) = write_res.and_then(|()| writer.flush()) {
+        writer.record_deferred_error(err);
+    }
+}
+
+/// `mem_diag` line: every way a guest access can be refused although its address is valid.
+fn format_host_memory_diag_line(
+    counters: &viberden_host_mem::HostMemoryCounters,
+    failures: &LandFailures,
+) -> String {
+    let mut line = format!(
+        "mem_diag: lands={} remap_retries={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} land_failures={}",
+        counters.land_first_retries,
+        counters.remap_revalidations,
+        counters.max_revalidation_retries_exceeded,
+        counters.write_log_full_rejections,
+        counters.gate_poison_errors,
+        counters.fastmem_vm_failures,
+        failures.count,
+    );
+    if let Some(first) = &failures.first {
+        let _ = write!(line, " first_land_failure=\"{first}\"");
+    }
+    line
+}
+
+fn log_host_memory_stop(session_log: Option<&Arc<Mutex<SessionLogWriter>>>, host: &CliHostMemory) {
+    let Some(log_arc) = session_log else {
+        return;
+    };
+    let Ok(mut writer) = log_arc.lock() else {
+        return;
+    };
+    let line = format_host_memory_diag_line(&host.counters(), &host.lander().failures());
+    if let Err(err) = writer
+        .write_config_line(&format!("[Stop] {line}"))
+        .and_then(|()| writer.flush())
+    {
         writer.record_deferred_error(err);
     }
 }
@@ -24586,6 +24688,47 @@ mod tests {
         diag.record_err(String::from("overflow_2"));
         assert_eq!(diag.exec_errors.len(), super::MAX_GPU_EXEC_ERROR_KINDS);
         assert_eq!(diag.exec_errors_overflow, 2);
+
+        // Occurrences that only differ in address and length are one kind: they count on the first
+        // detail and leave room for other errors.
+        let mut unmapped = super::CliGpuExecDiagnostics::new(false);
+        for i in 0..100_u32 {
+            unmapped.record_err(format!(
+                "unmapped GPU VA range: va=0x{:x}, len={} [sink=3d]",
+                0x1000 + i,
+                512 * (i + 1)
+            ));
+        }
+        unmapped.record_err(String::from(
+            "unmapped GPU VA range: va=0x9, len=1 [sink=dma]",
+        ));
+        assert_eq!(
+            unmapped.exec_errors_in_order().collect::<Vec<_>>(),
+            [
+                ("unmapped GPU VA range: va=0x1000, len=512 [sink=3d]", 100),
+                ("unmapped GPU VA range: va=0x9, len=1 [sink=dma]", 1),
+            ]
+        );
+        assert_eq!(unmapped.exec_errors_overflow, 0);
+
+        // The same missing feature in two shaders is one kind; two unknown opcodes are two.
+        let mut shaders = super::CliGpuExecDiagnostics::new(false);
+        for label in [
+            "vs: unsupported shader feature at offset 0x0030: Ampere unaligned attribute",
+            "vs: unsupported shader feature at offset 0x4e40: Ampere unaligned attribute",
+            "fs: unknown Maxwell opcode at offset 0x0050: 0x000000ff04277526 (op12=0x526)",
+            "fs: unknown Maxwell opcode at offset 0x0050: 0x04200000130c7989 (op12=0x989)",
+            "fs: unknown Maxwell opcode at offset 0x0090: 0x04200000130c7000 (op12=0x989)",
+        ] {
+            shaders.record_err(String::from(label));
+        }
+        assert_eq!(
+            shaders
+                .exec_errors_in_order()
+                .map(|(_, count)| count)
+                .collect::<Vec<_>>(),
+            [2, 1, 2]
+        );
 
         // format_gpu_exec_error_label routes 3D errors to vk_3d_error, compute errors to
         // vk_compute_error, and 2D errors to vk_2d_error without cross-sink masking.
@@ -34333,6 +34476,30 @@ mod tests {
         assert_eq!(
             line,
             "fastmem_diag: splits=3 cb_unmapped=11 cb_protected=7 cb_marked=5\n"
+        );
+    }
+
+    #[test]
+    fn mem_diag_line_names_the_first_landing_failure() {
+        let lander = super::DynamicGpuProducerLander::default();
+        let counters = viberden_host_mem::HostMemoryCounters {
+            land_first_retries: 7,
+            max_revalidation_retries_exceeded: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::format_host_memory_diag_line(&counters, &lander.failures()),
+            "mem_diag: lands=7 remap_retries=0 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 land_failures=0"
+        );
+        for cause in ["device lost", "later"] {
+            assert_eq!(
+                super::DynamicGpuProducerLander::note_failure(&lander.failures, "surface", &cause),
+                viberden_memory_model::CoherenceFaultKind::ReadbackFailed
+            );
+        }
+        assert!(
+            super::format_host_memory_diag_line(&counters, &lander.failures())
+                .ends_with(" land_failures=2 first_land_failure=\"surface: device lost\"")
         );
     }
 

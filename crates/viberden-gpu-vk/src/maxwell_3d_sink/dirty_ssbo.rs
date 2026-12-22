@@ -11,6 +11,12 @@ use crate::resident_surfaces::{FxHashSet, PhysBlockBitmap, normalize_phys_ranges
 /// Cache entry and physical segments an SSBO is landed into.
 type EarlyLandTarget = (u64, Arc<[(u64, u64, u64)]>);
 
+/// Sorted disjoint byte intervals `[start, end)` relative to an SSBO entry base.
+pub(super) type DirtySsboSpanList = Vec<(u64, u64)>;
+
+/// Paired `(page_aligned_spans, exact_byte_spans)` for one GPU-dirty SSBO entry.
+pub(super) type DirtySsboSpanPair = (DirtySsboSpanList, DirtySsboSpanList);
+
 /// Result of advancing a dirty SSBO record's `write_seq`.
 pub(super) enum EarlyLandWriteSeqStatus {
     /// No early landing is in flight; `HostMemory` pages are already armed.
@@ -24,6 +30,11 @@ pub(super) struct DirtySsboRecord {
     pub(super) entry_base: u64,
     /// Sorted, disjoint, non-adjacent page-aligned `[off_pg, end_pg)` spans within `entry_base`.
     dirty_spans: Vec<(u64, u64)>,
+    /// Sorted, disjoint, exact byte `[raw_off, raw_end)` spans actually writable by compute
+    /// shaders within `entry_base` (always a subset of `dirty_spans`). Used for read-only bus
+    /// overlap checks so unrelated sub-page data (e.g. CPU-written cbufs in the same 4 KiB page)
+    /// does not trigger false-sharing GPU readbacks.
+    exact_dirty_spans: Vec<(u64, u64)>,
     pub(super) content_id: u64,
     /// Exact Puller `WorkSeq` of the latest GPU write covering this SSBO (used to guard async
     /// early landing against races with newer Puller dispatches).
@@ -32,9 +43,57 @@ pub(super) struct DirtySsboRecord {
     block_overlays: bool,
     /// Exact `(va_offset_in_entry, seg_paddr, seg_len)` segments covering ONLY `dirty_spans`.
     pub(super) phys_segments: Arc<[(u64, u64, u64)]>,
-    /// Flat `(seg_paddr, seg_len)` projection of `phys_segments` for fast overlap checks.
+    /// Flat `(seg_paddr, seg_len)` projection of `phys_segments` for page-level overlap checks.
     phys_ranges: Arc<[(u64, u64)]>,
+    /// Normalized physical `(paddr, len)` projection of `phys_segments` clipped to
+    /// `exact_dirty_spans` for sub-page exact read overlap checks.
+    exact_phys_ranges: Arc<[(u64, u64)]>,
     pub(super) pending_overlays: Vec<(u64, Vec<u8>)>,
+}
+
+/// Clips sorted `(va_offset, seg_paddr, seg_len)` segments against sorted disjoint `[s, e)`
+/// byte spans and returns normalized `(paddr, len)` physical ranges.
+fn clip_segments_to_spans(
+    phys_segments: &[(u64, u64, u64)],
+    spans: &[(u64, u64)],
+) -> Arc<[(u64, u64)]> {
+    if phys_segments.is_empty() || spans.is_empty() {
+        return Arc::from([]);
+    }
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    let mut span_idx = 0usize;
+    for &(seg_off, seg_pa, seg_len) in phys_segments {
+        if seg_len == 0 {
+            continue;
+        }
+        let seg_end = seg_off.saturating_add(seg_len);
+        while let Some(&(_, se)) = spans.get(span_idx) {
+            if se <= seg_off {
+                span_idx = span_idx.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let mut scan = span_idx;
+        while let Some(&(ss, se)) = spans.get(scan) {
+            if ss >= seg_end {
+                break;
+            }
+            let lo = seg_off.max(ss);
+            let hi = seg_end.min(se);
+            if lo < hi {
+                let pa = seg_pa.saturating_add(lo.saturating_sub(seg_off));
+                out.push((pa, hi.saturating_sub(lo)));
+            }
+            if se <= seg_end {
+                scan = scan.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+    normalize_phys_ranges(&mut out);
+    Arc::from(out)
 }
 
 /// Returns the sub-intervals of `[off_pg, end_pg)` not already covered by sorted disjoint `existing`.
@@ -388,15 +447,50 @@ impl DirtySsboIndex {
         self.mutation_gen.load(Ordering::Acquire)
     }
 
-    pub(super) fn clone_dirty_spans(&self, content_id: u64) -> Vec<(u64, u64)> {
+    pub(super) fn clone_dirty_and_exact_spans(&self, content_id: u64) -> DirtySsboSpanPair {
         if self.count.load(Ordering::Acquire) == 0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .iter()
             .find(|r| r.content_id == content_id)
-            .map_or_else(Vec::new, |r| r.dirty_spans.clone())
+            .map_or_else(
+                || (Vec::new(), Vec::new()),
+                |r| (r.dirty_spans.clone(), r.exact_dirty_spans.clone()),
+            )
+    }
+
+    /// Merges an additional exact byte span into an existing dirty SSBO record whose backing
+    /// 4 KiB pages are already registered, updating `exact_phys_ranges` without extra GMMU walks.
+    /// Returns `None` if `content_id` was concurrently landed and removed.
+    pub(super) fn add_exact_dirty_span(
+        &self,
+        content_id: u64,
+        exact_span: (u64, u64),
+    ) -> Option<(Vec<(u64, u64)>, u64)> {
+        let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let rec = guard.iter_mut().find(|r| r.content_id == content_id)?;
+        if exact_span.0 >= exact_span.1
+            || rec
+                .exact_dirty_spans
+                .iter()
+                .any(|&(s, e)| exact_span.0 >= s && exact_span.1 <= e)
+        {
+            return Some((
+                rec.exact_dirty_spans.clone(),
+                self.mutation_gen.load(Ordering::Acquire),
+            ));
+        }
+        merge_disjoint_dirty_spans(&mut rec.exact_dirty_spans, &[exact_span]);
+        rec.exact_phys_ranges =
+            clip_segments_to_spans(&rec.phys_segments, &rec.exact_dirty_spans);
+        let exact_clone = rec.exact_dirty_spans.clone();
+        let next_gen = self
+            .mutation_gen
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        Some((exact_clone, next_gen))
     }
 
     /// Advances `rec.write_seq` to at least `write_seq` and returns `EarlyLandingActive(phys)`
@@ -464,8 +558,9 @@ impl DirtySsboIndex {
         content_id: u64,
         write_seq: u64,
         add_spans: &[(u64, u64)],
+        add_exact_spans: &[(u64, u64)],
         add_segments: &[(u64, u64, u64)],
-    ) -> (Vec<(u64, u64)>, u64) {
+    ) -> (DirtySsboSpanList, DirtySsboSpanList, u64) {
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         for &(s, e) in add_spans {
             if e > s {
@@ -486,6 +581,7 @@ impl DirtySsboIndex {
         if let Some(rec) = guard.iter_mut().find(|r| r.content_id == content_id) {
             rec.write_seq = rec.write_seq.max(write_seq);
             merge_disjoint_dirty_spans(&mut rec.dirty_spans, add_spans);
+            merge_disjoint_dirty_spans(&mut rec.exact_dirty_spans, add_exact_spans);
             let mut segs: Vec<(u64, u64, u64)> =
                 Vec::with_capacity(rec.phys_segments.len().saturating_add(add_segments.len()));
             segs.extend_from_slice(&rec.phys_segments);
@@ -493,30 +589,38 @@ impl DirtySsboIndex {
             segs.sort_unstable_by_key(|&(va_off, _, _)| va_off);
             let mut ranges: Vec<(u64, u64)> = segs.iter().map(|&(_, pa, len)| (pa, len)).collect();
             normalize_phys_ranges(&mut ranges);
+            rec.exact_phys_ranges = clip_segments_to_spans(&segs, &rec.exact_dirty_spans);
             rec.phys_segments = Arc::from(segs);
             rec.phys_ranges = Arc::from(ranges);
             let spans_clone = rec.dirty_spans.clone();
+            let exact_clone = rec.exact_dirty_spans.clone();
             let next_gen = self
                 .mutation_gen
                 .fetch_add(1, Ordering::Release)
                 .wrapping_add(1);
-            return (spans_clone, next_gen);
+            return (spans_clone, exact_clone, next_gen);
         }
         let mut dirty_spans = Vec::with_capacity(add_spans.len());
         merge_disjoint_dirty_spans(&mut dirty_spans, add_spans);
+        let mut exact_dirty_spans = Vec::with_capacity(add_exact_spans.len());
+        merge_disjoint_dirty_spans(&mut exact_dirty_spans, add_exact_spans);
         let mut segs: Vec<(u64, u64, u64)> = add_segments.to_vec();
         segs.sort_unstable_by_key(|&(va_off, _, _)| va_off);
         let mut ranges: Vec<(u64, u64)> = segs.iter().map(|&(_, pa, len)| (pa, len)).collect();
         normalize_phys_ranges(&mut ranges);
+        let exact_phys_ranges = clip_segments_to_spans(&segs, &exact_dirty_spans);
         let spans_clone = dirty_spans.clone();
+        let exact_clone = exact_dirty_spans.clone();
         guard.push(DirtySsboRecord {
             entry_base,
             dirty_spans,
+            exact_dirty_spans,
             content_id,
             write_seq,
             block_overlays: false,
             phys_segments: Arc::from(segs),
             phys_ranges: Arc::from(ranges),
+            exact_phys_ranges,
             pending_overlays: Vec::new(),
         });
         self.count.store(guard.len() as u64, Ordering::Release);
@@ -524,14 +628,16 @@ impl DirtySsboIndex {
             .mutation_gen
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1);
-        (spans_clone, next_gen)
+        (spans_clone, exact_clone, next_gen)
     }
 
-    pub(super) fn snapshot_va_spans(&self, out: &mut Vec<(u64, u64)>) -> u64 {
+    /// Snapshots exact byte-granular GPU-dirty VA intervals `(start, end)` for read-only caches
+    /// (e.g. `CbufReadCache`), avoiding sub-page false sharing with unrelated CPU-written data.
+    pub(super) fn snapshot_exact_va_spans(&self, out: &mut Vec<(u64, u64)>) -> u64 {
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         out.clear();
         for r in guard.iter() {
-            for &(s, e) in &r.dirty_spans {
+            for &(s, e) in &r.exact_dirty_spans {
                 if e > s {
                     out.push((
                         r.entry_base.saturating_add(s),
@@ -650,6 +756,89 @@ impl DirtySsboIndex {
         })
     }
 
+    /// Returns `true` if `phys_ranges` overlaps the exact compute-written byte spans of any
+    /// GPU-dirty SSBO (avoiding sub-page false sharing on read-only bus accesses).
+    pub(super) fn overlaps_exact_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        if phys_ranges.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let lo = self.phys_bbox_min.load(Ordering::Acquire);
+        let hi = self.phys_bbox_max.load(Ordering::Acquire);
+        if lo >= hi
+            || !phys_ranges
+                .iter()
+                .any(|&(s, l)| l > 0 && s < hi && s.saturating_add(l) > lo)
+            || !phys_ranges
+                .iter()
+                .any(|&(s, l)| self.phys_bitmap.may_overlap_range(s, l))
+        {
+            return false;
+        }
+        let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.iter().any(|r| {
+            phys_ranges
+                .iter()
+                .filter(|&&(_, len)| len > 0)
+                .any(|&(start, len)| {
+                    let end = start.saturating_add(len);
+                    let idx = r
+                        .exact_phys_ranges
+                        .partition_point(|&(rs, rl)| rs.saturating_add(rl) <= start);
+                    r.exact_phys_ranges
+                        .get(idx)
+                        .is_some_and(|&(rs, _)| rs < end)
+                })
+        })
+    }
+
+    /// Returns `true` iff every non-empty range in `phys_ranges` is fully covered by active
+    /// page-aligned dirty SSBO records (proving the `Producer` page is owned by `DirtySsboIndex`),
+    /// none of those records is mid-early-land (`block_overlays == true`), and NO dirty SSBO
+    /// record's exact compute-written byte spans overlap `phys_ranges`.
+    pub(super) fn can_bypass_exact_read(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        if phys_ranges.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        for &(start, len) in phys_ranges {
+            if len == 0 {
+                continue;
+            }
+            let end = start.saturating_add(len);
+            let mut covered_by_ssbo = false;
+            for r in guard.iter() {
+                // Reject immediately if any record's exact GPU-written bytes overlap this read.
+                let ex_idx = r
+                    .exact_phys_ranges
+                    .partition_point(|&(rs, rl)| rs.saturating_add(rl) <= start);
+                if r.exact_phys_ranges
+                    .get(ex_idx)
+                    .is_some_and(|&(rs, _)| rs < end)
+                {
+                    return false;
+                }
+                // Check whether this record owns the page-aligned backing covering `[start, end)`.
+                let pg_idx = r
+                    .phys_ranges
+                    .partition_point(|&(rs, rl)| rs.saturating_add(rl) <= start);
+                if let Some(&(rs, rl)) = r.phys_ranges.get(pg_idx)
+                    && rs < end
+                {
+                    if r.block_overlays {
+                        return false;
+                    }
+                    if start >= rs && end <= rs.saturating_add(rl) {
+                        covered_by_ssbo = true;
+                    }
+                }
+            }
+            if !covered_by_ssbo {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn retain_non_overlapping_pages(&self, pages: &mut Vec<PageIndex>) {
         if pages.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             return;
@@ -681,6 +870,21 @@ impl DirtySsboIndex {
     }
 
     pub(super) fn take_overlapping_phys(&self, phys_ranges: &[(u64, u64)]) -> Vec<DirtySsboRecord> {
+        self.take_overlapping_phys_inner(phys_ranges, false)
+    }
+
+    pub(super) fn take_overlapping_exact_phys(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Vec<DirtySsboRecord> {
+        self.take_overlapping_phys_inner(phys_ranges, true)
+    }
+
+    fn take_overlapping_phys_inner(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        exact: bool,
+    ) -> Vec<DirtySsboRecord> {
         if phys_ranges.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
@@ -688,7 +892,12 @@ impl DirtySsboIndex {
         let mut matched = Vec::new();
         let mut i = 0;
         while let Some(record) = guard.get(i) {
-            if ranges_overlap(&record.phys_ranges, phys_ranges) {
+            let candidate = if exact {
+                &record.exact_phys_ranges
+            } else {
+                &record.phys_ranges
+            };
+            if ranges_overlap(candidate, phys_ranges) {
                 matched.push(guard.swap_remove(i));
             } else {
                 i = i.saturating_add(1);
@@ -733,6 +942,7 @@ impl DirtySsboIndex {
         for rec in records {
             if let Some(existing) = guard.iter_mut().find(|r| r.content_id == rec.content_id) {
                 merge_disjoint_dirty_spans(&mut existing.dirty_spans, &rec.dirty_spans);
+                merge_disjoint_dirty_spans(&mut existing.exact_dirty_spans, &rec.exact_dirty_spans);
                 let mut segs: Vec<(u64, u64, u64)> = Vec::with_capacity(
                     existing
                         .phys_segments
@@ -746,6 +956,8 @@ impl DirtySsboIndex {
                 let mut ranges: Vec<(u64, u64)> =
                     segs.iter().map(|&(_, pa, len)| (pa, len)).collect();
                 normalize_phys_ranges(&mut ranges);
+                existing.exact_phys_ranges =
+                    clip_segments_to_spans(&segs, &existing.exact_dirty_spans);
                 existing.phys_segments = Arc::from(segs);
                 existing.phys_ranges = Arc::from(ranges);
                 if !rec.pending_overlays.is_empty() {
@@ -793,7 +1005,14 @@ mod tests {
     #[test]
     fn set_write_seq_if_early_landing_skips_host_sync_unless_early_land_active() {
         let idx = DirtySsboIndex::default();
-        let _ = idx.insert_dirty_spans(0x10_0000, 42, 1, &[(0, 0x1000)], &[(0, 0x50_0000, 0x1000)]);
+        let _ = idx.insert_dirty_spans(
+            0x10_0000,
+            42,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x1000)],
+            &[(0, 0x50_0000, 0x1000)],
+        );
 
         // Idle case: bumps write_seq without returning phys ranges.
         assert!(matches!(
@@ -828,12 +1047,14 @@ mod tests {
             1,
             1,
             &[(0, 0x2000)],
+            &[(0, 0x2000)],
             &[(0, 0x100_0000, 0x2000)],
         );
         let _ = idx.insert_dirty_spans(
             0x900_0000,
             2,
             2,
+            &[(0, 0x2000)],
             &[(0, 0x2000)],
             &[(0, 0x900_0000, 0x2000)],
         );
@@ -860,5 +1081,69 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert!(!idx.overlaps_phys(&[(0x100_0000, 0x1000)]));
         assert!(!idx.overlaps_va(0x900_0000, 0x1000));
+    }
+
+    #[test]
+    fn exact_subpage_spans_eliminate_false_sharing_and_track_subsequent_writes() {
+        let idx = DirtySsboIndex::default();
+        // Compute wrote only [0x000..0x2D0) inside a 4 KiB page whose physical backing is 0x50_0000.
+        let (pg, exact, gen1) = idx.insert_dirty_spans(
+            0x9065_27000,
+            48,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x2D0)],
+            &[(0, 0x50_0000, 0x1000)],
+        );
+        assert_eq!(pg, vec![(0, 0x1000)]);
+        assert_eq!(exact, vec![(0, 0x2D0)]);
+
+        // Page-level queries (CPU fault / write_gpu) still match the entire 4 KiB page.
+        assert!(idx.overlaps_phys(&[(0x50_0E30, 4)]));
+        // Exact read-only queries match written bytes [0..0x2D0) and skip sibling [0xE30..0xE34).
+        assert!(idx.overlaps_exact_phys(&[(0x50_0100, 4)]));
+        assert!(!idx.overlaps_exact_phys(&[(0x50_02D0, 4)]));
+        assert!(!idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
+        assert!(idx.take_overlapping_exact_phys(&[(0x50_0E30, 4)]).is_empty());
+
+        let mut va_spans = Vec::new();
+        let _ = idx.snapshot_exact_va_spans(&mut va_spans);
+        assert_eq!(va_spans, vec![(0x9065_27000, 0x9065_272D0)]);
+
+        // A second compute dispatch writes a disjoint sub-page range [0xE00..0xF00) on the same
+        // already-dirty page; `add_exact_dirty_span` must expose it to exact queries immediately.
+        let (updated_exact, gen2) = idx
+            .add_exact_dirty_span(48, (0xE00, 0xF00))
+            .expect("record must still be live");
+        assert!(gen2 > gen1);
+        assert_eq!(updated_exact, vec![(0, 0x2D0), (0xE00, 0xF00)]);
+        assert!(idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
+        assert!(!idx.overlaps_exact_phys(&[(0x50_0F30, 4)]));
+
+        let _ = idx.snapshot_exact_va_spans(&mut va_spans);
+        assert_eq!(
+            va_spans,
+            vec![(0x9065_27000, 0x9065_272D0), (0x9065_27E00, 0x9065_27F00)]
+        );
+
+        let taken = idx.take_overlapping_exact_phys(&[(0x50_0E30, 4)]);
+        assert_eq!(taken.len(), 1);
+        assert!(!idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
+
+        // Restoring the record preserves exact sub-page ranges without widening to the full page.
+        idx.restore_records(taken);
+        assert!(idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
+        assert!(!idx.overlaps_exact_phys(&[(0x50_0F30, 4)]));
+
+        // `can_bypass_exact_read` allows clean sibling reads on the SSBO-owned page, rejects
+        // reads overlapping exact written bytes, rejects unowned pages, and rejects mid-early-land.
+        assert!(idx.can_bypass_exact_read(&[(0x50_0F30, 4)]));
+        assert!(!idx.can_bypass_exact_read(&[(0x50_0E30, 4)]));
+        assert!(!idx.can_bypass_exact_read(&[(0x50_0100, 4)]));
+        assert!(!idx.can_bypass_exact_read(&[(0x60_0000, 4)]));
+        assert!(idx.begin_early_land(48, 1).is_some());
+        assert!(!idx.can_bypass_exact_read(&[(0x50_0F30, 4)]));
+        idx.finish_early_land(48, 1, false);
+        assert!(idx.can_bypass_exact_read(&[(0x50_0F30, 4)]));
     }
 }

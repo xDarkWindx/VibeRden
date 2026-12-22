@@ -377,14 +377,18 @@ impl CbufReadCache {
         let end = va.saturating_add(len);
         let lo = self.dirty_ssbos.va_bbox_min.load(Ordering::Acquire);
         let hi = self.dirty_ssbos.va_bbox_max.load(Ordering::Acquire);
-        if lo >= hi || end <= lo || va >= hi {
+        if lo >= hi
+            || end <= lo
+            || va >= hi
+            || !self.dirty_ssbos.va_bitmap.may_overlap_range(va, len)
+        {
             return false;
         }
         let cur_gen = self.dirty_ssbos.mutation_gen();
         if self.local_dirty_va_gen != cur_gen {
             self.local_dirty_va_gen = self
                 .dirty_ssbos
-                .snapshot_va_spans(&mut self.local_dirty_va_spans);
+                .snapshot_exact_va_spans(&mut self.local_dirty_va_spans);
         }
         let idx = self
             .local_dirty_va_spans

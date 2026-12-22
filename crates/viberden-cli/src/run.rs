@@ -529,6 +529,32 @@ impl ProducerLander for DynamicGpuProducerLander {
             .collect();
         Ok(handle.try_overlay_cpu_writes(&raw))
     }
+
+    fn can_bypass_producer_read(
+        &self,
+        ranges: &[(GuestPAddr, ByteLen)],
+    ) -> Result<bool, CoherenceFaultKind> {
+        let handle = self
+            .land_handle
+            .lock()
+            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?
+            .clone();
+        let Some(handle) = handle else {
+            return Ok(false);
+        };
+        let mut raw = [(0u64, 0u64); 8];
+        if let Some(raw) = raw.get_mut(..ranges.len()) {
+            for (slot, &(pa, len)) in raw.iter_mut().zip(ranges.iter()) {
+                *slot = (pa.get(), len.get());
+            }
+            return Ok(handle.try_bypass_cpu_read(raw));
+        }
+        let raw: Vec<(u64, u64)> = ranges
+            .iter()
+            .map(|&(pa, len)| (pa.get(), len.get()))
+            .collect();
+        Ok(handle.try_bypass_cpu_read(&raw))
+    }
 }
 
 /// Physical `(start, len)` runs a guest access needs landed, then whether it reads and writes them.
@@ -2152,6 +2178,7 @@ fn land_phys_ranges_with_guards(
     phys_ranges: &[(u64, u64)],
     land_surfaces: bool,
     land_ssbos: bool,
+    exact_ssbos: bool,
 ) -> Result<(), GpuExecError> {
     if land_surfaces {
         let Some(primary) = guards.first() else {
@@ -2181,7 +2208,11 @@ fn land_phys_ranges_with_guards(
         }
     }
     if land_ssbos {
-        let landed_ssbos = handle.readback_overlapping_dirty_ssbos(phys_ranges, false)?;
+        let landed_ssbos = if exact_ssbos {
+            handle.readback_overlapping_dirty_ssbos_exact(phys_ranges)?
+        } else {
+            handle.readback_overlapping_dirty_ssbos(phys_ranges, false)?
+        };
         for (producer_id, entry_base, phys_segments, spans) in landed_ssbos {
             for guard in guards {
                 commit_ssbo_landing_to_host(guard.host(), producer_id, &phys_segments, &spans)?;
@@ -2197,6 +2228,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         &mut self,
         gpu_va: GpuVAddr,
         len: usize,
+        is_write: bool,
     ) -> Result<(), GpuExecError> {
         let has_dirty = self
             .land_handle
@@ -2231,7 +2263,11 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                 let land_surfaces = h.dirty_surface_count() > 0
                     && h.overlaps_dirty_phys_ranges(&scratch.phys_ranges);
                 let land_ssbos = h.dirty_ssbo_count() > 0
-                    && h.overlaps_dirty_ssbo_phys_ranges(&scratch.phys_ranges);
+                    && if is_write {
+                        h.overlaps_dirty_ssbo_phys_ranges(&scratch.phys_ranges)
+                    } else {
+                        h.overlaps_dirty_ssbo_exact_phys_ranges(&scratch.phys_ranges)
+                    };
                 if land_surfaces || land_ssbos {
                     Some((scratch.phys_ranges.clone(), land_surfaces, land_ssbos))
                 } else {
@@ -2252,8 +2288,11 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     }
                 }
                 if land_ssbos {
-                    let landed_ssbos =
-                        handle.readback_overlapping_dirty_ssbos(&phys_ranges, false)?;
+                    let landed_ssbos = if is_write {
+                        handle.readback_overlapping_dirty_ssbos(&phys_ranges, false)?
+                    } else {
+                        handle.readback_overlapping_dirty_ssbos_exact(&phys_ranges)?
+                    };
                     for (_producer_id, entry_base, _phys_segments, spans) in landed_ssbos {
                         for (off, data) in &spans {
                             if !data.is_empty() {
@@ -2271,6 +2310,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     &phys_ranges,
                     land_surfaces,
                     land_ssbos,
+                    !is_write,
                 )?;
             }
         }
@@ -2507,10 +2547,11 @@ impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
                 let needs_land = self.land_handle.as_ref().is_some_and(|h| {
                     let single = [(phys_start, len_u64)];
                     (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
-                        || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
+                        || (h.dirty_ssbo_count() > 0
+                            && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
                 });
                 if needs_land {
-                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len())?;
+                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false)?;
                 }
                 if let Some(primary) = self.guards.first()
                     && primary
@@ -2522,7 +2563,7 @@ impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
                 }
             }
         }
-        self.flush_overlapping_resident_surfaces(gpu_va, dst.len())?;
+        self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false)?;
         let total_len = ByteLen::new(u64::try_from(dst.len()).unwrap_or(u64::MAX));
         let Some(primary) = self.guards.first_mut() else {
             return Err(GpuExecError::UnmappedGpuVa {
@@ -2622,10 +2663,11 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 let needs_land = self.land_handle.as_ref().is_some_and(|h| {
                     let single = [(phys_start, len_u64)];
                     (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
-                        || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
+                        || (h.dirty_ssbo_count() > 0
+                            && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
                 });
                 if needs_land {
-                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len())?;
+                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false)?;
                 }
                 if let Some(primary) = self.guards.first()
                     && primary
@@ -2931,7 +2973,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                         || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
                 });
                 if needs_land {
-                    self.flush_overlapping_resident_surfaces(gpu_va, src.len())?;
+                    self.flush_overlapping_resident_surfaces(gpu_va, src.len(), true)?;
                 }
                 if let Some(primary) = self.guards.first()
                     && let Ok(true) = primary.try_write_physical_gpu_inline(
@@ -2945,7 +2987,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 }
             }
         }
-        self.flush_overlapping_resident_surfaces(gpu_va, src.len())?;
+        self.flush_overlapping_resident_surfaces(gpu_va, src.len(), true)?;
         let total_len = ByteLen::new(u64::try_from(src.len()).unwrap_or(u64::MAX));
         if self.guards.is_empty() {
             return Err(GpuExecError::UnmappedGpuVa {
@@ -3085,7 +3127,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         if let Some(h) = self.land_handle {
             let single = [(phys, len_u64)];
             if (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
-                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
+                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
             {
                 return None;
             }
@@ -3106,7 +3148,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         if let Some(h) = self.land_handle {
             let single = [(phys, len_u64)];
             if (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
-                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
+                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
             {
                 return false;
             }
@@ -6074,7 +6116,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                     let single = [(phys_start, len_u64)];
                     (
                         h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single),
-                        h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single),
+                        h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single),
                     )
                 });
                 if land_surfaces || land_ssbos {
@@ -6113,7 +6155,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                 let land_surfaces = h.dirty_surface_count() > 0
                     && h.overlaps_dirty_phys_ranges(&self.scratch.phys_ranges);
                 let land_ssbos = h.dirty_ssbo_count() > 0
-                    && h.overlaps_dirty_ssbo_phys_ranges(&self.scratch.phys_ranges);
+                    && h.overlaps_dirty_ssbo_exact_phys_ranges(&self.scratch.phys_ranges);
                 if land_surfaces || land_ssbos {
                     let ranges = self.scratch.phys_ranges.clone();
                     self.request_back_land(ranges, land_surfaces, land_ssbos)?;
@@ -6483,6 +6525,7 @@ impl AsyncGpuPipelineBackend {
                                         &phys_ranges,
                                         land_surfaces,
                                         land_ssbos,
+                                        true,
                                     )
                                 } else {
                                     let mut temp_guards = Vec::with_capacity(back_hosts.len());
@@ -6500,6 +6543,7 @@ impl AsyncGpuPipelineBackend {
                                             &phys_ranges,
                                             land_surfaces,
                                             land_ssbos,
+                                            true,
                                         )
                                     } else {
                                         Err(GpuExecError::InvalidSurface(

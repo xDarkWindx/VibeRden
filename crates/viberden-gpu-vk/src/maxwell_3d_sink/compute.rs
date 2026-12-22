@@ -1145,8 +1145,13 @@ impl VkMaxwell3dSink {
                     .ssbo_content_cache
                     .mark_entry_gpu_dirty(entry_base, content_id)
                 {
-                    let va_start = entry_base.saturating_add(raw_off);
-                    let va_end = entry_base.saturating_add(raw_end);
+                    let exact_off = raw_off.min(entry_len);
+                    let exact_end = raw_end.min(entry_len);
+                    if exact_off >= exact_end {
+                        continue;
+                    }
+                    let va_start = entry_base.saturating_add(exact_off);
+                    let va_end = entry_base.saturating_add(exact_end);
                     let va_pg_start = (va_start & !0xFFF).max(entry_base);
                     let va_pg_end = (va_end.saturating_add(0xFFF) & !0xFFF)
                         .min(entry_base.saturating_add(entry_len));
@@ -1163,13 +1168,40 @@ impl VkMaxwell3dSink {
                         self.local_dirty_ssbo_spans.clear();
                         self.local_dirty_ssbo_gen = cur_ssbo_gen;
                     }
-                    let already_covered =
-                        self.local_dirty_ssbo_spans
-                            .get(&content_id)
-                            .is_some_and(|spans| {
-                                spans.iter().any(|&(s, e)| off_pg >= s && end_pg <= e)
-                            });
-                    if already_covered {
+                    let (page_covered, exact_covered) = self
+                        .local_dirty_ssbo_spans
+                        .get(&content_id)
+                        .map_or((false, false), |(pg_spans, ex_spans)| {
+                            (
+                                pg_spans.iter().any(|&(s, e)| off_pg >= s && end_pg <= e),
+                                ex_spans
+                                    .iter()
+                                    .any(|&(s, e)| exact_off >= s && exact_end <= e),
+                            )
+                        });
+                    let mut fast_covered = page_covered && exact_covered;
+                    if page_covered
+                        && !exact_covered
+                        && let Some((updated_exact, new_gen)) = self
+                            .dirty_ssbos
+                            .add_exact_dirty_span(content_id, (exact_off, exact_end))
+                    {
+                        if self.local_dirty_ssbo_gen == new_gen
+                            || self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen
+                        {
+                            self.local_dirty_ssbo_gen = new_gen;
+                            if let Some((_, ex_slot)) =
+                                self.local_dirty_ssbo_spans.get_mut(&content_id)
+                            {
+                                *ex_slot = updated_exact;
+                            }
+                        } else {
+                            self.local_dirty_ssbo_spans.clear();
+                            self.local_dirty_ssbo_gen = new_gen;
+                        }
+                        fast_covered = true;
+                    }
+                    if fast_covered {
                         if is_eager {
                             let ws = self.next_work_seq();
                             if let Some(status) = self
@@ -1201,41 +1233,67 @@ impl VkMaxwell3dSink {
                             continue;
                         }
                     }
-                    let live_spans = self.dirty_ssbos.clone_dirty_spans(content_id);
-                    let missing = subtract_dirty_spans(off_pg, end_pg, &live_spans);
+                    let (live_spans, mut live_exact) =
+                        self.dirty_ssbos.clone_dirty_and_exact_spans(content_id);
+                    let mut missing = subtract_dirty_spans(off_pg, end_pg, &live_spans);
                     if missing.is_empty() {
-                        self.local_dirty_ssbo_spans.insert(content_id, live_spans);
-                        if is_eager {
-                            let ws = self.next_work_seq();
-                            if let Some(status) = self
+                        let mut exact_ready = live_exact
+                            .iter()
+                            .any(|&(s, e)| exact_off >= s && exact_end <= e);
+                        if !exact_ready {
+                            if let Some((updated_exact, new_gen)) = self
                                 .dirty_ssbos
-                                .set_write_seq_if_early_landing(content_id, ws.get())
+                                .add_exact_dirty_span(content_id, (exact_off, exact_end))
                             {
-                                if let super::dirty_ssbo::EarlyLandWriteSeqStatus::EarlyLandingActive(
-                                    existing_phys,
-                                ) = status
+                                if self.local_dirty_ssbo_gen != new_gen
+                                    && self.local_dirty_ssbo_gen.wrapping_add(1) != new_gen
                                 {
-                                    bus.advance_gpu_image_producer_work_seq(
-                                        producer_id,
-                                        &existing_phys,
-                                        ws,
-                                    )?;
+                                    self.local_dirty_ssbo_spans.clear();
                                 }
-                                if let Some(slot) = req
-                                    .eager_readback_ids
-                                    .iter_mut()
-                                    .find(|(cid, _)| *cid == content_id)
-                                {
-                                    slot.1 = slot.1.max(ws.get());
-                                } else {
-                                    req.eager_readback_ids.push((content_id, ws.get()));
-                                }
+                                self.local_dirty_ssbo_gen = new_gen;
+                                live_exact = updated_exact;
+                                exact_ready = true;
+                            } else {
+                                // Concurrently landed between clone and update; re-register cleanly.
+                                missing.push((off_pg, end_pg));
                             }
                         }
-                        continue;
+                        if exact_ready {
+                            self.local_dirty_ssbo_spans
+                                .insert(content_id, (live_spans, live_exact));
+                            if is_eager {
+                                let ws = self.next_work_seq();
+                                if let Some(status) = self
+                                    .dirty_ssbos
+                                    .set_write_seq_if_early_landing(content_id, ws.get())
+                                {
+                                    if let super::dirty_ssbo::EarlyLandWriteSeqStatus::EarlyLandingActive(
+                                        existing_phys,
+                                    ) = status
+                                    {
+                                        bus.advance_gpu_image_producer_work_seq(
+                                            producer_id,
+                                            &existing_phys,
+                                            ws,
+                                        )?;
+                                    }
+                                    if let Some(slot) = req
+                                        .eager_readback_ids
+                                        .iter_mut()
+                                        .find(|(cid, _)| *cid == content_id)
+                                    {
+                                        slot.1 = slot.1.max(ws.get());
+                                    } else {
+                                        req.eager_readback_ids.push((content_id, ws.get()));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                     }
                     let ws = self.next_work_seq();
                     let mut add_segments: Vec<(u64, u64, u64)> = Vec::new();
+                    let mut arm_phys: Vec<Arc<[(u64, u64)]>> = Vec::new();
                     for &(ms, me) in &missing {
                         let span_len = me.saturating_sub(ms);
                         if span_len == 0 {
@@ -1252,26 +1310,34 @@ impl VkMaxwell3dSink {
                                 add_segments.push((seg_va_off, pa, seg_len));
                                 seg_va_off = seg_va_off.saturating_add(seg_len);
                             }
-                            bus.mark_gpu_image_producer_ranges(producer_id, &pr, ws)?;
+                            arm_phys.push(pr);
                         }
                     }
                     if !add_segments.is_empty() {
-                        let (updated_spans, new_gen) = self.dirty_ssbos.insert_dirty_spans(
-                            entry_base,
-                            content_id,
-                            ws.get(),
-                            &missing,
-                            &add_segments,
-                        );
+                        // Publish into `DirtySsboIndex` BEFORE arming `HostMemory` `Producer`
+                        // protection so any concurrent CPU read faulting on the newly armed page
+                        // always observes the exact dirty spans in `DirtySsboIndex`.
+                        let (updated_spans, updated_exact, new_gen) =
+                            self.dirty_ssbos.insert_dirty_spans(
+                                entry_base,
+                                content_id,
+                                ws.get(),
+                                &missing,
+                                &[(exact_off, exact_end)],
+                                &add_segments,
+                            );
+                        for pr in &arm_phys {
+                            bus.mark_gpu_image_producer_ranges(producer_id, pr, ws)?;
+                        }
                         if self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen {
                             self.local_dirty_ssbo_gen = new_gen;
                             self.local_dirty_ssbo_spans
-                                .insert(content_id, updated_spans);
+                                .insert(content_id, (updated_spans, updated_exact));
                         } else {
                             self.local_dirty_ssbo_spans.clear();
                             self.local_dirty_ssbo_gen = new_gen;
                             self.local_dirty_ssbo_spans
-                                .insert(content_id, updated_spans);
+                                .insert(content_id, (updated_spans, updated_exact));
                         }
                         if is_eager {
                             if let Some(slot) = req
@@ -1393,8 +1459,13 @@ impl VkMaxwell3dSink {
                     .ssbo_content_cache
                     .mark_entry_gpu_dirty(entry_base, content_id)
                 {
-                    let va_start = entry_base.saturating_add(raw_off);
-                    let va_end = entry_base.saturating_add(raw_end);
+                    let exact_off = raw_off.min(entry_len);
+                    let exact_end = raw_end.min(entry_len);
+                    if exact_off >= exact_end {
+                        continue;
+                    }
+                    let va_start = entry_base.saturating_add(exact_off);
+                    let va_end = entry_base.saturating_add(exact_end);
                     let va_pg_start = (va_start & !0xFFF).max(entry_base);
                     let va_pg_end = (va_end.saturating_add(0xFFF) & !0xFFF)
                         .min(entry_base.saturating_add(entry_len));
@@ -1409,20 +1480,70 @@ impl VkMaxwell3dSink {
                         self.local_dirty_ssbo_spans.clear();
                         self.local_dirty_ssbo_gen = cur_ssbo_gen;
                     }
-                    let already_covered =
-                        self.local_dirty_ssbo_spans
-                            .get(&content_id)
-                            .is_some_and(|spans| {
-                                spans.iter().any(|&(s, e)| off_pg >= s && end_pg <= e)
-                            });
-                    if already_covered {
+                    let (page_covered, exact_covered) = self
+                        .local_dirty_ssbo_spans
+                        .get(&content_id)
+                        .map_or((false, false), |(pg_spans, ex_spans)| {
+                            (
+                                pg_spans.iter().any(|&(s, e)| off_pg >= s && end_pg <= e),
+                                ex_spans
+                                    .iter()
+                                    .any(|&(s, e)| exact_off >= s && exact_end <= e),
+                            )
+                        });
+                    if page_covered && exact_covered {
                         continue;
                     }
-                    let live_spans = self.dirty_ssbos.clone_dirty_spans(content_id);
-                    let missing = subtract_dirty_spans(off_pg, end_pg, &live_spans);
-                    if missing.is_empty() {
-                        self.local_dirty_ssbo_spans.insert(content_id, live_spans);
+                    if page_covered
+                        && !exact_covered
+                        && let Some((updated_exact, new_gen)) = self
+                            .dirty_ssbos
+                            .add_exact_dirty_span(content_id, (exact_off, exact_end))
+                    {
+                        if self.local_dirty_ssbo_gen == new_gen
+                            || self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen
+                        {
+                            self.local_dirty_ssbo_gen = new_gen;
+                            if let Some((_, ex_slot)) =
+                                self.local_dirty_ssbo_spans.get_mut(&content_id)
+                            {
+                                *ex_slot = updated_exact;
+                            }
+                        } else {
+                            self.local_dirty_ssbo_spans.clear();
+                            self.local_dirty_ssbo_gen = new_gen;
+                        }
                         continue;
+                    }
+                    let (live_spans, mut live_exact) =
+                        self.dirty_ssbos.clone_dirty_and_exact_spans(content_id);
+                    let mut missing = subtract_dirty_spans(off_pg, end_pg, &live_spans);
+                    if missing.is_empty() {
+                        let mut exact_ready = live_exact
+                            .iter()
+                            .any(|&(s, e)| exact_off >= s && exact_end <= e);
+                        if !exact_ready {
+                            if let Some((updated_exact, new_gen)) = self
+                                .dirty_ssbos
+                                .add_exact_dirty_span(content_id, (exact_off, exact_end))
+                            {
+                                if self.local_dirty_ssbo_gen != new_gen
+                                    && self.local_dirty_ssbo_gen.wrapping_add(1) != new_gen
+                                {
+                                    self.local_dirty_ssbo_spans.clear();
+                                }
+                                self.local_dirty_ssbo_gen = new_gen;
+                                live_exact = updated_exact;
+                                exact_ready = true;
+                            } else {
+                                missing.push((off_pg, end_pg));
+                            }
+                        }
+                        if exact_ready {
+                            self.local_dirty_ssbo_spans
+                                .insert(content_id, (live_spans, live_exact));
+                            continue;
+                        }
                     }
                     let mut add_segments: Vec<(u64, u64, u64)> = Vec::new();
                     for &(ms, me) in &missing {
@@ -1446,22 +1567,24 @@ impl VkMaxwell3dSink {
                     }
                     if !add_segments.is_empty() {
                         let ws = self.next_work_seq();
-                        let (updated_spans, new_gen) = self.dirty_ssbos.insert_dirty_spans(
-                            entry_base,
-                            content_id,
-                            ws.get(),
-                            &missing,
-                            &add_segments,
-                        );
+                        let (updated_spans, updated_exact, new_gen) =
+                            self.dirty_ssbos.insert_dirty_spans(
+                                entry_base,
+                                content_id,
+                                ws.get(),
+                                &missing,
+                                &[(exact_off, exact_end)],
+                                &add_segments,
+                            );
                         if self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen {
                             self.local_dirty_ssbo_gen = new_gen;
                             self.local_dirty_ssbo_spans
-                                .insert(content_id, updated_spans);
+                                .insert(content_id, (updated_spans, updated_exact));
                         } else {
                             self.local_dirty_ssbo_spans.clear();
                             self.local_dirty_ssbo_gen = new_gen;
                             self.local_dirty_ssbo_spans
-                                .insert(content_id, updated_spans);
+                                .insert(content_id, (updated_spans, updated_exact));
                         }
                     }
                 }

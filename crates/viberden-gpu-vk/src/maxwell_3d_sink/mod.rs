@@ -362,7 +362,7 @@ pub struct VkMaxwell3dSink {
     stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
     draw_shaders_cache: FxHashMap<(u64, u64, u64), LastDrawShadersCache>,
     last_draw_preamble: Option<Box<LastDrawPreambleCache>>,
-    local_dirty_ssbo_spans: FxHashMap<u64, Vec<(u64, u64)>>,
+    local_dirty_ssbo_spans: FxHashMap<u64, dirty_ssbo::DirtySsboSpanPair>,
     local_dirty_ssbo_gen: u64,
     descriptor_pool_cache: DescriptorPoolCache,
     submit_seq: u64,

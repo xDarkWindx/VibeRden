@@ -3664,11 +3664,17 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     .map_err(|kind| fault(addr, len, kind))?
             };
             if let Some(req) = land_req {
-                drop(state);
-                self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
-                self.wait_and_land_outside_gate(req, &mut retries)
-                    .map_err(|err| Self::map_land_err(addr, len, err))?;
-                continue;
+                if !shadow_verify
+                    && self.try_bypass_producer_read_segments(&state.ledger, segments)
+                {
+                    // Clean sub-page bytes on an SSBO Producer page can be read directly from RAM.
+                } else {
+                    drop(state);
+                    self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
+                    self.wait_and_land_outside_gate(req, &mut retries)
+                        .map_err(|err| Self::map_land_err(addr, len, err))?;
+                    continue;
+                }
             }
             if self.translator.current_mapping_epoch() != epoch {
                 drop(state);
@@ -3740,6 +3746,63 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             self.verify_shadow_segments(addr, len, segments, dst)?;
         }
         Ok(())
+    }
+
+    /// Checks whether all `PageProtectionState::Producer` sub-slices of `segments` can safely
+    /// bypass GPU landing (sub-page read outside exact GPU-written SSBO bytes, with no `Landing`
+    /// transition in flight). Must be called while holding `SessionCoherenceGate`.
+    fn try_bypass_producer_read_segments(
+        &self,
+        ledger: &PageLedger,
+        segments: &[GuestMappedSegment],
+    ) -> bool {
+        let mut stack_ranges = [(GuestPAddr::new(0), ByteLen::new(0)); 8];
+        let mut stack_len = 0_usize;
+        let mut heap_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
+        for &seg in segments {
+            let mut cur_pa = seg.paddr.get();
+            let seg_end = cur_pa.saturating_add(seg.len.get());
+            while cur_pa < seg_end {
+                let page_end = (cur_pa & !GUEST_PAGE_MASK)
+                    .saturating_add(GUEST_PAGE_SIZE)
+                    .min(seg_end);
+                let chunk_len = page_end.saturating_sub(cur_pa);
+                let Ok(snap) = ledger.page_snapshot(PageIndex::new(cur_pa / GUEST_PAGE_SIZE))
+                else {
+                    return false;
+                };
+                match snap.protection_state {
+                    PageProtectionState::Producer => {
+                        let entry = (GuestPAddr::new(cur_pa), ByteLen::new(chunk_len));
+                        if heap_ranges.is_empty() && stack_len < stack_ranges.len() {
+                            if let Some(slot) = stack_ranges.get_mut(stack_len) {
+                                *slot = entry;
+                                stack_len = stack_len.saturating_add(1);
+                            }
+                        } else {
+                            if heap_ranges.is_empty() {
+                                heap_ranges.extend_from_slice(
+                                    stack_ranges.get(..stack_len).unwrap_or(&[]),
+                                );
+                            }
+                            heap_ranges.push(entry);
+                        }
+                    }
+                    PageProtectionState::Landing(_) => return false,
+                    _ => {}
+                }
+                cur_pa = page_end;
+            }
+        }
+        let slice = if heap_ranges.is_empty() {
+            stack_ranges.get(..stack_len).unwrap_or(&[])
+        } else {
+            heap_ranges.as_slice()
+        };
+        if slice.is_empty() {
+            return false;
+        }
+        self.lander.can_bypass_producer_read(slice).unwrap_or(false)
     }
 
     fn verify_shadow_segments(
@@ -3948,11 +4011,17 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 scan_read_producers(&state.ledger, state.read_trap_mode, segments)
                     .map_err(|kind| fault(addr, len, kind))?;
             if let Some(req) = land_req {
-                drop(state);
-                self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
-                self.wait_and_land_outside_gate(req, &mut retries)
-                    .map_err(|err| Self::map_land_err(addr, len, err))?;
-                continue;
+                if !shadow_verify
+                    && self.try_bypass_producer_read_segments(&state.ledger, segments)
+                {
+                    // Clean sub-page bytes on an SSBO Producer page can be read directly from RAM.
+                } else {
+                    drop(state);
+                    self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
+                    self.wait_and_land_outside_gate(req, &mut retries)
+                        .map_err(|err| Self::map_land_err(addr, len, err))?;
+                    continue;
+                }
             }
             if self.translator.current_mapping_epoch() != epoch {
                 drop(state);
@@ -4012,11 +4081,17 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 scan_read_producers(&state.ledger, state.read_trap_mode, segments)
                     .map_err(|kind| fault(addr, len, kind))?;
             if let Some(req) = land_req {
-                drop(state);
-                self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
-                self.wait_and_land_outside_gate(req, &mut retries)
-                    .map_err(|err| Self::map_land_err(addr, len, err))?;
-                continue;
+                if !shadow_verify
+                    && self.try_bypass_producer_read_segments(&state.ledger, segments)
+                {
+                    // Clean sub-page bytes on an SSBO Producer page can be read directly from RAM.
+                } else {
+                    drop(state);
+                    self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
+                    self.wait_and_land_outside_gate(req, &mut retries)
+                        .map_err(|err| Self::map_land_err(addr, len, err))?;
+                    continue;
+                }
             }
             if self.translator.current_mapping_epoch() != epoch {
                 drop(state);
@@ -5261,5 +5336,91 @@ mod tests {
             super::effective_shared_protect_runs(&ledger, &reserved, 60, 8, rw),
             [(60, 8, VmProtect::NoAccess)]
         );
+    }
+
+    #[test]
+    fn producer_read_bypass_skips_landing_for_clean_subpage_and_lands_dirty_subpage() {
+        use std::sync::atomic::AtomicU64;
+        use viberden_types::{GpuFenceSeq, ImageHandle, WorkSeq};
+
+        struct SubpageBypassLander {
+            dirty_end: u64,
+            bypass_calls: AtomicU64,
+            land_calls: AtomicU64,
+        }
+        impl ProducerLander for SubpageBypassLander {
+            fn wait_and_land(&self, _req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
+                self.land_calls.fetch_add(1, Ordering::Relaxed);
+                Err(CoherenceFaultKind::ReadbackFailed)
+            }
+
+            fn can_bypass_producer_read(
+                &self,
+                ranges: &[(GuestPAddr, ByteLen)],
+            ) -> Result<bool, CoherenceFaultKind> {
+                self.bypass_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(ranges.iter().all(|&(pa, len)| {
+                    let s = pa.get();
+                    let e = s.saturating_add(len.get());
+                    s >= self.dirty_end || e == 0
+                }))
+            }
+        }
+
+        let hp = probe_host_page_size().unwrap();
+        let dram_bytes = ByteLen::new(hp.get().max(GUEST_PAGE_SIZE).saturating_mul(4));
+        let dev_mem = DeviceMemory::new_aligned(dram_bytes, hp).unwrap();
+        dev_mem
+            .write_physical(GuestPAddr::new(0xE30), &0x1234_5678u32.to_le_bytes())
+            .unwrap();
+        let map = FlatGuestMap::new();
+        let _ = map
+            .prepare_map_pages(
+                GuestVAddr::new(0),
+                GuestPAddr::new(0),
+                4,
+                GuestPagePerms::READ_WRITE,
+            )
+            .unwrap()
+            .commit();
+        let lander = SubpageBypassLander {
+            dirty_end: 0x2D0,
+            bypass_calls: AtomicU64::new(0),
+            land_calls: AtomicU64::new(0),
+        };
+        let cfg = HostMemoryConfig {
+            dram_bytes,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::default(),
+            write_log_max_writers: 2,
+            write_log_capacity_per_writer: 8,
+            max_land_revalidation_retries: 2,
+        };
+        let host = HostMemory::with_device_memory(dev_mem, cfg, map, lander).unwrap();
+        host.mark_image_producer_physical_ranges(
+            ImageHandle::from_raw_parts(1, 1).unwrap(),
+            &[(GuestPAddr::new(0), ByteLen::new(GUEST_PAGE_SIZE))],
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+
+        host.register_writer(WriterId::CpuCore(0)).unwrap();
+        let mut guard = host.open_producer_view(WriterId::CpuCore(0)).unwrap();
+        // Clean sibling offset [0xE30..0xE34) bypasses wait_and_land on both byte and atomic reads.
+        let mut raw = [0u8; 4];
+        guard.read_bytes(GuestVAddr::new(0xE30), &mut raw).unwrap();
+        assert_eq!(u32::from_le_bytes(raw), 0x1234_5678);
+        assert_eq!(
+            guard.atomic_load_u32(GuestVAddr::new(0xE30)).unwrap(),
+            0x1234_5678
+        );
+        assert_eq!(host.lander().land_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(host.lander().bypass_calls.load(Ordering::Relaxed), 2);
+
+        // Dirty offset [0x100..0x104) MUST NOT bypass and MUST invoke wait_and_land.
+        assert!(guard.read_bytes(GuestVAddr::new(0x100), &mut raw).is_err());
+        assert_eq!(host.lander().land_calls.load(Ordering::Relaxed), 1);
     }
 }

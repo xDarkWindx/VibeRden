@@ -516,6 +516,19 @@ pub trait ProducerLander {
         Ok(false)
     }
 
+    /// Returns `Ok(true)` iff every byte in `ranges` resides on an active GPU-producer page whose
+    /// exact GPU-written byte spans do not overlap `ranges` (and no dirty surface or in-flight
+    /// early landing covers the page), allowing a sub-page CPU read to read directly from
+    /// `DeviceMemory` without stalling or landing the GPU producer.
+    ///
+    /// Implementations must never block on the GPU worker or re-enter `HostMemory`.
+    fn can_bypass_producer_read(
+        &self,
+        _ranges: &[(GuestPAddr, ByteLen)],
+    ) -> Result<bool, CoherenceFaultKind> {
+        Ok(false)
+    }
+
     /// Verification oracle hook for `ReadTrapMode::Verify` (invoked outside `SessionCoherenceGate`
     /// per mapped physical segment).
     fn verify_shadow_read(

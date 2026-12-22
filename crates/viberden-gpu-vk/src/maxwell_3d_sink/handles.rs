@@ -248,10 +248,54 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.count()
     }
 
-    /// Returns `true` if any GPU-dirty resident SSBO overlaps `phys_ranges`.
+    /// Returns `true` if any GPU-dirty resident SSBO overlaps `phys_ranges` at 4 KiB page
+    /// granularity (used for writes and host fault handling).
     #[must_use]
     pub fn overlaps_dirty_ssbo_phys_ranges(&self, phys_ranges: &[(u64, u64)]) -> bool {
         self.dirty_ssbos.overlaps_phys(phys_ranges)
+    }
+
+    /// Returns `true` if `phys_ranges` overlaps the exact compute-written byte spans of any
+    /// GPU-dirty resident SSBO (used for read-only bus accesses to avoid sub-page false sharing).
+    #[must_use]
+    pub fn overlaps_dirty_ssbo_exact_phys_ranges(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.dirty_ssbos.overlaps_exact_phys(phys_ranges)
+    }
+
+    /// Returns `true` iff every range in `ranges` resides on an active dirty SSBO page (with no
+    /// dirty resident surface sharing the page and no early landing active) and does not overlap
+    /// any exact compute-written byte span, allowing a sub-page CPU read to bypass GPU landing.
+    #[must_use]
+    pub fn try_bypass_cpu_read(&self, ranges: &[(u64, u64)]) -> bool {
+        if ranges.is_empty() || self.dirty_ssbos.count() == 0 {
+            return false;
+        }
+        if self.dirty_surfaces.count() > 0 {
+            let mut page_ranges = [(0u64, 0u64); 8];
+            if let Some(slot_slice) = page_ranges.get_mut(..ranges.len()) {
+                for (dst, &(pa, len)) in slot_slice.iter_mut().zip(ranges.iter()) {
+                    let pg_start = pa & !0xFFF;
+                    let pg_end = pa.saturating_add(len).saturating_add(0xFFF) & !0xFFF;
+                    *dst = (pg_start, pg_end.saturating_sub(pg_start));
+                }
+                if self.dirty_surfaces.overlaps(slot_slice) {
+                    return false;
+                }
+            } else {
+                let heap_pages: Vec<(u64, u64)> = ranges
+                    .iter()
+                    .map(|&(pa, len)| {
+                        let pg_start = pa & !0xFFF;
+                        let pg_end = pa.saturating_add(len).saturating_add(0xFFF) & !0xFFF;
+                        (pg_start, pg_end.saturating_sub(pg_start))
+                    })
+                    .collect();
+                if self.dirty_surfaces.overlaps(&heap_pages) {
+                    return false;
+                }
+            }
+        }
+        self.dirty_ssbos.can_bypass_exact_read(ranges)
     }
 
     /// Records CPU writes targeting live GPU-dirty SSBO bytes as pending overlays so the next
@@ -295,6 +339,32 @@ impl VkMaxwell3dLandHandle {
         from_host: bool,
     ) -> Result<Vec<(u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
         let matched = self.dirty_ssbos.take_overlapping_phys(phys_ranges);
+        self.readback_dirty_ssbo_records(matched, from_host)
+    }
+
+    /// Lands all GPU-dirty resident SSBOs whose exact compute-written byte spans overlap
+    /// `phys_ranges` (read-only bus path).
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns producer_id, entry_base, backing phys_ranges, and sparse byte diff spans"
+    )]
+    pub fn readback_overlapping_dirty_ssbos_exact(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Result<Vec<(u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
+        let matched = self.dirty_ssbos.take_overlapping_exact_phys(phys_ranges);
+        self.readback_dirty_ssbo_records(matched, false)
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns producer_id, entry_base, backing phys_ranges, and sparse byte diff spans"
+    )]
+    fn readback_dirty_ssbo_records(
+        &self,
+        matched: Vec<super::dirty_ssbo::DirtySsboRecord>,
+        from_host: bool,
+    ) -> Result<Vec<(u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
         if matched.is_empty() {
             return Ok(Vec::new());
         }

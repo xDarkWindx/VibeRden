@@ -1,0 +1,297 @@
+//! Shader fetch, translation failures and dumps.
+
+use std::sync::atomic::Ordering;
+
+use viberden_gpu_core::maxwell::GpuExecError;
+use viberden_shader::frontend::maxwell::pack_bundles;
+use viberden_shader::{MaxwellHeader, ShaderStage};
+use viberden_types::GpuVAddr;
+
+use super::super::shader_code::{MAX_SHADER_CODE_BYTES, fetch_maxwell_shader_bytecode};
+use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
+use super::{PRED_PT, SparseBus, build_shader_stream, enc_bra, enc_exit, enc_mov32i, enc_nop};
+
+#[test]
+fn shader_fetcher_handles_bra_unmapped_tail_and_fail_closed_cases() {
+    let mut bus = SparseBus::default();
+    // Zero VA and unmapped VA fail closed.
+    assert!(fetch_maxwell_shader_bytecode(GpuVAddr::ZERO, ShaderStage::Vertex, &mut bus).is_err());
+    assert!(
+        fetch_maxwell_shader_bytecode(GpuVAddr::new(0x1000), ShaderStage::Vertex, &mut bus)
+            .is_err()
+    );
+
+    // Stage mismatch fails closed.
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let fs_stream = build_shader_stream(fs_hdr, &[enc_exit()]);
+    bus.write_bytes(0x2000, &fs_stream);
+    assert!(
+        fetch_maxwell_shader_bytecode(GpuVAddr::new(0x2000), ShaderStage::Vertex, &mut bus)
+            .is_err()
+    );
+    assert_eq!(
+        fetch_maxwell_shader_bytecode(GpuVAddr::new(0x2000), ShaderStage::Fragment, &mut bus)
+            .unwrap(),
+        fs_stream
+    );
+
+    // Forward BRA jumping past an earlier EXIT continues fetching through the target EXIT.
+    // Bundle 0: slot0(off=8)=BRA +24 -> target 40 (bundle 1 slot0), slot1(off=16)=EXIT, slot2(off=24)=NOP
+    // Bundle 1: slot0(off=40)=NOP, slot1(off=48)=EXIT
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+    let bra_stream = build_shader_stream(
+        vs_hdr,
+        &[
+            enc_bra(0, false, 24),
+            enc_exit(),
+            enc_nop(),
+            enc_nop(),
+            enc_exit(),
+        ],
+    );
+    bus.write_bytes(0x4000, &bra_stream);
+    assert_eq!(
+        fetch_maxwell_shader_bytecode(GpuVAddr::new(0x4000), ShaderStage::Vertex, &mut bus)
+            .unwrap(),
+        bra_stream
+    );
+
+    // Forward BRA targeting unmapped memory after an earlier EXIT stops cleanly on unmapped bundle.
+    let unmapped_tail_stream =
+        build_shader_stream(vs_hdr, &[enc_bra(0, false, 64), enc_exit(), enc_nop()]);
+    bus.write_bytes(0x6000, &unmapped_tail_stream);
+    assert_eq!(
+        fetch_maxwell_shader_bytecode(GpuVAddr::new(0x6000), ShaderStage::Vertex, &mut bus)
+            .unwrap(),
+        unmapped_tail_stream
+    );
+
+    // Missing EXIT within ceiling fails closed.
+    let mut no_exit = Vec::from(vs_hdr);
+    let bundle_count = usize::try_from(MAX_SHADER_CODE_BYTES / 32).unwrap();
+    let nop_bundle = pack_bundles(&[enc_nop(), enc_nop(), enc_nop()]);
+    for _ in 0..bundle_count {
+        no_exit.extend_from_slice(&nop_bundle);
+    }
+    bus.write_bytes(0x10_0000, &no_exit);
+    assert!(
+        fetch_maxwell_shader_bytecode(GpuVAddr::new(0x10_0000), ShaderStage::Vertex, &mut bus)
+            .is_err()
+    );
+}
+
+#[test]
+fn shader_fetch_tracks_pbk_ssy_pcnt_forward_targets_and_sched_alignment() {
+    let mut bus = SparseBus::default();
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+    let enc_conv = |op12: u64, rel_bytes: i32| -> u64 {
+        let off24 = u64::from(rel_bytes.cast_unsigned() & 0x00FF_FFFF);
+        (op12 << 48) | (off24 << 20) | PRED_PT | 0x0F
+    };
+
+    // 1) PBK, SSY, and PCNT forward targets each extend fetch past an early unconditional EXIT.
+    // Slot 0 (0x08): PBK/SSY/PCNT +24 -> 0x28 (bundle 1); Slot 1 (0x10): EXIT;
+    // Slot 3 (0x28): EXIT. Must fetch 2 bundles (80 + 64 bytes).
+    for (idx, op12) in [0xE2A0u64, 0xE290u64, 0xE2B0u64].into_iter().enumerate() {
+        let va = 0x4000u64.wrapping_add(u64::try_from(idx).unwrap() * 0x1000);
+        let stream = build_shader_stream(
+            vs_hdr,
+            &[enc_conv(op12, 24), enc_exit(), enc_nop(), enc_exit()],
+        );
+        bus.write_bytes(va, &stream);
+        let fetched =
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(va), ShaderStage::Vertex, &mut bus)
+                .unwrap();
+        assert_eq!(fetched.len(), 80 + 64, "op12=0x{op12:04x}");
+    }
+
+    // 2) Forward target landing on a bundle scheduling boundary (% 32 == 0) aligns to +8,
+    // forcing fetch of bundle 1 even when early EXIT sits at end of bundle 0 (0x18).
+    // Slot 0 (0x08): PBK +16 -> 0x20 (aligned to 0x28); Slot 2 (0x18): EXIT; Slot 3 (0x28): EXIT.
+    let sched_stream = build_shader_stream(
+        vs_hdr,
+        &[enc_conv(0xE2A0, 16), enc_nop(), enc_exit(), enc_exit()],
+    );
+    bus.write_bytes(0x7000, &sched_stream);
+    assert_eq!(
+        fetch_maxwell_shader_bytecode(GpuVAddr::new(0x7000), ShaderStage::Vertex, &mut bus)
+            .unwrap()
+            .len(),
+        80 + 64
+    );
+
+    // 3) is_cbuf = 1 (bit 5) on PBK / BRA is ignored and does NOT extend fetch past early EXIT.
+    for cbuf_insn in [
+        enc_conv(0xE2A0, 24) | (1u64 << 5),
+        enc_bra(7, false, 24) | (1u64 << 5),
+    ] {
+        let va = 0x8000;
+        let stream = build_shader_stream(vs_hdr, &[cbuf_insn, enc_exit(), enc_nop(), enc_exit()]);
+        bus.write_bytes(va, &stream);
+        assert_eq!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(va), ShaderStage::Vertex, &mut bus)
+                .unwrap()
+                .len(),
+            80 + 32
+        );
+    }
+}
+
+#[test]
+fn fetch_maxwell_shader_bytecode_tracks_forward_pret_target() {
+    let hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    // Bundle 0: 0x08 PRET -> 0x28 (rel = +24, unpredicated bits [19:16]==0), 0x10 EXIT, 0x18 NOP
+    // Bundle 1: 0x28 EXIT (return target)
+    let pret_fwd = (0xE270u64 << 48) | (24u64 << 20);
+    let nop = (0x50B0u64 << 48) | (7u64 << 16);
+    let code = pack_bundles(&[pret_fwd, enc_exit(), nop, enc_exit()]);
+    let mut bus = SparseBus::default();
+    let va = 0x5000_0000u64;
+    bus.write_bytes(va, &hdr);
+    bus.write_bytes(va + 80, &code);
+    let fetched =
+        fetch_maxwell_shader_bytecode(GpuVAddr::new(va), ShaderStage::Fragment, &mut bus).unwrap();
+    // Header (80) + 2 bundles (64) = 144 bytes; without PRET tracking it would stop at bundle 0 (112).
+    assert_eq!(fetched.len(), 80 + 64);
+}
+
+#[test]
+fn shader_watchdog_reports_and_pipelines_evicted_are_surfaced() {
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+    assert_eq!(sink.shader_watchdog_reports(), 0);
+    assert_eq!(sink.last_shader_watchdog(), None);
+    assert_eq!(sink.pipelines_evicted(), 0);
+
+    let fs = build_shader_stream(
+        MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+        &[
+            enc_mov32i(0, 1.0f32.to_bits()),
+            enc_mov32i(1, 0.0f32.to_bits()),
+            enc_mov32i(2, 0.0f32.to_bits()),
+            enc_mov32i(3, 1.0f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let cfg = viberden_shader::TranslateConfig {
+        watchdog_threshold_ms: 0,
+        ..viberden_shader::TranslateConfig::default()
+    };
+    let _ = sink
+        .translate_stage_shader(&fs, &cfg, "maxwell3d_fs_translate_failed")
+        .unwrap();
+    assert!(sink.shader_watchdog_reports() >= 1);
+    let last = sink.last_shader_watchdog().unwrap();
+    assert!(
+        last.contains("pass=")
+            && last.contains("elapsed_ms=")
+            && last.contains("ir_nodes=")
+            && last.contains("hash="),
+        "unexpected watchdog format: {last}"
+    );
+
+    sink.pipelines_evicted.store(3, Ordering::Relaxed);
+    assert_eq!(sink.pipelines_evicted(), 3);
+}
+
+#[test]
+fn failed_shader_dump_writes_bin_and_err_txt_on_translate_failure() {
+    let dir = std::env::temp_dir().join(format!(
+        "viberden-failed-shader-dump-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+    sink.set_failed_shader_dump_dir(Some(dir.clone()));
+
+    let bad_bytes = [0xDE_u8, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
+    let mut expected_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &bad_bytes {
+        expected_hash ^= u64::from(b);
+        expected_hash = expected_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let expected_bin = dir.join(format!("vs_{expected_hash:016x}.bin"));
+    let expected_err = dir.join(format!("vs_{expected_hash:016x}.err.txt"));
+
+    let cfg = viberden_shader::TranslateConfig::default();
+    let err = sink
+        .translate_stage_shader(&bad_bytes, &cfg, "maxwell3d_vs_translate_failed")
+        .unwrap_err();
+    assert_eq!(
+        err,
+        GpuExecError::InvalidSurface("maxwell3d_vs_translate_failed")
+    );
+    assert_eq!(std::fs::read(&expected_bin).unwrap(), bad_bytes);
+    let txt = std::fs::read_to_string(&expected_err).unwrap();
+    assert!(txt.contains("stage=vs\n"));
+    assert!(txt.contains("tag=maxwell3d_vs_translate_failed\n"));
+    assert!(txt.contains("error="));
+
+    let fs_err = sink
+        .translate_stage_shader(&bad_bytes, &cfg, "maxwell3d_fs_translate_failed")
+        .unwrap_err();
+    assert_eq!(
+        fs_err,
+        GpuExecError::InvalidSurface("maxwell3d_fs_translate_failed")
+    );
+    assert!(dir.join(format!("fs_{expected_hash:016x}.bin")).is_file());
+    assert_eq!(sink.failed_shader_dump_errors(), 0);
+    assert_eq!(sink.last_failed_shader_dump_error(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 1) Dump path is an existing regular file -> `create_dir_all` fails and reports error.
+    let file_blocker = std::env::temp_dir().join(format!(
+        "viberden-failed-shader-blocker-{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&file_blocker, b"not-a-dir").unwrap();
+    sink.set_failed_shader_dump_dir(Some(file_blocker.clone()));
+    let _ = sink
+        .translate_stage_shader(&bad_bytes, &cfg, "maxwell3d_vs_translate_failed")
+        .unwrap_err();
+    assert_eq!(sink.failed_shader_dump_errors(), 1);
+    assert!(
+        sink.last_failed_shader_dump_error()
+            .is_some_and(|e| e.contains("failed-shader dump dir"))
+    );
+    assert!(
+        sink.last_vk_error()
+            .is_some_and(|e| e.contains("failed shader dump I/O error:"))
+    );
+    let _ = std::fs::remove_file(&file_blocker);
+
+    // 2) `<stem>.bin` is an existing directory -> `.bin` write fails and reports error.
+    let bin_dir = std::env::temp_dir().join(format!(
+        "viberden-failed-shader-binerr-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&bin_dir);
+    std::fs::create_dir_all(bin_dir.join(format!("vs_{expected_hash:016x}.bin"))).unwrap();
+    sink.set_failed_shader_dump_dir(Some(bin_dir.clone()));
+    let _ = sink
+        .translate_stage_shader(&bad_bytes, &cfg, "maxwell3d_vs_translate_failed")
+        .unwrap_err();
+    assert_eq!(sink.failed_shader_dump_errors(), 2);
+    assert!(
+        sink.last_failed_shader_dump_error()
+            .is_some_and(|e| e.contains("failed shader binary"))
+    );
+    let _ = std::fs::remove_dir_all(&bin_dir);
+
+    // 3) `<stem>.err.txt` is an existing directory -> `.err.txt` write fails and reports error.
+    let err_dir = std::env::temp_dir().join(format!(
+        "viberden-failed-shader-txterr-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&err_dir);
+    std::fs::create_dir_all(err_dir.join(format!("vs_{expected_hash:016x}.err.txt"))).unwrap();
+    sink.set_failed_shader_dump_dir(Some(err_dir.clone()));
+    let _ = sink
+        .translate_stage_shader(&bad_bytes, &cfg, "maxwell3d_vs_translate_failed")
+        .unwrap_err();
+    assert_eq!(sink.failed_shader_dump_errors(), 3);
+    assert!(
+        sink.last_failed_shader_dump_error()
+            .is_some_and(|e| e.contains("failed shader error report"))
+    );
+    let _ = std::fs::remove_dir_all(&err_dir);
+}

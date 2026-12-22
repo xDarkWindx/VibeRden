@@ -1299,7 +1299,7 @@ impl Maxwell3dVkSession {
         };
         let mip_levels = mip_levels.max(1);
         let array_layers = array_layers.max(1);
-        let (base_format, aspect_all) = {
+        let (mip0_image_id, base_format, aspect_all) = {
             let entry = self
                 .resident_surfaces
                 .get(mip0_key)
@@ -1313,12 +1313,12 @@ impl Maxwell3dVkSession {
             } else {
                 vk::ImageAspectFlags::COLOR
             };
-            (entry.base_format, a)
+            (entry.image_id, entry.base_format, a)
         };
         self.feedback_copy_seq = self.feedback_copy_seq.saturating_add(1);
         let fb_seq = self.feedback_copy_seq;
         let cache_key = (
-            mip0_key.clone(),
+            mip0_image_id,
             *mip0_w,
             *mip0_h,
             mip_levels,
@@ -1349,7 +1349,7 @@ impl Maxwell3dVkSession {
                             })
                     })
                     .min_by_key(|(_, v)| v.last_used)
-                    .map(|(k, _)| k.clone())
+                    .map(|(&k, _)| k)
                     && let Some(evicted) = self.mip_chain_cache.remove(&victim_key)
                 {
                     self.perf.wk_mc_evicts.fetch_add(1, Ordering::Relaxed);
@@ -1402,7 +1402,7 @@ impl Maxwell3dVkSession {
                 }
             };
             self.mip_chain_cache.insert(
-                cache_key.clone(),
+                cache_key,
                 CachedMipChainImage {
                     fb,
                     mip_sources: vec![(0, u64::MAX); slices.len()],
@@ -1411,14 +1411,28 @@ impl Maxwell3dVkSession {
                 },
             );
         }
-        let mut src_gens: Vec<(u64, u64)> = Vec::with_capacity(slices.len());
-        for (slice_key, _, _, _, _) in slices {
-            let entry = self
-                .resident_surfaces
-                .get(slice_key)
-                .ok_or_else(finished_err)?;
-            src_gens.push((entry.image_id, entry.producer_gen));
-        }
+        let mut src_gens_stack = [(0u64, 0u64); 16];
+        let mut src_gens_heap: Vec<(u64, u64)> = Vec::new();
+        let src_gens: &[(u64, u64)] = if slices.len() <= src_gens_stack.len() {
+            for (slot, (slice_key, _, _, _, _)) in src_gens_stack.iter_mut().zip(slices.iter()) {
+                let entry = self
+                    .resident_surfaces
+                    .get(slice_key)
+                    .ok_or_else(finished_err)?;
+                *slot = (entry.image_id, entry.producer_gen);
+            }
+            src_gens_stack.get(..slices.len()).unwrap_or(&src_gens_stack)
+        } else {
+            src_gens_heap.reserve(slices.len());
+            for (slice_key, _, _, _, _) in slices {
+                let entry = self
+                    .resident_surfaces
+                    .get(slice_key)
+                    .ok_or_else(finished_err)?;
+                src_gens_heap.push((entry.image_id, entry.producer_gen));
+            }
+            &src_gens_heap
+        };
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
         let cached = self

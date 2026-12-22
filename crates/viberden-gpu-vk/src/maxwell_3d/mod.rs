@@ -304,7 +304,7 @@ struct LocalPipelineCacheEntry {
     pipe: Arc<Maxwell3dVkPipeline>,
 }
 
-type MipChainCacheKey = (ResidentSurfaceKey, u32, u32, u32, u32, bool, vk::Format);
+type MipChainCacheKey = (u64, u32, u32, u32, u32, bool, vk::Format);
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -378,6 +378,8 @@ pub struct Maxwell3dVkSession {
     bound_vbs: [Option<(vk::Buffer, u64, u64)>; 16],
     bound_ib: Option<(vk::Buffer, u64, vk::IndexType)>,
     pending_transient: DrawTransient,
+    draw_transient_scratch: DrawTransient,
+    batch_retained_pipelines: FxHashSet<vk::Pipeline>,
     pending_ops: u32,
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
     free_batch_slots: Vec<FreeBatchSlot>,
@@ -591,6 +593,8 @@ impl Maxwell3dVkSession {
             bound_vbs: [None; 16],
             bound_ib: None,
             pending_transient: DrawTransient::empty(),
+            draw_transient_scratch: DrawTransient::empty(),
+            batch_retained_pipelines: FxHashSet::default(),
             pending_ops: 0,
             in_flight_batches: std::collections::VecDeque::new(),
             free_batch_slots: Vec::new(),
@@ -851,6 +855,8 @@ impl Maxwell3dVkSession {
         let leftover_transient =
             std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
         leftover_transient.destroy(ctx);
+        self.batch_retained_pipelines.clear();
+        self.draw_transient_scratch.destroy_contents(ctx);
         let Ok((_, dev)) = dev_handles(ctx) else {
             return WaitOutcome::Completed;
         };

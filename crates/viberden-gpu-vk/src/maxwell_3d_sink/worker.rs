@@ -1672,8 +1672,10 @@ impl WorkerState {
                 .resident_ssbos
                 .note_resident_ubos(req.resident_ubos.iter().copied());
         }
-        let ssbo_refs: Vec<(ShaderStage, u32, &[u8])> = if req.ssbos.is_empty() {
-            Vec::new()
+        let mut ssbo_stack: [(ShaderStage, u32, &[u8]); 16] = [(ShaderStage::Vertex, 0, &[]); 16];
+        let mut ssbo_heap: Vec<(ShaderStage, u32, &[u8])> = Vec::new();
+        let ssbo_refs: &[(ShaderStage, u32, &[u8])] = if req.ssbos.is_empty() {
+            &[]
         } else {
             session
                 .resident_ssbos
@@ -1695,13 +1697,25 @@ impl WorkerState {
                         WorkerSsboSlice::Inline(_) => None,
                     }
                 }));
-            req.ssbos
-                .iter()
-                .filter_map(|(stage, binding, slice)| match slice {
-                    WorkerSsboSlice::Inline(bytes) => Some((*stage, *binding, &bytes[..])),
-                    WorkerSsboSlice::Resident { .. } => None,
-                })
-                .collect()
+            let mut n = 0usize;
+            for (stage, binding, slice) in &req.ssbos {
+                if let WorkerSsboSlice::Inline(bytes) = slice {
+                    if let Some(slot) = ssbo_stack.get_mut(n) {
+                        *slot = (*stage, *binding, &bytes[..]);
+                    } else {
+                        if ssbo_heap.is_empty() {
+                            ssbo_heap.extend_from_slice(&ssbo_stack);
+                        }
+                        ssbo_heap.push((*stage, *binding, &bytes[..]));
+                    }
+                    n = n.saturating_add(1);
+                }
+            }
+            if ssbo_heap.is_empty() {
+                ssbo_stack.get(..n).unwrap_or(&ssbo_stack)
+            } else {
+                &ssbo_heap
+            }
         };
         let shared_ssbo_refs = if req.shared_ssbo_groups.is_empty() {
             Vec::new()
@@ -1767,7 +1781,7 @@ impl WorkerState {
                     fs_digest: fs_digest_val,
                     tessellation: tess,
                     extra_blend_states: extra_blends,
-                    ssbos: &ssbo_refs,
+                    ssbos: ssbo_refs,
                     ssbo_updates: &req.ssbo_updates,
                     shared_ssbos: &shared_ssbo_refs,
                     storage_images: &si_refs,

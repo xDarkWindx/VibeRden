@@ -1888,7 +1888,7 @@ impl Maxwell3dVkSession {
             if desc_pool != vk::DescriptorPool::null() {
                 self.pending_transient.extra_desc_pools.push(desc_pool);
             }
-            self.pending_transient.merge_from(transient);
+            self.pending_transient.merge_from(&mut transient);
             self.pending_ops = self.pending_ops.saturating_add(1);
             for &(cid, pws) in &req.eager_readback_ids {
                 if let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid) {

@@ -48,13 +48,32 @@ pub(crate) fn diff_against_shadow(shadow: &[u8], live: &[u8]) -> Vec<(usize, Vec
         ) && sh_pg != lv_pg
         {
             // One span covers everything between the first and last change of a page, so strided GPU
-            // writes give one writeback per page instead of hundreds.
-            let mut first = 0usize;
+            // writes give one writeback per page instead of hundreds. Scan in 8-byte words first to
+            // tighten unchanged prefix/suffix bytes quickly.
             let pg_len = sh_pg.len();
+            let mut first = 0usize;
+            for (sh_w, lv_w) in sh_pg
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(lv_pg.as_chunks::<8>().0.iter())
+            {
+                if sh_w != lv_w {
+                    break;
+                }
+                first = first.saturating_add(8);
+            }
             while first < pg_len && sh_pg.get(first) == lv_pg.get(first) {
                 first = first.saturating_add(1);
             }
             let mut last = pg_len;
+            while last.saturating_sub(first) >= 8 {
+                let prev = last.saturating_sub(8);
+                if sh_pg.get(prev..last) != lv_pg.get(prev..last) {
+                    break;
+                }
+                last = prev;
+            }
             while last > first
                 && sh_pg.get(last.saturating_sub(1)) == lv_pg.get(last.saturating_sub(1))
             {
@@ -280,6 +299,20 @@ impl ResidentSsboBuffers {
         transient: &mut DrawTransient,
     ) -> Res<Vec<SsboPatchCopy>> {
         let mut copies = Vec::new();
+        self.apply_updates_into(ctx, ring, host_flags, updates, transient, &mut copies)?;
+        Ok(copies)
+    }
+
+    pub(super) fn apply_updates_into(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        ring: &mut VkUploadStreamRing,
+        host_flags: Mpf,
+        updates: &[ResidentSsboUpdate],
+        transient: &mut DrawTransient,
+        copies: &mut Vec<SsboPatchCopy>,
+    ) -> Res<()> {
+        copies.clear();
         let seq = self.seq;
         let ssbo_usage = BufUse::STORAGE_BUFFER
             .bitor(BufUse::UNIFORM_BUFFER)
@@ -397,7 +430,7 @@ impl ResidentSsboBuffers {
                 }
             }
         }
-        Ok(copies)
+        Ok(())
     }
 
     pub(super) fn resident_for_binding(
@@ -814,13 +847,13 @@ impl Maxwell3dVkSession {
                     }
                 }
                 if spans_ok && try_land(cid, eager.puller_write_seq, &shifted) {
-                    for &(start, end, stg_off) in &eager.spans {
-                        if let Ok(stg_start) = usize::try_from(stg_off)
-                            && let Some(stg_end) = stg_start.checked_add(end.saturating_sub(start))
-                            && let (Some(live), Some(shadow_slice)) =
-                                (live_all.get(stg_start..stg_end), shadow.get_mut(start..end))
+                    // Only copy the sparse changed spans into `shadow`: every untouched byte in
+                    // `eager.spans` already matches `live`, avoiding 20+ MiB full-buffer memcpys.
+                    for (abs_off, bytes) in &shifted {
+                        if let Some(dst) =
+                            shadow.get_mut(*abs_off..abs_off.saturating_add(bytes.len()))
                         {
-                            shadow_slice.copy_from_slice(live);
+                            dst.copy_from_slice(bytes);
                         }
                     }
                     buf.clear_dirty();
@@ -1134,5 +1167,42 @@ impl Maxwell3dVkSession {
         }
         self.resident_ssbos
             .diff_dirty_from_staging(&jobs, total_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{diff_against_shadow, diff_and_update_shadow};
+
+    #[test]
+    fn diff_against_shadow_word_scan_matches_unaligned_and_multi_page_changes() {
+        let mut shadow = vec![0xA5_u8; 4096 * 3 + 13];
+        let mut live = shadow.clone();
+        // Unaligned change inside page 0 (bytes 17..=25).
+        for (i, b) in live[17..=25].iter_mut().enumerate() {
+            *b = u8::try_from(i).unwrap().wrapping_add(1);
+        }
+        // Contiguous change crossing page 1 -> page 2 boundary (4096 + 4090 .. 8192 + 11).
+        for (i, b) in live[8186..8203].iter_mut().enumerate() {
+            *b = u8::try_from(i).unwrap().wrapping_add(0x40);
+        }
+        // Tail byte change past last 8-byte word boundary.
+        let last = live.len() - 1;
+        live[last] = 0x5A;
+
+        let spans = diff_against_shadow(&shadow, &live);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].0, 17);
+        assert_eq!(spans[0].1, &live[17..=25]);
+        assert_eq!(spans[1].0, 8186);
+        assert_eq!(spans[1].1, &live[8186..8203]);
+        assert_eq!(spans[2].0, last);
+        assert_eq!(spans[2].1, &[0x5A]);
+
+        // Sparse update of `shadow` using only `spans` must match `live` byte-for-byte.
+        let updated = diff_and_update_shadow(&mut shadow, &live);
+        assert_eq!(updated, spans);
+        assert_eq!(shadow, live);
+        assert_eq!(diff_against_shadow(&shadow, &live), Vec::new());
     }
 }

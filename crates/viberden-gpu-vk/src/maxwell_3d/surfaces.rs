@@ -915,7 +915,7 @@ impl Maxwell3dVkSession {
         }
 
         let can_defer = self.can_defer_current_op(force_flush, false, vk::DescriptorPool::null());
-        self.pending_transient.merge_from(transient);
+        self.pending_transient.merge_from(&mut transient);
         self.pending_ops = self.pending_ops.saturating_add(1);
         if !can_defer {
             if force_flush {

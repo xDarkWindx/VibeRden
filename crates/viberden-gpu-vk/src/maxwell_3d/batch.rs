@@ -42,6 +42,7 @@ pub(super) struct FreeBatchSlot {
     cb: vk::CommandBuffer,
     pub(super) desc_pool: vk::DescriptorPool,
     pub(super) upload_ring: Option<VkUploadStreamRing>,
+    pub(super) transient: DrawTransient,
 }
 const MIN_BATCH_RING_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -109,6 +110,7 @@ impl Maxwell3dVkSession {
         unsafe { dev.begin_command_buffer(cb, &begin_info) }
             .map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
         self.pending_cb = Some(cb);
+        self.batch_retained_pipelines.clear();
         self.active_render_pass = None;
         self.active_pass_fast = None;
         self.bound_graphics_pipeline = vk::Pipeline::null();
@@ -318,7 +320,7 @@ impl Maxwell3dVkSession {
                     &mut self.compute_state,
                     &mut batch.transient,
                 );
-                batch.transient.destroy(ctx);
+                batch.transient.destroy_contents(ctx);
                 if let Some(ring) = batch.upload_ring.as_mut() {
                     ring.reset_idle();
                 }
@@ -336,6 +338,7 @@ impl Maxwell3dVkSession {
                     cb: batch.cb,
                     desc_pool: batch.desc_pool,
                     upload_ring: batch.upload_ring,
+                    transient: batch.transient,
                 });
             }
         }
@@ -421,7 +424,7 @@ impl Maxwell3dVkSession {
                 &mut self.compute_state,
                 &mut batch.transient,
             );
-            batch.transient.destroy(ctx);
+            batch.transient.destroy_contents(ctx);
             if let Some(ring) = batch.upload_ring.as_mut() {
                 ring.reset_idle();
             }
@@ -439,6 +442,7 @@ impl Maxwell3dVkSession {
                 cb: batch.cb,
                 desc_pool: batch.desc_pool,
                 upload_ring: batch.upload_ring,
+                transient: batch.transient,
             });
         }
         if let Some(heap) = self.bindless_heap.as_mut() {
@@ -708,11 +712,10 @@ impl Maxwell3dVkSession {
                 }
                 self.rollback_pending_coherence();
                 self.active_batch_cb = Some(cb);
-                let transient =
-                    std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
                 if let Some(ctx) = self.context.as_ref() {
-                    transient.destroy(ctx);
+                    self.pending_transient.destroy_contents(ctx);
                 }
+                self.batch_retained_pipelines.clear();
                 self.reset_transient_draw_pools();
                 self.pending_ops = 0;
                 return Err(err);
@@ -725,6 +728,7 @@ impl Maxwell3dVkSession {
         self.desc_set_cache.clear();
         self.last_desc_set = None;
         let old_transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
+        self.batch_retained_pipelines.clear();
         self.pending_ops = 0;
         self.in_flight_batches.push_back(InFlightBatch {
             cb,
@@ -740,6 +744,7 @@ impl Maxwell3dVkSession {
             self.active_batch_cb = Some(slot.cb);
             self.reusable_desc_pool = slot.desc_pool;
             self.upload_ring = slot.upload_ring;
+            self.pending_transient = slot.transient;
         } else {
             let new_cb = self.alloc_primary_command_buffer()?;
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;

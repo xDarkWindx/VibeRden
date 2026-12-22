@@ -90,6 +90,9 @@ pub(super) struct ResidentDrawScratch {
     rsi_upload_bufs: Vec<(ImageHandle, vk::Buffer, u32, u32, u32, u32)>,
     resident_storage_views: Vec<(ShaderStage, u32, vk::ImageView)>,
     vbs: Vec<(u32, vk::Buffer, u64, u64)>,
+    ssbo_patch_copies: Vec<SsboPatchCopy>,
+    tex_uploads: Vec<FusedTexUpload>,
+    ubo_gpu_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64)>,
 }
 
 impl ResidentDrawScratch {
@@ -105,6 +108,9 @@ impl ResidentDrawScratch {
         self.rsi_upload_bufs.clear();
         self.resident_storage_views.clear();
         self.vbs.clear();
+        self.ssbo_patch_copies.clear();
+        self.tex_uploads.clear();
+        self.ubo_gpu_copies.clear();
     }
 }
 
@@ -117,13 +123,22 @@ pub(super) struct ActivePassFastKey {
 }
 
 impl Maxwell3dVkSession {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates transient/scratch reuse, SSBO/tex updates, and error rollback around resident draw"
+    )]
     pub(crate) fn execute_resident_draw(
         &mut self,
         req: &ResidentDrawRequest<'_>,
         force_flush: bool,
     ) -> Res<ResidentDrawOutput> {
         let t_draw = self.perf.start_timer();
-        let mut transient = DrawTransient::empty();
+        let mut transient =
+            std::mem::replace(&mut self.draw_transient_scratch, DrawTransient::empty());
+        let mut scratch = std::mem::take(&mut self.resident_draw_scratch);
+        scratch.clear();
+        let mut ssbo_patch_copies = std::mem::take(&mut scratch.ssbo_patch_copies);
+        let mut tex_uploads = std::mem::take(&mut scratch.tex_uploads);
         // Always apply main-thread cache evictions and resident SSBO/geom updates before any
         // fallible draw validation/pipeline step so Puller-side `TextureDecodeCache`,
         // `SsboContentCache`, and `GeomBufferCache` stay synchronized with the worker even if
@@ -134,36 +149,37 @@ impl Maxwell3dVkSession {
                 &mut transient.retired_textures,
             );
         }
-        let mut ssbo_patch_copies = if req.ssbo_updates.is_empty() {
-            Vec::new()
-        } else {
+        if !req.ssbo_updates.is_empty() {
             let t_ss_upd = self.perf.start_timer();
             let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
-            let copies = match self.resident_ssbos.apply_updates(
-                ctx,
-                ring,
-                host_flags,
-                req.ssbo_updates,
-                &mut transient,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = self.flush_pending_batch();
-                    if let Some(ctx) = self.context.as_ref() {
-                        transient.destroy(ctx);
-                    }
-                    return Err(e);
+            let apply_res = (|| -> Res<()> {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+                self.resident_ssbos.apply_updates_into(
+                    ctx,
+                    ring,
+                    host_flags,
+                    req.ssbo_updates,
+                    &mut transient,
+                    &mut ssbo_patch_copies,
+                )
+            })();
+            if let Err(e) = apply_res {
+                let _ = self.flush_pending_batch();
+                if let Some(ctx) = self.context.as_ref() {
+                    transient.destroy_contents(ctx);
                 }
-            };
+                self.batch_retained_pipelines.clear();
+                ssbo_patch_copies.clear();
+                scratch.ssbo_patch_copies = ssbo_patch_copies;
+                scratch.tex_uploads = tex_uploads;
+                self.resident_draw_scratch = scratch;
+                self.draw_transient_scratch = transient;
+                return Err(e);
+            }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ssbo_ns, t_ss_upd);
-            copies
-        };
+        }
         let mut ssbo_patches_recorded = false;
-        let mut scratch = std::mem::take(&mut self.resident_draw_scratch);
-        scratch.clear();
-        let mut tex_uploads = Vec::new();
         let mut tex_uploads_recorded = false;
         let res = (|| -> Res<ResidentDrawOutput> {
             let (vk_vp, vk_sc) = resolve_draw_viewport_and_scissor(
@@ -251,8 +267,9 @@ impl Maxwell3dVkSession {
             self.desc_set_cache.clear();
             self.last_desc_set = None;
             if let Some(ctx) = self.context.as_ref() {
-                transient.destroy(ctx);
+                transient.destroy_contents(ctx);
             }
+            self.batch_retained_pipelines.clear();
             let t_ret = self.perf.start_timer();
             let live: HashSet<vk::Image> = self
                 .resident_textures
@@ -269,8 +286,13 @@ impl Maxwell3dVkSession {
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_retain_ns, t_ret);
         }
+        ssbo_patch_copies.clear();
+        tex_uploads.clear();
+        scratch.ssbo_patch_copies = ssbo_patch_copies;
+        scratch.tex_uploads = tex_uploads;
         scratch.clear();
         self.resident_draw_scratch = scratch;
+        self.draw_transient_scratch = transient;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_draw_ns, t_draw);
         res
     }
@@ -302,12 +324,13 @@ impl Maxwell3dVkSession {
     ) -> Res<ResidentDrawOutput> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let t_tex = self.perf.start_timer();
-        *tex_uploads_out = self.prepare_fused_texture_uploads(
+        self.prepare_fused_texture_uploads_into(
             req.normal_textures,
             req.heap.as_ref(),
             transient,
             Some(&mut scratch.transient_bound_keys),
             true,
+            tex_uploads_out,
         )?;
         let tex_uploads = &*tex_uploads_out;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_tex_ns, t_tex);
@@ -968,7 +991,8 @@ impl Maxwell3dVkSession {
         }
 
         let t_desc = self.perf.start_timer();
-        let (desc_set, ubo_gpu_copies) = if let Some(ref p) = pipe {
+        scratch.ubo_gpu_copies.clear();
+        let desc_set = if let Some(ref p) = pipe {
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
             let ubo_offset_align = self.device_limits.effective_ubo_offset_align();
             let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
@@ -1038,7 +1062,6 @@ impl Maxwell3dVkSession {
             if has_res_ubos {
                 self.gfx_read_ssbo_as_geom = true;
             }
-            let mut ubo_gpu_copies_local: Vec<(vk::Buffer, u64, vk::Buffer, u64)> = Vec::new();
             let ps = prepare_descriptors(
                 ctx,
                 dev,
@@ -1061,7 +1084,7 @@ impl Maxwell3dVkSession {
                 Some(&mut self.desc_set_cache),
                 Some(&mut self.last_desc_set),
                 Some(&self.perf),
-                Some(&mut ubo_gpu_copies_local),
+                Some(&mut scratch.ubo_gpu_copies),
             )?;
             self.resident_ssbos.clear_resident_ubos();
             if !req.xfb_buffers.is_empty() {
@@ -1070,11 +1093,12 @@ impl Maxwell3dVkSession {
                 }
                 transient.xfb = allocate_transient_xfb(ctx, req.xfb_buffers)?;
             }
-            (ps, ubo_gpu_copies_local)
+            ps
         } else {
             self.resident_ssbos.clear_resident_ubos();
-            (None, Vec::new())
+            None
         };
+        let ubo_gpu_copies = &scratch.ubo_gpu_copies;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_desc_ns, t_desc);
 
         let t_rec = self.perf.start_timer();
@@ -1125,7 +1149,7 @@ impl Maxwell3dVkSession {
                 *ssbo_patches_recorded = true;
             }
             if !ubo_gpu_copies.is_empty() {
-                for &(src_buf, src_off, dst_buf, size) in &ubo_gpu_copies {
+                for &(src_buf, src_off, dst_buf, size) in ubo_gpu_copies {
                     let region = [vk::BufferCopy {
                         src_offset: src_off,
                         dst_offset: 0,
@@ -1907,7 +1931,9 @@ impl Maxwell3dVkSession {
                         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline);
                     }
                     self.bound_graphics_pipeline = p.pipeline;
-                    transient.retained_pipelines.push(Arc::clone(p));
+                    if self.batch_retained_pipelines.insert(p.pipeline) {
+                        transient.retained_pipelines.push(Arc::clone(p));
+                    }
                 }
                 let vp_bits = [
                     eff_vp.x.to_bits(),
@@ -2093,13 +2119,12 @@ impl Maxwell3dVkSession {
             || transient.xfb.is_some();
         let can_defer =
             self.can_defer_current_op(force_flush, has_writable_resources, transient.desc_pool);
-        let taken = std::mem::replace(transient, DrawTransient::empty());
         let (ssbo_readbacks, storage_image_readbacks, xfb_readbacks) = if can_defer {
-            self.pending_transient.merge_from(taken);
+            self.pending_transient.merge_from(transient);
             self.pending_ops = self.pending_ops.saturating_add(1);
             (Vec::new(), Vec::new(), Vec::new())
         } else if !has_writable_resources && !force_flush {
-            self.pending_transient.merge_from(taken);
+            self.pending_transient.merge_from(transient);
             self.pending_ops = self.pending_ops.saturating_add(1);
             self.submit_pending_batch_async()?;
             (Vec::new(), Vec::new(), Vec::new())
@@ -2120,30 +2145,29 @@ impl Maxwell3dVkSession {
                 if zero_draw {
                     Ok((Vec::new(), Vec::new(), Vec::new()))
                 } else {
-                    let ssbos = self.readback_writable_ssbos(&taken.ssbos)?;
-                    let imgs = self.readback_writable_storage_images(&taken.storage_images)?;
-                    let xfb = self.readback_transient_xfb(taken.xfb.as_ref())?;
+                    let ssbos = self.readback_writable_ssbos(&transient.ssbos)?;
+                    let imgs = self.readback_writable_storage_images(&transient.storage_images)?;
+                    let xfb = self.readback_transient_xfb(transient.xfb.as_ref())?;
                     Ok((ssbos, imgs, xfb))
                 }
             });
-            let mut prev = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
-            let mut taken = taken;
             reclaim_transient_pools(
                 &mut self.feedback_image_pool,
                 &mut self.depth_to_r32_pool,
                 &mut self.compute_state,
-                &mut prev,
+                &mut self.pending_transient,
             );
             reclaim_transient_pools(
                 &mut self.feedback_image_pool,
                 &mut self.depth_to_r32_pool,
                 &mut self.compute_state,
-                &mut taken,
+                transient,
             );
             if let Some(ctx) = self.context.as_ref() {
-                prev.destroy(ctx);
-                taken.destroy(ctx);
+                self.pending_transient.destroy_contents(ctx);
+                transient.destroy_contents(ctx);
             }
+            self.batch_retained_pipelines.clear();
             self.reset_transient_draw_pools();
             self.pending_ops = 0;
             readbacks?

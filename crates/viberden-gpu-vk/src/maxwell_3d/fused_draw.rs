@@ -109,7 +109,7 @@ impl DrawTransient {
         }
     }
 
-    pub(super) fn merge_from(&mut self, mut other: Self) {
+    pub(super) fn merge_from(&mut self, other: &mut Self) {
         self.vbs.append(&mut other.vbs);
         self.owned_buffers.append(&mut other.owned_buffers);
         self.pooled_depth_to_r32_bufs
@@ -138,42 +138,47 @@ impl DrawTransient {
         if other.xfb.is_some() {
             self.xfb = other.xfb.take();
         }
+        other.ib = None;
     }
 
-    pub(super) fn destroy(self, ctx: &VkHeadlessContext) {
+    pub(super) fn destroy_contents(&mut self, ctx: &VkHeadlessContext) {
+        self.vbs.clear();
+        self.ib = None;
+        self.retained_pipelines.clear();
         if let Ok((_, dev)) = dev_handles(ctx) {
             if self.desc_pool != vk::DescriptorPool::null() {
                 // SAFETY: Caller ensures GPU work referencing descriptor sets in `self.desc_pool` has completed.
                 unsafe { dev.destroy_descriptor_pool(self.desc_pool, None) };
+                self.desc_pool = vk::DescriptorPool::null();
             }
-            for pool in self.extra_desc_pools {
+            for pool in self.extra_desc_pools.drain(..) {
                 if pool != vk::DescriptorPool::null() {
                     // SAFETY: Caller ensures GPU work referencing descriptor sets in `pool` has completed.
                     unsafe { dev.destroy_descriptor_pool(pool, None) };
                 }
             }
-            for sampler in self.retired_samplers {
+            for sampler in self.retired_samplers.drain(..) {
                 if sampler != vk::Sampler::null() {
                     // SAFETY: Caller ensures GPU work referencing `sampler` has completed.
                     unsafe { dev.destroy_sampler(sampler, None) };
                 }
             }
-            for tex in self.retired_textures {
+            for tex in self.retired_textures.drain(..) {
                 tex.destroy(ctx);
             }
-            for (_, tex) in self.pending_textures {
+            for (_, tex) in self.pending_textures.drain(..) {
                 tex.destroy(ctx);
             }
-            for tex in self.transient_textures {
+            for tex in self.transient_textures.drain(..) {
                 tex.destroy(ctx);
             }
-            for fb in self.pooled_feedback_images {
+            for fb in self.pooled_feedback_images.drain(..) {
                 fb.destroy(dev);
             }
-            for surf in self.retired_surfaces {
+            for surf in self.retired_surfaces.drain(..) {
                 surf.destroy(dev);
             }
-            for (img, mem, view) in self.feedback_images {
+            for (img, mem, view) in self.feedback_images.drain(..) {
                 if view != vk::ImageView::null() {
                     // SAFETY: GPU work referencing `view` has completed.
                     unsafe { dev.destroy_image_view(view, None) };
@@ -187,37 +192,51 @@ impl DrawTransient {
                     unsafe { dev.free_memory(mem, None) };
                 }
             }
+        } else {
+            self.desc_pool = vk::DescriptorPool::null();
+            self.extra_desc_pools.clear();
+            self.retired_samplers.clear();
+            self.retired_textures.clear();
+            self.pending_textures.clear();
+            self.transient_textures.clear();
+            self.pooled_feedback_images.clear();
+            self.retired_surfaces.clear();
+            self.feedback_images.clear();
         }
-        for staging in self.tex_stagings {
+        for staging in self.tex_stagings.drain(..) {
             staging.destroy(ctx);
         }
-        for si in self.storage_images {
+        for si in self.storage_images.drain(..) {
             si.destroy(ctx);
         }
-        for (_, _, _, ssbo) in self.ssbos {
+        for (_, _, _, ssbo) in self.ssbos.drain(..) {
             ssbo.destroy(ctx);
         }
-        for img in self.compute_transient_images {
+        for img in self.compute_transient_images.drain(..) {
             img.destroy(ctx);
         }
-        for tb in self.compute_texel_buffers {
+        for tb in self.compute_texel_buffers.drain(..) {
             tb.destroy(ctx);
         }
-        for buf in self.compute_ssbo_bufs {
+        for buf in self.compute_ssbo_bufs.drain(..) {
             buf.destroy(ctx);
         }
-        for buf in self.compute_ubo_bufs {
+        for buf in self.compute_ubo_bufs.drain(..) {
             buf.destroy(ctx);
         }
-        for buf in self.pooled_depth_to_r32_bufs {
+        for buf in self.pooled_depth_to_r32_bufs.drain(..) {
             buf.destroy(ctx);
         }
-        if let Some(xfb) = self.xfb {
+        if let Some(xfb) = self.xfb.take() {
             xfb.destroy(ctx);
         }
-        for buf in self.owned_buffers {
+        for buf in self.owned_buffers.drain(..) {
             buf.destroy(ctx);
         }
+    }
+
+    pub(super) fn destroy(mut self, ctx: &VkHeadlessContext) {
+        self.destroy_contents(ctx);
     }
 }
 
@@ -1675,24 +1694,45 @@ impl Maxwell3dVkSession {
         })
     }
 
+    pub(super) fn prepare_fused_texture_uploads(
+        &mut self,
+        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
+        heap: Option<&HeapDrawInput<'_>>,
+        transient: &mut DrawTransient,
+        transient_bound_keys: Option<&mut Vec<(u8, u32)>>,
+        allow_chunked_flush: bool,
+    ) -> Res<Vec<FusedTexUpload>> {
+        let mut uploads = Vec::new();
+        self.prepare_fused_texture_uploads_into(
+            textures,
+            heap,
+            transient,
+            transient_bound_keys,
+            allow_chunked_flush,
+            &mut uploads,
+        )?;
+        Ok(uploads)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "plans all uploads of a draw before recording any of them"
     )]
-    pub(super) fn prepare_fused_texture_uploads(
+    pub(super) fn prepare_fused_texture_uploads_into(
         &mut self,
         textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
         heap: Option<&HeapDrawInput<'_>>,
         transient: &mut DrawTransient,
         mut transient_bound_keys: Option<&mut Vec<(u8, u32)>>,
         allow_chunked_flush: bool,
-    ) -> Res<Vec<FusedTexUpload>> {
+        uploads: &mut Vec<FusedTexUpload>,
+    ) -> Res<()> {
         const TEX_CHUNK_MAX_COUNT: usize = 128;
         const TEX_CHUNK_MAX_BYTES: u64 = 48 * 1024 * 1024;
         const TEX_RING_ALIGN: u64 = 256;
 
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-        let mut uploads: Vec<FusedTexUpload> = Vec::new();
+        uploads.clear();
         let mut chunk_bytes: u64 = 0;
         if let Some(heap) = heap
             && !heap.resident_only
@@ -1857,7 +1897,7 @@ impl Maxwell3dVkSession {
                         ctx,
                         &dev,
                         cb,
-                        &uploads,
+                        uploads,
                         transient,
                     )?;
                 }
@@ -1961,7 +2001,7 @@ impl Maxwell3dVkSession {
                 astc_gpu_block_dims: upload.astc_gpu_block_dims,
             });
         }
-        Ok(uploads)
+        Ok(())
     }
 
     pub(super) fn prepare_fused_readback_plan(

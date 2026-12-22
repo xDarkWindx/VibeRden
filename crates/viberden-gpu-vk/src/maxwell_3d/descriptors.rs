@@ -790,7 +790,7 @@ pub(crate) fn validate_shared_ssbo_group_bounds(
     clippy::too_many_arguments,
     reason = "each argument is a separate pool or cache of the session"
 )]
-fn prepare_ssbo_descriptors(
+fn prepare_ssbo_descriptors_into(
     ctx: &VkHeadlessContext,
     specs: &[SsboBindingSpec],
     ssbos: &[(ShaderStage, u32, &[u8])],
@@ -800,7 +800,9 @@ fn prepare_ssbo_descriptors(
     ring: &mut VkUploadStreamRing,
     transient: &mut DrawTransient,
     resident_ssbos: &mut ResidentSsboBuffers,
-) -> Res<Vec<(u32, vk::DescriptorBufferInfo)>> {
+    stack: &mut [(u32, vk::DescriptorBufferInfo); 16],
+    heap: &mut Vec<(u32, vk::DescriptorBufferInfo)>,
+) -> Res<usize> {
     let mut shared_member_map: BTreeMap<(u8, u32), vk::DescriptorBufferInfo> = BTreeMap::new();
     for group in shared_ssbos {
         let group_len = u64::try_from(group.bytes.len())
@@ -845,10 +847,24 @@ fn prepare_ssbo_descriptors(
         }
     }
 
-    let mut ssbo_infos = Vec::with_capacity(specs.len());
+    let use_heap = specs.len() > stack.len();
+    if use_heap {
+        heap.reserve(specs.len());
+    }
+    let mut count = 0usize;
+    macro_rules! push_ssbo {
+        ($item:expr) => {
+            if use_heap {
+                heap.push($item);
+            } else if let Some(slot) = stack.get_mut(count) {
+                *slot = $item;
+            }
+            count = count.saturating_add(1);
+        };
+    }
     for spec in specs {
         if let Some(&info) = shared_member_map.get(&(spec.stage.as_u8(), spec.descriptor_binding)) {
-            ssbo_infos.push((spec.descriptor_binding, info));
+            push_ssbo!((spec.descriptor_binding, info));
             continue;
         }
         if !spec.writable
@@ -863,7 +879,7 @@ fn prepare_ssbo_descriptors(
                 .buffer(buffer)
                 .offset(offset_u64)
                 .range(len_u64);
-            ssbo_infos.push((spec.descriptor_binding, info));
+            push_ssbo!((spec.descriptor_binding, info));
             continue;
         }
         let (data, len_u64) =
@@ -874,7 +890,7 @@ fn prepare_ssbo_descriptors(
                     .buffer(buffer)
                     .offset(0)
                     .range(len_u64);
-                ssbo_infos.push((spec.descriptor_binding, info));
+                push_ssbo!((spec.descriptor_binding, info));
                 continue;
             }
             let (buf, offset) = alloc_transient_buffer(
@@ -890,7 +906,7 @@ fn prepare_ssbo_descriptors(
                 .buffer(buf)
                 .offset(offset)
                 .range(len_u64);
-            ssbo_infos.push((spec.descriptor_binding, info));
+            push_ssbo!((spec.descriptor_binding, info));
             continue;
         }
         let sb = VkBufferEntry::create_readback(ctx, len_u64, BufUse::STORAGE_BUFFER)?;
@@ -905,12 +921,12 @@ fn prepare_ssbo_descriptors(
         transient
             .ssbos
             .push((spec.descriptor_binding, spec.writable, data.len(), sb));
-        ssbo_infos.push((spec.descriptor_binding, info));
+        push_ssbo!((spec.descriptor_binding, info));
     }
     // The addresses name this draw's request only; a later allocation may reuse them.
     resident_ssbos.draw_contents.clear();
     resident_ssbos.draw_resident_bindings.clear();
-    Ok(ssbo_infos)
+    Ok(count)
 }
 
 const UPLOAD_RING_BYTES: u64 = 128 * 1024 * 1024;
@@ -1324,32 +1340,41 @@ pub(super) fn prepare_descriptors(
         Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t);
     }
 
-    let ssbo_infos = if pipe.ssbo_bindings.is_empty() && shared_ssbos.is_empty() {
-        if !resident_ssbos.draw_contents.is_empty() {
-            resident_ssbos.draw_contents.clear();
-        }
-        if !resident_ssbos.draw_resident_bindings.is_empty() {
-            resident_ssbos.draw_resident_bindings.clear();
-        }
-        Vec::new()
-    } else {
-        let t_ssbo = timing_on.then(Instant::now);
-        let infos = prepare_ssbo_descriptors(
-            ctx,
-            &pipe.ssbo_bindings,
-            ssbos,
-            shared_ssbos,
-            min_ssbo_offset_align,
-            host_flags,
-            ring,
-            transient,
-            resident_ssbos,
-        )?;
-        if let (Some(p), Some(t)) = (perf, t_ssbo) {
-            Vk3dPerfAtomics::add_ns(&p.wk_ssbo_ns, t);
-        }
-        infos
-    };
+    let mut ssbo_stack = [(0u32, vk::DescriptorBufferInfo::default()); 16];
+    let mut ssbo_heap: Vec<(u32, vk::DescriptorBufferInfo)> = Vec::new();
+    let ssbo_infos: &[(u32, vk::DescriptorBufferInfo)] =
+        if pipe.ssbo_bindings.is_empty() && shared_ssbos.is_empty() {
+            if !resident_ssbos.draw_contents.is_empty() {
+                resident_ssbos.draw_contents.clear();
+            }
+            if !resident_ssbos.draw_resident_bindings.is_empty() {
+                resident_ssbos.draw_resident_bindings.clear();
+            }
+            &[]
+        } else {
+            let t_ssbo = timing_on.then(Instant::now);
+            let n = prepare_ssbo_descriptors_into(
+                ctx,
+                &pipe.ssbo_bindings,
+                ssbos,
+                shared_ssbos,
+                min_ssbo_offset_align,
+                host_flags,
+                ring,
+                transient,
+                resident_ssbos,
+                &mut ssbo_stack,
+                &mut ssbo_heap,
+            )?;
+            if let (Some(p), Some(t)) = (perf, t_ssbo) {
+                Vk3dPerfAtomics::add_ns(&p.wk_ssbo_ns, t);
+            }
+            if pipe.ssbo_bindings.len() > ssbo_stack.len() {
+                &ssbo_heap
+            } else {
+                ssbo_stack.get(..n).unwrap_or(&ssbo_stack)
+            }
+        };
 
     let mut img_stack = [(0u32, vk::DescriptorImageInfo::default()); 8];
     let mut img_heap: Vec<(u32, vk::DescriptorImageInfo)>;
@@ -1423,7 +1448,7 @@ pub(super) fn prepare_descriptors(
         && last_key.matches_infos(
             pipe.pipeline_layout,
             buffer_infos,
-            &ssbo_infos,
+            ssbo_infos,
             image_infos,
             &storage_img_infos,
         )
@@ -1441,7 +1466,7 @@ pub(super) fn prepare_descriptors(
         DescSetCacheKey::from_infos(
             pipe.pipeline_layout,
             buffer_infos,
-            &ssbo_infos,
+            ssbo_infos,
             image_infos,
             &storage_img_infos,
         )
@@ -1467,7 +1492,7 @@ pub(super) fn prepare_descriptors(
         dev,
         pipe,
         buffer_infos,
-        &ssbo_infos,
+        ssbo_infos,
         image_infos,
         &texel_buf_infos,
         &storage_img_infos,

@@ -706,7 +706,7 @@ const PRODUCER_CPU_WRITE_SPEC: PolicySpec = PolicySpec {
     boundary: PolicyBoundary::Session,
     requirements: &[],
     affects_shader_cache: false,
-    supports_verify: true,
+    supports_verify: false,
 };
 
 /// Typed modes declared for `PolicyId::ReadbackEager` (`docs/architecture.md` §7.3).
@@ -761,7 +761,7 @@ const READBACK_EAGER_SPEC: PolicySpec = PolicySpec {
     boundary: PolicyBoundary::Session,
     requirements: &[],
     affects_shader_cache: false,
-    supports_verify: true,
+    supports_verify: false,
 };
 
 /// Typed modes declared for `PolicyId::FastmemFaultSite` (`docs/architecture.md` §6.3 item 4).
@@ -826,7 +826,7 @@ const FASTMEM_FAULT_SITE_SPEC: PolicySpec = PolicySpec {
     boundary: PolicyBoundary::Session,
     requirements: &[],
     affects_shader_cache: false,
-    supports_verify: true,
+    supports_verify: false,
 };
 
 /// Typed modes declared for `PolicyId::PageRewatch` (`docs/architecture.md` §7.2).
@@ -881,7 +881,7 @@ const PAGE_REWATCH_SPEC: PolicySpec = PolicySpec {
     boundary: PolicyBoundary::Session,
     requirements: &[],
     affects_shader_cache: false,
-    supports_verify: true,
+    supports_verify: false,
 };
 
 /// Typed modes declared for `PolicyId::CpuAccuracy` (`docs/architecture.md` §6.2–6.3).

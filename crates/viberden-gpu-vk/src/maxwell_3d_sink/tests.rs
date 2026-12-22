@@ -41,6 +41,11 @@ use super::texture_cache::{
     DrawScratchBuffers, TEXTURE_VOLATILE_COOLDOWN_HITS, TEXTURE_VOLATILE_PROMOTION_THRESHOLD,
     is_cacheable_texture_footprint,
 };
+use super::textures::{
+    ResidentTexLookupCtx, compute_unnormalized_tex_masks, fetch_maxwell_textures_2d,
+    fetch_maxwell_textures_2d_inner, fetch_maxwell_textures_2d_with_cache,
+    try_resolve_resident_tex_binding,
+};
 use super::tic::{
     DecodedTexture2d, MAX_CACHEABLE_TEXTURE_BYTES, adjust_tile_size, build_sampler_from_tsc,
     ceil_div_u32, check_surface_limit, compute_block_linear_mip_layout,
@@ -50,14 +55,12 @@ use super::tic::{
 };
 use super::{
     ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, OwnedSharedSsboGroup, PhysRangeCache,
-    ResidentTexLookupCtx, SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc, VkMaxwell3dSink,
-    VkMaxwell3dSinkConfig, WorkerDrawKind, WorkerHandle, WorkerMsg, apply_zeta_clear_rect_ds,
+    SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
+    WorkerDrawKind, WorkerHandle, WorkerMsg, apply_zeta_clear_rect_ds,
     check_cross_class_storage_image_aliases,
-    check_cross_class_storage_image_aliases_with_extra_tex, compute_unnormalized_tex_masks,
-    decode_supported_zeta_format, fetch_all_draw_storage_images,
-    fetch_all_draw_storage_images_with_gob_swap, fetch_initial_zeta_for_draw,
-    fetch_maxwell_textures_2d, fetch_maxwell_textures_2d_inner,
-    fetch_maxwell_textures_2d_with_cache, fetch_stage_cbufs, fetch_stage_cbufs_with_counter,
+    check_cross_class_storage_image_aliases_with_extra_tex, decode_supported_zeta_format,
+    fetch_all_draw_storage_images, fetch_all_draw_storage_images_with_gob_swap,
+    fetch_initial_zeta_for_draw, fetch_stage_cbufs, fetch_stage_cbufs_with_counter,
     fetch_stage_graphics_storage_images, fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables,
     is_full_target_rect, map_worker_shared_ssbos, map_worker_storage_images,
     merge_depth_fallback_logs, merge_masked_color_rect, pack_zeta_depth_stencil,
@@ -65,11 +68,10 @@ use super::{
     read_zeta_raw_from_bus, resolve_clear_rect, resolve_worker_draw_kind,
     rt_pixel_width_and_format, session_needs_recreate_for_samples,
     should_publish_resident_snapshot, supports_partial_clear_format,
-    trim_greedy_draw_ssbos_against_non_ssbos, try_resolve_resident_tex_binding,
-    unpack_zeta_depth_stencil, validate_coalesced_ssbo_span, validate_draw_preconditions,
-    vk_err_to_exec_err, worker_tess_stages, write_rt_readback_to_bus,
-    write_rt_readback_with_swizzled, write_storage_image_readbacks_to_bus, write_zeta_d32_to_bus,
-    write_zeta_raw_to_bus,
+    trim_greedy_draw_ssbos_against_non_ssbos, unpack_zeta_depth_stencil,
+    validate_coalesced_ssbo_span, validate_draw_preconditions, vk_err_to_exec_err,
+    worker_tess_stages, write_rt_readback_to_bus, write_rt_readback_with_swizzled,
+    write_storage_image_readbacks_to_bus, write_zeta_d32_to_bus, write_zeta_raw_to_bus,
 };
 use crate::VkBackendError;
 use crate::maxwell_3d::{

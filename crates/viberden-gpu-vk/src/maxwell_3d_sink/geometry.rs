@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
@@ -10,7 +11,7 @@ use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::{effective_mapping_epochs, set_page_stamp};
 use super::ssbo_cache::SsboContentCache;
 use super::state::is_emulated_topology;
-use super::texture_cache::ArmedRegionEpochs;
+use super::texture_cache::{ArmedRegionEpochs, RegionEpochs};
 use super::tic::check_surface_limit;
 use super::worker::{WorkerDrawKind, compute_stream_attr_ends};
 use crate::cache_budget::CacheBudget;
@@ -31,7 +32,7 @@ const GEOM_VOLATILE_STRIKE_LIMIT: u8 = 8;
 const GEOM_VOLATILE_EXPIRE_CALLS: u64 = 200_000;
 const GEOM_HOT_PAGE_STRIKE_THRESHOLD: u8 = 4;
 const GEOM_MAX_HOT_PAGES_PER_ENTRY: usize = 512;
-const GEOM_LOOKUP_CACHE_SLOTS: usize = 128;
+const GEOM_LOOKUP_CACHE_SLOTS: usize = 512;
 const GEOM_LOOKUP_CACHE_MASK: usize = GEOM_LOOKUP_CACHE_SLOTS - 1;
 
 /// Fast FNV-1a sample hash over length + start/middle/end windows (<=192 bytes inspected) used
@@ -102,18 +103,44 @@ pub(super) struct GeomEpochSnapshot {
     host: Option<u64>,
     global: Option<u64>,
     armed: Option<u64>,
+    has_dirty_ssbos: bool,
+    dirty_va_min: u64,
+    dirty_va_max: u64,
 }
 
 impl GeomEpochSnapshot {
     #[inline]
-    pub(super) fn capture(bus: &dyn GpuMemoryBus) -> Self {
+    pub(super) fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
         let (gmmu, host) = effective_mapping_epochs(bus);
+        let has_dirty_ssbos = dirty_ssbos.count.load(Ordering::Acquire) != 0;
+        let (dirty_va_min, dirty_va_max) = if has_dirty_ssbos {
+            let lo = dirty_ssbos.va_bbox_min.load(Ordering::Acquire);
+            let hi = dirty_ssbos.va_bbox_max.load(Ordering::Acquire);
+            if lo < hi { (lo, hi) } else { (u64::MAX, 0) }
+        } else {
+            (u64::MAX, 0)
+        };
         Self {
             gmmu,
             host,
             global: bus.global_write_epoch(),
             armed: bus.armed_invalidation_epoch(),
+            has_dirty_ssbos,
+            dirty_va_min,
+            dirty_va_max,
         }
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "two register compares per VB/IB binding avoid per-binding atomic loads"
+    )]
+    const fn may_overlap_dirty_ssbo(self, va: u64, len: u64) -> bool {
+        self.has_dirty_ssbos
+            && len > 0
+            && va < self.dirty_va_max
+            && va.saturating_add(len) > self.dirty_va_min
     }
 }
 
@@ -128,6 +155,8 @@ pub(super) struct VbBindMemo {
     global_write_epoch: u64,
     armed_invalidation_epoch: Option<u64>,
     region_epochs: ArmedRegionEpochs,
+    all_pages_hot: bool,
+    hot_region_epochs: RegionEpochs,
     hot_submit_seq: Option<u64>,
 }
 
@@ -147,6 +176,8 @@ pub(super) struct IbBindMemo {
     global_write_epoch: u64,
     armed_invalidation_epoch: Option<u64>,
     region_epochs: ArmedRegionEpochs,
+    all_pages_hot: bool,
+    hot_region_epochs: RegionEpochs,
     hot_submit_seq: Option<u64>,
 }
 
@@ -173,6 +204,7 @@ pub(super) struct GeomBufferEntry {
     hot_submit_seq: u64,
     hot_global_write_epoch: u64,
     hot_region_write_epoch: u64,
+    hot_region_epochs: RegionEpochs,
     last_used: u64,
     volatile_strikes: u8,
     max_index_cache: FxHashMap<(u64, u64, u8, bool), Option<u32>>,
@@ -182,7 +214,7 @@ pub(super) struct GeomBufferCache {
     pub(super) slab: Vec<Option<GeomBufferEntry>>,
     pub(super) free_slots: Vec<usize>,
     pub(super) base_to_slot: BTreeMap<u64, usize>,
-    pub(super) lookup_cache: Box<[(u64, u64, usize, u64); GEOM_LOOKUP_CACHE_SLOTS]>,
+    pub(super) lookup_cache: Box<[(u64, u64, usize, u64)]>,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     /// When `true` (`page_rewatch=learned`), 4 KiB pages dirtied >= 4 times inside a resident
     /// geometry buffer enter per-page hot cooldown (left `ReadWrite`, checked once per GPFIFO
@@ -216,7 +248,7 @@ impl Default for GeomBufferCache {
             slab: Vec::new(),
             free_slots: Vec::new(),
             base_to_slot: BTreeMap::new(),
-            lookup_cache: Box::new([(0, 0, 0, 0); GEOM_LOOKUP_CACHE_SLOTS]),
+            lookup_cache: vec![(0, 0, 0, 0); GEOM_LOOKUP_CACHE_SLOTS].into_boxed_slice(),
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
             hot_page_cooldown_enabled: false,
             submit_seq: 1,
@@ -389,7 +421,16 @@ impl GeomBufferCache {
             return None;
         }
         let coherent = if let Some(hot_sub) = memo.hot_submit_seq {
-            hot_sub == cur_submit_seq && memo.global_write_epoch == cur_global
+            let cold_ok = memo.all_pages_hot
+                || memo.global_write_epoch == cur_global
+                || (memo.armed_invalidation_epoch.is_some()
+                    && memo.armed_invalidation_epoch == epochs.armed)
+                || (!memo.region_epochs.is_empty() && memo.region_epochs.is_valid(bus));
+            let hot_ok = hot_sub == cur_submit_seq
+                && (memo.global_write_epoch == cur_global
+                    || (!memo.hot_region_epochs.is_empty()
+                        && memo.hot_region_epochs.is_valid(bus)));
+            cold_ok && hot_ok
         } else {
             memo.global_write_epoch == cur_global
                 || (memo.armed_invalidation_epoch.is_some()
@@ -429,7 +470,10 @@ impl GeomBufferCache {
         let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global) else {
             return None;
         };
-        if has_dirty_ssbos && self.dirty_ssbos.overlaps_va(gpu_va, clamped_len) {
+        if has_dirty_ssbos
+            && epochs.may_overlap_dirty_ssbo(gpu_va, clamped_len)
+            && self.dirty_ssbos.overlaps_va(gpu_va, clamped_len)
+        {
             return None;
         }
         let cur_submit_seq = self.submit_seq;
@@ -447,7 +491,16 @@ impl GeomBufferCache {
             return None;
         }
         let coherent = if let Some(hot_sub) = memo.hot_submit_seq {
-            hot_sub == cur_submit_seq && memo.global_write_epoch == cur_global
+            let cold_ok = memo.all_pages_hot
+                || memo.global_write_epoch == cur_global
+                || (memo.armed_invalidation_epoch.is_some()
+                    && memo.armed_invalidation_epoch == epochs.armed)
+                || (!memo.region_epochs.is_empty() && memo.region_epochs.is_valid(bus));
+            let hot_ok = hot_sub == cur_submit_seq
+                && (memo.global_write_epoch == cur_global
+                    || (!memo.hot_region_epochs.is_empty()
+                        && memo.hot_region_epochs.is_valid(bus)));
+            cold_ok && hot_ok
         } else {
             memo.global_write_epoch == cur_global
                 || (memo.armed_invalidation_epoch.is_some()
@@ -496,7 +549,9 @@ impl GeomBufferCache {
         if gpu_va == 0
             || len == 0
             || len > GEOM_CACHE_MAX_SINGLE_BYTES
-            || (has_dirty_ssbos && self.dirty_ssbos.overlaps_va(gpu_va, len))
+            || (has_dirty_ssbos
+                && epochs.may_overlap_dirty_ssbo(gpu_va, len)
+                && self.dirty_ssbos.overlaps_va(gpu_va, len))
         {
             return Ok(None);
         }
@@ -731,6 +786,19 @@ impl GeomBufferCache {
                                                     patches.push((s as u64, patch_buf));
                                                 }
                                             }
+                                            let had_existing_hot = !entry.hot_pages.is_empty();
+                                            let pre_new_hot_regions =
+                                                if ok && !had_existing_hot && !hot_chunks.is_empty()
+                                                {
+                                                    RegionEpochs::capture_from_phys_spans(
+                                                        bus,
+                                                        hot_chunks
+                                                            .iter()
+                                                            .map(|&(pa, _, clen)| (pa, clen as u64)),
+                                                    )
+                                                } else {
+                                                    RegionEpochs::None
+                                                };
                                             if ok {
                                                 for &(pa, off, chunk_len) in &hot_chunks {
                                                     let mut chunk_buf = vec![0u8; chunk_len];
@@ -804,9 +872,20 @@ impl GeomBufferCache {
                                                 entry.region_write_epoch = new_reg;
                                                 entry.region_epochs = pre_patch_regions;
                                                 if !entry.hot_pages.is_empty() {
-                                                    entry.hot_submit_seq = cur_submit_seq;
-                                                    entry.hot_global_write_epoch = new_global;
-                                                    entry.hot_region_write_epoch = new_reg;
+                                                    if !had_existing_hot {
+                                                        entry.hot_submit_seq = cur_submit_seq;
+                                                        entry.hot_global_write_epoch = new_global;
+                                                        entry.hot_region_write_epoch = new_reg;
+                                                        entry.hot_region_epochs =
+                                                            pre_new_hot_regions;
+                                                    } else if !promote_to_hot.is_empty() {
+                                                        // Existing hot pages may still need their
+                                                        // per-submit check; clear `hot_region_epochs`
+                                                        // so the hot-page block below validates all
+                                                        // hot pages and rebuilds the combined set.
+                                                        entry.hot_region_epochs =
+                                                            RegionEpochs::None;
+                                                    }
                                                 }
                                                 entry.max_index_cache.clear();
                                                 mutated_entry = true;
@@ -846,6 +925,7 @@ impl GeomBufferCache {
                                             .flatten();
                                         entry.page_stamps = new_stamps;
                                         entry.hot_pages.clear();
+                                        entry.hot_region_epochs = RegionEpochs::None;
                                         entry.global_write_epoch = new_global;
                                         entry.region_write_epoch = new_reg;
                                         entry.region_epochs = pre_read_regions;
@@ -870,19 +950,34 @@ impl GeomBufferCache {
             // `NtProtectVirtualMemory` syscalls and zero guest CPU fastmem faults!
             if valid && !entry.hot_pages.is_empty() {
                 let hot_clean = entry.hot_submit_seq == cur_submit_seq
-                    && entry.hot_global_write_epoch == cur_global;
-                if !hot_clean {
+                    && (entry.hot_global_write_epoch == cur_global
+                        || (!entry.hot_region_epochs.is_empty()
+                            && entry.hot_region_epochs.is_valid(bus)));
+                if hot_clean {
+                    entry.hot_global_write_epoch = cur_global;
+                    entry.global_write_epoch = cur_global;
+                } else {
                     let base = GpuVAddr::new(entry_base);
                     let full_len_bl = ByteLen::new(entry_len_u64);
-                    let cur_reg = bus
-                        .region_write_epoch_for_gpu_range(base, full_len_bl)
-                        .unwrap_or(cur_global);
                     let same_submit_region_clean = entry.hot_submit_seq == cur_submit_seq
-                        && cur_reg == entry.hot_region_write_epoch;
+                        && entry.hot_region_epochs.is_empty()
+                        && bus
+                            .region_write_epoch_for_gpu_range(base, full_len_bl)
+                            .is_some_and(|r| r == entry.hot_region_write_epoch);
                     if same_submit_region_clean {
                         entry.hot_global_write_epoch = cur_global;
                         entry.global_write_epoch = cur_global;
                     } else {
+                        // Capture lock-free hot region epochs BEFORE comparing/reading DRAM so any
+                        // concurrent write is detected either now or on the next draw.
+                        let pre_hot_global = bus.global_write_epoch().unwrap_or(cur_global);
+                        let pre_hot_regions = RegionEpochs::capture_from_phys_spans(
+                            bus,
+                            entry
+                                .hot_pages
+                                .iter()
+                                .map(|h| (h.phys_addr, h.len as u64)),
+                        );
                         let mut hot_patches: Vec<(u64, Vec<u8>)> = Vec::new();
                         let mut hot_ok = true;
                         for hot in &mut entry.hot_pages {
@@ -928,9 +1023,15 @@ impl GeomBufferCache {
                                 mutated_entry = true;
                             }
                             entry.hot_submit_seq = cur_submit_seq;
-                            entry.hot_global_write_epoch = cur_global;
-                            entry.hot_region_write_epoch = cur_reg;
-                            entry.global_write_epoch = cur_global;
+                            entry.hot_global_write_epoch = pre_hot_global;
+                            entry.hot_region_write_epoch = if pre_hot_regions.is_empty() {
+                                bus.region_write_epoch_for_gpu_range(base, full_len_bl)
+                                    .unwrap_or(pre_hot_global)
+                            } else {
+                                pre_hot_global
+                            };
+                            entry.hot_region_epochs = pre_hot_regions;
+                            entry.global_write_epoch = pre_hot_global;
                         } else {
                             valid = false;
                             evict_unmapped = true;
@@ -975,6 +1076,8 @@ impl GeomBufferCache {
                         entry.global_write_epoch,
                         entry.armed_invalidation_epoch,
                         entry.region_epochs.clone(),
+                        entry.page_stamps.is_empty(),
+                        entry.hot_region_epochs.clone(),
                         hot_sub,
                     ));
                 }
@@ -984,7 +1087,15 @@ impl GeomBufferCache {
             self.bump_mutation_gen();
         }
         if let Some(res) = hit_res {
-            if let Some((entry_len, entry_global, entry_armed, entry_regions, hot_sub)) = memo_meta
+            if let Some((
+                entry_len,
+                entry_global,
+                entry_armed,
+                entry_regions,
+                all_pages_hot,
+                hot_region_epochs,
+                hot_sub,
+            )) = memo_meta
             {
                 if let Some(slot_idx) = vb_memo_slot
                     && let Some(slot) = self.vb_memo.get_mut(slot_idx)
@@ -1000,6 +1111,8 @@ impl GeomBufferCache {
                         global_write_epoch: entry_global,
                         armed_invalidation_epoch: entry_armed,
                         region_epochs: entry_regions,
+                        all_pages_hot,
+                        hot_region_epochs,
                         hot_submit_seq: hot_sub,
                     });
                 } else if let Some(format_bytes) = ib_memo_fmt
@@ -1022,6 +1135,8 @@ impl GeomBufferCache {
                         global_write_epoch: entry_global,
                         armed_invalidation_epoch: entry_armed,
                         region_epochs: entry_regions,
+                        all_pages_hot,
+                        hot_region_epochs,
                         hot_submit_seq: hot_sub,
                     });
                 }
@@ -1167,6 +1282,7 @@ impl GeomBufferCache {
                 hot_submit_seq: self.submit_seq,
                 hot_global_write_epoch: cur_global,
                 hot_region_write_epoch: promote_reg,
+                hot_region_epochs: RegionEpochs::None,
                 last_used: self.seq,
                 volatile_strikes: 0,
                 max_index_cache,
@@ -1360,8 +1476,9 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
         let len = needed.min(stream.range.len().get());
         if allow_resident {
             let stream_va = stream.gpu_va.get();
-            let may_overlap_dirty =
-                has_dirty_ssbos && geom_cache.dirty_ssbos.overlaps_va(stream_va, len);
+            let may_overlap_dirty = has_dirty_ssbos
+                && epochs.may_overlap_dirty_ssbo(stream_va, len)
+                && geom_cache.dirty_ssbos.overlaps_va(stream_va, len);
             if may_overlap_dirty
                 && let Some((cid, rel_off)) =
                     ssbo_cache.try_bind_dirty_ssbo_as_vb(stream_va, len, dirty_surfaces, bus)
@@ -1874,6 +1991,7 @@ mod geom_cache_tests {
         global_ep: u64,
         armed_ep: u64,
         region_ep: u64,
+        reg_walk_calls: AtomicUsize,
         arm_calls: AtomicUsize,
         bytes_eq_calls: AtomicUsize,
         read_phys_calls: AtomicUsize,
@@ -1889,6 +2007,7 @@ mod geom_cache_tests {
                 global_ep: 1,
                 armed_ep: 1,
                 region_ep: 1,
+                reg_walk_calls: AtomicUsize::new(0),
                 arm_calls: AtomicUsize::new(0),
                 bytes_eq_calls: AtomicUsize::new(0),
                 read_phys_calls: AtomicUsize::new(0),
@@ -1953,11 +2072,15 @@ mod geom_cache_tests {
         fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
             Some((1, 1))
         }
+        fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+            (region_idx == 0).then_some(self.region_ep)
+        }
         fn region_write_epoch_for_gpu_range(
             &self,
             _gpu_va: GpuVAddr,
             _len: ByteLen,
         ) -> Option<u64> {
+            self.reg_walk_calls.fetch_add(1, Ordering::Relaxed);
             Some(self.region_ep)
         }
         fn resolve_gpu_physical_ranges(
@@ -2060,7 +2183,7 @@ mod geom_cache_tests {
         for strike in 1..=4u8 {
             cache.on_submit_boundary();
             bus.cpu_write_page(0, 0x20 + strike, true);
-            let ep = GeomEpochSnapshot::capture(&bus);
+            let ep = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
             let hit = cache
                 .try_get_resident(va + 0x100, 1024, None, ep, false, None, None, &mut bus)
                 .expect("resident hit")
@@ -2081,7 +2204,7 @@ mod geom_cache_tests {
         assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
 
         // Frame 5 (same submit): zero `bytes_equal_physical`, zero `arm_ro_gpu_range`.
-        let ep5 = GeomEpochSnapshot::capture(&bus);
+        let ep5 = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         let _ = cache
             .try_get_resident(va + 0x100, 1024, None, ep5, false, None, None, &mut bus)
             .expect("same-submit hot hit")
@@ -2130,7 +2253,7 @@ mod geom_cache_tests {
         let cid1 = cache
             .observe_inline(va, vec![1u8; 4096], None, &mut bus)
             .expect("promote");
-        let ep = GeomEpochSnapshot::capture(&bus);
+        let ep = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         // First lookup populates direct-mapped cache; second lookup hits it.
         assert_eq!(
             cache
@@ -2154,5 +2277,79 @@ mod geom_cache_tests {
                 .expect("ok")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn hot_geom_vb_memo_survives_unrelated_inline_global_bump_without_gmmu_walk() {
+        let mut bus = HotGeomBus::new(32 * 1024);
+        let mut cache = GeomBufferCache {
+            hot_page_cooldown_enabled: true,
+            budget: CacheBudget::buffers_from_device_local(64 * 1024 * 1024),
+            ..GeomBufferCache::default()
+        };
+        let va = bus.va_base;
+        assert!(cache.observe_inline(va, bus.ram.clone(), None, &mut bus).is_err());
+        let cid = cache
+            .observe_inline(va, bus.ram.clone(), None, &mut bus)
+            .expect("promote");
+        let _ = cache.take_pending_updates();
+
+        // Graduate page 0 into hot-page cooldown via 4 strikes (and populate `vb_memo[0]`).
+        for strike in 1..=4u8 {
+            cache.on_submit_boundary();
+            bus.cpu_write_page(0, 0x40 + strike, true);
+            let ep = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+            let hit = cache
+                .try_get_resident(va + 0x100, 1024, None, ep, false, Some(0), None, &mut bus)
+                .expect("resident")
+                .expect("hit");
+            assert_eq!(hit.0, cid);
+            let _ = cache.take_pending_updates();
+            // Clean hit resets `volatile_strikes`.
+            assert_eq!(
+                cache.try_get_vb_memo(0, va + 0x100, 1024, ep, &bus),
+                Some((cid, 0x100))
+            );
+        }
+        let walks_before = bus.reg_walk_calls.load(Ordering::Relaxed);
+        let eqs_before = bus.bytes_eq_calls.load(Ordering::Relaxed);
+
+        // Unrelated `InlineCbufBatch` bumps `global_ep` (different 2 MiB region -> `region_ep` unchanged):
+        // BOTH `try_get_vb_memo` AND `try_get_resident` must stay O(1) with ZERO GMMU range walks
+        // and ZERO `bytes_equal_physical` calls!
+        bus.global_ep = bus.global_ep.saturating_add(1);
+        let ep_inline = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        assert_eq!(
+            cache.try_get_vb_memo(0, va + 0x100, 1024, ep_inline, &bus),
+            Some((cid, 0x100))
+        );
+        let hit_res = cache
+            .try_get_resident(va + 0x100, 1024, None, ep_inline, false, Some(0), None, &mut bus)
+            .expect("resident")
+            .expect("hit");
+        assert_eq!(hit_res.0, cid);
+        assert_eq!(bus.reg_walk_calls.load(Ordering::Relaxed), walks_before);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), eqs_before);
+
+        // Same-region write bumping `region_ep` MUST miss `try_get_vb_memo` and re-scan hot pages
+        // via `bytes_equal_physical` without needing a GMMU walk (`region_write_epoch_for_gpu_range`).
+        bus.ram[0..64].fill(0xAA);
+        bus.global_ep = bus.global_ep.saturating_add(1);
+        bus.region_ep = bus.region_ep.saturating_add(1);
+        let ep_same_reg = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        assert!(cache.try_get_vb_memo(0, va + 0x100, 1024, ep_same_reg, &bus).is_none());
+        let hit_after = cache
+            .try_get_resident(va + 0x100, 1024, None, ep_same_reg, false, Some(0), None, &mut bus)
+            .expect("resident")
+            .expect("hit");
+        assert_eq!(hit_after.0, cid);
+        assert_eq!(bus.reg_walk_calls.load(Ordering::Relaxed), walks_before);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), eqs_before + 1);
+        let patches = cache.take_pending_updates();
+        assert!(matches!(
+            patches.as_slice(),
+            [ResidentSsboUpdate::Patch { content_id, patches }]
+                if *content_id == cid && patches.len() == 1 && patches[0].0 == 0 && patches[0].1[0] == 0xAA
+        ));
     }
 }

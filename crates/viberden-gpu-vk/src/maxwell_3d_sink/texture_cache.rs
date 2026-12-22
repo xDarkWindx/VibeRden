@@ -6,7 +6,10 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_hw_spec::maxwell::TicDescriptor;
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::TexTarget;
-use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
+use viberden_types::{
+    ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
+    REGION_WRITE_EPOCH_SHIFT,
+};
 
 use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode};
 use super::dirty_ssbo::DirtySsboIndex;
@@ -213,6 +216,52 @@ impl RegionEpochs {
             &[(r, ep)] => Self::One(r, ep),
             _ if pairs.len() <= Self::MAX_TRACKED_REGIONS => Self::Many(Box::from(pairs)),
             _ => Self::None,
+        }
+    }
+
+    pub(super) fn capture_from_phys_spans(
+        bus: &dyn GpuMemoryBus,
+        spans: impl IntoIterator<Item = (u64, u64)>,
+    ) -> Self {
+        let mut regs = [0usize; Self::MAX_TRACKED_REGIONS];
+        let mut len = 0usize;
+        for (paddr, span_len) in spans {
+            if span_len == 0 {
+                continue;
+            }
+            let end_incl = paddr.saturating_add(span_len).saturating_sub(1);
+            let start_reg = paddr >> REGION_WRITE_EPOCH_SHIFT;
+            let end_reg = end_incl >> REGION_WRITE_EPOCH_SHIFT;
+            for reg_u64 in start_reg..=end_reg {
+                let Ok(reg) = usize::try_from(reg_u64) else {
+                    return Self::None;
+                };
+                let tracked = regs.get(..len).unwrap_or(&regs);
+                if tracked.last() == Some(&reg) || tracked.contains(&reg) {
+                    continue;
+                }
+                let Some(slot) = regs.get_mut(len) else {
+                    return Self::None;
+                };
+                *slot = reg;
+                len = len.saturating_add(1);
+            }
+        }
+        match len {
+            0 => Self::None,
+            1 => bus
+                .physical_region_write_epoch(regs[0])
+                .map_or(Self::None, |ep| Self::One(regs[0], ep)),
+            _ => {
+                let mut pairs = Vec::with_capacity(len);
+                for &reg in regs.iter().take(len) {
+                    let Some(ep) = bus.physical_region_write_epoch(reg) else {
+                        return Self::None;
+                    };
+                    pairs.push((reg, ep));
+                }
+                Self::Many(pairs.into_boxed_slice())
+            }
         }
     }
 

@@ -87,6 +87,8 @@ pub const HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET: usize = 0x419C;
 pub const HID_NPAD_APPLET_FOOTER_TYPE_OFFSET: usize = 0x41AC;
 /// Total ring buffer capacity of each HID LIFO (`17` entries).
 pub const HID_LIFO_TOTAL_BUFFER_COUNT: i64 = 17;
+/// Offset of `nn::hid::NpadCondition` (`0x10` bytes) inside HID shared memory.
+pub const HID_NPAD_CONDITION_SHM_OFFSET: usize = 0x3_E200;
 /// Byte size of `AtomicStorage<NPadGenericState>` (`0x30` = `8` outer seq + `0x28` state).
 pub const HID_NPAD_ATOMIC_STORAGE_SIZE: usize = 0x30;
 /// Entry index for Player 1 (`NpadIdType::Player1 = 0`).
@@ -861,9 +863,24 @@ fn push_npad_sixaxis_connected(buf: &mut [u8], entry_idx: usize, connected: bool
     }
 }
 
+/// Writes `nn::hid::NpadCondition`: `{ reserved, is_initialized, hold_type, is_valid }`.
+///
+/// Newer SDKs answer `GetNpadJoyHoldType` from this block instead of `IHidServer` command 121, and
+/// abort the game with `202-710` while `is_valid` is not `1`.
+fn write_npad_condition(buf: &mut [u8], horizontal: bool) {
+    for (field_offset, value) in [(0x0, 0), (0x4, 1), (0x8, u32::from(horizontal)), (0xC, 1)] {
+        write_u32_le(
+            buf,
+            HID_NPAD_CONDITION_SHM_OFFSET.saturating_add(field_offset),
+            value,
+        );
+    }
+}
+
 fn init_hid_shared_memory_for_config(buf: &mut [u8], cfg: HidNpadPublicationConfig) {
     init_touch_screen_shared_memory(buf);
     init_keyboard_shared_memory(buf);
+    write_npad_condition(buf, cfg.joy_hold_horizontal);
     for entry_idx in 0..HID_NPAD_ENTRY_COUNT {
         let Some(entry_base) =
             HID_NPAD_SHM_OFFSET.checked_add(entry_idx.saturating_mul(HID_NPAD_ENTRY_STRIDE))
@@ -927,6 +944,10 @@ pub fn apply_hid_npad_publication(
     let eff = sample.unwrap_or_default();
     let hold_changed = prev_cfg.joy_hold_horizontal != next_cfg.joy_hold_horizontal;
     let mut mutated = false;
+    if hold_changed {
+        write_npad_condition(buf, next_cfg.joy_hold_horizontal);
+        mutated = true;
+    }
     for entry_idx in 0..=HID_NPAD_HANDHELD_ENTRY_IDX {
         let prev_style = prev_cfg.effective_slot(entry_idx);
         let next_style = next_cfg.effective_slot(entry_idx);
@@ -5176,6 +5197,38 @@ mod tests {
     }
 
     #[test]
+    fn npad_condition_is_valid_from_the_start_and_follows_the_hold_type() {
+        let condition = |shm: &[u8]| {
+            [0x0, 0x4, 0x8, 0xC]
+                .map(|field| read_u32_le(shm, HID_NPAD_CONDITION_SHM_OFFSET + field).unwrap())
+        };
+        let vertical = HidNpadPublicationConfig::default();
+        let horizontal = HidNpadPublicationConfig {
+            joy_hold_horizontal: true,
+            ..vertical
+        };
+        assert_eq!(condition(&encode_hid_shared_memory()), [0, 1, 0, 1]);
+        assert_eq!(
+            condition(&encode_hid_shared_memory_for_config(horizontal)),
+            [0, 1, 1, 1]
+        );
+
+        // A Pro Controller is not affected by the hold type, but the game still has to read it.
+        let mut shm = encode_hid_shared_memory();
+        assert!(apply_hid_npad_publication(
+            &mut shm, vertical, horizontal, None, false
+        ));
+        assert_eq!(condition(&shm), [0, 1, 1, 1]);
+        assert!(!apply_hid_npad_publication(
+            &mut shm, horizontal, horizontal, None, false
+        ));
+        assert!(apply_hid_npad_publication(
+            &mut shm, horizontal, vertical, None, false
+        ));
+        assert_eq!(condition(&shm), [0, 1, 0, 1]);
+    }
+
+    #[test]
     fn hid_server_led_pattern_hold_type_and_handheld_mode() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().unwrap();
@@ -7088,16 +7141,22 @@ mod tests {
         let cfg_fk = shared.publication_config();
         assert_eq!(cfg_fk.players[0].style, HidNpadStyle::Fullkey);
 
-        // Horizontal hold toggle on Fullkey with sample_changed=false is a no-op
+        // Horizontal hold toggle on Fullkey changes the global hold type and no Npad entry.
         let mut cfg_fk_horiz = cfg_fk;
         cfg_fk_horiz.joy_hold_horizontal = true;
-        assert!(!apply_hid_npad_publication(
+        let mut expected = shm.clone();
+        write_u32_le(&mut expected, HID_NPAD_CONDITION_SHM_OFFSET + 0x8, 1);
+        assert!(apply_hid_npad_publication(
             &mut shm,
             cfg_fk,
             cfg_fk_horiz,
             None,
             false
         ));
+        assert!(
+            shm == expected,
+            "only NpadCondition::hold_type may change for a Pro Controller"
+        );
 
         // Style set without JoyLeft (0x01 only): cmd 122 must NOT switch or bump generation
         let f100_fk = build_cmif_req(true, &[], &[], &[], &[], &[], 100, &0x01_u32.to_le_bytes());

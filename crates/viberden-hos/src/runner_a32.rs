@@ -13,6 +13,7 @@ use viberden_types::{
     InterruptMask, KernelObjectHandle, WriterId,
 };
 
+use crate::cheats::CheatEngine;
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
 use crate::ipc::{IpcBridge, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
@@ -156,6 +157,7 @@ where
     core_borrower: Option<KernelObjectHandle>,
     time_shmem_paddr: Option<GuestPAddr>,
     diagnostics: Option<Arc<GuestDiagnostics>>,
+    cheats: Option<CheatEngine>,
     clock: StepClock,
 }
 
@@ -227,8 +229,14 @@ where
             core_borrower: None,
             time_shmem_paddr: None,
             diagnostics: None,
+            cheats: None,
             clock: StepClock::default(),
         })
+    }
+
+    /// Attaches the session's cheats, polled on guest time from the run loop.
+    pub fn set_cheats(&mut self, cheats: CheatEngine) {
+        self.cheats = Some(cheats);
     }
 
     /// Attaches the channel through which the host requests and receives guest snapshots.
@@ -358,6 +366,7 @@ where
             if self.diagnostics.as_ref().is_some_and(|d| d.take_request()) {
                 self.publish_snapshot();
             }
+            self.poll_cheats()?;
             // Pre-check `max_steps` before selecting a thread or jumping idle timers (`#50 [B]`).
             if let Some(limit) = max_steps
                 && total_steps >= limit
@@ -692,6 +701,23 @@ where
             self.active_thread = Some(next_handle);
         }
 
+        Ok(())
+    }
+
+    /// Runs the cheats if they are due and drops the code they overwrote from the JIT cache.
+    fn poll_cheats(&mut self) -> Result<(), RunnerError> {
+        let Some(cheats) = self.cheats.as_mut() else {
+            return Ok(());
+        };
+        let code_writes = cheats.poll(
+            self.kernel.system_tick(),
+            self.kernel.page_table(),
+            self.env.hle_memory(),
+            &mut self.publisher,
+        );
+        for (addr, len) in code_writes {
+            self.core.invalidate_cache_range(addr, len)?;
+        }
         Ok(())
     }
 

@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cheats;
 pub mod container;
 pub mod guest_report;
 pub mod handle_table;
@@ -25,6 +26,7 @@ pub mod svc_abi;
 pub mod svc_table;
 pub mod user_mutex;
 
+pub use cheats::{CheatEngine, CheatParseError, CheatProgram};
 pub use container::{
     AES_BLOCK_SIZE, Aes128, ContainerError, CryptoError, ExefsExtracted, ExtractedNspProgram,
     IVFC_MAGIC, KeyParseError, KeySet, MAX_EXEFS_SECTION_BYTES, MAX_KEY_GENERATIONS,

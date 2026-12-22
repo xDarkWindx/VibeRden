@@ -26,6 +26,7 @@ use viberden_types::{
 };
 
 use crate::SvcId;
+use crate::cheats::CheatEngine;
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
 use crate::ipc::{IpcBridge, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
@@ -196,6 +197,7 @@ struct SharedMultiCoreState<P, I, H> {
     tls_allocator: TlsSlotAllocator,
     time_shmem_paddr: Option<GuestPAddr>,
     diagnostics: Option<Arc<GuestDiagnostics>>,
+    cheats: Option<CheatEngine>,
     config: RunnerConfig,
     core_count: u8,
     in_flight_thread: Vec<Option<KernelObjectHandle>>,
@@ -315,6 +317,22 @@ where
             if let Some(ih) = interrupts.get(idx) {
                 ih.request(InterruptMask::BREAK_LOOP);
             }
+        }
+    }
+
+    /// Runs the cheats if they are due; every core drops the code they overwrote.
+    fn poll_cheats(&mut self, now_tick: u64, interrupts: &[CpuInterruptHandle]) {
+        let Some(cheats) = self.cheats.as_mut() else {
+            return;
+        };
+        let code_writes = cheats.poll(
+            now_tick,
+            self.kernel.page_table(),
+            &mut self.hle_mem,
+            &mut self.publisher,
+        );
+        if !code_writes.is_empty() {
+            self.broadcast_icache_drain(&IcacheDrain::Ranges(code_writes), usize::MAX, interrupts);
         }
     }
 
@@ -558,6 +576,7 @@ where
                 tls_allocator,
                 time_shmem_paddr: None,
                 diagnostics: None,
+                cheats: None,
                 config,
                 core_count,
                 in_flight_thread: vec![None; n],
@@ -572,6 +591,11 @@ where
                 max_steps: None,
             },
         })
+    }
+
+    /// Attaches the session's cheats, polled on guest time from the run loop.
+    pub fn set_cheats(&mut self, cheats: CheatEngine) {
+        self.shared.cheats = Some(cheats);
     }
 
     /// Attaches diagnostics channel for guest snapshots.
@@ -686,6 +710,7 @@ where
                 if st.notify_changed_cores(&before, None, &interrupts) {
                     sched_cv.notify_all();
                 }
+                st.poll_cheats(now_tick, &interrupts);
 
                 if st.diagnostics.as_ref().is_some_and(|d| d.take_request()) {
                     st.snapshot_request = true;

@@ -23,6 +23,7 @@ use viberden_types::{
     InterruptMask, KernelObjectHandle, WriterId,
 };
 
+use crate::cheats::CheatEngine;
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
 use crate::ipc::{IpcBridge, IpcDiagStats, ServiceGapReport, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
@@ -421,6 +422,7 @@ where
     tls_allocator: TlsSlotAllocator,
     time_shmem_paddr: Option<GuestPAddr>,
     diagnostics: Option<Arc<GuestDiagnostics>>,
+    cheats: Option<CheatEngine>,
     clock: StepClock,
     config: RunnerConfig,
 }
@@ -496,9 +498,15 @@ where
             tls_allocator,
             time_shmem_paddr: None,
             diagnostics: None,
+            cheats: None,
             clock: StepClock::default(),
             config,
         })
+    }
+
+    /// Attaches the session's cheats, polled on guest time from the run loop.
+    pub fn set_cheats(&mut self, cheats: CheatEngine) {
+        self.cheats = Some(cheats);
     }
 
     /// Attaches the channel through which the host requests and receives guest snapshots.
@@ -692,6 +700,7 @@ where
             if self.diagnostics.as_ref().is_some_and(|d| d.take_request()) {
                 self.publish_snapshot();
             }
+            self.poll_cheats()?;
             // Step 1: Pre-check `max_steps` before executing the next instruction (`#50 [B]`).
             if let Some(limit) = max_steps
                 && total_steps >= limit
@@ -1045,6 +1054,23 @@ where
             self.active_thread = Some(next_handle);
         }
 
+        Ok(())
+    }
+
+    /// Runs the cheats if they are due and drops the code they overwrote from the JIT cache.
+    fn poll_cheats(&mut self) -> Result<(), RunnerError> {
+        let Some(cheats) = self.cheats.as_mut() else {
+            return Ok(());
+        };
+        let code_writes = cheats.poll(
+            self.kernel.system_tick(),
+            self.kernel.page_table(),
+            self.env.hle_memory(),
+            &mut self.publisher,
+        );
+        for (addr, len) in code_writes {
+            self.core.invalidate_cache_range(addr, len)?;
+        }
         Ok(())
     }
 
@@ -4049,5 +4075,94 @@ mod tests {
         let runnable_x1 = u64::from_le_bytes(runnable_buf[8..16].try_into().unwrap());
         assert_eq!(runnable_x0, u64::from(ResultCode::KERNEL_TIMED_OUT.raw()));
         assert_eq!(runnable_x1, 2);
+    }
+    /// Two periods elapse in the run: each writes a code word and a data word through the page
+    /// table, past guest permissions, and only the code word costs an instruction-cache range.
+    #[test]
+    fn cheats_run_on_guest_time_and_invalidate_only_the_code_they_write() {
+        use std::sync::Arc;
+
+        use crate::memory_types::{MemoryPermission, MemoryState};
+
+        let entry = GuestVAddr::new(0x0010_0000);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(entry, &[0xD503_201F; 64]);
+        let config = RunnerConfig {
+            quantum_ticks: 5,
+            ticks_per_step: 1,
+            ..RunnerConfig::default()
+        };
+        let (mut m, _) = build_machine(entry, env, config);
+
+        let main = GuestVAddr::new(HOS_ASLR_START_39);
+        let page = ByteLen::new(GUEST_PAGE_SIZE);
+        let pt = m.kernel_mut().page_table_mut();
+        for (offset, permission) in [
+            (0, MemoryPermission::READ_EXECUTE),
+            (GUEST_PAGE_SIZE, MemoryPermission::READ),
+        ] {
+            let paddr = GuestPAddr::new(0x9000_0000 + offset);
+            let kind = KernelZeroKind::FreshAllocationZero;
+            let reservation = pt
+                .reserve_fresh_pages(
+                    GuestVAddr::new(main.get() + offset),
+                    paddr,
+                    page,
+                    MemoryState::Normal,
+                    permission,
+                    kind,
+                )
+                .unwrap();
+            let receipt = ZeroedPhysicalReceipt {
+                paddr,
+                len: page,
+                kind,
+            };
+            pt.commit_fresh_pages(reservation, receipt).unwrap();
+        }
+
+        let hid = Arc::new(crate::services::hid::HidSharedState::new());
+        let mut program = crate::CheatProgram::default();
+        program
+            .append_text(
+                "[x]\n04000000 00000010 11111111\n04000000 00001010 22222222\n\
+                 04000000 00002010 33333333\n80000001\n04000000 00001014 44444444\n20000000",
+            )
+            .unwrap();
+        let program = Arc::new(program);
+        // 120 Hz of guest clock: one run every 10 ticks.
+        let engine = crate::CheatEngine::new(
+            Arc::clone(&program),
+            main,
+            m.kernel().page_table(),
+            Arc::clone(&hid),
+            120,
+        );
+        m.set_cheats(engine);
+        hid.record_npad_pressed(1);
+        m.run_until_stop_with_observer(100, |p| p.total_steps >= 25)
+            .unwrap();
+
+        let writes: Vec<(u64, u32)> = m
+            .publisher
+            .physical_writes
+            .iter()
+            .map(|(pa, b, _)| {
+                (
+                    pa.get(),
+                    u32::from_le_bytes(b.as_slice().try_into().unwrap()),
+                )
+            })
+            .collect();
+        let run = [(0x9000_0010, 0x1111_1111), (0x9000_1010, 0x2222_2222)];
+        // The key press is consumed by the first run.
+        let pressed = [(0x9000_1014, 0x4444_4444)];
+        assert_eq!(writes, [&run[..], &pressed, &run].concat());
+        let code = (GuestVAddr::new(main.get() + 0x10), ByteLen::new(4));
+        assert_eq!(m.core.icache_ranges, [code, code]);
+        assert_eq!(
+            program.to_string(),
+            "entries=1 words=14 runs=2 writes=5 rejected_reads=0 rejected_writes=2 unsupported_ops=0 truncated_runs=0"
+        );
     }
 }

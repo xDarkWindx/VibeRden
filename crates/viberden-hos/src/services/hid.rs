@@ -2085,6 +2085,8 @@ impl Default for HidNpadConfigInner {
 pub struct HidSharedState {
     inner: Mutex<HidNpadConfigInner>,
     generation: AtomicU64,
+    /// Npad buttons seen down since the cheat engine last looked.
+    npad_pressed: AtomicU64,
 }
 
 impl Default for HidSharedState {
@@ -2101,7 +2103,21 @@ impl HidSharedState {
         Self {
             inner: Mutex::new(HidNpadConfigInner::default()),
             generation: AtomicU64::new(0),
+            npad_pressed: AtomicU64::new(0),
         }
+    }
+
+    /// Accumulates the Npad buttons held in the current sample.
+    pub fn record_npad_pressed(&self, buttons: u64) {
+        if buttons != 0 {
+            let _ = self.npad_pressed.fetch_or(buttons, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns and clears the buttons accumulated since the previous call.
+    #[must_use]
+    pub fn take_npad_pressed(&self) -> u64 {
+        self.npad_pressed.swap(0, Ordering::Relaxed)
     }
 
     /// Lock-free read of the committed Npad configuration generation (`Ordering::Acquire`).

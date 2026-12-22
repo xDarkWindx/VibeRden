@@ -20,12 +20,12 @@ use viberden_types::{ContentEpoch, PageIndex};
 use super::bindless_heap::{BindlessHeapFetch, heap_texture_uploads};
 use super::dirty_ssbo::{DirtySsboIndex, ssbo_producer_id};
 use super::handles::EarlySsboLandCallback;
+use super::ssbos::{SsboBytes, merge_depth_fallback_logs};
 use super::texture_cache::RegionEpochs;
 use super::tic::DecodedTexture2d;
 use super::{
     BIND_GROUP_STAGE_GEOMETRY, BIND_GROUP_STAGE_TESS_CONTROL, BIND_GROUP_STAGE_TESS_EVAL,
-    SsboBytes, TranslatedStage, ValidatedDrawContext, VkMaxwell3dSinkConfig,
-    merge_depth_fallback_logs,
+    TranslatedStage, ValidatedDrawContext, VkMaxwell3dSinkConfig,
 };
 use crate::maxwell_3d::{
     DirtySurfaceReadback, DrawKind, FusedDrawRequest, HeapDrawInput, MAX_COLOR_ATTACHMENTS,

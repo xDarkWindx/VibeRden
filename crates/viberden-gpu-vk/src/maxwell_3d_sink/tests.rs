@@ -31,6 +31,11 @@ use super::ranges::PhysRangeCache;
 use super::shader_code::{
     MAX_SHADER_CODE_BYTES, fetch_maxwell_shader_bytecode, forward_branch_target,
 };
+use super::ssbos::{
+    SsboWritebackEntry, StageSsboAcc, fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables,
+    merge_depth_fallback_logs, trim_greedy_draw_ssbos_against_non_ssbos,
+    validate_coalesced_ssbo_span,
+};
 use super::state::{
     map_draw_blend_state, map_draw_depth_state, map_draw_rasterizer_state, map_draw_scissor,
     map_draw_stencil_state, map_maxwell_blend_factor, map_maxwell_blend_op, map_maxwell_compare_op,
@@ -70,12 +75,10 @@ use super::worker::{
     should_publish_resident_snapshot, worker_tess_stages,
 };
 use super::{
-    BIND_GROUP_STAGE_FRAGMENT, SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc,
-    VkMaxwell3dSink, VkMaxwell3dSinkConfig, check_cross_class_storage_image_aliases,
+    BIND_GROUP_STAGE_FRAGMENT, StageStorageImageAcc, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
+    check_cross_class_storage_image_aliases,
     check_cross_class_storage_image_aliases_with_extra_tex, fetch_all_draw_storage_images,
     fetch_all_draw_storage_images_with_gob_swap, fetch_stage_graphics_storage_images,
-    fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables, merge_depth_fallback_logs,
-    trim_greedy_draw_ssbos_against_non_ssbos, validate_coalesced_ssbo_span,
     validate_draw_preconditions, vk_err_to_exec_err, write_storage_image_readbacks_to_bus,
 };
 use crate::VkBackendError;
@@ -11626,9 +11629,9 @@ fn rtx_w20a_emulated_d24_depth_clamp_equal_and_less() {
 
 #[test]
 fn w22b_probe_and_fetch_stage_ssbos_sub_align_and_unmapped_fail_closed() {
+    use super::ssbos::{fetch_all_draw_ssbos, fetch_stage_ssbos, probe_contiguous_mapped_ssbo};
     use super::state::resolve_draw_rasterizer_and_bias;
     use super::surface_io::write_draw_readbacks_to_bus;
-    use super::{fetch_all_draw_ssbos, fetch_stage_ssbos, probe_contiguous_mapped_ssbo};
     use viberden_shader::SsboBinding;
 
     let sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
@@ -11772,7 +11775,7 @@ fn w22b_probe_and_fetch_stage_ssbos_sub_align_and_unmapped_fail_closed() {
 
 #[test]
 fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
-    use super::{fetch_all_draw_ssbos, probe_contiguous_mapped_ssbo};
+    use super::ssbos::{fetch_all_draw_ssbos, probe_contiguous_mapped_ssbo};
     use viberden_shader::SsboBinding;
     let ssbo = SsboBinding {
         binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
@@ -11845,8 +11848,8 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
 
 #[test]
 fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
-    use super::probe_contiguous_mapped_ssbo;
     use super::ssbo_cache::{SSBO_BIND_RANGE_CAP_LOG, record_ssbo_bind_range_cap_hit};
+    use super::ssbos::probe_contiguous_mapped_ssbo;
     struct VirtualWideBus {
         base: u64,
         len: u64,
@@ -12059,8 +12062,8 @@ impl GpuMemoryBus for AliasingBus {
 
 #[test]
 fn w22p1_delta1_ssbo_overlapping_writable_alias_and_diff_writeback() {
+    use super::ssbos::{diff_changed_byte_spans, fetch_all_draw_ssbos};
     use super::surface_io::write_draw_readbacks_to_bus;
-    use super::{diff_changed_byte_spans, fetch_all_draw_ssbos};
     use viberden_shader::SsboBinding;
 
     // 1) diff_changed_byte_spans unit matrix (empty, unchanged, single, disjoint, full, mismatch).
@@ -12232,7 +12235,7 @@ fn w22p1_delta1_ssbo_overlapping_writable_alias_and_diff_writeback() {
     reason = "multi-step SSBO alias and streaming writeback test"
 )]
 fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
-    use super::record_ssbo_alias_reject;
+    use super::ssbos::record_ssbo_alias_reject;
     use super::surface_io::write_draw_readbacks_to_bus;
     use viberden_shader::SsboBinding;
 
@@ -12689,7 +12692,7 @@ fn w26a1_d3_msaa_mode_and_patches_topology_guards() {
         any_cap_hit: false,
         probed_bytes: 32,
     };
-    let adj = super::coalesce_overlapping_va_ssbos(adj_acc, &mut bus, None).unwrap();
+    let adj = super::ssbos::coalesce_overlapping_va_ssbos(adj_acc, &mut bus, None).unwrap();
     assert_eq!(adj.shared_groups.len(), 0);
     assert_eq!(adj.writebacks.len(), 2);
 
@@ -12716,7 +12719,7 @@ fn w26a1_d3_msaa_mode_and_patches_topology_guards() {
         any_cap_hit: false,
         probed_bytes: 64,
     };
-    let merged = super::coalesce_overlapping_va_ssbos(ro_rw_acc, &mut bus, None).unwrap();
+    let merged = super::ssbos::coalesce_overlapping_va_ssbos(ro_rw_acc, &mut bus, None).unwrap();
     assert_eq!(merged.shared_groups.len(), 1);
     assert_eq!(merged.shared_groups[0].readback_binding, 11);
     assert_eq!(merged.writebacks.len(), 1);
@@ -12757,7 +12760,7 @@ fn w26a1_d3_msaa_mode_and_patches_topology_guards() {
         probed_bytes: 64,
     };
     let merged_rw =
-        super::coalesce_overlapping_va_ssbos(dual_writable_acc, &mut bus, None).unwrap();
+        super::ssbos::coalesce_overlapping_va_ssbos(dual_writable_acc, &mut bus, None).unwrap();
     assert_eq!(merged_rw.shared_groups.len(), 1);
     assert_eq!(merged_rw.shared_groups[0].readback_binding, 10);
     assert_eq!(merged_rw.writebacks.len(), 1);
@@ -19280,7 +19283,8 @@ fn probe25_3d_greedy_ssbo_tail_trim_overcap_and_cross_class() {
         probed_bytes: 32 * 1024 * 1024,
     };
     let mut diag = None;
-    let mut fetched = super::coalesce_overlapping_va_ssbos(acc, &mut bus, Some(&mut diag)).unwrap();
+    let mut fetched =
+        super::ssbos::coalesce_overlapping_va_ssbos(acc, &mut bus, Some(&mut diag)).unwrap();
     assert!(diag.is_none());
     assert_eq!(fetched.shared_groups.len(), 0);
     assert_eq!(fetched.slices.len(), 2);

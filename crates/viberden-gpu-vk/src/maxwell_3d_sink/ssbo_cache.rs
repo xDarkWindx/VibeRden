@@ -10,11 +10,11 @@ use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::{effective_mapping_epochs, find_dirty_pages_in_regions, set_page_stamp};
-use super::texture_cache::RegionEpochs;
-use super::{
+use super::ssbos::{
     SsboBytes, probe_contiguous_mapped_len, probe_contiguous_mapped_ssbo_fallback,
     probe_ssbo_aligned_start, ssbo_tail_extended,
 };
+use super::texture_cache::RegionEpochs;
 use crate::cache_budget::{CacheBudget, collect_lru};
 use crate::maxwell_3d::{ResidentSsboUpdate, Vk3dPerfAtomics};
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};

@@ -203,7 +203,7 @@ pub struct QmdDescriptor {
 pub enum QmdDecodeError {
     /// Byte slice length was not exactly [`QMD_BYTE_SIZE`] (256 bytes).
     InvalidByteLength(usize),
-    /// QMD `(major, minor)` version is none of v0.6, v1.7 and v2.2.
+    /// QMD `(major, minor)` version is none of the ones [`decode_qmd`] knows.
     UnsupportedVersion {
         /// Major version nibble (`word 18` bits `[7:4]`).
         major: u8,
@@ -373,7 +373,8 @@ pub fn decode_qmd(words: &[u32; QMD_WORDS]) -> Result<QmdDescriptor, QmdDecodeEr
     let qmd_version = trunc_u8(w18 & 0xF);
     let qmd_major_version = trunc_u8(w18.wrapping_shr(4) & 0xF);
     let version = match (qmd_major_version, qmd_version) {
-        (0, 6) => QmdVersion::V0_6,
+        // OpenGL homebrews (Mesa) fill the v0.6 layout but leave the version at zero.
+        (0, 0 | 6) => QmdVersion::V0_6,
         (1, 7) => QmdVersion::V1_7,
         (2, 2) => QmdVersion::V2_2,
         (3, 0) => QmdVersion::V3_0,
@@ -2025,6 +2026,15 @@ mod tests {
             Err(QmdDecodeError::InvalidByteLength(16))
         );
         assert!(format!("{}", QmdDecodeError::InvalidByteLength(16)).contains("16"));
+
+        // Mesa on Switch: the v0.6 layout with the version left at zero.
+        let mut no_version = make_valid_v0_6_qmd();
+        let with_version = decode_qmd(&no_version).unwrap();
+        no_version[18] &= !0xFF;
+        let decoded = decode_qmd(&no_version).unwrap();
+        assert_eq!(decoded.version, QmdVersion::V0_6);
+        assert_eq!(decoded.program, with_version.program);
+        assert_eq!(decoded.cta_raster_dim, with_version.cta_raster_dim);
 
         let mut bad_ver = make_valid_v0_6_qmd();
         bad_ver[18] = (32_u32 << 16) | 0x40;

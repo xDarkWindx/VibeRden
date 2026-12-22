@@ -62,17 +62,19 @@ use super::tic::{
     map_tsc_max_anisotropy, read_from_snapshot, read_tic_texture_data,
     read_tic_texture_data_with_gob_swap_diag,
 };
+use super::worker::{
+    ActiveSessionKey, OwnedSharedSsboGroup, WorkerDrawKind, WorkerHandle, WorkerMsg,
+    map_worker_shared_ssbos, map_worker_storage_images, session_needs_recreate_for_samples,
+    should_publish_resident_snapshot, worker_tess_stages,
+};
 use super::{
-    ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, OwnedSharedSsboGroup, SsboWritebackEntry,
-    StageSsboAcc, StageStorageImageAcc, VkMaxwell3dSink, VkMaxwell3dSinkConfig, WorkerDrawKind,
-    WorkerHandle, WorkerMsg, check_cross_class_storage_image_aliases,
+    BIND_GROUP_STAGE_FRAGMENT, SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc,
+    VkMaxwell3dSink, VkMaxwell3dSinkConfig, check_cross_class_storage_image_aliases,
     check_cross_class_storage_image_aliases_with_extra_tex, fetch_all_draw_storage_images,
     fetch_all_draw_storage_images_with_gob_swap, fetch_stage_cbufs, fetch_stage_cbufs_with_counter,
     fetch_stage_graphics_storage_images, fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables,
-    map_worker_shared_ssbos, map_worker_storage_images, merge_depth_fallback_logs,
-    resolve_worker_draw_kind, session_needs_recreate_for_samples, should_publish_resident_snapshot,
-    trim_greedy_draw_ssbos_against_non_ssbos, validate_coalesced_ssbo_span,
-    validate_draw_preconditions, vk_err_to_exec_err, worker_tess_stages,
+    merge_depth_fallback_logs, resolve_worker_draw_kind, trim_greedy_draw_ssbos_against_non_ssbos,
+    validate_coalesced_ssbo_span, validate_draw_preconditions, vk_err_to_exec_err,
     write_storage_image_readbacks_to_bus,
 };
 use crate::VkBackendError;
@@ -4014,7 +4016,7 @@ fn validation_enabled_and_last_vk_error_track_worker_errors_and_clear_on_success
     use std::sync::mpsc;
     use std::thread;
 
-    use super::{WorkerHandle, WorkerMsg};
+    use super::worker::{WorkerHandle, WorkerMsg};
 
     let sink_off = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
         validation: false,

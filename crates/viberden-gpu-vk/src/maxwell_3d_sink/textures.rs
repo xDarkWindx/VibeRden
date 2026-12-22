@@ -29,10 +29,10 @@ use super::tic::{
     read_descriptor_words, read_tic_texture_data_with_gob_swap, retarget_decoded_texture,
     tic_format_info, tic_host_swizzle, tic_is_stencil_sampling, vk_formats_alias_compatible,
 };
+use super::worker::{CbufData, OptionalDrawStages, empty_bytes_arc};
 use super::{
-    BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, CbufData, OptionalDrawStages,
-    VkMaxwell3dLandHandle, empty_bytes_arc, read_cbuf_word, read_native_root_table_word,
-    stage_const_buffers,
+    BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dLandHandle, read_cbuf_word,
+    read_native_root_table_word, stage_const_buffers,
 };
 use crate::maxwell_3d::{
     MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,

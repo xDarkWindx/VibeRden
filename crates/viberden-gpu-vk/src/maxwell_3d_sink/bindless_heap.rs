@@ -31,7 +31,7 @@ use super::tic::{
     retarget_decoded_texture, tic_format_info, tic_host_swizzle, tic_is_stencil_sampling,
     vk_formats_alias_compatible,
 };
-use super::{ActiveSessionKey, WorkerMsg, empty_bytes_arc};
+use super::worker::{ActiveSessionKey, WorkerMsg, empty_bytes_arc};
 use crate::maxwell_3d::{
     MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
     map_tic_format_to_vk, tic_format_aspect,

@@ -12,6 +12,8 @@ use viberden_types::cpu::{
     MemoryFaultKind,
 };
 
+#[cfg(windows)]
+use crate::abi::FastmemFaultSiteMode;
 use crate::abi::{
     CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD, CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS,
     CONFIG_FLAG_HOOK_DATA_CACHE_OPS, CoreExecutionMode, DynarmicImageKind,
@@ -304,7 +306,7 @@ impl CpuEnv for TestJitEnv {
     }
 
     fn write_u128(&mut self, addr: GuestVAddr, val: u128) -> Result<(), CpuMemoryFault> {
-        self.write_u128_calls += 1;
+        self.write_u128_calls = self.write_u128_calls.saturating_add(1);
         self.write_checked(addr, &val.to_le_bytes())
     }
 
@@ -3687,17 +3689,19 @@ fn run_byte_copy(
     let mut core =
         DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
 
-    let (code, data) = (0x1000_u64, 0x4000_u64);
+    let (text_va, data) = (0x1000_u64, 0x4000_u64);
     let mut env = TestJitEnv::new(1_000_000);
-    env.map_page(code, PagePerms::RWX);
+    env.map_page(text_va, PagePerms::RWX);
     env.map_page(data, PagePerms::RW);
     let pattern: Vec<u8> = (0..4096_u32)
-        .map(|i| (i.wrapping_mul(167) >> 3) as u8)
+        .map(|i| {
+            i.wrapping_mul(167).to_le_bytes()[0] >> 3 | (i.wrapping_mul(167).to_le_bytes()[1] << 5)
+        })
         .collect();
     env.write_raw_bytes(data, &pattern);
-    let imm9 = (step as u32 & 0x1FF) << 12;
+    let imm9 = (u32::from_le_bytes(i32::try_from(step).unwrap().to_le_bytes()) & 0x1FF) << 12;
     env.write_insns(
-        code,
+        text_va,
         &[
             0x3840_0400 | imm9 | (1 << 5) | 9,
             0xF100_0400 | (2 << 5) | 2,
@@ -3707,12 +3711,12 @@ fn run_byte_copy(
         ],
     );
     let mut ctx = CpuContext {
-        pc: GuestVAddr::new(code),
+        pc: GuestVAddr::new(text_va),
         ..CpuContext::default()
     };
-    ctx.x[1] = data + source;
+    ctx.x[1] = data.wrapping_add(source);
     ctx.x[2] = count;
-    ctx.x[8] = data + destination;
+    ctx.x[8] = data.wrapping_add(destination);
     core.set_context(&ctx).unwrap();
     let halt = core.run(&mut env);
     assert_eq!(halt, HaltReason::Svc { imm: 0 });
@@ -3724,7 +3728,9 @@ fn run_byte_copy(
 fn real_jit_wide_byte_copy_matches_the_loop_as_written() {
     const BYTE_COPY_OFF: u64 = 1 << 24;
     let pattern: Vec<u8> = (0..4096_u32)
-        .map(|i| (i.wrapping_mul(167) >> 3) as u8)
+        .map(|i| {
+            i.wrapping_mul(167).to_le_bytes()[0] >> 3 | (i.wrapping_mul(167).to_le_bytes()[1] << 5)
+        })
         .collect();
     for step in [1_i64, -1] {
         // A store that a later load reads back must be seen by it, so the distance matters both ways.

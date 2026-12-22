@@ -25,6 +25,7 @@ use viberden_shader::{
 };
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
+use super::ranges::PhysRangeCache;
 use super::shader_code::{
     MAX_SHADER_CODE_BYTES, fetch_maxwell_shader_bytecode, forward_branch_target,
 };
@@ -54,10 +55,9 @@ use super::tic::{
     read_tic_texture_data_with_gob_swap_diag,
 };
 use super::{
-    ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, OwnedSharedSsboGroup, PhysRangeCache,
-    SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
-    WorkerDrawKind, WorkerHandle, WorkerMsg, apply_zeta_clear_rect_ds,
-    check_cross_class_storage_image_aliases,
+    ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, OwnedSharedSsboGroup, SsboWritebackEntry,
+    StageSsboAcc, StageStorageImageAcc, VkMaxwell3dSink, VkMaxwell3dSinkConfig, WorkerDrawKind,
+    WorkerHandle, WorkerMsg, apply_zeta_clear_rect_ds, check_cross_class_storage_image_aliases,
     check_cross_class_storage_image_aliases_with_extra_tex, decode_supported_zeta_format,
     fetch_all_draw_storage_images, fetch_all_draw_storage_images_with_gob_swap,
     fetch_initial_zeta_for_draw, fetch_stage_cbufs, fetch_stage_cbufs_with_counter,
@@ -5130,7 +5130,8 @@ fn b1_window_origin_lower_left_flips_zeta_and_rtx_color_clear_scissor() {
 
 #[test]
 fn backing_ranges_overlap_and_aliased_bus_reject_rt_zeta_alias_without_mutation() {
-    use super::{backing_ranges_overlap, validate_draw_preconditions};
+    use super::ranges::backing_ranges_overlap;
+    use super::validate_draw_preconditions;
 
     struct AliasBus {
         backing_map: BTreeMap<u64, Vec<(u64, u64)>>,

@@ -13,6 +13,10 @@ use viberden_hw_spec::maxwell::{
 use viberden_shader::{ShaderStage, TexTarget};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex};
 
+use super::ranges::{
+    PhysRangeCache, PhysRangeList, effective_mapping_epochs, page_stamps_overlap_phys,
+    phys_len_ranges_overlap_end_ranges, region_idx_overlaps_phys, va_range_overlaps_any,
+};
 use super::texture_cache::{
     DrawScratchBuffers, RegionEpochs, TextureDecodeCache, TextureDecodeCacheKey,
 };
@@ -27,11 +31,7 @@ use super::tic::{
     retarget_decoded_texture, tic_format_info, tic_host_swizzle, tic_is_stencil_sampling,
     vk_formats_alias_compatible,
 };
-use super::{
-    ActiveSessionKey, PhysRangeCache, PhysRangeList, WorkerMsg, effective_mapping_epochs,
-    empty_bytes_arc, page_stamps_overlap_phys, phys_len_ranges_overlap_end_ranges,
-    region_idx_overlaps_phys, va_range_overlaps_any,
-};
+use super::{ActiveSessionKey, WorkerMsg, empty_bytes_arc};
 use crate::maxwell_3d::{
     MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
     map_tic_format_to_vk, tic_format_aspect,

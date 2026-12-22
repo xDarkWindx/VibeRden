@@ -20,6 +20,7 @@ use super::descriptor_cache::{
     CachedResidentTexFast, CachedResidentTexFastSource, CachedStaticTexFast, CachedTicSlot,
     DescriptorPoolCache, tic_raw_address_is_unmapped,
 };
+use super::ranges::{PhysRangeCache, PhysRangeList};
 use super::texture_cache::{DrawScratchBuffers, RegionEpochs, TextureDecodeCache};
 use super::tic::{
     BlockLinearMipLayout, DecodedTexture2d, build_sampler_from_tsc,
@@ -30,8 +31,8 @@ use super::tic::{
 };
 use super::{
     BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, CbufData, OptionalDrawStages,
-    PhysRangeCache, PhysRangeList, VkMaxwell3dLandHandle, empty_bytes_arc, read_cbuf_word,
-    read_native_root_table_word, stage_const_buffers,
+    VkMaxwell3dLandHandle, empty_bytes_arc, read_cbuf_word, read_native_root_table_word,
+    stage_const_buffers,
 };
 use crate::maxwell_3d::{
     MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,

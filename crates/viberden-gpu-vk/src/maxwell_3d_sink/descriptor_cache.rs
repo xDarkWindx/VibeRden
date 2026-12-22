@@ -10,14 +10,14 @@ use viberden_types::{
     ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
 };
 
+use super::DirtySsboIndex;
+use super::ranges::{
+    PhysRangeList, effective_mapping_epochs, page_stamps_overlap_phys, va_range_overlaps_any,
+};
 use super::texture_cache::RegionEpochs;
 use super::tic::{
     DESCRIPTOR_BYTES, DecodedTexture2d, build_sampler_from_tsc, compute_tic_cache_footprint,
     read_descriptor_words,
-};
-use super::{
-    DirtySsboIndex, PhysRangeList, effective_mapping_epochs, page_stamps_overlap_phys,
-    va_range_overlaps_any,
 };
 use crate::maxwell_3d::MipChainSlice;
 use crate::maxwell_3d_state::Maxwell3dSamplerConfig;

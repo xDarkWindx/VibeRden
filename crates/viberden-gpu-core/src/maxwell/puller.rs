@@ -155,10 +155,6 @@ impl Puller {
         self.native_ampere_mode
     }
 
-    pub(crate) fn set_native_ampere_mode(&mut self, enabled: bool) {
-        self.native_ampere_mode = enabled;
-    }
-
     pub(crate) fn placeholder() -> Self {
         Self {
             limits: PullerLimits::default(),

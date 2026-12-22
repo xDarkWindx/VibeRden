@@ -1,0 +1,366 @@
+//! Cross-stage Maxwell command stream (`BackOp`) and sink contract (`BackOpSink`) separating
+//! `MaxwellFrontExecutor` (GPFIFO fetch, puller decode, Maxwell/Ampere 3D state & MME) from
+//! `MaxwellBackExecutor` (guest memory writes, Vulkan sinks, syncpoints, Fermi 2D, Compute).
+
+use std::sync::Arc;
+
+use viberden_memory_model::WritePos;
+use viberden_types::{ChannelHandle, GpuVAddr};
+
+use crate::pipeline::GpuVAddrRange;
+
+use super::{
+    DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError, I2mUploadOp,
+    Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDrawState, Maxwell3dVertexStream,
+    NativeRootTables, TuringMmeProgramSnapshot,
+};
+
+/// Monotonic draw-state generation tuple captured by `GPUFront` for a 3D draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawStateGens {
+    /// Register-bank draw-state generation (`RegisterBank::draw_state_gen`).
+    pub draw_state_gen: u64,
+    /// Constant-buffer binding table generation.
+    pub const_buffers_gen: u64,
+    /// Vertex-stream address/limit range generation.
+    pub vertex_stream_range_gen: u64,
+    /// Whether Ampere 3D (`0xC797`) mode was active for this draw.
+    pub ampere_mode: bool,
+}
+
+/// Geometry/index invocation payload carried by both [`BackDrawBase`] and [`BackDrawDelta`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackDrawKind {
+    /// Non-indexed `DrawArrays` invocation.
+    Arrays {
+        /// First vertex index.
+        first_vertex: u32,
+        /// Number of vertices to draw.
+        vertex_count: u32,
+    },
+    /// Indexed `DrawIndexed` invocation.
+    Indexed {
+        /// First index element offset.
+        first_index: u32,
+        /// Number of indices to draw.
+        index_count: u32,
+        /// Index element size in bytes (`1`, `2`, or `4`).
+        index_format_bytes: u8,
+        /// Validated GPU VA range of the bound index buffer.
+        index_buffer: GpuVAddrRange,
+    },
+}
+
+/// Full 3D draw state emitted by `GPUFront` when `draw_state_gen` or `ampere_mode` changed since
+/// the previous draw on this channel.
+///
+/// `state` is popped from an untagged free pool on `GPUFront` and returned to the untagged free
+/// pool by `GPUBack` after swapping reusable allocations out of the previous cached snapshot.
+#[derive(Debug)]
+pub struct BackDrawBase {
+    /// Generation tuple at draw capture time.
+    pub gens: DrawStateGens,
+    /// Globally unique `(exec_id << 40 | draw_state_gen)` state epoch, or `0` on overflow.
+    pub state_epoch: u64,
+    /// Draw arrays vs indexed invocation parameters.
+    pub kind: BackDrawKind,
+    /// Full captured Maxwell/Ampere 3D draw state.
+    pub state: Box<Maxwell3dDrawState>,
+}
+
+/// Sparse bank-level Ampere `NativeRootTables` update for [`BackDrawDelta`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootTableBankUpdate {
+    /// Bank index in `0..NativeRootTables::COUNT` (corresponds to constant buffer banks `24..=31`).
+    pub bank_idx: u8,
+    /// Monotonic generation counter of this bank at draw capture time.
+    pub generation: u64,
+    /// Full 64-word (`256`-byte) contents of the updated bank.
+    pub words: [u32; NativeRootTables::WORDS_PER_TABLE],
+}
+
+/// Compact per-draw delta emitted by `GPUFront` when `draw_state_gen` and `ampere_mode` match the
+/// previous draw on this channel.
+#[derive(Debug, Clone)]
+pub struct BackDrawDelta {
+    /// Generation tuple at draw capture time.
+    pub gens: DrawStateGens,
+    /// Globally unique `(exec_id << 40 | draw_state_gen)` state epoch, or `0` on overflow.
+    pub state_epoch: u64,
+    /// Draw arrays vs indexed invocation parameters.
+    pub kind: BackDrawKind,
+    /// Active primitive topology.
+    pub topology: u32,
+    /// Signed base vertex offset (`GLOBAL_BASE_VERTEX_INDEX`).
+    pub base_vertex: i32,
+    /// Base instance index (`GLOBAL_BASE_INSTANCE_INDEX + draw_instance_offset`).
+    pub base_instance: u32,
+    /// Draw-begin instance offset counter.
+    pub draw_instance_offset: u32,
+    /// Number of instances (may be `> 1` after instanced macro coalescing).
+    pub instance_count: u32,
+    /// When `true`, `vertex_streams` holds the newly decoded streams for `gens.vertex_stream_range_gen`.
+    pub vertex_streams_changed: bool,
+    /// Reused storage for updated vertex streams when `vertex_streams_changed` is `true`.
+    pub vertex_streams: Vec<Maxwell3dVertexStream>,
+    /// Sparse changed constant-buffer bindings `(stage, slot, binding)` when `const_buffers_gen` changed.
+    pub const_buffer_updates: Vec<(u8, u8, Option<Maxwell3dConstBufferBinding>)>,
+    /// Sparse changed Ampere root-table banks when `ampere_mode` is active.
+    pub root_table_updates: Vec<RootTableBankUpdate>,
+}
+
+impl BackDrawDelta {
+    /// Creates an empty reusable [`BackDrawDelta`] container.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            gens: DrawStateGens {
+                draw_state_gen: 0,
+                const_buffers_gen: 0,
+                vertex_stream_range_gen: 0,
+                ampere_mode: false,
+            },
+            state_epoch: 0,
+            kind: BackDrawKind::Arrays {
+                first_vertex: 0,
+                vertex_count: 0,
+            },
+            topology: 0,
+            base_vertex: 0,
+            base_instance: 0,
+            draw_instance_offset: 0,
+            instance_count: 1,
+            vertex_streams_changed: false,
+            vertex_streams: Vec::new(),
+            const_buffer_updates: Vec::new(),
+            root_table_updates: Vec::new(),
+        }
+    }
+
+    /// Clears dynamic vectors while retaining allocated capacities for pool reuse.
+    pub fn clear_for_recycle(&mut self) {
+        self.vertex_streams_changed = false;
+        self.vertex_streams.clear();
+        self.const_buffer_updates.clear();
+        self.root_table_updates.clear();
+    }
+}
+
+/// Batched non-overlapping inline `CONST_BUFFER_DATA` writes moved from `GPUFront` to `GPUBack`.
+#[derive(Debug, Default)]
+pub struct InlineCbufBatch {
+    /// Non-overlapping `(gpu_va, byte_offset_in_bytes, byte_len)` runs in push order.
+    pub runs: Vec<(u64, usize, usize)>,
+    /// Packed little-endian payload bytes referenced by `runs`.
+    pub bytes: Vec<u8>,
+}
+
+impl InlineCbufBatch {
+    /// Clears runs and bytes while preserving allocated capacities for pool reuse.
+    pub fn clear(&mut self) {
+        self.runs.clear();
+        self.bytes.clear();
+    }
+
+    /// Returns `true` when no pending constant-buffer runs are buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+}
+
+/// Single value-boundary operation emitted by `GPUFront` and executed in stream order by `GPUBack`.
+#[derive(Debug)]
+pub enum BackOp {
+    /// Batched inline `CONST_BUFFER_DATA` writes to guest GPU memory.
+    InlineCbufBatch(Box<InlineCbufBatch>),
+    /// Full Maxwell/Ampere 3D draw installing a new cached base snapshot on `GPUBack`.
+    DrawBase(Box<BackDrawBase>),
+    /// Incremental Maxwell/Ampere 3D draw updating `GPUBack`'s cached base snapshot.
+    DrawDelta(Box<BackDrawDelta>),
+    /// Maxwell/Ampere 3D `CLEAR_SURFACE` snapshot.
+    ClearSurface(Box<Maxwell3dClearSnapshot>),
+    /// Maxwell/Ampere 3D pipeline barrier (`WAIT_FOR_IDLE` / `INVALIDATE_*` / `BARRIER`).
+    Barrier3d {
+        /// Hardware 3D method word offset that triggered the barrier.
+        method: u16,
+    },
+    /// Host1x syncpoint increment (from Puller or Maxwell 3D).
+    SyncpointIncrement {
+        /// Host1x syncpoint ID.
+        id: u32,
+    },
+    /// Puller semaphore release write (`4` or `16` bytes).
+    SemaphoreRelease {
+        /// Destination GPU virtual address.
+        addr: GpuVAddr,
+        /// 32-bit payload value.
+        payload: u32,
+        /// Report size in bytes (`4` or `16`).
+        byte_len: u8,
+    },
+    /// Maxwell 3D semaphore report release write (`operation == 0 | 2` with non-zero `addr`).
+    SemaphoreReportRelease {
+        /// Destination GPU virtual address.
+        addr: GpuVAddr,
+        /// 32-bit payload value.
+        payload: u32,
+        /// Report size in bytes (`4` or `16`).
+        byte_len: u8,
+    },
+    /// Maxwell 3D semaphore report acquire check (`operation == 1`, fail-closed if unmet).
+    SemaphoreReportAcquire {
+        /// Source GPU virtual address.
+        addr: GpuVAddr,
+        /// Expected 32-bit payload value.
+        payload: u32,
+    },
+    /// Inline-to-Memory (`0xA140` / `0xB197` / `0xC797`) linear or block-linear upload.
+    I2mUpload {
+        /// Decoded upload payload and layout.
+        upload: Box<I2mUploadOp>,
+        /// Whether Turing/Ampere intra-GOB sector bit swap is active.
+        turing_gob_swap: bool,
+    },
+    /// Maxwell DMA (`0xB0B5`) copy operation.
+    DmaCopy {
+        /// Decoded copy descriptor.
+        copy: Box<DmaCopyOp>,
+        /// Whether Turing/Ampere intra-GOB sector bit swap is active.
+        turing_gob_swap: bool,
+    },
+    /// Maxwell DMA (`0xB0B5`) constant-fill clear operation.
+    DmaClear {
+        /// Decoded clear descriptor.
+        clear: Box<DmaClearOp>,
+        /// Whether Turing/Ampere intra-GOB sector bit swap is active.
+        turing_gob_swap: bool,
+    },
+    /// Maxwell DMA (`0xB0B5`) query/semaphore report release.
+    DmaQueryReport(DmaQueryReport),
+    /// Forwarded Fermi 2D (`0x902D`) engine method.
+    Fermi2dMethod {
+        /// Monotonic stream write position.
+        pos: WritePos,
+        /// Source GPU channel handle.
+        channel: ChannelHandle,
+        /// Raw engine method dispatch.
+        dispatch: EngineMethodDispatch,
+        /// Whether Turing/Ampere intra-GOB sector bit swap is active for CPU fallback blits.
+        turing_gob_swap: bool,
+    },
+    /// Forwarded Kepler/Maxwell/Ampere Compute (`0xB1C0` / `0xC7C0`) engine method.
+    ComputeMethod {
+        /// Raw engine method dispatch.
+        dispatch: EngineMethodDispatch,
+        /// Immutable MME64 program snapshot captured by `GPUFront` at stream position when
+        /// invoking an Ampere Compute macro (`is_last_call == true`).
+        mme_snapshot: Option<Arc<TuringMmeProgramSnapshot>>,
+        /// `true` when `GPUFront` already applied a top-level `LOAD_MME_*` upload to the
+        /// TSG-shared MME64 store in stream order, so `GPUBack` updates only `native_regs`.
+        front_applied_mme_upload: bool,
+        /// Whether Turing/Ampere intra-GOB sector bit swap is active for inline I2M uploads.
+        turing_gob_swap: bool,
+    },
+}
+
+/// Internal lightweight 3D op produced by [`Maxwell3dEngine`](super::Maxwell3dEngine)'s fast Front
+/// path, bypassing unused `Maxwell3dOp` attachment vectors and `Box<Maxwell3dDrawState>` clones
+/// on delta draws.
+#[derive(Debug)]
+pub(crate) enum Front3dOp {
+    ConstBufferUpdate {
+        base_addr: GpuVAddr,
+        size: u32,
+        offset: u32,
+        word: u32,
+    },
+    InlineUpload(Box<I2mUploadOp>),
+    Syncpoint {
+        id: u16,
+    },
+    SemaphoreReport {
+        addr: GpuVAddr,
+        payload: u32,
+        byte_len: u8,
+        operation: u8,
+    },
+    Barrier {
+        method: u16,
+    },
+    ClearSurface(Box<Maxwell3dClearSnapshot>),
+    DrawBase(Box<BackDrawBase>),
+    DrawDelta(Box<BackDrawDelta>),
+}
+
+/// Sink connecting [`MaxwellFrontExecutor`](super::MaxwellFrontExecutor) to
+/// [`MaxwellBackExecutor`](super::MaxwellBackExecutor) — either directly in synchronous `exact`
+/// mode or across a bounded batch channel in 3-stage `GPUFront ∥ GPUBack` mode.
+pub trait BackOpSink {
+    /// Emits a single [`BackOp`] in stream order and returns its monotonic sequence number (`>= 1`).
+    fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError>;
+
+    /// Returns the sequence number of the most recently pushed [`BackOp`] (`0` if none yet).
+    fn current_seq(&self) -> u64;
+
+    /// Returns an untagged recycled [`Maxwell3dDrawState`] box if available for [`BackOp::DrawBase`].
+    fn take_recycled_draw_state(&mut self) -> Option<Box<Maxwell3dDrawState>> {
+        None
+    }
+
+    /// Returns a recycled [`BackDrawDelta`] box if available for [`BackOp::DrawDelta`].
+    fn take_recycled_draw_delta(&mut self) -> Option<Box<BackDrawDelta>> {
+        None
+    }
+
+    /// Returns a recycled empty [`InlineCbufBatch`] box if available.
+    fn take_recycled_cbuf_batch(&mut self) -> Option<Box<InlineCbufBatch>> {
+        None
+    }
+
+    /// Reads pushbuffer bytes for a GPFIFO entry.
+    ///
+    /// `wait_seq` is the [`BackOp`] sequence recorded at the most recent GPFIFO entry carrying
+    /// hardware bit 63 (`sync`). Queued sinks ensure `GPUBack` has consumed up to `wait_seq`
+    /// (and landed any overlapping GPU-dirty ranges) before reading guest memory.
+    fn read_pushbuffer(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+        wait_seq: u64,
+    ) -> Result<(), GpuExecError>;
+
+    /// Reads guest GPU memory for a Maxwell 3D macro (`ConditionalRender` or MME64 FIFO DMA
+    /// `op 7`). Queued sinks flush all pending ops and wait for `GPUBack` to reach
+    /// [`Self::current_seq`] (plus dirty landing) before reading.
+    fn read_macro(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError>;
+
+    /// Reads a 32-bit little-endian semaphore word for a Puller `SemaphoreAction::Acquire`.
+    /// Queued sinks flush all pending ops and wait for `GPUBack` to reach [`Self::current_seq`]
+    /// (plus dirty landing) before reading.
+    fn read_acquire_u32(&mut self, gpu_va: GpuVAddr) -> Result<u32, GpuExecError>;
+
+    /// Cumulative wall-clock nanoseconds spent synchronously inside `GPUBack` on the calling
+    /// thread (`0` for asynchronous queued sinks). Used so `exact` mode excludes synchronous Back
+    /// execution time from `m3d_front_ns`.
+    fn sync_back_ns(&self) -> u64 {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BackOp, Front3dOp};
+
+    #[test]
+    fn back_op_is_send_and_compact() {
+        fn assert_send<T: Send + 'static>() {}
+        assert_send::<BackOp>();
+        assert_send::<Front3dOp>();
+        assert!(
+            std::mem::size_of::<BackOp>() <= 64,
+            "BackOp unexpectedly large: {} bytes",
+            std::mem::size_of::<BackOp>()
+        );
+    }
+}

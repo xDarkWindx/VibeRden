@@ -15,6 +15,7 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use crate::pipeline::GpuVAddrRange;
 
+pub mod back_op;
 pub mod dma;
 pub mod engine_2d;
 pub mod engine_3d;
@@ -27,6 +28,10 @@ mod mme_turing_hle;
 pub mod puller;
 pub mod reg_file;
 
+pub use back_op::{
+    BackDrawBase, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DrawStateGens, InlineCbufBatch,
+    RootTableBankUpdate,
+};
 pub use dma::{
     DmaClearOp, DmaCopyKind, DmaCopyOp, DmaInterruptType, DmaOperandLayout, DmaQueryReport,
     DmaRemapPayload, I2mLayout, I2mUploadOp, MaxwellDmaState, MaxwellI2mState,
@@ -65,8 +70,8 @@ pub use engine_compute::{
 pub use exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
     DEFAULT_MAX_SURFACE_BYTES, FailClosedFermi2dSink, Fermi2dBlitSink, GpuExecError, GpuExecLimits,
-    GpuMemoryBus, GpuMemoryReader, MaxwellChannelExecutor, SignedBlitRect, SignedPitchedCopy,
-    SubmitStats,
+    GpuMemoryBus, GpuMemoryReader, MaxwellBackExecutor, MaxwellChannelExecutor,
+    MaxwellFrontExecutor, SignedBlitRect, SignedPitchedCopy, SubmitStats,
     block_linear_byte_offset, block_linear_byte_offset_turing,
     block_linear_byte_offset_with_gob_swap, execute_blit2d_rect, execute_pitched_copy_signed,
     swizzle_subrect, swizzle_subrect_turing, swizzle_subrect_with_gob_swap, unswizzle_subrect,

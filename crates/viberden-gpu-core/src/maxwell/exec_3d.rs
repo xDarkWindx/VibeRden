@@ -337,6 +337,7 @@ impl Maxwell3dDrawSnapshot {
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
 /// OOB offset (`offset + 4 > size`), or 40-bit VA overflow.
+#[cfg(test)]
 pub(crate) fn execute_const_buffer_update(
     base_addr: GpuVAddr,
     size: u32,

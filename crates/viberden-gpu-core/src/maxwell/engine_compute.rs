@@ -1085,6 +1085,16 @@ impl MaxwellComputeEngine {
     /// (`SEND_SIGNALING_PCAS_B` / `SEND_SIGNALING_PCAS2_B` / inline QMD), inline I2M uploads,
     /// and OOB methods.
     pub fn call_method(&mut self, dispatch: EngineMethodDispatch) -> Result<(), GpuExecError> {
+        self.call_method_with_front_upload(dispatch, false)
+    }
+
+    /// Like [`Self::call_method`], skipping the shared MME64 store upload when `GPUFront` already
+    /// applied a top-level `LOAD_MME_*` write in stream order (`front_applied_mme_upload == true`).
+    pub fn call_method_with_front_upload(
+        &mut self,
+        dispatch: EngineMethodDispatch,
+        front_applied_mme_upload: bool,
+    ) -> Result<(), GpuExecError> {
         if dispatch.class == MaxwellEngineClass::AmpereCompute {
             self.ampere_mode = true;
             if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
@@ -1098,11 +1108,13 @@ impl MaxwellComputeEngine {
                 | ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM
                 | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER
                 | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM => {
-                    let mut ctx = self.turing_shared.lock().map_err(|_| {
-                        GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
-                    })?;
-                    ctx.write_compute_upload_method(dispatch.method, dispatch.argument)
-                        .map_err(MaxwellFrontError::from)?;
+                    if !front_applied_mme_upload {
+                        let mut ctx = self.turing_shared.lock().map_err(|_| {
+                            GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
+                        })?;
+                        ctx.write_compute_upload_method(dispatch.method, dispatch.argument)
+                            .map_err(MaxwellFrontError::from)?;
+                    }
                 }
                 maxwell_compute_reg::LOAD_INLINE_QMD_DATA_LAST => {
                     return Err(GpuExecError::UnsupportedOp {
@@ -1169,9 +1181,35 @@ impl MaxwellComputeEngine {
         bus: &mut dyn GpuMemoryBus,
         sink: &mut dyn KeplerComputeSink,
     ) -> Result<bool, GpuExecError> {
+        self.call_method_with_sink_and_snapshot(dispatch, None, false, false, bus, sink)
+    }
+
+    /// Processes a forwarded Compute method using an optional MME64 program snapshot captured by
+    /// `GPUFront` at stream position (`P16`).
+    ///
+    /// When `front_applied_mme_upload` is `true`, top-level `LOAD_MME_*` writes update only
+    /// `native_regs` because `GPUFront` already updated the shared MME64 program store in stream
+    /// order. When `queued_mode` is `true`, nested `LOAD_MME_*` methods emitted from *inside* a
+    /// compute macro fail explicitly with `queued_compute_macro_mme_upload`.
+    pub fn call_method_with_sink_and_snapshot(
+        &mut self,
+        dispatch: EngineMethodDispatch,
+        mme_snapshot: Option<Arc<TuringMmeProgramSnapshot>>,
+        front_applied_mme_upload: bool,
+        queued_mode: bool,
+        bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn KeplerComputeSink,
+    ) -> Result<bool, GpuExecError> {
         if dispatch.class == MaxwellEngineClass::AmpereCompute {
             self.ampere_mode = true;
-            return self.call_ampere_method_with_sink(dispatch, bus, sink);
+            return self.call_ampere_method_with_sink(
+                dispatch,
+                mme_snapshot,
+                front_applied_mme_upload,
+                queued_mode,
+                bus,
+                sink,
+            );
         }
         self.ampere_mode = false;
         self.write_checked_reg(dispatch)?;
@@ -1193,23 +1231,36 @@ impl MaxwellComputeEngine {
     fn call_ampere_method_with_sink(
         &mut self,
         dispatch: EngineMethodDispatch,
+        mme_snapshot: Option<Arc<TuringMmeProgramSnapshot>>,
+        front_applied_mme_upload: bool,
+        queued_mode: bool,
         bus: &mut dyn GpuMemoryBus,
         sink: &mut dyn KeplerComputeSink,
     ) -> Result<bool, GpuExecError> {
         if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
-            return self.process_ampere_macro(dispatch, bus, sink);
+            return self.process_ampere_macro(dispatch, mme_snapshot, queued_mode, bus, sink);
         }
         if self.pending_macro.is_some() {
             return Err(GpuExecError::Front(MaxwellFrontError::InvalidEngineConfig(
                 "non-macro compute method arrived while macro call was pending",
             )));
         }
-        self.apply_ampere_non_macro_method(dispatch.method, dispatch.argument, bus, sink)
+        self.apply_ampere_non_macro_method(
+            dispatch.method,
+            dispatch.argument,
+            false,
+            front_applied_mme_upload,
+            queued_mode,
+            bus,
+            sink,
+        )
     }
 
     fn process_ampere_macro(
         &mut self,
         dispatch: EngineMethodDispatch,
+        mme_snapshot: Option<Arc<TuringMmeProgramSnapshot>>,
+        queued_mode: bool,
         bus: &mut dyn GpuMemoryBus,
         sink: &mut dyn KeplerComputeSink,
     ) -> Result<bool, GpuExecError> {
@@ -1259,19 +1310,23 @@ impl MaxwellComputeEngine {
         let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
         emitted.clear();
         let exec_res = {
-            let cur_ver = self.turing_version.load(Ordering::Acquire);
-            let snap = if let Some((cached_ver, ref cached_snap)) = self.turing_snapshot_cache
-                && cached_ver == cur_ver
-            {
-                Arc::clone(cached_snap)
+            let snap = if let Some(captured) = mme_snapshot {
+                captured
             } else {
-                let mut ctx = self.turing_shared.lock().map_err(|_| {
-                    GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
-                })?;
-                let (ver, s) = ctx.compute_snapshot();
-                drop(ctx);
-                self.turing_snapshot_cache = Some((ver, Arc::clone(&s)));
-                s
+                let cur_ver = self.turing_version.load(Ordering::Acquire);
+                if let Some((cached_ver, ref cached_snap)) = self.turing_snapshot_cache
+                    && cached_ver == cur_ver
+                {
+                    Arc::clone(cached_snap)
+                } else {
+                    let mut ctx = self.turing_shared.lock().map_err(|_| {
+                        GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
+                    })?;
+                    let (ver, s) = ctx.compute_snapshot();
+                    drop(ctx);
+                    self.turing_snapshot_cache = Some((ver, Arc::clone(&s)));
+                    s
+                }
             };
             let mut overlay =
                 ComputeNativeRegOverlay::new(&self.native_regs, &mut self.overlay_scratch);
@@ -1302,7 +1357,15 @@ impl MaxwellComputeEngine {
                 )));
                 break;
             }
-            match self.apply_ampere_non_macro_method(item.method, item.arg, bus, sink) {
+            match self.apply_ampere_non_macro_method(
+                item.method,
+                item.arg,
+                true,
+                false,
+                queued_mode,
+                bus,
+                sink,
+            ) {
                 Ok(true) => dispatched_any = true,
                 Ok(false) => {}
                 Err(err) => {
@@ -1319,10 +1382,17 @@ impl MaxwellComputeEngine {
         Ok(dispatched_any)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "propagates queued/macro MME upload guards alongside bus and sink"
+    )]
     fn apply_ampere_non_macro_method(
         &mut self,
         method: u16,
         argument: u32,
+        from_macro: bool,
+        front_applied_mme_upload: bool,
+        queued_mode: bool,
         bus: &mut dyn GpuMemoryBus,
         sink: &mut dyn KeplerComputeSink,
     ) -> Result<bool, GpuExecError> {
@@ -1346,6 +1416,14 @@ impl MaxwellComputeEngine {
             | ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM
             | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER
             | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM => {
+                if front_applied_mme_upload && !from_macro {
+                    return Ok(false);
+                }
+                if from_macro && queued_mode {
+                    return Err(GpuExecError::UnsupportedOp {
+                        op: "queued_compute_macro_mme_upload",
+                    });
+                }
                 let mut ctx = self.turing_shared.lock().map_err(|_| {
                     GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
                 })?;

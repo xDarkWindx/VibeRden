@@ -1309,6 +1309,24 @@ mod tests {
     }
 
     #[test]
+    fn flushing_every_buffer_is_a_landing_too() {
+        let idx = DirtySsboIndex::default();
+        assert!(idx.take_all().in_flight.is_none());
+        dirty_page(&idx);
+        let taken = idx.take_all();
+        assert_eq!(taken.records.len(), 1);
+        let seen = std::thread::scope(|scope| {
+            scope
+                .spawn(|| idx.overlaps_phys(&[(0x50_0000, 4)]))
+                .join()
+                .expect("second thread")
+        });
+        assert!(seen);
+        drop(taken);
+        assert_eq!(idx.count(), 0);
+    }
+
+    #[test]
     fn bytes_being_landed_stay_dirty_for_other_threads_only() {
         let idx = DirtySsboIndex::default();
         dirty_page(&idx);

@@ -15,6 +15,10 @@ use super::formats::{
     Maxwell3dClearColor, is_astc_2d_tic_format, is_bc_vk_format, tic_format_aspect,
 };
 use super::limits::{DepthFormatSupport, Maxwell3dDeviceLimits};
+use super::pipeline_disk_cache::{
+    MAX_PIPELINE_CACHE_BYTES, fnv1a_128_fast, load_pipeline_cache_from_disk_with_limit,
+    reject_reparse_or_symlink_entry, save_pipeline_cache_to_disk_with_limit,
+};
 use super::vertex::{
     Maxwell3dIndexType, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
     Maxwell3dVertexInputRate, Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
@@ -27,13 +31,11 @@ use super::viewport::{
 };
 use super::{
     AsyncPipelineCompileMode, DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG,
-    DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind, FusedDrawRequest, MAX_PIPELINE_CACHE_BYTES,
-    MAX_RESIDENT_SAMPLERS, Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession,
-    PipelineCompileRequest, SsboBindingSpec, StorageImageBindingSpec, blend_reads_dst_alpha,
-    compute_pipeline_key, fnv1a_128_fast, host_readback_buffer_barrier,
-    load_pipeline_cache_from_disk_with_limit, make_readback_host_barrier, merge_cbuf_bindings,
-    record_depth_fallback_if_emulated, reject_reparse_or_symlink_entry,
-    resolve_pipeline_depth_contract, save_pipeline_cache_to_disk_with_limit,
+    DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind, FusedDrawRequest, MAX_RESIDENT_SAMPLERS,
+    Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession, PipelineCompileRequest,
+    SsboBindingSpec, StorageImageBindingSpec, blend_reads_dst_alpha, compute_pipeline_key,
+    host_readback_buffer_barrier, make_readback_host_barrier, merge_cbuf_bindings,
+    record_depth_fallback_if_emulated, resolve_pipeline_depth_contract,
     select_last_geo_output_attrs, target_reconfigure_flags, validate_and_index_cbufs,
     validate_cbuf_upload_range, validate_depth_bias_params, validate_depth_bounds,
     validate_fixed_point_size, validate_fs_clip_distance_inputs, validate_programmable_point_size,
@@ -9340,7 +9342,7 @@ fn rtx_w25a_geometry_shader_triangle_strip() {
 
 #[test]
 fn w26a1_pipeline_cache_disk_roundtrip_and_corruption_fail_closed() {
-    use super::{
+    use super::pipeline_disk_cache::{
         PipelineCacheIdentity, decode_pipeline_cache_blob, encode_pipeline_cache_blob,
         load_pipeline_cache_from_disk, save_pipeline_cache_to_disk,
     };
@@ -9476,7 +9478,7 @@ fn w26a1_pipeline_cache_disk_roundtrip_and_corruption_fail_closed() {
 
 #[test]
 fn w27_d2_pipeline_cache_rejects_reparse_point_or_symlink() {
-    use super::{
+    use super::pipeline_disk_cache::{
         PipelineCacheIdentity, is_symlink_or_reparse_point, load_pipeline_cache_from_disk,
         save_pipeline_cache_to_disk,
     };
@@ -9584,9 +9586,8 @@ fn w27_d2_pipeline_cache_rejects_reparse_point_or_symlink() {
 
 #[test]
 fn rtx_w26a1_shared_backing_ssbo_aliasing() {
-    use super::{
-        Maxwell3dSharedSsboGroup, load_pipeline_cache_from_disk, save_pipeline_cache_to_disk,
-    };
+    use super::Maxwell3dSharedSsboGroup;
+    use super::pipeline_disk_cache::{load_pipeline_cache_from_disk, save_pipeline_cache_to_disk};
 
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation: true,

@@ -156,12 +156,15 @@ pub const EXP_GPU_FRONT_BACK: &str = "gpu_front_back";
 pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[ExperimentalKeySpec {
     name: EXP_GPU_FRONT_BACK,
     owner_branch: "marco-p16",
-    expires_on: match CalendarDate::new(2027, 2, 1) {
-        Some(date) => date,
-        None => unreachable!(),
+    expires_on: CalendarDate {
+        year: 2027,
+        month: 2,
+        day: 1,
     },
     reason: "validate 3-stage GPUFront || GPUBack || VulkanWorker pipeline before promoting gpu_threading=split",
 }];
+
+const _: () = assert!(CalendarDate::new(2027, 2, 1).is_some());
 
 /// Retired experimental or policy key names that must never be reused (`docs/architecture.md` §10.1).
 pub const RETIRED_KEY_NAMES: &[&str] = &[];

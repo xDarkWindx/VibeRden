@@ -3304,15 +3304,15 @@ mod tests {
         );
 
         let off = PolicySet::resolve(&[], Some("gpu_front_back=off"));
-        assert!(off.problems.is_empty());
+        assert_eq!(off.problems.len(), 0);
         assert!(!off.effective.experiment_enabled("gpu_front_back"));
         assert!(!off.effective.format_effective_log().contains("gpu_front_back"));
 
         let bad = PolicySet::resolve(&[], Some("gpu_front_back=maybe"));
-        assert!(!bad.problems.is_empty());
+        assert_ne!(bad.problems.len(), 0);
 
         let dup = PolicySet::resolve(&[], Some("gpu_front_back=on,gpu_front_back=off"));
-        assert!(!dup.problems.is_empty());
+        assert_ne!(dup.problems.len(), 0);
 
         let mut downgraded = on.effective;
         downgraded.disable_experiment("gpu_front_back", "record_trace requires exact");

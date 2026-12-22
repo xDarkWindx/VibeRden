@@ -426,6 +426,8 @@ impl VkMaxwell3dSink {
         };
         let geom_buffer_cache = GeomBufferCache {
             dirty_ssbos: Arc::clone(&dirty_ssbos),
+            hot_page_cooldown_enabled: config.policies.page_rewatch_mode()
+                == PageRewatchMode::Learned,
             ..GeomBufferCache::default()
         };
         let cbuf_arc_pool: CbufArcPool =
@@ -663,6 +665,7 @@ impl VkMaxwell3dSink {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
         self.ssbo_content_cache.on_submit_boundary();
         self.cbuf_read_cache.on_submit_boundary();
+        self.geom_buffer_cache.on_submit_boundary();
         self.descriptor_pool_cache.on_submit_boundary();
         if self.eager_ssbo_written_in_submit {
             self.eager_ssbo_written_in_submit = false;

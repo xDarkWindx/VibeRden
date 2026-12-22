@@ -29,6 +29,10 @@ const GEOM_CACHE_MAX_SINGLE_BYTES: u64 = 64 * 1024 * 1024;
 const GEOM_VOLATILE_MAX_BYTES: usize = 16 * 1024;
 const GEOM_VOLATILE_STRIKE_LIMIT: u8 = 8;
 const GEOM_VOLATILE_EXPIRE_CALLS: u64 = 200_000;
+const GEOM_HOT_PAGE_STRIKE_THRESHOLD: u8 = 4;
+const GEOM_MAX_HOT_PAGES_PER_ENTRY: usize = 512;
+const GEOM_LOOKUP_CACHE_SLOTS: usize = 128;
+const GEOM_LOOKUP_CACHE_MASK: usize = GEOM_LOOKUP_CACHE_SLOTS - 1;
 
 /// Fast FNV-1a sample hash over length + start/middle/end windows (<=192 bytes inspected) used
 /// to distinguish static geometry buffers from dynamic per-frame streaming buffers before
@@ -124,6 +128,7 @@ pub(super) struct VbBindMemo {
     global_write_epoch: u64,
     armed_invalidation_epoch: Option<u64>,
     region_epochs: ArmedRegionEpochs,
+    hot_submit_seq: Option<u64>,
 }
 
 pub(super) struct IbBindMemo {
@@ -142,9 +147,18 @@ pub(super) struct IbBindMemo {
     global_write_epoch: u64,
     armed_invalidation_epoch: Option<u64>,
     region_epochs: ArmedRegionEpochs,
+    hot_submit_seq: Option<u64>,
+}
+
+struct GeomHotPage {
+    phys_addr: u64,
+    va_off: usize,
+    len: usize,
+    shadow: Box<[u8]>,
 }
 
 pub(super) struct GeomBufferEntry {
+    base_va: u64,
     byte_len: usize,
     content_id: u64,
     global_write_epoch: u64,
@@ -154,22 +168,35 @@ pub(super) struct GeomBufferEntry {
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
     page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    rearm_strikes: FxHashMap<PageIndex, u8>,
+    hot_pages: Vec<GeomHotPage>,
+    hot_submit_seq: u64,
+    hot_global_write_epoch: u64,
+    hot_region_write_epoch: u64,
     last_used: u64,
     volatile_strikes: u8,
     max_index_cache: FxHashMap<(u64, u64, u8, bool), Option<u32>>,
 }
 
 pub(super) struct GeomBufferCache {
-    pub(super) entries: BTreeMap<u64, GeomBufferEntry>,
+    pub(super) slab: Vec<Option<GeomBufferEntry>>,
+    pub(super) free_slots: Vec<usize>,
+    pub(super) base_to_slot: BTreeMap<u64, usize>,
+    pub(super) lookup_cache: Box<[(u64, u64, usize, u64); GEOM_LOOKUP_CACHE_SLOTS]>,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
+    /// When `true` (`page_rewatch=learned`), 4 KiB pages dirtied >= 4 times inside a resident
+    /// geometry buffer enter per-page hot cooldown (left `ReadWrite`, checked once per GPFIFO
+    /// submit via `bytes_equal_physical` instead of thrashing `NtProtectVirtualMemory` and CPU
+    /// fastmem faults).
+    pub(super) hot_page_cooldown_enabled: bool,
+    pub(super) submit_seq: u64,
     /// Maps `gpu_va -> (max_seen_len, sample_hash, prefix_hash, region_write_epoch)` for
     /// content-verified 2-hit admission so dynamic streaming ring buffers never allocate
     /// persistent `VkBuffer`s, while shared static mesh VBs/IBs drawn with varying sub-mesh
     /// lengths promote cleanly instead of getting blacklisted as volatile.
     pub(super) seen_vas: FxHashMap<u64, (u64, u64, u64, u64)>,
-    /// Short-lived streaming-inline bypass (`gpu_va -> expire_seq`) for tiny (`<= 16 KiB`)
-    /// immediate-mode buffers overwritten before every single draw with zero clean hits in
-    /// between. Expires automatically so reused memory pools re-promote to resident GPU buffers.
+    /// Short-lived streaming-inline bypass (`gpu_va -> expire_seq`) for immediate-mode or
+    /// oversized hot-thrashed buffers. Expires automatically so reused memory pools re-promote.
     pub(super) volatile_vas: FxHashMap<u64, u64>,
     pub(super) total_bytes: u64,
     pub(super) budget: CacheBudget,
@@ -186,15 +213,20 @@ pub(super) struct GeomBufferCache {
 impl Default for GeomBufferCache {
     fn default() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            slab: Vec::new(),
+            free_slots: Vec::new(),
+            base_to_slot: BTreeMap::new(),
+            lookup_cache: Box::new([(0, 0, 0, 0); GEOM_LOOKUP_CACHE_SLOTS]),
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
+            hot_page_cooldown_enabled: false,
+            submit_seq: 1,
             seen_vas: FxHashMap::default(),
             volatile_vas: FxHashMap::default(),
             total_bytes: 0,
             budget: CacheBudget::buffers_from_device_local(0),
             seq: 0,
             next_id: 0,
-            mutation_gen: 0,
+            mutation_gen: 1,
             vb_memo: Box::new(std::array::from_fn(|_| None)),
             ib_memo: None,
             pending_updates: Vec::new(),
@@ -205,6 +237,55 @@ impl Default for GeomBufferCache {
 }
 
 impl GeomBufferCache {
+    pub(crate) fn on_submit_boundary(&mut self) {
+        self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    fn lookup_slot(gpu_va: u64) -> usize {
+        usize::try_from((gpu_va >> 4) ^ (gpu_va >> 16)).unwrap_or(0) & GEOM_LOOKUP_CACHE_MASK
+    }
+
+    fn bump_mutation_gen(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1).max(1);
+    }
+
+    fn insert_entry(&mut self, base: u64, entry: GeomBufferEntry) {
+        if let Some(old_slot) = self.base_to_slot.remove(&base)
+            && let Some(old) = self.slab.get_mut(old_slot).and_then(Option::take)
+        {
+            self.free_slots.push(old_slot);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(u64::try_from(old.byte_len).unwrap_or(0));
+            self.queue_evict(old.content_id);
+        }
+        let slot = if let Some(free) = self.free_slots.pop() {
+            free
+        } else {
+            let s = self.slab.len();
+            self.slab.push(None);
+            s
+        };
+        if let Some(cell) = self.slab.get_mut(slot) {
+            *cell = Some(entry);
+        }
+        self.base_to_slot.insert(base, slot);
+        self.bump_mutation_gen();
+    }
+
+    fn remove_entry(&mut self, base: u64) -> Option<GeomBufferEntry> {
+        let slot = self.base_to_slot.remove(&base)?;
+        let removed = self.slab.get_mut(slot).and_then(Option::take)?;
+        self.free_slots.push(slot);
+        self.bump_mutation_gen();
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(0));
+        self.queue_evict(removed.content_id);
+        Some(removed)
+    }
+
     /// Starts a new draw's geometry pin scope, flushing any deferred evictions from the prior draw.
     pub(super) fn begin_draw(&mut self) {
         self.pinned_draw_cids.clear();
@@ -246,40 +327,42 @@ impl GeomBufferCache {
         GEOM_CONTENT_ID_BIT | (self.next_id & ((1u64 << 62) - 1))
     }
 
-    fn find_covering_entry_base(&self, gpu_va: u64, len: u64) -> Option<u64> {
-        for (&entry_base, entry) in self.entries.range(..=gpu_va).rev().take(8) {
+    fn find_covering_entry_slot(&self, gpu_va: u64, len: u64) -> Option<(u64, usize)> {
+        for (&entry_base, &slot) in self.base_to_slot.range(..=gpu_va).rev().take(8) {
             let rel_off = gpu_va.saturating_sub(entry_base);
             if rel_off % 4 != 0 {
                 continue;
             }
+            let Some(entry) = self.slab.get(slot).and_then(Option::as_ref) else {
+                continue;
+            };
             let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
             if let Some(avail) = entry_len.checked_sub(rel_off)
                 && avail >= len
             {
-                return Some(entry_base);
+                return Some((entry_base, slot));
             }
         }
         None
     }
 
     fn evict_if_needed(&mut self, keep_base: u64) {
-        while self.entries.len() > GEOM_CACHE_MAX_ENTRIES || self.total_bytes > self.budget.expected
+        while self.base_to_slot.len() > GEOM_CACHE_MAX_ENTRIES
+            || self.total_bytes > self.budget.expected
         {
-            let Some((&victim_base, _)) = self
-                .entries
+            let Some((victim_base, _)) = self
+                .base_to_slot
                 .iter()
-                .filter(|&(&k, v)| k != keep_base && !self.pinned_draw_cids.contains(&v.content_id))
-                .min_by_key(|(_, v)| v.last_used)
+                .filter_map(|(&k, &slot)| {
+                    let v = self.slab.get(slot)?.as_ref()?;
+                    (k != keep_base && !self.pinned_draw_cids.contains(&v.content_id))
+                        .then_some((k, v.last_used))
+                })
+                .min_by_key(|&(_, last_used)| last_used)
             else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&victim_base) {
-                self.mutation_gen = self.mutation_gen.wrapping_add(1);
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(0));
-                self.queue_evict(removed.content_id);
-            }
+            let _ = self.remove_entry(victim_base);
         }
     }
 
@@ -295,6 +378,7 @@ impl GeomBufferCache {
         let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global) else {
             return None;
         };
+        let cur_submit_seq = self.submit_seq;
         let memo = self.vb_memo.get_mut(binding)?.as_mut()?;
         if memo.gpu_va != gpu_va
             || memo.geom_cache_gen != self.mutation_gen
@@ -304,10 +388,14 @@ impl GeomBufferCache {
         {
             return None;
         }
-        let coherent = memo.global_write_epoch == cur_global
-            || (memo.armed_invalidation_epoch.is_some()
-                && memo.armed_invalidation_epoch == epochs.armed)
-            || (!memo.region_epochs.is_empty() && memo.region_epochs.is_valid(bus));
+        let coherent = if let Some(hot_sub) = memo.hot_submit_seq {
+            hot_sub == cur_submit_seq && memo.global_write_epoch == cur_global
+        } else {
+            memo.global_write_epoch == cur_global
+                || (memo.armed_invalidation_epoch.is_some()
+                    && memo.armed_invalidation_epoch == epochs.armed)
+                || (!memo.region_epochs.is_empty() && memo.region_epochs.is_valid(bus))
+        };
         if !coherent {
             return None;
         }
@@ -344,6 +432,7 @@ impl GeomBufferCache {
         if has_dirty_ssbos && self.dirty_ssbos.overlaps_va(gpu_va, clamped_len) {
             return None;
         }
+        let cur_submit_seq = self.submit_seq;
         let memo = self.ib_memo.as_mut()?;
         if memo.gpu_va != gpu_va
             || memo.start_byte != start_byte
@@ -357,10 +446,14 @@ impl GeomBufferCache {
         {
             return None;
         }
-        let coherent = memo.global_write_epoch == cur_global
-            || (memo.armed_invalidation_epoch.is_some()
-                && memo.armed_invalidation_epoch == epochs.armed)
-            || (!memo.region_epochs.is_empty() && memo.region_epochs.is_valid(bus));
+        let coherent = if let Some(hot_sub) = memo.hot_submit_seq {
+            hot_sub == cur_submit_seq && memo.global_write_epoch == cur_global
+        } else {
+            memo.global_write_epoch == cur_global
+                || (memo.armed_invalidation_epoch.is_some()
+                    && memo.armed_invalidation_epoch == epochs.armed)
+                || (!memo.region_epochs.is_empty() && memo.region_epochs.is_valid(bus))
+        };
         if !coherent {
             return None;
         }
@@ -414,8 +507,31 @@ impl GeomBufferCache {
         let cur_armed = epochs.armed;
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
+        let cur_submit_seq = self.submit_seq;
+        let hot_cooldown = self.hot_page_cooldown_enabled;
 
-        let Some(entry_base) = self.find_covering_entry_base(gpu_va, len) else {
+        let lslot = Self::lookup_slot(gpu_va);
+        let found = if let Some(&(c_va, c_base, c_idx, c_gen)) = self.lookup_cache.get(lslot)
+            && c_va == gpu_va
+            && c_gen == self.mutation_gen
+            && let Some(Some(e)) = self.slab.get(c_idx)
+            && e.base_va == c_base
+            && let Some(avail) = u64::try_from(e.byte_len)
+                .unwrap_or(0)
+                .checked_sub(gpu_va.saturating_sub(c_base))
+            && avail >= len
+        {
+            Some((c_base, c_idx))
+        } else {
+            let hit = self.find_covering_entry_slot(gpu_va, len);
+            if let Some((b, idx)) = hit
+                && let Some(slot) = self.lookup_cache.get_mut(lslot)
+            {
+                *slot = (gpu_va, b, idx, self.mutation_gen);
+            }
+            hit
+        };
+        let Some((entry_base, slab_idx)) = found else {
             return Ok(None);
         };
         let rel_off = gpu_va.saturating_sub(entry_base);
@@ -423,12 +539,13 @@ impl GeomBufferCache {
         let mut evict_unmapped = false;
         let mut mutated_entry = false;
         let mut hit_res: Option<(u64, u64, Option<Option<u32>>)> = None;
-        let mut memo_meta: Option<(u64, u64, Option<u64>, ArmedRegionEpochs)> = None;
-        if let Some(entry) = self.entries.get_mut(&entry_base) {
+        let mut memo_meta = None;
+        if let Some(entry) = self.slab.get_mut(slab_idx).and_then(Option::as_mut) {
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(0);
             let mut same_map =
                 entry.gmmu_mapping_gen == cur_gmmu && entry.host_mapping_epoch == cur_host;
             if !same_map
+                && entry.hot_pages.is_empty()
                 && !entry.page_stamps.is_empty()
                 && bus.validate_gpu_page_mapping(
                     GpuVAddr::new(entry_base),
@@ -440,12 +557,14 @@ impl GeomBufferCache {
                 entry.host_mapping_epoch = cur_host;
                 same_map = true;
             }
+            let all_pages_hot = entry.page_stamps.is_empty() && !entry.hot_pages.is_empty();
             let mut valid = same_map
-                && (entry.global_write_epoch == cur_global
+                && (all_pages_hot
+                    || entry.global_write_epoch == cur_global
                     || (entry.armed_invalidation_epoch.is_some()
                         && entry.armed_invalidation_epoch == cur_armed)
                     || (!entry.region_epochs.is_empty() && entry.region_epochs.is_valid(bus)));
-            if valid {
+            if valid && !all_pages_hot {
                 entry.global_write_epoch = cur_global;
                 if entry.armed_invalidation_epoch.is_some() {
                     entry.armed_invalidation_epoch = cur_armed;
@@ -484,18 +603,38 @@ impl GeomBufferCache {
                             valid = true;
                         } else {
                             entry.volatile_strikes = entry.volatile_strikes.saturating_add(1);
-                            if entry.byte_len <= GEOM_VOLATILE_MAX_BYTES
-                                && entry.volatile_strikes >= GEOM_VOLATILE_STRIKE_LIMIT
+                            let mut promote_to_hot: Vec<PageIndex> = Vec::new();
+                            if hot_cooldown {
+                                for &pg in &dirty_pages {
+                                    let strikes = entry.rearm_strikes.entry(pg).or_insert(0);
+                                    *strikes = strikes.saturating_add(1);
+                                    if *strikes >= GEOM_HOT_PAGE_STRIKE_THRESHOLD {
+                                        promote_to_hot.push(pg);
+                                    }
+                                }
+                            }
+                            let would_exceed_hot_cap = entry
+                                .hot_pages
+                                .len()
+                                .saturating_add(promote_to_hot.len())
+                                > GEOM_MAX_HOT_PAGES_PER_ENTRY;
+                            if (entry.byte_len <= GEOM_VOLATILE_MAX_BYTES
+                                && entry.volatile_strikes >= GEOM_VOLATILE_STRIKE_LIMIT)
+                                || would_exceed_hot_cap
                             {
                                 evict_volatile = true;
                             } else {
                                 // Incremental dirty-page patch (matching `SsboContentCache`):
                                 // only re-read and re-arm the modified 4 KiB pages when <=50%
-                                // of pages changed, keeping large or shared-page VBs resident.
+                                // of pages changed OR when any dirty page is graduating into
+                                // unarmed hot-page cooldown (`page_rewatch=learned`).
                                 let base = GpuVAddr::new(entry_base);
                                 let full_len_bl = ByteLen::new(entry_len_u64);
                                 let mut patched = false;
-                                if dirty_pages.len().saturating_mul(2) <= entry.page_stamps.len() {
+                                if !promote_to_hot.is_empty()
+                                    || dirty_pages.len().saturating_mul(2)
+                                        <= entry.page_stamps.len()
+                                {
                                     let mut phys_runs = Vec::new();
                                     if bus
                                         .resolve_gpu_physical_ranges(
@@ -507,7 +646,9 @@ impl GeomBufferCache {
                                         && !phys_runs.is_empty()
                                     {
                                         dirty_pages.sort_unstable();
-                                        let mut spans: Vec<(usize, usize)> = Vec::new();
+                                        promote_to_hot.sort_unstable();
+                                        let mut rearm_spans: Vec<(usize, usize)> = Vec::new();
+                                        let mut hot_chunks: Vec<(u64, usize, usize)> = Vec::new();
                                         let mut va_off: u64 = 0;
                                         for (paddr, run_len) in phys_runs {
                                             let mut rem = run_len;
@@ -525,12 +666,19 @@ impl GeomBufferCache {
                                                         ),
                                                     )
                                                 {
-                                                    if let Some(last) = spans.last_mut()
+                                                    if promote_to_hot.binary_search(&page).is_ok() {
+                                                        hot_chunks.push((
+                                                            cur_pa,
+                                                            s,
+                                                            e.saturating_sub(s),
+                                                        ));
+                                                    } else if let Some(last) =
+                                                        rearm_spans.last_mut()
                                                         && last.1 == s
                                                     {
                                                         last.1 = e;
                                                     } else {
-                                                        spans.push((s, e));
+                                                        rearm_spans.push((s, e));
                                                     }
                                                 }
                                                 va_off = va_off.saturating_add(step);
@@ -538,12 +686,12 @@ impl GeomBufferCache {
                                                 rem = rem.saturating_sub(step);
                                             }
                                         }
-                                        if !spans.is_empty() {
+                                        if !rearm_spans.is_empty() || !hot_chunks.is_empty() {
                                             let mut ok = true;
                                             let pre_arm_armed = bus.armed_invalidation_epoch();
                                             let mut new_stamps: Vec<(PageIndex, ContentEpoch)> =
                                                 Vec::new();
-                                            for &(s, e) in &spans {
+                                            for &(s, e) in &rearm_spans {
                                                 let span_va = GpuVAddr::new(
                                                     entry_base.saturating_add(s as u64),
                                                 );
@@ -558,15 +706,16 @@ impl GeomBufferCache {
                                                     break;
                                                 }
                                             }
-                                            let pre_patch_regions = if ok {
-                                                ArmedRegionEpochs::capture(bus, &entry.page_stamps)
-                                            } else {
-                                                ArmedRegionEpochs::NONE
-                                            };
                                             let mut patches: Vec<(u64, Vec<u8>)> =
-                                                Vec::with_capacity(spans.len());
+                                                Vec::with_capacity(
+                                                    rearm_spans
+                                                        .len()
+                                                        .saturating_add(hot_chunks.len()),
+                                                );
+                                            let mut new_hot_entries: Vec<GeomHotPage> =
+                                                Vec::with_capacity(hot_chunks.len());
                                             if ok {
-                                                for &(s, e) in &spans {
+                                                for &(s, e) in &rearm_spans {
                                                     let span_va = GpuVAddr::new(
                                                         entry_base.saturating_add(s as u64),
                                                     );
@@ -583,9 +732,54 @@ impl GeomBufferCache {
                                                 }
                                             }
                                             if ok {
+                                                for &(pa, off, chunk_len) in &hot_chunks {
+                                                    let mut chunk_buf = vec![0u8; chunk_len];
+                                                    if !bus.read_physical_bytes(pa, &mut chunk_buf)
+                                                    {
+                                                        let span_va = GpuVAddr::new(
+                                                            entry_base.saturating_add(off as u64),
+                                                        );
+                                                        if bus
+                                                            .read_gpu(span_va, &mut chunk_buf)
+                                                            .is_err()
+                                                        {
+                                                            ok = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                    let shadow =
+                                                        chunk_buf.clone().into_boxed_slice();
+                                                    patches.push((off as u64, chunk_buf));
+                                                    new_hot_entries.push(GeomHotPage {
+                                                        phys_addr: pa,
+                                                        va_off: off,
+                                                        len: chunk_len,
+                                                        shadow,
+                                                    });
+                                                }
+                                            }
+                                            if ok {
                                                 for (pg, ep) in new_stamps {
                                                     set_page_stamp(&mut entry.page_stamps, pg, ep);
                                                 }
+                                                if !promote_to_hot.is_empty() {
+                                                    entry.page_stamps.retain(|(pg, _)| {
+                                                        promote_to_hot.binary_search(pg).is_err()
+                                                    });
+                                                    for pg in &promote_to_hot {
+                                                        entry.rearm_strikes.remove(pg);
+                                                    }
+                                                    entry.hot_pages.extend(new_hot_entries);
+                                                }
+                                                let pre_patch_regions =
+                                                    if entry.page_stamps.is_empty() {
+                                                        ArmedRegionEpochs::NONE
+                                                    } else {
+                                                        ArmedRegionEpochs::capture(
+                                                            bus,
+                                                            &entry.page_stamps,
+                                                        )
+                                                    };
                                                 let new_global =
                                                     bus.global_write_epoch().unwrap_or(cur_global);
                                                 let new_reg = bus
@@ -603,9 +797,17 @@ impl GeomBufferCache {
                                                     );
                                                 }
                                                 entry.global_write_epoch = new_global;
-                                                entry.armed_invalidation_epoch = pre_arm_armed;
+                                                entry.armed_invalidation_epoch =
+                                                    (!entry.page_stamps.is_empty())
+                                                        .then_some(pre_arm_armed)
+                                                        .flatten();
                                                 entry.region_write_epoch = new_reg;
                                                 entry.region_epochs = pre_patch_regions;
+                                                if !entry.hot_pages.is_empty() {
+                                                    entry.hot_submit_seq = cur_submit_seq;
+                                                    entry.hot_global_write_epoch = new_global;
+                                                    entry.hot_region_write_epoch = new_reg;
+                                                }
                                                 entry.max_index_cache.clear();
                                                 mutated_entry = true;
                                                 patched = true;
@@ -643,6 +845,7 @@ impl GeomBufferCache {
                                             .then_some(pre_arm_armed)
                                             .flatten();
                                         entry.page_stamps = new_stamps;
+                                        entry.hot_pages.clear();
                                         entry.global_write_epoch = new_global;
                                         entry.region_write_epoch = new_reg;
                                         entry.region_epochs = pre_read_regions;
@@ -661,6 +864,79 @@ impl GeomBufferCache {
                 }
             } else if !same_map {
                 evict_unmapped = true;
+            }
+            // Revalidate unarmed hot-cooldown pages once per GPFIFO submit (or on same-submit
+            // region write) via zero-copy `bytes_equal_physical` shadow diff — zero
+            // `NtProtectVirtualMemory` syscalls and zero guest CPU fastmem faults!
+            if valid && !entry.hot_pages.is_empty() {
+                let hot_clean = entry.hot_submit_seq == cur_submit_seq
+                    && entry.hot_global_write_epoch == cur_global;
+                if !hot_clean {
+                    let base = GpuVAddr::new(entry_base);
+                    let full_len_bl = ByteLen::new(entry_len_u64);
+                    let cur_reg = bus
+                        .region_write_epoch_for_gpu_range(base, full_len_bl)
+                        .unwrap_or(cur_global);
+                    let same_submit_region_clean = entry.hot_submit_seq == cur_submit_seq
+                        && cur_reg == entry.hot_region_write_epoch;
+                    if same_submit_region_clean {
+                        entry.hot_global_write_epoch = cur_global;
+                        entry.global_write_epoch = cur_global;
+                    } else {
+                        let mut hot_patches: Vec<(u64, Vec<u8>)> = Vec::new();
+                        let mut hot_ok = true;
+                        for hot in &mut entry.hot_pages {
+                            match bus.bytes_equal_physical(hot.phys_addr, &hot.shadow) {
+                                Some(true) => {}
+                                Some(false) => {
+                                    let mut fresh = vec![0u8; hot.len];
+                                    if !bus.read_physical_bytes(hot.phys_addr, &mut fresh) {
+                                        let va = GpuVAddr::new(
+                                            entry_base.saturating_add(hot.va_off as u64),
+                                        );
+                                        if bus.read_gpu(va, &mut fresh).is_err() {
+                                            hot_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    hot.shadow.copy_from_slice(&fresh);
+                                    hot_patches.push((hot.va_off as u64, fresh));
+                                }
+                                None => {
+                                    let mut fresh = vec![0u8; hot.len];
+                                    let va = GpuVAddr::new(
+                                        entry_base.saturating_add(hot.va_off as u64),
+                                    );
+                                    if bus.read_gpu(va, &mut fresh).is_err() {
+                                        hot_ok = false;
+                                        break;
+                                    }
+                                    if fresh.as_slice() != &*hot.shadow {
+                                        hot.shadow.copy_from_slice(&fresh);
+                                        hot_patches.push((hot.va_off as u64, fresh));
+                                    }
+                                }
+                            }
+                        }
+                        if hot_ok {
+                            if !hot_patches.is_empty() {
+                                self.pending_updates.push(ResidentSsboUpdate::Patch {
+                                    content_id: entry.content_id,
+                                    patches: hot_patches,
+                                });
+                                entry.max_index_cache.clear();
+                                mutated_entry = true;
+                            }
+                            entry.hot_submit_seq = cur_submit_seq;
+                            entry.hot_global_write_epoch = cur_global;
+                            entry.hot_region_write_epoch = cur_reg;
+                            entry.global_write_epoch = cur_global;
+                        } else {
+                            valid = false;
+                            evict_unmapped = true;
+                        }
+                    }
+                }
             }
             if valid {
                 entry.last_used = seq;
@@ -693,20 +969,23 @@ impl GeomBufferCache {
                 });
                 hit_res = Some((entry.content_id, rel_off, max_idx_opt));
                 if vb_memo_slot.is_some() || ib_memo_fmt.is_some() {
+                    let hot_sub = (!entry.hot_pages.is_empty()).then_some(entry.hot_submit_seq);
                     memo_meta = Some((
                         entry_len_u64,
                         entry.global_write_epoch,
                         entry.armed_invalidation_epoch,
                         entry.region_epochs.clone(),
+                        hot_sub,
                     ));
                 }
             }
         }
         if mutated_entry {
-            self.mutation_gen = self.mutation_gen.wrapping_add(1);
+            self.bump_mutation_gen();
         }
         if let Some(res) = hit_res {
-            if let Some((entry_len, entry_global, entry_armed, entry_regions)) = memo_meta {
+            if let Some((entry_len, entry_global, entry_armed, entry_regions, hot_sub)) = memo_meta
+            {
                 if let Some(slot_idx) = vb_memo_slot
                     && let Some(slot) = self.vb_memo.get_mut(slot_idx)
                 {
@@ -721,6 +1000,7 @@ impl GeomBufferCache {
                         global_write_epoch: entry_global,
                         armed_invalidation_epoch: entry_armed,
                         region_epochs: entry_regions,
+                        hot_submit_seq: hot_sub,
                     });
                 } else if let Some(format_bytes) = ib_memo_fmt
                     && let (Some((start_byte, slice_bytes, _, restart)), Some(max_idx)) =
@@ -742,6 +1022,7 @@ impl GeomBufferCache {
                         global_write_epoch: entry_global,
                         armed_invalidation_epoch: entry_armed,
                         region_epochs: entry_regions,
+                        hot_submit_seq: hot_sub,
                     });
                 }
             }
@@ -749,13 +1030,7 @@ impl GeomBufferCache {
             return Ok(Some(res));
         }
         if evict_volatile || evict_unmapped {
-            if let Some(removed) = self.entries.remove(&entry_base) {
-                self.mutation_gen = self.mutation_gen.wrapping_add(1);
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(0));
-                self.queue_evict(removed.content_id);
-            }
+            let _ = self.remove_entry(entry_base);
             if evict_volatile {
                 if self.volatile_vas.len() >= 65_536 {
                     self.volatile_vas.clear();
@@ -798,11 +1073,16 @@ impl GeomBufferCache {
         // If an existing resident entry lives at exact `gpu_va` with a smaller `byte_len`, grow
         // it directly to `len` so multi-submesh VBs/IBs promote once and hit forever.
         let mut promote_buf = buf;
-        let can_grow_existing = self.entries.get(&gpu_va).is_some_and(|old| {
-            u64::try_from(old.byte_len).unwrap_or(0) < len
-                && old.gmmu_mapping_gen == cur_gmmu
-                && old.host_mapping_epoch == cur_host
-        });
+        let can_grow_existing = self
+            .base_to_slot
+            .get(&gpu_va)
+            .and_then(|&slot| self.slab.get(slot))
+            .and_then(Option::as_ref)
+            .is_some_and(|old| {
+                u64::try_from(old.byte_len).unwrap_or(0) < len
+                    && old.gmmu_mapping_gen == cur_gmmu
+                    && old.host_mapping_epoch == cur_host
+            });
         if can_grow_existing {
             self.seen_vas.remove(&gpu_va);
         } else if let Some(&(prev_len, _prev_hash, _prev_prefix, prev_reg)) =
@@ -836,13 +1116,7 @@ impl GeomBufferCache {
             bus.region_write_epoch_for_gpu_range(GpuVAddr::new(gpu_va), ByteLen::new(promote_len))
                 .unwrap_or(cur_reg)
         };
-        if let Some(old) = self.entries.remove(&gpu_va) {
-            self.mutation_gen = self.mutation_gen.wrapping_add(1);
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(u64::try_from(old.byte_len).unwrap_or(0));
-            self.queue_evict(old.content_id);
-        }
+        let _ = self.remove_entry(gpu_va);
         let pre_arm_armed = bus.armed_invalidation_epoch();
         let page_stamps = bus
             .arm_ro_gpu_range(GpuVAddr::new(gpu_va), ByteLen::new(promote_len))
@@ -875,10 +1149,10 @@ impl GeomBufferCache {
             host_cached: false,
         });
         self.total_bytes = self.total_bytes.saturating_add(promote_len);
-        self.mutation_gen = self.mutation_gen.wrapping_add(1);
-        self.entries.insert(
+        self.insert_entry(
             gpu_va,
             GeomBufferEntry {
+                base_va: gpu_va,
                 byte_len,
                 content_id,
                 global_write_epoch: cur_global,
@@ -888,6 +1162,11 @@ impl GeomBufferCache {
                 gmmu_mapping_gen: cur_gmmu,
                 host_mapping_epoch: cur_host,
                 page_stamps,
+                rearm_strikes: FxHashMap::default(),
+                hot_pages: Vec::new(),
+                hot_submit_seq: self.submit_seq,
+                hot_global_write_epoch: cur_global,
+                hot_region_write_epoch: promote_reg,
                 last_used: self.seq,
                 volatile_strikes: 0,
                 max_index_cache,
@@ -1577,5 +1856,303 @@ pub(super) fn resolve_worker_draw_kind(
             vertex_count: cmd.vertex_count,
             first_vertex: cmd.vertex_first,
         })
+    }
+}
+
+#[cfg(test)]
+mod geom_cache_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use viberden_gpu_core::maxwell::GpuMemoryReader;
+
+    use super::*;
+
+    struct HotGeomBus {
+        ram: Vec<u8>,
+        page_epochs: Vec<u64>,
+        va_base: u64,
+        global_ep: u64,
+        armed_ep: u64,
+        region_ep: u64,
+        arm_calls: AtomicUsize,
+        bytes_eq_calls: AtomicUsize,
+        read_phys_calls: AtomicUsize,
+    }
+
+    impl HotGeomBus {
+        fn new(size: usize) -> Self {
+            let pages = size.div_ceil(4096);
+            Self {
+                ram: vec![0x11; size],
+                page_epochs: vec![1; pages],
+                va_base: 0x4_0000_0000,
+                global_ep: 1,
+                armed_ep: 1,
+                region_ep: 1,
+                arm_calls: AtomicUsize::new(0),
+                bytes_eq_calls: AtomicUsize::new(0),
+                read_phys_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn cpu_write_page(&mut self, page_idx: usize, val: u8, armed_page: bool) {
+            let start = page_idx.saturating_mul(4096);
+            self.ram[start..start.saturating_add(4096)].fill(val);
+            self.page_epochs[page_idx] = self.page_epochs[page_idx].saturating_add(1);
+            if armed_page {
+                self.global_ep = self.global_ep.saturating_add(1);
+                self.armed_ep = self.armed_ep.saturating_add(1);
+                self.region_ep = self.region_ep.saturating_add(1);
+            }
+        }
+    }
+
+    impl GpuMemoryReader for HotGeomBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            let off = usize::try_from(gpu_va.get().checked_sub(self.va_base).ok_or(
+                GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(dst.len() as u64),
+                },
+            )?)
+            .unwrap_or(usize::MAX);
+            let src = self
+                .ram
+                .get(off..off.saturating_add(dst.len()))
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(dst.len() as u64),
+                })?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for HotGeomBus {
+        fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn timestamp_ns(&self) -> u64 {
+            0
+        }
+        fn global_write_epoch(&self) -> Option<u64> {
+            Some(self.global_ep)
+        }
+        fn armed_invalidation_epoch(&self) -> Option<u64> {
+            Some(self.armed_ep)
+        }
+        fn gmmu_mapping_generation(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn host_mapping_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+            Some((1, 1))
+        }
+        fn region_write_epoch_for_gpu_range(
+            &self,
+            _gpu_va: GpuVAddr,
+            _len: ByteLen,
+        ) -> Option<u64> {
+            Some(self.region_ep)
+        }
+        fn resolve_gpu_physical_ranges(
+            &self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+            out: &mut Vec<(u64, u64)>,
+        ) -> Result<(), GpuExecError> {
+            let off = gpu_va
+                .get()
+                .checked_sub(self.va_base)
+                .ok_or(GpuExecError::UnmappedGpuVa { gpu_va, len })?;
+            out.push((off, len.get()));
+            Ok(())
+        }
+        fn arm_ro_gpu_range(
+            &mut self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+        ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+            self.arm_calls.fetch_add(1, Ordering::Relaxed);
+            let off = gpu_va
+                .get()
+                .checked_sub(self.va_base)
+                .ok_or(GpuExecError::UnmappedGpuVa { gpu_va, len })?;
+            let start_pg = usize::try_from(off >> 12).unwrap_or(0);
+            let end_pg = usize::try_from(
+                off.saturating_add(len.get()).saturating_sub(1) >> 12,
+            )
+            .unwrap_or(0);
+            let mut stamps = Vec::new();
+            for (pg, &ep) in self
+                .page_epochs
+                .iter()
+                .enumerate()
+                .take(end_pg.saturating_add(1))
+                .skip(start_pg)
+            {
+                stamps.push((PageIndex::new(pg as u64), ContentEpoch::new(ep)));
+            }
+            Ok(Some(stamps))
+        }
+        fn find_dirty_gpu_pages(
+            &self,
+            stamps: &[(PageIndex, ContentEpoch)],
+            out_dirty_pages: &mut Vec<PageIndex>,
+        ) -> bool {
+            out_dirty_pages.clear();
+            for &(pg, ep) in stamps {
+                let idx = usize::try_from(pg.get()).unwrap_or(usize::MAX);
+                if self.page_epochs.get(idx).copied() != Some(ep.get()) {
+                    out_dirty_pages.push(pg);
+                }
+            }
+            true
+        }
+        fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+            self.bytes_eq_calls.fetch_add(1, Ordering::Relaxed);
+            let off = usize::try_from(phys).ok()?;
+            let src = self.ram.get(off..off.checked_add(expected.len())?)?;
+            Some(src == expected)
+        }
+        fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+            self.read_phys_calls.fetch_add(1, Ordering::Relaxed);
+            let Some(off) = usize::try_from(phys).ok() else {
+                return false;
+            };
+            let Some(src) = off
+                .checked_add(dst.len())
+                .and_then(|end| self.ram.get(off..end))
+            else {
+                return false;
+            };
+            dst.copy_from_slice(src);
+            true
+        }
+    }
+
+    #[test]
+    fn hot_page_cooldown_stops_rearming_streaming_vb_and_patches_cross_submit() {
+        let mut bus = HotGeomBus::new(32 * 1024);
+        let mut cache = GeomBufferCache {
+            hot_page_cooldown_enabled: true,
+            budget: CacheBudget::buffers_from_device_local(64 * 1024 * 1024),
+            ..GeomBufferCache::default()
+        };
+        let va = bus.va_base;
+
+        // Two observations promote the 32 KiB (> 16 KiB) streaming VB into the resident cache.
+        assert!(cache.observe_inline(va, bus.ram.clone(), None, &mut bus).is_err());
+        let cid = cache
+            .observe_inline(va, bus.ram.clone(), None, &mut bus)
+            .expect("second observe promotes");
+        let _ = cache.take_pending_updates();
+        assert_eq!(bus.arm_calls.load(Ordering::Relaxed), 1);
+
+        // Simulate 4 per-frame CPU writes to page 0 (with clean reuse hits inside each frame,
+        // so `volatile_strikes` resets every frame). Strikes 1..3 re-arm page 0; strike 4
+        // graduates page 0 into unarmed hot-page cooldown with ZERO `arm_ro_gpu_range` call!
+        for strike in 1..=4u8 {
+            cache.on_submit_boundary();
+            bus.cpu_write_page(0, 0x20 + strike, true);
+            let ep = GeomEpochSnapshot::capture(&bus);
+            let hit = cache
+                .try_get_resident(va + 0x100, 1024, None, ep, false, None, None, &mut bus)
+                .expect("resident hit")
+                .expect("still resident");
+            assert_eq!(hit.0, cid);
+            assert_eq!(hit.1, 0x100);
+            let updates = cache.take_pending_updates();
+            assert_eq!(updates.len(), 1);
+            // Clean second draw in the same frame resets `volatile_strikes`.
+            let hit2 = cache
+                .try_get_resident(va + 0x100, 1024, None, ep, false, None, None, &mut bus)
+                .expect("same-frame hit")
+                .expect("still resident");
+            assert_eq!(hit2.0, cid);
+        }
+        let arms_after_cooldown = bus.arm_calls.load(Ordering::Relaxed);
+        assert_eq!(arms_after_cooldown, 4); // 1 promote + 3 rearms; strike 4 did NOT re-arm!
+        assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
+
+        // Frame 5 (same submit): zero `bytes_equal_physical`, zero `arm_ro_gpu_range`.
+        let ep5 = GeomEpochSnapshot::capture(&bus);
+        let _ = cache
+            .try_get_resident(va + 0x100, 1024, None, ep5, false, None, None, &mut bus)
+            .expect("same-submit hot hit")
+            .expect("resident");
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.arm_calls.load(Ordering::Relaxed), arms_after_cooldown);
+
+        // Frame 6 (new submit, unchanged): `bytes_equal_physical` returns true -> 0 patches, 0 rearms.
+        cache.on_submit_boundary();
+        let _ = cache
+            .try_get_resident(va + 0x100, 1024, None, ep5, false, None, None, &mut bus)
+            .expect("cross-submit unchanged")
+            .expect("resident");
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 1);
+        assert!(cache.take_pending_updates().is_empty());
+        assert_eq!(bus.arm_calls.load(Ordering::Relaxed), arms_after_cooldown);
+
+        // Frame 7 (new submit, silent fastmem CPU write without epoch bump): detected via
+        // `bytes_equal_physical` -> emits incremental Patch with 0 `arm_ro_gpu_range` calls!
+        cache.on_submit_boundary();
+        bus.cpu_write_page(0, 0xEE, false);
+        let _ = cache
+            .try_get_resident(va + 0x100, 1024, None, ep5, false, None, None, &mut bus)
+            .expect("cross-submit changed")
+            .expect("resident");
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(bus.arm_calls.load(Ordering::Relaxed), arms_after_cooldown);
+        let patches = cache.take_pending_updates();
+        assert!(matches!(
+            patches.as_slice(),
+            [ResidentSsboUpdate::Patch { content_id, patches }]
+                if *content_id == cid && patches.len() == 1 && patches[0].0 == 0 && patches[0].1[0] == 0xEE
+        ));
+    }
+
+    #[test]
+    fn direct_mapped_lookup_cache_invalidates_on_entry_removal() {
+        let mut bus = HotGeomBus::new(16 * 1024);
+        let mut cache = GeomBufferCache {
+            budget: CacheBudget::buffers_from_device_local(64 * 1024 * 1024),
+            ..GeomBufferCache::default()
+        };
+        let va = bus.va_base;
+        assert!(cache.observe_inline(va, vec![1u8; 4096], None, &mut bus).is_err());
+        let cid1 = cache
+            .observe_inline(va, vec![1u8; 4096], None, &mut bus)
+            .expect("promote");
+        let ep = GeomEpochSnapshot::capture(&bus);
+        // First lookup populates direct-mapped cache; second lookup hits it.
+        assert_eq!(
+            cache
+                .try_get_resident(va + 64, 128, None, ep, false, None, None, &mut bus)
+                .expect("ok")
+                .map(|r| r.0),
+            Some(cid1)
+        );
+        assert_eq!(
+            cache
+                .try_get_resident(va + 64, 128, None, ep, false, None, None, &mut bus)
+                .expect("ok")
+                .map(|r| r.0),
+            Some(cid1)
+        );
+        // Removing the entry bumps `mutation_gen`, so the cached slot must not return a stale hit.
+        assert!(cache.remove_entry(va).is_some());
+        assert!(
+            cache
+                .try_get_resident(va + 64, 128, None, ep, false, None, None, &mut bus)
+                .expect("ok")
+                .is_none()
+        );
     }
 }

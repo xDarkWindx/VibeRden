@@ -20,13 +20,13 @@ use super::descriptors::{
 };
 use super::formats::{color_output_type_for_rt, map_rt_format_to_vk};
 use super::limits::Maxwell3dDeviceLimits;
+use super::target_io::record_d24_early_z_unquantized_fallback;
 use super::targets::{
     blend_reads_dst_alpha, validate_rt_blend_support, verify_color_target_format_supported,
 };
 use super::vertex::{Maxwell3dTopology, Maxwell3dVertexLayout};
 use super::{
     LocalPipelineCacheEntry, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, finished_err,
-    record_d24_early_z_unquantized_fallback,
 };
 use crate::VkBackendError as E;
 use crate::context_probe::vk_err;

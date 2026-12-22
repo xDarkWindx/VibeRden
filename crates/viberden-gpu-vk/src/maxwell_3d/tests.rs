@@ -34,6 +34,10 @@ use super::pipeline_disk_cache::{
     reject_reparse_or_symlink_entry, save_pipeline_cache_to_disk_with_limit,
 };
 use super::requests::{DrawKind, FusedDrawRequest};
+use super::target_io::{
+    DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG,
+    record_depth_fallback_if_emulated,
+};
 use super::targets::{
     blend_reads_dst_alpha, target_reconfigure_flags, validate_rt_blend_support,
     verify_color_target_format_supported,
@@ -49,10 +53,7 @@ use super::viewport::{
     Maxwell3dScissor, Maxwell3dViewport, effective_vk_viewport_for_depth_clamp,
     needs_scaled_readback,
 };
-use super::{
-    DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG, Maxwell3dDrawDesc,
-    Maxwell3dSessionConfig, Maxwell3dVkSession, record_depth_fallback_if_emulated,
-};
+use super::{Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession};
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
     MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dMipCopyRegion,
@@ -6997,7 +6998,7 @@ fn rtx_w22b_subword_ldg_unaligned_guest_va() {
 
 #[test]
 fn record_d24_early_z_unquantized_fallback_counts_and_dedups_log() {
-    use super::{
+    use super::target_io::{
         DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG,
         record_d24_early_z_unquantized_fallback,
     };

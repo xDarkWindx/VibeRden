@@ -29,6 +29,128 @@ pub(super) struct TextureDecodeCacheKey {
 pub(super) const TEXTURE_VOLATILE_PROMOTION_THRESHOLD: u32 = 4;
 pub(super) const TEXTURE_VOLATILE_COOLDOWN_HITS: u32 = 64;
 
+#[inline]
+pub(super) fn read_armed_region_epoch(bus: &dyn GpuMemoryBus, reg: usize) -> Option<u64> {
+    bus.physical_region_armed_invalidation_epoch(reg)
+        .or_else(|| bus.physical_region_write_epoch(reg))
+}
+
+/// Per-2 MiB physical region epochs backed by `GpuMemoryBus::physical_region_armed_invalidation_epoch`
+/// (falling back to `physical_region_write_epoch` when armed tracking is unavailable).
+///
+/// Sound for any range whose `page_stamps` were strictly RO-`Armed` at capture time: writes to
+/// unarmed (`Quiet`/`Volatile`/hot) pages in the same 2 MiB region and armed disarms in other
+/// regions never invalidate this snapshot.
+#[derive(Clone, Default)]
+pub(super) struct ArmedRegionEpochs(RegionEpochs);
+
+impl ArmedRegionEpochs {
+    pub(super) const NONE: Self = Self(RegionEpochs::None);
+
+    pub(super) fn capture(bus: &dyn GpuMemoryBus, stamps: &[(PageIndex, ContentEpoch)]) -> Self {
+        let mut regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
+        let mut len = 0usize;
+        for &(page, _) in stamps {
+            let Ok(reg) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
+                return Self::NONE;
+            };
+            let tracked = regs.get(..len).unwrap_or(&regs);
+            if tracked.last() == Some(&reg) || tracked.contains(&reg) {
+                continue;
+            }
+            let Some(slot) = regs.get_mut(len) else {
+                return Self::NONE;
+            };
+            *slot = reg;
+            len = len.saturating_add(1);
+        }
+        match len {
+            0 => Self::NONE,
+            1 => read_armed_region_epoch(bus, regs[0])
+                .map_or(Self::NONE, |ep| Self(RegionEpochs::One(regs[0], ep))),
+            _ => {
+                let mut pairs = Vec::with_capacity(len);
+                for &reg in regs.iter().take(len) {
+                    let Some(ep) = read_armed_region_epoch(bus, reg) else {
+                        return Self::NONE;
+                    };
+                    pairs.push((reg, ep));
+                }
+                Self(RegionEpochs::Many(pairs.into_boxed_slice()))
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn is_valid(&self, bus: &dyn GpuMemoryBus) -> bool {
+        match &self.0 {
+            RegionEpochs::None => false,
+            RegionEpochs::One(reg, ep) => read_armed_region_epoch(bus, *reg) == Some(*ep),
+            RegionEpochs::Many(pairs) => pairs
+                .iter()
+                .all(|&(reg, ep)| read_armed_region_epoch(bus, reg) == Some(ep)),
+        }
+    }
+
+    pub(super) fn refresh_in_place(&mut self, bus: &dyn GpuMemoryBus) -> bool {
+        match &mut self.0 {
+            RegionEpochs::None => false,
+            RegionEpochs::One(reg, ep) => {
+                if let Some(cur) = read_armed_region_epoch(bus, *reg) {
+                    *ep = cur;
+                    true
+                } else {
+                    false
+                }
+            }
+            RegionEpochs::Many(pairs) => {
+                for (reg, ep) in pairs.iter_mut() {
+                    let Some(cur) = read_armed_region_epoch(bus, *reg) else {
+                        return false;
+                    };
+                    *ep = cur;
+                }
+                true
+            }
+        }
+    }
+
+    pub(super) fn collect_dirty_regions(
+        &self,
+        bus: &dyn GpuMemoryBus,
+        out: &mut [usize; RegionEpochs::MAX_TRACKED_REGIONS],
+    ) -> Option<usize> {
+        match &self.0 {
+            RegionEpochs::None => None,
+            RegionEpochs::One(reg, ep) => {
+                let cur = read_armed_region_epoch(bus, *reg)?;
+                if cur == *ep {
+                    Some(0)
+                } else {
+                    out[0] = *reg;
+                    Some(1)
+                }
+            }
+            RegionEpochs::Many(pairs) => {
+                let mut n = 0usize;
+                for &(reg, ep) in pairs {
+                    let cur = read_armed_region_epoch(bus, reg)?;
+                    if cur != ep {
+                        *out.get_mut(n)? = reg;
+                        n = n.saturating_add(1);
+                    }
+                }
+                Some(n)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) enum RegionEpochs {
     #[default]
@@ -120,36 +242,6 @@ impl RegionEpochs {
                     *ep = cur;
                 }
                 true
-            }
-        }
-    }
-
-    pub(super) fn collect_dirty_regions(
-        &self,
-        bus: &dyn GpuMemoryBus,
-        out: &mut [usize; Self::MAX_TRACKED_REGIONS],
-    ) -> Option<usize> {
-        match self {
-            Self::None => None,
-            Self::One(reg, ep) => {
-                let cur = bus.physical_region_write_epoch(*reg)?;
-                if cur == *ep {
-                    Some(0)
-                } else {
-                    out[0] = *reg;
-                    Some(1)
-                }
-            }
-            Self::Many(pairs) => {
-                let mut n = 0usize;
-                for &(reg, ep) in pairs {
-                    let cur = bus.physical_region_write_epoch(reg)?;
-                    if cur != ep {
-                        *out.get_mut(n)? = reg;
-                        n = n.saturating_add(1);
-                    }
-                }
-                Some(n)
             }
         }
     }

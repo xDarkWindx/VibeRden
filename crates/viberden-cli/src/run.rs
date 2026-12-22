@@ -3291,6 +3291,13 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .physical_region_write_epoch(region_idx)
     }
 
+    fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.guards
+            .first()?
+            .host()
+            .physical_region_armed_invalidation_epoch(region_idx)
+    }
+
     fn validate_gpu_page_epochs_for_range(
         &self,
         gpu_va: GpuVAddr,
@@ -3667,6 +3674,11 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
         self.inner.physical_region_write_epoch(region_idx)
+    }
+
+    fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.inner
+            .physical_region_armed_invalidation_epoch(region_idx)
     }
 
     fn validate_gpu_page_epochs_for_range(

@@ -14,7 +14,7 @@ use super::ssbos::{
     SsboBytes, probe_contiguous_mapped_len, probe_contiguous_mapped_ssbo_fallback,
     probe_ssbo_aligned_start, ssbo_tail_extended,
 };
-use super::texture_cache::RegionEpochs;
+use super::texture_cache::{ArmedRegionEpochs, RegionEpochs};
 use crate::cache_budget::{CacheBudget, collect_lru};
 use crate::maxwell_3d::{ResidentSsboUpdate, Vk3dPerfAtomics};
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
@@ -178,7 +178,7 @@ pub(super) struct SsboContentEntry {
     write_epoch: u64,
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
-    region_epochs: RegionEpochs,
+    region_epochs: ArmedRegionEpochs,
     armed_invalidation_epoch: Option<u64>,
     page_stamps: Vec<(PageIndex, ContentEpoch)>,
     /// Lazily populated `(paddr_start, run_len, va_off)` sorted by `paddr_start` for O(K log R)
@@ -637,7 +637,7 @@ impl SsboContentCache {
                             }
                         }
                         entry.armed_invalidation_epoch = None;
-                        entry.region_epochs = RegionEpochs::None;
+                        entry.region_epochs = ArmedRegionEpochs::NONE;
                     }
                 }
             }
@@ -689,7 +689,7 @@ impl SsboContentCache {
     pub(crate) fn clear_entry_gpu_dirty(&mut self, entry_base: u64) {
         if let Some(entry) = self.entries.get_mut(&entry_base) {
             entry.gpu_dirty = false;
-            entry.region_epochs = RegionEpochs::None;
+            entry.region_epochs = ArmedRegionEpochs::NONE;
             entry.armed_invalidation_epoch = None;
         }
     }
@@ -729,13 +729,13 @@ impl SsboContentCache {
                 return false;
             }
             let pre_reg = if entry.region_epochs.is_empty() {
-                RegionEpochs::capture(bus, &entry.page_stamps)
+                ArmedRegionEpochs::capture(bus, &entry.page_stamps)
             } else {
                 let mut r = entry.region_epochs.clone();
                 if r.refresh_in_place(bus) {
                     r
                 } else {
-                    RegionEpochs::None
+                    ArmedRegionEpochs::NONE
                 }
             };
             (
@@ -925,15 +925,15 @@ impl SsboContentCache {
                 if r.refresh_in_place(bus) {
                     r
                 } else {
-                    RegionEpochs::None
+                    ArmedRegionEpochs::NONE
                 }
             } else if let Some(entry) = self.entries.get(&entry_base) {
-                RegionEpochs::capture(bus, &entry.page_stamps)
+                ArmedRegionEpochs::capture(bus, &entry.page_stamps)
             } else {
-                RegionEpochs::None
+                ArmedRegionEpochs::NONE
             }
         } else {
-            RegionEpochs::None
+            ArmedRegionEpochs::NONE
         };
         let mut promoted_bloom_pages: Vec<PageIndex> = Vec::new();
         let mut patches: Vec<(u64, Vec<u8>)> =
@@ -1121,7 +1121,7 @@ impl SsboContentCache {
         for (entry_base, _spans) in self.dirty_ssbos.take_host_syncs() {
             if let Some(entry) = self.entries.get_mut(&entry_base) {
                 entry.gpu_dirty = false;
-                entry.region_epochs = RegionEpochs::None;
+                entry.region_epochs = ArmedRegionEpochs::NONE;
                 entry.armed_invalidation_epoch = None;
                 entry.hot_checked_submit_seq = 0;
             }
@@ -1140,7 +1140,7 @@ impl SsboContentCache {
             return Ok(());
         };
         entry.gpu_dirty = false;
-        entry.region_epochs = RegionEpochs::None;
+        entry.region_epochs = ArmedRegionEpochs::NONE;
         entry.armed_invalidation_epoch = None;
         entry.hot_checked_submit_seq = 0;
         if spans.is_empty() {
@@ -1503,7 +1503,7 @@ impl SsboContentCache {
                     });
                 }
                 if same_host && entry.region_epochs.is_empty() && !entry.page_stamps.is_empty() {
-                    entry.region_epochs = RegionEpochs::capture(bus, &entry.page_stamps);
+                    entry.region_epochs = ArmedRegionEpochs::capture(bus, &entry.page_stamps);
                 }
                 entry.last_used = seq;
                 self.hits = self.hits.saturating_add(1);
@@ -1530,13 +1530,13 @@ impl SsboContentCache {
                     .region_epochs
                     .collect_dirty_regions(bus, &mut dirty_regs);
                 let pre_regions = if entry.region_epochs.is_empty() {
-                    RegionEpochs::capture(bus, &entry.page_stamps)
+                    ArmedRegionEpochs::capture(bus, &entry.page_stamps)
                 } else {
                     let mut r = entry.region_epochs.clone();
                     if r.refresh_in_place(bus) {
                         r
                     } else {
-                        RegionEpochs::None
+                        ArmedRegionEpochs::NONE
                     }
                 };
                 let mut dirty_pages = std::mem::take(&mut self.scratch_dirty_pages);
@@ -1714,17 +1714,17 @@ impl SsboContentCache {
                                 // bytes (`[D3]`) so any concurrent write invalidates the cache.
                                 let pre_patch_regions = if ok {
                                     if pre_regions.is_empty() {
-                                        RegionEpochs::capture(bus, &entry.page_stamps)
+                                        ArmedRegionEpochs::capture(bus, &entry.page_stamps)
                                     } else {
                                         let mut r = pre_regions.clone();
                                         if r.refresh_in_place(bus) {
                                             r
                                         } else {
-                                            RegionEpochs::None
+                                            ArmedRegionEpochs::NONE
                                         }
                                     }
                                 } else {
-                                    RegionEpochs::None
+                                    ArmedRegionEpochs::NONE
                                 };
                                 let mut patches: Vec<(u64, Vec<u8>)> = Vec::with_capacity(
                                     spans.len().saturating_add(promote_pages.len()),
@@ -1903,7 +1903,7 @@ impl SsboContentCache {
                         // `content_id` (`VkBuffer`) via `Patch` instead of evicting and reallocating
                         // a new `DEVICE_LOCAL` buffer (`vkAllocateMemory` + `vkFreeMemory` stall).
                         // Read region epochs after arming and BEFORE `bus.read_gpu` (`[D3]`).
-                        let pre_bulk_regions = RegionEpochs::capture(bus, &new_stamps);
+                        let pre_bulk_regions = ArmedRegionEpochs::capture(bus, &new_stamps);
                         let full_len = entry.byte_len;
                         let mut full_buf = vec![0u8; full_len];
                         let had_hot = !entry.hot_pages.is_empty();
@@ -2037,7 +2037,7 @@ impl SsboContentCache {
         };
         let pre_region_epochs = stamps
             .as_deref()
-            .map_or(RegionEpochs::None, |st| RegionEpochs::capture(bus, st));
+            .map_or(ArmedRegionEpochs::NONE, |st| ArmedRegionEpochs::capture(bus, st));
         let total_usize = usize::try_from(len_u64)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
         let rel_off = usize::try_from(prefix_u64)
@@ -2283,7 +2283,7 @@ mod ssbo_fastpath_tests {
             write_epoch: 1,
             gmmu_mapping_gen: 1,
             host_mapping_epoch: Some(1),
-            region_epochs: RegionEpochs::None,
+            region_epochs: ArmedRegionEpochs::NONE,
             armed_invalidation_epoch: Some(1),
             page_stamps: vec![
                 (PageIndex::new(0), ContentEpoch::new(1)),

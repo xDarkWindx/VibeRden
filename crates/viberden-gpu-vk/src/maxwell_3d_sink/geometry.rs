@@ -10,7 +10,7 @@ use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::{effective_mapping_epochs, set_page_stamp};
 use super::ssbo_cache::SsboContentCache;
 use super::state::is_emulated_topology;
-use super::texture_cache::RegionEpochs;
+use super::texture_cache::ArmedRegionEpochs;
 use super::tic::check_surface_limit;
 use super::worker::{WorkerDrawKind, compute_stream_attr_ends};
 use crate::cache_budget::CacheBudget;
@@ -123,7 +123,7 @@ pub(super) struct VbBindMemo {
     host_epoch: Option<u64>,
     global_write_epoch: u64,
     armed_invalidation_epoch: Option<u64>,
-    region_epochs: RegionEpochs,
+    region_epochs: ArmedRegionEpochs,
 }
 
 pub(super) struct IbBindMemo {
@@ -141,7 +141,7 @@ pub(super) struct IbBindMemo {
     host_epoch: Option<u64>,
     global_write_epoch: u64,
     armed_invalidation_epoch: Option<u64>,
-    region_epochs: RegionEpochs,
+    region_epochs: ArmedRegionEpochs,
 }
 
 pub(super) struct GeomBufferEntry {
@@ -150,7 +150,7 @@ pub(super) struct GeomBufferEntry {
     global_write_epoch: u64,
     armed_invalidation_epoch: Option<u64>,
     region_write_epoch: u64,
-    region_epochs: RegionEpochs,
+    region_epochs: ArmedRegionEpochs,
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
     page_stamps: Vec<(PageIndex, ContentEpoch)>,
@@ -423,7 +423,7 @@ impl GeomBufferCache {
         let mut evict_unmapped = false;
         let mut mutated_entry = false;
         let mut hit_res: Option<(u64, u64, Option<Option<u32>>)> = None;
-        let mut memo_meta: Option<(u64, u64, Option<u64>, RegionEpochs)> = None;
+        let mut memo_meta: Option<(u64, u64, Option<u64>, ArmedRegionEpochs)> = None;
         if let Some(entry) = self.entries.get_mut(&entry_base) {
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(0);
             let mut same_map =
@@ -478,7 +478,7 @@ impl GeomBufferCache {
                             }
                             if !entry.region_epochs.refresh_in_place(bus) {
                                 entry.region_epochs =
-                                    RegionEpochs::capture(bus, &entry.page_stamps);
+                                    ArmedRegionEpochs::capture(bus, &entry.page_stamps);
                             }
                             entry.volatile_strikes = 0;
                             valid = true;
@@ -559,9 +559,9 @@ impl GeomBufferCache {
                                                 }
                                             }
                                             let pre_patch_regions = if ok {
-                                                RegionEpochs::capture(bus, &entry.page_stamps)
+                                                ArmedRegionEpochs::capture(bus, &entry.page_stamps)
                                             } else {
-                                                RegionEpochs::None
+                                                ArmedRegionEpochs::NONE
                                             };
                                             let mut patches: Vec<(u64, Vec<u8>)> =
                                                 Vec::with_capacity(spans.len());
@@ -627,7 +627,7 @@ impl GeomBufferCache {
                                         evict_volatile = true;
                                     } else {
                                         let pre_read_regions =
-                                            RegionEpochs::capture(bus, &new_stamps);
+                                            ArmedRegionEpochs::capture(bus, &new_stamps);
                                         let refreshed =
                                             read_bounded_gpu_buffer(base, entry_len_u64, bus)?;
                                         let new_global =
@@ -854,7 +854,7 @@ impl GeomBufferCache {
         if pre_arm_armed.is_some() && page_stamps.is_empty() {
             return Err(promote_buf);
         }
-        let region_epochs = RegionEpochs::capture(bus, &page_stamps);
+        let region_epochs = ArmedRegionEpochs::capture(bus, &page_stamps);
         let armed_invalidation_epoch = (!page_stamps.is_empty()
             && bus.global_write_epoch() == Some(cur_global))
         .then_some(pre_arm_armed)

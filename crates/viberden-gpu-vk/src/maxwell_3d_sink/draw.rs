@@ -44,7 +44,9 @@ use super::surface_io::{
     decode_supported_zeta_format, map_zeta_host_depth, read_rt_pixels_from_bus_gob_swap,
     read_zeta_raw_with_swizzled_gob_swap, unpack_zeta_depth_stencil,
 };
-use super::texture_cache::{RegionEpochs, TextureDecodeCache};
+use super::texture_cache::{
+    ArmedRegionEpochs, RegionEpochs, TextureDecodeCache, read_armed_region_epoch,
+};
 use super::textures::{
     ResidentTexLookupCtx, StageWatchedEpochs, compute_integer_tex_masks,
     compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
@@ -122,12 +124,12 @@ pub(super) struct LastDrawShadersCache {
     pub(super) vs_va: u64,
     pub(super) vs_len: u64,
     pub(super) vs_region_epoch: u64,
-    pub(super) vs_region_epochs: RegionEpochs,
+    pub(super) vs_region_epochs: ArmedRegionEpochs,
     pub(super) fs_enabled: bool,
     pub(super) fs_va: u64,
     pub(super) fs_len: u64,
     pub(super) fs_region_epoch: u64,
-    pub(super) fs_region_epochs: RegionEpochs,
+    pub(super) fs_region_epochs: ArmedRegionEpochs,
     pub(super) armed_invalidation_epoch: Option<u64>,
     pub(super) is_ampere: bool,
     pub(super) gmmu_gen: u64,
@@ -1923,7 +1925,7 @@ impl VkMaxwell3dSink {
                                         continue;
                                     }
                                     prev_reg = reg_idx;
-                                    if let Some(reg_ep) = bus.physical_region_write_epoch(reg_idx) {
+                                    if let Some(reg_ep) = read_armed_region_epoch(bus, reg_idx) {
                                         if let Some(&pos) = cached.watched_region_map.get(&reg_idx)
                                         {
                                             if let Some(slot_entry) =
@@ -1977,7 +1979,7 @@ impl VkMaxwell3dSink {
                                 .flatten()
                                 .map_or_else(|| Arc::from([]), Arc::from);
                             cached.tic_region_epochs =
-                                RegionEpochs::capture(bus, &cached.tic_page_stamps);
+                                ArmedRegionEpochs::capture(bus, &cached.tic_page_stamps);
                             cached.tic_armed_epoch = (!cached.tic_page_stamps.is_empty())
                                 .then_some(pre_tic_arm)
                                 .flatten();
@@ -2005,7 +2007,7 @@ impl VkMaxwell3dSink {
                                 .flatten()
                                 .map_or_else(|| Arc::from([]), Arc::from);
                             cached.tsc_region_epochs =
-                                RegionEpochs::capture(bus, &cached.tsc_page_stamps);
+                                ArmedRegionEpochs::capture(bus, &cached.tsc_page_stamps);
                             cached.tsc_armed_epoch = (!cached.tsc_page_stamps.is_empty())
                                 .then_some(pre_tsc_arm)
                                 .flatten();
@@ -2310,7 +2312,7 @@ impl VkMaxwell3dSink {
                                 FxHashMap::default();
                             let mut unarmed_watch_indices: Vec<usize> = Vec::new();
                             let mut all_regions_trackable =
-                                bus.physical_region_write_epoch(0).is_some();
+                                read_armed_region_epoch(bus, 0).is_some();
                             if all_regions_trackable {
                                 for (w_idx, (_, _, _, _, stamps)) in
                                     watched_ranges.iter().enumerate()
@@ -2329,7 +2331,7 @@ impl VkMaxwell3dSink {
                                             continue;
                                         }
                                         prev_reg = reg_idx;
-                                        let Some(reg_ep) = bus.physical_region_write_epoch(reg_idx)
+                                        let Some(reg_ep) = read_armed_region_epoch(bus, reg_idx)
                                         else {
                                             all_regions_trackable = false;
                                             break;
@@ -2364,8 +2366,10 @@ impl VkMaxwell3dSink {
                                 watched_regions.clear();
                                 watched_region_map.clear();
                             }
-                            let tic_region_epochs = RegionEpochs::capture(bus, &tic_page_stamps);
-                            let tsc_region_epochs = RegionEpochs::capture(bus, &tsc_page_stamps);
+                            let tic_region_epochs =
+                                ArmedRegionEpochs::capture(bus, &tic_page_stamps);
+                            let tsc_region_epochs =
+                                ArmedRegionEpochs::capture(bus, &tsc_page_stamps);
                             let post_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
                             let post_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
                             let post_land_epoch = self.land_epoch.load(Ordering::Acquire);

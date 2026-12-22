@@ -1145,6 +1145,14 @@ pub struct PageLedger {
     /// `ContentEpoch` advanced or transitions out of `Armed` (write-watch disarm, producer mark,
     /// or unwatch), enabling O(1) validation of RO-armed texture/descriptor pools.
     armed_invalidation_epoch: u64,
+    /// Per-2 MiB physical DRAM region (`page >> 9`) armed-invalidation counter, bumped ONLY when
+    /// a `PageProtectionState::Armed` page inside that exact 2 MiB region leaves `Armed` or has
+    /// its epoch advanced while `Armed`. Unaffected by writes to unarmed (`Quiet`/`Volatile`)
+    /// pages in the same 2 MiB region or armed disarms in other regions.
+    region_armed_invalidation_epochs: Box<[u64]>,
+    /// Region indices whose `region_armed_invalidation_epochs` entry advanced since the last
+    /// [`Self::drain_dirty_armed_regions`] mirror sync.
+    dirty_armed_regions: Vec<usize>,
 }
 
 impl PageLedger {
@@ -1188,6 +1196,11 @@ impl PageLedger {
                 total_pages: total_guest_pages,
             })?;
 
+        let region_count =
+            usize::try_from(total_guest_pages.div_ceil(512))
+                .unwrap_or(1)
+                .max(1);
+
         Ok(Self {
             total_guest_pages,
             host_page_size,
@@ -1208,6 +1221,8 @@ impl PageLedger {
             recovery_discards: Vec::new(),
             volatile_pages: BTreeSet::new(),
             armed_invalidation_epoch: 0,
+            region_armed_invalidation_epochs: vec![0u64; region_count].into_boxed_slice(),
+            dirty_armed_regions: Vec::new(),
         })
     }
 
@@ -1216,6 +1231,45 @@ impl PageLedger {
     #[must_use]
     pub const fn armed_invalidation_epoch(&self) -> u64 {
         self.armed_invalidation_epoch
+    }
+
+    /// Returns the monotonic armed-invalidation counter for 2 MiB physical region `region_idx`
+    /// (`page >> 9`), or `None` when out of bounds.
+    #[must_use]
+    pub fn region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.region_armed_invalidation_epochs.get(region_idx).copied()
+    }
+
+    /// Drains all `(region_idx, latest_epoch)` pairs updated since the previous call so
+    /// `HostMemory` can publish them to its lock-free atomic mirror in `O(touched_regions)`.
+    pub fn drain_dirty_armed_regions(&mut self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        let epochs = &self.region_armed_invalidation_epochs;
+        self.dirty_armed_regions
+            .drain(..)
+            .filter_map(|reg| epochs.get(reg).copied().map(|ep| (reg, ep)))
+    }
+
+    #[inline]
+    fn bump_armed_invalidation_for_page(&mut self, page: PageIndex) {
+        self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);
+        if let Ok(reg) = usize::try_from(page.get() >> 9)
+            && let Some(slot) = self.region_armed_invalidation_epochs.get_mut(reg)
+        {
+            *slot = slot.wrapping_add(1);
+            if self.dirty_armed_regions.last() != Some(&reg) {
+                self.dirty_armed_regions.push(reg);
+            }
+        }
+    }
+
+    #[inline]
+    fn bump_armed_region_only(&mut self, reg: usize) {
+        if let Some(slot) = self.region_armed_invalidation_epochs.get_mut(reg) {
+            *slot = slot.wrapping_add(1);
+            if self.dirty_armed_regions.last() != Some(&reg) {
+                self.dirty_armed_regions.push(reg);
+            }
+        }
     }
 
     /// Returns a clone of the shared session [`ContentEpochClock`].
@@ -1914,7 +1968,7 @@ impl PageLedger {
             }
         }
         if invalidated_armed {
-            self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);
+            self.bump_armed_invalidation_for_page(page);
         }
     }
 
@@ -3062,13 +3116,16 @@ impl PageLedger {
 
         let mut invalidated_armed = false;
         let mut any_prot_changed = false;
+        let mut last_armed_reg = usize::MAX;
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
             let mut promoted = false;
+            let mut hit_armed = false;
             if let Some(rec) = self.ensure_record_mut(page) {
                 let prev_state = rec.protection_state;
                 if prev_state == PageProtectionState::Armed {
                     invalidated_armed = true;
+                    hit_armed = true;
                 }
                 rec.content_epoch = next_epoch;
                 affected_buffers |= rec.watch_buffers > 0;
@@ -3080,6 +3137,13 @@ impl PageLedger {
                 if rec.protection_state != prev_state {
                     any_prot_changed = true;
                 }
+            }
+            if hit_armed
+                && let Ok(reg) = usize::try_from(idx >> 9)
+                && reg != last_armed_reg
+            {
+                last_armed_reg = reg;
+                self.bump_armed_region_only(reg);
             }
             if promoted {
                 let _ = self.volatile_pages.insert(page);
@@ -3120,13 +3184,16 @@ impl PageLedger {
         let rewatch = self.rewatch;
         let mut invalidated_armed = false;
         let mut any_prot_changed = false;
+        let mut last_armed_reg = usize::MAX;
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
             let mut promoted = false;
+            let mut hit_armed = false;
             if let Some(rec) = self.ensure_record_mut(page) {
                 let prev_state = rec.protection_state;
                 if prev_state == PageProtectionState::Armed {
                     invalidated_armed = true;
+                    hit_armed = true;
                 }
                 rec.content_epoch = next_epoch;
                 if !rec.protection_state.is_producer_or_landing() {
@@ -3135,6 +3202,13 @@ impl PageLedger {
                 if rec.protection_state != prev_state {
                     any_prot_changed = true;
                 }
+            }
+            if hit_armed
+                && let Ok(reg) = usize::try_from(idx >> 9)
+                && reg != last_armed_reg
+            {
+                last_armed_reg = reg;
+                self.bump_armed_region_only(reg);
             }
             if promoted {
                 let _ = self.volatile_pages.insert(page);
@@ -3583,7 +3657,7 @@ impl PageLedger {
             let _ = self.volatile_pages.remove(&page);
         }
         if invalidated_armed {
-            self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);
+            self.bump_armed_invalidation_for_page(page);
         }
     }
 
@@ -3610,7 +3684,7 @@ impl PageLedger {
             let _ = self.volatile_pages.remove(&page);
         }
         if invalidated_armed {
-            self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);
+            self.bump_armed_invalidation_for_page(page);
         }
     }
 
@@ -3735,7 +3809,7 @@ impl PageLedger {
             let _ = self.volatile_pages.remove(&page);
         }
         if invalidated_armed {
-            self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);
+            self.bump_armed_invalidation_for_page(page);
         }
         if clear_landings && !self.page_landings.is_empty() {
             let _ = self.page_landings.remove(&page);
@@ -8459,5 +8533,74 @@ mod tests {
             1
         );
         assert_eq!(ledger.landed_write_pos_entry_count(), 0);
+    }
+
+    #[test]
+    fn region_armed_invalidation_epoch_isolates_regions_and_ignores_unarmed_writes() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        // 1024 pages = 2 regions (region 0: pages 0..512, region 1: pages 512..1024).
+        let mut ledger = PageLedger::new(1024, host_4k, PageRewatchConfig::Always).unwrap();
+        let armed_p0 = PageIndex::new(1);
+        let unarmed_p0 = PageIndex::new(2);
+        let armed_p1 = PageIndex::new(513);
+
+        let _ = ledger
+            .arm_ro_and_snapshot_pages(&[armed_p0, armed_p1])
+            .unwrap();
+        assert_eq!(ledger.region_armed_invalidation_epoch(0), Some(0));
+        assert_eq!(ledger.region_armed_invalidation_epoch(1), Some(0));
+
+        // Writing an UNARMED page in region 0 must NOT bump region 0's armed epoch!
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(unarmed_p0.get() * PAGE),
+                ByteLen::new(64),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ledger.region_armed_invalidation_epoch(0), Some(0));
+        assert_eq!(ledger.region_armed_invalidation_epoch(1), Some(0));
+        assert!(ledger.drain_dirty_armed_regions().next().is_none());
+
+        // Writing the ARMED page in region 1 bumps ONLY region 1 (region 0 stays untouched!).
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(armed_p1.get() * PAGE),
+                ByteLen::new(64),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ledger.region_armed_invalidation_epoch(0), Some(0));
+        assert_eq!(ledger.region_armed_invalidation_epoch(1), Some(1));
+        let drained: Vec<_> = ledger.drain_dirty_armed_regions().collect();
+        assert_eq!(drained, vec![(1, 1)]);
+
+        // Writing the now-disarmed (Quiet) page in region 1 again does NOT bump armed epoch!
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(armed_p1.get() * PAGE),
+                ByteLen::new(64),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ledger.region_armed_invalidation_epoch(1), Some(1));
+
+        // Claiming the armed page in region 0 as a GPU producer bumps region 0.
+        let owner = test_img_prod(222);
+        let _ = ledger
+            .mark_gpu_producer_at(
+                owner,
+                GuestPAddr::new(armed_p0.get() * PAGE),
+                ByteLen::new(PAGE),
+                WritePos::new(WorkSeq::new(1), 0),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        assert_eq!(ledger.region_armed_invalidation_epoch(0), Some(1));
+        let drained2: Vec<_> = ledger.drain_dirty_armed_regions().collect();
+        assert_eq!(drained2, vec![(0, 1)]);
     }
 }

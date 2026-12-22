@@ -396,6 +396,12 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         None
     }
 
+    /// Returns the per-2 MiB physical region (`phys_page >> 9`) armed-invalidation counter,
+    /// bumped only when an RO-armed page in that exact region is invalidated.
+    fn physical_region_armed_invalidation_epoch(&self, _region_idx: usize) -> Option<u64> {
+        None
+    }
+
     /// Arms all physical guest pages backing `[gpu_va, gpu_va + len)` as read-only (`Armed`) and
     /// snapshots their `(PageIndex, ContentEpoch)` pairs (`Lote 3B`).
     ///

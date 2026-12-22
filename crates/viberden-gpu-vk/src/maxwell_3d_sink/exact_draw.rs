@@ -44,7 +44,7 @@ use super::surface_io::{
     decode_supported_zeta_format, fetch_initial_zeta_for_draw, read_all_rt_pixels,
     rt_pixel_width_and_format, write_draw_readbacks_to_bus_gob_swap,
 };
-use super::texture_cache::RegionEpochs;
+use super::texture_cache::ArmedRegionEpochs;
 use super::textures::{
     compute_integer_tex_masks, compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
     fetch_all_draw_textures_2d,
@@ -973,8 +973,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         } else {
                             Vec::new()
                         };
-                        let vs_region_epochs = RegionEpochs::capture(bus, &vs_stamps);
-                        let fs_region_epochs = RegionEpochs::capture(bus, &fs_stamps);
+                        let vs_region_epochs = ArmedRegionEpochs::capture(bus, &vs_stamps);
+                        let fs_region_epochs = ArmedRegionEpochs::capture(bus, &fs_stamps);
                         let all_sh_armed = !vs_stamps.is_empty()
                             && (!cmd.fragment_program.enabled
                                 || fs_len == 0

@@ -22,7 +22,7 @@ use super::dirty_ssbo::{DirtySsboIndex, ssbo_producer_id};
 use super::exact_draw::ValidatedDrawContext;
 use super::handles::EarlySsboLandCallback;
 use super::ssbos::{SsboBytes, merge_depth_fallback_logs};
-use super::texture_cache::RegionEpochs;
+use super::texture_cache::ArmedRegionEpochs;
 use super::tic::DecodedTexture2d;
 use super::{
     BIND_GROUP_STAGE_GEOMETRY, BIND_GROUP_STAGE_TESS_CONTROL, BIND_GROUP_STAGE_TESS_EVAL,
@@ -530,12 +530,12 @@ pub(super) struct LastDrawPreambleCache {
     pub(super) vs_va: u64,
     pub(super) vs_len: u64,
     pub(super) vs_region_epoch: u64,
-    pub(super) vs_region_epochs: RegionEpochs,
+    pub(super) vs_region_epochs: ArmedRegionEpochs,
     pub(super) fs_enabled: bool,
     pub(super) fs_va: u64,
     pub(super) fs_len: u64,
     pub(super) fs_region_epoch: u64,
-    pub(super) fs_region_epochs: RegionEpochs,
+    pub(super) fs_region_epochs: ArmedRegionEpochs,
     pub(super) device_caps_synced: bool,
     pub(super) demote: bool,
     pub(super) dual_src_supported: bool,

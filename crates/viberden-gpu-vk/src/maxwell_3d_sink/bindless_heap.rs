@@ -18,7 +18,8 @@ use super::ranges::{
     phys_len_ranges_overlap_end_ranges, region_idx_overlaps_phys, va_range_overlaps_any,
 };
 use super::texture_cache::{
-    DrawScratchBuffers, RegionEpochs, TextureDecodeCache, TextureDecodeCacheKey,
+    ArmedRegionEpochs, DrawScratchBuffers, RegionEpochs, TextureDecodeCache, TextureDecodeCacheKey,
+    read_armed_region_epoch,
 };
 use super::textures::{
     ResidentTexLookupCtx, is_sint_vk_format, is_uint_vk_format, resolve_tic_texture,
@@ -997,13 +998,13 @@ pub(super) struct CachedBindlessHeapState {
     pub(super) all_resident_dirty: bool,
     pub(super) skipped_stale_resident: bool,
     pub(super) tic_epoch: u64,
-    pub(super) tic_region_epochs: RegionEpochs,
+    pub(super) tic_region_epochs: ArmedRegionEpochs,
     pub(super) tic_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     /// Independent `armed_invalidation_epoch` snapshot for `tic_page_stamps` so an unarmed
     /// texture or TSC pool never forces per-draw TIC validation.
     pub(super) tic_armed_epoch: Option<u64>,
     pub(super) tsc_epoch: u64,
-    pub(super) tsc_region_epochs: RegionEpochs,
+    pub(super) tsc_region_epochs: ArmedRegionEpochs,
     pub(super) tsc_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     /// Independent `armed_invalidation_epoch` snapshot for `tsc_page_stamps`.
     pub(super) tsc_armed_epoch: Option<u64>,
@@ -1392,7 +1393,7 @@ impl CachedBindlessHeapState {
                                 self.tic_epoch = ep;
                             }
                             self.tic_region_epochs =
-                                RegionEpochs::capture(bus, &self.tic_page_stamps);
+                                ArmedRegionEpochs::capture(bus, &self.tic_page_stamps);
                             self.tic_armed_epoch = cur_armed;
                         } else if let Ok(headers) =
                             read_descriptor_pool(header_pool, tic_count, bus)
@@ -1433,7 +1434,7 @@ impl CachedBindlessHeapState {
                                     .flatten()
                                     .map_or_else(|| Arc::from([]), Arc::from);
                                 self.tic_region_epochs =
-                                    RegionEpochs::capture(bus, &self.tic_page_stamps);
+                                    ArmedRegionEpochs::capture(bus, &self.tic_page_stamps);
                                 self.tic_armed_epoch = (!self.tic_page_stamps.is_empty())
                                     .then_some(pre_tic_arm)
                                     .flatten();
@@ -1448,7 +1449,8 @@ impl CachedBindlessHeapState {
                             return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                         }
                     } else if !self.tic_page_stamps.is_empty() {
-                        self.tic_region_epochs = RegionEpochs::capture(bus, &self.tic_page_stamps);
+                        self.tic_region_epochs =
+                            ArmedRegionEpochs::capture(bus, &self.tic_page_stamps);
                         self.tic_armed_epoch = cur_armed;
                     }
                 }
@@ -1498,7 +1500,7 @@ impl CachedBindlessHeapState {
                                 self.tsc_epoch = ep;
                             }
                             self.tsc_region_epochs =
-                                RegionEpochs::capture(bus, &self.tsc_page_stamps);
+                                ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps);
                             self.tsc_armed_epoch = cur_armed;
                         } else if let Ok(samplers) =
                             read_descriptor_pool(sampler_pool, tsc_count, bus)
@@ -1537,7 +1539,7 @@ impl CachedBindlessHeapState {
                                     .flatten()
                                     .map_or_else(|| Arc::from([]), Arc::from);
                                 self.tsc_region_epochs =
-                                    RegionEpochs::capture(bus, &self.tsc_page_stamps);
+                                    ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps);
                                 self.tsc_armed_epoch = (!self.tsc_page_stamps.is_empty())
                                     .then_some(pre_tsc_arm)
                                     .flatten();
@@ -1552,7 +1554,8 @@ impl CachedBindlessHeapState {
                             return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                         }
                     } else if !self.tsc_page_stamps.is_empty() {
-                        self.tsc_region_epochs = RegionEpochs::capture(bus, &self.tsc_page_stamps);
+                        self.tsc_region_epochs =
+                            ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps);
                         self.tsc_armed_epoch = cur_armed;
                     }
                 }
@@ -1564,16 +1567,16 @@ impl CachedBindlessHeapState {
                 // Every RO-armed watched texture stayed untouched since `watched_armed_epoch`;
                 // only check any unarmed watched slots (typically 0).
             } else if (!mapping_changed || incremental_inval)
-                && bus.physical_region_write_epoch(0).is_some()
+                && read_armed_region_epoch(bus, 0).is_some()
                 && !self.watched_regions.is_empty()
             {
                 // Fast path: either mappings are unchanged or we have exact invalidated VA/PA
-                // ranges. Check each unique 2 MiB physical region with a single atomic load (plus
-                // range overlap on `inval_phys`), then scan `watched_ranges` only by integer
-                // overlap against `inval_gpu_vas` (zero GMMU walks for unaffected textures).
+                // ranges. Check each unique 2 MiB physical region's armed-invalidation epoch with
+                // a single atomic load (completely immune to inline cbufs / unarmed writes in the
+                // same 2 MiB region and armed disarms in other regions).
                 let mut invalidated_watch_indices: Vec<usize> = Vec::new();
                 for (region_idx, last_epoch, entry_indices) in &mut self.watched_regions {
-                    let Some(cur_ep) = bus.physical_region_write_epoch(*region_idx) else {
+                    let Some(cur_ep) = read_armed_region_epoch(bus, *region_idx) else {
                         return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                     };
                     let phys_inval =
@@ -1714,10 +1717,10 @@ impl CachedBindlessHeapState {
                     watch_idx = watch_idx.saturating_add(1);
                 }
                 if mapping_changed {
-                    let mut regions_ok = bus.physical_region_write_epoch(0).is_some();
+                    let mut regions_ok = read_armed_region_epoch(bus, 0).is_some();
                     if regions_ok {
                         for (region_idx, last_epoch, _) in &mut self.watched_regions {
-                            if let Some(ep) = bus.physical_region_write_epoch(*region_idx) {
+                            if let Some(ep) = read_armed_region_epoch(bus, *region_idx) {
                                 *last_epoch = ep;
                             } else {
                                 regions_ok = false;
@@ -2338,11 +2341,11 @@ mod tests {
             all_resident_dirty: true,
             skipped_stale_resident: false,
             tic_epoch: 1,
-            tic_region_epochs: RegionEpochs::default(),
+            tic_region_epochs: ArmedRegionEpochs::default(),
             tic_page_stamps: Arc::from([]),
             tic_armed_epoch: None,
             tsc_epoch: 1,
-            tsc_region_epochs: RegionEpochs::default(),
+            tsc_region_epochs: ArmedRegionEpochs::default(),
             tsc_page_stamps: Arc::from([]),
             tsc_armed_epoch: None,
             global_write_epoch: Some(1),

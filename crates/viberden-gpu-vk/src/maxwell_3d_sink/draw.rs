@@ -180,6 +180,13 @@ pub(super) struct StageTexBankMemo {
     topology_epoch: u64,
     land_epoch: u64,
     all_resident_dirty: bool,
+    /// Snapshot of `GpuMemoryBus::armed_invalidation_epoch` covering clean (`!dirty_on_gpu`)
+    /// resident surfaces in `resident_bindings`, avoiding `PageLedger` locks across `mirror_epoch`
+    /// bumps.
+    res_armed_epoch: Option<u64>,
+    /// Lock-free 2 MiB physical region armed-invalidation epochs covering clean resident surfaces
+    /// in `resident_bindings`.
+    res_region_epochs: ArmedRegionEpochs,
     tex_cache_eviction_gen: u64,
     all_uploaded: bool,
     active_write_ranges: Vec<(u64, u64)>,
@@ -690,15 +697,26 @@ impl VkMaxwell3dSink {
                     };
                     if !feedback_ok {
                         false
-                    } else if (m.all_resident_dirty
-                        && m.topology_epoch == cur_topology_for_memo
-                        && m.land_epoch == cur_land_for_memo)
-                        || (!m.all_resident_dirty && m.mirror_epoch == cur_mirror_for_memo)
+                    } else if m.topology_epoch == cur_topology_for_memo
+                        && m.land_epoch == cur_land_for_memo
+                        && (m.all_resident_dirty
+                            || (m.res_armed_epoch.is_some()
+                                && m.res_armed_epoch == cur_armed_tex)
+                            || (!m.res_region_epochs.is_empty()
+                                && m.res_region_epochs.is_valid(bus))
+                            || (cur_armed_tex.is_none()
+                                && m.mirror_epoch == cur_mirror_for_memo
+                                && m.global_write_epoch == cg))
                     {
+                        if !m.all_resident_dirty && m.res_armed_epoch.is_some() {
+                            m.res_armed_epoch = cur_armed_tex;
+                        }
                         true
                     } else if use_snap_map_tex && m.normal_tex_phys_valid {
+                        let pre_res_armed = bus.armed_invalidation_epoch();
+                        let mut clean_res_stamps: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
                         let mut all_dirty_now = true;
-                        let rbs_still_valid =
+                        let rbs_lookup_ok =
                             m.resident_bindings
                                 .iter_mut()
                                 .all(|(rb, _)| match &mut rb.source {
@@ -721,13 +739,12 @@ impl VkMaxwell3dSink {
                                                 return true;
                                             }
                                             all_dirty_now = false;
-                                            if !s.page_stamps.is_empty()
-                                                && bus.validate_gpu_page_epochs(&s.page_stamps)
-                                            {
+                                            if s.page_stamps.is_empty() {
+                                                false
+                                            } else {
+                                                clean_res_stamps.push(&s.page_stamps);
                                                 *handle = s.handle;
                                                 true
-                                            } else {
-                                                false
                                             }
                                         }),
                                     ResidentTexSource::MipChainAssemble { mips, .. } => {
@@ -740,15 +757,28 @@ impl VkMaxwell3dSink {
                                                         true
                                                     } else {
                                                         all_dirty_now = false;
-                                                        !s.page_stamps.is_empty()
-                                                            && bus.validate_gpu_page_epochs(
-                                                                &s.page_stamps,
-                                                            )
+                                                        if s.page_stamps.is_empty() {
+                                                            false
+                                                        } else {
+                                                            clean_res_stamps.push(&s.page_stamps);
+                                                            true
+                                                        }
                                                     }
                                                 })
                                         })
                                     }
                                 });
+                        // Capture lock-free region epochs BEFORE `validate_gpu_page_epochs` so any
+                        // concurrent CPU write either fails validation or bumps the epoch after.
+                        let pre_res_regions = if rbs_lookup_ok && !clean_res_stamps.is_empty() {
+                            ArmedRegionEpochs::capture_from_slices(bus, &clean_res_stamps)
+                        } else {
+                            ArmedRegionEpochs::NONE
+                        };
+                        let rbs_still_valid = rbs_lookup_ok
+                            && clean_res_stamps
+                                .iter()
+                                .all(|stamps| bus.validate_gpu_page_epochs(stamps));
                         let normal_disjoint = m.topology_epoch == cur_topology_for_memo
                             || !overlaps_cached_snaps(
                                 &m.normal_tex_phys_ranges,
@@ -760,6 +790,14 @@ impl VkMaxwell3dSink {
                             m.land_epoch = cur_land_for_memo;
                             m.mirror_epoch = cur_mirror_for_memo;
                             m.all_resident_dirty = all_dirty_now;
+                            m.res_armed_epoch = (!all_dirty_now && !pre_res_regions.is_empty())
+                                .then_some(pre_res_armed)
+                                .flatten();
+                            m.res_region_epochs = if all_dirty_now {
+                                ArmedRegionEpochs::NONE
+                            } else {
+                                pre_res_regions
+                            };
                             true
                         } else {
                             false
@@ -1243,6 +1281,79 @@ impl VkMaxwell3dSink {
                             _ => (u64::MAX, 0),
                         };
                     let normal_tex_phys_ranges = Box::from(normal_tex_phys_vec.as_slice());
+                    let (res_armed_epoch, res_region_epochs) = if all_resident_dirty
+                        || resident_bindings.is_empty()
+                        || !use_snap_map_tex
+                    {
+                        (None, ArmedRegionEpochs::NONE)
+                    } else {
+                        let mut clean_slices: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
+                        let mut all_clean_ok = true;
+                        for (rb, _) in &resident_bindings {
+                            match &rb.source {
+                                ResidentTexSource::Direct { surface_key, .. }
+                                | ResidentTexSource::FeedbackCopy { surface_key, .. } => {
+                                    if let Some(s) = self
+                                        .cached_snap_by_key
+                                        .get(surface_key)
+                                        .and_then(|&idx| snapshots.get(idx))
+                                    {
+                                        if !s.dirty_on_gpu {
+                                            if s.page_stamps.is_empty() {
+                                                all_clean_ok = false;
+                                                break;
+                                            }
+                                            clean_slices.push(&s.page_stamps);
+                                        }
+                                    } else {
+                                        all_clean_ok = false;
+                                        break;
+                                    }
+                                }
+                                ResidentTexSource::MipChainAssemble { mips, .. } => {
+                                    for (mip_key, _, _, _, _) in mips.iter() {
+                                        if let Some(s) = self
+                                            .cached_snap_by_key
+                                            .get(mip_key)
+                                            .and_then(|&idx| snapshots.get(idx))
+                                        {
+                                            if !s.dirty_on_gpu {
+                                                if s.page_stamps.is_empty() {
+                                                    all_clean_ok = false;
+                                                    break;
+                                                }
+                                                clean_slices.push(&s.page_stamps);
+                                            }
+                                        } else {
+                                            all_clean_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !all_clean_ok {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if all_clean_ok && !clean_slices.is_empty() {
+                            // Capture region epochs first, then confirm `pre_stage_armed` (or
+                            // `cur_global_tex` when fastmem is off) has not moved since before the
+                            // stage fetch, ruling out any TOCTOU window.
+                            let regs = ArmedRegionEpochs::capture_from_slices(bus, &clean_slices);
+                            let epochs_unchanged = if pre_stage_armed.is_some() {
+                                bus.armed_invalidation_epoch() == pre_stage_armed
+                            } else {
+                                bus.global_write_epoch() == cur_global_tex
+                            };
+                            if epochs_unchanged && !regs.is_empty() {
+                                (pre_stage_armed, regs)
+                            } else {
+                                (None, ArmedRegionEpochs::NONE)
+                            }
+                        } else {
+                            (None, ArmedRegionEpochs::NONE)
+                        }
+                    };
                     let memo_entry = StageTexBankMemo {
                         shader_key: *sk,
                         tic_pool: cmd.tic_pool,
@@ -1254,6 +1365,8 @@ impl VkMaxwell3dSink {
                         topology_epoch: cur_topology_for_memo,
                         land_epoch: cur_land_for_memo,
                         all_resident_dirty,
+                        res_armed_epoch,
+                        res_region_epochs,
                         tex_cache_eviction_gen: self.texture_cache.eviction_gen,
                         all_uploaded,
                         active_write_ranges: saved_write_ranges,

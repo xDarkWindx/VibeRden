@@ -48,21 +48,30 @@ impl ArmedRegionEpochs {
     pub(super) const NONE: Self = Self(RegionEpochs::None);
 
     pub(super) fn capture(bus: &dyn GpuMemoryBus, stamps: &[(PageIndex, ContentEpoch)]) -> Self {
+        Self::capture_from_slices(bus, &[stamps])
+    }
+
+    pub(super) fn capture_from_slices(
+        bus: &dyn GpuMemoryBus,
+        stamp_slices: &[&[(PageIndex, ContentEpoch)]],
+    ) -> Self {
         let mut regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
         let mut len = 0usize;
-        for &(page, _) in stamps {
-            let Ok(reg) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
-                return Self::NONE;
-            };
-            let tracked = regs.get(..len).unwrap_or(&regs);
-            if tracked.last() == Some(&reg) || tracked.contains(&reg) {
-                continue;
+        for &stamps in stamp_slices {
+            for &(page, _) in stamps {
+                let Ok(reg) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
+                    return Self::NONE;
+                };
+                let tracked = regs.get(..len).unwrap_or(&regs);
+                if tracked.last() == Some(&reg) || tracked.contains(&reg) {
+                    continue;
+                }
+                let Some(slot) = regs.get_mut(len) else {
+                    return Self::NONE;
+                };
+                *slot = reg;
+                len = len.saturating_add(1);
             }
-            let Some(slot) = regs.get_mut(len) else {
-                return Self::NONE;
-            };
-            *slot = reg;
-            len = len.saturating_add(1);
         }
         match len {
             0 => Self::NONE,
@@ -1233,5 +1242,64 @@ impl TextureDecodeCache {
                 Ok(cached)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod armed_region_epochs_tests {
+    use super::*;
+    use viberden_gpu_core::maxwell::GpuMemoryReader;
+
+    struct RegEpochBus {
+        armed_eps: [u64; 4],
+    }
+    impl GpuMemoryReader for RegEpochBus {
+        fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+    }
+    impl GpuMemoryBus for RegEpochBus {
+        fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn timestamp_ns(&self) -> u64 {
+            0
+        }
+        fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+            self.armed_eps.get(region_idx).copied()
+        }
+    }
+
+    #[test]
+    fn capture_from_slices_deduplicates_regions_and_detects_targeted_armed_bump() {
+        let mut bus = RegEpochBus {
+            armed_eps: [10, 20, 30, 40],
+        };
+        let p_reg0 = (PageIndex::new(1), ContentEpoch::new(1));
+        let p_reg0_b = (PageIndex::new(5), ContentEpoch::new(1));
+        let p_reg2 = (
+            PageIndex::new(2u64 << REGION_WRITE_EPOCH_PAGE_SHIFT),
+            ContentEpoch::new(1),
+        );
+        // Single-region deduplication across two slices -> `One`.
+        let one = ArmedRegionEpochs::capture_from_slices(&bus, &[&[p_reg0], &[p_reg0_b]]);
+        assert!(!one.is_empty());
+        assert!(one.is_valid(&bus));
+        // Unrelated region 1 bumps -> still valid!
+        bus.armed_eps[1] = 21;
+        assert!(one.is_valid(&bus));
+        // Multi-region capture across two slices -> `Many`.
+        let many = ArmedRegionEpochs::capture_from_slices(&bus, &[&[p_reg0, p_reg0_b], &[p_reg2]]);
+        assert!(many.is_valid(&bus));
+        bus.armed_eps[3] = 41;
+        assert!(many.is_valid(&bus));
+        bus.armed_eps[2] = 31;
+        assert!(!many.is_valid(&bus));
+        assert!(one.is_valid(&bus));
+        bus.armed_eps[0] = 11;
+        assert!(!one.is_valid(&bus));
     }
 }

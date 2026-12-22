@@ -26,6 +26,10 @@ use super::pipeline_disk_cache::{
     MAX_PIPELINE_CACHE_BYTES, fnv1a_128_fast, load_pipeline_cache_from_disk_with_limit,
     reject_reparse_or_symlink_entry, save_pipeline_cache_to_disk_with_limit,
 };
+use super::targets::{
+    blend_reads_dst_alpha, target_reconfigure_flags, validate_rt_blend_support,
+    verify_color_target_format_supported,
+};
 use super::vertex::{
     Maxwell3dIndexType, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
     Maxwell3dVertexInputRate, Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
@@ -39,13 +43,11 @@ use super::viewport::{
 use super::{
     DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind,
     FusedDrawRequest, MAX_RESIDENT_SAMPLERS, Maxwell3dDrawDesc, Maxwell3dSessionConfig,
-    Maxwell3dVkSession, SsboBindingSpec, StorageImageBindingSpec, blend_reads_dst_alpha,
-    host_readback_buffer_barrier, make_readback_host_barrier, merge_cbuf_bindings,
-    record_depth_fallback_if_emulated, target_reconfigure_flags, validate_and_index_cbufs,
-    validate_cbuf_upload_range, validate_rt_blend_support, validate_shared_ssbo_group_bounds,
+    Maxwell3dVkSession, SsboBindingSpec, StorageImageBindingSpec, host_readback_buffer_barrier,
+    make_readback_host_barrier, merge_cbuf_bindings, record_depth_fallback_if_emulated,
+    validate_and_index_cbufs, validate_cbuf_upload_range, validate_shared_ssbo_group_bounds,
     validate_spirv_subgroup_caps, validate_ssbo_feature_gates,
     validate_storage_image_feature_gates, validate_texture_view_geometry,
-    verify_color_target_format_supported,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
@@ -10532,8 +10534,10 @@ fn rtx_w27a_resolution_scale_2x_and_half_x() {
 
 #[test]
 fn w27a_b2_b5_b6_readback_format_native_scissor_and_clear_rect_guards() {
+    use super::targets::{
+        validate_readback_rgba_vk_format, validate_scaled_readback_blit_features,
+    };
     use super::viewport::{resolve_draw_viewport_and_scissor, resolve_scaled_clear_rect};
-    use super::{validate_readback_rgba_vk_format, validate_scaled_readback_blit_features};
     use viberden_session::ResolutionScale;
 
     // [B2] readback_rgba format & linear blit feature validators.

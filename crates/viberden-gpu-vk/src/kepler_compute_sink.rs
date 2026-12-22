@@ -6498,14 +6498,7 @@ mod tests {
             readable: false,
             writable: true,
         };
-        assert_eq!(
-            fetch_compute_storage_images(&[bad_dim_img], &cb_handle0, &snap, &mut bus).unwrap_err(),
-            GpuExecError::UnsupportedOp {
-                op: "kepler_compute_storage_image_dim"
-            }
-        );
 
-        // Overlapping writable storage images on same TIC fail closed via unified alias check.
         let img_va = 0x3_0000u64;
         bus.map_zero(img_va, 64);
         let tic_words = make_pitch_rgba8_tic(img_va, 2, 2, 32);
@@ -6514,7 +6507,14 @@ mod tests {
             tic_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
         }
         bus.write_bytes(0x2_0000, &tic_bytes);
-        let cb_handle0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
+        // A buffer image needs a buffer TIC; a pitch one is refused.
+        assert_eq!(
+            fetch_compute_storage_images(&[bad_dim_img], &cb_handle0, &snap, &mut bus).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_unsupported_tic_view"
+            }
+        );
+        // Overlapping writable storage images on same TIC fail closed via unified alias check.
         let img2d_a = StorageImageBinding {
             dim: StorageImageDim::Dim2D,
             ..bad_dim_img
@@ -7431,8 +7431,9 @@ mod tests {
         assert_eq!(
             fetch_compute_textures_2d(&[tex_b], &cb_unnorm, &snap, &limits, &mut bus).unwrap_err(),
             GpuExecError::UnsupportedOp {
-                op: "kepler_compute_unnormalized_texture_coords"
-            }
+                op: "kepler_compute_sampler_mirror_clamp_unsupported"
+            },
+            "unnormalized coordinates are supported, so only the sampler gate is left"
         );
 
         // MirrorClampToEdge on U, V, W all fail when sampler_mirror_clamp_to_edge == false,
@@ -7767,7 +7768,21 @@ mod tests {
             validation: true,
             ..VkKeplerComputeSinkConfig::default()
         });
-        sink.dispatch(&snap, &mut bus).unwrap();
+        let res = sink.dispatch(&snap, &mut bus);
+        // A guest warp needs 32 invocations: a narrower host must refuse, not split the warp.
+        let lim = &sink.compute_limits;
+        if lim.min_subgroup_size < 32 {
+            assert_eq!(
+                res,
+                Err(GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_subgroup_unsupported"
+                })
+            );
+            assert_eq!(bus.read_bytes(ssbo_va, 24), vec![0u8; 24]);
+            assert_eq!(sink.finish().unwrap().error_count, 0);
+            return;
+        }
+        res.unwrap();
         let mut out_bytes = [0u8; 24];
         bus.read_gpu(GpuVAddr::new(ssbo_va), &mut out_bytes)
             .unwrap();

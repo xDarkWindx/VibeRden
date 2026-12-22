@@ -28303,15 +28303,17 @@ mod tests {
             super::validate_depth_bias_params(DepthBiasMode::Disabled, bias, &limits),
             Ok((0.0, 0.0, 0.0))
         );
-        // D-Δ14-1 [D3]: depth bias fails closed on emulated D24, allowed on native D24 and D32.
+        // D-Δ14-1 [D3]: depth bias on emulated D24 follows the DepthD24EarlyZ policy, and is always
+        // allowed on native D24 and D32.
+        use viberden_policy::DepthD24EarlyZMode::{EarlyZPreserved, FailOnConflict};
         let bias_rs = RasterizerState {
             depth_bias_mode: DepthBiasMode::Enabled,
             ..RasterizerState::default()
         };
         let mut emu_limits = test_device_limits();
         emu_limits.d24_unorm_s8_supported = false;
-        let d24_mode = viberden_policy::DepthD24EarlyZMode::EarlyZPreserved;
-        let chk_bias = |fmt, lim| {
+        emu_limits.depth_bias_force_unorm = false;
+        let chk_bias = |fmt, lim, d24_mode| {
             super::resolve_pipeline_depth_contract(
                 fmt,
                 lim,
@@ -28321,13 +28323,31 @@ mod tests {
             )
         };
         assert_eq!(
-            chk_bias(MaxwellDepthFormat::D24UnormS8Uint, &emu_limits),
+            chk_bias(
+                MaxwellDepthFormat::D24UnormS8Uint,
+                &emu_limits,
+                FailOnConflict
+            ),
             Err(VkBackendError::UnsupportedDeviceFeature(
                 "maxwell3d_depth_bias_unsupported_on_emulated_d24"
             ))
         );
-        assert!(chk_bias(MaxwellDepthFormat::D32SfloatS8Uint, &emu_limits).is_ok());
-        assert!(chk_bias(MaxwellDepthFormat::D24UnormS8Uint, &test_device_limits()).is_ok());
+        let native = test_device_limits();
+        for (fmt, lim, mode) in [
+            (
+                MaxwellDepthFormat::D24UnormS8Uint,
+                &emu_limits,
+                EarlyZPreserved,
+            ),
+            (
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                &emu_limits,
+                FailOnConflict,
+            ),
+            (MaxwellDepthFormat::D24UnormS8Uint, &native, FailOnConflict),
+        ] {
+            assert!(chk_bias(fmt, lim, mode).is_ok(), "{fmt:?} {mode:?}");
+        }
 
         // Live Maxwell3dDeviceLimits::from_context enables all 3 extra features on RTX.
         let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
@@ -29089,14 +29109,12 @@ mod tests {
         assert!(val(ShaderStage::Fragment, 0, &base_up, &lim).is_ok());
         assert!(val(ShaderStage::Compute, 0, &base_up, &lim).is_err());
         assert!(val(ShaderStage::Fragment, MAX_TEXTURE_2D_SLOTS, &base_up, &lim).is_err());
-        let bad_muts: [fn(&mut Maxwell3dTextureUpload<'_>); 7] = [
+        let bad_muts: [fn(&mut Maxwell3dTextureUpload<'_>); 5] = [
             |u| u.width = 0,
             |u| u.height = 0,
             |u| u.depth = 0,
             |u| u.array_layers = 0,
             |u| u.mip_levels = 0,
-            |u| u.data = &[],
-            |u| u.mip_regions = Arc::from([]),
         ];
         for mutate in bad_muts {
             let mut u = Maxwell3dTextureUpload {
@@ -30725,6 +30743,23 @@ mod tests {
             mip_regions.clone(),
             &mip_bytes,
         );
+        // Pixels without copy regions, or regions without pixels, never reach Vulkan.
+        for (data, regions) in [
+            (&[][..], &upload_mip.mip_regions[..]),
+            (&mip_bytes[..], &[]),
+        ] {
+            let half = Maxwell3dTextureUpload {
+                data,
+                mip_regions: Arc::from(regions),
+                ..upload_mip
+            };
+            assert!(matches!(
+                session.upload_texture(ShaderStage::Fragment, 0, &half),
+                Err(VkBackendError::RecorderStateViolation(
+                    "invalid_maxwell_texture_upload"
+                ))
+            ));
+        }
         session
             .upload_texture(ShaderStage::Fragment, 0, &upload_mip)
             .unwrap();
@@ -31606,8 +31641,7 @@ mod tests {
 
     #[test]
     fn rtx_w24a_vs_layer_viewport_index_and_clip_distance() {
-        // Live RX 9070 XT draw verifying real device feature queries while VS Layer (0x064),
-        // ViewportIndex (0x068), and ClipDistance0 (0x2C0) all fail closed (#298 [B1], #292 [B3])
+        // Live draws whose VS writes Layer (0x064), ViewportIndex (0x068) and ClipDistance0 (0x2C0),
         // with 0 VL errors.
         let mut session = w22c_open_2x2_rgba_session();
         let limits = session.device_limits();
@@ -31616,10 +31650,7 @@ mod tests {
             limits.shader_viewport_index_layer,
             "RX 9070 XT supports Vulkan 1.2 shaderOutputViewportIndex + shaderOutputLayer"
         );
-        assert!(
-            !caps.supports_shader_viewport_index_layer,
-            "supports_shader_viewport_index_layer stays fail-closed until multi-viewport/layered 3D is wired"
-        );
+        assert!(caps.supports_shader_viewport_index_layer);
         assert!(
             caps.supports_storage_image_read_without_format
                 && caps.supports_storage_image_write_without_format,
@@ -31641,8 +31672,8 @@ mod tests {
             &[
                 enc_ald(0, 0x80, 3),
                 enc_ast(0, 0x70, 3),
-                enc_mov32i(4, 1),
-                enc_ast(4, 0x64, 0), // Layer = 1 -> rejected fail-closed (#298 [B1])
+                enc_mov32i(4, 0),
+                enc_ast(4, 0x64, 0), // Layer = 0, the only one the target has
                 enc_exit(),
             ],
         );
@@ -31651,8 +31682,8 @@ mod tests {
             &[
                 enc_ald(0, 0x80, 3),
                 enc_ast(0, 0x70, 3),
-                enc_mov32i(4, 1),
-                enc_ast(4, 0x68, 0), // ViewportIndex = 1 -> rejected fail-closed (#298 [B1])
+                enc_mov32i(4, 0),
+                enc_ast(4, 0x68, 0), // ViewportIndex = 0
                 enc_exit(),
             ],
         );
@@ -31684,21 +31715,18 @@ mod tests {
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
-        session.clear_target(Some([0.0; 4]), None).unwrap();
         for (label, vs) in [("Layer", &vs_layer), ("ViewportIndex", &vs_viewport)] {
             let desc = Maxwell3dDrawDesc {
                 vs_bytecode: vs,
                 ..base_desc
             };
-            let err = session.draw_arrays(&desc, 3, 0).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    VkBackendError::Shader(viberden_shader::ShaderError::UnsupportedFeature { .. })
-                ),
-                "expected UnsupportedFeature fail-closed for VS {label}, got {err:?}"
-            );
+            session.clear_target(Some([0.0; 4]), None).unwrap();
+            session.draw_arrays(&desc, 3, 0).unwrap();
+            for px in session.readback_rgba().unwrap().as_chunks::<4>().0 {
+                assert_eq!(px, &[0, 255, 0, 255], "{label}");
+            }
         }
+        session.clear_target(Some([0.0; 4]), None).unwrap();
         // Wave 25 Delta-1 (#303 [B1]):
         // 1. user_clip_enable == 0: VS writes to ClipDistance[0] (-1.0) are discarded -> draws green.
         let clip_desc = Maxwell3dDrawDesc {
@@ -32417,7 +32445,7 @@ mod tests {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             )
             .2,
-            vk::PipelineStageFlags::ALL_GRAPHICS
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::ALL_GRAPHICS
         );
     }
 
@@ -32647,7 +32675,7 @@ mod tests {
                 .is_some_and(|s| s.contains("pipeline_cache_exceeds_max_size"))
         );
         // Header payload_len > MAX_PIPELINE_CACHE_BYTES is rejected; exact cap reaches length check.
-        assert_eq!(super::MAX_PIPELINE_CACHE_BYTES, 64 * 1024 * 1024);
+        assert_eq!(super::MAX_PIPELINE_CACHE_BYTES, 256 * 1024 * 1024);
         let mut exact_cap_hdr = encode_pipeline_cache_blob(&id, &[]);
         let cap_len = u64::try_from(super::MAX_PIPELINE_CACHE_BYTES).unwrap();
         exact_cap_hdr[32..40].copy_from_slice(&cap_len.to_le_bytes());

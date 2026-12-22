@@ -2599,7 +2599,7 @@ mod tests {
             (
                 vk::PipelineStageFlags::TRANSFER,
                 vk::AccessFlags::TRANSFER_WRITE,
-                vk::PipelineStageFlags::ALL_GRAPHICS,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::ALL_GRAPHICS,
                 vk::AccessFlags::SHADER_READ,
             )
         );

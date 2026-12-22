@@ -1078,7 +1078,7 @@ mod tests {
 
     #[test]
     fn table_helpers_and_canonical_format_cover_mutations() {
-        assert_eq!(RESIDENT_SURFACE_MAX_BYTES, 256 * 1024 * 1024);
+        assert_eq!(RESIDENT_SURFACE_MAX_BYTES, 1024 * 1024 * 1024);
         assert_eq!(
             canonical_resident_color_format(vk::Format::R8G8B8A8_SRGB),
             vk::Format::R8G8B8A8_UNORM

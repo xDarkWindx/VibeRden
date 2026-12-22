@@ -823,8 +823,8 @@ mod tests {
 
     #[test]
     fn prefetch_queue_full_boundary_checks() {
-        assert_eq!(MAX_PREFETCH_QUEUE_DEPTH, 64);
-        assert_eq!(DEFAULT_MAX_COMPILED_PIPELINES, 256);
+        assert_eq!(MAX_PREFETCH_QUEUE_DEPTH, 1024);
+        assert_eq!(DEFAULT_MAX_COMPILED_PIPELINES, 16_384);
         assert!(!is_prefetch_queue_full(0, 1));
         assert!(is_prefetch_queue_full(1, 1));
         assert!(is_prefetch_queue_full(2, 1));

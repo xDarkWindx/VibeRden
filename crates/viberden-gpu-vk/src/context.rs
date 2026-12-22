@@ -2464,7 +2464,18 @@ mod tests {
         let ctx_on = VkHeadlessContext::new(&cfg).unwrap();
         assert!(ctx_on.independent_blend_enabled());
         assert!(ctx_on.large_points_enabled());
-        assert!(ctx_on.depth_bounds_enabled());
+        // Software drivers may lack `depthBounds`; the getter must then say so.
+        let handles = ctx_on.handles().unwrap();
+        // SAFETY: `handles` belongs to the live `ctx_on`, so instance and device are valid.
+        let supported = unsafe {
+            handles
+                .instance
+                .get_physical_device_features(handles.physical_device)
+        };
+        assert_eq!(
+            ctx_on.depth_bounds_enabled(),
+            supported.depth_bounds == vk::TRUE
+        );
         assert!(ctx_on.fill_mode_non_solid_enabled());
         assert!(ctx_on.depth_bias_clamp_enabled());
         assert!(ctx_on.logic_op_enabled());

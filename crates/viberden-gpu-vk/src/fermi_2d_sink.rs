@@ -1510,7 +1510,7 @@ mod tests {
         );
 
         // [B2] Fractional 32.32 src coords (for Center or scaled blits), negative step (flip),
-        // Corner+Bilinear, and cross-class format pairs all fail closed (no silent truncation/clamp,
+        // and cross-class format pairs all fail closed (no silent truncation/clamp,
         // VUID-00229/00230/00231).
         let mut frac = base_op(surf, surf);
         frac.origin = Fermi2dOrigin::Center;
@@ -1542,9 +1542,7 @@ mod tests {
         corner_lin.filter = Fermi2dFilter::Bilinear;
         assert_eq!(
             compute_fermi2d_blit_regions(&corner_lin),
-            Err(GpuExecError::UnsupportedOp {
-                op: "fermi2d_corner_bilinear_unsupported"
-            })
+            compute_fermi2d_blit_regions(&base_op(surf, surf))
         );
         assert!(
             super::validate_fermi2d_format_class_pair(
@@ -2319,14 +2317,25 @@ mod tests {
             })
         );
 
-        // 4) Scaled Corner + Point + 0.5 MUST still fail closed with `fermi2d_fractional_src_coord`.
-        let mut scaled_frac = op.clone();
-        scaled_frac.du_dx = 2_i64 << 32;
+        // 4) Scaled Corner floors after shifting the start by floor(step / 2) whole texels:
+        //    start 1.5 - 1 = 0.5 -> 0, end 0.5 + 4 * 2 = 8.5 -> 8.
+        let mut scaled = op.clone();
+        scaled.src_x0 = (1_i64 << 32) | 0x8000_0000;
+        scaled.du_dx = 2_i64 << 32;
+        scaled.clip_rect = Some(Fermi2dRect {
+            x0: 0,
+            y0: 0,
+            x1: 4,
+            y1: 8,
+        });
+        let (s_src, s_dst) = compute_fermi2d_blit_regions(&scaled).unwrap().unwrap();
+        assert_eq!((s_src[0].x, s_src[1].x), (0, 8));
+        assert_eq!((s_dst[0].x, s_dst[1].x), (0, 4));
+        // Without the clip the same step reads past the source.
+        scaled.clip_rect = None;
         assert_eq!(
-            compute_fermi2d_blit_regions(&scaled_frac),
-            Err(GpuExecError::UnsupportedOp {
-                op: "fermi2d_fractional_src_coord"
-            })
+            compute_fermi2d_blit_regions(&scaled),
+            Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"))
         );
 
         // 5) OOB Corner + Point + 0.5 (negative start or right > width) MUST fail closed with OOB.

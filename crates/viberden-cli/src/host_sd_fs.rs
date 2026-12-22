@@ -1609,21 +1609,40 @@ mod tests {
         hfs.commit().unwrap();
         assert_eq!(hfs.closed_dirty_syncs(), 1);
 
-        // 3. Partial commit error (read-only file) preserves remaining dirty paths for retry.
+        // 3. Partial commit error (file that cannot be opened for writing) preserves remaining dirty paths for retry.
         let f_a = NormalizedSdPath::parse_str("/retry_a.bin").unwrap();
         let f_b = NormalizedSdPath::parse_str("/retry_b.bin").unwrap();
         hfs.create_file(&f_a, 4).unwrap();
         hfs.create_file(&f_b, 4).unwrap();
         let host_a = tmp.0.join("retry_a.bin");
-        let orig_perms = fs::metadata(&host_a).unwrap().permissions();
-        let mut ro_perms = orig_perms.clone();
-        ro_perms.set_readonly(true);
-        fs::set_permissions(&host_a, ro_perms).unwrap();
+        // Root ignores read-only bits on Unix, so there the file becomes a symlink that escapes the
+        // SD root, which is refused for every user.
+        #[cfg(unix)]
+        let restore_a = {
+            let outside = SdTempDir::new("dirty_retry_outside");
+            let target = outside.0.join("target.bin");
+            fs::write(&target, [0_u8; 4]).unwrap();
+            fs::remove_file(&host_a).unwrap();
+            std::os::unix::fs::symlink(&target, &host_a).unwrap();
+            move || {
+                fs::remove_file(&host_a).unwrap();
+                fs::write(&host_a, [0_u8; 4]).unwrap();
+                drop(outside);
+            }
+        };
+        #[cfg(not(unix))]
+        let restore_a = {
+            let orig_perms = fs::metadata(&host_a).unwrap().permissions();
+            let mut ro_perms = orig_perms.clone();
+            ro_perms.set_readonly(true);
+            fs::set_permissions(&host_a, ro_perms).unwrap();
+            move || fs::set_permissions(&host_a, orig_perms).unwrap()
+        };
         assert_eq!(hfs.commit(), Err(ResultCode::FS_PERMISSION_DENIED));
         // Both `retry_a.bin` and `retry_b.bin` remain dirty for retry!
         assert_eq!(hfs.dirty_path_count(), 2);
 
-        fs::set_permissions(&host_a, orig_perms).unwrap();
+        restore_a();
         hfs.commit().unwrap();
         assert_eq!(hfs.dirty_path_count(), 0);
         assert_eq!(hfs.closed_dirty_syncs(), 3);

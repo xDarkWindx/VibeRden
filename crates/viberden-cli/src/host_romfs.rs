@@ -456,10 +456,10 @@ mod tests {
 
         let tmp = TempRomFsDir::new("lru_and_io_err");
         let file_count = MAX_OPEN_FILES + 4;
+        let tag = |i: usize| u64::try_from(i + 1).unwrap().to_le_bytes();
         for i in 0..file_count {
-            let name = format!("f_{i:02}.bin");
-            let byte = u8::try_from(i + 1).unwrap();
-            fs::write(tmp.0.join(name), [byte; 32]).unwrap();
+            // Zero-padded so directory order matches the index.
+            fs::write(tmp.0.join(format!("f_{i:04}.bin")), tag(i).repeat(4)).unwrap();
         }
 
         let storage = HostDirRomFsStorage::open(&tmp.0).unwrap();
@@ -472,7 +472,7 @@ mod tests {
         let mut buf = [0u8; 8];
         for chunk in 0..4_u64 {
             storage.read_at(f0_off + chunk * 8, &mut buf).unwrap();
-            assert_eq!(buf, [1u8; 8]);
+            assert_eq!(buf, tag(0));
         }
         assert_eq!(storage.open_file_stats(), (1, 1, 0));
 
@@ -480,7 +480,7 @@ mod tests {
         for i in 1..MAX_OPEN_FILES {
             let off = storage.layout.files[i].data_offset;
             storage.read_at(off, &mut buf).unwrap();
-            assert_eq!(buf, [u8::try_from(i + 1).unwrap(); 8]);
+            assert_eq!(buf, tag(i));
         }
         assert_eq!(
             storage.open_file_stats(),
@@ -527,10 +527,10 @@ mod tests {
             )
         );
 
-        // 3. Truncate a cached file (`f_00.bin`) and delete an uncached file (`f_19.bin`):
+        // 3. Truncate a cached file (`f_0000.bin`) and delete an uncached file (the last one):
         //    both must return `HOST_IO_ERROR_RESULT` (NOT `FS_OUT_OF_RANGE`), increment
         //    `io_errors()`, and populate `last_io_error()`.
-        fs::write(tmp.0.join("f_00.bin"), [1u8; 2]).unwrap();
+        fs::write(tmp.0.join("f_0000.bin"), [1u8; 2]).unwrap();
         let err_trunc = storage.read_at(f0_off, &mut buf).unwrap_err();
         assert_eq!(err_trunc, HOST_IO_ERROR_RESULT);
         assert_ne!(err_trunc, ResultCode::FS_OUT_OF_RANGE);
@@ -539,12 +539,12 @@ mod tests {
             storage
                 .last_io_error()
                 .as_deref()
-                .is_some_and(|s| s.contains("read") && s.contains("f_00.bin"))
+                .is_some_and(|s| s.contains("read") && s.contains("f_0000.bin"))
         );
 
         let last_idx = file_count - 1;
         let last_off = storage.layout.files[last_idx].data_offset;
-        fs::remove_file(tmp.0.join(format!("f_{last_idx:02}.bin"))).unwrap();
+        fs::remove_file(tmp.0.join(format!("f_{last_idx:04}.bin"))).unwrap();
         let err_missing = storage.read_at(last_off, &mut buf).unwrap_err();
         assert_eq!(err_missing, HOST_IO_ERROR_RESULT);
         assert_eq!(storage.io_errors(), 2);
@@ -552,7 +552,7 @@ mod tests {
             storage
                 .last_io_error()
                 .as_deref()
-                .is_some_and(|s| s.contains("open") && s.contains(&format!("f_{last_idx:02}.bin")))
+                .is_some_and(|s| s.contains("open") && s.contains(&format!("f_{last_idx:04}.bin")))
         );
     }
 }

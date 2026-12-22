@@ -22088,7 +22088,13 @@ mod tests {
             ),
         )
         .to_string();
-        assert_eq!(snap.exec_errors.get(&expected_unbound_rt).copied(), Some(1));
+        // Errors that do not name their operation are keyed with the site that raised them.
+        assert_eq!(
+            snap.exec_errors
+                .get(&format!("{expected_unbound_rt} [site=engine_3d_method]"))
+                .copied(),
+            Some(1)
+        );
     }
 
     #[test]
@@ -24061,7 +24067,9 @@ mod tests {
         ));
         let tail = log_med.lock().unwrap().tail_lines(16);
         assert_eq!(
-            tail.iter().filter(|l| l.contains("[Stats][perf]")).count(),
+            tail.iter()
+                .filter(|l| l.contains("[Stats][perf]") && l.contains("elapsed_ms="))
+                .count(),
             2
         );
         assert!(tail.iter().any(|l| l.contains("elapsed_ms=2000.000")));
@@ -24426,7 +24434,7 @@ mod tests {
     fn e2e_control_pipe_live_svc_break_and_gpu_error_before_exit() {
         // `svcBreak` NRO updates `live.svc_breaks == 1` and flips `live.benchmark_valid = false`.
         let break_code: [u32; 4] = [
-            0xD2B0_0000, // movz x0, #0x8000, lsl #16
+            0xD280_0000, // movz x0, #0 (Panic; bit 31 would make it notification-only)
             0xD280_0001, // movz x1, #0
             0xD280_0002, // movz x2, #0
             0xD400_04C1, // svc #0x26 (svcBreak)
@@ -25395,9 +25403,14 @@ mod tests {
             sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
                 .unwrap();
             let mut frames = Vec::with_capacity(count);
-            for _ in 0..count {
+            while frames.len() < count {
                 let mut hdr = [0_u8; crate::frame_stream::VRFR_HEADER_SIZE];
                 sock.read_exact(&mut hdr).unwrap();
+                // Display-rate records are header-sized and share the stream with the frames.
+                if hdr[0..4] == crate::frame_stream::VRRT_MAGIC {
+                    continue;
+                }
+                assert_eq!(&hdr[0..4], b"VRFR");
                 let w = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
                 let h = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
                 let fidx = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
@@ -25452,6 +25465,10 @@ mod tests {
         let mut expected2_flipv = Vec::with_capacity(32);
         expected2_flipv.extend_from_slice(&linear2_rgba[16..32]);
         expected2_flipv.extend_from_slice(&linear2_rgba[0..16]);
+        // VI scanout is opaque: the framebuffer alpha (0xEE) never reaches the stream.
+        for px in expected2_flipv.chunks_exact_mut(4) {
+            px[3] = 0xFF;
+        }
 
         let (handle1, handle2, handle_zero_va) = test_setup_swizzled_nvmap_surfaces(
             host.as_ref(),
@@ -25508,6 +25525,19 @@ mod tests {
             let d = g.open_display("Default").unwrap();
             g.create_stray_layer(d).unwrap().1
         };
+        let (_, presented) = booted.vi_state.lock().unwrap().present_completion_handles();
+        // The present-queue thread decodes a frame before it reaches the mailbox, so wait for both.
+        let wait_presented = |frame: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while presented.load(Ordering::Acquire) < frame {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "frame {frame} not presented"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            hub.lock().unwrap().wait_present_idle_for_test();
+        };
         test_prealloc_and_queue_4x2(
             &booted.vi_state,
             binder_id,
@@ -25516,7 +25546,7 @@ mod tests {
             0,
         );
         // Wait for frame 1 to leave the 1-slot mailbox before posting frame 2.
-        hub.lock().unwrap().wait_present_idle_for_test();
+        wait_presented(1);
         test_prealloc_and_queue_4x2(
             &booted.vi_state,
             binder_id,
@@ -25524,7 +25554,7 @@ mod tests {
             handle2,
             crate::frame_stream::TRANSFORM_FLIP_V,
         );
-        hub.lock().unwrap().wait_present_idle_for_test();
+        wait_presented(2);
         // Unknown nvmap handle: must NOT send a 1x1 black placeholder, increments frame_decode_errors.
         test_prealloc_and_queue_4x2(
             &booted.vi_state,
@@ -25533,6 +25563,7 @@ mod tests {
             0x9999,
             0,
         );
+        wait_presented(3);
 
         let frames = rx_thread.join().unwrap();
         assert_eq!(
@@ -28372,6 +28403,8 @@ mod tests {
         };
         bus_unmapped.sync_gpu_access(GpuVAddr::new(0x20_0000), &[5, 6, 7, 8], true);
         drop(bus_unmapped);
+        // Teardown refuses to unregister a writer whose producer view is still open.
+        drop(unmapped_guards);
         assert_eq!(
             recorder
                 .lock()

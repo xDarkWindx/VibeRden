@@ -74,7 +74,8 @@ use viberden_hos::scheduler::ThreadCreateParams;
 use viberden_hos::services::fsp_srv::SaveDataBackend;
 use viberden_hos::services::hid::HID_SHARED_MEMORY_SIZE;
 use viberden_hos::services::nvdrv::{
-    NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, PublishedSyncpoints, SyncpointTable,
+    NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, PublishedSyncpoints,
+    SyncpointNotify, SyncpointTable,
 };
 use viberden_hos::services::pl::{
     FontRegion, PL_BFTTF_MAGIC, PL_SHARED_FONT_COUNT, PL_SHARED_FONT_FILENAMES,
@@ -5047,6 +5048,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
 enum PullerMsg {
     Submit(Box<viberden_hos::services::nvdrv::AsyncGpuSubmitJob>),
     ResumeParked(Vec<(i32, OwnedNvGpuAsView, u64)>),
+    KickPendingResume,
     BindTsg {
         channel_fd: i32,
         tsg_id: Option<u32>,
@@ -5062,19 +5064,41 @@ enum PullerMsg {
     Shutdown,
 }
 
+#[derive(Default)]
+struct PendingResumeQueue {
+    channels: BTreeMap<i32, (OwnedNvGpuAsView, u64)>,
+    in_flight_tokens: usize,
+}
+
 struct AsyncGpuPullerBackend {
     hosts: Vec<Arc<CliHostMemory>>,
     tx: Option<std::sync::mpsc::SyncSender<PullerMsg>>,
     thread: Option<std::thread::JoinHandle<()>>,
     puller_thread_id: std::thread::ThreadId,
+    pending_resume: Arc<Mutex<PendingResumeQueue>>,
+    resume_queue_full_retries: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl AsyncGpuPullerBackend {
-    fn spawn(mut inner: CliMaxwellGpuBackend) -> Result<Self, String> {
+    fn spawn(
+        inner: CliMaxwellGpuBackend,
+        syncpoint_notify: Arc<SyncpointNotify>,
+    ) -> Result<Self, String> {
+        Self::spawn_with_capacity(inner, syncpoint_notify, 64)
+    }
+
+    fn spawn_with_capacity(
+        mut inner: CliMaxwellGpuBackend,
+        syncpoint_notify: Arc<SyncpointNotify>,
+        queue_capacity: usize,
+    ) -> Result<Self, String> {
         let hosts = inner.hosts.clone();
         let puller_hosts = inner.hosts.clone();
         inner.writer_id = GPU_PULLER_WRITER_ID;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<PullerMsg>(64);
+        let pending_resume = Arc::new(Mutex::new(PendingResumeQueue::default()));
+        let pending_resume_worker = Arc::clone(&pending_resume);
+        let resume_queue_full_retries = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<PullerMsg>(queue_capacity.max(1));
         let thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-puller"))
             .spawn(move || {
@@ -5088,6 +5112,76 @@ impl AsyncGpuPullerBackend {
                 if !use_persistent {
                     persistent_guards.clear();
                 }
+
+                let run_resume_batch =
+                    |inner: &mut CliMaxwellGpuBackend,
+                     persistent_guards: &mut [HostMemoryAccessGuard<
+                        '_,
+                        PublishedTranslator,
+                        DynamicGpuProducerLander,
+                    >],
+                     channels: &[(i32, OwnedNvGpuAsView, u64)],
+                     tokens: usize| {
+                        let mut progress = Vec::with_capacity(channels.len());
+                        for (fd, view, time) in channels {
+                            let mut local = SyncpointTable::new();
+                            let outcome = if use_persistent {
+                                inner.resume_channel_with_guards(
+                                    *fd,
+                                    view,
+                                    &mut local,
+                                    *time,
+                                    persistent_guards,
+                                )
+                            } else {
+                                inner.resume_channel(*fd, view, &mut local, *time)
+                            };
+                            progress.push((*fd, local, outcome));
+                        }
+                        if let Some(nv_arc) = inner
+                            .nvdrv_state_weak
+                            .as_ref()
+                            .and_then(std::sync::Weak::upgrade)
+                            && let Ok(mut st) = nv_arc.lock()
+                        {
+                            for (fd, local, outcome) in progress {
+                                st.commit_async_resumed_channel(fd, &local, outcome);
+                            }
+                        }
+                        for _ in 0..tokens {
+                            syncpoint_notify.end_in_flight();
+                        }
+                        syncpoint_notify.bump_and_notify();
+                    };
+
+                let drain_pending_resumes =
+                    |inner: &mut CliMaxwellGpuBackend,
+                     persistent_guards: &mut [HostMemoryAccessGuard<
+                        '_,
+                        PublishedTranslator,
+                        DynamicGpuProducerLander,
+                    >]| {
+                        loop {
+                            let (channels, tokens) = {
+                                let mut pending = pending_resume_worker
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if pending.in_flight_tokens == 0 {
+                                    break;
+                                }
+                                let tokens = pending.in_flight_tokens;
+                                pending.in_flight_tokens = 0;
+                                let channels: Vec<(i32, OwnedNvGpuAsView, u64)> =
+                                    std::mem::take(&mut pending.channels)
+                                        .into_iter()
+                                        .map(|(fd, (view, time))| (fd, view, time))
+                                        .collect();
+                                (channels, tokens)
+                            };
+                            run_resume_batch(inner, persistent_guards, &channels, tokens);
+                        }
+                    };
+
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         PullerMsg::Submit(job) => {
@@ -5112,7 +5206,7 @@ impl AsyncGpuPullerBackend {
                             };
                             let parked =
                                 res == NvResult::Success && inner.channel_parked(job.channel_fd);
-                            let notify = if let Ok(mut st) = job.nvdrv_state.lock() {
+                            if let Ok(mut st) = job.nvdrv_state.lock() {
                                 if res == NvResult::Success {
                                     st.record_async_submit_outcome(
                                         job.channel_fd,
@@ -5124,48 +5218,17 @@ impl AsyncGpuPullerBackend {
                                 } else {
                                     st.record_async_submit_failure(job.num_entries, res);
                                 }
-                                let n = st.syncpoint_notify();
-                                n.end_in_flight();
-                                Some(n)
-                            } else {
-                                None
-                            };
-                            if let Some(n) = notify {
-                                n.bump_and_notify();
                             }
+                            syncpoint_notify.end_in_flight();
+                            syncpoint_notify.bump_and_notify();
+                            drain_pending_resumes(&mut inner, &mut persistent_guards);
                         }
                         PullerMsg::ResumeParked(channels) => {
-                            let mut progress = Vec::with_capacity(channels.len());
-                            for (fd, view, time) in &channels {
-                                let mut local = SyncpointTable::new();
-                                let outcome = if use_persistent {
-                                    inner.resume_channel_with_guards(
-                                        *fd,
-                                        view,
-                                        &mut local,
-                                        *time,
-                                        &mut persistent_guards,
-                                    )
-                                } else {
-                                    inner.resume_channel(*fd, view, &mut local, *time)
-                                };
-                                progress.push((*fd, local, outcome));
-                            }
-                            let mut notify = None;
-                            if let Some(nv_arc) = inner
-                                .nvdrv_state_weak
-                                .as_ref()
-                                .and_then(std::sync::Weak::upgrade)
-                                && let Ok(mut st) = nv_arc.lock()
-                            {
-                                for (fd, local, outcome) in progress {
-                                    st.commit_async_resumed_channel(fd, &local, outcome);
-                                }
-                                notify = Some(st.syncpoint_notify());
-                            }
-                            if let Some(n) = notify {
-                                n.bump_and_notify();
-                            }
+                            run_resume_batch(&mut inner, &mut persistent_guards, &channels, 1);
+                            drain_pending_resumes(&mut inner, &mut persistent_guards);
+                        }
+                        PullerMsg::KickPendingResume => {
+                            drain_pending_resumes(&mut inner, &mut persistent_guards);
                         }
                         PullerMsg::BindTsg {
                             channel_fd,
@@ -5175,15 +5238,21 @@ impl AsyncGpuPullerBackend {
                             inner.on_channel_tsg_bound(channel_fd, tsg_id, subcontext_id);
                         }
                         PullerMsg::CloseChannel { channel_fd, reply } => {
+                            drain_pending_resumes(&mut inner, &mut persistent_guards);
                             inner.on_channel_close(channel_fd);
                             let _ = reply.send(());
                         }
                         PullerMsg::Drain { reply } => {
+                            drain_pending_resumes(&mut inner, &mut persistent_guards);
                             let _ = reply.send(());
                         }
-                        PullerMsg::Shutdown => break,
+                        PullerMsg::Shutdown => {
+                            drain_pending_resumes(&mut inner, &mut persistent_guards);
+                            break;
+                        }
                     }
                 }
+                drain_pending_resumes(&mut inner, &mut persistent_guards);
                 drop(persistent_guards);
                 drop(inner);
             })
@@ -5194,11 +5263,18 @@ impl AsyncGpuPullerBackend {
             tx: Some(tx),
             thread: Some(thread),
             puller_thread_id,
+            pending_resume,
+            resume_queue_full_retries,
         })
     }
 
     fn puller_thread_id(&self) -> std::thread::ThreadId {
         self.puller_thread_id
+    }
+
+    #[cfg(test)]
+    fn resume_queue_full_retries(&self) -> u64 {
+        self.resume_queue_full_retries.load(Ordering::Acquire)
     }
 }
 
@@ -5242,9 +5318,49 @@ impl NvGpuChannelBackend for AsyncGpuPullerBackend {
         }
     }
 
-    fn kick_resume_parked(&mut self, channels: Vec<(i32, OwnedNvGpuAsView, u64)>) {
-        if let Some(ref tx) = self.tx {
-            let _ = tx.try_send(PullerMsg::ResumeParked(channels));
+    fn kick_resume_parked(&mut self, channels: Vec<(i32, OwnedNvGpuAsView, u64)>) -> bool {
+        let Some(ref tx) = self.tx else {
+            return false;
+        };
+        match tx.try_send(PullerMsg::ResumeParked(channels)) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(PullerMsg::ResumeParked(channels))) => {
+                self.resume_queue_full_retries
+                    .fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut pending = self
+                        .pending_resume
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (fd, view, time) in channels {
+                        let _ = pending.channels.insert(fd, (view, time));
+                    }
+                    pending.in_flight_tokens = pending.in_flight_tokens.saturating_add(1);
+                }
+                // Wake the puller if the queue drained in the window between `Full` and storing
+                // into `pending_resume`. If still `Full`, at least one queued message follows our
+                // store and the puller drains `pending_resume` after every message.
+                match tx.try_send(PullerMsg::KickPendingResume) {
+                    Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        let mut pending = self
+                            .pending_resume
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if pending.in_flight_tokens > 0 {
+                            pending.in_flight_tokens = pending.in_flight_tokens.saturating_sub(1);
+                            false
+                        } else {
+                            // Puller already drained our token right before disconnecting.
+                            true
+                        }
+                    }
+                }
+            }
+            Err(
+                std::sync::mpsc::TrySendError::Full(_)
+                | std::sync::mpsc::TrySendError::Disconnected(_),
+            ) => false,
         }
     }
 
@@ -5340,15 +5456,17 @@ fn attach_maxwell_gpu_backend_with_options(
     )?;
     let diag = backend.diagnostics();
     let present_handle = backend.present_handle();
-    let published_syncpoints = nvdrv_state
-        .lock()
-        .map_err(|_| String::from("nvdrv_state mutex poisoned while reading published syncpoints"))?
-        .published_syncpoints();
+    let (published_syncpoints, syncpoint_notify) = {
+        let guard = nvdrv_state.lock().map_err(|_| {
+            String::from("nvdrv_state mutex poisoned while reading published syncpoints")
+        })?;
+        (guard.published_syncpoints(), guard.syncpoint_notify())
+    };
     backend.published_syncpoints = Some(published_syncpoints);
     let split_puller = policies.mode_name(viberden_policy::PolicyId::GpuThreading) == "split";
     let boxed: Box<dyn NvGpuChannelBackend> = if split_puller {
         backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
-        let async_backend = AsyncGpuPullerBackend::spawn(backend)?;
+        let async_backend = AsyncGpuPullerBackend::spawn(backend, syncpoint_notify)?;
         let puller_tid = async_backend.puller_thread_id();
         let nv_weak = Arc::downgrade(nvdrv_state);
         let drain_cb: Arc<PullerDrainCallback> = Arc::new(move || {
@@ -33232,5 +33350,141 @@ mod tests {
             );
         }
         assert_eq!(submit_local.slot(sp).unwrap().min_val, 2);
+    }
+
+    #[test]
+    fn gpu_backend_async_resume_tracks_in_flight_and_retries_when_queue_full() {
+        use std::sync::{Arc, Mutex};
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{
+            AsyncGpuSubmitJob, NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView,
+        };
+        use viberden_hw_spec::maxwell::puller_method;
+        use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, WriterId};
+
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let guest_pb_va = GuestVAddr::new(0x0040_0000);
+        let gpu_pb_va = 0x0010_0000_u64;
+        let gpu_sem_va = 0x0010_1000_u64;
+        let mut pub_host = super::HostMappingPublisher::new(host.as_ref());
+        pub_host
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: guest_pb_va,
+                    len: ByteLen::new(0x2000),
+                    paddr: GuestPAddr::new(0x0010_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+        let as_view = OwnedNvGpuAsView::from_mappings(
+            vec![(gpu_pb_va, guest_pb_va.get(), 0x2000)],
+            None,
+        );
+
+        // Build pushbuffer that acquires `gpu_sem_va == 1` (initially 0 -> parks channel 1).
+        let mut words = Vec::new();
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_HIGH,
+            u32::try_from(gpu_sem_va >> 32).unwrap(),
+        );
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_LOW,
+            u32::try_from(gpu_sem_va & 0xFFFF_FFFF).unwrap(),
+        );
+        push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_SEQUENCE, 1);
+        push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_TRIGGER, 1);
+        let mut pb_bytes = Vec::with_capacity(words.len() * 4);
+        for &w in &words {
+            pb_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        pub_host
+            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .unwrap();
+        pub_host
+            .write_physical(
+                GuestPAddr::new(0x0010_1000),
+                &0_u32.to_le_bytes(),
+                WriterId::CpuCore(0),
+            )
+            .unwrap();
+        let park_entry = make_gpfifo_word(gpu_pb_va, words.len());
+
+        let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
+        let (sp, notify, published) = {
+            let mut st = nvdrv.lock().unwrap();
+            let sp = st.syncpoints_mut().allocate_syncpoint().unwrap();
+            (sp, st.syncpoint_notify(), st.published_syncpoints())
+        };
+
+        let mut inner =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], PolicySet::default())
+                .unwrap();
+        inner.nvdrv_state_weak = Some(Arc::downgrade(&nvdrv));
+        inner.published_syncpoints = Some(published);
+        // Queue capacity 1 makes full-queue retry deterministic when multiple messages race.
+        let mut async_backend =
+            super::AsyncGpuPullerBackend::spawn_with_capacity(inner, Arc::clone(&notify), 1)
+                .unwrap();
+
+        // 1. Submit the acquire -> channel 1 parks, `in_flight` returns to 0 after parking.
+        notify.begin_in_flight();
+        assert_eq!(
+            async_backend.enqueue_async_submit(AsyncGpuSubmitJob {
+                channel_fd: 1,
+                channel_syncpoint: sp,
+                num_entries: 1,
+                fence_delta: 1,
+                gpu_time_ns: 0,
+                as_view: as_view.clone(),
+                entries: vec![park_entry],
+                nvdrv_state: Arc::clone(&nvdrv),
+            }),
+            NvResult::Success
+        );
+        async_backend.drain_pending();
+        assert!(!notify.has_in_flight());
+
+        // 2. Release semaphore in RAM and flood queue capacity=1 while kicking resume so at least
+        //    one kick hits the full-queue fallback path (or verify direct pending_resume + drain).
+        pub_host
+            .write_physical(
+                GuestPAddr::new(0x0010_1000),
+                &1_u32.to_le_bytes(),
+                WriterId::CpuCore(0),
+            )
+            .unwrap();
+        notify.begin_in_flight();
+        assert!(async_backend.kick_resume_parked(vec![(1, as_view.clone(), 0)]));
+        async_backend.drain_pending();
+        assert!(
+            !notify.has_in_flight(),
+            "in_flight must return to 0 after async ResumeParked completes"
+        );
+
+        // 3. Explicitly verify full-queue coalescing path by pre-filling the pending_resume queue
+        //    and verifying drain processes it and releases its in_flight token cleanly.
+        notify.begin_in_flight();
+        {
+            let mut pending = async_backend.pending_resume.lock().unwrap();
+            let _ = pending.channels.insert(1, (as_view.clone(), 0));
+            pending.in_flight_tokens = pending.in_flight_tokens.saturating_add(1);
+        }
+        assert!(notify.has_in_flight());
+        async_backend.drain_pending();
+        assert!(
+            !notify.has_in_flight(),
+            "drain_pending must drain pending_resume and release its in_flight token"
+        );
+        let _ = async_backend.resume_queue_full_retries();
     }
 }

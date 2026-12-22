@@ -2582,7 +2582,7 @@ impl PendingGpuSubmit {
 /// Lock discipline matches [`PendingGpuSubmit::execute`]: `nvdrv` to snapshot, then the backend
 /// alone, then `nvdrv` again to commit.
 pub fn resume_parked_gpu_channels(state_arc: &Arc<Mutex<NvDrvState>>) -> Result<(), NvResult> {
-    let (backend, is_async, channels) = {
+    let (backend, is_async, channels, notify) = {
         let state = state_arc.lock().map_err(|_| NvResult::InvalidState)?;
         let Some(backend) = state.gpu_backend.as_ref().map(Arc::clone) else {
             return Ok(());
@@ -2599,14 +2599,26 @@ pub fn resume_parked_gpu_channels(state_arc: &Arc<Mutex<NvDrvState>>) -> Result<
                 _ => None,
             })
             .collect();
-        (backend, state.gpu_backend_is_async, channels)
+        if state.gpu_backend_is_async && !channels.is_empty() {
+            state.syncpoint_notify.begin_in_flight();
+        }
+        (
+            backend,
+            state.gpu_backend_is_async,
+            channels,
+            Arc::clone(&state.syncpoint_notify),
+        )
     };
     if channels.is_empty() {
         return Ok(());
     }
     if is_async {
-        if let Ok(mut b) = backend.lock() {
-            b.kick_resume_parked(channels);
+        let accepted = backend
+            .lock()
+            .is_ok_and(|mut b| b.kick_resume_parked(channels));
+        if !accepted {
+            notify.end_in_flight();
+            notify.bump_and_notify();
         }
         return Ok(());
     }
@@ -2727,8 +2739,14 @@ pub trait NvGpuChannelBackend: Send {
     /// Blocks until every previously enqueued async submit has finished or parked.
     fn drain_pending(&mut self) {}
 
-    /// Opportunistically requests the puller thread to retry parked channels.
-    fn kick_resume_parked(&mut self, _channels: Vec<(i32, OwnedNvGpuAsView, u64)>) {}
+    /// Schedules asynchronous retry of parked channels on an async puller thread.
+    ///
+    /// Returns `true` iff the async backend accepted ownership of one `in_flight` token on
+    /// [`SyncpointNotify`] and guarantees calling `end_in_flight()` + `bump_and_notify()` once
+    /// the resume pass completes (or fails/shuts down). Returns `false` if not enqueued.
+    fn kick_resume_parked(&mut self, _channels: Vec<(i32, OwnedNvGpuAsView, u64)>) -> bool {
+        false
+    }
 
     /// Executes `entries` (64-bit Maxwell GPFIFO words) on `channel_fd` using `as_space` for
     /// GPU-VA-to-guest-VA translation and `syncpoints` for Host1x syncpoint increments.
@@ -14708,5 +14726,165 @@ mod tests {
         // Freeing resets the published value back to 0.
         state.syncpoints_mut().free_syncpoint(sp);
         assert_eq!(published.read(sp), Some(0));
+    }
+
+    #[test]
+    fn drain_gpu_backend_waits_for_in_flight_async_resume_and_unrolls_rejected_kick() {
+        use std::sync::mpsc;
+
+        struct GateAsyncResumeBackend {
+            notify: Arc<SyncpointNotify>,
+            accept: bool,
+            resume_started_tx: Option<mpsc::Sender<()>>,
+            allow_finish_rx: Option<mpsc::Receiver<()>>,
+            drain_called: Arc<AtomicBool>,
+            worker: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for GateAsyncResumeBackend {
+            fn drop(&mut self) {
+                if let Some(h) = self.worker.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        impl NvGpuChannelBackend for GateAsyncResumeBackend {
+            fn is_async(&self) -> bool {
+                true
+            }
+
+            fn kick_resume_parked(
+                &mut self,
+                _channels: Vec<(i32, OwnedNvGpuAsView, u64)>,
+            ) -> bool {
+                if !self.accept {
+                    return false;
+                }
+                let notify = Arc::clone(&self.notify);
+                let started_tx = self.resume_started_tx.take().expect("started_tx");
+                let finish_rx = self.allow_finish_rx.take().expect("finish_rx");
+                self.worker = Some(std::thread::spawn(move || {
+                    let _ = started_tx.send(());
+                    let _ = finish_rx.recv();
+                    notify.end_in_flight();
+                    notify.bump_and_notify();
+                }));
+                true
+            }
+
+            fn drain_pending(&mut self) {
+                self.drain_called.store(true, Ordering::SeqCst);
+                if let Some(h) = self.worker.take() {
+                    let _ = h.join();
+                }
+            }
+
+            fn submit_gpfifo(
+                &mut self,
+                _channel_fd: i32,
+                _entries: &[u64],
+                _as_space: &OwnedNvGpuAsView,
+                _syncpoints: &mut SyncpointTable,
+                _gpu_time_ns: u64,
+            ) -> NvResult {
+                NvResult::Success
+            }
+
+            fn read_guest_bytes(&mut self, _va: GuestVAddr, _dst: &mut [u8]) -> Result<(), NvResult> {
+                Ok(())
+            }
+        }
+
+        // Helper: create NvDrvState with one parked HostGpu channel carrying an owed fence.
+        let make_parked_state = || -> Arc<Mutex<NvDrvState>> {
+            let state = Arc::new(Mutex::new(NvDrvState::new()));
+            {
+                let mut st = state.lock().unwrap();
+                let sp = st.syncpoints_mut().allocate_syncpoint().unwrap();
+                let mut gpu = NvHostGpuState::new(sp, false);
+                gpu.owed_fences.push_back(1);
+                st.open_fds.insert(7, OpenDevice::HostGpu(Box::new(gpu)));
+            }
+            state
+        };
+
+        // 1. Rejected kick (`false`) must balance `in_flight` back to 0.
+        {
+            let state = make_parked_state();
+            let notify = state.lock().unwrap().syncpoint_notify();
+            let drain_called = Arc::new(AtomicBool::new(false));
+            state
+                .lock()
+                .unwrap()
+                .attach_gpu_backend(Box::new(GateAsyncResumeBackend {
+                    notify: Arc::clone(&notify),
+                    accept: false,
+                    resume_started_tx: None,
+                    allow_finish_rx: None,
+                    drain_called: Arc::clone(&drain_called),
+                    worker: None,
+                }));
+            assert!(!notify.has_in_flight());
+            assert_eq!(resume_parked_gpu_channels(&state), Ok(()));
+            assert!(!notify.has_in_flight());
+            drain_gpu_backend(&state);
+            assert!(!drain_called.load(Ordering::SeqCst));
+            let _ = state.lock().unwrap().take_gpu_backend();
+        }
+
+        // 2. Accepted async resume holds `in_flight > 0` so concurrent `drain_gpu_backend`
+        //    (e.g. during unmap) MUST block until the resume finishes rather than returning early.
+        {
+            let state = make_parked_state();
+            let notify = state.lock().unwrap().syncpoint_notify();
+            let drain_called = Arc::new(AtomicBool::new(false));
+            let (started_tx, started_rx) = mpsc::channel();
+            let (finish_tx, finish_rx) = mpsc::channel();
+            state
+                .lock()
+                .unwrap()
+                .attach_gpu_backend(Box::new(GateAsyncResumeBackend {
+                    notify: Arc::clone(&notify),
+                    accept: true,
+                    resume_started_tx: Some(started_tx),
+                    allow_finish_rx: Some(finish_rx),
+                    drain_called: Arc::clone(&drain_called),
+                    worker: None,
+                }));
+
+            assert_eq!(resume_parked_gpu_channels(&state), Ok(()));
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("resume worker started");
+            assert!(
+                notify.has_in_flight(),
+                "async ResumeParked must keep in_flight > 0 until completion"
+            );
+
+            let state_for_drain = Arc::clone(&state);
+            let (drain_done_tx, drain_done_rx) = mpsc::channel();
+            let drain_thread = std::thread::spawn(move || {
+                drain_gpu_backend(&state_for_drain);
+                let _ = drain_done_tx.send(());
+            });
+            // Drain must stay blocked while resume is still running.
+            assert!(
+                drain_done_rx
+                    .recv_timeout(Duration::from_millis(50))
+                    .is_err(),
+                "drain_gpu_backend returned early while async ResumeParked was still in flight"
+            );
+
+            // Release the resume worker -> drain completes and `in_flight` drops to 0.
+            finish_tx.send(()).unwrap();
+            drain_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("drain_gpu_backend finished after resume completed");
+            drain_thread.join().unwrap();
+            assert!(drain_called.load(Ordering::SeqCst));
+            assert!(!notify.has_in_flight());
+            let _ = state.lock().unwrap().take_gpu_backend();
+        }
     }
 }

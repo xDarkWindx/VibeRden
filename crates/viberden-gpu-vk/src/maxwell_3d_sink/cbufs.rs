@@ -271,6 +271,7 @@ pub(super) struct CbufCacheEntry {
     global_write_epoch: u64,
     non_inline_write_epoch: u64,
     inline_page_seq: u64,
+    phys_addr: Option<u64>,
     phys_start_pg: u64,
     phys_page_count: u8,
     phys_region_idx: Option<usize>,
@@ -615,10 +616,81 @@ impl CbufReadCache {
                     Err(_) => {}
                 }
             }
+            // Zero-copy physical fast path when the entry's single-span mapping is still valid and
+            // contained no unmapped holes: compares directly against physical guest DRAM via
+            // `bytes_equal_physical` (skipping GMMU walks and `read_scratch` copies on all ~3k/f
+            // cross-submit unchanged revalidations), and reads directly via `read_physical_bytes`
+            // when bytes did change. Falls back to `read_into_scratch` if overlapping a dirty GPU
+            // producer or unsupported by the bus.
+            let mut direct_phys_changed = false;
+            if map_ok
+                && !entry.zeroed_any
+                && read_usize > 0
+                && let Some(phys) = entry.phys_addr
+                && let Some(cached_head) = entry.bytes.as_slice().get(..read_usize)
+                && let Some(eq) = bus.bytes_equal_physical(phys, cached_head)
+            {
+                if eq {
+                    let post_global = if newly_armed.is_some() {
+                        bus.global_write_epoch().unwrap_or(global_ep)
+                    } else {
+                        global_ep
+                    };
+                    let post_non_inline = if newly_armed.is_some() {
+                        bus.non_inline_write_epoch()
+                            .unwrap_or_else(|| cur_non_inline.unwrap_or(post_global))
+                    } else {
+                        cur_non_inline.unwrap_or(post_global)
+                    };
+                    if !same_submit {
+                        entry.clean_submits = entry.clean_submits.saturating_add(1);
+                    }
+                    if let Some((stamps, pre_arm_armed, pre_arm_global)) = newly_armed {
+                        entry.page_stamps = Some(stamps);
+                        entry.armed_invalidation_epoch = (pre_arm_global == Some(post_global))
+                            .then_some(pre_arm_armed)
+                            .flatten();
+                    } else if is_armed {
+                        entry.page_stamps = None;
+                        entry.armed_invalidation_epoch = None;
+                        entry.clean_submits = 0;
+                        entry.arm_blocked = true;
+                    }
+                    entry.global_write_epoch = post_global;
+                    entry.non_inline_write_epoch = post_non_inline;
+                    entry.inline_page_seq = cur_inline_seq;
+                    entry.submit_seq = cur_submit_seq;
+                    entry.consecutive_misses = 0;
+                    entry.region_write_epoch = checked_reg_ep.unwrap_or_else(|| {
+                        if let Some(reg_idx) = entry.phys_region_idx {
+                            bus.physical_region_write_epoch(reg_idx)
+                        } else {
+                            bus.region_write_epoch_for_gpu_range(
+                                address,
+                                ByteLen::new(read_usize as u64),
+                            )
+                        }
+                    });
+                    return Ok((entry.bytes.clone(), entry.cbuf_id, false, false, false));
+                }
+                if self.read_scratch.len() < len_usize {
+                    self.read_scratch.resize(len_usize, 0);
+                }
+                if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
+                    let (data_part, tail_part) = buf.split_at_mut(read_usize.min(len_usize));
+                    tail_part.fill(0);
+                    if bus.read_physical_bytes(phys, data_part) {
+                        direct_phys_changed = true;
+                    }
+                }
+            }
             // Existing entry missed epoch/submit validation: read directly into `read_scratch` and
             // update the entry in place with zero extra HashMap probes.
-            let (fresh_slice, zeroed_any) =
-                read_into_scratch(&mut self.read_scratch, bus, address, read_usize, len_usize)?;
+            let (fresh_slice, zeroed_any) = if direct_phys_changed {
+                (self.read_scratch.get(..len_usize).unwrap_or(&[]), false)
+            } else {
+                read_into_scratch(&mut self.read_scratch, bus, address, read_usize, len_usize)?
+            };
             let (store_gmmu, store_host) = if zeroed_any {
                 (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
             } else {
@@ -642,6 +714,7 @@ impl CbufReadCache {
                     None
                 };
                 let (spg, pcnt, ridx) = phys_span_meta(phys, read_usize);
+                entry.phys_addr = phys;
                 entry.phys_start_pg = spg;
                 entry.phys_page_count = pcnt;
                 entry.phys_region_idx = ridx;
@@ -850,6 +923,7 @@ impl CbufReadCache {
                     global_write_epoch: global_ep,
                     non_inline_write_epoch: post_non_inline.unwrap_or(global_ep),
                     inline_page_seq: cur_inline_seq,
+                    phys_addr: phys_start,
                     phys_start_pg,
                     phys_page_count,
                     phys_region_idx,
@@ -1667,5 +1741,142 @@ mod inline_coherence_tests {
         assert_ne!(other_id_reloaded, other_id_before);
         assert_eq!(other_reloaded.as_slice(), &[0xCD; 64]);
         assert_eq!(bus.reads, 6);
+    }
+
+    #[test]
+    fn zero_copy_phys_cbuf_revalidation_skips_read_gpu_on_equal_and_changed() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DirectPhysCbufBus {
+            ram: Vec<u8>,
+            va_base: u64,
+            global_ep: u64,
+            non_inline_ep: u64,
+            region_ep_0: u64,
+            read_gpu_calls: AtomicUsize,
+            bytes_eq_calls: AtomicUsize,
+            read_phys_calls: AtomicUsize,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for DirectPhysCbufBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_gpu_calls.fetch_add(1, Ordering::Relaxed);
+                let off =
+                    usize::try_from(gpu_va.get().saturating_sub(self.va_base)).unwrap_or(usize::MAX);
+                let src = self
+                    .ram
+                    .get(off..off.saturating_add(dst.len()))
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(dst.len() as u64),
+                    })?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for DirectPhysCbufBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn timestamp_ns(&self) -> u64 {
+                0
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn non_inline_write_epoch(&self) -> Option<u64> {
+                Some(self.non_inline_ep)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+                (region_idx == 0).then_some(self.region_ep_0)
+            }
+            fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+                let off = gpu_va.get().checked_sub(self.va_base)?;
+                (off.checked_add(len.get())? <= self.ram.len() as u64).then_some(off)
+            }
+            fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+                self.bytes_eq_calls.fetch_add(1, Ordering::Relaxed);
+                let off = usize::try_from(phys).ok()?;
+                let src = self.ram.get(off..off.checked_add(expected.len())?)?;
+                Some(src == expected)
+            }
+            fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+                self.read_phys_calls.fetch_add(1, Ordering::Relaxed);
+                let Some(off) = usize::try_from(phys).ok() else {
+                    return false;
+                };
+                let Some(src) = off
+                    .checked_add(dst.len())
+                    .and_then(|end| self.ram.get(off..end))
+                else {
+                    return false;
+                };
+                dst.copy_from_slice(src);
+                true
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+                Some((1, 1))
+            }
+        }
+
+        let mut bus = DirectPhysCbufBus {
+            ram: vec![0x42; 0x2000],
+            va_base: 0x2_0000_0000,
+            global_ep: 1,
+            non_inline_ep: 1,
+            region_ep_0: 1,
+            read_gpu_calls: AtomicUsize::new(0),
+            bytes_eq_calls: AtomicUsize::new(0),
+            read_phys_calls: AtomicUsize::new(0),
+        };
+        let mut cache = CbufReadCache::default();
+        let va = GpuVAddr::new(bus.va_base + 0x100);
+
+        // Initial cold insert calls `read_gpu` once and caches `phys_addr`.
+        let ep1 = CbufEpochSnapshot::capture(&bus);
+        let (d1, id1, _, _, _) = cache
+            .read_cached_tracked_with_epochs(va, 64, 80, ep1, Some(false), &mut bus)
+            .expect("initial insert");
+        assert_eq!(&d1.as_slice()[..64], &[0x42; 64]);
+        assert_eq!(&d1.as_slice()[64..80], &[0u8; 16]);
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 1);
+
+        // Next GPFIFO submit with unchanged DRAM: `bytes_equal_physical` returns Some(true) ->
+        // ZERO `read_gpu` and ZERO `read_physical_bytes` calls, preserving `cbuf_id`!
+        cache.on_submit_boundary();
+        let (d2, id2, _, _, _) = cache
+            .read_cached_tracked_with_epochs(va, 64, 80, ep1, Some(false), &mut bus)
+            .expect("cross-submit equal");
+        assert_eq!(id2, id1);
+        assert_eq!(d2.as_slice(), d1.as_slice());
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 0);
+
+        // Next GPFIFO submit with modified DRAM: `bytes_equal_physical` returns Some(false) ->
+        // `read_physical_bytes` reads updated bytes directly with ZERO `read_gpu` calls!
+        bus.ram[0x100..0x110].fill(0x99);
+        cache.on_submit_boundary();
+        let (d3, id3, _, _, _) = cache
+            .read_cached_tracked_with_epochs(va, 64, 80, ep1, Some(false), &mut bus)
+            .expect("cross-submit changed");
+        assert_ne!(id3, id1);
+        assert_eq!(&d3.as_slice()[..16], &[0x99; 16]);
+        assert_eq!(&d3.as_slice()[16..64], &[0x42; 48]);
+        assert_eq!(&d3.as_slice()[64..80], &[0u8; 16]);
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
     }
 }

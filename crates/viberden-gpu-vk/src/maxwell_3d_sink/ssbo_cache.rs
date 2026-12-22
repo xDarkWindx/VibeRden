@@ -47,16 +47,27 @@ const SSBO_HOT_PAGE_STRIKE_THRESHOLD: u8 = 2;
 const SSBO_MAX_HOT_PAGES_PER_ENTRY: usize = 2048;
 const SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS: u16 = 512;
 const SSBO_MRU_SLOTS: usize = 4;
+const SSBO_HOT_BLOOM_WORDS: usize = 256;
 
 #[inline]
-fn bloom_word_and_bit(page: u64) -> (usize, u64) {
-    let word = usize::try_from((page >> 6) & 7).unwrap_or(0);
-    let bit = 1u64 << (page & 63);
-    (word, bit)
+fn bloom_bits(page: u64) -> ((usize, u64), (usize, u64)) {
+    // 2-hash 16,384-bit (2 KiB) L1-resident bloom filter: stays under ~7% false-positive rate
+    // even with 2,500+ active hot pages across SSBO entries.
+    let h1 = page.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let h2 = (h1 ^ (h1 >> 32)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let b1 = h1 >> 50;
+    let b2 = h2 >> 50;
+    (
+        (usize::try_from(b1 >> 6).unwrap_or(0), 1u64 << (b1 & 63)),
+        (usize::try_from(b2 >> 6).unwrap_or(0), 1u64 << (b2 & 63)),
+    )
 }
 
 struct SsboHotPage {
     page: PageIndex,
+    /// Exact validated physical start address (`page << 12 | in_page_offset`) for zero-copy
+    /// `bytes_equal_physical` / `read_physical_bytes` checks while the entry's mapping is unchanged.
+    phys_addr: u64,
     va_off: usize,
     len: usize,
     shadow: Box<[u8]>,
@@ -161,9 +172,9 @@ pub(crate) struct SsboContentCache {
     /// 4-entry MRU lookup cache `(entry_base, entry_len, cap_hit)` checked before `BTreeMap::range`
     /// in [`Self::find_covering_entry_base`].
     pub(super) mru_entries: [(u64, u64, bool); SSBO_MRU_SLOTS],
-    /// Single cache-line (64-byte) 512-bit bloom filter of physical 4 KiB pages currently in
+    /// 2 KiB (16,384-bit, 2-hash) L1-resident bloom filter of physical 4 KiB pages currently in
     /// `hot_pages` across all entries, used to ignore unrelated `InlineCbufBatch` writes in O(1).
-    pub(super) hot_pages_bloom: [u64; 8],
+    pub(super) hot_pages_bloom: Box<[u64; SSBO_HOT_BLOOM_WORDS]>,
     pub(super) any_hot_pages: bool,
     pub(super) hot_inline_hit_gen: u64,
 }
@@ -279,7 +290,7 @@ impl Default for SsboContentCache {
             scratch_hot_dirty: Vec::new(),
             scratch_hot_sub_dirty: Vec::new(),
             mru_entries: [(0, 0, false); SSBO_MRU_SLOTS],
-            hot_pages_bloom: [0; 8],
+            hot_pages_bloom: Box::new([0; SSBO_HOT_BLOOM_WORDS]),
             any_hot_pages: false,
             hot_inline_hit_gen: 0,
         }
@@ -293,33 +304,38 @@ impl SsboContentCache {
 
     #[inline]
     fn record_hot_page_bloom(&mut self, page: PageIndex) {
-        let (w, bit) = bloom_word_and_bit(page.get());
-        if let Some(slot) = self.hot_pages_bloom.get_mut(w) {
-            *slot |= bit;
+        let ((w1, b1), (w2, b2)) = bloom_bits(page.get());
+        if let Some(slot) = self.hot_pages_bloom.get_mut(w1) {
+            *slot |= b1;
+        }
+        if let Some(slot) = self.hot_pages_bloom.get_mut(w2) {
+            *slot |= b2;
         }
         self.any_hot_pages = true;
     }
 
     fn rebuild_hot_pages_bloom(&mut self) {
-        let mut bloom = [0u64; 8];
+        self.hot_pages_bloom.fill(0);
         let mut any = false;
         for entry in self.entries.values() {
             for hot in &entry.hot_pages {
-                let (w, bit) = bloom_word_and_bit(hot.page.get());
-                if let Some(slot) = bloom.get_mut(w) {
-                    *slot |= bit;
+                let ((w1, b1), (w2, b2)) = bloom_bits(hot.page.get());
+                if let Some(slot) = self.hot_pages_bloom.get_mut(w1) {
+                    *slot |= b1;
+                }
+                if let Some(slot) = self.hot_pages_bloom.get_mut(w2) {
+                    *slot |= b2;
                 }
                 any = true;
             }
         }
-        self.hot_pages_bloom = bloom;
         self.any_hot_pages = any;
     }
 
     /// Checks whether any tracked `BackOp::InlineCbufBatch` write touched a 4 KiB page bucket in
-    /// `hot_pages_bloom` (single 64-byte L1 cache line). Only bumps `hot_inline_hit_gen` on a
-    /// bloom match so unrelated inline cbuf writes sharing a 2 MiB region with SSBO hot pages
-    /// never trigger mid-submit `refresh_dirty_gpu_page_epochs` (`HostMemory::lock_gate`).
+    /// `hot_pages_bloom` (2 KiB 2-hash L1 filter). Only bumps `hot_inline_hit_gen` on a match so
+    /// unrelated inline cbuf writes sharing a 2 MiB region with SSBO hot pages never trigger
+    /// mid-submit `refresh_dirty_gpu_page_epochs` (`HostMemory::lock_gate`).
     #[inline]
     pub(crate) fn on_inline_cbuf_writes(&mut self, writes: &[(u64, &[u8])]) {
         if !self.any_hot_pages || writes.is_empty() {
@@ -335,8 +351,10 @@ impl SsboContentCache {
                 .saturating_sub(1)
                 >> 12;
             for pg in start_pg..=end_pg {
-                let (w, bit) = bloom_word_and_bit(pg);
-                if self.hot_pages_bloom.get(w).is_some_and(|v| (*v & bit) != 0) {
+                let ((w1, b1), (w2, b2)) = bloom_bits(pg);
+                if self.hot_pages_bloom.get(w1).is_some_and(|v| (*v & b1) != 0)
+                    && self.hot_pages_bloom.get(w2).is_some_and(|v| (*v & b2) != 0)
+                {
                     self.hot_inline_hit_gen = self.hot_inline_hit_gen.wrapping_add(1);
                     return;
                 }
@@ -536,23 +554,36 @@ impl SsboContentCache {
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
                         continue;
                     };
-                    if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
-                        continue;
-                    }
-                    if tmp_slice != &*hot.shadow {
-                        hot.clean_submits = 0;
-                        if let Some((rel, bytes)) =
-                            diff_hot_page_and_update_shadow(&mut hot.shadow, tmp_slice)
-                        {
-                            let abs_off = hot.va_off.saturating_add(rel);
-                            if let Some(ref mut buf) = host_buf
-                                && let Some(dst) =
-                                    buf.get_mut(abs_off..abs_off.saturating_add(bytes.len()))
+                    match bus.bytes_equal_physical(hot.phys_addr, &hot.shadow) {
+                        Some(true) => continue,
+                        Some(false) => {
+                            if !bus.read_physical_bytes(hot.phys_addr, tmp_slice)
+                                && bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err()
                             {
-                                dst.copy_from_slice(&bytes);
+                                continue;
                             }
-                            patches.push((abs_off as u64, bytes));
                         }
+                        None => {
+                            if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
+                                continue;
+                            }
+                            if tmp_slice == &*hot.shadow {
+                                continue;
+                            }
+                        }
+                    }
+                    hot.clean_submits = 0;
+                    if let Some((rel, bytes)) =
+                        diff_hot_page_and_update_shadow(&mut hot.shadow, tmp_slice)
+                    {
+                        let abs_off = hot.va_off.saturating_add(rel);
+                        if let Some(ref mut buf) = host_buf
+                            && let Some(dst) =
+                                buf.get_mut(abs_off..abs_off.saturating_add(bytes.len()))
+                        {
+                            dst.copy_from_slice(&bytes);
+                        }
+                        patches.push((abs_off as u64, bytes));
                     }
                 }
                 self.scratch_hot_dirty = only_indices;
@@ -573,10 +604,24 @@ impl SsboContentCache {
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
                         continue;
                     };
-                    if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
-                        continue;
-                    }
-                    if tmp_slice != &*hot.shadow {
+                    let changed = match bus.bytes_equal_physical(hot.phys_addr, &hot.shadow) {
+                        Some(true) => false,
+                        Some(false) => {
+                            if !bus.read_physical_bytes(hot.phys_addr, tmp_slice)
+                                && bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err()
+                            {
+                                continue;
+                            }
+                            true
+                        }
+                        None => {
+                            if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
+                                continue;
+                            }
+                            tmp_slice != &*hot.shadow
+                        }
+                    };
+                    if changed {
                         hot.clean_submits = 0;
                         if let Some((rel, bytes)) =
                             diff_hot_page_and_update_shadow(&mut hot.shadow, tmp_slice)
@@ -802,7 +847,7 @@ impl SsboContentCache {
         let full_len = ByteLen::new(entry_len_u64);
         let mut spans = std::mem::take(&mut self.scratch_spans);
         spans.clear();
-        let mut promote_pages: Vec<(PageIndex, usize, usize)> = Vec::new();
+        let mut promote_pages: Vec<(PageIndex, u64, usize, usize)> = Vec::new();
         {
             let Some(entry) = self.entries.get_mut(&entry_base) else {
                 self.scratch_dirty_pages = dirty_pages;
@@ -841,6 +886,7 @@ impl SsboContentCache {
                     .phys_runs_by_pa
                     .partition_point(|&(pa, rlen, _)| pa.saturating_add(rlen) <= pg_start);
                 let first_span_idx = spans.len();
+                let mut single_ov_phys = 0u64;
                 while let Some(&(pa, rlen, va_base)) = entry.phys_runs_by_pa.get(ri) {
                     if pa >= pg_end {
                         break;
@@ -853,6 +899,7 @@ impl SsboContentCache {
                             usize::try_from(va_base.saturating_add(ov_end.saturating_sub(pa))),
                         )
                     {
+                        single_ov_phys = ov_start;
                         spans.push((s, e));
                     }
                     ri = ri.saturating_add(1);
@@ -868,7 +915,7 @@ impl SsboContentCache {
                         && e.saturating_sub(s) <= 4096
                     {
                         spans.pop();
-                        promote_pages.push((page, s, e));
+                        promote_pages.push((page, single_ov_phys, s, e));
                         hot_count = hot_count.saturating_add(1);
                     }
                 }
@@ -970,7 +1017,7 @@ impl SsboContentCache {
                     .as_mut()
                     .filter(|arc| Arc::strong_count(arc) == 1)
                     .map(Arc::make_mut);
-                for (pg, s, e) in promote_pages {
+                for (pg, phys_addr, s, e) in promote_pages {
                     let span_va = GpuVAddr::new(entry_base.saturating_add(s as u64));
                     let len_u = e.saturating_sub(s);
                     let mut buf = vec![0u8; len_u];
@@ -989,6 +1036,7 @@ impl SsboContentCache {
                         &mut entry.hot_page_stamps,
                         SsboHotPage {
                             page: pg,
+                            phys_addr,
                             va_off: s,
                             len: len_u,
                             shadow: buf.into_boxed_slice(),
@@ -1625,7 +1673,7 @@ impl SsboContentCache {
                         if !entry.phys_runs_by_pa.is_empty() {
                             let mut spans = std::mem::take(&mut self.scratch_spans);
                             spans.clear();
-                            let mut promote_pages: Vec<(PageIndex, usize, usize)> = Vec::new();
+                            let mut promote_pages: Vec<(PageIndex, u64, usize, usize)> = Vec::new();
                             let allow_hot = self.hot_page_cooldown_enabled;
                             let mut hot_count = entry.hot_pages.len();
                             for &page in &dirty_pages {
@@ -1636,6 +1684,7 @@ impl SsboContentCache {
                                         pa.saturating_add(rlen) <= pg_start
                                     });
                                 let first_span_idx = spans.len();
+                                let mut single_ov_phys = 0u64;
                                 while let Some(&(pa, rlen, va_base)) = entry.phys_runs_by_pa.get(ri)
                                 {
                                     if pa >= pg_end {
@@ -1653,6 +1702,7 @@ impl SsboContentCache {
                                             ),
                                         )
                                     {
+                                        single_ov_phys = ov_start;
                                         spans.push((s, e));
                                     }
                                     ri = ri.saturating_add(1);
@@ -1668,7 +1718,7 @@ impl SsboContentCache {
                                         && e.saturating_sub(s) <= 4096
                                     {
                                         spans.pop();
-                                        promote_pages.push((page, s, e));
+                                        promote_pages.push((page, single_ov_phys, s, e));
                                         hot_count = hot_count.saturating_add(1);
                                     }
                                 }
@@ -1767,7 +1817,7 @@ impl SsboContentCache {
                                                 need_host_buf || Arc::strong_count(arc) == 1
                                             })
                                             .map(Arc::make_mut);
-                                        for (pg, s, e) in promote_pages {
+                                        for (pg, phys_addr, s, e) in promote_pages {
                                             let span_va =
                                                 GpuVAddr::new(entry_base.saturating_add(s as u64));
                                             let len_u = e.saturating_sub(s);
@@ -1787,6 +1837,7 @@ impl SsboContentCache {
                                                 &mut entry.hot_page_stamps,
                                                 SsboHotPage {
                                                     page: pg,
+                                                    phys_addr,
                                                     va_off: s,
                                                     len: len_u,
                                                     shadow: buf.into_boxed_slice(),
@@ -1817,9 +1868,12 @@ impl SsboContentCache {
                                         }
                                     }
                                     for pg in promoted_bloom {
-                                        let (w, bit) = bloom_word_and_bit(pg.get());
-                                        if let Some(slot) = self.hot_pages_bloom.get_mut(w) {
-                                            *slot |= bit;
+                                        let ((w1, b1), (w2, b2)) = bloom_bits(pg.get());
+                                        if let Some(slot) = self.hot_pages_bloom.get_mut(w1) {
+                                            *slot |= b1;
+                                        }
+                                        if let Some(slot) = self.hot_pages_bloom.get_mut(w2) {
+                                            *slot |= b2;
                                         }
                                         self.any_hot_pages = true;
                                     }
@@ -2184,6 +2238,9 @@ mod ssbo_fastpath_tests {
         armed_ep: u64,
         page_epochs: Vec<u64>,
         refresh_calls: AtomicUsize,
+        read_gpu_calls: AtomicUsize,
+        bytes_eq_calls: AtomicUsize,
+        read_phys_calls: AtomicUsize,
     }
 
     impl HotInlineBus {
@@ -2197,12 +2254,16 @@ mod ssbo_fastpath_tests {
                 armed_ep: 1,
                 page_epochs: vec![1; 4],
                 refresh_calls: AtomicUsize::new(0),
+                read_gpu_calls: AtomicUsize::new(0),
+                bytes_eq_calls: AtomicUsize::new(0),
+                read_phys_calls: AtomicUsize::new(0),
             }
         }
     }
 
     impl GpuMemoryReader for HotInlineBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            self.read_gpu_calls.fetch_add(1, Ordering::Relaxed);
             let off =
                 usize::try_from(gpu_va.get().saturating_sub(self.va_base)).unwrap_or(usize::MAX);
             let end = off.saturating_add(dst.len());
@@ -2216,6 +2277,26 @@ mod ssbo_fastpath_tests {
     }
 
     impl GpuMemoryBus for HotInlineBus {
+        fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+            self.bytes_eq_calls.fetch_add(1, Ordering::Relaxed);
+            let off = usize::try_from(phys).ok()?;
+            let src = self.ram.get(off..off.checked_add(expected.len())?)?;
+            Some(src == expected)
+        }
+        fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+            self.read_phys_calls.fetch_add(1, Ordering::Relaxed);
+            let Some(off) = usize::try_from(phys).ok() else {
+                return false;
+            };
+            let Some(src) = off
+                .checked_add(dst.len())
+                .and_then(|end| self.ram.get(off..end))
+            else {
+                return false;
+            };
+            dst.copy_from_slice(src);
+            true
+        }
         fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
             Ok(())
         }
@@ -2293,6 +2374,7 @@ mod ssbo_fastpath_tests {
             rearm_strikes: FxHashMap::default(),
             hot_pages: vec![SsboHotPage {
                 page: hot_pg,
+                phys_addr: 0,
                 va_off: 0,
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
@@ -2341,7 +2423,19 @@ mod ssbo_fastpath_tests {
         assert_ne!(cache.hot_inline_hit_gen, gen_before);
         cache.refresh_hot_pages_if_needed(base, None, &mut bus);
         assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
         let updates = cache.take_pending_updates();
         assert_eq!(updates.len(), 1);
+
+        // Next GPFIFO submit with unchanged hot page: zero-copy bytes_equal_physical skips BOTH
+        // `read_gpu` AND `read_physical_bytes`!
+        cache.on_submit_boundary();
+        cache.refresh_hot_pages_if_needed(base, None, &mut bus);
+        assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
+        assert!(cache.take_pending_updates().is_empty());
     }
 }

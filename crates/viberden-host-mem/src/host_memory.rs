@@ -2789,6 +2789,20 @@ impl<T, L> HostMemory<T, L> {
         self.device_memory.read_physical(paddr, dst)
     }
 
+    /// Zero-copy comparison of physical guest DRAM `[paddr, paddr + expected.len())` against
+    /// `expected` (word-granular, exiting on the first differing byte).
+    pub fn bytes_equal_physical(
+        &self,
+        paddr: GuestPAddr,
+        expected: &[u8],
+    ) -> Result<bool, HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        self.device_memory.bytes_equal_physical(paddr, expected)
+    }
+
     /// Fast direct-physical GPU inline write (e.g. `CONST_BUFFER_DATA`), with lock-free
     /// `CbEqualSkip` when `skip_if_equal` is set and bytes already match guest RAM.
     ///
@@ -4522,6 +4536,20 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
         dst: &mut [u8],
     ) -> Result<(), HostMemoryError> {
         self.host.device_memory.read_physical(paddr, dst)
+    }
+
+    /// Zero-copy word-granular comparison of physical guest DRAM `[paddr, paddr + expected.len())`
+    /// against `expected` using a caller-validated physical address (same preconditions as
+    /// [`Self::read_physical_bytes`]).
+    #[inline]
+    pub fn bytes_equal_physical(
+        &self,
+        paddr: GuestPAddr,
+        expected: &[u8],
+    ) -> Result<bool, HostMemoryError> {
+        self.host
+            .device_memory
+            .bytes_equal_physical(paddr, expected)
     }
 
     /// Direct-physical GPU inline write with optional `CbEqualSkip` (see

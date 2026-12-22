@@ -390,6 +390,21 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         None
     }
 
+    /// Zero-copy comparison of `[phys, phys + expected.len())` directly against host physical
+    /// backing when the caller has validated mapping stability and no unlanded GPU producer
+    /// overlaps the range. Returns `None` when unsupported, overlapping a dirty GPU producer, or
+    /// out of bounds (caller falls back to `read_gpu`).
+    fn bytes_equal_physical(&self, _phys: u64, _expected: &[u8]) -> Option<bool> {
+        None
+    }
+
+    /// Direct physical read of `[phys, phys + dst.len())` bypassing GMMU lookup when the caller
+    /// has validated mapping stability and no unlanded GPU producer overlaps the range. Returns
+    /// `false` when unsupported, overlapping a dirty GPU producer, or out of bounds.
+    fn read_physical_bytes(&self, _phys: u64, _dst: &mut [u8]) -> bool {
+        false
+    }
+
     /// Returns the monotonic epoch bumped only when a `PageProtectionState::Armed` guest page is
     /// written, unwatched, or claimed by a GPU producer.
     fn armed_invalidation_epoch(&self) -> Option<u64> {

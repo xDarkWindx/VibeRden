@@ -3077,6 +3077,45 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         readable.then_some(phys_start)
     }
 
+    fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+        let len_u64 = u64::try_from(expected.len()).ok()?;
+        if len_u64 == 0 {
+            return Some(true);
+        }
+        if let Some(h) = self.land_handle {
+            let single = [(phys, len_u64)];
+            if (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
+            {
+                return None;
+            }
+        }
+        self.guards
+            .first()?
+            .bytes_equal_physical(GuestPAddr::new(phys), expected)
+            .ok()
+    }
+
+    fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+        let Ok(len_u64) = u64::try_from(dst.len()) else {
+            return false;
+        };
+        if len_u64 == 0 {
+            return true;
+        }
+        if let Some(h) = self.land_handle {
+            let single = [(phys, len_u64)];
+            if (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
+            {
+                return false;
+            }
+        }
+        self.guards
+            .first()
+            .is_some_and(|primary| primary.read_physical_bytes(GuestPAddr::new(phys), dst).is_ok())
+    }
+
     fn armed_invalidation_epoch(&self) -> Option<u64> {
         self.guards
             .first()
@@ -3618,6 +3657,14 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
         self.inner.resolve_single_span_phys(gpu_va, len)
+    }
+
+    fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+        self.inner.bytes_equal_physical(phys, expected)
+    }
+
+    fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+        self.inner.read_physical_bytes(phys, dst)
     }
 
     fn armed_invalidation_epoch(&self) -> Option<u64> {

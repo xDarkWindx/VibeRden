@@ -141,6 +141,11 @@ pub(crate) fn alloc_mem_preferred(
     let info = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size)
         .memory_type_index(idx);
+    let refused = |code: vk::Result| E::MemoryAllocation {
+        size_bytes: req.size,
+        flags: allocated_flags.as_raw(),
+        code: code.as_raw(),
+    };
     // SAFETY: `dev` is live, `req.size > 0`, and `idx` is a valid memory type from `h.memory_properties`.
     match unsafe { dev.allocate_memory(&info, None) } {
         Ok(memory) => Ok((memory, allocated_flags)),
@@ -175,12 +180,9 @@ pub(crate) fn alloc_mem_preferred(
                     return Ok((memory, fb_flags));
                 }
             }
-            Err(vk_err(
-                "vkAllocateMemory",
-                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
-            ))
+            Err(refused(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
         }
-        Err(e) => Err(vk_err("vkAllocateMemory", e)),
+        Err(e) => Err(refused(e)),
     }
 }
 

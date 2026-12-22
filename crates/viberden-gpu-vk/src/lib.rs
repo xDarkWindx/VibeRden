@@ -120,6 +120,13 @@ pub enum VkBackendError {
     ValidationError(String),
     /// Raw Vulkan API call returned a negative `VkResult` error code.
     VulkanApi { op: &'static str, code: i32 },
+    /// `vkAllocateMemory` refused `size_bytes` of the memory type with `flags`
+    /// (`VkMemoryPropertyFlags`).
+    MemoryAllocation {
+        size_bytes: u64,
+        flags: u32,
+        code: i32,
+    },
     /// Extra Vulkan instance or device extension name violated ASCII or length rules.
     InvalidExtensionName(String),
     /// Swapchain pixel format is rejected (or forbidden while Frame Generation is active).
@@ -157,6 +164,14 @@ impl fmt::Display for VkBackendError {
             Self::ValidationLayerUnavailable(x) => write!(f, "validation unavailable: {x}"),
             Self::ValidationError(m) => write!(f, "Vulkan validation error: {m}"),
             Self::VulkanApi { op, code } => write!(f, "Vulkan `{op}` failed: VkResult({code})"),
+            Self::MemoryAllocation {
+                size_bytes,
+                flags,
+                code,
+            } => write!(
+                f,
+                "Vulkan `vkAllocateMemory` failed: VkResult({code}) flags={flags:#x} len={size_bytes}"
+            ),
             Self::InvalidExtensionName(n) => write!(f, "invalid Vulkan extension name: `{n}`"),
             Self::UnsupportedSwapchainFormat(p) => write!(f, "unsupported swapchain format: {p:?}"),
             Self::SwapchainNotSuspended => write!(f, "swapchain not suspended"),

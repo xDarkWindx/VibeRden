@@ -485,7 +485,7 @@ mod tests {
         );
 
         // GS ALD fail-closed: PointCoord (0x2E0), Layer (0x64), ViewportIndex (0x68);
-        // FS IPA of PrimitiveId (0x60) fails closed; GS AST of PointCoord fails closed.
+        // FS IPA of PrimitiveId (0x60) translates; GS AST of PointCoord fails closed.
         for bad_off in [0x2E0u64, 0x64u64, 0x68u64] {
             let ald = (0xEFD8u64 << 48) | (bad_off << 20) | PRED_PT | (255u64 << 8);
             assert!(translate_maxwell_to_spirv(&build_gs(hdr0, &[ald, enc_exit()]), &cfg).is_err());
@@ -495,7 +495,7 @@ mod tests {
             translate_maxwell_to_spirv(&build_gs(hdr0, &[gs_ast_pc, enc_exit()]), &cfg).is_err()
         );
         let fs_ipa_prim = (0xE000u64 << 48) | ((0x60u64 / 4) << 30) | PRED_PT;
-        assert!(translate_maxwell_to_spirv(&build_fs(&[fs_ipa_prim, enc_exit()]), &cfg).is_err());
+        assert!(translate_maxwell_to_spirv(&build_fs(&[fs_ipa_prim, enc_exit()]), &cfg).is_ok());
 
         // Direct emit_spirv_with_config guards: Geometry missing GeometryInfo & LoadAttrVertex in VS.
         let mut gs_no_info = IrProgram::new(ShaderStage::Geometry);

@@ -3143,20 +3143,27 @@ mod tests {
             translate_maxwell_to_spirv(&st, &cfg).unwrap();
         }
 
-        // 4. Negative: truly dynamic AOFFI (from cbuf) must still fail closed.
+        // 4. Truly dynamic AOFFI (from cbuf) lowers to a runtime coordinate shift.
+        let sizes_queried = |res: &crate::TranslateResult| {
+            const OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
+            let mut rest = res.spirv.get(5..).unwrap_or(&[]);
+            while let Some(&w) = rest.first() {
+                if w & 0xFFFF == OP_IMAGE_QUERY_SIZE_LOD {
+                    return true;
+                }
+                rest = rest.get((w >> 16) as usize..).unwrap_or(&[]);
+            }
+            false
+        };
         let ldc_r5 = (0xEF90u64 << 48) | (4u64 << 48) | PT | (255u64 << 8) | 5;
         let tex_unpred = (tex_not_p0 & !(0xFu64 << 16)) | PT;
         let s_dyn = pack(&[ldc_r5, tex_unpred, exit_pt()]);
-        let err = translate_maxwell_to_spirv(&s_dyn, &cfg).unwrap_err();
-        assert!(matches!(
-            err,
-            ShaderError::UnsupportedFeature {
-                detail: "dynamic non-constant AOFFI offset not supported by SPIR-V OpImageSample",
-                ..
-            }
+        assert!(sizes_queried(
+            &translate_maxwell_to_spirv(&s_dyn, &cfg).unwrap()
         ));
 
-        // 5. Negative [D1]: redefining P0 between @!P0 MOV32I R5 and @!P0 TEX.AOFFI must fail closed.
+        // 5. [D1]: redefining P0 between @!P0 MOV32I R5 and @!P0 TEX.AOFFI makes the offset
+        // runtime-dependent; it must not fold to the MOV32I constant.
         let isetp_p0_redef =
             (0x5B60u64 << 48) | (2u64 << 49) | (7u64 << 39) | (255u64 << 20) | PT | (10u64 << 8);
         let s_redef = pack(&[
@@ -3167,13 +3174,8 @@ mod tests {
             tex_not_p0,
             exit_pt(),
         ]);
-        let err_redef = translate_maxwell_to_spirv(&s_redef, &cfg).unwrap_err();
-        assert!(matches!(
-            err_redef,
-            ShaderError::UnsupportedFeature {
-                detail: "dynamic non-constant AOFFI offset not supported by SPIR-V OpImageSample",
-                ..
-            }
+        assert!(sizes_queried(
+            &translate_maxwell_to_spirv(&s_redef, &cfg).unwrap()
         ));
     }
 }

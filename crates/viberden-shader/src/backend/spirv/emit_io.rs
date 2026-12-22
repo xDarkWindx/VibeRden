@@ -2563,7 +2563,7 @@ mod tests {
     fn emit_io_dynamic_aoffi_gather_and_fetch_ms_emission() {
         let mut budget = IrPassBudget::new(256);
         let cfg_norm = TranslateConfig::default();
-        // 3. Runtime AOFFI on SampleTex fails closed; on GatherTex requires supports_image_gather_extended.
+        // 3. Runtime AOFFI on SampleTex shifts the coordinates by offset / textureSize; on GatherTex requires supports_image_gather_extended.
         let mut sample_dyn = IrProgram::new(ShaderStage::Fragment);
         let blk_dyn = sample_dyn.new_block();
         let f05 = sample_dyn.emit(
@@ -2603,10 +2603,10 @@ mod tests {
         );
         sample_dyn.emit(blk_dyn, None, Inst::Return);
         collect_resources(&mut sample_dyn, &mut budget).unwrap();
-        assert!(matches!(
-            emit_spirv_with_config(&sample_dyn, &cfg_norm.device_caps, &cfg_norm),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        let spv_dyn =
+            emit_spirv_with_config(&sample_dyn, &cfg_norm.device_caps, &cfg_norm).unwrap();
+        crate::validate_spirv_structure(&spv_dyn).unwrap();
+        assert!(has_opcode(&spv_dyn, OP_IMAGE_QUERY_SIZE_LOD));
 
         let mut gather_dyn = IrProgram::new(ShaderStage::Fragment);
         let blk_gd = gather_dyn.new_block();

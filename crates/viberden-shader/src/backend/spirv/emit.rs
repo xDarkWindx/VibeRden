@@ -3713,7 +3713,12 @@ mod tests {
             .copied()
             .find(|&w| (w & 0xFFFF) == u32::from(OP_ENTRY_POINT))
             .unwrap();
-        assert_eq!(ep_word >> 16, 9);
+        // 5 fixed words + Position, Generic(0), VertexIndex, InstanceIndex and BaseInstance (guest
+        // instance IDs are 0-based per draw, so the emitter subtracts the base).
+        assert_eq!(ep_word >> 16, 10);
+        assert!(d_insts.iter().any(|&(op, ops)| {
+            op == OP_DECORATE && ops[1] == DEC_BUILT_IN && ops[2] == BUILTIN_BASE_INSTANCE
+        }));
         assert!(d_insts.iter().any(|&(op, ops)| {
             op == OP_DECORATE && ops[1] == DEC_BUILT_IN && ops[2] == BUILTIN_VERTEX_INDEX
         }));

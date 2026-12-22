@@ -11,6 +11,9 @@ use viberden_shader::{
     AttrId, CbufBinding, MAX_SSBO_BIND_RANGE, MaxwellHeader, PixelImap, ShaderError, ShaderStage,
 };
 
+use super::formats::{
+    Maxwell3dClearColor, is_astc_2d_tic_format, is_bc_vk_format, tic_format_aspect,
+};
 use super::limits::{DepthFormatSupport, Maxwell3dDeviceLimits};
 use super::vertex::{
     Maxwell3dIndexType, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
@@ -25,20 +28,19 @@ use super::viewport::{
 use super::{
     AsyncPipelineCompileMode, DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG,
     DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind, FusedDrawRequest, MAX_PIPELINE_CACHE_BYTES,
-    MAX_RESIDENT_SAMPLERS, Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dSessionConfig,
-    Maxwell3dVkSession, PipelineCompileRequest, SsboBindingSpec, StorageImageBindingSpec,
-    blend_reads_dst_alpha, compute_pipeline_key, fnv1a_128_fast, host_readback_buffer_barrier,
-    is_astc_2d_tic_format, is_bc_vk_format, load_pipeline_cache_from_disk_with_limit,
-    make_readback_host_barrier, merge_cbuf_bindings, record_depth_fallback_if_emulated,
-    reject_reparse_or_symlink_entry, resolve_pipeline_depth_contract,
-    save_pipeline_cache_to_disk_with_limit, select_last_geo_output_attrs, target_reconfigure_flags,
-    tic_format_aspect, validate_and_index_cbufs, validate_cbuf_upload_range,
-    validate_depth_bias_params, validate_depth_bounds, validate_fixed_point_size,
-    validate_fs_clip_distance_inputs, validate_programmable_point_size, validate_rasterizer_extras,
-    validate_rt_blend_support, validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps,
-    validate_ssbo_feature_gates, validate_storage_image_feature_gates,
-    validate_texture_view_geometry, validate_vs_inputs_against_layout,
-    verify_color_target_format_supported,
+    MAX_RESIDENT_SAMPLERS, Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession,
+    PipelineCompileRequest, SsboBindingSpec, StorageImageBindingSpec, blend_reads_dst_alpha,
+    compute_pipeline_key, fnv1a_128_fast, host_readback_buffer_barrier,
+    load_pipeline_cache_from_disk_with_limit, make_readback_host_barrier, merge_cbuf_bindings,
+    record_depth_fallback_if_emulated, reject_reparse_or_symlink_entry,
+    resolve_pipeline_depth_contract, save_pipeline_cache_to_disk_with_limit,
+    select_last_geo_output_attrs, target_reconfigure_flags, validate_and_index_cbufs,
+    validate_cbuf_upload_range, validate_depth_bias_params, validate_depth_bounds,
+    validate_fixed_point_size, validate_fs_clip_distance_inputs, validate_programmable_point_size,
+    validate_rasterizer_extras, validate_rt_blend_support, validate_shared_ssbo_group_bounds,
+    validate_spirv_subgroup_caps, validate_ssbo_feature_gates,
+    validate_storage_image_feature_gates, validate_texture_view_geometry,
+    validate_vs_inputs_against_layout, verify_color_target_format_supported,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
@@ -2743,7 +2745,9 @@ fn rt_format_vk_mapping_color_output_type_and_pixel_format_conversions() {
     use viberden_hw_spec::maxwell::{ALL_MAXWELL_RT_FORMATS, RenderTargetNumericClass};
     use viberden_shader::ColorOutputType;
 
-    use super::{color_output_type_for_rt, map_rt_format_to_vk, pixel_format_to_maxwell_rt};
+    use super::formats::{
+        color_output_type_for_rt, map_rt_format_to_vk, pixel_format_to_maxwell_rt,
+    };
 
     for fmt in ALL_MAXWELL_RT_FORMATS {
         let vk_fmt = map_rt_format_to_vk(fmt);
@@ -2976,7 +2980,7 @@ fn fs_const_u32_r0(val: u32) -> Vec<u8> {
 
 #[test]
 fn rtx_typed_integer_rt_clear_draw_and_reconfigure_target() {
-    use super::Maxwell3dClearColor;
+    use super::formats::Maxwell3dClearColor;
 
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation: true,
@@ -5596,7 +5600,7 @@ fn w22_all_hw_spec_formats_map_deterministically_to_vk_or_unsupported() {
         MaxwellFormatAspect, MaxwellZetaFormat, TextureFormat,
     };
 
-    use super::{
+    use super::formats::{
         UnsupportedHostFormatReason, map_rt_format_to_vk, map_tic_format_to_vk,
         map_zeta_format_to_host_depth,
     };
@@ -5802,7 +5806,7 @@ fn w22c_device_limits_texture_caps() {
 
 #[test]
 fn w22c_map_tic_format_exhaustive_and_validate_upload() {
-    use super::map_tic_format_to_vk;
+    use super::formats::map_tic_format_to_vk;
     use viberden_hw_spec::maxwell::{ComponentType, TextureFormat};
 
     let u = ComponentType::Unorm;
@@ -6417,7 +6421,7 @@ fn rtx_w22b_robust_buffer_access2_absent_fails_closed() {
 
 #[test]
 fn rtx_w22b_d_w21_3_imad_hi_neg_ab_gpu_numerical() {
-    use super::Maxwell3dClearColor;
+    use super::formats::Maxwell3dClearColor;
 
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation: true,
@@ -6501,7 +6505,7 @@ fn rtx_w22b_d_w21_3_imad_hi_neg_ab_gpu_numerical() {
 
 #[test]
 fn rtx_w22b_ssbo_stg_ldg_atom_red_coherence_and_oob_robustness2() {
-    use super::Maxwell3dClearColor;
+    use super::formats::Maxwell3dClearColor;
 
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation: true,
@@ -6898,7 +6902,7 @@ fn w22b_ssbo_feature_gates_upload_validation_and_barrier_masks() {
 
 #[test]
 fn rtx_w22b_subword_ldg_unaligned_guest_va() {
-    use super::Maxwell3dClearColor;
+    use super::formats::Maxwell3dClearColor;
 
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation: true,
@@ -7205,7 +7209,7 @@ fn rtx_w22b_mandated_early_z_red_on_emulated_d24_via_d32() {
 
 #[test]
 fn rtx_w22b_ssbo_logical_bounds_and_prefix_sentinels() {
-    use super::Maxwell3dClearColor;
+    use super::formats::Maxwell3dClearColor;
 
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation: true,
@@ -7361,7 +7365,7 @@ fn rtx_w22b_ssbo_logical_bounds_and_prefix_sentinels() {
 
 #[test]
 fn rtx_w22b_b1_ssbo_subword_ldg_u8_u16_tail_and_oob() {
-    use super::Maxwell3dClearColor;
+    use super::formats::Maxwell3dClearColor;
 
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation: true,
@@ -8150,7 +8154,7 @@ fn rtx_w22c_d6_vs_texs_unnormalized_tex_mask() {
 
 #[test]
 fn w23a_compressed_format_component_and_srgb_guards() {
-    use super::{UnsupportedHostFormatReason, map_tic_format_to_vk};
+    use super::formats::{UnsupportedHostFormatReason, map_tic_format_to_vk};
     use viberden_hw_spec::maxwell::descriptors::{ComponentType, TextureFormat};
     for bad_fmt in [
         TextureFormat::DXT1,
@@ -11714,7 +11718,7 @@ fn switch2_pipeline_key_distinguishes_shader_isa_and_normalizes_alpha_test_ref()
 
 #[test]
 fn switch2_tic_format_42_x8z24_maps_to_depth() {
-    use super::{map_tic_format_to_vk, tic_format_aspect};
+    use super::formats::{map_tic_format_to_vk, tic_format_aspect};
     use viberden_hw_spec::maxwell::{ComponentType, TextureFormat};
 
     let u = ComponentType::Unorm;

@@ -259,6 +259,12 @@ A lista canônica e sempre atualizada de subcomandos e flags é impressa por `vi
 `--dump-failed-shaders <dir>`, `--control-pipe <path>`, `--gamepad off|auto|0..3`,
 `--gamepad-layout nintendo|xbox` e `--frame-tcp <ip:port>`.
 
+**Mods e cheats:** `--mod-dir` aponta para a raiz que contém `<TITLE_ID>/<mod>/{exefs,romfs,cheats}`
+(a pasta `user/load` do Vibeden serve), nunca para a pasta do mod: ali nada casa e o log mostra
+`mods_loaded=0`. Cheats são o texto do Atmosphère em `cheats/<16 hex do build id do main>.txt`, todos
+ligados, 12 execuções por segundo de tempo do guest; o resumo final traz a linha `cheats:`. Não rodam
+sob `--cpu verify*`. `--speed-limit <N>` vale também headless e mede acima do limite do jogo.
+
 **Decodificação de vídeo (`viberden-video-dec`):** o crate liga um `FFmpeg` estático (libavcodec com
 libdav1d) apontado por `VIBERDEN_FFMPEG_DIR` (pastas `include/` e `lib/` com `avcodec`, `swresample` e
 `avutil`; hoje a build 9.0.2 `Takoroka/ffmpeg-av1` `9.0.2-av1-1` do cache do Vibeden em

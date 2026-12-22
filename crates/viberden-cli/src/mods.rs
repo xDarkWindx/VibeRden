@@ -5,6 +5,7 @@
 //! - `exefs/main.npdm` and canonical NSO replacements (`rtld`, `main`, `subsdk0..9`, `sdk`)
 //! - `exefs/*.ips` (IPS/IPS32) and `exefs/*.pchtxt` (Atmosphère) binary patches onto canonical
 //!   decompressed `NSO0` images (`[0x100 header | segments at memory_offset]`)
+//! - `cheats/<main build id, 16 hex digits>.txt` Atmosphère cheats, handed to the session
 //! - `romfs/` directory trees mounted lazily via [`HostDirRomFsStorage`] onto `OverlayRomFsStorage`
 //!
 //! Fails closed on symlinks, canonical path escapes, oversized files, invalid patches, or
@@ -15,14 +16,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use viberden_hos::CheatProgram;
 use viberden_hos::container::{
     ExefsExtracted, MAX_EXEFS_SECTION_BYTES, MAX_PATCH_OUTPUT_BYTES, apply_patch,
     parse_ips_or_ips32, parse_pchtxt,
 };
 use viberden_hos::loader::{
-    EXEFS_NSO_LOAD_ORDER, ExefsModuleInput, NSO_HEADER_SIZE, NsoImage, NsoSegmentKind,
+    EXEFS_NSO_LOAD_ORDER, ExefsModuleInput, NSO_HEADER_SIZE, NsoImage, NsoSegmentHeader,
+    NsoSegmentKind,
 };
 use viberden_hos::services::VirtualStorage;
+use viberden_types::GUEST_PAGE_SIZE;
 
 use crate::host_romfs::HostDirRomFsStorage;
 
@@ -30,9 +34,14 @@ use crate::host_romfs::HostDirRomFsStorage;
 pub(crate) const MAX_MOD_SUBDIRS: usize = 256;
 /// Defensive cap on the number of files inspected inside a single mod's `exefs/` directory.
 pub(crate) const MAX_MOD_EXEFS_FILES: usize = 64;
+/// Defensive cap on the number of `.txt` files in a single mod's `cheats/` directory (packs ship
+/// one per build of the game).
+const MAX_MOD_CHEAT_FILES: usize = 256;
+/// Defensive cap on one cheat file; the VM holds 1024 words, so the rest can only be names.
+const MAX_CHEAT_FILE_BYTES: usize = 1024 * 1024;
 
 /// Summary of mods applied for a single title launch.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ModLoadReport {
     /// Number of mod subdirectories scanned under `<mod_dir>/<TITLE_ID>/`.
     pub(crate) mods_loaded: usize,
@@ -44,18 +53,24 @@ pub(crate) struct ModLoadReport {
     pub(crate) binary_patches_applied: usize,
     /// Number of mod subdirectories skipped because the user disabled them.
     pub(crate) mods_disabled: usize,
+    /// Atmosphère cheats of the running `main` build, from every enabled mod.
+    pub(crate) cheats: Arc<CheatProgram>,
+    /// Number of `cheats/*.txt` files skipped because they target another build of `main`.
+    pub(crate) cheat_files_unmatched: usize,
 }
 
 impl fmt::Display for ModLoadReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "mods_loaded={} mods_disabled={} romfs_files_overlaid={} exefs_files_replaced={} binary_patches_applied={}",
+            "mods_loaded={} mods_disabled={} romfs_files_overlaid={} exefs_files_replaced={} binary_patches_applied={} cheats_loaded={} cheat_files_unmatched={}",
             self.mods_loaded,
             self.mods_disabled,
             self.romfs_files_overlaid,
             self.exefs_files_replaced,
-            self.binary_patches_applied
+            self.binary_patches_applied,
+            self.cheats.entries(),
+            self.cheat_files_unmatched
         )
     }
 }
@@ -189,6 +204,8 @@ pub(crate) fn apply_title_mods_with(
     mod_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut report = ModLoadReport::default();
+    let mut cheats = CheatProgram::default();
+    let mut cheat_dirs = Vec::new();
     for (mod_name, mod_path) in mod_entries {
         if disabled.iter().any(|d| d == &mod_name) {
             report.mods_disabled = report.mods_disabled.saturating_add(1);
@@ -198,6 +215,10 @@ pub(crate) fn apply_title_mods_with(
         let exefs_dir = mod_path.join("exefs");
         if exefs_dir.exists() {
             apply_mod_exefs_dir(&exefs_dir, &canonical_root, exefs, &mut report)?;
+        }
+        let cheats_dir = mod_path.join("cheats");
+        if cheats_dir.exists() {
+            cheat_dirs.push(cheats_dir);
         }
         let romfs_dir = mod_path.join("romfs");
         if romfs_dir.exists() {
@@ -216,7 +237,60 @@ pub(crate) fn apply_title_mods_with(
             }
         }
     }
+    // Only after every ExeFS replacement: the build id that selects the file is the final `main`'s.
+    for dir in cheat_dirs {
+        load_mod_cheats_dir(&dir, &canonical_root, exefs, &mut cheats, &mut report)?;
+    }
+    report.cheats = Arc::new(cheats);
     Ok(report)
+}
+
+/// Appends `cheats/<first 16 hex digits of main's build id>.txt` (case-insensitive) to `cheats`.
+fn load_mod_cheats_dir(
+    cheats_dir: &Path,
+    canonical_root: &Path,
+    exefs: &ExefsExtracted,
+    cheats: &mut CheatProgram,
+    report: &mut ModLoadReport,
+) -> Result<(), String> {
+    let canonical_dir = validate_contained_dir(cheats_dir, canonical_root, "mod cheats path")?;
+    let build_id = exefs
+        .modules
+        .iter()
+        .find(|m| m.name == "main")
+        .and_then(|m| extract_nso_build_id_hex(&m.bytes));
+    let wanted = build_id.as_deref().and_then(|id| id.get(..16));
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(&canonical_dir)
+        .map_err(|err| format!("failed to read `{}`: {err}", canonical_dir.display()))?
+    {
+        let entry = entry.map_err(|err| format!("failed to read cheat entry: {err}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !has_ext_ci(&name, ".txt") {
+            continue;
+        }
+        if files.len() >= MAX_MOD_CHEAT_FILES {
+            return Err(format!(
+                "mod cheats `{}` exceeds {MAX_MOD_CHEAT_FILES} files",
+                cheats_dir.display()
+            ));
+        }
+        files.push((name, entry.path()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in files {
+        let stem = name.get(..name.len().saturating_sub(4)).unwrap_or("");
+        if !wanted.is_some_and(|id| stem.eq_ignore_ascii_case(id)) {
+            report.cheat_files_unmatched = report.cheat_files_unmatched.saturating_add(1);
+            continue;
+        }
+        let bytes =
+            read_contained_file_bounded(&path, canonical_root, MAX_CHEAT_FILE_BYTES, "cheat file")?;
+        cheats
+            .append_text(&String::from_utf8_lossy(&bytes))
+            .map_err(|err| format!("invalid cheat file `{}`: {err}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn apply_mod_exefs_dir(
@@ -291,15 +365,23 @@ fn decompress_nso_for_patching(raw: &[u8]) -> Result<Vec<u8>, String> {
     let nso = NsoImage::parse(raw)
         .map_err(|err| format!("cannot patch non-NSO0 or corrupt module: {err}"))?;
     let hdr = nso.header;
-    let text_bytes = nso
+    let mut text_bytes = nso
         .decompress_segment(raw, NsoSegmentKind::Text)
         .map_err(|err| format!("failed to decompress NSO .text for patching: {err}"))?;
-    let ro_bytes = nso
+    let mut ro_bytes = nso
         .decompress_segment(raw, NsoSegmentKind::Ro)
         .map_err(|err| format!("failed to decompress NSO .rodata for patching: {err}"))?;
     let data_bytes = nso
         .decompress_segment(raw, NsoSegmentKind::Data)
         .map_err(|err| format!("failed to decompress NSO .data for patching: {err}"))?;
+
+    // The guest maps whole pages, so a patch may put new code in the zero tail of the last page of
+    // `.text` / `.rodata`. That tail has to belong to the segment or the loader drops it.
+    for (seg, bytes) in [(hdr.text, &mut text_bytes), (hdr.ro, &mut ro_bytes)] {
+        if !bytes.is_empty() {
+            pad_to_mapped_end(bytes, seg.memory_offset, [hdr.ro, hdr.data])?;
+        }
+    }
 
     let mut max_mem_end = 0usize;
     let segments = [
@@ -345,6 +427,11 @@ fn decompress_nso_for_patching(raw: &[u8]) -> Result<Vec<u8>, String> {
         if let Some(slot) = out.get_mut(seg_hdr_off..seg_hdr_off.saturating_add(4)) {
             slot.copy_from_slice(&file_off.to_le_bytes());
         }
+        if let Some(slot) =
+            out.get_mut(seg_hdr_off.saturating_add(8)..seg_hdr_off.saturating_add(12))
+        {
+            slot.copy_from_slice(&byte_len.to_le_bytes());
+        }
         if let Some(slot) = out.get_mut(comp_size_off..comp_size_off.saturating_add(4)) {
             slot.copy_from_slice(&byte_len.to_le_bytes());
         }
@@ -360,6 +447,27 @@ fn decompress_nso_for_patching(raw: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// Zero-extends the segment at `memory_offset` to the end of its last page, stopping at the first of
+/// `followers` that starts before it.
+fn pad_to_mapped_end(
+    bytes: &mut Vec<u8>,
+    memory_offset: u32,
+    followers: [NsoSegmentHeader; 2],
+) -> Result<(), String> {
+    let start = u64::from(memory_offset);
+    let len = u64::try_from(bytes.len()).map_err(|err| err.to_string())?;
+    let end = start.saturating_add(len);
+    let limit = followers
+        .iter()
+        .map(|next| u64::from(next.memory_offset))
+        .filter(|&next| next >= end)
+        .fold(end.next_multiple_of(GUEST_PAGE_SIZE), u64::min);
+    let padded = usize::try_from(limit.saturating_sub(start)).map_err(|err| err.to_string())?;
+    check_decompressed_nso_limit(padded)?;
+    bytes.resize(padded, 0);
+    Ok(())
 }
 
 fn check_decompressed_nso_limit(total_len: usize) -> Result<(), String> {
@@ -609,18 +717,11 @@ mod tests {
 
         let report = apply_title_mods(&root, tid, &mut exefs, &mut romfs_layers).unwrap();
         assert_eq!(
-            report,
-            ModLoadReport {
-                mods_loaded: 2,
-                romfs_files_overlaid: 2,
-                exefs_files_replaced: 1,
-                binary_patches_applied: 2,
-                mods_disabled: 0,
-            }
+            report.to_string(),
+            "mods_loaded=2 mods_disabled=0 romfs_files_overlaid=2 exefs_files_replaced=1 binary_patches_applied=2 cheats_loaded=0 cheat_files_unmatched=0"
         );
         // mod_b had an empty romfs/ dir and must not add an extra layer.
         assert_eq!(romfs_layers.len(), 2);
-        assert!(format!("{report}").contains("binary_patches_applied=2"));
         assert_eq!(exefs.modules.len(), 2);
         let patched_nso = NsoImage::parse(&exefs.modules[0].bytes).unwrap();
         assert!(
@@ -664,6 +765,69 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A code cave: the patch lies past `.text`'s last byte, inside its last mapped page.
+    #[test]
+    fn patch_in_the_tail_of_the_last_text_page_stays_in_the_segment() {
+        let mut nso = build_lz4_compressed_nso([0xDE, 0xAD, 0xBE, 0xEF], [0xAA; 16]);
+        let ro = [0xBB_u8; 4];
+        let ro_file = u32::try_from(nso.len()).unwrap();
+        nso.extend_from_slice(&ro);
+        nso[0x20..0x24].copy_from_slice(&ro_file.to_le_bytes());
+        nso[0x24..0x28].copy_from_slice(&0x1000_u32.to_le_bytes());
+        nso[0x28..0x2C].copy_from_slice(&4_u32.to_le_bytes());
+        nso[0x64..0x68].copy_from_slice(&4_u32.to_le_bytes());
+
+        let mut out = super::decompress_nso_for_patching(&nso).unwrap();
+        out[NSO_HEADER_SIZE + 0xFFC..NSO_HEADER_SIZE + 0x1000].copy_from_slice(&[1, 2, 3, 4]);
+        let image = NsoImage::parse(&out).unwrap();
+        let text = image
+            .decompress_segment(&out, NsoSegmentKind::Text)
+            .unwrap();
+        assert_eq!(text.len(), 0x1000);
+        assert_eq!((&text[..16], &text[16..20]), (&[0xAA; 16][..], &[0; 4][..]));
+        assert_eq!(text[0xFFC..], [1, 2, 3, 4]);
+        let ro_out = image.decompress_segment(&out, NsoSegmentKind::Ro).unwrap();
+        assert_eq!(ro_out.len(), 0x1000);
+        assert_eq!(ro_out[..4], ro);
+    }
+
+    #[test]
+    fn cheats_load_only_for_the_running_main_build_and_from_enabled_mods() {
+        let root = std::env::temp_dir().join(format!("viberden_mod_cheats_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tid = 0x0100_AABB_CCDD_0000u64;
+        let title = root.join(format!("{tid:016X}"));
+        for (mod_name, file, text) in [
+            (
+                "a",
+                "deadbeef00000000.TXT",
+                "[one]\n20000000\n[two]\n20000000",
+            ),
+            ("a", "0123456789ABCDEF.txt", "not a cheat"),
+            ("b", "DEADBEEF00000000.txt", "[three]\n20000000"),
+            ("off", "DEADBEEF00000000.txt", "not a cheat"),
+        ] {
+            let dir = title.join(mod_name).join("cheats");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(file), text).unwrap();
+        }
+        let mut exefs = ExefsExtracted {
+            npdm_bytes: Vec::new(),
+            modules: vec![ExefsModuleInput {
+                name: String::from("main"),
+                bytes: build_lz4_compressed_nso([0xDE, 0xAD, 0xBE, 0xEF], [0xAA; 16]),
+            }],
+        };
+        let mut load = |disabled: &[String]| {
+            super::apply_title_mods_with(&root, tid, disabled, &mut exefs, &mut Vec::new())
+        };
+        let report = load(&[String::from("off")]).unwrap();
+        assert_eq!(report.cheats.entries(), 3);
+        assert_eq!(report.cheat_files_unmatched, 1);
+        assert!(load(&[]).unwrap_err().contains("invalid cheat file"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn apply_title_mods_enforces_real_directories_bounds_and_build_id_parsing() {
         let root =
@@ -680,7 +844,7 @@ mod tests {
         // Missing title_id directory inside existing mod_dir returns empty report cleanly.
         let none_rep =
             apply_title_mods(&root, 0x0100_9999_9999_0000, &mut exefs, &mut empty_layers).unwrap();
-        assert_eq!(none_rep, ModLoadReport::default());
+        assert_eq!(none_rep.to_string(), ModLoadReport::default().to_string());
         assert!(apply_title_mods(&root.join("missing"), 1, &mut exefs, &mut empty_layers).is_err());
 
         // extract_nso_build_id_hex rejects non-NSO0 and all-zero build IDs.

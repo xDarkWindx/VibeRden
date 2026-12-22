@@ -2914,9 +2914,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                             || (h.dirty_ssbo_count() > 0
                                 && h.overlaps_dirty_ssbo_phys_ranges(pr_slice))
                     });
-                    if !needs_land
-                        && let Some(primary) = self.guards.first()
-                    {
+                    if !needs_land && let Some(primary) = self.guards.first() {
                         let mut dirty_indices = [0_usize; MAX_BATCH];
                         if let Ok(Some(dirty_count)) = primary
                             .try_write_physical_gpu_inline_cbuf_batch(
@@ -3120,8 +3118,13 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             return None;
         }
         let mut scratch = self.scratch.try_borrow_mut().ok()?;
-        let (phys_start, readable, _, _) =
-            lookup_or_fill_span_tlb(self.guards, self.as_space, gpu_va.get(), len.get(), &mut scratch.span)?;
+        let (phys_start, readable, _, _) = lookup_or_fill_span_tlb(
+            self.guards,
+            self.as_space,
+            gpu_va.get(),
+            len.get(),
+            &mut scratch.span,
+        )?;
         readable.then_some(phys_start)
     }
 
@@ -3195,9 +3198,11 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 return false;
             }
         }
-        self.guards
-            .first()
-            .is_some_and(|primary| primary.read_physical_bytes(GuestPAddr::new(phys), dst).is_ok())
+        self.guards.first().is_some_and(|primary| {
+            primary
+                .read_physical_bytes(GuestPAddr::new(phys), dst)
+                .is_ok()
+        })
     }
 
     fn armed_invalidation_epoch(&self) -> Option<u64> {
@@ -4337,10 +4342,7 @@ impl CliGpuExecDiagnostics {
             .perf_timing
             .macro_reads
             .saturating_add(stats.macro_reads);
-        self.perf_timing.draw_bases = self
-            .perf_timing
-            .draw_bases
-            .saturating_add(stats.draw_bases);
+        self.perf_timing.draw_bases = self.perf_timing.draw_bases.saturating_add(stats.draw_bases);
         self.perf_timing.draw_deltas = self
             .perf_timing
             .draw_deltas
@@ -4385,9 +4387,15 @@ impl CliGpuExecDiagnostics {
             .saturating_add(stats.compute_dispatches);
     }
 
-    fn record_front_diag(&mut self, front_ns: u64, diag: QueuedFrontDiag, front_land_requests: u64) {
+    fn record_front_diag(
+        &mut self,
+        front_ns: u64,
+        diag: QueuedFrontDiag,
+        front_land_requests: u64,
+    ) {
         self.perf_timing.front_ns = self.perf_timing.front_ns.saturating_add(front_ns);
-        self.perf_timing.front_wait_ns = self.perf_timing.front_wait_ns.saturating_add(diag.wait_ns);
+        self.perf_timing.front_wait_ns =
+            self.perf_timing.front_wait_ns.saturating_add(diag.wait_ns);
         self.perf_timing.front_batches = self
             .perf_timing
             .front_batches
@@ -5647,7 +5655,9 @@ fn is_in_gpu_stage_thread() -> bool {
     IN_GPU_STAGE_THREAD.with(std::cell::Cell::get)
 }
 
-fn build_gpu_stage_drain_callback(nvdrv_state: &Arc<Mutex<NvDrvState>>) -> Arc<PullerDrainCallback> {
+fn build_gpu_stage_drain_callback(
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+) -> Arc<PullerDrainCallback> {
     let nv_weak = Arc::downgrade(nvdrv_state);
     Arc::new(move || {
         if is_in_gpu_stage_thread() {
@@ -5710,74 +5720,72 @@ impl AsyncGpuPullerBackend {
                     persistent_guards.clear();
                 }
 
-                let run_resume_batch =
-                    |inner: &mut CliMaxwellGpuBackend,
-                     persistent_guards: &mut [HostMemoryAccessGuard<
-                        '_,
-                        PublishedTranslator,
-                        DynamicGpuProducerLander,
-                    >],
-                     channels: &[(i32, OwnedNvGpuAsView, u64)],
-                     tokens: usize| {
-                        let mut progress = Vec::with_capacity(channels.len());
-                        for (fd, view, time) in channels {
-                            let mut local = SyncpointTable::new();
-                            let outcome = if use_persistent {
-                                inner.resume_channel_with_guards(
-                                    *fd,
-                                    view,
-                                    &mut local,
-                                    *time,
-                                    persistent_guards,
-                                )
-                            } else {
-                                inner.resume_channel(*fd, view, &mut local, *time)
-                            };
-                            progress.push((*fd, local, outcome));
+                let run_resume_batch = |inner: &mut CliMaxwellGpuBackend,
+                                        persistent_guards: &mut [HostMemoryAccessGuard<
+                    '_,
+                    PublishedTranslator,
+                    DynamicGpuProducerLander,
+                >],
+                                        channels: &[(i32, OwnedNvGpuAsView, u64)],
+                                        tokens: usize| {
+                    let mut progress = Vec::with_capacity(channels.len());
+                    for (fd, view, time) in channels {
+                        let mut local = SyncpointTable::new();
+                        let outcome = if use_persistent {
+                            inner.resume_channel_with_guards(
+                                *fd,
+                                view,
+                                &mut local,
+                                *time,
+                                persistent_guards,
+                            )
+                        } else {
+                            inner.resume_channel(*fd, view, &mut local, *time)
+                        };
+                        progress.push((*fd, local, outcome));
+                    }
+                    if let Some(nv_arc) = inner
+                        .nvdrv_state_weak
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        && let Ok(mut st) = nv_arc.lock()
+                    {
+                        for (fd, local, outcome) in progress {
+                            st.commit_async_resumed_channel(fd, &local, outcome);
                         }
-                        if let Some(nv_arc) = inner
-                            .nvdrv_state_weak
-                            .as_ref()
-                            .and_then(std::sync::Weak::upgrade)
-                            && let Ok(mut st) = nv_arc.lock()
-                        {
-                            for (fd, local, outcome) in progress {
-                                st.commit_async_resumed_channel(fd, &local, outcome);
-                            }
-                        }
-                        for _ in 0..tokens {
-                            syncpoint_notify.end_in_flight();
-                        }
-                        syncpoint_notify.bump_and_notify();
-                    };
+                    }
+                    for _ in 0..tokens {
+                        syncpoint_notify.end_in_flight();
+                    }
+                    syncpoint_notify.bump_and_notify();
+                };
 
-                let drain_pending_resumes =
-                    |inner: &mut CliMaxwellGpuBackend,
-                     persistent_guards: &mut [HostMemoryAccessGuard<
-                        '_,
-                        PublishedTranslator,
-                        DynamicGpuProducerLander,
-                    >]| {
-                        loop {
-                            let (channels, tokens) = {
-                                let mut pending = pending_resume_worker
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if pending.in_flight_tokens == 0 {
-                                    break;
-                                }
-                                let tokens = pending.in_flight_tokens;
-                                pending.in_flight_tokens = 0;
-                                let channels: Vec<(i32, OwnedNvGpuAsView, u64)> =
-                                    std::mem::take(&mut pending.channels)
-                                        .into_iter()
-                                        .map(|(fd, (view, time))| (fd, view, time))
-                                        .collect();
-                                (channels, tokens)
-                            };
-                            run_resume_batch(inner, persistent_guards, &channels, tokens);
-                        }
-                    };
+                let drain_pending_resumes = |inner: &mut CliMaxwellGpuBackend,
+                                             persistent_guards: &mut [HostMemoryAccessGuard<
+                    '_,
+                    PublishedTranslator,
+                    DynamicGpuProducerLander,
+                >]| {
+                    loop {
+                        let (channels, tokens) = {
+                            let mut pending = pending_resume_worker
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if pending.in_flight_tokens == 0 {
+                                break;
+                            }
+                            let tokens = pending.in_flight_tokens;
+                            pending.in_flight_tokens = 0;
+                            let channels: Vec<(i32, OwnedNvGpuAsView, u64)> =
+                                std::mem::take(&mut pending.channels)
+                                    .into_iter()
+                                    .map(|(fd, (view, time))| (fd, view, time))
+                                    .collect();
+                            (channels, tokens)
+                        };
+                        run_resume_batch(inner, persistent_guards, &channels, tokens);
+                    }
+                };
 
                 while let Ok(msg) = rx.recv() {
                     match msg {
@@ -6198,7 +6206,8 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                     let single = [(phys_start, len_u64)];
                     (
                         h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single),
-                        h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single),
+                        h.dirty_ssbo_count() > 0
+                            && h.overlaps_dirty_ssbo_exact_phys_ranges(&single),
                     )
                 });
                 if land_surfaces || land_ssbos {
@@ -6424,8 +6433,11 @@ impl AsyncGpuPipelineBackend {
                 let mut current_sink3d_ns = 0_u64;
                 let mut current_compute_ns = 0_u64;
                 let mut current_blit2d_ns = 0_u64;
-                let mut pending_resume_outcomes: Vec<(i32, SyncpointTable, Result<usize, NvResult>)> =
-                    Vec::new();
+                let mut pending_resume_outcomes: Vec<(
+                    i32,
+                    SyncpointTable,
+                    Result<usize, NvResult>,
+                )> = Vec::new();
 
                 let recv_back_msg = || -> Option<BackStageMsg> {
                     const BACK_RECV_SPIN_ITERS: usize = 512;
@@ -6572,9 +6584,8 @@ impl AsyncGpuPipelineBackend {
                                         };
                                         inner.bus_scratch = bus.scratch.into_inner();
                                         if let Some(t0) = t_batch {
-                                            let batch_ns =
-                                                u64::try_from(t0.elapsed().as_nanos())
-                                                    .unwrap_or(u64::MAX);
+                                            let batch_ns = u64::try_from(t0.elapsed().as_nanos())
+                                                .unwrap_or(u64::MAX);
                                             current_back_ns =
                                                 current_back_ns.saturating_add(batch_ns);
                                         }
@@ -6624,8 +6635,7 @@ impl AsyncGpuPipelineBackend {
                                 } else {
                                     let mut temp_guards = Vec::with_capacity(back_hosts.len());
                                     for host in &back_hosts {
-                                        if let Ok(g) =
-                                            host.open_producer_view(GPU_PULLER_WRITER_ID)
+                                        if let Ok(g) = host.open_producer_view(GPU_PULLER_WRITER_ID)
                                         {
                                             temp_guards.push(g);
                                         }
@@ -6961,7 +6971,10 @@ impl AsyncGpuPipelineBackend {
                 let mut next_work_seq = 0_u64;
                 let mut bus_scratch = CliBusScratch::default();
 
-                let run_resume_batch = |front_executors: &mut BTreeMap<i32, Box<MaxwellFrontExecutor>>,
+                let run_resume_batch = |front_executors: &mut BTreeMap<
+                    i32,
+                    Box<MaxwellFrontExecutor>,
+                >,
                                         persistent_guards: &mut [HostMemoryAccessGuard<
                     '_,
                     PublishedTranslator,
@@ -7029,8 +7042,8 @@ impl AsyncGpuPipelineBackend {
                                         ),
                                     }
                                 };
-                                let front_ns = u64::try_from(t_front.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX);
+                                let front_ns =
+                                    u64::try_from(t_front.elapsed().as_nanos()).unwrap_or(u64::MAX);
                                 let _ = back_tx_guard.back_tx.send(BackStageMsg::ResumeChannelEnd(
                                     Box::new(BackResumeChannelEnd {
                                         channel_fd: *fd,
@@ -7054,22 +7067,21 @@ impl AsyncGpuPipelineBackend {
                             if temp_guards.len() == front_hosts.len() {
                                 run_with_guards(&mut temp_guards);
                             } else {
-                                let _ =
-                                    back_tx_guard.back_tx.send(BackStageMsg::ResumeChannelEnd(
-                                        Box::new(BackResumeChannelEnd {
-                                            channel_fd: *fd,
-                                            front_completed: Err((
-                                                GpuExecError::InvalidSurface(
-                                                    "open_front_producer_view_failed",
-                                                ),
-                                                "front_guards",
-                                            )),
-                                            front_stats: SubmitStats::default(),
-                                            front_diag: QueuedFrontDiag::default(),
-                                            front_land_requests: 0,
-                                            front_ns: 0,
-                                        }),
-                                    ));
+                                let _ = back_tx_guard.back_tx.send(BackStageMsg::ResumeChannelEnd(
+                                    Box::new(BackResumeChannelEnd {
+                                        channel_fd: *fd,
+                                        front_completed: Err((
+                                            GpuExecError::InvalidSurface(
+                                                "open_front_producer_view_failed",
+                                            ),
+                                            "front_guards",
+                                        )),
+                                        front_stats: SubmitStats::default(),
+                                        front_diag: QueuedFrontDiag::default(),
+                                        front_land_requests: 0,
+                                        front_ns: 0,
+                                    }),
+                                ));
                             }
                         }
                     }
@@ -7172,8 +7184,8 @@ impl AsyncGpuPipelineBackend {
                                         {
                                             let _ = front_executors
                                                 .insert(job.channel_fd, Box::new(exec));
-                                            let _ = channel_qmd_sched
-                                                .insert(job.channel_fd, qmd_sched);
+                                            let _ =
+                                                channel_qmd_sched.insert(job.channel_fd, qmd_sched);
                                             Ok(())
                                         } else {
                                             Err(NvResult::InvalidState)
@@ -7208,8 +7220,7 @@ impl AsyncGpuPipelineBackend {
                                     true
                                 } else {
                                     for host in &front_hosts {
-                                        if let Ok(g) =
-                                            host.open_producer_view(GPU_FRONT_WRITER_ID)
+                                        if let Ok(g) = host.open_producer_view(GPU_FRONT_WRITER_ID)
                                         {
                                             temp_guards.push(g);
                                         }
@@ -7279,10 +7290,7 @@ impl AsyncGpuPipelineBackend {
                                                 diag,
                                             ),
                                             (Ok(stats), Err(err)) => (
-                                                Some(FrontSubmitFailure::Exec(
-                                                    err,
-                                                    "front_flush",
-                                                )),
+                                                Some(FrontSubmitFailure::Exec(err, "front_flush")),
                                                 stats,
                                                 QueuedFrontDiag::default(),
                                             ),
@@ -7296,11 +7304,9 @@ impl AsyncGpuPipelineBackend {
                                             ),
                                         }
                                     };
-                                    let parked =
-                                        front_error.is_none() && front_exec.is_parked();
-                                    let front_ns =
-                                        u64::try_from(t_front.elapsed().as_nanos())
-                                            .unwrap_or(u64::MAX);
+                                    let parked = front_error.is_none() && front_exec.is_parked();
+                                    let front_ns = u64::try_from(t_front.elapsed().as_nanos())
+                                        .unwrap_or(u64::MAX);
                                     BackSubmitEnd {
                                         channel_fd: job.channel_fd,
                                         channel_syncpoint: job.channel_syncpoint,
@@ -7376,19 +7382,15 @@ impl AsyncGpuPipelineBackend {
                             );
                         }
                         PullerMsg::BindTsg {
-                            channel_fd,
-                            tsg_id,
-                            ..
+                            channel_fd, tsg_id, ..
                         } => match tsg_id {
                             Some(id) => {
                                 let _ = channel_tsgs.insert(channel_fd, id);
                                 if let Some(existing_front) = front_executors.get(&channel_fd) {
-                                    let sched = channel_qmd_sched
-                                        .get(&channel_fd)
-                                        .map_or_else(
-                                            || Arc::new(Mutex::new(NativeQmdScheduler::default())),
-                                            Arc::clone,
-                                        );
+                                    let sched = channel_qmd_sched.get(&channel_fd).map_or_else(
+                                        || Arc::new(Mutex::new(NativeQmdScheduler::default())),
+                                        Arc::clone,
+                                    );
                                     let _ = tsg_shared.entry(id).or_insert_with(|| {
                                         (existing_front.shared_turing_context(), sched)
                                     });
@@ -7751,6 +7753,7 @@ struct BootedProcess {
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     vi_state: Arc<Mutex<viberden_hos::services::ViState>>,
     service_set: ServiceSet,
+    cheats: Option<viberden_hos::CheatEngine>,
 }
 
 impl BootedGuest {
@@ -7767,6 +7770,7 @@ impl BootedGuest {
             nvdrv_state: self.nvdrv_state,
             vi_state: self.vi_state,
             service_set: self.service_set,
+            cheats: None,
         }
     }
 }
@@ -8267,6 +8271,7 @@ struct BootHostResources<'a> {
     locale: Option<&'a viberden_session::SystemLocaleConfig>,
     controller: viberden_session::ControllerStyle,
     audio_sink: Option<&'a Arc<dyn viberden_hos::services::AudioPcmSink>>,
+    cheats: Option<&'a Arc<viberden_hos::CheatProgram>>,
 }
 
 const fn controller_style_to_hid_npad_style(
@@ -8302,7 +8307,7 @@ fn apply_controller_style_to_hid_state(
     let _ = hid_state.set_player_slot(0, connected, controller_style_to_hid_npad_style(style));
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RunSessionMeta {
     dram_bytes: u64,
     update_title_id: Option<u64>,
@@ -8319,7 +8324,7 @@ impl Default for RunSessionMeta {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct JsonReportExtra<'a> {
     pl_shared_font: &'a str,
     update_title_id: Option<u64>,
@@ -9017,6 +9022,7 @@ fn boot_exefs_guest_with_resources<P: MappingPublisher>(
         service_set,
     } = init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, romfs_storage, resources)?;
 
+    let cheats = session_cheats(&resources, &plan, &kernel, &service_set);
     let (initial_context, initial_context_a32) = build_boot_initial_contexts(
         guest_arch,
         plan.entry_va,
@@ -9037,7 +9043,26 @@ fn boot_exefs_guest_with_resources<P: MappingPublisher>(
         nvdrv_state,
         vi_state,
         service_set,
+        cheats,
     })
+}
+
+/// Binds the cheats of the launch, if any, to the `main` NSO of the process being booted.
+fn session_cheats(
+    resources: &BootHostResources<'_>,
+    plan: &viberden_hos::loader::ExefsLoadPlan,
+    kernel: &KernelState,
+    service_set: &ServiceSet,
+) -> Option<viberden_hos::CheatEngine> {
+    let program = resources.cheats.filter(|program| !program.is_empty())?;
+    let main = plan.modules.iter().find(|m| m.name == "main")?;
+    Some(viberden_hos::CheatEngine::new(
+        Arc::clone(program),
+        main.base_va,
+        kernel.page_table(),
+        service_set.hid_state(),
+        kernel.platform().cntfrq_hz,
+    ))
 }
 
 fn select_exefs_stack_and_tls(
@@ -9853,6 +9878,9 @@ impl HidShmPublisher {
     ) -> Result<bool, E> {
         let config_dirty = hid_state.is_some_and(|s| s.generation() != self.applied_generation());
         let effective_npad = target_npad.or(self.current_live_npad);
+        if let (Some(state), Some(sample)) = (hid_state, effective_npad) {
+            state.record_npad_pressed(sample.effective_buttons());
+        }
         let npad_changed =
             target_npad.is_some_and(|sample| self.last_published_npad != Some(sample));
         let pending_kb = target_kb.filter(|&kb| self.last_keyboard != Some(kb));
@@ -11090,6 +11118,7 @@ impl LiveInputHub {
             && tcp_split.is_none()
             && !has_present_hwnd
             && !live_audio_active
+            && !log_args.speed_limit_explicit
         {
             return Ok(None);
         }
@@ -11129,15 +11158,17 @@ impl LiveInputHub {
         } else {
             crate::gamepad::XInputPoller::open()
         };
-        let speed_limit_percent =
-            if (has_present_hwnd || log_args.frame_tcp.is_some() || live_audio_active)
-                && log_args.display.speed_limiter.enabled
-                && log_args.display.speed_limiter.limit_percent > 0
-            {
-                Some(log_args.display.speed_limiter.limit_percent)
-            } else {
-                None
-            };
+        let speed_limit_percent = if (has_present_hwnd
+            || log_args.frame_tcp.is_some()
+            || live_audio_active
+            || log_args.speed_limit_explicit)
+            && log_args.display.speed_limiter.enabled
+            && log_args.display.speed_limiter.limit_percent > 0
+        {
+            Some(log_args.display.speed_limiter.limit_percent)
+        } else {
+            None
+        };
         Ok(Some(Self {
             gamepad,
             layout: log_args.gamepad_layout,
@@ -12094,6 +12125,9 @@ where
             GuestClockPacer::from_live_input(opts.live_input.as_ref(), platform_facts.cntfrq_hz);
         let hid_shmem_paddr = booted.hid_shmem_paddr;
         let hid_state = booted.service_set.hid_state();
+        if let Some(cheats) = booted.cheats {
+            machine.set_cheats(cheats);
+        }
         let report = run_single_cpu_with_hid_sync(
             &mut machine,
             max_steps.into(),
@@ -12325,6 +12359,9 @@ where
             GuestClockPacer::from_live_input(opts.live_input.as_ref(), platform_facts.cntfrq_hz);
         let hid_shmem_paddr = booted.hid_shmem_paddr;
         let hid_state = booted.service_set.hid_state();
+        if let Some(cheats) = booted.cheats {
+            machine.set_cheats(cheats);
+        }
         let report = run_single_cpu_with_hid_sync(
             &mut machine,
             max_steps.into(),
@@ -12586,6 +12623,9 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
     let hid_shmem_paddr = booted.hid_shmem_paddr;
     let hid_state = booted.service_set.hid_state();
+    if let Some(cheats) = booted.cheats {
+        machine.set_cheats(cheats);
+    }
     let mut standalone_hid = opts.live_input.is_none().then(HidShmPublisher::new);
     let mut hid_sync_error: Option<String> = None;
     let mut write_log_error: Option<String> = None;
@@ -13880,6 +13920,11 @@ where
         &mut publisher,
         resources,
     )?;
+    if booted.cheats.is_some() {
+        return Err(String::from(
+            "cheats are not supported under CPU verify; disable the mod that ships them",
+        ));
+    }
     let platform_facts = booted.kernel.platform();
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;
     let perf_timing_enabled = opts.session_log.as_ref().is_some_and(|l| {
@@ -15033,11 +15078,13 @@ fn format_run_report_json(
     if let Some(mod_rep) = extra.mod_report {
         let _ = write!(
             out,
-            ",\"mods\":{{\"mods_loaded\":{},\"romfs_files_overlaid\":{},\"exefs_files_replaced\":{},\"binary_patches_applied\":{}}}",
+            ",\"mods\":{{\"mods_loaded\":{},\"romfs_files_overlaid\":{},\"exefs_files_replaced\":{},\"binary_patches_applied\":{},\"cheats_loaded\":{},\"cheat_files_unmatched\":{}}}",
             mod_rep.mods_loaded,
             mod_rep.romfs_files_overlaid,
             mod_rep.exefs_files_replaced,
-            mod_rep.binary_patches_applied
+            mod_rep.binary_patches_applied,
+            mod_rep.cheats.entries(),
+            mod_rep.cheat_files_unmatched
         );
     }
     out.push_str("}\n");
@@ -15237,7 +15284,8 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
     }
     if args.log.present_hwnd.is_none()
         && args.log.frame_tcp.is_none()
-        && (args.log.speed_limit_explicit || display.speed_limiter.limit_percent != 100)
+        && !args.log.speed_limit_explicit
+        && display.speed_limiter.limit_percent != 100
     {
         return Err(String::from(
             "`--speed-limit` is not yet wired to `frame_pacer` in headless CLI execution",
@@ -17415,7 +17463,7 @@ fn run_target_host_paths(target: &RunTarget) -> (String, Option<String>) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SessionLogContext<'a> {
     vk_validation: bool,
     guest_arch: GuestArch,
@@ -17632,6 +17680,7 @@ struct GuestBackendExecParams<'a> {
     sd_display: &'a str,
     dram_bytes: u64,
     audio_sink: Option<&'a Arc<dyn viberden_hos::services::AudioPcmSink>>,
+    cheats: Option<&'a Arc<viberden_hos::CheatProgram>>,
     runtime: SingleCpuRuntimeOptions<'a>,
 }
 
@@ -17660,6 +17709,7 @@ fn execute_run_guest_backend_a32(
         sd_display,
         dram_bytes,
         audio_sink,
+        cheats,
         runtime,
     } = params;
     let effective_save_dir = resolve_save_dir(args.log.save_dir.as_deref(), args.sd_dir.as_deref());
@@ -17669,6 +17719,7 @@ fn execute_run_guest_backend_a32(
         locale: Some(&args.log.locale),
         controller: args.log.controller,
         audio_sink,
+        cheats,
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -17838,6 +17889,7 @@ fn execute_run_guest_backend(
         sd_display,
         dram_bytes,
         audio_sink,
+        cheats,
         runtime,
     } = params;
     let effective_save_dir = resolve_save_dir(args.log.save_dir.as_deref(), args.sd_dir.as_deref());
@@ -17847,6 +17899,7 @@ fn execute_run_guest_backend(
         locale: Some(&args.log.locale),
         controller: args.log.controller,
         audio_sink,
+        cheats,
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -18237,7 +18290,7 @@ fn run_guest_image_with_meta(
         SessionLogContext {
             vk_validation,
             guest_arch,
-            meta,
+            meta: meta.clone(),
             host_gpu,
             audio_backend: audio_backend_label,
         },
@@ -18317,6 +18370,7 @@ fn run_guest_image_with_meta(
             sd_display,
             dram_bytes: meta.dram_bytes,
             audio_sink: audio_sink.as_ref(),
+            cheats: meta.mod_report.as_ref().map(|r| &r.cheats),
             runtime: SingleCpuRuntimeOptions {
                 vk_validation,
                 gpu_adapter: args.log.gpu.clone(),
@@ -18520,7 +18574,7 @@ fn format_final_run_output(
             JsonReportExtra {
                 pl_shared_font: pl_font_source,
                 update_title_id: meta.update_title_id,
-                mod_report: meta.mod_report,
+                mod_report: meta.mod_report.clone(),
             },
         )
     } else {
@@ -18601,6 +18655,9 @@ fn format_final_run_output(
         }
         if let Some(mod_rep) = meta.mod_report {
             let _ = writeln!(text, "mods: {mod_rep}");
+            if !mod_rep.cheats.is_empty() {
+                let _ = writeln!(text, "cheats: {}", mod_rep.cheats);
+            }
         }
     }
     if !args.json {
@@ -21003,12 +21060,13 @@ mod tests {
                     exefs_files_replaced: 3,
                     binary_patches_applied: 4,
                     mods_disabled: 0,
+                    ..Default::default()
                 }),
             },
         );
         assert!(json_diag.contains("\"pl_shared_font\":\"host\""));
         assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
-        assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4}"));
+        assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4,\"cheats_loaded\":0,\"cheat_files_unmatched\":0}"));
         assert!(json_diag.contains(
             "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"oob_vertex_index_draws\":0,\"volatile_promotions\":0,\"epoch_fast_hits\":0,\"epoch_fallback_hits\":0,\"texture_verify_mismatches\":0,\"resident_rt_hits\":0,\"resident_rt_misses\":0,\"resident_rt_landings\":0,\"resident_rt_as_tex_hits\":0,\"resident_rt_feedback_copies\":0,\"resident_2d_blits\":0,\"rt_verify_mismatches\":0,\"rt_verify_skipped\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
@@ -32412,12 +32470,9 @@ mod tests {
         );
         base_run.log.display.aspect_ratio = viberden_session::AspectRatioMode::Default16x9;
 
+        // An explicit `--speed-limit` paces the guest clock without a window (unlocked benchmarks).
         base_run.log.speed_limit_explicit = true;
-        assert!(
-            run_nro(base_run, Ok(None))
-                .unwrap_err()
-                .contains("frame_pacer")
-        );
+        assert!(super::validate_headless_run_options(base_run).is_ok());
         base_run.log.speed_limit_explicit = false;
         base_run.log.display.speed_limiter.limit_percent = 120;
         assert!(
@@ -35435,9 +35490,7 @@ mod tests {
             NvDrvState, NvResult, OwnedNvGpuAsView, SyncpointTable,
         };
         use viberden_hw_spec::maxwell::puller_method;
-        use viberden_types::{
-            ByteLen, GpuVAddr, GuestPAddr, GuestVAddr, MappingEpoch, WriterId,
-        };
+        use viberden_types::{ByteLen, GpuVAddr, GuestPAddr, GuestVAddr, MappingEpoch, WriterId};
 
         let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
         let guest_pb_va = GuestVAddr::new(0x0040_0000);
@@ -35519,8 +35572,18 @@ mod tests {
         let sp_va = shim_va + u64::from(sp) * 4;
         let mut words = Vec::new();
         push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_PAYLOAD, 0);
-        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
-        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SYNCPOINT_ACTION,
+            1 | (sp << 8),
+        );
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SYNCPOINT_ACTION,
+            1 | (sp << 8),
+        );
         push_maxwell_one(
             &mut words,
             0,
@@ -35541,16 +35604,16 @@ mod tests {
             pb_bytes.extend_from_slice(&w.to_le_bytes());
         }
         pub_host
-            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .write_physical(
+                GuestPAddr::new(0x0010_0000),
+                &pb_bytes,
+                WriterId::CpuCore(0),
+            )
             .unwrap();
         let entry = make_gpfifo_word(gpu_pb_va, words.len());
 
-        super::attach_maxwell_gpu_backend(
-            &nvdrv,
-            vec![Arc::clone(&host)],
-            &PolicySet::default(),
-        )
-        .unwrap();
+        super::attach_maxwell_gpu_backend(&nvdrv, vec![Arc::clone(&host)], &PolicySet::default())
+            .unwrap();
         let backend_arc = nvdrv.lock().unwrap().take_gpu_backend().unwrap();
         let mut submit_local = SyncpointTable::new();
         {
@@ -35595,10 +35658,8 @@ mod tests {
                 released_physical: Vec::new(),
             })
             .unwrap();
-        let as_view = OwnedNvGpuAsView::from_mappings(
-            vec![(gpu_pb_va, guest_pb_va.get(), 0x2000)],
-            None,
-        );
+        let as_view =
+            OwnedNvGpuAsView::from_mappings(vec![(gpu_pb_va, guest_pb_va.get(), 0x2000)], None);
 
         // Build pushbuffer that acquires `gpu_sem_va == 1` (initially 0 -> parks channel 1).
         let mut words = Vec::new();
@@ -35621,7 +35682,11 @@ mod tests {
             pb_bytes.extend_from_slice(&w.to_le_bytes());
         }
         pub_host
-            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .write_physical(
+                GuestPAddr::new(0x0010_0000),
+                &pb_bytes,
+                WriterId::CpuCore(0),
+            )
             .unwrap();
         pub_host
             .write_physical(
@@ -35744,10 +35809,13 @@ mod tests {
         let drain_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
-        nvdrv.lock().unwrap().attach_gpu_backend(Box::new(AsyncStubBackend {
-            drain_calls: Arc::clone(&drain_calls),
-            release_rx,
-        }));
+        nvdrv
+            .lock()
+            .unwrap()
+            .attach_gpu_backend(Box::new(AsyncStubBackend {
+                drain_calls: Arc::clone(&drain_calls),
+                release_rx,
+            }));
         let notify = nvdrv.lock().unwrap().syncpoint_notify();
         let drain_cb = super::build_gpu_stage_drain_callback(&nvdrv);
 
@@ -35820,7 +35888,11 @@ mod tests {
                 .mode_name(viberden_policy::PolicyId::GpuThreading),
             "exact"
         );
-        assert!(!resolved.policies.experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK));
+        assert!(
+            !resolved
+                .policies
+                .experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK)
+        );
         let log = resolved.policies.format_effective_log();
         assert!(
             log.contains("record_trace requires synchronous exact GPU execution"),
@@ -36089,18 +36161,32 @@ mod tests {
         };
 
         let mut words = Vec::new();
-        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp1 << 8));
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SYNCPOINT_ACTION,
+            1 | (sp1 << 8),
+        );
         let mut pb_bytes = Vec::new();
         for &w in &words {
             pb_bytes.extend_from_slice(&w.to_le_bytes());
         }
         pub_host
-            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .write_physical(
+                GuestPAddr::new(0x0010_0000),
+                &pb_bytes,
+                WriterId::CpuCore(0),
+            )
             .unwrap();
         let entry1 = make_gpfifo_word(gpu_va, words.len());
 
         let mut words2 = Vec::new();
-        push_maxwell_one(&mut words2, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp2 << 8));
+        push_maxwell_one(
+            &mut words2,
+            0,
+            puller_method::SYNCPOINT_ACTION,
+            1 | (sp2 << 8),
+        );
         let mut second_pb_bytes = Vec::new();
         for &w in &words2 {
             second_pb_bytes.extend_from_slice(&w.to_le_bytes());
@@ -36239,13 +36325,22 @@ mod tests {
         );
         push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_SEQUENCE, 1);
         push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_TRIGGER, 1);
-        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SYNCPOINT_ACTION,
+            1 | (sp << 8),
+        );
         let mut pb_bytes = Vec::new();
         for &w in &words {
             pb_bytes.extend_from_slice(&w.to_le_bytes());
         }
         pub_host
-            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .write_physical(
+                GuestPAddr::new(0x0010_0000),
+                &pb_bytes,
+                WriterId::CpuCore(0),
+            )
             .unwrap();
         pub_host
             .write_physical(
@@ -36377,8 +36472,18 @@ mod tests {
         let sp_va = shim_va + u64::from(sp) * 4;
         let mut words = Vec::new();
         push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_PAYLOAD, 0);
-        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
-        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SYNCPOINT_ACTION,
+            1 | (sp << 8),
+        );
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SYNCPOINT_ACTION,
+            1 | (sp << 8),
+        );
         push_maxwell_one(
             &mut words,
             0,
@@ -36394,13 +36499,22 @@ mod tests {
         push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_SEQUENCE, 7);
         push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_TRIGGER, 1); // AcquireEqual
         // Post-acquire increment proves acquire succeeded without parking!
-        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SYNCPOINT_ACTION,
+            1 | (sp << 8),
+        );
         let mut pb_bytes = Vec::new();
         for &w in &words {
             pb_bytes.extend_from_slice(&w.to_le_bytes());
         }
         pub_host
-            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .write_physical(
+                GuestPAddr::new(0x0010_0000),
+                &pb_bytes,
+                WriterId::CpuCore(0),
+            )
             .unwrap();
         let entry = make_gpfifo_word(gpu_pb_va, words.len());
 
@@ -36453,6 +36567,7 @@ mod tests {
     /// followed by a `GPUFront` read on the same range -> Front waits, sees dirty overlap in
     /// `DirtySurfaceIndex`, routes `GpuVisibleForRange` to Back (never landing itself), and reads
     /// the freshly rendered pixels.
+    #[expect(clippy::too_many_lines, reason = "one scenario, step by step")]
     #[test]
     fn p16_contract_15_resident_clear_dirty_surface_landed_via_back_on_front_read() {
         use std::sync::{Arc, Mutex};
@@ -36524,8 +36639,18 @@ mod tests {
         );
         push_maxwell_one(&mut pb, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
         // Immediately acquire on pixel (0,0) of `gpu_rt_va` expecting the newly cleared red pixel!
-        push_maxwell_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_HIGH, hi(gpu_rt_va));
-        push_maxwell_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_LOW, lo(gpu_rt_va));
+        push_maxwell_one(
+            &mut pb,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_HIGH,
+            hi(gpu_rt_va),
+        );
+        push_maxwell_one(
+            &mut pb,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_LOW,
+            lo(gpu_rt_va),
+        );
         push_maxwell_one(&mut pb, 0, puller_method::SEMAPHORE_SEQUENCE, expected_rgba);
         push_maxwell_one(&mut pb, 0, puller_method::SEMAPHORE_TRIGGER, 1); // AcquireEqual
         push_maxwell_one(&mut pb, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
@@ -36535,7 +36660,11 @@ mod tests {
             pb_bytes.extend_from_slice(&word.to_le_bytes());
         }
         pub_host
-            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .write_physical(
+                GuestPAddr::new(0x0010_0000),
+                &pb_bytes,
+                WriterId::CpuCore(0),
+            )
             .unwrap();
         // Pre-fill RT backing with zeros so reading unlanded DRAM would fail the acquire and park.
         pub_host

@@ -25,6 +25,9 @@ use viberden_shader::{
 };
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
+use super::shader_code::{
+    MAX_SHADER_CODE_BYTES, fetch_maxwell_shader_bytecode, forward_branch_target,
+};
 use super::state::{
     map_draw_blend_state, map_draw_depth_state, map_draw_rasterizer_state, map_draw_scissor,
     map_draw_stencil_state, map_maxwell_blend_factor, map_maxwell_blend_op, map_maxwell_compare_op,
@@ -36,20 +39,19 @@ use super::state::{
 };
 use super::{
     ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, DecodedTexture2d, DrawScratchBuffers,
-    MAX_CACHEABLE_TEXTURE_BYTES, MAX_SHADER_CODE_BYTES, OwnedSharedSsboGroup, PhysRangeCache,
-    ResidentTexLookupCtx, SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc,
-    TEXTURE_VOLATILE_COOLDOWN_HITS, TEXTURE_VOLATILE_PROMOTION_THRESHOLD, VkMaxwell3dSink,
-    VkMaxwell3dSinkConfig, WorkerDrawKind, WorkerHandle, WorkerMsg, adjust_tile_size,
-    apply_zeta_clear_rect_ds, build_sampler_from_tsc, ceil_div_u32,
-    check_cross_class_storage_image_aliases,
+    MAX_CACHEABLE_TEXTURE_BYTES, OwnedSharedSsboGroup, PhysRangeCache, ResidentTexLookupCtx,
+    SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc, TEXTURE_VOLATILE_COOLDOWN_HITS,
+    TEXTURE_VOLATILE_PROMOTION_THRESHOLD, VkMaxwell3dSink, VkMaxwell3dSinkConfig, WorkerDrawKind,
+    WorkerHandle, WorkerMsg, adjust_tile_size, apply_zeta_clear_rect_ds, build_sampler_from_tsc,
+    ceil_div_u32, check_cross_class_storage_image_aliases,
     check_cross_class_storage_image_aliases_with_extra_tex, check_surface_limit,
     compute_block_linear_mip_layout, compute_tic_cache_footprint, compute_unnormalized_tex_masks,
     decode_astc_2d_mip_chain, decode_supported_zeta_format, fetch_all_draw_storage_images,
     fetch_all_draw_storage_images_with_gob_swap, fetch_initial_zeta_for_draw,
-    fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d, fetch_maxwell_textures_2d_inner,
+    fetch_maxwell_textures_2d, fetch_maxwell_textures_2d_inner,
     fetch_maxwell_textures_2d_with_cache, fetch_stage_cbufs, fetch_stage_cbufs_with_counter,
     fetch_stage_graphics_storage_images, fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables,
-    forward_branch_target, is_cacheable_texture_footprint, is_full_target_rect, map_tsc_compare_op,
+    is_cacheable_texture_footprint, is_full_target_rect, map_tsc_compare_op,
     map_tsc_max_anisotropy, map_worker_shared_ssbos, map_worker_storage_images,
     merge_depth_fallback_logs, merge_masked_color_rect, pack_zeta_depth_stencil,
     read_from_snapshot, read_rt_pixels_from_bus, read_rt_pixels_with_swizzled,

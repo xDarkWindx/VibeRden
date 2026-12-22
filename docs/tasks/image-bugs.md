@@ -11,7 +11,7 @@ RenderDoc: launch the GUI with `ENABLE_VULKAN_RENDERDOC_CAPTURE=1`, `--run <entr
   AssetBundles were silently truncated at 16 MiB (`Failed to decompress data for the AssetBundle 'Memory'`), causing
   missing textures/shaders (`Hidden/InternalErrorShader` magenta panels) and `NullReferenceException`s in `MainMenu`.
 - Fix: `collect_out_buffers_b` now caps only to the guest descriptor's declared `desc.size`; `resolve_draw_depth_bias`
-  (`crates/viberden-gpu-vk/src/maxwell_3d_sink.rs`) also treats zero-factor polygon offset (`constant == 0 && slope == 0`,
+  (`crates/viberden-gpu-vk/src/maxwell_3d_sink/state.rs`) also treats zero-factor polygon offset (`constant == 0 && slope == 0`,
   incl. `-0.0`) as `DepthBiasMode::Disabled` so AMD emulated-D24 GPUs don't reject no-op Unity draws.
 - Verified visually on AMD RX 9070 XT: clean `BROFORCE` title screen, `START`/`OPTIONS` menu, `gpu_device_errors=0`.
 
@@ -20,5 +20,5 @@ Sprites scattered or tiled.
 
 ## Into the Breach — not started
 Black screen, ~285k `maxwell3d_draw_missing_rt`: sparse MRT (a None slot, e.g. RT_CONTROL=0x82) is
-rejected in `maxwell_3d_sink.rs` (~8345). Hardware writes nothing to unbound slots: use null colour
+rejected in `maxwell_3d_sink/`. Hardware writes nothing to unbound slots: use null colour
 attachments (`VK_NULL_HANDLE` view in dynamic rendering, `UNDEFINED` format in the pipeline).

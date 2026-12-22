@@ -90,13 +90,13 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
   funções puras de CPU):
   ```powershell
   # Passo 1 — só testes unitários de CPU (segundos com --jobs 8):
-  cargo mutants --package viberden-gpu-vk -f crates/viberden-gpu-vk/src/maxwell_3d.rs `
+  cargo mutants --package viberden-gpu-vk -f crates/viberden-gpu-vk/src/maxwell_3d/<modulo>.rs `
     --re "<regex>" --output E:\Temp\mutants-lote-vk --iterate --jobs 8 --baseline=skip `
     -- --lib --skip rtx_
 
   # Passo 2 — se restarem sobreviventes, preserve outcomes.json e rode rtx_* apenas neles:
   Copy-Item E:\Temp\mutants-lote-vk\mutants.out\outcomes.json E:\Temp\mutants-lote-vk\outcomes-pass1.json
-  cargo mutants --package viberden-gpu-vk -f crates/viberden-gpu-vk/src/maxwell_3d.rs `
+  cargo mutants --package viberden-gpu-vk -f crates/viberden-gpu-vk/src/maxwell_3d/<modulo>.rs `
     --re "<regex>" --output E:\Temp\mutants-lote-vk --iterate --jobs 4 --baseline=skip `
     -- --lib rtx_
   ```

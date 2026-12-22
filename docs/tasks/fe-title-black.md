@@ -18,10 +18,10 @@ Branch: `exp/fe-title-black`. Oracle: Vibeden (same scene shows the temple; reac
   against Vibeden once the title is reachable.
 - Speed: after frame ~280 every compute dispatch reads back and diffs ~10-16 MiB of RW SSBO
   (binding 1315, ring buffer base advancing ~0x1200/dispatch, end fixed) to change ~50 bytes.
-  NX2 native pointer has no size, so `probe_contiguous_mapped_len` (`maxwell_3d_sink.rs`) grows it
+  NX2 native pointer has no size, so `probe_contiguous_mapped_len` (`maxwell_3d_sink/ssbos.rs`) grows it
   to `MAX_SSBO_BIND_RANGE`. Vibeden bounds it by the shader write extent
   (`ResolveStorageWriteExtent`, block x grid). Contract change: needs design before code.
-- gpu-vk lib tests do not compile on this branch (`bindless_heap.rs:691`, `maxwell_3d_sink.rs`,
+- gpu-vk lib tests do not compile on this branch (`bindless_heap.rs:691`, `maxwell_3d_sink/`,
   `kepler_compute_sink.rs:7283`), so `compute_translate_config_sizes_shared_memory_from_qmd`
   has not run.
 - If still black: QMD v3 local memory "high" size is decoded as 0 (stack at `c[0][0x28]`).

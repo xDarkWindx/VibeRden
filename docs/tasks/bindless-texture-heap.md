@@ -54,7 +54,7 @@ one cbuf word: `c[9][(R33 << 3) + 0x340]` (dynamic cbuf offset, @0xc7d0/0xc7e0) 
 
 - Done: steps 1 (shader, commits `5b7e941`, `f2f22d9`). FE `fs_846d8b433d35323d` translates and passes
   spirv-val with the heap on. gpu-vk still sets `supports_bindless_texture_heap: false`
-  (`maxwell_3d.rs` `to_shader_device_caps`).
+  (`maxwell_3d/limits.rs` `to_shader_device_caps`).
 - gpu-vk findings for steps 2-4:
   - Draws are batched in one command buffer (`acquire_batched_command_buffer`, `flush_pending_batch`
     submits and waits). Rule: if a heap slot changes and the pending batch bound the heap, flush first.

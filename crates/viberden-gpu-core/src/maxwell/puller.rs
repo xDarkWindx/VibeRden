@@ -1106,7 +1106,10 @@ impl Puller {
                 return Err(StreamWordsError::Front(err));
             }
             idx = idx.saturating_add(1);
-            if let Some(op) = single_op.pop() {
+            // One word can emit several ops (`LAUNCH_DMA` with a semaphore release emits the
+            // transfer and then the report): run them all, in emission order.
+            let mut ops = single_op.drain(..);
+            while let Some(op) = ops.next() {
                 emitted_this_push = emitted_this_push.saturating_add(1);
                 if emitted_this_push > self.limits.max_ops_per_push {
                     self.faulted = true;
@@ -1123,6 +1126,7 @@ impl Puller {
                 })
                 .map_err(StreamWordsError::Callback)?;
                 if let StreamControl::ParkSemaphore(unmet) = ctrl {
+                    parked_tail.extend(ops);
                     if let Some(rest) = words.get(idx..)
                         && !rest.is_empty()
                     {

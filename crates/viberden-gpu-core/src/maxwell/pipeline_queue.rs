@@ -13,12 +13,12 @@ use viberden_types::GpuVAddr;
 
 use super::exec::evaluate_acquire_word;
 use super::{
-    BackDrawDelta, BackOp, BackOpSink, GpuExecError, InlineCbufBatch, Maxwell3dDrawState,
-    SemaphoreAcquireOp,
+    BackDrawDelta, BackOp, BackOpSink, Fermi2dEngine, GpuExecError, InlineCbufBatch,
+    Maxwell3dDrawState, MaxwellComputeEngine, SemaphoreAcquireOp,
 };
 
 /// Default maximum [`BackOp`]s buffered on `GPUFront` before publishing a batch to `GPUBack`.
-pub const DEFAULT_FRONT_BATCH_LIMIT: usize = 64;
+pub const DEFAULT_FRONT_BATCH_LIMIT: usize = 128;
 
 /// Recycled allocation returned non-blockingly from `GPUBack` back to `GPUFront`.
 #[derive(Debug)]
@@ -46,6 +46,16 @@ pub struct QueuedFrontDiag {
     pub macro_read_waits: u64,
     /// Number of Puller semaphore acquires that waited for `GPUBack`.
     pub acquire_waits: u64,
+    /// Subset of `acquire_waits` blocked by a prior submit's unconsumed writes.
+    pub acquire_wait_prior_submit: u64,
+    /// Subset of `acquire_waits` blocked after a 3D draw in the current submit.
+    pub acquire_wait_after_draw: u64,
+    /// Subset of `acquire_waits` blocked after a compute launch/write in the current submit.
+    pub acquire_wait_after_compute: u64,
+    /// Subset of `acquire_waits` blocked after another memory-writing op (clear/2D/DMA/I2M/cbuf).
+    pub acquire_wait_after_other: u64,
+    /// Subset of `acquire_waits` using `SemaphoreAcquireOp::Equal` (vs `Gequal`).
+    pub acquire_wait_equal_op: u64,
     /// Cumulative nanoseconds spent waiting for `GPUBack` progress or batch sends (when timed).
     pub wait_ns: u64,
 }
@@ -58,6 +68,21 @@ impl QueuedFrontDiag {
         self.sync_pb_waits = self.sync_pb_waits.saturating_add(other.sync_pb_waits);
         self.macro_read_waits = self.macro_read_waits.saturating_add(other.macro_read_waits);
         self.acquire_waits = self.acquire_waits.saturating_add(other.acquire_waits);
+        self.acquire_wait_prior_submit = self
+            .acquire_wait_prior_submit
+            .saturating_add(other.acquire_wait_prior_submit);
+        self.acquire_wait_after_draw = self
+            .acquire_wait_after_draw
+            .saturating_add(other.acquire_wait_after_draw);
+        self.acquire_wait_after_compute = self
+            .acquire_wait_after_compute
+            .saturating_add(other.acquire_wait_after_compute);
+        self.acquire_wait_after_other = self
+            .acquire_wait_after_other
+            .saturating_add(other.acquire_wait_after_other);
+        self.acquire_wait_equal_op = self
+            .acquire_wait_equal_op
+            .saturating_add(other.acquire_wait_equal_op);
         self.wait_ns = self.wait_ns.saturating_add(other.wait_ns);
     }
 }
@@ -235,7 +260,7 @@ pub struct FrontRecyclePools {
 }
 
 impl FrontRecyclePools {
-    const MAX_OP_BATCHES: usize = 64;
+    const MAX_OP_BATCHES: usize = 128;
     const MAX_DRAW_STATES: usize = 256;
     const MAX_DRAW_DELTAS: usize = 256;
     const MAX_CBUF_BATCHES: usize = 256;
@@ -301,6 +326,14 @@ impl FrontRecyclePools {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnknownWriteOrigin {
+    PriorSubmit,
+    Draw3d,
+    Compute,
+    Other,
+}
+
 /// Queued [`BackOpSink`] connecting `MaxwellFrontExecutor` to an asynchronous `GPUBack` thread.
 ///
 /// Buffers [`BackOp`]s in a recycled `Vec<BackOp>` up to `batch_limit` and guarantees partial-batch
@@ -311,7 +344,9 @@ pub struct QueuedBackOpSink<'a, B: FrontReadBridge> {
     pools: &'a mut FrontRecyclePools,
     seq: &'a mut u64,
     last_flushed_seq: u64,
+    last_primer_seq: u64,
     last_unknown_mem_write_seq: u64,
+    last_unknown_write_origin: UnknownWriteOrigin,
     last_inline_cbuf_seq: u64,
     pending_releases: [(u64, u32, u64); 8],
     pending_releases_len: usize,
@@ -354,7 +389,9 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             pools,
             seq,
             last_flushed_seq,
+            last_primer_seq: u64::MAX,
             last_unknown_mem_write_seq: last_flushed_seq,
+            last_unknown_write_origin: UnknownWriteOrigin::PriorSubmit,
             last_inline_cbuf_seq: last_flushed_seq,
             pending_releases: [(0, 0, 0); 8],
             pending_releases_len: 0,
@@ -501,6 +538,10 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             } => {
                 self.record_pending_release(addr.get(), *payload, *byte_len, op_seq);
             }
+            BackOp::DmaQueryReport(report) => {
+                let len_u8 = u8::try_from(report.byte_len.get()).unwrap_or(0);
+                self.record_pending_release(report.addr.get(), report.payload, len_u8, op_seq);
+            }
             BackOp::InlineCbufBatch(batch) => {
                 self.last_inline_cbuf_seq = op_seq;
                 if self.pending_releases_len > 0 {
@@ -511,18 +552,62 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
                     }
                 }
             }
-            BackOp::DrawBase(_)
-            | BackOp::DrawDelta(_)
-            | BackOp::ClearSurface(_)
-            | BackOp::I2mUpload { .. }
-            | BackOp::DmaCopy { .. }
-            | BackOp::DmaClear { .. }
-            | BackOp::DmaQueryReport(_)
-            | BackOp::Fermi2dMethod { .. }
-            | BackOp::ComputeMethod { .. } => {
+            BackOp::DrawBase(_) | BackOp::DrawDelta(_) => {
                 self.pending_releases_len = 0;
                 self.last_unknown_mem_write_seq = op_seq;
+                self.last_unknown_write_origin = UnknownWriteOrigin::Draw3d;
             }
+            BackOp::ClearSurface(_)
+            | BackOp::I2mUpload { .. }
+            | BackOp::DmaCopy { .. }
+            | BackOp::DmaClear { .. } => {
+                self.pending_releases_len = 0;
+                self.last_unknown_mem_write_seq = op_seq;
+                self.last_unknown_write_origin = UnknownWriteOrigin::Other;
+            }
+            BackOp::Fermi2dMethod { dispatch, .. } => {
+                if Fermi2dEngine::method_triggers_blit(dispatch.method) {
+                    self.pending_releases_len = 0;
+                    self.last_unknown_mem_write_seq = op_seq;
+                    self.last_unknown_write_origin = UnknownWriteOrigin::Other;
+                }
+            }
+            BackOp::ComputeMethod { dispatch, .. } => {
+                if MaxwellComputeEngine::method_may_write_memory(*dispatch) {
+                    self.pending_releases_len = 0;
+                    self.last_unknown_mem_write_seq = op_seq;
+                    self.last_unknown_write_origin = UnknownWriteOrigin::Compute;
+                }
+            }
+        }
+    }
+
+    fn record_acquire_wait_reason(&mut self, op: SemaphoreAcquireOp, consumed: u64) {
+        if op == SemaphoreAcquireOp::Equal {
+            self.diag.acquire_wait_equal_op = self.diag.acquire_wait_equal_op.saturating_add(1);
+        }
+        if consumed < self.last_unknown_mem_write_seq {
+            match self.last_unknown_write_origin {
+                UnknownWriteOrigin::PriorSubmit => {
+                    self.diag.acquire_wait_prior_submit =
+                        self.diag.acquire_wait_prior_submit.saturating_add(1);
+                }
+                UnknownWriteOrigin::Draw3d => {
+                    self.diag.acquire_wait_after_draw =
+                        self.diag.acquire_wait_after_draw.saturating_add(1);
+                }
+                UnknownWriteOrigin::Compute => {
+                    self.diag.acquire_wait_after_compute =
+                        self.diag.acquire_wait_after_compute.saturating_add(1);
+                }
+                UnknownWriteOrigin::Other => {
+                    self.diag.acquire_wait_after_other =
+                        self.diag.acquire_wait_after_other.saturating_add(1);
+                }
+            }
+        } else {
+            self.diag.acquire_wait_after_other =
+                self.diag.acquire_wait_after_other.saturating_add(1);
         }
     }
 
@@ -549,17 +634,22 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         self.track_pushed_op(&op, op_seq);
         self.pending_ops.push(op);
         self.diag.ops_enqueued = self.diag.ops_enqueued.saturating_add(1);
-        // Adaptive primer batch: when `GPUBack` has already drained everything published so far,
-        // flush a tiny primer batch (up to 4 ops) so `GPUBack` wakes immediately instead of
-        // idling while `GPUFront` fills a full 64-op batch. Once `GPUBack` is busy, coalesce up
-        // to `batch_limit` for minimal channel overhead.
-        let effective_limit = if self.bridge.back_consumed_seq() >= self.last_flushed_seq {
+        // One-shot adaptive primer batch: when `GPUBack` has drained everything published so far,
+        // flush ONE small primer batch (up to 4 ops) to wake `GPUBack` immediately, then coalesce
+        // a full `batch_limit` batch even if `GPUBack` finishes the primer quickly (preventing
+        // back-to-back micro-batch ping-pong on lightweight register streams).
+        let back_idle = self.bridge.back_consumed_seq() >= self.last_flushed_seq;
+        let primer_allowed = back_idle && self.last_flushed_seq != self.last_primer_seq;
+        let effective_limit = if primer_allowed {
             (self.batch_limit / 16).clamp(1, 4)
         } else {
             self.batch_limit
         };
         if self.pending_ops.len() >= effective_limit {
             self.flush_pending()?;
+            if primer_allowed {
+                self.last_primer_seq = self.last_flushed_seq;
+            }
         }
         Ok(op_seq)
     }
@@ -653,18 +743,24 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             return Ok(evaluate_acquire_word(word, payload, op));
         }
 
-        // Fast path 2: Same-channel pending `SemaphoreRelease` / `SemaphoreReportRelease` writing
-        // to `gpu_va` with no intervening memory-writing op. For monotonic `Gequal`, a release of
-        // `rel_payload >= payload` guarantees satisfaction once GPUBack executes in stream order.
+        // Fast path 2: Same-channel pending `SemaphoreRelease` / `SemaphoreReportRelease` /
+        // `DmaQueryReport` writing to `gpu_va` with no intervening memory-writing op. For
+        // monotonic `Gequal`, a latest release of `rel_payload >= payload` guarantees satisfaction
+        // once `GPUBack` executes in stream order.
+        let target_va = gpu_va.get();
         if op == SemaphoreAcquireOp::Gequal {
-            let target_va = gpu_va.get();
             for &(rel_addr, rel_payload, _) in self
                 .pending_releases
                 .get(..self.pending_releases_len)
                 .unwrap_or(&[])
+                .iter()
+                .rev()
             {
-                if rel_addr == target_va && evaluate_acquire_word(rel_payload, payload, op) {
-                    return Ok(true);
+                if rel_addr == target_va {
+                    if evaluate_acquire_word(rel_payload, payload, op) {
+                        return Ok(true);
+                    }
+                    break;
                 }
             }
         }
@@ -674,7 +770,6 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         // Reading guest RAM directly is observationally identical to waiting on `GPUBack`.
         let consumed = self.bridge.back_consumed_seq();
         if consumed >= self.last_unknown_mem_write_seq && consumed >= self.last_inline_cbuf_seq {
-            let target_va = gpu_va.get();
             let target_end = target_va.saturating_add(4);
             let pending_touches_addr = self
                 .pending_releases
@@ -693,6 +788,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             }
         }
 
+        self.record_acquire_wait_reason(op, consumed);
         let word = self.read_acquire_u32(gpu_va)?;
         Ok(evaluate_acquire_word(word, payload, op))
     }
@@ -2773,5 +2869,141 @@ mod tests {
                 (true, 5, [0x3F00_0000, 0, 0, 0]),
             ]
         );
+    }
+
+    #[test]
+    fn non_writing_2d_compute_and_dma_query_report_preserve_acquire_fast_paths() {
+        struct RecordingBridge {
+            consumed: u64,
+            waits: u64,
+            batches: Vec<usize>,
+            ram_word: u32,
+        }
+        impl FrontReadBridge for RecordingBridge {
+            fn send_batch(&mut self, ops: Vec<BackOp>, end_seq: u64) -> Result<(), GpuExecError> {
+                self.batches.push(ops.len());
+                // Simulate GPUBack consuming only the initial 4-op primer immediately so we test
+                // both anti-ping-pong batching and a real in-flight compute barrier wait.
+                if end_seq <= 4 {
+                    self.consumed = self.consumed.max(end_seq);
+                }
+                Ok(())
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                self.consumed
+            }
+            fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+                self.waits += 1;
+                self.consumed = self.consumed.max(target_seq);
+                Ok(())
+            }
+            fn read_gpu_coherent(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _waited_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                let bytes = self.ram_word.to_le_bytes();
+                for (d, s) in dst.iter_mut().zip(bytes.iter().cycle()) {
+                    *d = *s;
+                }
+                Ok(())
+            }
+        }
+
+        let mut bridge = RecordingBridge {
+            consumed: 0,
+            waits: 0,
+            batches: Vec::new(),
+            ram_word: 0x1234,
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+        let sem_va = GpuVAddr::new(0x0040_0000);
+        let ch = ChannelHandle::from_raw_parts(1, 1).unwrap();
+
+        let diag = {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 128, false);
+            // DmaQueryReport is an exact semaphore release and should satisfy Equal/Gequal fast path.
+            let _ = sink
+                .push_op(BackOp::DmaQueryReport(crate::maxwell::DmaQueryReport {
+                    addr: sem_va,
+                    payload: 77,
+                    byte_len: ByteLen::new(4),
+                    flush_enable: false,
+                }))
+                .unwrap();
+            // Pure register setup writes on 2D and Compute must NOT wipe pending_releases or
+            // trigger micro-batch primer flushes.
+            for i in 0..12_u32 {
+                let _ = sink
+                    .push_op(BackOp::ComputeMethod {
+                        dispatch: crate::maxwell::EngineMethodDispatch {
+                            class: MaxwellEngineClass::AmpereCompute,
+                            subchannel: 1,
+                            method: 0x0060,
+                            argument: i,
+                            is_last_call: true,
+                        },
+                        mme_snapshot: None,
+                        front_applied_mme_upload: false,
+                        turing_gob_swap: true,
+                    })
+                    .unwrap();
+                let _ = sink
+                    .push_op(BackOp::Fermi2dMethod {
+                        pos: viberden_memory_model::WritePos::new(WorkSeq::new(1), i),
+                        channel: ch,
+                        dispatch: crate::maxwell::EngineMethodDispatch {
+                            class: MaxwellEngineClass::Fermi2d,
+                            subchannel: 2,
+                            method: 0x0080,
+                            argument: i,
+                            is_last_call: true,
+                        },
+                        turing_gob_swap: true,
+                    })
+                    .unwrap();
+            }
+            assert!(
+                sink.check_acquire(sem_va, 77, crate::maxwell::SemaphoreAcquireOp::Gequal)
+                    .unwrap()
+            );
+            assert!(
+                sink.check_acquire(sem_va, 70, crate::maxwell::SemaphoreAcquireOp::Gequal)
+                    .unwrap()
+            );
+            assert_eq!(sink.diag().acquire_waits, 0);
+            // Exactly 1 initial 4-op primer batch; the next 21 ops coalesce without micro-batching
+            // even though the mock bridge immediately consumed the primer batch.
+            assert_eq!(sink.diag().batches_sent, 1);
+
+            // A memory-writing Compute launch MUST wipe pending_releases and force an acquire wait.
+            let _ = sink
+                .push_op(BackOp::ComputeMethod {
+                    dispatch: crate::maxwell::EngineMethodDispatch {
+                        class: MaxwellEngineClass::AmpereCompute,
+                        subchannel: 1,
+                        method: maxwell_compute_reg::SEND_SIGNALING_PCAS_B,
+                        argument: maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE,
+                        is_last_call: true,
+                    },
+                    mme_snapshot: None,
+                    front_applied_mme_upload: false,
+                    turing_gob_swap: true,
+                })
+                .unwrap();
+            assert!(
+                sink.check_acquire(sem_va, 0x1234, crate::maxwell::SemaphoreAcquireOp::Equal)
+                    .unwrap()
+            );
+            sink.finish().unwrap()
+        };
+
+        assert_eq!(bridge.waits, 1);
+        assert_eq!(diag.acquire_waits, 1);
+        assert_eq!(diag.acquire_wait_after_compute, 1);
+        assert_eq!(diag.acquire_wait_equal_op, 1);
+        assert_eq!(diag.acquire_wait_after_draw, 0);
     }
 }

@@ -1174,6 +1174,30 @@ impl MaxwellComputeEngine {
         }
     }
 
+    /// Returns `true` when `dispatch` may write guest memory (inline I2M upload completion,
+    /// Ampere macro final call, inline QMD launch, or PCAS compute dispatch). Pure register
+    /// setup writes return `false`.
+    #[inline]
+    #[must_use]
+    pub const fn method_may_write_memory(dispatch: EngineMethodDispatch) -> bool {
+        if dispatch.method == i2m_reg::LOAD_INLINE_DATA {
+            return true;
+        }
+        if matches!(dispatch.class, MaxwellEngineClass::AmpereCompute) {
+            if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
+                return dispatch.is_last_call;
+            }
+            dispatch.method == maxwell_compute_reg::LOAD_INLINE_QMD_DATA_LAST
+                || (dispatch.method == maxwell_compute_reg::SEND_SIGNALING_PCAS_B
+                    && (dispatch.argument & maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE)
+                        != 0)
+                || (dispatch.method == maxwell_compute_reg::SEND_SIGNALING_PCAS2_B
+                    && !matches!(dispatch.argument & 15, 0 | 1))
+        } else {
+            should_dispatch_compute(dispatch.method, dispatch.argument)
+        }
+    }
+
     /// Processes a forwarded [`EngineMethodDispatch`] for class `0xB1C0` or `0xC7C0`, decoding the
     /// 256-byte QMD from `bus` (or inline QMD `0x107` / Turing MME64 `>= 0xE00` in Ampere mode)
     /// and invoking `sink.dispatch`.

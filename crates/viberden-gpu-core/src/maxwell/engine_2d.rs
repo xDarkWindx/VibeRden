@@ -238,6 +238,14 @@ impl Fermi2dEngine {
         &self.regs
     }
 
+    /// Returns `true` when `method` triggers a Fermi 2D blit (the only 2D method that writes
+    /// guest memory; all other methods only update engine registers).
+    #[inline]
+    #[must_use]
+    pub const fn method_triggers_blit(method: u16) -> bool {
+        method == fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT
+    }
+
     /// Processes a single forwarded [`EngineMethodDispatch`] for class `0x902D`, returning
     /// `Ok(Some(Maxwell2dBlitOp))` when `PIXELS_FROM_MEMORY_SRC_Y0_INT` (`0x0237`) triggers a blit.
     pub fn call_method(

@@ -3966,6 +3966,11 @@ struct CliPerfTiming {
     front_sync_pb_waits: u64,
     front_macro_read_waits: u64,
     front_acquire_waits: u64,
+    front_acquire_wait_prior: u64,
+    front_acquire_wait_draw: u64,
+    front_acquire_wait_compute: u64,
+    front_acquire_wait_other: u64,
+    front_acquire_wait_equal: u64,
     front_land_requests: u64,
 }
 
@@ -4025,13 +4030,18 @@ impl CliPerfTiming {
         if self.front_batches > 0 {
             let _ = write!(
                 line,
-                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={} acqw={} fland={})",
+                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={} acqw={}(p={}/d={}/c={}/o={}/eq={}) fland={})",
                 Self::ns_to_ms(self.front_ns),
                 Self::ns_to_ms(self.front_wait_ns),
                 self.front_batches,
                 self.front_sync_pb_waits,
                 self.front_macro_read_waits,
                 self.front_acquire_waits,
+                self.front_acquire_wait_prior,
+                self.front_acquire_wait_draw,
+                self.front_acquire_wait_compute,
+                self.front_acquire_wait_other,
+                self.front_acquire_wait_equal,
                 self.front_land_requests,
             );
         }
@@ -4394,6 +4404,26 @@ impl CliGpuExecDiagnostics {
             .perf_timing
             .front_acquire_waits
             .saturating_add(diag.acquire_waits);
+        self.perf_timing.front_acquire_wait_prior = self
+            .perf_timing
+            .front_acquire_wait_prior
+            .saturating_add(diag.acquire_wait_prior_submit);
+        self.perf_timing.front_acquire_wait_draw = self
+            .perf_timing
+            .front_acquire_wait_draw
+            .saturating_add(diag.acquire_wait_after_draw);
+        self.perf_timing.front_acquire_wait_compute = self
+            .perf_timing
+            .front_acquire_wait_compute
+            .saturating_add(diag.acquire_wait_after_compute);
+        self.perf_timing.front_acquire_wait_other = self
+            .perf_timing
+            .front_acquire_wait_other
+            .saturating_add(diag.acquire_wait_after_other);
+        self.perf_timing.front_acquire_wait_equal = self
+            .perf_timing
+            .front_acquire_wait_equal
+            .saturating_add(diag.acquire_wait_equal_op);
         self.perf_timing.front_land_requests = self
             .perf_timing
             .front_land_requests
@@ -6304,8 +6334,8 @@ struct AsyncGpuPipelineBackend {
 
 impl AsyncGpuPipelineBackend {
     const DEFAULT_FRONT_QUEUE_CAP: usize = 64;
-    const DEFAULT_BACK_QUEUE_CAP: usize = 64;
-    const DEFAULT_RETURN_QUEUE_CAP: usize = 1024;
+    const DEFAULT_BACK_QUEUE_CAP: usize = 256;
+    const DEFAULT_RETURN_QUEUE_CAP: usize = 2048;
 
     fn spawn(
         inner: CliMaxwellGpuBackend,

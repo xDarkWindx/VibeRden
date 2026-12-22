@@ -1898,6 +1898,12 @@ impl VkMaxwell3dSink {
                                 entry.0 = u32::MAX;
                             }
                         }
+                        cached.unarmed_watch_indices.retain(|&idx| {
+                            cached
+                                .watched_ranges
+                                .get(idx)
+                                .is_some_and(|e| e.0 != u32::MAX)
+                        });
                         for tex in &patch_textures {
                             if let Some(r) = tex.guest_range
                                 && let Some(ep) =
@@ -1940,6 +1946,7 @@ impl VkMaxwell3dSink {
                                     }
                                 }
                                 if stamps.is_empty() {
+                                    cached.unarmed_watch_indices.push(w_idx);
                                     cached.armed_invalidation_epoch = None;
                                 }
                                 cached.watched_ranges.push((
@@ -1963,6 +1970,7 @@ impl VkMaxwell3dSink {
                             if let Some(ep) = patch.new_tic_epoch {
                                 cached.tic_epoch = ep;
                             }
+                            let pre_tic_arm = bus.armed_invalidation_epoch();
                             cached.tic_page_stamps = bus
                                 .arm_ro_gpu_range(cmd.tic_pool.address, ByteLen::new(tic_bytes))
                                 .ok()
@@ -1970,6 +1978,9 @@ impl VkMaxwell3dSink {
                                 .map_or_else(|| Arc::from([]), Arc::from);
                             cached.tic_region_epochs =
                                 RegionEpochs::capture(bus, &cached.tic_page_stamps);
+                            cached.tic_armed_epoch = (!cached.tic_page_stamps.is_empty())
+                                .then_some(pre_tic_arm)
+                                .flatten();
                         }
                         if let Some(sw) = patch.new_tsc_words {
                             cached.tsc_words = sw;
@@ -1987,6 +1998,7 @@ impl VkMaxwell3dSink {
                             if let Some(ep) = patch.new_tsc_epoch {
                                 cached.tsc_epoch = ep;
                             }
+                            let pre_tsc_arm = bus.armed_invalidation_epoch();
                             cached.tsc_page_stamps = bus
                                 .arm_ro_gpu_range(cmd.tsc_pool.address, ByteLen::new(tsc_bytes))
                                 .ok()
@@ -1994,9 +2006,13 @@ impl VkMaxwell3dSink {
                                 .map_or_else(|| Arc::from([]), Arc::from);
                             cached.tsc_region_epochs =
                                 RegionEpochs::capture(bus, &cached.tsc_page_stamps);
+                            cached.tsc_armed_epoch = (!cached.tsc_page_stamps.is_empty())
+                                .then_some(pre_tsc_arm)
+                                .flatten();
                         }
                         cached.global_write_epoch = patch.new_global_epoch;
-                        if cached.armed_invalidation_epoch.is_some()
+                        cached.watched_armed_epoch = patch.new_armed_epoch;
+                        if cached.unarmed_watch_indices.is_empty()
                             && (cmd.tic_pool.address.get() == 0
                                 || !cached.tic_page_stamps.is_empty())
                             && (cmd.tsc_pool.address.get() == 0
@@ -2292,6 +2308,7 @@ impl VkMaxwell3dSink {
                             let mut watched_regions: Vec<(usize, u64, Vec<usize>)> = Vec::new();
                             let mut watched_region_map: FxHashMap<usize, usize> =
                                 FxHashMap::default();
+                            let mut unarmed_watch_indices: Vec<usize> = Vec::new();
                             let mut all_regions_trackable =
                                 bus.physical_region_write_epoch(0).is_some();
                             if all_regions_trackable {
@@ -2299,8 +2316,8 @@ impl VkMaxwell3dSink {
                                     watched_ranges.iter().enumerate()
                                 {
                                     if stamps.is_empty() {
-                                        all_regions_trackable = false;
-                                        break;
+                                        unarmed_watch_indices.push(w_idx);
+                                        continue;
                                     }
                                     let mut prev_reg = usize::MAX;
                                     for &(page, _) in stamps.iter() {
@@ -2334,6 +2351,14 @@ impl VkMaxwell3dSink {
                                         break;
                                     }
                                 }
+                            } else {
+                                for (w_idx, (_, _, _, _, stamps)) in
+                                    watched_ranges.iter().enumerate()
+                                {
+                                    if stamps.is_empty() {
+                                        unarmed_watch_indices.push(w_idx);
+                                    }
+                                }
                             }
                             if !all_regions_trackable {
                                 watched_regions.clear();
@@ -2344,12 +2369,17 @@ impl VkMaxwell3dSink {
                             let post_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
                             let post_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
                             let post_land_epoch = self.land_epoch.load(Ordering::Acquire);
+                            let tic_armed_epoch = (!tic_page_stamps.is_empty())
+                                .then_some(pre_armed)
+                                .flatten();
+                            let tsc_armed_epoch = (!tsc_page_stamps.is_empty())
+                                .then_some(pre_armed)
+                                .flatten();
+                            let watched_armed_epoch = pre_armed;
                             let all_armed = (cmd.tic_pool.address.get() == 0
                                 || !tic_page_stamps.is_empty())
                                 && (cmd.tsc_pool.address.get() == 0 || !tsc_page_stamps.is_empty())
-                                && watched_ranges
-                                    .iter()
-                                    .all(|(_, _, _, _, stamps)| !stamps.is_empty());
+                                && unarmed_watch_indices.is_empty();
                             let armed_invalidation_epoch = all_armed.then_some(pre_armed).flatten();
                             let mut cached_state = CachedBindlessHeapState {
                                 header_pool: cmd.tic_pool,
@@ -2366,12 +2396,16 @@ impl VkMaxwell3dSink {
                                 tic_epoch,
                                 tic_region_epochs,
                                 tic_page_stamps,
+                                tic_armed_epoch,
                                 tsc_epoch,
                                 tsc_region_epochs,
                                 tsc_page_stamps,
+                                tsc_armed_epoch,
                                 global_write_epoch: pre_global,
                                 armed_invalidation_epoch,
+                                watched_armed_epoch,
                                 watched_ranges,
+                                unarmed_watch_indices,
                                 watched_regions,
                                 watched_region_map,
                                 resident_slots,

@@ -14,6 +14,7 @@ use viberden_types::{ByteLen, GpuVAddr};
 use super::VkMaxwell3dSink;
 use super::cbufs::fetch_compute_cbufs_cached_into;
 use super::dirty_ssbo::{ssbo_producer_id, subtract_dirty_spans};
+use super::ssbo_cache::{JoinWatch, Joining};
 use super::ssbos::{
     SsboBytes, SsboWritebackEntry, find_overlapping_writable_alias_pair_with_scratch,
 };
@@ -157,7 +158,10 @@ impl VkMaxwell3dSink {
         let align_mask = u64::from(align).saturating_sub(1);
         let mut resident_rw_meta = std::mem::take(&mut self.scratch_compute_rw_meta);
         resident_rw_meta.clear();
-        for ssbo in &tr.resources.ssbos {
+        let mut join_watch = JoinWatch::new(&self.ssbo_content_cache, tr.resources.ssbos.len());
+        let mut next_ssbo = 0usize;
+        while let Some(ssbo) = tr.resources.ssbos.get(next_ssbo) {
+            next_ssbo = next_ssbo.saturating_add(1);
             let cbuf_bytes = cbufs
                 .iter()
                 .find(|(st, slot, _)| *st == ShaderStage::Compute && *slot == ssbo.cbuf_binding)
@@ -207,6 +211,12 @@ impl VkMaxwell3dSink {
                 Some(&self.perf),
                 bus,
             )?;
+            if join_watch.joined(&self.ssbo_content_cache)? {
+                ssbo_acc.clear();
+                resident_rw_meta.clear();
+                next_ssbo = 0;
+                continue;
+            }
             ssbo_acc.any_cap_hit |= cap_hit;
             let phys_len = u64::try_from(bytes.len())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
@@ -283,7 +293,9 @@ impl VkMaxwell3dSink {
                 .push((ShaderStage::Compute, ssbo.binding, bytes));
         }
         let probed_bytes = ssbo_acc.probed_bytes;
-        let mut fetched_ssbos = match coalesce_overlapping_compute_ssbos_resident(
+        // The dispatch's bindings are settled: a join from here on would replace their buffers.
+        self.ssbo_content_cache.joining = Joining::Held;
+        let coalesced = coalesce_overlapping_compute_ssbos_resident(
             ssbo_acc,
             bus,
             Some(&mut self.ssbo_content_cache),
@@ -291,7 +303,9 @@ impl VkMaxwell3dSink {
             Some(&self.dirty_surfaces),
             Some(&self.perf),
             Some(compute_sink.last_vk_error_mut()),
-        ) {
+        );
+        self.ssbo_content_cache.joining = Joining::Allowed;
+        let mut fetched_ssbos = match coalesced {
             Ok(v) => v,
             Err(err) => {
                 if matches!(

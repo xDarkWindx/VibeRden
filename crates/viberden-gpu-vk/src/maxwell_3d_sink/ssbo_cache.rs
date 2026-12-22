@@ -47,6 +47,9 @@ const SSBO_HOT_PAGE_STRIKE_THRESHOLD: u8 = 4;
 const SSBO_MAX_HOT_PAGES_PER_ENTRY: usize = 2048;
 const SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS: u16 = 64;
 const SSBO_MRU_SLOTS: usize = 4;
+/// Longest window that joining may create. Its pages stay far below what `ArmedRegionEpochs` can
+/// track, so a joined window is still validated by region and not page by page.
+const SSBO_MAX_JOINED_BYTES: u64 = 4 * MAX_SSBO_BIND_RANGE;
 const SSBO_HOT_BLOOM_WORDS: usize = 256;
 
 #[inline]
@@ -177,6 +180,59 @@ pub(crate) struct SsboContentCache {
     pub(super) hot_pages_bloom: Box<[u64; SSBO_HOT_BLOOM_WORDS]>,
     pub(super) any_hot_pages: bool,
     pub(super) hot_inline_hit_gen: u64,
+    /// Buffers replaced by a joined window. The command being prepared may already name them, so
+    /// they are released with the updates of the next one.
+    pub(super) joined_away: Vec<u64>,
+    /// Counts joins for [`JoinWatch`].
+    pub(super) joins: u64,
+    pub(crate) joining: Joining,
+}
+
+/// Whether a cache miss may replace overlapping windows with one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Joining {
+    Allowed,
+    /// A caller holds resolved bindings that it cannot resolve again.
+    Held,
+}
+
+/// Tells a caller that resolves several bindings when a join replaced buffers it already named.
+/// A write through one of those buffers would be lost, so every binding is resolved again.
+pub(super) struct JoinWatch {
+    seen: u64,
+    restarts_left: usize,
+}
+
+impl JoinWatch {
+    pub(super) fn new(cache: &SsboContentCache, max_restarts: usize) -> Self {
+        Self {
+            seen: cache.joins,
+            restarts_left: max_restarts,
+        }
+    }
+
+    /// Whether a join happened since the last call. Each one merges windows, so they run out;
+    /// the limit only keeps a defect from becoming an endless loop.
+    pub(super) fn joined(&mut self, cache: &SsboContentCache) -> Result<bool, GpuExecError> {
+        if cache.joins == self.seen {
+            return Ok(false);
+        }
+        self.restarts_left = self
+            .restarts_left
+            .checked_sub(1)
+            .ok_or(GpuExecError::InvalidSurface("compute_ssbo_join_unsettled"))?;
+        self.seen = cache.joins;
+        Ok(true)
+    }
+}
+
+/// Window that replaces every cached window it overlaps.
+struct JoinedWindow {
+    base: u64,
+    len: u64,
+    cap_hit: bool,
+    host_cached: bool,
+    members: Vec<u64>,
 }
 
 pub(super) struct SsboContentEntry {
@@ -293,6 +349,9 @@ impl Default for SsboContentCache {
             hot_pages_bloom: Box::new([0; SSBO_HOT_BLOOM_WORDS]),
             any_hot_pages: false,
             hot_inline_hit_gen: 0,
+            joined_away: Vec::new(),
+            joins: 0,
+            joining: Joining::Allowed,
         }
     }
 }
@@ -716,7 +775,99 @@ impl SsboContentCache {
     }
 
     pub(crate) fn take_pending_updates(&mut self) -> Vec<ResidentSsboUpdate> {
-        std::mem::take(&mut self.pending_updates)
+        let updates = std::mem::take(&mut self.pending_updates);
+        self.pending_updates.extend(
+            self.joined_away
+                .drain(..)
+                .map(|content_id| ResidentSsboUpdate::Evict { content_id }),
+        );
+        updates
+    }
+
+    /// Plans one window over `[base, base + len)` and every cached window that overlaps it.
+    ///
+    /// Two buffers over the same guest bytes disagree as soon as a shader writes one of them, and
+    /// each use of the other then waits for the GPU to hand the bytes back. Windows that are only
+    /// read never disagree, so they are left alone.
+    fn plan_join(
+        &self,
+        (base, len, cap_hit): (u64, u64, bool),
+        writable: bool,
+        min_offset_align: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<JoinedWindow> {
+        if self.joining == Joining::Held {
+            return None;
+        }
+        let align = min_offset_align.max(16);
+        let mut start = base;
+        let mut end = base.checked_add(len)?;
+        let mut cap_hit = cap_hit;
+        let mut host_cached = writable;
+        let mut members: Vec<u64> = Vec::new();
+        loop {
+            let known = members.len();
+            let floor = start.saturating_sub(SSBO_MAX_JOINED_BYTES);
+            for (&other, entry) in self.entries.range(floor..end) {
+                let other_end = other.saturating_add(u64::try_from(entry.byte_len).ok()?);
+                let new_start = start.min(other);
+                let new_end = end.max(other_end);
+                if other_end <= start
+                    || members.contains(&other)
+                    || !base.abs_diff(other).is_multiple_of(align)
+                    || new_end.saturating_sub(new_start) > SSBO_MAX_JOINED_BYTES
+                {
+                    continue;
+                }
+                if other_end >= end {
+                    cap_hit = entry.cap_hit;
+                }
+                host_cached |= entry.host_cached;
+                members.push(other);
+                start = new_start;
+                end = new_end;
+            }
+            if members.len() == known {
+                break;
+            }
+        }
+        if members.is_empty() || !host_cached {
+            return None;
+        }
+        let len = end.saturating_sub(start);
+        let mut ranges = Vec::new();
+        bus.resolve_gpu_physical_ranges(GpuVAddr::new(start), ByteLen::new(len), &mut ranges)
+            .ok()?;
+        if dirty_surfaces.is_some_and(|d| d.overlaps(&ranges)) {
+            return None;
+        }
+        Some(JoinedWindow {
+            base: start,
+            len,
+            cap_hit,
+            host_cached,
+            members,
+        })
+    }
+
+    /// Drops the windows that a joined one replaced. One the GPU still owns is kept: its bytes are
+    /// not in the joined copy.
+    fn drop_joined_members(&mut self, joined: &JoinedWindow) {
+        for member in &joined.members {
+            if self.entries.get(member).is_none_or(|e| e.gpu_dirty) {
+                continue;
+            }
+            if let Some(old) = self.entries.remove(member) {
+                self.invalidate_mru_base(*member);
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(u64::try_from(old.byte_len).unwrap_or(u64::MAX));
+                self.joined_away.push(old.content_id);
+            }
+        }
+        self.joins = self.joins.wrapping_add(1);
+        self.rebuild_hot_pages_bloom();
     }
 
     pub(crate) fn mark_entry_gpu_dirty(&mut self, entry_base: u64, content_id: u64) -> Option<u64> {
@@ -1408,6 +1559,37 @@ impl SsboContentCache {
         Some((cid, rel_off))
     }
 
+    /// Bytes bound at `aligned_base`, and whether more memory follows than the binding may see.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "range-shared SSBO cache lookup needs alignment, access mode, dirty-surface guard, perf atomics, and memory bus"
+    )]
+    pub(crate) fn get_or_probe_for_access(
+        &mut self,
+        aligned_base: u64,
+        min_bytes: u64,
+        min_offset_align: u64,
+        need_host_cached: bool,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        perf: Option<&Vk3dPerfAtomics>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(SsboBytes, bool), GpuExecError> {
+        let (mut bytes, cap_hit) = self.get_or_probe_window(
+            aligned_base,
+            min_bytes,
+            min_offset_align,
+            need_host_cached,
+            dirty_surfaces,
+            perf,
+            bus,
+        )?;
+        // A joined window can hold more than one binding may see.
+        let max = usize::try_from(MAX_SSBO_BIND_RANGE).unwrap_or(usize::MAX);
+        let cut_short = bytes.len() > max;
+        bytes.truncate(max);
+        Ok((bytes, cap_hit || cut_short))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "range-shared SSBO cache lookup needs alignment, access mode, dirty-surface guard, perf atomics, and memory bus"
@@ -1416,7 +1598,7 @@ impl SsboContentCache {
         clippy::too_many_lines,
         reason = "lookup, revalidation and refill share the borrowed entry"
     )]
-    pub(crate) fn get_or_probe_for_access(
+    fn get_or_probe_window(
         &mut self,
         aligned_base: u64,
         min_bytes: u64,
@@ -2055,9 +2237,7 @@ impl SsboContentCache {
             dirty_surfaces,
             bus,
         );
-        let prefix_u64 = aligned_base.saturating_sub(probe_base);
-        let probe_min_bytes = min_bytes.saturating_add(prefix_u64);
-        let base = GpuVAddr::new(probe_base);
+        let probe_min_bytes = min_bytes.saturating_add(aligned_base.saturating_sub(probe_base));
         // Discover the mapped extent without copying guest bytes when the bus exposes GMMU ranges,
         // then snapshot epochs/stamps before the single `bus.read_gpu` (`[D3]`).
         let (len_u64, cap_hit, fallback_bytes) = if let Some((len_u64, cap_hit)) =
@@ -2071,6 +2251,24 @@ impl SsboContentCache {
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
             (len_u64, cap_hit, Some(probed))
         };
+        let joined = if fallback_bytes.is_none() {
+            self.plan_join(
+                (probe_base, len_u64, cap_hit),
+                need_host_cached,
+                min_offset_align,
+                dirty_surfaces,
+                bus,
+            )
+        } else {
+            None
+        };
+        let (probe_base, len_u64, cap_hit, need_host_cached) = joined
+            .as_ref()
+            .map_or((probe_base, len_u64, cap_hit, need_host_cached), |j| {
+                (j.base, j.len, j.cap_hit, j.host_cached)
+            });
+        let prefix_u64 = aligned_base.saturating_sub(probe_base);
+        let base = GpuVAddr::new(probe_base);
         let len = ByteLen::new(len_u64);
         let pre_epoch = bus
             .region_write_epoch_for_gpu_range(base, len)
@@ -2130,6 +2328,9 @@ impl SsboContentCache {
         self.sync_landed_ssbos(bus);
         let byte_len = kept.len();
         let bytes: Arc<Vec<u8>> = Arc::new(kept);
+        if let Some(joined) = &joined {
+            self.drop_joined_members(joined);
+        }
         let mut removed_any_hot = false;
         if let Some(prev) = self.entries.remove(&probe_base) {
             self.invalidate_mru_base(probe_base);
@@ -2438,5 +2639,299 @@ mod ssbo_fastpath_tests {
         assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 2);
         assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
         assert!(cache.take_pending_updates().is_empty());
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test offsets are small constants"
+)]
+mod joined_window_tests {
+    use super::*;
+    use viberden_gpu_core::maxwell::GpuMemoryReader;
+
+    const MIB: u64 = 1 << 20;
+    const VA: u64 = 0x1_0000_0000;
+
+    /// Flat memory mapped one to one. `split_at` makes every range that crosses it unmapped.
+    struct FlatBus {
+        ram: Vec<u8>,
+        split_at: Option<u64>,
+    }
+
+    impl FlatBus {
+        fn new(mib: u64) -> Self {
+            Self {
+                ram: vec![0; usize::try_from(mib * MIB).unwrap()],
+                split_at: None,
+            }
+        }
+    }
+
+    impl GpuMemoryReader for FlatBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            let off = usize::try_from(gpu_va.get() - VA).unwrap();
+            dst.copy_from_slice(&self.ram[off..off + dst.len()]);
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for FlatBus {
+        fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn timestamp_ns(&self) -> u64 {
+            0
+        }
+        fn global_write_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn armed_invalidation_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn gmmu_mapping_generation(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn host_mapping_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn resolve_gpu_physical_ranges(
+            &self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+            out: &mut Vec<(u64, u64)>,
+        ) -> Result<(), GpuExecError> {
+            let start = gpu_va.get();
+            let end = start + len.get();
+            let crosses = self.split_at.is_some_and(|at| start < at && at < end);
+            if start < VA || end > VA + self.ram.len() as u64 || crosses {
+                return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+            }
+            out.push((start, len.get()));
+            Ok(())
+        }
+        fn arm_ro_gpu_range(
+            &mut self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+        ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+            let pages = gpu_va.get() >> 12..=(gpu_va.get() + len.get() - 1) >> 12;
+            Ok(Some(
+                pages
+                    .map(|p| (PageIndex::new(p), ContentEpoch::new(1)))
+                    .collect(),
+            ))
+        }
+    }
+
+    fn bind(
+        cache: &mut SsboContentCache,
+        bus: &mut FlatBus,
+        off: u64,
+        align: u64,
+        writable: bool,
+    ) -> (SsboBytes, bool) {
+        cache
+            .get_or_probe_for_access(VA + off, 4, align, writable, None, None, bus)
+            .unwrap()
+    }
+
+    fn windows(cache: &SsboContentCache) -> Vec<(u64, u64)> {
+        cache
+            .entries
+            .iter()
+            .map(|(base, e)| (base - VA, e.byte_len as u64))
+            .collect()
+    }
+
+    #[test]
+    fn a_written_window_joins_the_one_it_overlaps() {
+        let mut bus = FlatBus::new(40);
+        bus.ram[usize::try_from(12 * MIB).unwrap()] = 0x5A;
+        let mut cache = SsboContentCache::default();
+        let (first, _) = bind(&mut cache, &mut bus, 0x1000, 16, true);
+        let (second, second_capped) = bind(&mut cache, &mut bus, 12 * MIB, 16, false);
+
+        assert_eq!(windows(&cache), [(0, 28 * MIB)]);
+        assert_eq!(cache.total_bytes, 28 * MIB);
+        assert_eq!(second.offset as u64, 12 * MIB);
+        assert_eq!(second.len() as u64, 16 * MIB);
+        assert_eq!(second[0], 0x5A);
+        assert!(second_capped);
+        let entry = &cache.entries[&VA];
+        assert!(
+            entry.host_cached,
+            "the first window's writes are still read back"
+        );
+
+        // The first binding sees the joined buffer too, and no more of it than one binding may.
+        let misses = cache.misses;
+        let (again, again_capped) = bind(&mut cache, &mut bus, 0x1000, 16, true);
+        assert_eq!(cache.misses, misses);
+        assert_eq!(again.content_id, second.content_id);
+        assert_ne!(again.content_id, first.content_id);
+        assert_eq!(again.len() as u64, 16 * MIB);
+        assert!(again_capped);
+    }
+
+    #[test]
+    fn a_binding_is_reported_cut_short_only_when_it_is() {
+        // Memory ends with the window, so nothing but the joined length can cut a binding.
+        let mut bus = FlatBus::new(28);
+        let mut cache = SsboContentCache::default();
+        let _ = bind(&mut cache, &mut bus, 0, 16, true);
+        let (_, last_capped) = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
+        assert_eq!(windows(&cache), [(0, 28 * MIB)]);
+        assert!(!last_capped);
+        let (first, first_capped) = bind(&mut cache, &mut bus, 0, 16, true);
+        assert_eq!(first.len() as u64, 16 * MIB);
+        assert!(first_capped);
+    }
+
+    #[test]
+    fn a_replaced_buffer_outlives_the_command_that_may_name_it() {
+        let mut bus = FlatBus::new(40);
+        let mut cache = SsboContentCache::default();
+        let (first, _) = bind(&mut cache, &mut bus, 0, 16, true);
+        let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
+
+        let evicted = |updates: Vec<ResidentSsboUpdate>| {
+            updates
+                .into_iter()
+                .filter_map(|u| match u {
+                    ResidentSsboUpdate::Evict { content_id } => Some(content_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(evicted(cache.take_pending_updates()), []);
+        assert_eq!(evicted(cache.take_pending_updates()), [first.content_id]);
+        assert_eq!(evicted(cache.take_pending_updates()), []);
+    }
+
+    #[test]
+    fn windows_that_are_only_read_stay_apart() {
+        let mut bus = FlatBus::new(40);
+        let mut cache = SsboContentCache::default();
+        let _ = bind(&mut cache, &mut bus, 0, 16, false);
+        let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, false);
+        assert_eq!(windows(&cache), [(0, 16 * MIB), (12 * MIB, 16 * MIB)]);
+        assert_eq!(cache.joins, 0);
+    }
+
+    #[test]
+    fn windows_that_only_touch_stay_apart() {
+        let mut bus = FlatBus::new(40);
+        let mut cache = SsboContentCache::default();
+        let _ = bind(&mut cache, &mut bus, 0, 16, true);
+        let _ = bind(&mut cache, &mut bus, 16 * MIB, 16, true);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.joins, 0);
+    }
+
+    #[test]
+    fn a_new_window_joins_on_both_sides() {
+        let mut bus = FlatBus::new(60);
+        let mut cache = SsboContentCache::default();
+        let _ = bind(&mut cache, &mut bus, 0, 16, true);
+        let _ = bind(&mut cache, &mut bus, 24 * MIB, 16, true);
+        assert_eq!(cache.entries.len(), 2);
+        let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
+        assert_eq!(windows(&cache), [(0, 40 * MIB)]);
+        assert_eq!(cache.joins, 1);
+    }
+
+    #[test]
+    fn joining_stops_at_the_limit() {
+        let mut bus = FlatBus::new(120);
+        let mut cache = SsboContentCache::default();
+        for step in 0..9 {
+            let _ = bind(&mut cache, &mut bus, step * 12 * MIB, 16, true);
+        }
+        let longest = windows(&cache).iter().map(|w| w.1).max();
+        assert_eq!(longest, Some(SSBO_MAX_JOINED_BYTES));
+        assert!(cache.entries.len() > 1);
+    }
+
+    #[test]
+    fn a_window_that_no_binding_offset_can_reach_is_not_joined() {
+        let mut bus = FlatBus::new(40);
+        let mut cache = SsboContentCache::default();
+        let _ = bind(&mut cache, &mut bus, 0x10, 256, true);
+        let _ = bind(&mut cache, &mut bus, 12 * MIB, 256, true);
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_window_the_gpu_still_owns_is_kept() {
+        let mut bus = FlatBus::new(40);
+        let mut cache = SsboContentCache::default();
+        let (owned, _) = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
+        cache.mark_entry_gpu_dirty(VA + 12 * MIB, owned.content_id);
+        let _ = bind(&mut cache, &mut bus, 0, 16, true);
+        assert_eq!(windows(&cache), [(0, 28 * MIB), (12 * MIB, 16 * MIB)]);
+        assert_eq!(cache.joined_away, [] as [u64; 0]);
+    }
+
+    #[test]
+    fn no_join_across_a_hole_or_while_bindings_are_held() {
+        let mut bus = FlatBus::new(40);
+        let mut cache = SsboContentCache::default();
+        let _ = bind(&mut cache, &mut bus, 0, 16, true);
+        cache.joining = Joining::Held;
+        let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
+        assert_eq!(cache.entries.len(), 2);
+
+        let mut cache = SsboContentCache::default();
+        let _ = bind(&mut cache, &mut bus, 0, 16, true);
+        bus.split_at = Some(VA + 8 * MIB);
+        let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.joins, 0);
+    }
+
+    #[test]
+    fn no_join_over_a_surface_that_only_the_gpu_holds() {
+        let mut bus = FlatBus::new(40);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let _ = bind(&mut cache, &mut bus, 0, 16, true);
+        surfaces.pre_mark(1, Arc::from([(VA + 8 * MIB, 0x1000)]));
+        let _ = cache
+            .get_or_probe_for_access(VA + 12 * MIB, 4, 16, true, Some(&surfaces), None, &mut bus)
+            .unwrap();
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_joined_window_ends_like_the_window_that_reaches_furthest() {
+        // Memory continues past the first 16 MiB window but not past the one that starts at 12.
+        for order in [[0, 12], [12, 0]] {
+            let mut bus = FlatBus::new(28);
+            let mut cache = SsboContentCache::default();
+            for off in order {
+                let _ = bind(&mut cache, &mut bus, off * MIB, 16, true);
+            }
+            assert_eq!(windows(&cache), [(0, 28 * MIB)]);
+            assert!(!cache.entries[&VA].cap_hit);
+        }
+    }
+
+    #[test]
+    fn a_join_asks_for_the_bindings_again_once() {
+        let mut bus = FlatBus::new(60);
+        let mut cache = SsboContentCache::default();
+        let mut watch = JoinWatch::new(&cache, 1);
+        let _ = bind(&mut cache, &mut bus, 0, 16, true);
+        assert!(!watch.joined(&cache).unwrap());
+        let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
+        assert!(watch.joined(&cache).unwrap());
+        assert!(!watch.joined(&cache).unwrap());
+        let _ = bind(&mut cache, &mut bus, 24 * MIB, 16, true);
+        assert!(watch.joined(&cache).is_err());
     }
 }

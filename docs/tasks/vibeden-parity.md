@@ -213,5 +213,47 @@ Com `GPUBack` (`3o + cp + 2d`) já em **`~21–22 ms/f`** (limpo) e `GPUFront` (
 | Núcleo 0 do guest | `11,8 ms/f` | `17–20 ms/f` |
 
 - O mod não limita nenhum dos dois: com `120`, a `GPUBack` do Vibeden fica `87–88%` ocupada e o quadro não encurta.
-- **Gargalo:** o `Back` custa `~1,8×` o do Vibeden, com perfil espalhado. Blocos maiores: draws `~59%` (cbufs `~16%`, com `~450` comparações por submit de bytes que não mudaram) e **compute `~20%` (`~5 ms/f` para `~200` dispatches, contra `~1,25 ms/f` no Vibeden)**, a maior desproporção e o próximo alvo. Baratear só o `Back` não basta: a `VulkanWorker` (`~19 ms/f`) e o núcleo 0 também passam de `13,9 ms/f`.
+- **Gargalo:** o `Back` custa `~1,8×` o do Vibeden, com perfil espalhado. Blocos maiores: draws `~59%` (cbufs `~16%`, com `~450` comparações por submit de bytes que não mudaram) e **compute `~20%` (`~5 ms/f` para `~200` dispatches, contra `~1,25 ms/f` no Vibeden)**, a maior desproporção. O caminho já tem os atalhos óbvios; o que sobra é remarcar páginas e comparar bytes de SSBO. Baratear só o `Back` não basta (§9).
 - **Testado e descartado (nada commitado):** ver `docs/status.md` §4.
+
+---
+
+## 9. Dividir o `Back`: teto medido e plano
+
+Contrato: `docs/architecture.md` §5.4. Teto medido **antes** de implementar, com um binário descartável
+que só **acrescenta** espera ocupada por draw em um estágio (`1,5` ou `3 µs`), na Praça com o mod `60 FPS`.
+Uma rodada por dose de `12 s`, árvore suja: exploratório, ruído de `±5%`.
+
+| Dose | Back | VulkanWorker | Quadro | Quadro − estágio mais lento |
+| --- | ---: | ---: | ---: | ---: |
+| Nenhuma (3 rodadas) | `23,5 ms` | `18,3 ms` | `31,1 ms` | `7,7 ms` |
+| Back `+1,5 µs` | `28,1` | `18,6` | `34,8` | `6,7` |
+| Back `+3 µs` | `32,9` | `20,5` | `40,7` | `7,8` |
+| Worker `+1,5 µs` (2 rodadas) | `24,7` | `22,8` | `34,4` | `9,6` |
+| Worker `+3 µs` | `23,2` | `28,0` | `35,4` | `7,4` |
+| Os dois `+1,5 µs` | `28,2` | `24,7` | `36,9` | `8,7` |
+
+- **O `Back` está no caminho crítico quase 1 para 1** (`+9,4 ms` de CPU deram `+9,6 ms` no quadro).
+- **Regra prática: quadro ≈ estágio mais lento + `~8 ms`.** Na captura WPR, uma vez por quadro `Front`,
+  `Back` e `VulkanWorker` ficam parados juntos por `~5 ms`, enquanto o núcleo 0 do guest roda quase
+  sozinho até o próximo envio. No Vibeden, a espera equivalente do `Back` é `~2,6 ms` (§3).
+  *Hipótese:* o jogo só começa essa parte depois que o quadro anterior termina na GPU emulada.
+- **Não medido:** o peso do núcleo 0 (a dose aplicada nele não surtiu efeito).
+
+**O que a divisão rende sozinha** (hipótese, pela regra acima): `Dados` `~13–14,5 ms` e `Imagens`
+`~9–10,5 ms`, pela repartição do perfil do `Back`. O limite passa a ser a `VulkanWorker`
+(`~18–19 ms`), e o quadro vai a **`~26–27 ms`, ou `37–38 FPS`**. É ganho real, mas **não chega a `72`**.
+`Back` + `VulkanWorker` somam `~42 ms/f`; nem três threads perfeitas caberiam em `13,9 ms`, muito menos
+com a janela serial de `~5 ms`. O alvo exige também cortar custo total e encurtar essa janela.
+
+| Etapa | Mudança | Porta para seguir |
+| --- | --- | --- |
+| **0. Contar dependências** | Contadores por quadro no `Back` atual: leituras de dados sobre imagem suja, leituras de imagem sobre SSBO sujo, bytes e faixas de `I2M` e cbuf inline sobre páginas de textura | Esperas previstas entre estágios `< 5/f`. Indício a favor: só `86` pousos em toda a rodada de `~65 s` |
+| **1. Aliviar a `VulkanWorker`** | Tirar dela a comparação e a entrega dos SSBOs lidos de volta (`~2,6 ms/f`), sob a mesma guarda por `WorkSeq` | `VulkanWorker` `≤ 16 ms/f`. Independente da divisão e com risco menor |
+| **2. Separar sem thread** | Partir `VkMaxwell3dSink` em `Dados` e `Imagens`, chamados em sequência | Mesmos pixels e custo do `Back` dentro de `+3%`. Sem isso, a divisão não começa |
+| **3. Ligar a fila** | `ImageOp`, diário e esperas de §5.4, atrás de chave experimental com validade | A/B com `N ≥ 3` em commit limpo: quadro `≤ 27 ms`. Sem ganho, a chave sai e fica só a etapa 2, se ainda valer por si |
+| **4. Janela serial** | Descobrir o que o núcleo 0 espera antes do primeiro envio do quadro | Medida que confirme ou derrube a hipótese acima |
+
+**O que derruba este desenho:** esperas `Dados → Imagens` frequentes na etapa 0; `Dados` acima de
+`15 ms/f` na etapa 2 (nesse caso, a geometria pode passar para `Imagens` antes de desistir); ou cortes de
+custo que levem o `Back` sozinho a `~19 ms/f`, o que daria o mesmo quadro sem contrato novo.

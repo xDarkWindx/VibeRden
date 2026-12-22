@@ -475,6 +475,68 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
   `ArbitrateLock`/`Unlock`, `WaitProcessWideKeyAtomic`, `SignalProcessWideKey`) e espera ativa
   limitada antes de dormir. O caminho de referência é a trava única.
 
+### 5.4 Divisão do `Back` em `Dados` e `Imagens` (proposta, não implementada)
+
+Motivo, teto medido e ordem das etapas: `docs/tasks/vibeden-parity.md` §9. Até a promoção, vale a
+matriz de §5.2 com um `Back` só.
+
+```text
+Front ──BackOp──► Dados ──ImageOp──► Imagens ──WorkerMsg──► VulkanWorker
+                  cbufs, SSBO,       TIC/TSC, texturas,     (sem mudança)
+                  geometria, QMD,    alvos, clear, blit 2D,
+                  tradução inicial   montagem e publicação
+```
+
+**O corte é pela posse dos caches, não por "ler" contra "montar".** Uma thread que só monta pacotes
+a partir de dados prontos tiraria poucos ms do `Back`: a maior parte do custo valida bytes do guest.
+Dividir por draw também não serve: são `~9 µs` por draw sobre caches compartilhados.
+
+| Fato | Dono | Como o outro estágio usa |
+| --- | --- | --- |
+| `CbufReadCache`, `SsboContentCache`, `GeomBufferCache`, `ShaderBytecodeCache`, tradução inicial, `MaxwellComputeEngine`, `NativeQmdScheduler` | `Dados` | Resultado por valor ou `Arc` imutável dentro do `ImageOp` |
+| `TextureDecodeCache`, heap bindless, `StageTexBankMemo`, snapshots de superfícies residentes, `Fermi2dEngine`, retradução por tipo de textura, envio ao `VulkanWorker` | `Imagens` | `Dados` não lê; consulta só as publicações abaixo |
+| `WorkSeq` de toda escrita da GPU | `Dados`, na ordem do guest | Viaja no `ImageOp`; `Imagens` nunca cria posição própria |
+| `DirtySsboIndex` | `Dados` insere; o pouso retira | Registro com a **primeira** e a **última** posição de escrita |
+| `DirtySurfaceIndex` | `Imagens` marca; o pouso retira | `Dados` consulta depois de verificar `ImageWritesInFlight` |
+| `ImageWritesInFlight` (faixas físicas de alvos, clears, blits e imagens de compute já enviados) | `Dados` | Privado de `Dados`; item sai quando `images_seq` passa da posição |
+| Syncpoint, semáforo, relatório de query e fim de submit | `Imagens` | Só publica depois que os **dois** estágios consumiram tudo o que vem antes |
+
+**Regras:**
+1. **Espera só para jusante.** `Front` espera `Dados` ou `Imagens`; `Dados` espera `Imagens`;
+   `Imagens` espera o `VulkanWorker`. Nunca o contrário, senão há ciclo. Toda espera nomeia a posição
+   (`data_seq` ou `images_seq`) e publica antes o lote parcial, como já faz `QueuedBackOpSink`.
+2. **`Dados` lê memória que uma imagem em voo escreve:** se a faixa cruza `ImageWritesInFlight`, espera
+   `images_seq` chegar à posição do escritor e só então consulta `DirtySurfaceIndex` e pousa.
+3. **`Dados` está adiantado, então uma escrita dele não pode mudar o que `Imagens` ainda vai ler.**
+   - Escrita pequena (`InlineCbufBatch`, `I2mUpload`): `Dados` registra `(faixa, bytes anteriores,
+     posição)` em um diário limitado, publica o registro e só depois escreve. `Imagens` lê a RAM e **em
+     seguida** o diário, e repõe os bytes de toda escrita posterior à sua posição. Só o caminho de
+     falha de cache consulta o diário; o item sai quando `images_seq` passa da posição.
+   - Escrita grande ou guiada por imagem (`DmaCopy`, `DmaClear`, blit no caminho da CPU): quem executa é
+     `Imagens`, na ordem. `Dados` guarda a faixa como pendente e espera se for lê-la.
+   - Diário cheio é espera nomeada com contador, nunca descarte.
+4. **`Imagens` lê memória que um compute escreve:** produtor cuja **primeira** posição é posterior à de
+   `Imagens` é ignorado, porque a RAM ainda tem os bytes corretos. Esperar por ele travaria. Se a
+   primeira posição é anterior, pousa pelo `VulkanWorker`; quando a última é posterior, grava os bytes
+   mas mantém a página como produtor.
+5. **Pouso pedido por falha de página da CPU, ou por `Dados`:** antes de falar com o `VulkanWorker`,
+   espera `images_seq` alcançar a última posição do registro. `Dados` marca a página antes de o comando
+   chegar ao `VulkanWorker`; sem essa espera, o pouso devolveria conteúdo antigo como se fosse novo.
+   `Drain` atravessa os dois estágios.
+6. **Mapeamento:** `as_view` e gerações de GMMU viajam com o lote; cada estágio usa os do comando que
+   está executando, não os mais recentes.
+7. **Erro em `Dados`** vira item em ordem e aparece no mesmo `SubmitEnd` de hoje. `Imagens` não executa
+   comando cujos dados falharam.
+8. **`exact` continua sendo o oráculo:** as mesmas duas funções, chamadas em sequência para cada comando,
+   na mesma thread e sem fila, diário ou espera. Encerramento: `Front` → `Dados` → `Imagens` →
+   `VulkanWorker`.
+
+**Testes de contrato na Camada 1**, com atraso semeado em cada estágio e comparação contra `exact`:
+cbuf inline sobre textura ainda não lida; compute que escreve textura lida antes e depois; draw em alvo
+lido como cbuf; semáforo publicado só depois de `Imagens`; falha de página entre a marcação e o envio;
+diário cheio; canal de capacidade 1; erro em `Dados`; encerramento com espera pendente. Depois, o mesmo
+`.vrtrace` em `exact` e dividido, sob Validation Layers.
+
 ---
 
 ## 6. CPU, Oráculo Diferencial e Fronteira FFI (`dynarmic`)

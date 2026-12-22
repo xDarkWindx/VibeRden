@@ -12,8 +12,8 @@ use viberden_gpu_core::maxwell::{
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat};
 use viberden_shader::{AttrId, ShaderIsa};
 
-use super::decode_supported_zeta_format;
 use super::ranges::gpu_ranges_alias;
+use super::surface_io::decode_supported_zeta_format;
 use crate::maxwell_3d::{
     Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
     Maxwell3dVertexInputRate, Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,

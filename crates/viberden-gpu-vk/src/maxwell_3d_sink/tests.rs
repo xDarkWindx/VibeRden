@@ -38,6 +38,14 @@ use super::state::{
     resolve_fixed_point_size_bits, resolve_lower_left_frag_coord_height_bits,
     validate_zeta_matches,
 };
+use super::surface_io::{
+    apply_zeta_clear_rect_ds, decode_supported_zeta_format, fetch_initial_zeta_for_draw,
+    is_full_target_rect, merge_masked_color_rect, pack_zeta_depth_stencil, read_rt_pixels_from_bus,
+    read_rt_pixels_with_swizzled, read_zeta_d32_from_bus, read_zeta_raw_from_bus,
+    resolve_clear_rect, rt_pixel_width_and_format, supports_partial_clear_format,
+    unpack_zeta_depth_stencil, write_rt_readback_to_bus, write_rt_readback_with_swizzled,
+    write_zeta_d32_to_bus, write_zeta_raw_to_bus,
+};
 use super::texture_cache::{
     DrawScratchBuffers, TEXTURE_VOLATILE_COOLDOWN_HITS, TEXTURE_VOLATILE_PROMOTION_THRESHOLD,
     is_cacheable_texture_footprint,
@@ -57,21 +65,15 @@ use super::tic::{
 use super::{
     ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, OwnedSharedSsboGroup, SsboWritebackEntry,
     StageSsboAcc, StageStorageImageAcc, VkMaxwell3dSink, VkMaxwell3dSinkConfig, WorkerDrawKind,
-    WorkerHandle, WorkerMsg, apply_zeta_clear_rect_ds, check_cross_class_storage_image_aliases,
-    check_cross_class_storage_image_aliases_with_extra_tex, decode_supported_zeta_format,
-    fetch_all_draw_storage_images, fetch_all_draw_storage_images_with_gob_swap,
-    fetch_initial_zeta_for_draw, fetch_stage_cbufs, fetch_stage_cbufs_with_counter,
+    WorkerHandle, WorkerMsg, check_cross_class_storage_image_aliases,
+    check_cross_class_storage_image_aliases_with_extra_tex, fetch_all_draw_storage_images,
+    fetch_all_draw_storage_images_with_gob_swap, fetch_stage_cbufs, fetch_stage_cbufs_with_counter,
     fetch_stage_graphics_storage_images, fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables,
-    is_full_target_rect, map_worker_shared_ssbos, map_worker_storage_images,
-    merge_depth_fallback_logs, merge_masked_color_rect, pack_zeta_depth_stencil,
-    read_rt_pixels_from_bus, read_rt_pixels_with_swizzled, read_zeta_d32_from_bus,
-    read_zeta_raw_from_bus, resolve_clear_rect, resolve_worker_draw_kind,
-    rt_pixel_width_and_format, session_needs_recreate_for_samples,
-    should_publish_resident_snapshot, supports_partial_clear_format,
-    trim_greedy_draw_ssbos_against_non_ssbos, unpack_zeta_depth_stencil,
-    validate_coalesced_ssbo_span, validate_draw_preconditions, vk_err_to_exec_err,
-    worker_tess_stages, write_rt_readback_to_bus, write_rt_readback_with_swizzled,
-    write_storage_image_readbacks_to_bus, write_zeta_d32_to_bus, write_zeta_raw_to_bus,
+    map_worker_shared_ssbos, map_worker_storage_images, merge_depth_fallback_logs,
+    resolve_worker_draw_kind, session_needs_recreate_for_samples, should_publish_resident_snapshot,
+    trim_greedy_draw_ssbos_against_non_ssbos, validate_coalesced_ssbo_span,
+    validate_draw_preconditions, vk_err_to_exec_err, worker_tess_stages,
+    write_storage_image_readbacks_to_bus,
 };
 use crate::VkBackendError;
 use crate::maxwell_3d::{
@@ -11622,10 +11624,8 @@ fn rtx_w20a_emulated_d24_depth_clamp_equal_and_less() {
 #[test]
 fn w22b_probe_and_fetch_stage_ssbos_sub_align_and_unmapped_fail_closed() {
     use super::state::resolve_draw_rasterizer_and_bias;
-    use super::{
-        fetch_all_draw_ssbos, fetch_stage_ssbos, probe_contiguous_mapped_ssbo,
-        write_draw_readbacks_to_bus,
-    };
+    use super::surface_io::write_draw_readbacks_to_bus;
+    use super::{fetch_all_draw_ssbos, fetch_stage_ssbos, probe_contiguous_mapped_ssbo};
     use viberden_shader::SsboBinding;
 
     let sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
@@ -12057,7 +12057,8 @@ impl GpuMemoryBus for AliasingBus {
 
 #[test]
 fn w22p1_delta1_ssbo_overlapping_writable_alias_and_diff_writeback() {
-    use super::{diff_changed_byte_spans, fetch_all_draw_ssbos, write_draw_readbacks_to_bus};
+    use super::surface_io::write_draw_readbacks_to_bus;
+    use super::{diff_changed_byte_spans, fetch_all_draw_ssbos};
     use viberden_shader::SsboBinding;
 
     // 1) diff_changed_byte_spans unit matrix (empty, unchanged, single, disjoint, full, mismatch).
@@ -12229,7 +12230,8 @@ fn w22p1_delta1_ssbo_overlapping_writable_alias_and_diff_writeback() {
     reason = "multi-step SSBO alias and streaming writeback test"
 )]
 fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
-    use super::{record_ssbo_alias_reject, write_draw_readbacks_to_bus};
+    use super::record_ssbo_alias_reject;
+    use super::surface_io::write_draw_readbacks_to_bus;
     use viberden_shader::SsboBinding;
 
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());

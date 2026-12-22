@@ -43,9 +43,9 @@ pub(super) fn record_ssbo_bind_range_cap_hit(
 /// probes up to [`MAX_SSBO_BIND_RANGE`] of guest memory; a game rebinding the same few pointers
 /// read that much per draw. An entry is reused while the guest wrote nothing in the range and the
 /// GMMU mapping is unchanged (the same epoch checks as [`TextureDecodeCache`]).
-const SSBO_HOT_PAGE_STRIKE_THRESHOLD: u8 = 2;
+const SSBO_HOT_PAGE_STRIKE_THRESHOLD: u8 = 4;
 const SSBO_MAX_HOT_PAGES_PER_ENTRY: usize = 2048;
-const SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS: u16 = 512;
+const SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS: u16 = 64;
 const SSBO_MRU_SLOTS: usize = 4;
 const SSBO_HOT_BLOOM_WORDS: usize = 256;
 

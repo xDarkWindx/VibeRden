@@ -764,39 +764,75 @@ unsafe fn atomic_bytes_equal_backing(src: *const AtomicU8, exp: *const u8, len: 
         let count = len;
         let mut eq: u64 = 1;
         // SAFETY: `src_ptr` and `exp_ptr` are valid, non-null for `count` bytes (`start..end`
-        // validated by `validate_physical_range`); x86-64 GPR loads perform relaxed byte-atomic
-        // loads without constructing `&[u8]` over `DeviceMemory` backing.
+        // validated by `validate_physical_range`); x86-64 SSE2/GPR loads perform relaxed
+        // byte-atomic loads without constructing `&[u8]` over `DeviceMemory` backing.
         unsafe {
             core::arch::asm!(
                 "2:",
-                "cmp {cnt}, 8",
+                "cmp {cnt}, 64",
                 "jb 3f",
+                "movdqu {v0}, [{src}]",
+                "movdqu {v1}, [{exp}]",
+                "pcmpeqb {v0}, {v1}",
+                "movdqu {v1}, [{src} + 16]",
+                "movdqu {v2}, [{exp} + 16]",
+                "pcmpeqb {v1}, {v2}",
+                "pand {v0}, {v1}",
+                "movdqu {v1}, [{src} + 32]",
+                "movdqu {v2}, [{exp} + 32]",
+                "pcmpeqb {v1}, {v2}",
+                "pand {v0}, {v1}",
+                "movdqu {v1}, [{src} + 48]",
+                "movdqu {v2}, [{exp} + 48]",
+                "pcmpeqb {v1}, {v2}",
+                "pand {v0}, {v1}",
+                "pmovmskb {a:e}, {v0}",
+                "cmp {a:e}, 0xffff",
+                "jne 8f",
+                "add {src}, 64",
+                "add {exp}, 64",
+                "sub {cnt}, 64",
+                "jmp 2b",
+                "3:",
+                "cmp {cnt}, 16",
+                "jb 4f",
+                "movdqu {v0}, [{src}]",
+                "movdqu {v1}, [{exp}]",
+                "pcmpeqb {v0}, {v1}",
+                "pmovmskb {a:e}, {v0}",
+                "cmp {a:e}, 0xffff",
+                "jne 8f",
+                "add {src}, 16",
+                "add {exp}, 16",
+                "sub {cnt}, 16",
+                "jmp 3b",
+                "4:",
+                "test {cnt}, 8",
+                "jz 5f",
                 "mov {a}, qword ptr [{src}]",
                 "cmp {a}, qword ptr [{exp}]",
                 "jne 8f",
                 "add {src}, 8",
                 "add {exp}, 8",
-                "sub {cnt}, 8",
-                "jmp 2b",
-                "3:",
+                "5:",
                 "test {cnt}, 4",
-                "jz 4f",
+                "jz 6f",
                 "mov {a:e}, dword ptr [{src}]",
                 "cmp {a:e}, dword ptr [{exp}]",
                 "jne 8f",
                 "add {src}, 4",
                 "add {exp}, 4",
-                "4:",
+                "6:",
                 "and {cnt}, 3",
                 "jz 9f",
-                "5:",
+                "7:",
                 "mov {a:l}, byte ptr [{src}]",
                 "cmp {a:l}, byte ptr [{exp}]",
                 "jne 8f",
                 "inc {src}",
                 "inc {exp}",
                 "dec {cnt}",
-                "jnz 5b",
+                "jnz 7b",
                 "jmp 9f",
                 "8:",
                 "xor {eq:e}, {eq:e}",
@@ -806,6 +842,9 @@ unsafe fn atomic_bytes_equal_backing(src: *const AtomicU8, exp: *const u8, len: 
                 cnt = inout(reg) count => _,
                 eq = inout(reg) eq,
                 a = out(reg) _,
+                v0 = out(xmm_reg) _,
+                v1 = out(xmm_reg) _,
+                v2 = out(xmm_reg) _,
                 options(nostack, readonly),
             );
         }
@@ -1352,7 +1391,10 @@ mod tests {
     fn bytes_equal_physical_detects_every_byte_position_and_length() -> Result<(), HostMemoryError> {
         let mem = test_device_memory(2)?;
         for &offset in &[0_u64, 1, 3, 7, 13, 64] {
-            for &len in &[0_usize, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 31, 64, 300] {
+            for &len in &[
+                0_usize, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128,
+                300, 4096,
+            ] {
                 let mut data: Vec<u8> = (0..len)
                     .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(11)) & 0xFF).unwrap_or(0))
                     .collect();
@@ -1360,7 +1402,24 @@ mod tests {
                 mem.write_physical(pa, &data)?;
                 assert!(mem.bytes_equal_physical(pa, &data)?);
                 if len > 0 {
-                    for &pos in &[0, len / 2, len.saturating_sub(1)] {
+                    // Exercise every 16-byte SIMD lane and tail boundary.
+                    let probes = [
+                        0,
+                        15,
+                        16,
+                        31,
+                        32,
+                        47,
+                        48,
+                        63,
+                        64,
+                        len / 2,
+                        len.saturating_sub(1),
+                    ];
+                    for &pos in &probes {
+                        if pos >= len {
+                            continue;
+                        }
                         if let Some(b) = data.get_mut(pos) {
                             *b ^= 0x01;
                         }

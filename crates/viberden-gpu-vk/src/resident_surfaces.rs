@@ -301,12 +301,127 @@ pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
 /// The worker thread owns the surfaces and is the only publisher; it publishes before it replies, so
 /// whoever waited for a draw sees that draw here. Lets a memory access that touches no dirty surface
 /// go ahead without a round trip to the worker.
+/// Lock-free 2048-bit coarse address-block filter (1 MiB per bit, 2 GiB cycle) used to reject
+/// non-overlapping physical/virtual lookups without acquiring the exact interval `Mutex`.
+#[derive(Debug)]
+pub(crate) struct PhysBlockBitmap {
+    words: [AtomicU64; Self::WORDS],
+}
+
+impl Default for PhysBlockBitmap {
+    fn default() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; Self::WORDS],
+        }
+    }
+}
+
+impl PhysBlockBitmap {
+    pub(crate) const WORDS: usize = 32;
+    const BITS: u64 = (Self::WORDS as u64) * 64;
+    const BIT_MASK: u64 = Self::BITS - 1;
+    const SHIFT: u32 = 20;
+
+    pub(crate) fn mark_range_words(words: &mut [u64; Self::WORDS], start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let first = start >> Self::SHIFT;
+        let last = start.saturating_add(len).saturating_sub(1) >> Self::SHIFT;
+        if last.saturating_sub(first) >= Self::BITS {
+            words.fill(u64::MAX);
+            return;
+        }
+        for blk in first..=last {
+            let bit = blk & Self::BIT_MASK;
+            let wi = usize::try_from(bit >> 6).unwrap_or(0);
+            if let Some(slot) = words.get_mut(wi) {
+                *slot |= 1u64 << (bit & 63);
+            }
+        }
+    }
+
+    pub(crate) fn insert_range(&self, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let first = start >> Self::SHIFT;
+        let last = start.saturating_add(len).saturating_sub(1) >> Self::SHIFT;
+        if first == last {
+            let bit = first & Self::BIT_MASK;
+            let wi = usize::try_from(bit >> 6).unwrap_or(0);
+            if let Some(word) = self.words.get(wi) {
+                word.fetch_or(1u64 << (bit & 63), Ordering::Release);
+            }
+            return;
+        }
+        let mut tmp = [0u64; Self::WORDS];
+        Self::mark_range_words(&mut tmp, start, len);
+        self.or_words(&tmp);
+    }
+
+    pub(crate) fn or_words(&self, words: &[u64; Self::WORDS]) {
+        for (dst, &src) in self.words.iter().zip(words.iter()) {
+            if src != 0 {
+                dst.fetch_or(src, Ordering::Release);
+            }
+        }
+    }
+
+    pub(crate) fn store_words(&self, words: &[u64; Self::WORDS]) {
+        for (dst, &src) in self.words.iter().zip(words.iter()) {
+            dst.store(src, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn clear_all(&self) {
+        for dst in &self.words {
+            dst.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn may_overlap_range(&self, start: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let first = start >> Self::SHIFT;
+        let last = start.saturating_add(len).saturating_sub(1) >> Self::SHIFT;
+        if first == last {
+            let bit = first & Self::BIT_MASK;
+            let wi = usize::try_from(bit >> 6).unwrap_or(0);
+            let mask = 1u64 << (bit & 63);
+            return self
+                .words
+                .get(wi)
+                .is_none_or(|w| (w.load(Ordering::Acquire) & mask) != 0);
+        }
+        if last.saturating_sub(first) >= Self::BITS {
+            return true;
+        }
+        for blk in first..=last {
+            let bit = blk & Self::BIT_MASK;
+            let wi = usize::try_from(bit >> 6).unwrap_or(0);
+            let mask = 1u64 << (bit & 63);
+            if self
+                .words
+                .get(wi)
+                .is_none_or(|w| (w.load(Ordering::Acquire) & mask) != 0)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DirtySurfaceIndex {
     generation: AtomicU64,
     count: AtomicU64,
     min_start: AtomicU64,
     max_end: AtomicU64,
+    bitmap: PhysBlockBitmap,
     /// Sorted and disjoint, see [`normalize_phys_ranges`].
     ranges: Mutex<Vec<(u64, u64)>>,
 }
@@ -325,6 +440,13 @@ impl DirtySurfaceIndex {
             guard.extend_from_slice(&entry.key.phys_ranges);
         }
         normalize_phys_ranges(&mut guard);
+        let mut new_words = [0u64; PhysBlockBitmap::WORDS];
+        for &(s, l) in guard.iter() {
+            PhysBlockBitmap::mark_range_words(&mut new_words, s, l);
+        }
+        // Two-phase bitmap update: OR newly dirty blocks before publishing `count`/`generation`,
+        // then clear removed blocks afterwards so readers never observe a false negative.
+        self.bitmap.or_words(&new_words);
         let (min_s, max_e) = match (guard.first(), guard.last()) {
             (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
             _ => (u64::MAX, 0),
@@ -333,6 +455,7 @@ impl DirtySurfaceIndex {
         self.max_end.store(max_e, Ordering::Release);
         self.count.store(count, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
+        self.bitmap.store_words(&new_words);
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -353,6 +476,12 @@ impl DirtySurfaceIndex {
             .iter()
             .any(|&(start, len)| len > 0 && start < max_e && start.saturating_add(len) > min_s);
         if !any_in_bbox {
+            return false;
+        }
+        if !ranges
+            .iter()
+            .any(|&(start, len)| self.bitmap.may_overlap_range(start, len))
+        {
             return false;
         }
         let guard = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);

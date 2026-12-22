@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use viberden_types::PageIndex;
 
 use crate::maxwell_3d::SsboReadback;
-use crate::resident_surfaces::{FxHashSet, normalize_phys_ranges, ranges_overlap};
+use crate::resident_surfaces::{FxHashSet, PhysBlockBitmap, normalize_phys_ranges, ranges_overlap};
 
 /// Cache entry and physical segments an SSBO is landed into.
 type EarlyLandTarget = (u64, Arc<[(u64, u64, u64)]>);
@@ -132,6 +132,8 @@ pub(super) struct DirtySsboIndex {
     phys_bbox_max: AtomicU64,
     pub(super) va_bbox_min: AtomicU64,
     pub(super) va_bbox_max: AtomicU64,
+    phys_bitmap: PhysBlockBitmap,
+    pub(super) va_bitmap: PhysBlockBitmap,
     pub(super) bus_lands: AtomicU64,
     pub(super) host_lands: AtomicU64,
     pub(super) has_pending_syncs: AtomicBool,
@@ -153,6 +155,8 @@ impl Default for DirtySsboIndex {
             phys_bbox_max: AtomicU64::new(0),
             va_bbox_min: AtomicU64::new(u64::MAX),
             va_bbox_max: AtomicU64::new(0),
+            phys_bitmap: PhysBlockBitmap::default(),
+            va_bitmap: PhysBlockBitmap::default(),
             bus_lands: AtomicU64::new(0),
             host_lands: AtomicU64::new(0),
             has_pending_syncs: AtomicBool::new(false),
@@ -174,25 +178,34 @@ impl DirtySsboIndex {
         let mut p_hi = 0u64;
         let mut v_lo = u64::MAX;
         let mut v_hi = 0u64;
+        let mut p_words = [0u64; PhysBlockBitmap::WORDS];
+        let mut v_words = [0u64; PhysBlockBitmap::WORDS];
         for rec in records {
             for &(s, e) in &rec.dirty_spans {
                 if e > s {
                     let va = rec.entry_base.saturating_add(s);
+                    let span_len = e.saturating_sub(s);
                     v_lo = v_lo.min(va);
                     v_hi = v_hi.max(rec.entry_base.saturating_add(e));
+                    PhysBlockBitmap::mark_range_words(&mut v_words, va, span_len);
                 }
             }
             for &(pa, len) in rec.phys_ranges.iter() {
                 if len > 0 {
                     p_lo = p_lo.min(pa);
                     p_hi = p_hi.max(pa.saturating_add(len));
+                    PhysBlockBitmap::mark_range_words(&mut p_words, pa, len);
                 }
             }
         }
+        self.phys_bitmap.or_words(&p_words);
+        self.va_bitmap.or_words(&v_words);
         self.phys_bbox_min.store(p_lo, Ordering::Release);
         self.phys_bbox_max.store(p_hi, Ordering::Release);
         self.va_bbox_min.store(v_lo, Ordering::Release);
         self.va_bbox_max.store(v_hi, Ordering::Release);
+        self.phys_bitmap.store_words(&p_words);
+        self.va_bitmap.store_words(&v_words);
     }
 
     fn widen_va_bbox(&self, va: u64, len: u64) {
@@ -456,11 +469,15 @@ impl DirtySsboIndex {
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         for &(s, e) in add_spans {
             if e > s {
-                self.widen_va_bbox(entry_base.saturating_add(s), e.saturating_sub(s));
+                let va = entry_base.saturating_add(s);
+                let span_len = e.saturating_sub(s);
+                self.va_bitmap.insert_range(va, span_len);
+                self.widen_va_bbox(va, span_len);
             }
         }
         for &(_, pa, len) in add_segments {
             if len > 0 {
+                self.phys_bitmap.insert_range(pa, len);
                 self.phys_bbox_min.fetch_min(pa, Ordering::AcqRel);
                 self.phys_bbox_max
                     .fetch_max(pa.saturating_add(len), Ordering::AcqRel);
@@ -554,7 +571,7 @@ impl DirtySsboIndex {
         let end = va.saturating_add(len);
         let lo = self.va_bbox_min.load(Ordering::Acquire);
         let hi = self.va_bbox_max.load(Ordering::Acquire);
-        if lo >= hi || end <= lo || va >= hi {
+        if lo >= hi || end <= lo || va >= hi || !self.va_bitmap.may_overlap_range(va, len) {
             return false;
         }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
@@ -574,7 +591,7 @@ impl DirtySsboIndex {
         let end = va.saturating_add(len);
         let lo = self.va_bbox_min.load(Ordering::Acquire);
         let hi = self.va_bbox_max.load(Ordering::Acquire);
-        if lo >= hi || end <= lo || va >= hi {
+        if lo >= hi || end <= lo || va >= hi || !self.va_bitmap.may_overlap_range(va, len) {
             return None;
         }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
@@ -612,6 +629,9 @@ impl DirtySsboIndex {
             || !phys_ranges
                 .iter()
                 .any(|&(s, l)| l > 0 && s < hi && s.saturating_add(l) > lo)
+            || !phys_ranges
+                .iter()
+                .any(|&(s, l)| self.phys_bitmap.may_overlap_range(s, l))
         {
             return false;
         }
@@ -697,6 +717,8 @@ impl DirtySsboIndex {
         self.va_bbox_min.store(u64::MAX, Ordering::Release);
         self.va_bbox_max.store(0, Ordering::Release);
         self.count.store(0, Ordering::Release);
+        self.phys_bitmap.clear_all();
+        self.va_bitmap.clear_all();
         self.has_pending_overlays.store(false, Ordering::Release);
         taken
     }
@@ -796,5 +818,47 @@ mod tests {
             idx.set_write_seq_if_early_landing(42, 4),
             Some(EarlyLandWriteSeqStatus::Updated)
         ));
+    }
+
+    #[test]
+    fn dirty_ssbo_bitmap_tracks_insert_remove_restore_and_take_all() {
+        let idx = DirtySsboIndex::default();
+        let _ = idx.insert_dirty_spans(
+            0x100_0000,
+            1,
+            1,
+            &[(0, 0x2000)],
+            &[(0, 0x100_0000, 0x2000)],
+        );
+        let _ = idx.insert_dirty_spans(
+            0x900_0000,
+            2,
+            2,
+            &[(0, 0x2000)],
+            &[(0, 0x900_0000, 0x2000)],
+        );
+        // Inside the global bbox [0x100_0000, 0x900_2000) but outside every 1 MiB dirty block.
+        assert!(!idx.overlaps_phys(&[(0x500_0000, 0x1000)]));
+        assert!(!idx.overlaps_va(0x500_0000, 0x1000));
+        assert!(idx.overlaps_phys(&[(0x100_1000, 0x1000)]));
+        assert!(idx.overlaps_phys(&[(0x900_0000, 0x1000)]));
+        assert!(idx.overlaps_va(0x900_1000, 0x1000));
+
+        // Remove record 1; its bitmap bit clears while record 2 remains set.
+        let taken = idx.take_overlapping_phys(&[(0x100_0000, 0x1000)]);
+        assert_eq!(taken.len(), 1);
+        assert!(!idx.overlaps_phys(&[(0x100_0000, 0x1000)]));
+        assert!(idx.overlaps_phys(&[(0x900_0000, 0x1000)]));
+
+        // Restoring record 1 re-sets its bitmap bits.
+        idx.restore_records(taken);
+        assert!(idx.overlaps_phys(&[(0x100_0000, 0x1000)]));
+        assert!(idx.overlaps_va(0x100_0000, 0x1000));
+
+        // `take_all` clears both bitmaps.
+        let all = idx.take_all();
+        assert_eq!(all.len(), 2);
+        assert!(!idx.overlaps_phys(&[(0x100_0000, 0x1000)]));
+        assert!(!idx.overlaps_va(0x900_0000, 0x1000));
     }
 }

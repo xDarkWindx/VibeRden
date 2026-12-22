@@ -38,6 +38,7 @@ use super::targets::{
     blend_reads_dst_alpha, target_reconfigure_flags, validate_rt_blend_support,
     verify_color_target_format_supported,
 };
+use super::textures::{MAX_RESIDENT_SAMPLERS, validate_texture_view_geometry};
 use super::vertex::{
     Maxwell3dIndexType, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
     Maxwell3dVertexInputRate, Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
@@ -49,9 +50,8 @@ use super::viewport::{
     needs_scaled_readback,
 };
 use super::{
-    DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG,
-    MAX_RESIDENT_SAMPLERS, Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession,
-    record_depth_fallback_if_emulated, validate_texture_view_geometry,
+    DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG, Maxwell3dDrawDesc,
+    Maxwell3dSessionConfig, Maxwell3dVkSession, record_depth_fallback_if_emulated,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,

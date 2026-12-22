@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -696,10 +696,67 @@ pub struct SyncpointSlot {
     pub max_val: u32,
 }
 
+/// Lock-free atomic mirror of committed Host1x syncpoint completed values (`min_val`).
+///
+/// Owned by [`NvDrvState`] and updated whenever its authoritative [`SyncpointTable`] changes a
+/// slot's `min_val` (`Release`), allowing GPU front/back threads to read global syncpoint counters
+/// (`Acquire`) without locking `Mutex<NvDrvState>`.
+pub struct PublishedSyncpoints {
+    min_vals: Box<[AtomicU32; MAX_SYNCPOINTS]>,
+}
+
+impl Default for PublishedSyncpoints {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for PublishedSyncpoints {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublishedSyncpoints")
+            .field("slots", &MAX_SYNCPOINTS)
+            .finish()
+    }
+}
+
+impl PublishedSyncpoints {
+    /// Creates a zeroed published syncpoint snapshot covering all [`MAX_SYNCPOINTS`] slots.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            min_vals: Box::new(std::array::from_fn(|_| AtomicU32::new(0))),
+        }
+    }
+
+    /// Returns the latest committed `min_val` for syncpoint `id`, or `None` if out of range.
+    #[must_use]
+    pub fn read(&self, id: u32) -> Option<u32> {
+        let idx = usize::try_from(id).ok()?;
+        self.min_vals.get(idx).map(|a| a.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn store(&self, idx: usize, val: u32) {
+        if let Some(a) = self.min_vals.get(idx) {
+            a.store(val, Ordering::Release);
+        }
+    }
+}
+
 /// Shared 192-slot Host1x syncpoint table owned by [`NvDrvState`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SyncpointTable {
     slots: Box<[SyncpointSlot; MAX_SYNCPOINTS]>,
+    published: Option<Arc<PublishedSyncpoints>>,
+}
+
+impl Clone for SyncpointTable {
+    fn clone(&self) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            // A cloned table is a detached snapshot and must never overwrite live atomics.
+            published: None,
+        }
+    }
 }
 
 impl Default for SyncpointTable {
@@ -714,6 +771,20 @@ impl SyncpointTable {
     pub fn new() -> Self {
         Self {
             slots: Box::new([SyncpointSlot::default(); MAX_SYNCPOINTS]),
+            published: None,
+        }
+    }
+
+    pub(crate) fn with_published(published: Arc<PublishedSyncpoints>) -> Self {
+        Self {
+            slots: Box::new([SyncpointSlot::default(); MAX_SYNCPOINTS]),
+            published: Some(published),
+        }
+    }
+
+    fn publish_min_val(&self, idx: usize, val: u32) {
+        if let Some(published) = &self.published {
+            published.store(idx, val);
         }
     }
 
@@ -724,6 +795,7 @@ impl SyncpointTable {
                 slot.allocated = true;
                 slot.min_val = 0;
                 slot.max_val = 0;
+                self.publish_min_val(idx, 0);
                 return u32::try_from(idx).ok();
             }
         }
@@ -736,6 +808,7 @@ impl SyncpointTable {
             && let Some(slot) = self.slots.get_mut(idx)
         {
             *slot = SyncpointSlot::default();
+            self.publish_min_val(idx, 0);
         }
     }
 
@@ -761,6 +834,7 @@ impl SyncpointTable {
         let next = slot.max_val.wrapping_add(delta);
         slot.max_val = next;
         slot.min_val = next;
+        self.publish_min_val(idx, next);
         Some(next)
     }
 
@@ -779,7 +853,9 @@ impl SyncpointTable {
         let idx = usize::try_from(id).ok()?;
         let slot = self.slots.get_mut(idx)?;
         slot.min_val = slot.min_val.wrapping_add(delta);
-        Some(slot.min_val)
+        let next = slot.min_val;
+        self.publish_min_val(idx, next);
+        Some(next)
     }
 
     /// Applies `delta` increments that ran without a reservation: both counters move, so work
@@ -789,7 +865,10 @@ impl SyncpointTable {
         let slot = self.slots.get_mut(idx)?;
         slot.max_val = slot.max_val.wrapping_add(delta);
         slot.min_val = slot.min_val.wrapping_add(delta);
-        Some(slot.max_val)
+        let next_min = slot.min_val;
+        let next_max = slot.max_val;
+        self.publish_min_val(idx, next_min);
+        Some(next_max)
     }
 
     /// Applies every increment recorded in `local` (a table a backend ran against) as unreserved
@@ -1430,6 +1509,26 @@ impl OwnedNvGpuAsView {
     #[must_use]
     pub const fn syncpoint_shim_va(&self) -> Option<u64> {
         self.syncpoint_shim_va
+    }
+
+    /// Builds an [`OwnedNvGpuAsView`] from explicit `(gpu_va, guest_va, size)` mappings and an
+    /// optional syncpoint shim GPU VA page.
+    #[must_use]
+    pub fn from_mappings(
+        mut mappings: Vec<(u64, u64, u64)>,
+        syncpoint_shim_va: Option<u64>,
+    ) -> Self {
+        mappings.sort_by_key(|&(gpu_va, _, _)| gpu_va);
+        let resolved: Vec<(u64, ResolvedGpuMapping)> = mappings
+            .into_iter()
+            .map(|(gpu_va, guest_va, size)| (gpu_va, ResolvedGpuMapping { guest_va, size }))
+            .collect();
+        Self {
+            mappings: Some(resolved.into()),
+            mapping_generation: 1,
+            invalidation_log: GpuInvalidationLog::default(),
+            syncpoint_shim_va,
+        }
     }
 
     /// Returns the monotonic GMMU mapping generation captured for the bound address space (`0` if unbound).
@@ -2695,6 +2794,7 @@ pub struct NvDrvState {
     open_fds: BTreeMap<i32, OpenDevice>,
     nvmap: NvMapTable,
     syncpoints: SyncpointTable,
+    published_syncpoints: Arc<PublishedSyncpoints>,
     zbc: ZbcTable,
     gpfifo_submits_rejected: u64,
     gpfifo_entries_rejected: u64,
@@ -2773,6 +2873,7 @@ impl NvDrvState {
     /// Creates a deterministic fresh [`NvDrvState`] with zero open file descriptors.
     #[must_use]
     pub fn new() -> Self {
+        let published_syncpoints = Arc::new(PublishedSyncpoints::new());
         Self {
             native_waits: Vec::new(),
             video_backend: Arc::new(viberden_video_core::backend::NoBackend),
@@ -2782,7 +2883,8 @@ impl NvDrvState {
             next_as_group: 1,
             open_fds: BTreeMap::new(),
             nvmap: NvMapTable::new(),
-            syncpoints: SyncpointTable::new(),
+            syncpoints: SyncpointTable::with_published(Arc::clone(&published_syncpoints)),
+            published_syncpoints,
             zbc: ZbcTable::default(),
             gpfifo_submits_rejected: 0,
             gpfifo_entries_rejected: 0,
@@ -2875,6 +2977,12 @@ impl NvDrvState {
     #[must_use]
     pub fn syncpoint_notify(&self) -> Arc<SyncpointNotify> {
         Arc::clone(&self.syncpoint_notify)
+    }
+
+    /// Returns the lock-free published mirror of committed syncpoint `min_val` counters.
+    #[must_use]
+    pub fn published_syncpoints(&self) -> Arc<PublishedSyncpoints> {
+        Arc::clone(&self.published_syncpoints)
     }
 
     pub(crate) fn sync_native_waits_count(&self) {
@@ -14562,5 +14670,43 @@ mod tests {
             );
             assert!(!s.host1x_iova.by_handle.contains_key(&dpb_h));
         }
+    }
+
+    #[test]
+    fn published_syncpoints_mirrors_authoritative_min_val_and_ignores_detached_clones() {
+        let mut state = NvDrvState::new();
+        let published = state.published_syncpoints();
+        let sp = state.syncpoints_mut().allocate_syncpoint().expect("alloc");
+        assert_eq!(published.read(sp), Some(0));
+        assert_eq!(published.read(MAX_SYNCPOINTS as u32), None);
+
+        // `reserve` raises `max_val` only and must not publish an uncompleted `min_val`.
+        assert_eq!(state.syncpoints_mut().reserve(sp, 3), Some(3));
+        assert_eq!(published.read(sp), Some(0));
+
+        // `complete` and `advance` advance `min_val` and publish immediately.
+        assert_eq!(state.syncpoints_mut().complete(sp, 2), Some(2));
+        assert_eq!(published.read(sp), Some(2));
+        assert_eq!(state.syncpoints_mut().advance(sp, 4), Some(7));
+        assert_eq!(published.read(sp), Some(6));
+
+        // `advance_from` aggregates local increments into the published mirror.
+        let mut local = SyncpointTable::new();
+        assert_eq!(local.increment_sync(sp, 5), Some(5));
+        state.syncpoints_mut().advance_from(&local);
+        assert_eq!(published.read(sp), Some(11));
+
+        // `increment_sync` publishes the synchronized value.
+        assert_eq!(state.syncpoints_mut().increment_sync(sp, 2), Some(14));
+        assert_eq!(published.read(sp), Some(14));
+
+        // A cloned snapshot table is detached and must not overwrite live published values.
+        let mut detached = state.syncpoints().clone();
+        assert_eq!(detached.increment_sync(sp, 99), Some(113));
+        assert_eq!(published.read(sp), Some(14));
+
+        // Freeing resets the published value back to 0.
+        state.syncpoints_mut().free_syncpoint(sp);
+        assert_eq!(published.read(sp), Some(0));
     }
 }

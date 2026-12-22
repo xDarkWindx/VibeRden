@@ -74,7 +74,7 @@ use viberden_hos::scheduler::ThreadCreateParams;
 use viberden_hos::services::fsp_srv::SaveDataBackend;
 use viberden_hos::services::hid::HID_SHARED_MEMORY_SIZE;
 use viberden_hos::services::nvdrv::{
-    NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, SyncpointTable,
+    NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, PublishedSyncpoints, SyncpointTable,
 };
 use viberden_hos::services::pl::{
     FontRegion, PL_BFTTF_MAGIC, PL_SHARED_FONT_COUNT, PL_SHARED_FONT_FILENAMES,
@@ -2004,6 +2004,7 @@ struct CliGpuMemoryBus<'a, 'h, 'g> {
     guards: &'g mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
     as_space: &'a OwnedNvGpuAsView,
     syncpoints: &'a mut SyncpointTable,
+    published_syncpoints: Option<&'a PublishedSyncpoints>,
     gpu_time_ns: u64,
     land_handle: Option<VkMaxwell3dLandHandle>,
     scratch: RefCell<CliBusScratch>,
@@ -2401,7 +2402,12 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             if let Ok(id_u32) = u32::try_from(id)
                 && let Some(slot) = self.syncpoints.slot(id_u32)
             {
-                dst.copy_from_slice(&slot.min_val.to_le_bytes());
+                let global = self
+                    .published_syncpoints
+                    .and_then(|published| published.read(id_u32))
+                    .unwrap_or(0);
+                let val = global.wrapping_add(slot.min_val);
+                dst.copy_from_slice(&val.to_le_bytes());
                 return Ok(());
             }
         }
@@ -4304,6 +4310,7 @@ struct CliMaxwellGpuBackend {
     live_control: Option<Arc<LiveControlMetrics>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
     nvdrv_state_weak: Option<std::sync::Weak<Mutex<NvDrvState>>>,
+    published_syncpoints: Option<Arc<PublishedSyncpoints>>,
     next_work_seq: u64,
     perf_timing_enabled: bool,
     bus_scratch: CliBusScratch,
@@ -4582,6 +4589,7 @@ impl CliMaxwellGpuBackend {
             live_control,
             trace_recorder,
             nvdrv_state_weak: None,
+            published_syncpoints: None,
             next_work_seq: 0,
             perf_timing_enabled,
             bus_scratch: CliBusScratch::default(),
@@ -4718,6 +4726,7 @@ impl CliMaxwellGpuBackend {
                 guards,
                 as_space,
                 syncpoints,
+                published_syncpoints: self.published_syncpoints.as_deref(),
                 gpu_time_ns,
                 land_handle: self.land_handle.clone(),
                 scratch: RefCell::new(std::mem::take(&mut self.bus_scratch)),
@@ -5331,6 +5340,11 @@ fn attach_maxwell_gpu_backend_with_options(
     )?;
     let diag = backend.diagnostics();
     let present_handle = backend.present_handle();
+    let published_syncpoints = nvdrv_state
+        .lock()
+        .map_err(|_| String::from("nvdrv_state mutex poisoned while reading published syncpoints"))?
+        .published_syncpoints();
+    backend.published_syncpoints = Some(published_syncpoints);
     let split_puller = policies.mode_name(viberden_policy::PolicyId::GpuThreading) == "split";
     let boxed: Box<dyn NvGpuChannelBackend> = if split_puller {
         backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
@@ -22512,6 +22526,7 @@ mod tests {
             guards: &mut empty_guards,
             as_space: &unbound_as,
             syncpoints: &mut sp,
+            published_syncpoints: None,
             gpu_time_ns: 0,
             land_handle: None,
             scratch: RefCell::new(super::CliBusScratch::default()),
@@ -22527,6 +22542,7 @@ mod tests {
             guards: &mut live_guards,
             as_space: &unbound_as,
             syncpoints: &mut sp,
+            published_syncpoints: None,
             gpu_time_ns: 0,
             land_handle: None,
             scratch: RefCell::new(super::CliBusScratch::default()),
@@ -28420,6 +28436,7 @@ mod tests {
                 guards: &mut empty_guards,
                 as_space: &as_space,
                 syncpoints: &mut syncpoints,
+                published_syncpoints: None,
                 gpu_time_ns: 0,
                 land_handle: None,
                 scratch: RefCell::new(super::CliBusScratch::default()),
@@ -28445,6 +28462,7 @@ mod tests {
                 guards: &mut unmapped_guards,
                 as_space: &as_space,
                 syncpoints: &mut syncpoints,
+                published_syncpoints: None,
                 gpu_time_ns: 0,
                 land_handle: None,
                 scratch: RefCell::new(super::CliBusScratch::default()),
@@ -31976,6 +31994,7 @@ mod tests {
                 guards: &mut empty_guards,
                 as_space: &unbound_as,
                 syncpoints: &mut syncpoints,
+                published_syncpoints: None,
                 gpu_time_ns: 0,
                 land_handle: None,
                 scratch: RefCell::new(super::CliBusScratch::default()),
@@ -31997,6 +32016,7 @@ mod tests {
                 guards: &mut rec_guards,
                 as_space: &unbound_as,
                 syncpoints: &mut syncpoints,
+                published_syncpoints: None,
                 gpu_time_ns: 0,
                 land_handle: None,
                 scratch: RefCell::new(super::CliBusScratch::default()),
@@ -33070,5 +33090,147 @@ mod tests {
         assert!(!super::vi_max_frames_reached(&vi, None));
         assert!(super::vi_max_frames_reached(&vi, Some(2)));
         assert!(!super::vi_max_frames_reached(&vi, Some(3)));
+    }
+
+    #[test]
+    fn gpu_backend_syncpoint_shim_reads_global_plus_local_increments() {
+        use std::cell::RefCell;
+        use std::sync::{Arc, Mutex};
+        use viberden_gpu_core::maxwell::GpuMemoryBus;
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{
+            NvDrvState, NvResult, OwnedNvGpuAsView, SyncpointTable,
+        };
+        use viberden_hw_spec::maxwell::puller_method;
+        use viberden_types::{
+            ByteLen, GpuVAddr, GuestPAddr, GuestVAddr, MappingEpoch, WriterId,
+        };
+
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let guest_pb_va = GuestVAddr::new(0x0040_0000);
+        let gpu_pb_va = 0x0010_0000_u64;
+        let shim_va = 0x0020_0000_u64;
+        let mut pub_host = super::HostMappingPublisher::new(host.as_ref());
+        pub_host
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: guest_pb_va,
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(0x0010_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+
+        let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
+        let (sp, published) = {
+            let mut st = nvdrv.lock().unwrap();
+            let sp = st.syncpoints_mut().allocate_syncpoint().unwrap();
+            assert_eq!(st.syncpoints_mut().increment_sync(sp, 5), Some(5));
+            (sp, st.published_syncpoints())
+        };
+        let as_view = OwnedNvGpuAsView::from_mappings(
+            vec![(gpu_pb_va, guest_pb_va.get(), 0x1000)],
+            Some(shim_va),
+        );
+
+        // 1. Direct CliGpuMemoryBus shim read returns global + local (with wrapping).
+        let mut local = SyncpointTable::new();
+        {
+            let mut guards = vec![host.open_producer_view(WriterId::HleService(1)).unwrap()];
+            let mut bus = super::CliGpuMemoryBus {
+                guards: &mut guards,
+                as_space: &as_view,
+                syncpoints: &mut local,
+                published_syncpoints: Some(published.as_ref()),
+                gpu_time_ns: 0,
+                land_handle: None,
+                scratch: RefCell::new(super::CliBusScratch::default()),
+            };
+            let sp_va = GpuVAddr::new(shim_va + u64::from(sp) * 4);
+            let mut buf = [0u8; 4];
+            bus.read_gpu(sp_va, &mut buf).unwrap();
+            assert_eq!(u32::from_le_bytes(buf), 5);
+
+            bus.increment_syncpoint(sp).unwrap();
+            bus.increment_syncpoint(sp).unwrap();
+            bus.read_gpu(sp_va, &mut buf).unwrap();
+            assert_eq!(u32::from_le_bytes(buf), 7);
+
+            {
+                let mut st = nvdrv.lock().unwrap();
+                let delta = (u32::MAX - 1).wrapping_sub(5);
+                assert_eq!(
+                    st.syncpoints_mut().increment_sync(sp, delta),
+                    Some(u32::MAX - 1)
+                );
+            }
+            bus.increment_syncpoint(sp).unwrap(); // local = 3
+            bus.read_gpu(sp_va, &mut buf).unwrap();
+            assert_eq!(u32::from_le_bytes(buf), 1);
+        }
+
+        // 2. End-to-end exact backend attached via attach_maxwell_gpu_backend:
+        //    reset global to 5, submit a pushbuffer that increments `sp` twice locally and then
+        //    acquires `shim_va + sp*4 == 7`. Without global+local shim reads, it reads 2 and parks.
+        {
+            let mut st = nvdrv.lock().unwrap();
+            st.syncpoints_mut().free_syncpoint(sp);
+            let sp2 = st.syncpoints_mut().allocate_syncpoint().unwrap();
+            assert_eq!(sp2, sp);
+            assert_eq!(st.syncpoints_mut().increment_sync(sp, 5), Some(5));
+        }
+        let sp_va = shim_va + u64::from(sp) * 4;
+        let mut words = Vec::new();
+        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_PAYLOAD, 0);
+        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_HIGH,
+            u32::try_from(sp_va >> 32).unwrap(),
+        );
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_LOW,
+            u32::try_from(sp_va & 0xFFFF_FFFF).unwrap(),
+        );
+        push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_SEQUENCE, 7);
+        push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_TRIGGER, 1); // Acquire Equal
+
+        let mut pb_bytes = Vec::with_capacity(words.len() * 4);
+        for &w in &words {
+            pb_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        pub_host
+            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .unwrap();
+        let entry = make_gpfifo_word(gpu_pb_va, words.len());
+
+        super::attach_maxwell_gpu_backend(
+            &nvdrv,
+            vec![Arc::clone(&host)],
+            &PolicySet::default(),
+        )
+        .unwrap();
+        let backend_arc = nvdrv.lock().unwrap().take_gpu_backend().unwrap();
+        let mut submit_local = SyncpointTable::new();
+        {
+            let mut backend = backend_arc.lock().unwrap();
+            let res = backend.submit_gpfifo(1, &[entry], &as_view, &mut submit_local, 0);
+            assert_eq!(res, NvResult::Success);
+            assert!(
+                !backend.channel_parked(1),
+                "acquire on syncpoint shim must see global (5) + local (2) == 7 without parking"
+            );
+        }
+        assert_eq!(submit_local.slot(sp).unwrap().min_val, 2);
     }
 }

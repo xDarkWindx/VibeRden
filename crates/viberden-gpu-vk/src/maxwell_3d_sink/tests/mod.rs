@@ -15,7 +15,8 @@ mod textures;
 use std::collections::BTreeMap;
 
 use viberden_gpu_core::maxwell::{
-    BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus, MAX_CONST_BUFFER_SLOTS,
+    BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus, GpuMemoryReader,
+    MAX_CONST_BUFFER_SLOTS,
     Maxwell3dBlendState, Maxwell3dDepthState, Maxwell3dDescriptorPool, Maxwell3dDrawSnapshot,
     Maxwell3dRenderTarget, Maxwell3dScissor as CoreScissor, Maxwell3dShaderProgramSnapshot,
     Maxwell3dSurfaceClip, Maxwell3dViewport as CoreViewport, Maxwell3dViewportSnapshot,
@@ -124,7 +125,7 @@ impl SparseBus {
     }
 }
 
-impl GpuMemoryBus for SparseBus {
+impl GpuMemoryReader for SparseBus {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         let len = ByteLen::new(dst.len() as u64);
         for (i, slot) in dst.iter_mut().enumerate() {
@@ -136,7 +137,9 @@ impl GpuMemoryBus for SparseBus {
         }
         Ok(())
     }
+}
 
+impl GpuMemoryBus for SparseBus {
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
         let len = ByteLen::new(src.len() as u64);
         for (i, &b) in src.iter().enumerate() {
@@ -491,7 +494,7 @@ struct AliasingBus {
     alias_len: u64,
 }
 
-impl GpuMemoryBus for AliasingBus {
+impl GpuMemoryReader for AliasingBus {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         let va = if gpu_va.get() >= self.alias_va
             && gpu_va.get() < self.alias_va.saturating_add(self.alias_len)
@@ -503,6 +506,9 @@ impl GpuMemoryBus for AliasingBus {
         };
         self.inner.read_gpu(GpuVAddr::new(va), dst)
     }
+}
+
+impl GpuMemoryBus for AliasingBus {
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
         self.inner.write_gpu(gpu_va, src)
     }
@@ -584,11 +590,13 @@ impl ResidentTestBus {
     }
 }
 
-impl GpuMemoryBus for ResidentTestBus {
+impl GpuMemoryReader for ResidentTestBus {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         self.inner.read_gpu(gpu_va, dst)
     }
+}
 
+impl GpuMemoryBus for ResidentTestBus {
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
         self.inner.write_gpu(gpu_va, src)
     }

@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuExecLimits, GpuMemoryBus, MAX_CONST_BUFFER_SLOTS, Maxwell3dClearSnapshot,
+    GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, MAX_CONST_BUFFER_SLOTS,
+    Maxwell3dClearSnapshot,
     Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool, Maxwell3dDrawSink, Maxwell3dRenderTarget,
     Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
     MaxwellChannelExecutor, block_linear_footprint_bytes, maxwell3d_reg,
@@ -555,11 +556,13 @@ fn backing_ranges_overlap_and_aliased_bus_reject_rt_zeta_alias_without_mutation(
         backing_map: BTreeMap<u64, Vec<(u64, u64)>>,
         writes: usize,
     }
-    impl GpuMemoryBus for AliasBus {
+    impl GpuMemoryReader for AliasBus {
         fn read_gpu(&mut self, _va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             dst.fill(0xA5);
             Ok(())
         }
+    }
+    impl GpuMemoryBus for AliasBus {
         fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
             self.writes = self.writes.saturating_add(1);
             Ok(())
@@ -1422,11 +1425,13 @@ fn pre_swizzled_rt_and_zeta_writeback_preserves_padding_without_reread() {
         inner: &'a mut SparseBus,
         reads: u64,
     }
-    impl GpuMemoryBus for ReadCountingBus<'_> {
+    impl GpuMemoryReader for ReadCountingBus<'_> {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             self.reads = self.reads.saturating_add(1);
             self.inner.read_gpu(gpu_va, dst)
         }
+    }
+    impl GpuMemoryBus for ReadCountingBus<'_> {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             self.inner.write_gpu(gpu_va, src)
         }

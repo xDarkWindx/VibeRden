@@ -17,7 +17,8 @@ use viberden_types::{
 use super::ram::{GuestSparseRam, MaterializationBudget, resolve_mapped_backing, to_u64};
 use super::{RecordFromConfig, ReplayLimits};
 use crate::maxwell::{
-    BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus, Maxwell3dDrawSink,
+    BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus, GpuMemoryReader,
+    Maxwell3dDrawSink,
     MaxwellChannelExecutor, unswizzle_subrect,
 };
 use crate::pipeline::PipelineError as E;
@@ -482,19 +483,7 @@ struct ReplayGpuBus<'a> {
     gpu_time_ns: u64,
 }
 
-impl GpuMemoryBus for ReplayGpuBus<'_> {
-    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
-        let seg = self
-            .space
-            .translate_span(va, ByteLen::new(to_u64(len)))
-            .ok()?
-            .next()?;
-        Some((
-            usize::try_from(seg.len().get()).ok()?,
-            matches!(seg, viberden_types::SpanSegment::Mapped { .. }),
-        ))
-    }
-
+impl GpuMemoryReader for ReplayGpuBus<'_> {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         if dst.is_empty() {
             return Ok(());
@@ -508,6 +497,20 @@ impl GpuMemoryBus for ReplayGpuBus<'_> {
             .map_err(|_| GpuExecError::UnmappedGpuVa { gpu_va, len })?;
         dst.copy_from_slice(&bytes);
         Ok(())
+    }
+}
+
+impl GpuMemoryBus for ReplayGpuBus<'_> {
+    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        let seg = self
+            .space
+            .translate_span(va, ByteLen::new(to_u64(len)))
+            .ok()?
+            .next()?;
+        Some((
+            usize::try_from(seg.len().get()).ok()?,
+            matches!(seg, viberden_types::SpanSegment::Mapped { .. }),
+        ))
     }
 
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {

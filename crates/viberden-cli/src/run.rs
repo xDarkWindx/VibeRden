@@ -23,7 +23,8 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::{
-    Fermi2dBlitSink, GpuExecError, GpuExecLimits, GpuMemoryBus, KeplerComputeDispatchSnapshot,
+    Fermi2dBlitSink, GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader,
+    KeplerComputeDispatchSnapshot,
     KeplerComputeSink, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
     Maxwell3dDrawSnapshot, MaxwellChannelExecutor, NativeQmdScheduler, SubmitStats,
     TuringMmeSharedContext,
@@ -2376,20 +2377,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
     }
 }
 
-impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
-    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
-        if len == 4
-            && self.as_space.syncpoint_shim_va().is_some_and(|base| {
-                va.get()
-                    .checked_sub(base)
-                    .is_some_and(|off| off < 4096 && off % 4 == 0)
-            })
-        {
-            return Some((len, true));
-        }
-        self.as_space.dma_segment(va.get(), len)
-    }
-
+impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         if dst.is_empty() {
             return Ok(());
@@ -2504,6 +2492,21 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             remaining = tail;
         }
         Ok(())
+    }
+}
+
+impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
+    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        if len == 4
+            && self.as_space.syncpoint_shim_va().is_some_and(|base| {
+                va.get()
+                    .checked_sub(base)
+                    .is_some_and(|off| off < 4096 && off % 4 == 0)
+            })
+        {
+            return Some((len, true));
+        }
+        self.as_space.dma_segment(va.get(), len)
     }
 
     fn read_gpu_zero_unmapped(
@@ -3277,15 +3280,17 @@ impl RecordingGpuBus<'_, '_, '_> {
     }
 }
 
-impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
-    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
-        self.inner.dma_segment(va, len)
-    }
-
+impl GpuMemoryReader for RecordingGpuBus<'_, '_, '_> {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         self.inner.read_gpu(gpu_va, dst)?;
         self.sync_gpu_access(gpu_va, dst, false);
         Ok(())
+    }
+}
+
+impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
+    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        self.inner.dma_segment(va, len)
     }
 
     fn read_gpu_zero_unmapped(
@@ -33277,7 +33282,7 @@ mod tests {
     fn gpu_backend_syncpoint_shim_reads_global_plus_local_increments() {
         use std::cell::RefCell;
         use std::sync::{Arc, Mutex};
-        use viberden_gpu_core::maxwell::GpuMemoryBus;
+        use viberden_gpu_core::maxwell::{GpuMemoryBus, GpuMemoryReader};
         use viberden_hos::memory_types::MemoryPermission;
         use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
         use viberden_hos::runner::MappingPublisher;

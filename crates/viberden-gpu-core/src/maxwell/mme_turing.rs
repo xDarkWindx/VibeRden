@@ -13,7 +13,7 @@ use viberden_types::GpuVAddr;
 
 use super::mme_turing_hle::{NativeMacroHleId, match_turing_macro, try_run_native_macro_hle};
 use super::{
-    GpuMemoryBus, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
+    GpuMemoryReader, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
     LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MmeEmittedMethod,
     MmeRegisterFile,
 };
@@ -141,7 +141,7 @@ pub enum TuringMmeError {
     },
     /// FIFO DMA word count (`method 0x158`) exceeded [`TURING_MME_DMA_FIFO_WORDS`].
     FifoDmaLengthOutOfBounds(u32),
-    /// FIFO DMA guest memory read failed or no [`GpuMemoryBus`] was attached.
+    /// FIFO DMA guest memory read failed or no [`GpuMemoryReader`] was attached.
     FifoDmaReadFailed {
         /// Target 40-bit GPU VA.
         address: u64,
@@ -933,7 +933,7 @@ impl TuringMmeInterpreter {
     }
 
     /// Executes the macro bound at `macro_index` in `store` with `params`, transactional register
-    /// file `regs`, and optional [`GpuMemoryBus`] for FIFO DMA (`op 7`, `x==0x1000 && y==1`).
+    /// file `regs`, and optional [`GpuMemoryReader`] for FIFO DMA (`op 7`, `x==0x1000 && y==1`).
     ///
     /// On error, truncates `out` back to its starting length, rolls back both `regs` and any
     /// `DWRITE` mutations to Data RAM, and updates fault counters.
@@ -943,7 +943,7 @@ impl TuringMmeInterpreter {
         macro_index: usize,
         params: &[u32],
         regs: &mut R,
-        bus: Option<&mut dyn GpuMemoryBus>,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<MmeEmittedMethod>,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
         let Some(slot) = store.positions.get(macro_index) else {
@@ -974,7 +974,7 @@ impl TuringMmeInterpreter {
         macro_index: usize,
         params: &[u32],
         regs: &mut R,
-        mut bus: Option<&mut dyn GpuMemoryBus>,
+        mut bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<MmeEmittedMethod>,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
         let Some(slot) = snap.positions.get(macro_index) else {
@@ -1037,7 +1037,7 @@ impl TuringMmeInterpreter {
         start_pc: u32,
         params: &[u32],
         regs: &mut R,
-        bus: Option<&mut dyn GpuMemoryBus>,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<MmeEmittedMethod>,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
         self.execute_at_pc_inner(instructions, start_pc, params, regs, bus, out, true)
@@ -1053,7 +1053,7 @@ impl TuringMmeInterpreter {
         start_pc: u32,
         params: &[u32],
         regs: &mut R,
-        bus: Option<&mut dyn GpuMemoryBus>,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<MmeEmittedMethod>,
         track_provisional: bool,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
@@ -1134,7 +1134,7 @@ fn execute_program<R: MmeRegisterFile>(
     dma_raw_bytes: &mut Vec<u8>,
     dma_reads_delta: &mut u64,
     regs: &mut R,
-    mut bus: Option<&mut dyn GpuMemoryBus>,
+    mut bus: Option<&mut dyn GpuMemoryReader>,
     out: &mut Vec<MmeEmittedMethod>,
     track_provisional: bool,
 ) -> Result<TuringMmeExecReport, TuringMmeError> {
@@ -1451,7 +1451,7 @@ fn exec_alu_op<R: MmeRegisterFile>(
     address_high: u32,
     address_low: u32,
     regs: &mut R,
-    bus: &mut Option<&mut dyn GpuMemoryBus>,
+    bus: &mut Option<&mut dyn GpuMemoryReader>,
 ) -> Result<u32, TuringMmeError> {
     let value = match op_lane {
         0 => {
@@ -1759,7 +1759,8 @@ mod tests {
         TuringMmeLimits, TuringMmeProgramStore, TuringMmeSharedContext,
     };
     use crate::maxwell::{
-        GpuExecError, GpuMemoryBus, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
+        GpuExecError, GpuMemoryBus, GpuMemoryReader, LOAD_MME_INSTRUCTION_RAM,
+        LOAD_MME_INSTRUCTION_RAM_POINTER,
         LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MmeEmittedMethod,
         MmeRegisterFile,
     };
@@ -1810,7 +1811,7 @@ mod tests {
         }
     }
 
-    impl GpuMemoryBus for TestBus {
+    impl GpuMemoryReader for TestBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let len = ByteLen::new(dst.len() as u64);
             for (i, slot) in dst.iter_mut().enumerate() {
@@ -1822,7 +1823,9 @@ mod tests {
             }
             Ok(())
         }
+    }
 
+    impl GpuMemoryBus for TestBus {
         fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
             Ok(())
         }

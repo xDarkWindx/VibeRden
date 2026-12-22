@@ -11,7 +11,7 @@
 use viberden_types::GpuVAddr;
 
 use super::mme_turing::TURING_MME_DRAM_WORDS;
-use super::{GpuMemoryBus, MmeEmittedMethod};
+use super::{GpuMemoryReader, MmeEmittedMethod};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -203,7 +203,7 @@ pub(crate) fn try_run_native_macro_hle(
     id: NativeMacroHleId,
     params: &[u32],
     dram: &mut [u32],
-    bus: Option<&mut (dyn GpuMemoryBus + '_)>,
+    bus: Option<&mut (dyn GpuMemoryReader + '_)>,
     max_emitted_methods: usize,
     out: &mut Vec<MmeEmittedMethod>,
 ) -> Option<HleRunOutcome> {

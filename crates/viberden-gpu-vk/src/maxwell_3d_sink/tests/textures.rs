@@ -2,7 +2,8 @@
 
 use ash::vk;
 use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuExecLimits, GpuMemoryBus, MAX_CONST_BUFFER_SLOTS, Maxwell3dConstBufferBinding,
+    GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, MAX_CONST_BUFFER_SLOTS,
+    Maxwell3dConstBufferBinding,
     Maxwell3dDescriptorPool, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, MaxwellChannelExecutor,
     block_linear_footprint_bytes, maxwell3d_reg, swizzle_subrect,
 };
@@ -512,11 +513,13 @@ fn w26a1_astc_4k_budget_and_texture_decode_cache_coherency() {
         inner: &'a mut SparseBus,
         reads: u64,
     }
-    impl GpuMemoryBus for CountingBus<'_> {
+    impl GpuMemoryReader for CountingBus<'_> {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             self.reads = self.reads.saturating_add(1);
             self.inner.read_gpu(gpu_va, dst)
         }
+    }
+    impl GpuMemoryBus for CountingBus<'_> {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             self.inner.write_gpu(gpu_va, src)
         }
@@ -1586,11 +1589,13 @@ fn lote3b_resident_ro_texture_epoch_fast_hit_fallback_invalidation_volatile_and_
             self.page_epoch = self.page_epoch.saturating_add(1);
         }
     }
-    impl GpuMemoryBus for EpochMockBus {
+    impl GpuMemoryReader for EpochMockBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             self.read_calls = self.read_calls.saturating_add(1);
             self.inner.read_gpu(gpu_va, dst)
         }
+    }
+    impl GpuMemoryBus for EpochMockBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             self.inner.write_gpu(gpu_va, src)
         }
@@ -1733,11 +1738,13 @@ fn b2_gmmu_remap_invalidates_resident_ro_cache_without_physical_writes() {
         phys_page: u64,
         read_calls: u64,
     }
-    impl GpuMemoryBus for GmmuRemapMockBus {
+    impl GpuMemoryReader for GmmuRemapMockBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             self.read_calls = self.read_calls.saturating_add(1);
             self.inner.read_gpu(gpu_va, dst)
         }
+    }
+    impl GpuMemoryBus for GmmuRemapMockBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             self.inner.write_gpu(gpu_va, src)
         }
@@ -1846,10 +1853,12 @@ fn d1_pitch_texture_unmapped_tail_falls_through_to_read_tic_texture_data() {
         inner: SparseBus,
         tail_va: u64,
     }
-    impl GpuMemoryBus for UnmappedTailArmBus {
+    impl GpuMemoryReader for UnmappedTailArmBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             self.inner.read_gpu(gpu_va, dst)
         }
+    }
+    impl GpuMemoryBus for UnmappedTailArmBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             self.inner.write_gpu(gpu_va, src)
         }
@@ -1916,10 +1925,12 @@ fn d3_epoch_and_gmmu_gen_read_before_arm_ro_gpu_range() {
         write_epoch: std::cell::Cell<u64>,
         gmmu_gen: u64,
     }
-    impl GpuMemoryBus for ConcurrentArmBus {
+    impl GpuMemoryReader for ConcurrentArmBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             self.inner.read_gpu(gpu_va, dst)
         }
+    }
+    impl GpuMemoryBus for ConcurrentArmBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             self.inner.write_gpu(gpu_va, src)
         }
@@ -2004,11 +2015,13 @@ fn d5_d6_residency_modes_exact_and_verify() {
         arm_calls: u64,
         read_calls: u64,
     }
-    impl GpuMemoryBus for ModeMockBus {
+    impl GpuMemoryReader for ModeMockBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             self.read_calls = self.read_calls.saturating_add(1);
             self.inner.read_gpu(gpu_va, dst)
         }
+    }
+    impl GpuMemoryBus for ModeMockBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             self.inner.write_gpu(gpu_va, src)
         }
@@ -2115,10 +2128,12 @@ fn o3_volatile_cooldown_resets_invalidation_count_and_exits_volatile() {
             self.page_epoch = self.page_epoch.saturating_add(1);
         }
     }
-    impl GpuMemoryBus for CooldownMockBus {
+    impl GpuMemoryReader for CooldownMockBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             self.inner.read_gpu(gpu_va, dst)
         }
+    }
+    impl GpuMemoryBus for CooldownMockBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             self.inner.write_gpu(gpu_va, src)
         }

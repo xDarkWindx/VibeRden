@@ -5901,7 +5901,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use viberden_gpu_core::maxwell::{ComputeDescriptorPool, QmdProgramLocation, QmdVersion};
+    use viberden_gpu_core::maxwell::{
+        ComputeDescriptorPool, GpuMemoryReader, QmdProgramLocation, QmdVersion,
+    };
     use viberden_shader::frontend::maxwell::pack_bundles;
 
     const PRED_PT: u64 = 7u64 << 16;
@@ -5935,7 +5937,7 @@ mod tests {
         }
     }
 
-    impl GpuMemoryBus for SparseBus {
+    impl GpuMemoryReader for SparseBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             for (i, out) in dst.iter_mut().enumerate() {
                 let a = gpu_va.get().wrapping_add(i as u64);
@@ -5946,6 +5948,9 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    impl GpuMemoryBus for SparseBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             for (i, &b) in src.iter().enumerate() {
                 let a = gpu_va.get().wrapping_add(i as u64);

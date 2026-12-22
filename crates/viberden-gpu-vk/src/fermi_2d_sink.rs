@@ -1264,7 +1264,8 @@ mod tests {
     use viberden_gpu_core::maxwell::{
         BlockLinearSubrect, BlockLinearSurfaceDesc, Fermi2dBlitSink, Fermi2dFilter,
         Fermi2dOperation, Fermi2dOrigin, Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout,
-        GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, block_linear_footprint_bytes, swizzle_subrect,
+        GpuExecError, GpuMemoryBus, GpuMemoryReader, Maxwell2dBlitOp,
+        block_linear_footprint_bytes, swizzle_subrect,
         unswizzle_subrect,
     };
     use viberden_hw_spec::maxwell::MaxwellRtFormat;
@@ -1300,7 +1301,7 @@ mod tests {
         }
     }
 
-    impl GpuMemoryBus for TestGpuBus {
+    impl GpuMemoryReader for TestGpuBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             for (i, slot) in dst.iter_mut().enumerate() {
                 let addr = gpu_va.get().saturating_add(u64::try_from(i).unwrap());
@@ -1311,7 +1312,9 @@ mod tests {
             }
             Ok(())
         }
+    }
 
+    impl GpuMemoryBus for TestGpuBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             self.write_bytes(gpu_va.get(), src);
             Ok(())

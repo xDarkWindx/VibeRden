@@ -691,7 +691,8 @@ mod tests {
     };
     use crate::{
         maxwell::{
-            EngineMethodDispatch, GpuExecError, GpuMemoryBus, LOAD_MME_INSTRUCTION_RAM,
+            EngineMethodDispatch, GpuExecError, GpuMemoryBus, GpuMemoryReader,
+            LOAD_MME_INSTRUCTION_RAM,
             LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
             LOAD_MME_START_ADDRESS_RAM_POINTER, Maxwell3dConstBufferBinding, Maxwell3dEngine,
             Maxwell3dOp, Maxwell3dOpKind, Maxwell3dSurfaceLayout, MaxwellChannelExecutor,
@@ -733,7 +734,7 @@ mod tests {
         }
     }
 
-    impl GpuMemoryBus for SparseBus {
+    impl GpuMemoryReader for SparseBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let len = ByteLen::new(dst.len() as u64);
             for (i, slot) in dst.iter_mut().enumerate() {
@@ -745,7 +746,9 @@ mod tests {
             }
             Ok(())
         }
+    }
 
+    impl GpuMemoryBus for SparseBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             for (i, &byte) in src.iter().enumerate() {
                 let addr = gpu_va.get().wrapping_add(i as u64);

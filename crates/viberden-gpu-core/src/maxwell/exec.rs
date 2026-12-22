@@ -262,10 +262,16 @@ fn dma_write(
     })
 }
 
-/// Synchronous GPU virtual memory and Host1x syncpoint bus used by [`MaxwellChannelExecutor`].
-pub trait GpuMemoryBus {
+/// Read-only GPU virtual memory interface used by pure decoding stages (e.g. `GPUFront` and
+/// MME64 FIFO DMA reads). By separating reads from [`GpuMemoryBus`], the type system enforces
+/// that front-end decoding cannot write guest memory or increment Host1x syncpoints.
+pub trait GpuMemoryReader {
     /// Reads `dst.len()` bytes starting at `gpu_va`.
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError>;
+}
+
+/// Synchronous GPU virtual memory and Host1x syncpoint bus used by [`MaxwellChannelExecutor`].
+pub trait GpuMemoryBus: GpuMemoryReader {
     /// Writes `src` bytes starting at `gpu_va`.
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError>;
 
@@ -859,39 +865,11 @@ impl<'a> LazyFlushMacroBus<'a> {
     }
 }
 
-impl GpuMemoryBus for LazyFlushMacroBus<'_> {
+impl GpuMemoryReader for LazyFlushMacroBus<'_> {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         self.ensure_flushed()?;
         self.macro_reads = self.macro_reads.saturating_add(1);
         self.bus.read_gpu(gpu_va, dst)
-    }
-
-    fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
-        self.ensure_flushed()?;
-        self.bus.write_gpu(gpu_va, src)
-    }
-
-    fn read_gpu_zero_unmapped(
-        &mut self,
-        gpu_va: GpuVAddr,
-        dst: &mut [u8],
-    ) -> Result<u64, GpuExecError> {
-        self.ensure_flushed()?;
-        self.macro_reads = self.macro_reads.saturating_add(1);
-        self.bus.read_gpu_zero_unmapped(gpu_va, dst)
-    }
-
-    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
-        self.bus.dma_segment(va, len)
-    }
-
-    fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
-        self.ensure_flushed()?;
-        self.bus.increment_syncpoint(id)
-    }
-
-    fn timestamp_ns(&self) -> u64 {
-        self.bus.timestamp_ns()
     }
 }
 
@@ -5185,7 +5163,8 @@ mod tests {
 
     use super::{
         BlockLinearSubrect, BlockLinearSurfaceDesc, FIXED_32_32_ONE, GpuExecError, GpuExecLimits,
-        GpuMemoryBus, MaxwellChannelExecutor, SignedBlitRect, SignedPitchedCopy, SubmitStats,
+        GpuMemoryBus, GpuMemoryReader, MaxwellChannelExecutor, SignedBlitRect, SignedPitchedCopy,
+        SubmitStats,
         block_linear_byte_offset, execute_blit2d_rect, execute_pitched_copy_signed,
         swizzle_subrect, unswizzle_subrect,
     };
@@ -5250,18 +5229,7 @@ mod tests {
         assert!(bus.read_gpu(GpuVAddr::new(0x2000), &mut buf[..1]).is_err());
     }
 
-    impl GpuMemoryBus for MockGpuBus {
-        fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
-            let mut n = len;
-            for (base, bytes) in &self.regions {
-                if *base > va.get() {
-                    n = n.min((*base - va.get()) as usize);
-                } else if va.get() - base < bytes.len() as u64 {
-                    return Some((len.min(bytes.len() - (va.get() - base) as usize), true));
-                }
-            }
-            Some((n, false))
-        }
+    impl GpuMemoryReader for MockGpuBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let addr = gpu_va.get();
             self.read_addrs.push(addr);
@@ -5283,6 +5251,20 @@ mod tests {
                 gpu_va,
                 len: ByteLen::new(dst.len() as u64),
             })
+        }
+    }
+
+    impl GpuMemoryBus for MockGpuBus {
+        fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+            let mut n = len;
+            for (base, bytes) in &self.regions {
+                if *base > va.get() {
+                    n = n.min((*base - va.get()) as usize);
+                } else if va.get() - base < bytes.len() as u64 {
+                    return Some((len.min(bytes.len() - (va.get() - base) as usize), true));
+                }
+            }
+            Some((n, false))
         }
 
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
@@ -8272,10 +8254,12 @@ mod tests {
     #[test]
     fn gpu_memory_bus_default_resolve_backing_ranges_validates_bounds() {
         struct DummyBus;
-        impl GpuMemoryBus for DummyBus {
+        impl GpuMemoryReader for DummyBus {
             fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
                 Ok(())
             }
+        }
+        impl GpuMemoryBus for DummyBus {
             fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
                 Ok(())
             }
@@ -8456,11 +8440,13 @@ mod tests {
         struct CountingBus {
             io_calls: usize,
         }
-        impl GpuMemoryBus for CountingBus {
+        impl GpuMemoryReader for CountingBus {
             fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
                 self.io_calls += 1;
                 Ok(())
             }
+        }
+        impl GpuMemoryBus for CountingBus {
             fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
                 self.io_calls += 1;
                 Ok(())
@@ -9675,10 +9661,12 @@ mod tests {
         struct MinimalBus {
             epoch_valid: bool,
         }
-        impl GpuMemoryBus for MinimalBus {
+        impl GpuMemoryReader for MinimalBus {
             fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
                 Ok(())
             }
+        }
+        impl GpuMemoryBus for MinimalBus {
             fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
                 Ok(())
             }

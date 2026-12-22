@@ -7,7 +7,7 @@ use std::time::Instant;
 use ash::vk;
 use viberden_gpu_core::maxwell::{
     Fermi2dBlitSink, Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, GpuExecError,
-    GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dSurfaceLayout,
+    GpuMemoryBus, GpuMemoryReader, Maxwell2dBlitOp, Maxwell3dSurfaceLayout,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
@@ -436,7 +436,7 @@ impl VkMaxwell3dSink {
             struct VerifyBlitBus {
                 spans: Vec<(u64, Vec<u8>)>,
             }
-            impl GpuMemoryBus for VerifyBlitBus {
+            impl GpuMemoryReader for VerifyBlitBus {
                 fn read_gpu(
                     &mut self,
                     gpu_va: GpuVAddr,
@@ -467,6 +467,8 @@ impl VkMaxwell3dSink {
                     }
                     Ok(())
                 }
+            }
+            impl GpuMemoryBus for VerifyBlitBus {
                 fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
                     let start = gpu_va.get();
                     if let Some((_, existing)) = self

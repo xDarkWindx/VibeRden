@@ -1,7 +1,8 @@
 //! Constant and storage buffers.
 
 use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuExecLimits, GpuMemoryBus, Maxwell3dConstBufferBinding, Maxwell3dDrawSink,
+    GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, Maxwell3dConstBufferBinding,
+    Maxwell3dDrawSink,
     Maxwell3dRenderTarget, Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceLayout,
     MaxwellChannelExecutor, maxwell3d_reg,
 };
@@ -594,7 +595,7 @@ fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
         base: u64,
         len: u64,
     }
-    impl GpuMemoryBus for VirtualWideBus {
+    impl GpuMemoryReader for VirtualWideBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let off = gpu_va
                 .get()
@@ -618,6 +619,8 @@ fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
             dst.fill(0);
             Ok(())
         }
+    }
+    impl GpuMemoryBus for VirtualWideBus {
         fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
             Ok(())
         }

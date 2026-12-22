@@ -17,7 +17,7 @@ use crate::pipeline::{
 };
 
 use super::{
-    EngineMethodDispatch, GpuMemoryBus, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM,
+    EngineMethodDispatch, GpuMemoryReader, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM,
     LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
     LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT,
     MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError, MaxwellI2mState,
@@ -1961,7 +1961,7 @@ impl Maxwell3dEngine {
         pos: WritePos,
         channel: ChannelHandle,
         dispatch: EngineMethodDispatch,
-        bus: Option<&mut dyn GpuMemoryBus>,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
         if out.is_empty() {
@@ -1991,7 +1991,7 @@ impl Maxwell3dEngine {
         method: u16,
         argument: u32,
         is_last_call: bool,
-        bus: Option<&mut dyn GpuMemoryBus>,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
         self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
@@ -2193,7 +2193,7 @@ impl Maxwell3dEngine {
         incremented_once: bool,
         ends_packet: bool,
         words: &[u32],
-        bus: Option<&mut dyn GpuMemoryBus>,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<bool, MaxwellFrontError> {
         if words.is_empty() || method < maxwell3d_reg::MACRO_REGISTERS_START {
@@ -2257,13 +2257,13 @@ impl Maxwell3dEngine {
     }
 
     /// Processes a single forwarded [`EngineMethodDispatch`] for class `0xB197` or `0xC797`,
-    /// supplying an optional [`GpuMemoryBus`] for Ampere MME64 FIFO DMA reads (`op 7`).
+    /// supplying an optional [`GpuMemoryReader`] for Ampere MME64 FIFO DMA reads (`op 7`).
     pub fn call_method_with_bus(
         &mut self,
         pos: WritePos,
         channel: ChannelHandle,
         dispatch: EngineMethodDispatch,
-        bus: Option<&mut dyn GpuMemoryBus>,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
         if !dispatch.class.is_3d() {
@@ -2329,7 +2329,7 @@ impl Maxwell3dEngine {
         pos: WritePos,
         channel: ChannelHandle,
         dispatch: EngineMethodDispatch,
-        bus: Option<&mut dyn GpuMemoryBus>,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
         let macro_method = match self.pending_macro {
@@ -2377,7 +2377,7 @@ impl Maxwell3dEngine {
         pos: WritePos,
         channel: ChannelHandle,
         macro_method: u16,
-        bus: Option<&mut dyn GpuMemoryBus>,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
         let mut params = std::mem::take(&mut self.macro_params);
@@ -2398,7 +2398,7 @@ impl Maxwell3dEngine {
         channel: ChannelHandle,
         macro_method: u16,
         params: &[u32],
-        bus: Option<&mut dyn GpuMemoryBus>,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
         self.pending_macro = None;
@@ -2655,7 +2655,7 @@ impl Maxwell3dEngine {
         pos: WritePos,
         channel: ChannelHandle,
         params: &[u32],
-        bus: Option<&mut (dyn GpuMemoryBus + '_)>,
+        bus: Option<&mut (dyn GpuMemoryReader + '_)>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> bool {
         const FIRST_MACRO_METHOD: u64 = 0x0E00;

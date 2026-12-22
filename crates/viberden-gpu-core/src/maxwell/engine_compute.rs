@@ -1700,7 +1700,7 @@ mod tests {
         QMD_WORDS, QmdConstBuffer, QmdDecodeError, QmdProgramLocation, QmdSamplerIndex, QmdVersion,
         decode_qmd, decode_qmd_bytes, maxwell_compute_reg,
     };
-    use crate::maxwell::{EngineMethodDispatch, GpuExecError, GpuMemoryBus};
+    use crate::maxwell::{EngineMethodDispatch, GpuExecError, GpuMemoryBus, GpuMemoryReader};
 
     struct MemBus {
         base: u64,
@@ -1721,7 +1721,7 @@ mod tests {
         }
     }
 
-    impl GpuMemoryBus for MemBus {
+    impl GpuMemoryReader for MemBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let off = gpu_va
                 .get()
@@ -1735,7 +1735,9 @@ mod tests {
             dst.copy_from_slice(slice);
             Ok(())
         }
+    }
 
+    impl GpuMemoryBus for MemBus {
         fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
             let off = gpu_va
                 .get()

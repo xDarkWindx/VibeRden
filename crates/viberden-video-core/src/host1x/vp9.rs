@@ -148,12 +148,12 @@ impl Vp9Composer {
         )?;
 
         // 1-frame lookahead determines `show_frame` and `refresh_frame_flags` from the next frame.
-        if !self.next_frame.bitstream.is_empty() {
+        if self.next_frame.bitstream.is_empty() {
+            self.next_frame = current.clone();
+        } else {
             let incoming = current;
             self.next_frame.info.show_frame = incoming.info.last_frame_shown;
             current = std::mem::replace(&mut self.next_frame, incoming);
-        } else {
-            self.next_frame = current.clone();
         }
 
         let was_hidden = !current.info.show_frame;
@@ -323,10 +323,10 @@ impl Vp9Composer {
             }
             info.intra_only = true;
         } else {
-            if !info.show_frame {
-                w.write_bit(info.intra_only);
-            } else {
+            if info.show_frame {
                 info.intra_only = false;
+            } else {
+                w.write_bit(info.intra_only);
             }
             if !info.error_resilient_mode {
                 w.write_u(0, 2); // reset_frame_context
@@ -810,7 +810,9 @@ fn parse_entropy_probs(raw: &[u8; VP9_ENTROPY_BYTES]) -> (Vp9EntropyProbs, [u8; 
     for (block_idx, chunk) in raw
         .get(0x5A0..0xEA0)
         .unwrap_or(&[])
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
     {
         let j = block_idx.saturating_mul(3);
@@ -889,7 +891,12 @@ fn write_prob_slice(w: &mut VpxRangeEncoder, new_probs: &[u8], old_probs: &[u8])
 }
 
 fn write_prob_aligned4(w: &mut VpxRangeEncoder, new_probs: &[u8], old_probs: &[u8]) {
-    for (nc, oc) in new_probs.chunks_exact(4).zip(old_probs.chunks_exact(4)) {
+    for (nc, oc) in new_probs
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(old_probs.chunks_exact(4))
+    {
         if let ([n0, n1, n2, _], [o0, o1, o2, _]) = (nc, oc) {
             write_prob_update(w, *n0, *o0);
             write_prob_update(w, *n1, *o1);

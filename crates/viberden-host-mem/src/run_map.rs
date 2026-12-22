@@ -80,27 +80,23 @@ impl<V: RunValue> RunMap<V> {
         if start >= end {
             return true;
         }
-        match value {
-            Some(expected) => {
-                let Some((&run_start, (run_len, run_value))) =
-                    self.runs.range(..=start).next_back()
-                else {
-                    return false;
-                };
-                if run_start.saturating_add(*run_len) < end {
-                    return false;
-                }
-                let off = start.saturating_sub(run_start);
-                run_value.advance(off) == *expected
+        if let Some(expected) = value {
+            let Some((&run_start, (run_len, run_value))) = self.runs.range(..=start).next_back()
+            else {
+                return false;
+            };
+            if run_start.saturating_add(*run_len) < end {
+                return false;
             }
-            None => {
-                if let Some((&run_start, (run_len, _))) = self.runs.range(..start).next_back()
-                    && run_start.saturating_add(*run_len) > start
-                {
-                    return false;
-                }
-                self.runs.range(start..end).next().is_none()
+            let off = start.saturating_sub(run_start);
+            run_value.advance(off) == *expected
+        } else {
+            if let Some((&run_start, (run_len, _))) = self.runs.range(..start).next_back()
+                && run_start.saturating_add(*run_len) > start
+            {
+                return false;
             }
+            self.runs.range(start..end).next().is_none()
         }
     }
 

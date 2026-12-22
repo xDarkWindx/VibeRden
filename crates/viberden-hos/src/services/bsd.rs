@@ -1306,7 +1306,7 @@ mod tests {
         let (resp, delay_ms) = svc.handle_poll_inner(&req);
         assert_eq!(delay_ms, 0);
         assert_eq!(parse_ret_errno(&resp.raw_out), (1, 0));
-        assert!(resp.out_buffers_b.is_empty());
+        assert_eq!(resp.out_buffers_b, [] as [(usize, std::vec::Vec<u8>); 0]);
         let [(0, out)] = resp.out_buffers_c.as_slice() else {
             panic!("pollfd list goes to C: {resp:?}")
         };
@@ -1454,9 +1454,9 @@ mod tests {
             assert_eq!(resp.out_buffers_b[0][6], ready);
             let read = call(&mut svc, 25, &dup.to_le_bytes(), &[], &[8]);
             if ready == 5 {
-                assert_eq!(read.out_buffers_b[0], 1u64.to_le_bytes())
+                assert_eq!(read.out_buffers_b[0], 1u64.to_le_bytes());
             } else {
-                assert_eq!(parse_ret_errno(&read.raw_out), (-1, BsdErrno::Again as u32))
+                assert_eq!(parse_ret_errno(&read.raw_out), (-1, BsdErrno::Again as u32));
             }
         }
         assert_eq!(

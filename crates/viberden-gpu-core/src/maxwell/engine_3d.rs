@@ -2538,10 +2538,10 @@ impl Maxwell3dEngine {
                         reg_undo.push(entry);
                     }
                 }
-                i2m_reg::LINE_LENGTH_IN..=i2m_reg::LOAD_INLINE_DATA => {
-                    if upload_snapshot.is_none() {
-                        upload_snapshot = Some(Box::new(self.upload.clone()));
-                    }
+                i2m_reg::LINE_LENGTH_IN..=i2m_reg::LOAD_INLINE_DATA
+                    if upload_snapshot.is_none() =>
+                {
+                    upload_snapshot = Some(Box::new(self.upload.clone()));
                 }
                 _ => {}
             }
@@ -2894,12 +2894,11 @@ impl Maxwell3dEngine {
                     };
                     let prev_inst_off = self.draw_instance_offset;
                     self.draw_instance_offset = next_inst_off;
-                    let state = match self.capture_draw_state_boxed(topology) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            self.draw_instance_offset = prev_inst_off;
-                            return false;
-                        }
+                    let state = if let Ok(s) = self.capture_draw_state_boxed(topology) {
+                        s
+                    } else {
+                        self.draw_instance_offset = prev_inst_off;
+                        return false;
                     };
                     let (reads, bound, written) = if self.fast_draw_capture {
                         (Vec::new(), Vec::new(), Vec::new())
@@ -3710,18 +3709,17 @@ impl Maxwell3dEngine {
                         .regs
                         .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, p5);
                     self.draw_instance_offset = first_inst_off;
-                    let mut state = match self.capture_draw_state_boxed(topology) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            let _ = self
-                                .regs
-                                .write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, prev_50d);
-                            let _ = self
-                                .regs
-                                .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, prev_50e);
-                            self.draw_instance_offset = prev_inst_off;
-                            return false;
-                        }
+                    let mut state = if let Ok(s) = self.capture_draw_state_boxed(topology) {
+                        s
+                    } else {
+                        let _ = self
+                            .regs
+                            .write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, prev_50d);
+                        let _ = self
+                            .regs
+                            .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, prev_50e);
+                        self.draw_instance_offset = prev_inst_off;
+                        return false;
                     };
                     state.instance_count = instances;
                     let (reads, bound, written) = if self.fast_draw_capture {

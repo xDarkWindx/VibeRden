@@ -965,14 +965,14 @@ impl MmeRegisterFile for FastMaxwell3dProvisionalView<'_> {
 ///
 /// Allows MME `READ` instructions to observe provisional in-macro writes, mirrored side effects,
 /// and provisional `ShadowRamControl` transitions without mutating the underlying register bank.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Debug)]
 pub(crate) struct Maxwell3dProvisionalView<'a> {
     bank: &'a RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
     delta: ProvisionalRegisterDelta,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), expect(dead_code))]
 impl<'a> Maxwell3dProvisionalView<'a> {
     #[must_use]
     pub(crate) fn new(

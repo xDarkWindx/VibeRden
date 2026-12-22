@@ -199,7 +199,10 @@ mod tests {
         assert!(budget.needs_collection(90, 11));
         let entries = [("c", 3, 20), ("a", 1, 20), ("b", 2, 20), ("d", 4, 20)];
         // Exactly at expected: nothing to collect.
-        assert!(collect_lru(budget, 80, 20, entries.iter().copied()).is_empty());
+        assert_eq!(
+            collect_lru(budget, 80, 20, entries.iter().copied()),
+            [] as [&str; 0]
+        );
         // 101 bytes: oldest first until <= 75 (101 -> 81 -> 61).
         assert_eq!(
             collect_lru(budget, 81, 20, entries.iter().copied()),

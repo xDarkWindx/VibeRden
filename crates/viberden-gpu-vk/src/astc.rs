@@ -1584,8 +1584,7 @@ impl AstcParallelPool {
         static POOL: std::sync::OnceLock<AstcParallelPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
             let num_threads = std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1)
+                .map_or(1, std::num::NonZeroUsize::get)
                 .clamp(1, 12);
             let shared = std::sync::Arc::new((
                 std::sync::Mutex::new(AstcPoolState {

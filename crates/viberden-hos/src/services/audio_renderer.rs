@@ -492,7 +492,7 @@ pub struct AudrenDiagStats {
     pub peak_post_vol: u32,
     /// Peak absolute sample in mix buffers after voice routing.
     pub peak_after_voices: u32,
-    /// Peak absolute sample in FinalMix right before sinks.
+    /// Peak absolute sample in `FinalMix` right before sinks.
     pub peak_final_mix: u32,
     /// Total active `Aux` effect executions.
     pub aux_calls: u64,

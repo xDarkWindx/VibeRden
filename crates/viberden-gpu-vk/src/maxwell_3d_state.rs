@@ -2520,7 +2520,7 @@ mod tests {
 
     #[test]
     fn w22c_sampler_config_to_vk_create_info() {
-        use super::{Maxwell3dBorderColor, Maxwell3dMipmapMode};
+        use super::Maxwell3dBorderColor;
 
         let def = Maxwell3dSamplerConfig::default();
         let def_ci = def.to_vk_create_info(true, 16.0, 15.0);

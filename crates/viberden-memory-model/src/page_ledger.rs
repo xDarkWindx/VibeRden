@@ -982,7 +982,7 @@ struct PageRecord {
     protection_state: PageProtectionState,
     visibility: VisibilityState,
     /// Cached host protection permission when `host_page_size == GUEST_PAGE_SIZE` (4 KiB),
-    /// eliminating `BTreeMap` lookups on x86_64 hosts.
+    /// eliminating `BTreeMap` lookups on `x86_64` hosts.
     host_access: HostPageAccess,
     content_epoch: ContentEpoch,
     mapping_epoch: MappingEpoch,

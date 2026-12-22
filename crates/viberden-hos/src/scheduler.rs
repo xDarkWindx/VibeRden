@@ -510,9 +510,7 @@ impl KernelScheduler {
         event: KernelObjectHandle,
     ) -> bool {
         self.sync_waiters.iter().any(|&waiter| {
-            get_thread(objects, waiter)
-                .ok()
-                .is_some_and(|t| t.wait_objects.contains(&event))
+            get_thread(objects, waiter).is_ok_and(|t| t.wait_objects.contains(&event))
         })
     }
 

@@ -2506,8 +2506,8 @@ impl ServiceHandler for GraphicsSupervisor {
                                 ImageLayout::from_preference(&img.preference, count)
                         {
                             let offset = layout.image_offset(index);
-                            if offset.saturating_add(u64::from(layout.image_bytes))
-                                <= u64::from(u32::MAX)
+                            if u32::try_from(offset.saturating_add(u64::from(layout.image_bytes)))
+                                .is_ok()
                             {
                                 match layout.format {
                                     viberden_video_core::layout::ImageFormat::Rgba8BlockLinear => {
@@ -4077,23 +4077,20 @@ impl ServiceHandler for Vi2Session {
                             });
                             if let Some((idx, create_layer)) = needs_layer {
                                 let new_layer = if create_layer {
-                                    match self.vi_state.lock() {
-                                        Ok(mut vi) => {
-                                            match vi.create_managed_layer(disp_id, self.aruid) {
-                                                Ok(lid) => {
-                                                    rc = ResultCode::SUCCESS;
-                                                    Some(lid)
-                                                }
-                                                Err(err) => {
-                                                    rc = err;
-                                                    None
-                                                }
+                                    if let Ok(mut vi) = self.vi_state.lock() {
+                                        match vi.create_managed_layer(disp_id, self.aruid) {
+                                            Ok(lid) => {
+                                                rc = ResultCode::SUCCESS;
+                                                Some(lid)
+                                            }
+                                            Err(err) => {
+                                                rc = err;
+                                                None
                                             }
                                         }
-                                        Err(_) => {
-                                            rc = ResultCode::KERNEL_INVALID_STATE;
-                                            None
-                                        }
+                                    } else {
+                                        rc = ResultCode::KERNEL_INVALID_STATE;
+                                        None
                                     }
                                 } else {
                                     rc = ResultCode::SUCCESS;
@@ -5417,21 +5414,18 @@ impl ServiceHandler for VideoContext {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        match req.cmd_id {
-            1 => {
-                if !req.raw_in.is_empty() || !req.copy_handles.is_empty() {
-                    tipc_result_with_interface(ResultCode::KERNEL_INVALID_COMBINATION, None)
-                } else {
-                    tipc_result_with_interface(
-                        ResultCode::SUCCESS,
-                        Some(Box::new(VideoCodec::new(self))),
-                    )
-                }
+        if req.cmd_id == 1 {
+            if !req.raw_in.is_empty() || !req.copy_handles.is_empty() {
+                tipc_result_with_interface(ResultCode::KERNEL_INVALID_COMBINATION, None)
+            } else {
+                tipc_result_with_interface(
+                    ResultCode::SUCCESS,
+                    Some(Box::new(VideoCodec::new(self))),
+                )
             }
-            _ => {
-                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
-            }
+        } else {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
         }
     }
 }

@@ -827,7 +827,7 @@ struct MaxwellStructEmitter<'a> {
     unknown_mitigated: u32,
 }
 
-impl<'a> MaxwellStructEmitter<'a> {
+impl MaxwellStructEmitter<'_> {
     fn lower_block_body(
         &mut self,
         ctx: &mut LowerCtx<'_>,

@@ -4155,9 +4155,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                         .read_physical(seg.paddr, dst_slice)
                         .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
                 }
-                if current.get(..len_usize) != Some(expected) {
-                    false
-                } else {
+                if current.get(..len_usize) == Some(expected) {
                     let mut write_off = 0_usize;
                     for &seg in segments.iter() {
                         let range = next_segment_range(&mut write_off, seg, addr, len)?;
@@ -4169,6 +4167,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                             .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
                     }
                     true
+                } else {
+                    false
                 }
             };
             let mut cleared = Vec::new();

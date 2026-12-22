@@ -1204,16 +1204,21 @@ impl Drop for ControlServerHandle {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use std::fs::OpenOptions;
-    use std::io::{BufRead, BufReader, Cursor, Write};
+    #[cfg(windows)]
+    use std::io::BufReader;
+    use std::io::{BufRead, Cursor, Write};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+    #[cfg(windows)]
     use std::time::Duration;
 
+    #[cfg(windows)]
+    use super::validate_control_pipe_path;
     use super::{
         ControlServerHandle, ControlSessionState, LiveControlMetrics, handle_client_stream,
-        validate_control_pipe_path,
     };
 
     static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);

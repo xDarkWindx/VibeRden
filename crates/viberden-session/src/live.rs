@@ -151,9 +151,9 @@ mod tests {
             for &docked_mode in DockedMode::ALL {
                 for &present_aa in PresentAaMode::ALL {
                     let c = LiveControl {
+                        present_aa,
                         controller,
                         docked_mode,
-                        present_aa,
                         ..SAMPLE
                     };
                     assert_eq!(LiveControl::decode(c.encode()), Some(c));

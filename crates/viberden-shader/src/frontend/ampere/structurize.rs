@@ -37,7 +37,7 @@ struct EmitState<'a> {
     decoded_count: u32,
 }
 
-impl<'a> EmitState<'a> {
+impl EmitState<'_> {
     fn lower_cfg_block_body(
         &mut self,
         ctx: &mut AmpereLowerCtx<'_>,

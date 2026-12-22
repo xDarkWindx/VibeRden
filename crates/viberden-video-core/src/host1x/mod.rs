@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn host1x_nvdec_h264_and_vic_compose_pitch_block_linear_and_nv12() {
         let base = 0x1000_0000u64;
-        let pic_info_iova = base + 0x0000;
+        let pic_info_iova = base;
         let bitstream_iova = base + 0x1000;
         let dpb_luma_iova = base + 0x2000;
         let vic_cfg_iova = base + 0x4000;

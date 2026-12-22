@@ -356,7 +356,7 @@ struct AstBuilder<'a> {
     placed: BTreeSet<usize>,
 }
 
-impl<'a> AstBuilder<'a> {
+impl AstBuilder<'_> {
     fn compute_selection_merge(
         &self,
         cur: usize,
@@ -370,10 +370,10 @@ impl<'a> AstBuilder<'a> {
         if Some(m) == stop {
             return None;
         }
-        if let Some((lh, le)) = loop_ctx {
-            if m == lh || Some(m) == le || !self.analysis.in_loop(lh, m) {
-                return None;
-            }
+        if let Some((lh, le)) = loop_ctx
+            && (m == lh || Some(m) == le || !self.analysis.in_loop(lh, m))
+        {
+            return None;
         }
         if !self.analysis.dominates(cur, m) {
             return None;

@@ -546,7 +546,7 @@ fn compose_vp8(
     out.resize(total, 0);
 
     // RFC 6386 Section 9.1 uncompressed data chunk header.
-    let mut b0 = if is_key_frame { 0u8 } else { 1u8 };
+    let mut b0 = u8::from(!is_key_frame);
     b0 |= (version & 7) << 1;
     b0 |= 1u8 << 4; // show_frame
     b0 |= ((first_part_size & 7) as u8) << 5;

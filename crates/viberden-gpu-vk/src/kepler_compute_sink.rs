@@ -5711,7 +5711,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         {
             self.translate_compute_cached_with_tex_masks(
                 &snapshot.qmd,
-                &code,
+                code,
                 isa,
                 uint_tex_mask,
                 sint_tex_mask,
@@ -5822,7 +5822,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             Ok(Err(failure)) => {
                 let err_msg = failure.err.to_string();
                 let dumped = failure.rejected_spirv.as_deref().map_or(Ok(()), |spirv| {
-                    self.dump_rejected_compute_pipeline(&code, spirv, &err_msg)
+                    self.dump_rejected_compute_pipeline(code, spirv, &err_msg)
                 });
                 if let Err(io_err) = dumped {
                     self.failed_shader_dump_errors =

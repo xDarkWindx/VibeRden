@@ -9324,7 +9324,7 @@ mod tests {
             .signal_operation_mode_change(&mut kernel);
         assert_eq!(signaled(&kernel), [false, true]);
         assert_eq!(call(&mut kernel, 5).raw_out[0], 1);
-        assert!(messages!().is_empty());
+        assert_eq!(messages!(), [] as [u32; 0]);
 
         {
             let mut guard = state.lock().unwrap();

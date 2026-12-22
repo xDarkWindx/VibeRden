@@ -14,7 +14,7 @@ use viberden_types::cpu::{
 
 use crate::abi::{
     CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD, CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS,
-    CONFIG_FLAG_HOOK_DATA_CACHE_OPS, CoreExecutionMode, DynarmicImageKind, FastmemFaultSiteMode,
+    CONFIG_FLAG_HOOK_DATA_CACHE_OPS, CoreExecutionMode, DynarmicImageKind,
     VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig,
 };
 use crate::{

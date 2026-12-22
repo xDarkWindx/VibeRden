@@ -1638,7 +1638,7 @@ impl SyncpointNotify {
                 let _ = self
                     .cvar
                     .wait_timeout(lock_guard, dur)
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             None => {
                 drop(
@@ -2083,10 +2083,10 @@ impl PendingMultimediaSubmit {
             } else {
                 st.custom_vic_sink
             };
-            let engine = if !use_custom {
-                st.host1x_video.as_ref().map(Arc::clone)
-            } else {
+            let engine = if use_custom {
                 None
+            } else {
+                st.host1x_video.as_ref().map(Arc::clone)
             };
             (kind, initial_method0, sim_class, all_ops, iova_map, engine)
         };
@@ -2145,28 +2145,25 @@ impl PendingMultimediaSubmit {
                         } else {
                             engine.write_vic_method(self.fd, final_method0, arg, &mut mem)
                         };
-                        match res {
-                            Ok(executed) => {
-                                if executed {
-                                    exec_count = exec_count.saturating_add(1);
+                        if let Ok(executed) = res {
+                            if executed {
+                                exec_count = exec_count.saturating_add(1);
+                            }
+                        } else {
+                            drop(engine);
+                            if let Ok(mut st) = self.nvdrv_state.lock() {
+                                if kind.is_nvdec() {
+                                    st.nvdec_submits = st
+                                        .nvdec_submits
+                                        .saturating_add(exec_count)
+                                        .saturating_add(1);
+                                    st.nvdec_errors = st.nvdec_errors.saturating_add(1);
+                                } else {
+                                    st.vic_submits = st.vic_submits.saturating_add(exec_count);
+                                    st.vic_errors = st.vic_errors.saturating_add(1);
                                 }
                             }
-                            Err(_) => {
-                                drop(engine);
-                                if let Ok(mut st) = self.nvdrv_state.lock() {
-                                    if kind.is_nvdec() {
-                                        st.nvdec_submits = st
-                                            .nvdec_submits
-                                            .saturating_add(exec_count)
-                                            .saturating_add(1);
-                                        st.nvdec_errors = st.nvdec_errors.saturating_add(1);
-                                    } else {
-                                        st.vic_submits = st.vic_submits.saturating_add(exec_count);
-                                        st.vic_errors = st.vic_errors.saturating_add(1);
-                                    }
-                                }
-                                return (NvResult::NotSupported, self.out_template.clone());
-                            }
+                            return (NvResult::NotSupported, self.out_template.clone());
                         }
                     }
                     _ => {}
@@ -2925,16 +2922,13 @@ impl NvDrvState {
             return;
         };
         let syncpoint = gpu.channel_syncpoint;
-        let (finished, dropped): (Vec<u32>, usize) = match outcome {
-            Ok(done) => {
-                let done = done.min(gpu.owed_fences.len());
-                (gpu.owed_fences.drain(..done).collect(), 0)
-            }
-            Err(_) => {
-                let dropped = gpu.owed_fences.len();
-                gpu.owed_fences.clear();
-                (Vec::new(), dropped)
-            }
+        let (finished, dropped): (Vec<u32>, usize) = if let Ok(done) = outcome {
+            let done = done.min(gpu.owed_fences.len());
+            (gpu.owed_fences.drain(..done).collect(), 0)
+        } else {
+            let dropped = gpu.owed_fences.len();
+            gpu.owed_fences.clear();
+            (Vec::new(), dropped)
         };
         self.gpfifo_submits_rejected = self
             .gpfifo_submits_rejected
@@ -4106,30 +4100,29 @@ impl NvDrvState {
             store_fixed(output, &buf);
             return NvResult::NotSupported;
         }
-        let shim_va = match existing_shim {
-            Some(va) => va,
-            None => {
-                let address = va_split.saturating_sub(NVDRV_PAGE_SIZE);
-                let mut alloc_in = [0u8; 24];
-                let mut alloc_out = [0u8; 24];
-                put_u32_le(&mut alloc_in, 0, 1); // pages
-                put_u32_le(
-                    &mut alloc_in,
-                    4,
-                    u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000),
-                );
-                put_u32_le(&mut alloc_in, 8, MAPPING_FLAG_FIXED);
-                put_u64_le(&mut alloc_in, 16, address);
-                let res = self.as_allocate_space(fd, &alloc_in, &mut alloc_out, true);
-                if res != NvResult::Success {
-                    store_fixed(output, &buf);
-                    return res;
-                }
-                if let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) {
-                    as_gpu.syncpoint_shim_va = Some(address);
-                }
-                address
+        let shim_va = if let Some(va) = existing_shim {
+            va
+        } else {
+            let address = va_split.saturating_sub(NVDRV_PAGE_SIZE);
+            let mut alloc_in = [0u8; 24];
+            let mut alloc_out = [0u8; 24];
+            put_u32_le(&mut alloc_in, 0, 1); // pages
+            put_u32_le(
+                &mut alloc_in,
+                4,
+                u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000),
+            );
+            put_u32_le(&mut alloc_in, 8, MAPPING_FLAG_FIXED);
+            put_u64_le(&mut alloc_in, 16, address);
+            let res = self.as_allocate_space(fd, &alloc_in, &mut alloc_out, true);
+            if res != NvResult::Success {
+                store_fixed(output, &buf);
+                return res;
             }
+            if let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) {
+                as_gpu.syncpoint_shim_va = Some(address);
+            }
+            address
         };
         put_u64_le(&mut buf, 0, shim_va);
         put_u32_le(&mut buf, 8, 4); // stride = sizeof(u32)
@@ -8137,7 +8130,7 @@ mod tests {
     use viberden_types::KernelObjectHandle;
 
     use super::*;
-    use crate::guest_report::NvdrvCallEvent;
+
     use crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS;
     use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX};
     use crate::ipc::{IpcBridge, IpcRouter};
@@ -10330,7 +10323,6 @@ mod tests {
 
     #[test]
     fn unknown_nvdrv_ioctl_records_gaps_across_ioctl1_2_3_and_preserves_causal_pointer() {
-        use crate::guest_report::NvdrvCallEvent;
         use crate::ipc::{ServiceGapKey, ServiceGapKind};
 
         let mut env = NvTestEnv::new("nvdrv:a");
@@ -10533,7 +10525,6 @@ mod tests {
 
     #[test]
     fn nvhost_ctrl_event_wait_fails_closed_for_unsatisfied_blocking_wait() {
-        use crate::guest_report::NvdrvCallEvent;
         use crate::ipc::{ServiceGapKey, ServiceGapKind};
 
         let mut env = NvTestEnv::new("nvdrv");

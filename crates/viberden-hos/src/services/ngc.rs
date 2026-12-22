@@ -975,22 +975,19 @@ impl ServiceHandler for StplUserService {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        match req.cmd_id {
-            0 => {
-                let Some(version) = raw_u32(req.raw_in, 0) else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                if !stpl_version_supported(version) {
-                    return IpcResponse::err(STPL_RESULT_INVALID_VERSION);
-                }
-                interface_response(Box::new(StplUserShimScopedObject::with_state(Arc::clone(
-                    &self.state,
-                ))))
+        if req.cmd_id == 0 {
+            let Some(version) = raw_u32(req.raw_in, 0) else {
+                return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+            };
+            if !stpl_version_supported(version) {
+                return IpcResponse::err(STPL_RESULT_INVALID_VERSION);
             }
-            _ => {
-                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
-            }
+            interface_response(Box::new(StplUserShimScopedObject::with_state(Arc::clone(
+                &self.state,
+            ))))
+        } else {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
         }
     }
 }
@@ -1168,12 +1165,11 @@ impl ServiceHandler for StplSystemService {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        match req.cmd_id {
-            0 => interface_response(Box::new(StplSystemShimScopedObject)),
-            _ => {
-                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
-            }
+        if req.cmd_id == 0 {
+            interface_response(Box::new(StplSystemShimScopedObject))
+        } else {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
         }
     }
 }

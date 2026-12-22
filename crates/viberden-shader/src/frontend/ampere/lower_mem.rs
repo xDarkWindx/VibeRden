@@ -282,10 +282,10 @@ impl AmpereLowerCtx<'_> {
                 // was subsequently spilled/restored into another predicate register (`P2R`->`LOP3`).
                 // If `reg` has no unconditional origin and only a single guarded pointer base,
                 // that base is the only valid SSBO on any path where the predicated access fires.
-                if !self.cur_guard.is_always_true() {
-                    self.sole_guarded_reg_origins.get(&reg).copied()
-                } else {
+                if self.cur_guard.is_always_true() {
                     None
+                } else {
+                    self.sole_guarded_reg_origins.get(&reg).copied()
                 }
             });
             let r_lo = self.read_u32(reg);

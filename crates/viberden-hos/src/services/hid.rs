@@ -3767,7 +3767,7 @@ impl ServiceHandler for HidServer {
         if let Some(obj_h) = self.sixaxis_lifo_shm.take() {
             let _ = ctx.release_service_ref(obj_h);
         }
-        let drained: Vec<KernelObjectHandle> = self.owned_native_input_tmem.drain(..).collect();
+        let drained: Vec<KernelObjectHandle> = std::mem::take(&mut self.owned_native_input_tmem);
         if !drained.is_empty() {
             if let Ok(mut guard) = self.shared.inner.lock() {
                 guard

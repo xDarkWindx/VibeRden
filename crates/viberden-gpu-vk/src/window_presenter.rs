@@ -1834,11 +1834,16 @@ impl Drop for VkSwapchainPresenter {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use viberden_gpu_core::PresentFilterMode;
-    use viberden_session::{DisplayConfig, PresentAaMode, VSyncMode};
+    use viberden_session::DisplayConfig;
+    #[cfg(windows)]
+    use viberden_session::{PresentAaMode, VSyncMode};
 
+    #[cfg(windows)]
+    use super::PresentedScreenshot;
     use super::{
-        PresentedScreenshot, SwapchainPresentConfig, VkSwapchainPresenter, external_crop_plan,
+        SwapchainPresentConfig, VkSwapchainPresenter, external_crop_plan,
         swizzle_bgra8_to_rgba8_in_place,
     };
     use crate::VkBackendError;

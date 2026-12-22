@@ -233,13 +233,13 @@ impl HostAudioMixer {
                         stream.buffering = false;
                         stream.preroll_wait_frames = 0;
                     } else {
-                        if !stream.ring.is_empty() {
-                            stream.preroll_wait_frames =
-                                stream.preroll_wait_frames.saturating_add(frames);
-                        } else {
+                        if stream.ring.is_empty() {
                             stream.idle_frames = stream
                                 .idle_frames
                                 .saturating_add(u64::try_from(frames).unwrap_or(0));
+                        } else {
+                            stream.preroll_wait_frames =
+                                stream.preroll_wait_frames.saturating_add(frames);
                         }
                         continue;
                     }

@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    Arc, BTreeMap, GuestVAddr, ImageLayout, IpcContext, IpcRequest, IpcResponse,
+    KernelObjectHandle, Mutex, NativeImageRegistry, NvDrvState, OutObject, ResolvedHandle,
+    ResultCode, ServiceCmdMeta, ServiceHandler, VIDEO_CODEC_COMMANDS, VideoContext, Weak,
+    is_syncpoint_wait_satisfied, push_u32, push_u64, read_u32_le, read_u64_le, tipc_err_with_raw,
+};
 use crate::ipc::wire::{self, TipcResponseSpec};
 use crate::svc::KernelState;
 use viberden_memory_model::GuestMemoryAccess;
@@ -386,7 +391,7 @@ impl PendingVideo {
                 waits.push(VideoWait {
                     video: self.clone(),
                     fence,
-                })
+                });
             }
         }
         let (rc, raw) = match res {

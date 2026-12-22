@@ -4,7 +4,7 @@
 //! Runs every virtual application CPU core (`4` on Switch 1, `6` on Switch 2) on its own
 //! dedicated host thread (`viberden-cpu-N`) inside `std::thread::scope`, sharing:
 //! - One monotonic [`SharedGuestClock`] (wall-clock `CNTPCT_EL0` with coordinated all-idle jumps
-//!   so unthrottled workloads do not stall on VSync waits),
+//!   so unthrottled workloads do not stall on `VSync` waits),
 //! - One serialized kernel/scheduler/IPC/HLE state (`Mutex` + `Condvar`),
 //! - Per-core [`CpuInterruptHandle`] handles for cross-core preemption (`BREAK_LOOP`),
 //!   cross-core instruction-cache invalidation, and clean shutdown (`STOP`).
@@ -641,18 +641,17 @@ where
                         &interrupts_ref,
                     );
                 });
-                match spawn_res {
-                    Ok(h) => handles.push(h),
-                    Err(_) => {
-                        let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                        st.set_fatal(
-                            RunnerError::InvalidConfig("failed to spawn guest CPU worker thread"),
-                            &interrupts,
-                        );
-                        sched_cv.notify_all();
-                        timer_cv.notify_all();
-                        break;
-                    }
+                if let Ok(h) = spawn_res {
+                    handles.push(h)
+                } else {
+                    let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.set_fatal(
+                        RunnerError::InvalidConfig("failed to spawn guest CPU worker thread"),
+                        &interrupts,
+                    );
+                    sched_cv.notify_all();
+                    timer_cv.notify_all();
+                    break;
                 }
             }
 
@@ -898,13 +897,12 @@ fn run_core_worker<C, E, P, I, H>(
 
                 // Apply any deferred SVC wakeup writeback and load context into core if needed.
                 let switching = loaded_thread != Some(next_handle);
-                let pending_wb = match st.threads.get(&next_handle) {
-                    Some(ts) => ts.pending_writeback,
-                    None => {
-                        st.set_fatal(RunnerError::MissingThread(next_handle), interrupts);
-                        sched_cv.notify_all();
-                        return;
-                    }
+                let pending_wb = if let Some(ts) = st.threads.get(&next_handle) {
+                    ts.pending_writeback
+                } else {
+                    st.set_fatal(RunnerError::MissingThread(next_handle), interrupts);
+                    sched_cv.notify_all();
+                    return;
                 };
                 let mut need_load_ctx = switching;
                 match pending_wb {
@@ -1351,7 +1349,7 @@ fn run_core_worker<C, E, P, I, H>(
 }
 
 /// Real-time paced idle handler (`speed_limit_percent` active): never teleports `CNTPCT_EL0`
-/// past VSync / `DequeueBuffer` / `SleepThread` deadlines.
+/// past `VSync` / `DequeueBuffer` / `SleepThread` deadlines.
 fn handle_paced_all_cores_idle<P, I, H>(
     st: &mut SharedMultiCoreState<P, I, H>,
     blocked_threads: usize,

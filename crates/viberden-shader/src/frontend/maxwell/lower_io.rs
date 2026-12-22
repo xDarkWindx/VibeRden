@@ -1375,6 +1375,6 @@ mod tests {
         let mut bytecode = hdr_bytes.to_vec();
         bytecode.extend_from_slice(&pack_bundles(&[ipa_prim, ipa_layer, ipa_vp, EXIT]));
         let res = crate::translate_maxwell_to_spirv(&bytecode, &cfg).unwrap();
-        assert!(!res.spirv.is_empty());
+        assert_ne!(res.spirv, [] as [u32; 0]);
     }
 }

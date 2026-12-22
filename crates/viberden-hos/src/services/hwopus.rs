@@ -115,7 +115,7 @@ pub struct HwOpusState {
     pub decode_errors: Arc<AtomicU64>,
     /// Peak absolute decoded PCM16 sample across all real decoded packets (`0..=32768`).
     pub peak_abs_sample: Arc<AtomicU32>,
-    /// Optional real Opus decoder backend (e.g., FFmpeg `ff_opus_decoder`).
+    /// Optional real Opus decoder backend (e.g., `FFmpeg` `ff_opus_decoder`).
     backend: Option<Arc<dyn HwOpusBackend>>,
 }
 

@@ -890,7 +890,7 @@ pub enum CpuAccuracyMode {
     /// Exact reference mode: per-access halt checks, DC op hooks, regalloc guard, 10k quantum (`exact`).
     #[default]
     Exact,
-    /// Relaxed fast mode: enables A64GetSetElimination (`check_halt_on_memory_access=0`),
+    /// Relaxed fast mode: enables `A64GetSetElimination` (`check_halt_on_memory_access=0`),
     /// inline fastmem DC ZVA and exclusives, release non-guard codegen, and 100k quantum (`fast`).
     Fast,
     /// Relaxed unsafe mode: additionally permits unsafe JIT optimizations on `dynarmic-fast` (`unsafe`).

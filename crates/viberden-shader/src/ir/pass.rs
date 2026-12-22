@@ -1203,7 +1203,7 @@ struct WriteExtentEval<'a> {
     saw_cycle_or_depth: bool,
 }
 
-impl<'a> WriteExtentEval<'a> {
+impl WriteExtentEval<'_> {
     const MAX_DEPTH: u32 = 64;
     const MAX_LOCAL_STORES: usize = 8;
 
@@ -1310,10 +1310,9 @@ impl<'a> WriteExtentEval<'a> {
             Inst::BitAnd(a, b) => {
                 let (other, mask) = if let Some(m) = self.const_u32(b) {
                     (a, m)
-                } else if let Some(m) = self.const_u32(a) {
-                    (b, m)
                 } else {
-                    return None;
+                    let m = self.const_u32(a)?;
+                    (b, m)
                 };
                 if let Some(t) = self.eval(other, depth.saturating_add(1))
                     && t.pointer == 0

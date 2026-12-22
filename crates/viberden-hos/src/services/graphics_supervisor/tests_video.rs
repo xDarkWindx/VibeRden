@@ -293,7 +293,15 @@ fn native_video_tipc_writes_before_acquire_and_wakes_the_waiter() {
     fx.nv.lock().unwrap().native_waits.push((ev, id, 1, false));
     fx.ok(6, &[], &[]);
     assert_eq!(fx.ok(109, &[25, 0, 0], &[42]), 1u64.to_le_bytes());
-    assert!(fx.nv.lock().unwrap().native_waits.is_empty());
+    assert_eq!(
+        fx.nv.lock().unwrap().native_waits,
+        [] as [(
+            viberden_types::Handle<viberden_types::KernelObjectDomain>,
+            u32,
+            u64,
+            bool
+        ); 0]
+    );
     assert_eq!(fx.syncpoint(id), Some(1));
     let props = fx.ok(213, &[], &[]);
     assert_eq!(read_u32_le(&props, 0), Some(7));

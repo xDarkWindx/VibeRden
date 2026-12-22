@@ -33,7 +33,7 @@ fn bytes_to_spv_words(bytes: &[u8]) -> Res<Vec<u32>> {
         return Err(E::RecorderStateViolation("invalid_astc_gpu_spirv_bytes"));
     }
     let mut words = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Ok(words)

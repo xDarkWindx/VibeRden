@@ -216,19 +216,18 @@ impl ServiceHandler for ShopServiceAccessServer {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        match req.cmd_id {
-            0 => IpcResponse {
+        if req.cmd_id == 0 {
+            IpcResponse {
                 result: ResultCode::SUCCESS,
                 raw_out: Vec::new(),
                 out_buffers_b: Vec::new(),
                 out_buffers_c: Vec::new(),
                 out_objects: vec![OutObject::Interface(Box::new(ShopServiceAccessor::new()))],
                 always_move_handles: false,
-            },
-            _ => {
-                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
+        } else {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
         }
     }
 }
@@ -259,8 +258,8 @@ impl ServiceHandler for ShopServiceAccessor {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        match req.cmd_id {
-            0 => match ctx.create_owned_event(false) {
+        if req.cmd_id == 0 {
+            match ctx.create_owned_event(false) {
                 Ok(ev) => IpcResponse {
                     result: ResultCode::SUCCESS,
                     raw_out: Vec::new(),
@@ -273,11 +272,10 @@ impl ServiceHandler for ShopServiceAccessor {
                     always_move_handles: false,
                 },
                 Err(rc) => IpcResponse::err(rc),
-            },
-            _ => {
-                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
+        } else {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
         }
     }
 }

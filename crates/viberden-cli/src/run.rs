@@ -169,7 +169,7 @@ const GPU_PULLER_WRITER_ID: WriterId = WriterId::HleService(2);
 const MAX_GPU_CHANNELS: usize = 64;
 /// Default `sm:` named port session limit.
 const SM_MAX_SESSIONS: u32 = 64;
-/// Default guest resource budget (Vibeden k_resource_limit.cpp, not host workers).
+/// Default guest resource budget (Vibeden `k_resource_limit.cpp`, not host workers).
 const GUEST_THREAD_LIMIT: u32 = 800;
 /// Main thread default priority (`44`, matching standard Horizon homebrew).
 const MAIN_THREAD_PRIORITY: u8 = 44;
@@ -2098,7 +2098,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             let scratch = self.scratch.get_mut();
             scratch.phys_ranges.clear();
             if resolve_backing_ranges_cached(
-                &self.guards,
+                self.guards,
                 self.as_space,
                 gpu_va,
                 len_u64,
@@ -2156,7 +2156,14 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             if land_ssbos {
                 let landed_ssbos = handle.readback_overlapping_dirty_ssbos(&phys_ranges, false)?;
                 for (producer_id, entry_base, phys_segments, spans) in landed_ssbos {
-                    if !self.guards.is_empty() {
+                    if self.guards.is_empty() {
+                        for (off, data) in &spans {
+                            if !data.is_empty() {
+                                let va = GpuVAddr::new(entry_base.saturating_add(*off as u64));
+                                self.write_gpu(va, data)?;
+                            }
+                        }
+                    } else {
                         for guard in self.guards.iter() {
                             commit_ssbo_landing_to_host(
                                 guard.host(),
@@ -2164,13 +2171,6 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                                 &phys_segments,
                                 &spans,
                             )?;
-                        }
-                    } else {
-                        for (off, data) in &spans {
-                            if !data.is_empty() {
-                                let va = GpuVAddr::new(entry_base.saturating_add(*off as u64));
-                                self.write_gpu(va, data)?;
-                            }
                         }
                     }
                     handle.record_landed_ssbo_sync(entry_base, spans);
@@ -2279,7 +2279,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             } = &mut *scratch;
             phys_ranges.clear();
             if resolve_backing_ranges_cached(
-                &self.guards,
+                self.guards,
                 self.as_space,
                 gpu_va,
                 len.get(),
@@ -2407,7 +2407,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             let span_hit = {
                 let scratch = self.scratch.get_mut();
                 lookup_or_fill_span_tlb(
-                    &self.guards,
+                    self.guards,
                     self.as_space,
                     gpu_va.get(),
                     len_u64,
@@ -2507,7 +2507,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             let span_hit = {
                 let scratch = self.scratch.get_mut();
                 lookup_or_fill_span_tlb(
-                    &self.guards,
+                    self.guards,
                     self.as_space,
                     gpu_va.get(),
                     len_u64,
@@ -2625,7 +2625,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                         break;
                     };
                     let Some((phys_start, _, true, host_inval)) = lookup_or_fill_span_tlb(
-                        &self.guards,
+                        self.guards,
                         self.as_space,
                         gpu_va.get(),
                         len_u64,
@@ -2704,7 +2704,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             let span_hit = {
                 let scratch = self.scratch.get_mut();
                 lookup_or_fill_span_tlb(
-                    &self.guards,
+                    self.guards,
                     self.as_space,
                     gpu_va.get(),
                     len_u64,
@@ -2820,7 +2820,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 ..
             } = &mut *scratch;
             resolve_backing_ranges_cached(
-                &self.guards,
+                self.guards,
                 self.as_space,
                 gpu_va,
                 len,
@@ -2832,7 +2832,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         } else {
             let mut phys_segs = Vec::new();
             resolve_backing_ranges_into(
-                &self.guards,
+                self.guards,
                 self.as_space,
                 gpu_va,
                 len,
@@ -2875,7 +2875,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         } = &mut *scratch;
         phys_ranges.clear();
         resolve_backing_ranges_cached(
-            &self.guards,
+            self.guards,
             self.as_space,
             gpu_va,
             len.get(),
@@ -2959,14 +2959,14 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             } = &mut *scratch;
             // Zero-alloc single-span TLB fast path covering contiguous GPU buffers directly on stack.
             if let Some((phys_start, _, _, _)) =
-                lookup_or_fill_span_tlb(&self.guards, self.as_space, gpu_va.get(), len.get(), span)
+                lookup_or_fill_span_tlb(self.guards, self.as_space, gpu_va.get(), len.get(), span)
             {
                 let single = [(GuestPAddr::new(phys_start), len)];
                 return Some(primary.host().region_write_epoch_for_ranges(&single));
             }
             phys_ranges.clear();
             resolve_backing_ranges_cached(
-                &self.guards,
+                self.guards,
                 self.as_space,
                 gpu_va,
                 len.get(),
@@ -3016,7 +3016,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             span,
         } = &mut *scratch;
         if let Some((phys_start, _, _, _)) =
-            lookup_or_fill_span_tlb(&self.guards, self.as_space, va, len.get(), span)
+            lookup_or_fill_span_tlb(self.guards, self.as_space, va, len.get(), span)
         {
             let single = [(GuestPAddr::new(phys_start), len)];
             return Some(primary.host().region_write_epoch_for_ranges(&single));
@@ -3030,7 +3030,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             if mapped {
                 phys_ranges.clear();
                 resolve_backing_ranges_cached(
-                    &self.guards,
+                    self.guards,
                     self.as_space,
                     GpuVAddr::new(va),
                     chunk as u64,
@@ -3120,7 +3120,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 ..
             } = &mut *scratch;
             return resolve_backing_ranges_cached(
-                &self.guards,
+                self.guards,
                 self.as_space,
                 gpu_va,
                 len.get(),
@@ -4687,14 +4687,14 @@ impl CliMaxwellGpuBackend {
         clippy::too_many_arguments,
         reason = "reuses persistent GPU puller HostMemoryAccessGuards across GPFIFO submits"
     )]
-    fn run_channel_with_guards<'h>(
+    fn run_channel_with_guards(
         &mut self,
         channel_fd: i32,
         what: ChannelRun<'_>,
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
         gpu_time_ns: u64,
-        guards: &mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
+        guards: &mut [HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     ) -> Result<usize, NvResult> {
         let Some(executor) = self.executors.get_mut(&channel_fd) else {
             return Err(NvResult::InvalidState);
@@ -4827,14 +4827,14 @@ impl CliMaxwellGpuBackend {
             }
         }
     }
-    fn submit_gpfifo_with_guards<'h>(
+    fn submit_gpfifo_with_guards(
         &mut self,
         channel_fd: i32,
         entries: &[u64],
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
         gpu_time_ns: u64,
-        guards: &mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
+        guards: &mut [HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     ) -> NvResult {
         if !self.executors.contains_key(&channel_fd) {
             if self.executors.len() >= MAX_GPU_CHANNELS {
@@ -4880,13 +4880,13 @@ impl CliMaxwellGpuBackend {
         }
     }
 
-    fn resume_channel_with_guards<'h>(
+    fn resume_channel_with_guards(
         &mut self,
         channel_fd: i32,
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
         gpu_time_ns: u64,
-        guards: &mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
+        guards: &mut [HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     ) -> Result<usize, NvResult> {
         if !self.channel_parked(channel_fd) {
             return Ok(0);
@@ -9408,7 +9408,7 @@ fn runner_quantum_ticks_for_policy(policies: &PolicySet) -> u64 {
 
 /// Real-time wall-clock pacer for interactive sessions: holds guest `CNTVCT_EL0` (`total_ticks`)
 /// to `speed_limit_percent` of wall-clock time so fast hosts do not fast-forward through display
-/// VSync waits, while re-anchoring after stalls (>100 ms behind) to avoid catch-up bursts.
+/// `VSync` waits, while re-anchoring after stalls (>100 ms behind) to avoid catch-up bursts.
 struct GuestClockPacer {
     ticks_per_sec: u128,
     anchor_ticks: u64,
@@ -25466,7 +25466,7 @@ mod tests {
         expected2_flipv.extend_from_slice(&linear2_rgba[16..32]);
         expected2_flipv.extend_from_slice(&linear2_rgba[0..16]);
         // VI scanout is opaque: the framebuffer alpha (0xEE) never reaches the stream.
-        for px in expected2_flipv.chunks_exact_mut(4) {
+        for px in expected2_flipv.as_chunks_mut::<4>().0 {
             px[3] = 0xFF;
         }
 

@@ -9,7 +9,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Fast non-cryptographic hasher (FxHash) for internal Vulkan cache maps where keys are trusted.
+/// Fast non-cryptographic hasher (`FxHash`) for internal Vulkan cache maps where keys are trusted.
 #[derive(Default)]
 pub(crate) struct FxHasher {
     hash: u64,
@@ -389,7 +389,7 @@ impl DirtySurfaceIndex {
                 return true;
             }
             let idx = guard.partition_point(|&(rs, rl)| rs.saturating_add(rl) <= s);
-            !guard.get(idx).is_some_and(|&(rs, _)| rs < e)
+            guard.get(idx).is_none_or(|&(rs, _)| rs >= e)
         });
     }
 }

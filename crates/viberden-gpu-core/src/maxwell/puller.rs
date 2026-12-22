@@ -919,9 +919,7 @@ impl Puller {
                 if take > 0 {
                     if self.subdevice_mask & 1 == 0 {
                         let ends_packet = take == usize::from(pending.remaining_words);
-                        if !advance_pending_burst_checked(&mut pending, take, ends_packet) {
-                            // Fall through to single-word path so error reporting matches exactly.
-                        } else {
+                        if advance_pending_burst_checked(&mut pending, take, ends_packet) {
                             let take_u64 = u64::try_from(take).unwrap_or(u64::MAX);
                             self.counters.words_consumed =
                                 self.counters.words_consumed.saturating_add(take_u64);
@@ -931,6 +929,7 @@ impl Puller {
                             idx = idx.saturating_add(take);
                             continue;
                         }
+                        // Fall through to single-word path so error reporting matches exactly.
                     } else if pending.method >= puller_method::NON_PULLER_METHODS
                         && let Ok(Some(class)) = self.subchannel_class(pending.subchannel)
                         && class.is_3d()

@@ -286,12 +286,10 @@ impl GuestSnapshot {
         }
         let reg_strings = active_regs
             .as_ref()
-            .map(|(_, regs)| sample_register_strings(mem, regs))
-            .unwrap_or_default();
+            .map_or_default(|(_, regs)| sample_register_strings(mem, regs));
         let code_words = active_regs
             .as_ref()
-            .map(|(_, regs)| sample_code_words(mem, regs.pc))
-            .unwrap_or_default();
+            .map_or_default(|(_, regs)| sample_code_words(mem, regs.pc));
         Self {
             tick: kernel.system_tick(),
             threads,

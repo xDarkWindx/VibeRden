@@ -585,49 +585,6 @@ impl PipelineCompilePool {
         Ok(())
     }
 
-    /// Returns a cached pipeline immediately on hit, waits on the key's condvar if `InFlight`,
-    /// or compiles lock-free on the calling thread on miss.
-    #[cfg(test)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal cache lookup takes all pipeline key components directly"
-    )]
-    pub(crate) fn get_or_compile(
-        &self,
-        vs_bytecode: &[u8],
-        ctrl_bytecode: Option<&[u8]>,
-        eval_bytecode: Option<&[u8]>,
-        gs_bytecode: Option<&[u8]>,
-        fs_bytecode: &[u8],
-        target_formats: &[MaxwellRtFormat],
-        depth_format: MaxwellDepthFormat,
-        topology: Maxwell3dTopology,
-        vertex_layout: &Maxwell3dVertexLayout,
-        depth_state: DepthState,
-        stencil_state: StencilState,
-        blend_states: &[BlendState],
-        rasterizer_state: RasterizerState,
-    ) -> Res<Arc<Maxwell3dVkPipeline>> {
-        self.get_or_compile_with_digests(
-            vs_bytecode,
-            None,
-            ctrl_bytecode,
-            eval_bytecode,
-            gs_bytecode,
-            fs_bytecode,
-            None,
-            target_formats,
-            depth_format,
-            topology,
-            vertex_layout,
-            depth_state,
-            stencil_state,
-            blend_states,
-            rasterizer_state,
-            None,
-        )
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "pipeline lookup takes all optional stages, precomputed bytecode digests, graphics state, and optional XFB"

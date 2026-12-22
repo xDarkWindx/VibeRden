@@ -24329,55 +24329,6 @@ fn empty_ampere_fragment_shader() -> Vec<u8> {
     shader
 }
 
-/// Appends the jump tables an Ampere shader reads from its constant buffers (or inline root tables).
-#[cfg(test)]
-fn attach_ampere_stage_jump_tables(
-    bytecode: &mut Vec<u8>,
-    stage_cbufs: &[Option<viberden_gpu_core::Maxwell3dConstBufferBinding>],
-    root_tables: Option<&viberden_gpu_core::NativeRootTables>,
-    bus: &mut dyn GpuMemoryBus,
-) -> Result<(), GpuExecError> {
-    viberden_shader::attach_ampere_jump_tables(bytecode, MAXWELL_HEADER_BYTES, |bank, offset| {
-        if NativeRootTables::is_bank(bank) {
-            return read_native_root_table_word(
-                root_tables,
-                bank,
-                offset,
-                "maxwell3d_jump_table_oob",
-            );
-        }
-        let cb = usize::try_from(bank)
-            .ok()
-            .and_then(|bank| stage_cbufs.get(bank).copied().flatten())
-            .ok_or(GpuExecError::InvalidSurface(
-                "maxwell3d_missing_jump_table_cbuf",
-            ))?;
-        read_cbuf_word(&cb, offset, "maxwell3d_jump_table_oob", bus)
-    })
-}
-
-/// Appends the jump tables a shader reads from its constant buffers.
-#[cfg(test)]
-fn attach_stage_jump_tables(
-    bytecode: &mut Vec<u8>,
-    stage_cbufs: &[Option<viberden_gpu_core::Maxwell3dConstBufferBinding>],
-    bus: &mut dyn GpuMemoryBus,
-) -> Result<(), GpuExecError> {
-    viberden_shader::frontend::maxwell::attach_jump_tables(
-        bytecode,
-        MAXWELL_HEADER_BYTES,
-        |bank, offset| {
-            let cb = usize::try_from(bank)
-                .ok()
-                .and_then(|bank| stage_cbufs.get(bank).copied().flatten())
-                .ok_or(GpuExecError::InvalidSurface(
-                    "maxwell3d_missing_jump_table_cbuf",
-                ))?;
-            read_cbuf_word(&cb, offset, "maxwell3d_jump_table_oob", bus)
-        },
-    )
-}
-
 fn read_cbuf_word(
     cb: &viberden_gpu_core::Maxwell3dConstBufferBinding,
     byte_offset: u32,
@@ -25292,39 +25243,6 @@ fn fetch_all_draw_cbufs_cached(
         Some(zero_cbuf_counter),
     )?;
     Ok(())
-}
-
-#[cfg(test)]
-fn fetch_all_draw_cbufs(
-    vs_tr: &viberden_shader::TranslateResult,
-    fs_tr: &viberden_shader::TranslateResult,
-    cmd: &Maxwell3dDrawSnapshot,
-    bus: &mut dyn GpuMemoryBus,
-    zero_cbuf_counter: &AtomicU64,
-) -> Result<Vec<(ShaderStage, u32, Vec<u8>)>, GpuExecError> {
-    let mut cbufs = Vec::new();
-    let root_tables = cmd.native_root_tables.as_deref();
-    fetch_stage_cbufs_with_counter(
-        ShaderStage::Vertex,
-        &vs_tr.resources.cbufs,
-        vs_tr.resources.dynamic_cbuf_mask,
-        &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
-        root_tables,
-        bus,
-        &mut cbufs,
-        Some(zero_cbuf_counter),
-    )?;
-    fetch_stage_cbufs_with_counter(
-        ShaderStage::Fragment,
-        &fs_tr.resources.cbufs,
-        fs_tr.resources.dynamic_cbuf_mask,
-        &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
-        root_tables,
-        bus,
-        &mut cbufs,
-        Some(zero_cbuf_counter),
-    )?;
-    Ok(cbufs)
 }
 
 #[expect(
@@ -26388,16 +26306,6 @@ fn resolve_targetless_draw_dims(cmd: &Maxwell3dDrawSnapshot) -> Option<(u32, u32
         return Some((1, 1));
     }
     None
-}
-
-#[cfg(test)]
-fn map_draw_blend_states(
-    cmd: &Maxwell3dDrawSnapshot,
-    count: usize,
-) -> Result<Vec<BlendState>, GpuExecError> {
-    let mut blend_states = Vec::with_capacity(count);
-    map_draw_blend_states_into(cmd, count, &mut blend_states)?;
-    Ok(blend_states)
 }
 
 fn map_draw_blend_states_into(

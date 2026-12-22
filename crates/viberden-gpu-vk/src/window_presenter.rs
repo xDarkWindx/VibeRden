@@ -715,7 +715,7 @@ impl WindowSwapchainCore {
         self.stats.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     #[must_use]
     pub(crate) const fn source_allocations(&self) -> u64 {
         self.source_allocations
@@ -1800,13 +1800,13 @@ impl VkSwapchainPresenter {
         self.core.stats()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     #[must_use]
     pub(crate) fn validation_report(&self) -> crate::ValidationReport {
         self.ctx.validation_report()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     #[must_use]
     pub(crate) const fn source_allocations(&self) -> u64 {
         self.core.source_allocations()

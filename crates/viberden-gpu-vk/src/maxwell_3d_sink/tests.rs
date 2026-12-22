@@ -25,6 +25,15 @@ use viberden_shader::{
 };
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
+use super::state::{
+    map_draw_blend_state, map_draw_depth_state, map_draw_rasterizer_state, map_draw_scissor,
+    map_draw_stencil_state, map_maxwell_blend_factor, map_maxwell_blend_op, map_maxwell_compare_op,
+    map_maxwell_cull_face, map_maxwell_front_face, map_maxwell_rt_format, map_maxwell_stencil_op,
+    map_maxwell_topology, map_maxwell_vertex_format, map_maxwell_vertex_layout,
+    map_maxwell_vertex_layout_for_inputs, map_maxwell_viewport, resolve_draw_rasterizer_and_bias,
+    resolve_fixed_point_size_bits, resolve_lower_left_frag_coord_height_bits,
+    validate_zeta_matches,
+};
 use super::{
     ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, DecodedTexture2d, DrawScratchBuffers,
     MAX_CACHEABLE_TEXTURE_BYTES, MAX_SHADER_CODE_BYTES, OwnedSharedSsboGroup, PhysRangeCache,
@@ -40,23 +49,17 @@ use super::{
     fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d, fetch_maxwell_textures_2d_inner,
     fetch_maxwell_textures_2d_with_cache, fetch_stage_cbufs, fetch_stage_cbufs_with_counter,
     fetch_stage_graphics_storage_images, fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables,
-    forward_branch_target, is_cacheable_texture_footprint, is_full_target_rect,
-    map_draw_blend_state, map_draw_depth_state, map_draw_rasterizer_state, map_draw_scissor,
-    map_draw_stencil_state, map_maxwell_blend_factor, map_maxwell_blend_op, map_maxwell_compare_op,
-    map_maxwell_cull_face, map_maxwell_front_face, map_maxwell_rt_format, map_maxwell_stencil_op,
-    map_maxwell_topology, map_maxwell_vertex_format, map_maxwell_vertex_layout,
-    map_maxwell_vertex_layout_for_inputs, map_maxwell_viewport, map_tsc_compare_op,
+    forward_branch_target, is_cacheable_texture_footprint, is_full_target_rect, map_tsc_compare_op,
     map_tsc_max_anisotropy, map_worker_shared_ssbos, map_worker_storage_images,
     merge_depth_fallback_logs, merge_masked_color_rect, pack_zeta_depth_stencil,
     read_from_snapshot, read_rt_pixels_from_bus, read_rt_pixels_with_swizzled,
     read_tic_texture_data, read_tic_texture_data_with_gob_swap_diag, read_zeta_d32_from_bus,
-    read_zeta_raw_from_bus, resolve_clear_rect, resolve_draw_rasterizer_and_bias,
-    resolve_fixed_point_size_bits, resolve_lower_left_frag_coord_height_bits,
-    resolve_worker_draw_kind, rt_pixel_width_and_format, session_needs_recreate_for_samples,
+    read_zeta_raw_from_bus, resolve_clear_rect, resolve_worker_draw_kind,
+    rt_pixel_width_and_format, session_needs_recreate_for_samples,
     should_publish_resident_snapshot, supports_partial_clear_format,
     trim_greedy_draw_ssbos_against_non_ssbos, try_resolve_resident_tex_binding,
     unpack_zeta_depth_stencil, validate_coalesced_ssbo_span, validate_draw_preconditions,
-    validate_zeta_matches, vk_err_to_exec_err, worker_tess_stages, write_rt_readback_to_bus,
+    vk_err_to_exec_err, worker_tess_stages, write_rt_readback_to_bus,
     write_rt_readback_with_swizzled, write_storage_image_readbacks_to_bus, write_zeta_d32_to_bus,
     write_zeta_raw_to_bus,
 };
@@ -4861,7 +4864,7 @@ fn rtx_scissored_depth_clear_only_and_combined_with_color() {
 
 #[test]
 fn shader_translate_errors_record_last_vk_error_and_rt_zeta_overlap_fails_closed() {
-    use super::validate_zeta_matches;
+    use super::state::validate_zeta_matches;
 
     // 1. validate_zeta_matches rejects overlapping RT0/ZETA ranges and accepts adjacent ones.
     let mut bus = SparseBus::default();
@@ -10067,7 +10070,7 @@ fn rtx_w19_frag_depth_and_sample_mask() {
 
 #[test]
 fn w19_polygon_mode_logic_op_depth_bias_and_restart_mappers() {
-    use super::{map_maxwell_logic_op, resolve_draw_depth_bias, resolve_draw_polygon_mode};
+    use super::state::{map_maxwell_logic_op, resolve_draw_depth_bias, resolve_draw_polygon_mode};
     use crate::maxwell_3d_state::{DepthBiasMode, PolygonMode};
     use viberden_gpu_core::maxwell::{Maxwell3dLogicOpState, Maxwell3dPolygonOffsetState};
     assert_eq!(
@@ -10182,7 +10185,7 @@ fn w19_polygon_mode_logic_op_depth_bias_and_restart_mappers() {
 
 #[test]
 fn resolve_draw_depth_bias_zero_factors_and_nan_sanitization() {
-    use super::resolve_draw_depth_bias;
+    use super::state::resolve_draw_depth_bias;
     use crate::maxwell_3d_state::{DepthBiasMode, PolygonMode};
     use viberden_gpu_core::maxwell::Maxwell3dPolygonOffsetState;
 
@@ -10322,7 +10325,7 @@ fn resolve_draw_depth_bias_zero_factors_and_nan_sanitization() {
 
 #[test]
 fn w19_primitive_restart_and_rasterizer_bias_resolver() {
-    use super::resolve_draw_primitive_restart;
+    use super::state::resolve_draw_primitive_restart;
     use crate::maxwell_3d_state::{PolygonMode, PrimitiveRestartMode};
     use viberden_gpu_core::maxwell::{
         Maxwell3dIndexBufferSnapshot, Maxwell3dPrimitiveRestartState,
@@ -10589,7 +10592,7 @@ fn rtx_w19_polygon_offset_primitive_restart_and_logic_op() {
 
 #[test]
 fn w19_unscaled_viewport_respects_surface_clip_and_lower_left_origin() {
-    use super::map_maxwell_unscaled_viewport;
+    use super::state::map_maxwell_unscaled_viewport;
     let upper = Maxwell3dWindowOrigin {
         mode: Maxwell3dWindowOriginMode::UpperLeft,
         flip_y: false,
@@ -11607,9 +11610,10 @@ fn rtx_w20a_emulated_d24_depth_clamp_equal_and_less() {
 
 #[test]
 fn w22b_probe_and_fetch_stage_ssbos_sub_align_and_unmapped_fail_closed() {
+    use super::state::resolve_draw_rasterizer_and_bias;
     use super::{
         fetch_all_draw_ssbos, fetch_stage_ssbos, probe_contiguous_mapped_ssbo,
-        resolve_draw_rasterizer_and_bias, write_draw_readbacks_to_bus,
+        write_draw_readbacks_to_bus,
     };
     use viberden_shader::SsboBinding;
 
@@ -12573,7 +12577,7 @@ fn w26a1_astc_4k_budget_and_texture_decode_cache_coherency() {
 #[test]
 #[expect(clippy::too_many_lines, reason = "covers each guard with one fixture")]
 fn w26a1_d3_msaa_mode_and_patches_topology_guards() {
-    use super::resolve_msaa_sample_count;
+    use super::state::resolve_msaa_sample_count;
     use crate::Maxwell3dSampleCount;
 
     assert_eq!(map_maxwell_topology(0xE), Ok(Maxwell3dTopology::Patches));

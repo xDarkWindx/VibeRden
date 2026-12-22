@@ -80,6 +80,9 @@ atraso desnecessários.
   `auditor.md` (anti-viés, **proibido** ler `docs/status.md`, `docs/tasks/` e `docs/architecture.md`),
   `tester.md` (PC Windows) ou `orchestrator.md` (fluxo rápido, só quando o usuário pedir). Em sessão
   solo, siga diretamente este arquivo.
+- **Ache-se no código pelo mapa:** antes de sair abrindo arquivos, rode `cargo xtask map <texto>`
+  (nome de crate ou assunto, ex.: `gpu-vk`, `ssbo`). Arquivo `.rs` novo abre com um `//!` dizendo o
+  que faz, ou o `cargo xtask check` reprova.
 - **Procure antes de construir:** verifique `docs/architecture.md`, `docs/status.md` (especialmente
   becos sem saída), `docs/tools.md`, crates existentes e fontes de referência. Se já existe peça
   equivalente, amplie em vez de duplicar.

@@ -21,13 +21,17 @@ cargo xtask check                 # verificação completa padrão da dev
 cargo xtask check --mutants       # inclui cargo-mutants no diff (código promovido)
 cargo xtask check --windows-only  # apenas cross-check x86_64-pc-windows-msvc
 cargo xtask build-cli [--release] # compila viberden-cli com wrapper final de confirmação (B3)
+cargo xtask map [<crate>|<texto>] # mapa do código: crate, módulo e o que cada arquivo faz
 ```
+
+O `map` é gerado dos `//!` a cada execução, então não há índice para manter. O filtro aceita um crate
+(`gpu-vk`) ou um texto procurado no caminho e na descrição (`ssbo`, `maxwell_3d_sink/tests`).
 
 O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
 1. Higiene e isolamento de fronteiras: valida arquivos rastreados no `git` (sem logs, traces
    comerciais, chaves ou paths inválidos), `cargo fmt --check`, `clippy` com `-D warnings` no
    workspace e `-F unsafe_code` + isolamento de dependências dos crates puros nos três grafos de
-   alvo (nativo, `x86_64-pc-windows-msvc` e `aarch64-linux-android`).
+   alvo (nativo, `x86_64-pc-windows-msvc` e `aarch64-linux-android`). Reprova arquivo `.rs` sem `//!`.
 2. `cargo test` por crate do workspace (fail-closed: exige suítes e casos > 0 e zero ignorados ou
    filtrados) + checagem de validade de chaves experimentais em `viberden-policy`.
 3. `cargo clippy --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings`

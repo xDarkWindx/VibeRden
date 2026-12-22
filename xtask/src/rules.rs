@@ -10,6 +10,7 @@ pub(crate) enum CliCommand {
     Help,
     Check(CheckOptions),
     BuildCli(BuildCliOptions),
+    Map(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +79,7 @@ pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
      cargo xtask check [--windows-only] [--mutants] [--mutants-base <git-ref>]\n  \
      cargo xtask build-cli [--release] [--target <triple>] [--out-dir <dir>] [-- <rustc-args>...]\n  \
+     cargo xtask map [<crate>|<text>]\n  \
      cargo xtask --help\n\n\
      Options:\n  \
      --windows-only          Run pure-crate guard + x86_64-pc-windows-msvc check (pure + non-bridge Rust crates)\n  \
@@ -142,6 +144,20 @@ fn parse_build_cli_args(rest: &[String]) -> Result<CliCommand, String> {
     }))
 }
 
+fn parse_map_args(rest: &[String]) -> Result<CliCommand, String> {
+    match rest {
+        [] => Ok(CliCommand::Map(None)),
+        [flag] if flag == "-h" || flag == "--help" => Ok(CliCommand::Help),
+        [filter] if !filter.is_empty() && !filter.starts_with('-') => {
+            Ok(CliCommand::Map(Some(filter.clone())))
+        }
+        _ => Err(format!(
+            "`map` takes at most one crate name or text.\n\n{}",
+            usage()
+        )),
+    }
+}
+
 pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
     let Some((first, rest)) = args.split_first() else {
         return Err(format!("missing subcommand.\n\n{}", usage()));
@@ -155,6 +171,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             return Err(format!("unexpected arguments after `{first}`"));
         }
         "build-cli" => return parse_build_cli_args(rest),
+        "map" => return parse_map_args(rest),
         "check" => {}
         other => {
             return Err(format!("unknown subcommand `{other}`.\n\n{}", usage()));
@@ -1208,6 +1225,17 @@ mod tests {
             Ok(CliCommand::Help)
         );
         assert_eq!(parse_args(&args(&["check", "-h"])), Ok(CliCommand::Help));
+        assert_eq!(parse_args(&args(&["map"])), Ok(CliCommand::Map(None)));
+        assert_eq!(
+            parse_args(&args(&["map", "gpu-vk"])),
+            Ok(CliCommand::Map(Some(String::from("gpu-vk"))))
+        );
+        for help in ["-h", "--help"] {
+            assert_eq!(parse_args(&args(&["map", help])), Ok(CliCommand::Help));
+        }
+        for bad in [&["map", ""][..], &["map", "--crate"], &["map", "a", "b"]] {
+            assert!(parse_args(&args(bad)).is_err());
+        }
         assert!(parse_args(&args(&["help", "extra"])).is_err());
         assert!(parse_args(&args(&[])).is_err());
         assert!(parse_args(&args(&["unknown"])).is_err());

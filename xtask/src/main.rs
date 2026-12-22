@@ -7,15 +7,17 @@
 //! on Layer 1 pure crates, cross-checks Windows and Android targets, and blocks forbidden
 //! tracked files in git.
 
+mod code_map;
 mod controlled_build;
 mod rules;
 
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
+use code_map::{CrateSources, SourceFile, module_summary, render_map, undocumented_files};
 use controlled_build::{build_controlled_cli, clear_confirmation_env, maybe_run_as_rustc_wrapper};
 use rules::{
     BuildCliOptions, CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, ReplayStageSummary,
@@ -152,6 +154,66 @@ fn load_workspace_members(root: &Path) -> Result<Vec<WorkspaceMember>, String> {
     }
 
     Ok(members)
+}
+
+/// Every Rust file of the workspace members, including new files not yet added to git.
+fn load_crate_sources(
+    root: &Path,
+    members: &[WorkspaceMember],
+) -> Result<Vec<CrateSources>, String> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        "*.rs",
+    ];
+    let (ok, stdout, stderr) = run_capture("git", &args, root)?;
+    if !ok {
+        return Err(format!("`git {}` failed:\n{stderr}", args.join(" ")));
+    }
+    members
+        .iter()
+        .map(|member| {
+            let prefix = format!("{}/", member.rel_path);
+            let mut files = Vec::new();
+            for path in stdout.split('\0').filter_map(|p| p.strip_prefix(&prefix)) {
+                let full_path = root.join(&member.rel_path).join(path);
+                let source = match fs::read_to_string(&full_path) {
+                    Ok(source) => source,
+                    // Deleted in the working tree but still in the git index.
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(format!("failed to read {}: {err}", full_path.display()));
+                    }
+                };
+                files.push(SourceFile {
+                    path: path.to_owned(),
+                    summary: module_summary(&source),
+                });
+            }
+            Ok(CrateSources {
+                name: member.manifest.name.clone(),
+                dir: member.rel_path.clone(),
+                files,
+            })
+        })
+        .collect()
+}
+
+/// Fails on files `cargo xtask map` could not describe; returns how many it can.
+fn check_module_docs(root: &Path, members: &[WorkspaceMember]) -> Result<usize, String> {
+    let crates = load_crate_sources(root, members)?;
+    let missing = undocumented_files(&crates);
+    if !missing.is_empty() {
+        return Err(format!(
+            "Rust files without `//!` docs saying what they do (used by `cargo xtask map`):\n  {}",
+            missing.join("\n  ")
+        ));
+    }
+    Ok(crates.iter().map(|krate| krate.files.len()).sum())
 }
 
 fn check_pure_crate_deps(
@@ -589,6 +651,10 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         pure_crates.len(),
         dep_targets.len()
     ));
+    let mapped_count = check_module_docs(&root, &members)?;
+    out_line(&format!(
+        "      module docs ok: {mapped_count} Rust file(s) described in `cargo xtask map`"
+    ));
 
     if opts.windows_only {
         out_line(&format!(
@@ -751,6 +817,17 @@ fn run_build_cli(opts: &BuildCliOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn run_map(filter: Option<&str>) -> Result<(), String> {
+    let root = workspace_root()?;
+    let members = load_workspace_members(&root)?;
+    let map = render_map(&load_crate_sources(&root, &members)?, filter)?;
+    match io::stdout().write_all(map.as_bytes()) {
+        // The reader closed the pipe early, as in `cargo xtask map | head`.
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(|err| format!("failed to print the map: {err}")),
+    }
+}
+
 fn main() -> ExitCode {
     if let Some(code) = maybe_run_as_rustc_wrapper() {
         return code;
@@ -772,6 +849,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 err_line(&format!("xtask build-cli FAILED: {err}"));
+                ExitCode::FAILURE
+            }
+        },
+        Ok(CliCommand::Map(filter)) => match run_map(filter.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                err_line(&format!("xtask map FAILED: {err}"));
                 ExitCode::FAILURE
             }
         },

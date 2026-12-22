@@ -730,7 +730,6 @@ impl Maxwell3dVkSession {
         let old_ring = self.upload_ring.take();
         self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
-        self.last_desc_set = None;
         let old_transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
         self.batch_retained_pipelines.clear();
         self.pending_ops = 0;

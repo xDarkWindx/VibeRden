@@ -1897,6 +1897,7 @@ impl Maxwell3dVkSession {
             let cur_evicted = self.pool.pipelines_evicted();
             if cur_evicted != self.local_pipe_evicted_seen {
                 self.local_pipeline_cache.clear();
+                self.local_pipeline_slab.clear();
                 self.last_local_pipeline = None;
                 self.local_pipe_count = 0;
                 self.local_pipe_evicted_seen = cur_evicted;
@@ -1908,7 +1909,8 @@ impl Maxwell3dVkSession {
                 alpha_test: canonical_alpha_test(rasterizer_state.alpha_test),
                 ..*rasterizer_state
             };
-            if let Some(ref e) = self.last_local_pipeline
+            if let Some(last_idx) = self.last_local_pipeline
+                && let Some(e) = self.local_pipeline_slab.get(last_idx)
                 && e.vs_digest == vs_d
                 && e.fs_digest == fs_d
                 && usize::from(e.target_format_len) == fmt_len
@@ -1923,6 +1925,7 @@ impl Maxwell3dVkSession {
                 && e.rasterizer_state == norm_rast
                 && e.vertex_layout == *vertex_layout
             {
+                let pipe_out = Arc::clone(&e.pipe);
                 self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
                 record_d24_early_z_unquantized_fallback(
                     emulated_d24,
@@ -1931,7 +1934,7 @@ impl Maxwell3dVkSession {
                     &mut self.d24_early_z_unquantized_fallback_count,
                     &mut self.depth_fallback_logs,
                 );
-                return Ok(Arc::clone(&e.pipe));
+                return Ok(pipe_out);
             }
             let hash = {
                 use std::hash::{Hash, Hasher};
@@ -1950,8 +1953,9 @@ impl Maxwell3dVkSession {
                 h.finish()
             };
             if let Some(bucket) = self.local_pipeline_cache.get(&hash)
-                && let Some(entry) = bucket.iter().find(|e| {
-                    e.vs_digest == vs_d
+                && let Some((hit_idx, pipe_out)) = bucket.iter().find_map(|&idx| {
+                    let e = self.local_pipeline_slab.get(idx)?;
+                    (e.vs_digest == vs_d
                         && e.fs_digest == fs_d
                         && usize::from(e.target_format_len) == fmt_len
                         && e.target_formats.get(..fmt_len) == Some(formats_only)
@@ -1963,12 +1967,11 @@ impl Maxwell3dVkSession {
                         && usize::from(e.blend_state_len) == fmt_len
                         && e.blend_states.get(..fmt_len) == Some(norm_blends)
                         && e.rasterizer_state == norm_rast
-                        && e.vertex_layout == *vertex_layout
+                        && e.vertex_layout == *vertex_layout)
+                        .then(|| (idx, Arc::clone(&e.pipe)))
                 })
             {
-                let hit_entry = Arc::clone(entry);
-                let pipe_out = Arc::clone(&hit_entry.pipe);
-                self.last_local_pipeline = Some(hit_entry);
+                self.last_local_pipeline = Some(hit_idx);
                 self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
                 record_d24_early_z_unquantized_fallback(
                     emulated_d24,
@@ -2006,11 +2009,13 @@ impl Maxwell3dVkSession {
             const MAX_LOCAL_PIPE_CACHE_ENTRIES: usize = 4096;
             if self.local_pipe_count >= MAX_LOCAL_PIPE_CACHE_ENTRIES {
                 self.local_pipeline_cache.clear();
+                self.local_pipeline_slab.clear();
                 self.last_local_pipeline = None;
                 self.local_pipe_count = 0;
             }
             if let Ok(len_u8) = u8::try_from(fmt_len) {
-                let entry = Arc::new(LocalPipelineCacheEntry {
+                let slab_idx = self.local_pipeline_slab.len();
+                self.local_pipeline_slab.push(LocalPipelineCacheEntry {
                     vs_digest: vs_d,
                     fs_digest: fs_d,
                     target_formats: formats_arr,
@@ -2026,11 +2031,11 @@ impl Maxwell3dVkSession {
                     rasterizer_state: norm_rast,
                     pipe: Arc::clone(&pipe),
                 });
-                self.last_local_pipeline = Some(Arc::clone(&entry));
+                self.last_local_pipeline = Some(slab_idx);
                 self.local_pipeline_cache
                     .entry(hash)
                     .or_default()
-                    .push(entry);
+                    .push(slab_idx);
                 self.local_pipe_count = self.local_pipe_count.saturating_add(1);
             }
         }

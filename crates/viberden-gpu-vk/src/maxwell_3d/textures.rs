@@ -379,7 +379,6 @@ impl Maxwell3dVkSession {
                 .retain(|_, b| !retired_images.contains(&b.image));
             if self.bound_textures.len() != prev_bound_len {
                 self.desc_set_cache.clear();
-                self.last_desc_set = None;
             }
         }
     }
@@ -583,7 +582,6 @@ impl Maxwell3dVkSession {
             let _ = self.flush_pending_batch();
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
-            self.last_desc_set = None;
             if let Some(ctx) = self.context.as_ref() {
                 transient.destroy(ctx);
             }

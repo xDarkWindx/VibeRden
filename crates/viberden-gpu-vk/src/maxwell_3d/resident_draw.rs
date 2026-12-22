@@ -265,7 +265,6 @@ impl Maxwell3dVkSession {
             let _ = self.flush_pending_batch();
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
-            self.last_desc_set = None;
             if let Some(ctx) = self.context.as_ref() {
                 transient.destroy_contents(ctx);
             }
@@ -1082,7 +1081,6 @@ impl Maxwell3dVkSession {
                 &mut self.resident_ssbos,
                 Some(&mut self.uniform_keep_cache),
                 Some(&mut self.desc_set_cache),
-                Some(&mut self.last_desc_set),
                 Some(&self.perf),
                 Some(&mut scratch.ubo_gpu_copies),
             )?;

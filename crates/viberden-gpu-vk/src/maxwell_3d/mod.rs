@@ -66,7 +66,7 @@ pub(crate) use blit::resident_blit_is_raw_alias_copy;
 use compute::ResidentComputeState;
 pub use descriptors::Maxwell3dStorageImageInput;
 use descriptors::{
-    DescSetCacheKey, PreparedSet0, UniformKeepCache, create_reusable_descriptor_pool,
+    DescSetCache, PreparedSet0, UniformKeepCache, create_reusable_descriptor_pool,
 };
 pub(crate) use descriptors::{validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps};
 pub(crate) use formats::map_target_format;
@@ -362,8 +362,7 @@ pub struct Maxwell3dVkSession {
     upload_ring: Option<VkUploadStreamRing>,
     reusable_desc_pool: vk::DescriptorPool,
     uniform_keep_cache: UniformKeepCache,
-    desc_set_cache: FxHashMap<DescSetCacheKey, vk::DescriptorSet>,
-    last_desc_set: Option<(DescSetCacheKey, vk::DescriptorSet)>,
+    desc_set_cache: DescSetCache,
     active_batch_cb: Option<vk::CommandBuffer>,
     pending_cb: Option<vk::CommandBuffer>,
     active_render_pass: Option<ActiveRenderPassKey>,
@@ -411,8 +410,9 @@ pub struct Maxwell3dVkSession {
     shader_builds: Arc<ShaderBuildCounters>,
     /// Single-owner zero-alloc pipeline lookup cache mirroring `pool` for standard VS+FS draws
     /// with precomputed digests (cleared before `pool.destroy_cached_pipelines` and on eviction).
-    local_pipeline_cache: FxHashMap<u64, Vec<Arc<LocalPipelineCacheEntry>>>,
-    last_local_pipeline: Option<Arc<LocalPipelineCacheEntry>>,
+    local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
+    local_pipeline_cache: FxHashMap<u64, Vec<usize>>,
+    last_local_pipeline: Option<usize>,
     local_pipe_count: usize,
     local_pipe_hits: u64,
     local_pipe_evicted_seen: u64,
@@ -578,9 +578,8 @@ impl Maxwell3dVkSession {
             stencil_readback_staging: None,
             upload_ring: None,
             reusable_desc_pool,
-            uniform_keep_cache: FxHashMap::default(),
-            desc_set_cache: FxHashMap::default(),
-            last_desc_set: None,
+            uniform_keep_cache: UniformKeepCache::new(),
+            desc_set_cache: DescSetCache::default(),
             active_batch_cb: None,
             pending_cb: None,
             active_render_pass: None,
@@ -620,6 +619,7 @@ impl Maxwell3dVkSession {
             general_transfer_read_pending: false,
             pool,
             shader_builds: Arc::clone(&config.shader_builds),
+            local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
             last_local_pipeline: None,
             local_pipe_count: 0,
@@ -879,6 +879,8 @@ impl Maxwell3dVkSession {
             return WaitOutcome::StillInFlight(err);
         }
         self.local_pipeline_cache.clear();
+        self.local_pipeline_slab.clear();
+        self.last_local_pipeline = None;
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
         if self.reusable_desc_pool != vk::DescriptorPool::null() {

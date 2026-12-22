@@ -1151,7 +1151,6 @@ impl Maxwell3dVkSession {
             None,
             None,
             None,
-            None,
         )
     }
 
@@ -1557,7 +1556,6 @@ impl Maxwell3dVkSession {
     pub(super) fn reset_transient_draw_pools(&mut self) {
         self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
-        self.last_desc_set = None;
         if let Some(ring) = self.upload_ring.as_mut() {
             ring.reset_idle();
         }
@@ -2153,7 +2151,6 @@ impl Maxwell3dVkSession {
             reusable_pool,
             transient,
             &mut self.resident_ssbos,
-            None,
             None,
             None,
             None,

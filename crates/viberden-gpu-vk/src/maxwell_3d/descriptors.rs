@@ -34,8 +34,76 @@ use crate::resident_surfaces::FxHashMap;
 use crate::resources::{VkBufferEntry, VkUploadStreamRing, dev_handles};
 use crate::{VkBackendError as E, VkHeadlessContext};
 
-/// Uploaded constant buffers by content id and size.
-pub(super) type UniformKeepCache = FxHashMap<(u64, u64), (vk::Buffer, u64)>;
+const UNIFORM_KEEP_DIRECT_SLOTS: usize = 64;
+const UNIFORM_KEEP_DIRECT_MASK: usize = UNIFORM_KEEP_DIRECT_SLOTS - 1;
+
+type UniformKeepDirectSlot = (u64, u64, vk::Buffer, u64, u32);
+
+/// Uploaded constant buffers by content id and size, fronted by an L1 direct-mapped cache.
+pub(super) struct UniformKeepCache {
+    direct: Box<[UniformKeepDirectSlot; UNIFORM_KEEP_DIRECT_SLOTS]>,
+    clear_gen: u32,
+    map: FxHashMap<(u64, u64), (vk::Buffer, u64)>,
+}
+
+impl Default for UniformKeepCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UniformKeepCache {
+    pub(super) fn new() -> Self {
+        Self {
+            direct: Box::new([(0, 0, vk::Buffer::null(), 0, 0); UNIFORM_KEEP_DIRECT_SLOTS]),
+            clear_gen: 1,
+            map: FxHashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn direct_idx(cbuf_id: u64, upload_u64: u64) -> usize {
+        let h = cbuf_id ^ (cbuf_id >> 6) ^ (upload_u64 >> 4);
+        usize::try_from(h & (UNIFORM_KEEP_DIRECT_MASK as u64)).unwrap_or(0)
+    }
+
+    #[inline]
+    pub(super) fn get(&mut self, cbuf_id: u64, upload_u64: u64) -> Option<(vk::Buffer, u64)> {
+        let idx = Self::direct_idx(cbuf_id, upload_u64);
+        if let Some(&(id, len, buf, off, slot_gen)) = self.direct.get(idx)
+            && slot_gen == self.clear_gen
+            && id == cbuf_id
+            && len == upload_u64
+        {
+            return Some((buf, off));
+        }
+        let pair = *self.map.get(&(cbuf_id, upload_u64))?;
+        if let Some(slot) = self.direct.get_mut(idx) {
+            *slot = (cbuf_id, upload_u64, pair.0, pair.1, self.clear_gen);
+        }
+        Some(pair)
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, cbuf_id: u64, upload_u64: u64, pair: (vk::Buffer, u64)) {
+        if self.map.len() < 2048 {
+            self.map.insert((cbuf_id, upload_u64), pair);
+            let idx = Self::direct_idx(cbuf_id, upload_u64);
+            if let Some(slot) = self.direct.get_mut(idx) {
+                *slot = (cbuf_id, upload_u64, pair.0, pair.1, self.clear_gen);
+            }
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.clear_gen = self.clear_gen.wrapping_add(1);
+        if self.clear_gen == 0 {
+            self.direct.fill((0, 0, vk::Buffer::null(), 0, 0));
+            self.clear_gen = 1;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CbufBindingSpec {
@@ -284,79 +352,60 @@ pub(super) fn validate_cbuf_upload_range(
     Ok((min_bytes, min_usize))
 }
 
-fn validate_cbufs_small(cbufs: &[(ShaderStage, u32, &[u8])]) -> Res<()> {
-    for (i, &(stage, slot, _)) in cbufs.iter().enumerate() {
-        if matches!(stage, ShaderStage::Compute) {
-            return Err(E::RecorderStateViolation("unsupported_cbuf_stage"));
-        }
-        let _ = usize::try_from(slot)
-            .map_err(|_| E::RecorderStateViolation("unsupported_cbuf_slot"))?;
-        if let Some(prev) = cbufs.get(..i) {
-            for &(s2, sl2, _) in prev {
-                if s2 == stage && sl2 == slot {
-                    return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
-                }
-            }
-        }
-    }
-    Ok(())
+/// Compact bitmask + 1-byte index lookup table for a draw's constant buffers (`156` bytes total
+/// instead of a 3 KiB `Option<(&[u8], u64)>` stack table or O(N^2) linear validation).
+struct CbufIndexTable {
+    seen_mask: [u32; 7],
+    indices: [[u8; 18]; 7],
 }
 
 #[inline]
-fn lookup_cbuf_small<'a>(
-    cbufs: &[(ShaderStage, u32, &'a [u8])],
-    cbuf_ids: &[u64],
-    stage: ShaderStage,
-    slot: u32,
-) -> Option<(&'a [u8], u64)> {
-    if matches!(stage, ShaderStage::Compute) {
-        return None;
+const fn graphics_stage_index(stage: ShaderStage) -> Option<usize> {
+    match stage {
+        ShaderStage::Vertex => Some(0),
+        ShaderStage::TessControl => Some(1),
+        ShaderStage::TessEval => Some(2),
+        ShaderStage::Geometry => Some(3),
+        ShaderStage::Fragment => Some(4),
+        ShaderStage::Task => Some(5),
+        ShaderStage::Mesh => Some(6),
+        ShaderStage::Compute => None,
     }
-    for (idx, &(s, sl, bytes)) in cbufs.iter().enumerate() {
-        if s == stage && sl == slot {
-            return Some((bytes, cbuf_ids.get(idx).copied().unwrap_or(0)));
-        }
-    }
-    None
 }
 
-/// Constant buffer bytes and content ids by stage and slot, for the slots a game normally uses.
-type CbufTable<'a> = [[Option<(&'a [u8], u64)>; 18]; 7];
-
-fn validate_cbufs_into_stack<'a>(
-    cbufs: &[(ShaderStage, u32, &'a [u8])],
-    cbuf_ids: &[u64],
-) -> Res<CbufTable<'a>> {
-    let mut table = [[None; 18]; 7];
-    for (idx, &(stage, slot, bytes)) in cbufs.iter().enumerate() {
-        let cbuf_id = cbuf_ids.get(idx).copied().unwrap_or(0);
-        let stage_idx = match stage {
-            ShaderStage::Vertex => 0,
-            ShaderStage::TessControl => 1,
-            ShaderStage::TessEval => 2,
-            ShaderStage::Geometry => 3,
-            ShaderStage::Fragment => 4,
-            ShaderStage::Task => 5,
-            ShaderStage::Mesh => 6,
-            ShaderStage::Compute => {
-                return Err(E::RecorderStateViolation("unsupported_cbuf_stage"));
-            }
+fn validate_cbufs_compact(cbufs: &[(ShaderStage, u32, &[u8])]) -> Res<CbufIndexTable> {
+    let mut table = CbufIndexTable {
+        seen_mask: [0u32; 7],
+        indices: [[u8::MAX; 18]; 7],
+    };
+    for (idx, &(stage, slot, _)) in cbufs.iter().enumerate() {
+        let Some(stage_idx) = graphics_stage_index(stage) else {
+            return Err(E::RecorderStateViolation("unsupported_cbuf_stage"));
         };
         let slot_idx = usize::try_from(slot)
             .map_err(|_| E::RecorderStateViolation("unsupported_cbuf_slot"))?;
-        if let Some(entry) = table
-            .get_mut(stage_idx)
-            .and_then(|slots| slots.get_mut(slot_idx))
-        {
-            if entry.replace((bytes, cbuf_id)).is_some() {
-                return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
+        if slot_idx < 18 {
+            let bit = 1u32 << slot_idx;
+            if let Some(mask) = table.seen_mask.get_mut(stage_idx) {
+                if (*mask & bit) != 0 {
+                    return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
+                }
+                *mask |= bit;
+            }
+            if let Some(cell) = table
+                .indices
+                .get_mut(stage_idx)
+                .and_then(|slots| slots.get_mut(slot_idx))
+                && let Ok(idx_u8) = u8::try_from(idx)
+                && idx_u8 != u8::MAX
+            {
+                *cell = idx_u8;
             }
         } else {
-            // Rare slot >= 18 fallback: verify uniqueness linearly over `cbufs`.
-            let same_binding = cbufs
-                .iter()
-                .filter(|&&(s2, sl2, _)| s2 == stage && sl2 == slot);
-            if same_binding.count() > 1 {
+            // Rare slot >= 18 fallback: verify uniqueness linearly over earlier entries.
+            if let Some(prev) = cbufs.get(..idx)
+                && prev.iter().any(|&(s2, sl2, _)| s2 == stage && sl2 == slot)
+            {
                 return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
             }
         }
@@ -365,28 +414,32 @@ fn validate_cbufs_into_stack<'a>(
 }
 
 #[inline]
-fn lookup_validated_cbuf<'a>(
-    table: &CbufTable<'a>,
+fn lookup_cbuf_compact<'a>(
+    table: &CbufIndexTable,
     cbufs: &[(ShaderStage, u32, &'a [u8])],
     cbuf_ids: &[u64],
     stage: ShaderStage,
     slot: u32,
 ) -> Option<(&'a [u8], u64)> {
-    let stage_idx = match stage {
-        ShaderStage::Vertex => 0,
-        ShaderStage::TessControl => 1,
-        ShaderStage::TessEval => 2,
-        ShaderStage::Geometry => 3,
-        ShaderStage::Fragment => 4,
-        ShaderStage::Task => 5,
-        ShaderStage::Mesh => 6,
-        ShaderStage::Compute => return None,
-    };
-    if let Some(entry) = usize::try_from(slot)
-        .ok()
-        .and_then(|slot_idx| table.get(stage_idx)?.get(slot_idx))
+    let stage_idx = graphics_stage_index(stage)?;
+    if let Ok(slot_idx) = usize::try_from(slot)
+        && slot_idx < 18
     {
-        return *entry;
+        let bit = 1u32 << slot_idx;
+        if (table.seen_mask.get(stage_idx).copied().unwrap_or(0) & bit) == 0 {
+            return None;
+        }
+        let idx_u8 = table
+            .indices
+            .get(stage_idx)
+            .and_then(|slots| slots.get(slot_idx))
+            .copied()
+            .unwrap_or(u8::MAX);
+        if idx_u8 != u8::MAX {
+            let idx = usize::from(idx_u8);
+            let &(_, _, bytes) = cbufs.get(idx)?;
+            return Some((bytes, cbuf_ids.get(idx).copied().unwrap_or(0)));
+        }
     }
     cbufs
         .iter()
@@ -803,6 +856,7 @@ fn prepare_ssbo_descriptors_into(
     stack: &mut [(u32, vk::DescriptorBufferInfo); 16],
     heap: &mut Vec<(u32, vk::DescriptorBufferInfo)>,
 ) -> Res<usize> {
+    let has_shared_ssbos = !shared_ssbos.is_empty();
     let mut shared_member_map: BTreeMap<(u8, u32), vk::DescriptorBufferInfo> = BTreeMap::new();
     for group in shared_ssbos {
         let group_len = u64::try_from(group.bytes.len())
@@ -863,7 +917,9 @@ fn prepare_ssbo_descriptors_into(
         };
     }
     for spec in specs {
-        if let Some(&info) = shared_member_map.get(&(spec.stage.as_u8(), spec.descriptor_binding)) {
+        if has_shared_ssbos
+            && let Some(&info) = shared_member_map.get(&(spec.stage.as_u8(), spec.descriptor_binding))
+        {
             push_ssbo!((spec.descriptor_binding, info));
             continue;
         }
@@ -1129,6 +1185,33 @@ impl DescSetCacheKey {
                 .eq(image_infos.iter().chain(storage_img_infos).map(image_key))
     }
 
+    fn hash_infos(
+        pipe_layout: vk::PipelineLayout,
+        buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+        ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+        image_infos: &[(u32, vk::DescriptorImageInfo)],
+        storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::resident_surfaces::FxHasher::default();
+        vk::Handle::as_raw(pipe_layout).hash(&mut h);
+        buffer_infos
+            .len()
+            .saturating_add(ssbo_infos.len())
+            .hash(&mut h);
+        for info in buffer_infos.iter().chain(ssbo_infos) {
+            buffer_key(info).hash(&mut h);
+        }
+        image_infos
+            .len()
+            .saturating_add(storage_img_infos.len())
+            .hash(&mut h);
+        for info in image_infos.iter().chain(storage_img_infos) {
+            image_key(info).hash(&mut h);
+        }
+        h.finish()
+    }
+
     fn from_infos(
         pipe_layout: vk::PipelineLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
@@ -1165,6 +1248,113 @@ impl DescSetCacheKey {
     }
 }
 
+struct DescSetSlabEntry {
+    hash: u64,
+    key: DescSetCacheKey,
+    set: vk::DescriptorSet,
+    next: Option<u32>,
+}
+
+/// Zero-copy set 0 descriptor-set cache: hashes and validates directly against raw descriptor
+/// info slices on hits, constructing a `DescSetCacheKey` only on misses.
+#[derive(Default)]
+pub(super) struct DescSetCache {
+    slab: Vec<DescSetSlabEntry>,
+    buckets: FxHashMap<u64, u32>,
+    last_idx: Option<usize>,
+}
+
+impl DescSetCache {
+    pub(super) fn clear(&mut self) {
+        self.slab.clear();
+        self.buckets.clear();
+        self.last_idx = None;
+    }
+
+    #[inline]
+    fn get_hit(
+        &mut self,
+        hash: u64,
+        pipe_layout: vk::PipelineLayout,
+        buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+        ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+        image_infos: &[(u32, vk::DescriptorImageInfo)],
+        storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+    ) -> Option<vk::DescriptorSet> {
+        if let Some(idx) = self.last_idx
+            && let Some(entry) = self.slab.get(idx)
+            && entry.hash == hash
+            && entry.key.matches_infos(
+                pipe_layout,
+                buffer_infos,
+                ssbo_infos,
+                image_infos,
+                storage_img_infos,
+            )
+        {
+            return Some(entry.set);
+        }
+        let mut cur = self.buckets.get(&hash).copied();
+        while let Some(idx_u32) = cur {
+            let idx = idx_u32 as usize;
+            let Some(entry) = self.slab.get(idx) else {
+                break;
+            };
+            if entry.hash == hash
+                && entry.key.matches_infos(
+                    pipe_layout,
+                    buffer_infos,
+                    ssbo_infos,
+                    image_infos,
+                    storage_img_infos,
+                )
+            {
+                self.last_idx = Some(idx);
+                return Some(entry.set);
+            }
+            cur = entry.next;
+        }
+        None
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inserts a newly allocated set 0 descriptor set keyed by its raw descriptor info slices"
+    )]
+    fn insert_from_infos(
+        &mut self,
+        hash: u64,
+        pipe_layout: vk::PipelineLayout,
+        buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+        ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+        image_infos: &[(u32, vk::DescriptorImageInfo)],
+        storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+        set: vk::DescriptorSet,
+    ) {
+        let Some(key) = DescSetCacheKey::from_infos(
+            pipe_layout,
+            buffer_infos,
+            ssbo_infos,
+            image_infos,
+            storage_img_infos,
+        ) else {
+            return;
+        };
+        let Ok(idx_u32) = u32::try_from(self.slab.len()) else {
+            return;
+        };
+        let prev_head = self.buckets.insert(hash, idx_u32);
+        let idx = self.slab.len();
+        self.slab.push(DescSetSlabEntry {
+            hash,
+            key,
+            set,
+            next: prev_head,
+        });
+        self.last_idx = Some(idx);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal descriptor-set preparation helper receives UBO, SSBO, shared-SSBO, texture, and storage image inputs"
@@ -1192,19 +1382,13 @@ pub(super) fn prepare_descriptors(
     transient: &mut DrawTransient,
     resident_ssbos: &mut ResidentSsboBuffers,
     mut uniform_keep_cache: Option<&mut UniformKeepCache>,
-    desc_set_cache: Option<&mut FxHashMap<DescSetCacheKey, vk::DescriptorSet>>,
-    mut last_desc_set: Option<&mut Option<(DescSetCacheKey, vk::DescriptorSet)>>,
+    mut desc_set_cache: Option<&mut DescSetCache>,
     perf: Option<&Vk3dPerfAtomics>,
     mut ubo_gpu_copies: Option<&mut Vec<(vk::Buffer, u64, vk::Buffer, u64)>>,
 ) -> Res<Option<PreparedSet0>> {
     let timing_on = perf.is_some_and(Vk3dPerfAtomics::timing_enabled);
     let t_cb = timing_on.then(Instant::now);
-    let provided_large = if cbufs.len() <= 8 {
-        validate_cbufs_small(cbufs)?;
-        None
-    } else {
-        Some(validate_cbufs_into_stack(cbufs, cbuf_ids)?)
-    };
+    let provided_cbufs = validate_cbufs_compact(cbufs)?;
     if pipe.cbuf_bindings.is_empty()
         && pipe.ssbo_bindings.is_empty()
         && pipe.tex2d_bindings.is_empty()
@@ -1224,8 +1408,8 @@ pub(super) fn prepare_descriptors(
                                   transient: &mut DrawTransient|
      -> Res<(vk::Buffer, u64)> {
         if cbuf_id != 0
-            && let Some(cache) = uniform_keep_cache.as_deref()
-            && let Some(&cached) = cache.get(&(cbuf_id, upload_u64))
+            && let Some(cache) = uniform_keep_cache.as_deref_mut()
+            && let Some(cached) = cache.get(cbuf_id, upload_u64)
         {
             return Ok(cached);
         }
@@ -1243,9 +1427,8 @@ pub(super) fn prepare_descriptors(
         )?;
         if cbuf_id != 0
             && let Some(cache) = uniform_keep_cache.as_deref_mut()
-            && cache.len() < 2048
         {
-            cache.insert((cbuf_id, upload_u64), pair);
+            cache.insert(cbuf_id, upload_u64, pair);
         }
         Ok(pair)
     };
@@ -1286,11 +1469,9 @@ pub(super) fn prepare_descriptors(
                 return Ok((dst_buf, 0, upload_u64));
             }
         }
-        let (data, cbuf_id) = match provided_large.as_ref() {
-            Some(table) => lookup_validated_cbuf(table, cbufs, cbuf_ids, spec.stage, spec.slot),
-            None => lookup_cbuf_small(cbufs, cbuf_ids, spec.stage, spec.slot),
-        }
-        .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+        let (data, cbuf_id) =
+            lookup_cbuf_compact(&provided_cbufs, cbufs, cbuf_ids, spec.stage, spec.slot)
+                .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
         let (upload_u64, upload_usize) =
             validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
         let (buf, offset) = alloc_or_keep_cbuf(data, cbuf_id, upload_u64, upload_usize, transient)?;
@@ -1442,43 +1623,31 @@ pub(super) fn prepare_descriptors(
         infos
     };
     let t_dset = timing_on.then(Instant::now);
-    let cacheable_set = reusable_pool != vk::DescriptorPool::null() && texel_buf_infos.is_empty();
-    if cacheable_set
-        && let Some(Some((last_key, last_set))) = last_desc_set.as_deref()
-        && last_key.matches_infos(
+    let cacheable_set = reusable_pool != vk::DescriptorPool::null()
+        && texel_buf_infos.is_empty()
+        && buffer_infos.len().saturating_add(ssbo_infos.len()) <= 16
+        && image_infos.len().saturating_add(storage_img_infos.len()) <= 16;
+    let cache_hash = if cacheable_set && desc_set_cache.is_some() {
+        Some(DescSetCacheKey::hash_infos(
             pipe.pipeline_layout,
             buffer_infos,
             ssbo_infos,
             image_infos,
             &storage_img_infos,
-        )
-    {
-        if let (Some(p), Some(t)) = (perf, t_dset) {
-            Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
-        }
-        return Ok(Some(PreparedSet0 {
-            set: *last_set,
-            dyn_offset_count,
-            dyn_offsets,
-        }));
-    }
-    let cache_key = if cacheable_set && desc_set_cache.is_some() {
-        DescSetCacheKey::from_infos(
-            pipe.pipeline_layout,
-            buffer_infos,
-            ssbo_infos,
-            image_infos,
-            &storage_img_infos,
-        )
+        ))
     } else {
         None
     };
-    if let (Some(key), Some(cache)) = (cache_key, desc_set_cache.as_deref())
-        && let Some(&cached_set) = cache.get(&key)
+    if let (Some(hash), Some(cache)) = (cache_hash, desc_set_cache.as_deref_mut())
+        && let Some(cached_set) = cache.get_hit(
+            hash,
+            pipe.pipeline_layout,
+            buffer_infos,
+            ssbo_infos,
+            image_infos,
+            &storage_img_infos,
+        )
     {
-        if let Some(last) = last_desc_set.as_deref_mut() {
-            *last = Some((key, cached_set));
-        }
         if let (Some(p), Some(t)) = (perf, t_dset) {
             Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
         }
@@ -1499,13 +1668,18 @@ pub(super) fn prepare_descriptors(
         reusable_pool,
         transient,
     );
-    if let (Ok(set), Some(key), Some(cache)) = (&res, cache_key, desc_set_cache)
+    if let (Ok(set), Some(hash), Some(cache)) = (&res, cache_hash, desc_set_cache)
         && transient.desc_pool == vk::DescriptorPool::null()
     {
-        cache.insert(key, *set);
-        if let Some(last) = last_desc_set {
-            *last = Some((key, *set));
-        }
+        cache.insert_from_infos(
+            hash,
+            pipe.pipeline_layout,
+            buffer_infos,
+            ssbo_infos,
+            image_infos,
+            &storage_img_infos,
+            *set,
+        );
     }
     let res = res.map(|set| {
         Some(PreparedSet0 {
@@ -2025,4 +2199,109 @@ pub(super) fn cmd_ssbo_write_barrier_if_needed(
     let dep_info = vk::DependencyInfo::default().memory_barriers(&mem_barrier);
     // SAFETY: `dev` enables Vulkan 1.3 `synchronization2` and `cb` is outside dynamic rendering.
     unsafe { dev.cmd_pipeline_barrier2(cb, &dep_info) };
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use ash::vk::Handle as _;
+
+    #[test]
+    fn compact_cbuf_table_validates_duplicates_and_high_slots() {
+        let b0 = [1u8; 16];
+        let b1 = [2u8; 32];
+        let b_high = [3u8; 16];
+        let cbufs = [
+            (ShaderStage::Vertex, 0u32, &b0[..]),
+            (ShaderStage::Fragment, 5u32, &b1[..]),
+            (ShaderStage::Fragment, 24u32, &b_high[..]),
+        ];
+        let ids = [10u64, 20u64, 30u64];
+        let table = validate_cbufs_compact(&cbufs).expect("valid cbufs");
+        assert_eq!(
+            lookup_cbuf_compact(&table, &cbufs, &ids, ShaderStage::Vertex, 0),
+            Some((&b0[..], 10))
+        );
+        assert_eq!(
+            lookup_cbuf_compact(&table, &cbufs, &ids, ShaderStage::Fragment, 5),
+            Some((&b1[..], 20))
+        );
+        assert_eq!(
+            lookup_cbuf_compact(&table, &cbufs, &ids, ShaderStage::Fragment, 24),
+            Some((&b_high[..], 30))
+        );
+        assert_eq!(
+            lookup_cbuf_compact(&table, &cbufs, &ids, ShaderStage::Vertex, 5),
+            None
+        );
+
+        let dup = [
+            (ShaderStage::Vertex, 2u32, &b0[..]),
+            (ShaderStage::Vertex, 2u32, &b1[..]),
+        ];
+        assert!(validate_cbufs_compact(&dup).is_err());
+
+        let dup_high = [
+            (ShaderStage::Fragment, 24u32, &b0[..]),
+            (ShaderStage::Fragment, 24u32, &b1[..]),
+        ];
+        assert!(validate_cbufs_compact(&dup_high).is_err());
+
+        let compute = [(ShaderStage::Compute, 0u32, &b0[..])];
+        assert!(validate_cbufs_compact(&compute).is_err());
+    }
+
+    #[test]
+    fn uniform_keep_and_desc_set_caches_hit_and_clear_cleanly() {
+        let mut ucache = UniformKeepCache::new();
+        let b1 = vk::Buffer::from_raw(100);
+        let b2 = vk::Buffer::from_raw(200);
+        ucache.insert(7, 64, (b1, 256));
+        ucache.insert(71, 64, (b2, 512)); // Same low-6-bit slot as 7 if naive; exercises direct+map.
+        assert_eq!(ucache.get(7, 64), Some((b1, 256)));
+        assert_eq!(ucache.get(71, 64), Some((b2, 512)));
+        assert_eq!(ucache.get(7, 128), None);
+        ucache.clear();
+        assert_eq!(ucache.get(7, 64), None);
+        assert_eq!(ucache.get(71, 64), None);
+
+        let mut dcache = DescSetCache::default();
+        let layout = vk::PipelineLayout::from_raw(1);
+        let bufs_a = [(
+            0u32,
+            vk::DescriptorBufferInfo::default()
+                .buffer(b1)
+                .offset(0)
+                .range(64),
+        )];
+        let bufs_b = [(
+            0u32,
+            vk::DescriptorBufferInfo::default()
+                .buffer(b2)
+                .offset(0)
+                .range(128),
+        )];
+        let ha = DescSetCacheKey::hash_infos(layout, &bufs_a, &[], &[], &[]);
+        let hb = DescSetCacheKey::hash_infos(layout, &bufs_b, &[], &[], &[]);
+        let set_a = vk::DescriptorSet::from_raw(11);
+        let set_b = vk::DescriptorSet::from_raw(22);
+        assert_eq!(dcache.get_hit(ha, layout, &bufs_a, &[], &[], &[]), None);
+        dcache.insert_from_infos(ha, layout, &bufs_a, &[], &[], &[], set_a);
+        dcache.insert_from_infos(hb, layout, &bufs_b, &[], &[], &[], set_b);
+        // Alternating hits exercise both `last_idx` fast path and bucket lookup.
+        assert_eq!(
+            dcache.get_hit(hb, layout, &bufs_b, &[], &[], &[]),
+            Some(set_b)
+        );
+        assert_eq!(
+            dcache.get_hit(ha, layout, &bufs_a, &[], &[], &[]),
+            Some(set_a)
+        );
+        assert_eq!(
+            dcache.get_hit(ha, layout, &bufs_a, &[], &[], &[]),
+            Some(set_a)
+        );
+        dcache.clear();
+        assert_eq!(dcache.get_hit(ha, layout, &bufs_a, &[], &[], &[]), None);
+    }
 }

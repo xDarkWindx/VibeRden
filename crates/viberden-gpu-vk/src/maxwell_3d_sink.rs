@@ -50426,6 +50426,8 @@ mod tests {
                 width: pitch,
                 height: rt_h,
                 depth: 1,
+                is_volume: false,
+                layer_stride: 0,
                 format: 0xD5,
                 layout: Maxwell3dSurfaceLayout::Linear,
                 range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(rt_bytes)).unwrap(),

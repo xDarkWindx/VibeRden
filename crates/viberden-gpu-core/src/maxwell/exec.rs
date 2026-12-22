@@ -60,8 +60,10 @@ const MAX_BLOCK_LOG2: u8 = 5;
 
 /// Default maximum pushbuffer words fetched for a single GPFIFO entry (21-bit Tegra hardware limit, `8 MiB`).
 pub const DEFAULT_MAX_GPFIFO_ENTRY_WORDS: usize = 2_097_151;
-/// Default maximum working buffer size in bytes for a single surface/transfer (`32 MiB`).
-pub const DEFAULT_MAX_SURFACE_BYTES: usize = 256 * 1024 * 1024;
+/// Default maximum working buffer size in bytes for a single surface/transfer: a 16384x16384
+/// surface of 4 bytes per pixel. A smaller cap refuses real targets, such as the 12288x12288 D16
+/// shadow atlas (288 MiB) of Ocarina (0400486024DEC000).
+pub const DEFAULT_MAX_SURFACE_BYTES: usize = 16_384 * 16_384 * 4;
 
 /// Error returned by [`MaxwellChannelExecutor`] on malformed guest input, unmapped GPU VA,
 /// unsupported operation, or exceeded resource ceiling.
@@ -7047,7 +7049,7 @@ mod tests {
 
     #[test]
     fn mutant_killers_bounds_caps_reset_formats_and_remap_nowrite() {
-        assert_eq!(super::DEFAULT_MAX_SURFACE_BYTES, 256 * 1024 * 1024);
+        assert_eq!(super::DEFAULT_MAX_SURFACE_BYTES, 1024 * 1024 * 1024);
 
         // 1. block_linear_byte_offset exact log2=5 valid, log2=6 invalid, height/depth == 0 invalid.
         let max_bl = BlockLinearSurfaceDesc {

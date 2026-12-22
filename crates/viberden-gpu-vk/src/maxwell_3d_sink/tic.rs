@@ -30,8 +30,10 @@ use crate::maxwell_3d_state::{
 /// with mip chain while bounding host RAM against OOM, `#292 [D1]`).
 pub const MAX_ASTC_DECODED_SURFACE_BYTES: usize = 128 * 1024 * 1024;
 
-/// Largest single texture the decode cache keeps; the cache total follows [`CacheBudget`].
-pub(super) const MAX_CACHEABLE_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
+/// Largest single texture the decode cache keeps; the cache total follows [`CacheBudget`]. Every
+/// surface the backend accepts fits: one that did not would be read from guest RAM and uploaded
+/// again on every draw.
+pub(super) const MAX_CACHEABLE_TEXTURE_BYTES: usize = DEFAULT_MAX_SURFACE_BYTES;
 
 /// Size of one Maxwell TIC or TSC descriptor in bytes (8 `u32` words).
 pub(super) const DESCRIPTOR_BYTES: u64 = 32;

@@ -26,9 +26,10 @@ use super::super::textures::{
 };
 use super::super::tic::{
     DecodedTexture2d, MAX_CACHEABLE_TEXTURE_BYTES, adjust_tile_size, build_sampler_from_tsc,
-    ceil_div_u32, compute_block_linear_mip_layout, compute_tic_cache_footprint,
-    decode_astc_2d_mip_chain, map_tsc_compare_op, map_tsc_max_anisotropy, read_from_snapshot,
-    read_tic_texture_data, read_tic_texture_data_with_gob_swap_diag,
+    ceil_div_u32, check_surface_limit, compute_block_linear_mip_layout,
+    compute_tic_cache_footprint, decode_astc_2d_mip_chain, map_tsc_compare_op,
+    map_tsc_max_anisotropy, read_from_snapshot, read_tic_texture_data,
+    read_tic_texture_data_with_gob_swap_diag,
 };
 use super::super::worker::session_needs_recreate_for_samples;
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
@@ -592,7 +593,10 @@ fn w26a1_astc_4k_budget_and_texture_decode_cache_coherency() {
     assert_eq!(&third.pixels[0..4], &[200, 20, 30, 255]);
 
     // Constant + footprint/read_and_hash_guest_bytes boundary + entry/byte-budget eviction guards.
-    assert_eq!(MAX_CACHEABLE_TEXTURE_BYTES, 128 * 1024 * 1024);
+    // Ocarina (0400486024DEC000) samples a 12288x12288 D16 shadow atlas in every world draw.
+    let shadow_atlas = 12_288 * 12_288 * 2;
+    assert!(is_cacheable_texture_footprint(shadow_atlas));
+    assert!(check_surface_limit(shadow_atlas).is_ok());
     assert!(!is_cacheable_texture_footprint(0));
     assert!(is_cacheable_texture_footprint(MAX_CACHEABLE_TEXTURE_BYTES));
     assert!(!is_cacheable_texture_footprint(

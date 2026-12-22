@@ -167,9 +167,10 @@ pub(crate) struct BindlessHeapFetch {
     /// When true, only `resident` / changed `textures` / `cleared_tics` / `samplers` are patched
     /// on the existing heap.
     pub(crate) resident_only: bool,
-    /// True if any non-null TIC header failed with `UnmappedGpuVa` during this heap walk,
-    /// requiring pure-map generation checks instead of invalidation-only epochs.
-    pub(crate) has_unmapped_tic: bool,
+    /// TIC slot indices whose backing GPU VA returned `UnmappedGpuVa` during this heap walk,
+    /// tracked individually so pure-map updates probe only those slots instead of disabling
+    /// incremental invalidation for all already-mapped watched textures.
+    pub(crate) unmapped_tic_slots: Vec<u32>,
 }
 
 /// Upload views of the heap's decoded textures, keyed by TIC index.
@@ -470,7 +471,8 @@ pub(super) fn fetch_bindless_heap(
     let mut clear_heap_on_first_preload = preload_target.is_some();
     let mut decode_batch: Vec<PendingHeapTexItem> = Vec::new();
     let mut decode_batch_raw_bytes: usize = 0;
-    let accept_heap_tex = |resolved: Result<Option<DecodedTexture2d>, GpuExecError>,
+    let accept_heap_tex = |slot: u32,
+                           resolved: Result<Option<DecodedTexture2d>, GpuExecError>,
                            out: &mut BindlessHeapFetch,
                            cache: &mut Option<&mut TextureDecodeCache>,
                            preload_batch: &mut Vec<DecodedTexture2d>,
@@ -527,7 +529,7 @@ pub(super) fn fetch_bindless_heap(
             }
             Ok(None) => {}
             Err(GpuExecError::UnmappedGpuVa { .. }) => {
-                out.has_unmapped_tic = true;
+                out.unmapped_tic_slots.push(slot);
                 out.skipped = out.skipped.saturating_add(1);
             }
             Ok(Some(_)) | Err(_) => out.skipped = out.skipped.saturating_add(1),
@@ -622,7 +624,7 @@ pub(super) fn fetch_bindless_heap(
                         Ok((true, _)) => continue,
                         Ok((false, phys)) => phys,
                         Err(GpuExecError::UnmappedGpuVa { .. }) => {
-                            out.has_unmapped_tic = true;
+                            out.unmapped_tic_slots.push(index);
                             out.skipped = out.skipped.saturating_add(1);
                             continue;
                         }
@@ -689,6 +691,7 @@ pub(super) fn fetch_bindless_heap(
                             bus,
                         );
                         accept_heap_tex(
+                            index,
                             finalized,
                             &mut out,
                             &mut cache,
@@ -708,7 +711,7 @@ pub(super) fn fetch_bindless_heap(
                         if decode_batch.len() >= DECODE_BATCH_COUNT
                             || decode_batch_raw_bytes >= DECODE_BATCH_RAW_BYTES
                         {
-                            let mut finished: Vec<Result<Option<DecodedTexture2d>, GpuExecError>> =
+                            let mut finished: Vec<(u32, Result<Option<DecodedTexture2d>, GpuExecError>)> =
                                 Vec::with_capacity(decode_batch.len());
                             if let Some(c) = cache.as_deref_mut() {
                                 flush_heap_decode_batch(
@@ -717,11 +720,12 @@ pub(super) fn fetch_bindless_heap(
                                     turing_gob_swap,
                                     c,
                                     bus,
-                                    |_, res| finished.push(res),
+                                    |slot, res| finished.push((slot, res)),
                                 );
                             }
-                            for res in finished {
+                            for (slot, res) in finished {
                                 accept_heap_tex(
+                                    slot,
                                     res,
                                     &mut out,
                                     &mut cache,
@@ -753,6 +757,7 @@ pub(super) fn fetch_bindless_heap(
                             None,
                         );
                         accept_heap_tex(
+                            index,
                             resolved,
                             &mut out,
                             &mut cache,
@@ -763,6 +768,7 @@ pub(super) fn fetch_bindless_heap(
                     }
                     Err(err) => {
                         accept_heap_tex(
+                            index,
                             Err(err),
                             &mut out,
                             &mut cache,
@@ -794,6 +800,7 @@ pub(super) fn fetch_bindless_heap(
                 None,
             );
             accept_heap_tex(
+                index,
                 resolved,
                 &mut out,
                 &mut cache,
@@ -803,7 +810,7 @@ pub(super) fn fetch_bindless_heap(
             );
         }
         if !decode_batch.is_empty() {
-            let mut finished: Vec<Result<Option<DecodedTexture2d>, GpuExecError>> =
+            let mut finished: Vec<(u32, Result<Option<DecodedTexture2d>, GpuExecError>)> =
                 Vec::with_capacity(decode_batch.len());
             if let Some(c) = cache.as_deref_mut() {
                 flush_heap_decode_batch(
@@ -812,11 +819,12 @@ pub(super) fn fetch_bindless_heap(
                     turing_gob_swap,
                     c,
                     bus,
-                    |_, res| finished.push(res),
+                    |slot, res| finished.push((slot, res)),
                 );
             }
-            for res in finished {
+            for (slot, res) in finished {
                 accept_heap_tex(
+                    slot,
                     res,
                     &mut out,
                     &mut cache,
@@ -955,6 +963,9 @@ pub(super) struct HeapIncrementalPatch {
     pub(super) new_global_epoch: Option<u64>,
     pub(super) new_armed_epoch: Option<u64>,
     pub(super) resident: Vec<ResidentTexBinding>,
+    /// True when one or more previously-unmapped TIC slots became mapped and were queued in
+    /// `changed_tics` so they can also register as resident/mip-chain candidates.
+    pub(super) reprobed_unmapped: bool,
 }
 
 pub(super) enum HeapCacheOutcome {
@@ -981,17 +992,23 @@ pub(super) struct CropMipInterval {
     pub(super) vec_idx: u32,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is a separate validity condition"
-)]
 pub(super) struct CachedBindlessHeapState {
     pub(super) header_pool: Maxwell3dDescriptorPool,
     pub(super) sampler_pool: Maxwell3dDescriptorPool,
     pub(super) via_header_index: bool,
-    pub(super) has_unmapped_tic: bool,
+    /// Exact TIC slots that returned `UnmappedGpuVa` when resolved; probed selectively on
+    /// pure-map generation changes without disabling incremental invalidation for mapped slots.
+    pub(super) unmapped_tic_slots: Vec<u32>,
+    /// Invalidation-only mapping generation (`effective_mapping_epochs`) compatible with
+    /// `GpuMemoryBus::invalidated_ranges_since`.
     pub(super) gmmu_gen: u64,
+    /// Invalidation-only host mapping epoch (`effective_mapping_epochs`).
     pub(super) host_epoch: Option<u64>,
+    /// Full mapping generation (`gmmu_mapping_generation`) checked only when `unmapped_tic_slots`
+    /// is non-empty to detect newly-mapped backing memory for previously-unmapped TICs.
+    pub(super) raw_gmmu_gen: Option<u64>,
+    /// Full host mapping epoch (`host_mapping_epoch`) paired with `raw_gmmu_gen`.
+    pub(super) raw_host_epoch: Option<u64>,
     pub(super) mirror_epoch: u64,
     pub(super) topology_epoch: u64,
     pub(super) land_epoch: u64,
@@ -1301,25 +1318,28 @@ impl CachedBindlessHeapState {
         {
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         }
-        let (cur_gmmu_opt, cur_host) = if self.has_unmapped_tic {
-            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
-        } else {
-            effective_mapping_epochs(bus)
-        };
+        let (cur_gmmu_opt, cur_host) = effective_mapping_epochs(bus);
         let Some(cur_gmmu_val) = cur_gmmu_opt else {
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         };
         let mapping_changed = cur_gmmu_val != self.gmmu_gen || cur_host != self.host_epoch;
+        let (cur_raw_gmmu, cur_raw_host) = if self.unmapped_tic_slots.is_empty() {
+            (self.raw_gmmu_gen, self.raw_host_epoch)
+        } else {
+            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+        };
+        let raw_map_changed = !self.unmapped_tic_slots.is_empty()
+            && (cur_raw_gmmu != self.raw_gmmu_gen || cur_raw_host != self.raw_host_epoch);
         let mut inval_gpu_vas: Vec<(u64, u64)> = Vec::new();
         let mut inval_phys: Vec<(u64, u64)> = Vec::new();
         let incremental_inval = mapping_changed
-            && !self.has_unmapped_tic
             && bus.invalidated_ranges_since(
                 self.gmmu_gen,
                 self.host_epoch.unwrap_or(0),
                 &mut inval_gpu_vas,
                 &mut inval_phys,
             );
+        let mut reprobed_unmapped = false;
         let cur_global = bus.global_write_epoch();
         let cur_armed = bus.armed_invalidation_epoch();
         let mut changed_tics: Vec<(u32, [u32; 8])> = Vec::new();
@@ -1805,6 +1825,61 @@ impl CachedBindlessHeapState {
         if !static_unchanged {
             return HeapCacheOutcome::Miss(HeapMissReason::Watch);
         }
+        if raw_map_changed {
+            // Only probe previously-unmapped TIC slots on pure-map generation bumps, keeping
+            // all already-mapped watched textures on O(1) armed / incremental invalidation paths.
+            let mut keep_unmapped = Vec::with_capacity(self.unmapped_tic_slots.len());
+            let mut phys_scratch = Vec::new();
+            let cur_tic_words = new_tic_words.as_deref().unwrap_or(&self.tic_words);
+            for slot in self.unmapped_tic_slots.drain(..) {
+                let Some(&words) = cur_tic_words.get(usize::try_from(slot).unwrap_or(usize::MAX))
+                else {
+                    continue;
+                };
+                if TicDescriptor::is_null_header(&words) {
+                    continue;
+                }
+                let Ok(decoded_tic) = TicDescriptor::decode(words) else {
+                    continue;
+                };
+                let probe_len = compute_tic_cache_footprint(&decoded_tic)
+                    .unwrap_or(1)
+                    .max(1);
+                phys_scratch.clear();
+                let is_now_mapped = match bus.resolve_gpu_physical_ranges(
+                    decoded_tic.address,
+                    ByteLen::new(probe_len),
+                    &mut phys_scratch,
+                ) {
+                    Ok(()) => !phys_scratch.is_empty(),
+                    Err(GpuExecError::UnmappedGpuVa { .. }) => false,
+                    Err(_) => bus
+                        .region_write_epoch_for_gpu_range(
+                            decoded_tic.address,
+                            ByteLen::new(probe_len),
+                        )
+                        .is_some(),
+                };
+                if is_now_mapped {
+                    reprobed_unmapped = true;
+                    if mark_changed_tic(&mut self.scratch_changed_tic_bits, slot) {
+                        changed_tics.push((slot, words));
+                        if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
+                            clear_slot_bits_from_tics(
+                                &mut self.scratch_changed_tic_bits,
+                                &changed_tics,
+                            );
+                            return HeapCacheOutcome::Miss(HeapMissReason::Watch);
+                        }
+                    }
+                } else {
+                    keep_unmapped.push(slot);
+                }
+            }
+            self.unmapped_tic_slots = keep_unmapped;
+            self.raw_gmmu_gen = cur_raw_gmmu;
+            self.raw_host_epoch = cur_raw_host;
+        }
         let mut any_cand_changed = false;
         if mapping_changed {
             if incremental_inval {
@@ -2284,6 +2359,7 @@ impl CachedBindlessHeapState {
                 new_global_epoch: cur_global,
                 new_armed_epoch: cur_armed,
                 resident: bindings,
+                reprobed_unmapped,
             });
         }
         if bindings.is_empty() {
@@ -2332,9 +2408,11 @@ mod tests {
                 limit: 16,
             },
             via_header_index: false,
-            has_unmapped_tic: false,
+            unmapped_tic_slots: Vec::new(),
             gmmu_gen: 1,
             host_epoch: Some(1),
+            raw_gmmu_gen: Some(1),
+            raw_host_epoch: Some(1),
             mirror_epoch: 1,
             topology_epoch: 1,
             land_epoch: 1,
@@ -2614,6 +2692,209 @@ mod tests {
             }
             _ => panic!("expected incremental patch for modified unarmed slot"),
         }
+        assert_eq!(bus.validate_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "unit test covering pure-map, unmap, and newly-mapped TIC paths")]
+    fn unmapped_tic_keeps_incremental_inval_and_probes_only_unmapped_slots() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct UnmappedTicBus {
+            raw_gmmu_gen: u64,
+            inval_gmmu_gen: u64,
+            slot1_mapped: bool,
+            inval_va_start: u64,
+            validate_calls: AtomicUsize,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for UnmappedTicBus {
+            fn read_gpu(&mut self, _addr: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for UnmappedTicBus {
+            fn write_gpu(&mut self, _addr: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn timestamp_ns(&self) -> u64 {
+                0
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+                (region_idx == 0).then_some(1)
+            }
+            fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+                (region_idx == 0).then_some(1)
+            }
+            fn region_write_epoch_for_gpu_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Option<u64> {
+                Some(1)
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(self.raw_gmmu_gen)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+                Some((self.inval_gmmu_gen, 1))
+            }
+            fn invalidated_ranges_since(
+                &self,
+                prev_gmmu_inval: u64,
+                _prev_host_inval: u64,
+                out_gpu_vas: &mut Vec<(u64, u64)>,
+                _out_phys: &mut Vec<(u64, u64)>,
+            ) -> bool {
+                if self.inval_gmmu_gen > prev_gmmu_inval && self.inval_va_start != 0 {
+                    out_gpu_vas.push((self.inval_va_start, 0x1000));
+                }
+                true
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                if gpu_va.get() == 0x20_0000 && !self.slot1_mapped {
+                    return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+                }
+                out.push((gpu_va.get(), len.get()));
+                Ok(())
+            }
+            fn validate_gpu_page_epochs(&self, _stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+                self.validate_calls.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            fn validate_gpu_page_epochs_for_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+                _stamps: &[(PageIndex, ContentEpoch)],
+            ) -> bool {
+                self.validate_calls.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+
+        // Build a valid minimal Pitch 2D RGBA8 TIC header pointing at GPU VA 0x20_0000.
+        let mut slot1_words = [0u32; 8];
+        // word0: format = R8G8B8A8 (0x08), components = UNORM (2) * 4, swizzle = RGBA
+        slot1_words[0] = 0x08
+            | (2 << 7)
+            | (2 << 10)
+            | (2 << 13)
+            | (2 << 16)
+            | (2 << 19)
+            | (3 << 22)
+            | (4 << 25)
+            | (5 << 28);
+        slot1_words[1] = 0x0020_0000; // address_low
+        slot1_words[2] = 1 << 21; // header_version = Pitch (1)
+        slot1_words[3] = 256 >> 5; // pitch_high (256 bytes)
+        slot1_words[4] = 63; // width - 1
+        slot1_words[5] = 63; // height - 1
+        assert!(TicDescriptor::decode(slot1_words).is_ok());
+
+        let mut bus = UnmappedTicBus {
+            raw_gmmu_gen: 1,
+            inval_gmmu_gen: 1,
+            slot1_mapped: false,
+            inval_va_start: 0,
+            validate_calls: AtomicUsize::new(0),
+        };
+        let mut heap = make_test_heap(Vec::new(), Vec::new());
+        heap.tic_page_stamps = Arc::from([(PageIndex::new(1), ContentEpoch::new(1))]);
+        heap.tic_armed_epoch = Some(1);
+        heap.tsc_page_stamps = Arc::from([(PageIndex::new(2), ContentEpoch::new(1))]);
+        heap.tsc_armed_epoch = Some(1);
+        heap.tic_words = vec![[0u32; 8], slot1_words];
+        heap.unmapped_tic_slots = vec![1];
+        heap.watched_ranges = vec![(
+            0,
+            GpuVAddr::new(0x4_0000),
+            ByteLen::new(0x1000),
+            1,
+            Arc::from([(PageIndex::new(4), ContentEpoch::new(1))]),
+        )];
+        heap.watched_regions = vec![(0, 1, vec![0])];
+        heap.watched_region_map.insert(0, 0);
+
+        // 1. Pure new map elsewhere: raw_gmmu_gen bumps, slot 1 still unmapped -> HitNone, 0 validates.
+        bus.raw_gmmu_gen = 2;
+        let out1 = heap.check_cache(
+            heap.header_pool,
+            heap.sampler_pool,
+            heap.via_header_index,
+            1,
+            1,
+            1,
+            &[],
+            &[],
+            true,
+            &mut bus,
+        );
+        assert!(matches!(out1, HeapCacheOutcome::HitNone));
+        assert_eq!(bus.validate_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(heap.unmapped_tic_slots, vec![1]);
+
+        // 2. Unmap elsewhere (disjoint VA 0x90_0000): incremental_inval still runs with 0 validates on slot 0!
+        bus.raw_gmmu_gen = 3;
+        bus.inval_gmmu_gen = 2;
+        bus.inval_va_start = 0x90_0000;
+        let out2 = heap.check_cache(
+            heap.header_pool,
+            heap.sampler_pool,
+            heap.via_header_index,
+            1,
+            1,
+            1,
+            &[],
+            &[],
+            true,
+            &mut bus,
+        );
+        assert!(matches!(out2, HeapCacheOutcome::HitNone));
+        assert_eq!(bus.validate_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(heap.unmapped_tic_slots, vec![1]);
+
+        // 3. Slot 1's backing VA is finally mapped: emits IncrementalPatch for ONLY slot 1!
+        bus.raw_gmmu_gen = 4;
+        bus.slot1_mapped = true;
+        let out3 = heap.check_cache(
+            heap.header_pool,
+            heap.sampler_pool,
+            heap.via_header_index,
+            1,
+            1,
+            1,
+            &[],
+            &[],
+            true,
+            &mut bus,
+        );
+        match out3 {
+            HeapCacheOutcome::IncrementalPatch(patch) => {
+                assert!(patch.reprobed_unmapped);
+                assert_eq!(patch.changed_tics.len(), 1);
+                assert_eq!(patch.changed_tics[0].0, 1);
+            }
+            _ => panic!("expected incremental patch for newly mapped TIC slot"),
+        }
+        assert_eq!(heap.unmapped_tic_slots, Vec::<u32>::new());
         assert_eq!(bus.validate_calls.load(Ordering::Relaxed), 0);
     }
 }

@@ -1401,7 +1401,7 @@ impl VkMaxwell3dSink {
                         tsc_words: Vec::new(),
                         cleared_tics: Vec::new(),
                         resident_only: true,
-                        has_unmapped_tic: false,
+                        unmapped_tic_slots: Vec::new(),
                     })
                 }
                 HeapCacheOutcome::IncrementalPatch(patch) => {
@@ -1410,8 +1410,9 @@ impl VkMaxwell3dSink {
                     let mut patch_samplers = Vec::with_capacity(patch.changed_tscs.len());
                     let mut cleared_tics: Vec<u32> = Vec::new();
                     let mut patch_ok = true;
-                    let mut patch_saw_unmapped_tic = false;
+                    let mut patch_unmapped_slots: Vec<u32> = Vec::new();
                     let tic_pool_changed = patch.new_tic_words.is_some();
+                    let refresh_candidates = tic_pool_changed || patch.reprobed_unmapped;
                     let res_base = res_tex_ctx.out_bindings.len();
                     res_tex_ctx.any_clean_resident_hit = false;
                     let mut new_candidates: Vec<CachedHeapCandidateSlot> = Vec::new();
@@ -1424,7 +1425,7 @@ impl VkMaxwell3dSink {
                          resolved: Result<Option<DecodedTexture2d>, GpuExecError>,
                          patch_textures: &mut Vec<DecodedTexture2d>,
                          cleared_tics: &mut Vec<u32>,
-                         patch_saw_unmapped_tic: &mut bool| match resolved {
+                         patch_unmapped_slots: &mut Vec<u32>| match resolved {
                             Ok(Some(tex))
                                 if tex.content_id != 0
                                     && !is_uint_vk_format(tex.vk_format)
@@ -1434,7 +1435,7 @@ impl VkMaxwell3dSink {
                             }
                             Ok(None) => {}
                             Err(GpuExecError::UnmappedGpuVa { .. }) => {
-                                *patch_saw_unmapped_tic = true;
+                                patch_unmapped_slots.push(slot);
                                 cleared_tics.push(slot);
                             }
                             Ok(Some(_)) | Err(_) => {
@@ -1454,7 +1455,7 @@ impl VkMaxwell3dSink {
                             cleared_tics.push(slot);
                             continue;
                         };
-                        if tic_pool_changed
+                        if refresh_candidates
                             && matches!(target, TexTarget::Color2D | TexTarget::ColorArray2D)
                             && matches!(
                                 decoded_tic.texture_type,
@@ -1495,7 +1496,7 @@ impl VkMaxwell3dSink {
                                 phys_ranges,
                             });
                         }
-                        if tic_pool_changed
+                        if refresh_candidates
                             && let Some(mc_cand) = try_build_heap_mip_chain_candidate(
                                 slot,
                                 target,
@@ -1520,7 +1521,7 @@ impl VkMaxwell3dSink {
                                 Ok((true, _)) => continue,
                                 Ok((false, phys)) => phys,
                                 Err(GpuExecError::UnmappedGpuVa { .. }) => {
-                                    patch_saw_unmapped_tic = true;
+                                    patch_unmapped_slots.push(slot);
                                     cleared_tics.push(slot);
                                     continue;
                                 }
@@ -1588,7 +1589,7 @@ impl VkMaxwell3dSink {
                                         res,
                                         &mut patch_textures,
                                         &mut cleared_tics,
-                                        &mut patch_saw_unmapped_tic,
+                                        &mut patch_unmapped_slots,
                                     );
                                 }
                                 Ok(BatchTexPrepare::Pending(pending)) => {
@@ -1614,7 +1615,7 @@ impl VkMaxwell3dSink {
                                                     res,
                                                     &mut patch_textures,
                                                     &mut cleared_tics,
-                                                    &mut patch_saw_unmapped_tic,
+                                                    &mut patch_unmapped_slots,
                                                 );
                                             },
                                         );
@@ -1645,7 +1646,7 @@ impl VkMaxwell3dSink {
                                         resolved,
                                         &mut patch_textures,
                                         &mut cleared_tics,
-                                        &mut patch_saw_unmapped_tic,
+                                        &mut patch_unmapped_slots,
                                     );
                                 }
                                 Err(err) => {
@@ -1654,7 +1655,7 @@ impl VkMaxwell3dSink {
                                         Err(err),
                                         &mut patch_textures,
                                         &mut cleared_tics,
-                                        &mut patch_saw_unmapped_tic,
+                                        &mut patch_unmapped_slots,
                                     );
                                 }
                             }
@@ -1684,7 +1685,7 @@ impl VkMaxwell3dSink {
                             resolved,
                             &mut patch_textures,
                             &mut cleared_tics,
-                            &mut patch_saw_unmapped_tic,
+                            &mut patch_unmapped_slots,
                         );
                     }
                     if !patch_decode_batch.is_empty() {
@@ -1700,7 +1701,7 @@ impl VkMaxwell3dSink {
                                     res,
                                     &mut patch_textures,
                                     &mut cleared_tics,
-                                    &mut patch_saw_unmapped_tic,
+                                    &mut patch_unmapped_slots,
                                 );
                             },
                         );
@@ -2027,12 +2028,15 @@ impl VkMaxwell3dSink {
                         if res_tex_ctx.any_clean_resident_hit {
                             cached.all_resident_dirty = false;
                         }
-                        if patch_saw_unmapped_tic && !cached.has_unmapped_tic {
-                            cached.has_unmapped_tic = true;
-                            if let Some(raw_gmmu) = bus.gmmu_mapping_generation() {
-                                cached.gmmu_gen = raw_gmmu;
+                        cached.unmapped_tic_slots.retain(|s| !slot_was_changed(*s));
+                        if !patch_unmapped_slots.is_empty() {
+                            for &slot in &patch_unmapped_slots {
+                                if !cached.unmapped_tic_slots.contains(&slot) {
+                                    cached.unmapped_tic_slots.push(slot);
+                                }
                             }
-                            cached.host_epoch = bus.host_mapping_epoch();
+                            cached.raw_gmmu_gen = bus.gmmu_mapping_generation();
+                            cached.raw_host_epoch = bus.host_mapping_epoch();
                         }
                         self.perf.heap_res_hits.fetch_add(1, Ordering::Relaxed);
                         self.bindless_heap_null_slots
@@ -2050,7 +2054,7 @@ impl VkMaxwell3dSink {
                             tsc_words: Vec::new(),
                             cleared_tics,
                             resident_only: true,
-                            has_unmapped_tic: patch_saw_unmapped_tic,
+                            unmapped_tic_slots: patch_unmapped_slots,
                         })
                     } else {
                         // Fall back to full bindless heap rebuild.
@@ -2177,13 +2181,8 @@ impl VkMaxwell3dSink {
                     self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
                     self.bindless_heap_textures
                         .fetch_add(tex_count, Ordering::Relaxed);
-                    let (pre_gmmu, pre_host) = if fetch.has_unmapped_tic {
-                        (pre_raw_gmmu, pre_raw_host)
-                    } else {
-                        (pre_inval_gmmu, pre_inval_host)
-                    };
                     if let (Some(gmmu_gen), Some(tic_epoch), Some(tsc_epoch)) =
-                        (pre_gmmu, pre_tic_ep, pre_tsc_ep)
+                        (pre_inval_gmmu, pre_tic_ep, pre_tsc_ep)
                     {
                         let mut seen = std::collections::HashSet::new();
                         let mut watched_ranges = Vec::new();
@@ -2389,9 +2388,11 @@ impl VkMaxwell3dSink {
                                 header_pool: cmd.tic_pool,
                                 sampler_pool: cmd.tsc_pool,
                                 via_header_index: ctx.via_header_index,
-                                has_unmapped_tic: fetch.has_unmapped_tic,
+                                unmapped_tic_slots: fetch.unmapped_tic_slots.clone(),
                                 gmmu_gen,
-                                host_epoch: pre_host,
+                                host_epoch: pre_inval_host,
+                                raw_gmmu_gen: pre_raw_gmmu,
+                                raw_host_epoch: pre_raw_host,
                                 mirror_epoch: post_mirror_epoch,
                                 topology_epoch: post_topology_epoch,
                                 land_epoch: post_land_epoch,

@@ -11,14 +11,12 @@ use ash::vk::{BufferUsageFlags as BufUse, ImageLayout as Lay, MemoryPropertyFlag
 use viberden_shader::ShaderStage;
 
 use super::descriptors::{UNKEYED_ID_BIT, ensure_upload_ring};
+use super::fused_draw::{DrawTransient, FusedTexUpload};
 use super::limits::Maxwell3dDeviceLimits;
 use super::perf::Vk3dPerfAtomics;
 use super::requests::HeapDrawInput;
 use super::targets::{CachedMipChainImage, PooledFeedbackImage};
-use super::{
-    COLOR_LAYERS, DrawTransient, FusedTexUpload, Maxwell3dVkSession, MipChainSlice, Res,
-    finished_err,
-};
+use super::{COLOR_LAYERS, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::bindless_heap::{BindlessHeap, HEAP_BIND_STAGE, HeapImageSlot};
 use crate::cache_budget::{CacheBudget, collect_lru};

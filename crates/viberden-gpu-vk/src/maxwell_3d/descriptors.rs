@@ -14,6 +14,7 @@ use viberden_shader::{
     build_binding_plan, resolve_descriptor_binding,
 };
 
+use super::fused_draw::DrawTransient;
 use super::limits::Maxwell3dDeviceLimits;
 use super::perf::Vk3dPerfAtomics;
 use super::pipeline::{Maxwell3dVkPipeline, MergedStageBindings, StageSpirvSet, stage_to_vk_flags};
@@ -22,7 +23,7 @@ use super::targets::TransientGraphicsStorageImage;
 use super::vertex::{
     DUMMY_ZERO_VERTEX_INDEX_BYTES, Maxwell3dVertexLayout, find_vertex_buffer_bytes,
 };
-use super::{DrawTransient, Maxwell3dSharedSsboGroup, Res};
+use super::{Maxwell3dSharedSsboGroup, Res};
 use crate::bindless_heap::BindlessHeap;
 use crate::context_probe::vk_err;
 use crate::kepler_compute_sink::{

@@ -450,6 +450,10 @@ struct ValidatedNroLayout {
 
 /// Validates an `NRO0` binary header against expected `nro_size` and `bss_size`
 /// (`Vibeden/src/core/hle/service/ro/ro.cpp:232-284`).
+#[expect(
+    clippy::similar_names,
+    reason = "rx, ro and rw are the NRO segment names"
+)]
 fn validate_nro_header(
     bytes: &[u8],
     expected_nro_size: u64,
@@ -1000,11 +1004,15 @@ mod tests {
         buf[0x344..0x348].copy_from_slice(&u32::try_from(hashes.len()).unwrap_or(0).to_le_bytes());
         for (idx, h) in hashes.iter().enumerate() {
             let off = hashes_offset.saturating_add(idx.saturating_mul(32));
-            buf[off..off + 32].copy_from_slice(h);
+            buf[off..off.saturating_add(32)].copy_from_slice(h);
         }
         buf
     }
 
+    #[expect(
+        clippy::similar_names,
+        reason = "rx, ro and rw are the NRO segment names"
+    )]
     fn build_valid_nro(
         rx_size: u32,
         ro_size: u32,
@@ -1167,6 +1175,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "one load and unload checked segment by segment, rx, ro and rw are their names"
+    )]
     fn ro_load_and_unload_module_maps_rx_ro_rw_bss_and_verifies_hash() {
         use viberden_types::GuestPAddr;
 

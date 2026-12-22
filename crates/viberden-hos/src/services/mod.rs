@@ -1491,6 +1491,12 @@ pub(crate) mod test_harness {
     }
 }
 
+/// Host time `timeout` from now. A timeout the clock cannot hold has already expired.
+pub(crate) fn deadline_after(timeout: std::time::Duration) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    now.checked_add(timeout).unwrap_or(now)
+}
+
 #[cfg(test)]
 mod tests {
     use viberden_hw_spec::{PlatformFacts, hos_catalog};

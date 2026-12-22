@@ -642,7 +642,7 @@ where
                     );
                 });
                 if let Ok(h) = spawn_res {
-                    handles.push(h)
+                    handles.push(h);
                 } else {
                     let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
                     st.set_fatal(
@@ -767,6 +767,10 @@ where
 #[expect(
     clippy::too_many_arguments,
     reason = "worker binds core state, shared kernel mutex, scheduler/timer condvars, clock, and interrupt handles"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single worker loop, its exits share the same shutdown order"
 )]
 fn run_core_worker<C, E, P, I, H>(
     core_id: u8,

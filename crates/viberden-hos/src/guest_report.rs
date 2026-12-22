@@ -480,7 +480,7 @@ fn sample_register_strings(
             continue;
         }
         // Check 1-level pointer indirection (e.g. C++ exception/string wrapper) at offsets 0..=32.
-        if (0x10000..=0x0000_007F_FFFF_FFFF).contains(&val) && (val & 7) == 0 {
+        if (0x10000..=0x0000_007F_FFFF_FFFF).contains(&val) && val.is_multiple_of(8) {
             for off in [0_u64, 8, 16, 24, 32] {
                 let mut ptr_bytes = [0_u8; 8];
                 if mem
@@ -499,7 +499,7 @@ fn sample_register_strings(
         }
     }
     // Scan the top 1 KiB of the active thread stack for C-string pointers (va_list / exception objects).
-    if (0x10000..=0x0000_007F_FFFF_FFFF).contains(&regs.sp) && (regs.sp & 7) == 0 {
+    if (0x10000..=0x0000_007F_FFFF_FFFF).contains(&regs.sp) && regs.sp.is_multiple_of(8) {
         let mut stack_hits = 0usize;
         for step in 0..128_u64 {
             if stack_hits >= 24 {
@@ -526,7 +526,7 @@ fn sample_register_strings(
                 continue;
             }
             // Check 1-level pointer indirection inside exception/string structs on the stack.
-            if (0x10000..=0x0000_007F_FFFF_FFFF).contains(&ptr) && (ptr & 7) == 0 {
+            if (0x10000..=0x0000_007F_FFFF_FFFF).contains(&ptr) && ptr.is_multiple_of(8) {
                 for off in [8_u64, 16, 24, 32] {
                     let mut inner_bytes = [0_u8; 8];
                     if mem

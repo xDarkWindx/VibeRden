@@ -1246,6 +1246,11 @@ impl KPageTable {
         clippy::too_many_arguments,
         reason = "mirrors Horizon ro::MapNro + SetNroPerms segment extents atomically"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "atomic mapping of the segments, named rx, ro and rw as Horizon does"
+    )]
     pub fn map_alias_code_nro(
         &mut self,
         dst: GuestVAddr,
@@ -1415,12 +1420,12 @@ impl KPageTable {
                     .saturating_sub(rem_off)
                     .min(seg_end.saturating_sub(cur_rel));
                 let slice_va = dst_start.saturating_add(cur_rel);
-                let slice_pa = GuestPAddr::new(run.paddr.get().saturating_add(rem_off));
+                let slice_paddr = GuestPAddr::new(run.paddr.get().saturating_add(rem_off));
                 self.regions.insert(
                     slice_va,
                     VmRegion {
                         len: step,
-                        paddr: slice_pa,
+                        paddr: slice_paddr,
                         backing: RegionBacking::Mapped,
                         state,
                         permission: perm,
@@ -1433,10 +1438,10 @@ impl KPageTable {
                 va_updates.push(VaMappingUpdate::Map {
                     va_start: GuestVAddr::new(slice_va),
                     len: ByteLen::new(step),
-                    paddr: slice_pa,
+                    paddr: slice_paddr,
                     perms: perm,
                 });
-                physical_stamps.push((slice_pa, ByteLen::new(step)));
+                physical_stamps.push((slice_paddr, ByteLen::new(step)));
                 rem_off = rem_off.saturating_add(step);
             }
             offset = offset.saturating_add(run.len);

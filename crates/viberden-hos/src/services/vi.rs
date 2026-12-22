@@ -1418,7 +1418,7 @@ impl ViState {
         {
             return;
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = super::deadline_after(Duration::from_secs(5));
         let (lock, cvar) = &*self.present_sync;
         let Ok(mut guard) = lock.lock() else {
             return;
@@ -1818,7 +1818,7 @@ impl ViState {
             }
         }
         let elapsed = now_tick.saturating_sub(deadline);
-        let steps = (elapsed / interval).saturating_add(1);
+        let steps = elapsed.checked_div(interval).unwrap_or(0).saturating_add(1);
         self.next_vsync_deadline = Some(deadline.saturating_add(steps.saturating_mul(interval)));
         signaled
     }

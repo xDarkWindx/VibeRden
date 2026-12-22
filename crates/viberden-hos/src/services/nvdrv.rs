@@ -52,6 +52,10 @@ const NATIVE_VA_RANGE: u64 = 1u64 << 40;
 const SMALL_PAGE_BITS: u32 = 12;
 
 /// Validates a Switch 2 small-pages-only shared `/dev/nvhost-as-gpu` view against its parent AS.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compares every field of the request against its parent"
+)]
 const fn is_supported_native_as_view(
     flags: u32,
     big_page_size: u32,
@@ -69,8 +73,8 @@ const fn is_supported_native_as_view(
         && req_start >= parent_start
         && req_start < req_end
         && req_end <= parent_split
-        && (req_start & 0xFFF) == 0
-        && (req_end & 0xFFF) == 0
+        && req_start.is_multiple_of(0x1000)
+        && req_end.is_multiple_of(0x1000)
 }
 
 const MAPPING_FLAG_FIXED: u32 = 1;
@@ -1003,7 +1007,7 @@ struct NvHostAsGpuState {
     allocation_map: BTreeMap<u64, AsAllocation>,
     mapping_map: BTreeMap<u64, AsMapping>,
     mapping_generation: AtomicU64,
-    cached_view: Mutex<Option<(u64, u64, Option<u64>, Arc<[(u64, ResolvedGpuMapping)]>)>>,
+    cached_view: Mutex<Option<CachedAsView>>,
 }
 
 impl Clone for NvHostAsGpuState {
@@ -1269,7 +1273,7 @@ impl NvHostMultimediaState {
 #[derive(Debug, Clone)]
 enum OpenDevice {
     Map,
-    HostCtrl(NvHostCtrlState),
+    HostCtrl(Box<NvHostCtrlState>),
     HostCtrlGpu,
     HostAsGpu(Box<NvHostAsGpuState>),
     HostGpu(Box<NvHostGpuState>),
@@ -1357,7 +1361,7 @@ impl GpuInvalidationLog {
     fn record_full_reset(&mut self) {
         self.generation = self
             .generation
-            .saturating_add(GPU_INVALIDATION_LOG_CAP as u64 + 1);
+            .saturating_add((GPU_INVALIDATION_LOG_CAP as u64).saturating_add(1));
     }
 
     fn collect_since(&self, prev_gen: u64, out: &mut Vec<(u64, u64)>) -> bool {
@@ -1750,10 +1754,16 @@ impl fmt::Debug for PendingMultimediaSubmit {
     }
 }
 
+/// Resolved view of an address space, with the GMMU and handle table generations it was built from.
+type CachedAsView = (u64, u64, Option<u64>, Arc<[(u64, ResolvedGpuMapping)]>);
+
+/// First and last method state plus the `(class, method, value)` writes of one command buffer.
+type ParsedMultimediaCommands = (u32, u32, Vec<(u32, u32, u32)>);
+
 /// Internal dispatch union for deferred `nvdrv` submits returned by `dispatch_ioctl1/2`.
 #[derive(Debug, Clone)]
 enum PendingNvSubmit {
-    Gpu(PendingGpuSubmit),
+    Gpu(Box<PendingGpuSubmit>),
     Multimedia(PendingMultimediaSubmit),
 }
 
@@ -2017,6 +2027,10 @@ impl NvdecMemoryAccess for Host1xRefCellMemory<'_> {
 impl PendingMultimediaSubmit {
     /// Executes the deferred Host1x multimedia submit in IPC Step 3 with live guest memory.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single sequence from the command buffers to the syncpoint"
+    )]
     pub fn execute(&self, hle_mem: &mut dyn GuestMemoryAccess) -> (NvResult, Vec<u8>) {
         // 1. Fetch all guest CommandBuffers outside `Mutex<NvDrvState>`.
         let mut fetched_bufs: Vec<Vec<u8>> = Vec::with_capacity(self.cmd_bufs.len());
@@ -2232,7 +2246,7 @@ impl PendingMultimediaSubmit {
     }
 
     fn wait_for_syncpoint(&self, syncpt_id: u32, thresh: u32) {
-        let deadline = Instant::now() + Duration::from_millis(200);
+        let deadline = super::deadline_after(Duration::from_millis(200));
         loop {
             let (notify, seen_gen) = {
                 let Ok(st) = self.nvdrv_state.lock() else {
@@ -2512,17 +2526,14 @@ pub fn resume_parked_gpu_channels(state_arc: &Arc<Mutex<NvDrvState>>) -> Result<
             continue;
         };
         let syncpoint = gpu.channel_syncpoint;
-        let (finished, dropped): (Vec<u32>, usize) = match outcome {
-            Ok(done) => {
-                let done = done.min(gpu.owed_fences.len());
-                (gpu.owed_fences.drain(..done).collect(), 0)
-            }
+        let (finished, dropped): (Vec<u32>, usize) = if let Ok(done) = outcome {
+            let done = done.min(gpu.owed_fences.len());
+            (gpu.owed_fences.drain(..done).collect(), 0)
+        } else {
             // A channel error ends its work, as on hardware; its fences never complete.
-            Err(_) => {
-                let dropped = gpu.owed_fences.len();
-                gpu.owed_fences.clear();
-                (Vec::new(), dropped)
-            }
+            let dropped = gpu.owed_fences.len();
+            gpu.owed_fences.clear();
+            (Vec::new(), dropped)
         };
         state.gpfifo_submits_rejected = state
             .gpfifo_submits_rejected
@@ -3021,7 +3032,7 @@ impl NvDrvState {
     ) -> Result<i32, NvResult> {
         let device = match path {
             "/dev/nvmap" => OpenDevice::Map,
-            "/dev/nvhost-ctrl" => OpenDevice::HostCtrl(NvHostCtrlState::default()),
+            "/dev/nvhost-ctrl" => OpenDevice::HostCtrl(Box::default()),
             "/dev/nvhost-ctrl-gpu" => OpenDevice::HostCtrlGpu,
             "/dev/nvhost-as-gpu" => {
                 let group = self.next_as_group;
@@ -3205,7 +3216,8 @@ impl NvDrvState {
         match dev {
             OpenDevice::HostCtrl(ctrl) => {
                 if resolve_host_ctrl_event_slot(ctrl, event_id).is_some() {
-                    Ok(event_id < MAX_NV_EVENTS as u32 && !self.gpu_backend_is_async)
+                    Ok(usize::try_from(event_id).is_ok_and(|id| id < MAX_NV_EVENTS)
+                        && !self.gpu_backend_is_async)
                 } else {
                     Err(NvResult::BadParameter)
                 }
@@ -3240,7 +3252,7 @@ impl NvDrvState {
         let (r, p, ps, _, _) =
             self.dispatch_ioctl1_with_abi(state_arc, fd, ioctl, input, output, gpu_time_ns, false);
         let gpu_pending = match ps {
-            Some(PendingNvSubmit::Gpu(g)) => Some(g),
+            Some(PendingNvSubmit::Gpu(g)) => Some(*g),
             _ => None,
         };
         (r, p, gpu_pending)
@@ -3294,7 +3306,7 @@ impl NvDrvState {
                     native_abi,
                 );
                 zero_fill = zf;
-                (r, p.map(PendingNvSubmit::Gpu))
+                (r, p.map(Box::new).map(PendingNvSubmit::Gpu))
             }
             DeviceKind::HostTsgGpu => {
                 let (r, tn) = self.nvhost_tsg_gpu_ioctl1(fd, ioctl, input, output);
@@ -3336,7 +3348,7 @@ impl NvDrvState {
             false,
         );
         let gpu_pending = match ps {
-            Some(PendingNvSubmit::Gpu(g)) => Some(g),
+            Some(PendingNvSubmit::Gpu(g)) => Some(*g),
             _ => None,
         };
         (r, p, gpu_pending)
@@ -3372,7 +3384,7 @@ impl NvDrvState {
                     gpu_time_ns,
                     native_abi,
                 );
-                (r, p.map(PendingNvSubmit::Gpu))
+                (r, p.map(Box::new).map(PendingNvSubmit::Gpu))
             }
             DeviceKind::NvHostNvdec | DeviceKind::NvHostNvdec1 | DeviceKind::NvHostVic => {
                 let (r, mp) = self.nvhost_multimedia_ioctl2(
@@ -6706,7 +6718,7 @@ impl NvDrvState {
         initial_class: u32,
         initial_method0: u32,
         cmd_bytes: &[u8],
-    ) -> Result<(u32, u32, Vec<(u32, u32, u32)>), NvResult> {
+    ) -> Result<ParsedMultimediaCommands, NvResult> {
         if !cmd_bytes.len().is_multiple_of(4) {
             return Err(NvResult::InvalidSize);
         }
@@ -7382,7 +7394,7 @@ impl NvDrvService {
                 return nv_response(NvResult::InvalidState);
             };
             match submit {
-                PendingNvSubmit::Gpu(gpu_submit) => ctx.defer_gpu_submit(gpu_submit),
+                PendingNvSubmit::Gpu(gpu_submit) => ctx.defer_gpu_submit(*gpu_submit),
                 PendingNvSubmit::Multimedia(mm_submit) => ctx.defer_multimedia_submit(mm_submit),
             }
         } else if should_record_nvdrv_gap(nv_res, ioctl) {
@@ -7461,7 +7473,7 @@ impl NvDrvService {
                 return nv_response(NvResult::InvalidState);
             };
             match submit {
-                PendingNvSubmit::Gpu(gpu_submit) => ctx.defer_gpu_submit(gpu_submit),
+                PendingNvSubmit::Gpu(gpu_submit) => ctx.defer_gpu_submit(*gpu_submit),
                 PendingNvSubmit::Multimedia(mm_submit) => ctx.defer_multimedia_submit(mm_submit),
             }
         } else if should_record_nvdrv_gap(nv_res, ioctl)
@@ -14249,6 +14261,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one Host1x submit checked end to end"
+    )]
     fn multimedia_sticky_host1x_iova_and_cmdbuf_submit_roundtrip() {
         use crate::NvdecDecodedFrame;
         use std::sync::atomic::{AtomicU64, Ordering};

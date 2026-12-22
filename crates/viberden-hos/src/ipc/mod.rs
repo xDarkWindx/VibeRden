@@ -2122,6 +2122,10 @@ impl IpcRouter {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single ordered writeback with one rollback path"
+    )]
     fn step3_writeback_or_rollback_inner(
         &mut self,
         kernel: &mut KernelState,
@@ -3025,6 +3029,10 @@ impl IpcRouter {
     #[expect(
         clippy::too_many_arguments,
         reason = "pure Step 2 service dispatch passes validated request fields without re-allocating"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat translation of the request into the service call"
     )]
     fn dispatch_service_call(
         &mut self,

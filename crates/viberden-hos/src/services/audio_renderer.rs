@@ -2556,6 +2556,7 @@ impl AudioRendererCore {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per sink type")]
     fn process_sinks(
         &mut self,
         device_volumes: [f32; 3],
@@ -3408,7 +3409,7 @@ fn device_volume_for_name(name: &str, device_volumes: [f32; 3]) -> f32 {
     let idx = match name {
         "AudioStereoJackOutput" => 0,
         "AudioBuiltInSpeakerOutput" => 1,
-        "AudioTvOutput" => 2,
+        // Unknown names play as the TV output.
         _ => 2,
     };
     sanitize_finite(device_volumes.get(idx).copied().unwrap_or(1.0)).max(0.0)
@@ -3526,8 +3527,6 @@ fn write_u64_le(buf: &mut [u8], offset: usize, val: u64) {
 
 #[cfg(test)]
 #[expect(
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
     clippy::cast_possible_truncation,
     reason = "unit tests construct synthetic audren UpdateData buffers with fixed offsets"
@@ -3596,6 +3595,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::type_complexity,
+        reason = "records the raw arguments of each submit"
+    )]
     #[derive(Debug, Default)]
     struct CaptureSink {
         frames: Mutex<Vec<(u32, u32, u32, f32, Vec<i16>)>>,
@@ -3697,7 +3700,7 @@ mod tests {
             write_u32_le(&mut buf, cur + 0x020, 0.5_f32.to_bits());
             write_u32_le(&mut buf, cur + 0x03C, 1); // wave_buffer_count
             write_u32_le(&mut buf, cur + 0x058, 1); // mix_id = SubMix 1
-            write_u32_le(&mut buf, cur + 0x05C, UNUSED_SPLITTER_ID as u32);
+            write_u32_le(&mut buf, cur + 0x05C, UNUSED_SPLITTER_ID.cast_unsigned());
             // WaveBuffer[0] at 0x060
             let wb = cur + 0x060;
             write_u64_le(&mut buf, wb, wave_va);
@@ -3716,8 +3719,8 @@ mod tests {
             write_u32_le(&mut buf, m0 + 0x008, 2);
             buf[m0 + 0x00C] = 1; // in_use
             write_u32_le(&mut buf, m0 + 0x010, 0); // mix_id = FinalMix 0
-            write_u32_le(&mut buf, m0 + 0x924, UNUSED_MIX_ID as u32);
-            write_u32_le(&mut buf, m0 + 0x928, UNUSED_SPLITTER_ID as u32);
+            write_u32_le(&mut buf, m0 + 0x924, UNUSED_MIX_ID.cast_unsigned());
+            write_u32_le(&mut buf, m0 + 0x928, UNUSED_SPLITTER_ID.cast_unsigned());
 
             let m1 = m0 + MIX_IN_SIZE;
             write_u32_le(&mut buf, m1, 1.0_f32.to_bits());
@@ -3733,7 +3736,7 @@ mod tests {
                 1.0_f32.to_bits(),
             );
             write_u32_le(&mut buf, m1 + 0x924, 0); // dest_mix_id = FinalMix 0
-            write_u32_le(&mut buf, m1 + 0x928, UNUSED_SPLITTER_ID as u32);
+            write_u32_le(&mut buf, m1 + 0x928, UNUSED_SPLITTER_ID.cast_unsigned());
             cur += mix_sz;
 
             // Sink[0]: DeviceSink stereo (inputs 0, 1).
@@ -3905,8 +3908,8 @@ mod tests {
         write_u32_le(&mut buf, m0 + 0x008, 6);
         buf[m0 + 0x00C] = 1;
         write_u32_le(&mut buf, m0 + 0x010, 0);
-        write_u32_le(&mut buf, m0 + 0x924, UNUSED_MIX_ID as u32);
-        write_u32_le(&mut buf, m0 + 0x928, UNUSED_SPLITTER_ID as u32);
+        write_u32_le(&mut buf, m0 + 0x924, UNUSED_MIX_ID.cast_unsigned());
+        write_u32_le(&mut buf, m0 + 0x928, UNUSED_SPLITTER_ID.cast_unsigned());
         cur += mix_sz;
 
         // Sink[0]: DeviceSink 6ch with 6->2 downmix enabled (coeffs: 1.0, 0.5, 0.0, 0.5).
@@ -3985,7 +3988,7 @@ mod tests {
         write_u32_le(&mut buf, cur + 0x020, 1.0_f32.to_bits());
         write_u32_le(&mut buf, cur + 0x03C, 1); // wave_buffer_count
         write_u32_le(&mut buf, cur + 0x058, 0); // FinalMix
-        write_u32_le(&mut buf, cur + 0x05C, UNUSED_SPLITTER_ID as u32);
+        write_u32_le(&mut buf, cur + 0x05C, UNUSED_SPLITTER_ID.cast_unsigned());
         let wb0 = cur + 0x060;
         write_u64_le(&mut buf, wb0, pcm_va);
         write_u64_le(&mut buf, wb0 + 0x08, pcm_bytes.len() as u64);
@@ -4001,8 +4004,8 @@ mod tests {
         write_u32_le(&mut buf, cur + 0x004, 48_000);
         write_u32_le(&mut buf, cur + 0x008, 2);
         buf[cur + 0x00C] = 1;
-        write_u32_le(&mut buf, cur + 0x924, UNUSED_MIX_ID as u32);
-        write_u32_le(&mut buf, cur + 0x928, UNUSED_SPLITTER_ID as u32);
+        write_u32_le(&mut buf, cur + 0x924, UNUSED_MIX_ID.cast_unsigned());
+        write_u32_le(&mut buf, cur + 0x928, UNUSED_SPLITTER_ID.cast_unsigned());
         cur += mix_sz;
 
         // DeviceSink[0] named "AudioTvOutput" (index 2 in AUDIO_DEVICE_NAMES).

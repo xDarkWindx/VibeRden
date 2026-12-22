@@ -24,8 +24,8 @@ fn result(e: VideoError) -> ResultCode {
         VideoError::NotImplemented => ResultCode::KERNEL_NOT_IMPLEMENTED,
         VideoError::InvalidArgument => ResultCode::KERNEL_INVALID_ARGUMENT,
         VideoError::OutOfResource => ResultCode::KERNEL_OUT_OF_RESOURCE,
-        VideoError::Busy => ResultCode::from_raw(0x1c266f),
-        VideoError::NoOutput => ResultCode::from_raw(0x1c286f),
+        VideoError::Busy => ResultCode::from_raw(0x1C_266F),
+        VideoError::NoOutput => ResultCode::from_raw(0x1C_286F),
     }
 }
 fn fence_bytes(f: Fence) -> Vec<u8> {
@@ -77,6 +77,7 @@ impl VideoCodec {
         }
         Ok(())
     }
+    #[expect(clippy::too_many_lines, reason = "one arm per IPC command")]
     fn request(
         &mut self,
         ctx: &mut IpcContext<'_>,

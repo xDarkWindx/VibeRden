@@ -2337,6 +2337,22 @@ mod tests {
         }
     }
 
+    fn make_poll_req<'a>(raw_in: &'a [u8], bufs_a: &'a [Vec<u8>]) -> crate::ipc::IpcRequest<'a> {
+        crate::ipc::IpcRequest {
+            is_tipc: false,
+            cmd_id: 6,
+            caller_pid: None,
+            raw_in,
+            buffers_x: &[],
+            buffers_a: bufs_a,
+            buffer_b_lens: &[8],
+            buffer_c_lens: &[],
+            copy_handles: &[],
+            move_handles: &[],
+            domain_in_objects: &[],
+        }
+    }
+
     #[test]
     fn bsd_poll_and_select_delay_reply_on_nonzero_timeout_and_skip_when_ready_or_zero() {
         let state = Arc::new(Mutex::new(BsdState::new()));
@@ -2368,25 +2384,6 @@ mod tests {
             .unwrap();
         let svc = BsdService::new("bsd:u", true, Arc::clone(&state));
 
-        fn make_poll_req<'a>(
-            raw_in: &'a [u8],
-            bufs_a: &'a [Vec<u8>],
-        ) -> crate::ipc::IpcRequest<'a> {
-            crate::ipc::IpcRequest {
-                is_tipc: false,
-                cmd_id: 6,
-                caller_pid: None,
-                raw_in,
-                buffers_x: &[],
-                buffers_a: bufs_a,
-                buffer_b_lens: &[8],
-                buffer_c_lens: &[],
-                copy_handles: &[],
-                move_handles: &[],
-                domain_in_objects: &[],
-            }
-        }
-
         // 1. Unready EventFd with timeout == 0 -> immediate return (delay_ms == 0).
         let mut ev_pfd = event_fd.to_le_bytes().to_vec();
         ev_pfd.extend_from_slice(&1_u32.to_le_bytes());
@@ -2405,9 +2402,9 @@ mod tests {
         );
 
         // 3. Unready offline Socket with infinite timeout -> bounded 25 ms slice; 10 ms -> 10 ms.
-        let mut sock_pfd = sock_fd.to_le_bytes().to_vec();
-        sock_pfd.extend_from_slice(&1_u32.to_le_bytes());
-        let bufs_sock = [sock_pfd];
+        let mut socket_entry = sock_fd.to_le_bytes().to_vec();
+        socket_entry.extend_from_slice(&1_u32.to_le_bytes());
+        let bufs_sock = [socket_entry];
         assert_eq!(
             svc.handle_poll_inner(&make_poll_req(&raw_inf, &bufs_sock))
                 .1,

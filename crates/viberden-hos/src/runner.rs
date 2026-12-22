@@ -666,6 +666,10 @@ where
     /// Runs the guest machine deterministically with an optional step limit (`None` = unlimited),
     /// invoking `on_quantum(progress)` at each quantum boundary. Returning `true` from `on_quantum`
     /// halts cleanly with [`StopReason::QuitRequested`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single run loop, one arm per halt reason"
+    )]
     pub fn run_until_stop_with_optional_limit<F>(
         &mut self,
         max_steps: Option<u64>,

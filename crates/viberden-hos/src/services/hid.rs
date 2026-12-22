@@ -3347,6 +3347,10 @@ impl HidServer {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per field of the registration"
+    )]
     fn register_native_input_memory(
         &mut self,
         ctx: &mut IpcContext<'_>,
@@ -3404,6 +3408,7 @@ impl HidServer {
         IpcResponse::ok()
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per IPC command")]
     fn handle_nx2_native_input_cmd(
         &mut self,
         ctx: &mut IpcContext<'_>,

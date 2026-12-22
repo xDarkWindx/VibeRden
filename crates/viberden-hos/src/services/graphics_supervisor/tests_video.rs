@@ -80,8 +80,8 @@ impl Fx {
         let heap = k.page_table().heap_region().start;
         let resv = k
             .page_table_mut()
-            .begin_heap_growth(ByteLen::new(0x200000), |_| {
-                Some(viberden_types::GuestPAddr::new(0x80000000))
+            .begin_heap_growth(ByteLen::new(0x20_0000), |_| {
+                Some(viberden_types::GuestPAddr::new(0x8000_0000))
             })
             .unwrap();
         let receipt = crate::page_table::ZeroedPhysicalReceipt {
@@ -461,7 +461,7 @@ fn codec_errors_reach_the_guest_with_their_hos_codes() {
     assert_eq!(fx.rc(6, &[], &[]), ResultCode::KERNEL_INVALID_STATE);
     assert_eq!(fx.rc(213, &[], &[]), ResultCode::KERNEL_INVALID_STATE);
     fx.running();
-    assert_eq!(fx.rc(213, &[], &[]), ResultCode::from_raw(0x1c286f));
+    assert_eq!(fx.rc(213, &[], &[]), ResultCode::from_raw(0x1C_286F));
     assert_eq!(
         fx.rc(314, &[9, 0, 0, 0, 0, 0, 0, 0], &[]),
         ResultCode::KERNEL_NOT_FOUND

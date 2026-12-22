@@ -1900,7 +1900,7 @@ impl GraphicsSupervisor {
             if let Some(m) = reg.gpu_mappings.get_mut(pos)
                 && m.references > 1
             {
-                m.references -= 1;
+                m.references = m.references.saturating_sub(1);
                 return IpcResponse::ok();
             }
             reg.gpu_mappings.swap_remove(pos);
@@ -4069,9 +4069,9 @@ impl ServiceHandler for Vi2Session {
                                 shared
                                     .client_states
                                     .iter()
-                                    .position(|s| s.token == token)
-                                    .map(|idx| {
-                                        let st = &shared.client_states[idx];
+                                    .enumerate()
+                                    .find(|(_, st)| st.token == token)
+                                    .map(|(idx, st)| {
                                         (idx, st.player_display.is_none() && st.layer.is_none())
                                     })
                             });

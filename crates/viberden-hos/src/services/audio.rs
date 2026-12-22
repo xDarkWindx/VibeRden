@@ -6615,6 +6615,10 @@ mod tests {
 
     #[test]
     fn audout_reads_guest_pcm_samples_and_clears_stream_on_stop() {
+        #[expect(
+            clippy::type_complexity,
+            reason = "records the raw arguments of each submit"
+        )]
         #[derive(Debug, Default)]
         struct PcmCaptureSink {
             submitted: Mutex<Vec<(u32, u32, u32, f32, Vec<i16>)>>,

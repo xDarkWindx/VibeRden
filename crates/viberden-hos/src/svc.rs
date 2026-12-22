@@ -1448,6 +1448,10 @@ impl KernelState {
         clippy::too_many_arguments,
         reason = "forwards NRO source/BSS/segment extents to KPageTable::map_alias_code_nro"
     )]
+    #[expect(
+        clippy::similar_names,
+        reason = "rx, ro and rw are the NRO segment names"
+    )]
     pub fn map_alias_code_nro(
         &mut self,
         dst: GuestVAddr,
@@ -1643,6 +1647,7 @@ impl KernelState {
     ///
     /// Pass `user_mem = Some(...)` for user-mutex CAS SVCs (`ArbitrateLock`, `ArbitrateUnlock`,
     /// `WaitProcessWideKeyAtomic`, `SignalProcessWideKey`).
+    #[expect(clippy::too_many_lines, reason = "one arm per SVC")]
     pub fn dispatch_svc(
         &mut self,
         caller: KernelObjectHandle,

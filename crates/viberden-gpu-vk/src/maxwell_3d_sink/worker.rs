@@ -1202,7 +1202,6 @@ impl WorkerState {
             let mut session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
             session.set_perf_atomics(Arc::clone(&self.perf));
             session.set_shared_image_id(Arc::clone(&self.shared_next_image_id));
-            session.set_early_ssbo_lander_flag(Arc::clone(&self.has_early_ssbo_lander));
             if let Some(wp) = self.config.window_present.as_ref() {
                 session.attach_window_swapchain(wp.hwnd, wp.display)?;
             }
@@ -1563,10 +1562,6 @@ impl WorkerState {
         let tex_2: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 2];
         let tex_3: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 3];
         let tex_4: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 4];
-        let tex_5: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 5];
-        let tex_6: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 6];
-        let tex_7: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 7];
-        let tex_8: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 8];
         let tex_heap: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)>;
         let textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)] = match total_norm_tex
         {
@@ -1610,107 +1605,6 @@ impl WorkerState {
                     &[]
                 }
             }
-            5 => {
-                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                ) {
-                    tex_5 = [
-                        make_tex(t0),
-                        make_tex(t1),
-                        make_tex(t2),
-                        make_tex(t3),
-                        make_tex(t4),
-                    ];
-                    &tex_5
-                } else {
-                    &[]
-                }
-            }
-            6 => {
-                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) = (
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                ) {
-                    tex_6 = [
-                        make_tex(t0),
-                        make_tex(t1),
-                        make_tex(t2),
-                        make_tex(t3),
-                        make_tex(t4),
-                        make_tex(t5),
-                    ];
-                    &tex_6
-                } else {
-                    &[]
-                }
-            }
-            7 => {
-                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5), Some(t6)) = (
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                ) {
-                    tex_7 = [
-                        make_tex(t0),
-                        make_tex(t1),
-                        make_tex(t2),
-                        make_tex(t3),
-                        make_tex(t4),
-                        make_tex(t5),
-                        make_tex(t6),
-                    ];
-                    &tex_7
-                } else {
-                    &[]
-                }
-            }
-            8 => {
-                if let (
-                    Some(t0),
-                    Some(t1),
-                    Some(t2),
-                    Some(t3),
-                    Some(t4),
-                    Some(t5),
-                    Some(t6),
-                    Some(t7),
-                ) = (
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                ) {
-                    tex_8 = [
-                        make_tex(t0),
-                        make_tex(t1),
-                        make_tex(t2),
-                        make_tex(t3),
-                        make_tex(t4),
-                        make_tex(t5),
-                        make_tex(t6),
-                        make_tex(t7),
-                    ];
-                    &tex_8
-                } else {
-                    &[]
-                }
-            }
             _ => {
                 let mut v = Vec::with_capacity(total_norm_tex);
                 v.extend(tex_iter.map(make_tex));
@@ -1718,9 +1612,9 @@ impl WorkerState {
                 &tex_heap
             }
         };
-        let mut cbuf_stack: [(ShaderStage, u32, &[u8]); 24] = [(ShaderStage::Vertex, 0, &[]); 24];
+        let mut cbuf_stack: [(ShaderStage, u32, &[u8]); 16] = [(ShaderStage::Vertex, 0, &[]); 16];
         let cbuf_heap: Vec<(ShaderStage, u32, &[u8])>;
-        let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if req.cbufs.len() <= 24 {
+        let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if req.cbufs.len() <= 16 {
             let mut n = 0usize;
             for (st, slot, bytes) in &req.cbufs {
                 if let Some(dst) = cbuf_stack.get_mut(n) {
@@ -2240,11 +2134,6 @@ impl WorkerState {
 
     fn flush_eager_ssbo_on_phase_boundary(&mut self) {
         if !self.has_eager_ssbo_pending {
-            return;
-        }
-        // When async early landing is attached, defer the eager DMA copy until `EndSubmitEagerLand`
-        // so multiple compute passes in the same submit coalesce into one DMA copy and one landing.
-        if self.has_early_ssbo_lander.load(Ordering::Relaxed) {
             return;
         }
         self.has_eager_ssbo_pending = false;

@@ -300,7 +300,7 @@ fn phys_span_meta(phys_start: Option<u64>, read_usize: usize) -> (u64, u8, Optio
     (start_pg, page_count, region_idx)
 }
 
-const CBUF_DIRECT_SLOTS: usize = 1024;
+const CBUF_DIRECT_SLOTS: usize = 256;
 const CBUF_DIRECT_MASK: usize = CBUF_DIRECT_SLOTS - 1;
 
 #[derive(Clone, Copy)]
@@ -565,11 +565,7 @@ impl CbufReadCache {
         Ok((data, cid, zeroed_any))
     }
 
-    #[inline(always)]
-    #[expect(
-        clippy::inline_always,
-        reason = "tiny L1 direct-mapped fast path (~40 lines); cold validation/reads stay outline in read_cached_tracked_slow"
-    )]
+    #[inline]
     fn read_cached_tracked_with_epochs(
         &mut self,
         address: GpuVAddr,
@@ -640,6 +636,42 @@ impl CbufReadCache {
                         {
                             entry.region_write_epoch = bus.physical_region_write_epoch(reg_idx);
                         }
+                        return Ok((entry.bytes.clone(), entry.cbuf_id, false, true, false));
+                    }
+                    if is_armed
+                        && let (Some(reg_idx), Some(saved_reg_armed)) =
+                            (entry.phys_region_idx, entry.armed_region_epoch)
+                        && bus.physical_region_armed_invalidation_epoch(reg_idx)
+                            == Some(saved_reg_armed)
+                    {
+                        entry.global_write_epoch = global_ep;
+                        if let Some(ni) = epochs.non_inline {
+                            entry.non_inline_write_epoch = ni;
+                        }
+                        entry.inline_page_seq = cur_inline_seq;
+                        entry.armed_invalidation_epoch = epochs.armed;
+                        entry.submit_seq = cur_submit_seq;
+                        entry.consecutive_misses = 0;
+                        return Ok((entry.bytes.clone(), entry.cbuf_id, false, true, false));
+                    }
+                    if entry.consecutive_misses < 4
+                        && read_usize > 0
+                        && let (Some(reg_idx), Some(reg_ep)) =
+                            (entry.phys_region_idx, entry.region_write_epoch)
+                        && bus.physical_region_write_epoch(reg_idx) == Some(reg_ep)
+                    {
+                        entry.global_write_epoch = global_ep;
+                        if let Some(ni) = epochs.non_inline {
+                            entry.non_inline_write_epoch = ni;
+                        }
+                        entry.inline_page_seq = cur_inline_seq;
+                        entry.submit_seq = cur_submit_seq;
+                        if is_armed {
+                            entry.armed_invalidation_epoch = epochs.armed;
+                            entry.armed_region_epoch =
+                                bus.physical_region_armed_invalidation_epoch(reg_idx);
+                        }
+                        entry.consecutive_misses = 0;
                         return Ok((entry.bytes.clone(), entry.cbuf_id, false, true, false));
                     }
                 }

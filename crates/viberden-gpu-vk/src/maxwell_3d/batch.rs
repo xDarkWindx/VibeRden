@@ -501,13 +501,12 @@ impl Maxwell3dVkSession {
     }
 
     /// Submits `pending_cb` asynchronously when the worker is about to block waiting for messages
-    /// and either an eager SSBO readback is pending (when not deferred to submit end) or enough
-    /// non-render-pass ops accumulated.
+    /// and either an eager SSBO readback is pending or enough non-render-pass ops accumulated.
     pub(crate) fn maybe_submit_idle_batch(&mut self) -> Res<()> {
         if self.pending_cb.is_none() {
             return Ok(());
         }
-        if (!self.defer_eager_until_submit_end() && self.has_pending_eager_ssbo_readbacks())
+        if self.has_pending_eager_ssbo_readbacks()
             || (self.pending_ops >= 256 && self.active_render_pass.is_none())
         {
             self.submit_pending_batch_async()?;
@@ -516,7 +515,7 @@ impl Maxwell3dVkSession {
     }
 
     /// Submits one coalesced eager DMA readback batch if any history-predicted dirty SSBO is
-    /// awaiting copy (called at `EndSubmitEagerLand` or non-early-land phase boundaries).
+    /// awaiting copy (called at compute-to-graphics phase boundaries or `EndSubmitEagerLand`).
     pub(crate) fn submit_if_eager_ssbo_pending(&mut self) -> Res<()> {
         if self.has_unsubmitted_eager_ssbo_readbacks() {
             let _ = self.acquire_batched_command_buffer()?;
@@ -526,12 +525,7 @@ impl Maxwell3dVkSession {
     }
 
     pub(crate) fn submit_pending_batch_async(&mut self) -> Res<()> {
-        let skip = if self.defer_eager_until_submit_end() {
-            EagerSkip::All
-        } else {
-            EagerSkip::None
-        };
-        let _ = self.submit_pending_batch_async_inner(skip)?;
+        let _ = self.submit_pending_batch_async_inner(EagerSkip::None)?;
         Ok(())
     }
 

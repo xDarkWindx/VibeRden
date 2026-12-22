@@ -23,10 +23,11 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::{
-    Fermi2dBlitSink, GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader,
-    KeplerComputeDispatchSnapshot,
-    KeplerComputeSink, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
-    Maxwell3dDrawSnapshot, MaxwellChannelExecutor, NativeQmdScheduler, SubmitStats,
+    BackOp, BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT, Fermi2dBlitSink,
+    FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader,
+    KeplerComputeDispatchSnapshot, KeplerComputeSink, Maxwell2dBlitOp, Maxwell3dClearSnapshot,
+    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, MaxwellBackExecutor, MaxwellChannelExecutor,
+    MaxwellFrontExecutor, NativeQmdScheduler, QueuedBackOpSink, QueuedFrontDiag, SubmitStats,
     TuringMmeSharedContext,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
@@ -165,8 +166,11 @@ const WRITE_LOG_CAPACITY_PER_WRITER: usize = 65_536;
 const WRITE_LOG_MAX_WRITERS: usize = 16;
 /// Dedicated `HostMemory` writer ID for synchronous Maxwell GPU command execution (`Wave 7`).
 const GPU_WRITER_ID: WriterId = WriterId::HleService(1);
-/// Dedicated `HostMemory` writer ID for the asynchronous GPU puller thread (`gpu_threading=split`).
+/// Dedicated `HostMemory` writer ID for the asynchronous GPU puller / `GPUBack` thread
+/// (`gpu_threading=split`).
 const GPU_PULLER_WRITER_ID: WriterId = WriterId::HleService(2);
+/// Dedicated read-only `HostMemory` producer-view ID for `viberden-gpu-front` (`P16`).
+const GPU_FRONT_WRITER_ID: WriterId = WriterId::HleService(3);
 /// Maximum concurrent Maxwell GPU channels tracked per session (prevents guest OOM).
 const MAX_GPU_CHANNELS: usize = 64;
 /// Default `sm:` named port session limit.
@@ -1500,6 +1504,8 @@ fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
         .map_err(|err| format!("failed to register HleService(1) GPU writer: {err}"))?;
     host.register_writer(GPU_PULLER_WRITER_ID)
         .map_err(|err| format!("failed to register HleService(2) GPU puller writer: {err}"))?;
+    host.register_writer(GPU_FRONT_WRITER_ID)
+        .map_err(|err| format!("failed to register HleService(3) GPU front reader: {err}"))?;
     Ok(host)
 }
 
@@ -1583,6 +1589,8 @@ fn create_host_memory_with_fastmem_for_cores_bits(
         .map_err(|err| format!("failed to register HleService(1) GPU writer: {err}"))?;
     host.register_writer(GPU_PULLER_WRITER_ID)
         .map_err(|err| format!("failed to register HleService(2) GPU puller writer: {err}"))?;
+    host.register_writer(GPU_FRONT_WRITER_ID)
+        .map_err(|err| format!("failed to register HleService(3) GPU front reader: {err}"))?;
     // Single-host fastmem runs never consume `CpuWriteLogBank` (verify mode uses `create_host_memory`).
     host.set_write_log_discard(true);
     Ok(host)
@@ -1608,6 +1616,8 @@ fn teardown_host_memory_for_cores(host: &CliHostMemory, cpu_core_count: u8) -> R
         .map_err(|err| format!("failed to unregister HleService(1) GPU writer: {err}"))?;
     host.unregister_writer(GPU_PULLER_WRITER_ID)
         .map_err(|err| format!("failed to unregister HleService(2) GPU puller writer: {err}"))?;
+    host.unregister_writer(GPU_FRONT_WRITER_ID)
+        .map_err(|err| format!("failed to unregister HleService(3) GPU front reader: {err}"))?;
     host.begin_shutdown();
     host.drain_and_close();
     Ok(())
@@ -2083,6 +2093,57 @@ fn resolve_backing_ranges_into(
     Ok(())
 }
 
+/// Lands dirty Vulkan resident surfaces and/or dirty SSBOs overlapping `phys_ranges` into every
+/// host memory represented by `guards` (single host in normal runs, mirrored hosts in Verify).
+///
+/// Must execute strictly on the write-capable GPU thread (`GPUBack` or synchronous puller), never
+/// on `GPUFront` (`docs/architecture.md` §5.3).
+fn land_phys_ranges_with_guards(
+    guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
+    handle: &VkMaxwell3dLandHandle,
+    phys_ranges: &[(u64, u64)],
+    land_surfaces: bool,
+    land_ssbos: bool,
+) -> Result<(), GpuExecError> {
+    if land_surfaces {
+        let Some(primary) = guards.first() else {
+            return Err(GpuExecError::InvalidSurface(
+                "missing_host_guard_for_surface_landing",
+            ));
+        };
+        let primary_host = primary.host();
+        let landed = handle.land_overlapping_phys_ranges_with_rearm(
+            phys_ranges,
+            &mut |image_id, writes, still_current| {
+                let mut all_committed = true;
+                for guard in guards {
+                    all_committed &= commit_image_landing_to_host(
+                        guard.host(),
+                        image_id,
+                        writes,
+                        still_current,
+                    )?;
+                }
+                Ok(all_committed)
+            },
+            &mut |ranges| rearm_landed_phys_ranges(primary_host, ranges),
+        )?;
+        if landed > 0 {
+            handle.record_bus_land_call();
+        }
+    }
+    if land_ssbos {
+        let landed_ssbos = handle.readback_overlapping_dirty_ssbos(phys_ranges, false)?;
+        for (producer_id, entry_base, phys_segments, spans) in landed_ssbos {
+            for guard in guards {
+                commit_ssbo_landing_to_host(guard.host(), producer_id, &phys_segments, &spans)?;
+            }
+            handle.record_landed_ssbo_sync(entry_base, spans);
+        }
+    }
+    Ok(())
+}
+
 impl CliGpuMemoryBus<'_, '_, '_> {
     fn flush_overlapping_resident_surfaces(
         &mut self,
@@ -2135,54 +2196,34 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         if let (Some((phys_ranges, land_surfaces, land_ssbos)), Some(handle)) =
             (to_land, self.land_handle.clone())
         {
-            if land_surfaces {
-                let landed = if let Some(primary) = self.guards.first() {
-                    let primary_host = primary.host();
-                    handle.land_overlapping_phys_ranges_with_rearm(
-                        &phys_ranges,
-                        &mut |image_id, writes, still_current| {
-                            let mut all_committed = true;
-                            for guard in self.guards.iter() {
-                                all_committed &= commit_image_landing_to_host(
-                                    guard.host(),
-                                    image_id,
-                                    writes,
-                                    still_current,
-                                )?;
-                            }
-                            Ok(all_committed)
-                        },
-                        &mut |ranges| rearm_landed_phys_ranges(primary_host, ranges),
-                    )?
-                } else {
-                    handle.land_overlapping_phys_ranges(&phys_ranges, self)?
-                };
-                if landed > 0 {
-                    handle.record_bus_land_call();
+            if self.guards.is_empty() {
+                if land_surfaces {
+                    let landed = handle.land_overlapping_phys_ranges(&phys_ranges, self)?;
+                    if landed > 0 {
+                        handle.record_bus_land_call();
+                    }
                 }
-            }
-            if land_ssbos {
-                let landed_ssbos = handle.readback_overlapping_dirty_ssbos(&phys_ranges, false)?;
-                for (producer_id, entry_base, phys_segments, spans) in landed_ssbos {
-                    if self.guards.is_empty() {
+                if land_ssbos {
+                    let landed_ssbos =
+                        handle.readback_overlapping_dirty_ssbos(&phys_ranges, false)?;
+                    for (_producer_id, entry_base, _phys_segments, spans) in landed_ssbos {
                         for (off, data) in &spans {
                             if !data.is_empty() {
                                 let va = GpuVAddr::new(entry_base.saturating_add(*off as u64));
                                 self.write_gpu(va, data)?;
                             }
                         }
-                    } else {
-                        for guard in self.guards.iter() {
-                            commit_ssbo_landing_to_host(
-                                guard.host(),
-                                producer_id,
-                                &phys_segments,
-                                &spans,
-                            )?;
-                        }
+                        handle.record_landed_ssbo_sync(entry_base, spans);
                     }
-                    handle.record_landed_ssbo_sync(entry_base, spans);
                 }
+            } else {
+                land_phys_ranges_with_guards(
+                    self.guards,
+                    &handle,
+                    &phys_ranges,
+                    land_surfaces,
+                    land_ssbos,
+                )?;
             }
         }
         Ok(())
@@ -3569,6 +3610,13 @@ struct CliPerfTiming {
     present_fallback_transform: u64,
     present_fallback_phys_miss: u64,
     present_fallback_vram_miss: u64,
+    front_ns: u64,
+    front_wait_ns: u64,
+    front_batches: u64,
+    front_sync_pb_waits: u64,
+    front_macro_read_waits: u64,
+    front_acquire_waits: u64,
+    front_land_requests: u64,
 }
 
 #[expect(
@@ -3589,7 +3637,7 @@ impl CliPerfTiming {
     }
 
     fn format_cli_line(&self) -> String {
-        format!(
+        let mut line = format!(
             "timing_ms: gpfifo={:.1} (calls={} ent={} sync={} acq={} mrd={} db={} dd={} pb_w={} cb_u={} i2m={} s3d={:.1} core=fe:{:.1}/3f:{:.1}/3o:{:.1}/cb:{:.1}/di:{:.1}/2d:{:.1}/cp:{:.1}/af:{:.1}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
             Self::ns_to_ms(self.gpfifo_ns),
             self.gpfifo_calls,
@@ -3623,7 +3671,21 @@ impl CliPerfTiming {
             self.present_fallback_transform,
             self.present_fallback_phys_miss,
             self.present_fallback_vram_miss,
-        )
+        );
+        if self.front_batches > 0 {
+            let _ = write!(
+                line,
+                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={} acqw={} fland={})",
+                Self::ns_to_ms(self.front_ns),
+                Self::ns_to_ms(self.front_wait_ns),
+                self.front_batches,
+                self.front_sync_pb_waits,
+                self.front_macro_read_waits,
+                self.front_acquire_waits,
+                self.front_land_requests,
+            );
+        }
+        line
     }
 
     fn format_compute_line(c: &viberden_gpu_vk::ComputePerfSnapshot) -> String {
@@ -3961,6 +4023,31 @@ impl CliGpuExecDiagnostics {
         self.compute_dispatches = self
             .compute_dispatches
             .saturating_add(stats.compute_dispatches);
+    }
+
+    fn record_front_diag(&mut self, front_ns: u64, diag: QueuedFrontDiag, front_land_requests: u64) {
+        self.perf_timing.front_ns = self.perf_timing.front_ns.saturating_add(front_ns);
+        self.perf_timing.front_wait_ns = self.perf_timing.front_wait_ns.saturating_add(diag.wait_ns);
+        self.perf_timing.front_batches = self
+            .perf_timing
+            .front_batches
+            .saturating_add(diag.batches_sent);
+        self.perf_timing.front_sync_pb_waits = self
+            .perf_timing
+            .front_sync_pb_waits
+            .saturating_add(diag.sync_pb_waits);
+        self.perf_timing.front_macro_read_waits = self
+            .perf_timing
+            .front_macro_read_waits
+            .saturating_add(diag.macro_read_waits);
+        self.perf_timing.front_acquire_waits = self
+            .perf_timing
+            .front_acquire_waits
+            .saturating_add(diag.acquire_waits);
+        self.perf_timing.front_land_requests = self
+            .perf_timing
+            .front_land_requests
+            .saturating_add(front_land_requests);
     }
 
     /// `(detail, count)` in first-seen order.
@@ -5195,6 +5282,10 @@ impl AsyncGpuPullerBackend {
         Self::spawn_with_capacity(inner, syncpoint_notify, 64)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "spawns the puller worker loop with persistent host guards and lossless resume draining"
+    )]
     fn spawn_with_capacity(
         mut inner: CliMaxwellGpuBackend,
         syncpoint_notify: Arc<SyncpointNotify>,
@@ -5515,6 +5606,1571 @@ impl NvGpuChannelBackend for AsyncGpuPullerBackend {
     }
 }
 
+enum FrontSubmitFailure {
+    Exec(GpuExecError, &'static str),
+    Setup(NvResult),
+}
+
+struct BackSubmitEnd {
+    channel_fd: i32,
+    channel_syncpoint: u32,
+    num_entries: u32,
+    fence_delta: u32,
+    parked: bool,
+    front_error: Option<FrontSubmitFailure>,
+    front_stats: SubmitStats,
+    front_diag: QueuedFrontDiag,
+    front_land_requests: u64,
+    front_ns: u64,
+    nvdrv_state: Arc<Mutex<NvDrvState>>,
+}
+
+struct BackResumeChannelEnd {
+    channel_fd: i32,
+    front_completed: Result<usize, (GpuExecError, &'static str)>,
+    front_stats: SubmitStats,
+    front_diag: QueuedFrontDiag,
+    front_land_requests: u64,
+    front_ns: u64,
+}
+
+enum BackStageMsg {
+    EnsureChannel {
+        channel_fd: i32,
+        turing_ctx: Arc<Mutex<TuringMmeSharedContext>>,
+        qmd_sched: Arc<Mutex<NativeQmdScheduler>>,
+    },
+    OpBatch {
+        channel_fd: i32,
+        ops: Vec<BackOp>,
+        end_seq: u64,
+        as_view: Arc<OwnedNvGpuAsView>,
+        gpu_time_ns: u64,
+    },
+    GpuVisibleForRange {
+        phys_ranges: Vec<(u64, u64)>,
+        land_surfaces: bool,
+        land_ssbos: bool,
+        reply: std::sync::mpsc::SyncSender<Result<(), GpuExecError>>,
+    },
+    ReadSyncpointShim {
+        id: u32,
+        reply: std::sync::mpsc::SyncSender<Option<u32>>,
+    },
+    SubmitEnd(Box<BackSubmitEnd>),
+    ResumeChannelEnd(Box<BackResumeChannelEnd>),
+    ResumeBatchCommit {
+        tokens: usize,
+    },
+    CloseChannel {
+        channel_fd: i32,
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+    Drain {
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+    Shutdown,
+}
+
+struct BackProgressDisconnectGuard {
+    progress: Arc<BackStageProgress>,
+}
+
+impl Drop for BackProgressDisconnectGuard {
+    fn drop(&mut self) {
+        self.progress.mark_disconnected();
+    }
+}
+
+struct FrontBackTxShutdownGuard {
+    back_tx: std::sync::mpsc::SyncSender<BackStageMsg>,
+}
+
+impl Drop for FrontBackTxShutdownGuard {
+    fn drop(&mut self) {
+        let _ = self.back_tx.send(BackStageMsg::Shutdown);
+    }
+}
+
+struct CliFrontReadBridge<'a, 'h, 'g> {
+    channel_fd: i32,
+    as_view: &'a Arc<OwnedNvGpuAsView>,
+    gpu_time_ns: u64,
+    guards: &'g mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
+    land_handle: Option<&'a VkMaxwell3dLandHandle>,
+    scratch: &'a mut CliBusScratch,
+    back_tx: &'a std::sync::mpsc::SyncSender<BackStageMsg>,
+    ret_rx: &'a std::sync::mpsc::Receiver<BackReturnItem>,
+    progress: &'a BackStageProgress,
+    front_land_requests: u64,
+}
+
+impl CliFrontReadBridge<'_, '_, '_> {
+    fn request_back_land(
+        &mut self,
+        phys_ranges: Vec<(u64, u64)>,
+        land_surfaces: bool,
+        land_ssbos: bool,
+    ) -> Result<(), GpuExecError> {
+        self.front_land_requests = self.front_land_requests.saturating_add(1);
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.back_tx
+            .send(BackStageMsg::GpuVisibleForRange {
+                phys_ranges,
+                land_surfaces,
+                land_ssbos,
+                reply: reply_tx,
+            })
+            .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))?
+    }
+}
+
+impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
+    fn send_batch(&mut self, ops: Vec<BackOp>, end_seq: u64) -> Result<(), GpuExecError> {
+        self.back_tx
+            .send(BackStageMsg::OpBatch {
+                channel_fd: self.channel_fd,
+                ops,
+                end_seq,
+                as_view: Arc::clone(self.as_view),
+                gpu_time_ns: self.gpu_time_ns,
+            })
+            .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))
+    }
+
+    fn back_consumed_seq(&self) -> u64 {
+        self.progress.consumed_seq()
+    }
+
+    fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+        self.progress.wait_for(target_seq)
+    }
+
+    fn read_gpu_coherent(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+        _waited_seq: u64,
+    ) -> Result<(), GpuExecError> {
+        const MAX_EPOCH_RETRIES: usize = 8;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        // Syncpoint shim reads resolve strictly on GPUBack (`global + back_local`) so intra-submit
+        // syncpoint increments queued ahead of this read are always observed (`P16` Test #14).
+        if dst.len() == 4
+            && let Some(shim) = self.as_view.syncpoint_shim_va()
+            && gpu_va.get() >= shim
+            && gpu_va.get().wrapping_sub(shim).trailing_zeros() >= 2
+        {
+            let id = gpu_va.get().wrapping_sub(shim) >> 2;
+            if let Ok(id_u32) = u32::try_from(id) {
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                self.back_tx
+                    .send(BackStageMsg::ReadSyncpointShim {
+                        id: id_u32,
+                        reply: reply_tx,
+                    })
+                    .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))?;
+                let shim_val = reply_rx
+                    .recv()
+                    .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))?;
+                if let Some(val) = shim_val {
+                    dst.copy_from_slice(&val.to_le_bytes());
+                    return Ok(());
+                }
+            }
+        }
+        // Fast path: single-span Span TLB hit with lock-free `invalidation_epoch` revalidation.
+        if let Ok(len_u64) = u64::try_from(dst.len()) {
+            for _ in 0..MAX_EPOCH_RETRIES {
+                let Some((phys_start, true, _, host_inval)) = lookup_or_fill_span_tlb(
+                    self.guards,
+                    self.as_view,
+                    gpu_va.get(),
+                    len_u64,
+                    &mut self.scratch.span,
+                ) else {
+                    break;
+                };
+                let (land_surfaces, land_ssbos) = self.land_handle.map_or((false, false), |h| {
+                    let single = [(phys_start, len_u64)];
+                    (
+                        h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single),
+                        h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single),
+                    )
+                });
+                if land_surfaces || land_ssbos {
+                    self.request_back_land(vec![(phys_start, len_u64)], land_surfaces, land_ssbos)?;
+                }
+                if let Some(primary) = self.guards.first()
+                    && primary
+                        .read_physical_bytes(GuestPAddr::new(phys_start), dst)
+                        .is_ok()
+                    && primary.host().translator().invalidation_epoch() == host_inval
+                {
+                    return Ok(());
+                }
+            }
+        }
+        // Multi-segment fallback: resolve physical ranges, ask GPUBack to land any overlapping
+        // dirty surfaces/SSBOs (GPUFront never lands), then read bytes without producer landing.
+        if let Some(h) = self.land_handle
+            && (h.dirty_surface_count() > 0 || h.dirty_ssbo_count() > 0)
+            && let Ok(len_u64) = u64::try_from(dst.len())
+        {
+            self.scratch.phys_ranges.clear();
+            if resolve_backing_ranges_cached(
+                self.guards,
+                self.as_view,
+                gpu_va,
+                len_u64,
+                &mut self.scratch.phys_segs,
+                &mut self.scratch.tlb,
+                &mut self.scratch.span,
+                &mut self.scratch.phys_ranges,
+            )
+            .is_ok()
+                && !self.scratch.phys_ranges.is_empty()
+            {
+                let land_surfaces = h.dirty_surface_count() > 0
+                    && h.overlaps_dirty_phys_ranges(&self.scratch.phys_ranges);
+                let land_ssbos = h.dirty_ssbo_count() > 0
+                    && h.overlaps_dirty_ssbo_phys_ranges(&self.scratch.phys_ranges);
+                if land_surfaces || land_ssbos {
+                    let ranges = self.scratch.phys_ranges.clone();
+                    self.request_back_land(ranges, land_surfaces, land_ssbos)?;
+                }
+            }
+        }
+        let total_len = ByteLen::new(u64::try_from(dst.len()).unwrap_or(u64::MAX));
+        let Some(primary) = self.guards.first_mut() else {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: total_len,
+            });
+        };
+        let mut cur_gpu_va = gpu_va.get();
+        let mut remaining = dst;
+        while !remaining.is_empty() {
+            let rem_u64 =
+                u64::try_from(remaining.len()).map_err(|_| GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: total_len,
+                })?;
+            let Some((guest_va, chunk_u64)) = self.as_view.translate_gpu_va(cur_gpu_va, rem_u64)
+            else {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                });
+            };
+            let chunk_len =
+                usize::try_from(chunk_u64).map_err(|_| GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                })?;
+            let Some((head, tail)) = remaining.split_at_mut_checked(chunk_len) else {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                });
+            };
+            if head.is_empty() {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                });
+            }
+            primary
+                .read_bytes_gpu_coherent(guest_va, head)
+                .map_err(|err| {
+                    map_guest_access_error(
+                        err,
+                        GpuVAddr::new(cur_gpu_va),
+                        ByteLen::new(chunk_u64),
+                        false,
+                    )
+                })?;
+            cur_gpu_va = cur_gpu_va
+                .checked_add(chunk_u64)
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                })?;
+            remaining = tail;
+        }
+        Ok(())
+    }
+
+    fn try_recv_recycled(&mut self) -> Option<BackReturnItem> {
+        self.ret_rx.try_recv().ok()
+    }
+}
+
+/// 3-stage asynchronous GPU pipeline backend (`P16`):
+/// `viberden-gpu-front` (GPFIFO/puller/MME/3D state) `||` `viberden-gpu-back` (DMA/I2M/cbuf/2D/compute/3D
+/// snapshot & Vk frontend) `||` `viberden-vk-worker` (Vulkan recording & submission).
+struct AsyncGpuPipelineBackend {
+    hosts: Vec<Arc<CliHostMemory>>,
+    front_tx: Option<std::sync::mpsc::SyncSender<PullerMsg>>,
+    front_thread: Option<std::thread::JoinHandle<()>>,
+    back_thread: Option<std::thread::JoinHandle<()>>,
+    pending_resume: Arc<Mutex<PendingResumeQueue>>,
+    resume_queue_full_retries: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl AsyncGpuPipelineBackend {
+    const DEFAULT_FRONT_QUEUE_CAP: usize = 64;
+    const DEFAULT_BACK_QUEUE_CAP: usize = 64;
+    const DEFAULT_RETURN_QUEUE_CAP: usize = 256;
+
+    fn spawn(
+        inner: CliMaxwellGpuBackend,
+        syncpoint_notify: Arc<SyncpointNotify>,
+    ) -> Result<Self, String> {
+        Self::spawn_with_config(
+            inner,
+            syncpoint_notify,
+            Self::DEFAULT_FRONT_QUEUE_CAP,
+            Self::DEFAULT_BACK_QUEUE_CAP,
+            DEFAULT_FRONT_BATCH_LIMIT,
+            #[cfg(test)]
+            std::time::Duration::ZERO,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "spawns and wires both viberden-gpu-front and viberden-gpu-back threads with symmetric lifecycle guards"
+    )]
+    fn spawn_with_config(
+        mut inner: CliMaxwellGpuBackend,
+        syncpoint_notify: Arc<SyncpointNotify>,
+        front_queue_capacity: usize,
+        back_queue_capacity: usize,
+        batch_limit: usize,
+        #[cfg(test)] back_batch_delay: std::time::Duration,
+    ) -> Result<Self, String> {
+        if inner.trace_recorder.is_some() {
+            return Err(String::from(
+                "AsyncGpuPipelineBackend does not support live trace recording; use exact mode",
+            ));
+        }
+        let hosts = inner.hosts.clone();
+        let front_hosts = inner.hosts.clone();
+        let back_hosts = inner.hosts.clone();
+        let front_land_handle = inner.land_handle.clone();
+        let perf_timing_enabled = inner.perf_timing_enabled;
+        inner.writer_id = GPU_PULLER_WRITER_ID;
+
+        let progress = Arc::new(BackStageProgress::new());
+        let back_progress = Arc::clone(&progress);
+        let front_progress = Arc::clone(&progress);
+        let back_notify = Arc::clone(&syncpoint_notify);
+        let front_notify = syncpoint_notify;
+        let pending_resume = Arc::new(Mutex::new(PendingResumeQueue::default()));
+        let pending_resume_front = Arc::clone(&pending_resume);
+        let resume_queue_full_retries = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let (front_tx, front_rx) =
+            std::sync::mpsc::sync_channel::<PullerMsg>(front_queue_capacity.max(1));
+        let (back_tx, back_rx) =
+            std::sync::mpsc::sync_channel::<BackStageMsg>(back_queue_capacity.max(1));
+        let (ret_tx, ret_rx) =
+            std::sync::mpsc::sync_channel::<BackReturnItem>(Self::DEFAULT_RETURN_QUEUE_CAP);
+
+        let back_thread = std::thread::Builder::new()
+            .name(String::from("viberden-gpu-back"))
+            .spawn(move || {
+                let _gpu_stage_guard = GpuStageThreadGuard::enter();
+                let _disconnect_guard = BackProgressDisconnectGuard {
+                    progress: Arc::clone(&back_progress),
+                };
+                let mut persistent_guards = Vec::with_capacity(back_hosts.len());
+                for host in &back_hosts {
+                    if let Ok(guard) = host.open_producer_view(GPU_PULLER_WRITER_ID) {
+                        persistent_guards.push(guard);
+                    }
+                }
+                let use_persistent = persistent_guards.len() == back_hosts.len();
+                if !use_persistent {
+                    persistent_guards.clear();
+                }
+
+                let mut back_executors: BTreeMap<i32, Box<MaxwellBackExecutor>> = BTreeMap::new();
+                let mut current_local = SyncpointTable::new();
+                let mut current_stats = SubmitStats::default();
+                let mut current_error: Option<(GpuExecError, &'static str)> = None;
+                let mut current_back_ns = 0_u64;
+                let mut current_sink3d_ns = 0_u64;
+                let mut current_compute_ns = 0_u64;
+                let mut current_blit2d_ns = 0_u64;
+                let mut pending_resume_outcomes: Vec<(i32, SyncpointTable, Result<usize, NvResult>)> =
+                    Vec::new();
+
+                while let Ok(msg) = back_rx.recv() {
+                    match msg {
+                        BackStageMsg::EnsureChannel {
+                            channel_fd,
+                            turing_ctx,
+                            qmd_sched,
+                        } => {
+                            if let Ok(mut exec) = MaxwellBackExecutor::with_shared_contexts(
+                                GpuExecLimits::default(),
+                                turing_ctx,
+                                qmd_sched,
+                                true,
+                            ) {
+                                exec.set_timing_enabled(inner.perf_timing_enabled);
+                                let _ = back_executors.insert(channel_fd, Box::new(exec));
+                            }
+                        }
+                        BackStageMsg::OpBatch {
+                            channel_fd,
+                            mut ops,
+                            end_seq,
+                            as_view,
+                            gpu_time_ns,
+                        } => {
+                            #[cfg(test)]
+                            if !back_batch_delay.is_zero() {
+                                std::thread::sleep(back_batch_delay);
+                            }
+                            if current_error.is_none() {
+                                if let Some(back_exec) = back_executors.get_mut(&channel_fd) {
+                                    let t_batch = Instant::now();
+                                    let mut temp_guards = Vec::new();
+                                    let guards_ok = if use_persistent {
+                                        true
+                                    } else {
+                                        for host in &back_hosts {
+                                            if let Ok(g) =
+                                                host.open_producer_view(GPU_PULLER_WRITER_ID)
+                                            {
+                                                temp_guards.push(g);
+                                            }
+                                        }
+                                        temp_guards.len() == back_hosts.len()
+                                    };
+                                    if guards_ok {
+                                        let active_guards = if use_persistent {
+                                            persistent_guards.as_mut_slice()
+                                        } else {
+                                            temp_guards.as_mut_slice()
+                                        };
+                                        let mut bus = CliGpuMemoryBus {
+                                            guards: active_guards,
+                                            as_space: &as_view,
+                                            syncpoints: &mut current_local,
+                                            published_syncpoints: inner
+                                                .published_syncpoints
+                                                .as_deref(),
+                                            gpu_time_ns,
+                                            land_handle: inner.land_handle.clone(),
+                                            scratch: RefCell::new(std::mem::take(
+                                                &mut inner.bus_scratch,
+                                            )),
+                                        };
+                                        let skipped = SkippedGpuOps {
+                                            diag: &inner.diag,
+                                            live: inner.live_control.as_deref(),
+                                        };
+                                        let timing_enabled = inner.perf_timing_enabled;
+                                        let (sink3d_ns, compute_ns, blit2d_ns) = {
+                                            let sink_3d_cell = RefCell::new(&mut inner.sink_3d);
+                                            let mut sink_3d = SharedMaxwell3dSink {
+                                                sink: &sink_3d_cell,
+                                                skipped: &skipped,
+                                                timing_enabled,
+                                                sink3d_ns: 0,
+                                            };
+                                            let mut sink_compute = FlushBeforeComputeSink {
+                                                skipped: &skipped,
+                                                sink_3d: &sink_3d_cell,
+                                                inner: &mut inner.sink_compute,
+                                                land_handle: inner.land_handle.as_ref(),
+                                                timing_enabled,
+                                                compute_ns: 0,
+                                            };
+                                            let mut sink_2d = UnifiedFermi2dSink {
+                                                skipped: &skipped,
+                                                sink_3d: &sink_3d_cell,
+                                                sink_2d: &mut inner.sink_2d,
+                                                land_handle: inner.land_handle.as_ref(),
+                                                timing_enabled,
+                                                blit2d_ns: 0,
+                                            };
+                                            for op in ops.drain(..) {
+                                                if let Err(err) = back_exec.execute_op(
+                                                    op,
+                                                    &mut bus,
+                                                    &mut sink_3d,
+                                                    Some(&mut sink_compute),
+                                                    Some(&mut sink_2d),
+                                                    &mut current_stats,
+                                                ) {
+                                                    current_error =
+                                                        Some((err, back_exec.last_op_tag()));
+                                                    break;
+                                                }
+                                                while let Some(s) =
+                                                    back_exec.take_recycled_draw_state()
+                                                {
+                                                    let _ = ret_tx
+                                                        .try_send(BackReturnItem::DrawState(s));
+                                                }
+                                                while let Some(d) =
+                                                    back_exec.take_recycled_draw_delta()
+                                                {
+                                                    let _ = ret_tx
+                                                        .try_send(BackReturnItem::DrawDelta(d));
+                                                }
+                                                while let Some(c) =
+                                                    back_exec.take_recycled_cbuf_batch()
+                                                {
+                                                    let _ = ret_tx
+                                                        .try_send(BackReturnItem::CbufBatch(c));
+                                                }
+                                            }
+                                            while let Some(s) = back_exec.take_recycled_draw_state()
+                                            {
+                                                let _ =
+                                                    ret_tx.try_send(BackReturnItem::DrawState(s));
+                                            }
+                                            while let Some(d) = back_exec.take_recycled_draw_delta()
+                                            {
+                                                let _ =
+                                                    ret_tx.try_send(BackReturnItem::DrawDelta(d));
+                                            }
+                                            while let Some(c) = back_exec.take_recycled_cbuf_batch()
+                                            {
+                                                let _ =
+                                                    ret_tx.try_send(BackReturnItem::CbufBatch(c));
+                                            }
+                                            (
+                                                sink_3d.sink3d_ns,
+                                                sink_compute.compute_ns,
+                                                sink_2d.blit2d_ns,
+                                            )
+                                        };
+                                        inner.bus_scratch = bus.scratch.into_inner();
+                                        let batch_ns =
+                                            u64::try_from(t_batch.elapsed().as_nanos())
+                                                .unwrap_or(u64::MAX);
+                                        current_back_ns = current_back_ns.saturating_add(batch_ns);
+                                        current_sink3d_ns =
+                                            current_sink3d_ns.saturating_add(sink3d_ns);
+                                        current_compute_ns =
+                                            current_compute_ns.saturating_add(compute_ns);
+                                        current_blit2d_ns =
+                                            current_blit2d_ns.saturating_add(blit2d_ns);
+                                    } else {
+                                        current_error = Some((
+                                            GpuExecError::InvalidSurface(
+                                                "open_back_producer_view_failed",
+                                            ),
+                                            "back_guards",
+                                        ));
+                                    }
+                                } else {
+                                    current_error = Some((
+                                        GpuExecError::InvalidSurface(
+                                            "missing_back_channel_executor",
+                                        ),
+                                        "back_dispatch",
+                                    ));
+                                }
+                            }
+                            ops.clear();
+                            let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
+                            back_progress.advance_to(end_seq);
+                        }
+                        BackStageMsg::GpuVisibleForRange {
+                            phys_ranges,
+                            land_surfaces,
+                            land_ssbos,
+                            reply,
+                        } => {
+                            let res = if let Some(ref handle) = inner.land_handle {
+                                if use_persistent {
+                                    land_phys_ranges_with_guards(
+                                        &persistent_guards,
+                                        handle,
+                                        &phys_ranges,
+                                        land_surfaces,
+                                        land_ssbos,
+                                    )
+                                } else {
+                                    let mut temp_guards = Vec::with_capacity(back_hosts.len());
+                                    for host in &back_hosts {
+                                        if let Ok(g) =
+                                            host.open_producer_view(GPU_PULLER_WRITER_ID)
+                                        {
+                                            temp_guards.push(g);
+                                        }
+                                    }
+                                    if temp_guards.len() == back_hosts.len() {
+                                        land_phys_ranges_with_guards(
+                                            &temp_guards,
+                                            handle,
+                                            &phys_ranges,
+                                            land_surfaces,
+                                            land_ssbos,
+                                        )
+                                    } else {
+                                        Err(GpuExecError::InvalidSurface(
+                                            "open_back_producer_view_failed",
+                                        ))
+                                    }
+                                }
+                            } else {
+                                Ok(())
+                            };
+                            let _ = reply.send(res);
+                        }
+                        BackStageMsg::ReadSyncpointShim { id, reply } => {
+                            let val = current_local.slot(id).map(|slot| {
+                                let global = inner
+                                    .published_syncpoints
+                                    .as_deref()
+                                    .and_then(|published| published.read(id))
+                                    .unwrap_or(0);
+                                global.wrapping_add(slot.min_val)
+                            });
+                            let _ = reply.send(val);
+                        }
+                        BackStageMsg::SubmitEnd(end) => {
+                            let t_af = inner.perf_timing_enabled.then(Instant::now);
+                            let flush_res = inner.sink_3d.flush_pending_async_msgs();
+                            let async_flush_ns = t_af.map_or(0, |t0| {
+                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                            });
+                            let local =
+                                std::mem::replace(&mut current_local, SyncpointTable::new());
+                            let mut stats = end.front_stats;
+                            stats.merge_from(&std::mem::take(&mut current_stats));
+                            let back_err = current_error.take();
+                            let back_ns = std::mem::take(&mut current_back_ns);
+                            let sink3d_ns = std::mem::take(&mut current_sink3d_ns);
+                            let compute_ns = std::mem::take(&mut current_compute_ns);
+                            let blit2d_ns = std::mem::take(&mut current_blit2d_ns);
+
+                            let first_failure: Option<(NvResult, Option<String>)> =
+                                match (end.front_error, back_err, flush_res) {
+                                    (Some(FrontSubmitFailure::Setup(nv_err)), _, _) => {
+                                        Some((nv_err, None))
+                                    }
+                                    (Some(FrontSubmitFailure::Exec(err, site)), _, _)
+                                    | (None, Some((err, site)), _) => {
+                                        let label = format!(
+                                            "{} [site={site}]",
+                                            format_gpu_exec_error_label(
+                                                &err,
+                                                inner.sink_3d.last_vk_error(),
+                                                inner.sink_compute.last_vk_error(),
+                                                inner.sink_2d.last_vk_error(),
+                                            )
+                                        );
+                                        Some((map_gpu_exec_error(err), Some(label)))
+                                    }
+                                    (None, None, Err(err)) => {
+                                        let label = format_gpu_exec_error_label(
+                                            &err,
+                                            inner.sink_3d.last_vk_error(),
+                                            inner.sink_compute.last_vk_error(),
+                                            inner.sink_2d.last_vk_error(),
+                                        );
+                                        Some((map_gpu_exec_error(err), Some(label)))
+                                    }
+                                    (None, None, Ok(())) => None,
+                                };
+
+                            if let Some((nv_err, label_opt)) = first_failure {
+                                if let Ok(mut d) = inner.diag.lock() {
+                                    d.perf_timing.sink3d_ns =
+                                        d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                                    d.perf_timing.compute_ns =
+                                        d.perf_timing.compute_ns.saturating_add(compute_ns);
+                                    d.perf_timing.blit2d_ns =
+                                        d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
+                                    d.perf_timing.async_flush_ns =
+                                        d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
+                                    d.record_front_diag(
+                                        end.front_ns,
+                                        end.front_diag,
+                                        end.front_land_requests,
+                                    );
+                                    if let Some(label) = label_opt {
+                                        d.record_err(label);
+                                    }
+                                    d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
+                                }
+                                if let Some(live) = &inner.live_control {
+                                    live.record_gpu_device_error();
+                                }
+                                if let Ok(mut st) = end.nvdrv_state.lock() {
+                                    st.record_async_submit_failure(end.num_entries, nv_err);
+                                }
+                            } else {
+                                if let Ok(mut d) = inner.diag.lock() {
+                                    d.perf_timing.gpfifo_ns =
+                                        d.perf_timing.gpfifo_ns.saturating_add(back_ns);
+                                    d.perf_timing.gpfifo_calls =
+                                        d.perf_timing.gpfifo_calls.saturating_add(1);
+                                    d.perf_timing.sink3d_ns =
+                                        d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                                    d.perf_timing.compute_ns =
+                                        d.perf_timing.compute_ns.saturating_add(compute_ns);
+                                    d.perf_timing.blit2d_ns =
+                                        d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
+                                    d.perf_timing.async_flush_ns =
+                                        d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
+                                    d.record_ok(stats);
+                                    d.record_front_diag(
+                                        end.front_ns,
+                                        end.front_diag,
+                                        end.front_land_requests,
+                                    );
+                                    d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
+                                }
+                                if let Ok(mut st) = end.nvdrv_state.lock() {
+                                    st.record_async_submit_outcome(
+                                        end.channel_fd,
+                                        end.channel_syncpoint,
+                                        end.fence_delta,
+                                        &local,
+                                        end.parked,
+                                    );
+                                }
+                            }
+                            back_notify.end_in_flight();
+                            back_notify.bump_and_notify();
+                        }
+                        BackStageMsg::ResumeChannelEnd(end) => {
+                            let t_af = inner.perf_timing_enabled.then(Instant::now);
+                            let flush_res = inner.sink_3d.flush_pending_async_msgs();
+                            let async_flush_ns = t_af.map_or(0, |t0| {
+                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                            });
+                            let local =
+                                std::mem::replace(&mut current_local, SyncpointTable::new());
+                            let mut stats = end.front_stats;
+                            stats.merge_from(&std::mem::take(&mut current_stats));
+                            let back_err = current_error.take();
+                            let back_ns = std::mem::take(&mut current_back_ns);
+                            let sink3d_ns = std::mem::take(&mut current_sink3d_ns);
+                            let compute_ns = std::mem::take(&mut current_compute_ns);
+                            let blit2d_ns = std::mem::take(&mut current_blit2d_ns);
+
+                            let outcome = match (end.front_completed, back_err, flush_res) {
+                                (Err((err, site)), _, _) | (Ok(_), Some((err, site)), _) => {
+                                    let label = format!(
+                                        "{} [site={site}]",
+                                        format_gpu_exec_error_label(
+                                            &err,
+                                            inner.sink_3d.last_vk_error(),
+                                            inner.sink_compute.last_vk_error(),
+                                            inner.sink_2d.last_vk_error(),
+                                        )
+                                    );
+                                    if let Ok(mut d) = inner.diag.lock() {
+                                        d.perf_timing.sink3d_ns =
+                                            d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                                        d.perf_timing.compute_ns =
+                                            d.perf_timing.compute_ns.saturating_add(compute_ns);
+                                        d.perf_timing.blit2d_ns =
+                                            d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
+                                        d.perf_timing.async_flush_ns = d
+                                            .perf_timing
+                                            .async_flush_ns
+                                            .saturating_add(async_flush_ns);
+                                        d.record_front_diag(
+                                            end.front_ns,
+                                            end.front_diag,
+                                            end.front_land_requests,
+                                        );
+                                        d.record_err(label);
+                                        d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
+                                    }
+                                    if let Some(live) = &inner.live_control {
+                                        live.record_gpu_device_error();
+                                    }
+                                    Err(map_gpu_exec_error(err))
+                                }
+                                (Ok(_), None, Err(err)) => {
+                                    let label = format_gpu_exec_error_label(
+                                        &err,
+                                        inner.sink_3d.last_vk_error(),
+                                        inner.sink_compute.last_vk_error(),
+                                        inner.sink_2d.last_vk_error(),
+                                    );
+                                    if let Ok(mut d) = inner.diag.lock() {
+                                        d.perf_timing.sink3d_ns =
+                                            d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                                        d.perf_timing.compute_ns =
+                                            d.perf_timing.compute_ns.saturating_add(compute_ns);
+                                        d.perf_timing.blit2d_ns =
+                                            d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
+                                        d.perf_timing.async_flush_ns = d
+                                            .perf_timing
+                                            .async_flush_ns
+                                            .saturating_add(async_flush_ns);
+                                        d.record_front_diag(
+                                            end.front_ns,
+                                            end.front_diag,
+                                            end.front_land_requests,
+                                        );
+                                        d.record_err(label);
+                                        d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
+                                    }
+                                    if let Some(live) = &inner.live_control {
+                                        live.record_gpu_device_error();
+                                    }
+                                    Err(map_gpu_exec_error(err))
+                                }
+                                (Ok(done), None, Ok(())) => {
+                                    if let Ok(mut d) = inner.diag.lock() {
+                                        d.perf_timing.gpfifo_ns =
+                                            d.perf_timing.gpfifo_ns.saturating_add(back_ns);
+                                        d.perf_timing.gpfifo_calls =
+                                            d.perf_timing.gpfifo_calls.saturating_add(1);
+                                        d.perf_timing.sink3d_ns =
+                                            d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                                        d.perf_timing.compute_ns =
+                                            d.perf_timing.compute_ns.saturating_add(compute_ns);
+                                        d.perf_timing.blit2d_ns =
+                                            d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
+                                        d.perf_timing.async_flush_ns = d
+                                            .perf_timing
+                                            .async_flush_ns
+                                            .saturating_add(async_flush_ns);
+                                        d.record_ok(stats);
+                                        d.record_front_diag(
+                                            end.front_ns,
+                                            end.front_diag,
+                                            end.front_land_requests,
+                                        );
+                                        d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
+                                    }
+                                    Ok(done)
+                                }
+                            };
+                            pending_resume_outcomes.push((end.channel_fd, local, outcome));
+                        }
+                        BackStageMsg::ResumeBatchCommit { tokens } => {
+                            if let Some(nv_arc) = inner
+                                .nvdrv_state_weak
+                                .as_ref()
+                                .and_then(std::sync::Weak::upgrade)
+                                && let Ok(mut st) = nv_arc.lock()
+                            {
+                                for (fd, local, outcome) in pending_resume_outcomes.drain(..) {
+                                    st.commit_async_resumed_channel(fd, &local, outcome);
+                                }
+                            } else {
+                                pending_resume_outcomes.clear();
+                            }
+                            for _ in 0..tokens {
+                                back_notify.end_in_flight();
+                            }
+                            back_notify.bump_and_notify();
+                        }
+                        BackStageMsg::CloseChannel { channel_fd, reply } => {
+                            let _ = back_executors.remove(&channel_fd);
+                            let _ = reply.send(());
+                        }
+                        BackStageMsg::Drain { reply } => {
+                            let _ = inner.sink_3d.flush_pending_async_msgs();
+                            let _ = reply.send(());
+                        }
+                        BackStageMsg::Shutdown => {
+                            break;
+                        }
+                    }
+                }
+                drop(persistent_guards);
+                drop(back_executors);
+                drop(inner);
+            })
+            .map_err(|err| format!("failed to spawn viberden-gpu-back thread: {err}"))?;
+
+        let front_thread = std::thread::Builder::new()
+            .name(String::from("viberden-gpu-front"))
+            .spawn(move || {
+                let _gpu_stage_guard = GpuStageThreadGuard::enter();
+                let back_tx_guard = FrontBackTxShutdownGuard { back_tx };
+                let mut persistent_guards = Vec::with_capacity(front_hosts.len());
+                for host in &front_hosts {
+                    if let Ok(guard) = host.open_producer_view(GPU_FRONT_WRITER_ID) {
+                        persistent_guards.push(guard);
+                    }
+                }
+                let use_persistent = persistent_guards.len() == front_hosts.len();
+                if !use_persistent {
+                    persistent_guards.clear();
+                }
+
+                let mut front_executors: BTreeMap<i32, Box<MaxwellFrontExecutor>> = BTreeMap::new();
+                let mut channel_tsgs: BTreeMap<i32, u32> = BTreeMap::new();
+                let mut channel_qmd_sched: BTreeMap<i32, Arc<Mutex<NativeQmdScheduler>>> =
+                    BTreeMap::new();
+                let mut tsg_shared: BTreeMap<u32, SharedTsgContexts> = BTreeMap::new();
+                let mut pools = FrontRecyclePools::new();
+                let mut seq = 0_u64;
+                let mut next_work_seq = 0_u64;
+                let mut bus_scratch = CliBusScratch::default();
+
+                let run_resume_batch = |front_executors: &mut BTreeMap<i32, Box<MaxwellFrontExecutor>>,
+                                        persistent_guards: &mut [HostMemoryAccessGuard<
+                    '_,
+                    PublishedTranslator,
+                    DynamicGpuProducerLander,
+                >],
+                                        pools: &mut FrontRecyclePools,
+                                        seq: &mut u64,
+                                        bus_scratch: &mut CliBusScratch,
+                                        channels: &[(i32, OwnedNvGpuAsView, u64)],
+                                        tokens: usize| {
+                    for (fd, view, time) in channels {
+                        let Some(front_exec) = front_executors.get_mut(fd) else {
+                            continue;
+                        };
+                        if !front_exec.is_parked() {
+                            continue;
+                        }
+                        let view_arc = Arc::new(view.clone());
+                        let mut run_with_guards =
+                            |active_guards: &mut [HostMemoryAccessGuard<
+                                '_,
+                                PublishedTranslator,
+                                DynamicGpuProducerLander,
+                            >]| {
+                                let t_front = Instant::now();
+                                let mut bridge = CliFrontReadBridge {
+                                    channel_fd: *fd,
+                                    as_view: &view_arc,
+                                    gpu_time_ns: *time,
+                                    guards: active_guards,
+                                    land_handle: front_land_handle.as_ref(),
+                                    scratch: bus_scratch,
+                                    back_tx: &back_tx_guard.back_tx,
+                                    ret_rx: &ret_rx,
+                                    progress: &front_progress,
+                                    front_land_requests: 0,
+                                };
+                                let (front_completed, front_stats, front_diag) = {
+                                    let mut sink = QueuedBackOpSink::new(
+                                        &mut bridge,
+                                        pools,
+                                        seq,
+                                        batch_limit,
+                                        perf_timing_enabled,
+                                    );
+                                    let res = front_exec.resume(&mut sink);
+                                    let fin = sink.finish();
+                                    match (res, fin) {
+                                        (Ok((stats, done)), Ok(diag)) => (Ok(done), stats, diag),
+                                        (Err(err), Ok(diag)) => (
+                                            Err((err, front_exec.last_op_tag())),
+                                            SubmitStats::default(),
+                                            diag,
+                                        ),
+                                        (Ok((stats, _)), Err(err)) => (
+                                            Err((err, "front_flush")),
+                                            stats,
+                                            QueuedFrontDiag::default(),
+                                        ),
+                                        (Err(err), Err(_)) => (
+                                            Err((err, front_exec.last_op_tag())),
+                                            SubmitStats::default(),
+                                            QueuedFrontDiag::default(),
+                                        ),
+                                    }
+                                };
+                                let front_ns = u64::try_from(t_front.elapsed().as_nanos())
+                                    .unwrap_or(u64::MAX);
+                                let _ = back_tx_guard.back_tx.send(BackStageMsg::ResumeChannelEnd(
+                                    Box::new(BackResumeChannelEnd {
+                                        channel_fd: *fd,
+                                        front_completed,
+                                        front_stats,
+                                        front_diag,
+                                        front_land_requests: bridge.front_land_requests,
+                                        front_ns,
+                                    }),
+                                ));
+                            };
+                        if use_persistent {
+                            run_with_guards(&mut *persistent_guards);
+                        } else {
+                            let mut temp_guards = Vec::with_capacity(front_hosts.len());
+                            for host in &front_hosts {
+                                if let Ok(g) = host.open_producer_view(GPU_FRONT_WRITER_ID) {
+                                    temp_guards.push(g);
+                                }
+                            }
+                            if temp_guards.len() == front_hosts.len() {
+                                run_with_guards(&mut temp_guards);
+                            } else {
+                                let _ =
+                                    back_tx_guard.back_tx.send(BackStageMsg::ResumeChannelEnd(
+                                        Box::new(BackResumeChannelEnd {
+                                            channel_fd: *fd,
+                                            front_completed: Err((
+                                                GpuExecError::InvalidSurface(
+                                                    "open_front_producer_view_failed",
+                                                ),
+                                                "front_guards",
+                                            )),
+                                            front_stats: SubmitStats::default(),
+                                            front_diag: QueuedFrontDiag::default(),
+                                            front_land_requests: 0,
+                                            front_ns: 0,
+                                        }),
+                                    ));
+                            }
+                        }
+                    }
+                    if back_tx_guard
+                        .back_tx
+                        .send(BackStageMsg::ResumeBatchCommit { tokens })
+                        .is_err()
+                    {
+                        for _ in 0..tokens {
+                            front_notify.end_in_flight();
+                        }
+                        front_notify.bump_and_notify();
+                    }
+                };
+
+                let drain_pending_resumes =
+                    |front_executors: &mut BTreeMap<i32, Box<MaxwellFrontExecutor>>,
+                     persistent_guards: &mut [HostMemoryAccessGuard<
+                        '_,
+                        PublishedTranslator,
+                        DynamicGpuProducerLander,
+                    >],
+                     pools: &mut FrontRecyclePools,
+                     seq: &mut u64,
+                     bus_scratch: &mut CliBusScratch| {
+                        loop {
+                            let (channels, tokens) = {
+                                let mut pending = pending_resume_front
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if pending.in_flight_tokens == 0 {
+                                    break;
+                                }
+                                let tokens = pending.in_flight_tokens;
+                                pending.in_flight_tokens = 0;
+                                let channels: Vec<(i32, OwnedNvGpuAsView, u64)> =
+                                    std::mem::take(&mut pending.channels)
+                                        .into_iter()
+                                        .map(|(fd, (view, time))| (fd, view, time))
+                                        .collect();
+                                (channels, tokens)
+                            };
+                            run_resume_batch(
+                                front_executors,
+                                persistent_guards,
+                                pools,
+                                seq,
+                                bus_scratch,
+                                &channels,
+                                tokens,
+                            );
+                        }
+                    };
+
+                while let Ok(msg) = front_rx.recv() {
+                    match msg {
+                        PullerMsg::Submit(job) => {
+                            let setup_res: Result<(), NvResult> = if front_executors
+                                .contains_key(&job.channel_fd)
+                            {
+                                Ok(())
+                            } else if front_executors.len() >= MAX_GPU_CHANNELS {
+                                Err(NvResult::InsufficientMemory)
+                            } else if let Ok(channel_index) = u32::try_from(job.channel_fd)
+                                && let Some(channel_handle) =
+                                    ChannelHandle::from_raw_parts(channel_index, 1)
+                            {
+                                let (turing_ctx, qmd_sched) = if let Some(&tsg_id) =
+                                    channel_tsgs.get(&job.channel_fd)
+                                {
+                                    let (ctx, sched) =
+                                        tsg_shared.entry(tsg_id).or_insert_with(|| {
+                                            (
+                                                TuringMmeSharedContext::new_shared(),
+                                                Arc::new(Mutex::new(NativeQmdScheduler::default())),
+                                            )
+                                        });
+                                    (Arc::clone(ctx), Arc::clone(sched))
+                                } else {
+                                    (
+                                        TuringMmeSharedContext::new_shared(),
+                                        Arc::new(Mutex::new(NativeQmdScheduler::default())),
+                                    )
+                                };
+                                match MaxwellFrontExecutor::with_shared_turing_context(
+                                    channel_handle,
+                                    GpuExecLimits::default(),
+                                    Arc::clone(&turing_ctx),
+                                ) {
+                                    Ok(mut exec) => {
+                                        exec.set_timing_enabled(perf_timing_enabled);
+                                        if back_tx_guard
+                                            .back_tx
+                                            .send(BackStageMsg::EnsureChannel {
+                                                channel_fd: job.channel_fd,
+                                                turing_ctx,
+                                                qmd_sched: Arc::clone(&qmd_sched),
+                                            })
+                                            .is_ok()
+                                        {
+                                            let _ = front_executors
+                                                .insert(job.channel_fd, Box::new(exec));
+                                            let _ = channel_qmd_sched
+                                                .insert(job.channel_fd, qmd_sched);
+                                            Ok(())
+                                        } else {
+                                            Err(NvResult::InvalidState)
+                                        }
+                                    }
+                                    Err(_) => Err(NvResult::InvalidState),
+                                }
+                            } else {
+                                Err(NvResult::BadValue)
+                            };
+
+                            let submit_end = if let Err(nv_err) = setup_res {
+                                BackSubmitEnd {
+                                    channel_fd: job.channel_fd,
+                                    channel_syncpoint: job.channel_syncpoint,
+                                    num_entries: job.num_entries,
+                                    fence_delta: job.fence_delta,
+                                    parked: false,
+                                    front_error: Some(FrontSubmitFailure::Setup(nv_err)),
+                                    front_stats: SubmitStats::default(),
+                                    front_diag: QueuedFrontDiag::default(),
+                                    front_land_requests: 0,
+                                    front_ns: 0,
+                                    nvdrv_state: job.nvdrv_state,
+                                }
+                            } else {
+                                let work_seq = WorkSeq::new(next_work_seq);
+                                next_work_seq = next_work_seq.saturating_add(1);
+                                let view_arc = Arc::new(job.as_view);
+                                let mut temp_guards = Vec::new();
+                                let guards_ok = if use_persistent {
+                                    true
+                                } else {
+                                    for host in &front_hosts {
+                                        if let Ok(g) =
+                                            host.open_producer_view(GPU_FRONT_WRITER_ID)
+                                        {
+                                            temp_guards.push(g);
+                                        }
+                                    }
+                                    temp_guards.len() == front_hosts.len()
+                                };
+                                if !guards_ok {
+                                    BackSubmitEnd {
+                                        channel_fd: job.channel_fd,
+                                        channel_syncpoint: job.channel_syncpoint,
+                                        num_entries: job.num_entries,
+                                        fence_delta: job.fence_delta,
+                                        parked: false,
+                                        front_error: Some(FrontSubmitFailure::Setup(
+                                            NvResult::InvalidState,
+                                        )),
+                                        front_stats: SubmitStats::default(),
+                                        front_diag: QueuedFrontDiag::default(),
+                                        front_land_requests: 0,
+                                        front_ns: 0,
+                                        nvdrv_state: job.nvdrv_state,
+                                    }
+                                } else if let Some(front_exec) =
+                                    front_executors.get_mut(&job.channel_fd)
+                                {
+                                    let active_guards = if use_persistent {
+                                        persistent_guards.as_mut_slice()
+                                    } else {
+                                        temp_guards.as_mut_slice()
+                                    };
+                                    let t_front = Instant::now();
+                                    let mut bridge = CliFrontReadBridge {
+                                        channel_fd: job.channel_fd,
+                                        as_view: &view_arc,
+                                        gpu_time_ns: job.gpu_time_ns,
+                                        guards: active_guards,
+                                        land_handle: front_land_handle.as_ref(),
+                                        scratch: &mut bus_scratch,
+                                        back_tx: &back_tx_guard.back_tx,
+                                        ret_rx: &ret_rx,
+                                        progress: &front_progress,
+                                        front_land_requests: 0,
+                                    };
+                                    let (front_error, front_stats, front_diag) = {
+                                        let mut sink = QueuedBackOpSink::new(
+                                            &mut bridge,
+                                            &mut pools,
+                                            &mut seq,
+                                            batch_limit,
+                                            perf_timing_enabled,
+                                        );
+                                        let res = front_exec.submit_gpfifo(
+                                            work_seq,
+                                            &job.entries,
+                                            &mut sink,
+                                        );
+                                        let fin = sink.finish();
+                                        match (res, fin) {
+                                            (Ok(stats), Ok(diag)) => (None, stats, diag),
+                                            (Err(err), Ok(diag)) => (
+                                                Some(FrontSubmitFailure::Exec(
+                                                    err,
+                                                    front_exec.last_op_tag(),
+                                                )),
+                                                SubmitStats::default(),
+                                                diag,
+                                            ),
+                                            (Ok(stats), Err(err)) => (
+                                                Some(FrontSubmitFailure::Exec(
+                                                    err,
+                                                    "front_flush",
+                                                )),
+                                                stats,
+                                                QueuedFrontDiag::default(),
+                                            ),
+                                            (Err(err), Err(_)) => (
+                                                Some(FrontSubmitFailure::Exec(
+                                                    err,
+                                                    front_exec.last_op_tag(),
+                                                )),
+                                                SubmitStats::default(),
+                                                QueuedFrontDiag::default(),
+                                            ),
+                                        }
+                                    };
+                                    let parked =
+                                        front_error.is_none() && front_exec.is_parked();
+                                    let front_ns =
+                                        u64::try_from(t_front.elapsed().as_nanos())
+                                            .unwrap_or(u64::MAX);
+                                    BackSubmitEnd {
+                                        channel_fd: job.channel_fd,
+                                        channel_syncpoint: job.channel_syncpoint,
+                                        num_entries: job.num_entries,
+                                        fence_delta: job.fence_delta,
+                                        parked,
+                                        front_error,
+                                        front_stats,
+                                        front_diag,
+                                        front_land_requests: bridge.front_land_requests,
+                                        front_ns,
+                                        nvdrv_state: job.nvdrv_state,
+                                    }
+                                } else {
+                                    BackSubmitEnd {
+                                        channel_fd: job.channel_fd,
+                                        channel_syncpoint: job.channel_syncpoint,
+                                        num_entries: job.num_entries,
+                                        fence_delta: job.fence_delta,
+                                        parked: false,
+                                        front_error: Some(FrontSubmitFailure::Setup(
+                                            NvResult::InvalidState,
+                                        )),
+                                        front_stats: SubmitStats::default(),
+                                        front_diag: QueuedFrontDiag::default(),
+                                        front_land_requests: 0,
+                                        front_ns: 0,
+                                        nvdrv_state: job.nvdrv_state,
+                                    }
+                                }
+                            };
+                            if back_tx_guard
+                                .back_tx
+                                .send(BackStageMsg::SubmitEnd(Box::new(submit_end)))
+                                .is_err()
+                            {
+                                front_notify.end_in_flight();
+                                front_notify.bump_and_notify();
+                            }
+                            drain_pending_resumes(
+                                &mut front_executors,
+                                &mut persistent_guards,
+                                &mut pools,
+                                &mut seq,
+                                &mut bus_scratch,
+                            );
+                        }
+                        PullerMsg::ResumeParked(channels) => {
+                            run_resume_batch(
+                                &mut front_executors,
+                                &mut persistent_guards,
+                                &mut pools,
+                                &mut seq,
+                                &mut bus_scratch,
+                                &channels,
+                                1,
+                            );
+                            drain_pending_resumes(
+                                &mut front_executors,
+                                &mut persistent_guards,
+                                &mut pools,
+                                &mut seq,
+                                &mut bus_scratch,
+                            );
+                        }
+                        PullerMsg::KickPendingResume => {
+                            drain_pending_resumes(
+                                &mut front_executors,
+                                &mut persistent_guards,
+                                &mut pools,
+                                &mut seq,
+                                &mut bus_scratch,
+                            );
+                        }
+                        PullerMsg::BindTsg {
+                            channel_fd,
+                            tsg_id,
+                            ..
+                        } => match tsg_id {
+                            Some(id) => {
+                                let _ = channel_tsgs.insert(channel_fd, id);
+                                if let Some(existing_front) = front_executors.get(&channel_fd) {
+                                    let sched = channel_qmd_sched
+                                        .get(&channel_fd)
+                                        .map_or_else(
+                                            || Arc::new(Mutex::new(NativeQmdScheduler::default())),
+                                            Arc::clone,
+                                        );
+                                    let _ = tsg_shared.entry(id).or_insert_with(|| {
+                                        (existing_front.shared_turing_context(), sched)
+                                    });
+                                } else {
+                                    let _ = tsg_shared.entry(id).or_insert_with(|| {
+                                        (
+                                            TuringMmeSharedContext::new_shared(),
+                                            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+                                        )
+                                    });
+                                }
+                            }
+                            None => {
+                                let _ = channel_tsgs.remove(&channel_fd);
+                            }
+                        },
+                        PullerMsg::CloseChannel { channel_fd, reply } => {
+                            drain_pending_resumes(
+                                &mut front_executors,
+                                &mut persistent_guards,
+                                &mut pools,
+                                &mut seq,
+                                &mut bus_scratch,
+                            );
+                            let _ = front_executors.remove(&channel_fd);
+                            let _ = channel_tsgs.remove(&channel_fd);
+                            let _ = channel_qmd_sched.remove(&channel_fd);
+                            if let Err(std::sync::mpsc::SendError(BackStageMsg::CloseChannel {
+                                reply,
+                                ..
+                            })) = back_tx_guard
+                                .back_tx
+                                .send(BackStageMsg::CloseChannel { channel_fd, reply })
+                            {
+                                let _ = reply.send(());
+                            }
+                        }
+                        PullerMsg::Drain { reply } => {
+                            drain_pending_resumes(
+                                &mut front_executors,
+                                &mut persistent_guards,
+                                &mut pools,
+                                &mut seq,
+                                &mut bus_scratch,
+                            );
+                            if let Err(std::sync::mpsc::SendError(BackStageMsg::Drain { reply })) =
+                                back_tx_guard.back_tx.send(BackStageMsg::Drain { reply })
+                            {
+                                let _ = reply.send(());
+                            }
+                        }
+                        PullerMsg::Shutdown => {
+                            drain_pending_resumes(
+                                &mut front_executors,
+                                &mut persistent_guards,
+                                &mut pools,
+                                &mut seq,
+                                &mut bus_scratch,
+                            );
+                            break;
+                        }
+                    }
+                }
+                drain_pending_resumes(
+                    &mut front_executors,
+                    &mut persistent_guards,
+                    &mut pools,
+                    &mut seq,
+                    &mut bus_scratch,
+                );
+                drop(persistent_guards);
+                drop(front_executors);
+                drop(back_tx_guard);
+            })
+            .map_err(|err| format!("failed to spawn viberden-gpu-front thread: {err}"))?;
+
+        Ok(Self {
+            hosts,
+            front_tx: Some(front_tx),
+            front_thread: Some(front_thread),
+            back_thread: Some(back_thread),
+            pending_resume,
+            resume_queue_full_retries,
+        })
+    }
+}
+
+impl Drop for AsyncGpuPipelineBackend {
+    fn drop(&mut self) {
+        // Strict LIFO teardown: Front -> Back -> VulkanWorker (joined inside Back's Drop).
+        if let Some(tx) = self.front_tx.take() {
+            let _ = tx.send(PullerMsg::Shutdown);
+        }
+        if let Some(thread) = self.front_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.back_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl NvGpuChannelBackend for AsyncGpuPipelineBackend {
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn enqueue_async_submit(
+        &mut self,
+        job: viberden_hos::services::nvdrv::AsyncGpuSubmitJob,
+    ) -> NvResult {
+        let Some(ref tx) = self.front_tx else {
+            return NvResult::InvalidState;
+        };
+        if tx.send(PullerMsg::Submit(Box::new(job))).is_ok() {
+            NvResult::Success
+        } else {
+            NvResult::InvalidState
+        }
+    }
+
+    fn drain_pending(&mut self) {
+        let Some(ref tx) = self.front_tx else {
+            return;
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if tx.send(PullerMsg::Drain { reply: reply_tx }).is_ok() {
+            let _ = reply_rx.recv();
+        }
+    }
+
+    fn kick_resume_parked(&mut self, channels: Vec<(i32, OwnedNvGpuAsView, u64)>) -> bool {
+        let Some(ref tx) = self.front_tx else {
+            return false;
+        };
+        match tx.try_send(PullerMsg::ResumeParked(channels)) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(PullerMsg::ResumeParked(channels))) => {
+                self.resume_queue_full_retries
+                    .fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut pending = self
+                        .pending_resume
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (fd, view, time) in channels {
+                        let _ = pending.channels.insert(fd, (view, time));
+                    }
+                    pending.in_flight_tokens = pending.in_flight_tokens.saturating_add(1);
+                }
+                match tx.try_send(PullerMsg::KickPendingResume) {
+                    Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        let mut pending = self
+                            .pending_resume
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if pending.in_flight_tokens > 0 {
+                            pending.in_flight_tokens = pending.in_flight_tokens.saturating_sub(1);
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                }
+            }
+            Err(
+                std::sync::mpsc::TrySendError::Full(_)
+                | std::sync::mpsc::TrySendError::Disconnected(_),
+            ) => false,
+        }
+    }
+
+    fn submit_gpfifo(
+        &mut self,
+        _channel_fd: i32,
+        _entries: &[u64],
+        _as_space: &OwnedNvGpuAsView,
+        _syncpoints: &mut SyncpointTable,
+        _gpu_time_ns: u64,
+    ) -> NvResult {
+        NvResult::InvalidState
+    }
+
+    fn read_guest_bytes(&mut self, va: GuestVAddr, dst: &mut [u8]) -> Result<(), NvResult> {
+        let primary = self.hosts.first().ok_or(NvResult::InvalidState)?;
+        let mut guard = primary
+            .open_producer_view(GPU_WRITER_ID)
+            .map_err(|_| NvResult::InvalidState)?;
+        guard
+            .read_bytes(va, dst)
+            .map_err(|_| NvResult::InvalidAddress)
+    }
+
+    fn on_channel_close(&mut self, channel_fd: i32) {
+        let Some(ref tx) = self.front_tx else {
+            return;
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if tx
+            .send(PullerMsg::CloseChannel {
+                channel_fd,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            let _ = reply_rx.recv();
+        }
+    }
+
+    fn on_channel_tsg_bound(&mut self, channel_fd: i32, tsg_id: Option<u32>, subcontext_id: u32) {
+        if let Some(ref tx) = self.front_tx {
+            let _ = tx.send(PullerMsg::BindTsg {
+                channel_fd,
+                tsg_id,
+                subcontext_id,
+            });
+        }
+    }
+}
+
 /// Attaches a [`CliMaxwellGpuBackend`] to `nvdrv_state` for synchronous Maxwell I2M, DMA,
 /// Fermi 2D, and lazy Vulkan 1.3 Maxwell 3D execution, returning its shared execution diagnostics.
 #[expect(
@@ -5567,7 +7223,17 @@ fn attach_maxwell_gpu_backend_with_options(
     };
     backend.published_syncpoints = Some(published_syncpoints);
     let split_puller = policies.mode_name(viberden_policy::PolicyId::GpuThreading) == "split";
-    let boxed: Box<dyn NvGpuChannelBackend> = if split_puller {
+    let front_back_split =
+        split_puller && policies.experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK);
+    let boxed: Box<dyn NvGpuChannelBackend> = if front_back_split {
+        backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
+        let async_backend = AsyncGpuPipelineBackend::spawn(backend, syncpoint_notify)?;
+        let drain_cb = build_gpu_stage_drain_callback(nvdrv_state);
+        for host in &hosts_for_drain {
+            host.lander().attach_puller_drain(Arc::clone(&drain_cb));
+        }
+        Box::new(async_backend)
+    } else if split_puller {
         backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
         let async_backend = AsyncGpuPullerBackend::spawn(backend, syncpoint_notify)?;
         let drain_cb = build_gpu_stage_drain_callback(nvdrv_state);
@@ -33719,5 +35385,784 @@ mod tests {
             log.contains("record_trace requires synchronous exact GPU execution"),
             "log={log}"
         );
+    }
+
+    /// P16 Contract Test #6: Parked acquire on channel 1 + semaphore release on channel 2 resumes
+    /// channel 1 without duplicate fence completion or `in_flight` leak under `AsyncGpuPipelineBackend`.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end two-channel nvdrv IPC acquire/release/resume contract test"
+    )]
+    fn p16_contract_06_parked_acquire_ch1_release_ch2_resumes_without_dup_or_leak() {
+        use std::sync::Arc;
+        use viberden_hos::ipc::IpcBridge;
+        use viberden_hos::services::nvdrv::NvResult;
+        use viberden_hw_spec::maxwell::puller_method;
+
+        let nro_bytes = build_full_exercise_nro();
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let policies =
+            PolicySet::resolve(&[], Some("gpu_threading=split,gpu_front_back=on")).effective;
+
+        {
+            let mut publisher = super::HostMappingPublisher::new(host.as_ref());
+            let mut booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )
+            .unwrap();
+            let diag = super::attach_maxwell_gpu_backend(
+                &booted.nvdrv_state,
+                vec![Arc::clone(&host)],
+                &policies,
+            )
+            .unwrap();
+            let notify = booted.nvdrv_state.lock().unwrap().syncpoint_notify();
+
+            let base_va =
+                booted.plan.stack_base_va.get() + booted.plan.stack_size.get() + 0x10_0000;
+            super::map_fresh_region(
+                &mut booted.kernel,
+                &mut publisher,
+                GuestVAddr::new(base_va),
+                ByteLen::new(0x4000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                None,
+            )
+            .unwrap();
+            let gpu_mem_va = base_va + 0x1000;
+            let (pb1_va, pb2_va, sem_va) = (gpu_mem_va, gpu_mem_va + 0x1000, gpu_mem_va + 0x2000);
+
+            let nv_obj = booted.kernel.create_ipc_session("nvdrv").unwrap();
+            let nv_gh = booted.kernel.insert_ipc_handle(nv_obj).unwrap().raw();
+            booted.ipc.attach_port_session(nv_obj, "nvdrv").unwrap();
+            let tmem_obj = booted.kernel.create_event_object(false).unwrap();
+            let tmem_gh = booted.kernel.insert_ipc_handle(tmem_obj).unwrap().raw();
+
+            let tls_va = booted.plan.tls_va;
+            let mut client = NvDrvTestClient {
+                booted: &mut booted,
+                hle: host.open_producer_view(WriterId::HleService(0)).unwrap(),
+                host_ops: SingleHostOps {
+                    publisher: &mut publisher,
+                },
+                tls_alloc: viberden_hos::svc_abi::TlsSlotAllocator::with_initial_page(tls_va, 1),
+                nv_gh,
+                a_addr: base_va,
+                inline_addr: base_va + 0x400,
+                b_addr: base_va + 0x800,
+            };
+            let (as_fd, ch1_fd, _nvmap_h, gpu_base) =
+                client.setup_gpu_channel_and_map_ext(tmem_gh, gpu_mem_va, 0x3000);
+            // Open second channel bound to the same GPU address space.
+            let ch2_fd = client.open_dev("/dev/nvhost-gpu");
+            assert_eq!(
+                client
+                    .ioctl1(
+                        as_fd,
+                        make_nv_ioctl(b'A', 0x01, 4, true, false),
+                        &ch2_fd.to_le_bytes(),
+                        0,
+                    )
+                    .0,
+                NvResult::Success.as_u32()
+            );
+
+            let gpu_pb1 = gpu_base;
+            let gpu_pb2 = gpu_base + 0x1000;
+            let gpu_sem = gpu_base + 0x2000;
+            let post_sp = client
+                .booted
+                .nvdrv_state
+                .lock()
+                .unwrap()
+                .syncpoints_mut()
+                .allocate_syncpoint()
+                .unwrap();
+
+            client
+                .hle
+                .write_bytes(
+                    GuestVAddr::new(sem_va),
+                    WriterId::HleService(0),
+                    &0_u32.to_le_bytes(),
+                )
+                .unwrap();
+
+            // Channel 1: acquire `gpu_sem == 1`, then increment `post_sp`.
+            let mut pb1 = Vec::new();
+            push_maxwell_one(
+                &mut pb1,
+                0,
+                puller_method::SEMAPHORE_ADDRESS_HIGH,
+                u32::try_from(gpu_sem >> 32).unwrap(),
+            );
+            push_maxwell_one(
+                &mut pb1,
+                0,
+                puller_method::SEMAPHORE_ADDRESS_LOW,
+                u32::try_from(gpu_sem & 0xFFFF_FFFF).unwrap(),
+            );
+            push_maxwell_one(&mut pb1, 0, puller_method::SEMAPHORE_SEQUENCE, 1);
+            push_maxwell_one(&mut pb1, 0, puller_method::SEMAPHORE_TRIGGER, 1); // AcquireEqual
+            push_maxwell_one(
+                &mut pb1,
+                0,
+                puller_method::SYNCPOINT_ACTION,
+                1 | (post_sp << 8),
+            );
+            assert_eq!(
+                client.submit_words(ch1_fd, pb1_va, gpu_pb1, &pb1),
+                NvResult::Success.as_u32()
+            );
+            viberden_hos::services::nvdrv::drain_gpu_backend(&client.booted.nvdrv_state);
+            assert!(!notify.has_in_flight());
+            assert_eq!(
+                client
+                    .booted
+                    .nvdrv_state
+                    .lock()
+                    .unwrap()
+                    .syncpoints()
+                    .slot(post_sp)
+                    .unwrap()
+                    .min_val,
+                0,
+                "channel 1 must remain parked before channel 2 releases the semaphore"
+            );
+
+            // Channel 2: 4-byte semaphore release `gpu_sem = 1`.
+            let mut pb2 = Vec::new();
+            push_maxwell_one(
+                &mut pb2,
+                0,
+                puller_method::SEMAPHORE_ADDRESS_HIGH,
+                u32::try_from(gpu_sem >> 32).unwrap(),
+            );
+            push_maxwell_one(
+                &mut pb2,
+                0,
+                puller_method::SEMAPHORE_ADDRESS_LOW,
+                u32::try_from(gpu_sem & 0xFFFF_FFFF).unwrap(),
+            );
+            push_maxwell_one(&mut pb2, 0, puller_method::SEMAPHORE_SEQUENCE, 1);
+            push_maxwell_one(
+                &mut pb2,
+                0,
+                puller_method::SEMAPHORE_TRIGGER,
+                (1_u32 << 24) | 2, // WriteLong 4-byte release
+            );
+            assert_eq!(
+                client.submit_words(ch2_fd, pb2_va, gpu_pb2, &pb2),
+                NvResult::Success.as_u32()
+            );
+            viberden_hos::services::nvdrv::drain_gpu_backend(&client.booted.nvdrv_state);
+
+            // Kick resume twice; second resume must be a no-op (zero duplicate fence completion).
+            viberden_hos::services::nvdrv::resume_parked_gpu_channels(&client.booted.nvdrv_state)
+                .unwrap();
+            viberden_hos::services::nvdrv::drain_gpu_backend(&client.booted.nvdrv_state);
+            let after_first = client
+                .booted
+                .nvdrv_state
+                .lock()
+                .unwrap()
+                .syncpoints()
+                .slot(post_sp)
+                .unwrap()
+                .min_val;
+            assert_eq!(after_first, 1);
+            assert!(!notify.has_in_flight());
+
+            viberden_hos::services::nvdrv::resume_parked_gpu_channels(&client.booted.nvdrv_state)
+                .unwrap();
+            viberden_hos::services::nvdrv::drain_gpu_backend(&client.booted.nvdrv_state);
+            let after_second = client
+                .booted
+                .nvdrv_state
+                .lock()
+                .unwrap()
+                .syncpoints()
+                .slot(post_sp)
+                .unwrap()
+                .min_val;
+            assert_eq!(after_second, 1);
+            assert!(!notify.has_in_flight());
+
+            let d = diag.lock().unwrap();
+            assert!(d.exec_errors.is_empty(), "{:?}", d.exec_errors);
+            assert!(d.perf_timing.front_batches > 0);
+            drop(d);
+            drop(client);
+            super::detach_gpu_backend_from_nvdrv(&booted.nvdrv_state);
+        }
+        teardown_host_memory(&host).unwrap();
+    }
+
+    /// P16 Contract Test #8: `CloseChannel`, `Drain`, and `Shutdown` with an artificially delayed
+    /// `GPUBack` thread complete cleanly in strict LIFO order without hang or lost work.
+    #[test]
+    fn p16_contract_08_close_drain_shutdown_with_delayed_back_lifo_teardown() {
+        use std::sync::{Arc, Mutex};
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{
+            AsyncGpuSubmitJob, NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView,
+        };
+        use viberden_hw_spec::maxwell::puller_method;
+        use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, WriterId};
+
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let guest_va = GuestVAddr::new(0x0040_0000);
+        let gpu_va = 0x0010_0000_u64;
+        let mut pub_host = super::HostMappingPublisher::new(host.as_ref());
+        pub_host
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: guest_va,
+                    len: ByteLen::new(0x2000),
+                    paddr: GuestPAddr::new(0x0010_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+        let as_view = OwnedNvGpuAsView::from_mappings(vec![(gpu_va, guest_va.get(), 0x2000)], None);
+
+        let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
+        let (sp1, sp2, notify, published) = {
+            let mut st = nvdrv.lock().unwrap();
+            let sp1 = st.syncpoints_mut().allocate_syncpoint().unwrap();
+            let sp2 = st.syncpoints_mut().allocate_syncpoint().unwrap();
+            (sp1, sp2, st.syncpoint_notify(), st.published_syncpoints())
+        };
+
+        let mut words = Vec::new();
+        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp1 << 8));
+        let mut pb_bytes = Vec::new();
+        for &w in &words {
+            pb_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        pub_host
+            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .unwrap();
+        let entry1 = make_gpfifo_word(gpu_va, words.len());
+
+        let mut words2 = Vec::new();
+        push_maxwell_one(&mut words2, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp2 << 8));
+        let mut second_pb_bytes = Vec::new();
+        for &w in &words2 {
+            second_pb_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        pub_host
+            .write_physical(
+                GuestPAddr::new(0x0010_1000),
+                &second_pb_bytes,
+                WriterId::CpuCore(0),
+            )
+            .unwrap();
+        let entry2 = make_gpfifo_word(gpu_va + 0x1000, words2.len());
+
+        let mut inner =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], PolicySet::default())
+                .unwrap();
+        let diag = inner.diagnostics();
+        inner.nvdrv_state_weak = Some(Arc::downgrade(&nvdrv));
+        inner.published_syncpoints = Some(published);
+
+        {
+            let mut pipeline = super::AsyncGpuPipelineBackend::spawn_with_config(
+                inner,
+                Arc::clone(&notify),
+                4,
+                4,
+                4,
+                std::time::Duration::from_millis(15),
+            )
+            .unwrap();
+
+            for (ch, sp, entry) in [(1, sp1, entry1), (2, sp2, entry2)] {
+                notify.begin_in_flight();
+                assert_eq!(
+                    pipeline.enqueue_async_submit(AsyncGpuSubmitJob {
+                        channel_fd: ch,
+                        channel_syncpoint: sp,
+                        num_entries: 1,
+                        fence_delta: 0,
+                        gpu_time_ns: 0,
+                        as_view: as_view.clone(),
+                        entries: vec![entry],
+                        nvdrv_state: Arc::clone(&nvdrv),
+                    }),
+                    NvResult::Success
+                );
+            }
+            // Close channel 1 while Back is sleeping on its batch; must wait cleanly.
+            pipeline.on_channel_close(1);
+
+            // Submit another job on channel 2, drain, then drop pipeline (LIFO teardown).
+            notify.begin_in_flight();
+            assert_eq!(
+                pipeline.enqueue_async_submit(AsyncGpuSubmitJob {
+                    channel_fd: 2,
+                    channel_syncpoint: sp2,
+                    num_entries: 1,
+                    fence_delta: 0,
+                    gpu_time_ns: 0,
+                    as_view,
+                    entries: vec![entry2],
+                    nvdrv_state: Arc::clone(&nvdrv),
+                }),
+                NvResult::Success
+            );
+            pipeline.drain_pending();
+            assert!(!notify.has_in_flight());
+        }
+        // Pipeline dropped cleanly (Front joined -> Back joined -> VulkanWorker joined).
+        assert!(!notify.has_in_flight());
+        let st = nvdrv.lock().unwrap();
+        assert_eq!(st.syncpoints().slot(sp1).unwrap().min_val, 1);
+        assert_eq!(st.syncpoints().slot(sp2).unwrap().min_val, 2);
+        let d = diag.lock().unwrap();
+        assert_eq!(d.submits_ok, 3);
+        assert!(d.exec_errors.is_empty(), "{:?}", d.exec_errors);
+        drop(d);
+        drop(st);
+        teardown_host_memory(&host).unwrap();
+    }
+
+    /// P16 Contract Test #12: `drain_gpu_backend` (called by guest `Unmap`) during an in-flight
+    /// `ResumeParked` with delayed Back waits until the resumed channel finishes and commits.
+    #[test]
+    fn p16_contract_12_unmap_drain_waits_for_in_flight_resume() {
+        use std::sync::{Arc, Mutex};
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{
+            AsyncGpuSubmitJob, NvDrvState, NvResult, OwnedNvGpuAsView,
+        };
+        use viberden_hw_spec::maxwell::puller_method;
+        use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, WriterId};
+
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let guest_va = GuestVAddr::new(0x0040_0000);
+        let gpu_pb_va = 0x0010_0000_u64;
+        let gpu_sem_va = 0x0010_1000_u64;
+        let mut pub_host = super::HostMappingPublisher::new(host.as_ref());
+        pub_host
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: guest_va,
+                    len: ByteLen::new(0x2000),
+                    paddr: GuestPAddr::new(0x0010_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+        let as_view =
+            OwnedNvGpuAsView::from_mappings(vec![(gpu_pb_va, guest_va.get(), 0x2000)], None);
+
+        let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
+        let (sp, notify, published) = {
+            let mut st = nvdrv.lock().unwrap();
+            let sp = st.syncpoints_mut().allocate_syncpoint().unwrap();
+            (sp, st.syncpoint_notify(), st.published_syncpoints())
+        };
+
+        let mut words = Vec::new();
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_HIGH,
+            u32::try_from(gpu_sem_va >> 32).unwrap(),
+        );
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_LOW,
+            u32::try_from(gpu_sem_va & 0xFFFF_FFFF).unwrap(),
+        );
+        push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_SEQUENCE, 1);
+        push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_TRIGGER, 1);
+        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+        let mut pb_bytes = Vec::new();
+        for &w in &words {
+            pb_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        pub_host
+            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .unwrap();
+        pub_host
+            .write_physical(
+                GuestPAddr::new(0x0010_1000),
+                &0_u32.to_le_bytes(),
+                WriterId::CpuCore(0),
+            )
+            .unwrap();
+        let entry = make_gpfifo_word(gpu_pb_va, words.len());
+
+        let mut inner =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], PolicySet::default())
+                .unwrap();
+        inner.nvdrv_state_weak = Some(Arc::downgrade(&nvdrv));
+        inner.published_syncpoints = Some(published);
+        let pipeline = super::AsyncGpuPipelineBackend::spawn_with_config(
+            inner,
+            Arc::clone(&notify),
+            2,
+            2,
+            2,
+            std::time::Duration::from_millis(25),
+        )
+        .unwrap();
+        nvdrv.lock().unwrap().attach_gpu_backend(Box::new(pipeline));
+
+        // 1. Park channel 1 on acquire.
+        let backend_arc = {
+            let st = nvdrv.lock().unwrap();
+            st.syncpoint_notify().begin_in_flight();
+            drop(st);
+            let b = nvdrv.lock().unwrap().take_gpu_backend().unwrap();
+            let res = b.lock().unwrap().enqueue_async_submit(AsyncGpuSubmitJob {
+                channel_fd: 1,
+                channel_syncpoint: sp,
+                num_entries: 1,
+                fence_delta: 0,
+                gpu_time_ns: 0,
+                as_view: as_view.clone(),
+                entries: vec![entry],
+                nvdrv_state: Arc::clone(&nvdrv),
+            });
+            assert_eq!(res, NvResult::Success);
+            b
+        };
+        backend_arc.lock().unwrap().drain_pending();
+        assert!(!notify.has_in_flight());
+        assert_eq!(
+            nvdrv.lock().unwrap().syncpoints().slot(sp).unwrap().min_val,
+            0
+        );
+
+        // 2. Release semaphore in RAM and trigger an async `ResumeParked` while Back is delayed
+        //    by 25ms, then immediately call `drain_pending` (same drain path `Unmap` triggers).
+        pub_host
+            .write_physical(
+                GuestPAddr::new(0x0010_1000),
+                &1_u32.to_le_bytes(),
+                WriterId::CpuCore(0),
+            )
+            .unwrap();
+        notify.begin_in_flight();
+        assert!(
+            backend_arc
+                .lock()
+                .unwrap()
+                .kick_resume_parked(vec![(1, as_view, 0)])
+        );
+        // Immediately drain before Back's 25ms delay completes.
+        backend_arc.lock().unwrap().drain_pending();
+        assert!(
+            !notify.has_in_flight(),
+            "drain_pending must wait until the in-flight ResumeParked finishes on both Front and Back"
+        );
+        assert_eq!(
+            nvdrv.lock().unwrap().syncpoints().slot(sp).unwrap().min_val,
+            1,
+            "resumed channel's post-acquire syncpoint increment must be committed when drain returns"
+        );
+        drop(backend_arc);
+        teardown_host_memory(&host).unwrap();
+    }
+
+    /// P16 Contract Test #14: Syncpoint shim reads `global + back_local` under `AsyncGpuPipelineBackend`
+    /// even when `GPUBack` is artificially delayed.
+    #[test]
+    fn p16_contract_14_syncpoint_shim_reads_global_plus_local_in_queued_mode() {
+        use std::sync::{Arc, Mutex};
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{
+            AsyncGpuSubmitJob, NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView,
+        };
+        use viberden_hw_spec::maxwell::puller_method;
+        use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, WriterId};
+
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let guest_pb_va = GuestVAddr::new(0x0040_0000);
+        let gpu_pb_va = 0x0010_0000_u64;
+        let shim_va = 0x0090_0000_u64;
+        let mut pub_host = super::HostMappingPublisher::new(host.as_ref());
+        pub_host
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: guest_pb_va,
+                    len: ByteLen::new(0x2000),
+                    paddr: GuestPAddr::new(0x0010_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+        let as_view = OwnedNvGpuAsView::from_mappings(
+            vec![(gpu_pb_va, guest_pb_va.get(), 0x2000)],
+            Some(shim_va),
+        );
+
+        let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
+        let (sp, notify, published) = {
+            let mut st = nvdrv.lock().unwrap();
+            let sp = st.syncpoints_mut().allocate_syncpoint().unwrap();
+            assert_eq!(st.syncpoints_mut().increment_sync(sp, 5), Some(5));
+            (sp, st.syncpoint_notify(), st.published_syncpoints())
+        };
+
+        let sp_va = shim_va + u64::from(sp) * 4;
+        let mut words = Vec::new();
+        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_PAYLOAD, 0);
+        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_HIGH,
+            u32::try_from(sp_va >> 32).unwrap(),
+        );
+        push_maxwell_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_LOW,
+            u32::try_from(sp_va & 0xFFFF_FFFF).unwrap(),
+        );
+        push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_SEQUENCE, 7);
+        push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_TRIGGER, 1); // AcquireEqual
+        // Post-acquire increment proves acquire succeeded without parking!
+        push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+        let mut pb_bytes = Vec::new();
+        for &w in &words {
+            pb_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        pub_host
+            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .unwrap();
+        let entry = make_gpfifo_word(gpu_pb_va, words.len());
+
+        let mut inner =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], PolicySet::default())
+                .unwrap();
+        let diag = inner.diagnostics();
+        inner.nvdrv_state_weak = Some(Arc::downgrade(&nvdrv));
+        inner.published_syncpoints = Some(published);
+        {
+            let mut pipeline = super::AsyncGpuPipelineBackend::spawn_with_config(
+                inner,
+                Arc::clone(&notify),
+                4,
+                4,
+                2,
+                std::time::Duration::from_millis(10),
+            )
+            .unwrap();
+            notify.begin_in_flight();
+            assert_eq!(
+                pipeline.enqueue_async_submit(AsyncGpuSubmitJob {
+                    channel_fd: 1,
+                    channel_syncpoint: sp,
+                    num_entries: 1,
+                    fence_delta: 0,
+                    gpu_time_ns: 0,
+                    as_view,
+                    entries: vec![entry],
+                    nvdrv_state: Arc::clone(&nvdrv),
+                }),
+                NvResult::Success
+            );
+            pipeline.drain_pending();
+        }
+        assert!(!notify.has_in_flight());
+        assert_eq!(
+            nvdrv.lock().unwrap().syncpoints().slot(sp).unwrap().min_val,
+            8,
+            "global(5) + 2 pre-acquire + 1 post-acquire must equal 8 without parking"
+        );
+        let d = diag.lock().unwrap();
+        assert!(d.exec_errors.is_empty(), "{:?}", d.exec_errors);
+        assert!(d.perf_timing.front_acquire_waits >= 1);
+        drop(d);
+        teardown_host_memory(&host).unwrap();
+    }
+
+    /// P16 Contract Test #15: First 3D clear dirtying a resident surface with delayed `GPUBack`
+    /// followed by a `GPUFront` read on the same range -> Front waits, sees dirty overlap in
+    /// `DirtySurfaceIndex`, routes `GpuVisibleForRange` to Back (never landing itself), and reads
+    /// the freshly rendered pixels.
+    #[test]
+    fn p16_contract_15_resident_clear_dirty_surface_landed_via_back_on_front_read() {
+        use std::sync::{Arc, Mutex};
+        use viberden_gpu_core::maxwell3d_reg;
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{
+            AsyncGpuSubmitJob, NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView,
+        };
+        use viberden_hw_spec::maxwell::{MaxwellEngineClass, puller_method};
+        use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, WriterId};
+
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let guest_base = GuestVAddr::new(0x0040_0000);
+        let gpu_pb_va = 0x0010_0000_u64;
+        let gpu_rt_va = 0x0010_4000_u64; // 64x64 RGBA8 = 16 KiB = 0x4000 bytes
+        let mut pub_host = super::HostMappingPublisher::new(host.as_ref());
+        pub_host
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: guest_base,
+                    len: ByteLen::new(0x8000),
+                    paddr: GuestPAddr::new(0x0010_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+        let as_view =
+            OwnedNvGpuAsView::from_mappings(vec![(gpu_pb_va, guest_base.get(), 0x8000)], None);
+
+        let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
+        let (sp, notify, published) = {
+            let mut st = nvdrv.lock().unwrap();
+            let sp = st.syncpoints_mut().allocate_syncpoint().unwrap();
+            (sp, st.syncpoint_notify(), st.published_syncpoints())
+        };
+
+        let push_inc = |words: &mut Vec<u32>, method: u16, args: &[u32]| {
+            let count = u32::try_from(args.len()).unwrap();
+            words.push((1_u32 << 29) | (count << 16) | u32::from(method));
+            words.extend_from_slice(args);
+        };
+        let hi = |va: u64| u32::try_from((va >> 32) & 0xFFFF_FFFF).unwrap();
+        let lo = |va: u64| u32::try_from(va & 0xFFFF_FFFF).unwrap();
+
+        let (w, h) = (64_u32, 64_u32);
+        let expected_rgba = 0xFF00_00FF_u32; // solid red (R=255, G=0, B=0, A=255) in LE RGBA8
+        let mut pb = Vec::new();
+        push_maxwell_one(
+            &mut pb,
+            0,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::Maxwell3d as u32,
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::RT_BASE,
+            &[hi(gpu_rt_va), lo(gpu_rt_va), w * 4, h, 0xD5, 1 << 12, 1],
+        );
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::RT_CONTROL, 1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+        );
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        // Immediately acquire on pixel (0,0) of `gpu_rt_va` expecting the newly cleared red pixel!
+        push_maxwell_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_HIGH, hi(gpu_rt_va));
+        push_maxwell_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_LOW, lo(gpu_rt_va));
+        push_maxwell_one(&mut pb, 0, puller_method::SEMAPHORE_SEQUENCE, expected_rgba);
+        push_maxwell_one(&mut pb, 0, puller_method::SEMAPHORE_TRIGGER, 1); // AcquireEqual
+        push_maxwell_one(&mut pb, 0, puller_method::SYNCPOINT_ACTION, 1 | (sp << 8));
+
+        let mut pb_bytes = Vec::new();
+        for &word in &pb {
+            pb_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        pub_host
+            .write_physical(GuestPAddr::new(0x0010_0000), &pb_bytes, WriterId::CpuCore(0))
+            .unwrap();
+        // Pre-fill RT backing with zeros so reading unlanded DRAM would fail the acquire and park.
+        pub_host
+            .write_physical(
+                GuestPAddr::new(0x0010_4000),
+                &vec![0_u8; 0x4000],
+                WriterId::CpuCore(0),
+            )
+            .unwrap();
+        let entry = make_gpfifo_word(gpu_pb_va, pb.len());
+
+        let policies = PolicySet::resolve(
+            &[],
+            Some("gpu_residency=resident,gpu_threading=split,gpu_front_back=on"),
+        )
+        .effective;
+        let mut inner =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], policies).unwrap();
+        let diag = inner.diagnostics();
+        inner.nvdrv_state_weak = Some(Arc::downgrade(&nvdrv));
+        inner.published_syncpoints = Some(published);
+        {
+            let mut pipeline = super::AsyncGpuPipelineBackend::spawn_with_config(
+                inner,
+                Arc::clone(&notify),
+                4,
+                4,
+                4,
+                std::time::Duration::from_millis(15),
+            )
+            .unwrap();
+            notify.begin_in_flight();
+            assert_eq!(
+                pipeline.enqueue_async_submit(AsyncGpuSubmitJob {
+                    channel_fd: 1,
+                    channel_syncpoint: sp,
+                    num_entries: 1,
+                    fence_delta: 0,
+                    gpu_time_ns: 0,
+                    as_view,
+                    entries: vec![entry],
+                    nvdrv_state: Arc::clone(&nvdrv),
+                }),
+                NvResult::Success
+            );
+            pipeline.drain_pending();
+        }
+        assert!(!notify.has_in_flight());
+        assert_eq!(
+            nvdrv.lock().unwrap().syncpoints().slot(sp).unwrap().min_val,
+            1,
+            "Front must observe cleared red pixel landed via Back without parking"
+        );
+        let d = diag.lock().unwrap();
+        assert!(d.exec_errors.is_empty(), "{:?}", d.exec_errors);
+        assert_eq!(d.clears_3d, 1);
+        assert!(
+            d.perf_timing.front_land_requests >= 1,
+            "Front must have detected DirtySurfaceIndex overlap and routed landing to Back"
+        );
+        assert!(d.resident_rt_landings >= 1);
+        drop(d);
+        let mut pixel = [0_u8; 4];
+        host.open_producer_view(WriterId::HleService(0))
+            .unwrap()
+            .read_bytes(GuestVAddr::new(guest_base.get() + 0x4000), &mut pixel)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(pixel), expected_rgba);
+        teardown_host_memory(&host).unwrap();
     }
 }

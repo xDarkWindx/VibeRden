@@ -216,6 +216,11 @@ pub struct FrontRecyclePools {
 }
 
 impl FrontRecyclePools {
+    const MAX_OP_BATCHES: usize = 64;
+    const MAX_DRAW_STATES: usize = 256;
+    const MAX_DRAW_DELTAS: usize = 256;
+    const MAX_CBUF_BATCHES: usize = 256;
+
     /// Creates empty pools.
     #[must_use]
     pub const fn new() -> Self {
@@ -232,24 +237,24 @@ impl FrontRecyclePools {
         while let Some(item) = bridge.try_recv_recycled() {
             match item {
                 BackReturnItem::OpBatch(mut batch) => {
-                    if self.op_batches.len() < 16 {
+                    if self.op_batches.len() < Self::MAX_OP_BATCHES {
                         batch.clear();
                         self.op_batches.push(batch);
                     }
                 }
                 BackReturnItem::DrawState(state) => {
-                    if self.draw_states.len() < 16 {
+                    if self.draw_states.len() < Self::MAX_DRAW_STATES {
                         self.draw_states.push(state);
                     }
                 }
                 BackReturnItem::DrawDelta(mut delta) => {
-                    if self.draw_deltas.len() < 16 {
+                    if self.draw_deltas.len() < Self::MAX_DRAW_DELTAS {
                         delta.clear_for_recycle();
                         self.draw_deltas.push(delta);
                     }
                 }
                 BackReturnItem::CbufBatch(mut batch) => {
-                    if self.cbuf_batches.len() < 32 {
+                    if self.cbuf_batches.len() < Self::MAX_CBUF_BATCHES {
                         batch.clear();
                         self.cbuf_batches.push(batch);
                     }
@@ -357,7 +362,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
     pub fn finish(mut self) -> Result<QueuedFrontDiag, GpuExecError> {
         self.flush_pending()?;
         let empty = std::mem::take(&mut self.pending_ops);
-        if empty.capacity() > 0 && self.pools.op_batches.len() < 16 {
+        if empty.capacity() > 0 && self.pools.op_batches.len() < FrontRecyclePools::MAX_OP_BATCHES {
             self.pools.op_batches.push(empty);
         }
         Ok(self.diag)
@@ -391,7 +396,16 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         let op_seq = *self.seq;
         self.pending_ops.push(op);
         self.diag.ops_enqueued = self.diag.ops_enqueued.saturating_add(1);
-        if self.pending_ops.len() >= self.batch_limit {
+        // Adaptive primer batch: when `GPUBack` has already drained everything published so far,
+        // flush a small primer batch (up to 8 ops) so `GPUBack` wakes immediately instead of
+        // idling while `GPUFront` fills a full 64-op batch. Once `GPUBack` is busy, coalesce up
+        // to `batch_limit` for minimal channel overhead.
+        let effective_limit = if self.bridge.back_consumed_seq() >= self.last_flushed_seq {
+            (self.batch_limit / 8).clamp(1, 8)
+        } else {
+            self.batch_limit
+        };
+        if self.pending_ops.len() >= effective_limit {
             self.flush_pending()?;
         }
         Ok(op_seq)
@@ -403,16 +417,25 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
     }
 
     fn take_recycled_draw_state(&mut self) -> Option<Box<Maxwell3dDrawState>> {
+        if let Some(state) = self.pools.take_draw_state() {
+            return Some(state);
+        }
         self.pools.drain_from_bridge(self.bridge);
         self.pools.take_draw_state()
     }
 
     fn take_recycled_draw_delta(&mut self) -> Option<Box<BackDrawDelta>> {
+        if let Some(delta) = self.pools.take_draw_delta() {
+            return Some(delta);
+        }
         self.pools.drain_from_bridge(self.bridge);
         self.pools.take_draw_delta()
     }
 
     fn take_recycled_cbuf_batch(&mut self) -> Option<Box<InlineCbufBatch>> {
+        if let Some(batch) = self.pools.take_cbuf_batch() {
+            return Some(batch);
+        }
         self.pools.drain_from_bridge(self.bridge);
         self.pools.take_cbuf_batch()
     }
@@ -2186,5 +2209,51 @@ mod tests {
         let unique_ops: BTreeSet<&str> = burst_ops.iter().map(String::as_str).collect();
         assert!(unique_ops.iter().any(|s| s.starts_with("DrawBase(")));
         assert!(unique_ops.iter().any(|s| s.starts_with("DrawDelta(")));
+    }
+
+    #[test]
+    fn adaptive_primer_flush_wakes_idle_back_early_then_batches_full() {
+        struct CountingBridge {
+            consumed: u64,
+            batch_sizes: Vec<usize>,
+        }
+        impl FrontReadBridge for CountingBridge {
+            fn send_batch(&mut self, ops: Vec<BackOp>, _end_seq: u64) -> Result<(), GpuExecError> {
+                self.batch_sizes.push(ops.len());
+                Ok(())
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                self.consumed
+            }
+            fn wait_for_back_seq(&mut self, _target_seq: u64) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn read_gpu_coherent(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _dst: &mut [u8],
+                _waited_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+        }
+
+        let mut bridge = CountingBridge {
+            consumed: 0,
+            batch_sizes: Vec::new(),
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            // Push 72 ops while `consumed` stays 0:
+            // - First 8 ops trigger primer flush (`consumed (0) >= last_flushed_seq (0)`) -> batch len 8.
+            // - Next 64 ops see Back busy (`consumed (0) < last_flushed_seq (8)`) -> batch len 64.
+            for _ in 0..72 {
+                let _ = sink.push_op(BackOp::SyncpointIncrement { id: 1 }).unwrap();
+            }
+            let _ = sink.finish().unwrap();
+        }
+        assert_eq!(bridge.batch_sizes, vec![8, 64]);
     }
 }

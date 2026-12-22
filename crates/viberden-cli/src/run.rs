@@ -5926,7 +5926,7 @@ struct AsyncGpuPipelineBackend {
 impl AsyncGpuPipelineBackend {
     const DEFAULT_FRONT_QUEUE_CAP: usize = 64;
     const DEFAULT_BACK_QUEUE_CAP: usize = 64;
-    const DEFAULT_RETURN_QUEUE_CAP: usize = 256;
+    const DEFAULT_RETURN_QUEUE_CAP: usize = 1024;
 
     fn spawn(
         inner: CliMaxwellGpuBackend,

@@ -5,10 +5,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use viberden_theme::{
-    GamepadLayout, GamepadSlot, GuiSettings, KeyAction, MAX_GAMEPAD_DEADZONE_PCT,
-    MIN_GAMEPAD_DEADZONE_PCT,
-};
+#[cfg(any(windows, test))]
+use viberden_theme::{GamepadLayout, MAX_GAMEPAD_DEADZONE_PCT, MIN_GAMEPAD_DEADZONE_PCT};
+use viberden_theme::{GamepadSlot, GuiSettings, KeyAction};
 
 use crate::runner::{
     BTN_A, BTN_B, BTN_DOWN, BTN_L, BTN_LEFT, BTN_MINUS, BTN_PLUS, BTN_R, BTN_RIGHT, BTN_STICK_L,
@@ -16,21 +15,36 @@ use crate::runner::{
 };
 
 /// `XInput` button bitmasks (`XInput.h`).
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_DPAD_UP: u16 = 0x0001;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_DPAD_DOWN: u16 = 0x0002;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_DPAD_LEFT: u16 = 0x0004;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_DPAD_RIGHT: u16 = 0x0008;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_START: u16 = 0x0010;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_BACK: u16 = 0x0020;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_LEFT_THUMB: u16 = 0x0040;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_RIGHT_THUMB: u16 = 0x0080;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_LEFT_SHOULDER: u16 = 0x0100;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_RIGHT_SHOULDER: u16 = 0x0200;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_A: u16 = 0x1000;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_B: u16 = 0x2000;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_X: u16 = 0x4000;
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_Y: u16 = 0x8000;
 /// `XInput` analog trigger threshold for digital `ZL`/`ZR` press (`XINPUT_GAMEPAD_TRIGGER_THRESHOLD`).
+#[cfg(any(windows, test))]
 pub(crate) const XINPUT_TRIGGER_THRESHOLD: u8 = 30;
 
 const STICK_MAX: i32 = 32_767;
@@ -39,6 +53,7 @@ const DISCONNECTED_REPROBE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Raw `XINPUT_GAMEPAD` wire layout (`XInput.h`).
 #[repr(C)]
+#[cfg(any(windows, test))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct XInputGamepad {
     pub(crate) buttons: u16,
@@ -214,6 +229,7 @@ impl GamepadPoller {
 }
 
 /// Applies a smooth radial deadzone (`5%..=40%`) and rescales into `-32767..=32767`.
+#[cfg(any(windows, test))]
 #[must_use]
 pub(crate) fn apply_radial_deadzone(raw_x: i16, raw_y: i16, deadzone_pct: u8) -> (i32, i32) {
     let clamped_x = i32::from(raw_x).clamp(-STICK_MAX, STICK_MAX);
@@ -232,6 +248,7 @@ pub(crate) fn apply_radial_deadzone(raw_x: i16, raw_y: i16, deadzone_pct: u8) ->
     (out_x, out_y)
 }
 
+#[cfg(any(windows, test))]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "value is explicitly rounded and clamped to -32767.0..=32767.0 before i32 cast"
@@ -244,6 +261,7 @@ fn f32_to_stick_i32(val: f32) -> i32 {
 }
 
 /// Maps raw `XInputGamepad` buttons, triggers, and sticks to a Switch Pro Controller state.
+#[cfg(any(windows, test))]
 #[must_use]
 pub(crate) fn map_xinput_to_pro_controller(
     raw: &XInputGamepad,

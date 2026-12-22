@@ -142,6 +142,7 @@ fn run(mut cmd: Command, packages: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use std::time::Duration;
 
     use viberden_theme::LibraryMetadata;

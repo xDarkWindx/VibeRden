@@ -80,6 +80,10 @@ pub(crate) struct ControlsPreviewState {
 
 /// Actions returned by the Settings drawer to be executed by the app owner.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one independent action the user took this frame"
+)]
 pub(crate) struct SettingsActions {
     /// Settings changed and must be persisted to `viberden-gui.cfg`.
     pub(crate) save_settings: bool,
@@ -1767,6 +1771,7 @@ fn render_logs_diagnostics_section(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "flat list of the lab controls")]
 fn render_perf_lab_section(
     ui: &mut egui::Ui,
     settings: &mut GuiSettings,

@@ -89,6 +89,7 @@ pub(crate) struct ViewportSyncActions {
 /// Clips `holes` to `video` and moves them to the child's own coordinates.
 ///
 /// The order is fixed and duplicates go, so the same picture always compares equal.
+#[cfg(any(windows, test))]
 #[must_use]
 pub(crate) fn local_holes(
     video: ViewportPhysicalRect,
@@ -116,12 +117,14 @@ pub(crate) fn local_holes(
 }
 
 /// Region the child has now, so Windows is asked only when the picture changes.
+#[cfg(any(windows, test))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ViewportRegionState {
     size: (i32, i32),
     holes: Vec<ViewportPhysicalRect>,
 }
 
+#[cfg(any(windows, test))]
 impl ViewportRegionState {
     /// Returns `true` when the child needs a new region for `holes` in `video`.
     #[must_use]
@@ -585,6 +588,7 @@ mod imp {
 
         /// Returns `0` on non-Windows targets.
         #[must_use]
+        #[expect(clippy::unused_self, reason = "same signature as the Windows viewport")]
         pub(crate) const fn hwnd_u64(&self) -> u64 {
             0
         }

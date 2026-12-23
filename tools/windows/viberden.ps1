@@ -18,6 +18,9 @@
       check   run `cargo xtask check` (optional -Gpu, -WindowsOnly, -Mutants)
       build   run controlled `cargo xtask build-cli` (--release by default, or -DebugBuild) + `build-info`
       gui     build `viberden-cli` + `viberden-gui` (--release by default, or -DebugBuild; optional -Update) and launch GUI
+      release build the GUI and the CLI and copy everything they need to run (programs, CPU libraries,
+              themes, license) to -ReleaseDir (default: VibeRden-release beside the repository); player data
+              there is never touched
       play    launch GUI immediately if binaries match HEAD (skipping rebuild), else build & launch
       checkout fetch origin, choose branch/tag/hash (-Ref or interactive), build & launch GUI
       replay  run headless `viberden-cli replay` (synthetic or -Trace) with validation and round-trip
@@ -46,6 +49,7 @@
     .\tools\windows\viberden.ps1 build -DebugBuild
     .\tools\windows\viberden.ps1 gui
     .\tools\windows\viberden.ps1 gui -Update
+    .\tools\windows\viberden.ps1 release -ReleaseDir D:\Emulators\VibeRden
     .\tools\windows\viberden.ps1 play
     .\tools\windows\viberden.ps1 play -Residency resident
     .\tools\windows\viberden.ps1 checkout -Ref work/w30-perf-lote3b
@@ -53,7 +57,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'gui', 'play', 'checkout', 'replay', 'run', 'perf', 'gate', 'runs')]
+    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'gui', 'release', 'play', 'checkout', 'replay', 'run', 'perf', 'gate', 'runs')]
     [string]$Action = 'menu',
 
     [string]$Gpu = 'default',
@@ -83,6 +87,7 @@ param(
     [string]$Branch = 'dev',
     [string]$Ref = '',
     [string]$OutDir = '',
+    [string]$ReleaseDir = '',
 
     [ValidateRange(1, 600)]
     [int]$Seconds = 40,
@@ -604,6 +609,8 @@ function Initialize-FfmpegEnv {
     }
     $candidates = foreach ($root in $roots) {
         $parentDir = Split-Path -Parent $root
+        # A folder of its own survives a cleanup of the Vibeden cache.
+        Join-Path $parentDir 'ffmpeg\9.0.2-av1-1-windows-amd64'
         Join-Path $parentDir 'Vibeden\.cache\cpm\ffmpeg\9.0.2-av1-1-windows-amd64'
         Join-Path $parentDir 'Vibeden-pai\.cache\cpm\ffmpeg\9.0.2-av1-1-windows-amd64'
     }
@@ -881,6 +888,30 @@ function Invoke-Gui {
             Start-GuiProcess -GuiExe $guiExe -RepoRoot $RepoRoot -PolicySpec $PolicySpec
         }
     }
+}
+
+function Invoke-Release {
+    param([string]$RepoRoot, [string]$Destination)
+    if (-not $Destination) {
+        $Destination = Join-Path (Split-Path -Parent $RepoRoot) 'VibeRden-release'
+    }
+    $runDir = New-RunDir -Prefix 'release' -RepoRoot $RepoRoot
+    $cli = Invoke-BuildCli -RepoRoot $RepoRoot -RunDir $runDir
+    $res = Invoke-Captured -Exe 'cargo' -CmdArgs @('build', '--release', '--locked', '-p', 'viberden-gui') -WorkingDir $RepoRoot
+    if ($res.ExitCode -ne 0) {
+        throw ("cargo build for viberden-gui failed with exit code {0}" -f $res.ExitCode)
+    }
+    $binDir = Split-Path -Parent $cli.ExePath
+    $files = @(Get-ChildItem -LiteralPath $binDir -File | Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object FullName)
+    $files += Join-Path $RepoRoot 'target\release\viberden-gui.exe'
+    $files += Join-Path $RepoRoot 'LICENSE'
+    if (-not $PSCmdlet.ShouldProcess($Destination, 'Publish VibeRden')) { return }
+    [void](New-Item -ItemType Directory -Force -Path $Destination)
+    foreach ($file in $files) {
+        Copy-Item -LiteralPath $file -Destination $Destination -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'dist\themes') -Destination $Destination -Recurse -Force
+    Write-Ok ("Published {0} files and the themes to {1}" -f $files.Count, $Destination)
 }
 
 function Invoke-Play {
@@ -1831,6 +1862,7 @@ try {
             [void](Invoke-BuildCli -RepoRoot $repoRoot -RunDir $runDir -UseDebug:$DebugBuild)
         }
         'gui'      { Invoke-Gui -RepoRoot $repoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit) }
+        'release'  { Invoke-Release -RepoRoot $repoRoot -Destination (Resolve-UserPath -RawPath $ReleaseDir) }
         'play'     { Invoke-Play -RepoRoot $repoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit) }
         'checkout' { Invoke-CheckoutBuild -RepoRoot $repoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit) }
         'replay' {

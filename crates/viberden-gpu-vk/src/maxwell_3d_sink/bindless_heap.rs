@@ -41,9 +41,7 @@ use crate::maxwell_3d::{
 };
 
 use crate::maxwell_3d_state::{Maxwell3dSamplerConfig, Maxwell3dTextureUpload};
-use crate::resident_surfaces::{
-    FxHashMap, ResidentSurfaceKey, normalize_phys_ranges, ranges_overlap,
-};
+use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey, join_phys_ranges, ranges_overlap};
 
 /// Heap slot, guest range, region epoch and page stamps of a texture under watch.
 type WatchedHeapRange = (
@@ -2090,7 +2088,7 @@ impl CachedBindlessHeapState {
                         )
                         .is_ok();
                     if resolved && !phys_scratch.is_empty() {
-                        normalize_phys_ranges(&mut phys_scratch);
+                        join_phys_ranges(&mut phys_scratch);
                         if cand.phys_ranges.as_ref() != phys_scratch.as_slice() {
                             cand.phys_ranges = Arc::from(phys_scratch.as_slice());
                             any_cand_changed = true;
@@ -2179,7 +2177,7 @@ impl CachedBindlessHeapState {
                         )
                         .is_ok();
                     if resolved && !phys_scratch.is_empty() {
-                        normalize_phys_ranges(&mut phys_scratch);
+                        join_phys_ranges(&mut phys_scratch);
                         if cand.phys_ranges.as_ref() != phys_scratch.as_slice() {
                             cand.phys_ranges = Arc::from(phys_scratch.as_slice());
                         }

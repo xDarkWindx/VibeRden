@@ -27,7 +27,7 @@ use crate::maxwell_3d::{ResidentGraphicsStorageImageReq, ResidentSurfaceSnapshot
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{
     ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
-    canonical_resident_color_format, normalize_phys_ranges, ranges_overlap,
+    canonical_resident_color_format, join_phys_ranges, ranges_overlap,
 };
 
 type FetchedDrawStorageImages = (
@@ -430,7 +430,7 @@ pub(super) fn fetch_stage_graphics_storage_images_resident(
                 }
             }
             if phys_ok && !all_phys.is_empty() {
-                normalize_phys_ranges(&mut all_phys);
+                join_phys_ranges(&mut all_phys);
                 let overlaps_active = ranges_overlap(&all_phys, active_write_ranges)
                     || acc
                         .resident

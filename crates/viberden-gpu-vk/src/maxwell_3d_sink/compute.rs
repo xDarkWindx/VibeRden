@@ -31,7 +31,7 @@ use crate::maxwell_3d::{
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig};
 use crate::resident_surfaces::{
     ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
-    canonical_resident_color_format, normalize_phys_ranges, ranges_overlap,
+    canonical_resident_color_format, join_phys_ranges, ranges_overlap,
 };
 
 /// The textures of a dispatch: the surfaces that the GPU drew, then guest memory.
@@ -451,7 +451,7 @@ impl VkMaxwell3dSink {
                 if all_phys.is_empty() {
                     return Ok(None);
                 }
-                normalize_phys_ranges(&mut all_phys);
+                join_phys_ranges(&mut all_phys);
                 let is_snap_fresh =
                     |snap: &ResidentSurfaceSnapshot, bus: &mut dyn GpuMemoryBus| -> bool {
                         snap.dirty_on_gpu

@@ -7,7 +7,7 @@ use viberden_gpu_core::maxwell::{BlockLinearRuns, GpuExecError, GpuMemoryBus};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
 
 use crate::maxwell_3d::Vk3dPerfAtomics;
-use crate::resident_surfaces::{FxHashMap, normalize_phys_ranges};
+use crate::resident_surfaces::{FxHashMap, join_phys_ranges};
 
 #[inline]
 pub(super) fn effective_mapping_epochs(bus: &dyn GpuMemoryBus) -> (Option<u64>, Option<u64>) {
@@ -155,7 +155,7 @@ impl PhysRangeCache {
         let t0 = self.perf.as_ref().and_then(|p| p.start_timer());
         let mut phys_ranges = Vec::new();
         bus.resolve_gpu_physical_ranges(gpu_va, len, &mut phys_ranges)?;
-        normalize_phys_ranges(&mut phys_ranges);
+        join_phys_ranges(&mut phys_ranges);
         let arc: Arc<[(u64, u64)]> = Arc::from(phys_ranges);
         if cur_gmmu.is_some() || cur_host.is_some() {
             if self.entries.len() >= MAX_PHYS_RANGE_CACHE_ENTRIES {

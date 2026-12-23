@@ -20,7 +20,7 @@ use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
 use crate::VkBackendError;
 use crate::maxwell_3d::{ResidentSurfaceSnapshot, Vk3dPerfAtomics, is_report_page_id};
 use crate::maxwell_3d_pool::{ShaderBuildCounters, ShaderBuildSnapshot};
-use crate::resident_surfaces::{DirtySurfaceIndex, ResidentSurfaceKey, normalize_phys_ranges};
+use crate::resident_surfaces::{DirtySurfaceIndex, ResidentSurfaceKey, join_phys_ranges};
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
 
 /// Thread-safe handle for zero-copy VRAM-to-swapchain presentation hosted on [`VkMaxwell3dSink`]'s
@@ -106,7 +106,7 @@ impl VkMaxwell3dPresentHandle {
         crop: Option<[u32; 4]>,
         flip_v: bool,
     ) -> Result<bool, VkBackendError> {
-        normalize_phys_ranges(&mut phys_ranges);
+        join_phys_ranges(&mut phys_ranges);
         if phys_ranges.is_empty() || width == 0 || height == 0 {
             return Ok(false);
         }
@@ -515,7 +515,7 @@ impl VkMaxwell3dLandHandle {
         flip_v: bool,
         force_opaque_alpha: bool,
     ) -> Result<Option<PresentPixels>, VkBackendError> {
-        normalize_phys_ranges(&mut phys_ranges);
+        join_phys_ranges(&mut phys_ranges);
         if phys_ranges.is_empty() || width == 0 || height == 0 {
             return Ok(None);
         }

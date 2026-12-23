@@ -325,22 +325,41 @@ pub(crate) fn normalize_phys_ranges(ranges: &mut Vec<(u64, u64)>) {
     *ranges = merged;
 }
 
+/// Joins the pieces that go on where the one before them ends. The pieces of a surface stay in the
+/// order of its bytes, which need not be that of their physical addresses.
+pub(crate) fn join_phys_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.retain(|&(_, len)| len > 0);
+    ranges.dedup_by(|next, last| {
+        let follows = last.0.checked_add(last.1) == Some(next.0);
+        if follows {
+            last.1 = last.1.saturating_add(next.1);
+        }
+        follows
+    });
+}
+
 /// Returns `true` if `inner` is non-empty and every byte covered by `inner` is contained in
-/// `outer` (both slices assumed normalized via [`normalize_phys_ranges`]).
+/// `outer`, each in any order.
 #[must_use]
 pub(crate) fn ranges_cover(outer: &[(u64, u64)], inner: &[(u64, u64)]) -> bool {
     let mut has_inner = false;
-    for &(in_start, in_len) in inner {
-        if in_len == 0 {
+    for &(start, len) in inner {
+        if len == 0 {
             continue;
         }
         has_inner = true;
-        let in_end = in_start.saturating_add(in_len);
-        let covered = outer.iter().any(|&(out_start, out_len)| {
-            out_len > 0 && out_start <= in_start && in_end <= out_start.saturating_add(out_len)
-        });
-        if !covered {
+        let Some(end) = start.checked_add(len) else {
             return false;
+        };
+        let mut at = start;
+        while at < end {
+            let holds_it = |&&(start, len): &&(u64, u64)| {
+                len > 0 && start <= at && at < start.saturating_add(len)
+            };
+            let Some(&(start, len)) = outer.iter().find(holds_it) else {
+                return false;
+            };
+            at = start.saturating_add(len);
         }
     }
     has_inner
@@ -1551,6 +1570,23 @@ mod tests {
     }
 
     #[test]
+    fn pieces_are_joined_in_the_order_of_the_surface() {
+        let mut ranges = vec![
+            (0x9000, 0x1000),
+            (0xA000, 0x1000),
+            (0x5000, 0),
+            (0x1000, 0x1000),
+            (0x2000, 0x800),
+            (0x0800, 0x800),
+        ];
+        join_phys_ranges(&mut ranges);
+        assert_eq!(
+            ranges,
+            [(0x9000, 0x2000), (0x1000, 0x1800), (0x0800, 0x800)]
+        );
+    }
+
+    #[test]
     fn ranges_cover_enforces_exact_containment_and_nonzero_lengths() {
         assert!(ranges_cover(&[(0x1000, 0x2000)], &[(0x1000, 0x2000)]));
         assert!(ranges_cover(&[(0x1000, 0x3000)], &[(0x1000, 0x2000)]));
@@ -1558,6 +1594,15 @@ mod tests {
         // Inner extending beyond outer end must return false.
         assert!(!ranges_cover(&[(0x1000, 0x1000)], &[(0x1000, 0x2000)]));
         assert!(!ranges_cover(&[(0x1000, 0x1000)], &[(0x1800, 0x1000)]));
+        // Two pieces that go on from one another cover what lies on both, in any order.
+        assert!(ranges_cover(
+            &[(0x2000, 0x1000), (0x1000, 0x1000)],
+            &[(0x1800, 0x1000)]
+        ));
+        assert!(!ranges_cover(
+            &[(0x2800, 0x1000), (0x1000, 0x1000)],
+            &[(0x1800, 0x1800)]
+        ));
         // Zero-length outer segment must never cover a non-empty inner segment, even at u64::MAX.
         assert!(!ranges_cover(&[(u64::MAX, 0)], &[(u64::MAX, 1)]));
         // Empty or all-zero-length inner ranges are never covered.

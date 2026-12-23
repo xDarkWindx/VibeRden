@@ -23,7 +23,7 @@ use super::texture_cache::DrawScratchBuffers;
 use super::tic::check_surface_limit;
 use super::worker::OptionalDrawStages;
 use crate::maxwell_3d::DirtySurfaceReadback;
-use crate::resident_surfaces::{ResidentSurfacePackingMeta, normalize_phys_ranges};
+use crate::resident_surfaces::{ResidentSurfacePackingMeta, join_phys_ranges};
 
 /// Guest memory of each layer of a target, in order.
 type LayerRanges = Vec<Vec<(u64, u64)>>;
@@ -143,7 +143,7 @@ pub(super) fn array_ranges(
         all.extend_from_slice(&ranges);
         by_layer.push(ranges.to_vec());
     }
-    normalize_phys_ranges(&mut all);
+    join_phys_ranges(&mut all);
     Ok((by_layer, all))
 }
 

@@ -797,6 +797,7 @@ mod tests {
 
         let dummy = Arc::new(Maxwell3dVkPipeline {
             pipeline: vk::Pipeline::null(),
+            is_mesh: false,
             pipeline_layout: vk::PipelineLayout::null(),
             descriptor_set_layout: vk::DescriptorSetLayout::null(),
             heap_set_layout: vk::DescriptorSetLayout::null(),

@@ -25,16 +25,17 @@ use super::clear::{
 };
 use super::draw::LastDrawShadersCache;
 use super::geometry::{fetch_draw_vertex_buffers, resolve_worker_draw_kind};
+use super::mesh_programs::MeshDrawState;
 use super::ranges::{PhysRangeCache, effective_mapping_epochs, gpu_ranges_alias};
 use super::residency::{is_scattered_rt, is_scattered_zeta};
 use super::shader_code::{empty_ampere_fragment_shader, empty_fragment_shader};
 use super::ssbo_cache::record_ssbo_bind_range_cap_hit;
 use super::ssbos::trim_greedy_draw_ssbos_against_non_ssbos;
 use super::state::{
-    DEPTH_ONLY_COLOR_FORMAT, is_emulated_topology, map_draw_alpha_test, map_draw_blend_states_into,
-    map_draw_depth_state, map_draw_rasterizer_state, map_draw_scissor, map_draw_stencil_state,
-    map_maxwell_rt_format, map_maxwell_topology, map_maxwell_vertex_format,
-    map_maxwell_vertex_layout_for_inputs_into, resolve_draw_rasterizer_and_bias,
+    DEPTH_ONLY_COLOR_FORMAT, draw_topology, first_stage, is_emulated_topology, map_draw_alpha_test,
+    map_draw_blend_states_into, map_draw_depth_state, map_draw_rasterizer_state, map_draw_scissor,
+    map_draw_stencil_state, map_maxwell_rt_format, map_maxwell_vertex_format,
+    map_maxwell_vertex_layout_for_inputs_into, mesh_draw_command, resolve_draw_rasterizer_and_bias,
     resolve_draw_viewport, resolve_fixed_point_size_bits,
     resolve_lower_left_frag_coord_height_bits, validate_zeta_capabilities,
 };
@@ -586,7 +587,26 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         if !self.device_caps_synced {
             self.try_pull_cached_device_caps();
         }
-        let has_opt_stages = cmd.has_optional_shader_stages();
+        let mesh_cmd;
+        let cmd = if cmd.mesh.is_some() {
+            if cmd.transform_feedback.is_some() {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_mesh_transform_feedback",
+                });
+            }
+            if cmd.tcs_program.enabled {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_mesh_with_tessellation_control",
+                });
+            }
+            mesh_cmd = mesh_draw_command(cmd);
+            &mesh_cmd
+        } else {
+            cmd
+        };
+        // The fast paths below follow a vertex and a fragment program only; a mesh draw also depends
+        // on its primitive header in guest memory.
+        let has_opt_stages = cmd.has_optional_shader_stages() || cmd.mesh.is_some();
         let has_xfb = cmd.transform_feedback.is_some();
         if !has_opt_stages
             && !has_xfb
@@ -722,7 +742,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         self.last_draw_preamble = Some(cached);
                         return Err(GpuExecError::InvalidSurface("maxwell3d_zero_instances"));
                     }
-                    let topology = match map_maxwell_topology(cmd.topology) {
+                    let topology = match draw_topology(cmd) {
                         Ok(t) => t,
                         Err(e) => {
                             if let Some(bo) = blend_override {
@@ -798,6 +818,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         return Err(e);
                     }
                     let fetched_ssbos = match self.fetch_draw_ssbos_recorded(
+                        payload_arc.vs_tr.stage,
                         &payload_arc.vs_tr.resources.ssbos,
                         &payload_arc.fs_tr.resources.ssbos,
                         None,
@@ -861,7 +882,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             std::mem::take(&mut self.scratch_ctx_formats),
         )?;
 
-        let topology = map_maxwell_topology(cmd.topology)?;
+        let topology = draw_topology(cmd)?;
         let (xfb_config, xfb_targets) = decode_maxwell_transform_feedback(cmd, topology)?;
         let viewport = resolve_draw_viewport(cmd, ctx.pixel_width, ctx.height)?;
         let scissor = map_draw_scissor(
@@ -1017,6 +1038,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         } else {
             None
         };
+        let mut mesh_state = None;
         let ((vs_key, vs_tr, vs_bytecode, vs_digest), (fs_key, fs_tr, fs_bytecode, fs_digest)) =
             if let Some(hit) = sh_mru_hit {
                 hit
@@ -1070,6 +1092,16 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         });
                         (Arc::clone(arc), *dig)
                     };
+                    mesh_state = MeshDrawState::read(cmd, &fs, bus)?;
+                    let (vs, vs_d) = match mesh_state.as_ref() {
+                        Some(state) => self.mesh_programs.attach(
+                            cmd.vertex_program.gpu_va.get(),
+                            &vs,
+                            first_stage(cmd),
+                            state,
+                        )?,
+                        None => (vs, vs_d),
+                    };
                     (vs, vs_d, fs, fs_d)
                 };
                 let translated = self.translate_draw_shaders(
@@ -1082,6 +1114,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     alpha_test,
                     wants_dual_src,
                     xfb_config.as_ref(),
+                    mesh_state.as_ref(),
                 )?;
                 if !has_opt_stages
                     && let Some(gmmu_gen) = cur_sh_gmmu
@@ -1180,12 +1213,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 }
                 translated
             };
-        let opt_stages = if has_opt_stages {
+        let opt_stages = if cmd.has_optional_shader_stages() {
             Some(self.fetch_and_translate_optional_draw_stages(
                 cmd,
                 &ctx,
                 topology,
                 xfb_config.as_ref(),
+                mesh_state.as_ref(),
                 bus,
             )?)
         } else {
@@ -1300,6 +1334,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
         cbuf_res?;
         let mut fetched_ssbos = self.fetch_draw_ssbos_recorded(
+            vs_tr.stage,
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,
             opt_stages.as_ref(),
@@ -1634,10 +1669,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             alpha_test,
             lower_left_frag_coord_height_bits,
         )?;
-        let (vs_unnorm, fs_unnorm) = compute_unnormalized_tex_masks(&textures_2d);
+        let (vs_unnorm, fs_unnorm) = compute_unnormalized_tex_masks(&textures_2d, first_stage(cmd));
         let (vs_unsigned_tex, vs_signed_tex, fs_unsigned_tex, fs_signed_tex) =
-            compute_integer_tex_masks(&textures_2d);
-        let (vs_sb, tcs_sb, tes_sb, gs_sb, fs_sb) = compute_sampled_buffer_tex_masks(&textures_2d);
+            compute_integer_tex_masks(&textures_2d, first_stage(cmd));
+        let (vs_sb, tcs_sb, tes_sb, gs_sb, fs_sb) =
+            compute_sampled_buffer_tex_masks(&textures_2d, first_stage(cmd));
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
         rasterizer_state.vs_uint_tex_mask = vs_unsigned_tex;
@@ -1821,7 +1857,8 @@ fn decode_maxwell_transform_feedback(
             Maxwell3dTopology::LineStrip => 2,
             Maxwell3dTopology::TriangleStrip
             | Maxwell3dTopology::TriangleFan
-            | Maxwell3dTopology::Patches => 3,
+            | Maxwell3dTopology::Patches
+            | Maxwell3dTopology::MeshGroups { .. } => 3,
         }
     };
     let bounded_by_vs = !cmd.gs_program.enabled && !cmd.tes_program.enabled;

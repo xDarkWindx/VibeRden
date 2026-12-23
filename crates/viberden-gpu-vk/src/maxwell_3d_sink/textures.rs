@@ -23,6 +23,7 @@ use super::descriptor_cache::{
 };
 use super::handles::VkMaxwell3dLandHandle;
 use super::ranges::{PhysRangeCache, PhysRangeList};
+use super::state::first_stage;
 use super::texture_cache::{DrawScratchBuffers, RegionEpochs, TextureDecodeCache};
 use super::tic::{
     BlockLinearMipLayout, DecodedTexture2d, build_sampler_from_tsc,
@@ -2067,7 +2068,7 @@ pub(super) fn fetch_all_draw_textures_2d(
 ) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
     let root_tables = cmd.native_root_tables.as_deref();
     let mut textures_2d = fetch_maxwell_textures_2d_inner_diag(
-        ShaderStage::Vertex,
+        first_stage(cmd),
         vs_tex,
         &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
         root_tables,
@@ -2178,7 +2179,10 @@ pub(crate) const fn is_sint_vk_format(fmt: vk::Format) -> bool {
     )
 }
 
-pub(super) fn compute_integer_tex_masks(textures: &[DecodedTexture2d]) -> (u128, u128, u128, u128) {
+pub(super) fn compute_integer_tex_masks(
+    textures: &[DecodedTexture2d],
+    first_stage: ShaderStage,
+) -> (u128, u128, u128, u128) {
     let (mut vs_unsigned_tex, mut vs_signed_tex, mut fs_unsigned_tex, mut fs_signed_tex) =
         (0u128, 0u128, 0u128, 0u128);
     for tex in textures {
@@ -2186,13 +2190,13 @@ pub(super) fn compute_integer_tex_masks(textures: &[DecodedTexture2d]) -> (u128,
             let bit = 1u128 << tex.slot;
             if is_uint_vk_format(tex.vk_format) {
                 match tex.stage {
-                    ShaderStage::Vertex => vs_unsigned_tex |= bit,
+                    s if s == first_stage => vs_unsigned_tex |= bit,
                     ShaderStage::Fragment => fs_unsigned_tex |= bit,
                     _ => {}
                 }
             } else if is_sint_vk_format(tex.vk_format) {
                 match tex.stage {
-                    ShaderStage::Vertex => vs_signed_tex |= bit,
+                    s if s == first_stage => vs_signed_tex |= bit,
                     ShaderStage::Fragment => fs_signed_tex |= bit,
                     _ => {}
                 }
@@ -2207,13 +2211,16 @@ pub(super) fn compute_integer_tex_masks(textures: &[DecodedTexture2d]) -> (u128,
     )
 }
 
-pub(super) fn compute_unnormalized_tex_masks(textures: &[DecodedTexture2d]) -> (u128, u128) {
+pub(super) fn compute_unnormalized_tex_masks(
+    textures: &[DecodedTexture2d],
+    first_stage: ShaderStage,
+) -> (u128, u128) {
     let mut vs_mask = 0u128;
     let mut fs_mask = 0u128;
     for tex in textures {
         if !tex.normalized_coords && tex.slot < 128 {
             let bit = 1u128 << tex.slot;
-            if tex.stage == ShaderStage::Vertex {
+            if tex.stage == first_stage {
                 vs_mask |= bit;
             } else if tex.stage == ShaderStage::Fragment {
                 fs_mask |= bit;
@@ -2225,18 +2232,20 @@ pub(super) fn compute_unnormalized_tex_masks(textures: &[DecodedTexture2d]) -> (
 
 pub(super) fn compute_sampled_buffer_tex_masks(
     textures: &[DecodedTexture2d],
+    first_stage: ShaderStage,
 ) -> (u128, u128, u128, u128, u128) {
     let (mut vs, mut tcs, mut tes, mut gs, mut fs) = (0u128, 0u128, 0u128, 0u128, 0u128);
     for tex in textures {
         if tex.is_texel_buffer && tex.target == TexTarget::Color1D && tex.slot < 128 {
             let bit = 1u128 << tex.slot;
             match tex.stage {
-                ShaderStage::Vertex => vs |= bit,
+                s if s == first_stage => vs |= bit,
                 ShaderStage::TessControl => tcs |= bit,
                 ShaderStage::TessEval => tes |= bit,
-                ShaderStage::Geometry => gs |= bit,
+                // A mesh program after a task program takes the geometry slot of the pipeline.
+                ShaderStage::Geometry | ShaderStage::Mesh => gs |= bit,
                 ShaderStage::Fragment => fs |= bit,
-                ShaderStage::Compute | ShaderStage::Task | ShaderStage::Mesh => {}
+                ShaderStage::Vertex | ShaderStage::Task | ShaderStage::Compute => {}
             }
         }
     }

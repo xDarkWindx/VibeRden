@@ -1609,10 +1609,7 @@ impl<'a> AmpereLowerCtx<'a> {
                 self.lower_out(insn, guard);
                 return Ok(());
             }
-            0x923 => {
-                self.lower_isberd(insn, guard);
-                return Ok(());
-            }
+            0x923 => return self.lower_isberd(insn, guard),
             0x927 => return self.lower_isbewr(insn, guard),
             // Global / Local / Shared Memory & Atomics
             0x381 | 0x981 => return self.lower_ldg(insn, guard),

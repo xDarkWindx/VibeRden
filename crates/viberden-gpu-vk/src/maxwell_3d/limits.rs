@@ -97,6 +97,18 @@ pub struct Maxwell3dDeviceLimits {
     pub depth_bias_force_unorm: bool,
     /// Whether `VK_EXT_transform_feedback` (`transformFeedback`) is enabled.
     pub transform_feedback: bool,
+    /// Whether `VK_EXT_mesh_shader` (`taskShader` + `meshShader`) is enabled.
+    pub mesh_shader: bool,
+    /// Whether task and mesh stages can require a subgroup size of 32, the size of a guest warp.
+    pub mesh_subgroup_size_32: bool,
+    /// Most workgroups one draw can start along X, for both task and mesh pipelines.
+    pub max_mesh_draw_groups: u32,
+    /// `VkPhysicalDeviceMeshShaderPropertiesEXT::maxTaskPayloadSize`.
+    pub max_task_payload_bytes: u32,
+    /// `VkPhysicalDeviceMeshShaderPropertiesEXT::maxMeshOutputVertices`.
+    pub max_mesh_output_vertices: u32,
+    /// `VkPhysicalDeviceMeshShaderPropertiesEXT::maxMeshOutputPrimitives`.
+    pub max_mesh_output_primitives: u32,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
@@ -271,6 +283,12 @@ impl Maxwell3dDeviceLimits {
             shader_fp32_denorm_flush: false,
             depth_bias_force_unorm: false,
             transform_feedback: false,
+            mesh_shader: false,
+            mesh_subgroup_size_32: false,
+            max_mesh_draw_groups: 0,
+            max_task_payload_bytes: 0,
+            max_mesh_output_vertices: 0,
+            max_mesh_output_primitives: 0,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             framebuffer_color_sample_counts: limits.framebuffer_color_sample_counts.as_raw(),
@@ -315,8 +333,8 @@ impl Maxwell3dDeviceLimits {
             supports_float16: self.shader_float16,
             supports_int8: false,
             supports_buffer_device_address: false,
-            supports_descriptor_indexing: false,
-            supports_mesh_shader: false,
+            supports_descriptor_indexing: self.storage_buffer_array_indexing,
+            supports_mesh_shader: self.mesh_shader,
             supports_buffer_f32_atomic_add: self.shader_buffer_f32_atomic_add,
             supports_buffer_i64_atomics: self.shader_buffer_i64_atomics,
             supports_robust_buffer_access2: self.robust_buffer_access2,
@@ -365,10 +383,14 @@ impl Maxwell3dDeviceLimits {
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
         let mut subgroup_size_ctrl = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut vk12_props = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut mesh_props = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroup_props)
             .push_next(&mut subgroup_size_ctrl)
             .push_next(&mut vk12_props);
+        if context.mesh_shader_enabled() {
+            props2 = props2.push_next(&mut mesh_props);
+        }
         // SAFETY: `h.instance` and `h.physical_device` are live Vulkan 1.3 handles and `props2`
         // points to valid stack-allocated subgroup property structs for the duration of the call.
         unsafe {
@@ -440,6 +462,17 @@ impl Maxwell3dDeviceLimits {
         out.shader_fp32_denorm_flush = vk12_props.shader_denorm_flush_to_zero_float32 == vk::TRUE;
         out.depth_bias_force_unorm = context.depth_bias_force_unorm_enabled();
         out.transform_feedback = context.transform_feedback_enabled();
+        out.mesh_shader = context.mesh_shader_enabled();
+        out.mesh_subgroup_size_32 = context.mesh_required_subgroup_size_32_enabled();
+        let [task_groups, ..] = mesh_props.max_task_work_group_count;
+        let [mesh_groups, ..] = mesh_props.max_mesh_work_group_count;
+        out.max_mesh_draw_groups = task_groups
+            .min(mesh_props.max_task_work_group_total_count)
+            .min(mesh_groups)
+            .min(mesh_props.max_mesh_work_group_total_count);
+        out.max_task_payload_bytes = mesh_props.max_task_payload_size;
+        out.max_mesh_output_vertices = mesh_props.max_mesh_output_vertices;
+        out.max_mesh_output_primitives = mesh_props.max_mesh_output_primitives;
         out.min_subgroup_size = Self::effective_min_subgroup_size(
             subgroup_props.subgroup_size,
             subgroup_size_ctrl.min_subgroup_size,

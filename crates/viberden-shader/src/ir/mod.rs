@@ -14,6 +14,7 @@ use crate::contract::{
     TessellationSpacing, TessellationWinding,
 };
 use crate::header::PixelImap;
+use crate::mesh::MeshInfo;
 
 /// Value types in the Ampere-superset SSA IR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -830,6 +831,26 @@ pub enum Inst {
         cmp: ValueId,
         swap: ValueId,
     },
+    /// Word of the stage buffer input region of a task or mesh program (`ISBERD.ATTR`).
+    LoadIsbeInput {
+        byte_address: ValueId,
+    },
+    /// Word of the stage buffer output region the program itself writes (`ISBERD.ATTR.O`).
+    LoadIsbeOutput {
+        byte_address: ValueId,
+    },
+    /// Word of the task payload or of the mesh attribute region (`ISBEWR.ATTR.O`).
+    StoreIsbeAttr {
+        byte_address: ValueId,
+        value: ValueId,
+    },
+    /// Write to the mesh map region (`ISBEWR.O`): one byte, or four when `word`, where
+    /// `byte_address` names the highest of them.
+    StoreIsbeMap {
+        byte_address: ValueId,
+        value: ValueId,
+        word: bool,
+    },
     /// Workgroup execution + memory barrier (`BAR.SYNC` -> `OpControlBarrier`).
     ControlBarrier,
     /// Memory-only barrier (`MEMBAR` -> `OpMemoryBarrier`).
@@ -1306,6 +1327,8 @@ pub struct IrProgram {
     pub geometry: Option<GeometryInfo>,
     pub tess_control: Option<TessControlInfo>,
     pub tess_eval: Option<TessEvalInfo>,
+    /// Limits and stage buffer layout of a task or mesh program.
+    pub mesh: Option<MeshInfo>,
     pub compute_local_size: [u32; 3],
     pub y_negate: bool,
     /// Emits `OpCapability DenormFlushToZero` + `OpExecutionMode %main DenormFlushToZero 32`
@@ -1330,6 +1353,7 @@ impl IrProgram {
             geometry: None,
             tess_control: None,
             tess_eval: None,
+            mesh: None,
             compute_local_size: [1, 1, 1],
             y_negate: false,
             fp32_denorm_flush: false,

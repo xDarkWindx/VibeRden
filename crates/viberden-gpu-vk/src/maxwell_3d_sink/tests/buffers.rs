@@ -994,6 +994,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
         (2, 256, 0x1_0000, 0x5_0000, true, false),            // Cross-VA RW+RO
     ] {
         let err = sink.fetch_draw_ssbos_recorded(
+            ShaderStage::Vertex,
             &[],
             &ssbo_pair(w0, w1),
             None,
@@ -1019,6 +1020,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     //     (#286(a)) without incrementing ssbo_alias_rejects.
     let coalesced_rw = sink
         .fetch_draw_ssbos_recorded(
+            ShaderStage::Vertex,
             &[],
             &ssbo_pair(true, true),
             None,
@@ -1036,6 +1038,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
 
     let coalesced_rw_ro = sink
         .fetch_draw_ssbos_recorded(
+            ShaderStage::Vertex,
             &[],
             &ssbo_pair(true, false),
             None,
@@ -1053,6 +1056,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     // 2) Physically aliased RO+RO succeeds without incrementing ssbo_alias_rejects.
     let ro_fetched = sink
         .fetch_draw_ssbos_recorded(
+            ShaderStage::Vertex,
             &[],
             &ssbo_pair(false, false),
             None,
@@ -1071,6 +1075,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     let both_writable = ssbo_pair(true, true);
     let disjoint_fetched = sink
         .fetch_draw_ssbos_recorded(
+            ShaderStage::Vertex,
             &[],
             &both_writable,
             None,
@@ -1538,6 +1543,13 @@ fn probe25_targetless_3d_draw_exact_and_resident_with_ssbo_writeback() {
             0xDEAD_BEEFu32.to_le_bytes(),
             "mode={mode:?} targetless rasterized draw must succeed"
         );
+
+        // Ocarina (0400486024DEC000) leaves the pointers of optional outputs of a mesh program at
+        // zero: the program runs, and what it writes there is lost.
+        bus.cpu_write(cb0_va, &0u64.to_le_bytes());
+        bus.cpu_write(ssbo_va, &7u32.to_le_bytes());
+        sink.draw(&cmd, &mut bus).unwrap();
+        assert_eq!(bus.inner.read_bytes(ssbo_va, 4), 7u32.to_le_bytes());
 
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0, "{mode:?}: {:?}", report.messages);

@@ -1508,10 +1508,29 @@ pub struct Maxwell3dDrawState {
     /// Per-stage 64-bit GPU virtual addresses (`PIPELINES[stage]` words `5` high + `6` low)
     /// populated when `is_ampere_shader` is `true` (`[None; 6]` on Maxwell).
     pub ampere_shader_addresses: [Option<GpuVAddr>; NUM_SHADER_STAGES],
+    /// Mesh pipeline registers when an Ampere draw runs task/mesh programs.
+    pub mesh: Option<Maxwell3dMeshState>,
     /// Snapshot of Ampere inline root tables (`banks 24..=31`) when `is_ampere_shader` is `true`.
     pub native_root_tables: Option<Box<NativeRootTables>>,
     /// Decoded transform feedback (stream-out) state when `TRANSFORM_FEEDBACK_ENABLE != 0`.
     pub transform_feedback: Option<Box<Maxwell3dTransformFeedback>>,
+}
+
+/// Mesh pipeline registers of an Ampere 3D draw with `SET_MESH_CONTROL` bit 0 set.
+///
+/// The task and mesh programs are bound to the vertex and tessellation slots, so these registers are
+/// all that tells them from a vertex or tessellation program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dMeshState {
+    /// `SET_MESH_SHADER_A` (`0x0454`): topology and output limits of the mesh program.
+    pub shader_a: u32,
+    /// `SET_MESH_SHADER_B` (`0x0455`): thread count of the mesh program.
+    pub shader_b: u32,
+    /// `SET_MESH_INIT_SHADER` (`0x0456`): threads and output size of the task program.
+    pub init: u32,
+    /// Program address of the geometry slot, when enabled. In a mesh pipeline it holds a program
+    /// header without code: the per-primitive outputs of the mesh program.
+    pub primitive_header: Option<GpuVAddr>,
 }
 
 /// `CLEAR_REPORT_VALUE` naming the counter of samples that pass the depth test.
@@ -5980,6 +5999,7 @@ impl Maxwell3dEngine {
             },
             is_ampere_shader: self.ampere_mode,
             ampere_shader_addresses,
+            mesh: self.decode_mesh_state(&ampere_shader_addresses),
             native_root_tables,
             transform_feedback,
         };
@@ -6278,6 +6298,25 @@ impl Maxwell3dEngine {
             }
         }
         addrs
+    }
+
+    /// Mesh registers of the draw, or `None` when it runs a vertex pipeline.
+    fn decode_mesh_state(
+        &self,
+        programs: &[Option<GpuVAddr>; NUM_SHADER_STAGES],
+    ) -> Option<Maxwell3dMeshState> {
+        if !self.ampere_mode || (self.regs.read(maxwell3d_reg::SET_MESH_CONTROL) & 1) == 0 {
+            return None;
+        }
+        Some(Maxwell3dMeshState {
+            shader_a: self.regs.read(ampere_3d_reg::SET_MESH_SHADER_A),
+            shader_b: self.regs.read(ampere_3d_reg::SET_MESH_SHADER_B),
+            init: self.regs.read(ampere_3d_reg::SET_MESH_INIT_SHADER),
+            primitive_header: programs
+                .get(Maxwell3dShaderSlot::Geometry.index())
+                .copied()
+                .flatten(),
+        })
     }
 
     fn decode_scissor0(&self) -> Maxwell3dScissor {
@@ -6872,8 +6911,8 @@ mod tests {
         DrawArraysIndirectCommand, DrawElementsIndirectCommand, Maxwell3dEngine, Maxwell3dOp,
         Maxwell3dOpKind, Maxwell3dShaderSlot, Maxwell3dStencilFaceState, Maxwell3dSurfaceClip,
         Maxwell3dSurfaceLayout, Maxwell3dTessDomain, Maxwell3dTessOutputPrimitives,
-        Maxwell3dTessSpacing, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, low_u16,
-        maxwell3d_reg, validate_indirect_draw_range,
+        Maxwell3dTessSpacing, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, ampere_3d_reg,
+        low_u16, maxwell3d_reg, validate_indirect_draw_range,
     };
     use crate::{
         maxwell::{
@@ -10283,6 +10322,71 @@ mod tests {
         assert_eq!(state.vertex_streams.len(), 1);
         assert_eq!(state.vertex_streams[0].index, 0);
         assert_eq!(state.vertex_streams[0].range.len(), ByteLen::new(256));
+        Ok(())
+    }
+
+    /// Ampere draws take the mesh registers while `SET_MESH_CONTROL` bit 0 is set; the header of the
+    /// per-primitive outputs is the program of the geometry slot.
+    #[test]
+    fn ampere_draw_carries_the_mesh_registers_while_mesh_control_is_on()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let write_as = |class, eng: &mut Maxwell3dEngine, writes: &[(u16, u32)]| {
+            let mut ops = Vec::new();
+            for &(method, argument) in writes {
+                eng.call_method(
+                    pos(0),
+                    ch()?,
+                    EngineMethodDispatch {
+                        subchannel: 0,
+                        class,
+                        method,
+                        argument,
+                        is_last_call: true,
+                    },
+                    &mut ops,
+                )?;
+            }
+            Ok::<_, MaxwellFrontError>(ops)
+        };
+        let mesh_of = |ops: &[Maxwell3dOp]| match ops.last().map(|op| &op.kind) {
+            Some(Maxwell3dOpKind::DrawArrays { state, .. }) => Ok(state.mesh),
+            _ => Err("expected DrawArrays"),
+        };
+        let turn_mesh_on = [
+            (maxwell3d_reg::SET_MESH_CONTROL, 1),
+            (ampere_3d_reg::SET_MESH_SHADER_A, 0x0012_3452),
+            (ampere_3d_reg::SET_MESH_SHADER_B, 0x0200_0000),
+            (ampere_3d_reg::SET_MESH_INIT_SHADER, 0x0040_1020),
+        ];
+        let draw = [
+            (maxwell3d_reg::DRAW_BEGIN, 4),
+            (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+            (maxwell3d_reg::DRAW_END, 0),
+        ];
+
+        let mut ampere = Maxwell3dEngine::new(MmeLimits::default())?;
+        write_as(MaxwellEngineClass::Ampere3d, &mut ampere, &turn_mesh_on)?;
+        let ops = write_as(MaxwellEngineClass::Ampere3d, &mut ampere, &draw)?;
+        let mesh = mesh_of(&ops)?.ok_or("the draw lost the mesh registers")?;
+        assert_eq!(mesh.shader_a, 0x0012_3452);
+        assert_eq!(mesh.shader_b, 0x0200_0000);
+        assert_eq!(mesh.init, 0x0040_1020);
+        assert_eq!(mesh.primitive_header, None);
+
+        // Turning the mesh pipeline off gives a vertex draw again, whatever the other registers hold.
+        write_as(
+            MaxwellEngineClass::Ampere3d,
+            &mut ampere,
+            &[(maxwell3d_reg::SET_MESH_CONTROL, 0)],
+        )?;
+        let ops = write_as(MaxwellEngineClass::Ampere3d, &mut ampere, &draw)?;
+        assert_eq!(mesh_of(&ops)?, None);
+
+        // Maxwell has no mesh pipeline: the same register number means something else there.
+        let mut maxwell = Maxwell3dEngine::new(MmeLimits::default())?;
+        write_as(MaxwellEngineClass::Maxwell3d, &mut maxwell, &turn_mesh_on)?;
+        let ops = write_as(MaxwellEngineClass::Maxwell3d, &mut maxwell, &draw)?;
+        assert_eq!(mesh_of(&ops)?, None);
         Ok(())
     }
 

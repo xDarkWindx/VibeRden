@@ -10,7 +10,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 40;
+pub const TRANSLATOR_REVISION: u32 = 41;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -996,6 +996,9 @@ pub struct TranslateConfig {
     /// Optional transform feedback (`OpExecutionMode Xfb`) output capture layout for the last
     /// pre-rasterization stage (`Vertex`, `TessEval`, or `Geometry`). Default `None`.
     pub xfb: Option<Arc<XfbConfig>>,
+    /// Generics (bit per location) a Fragment shader receives once per primitive from a mesh
+    /// program. Default `0`.
+    pub per_primitive_generics: u32,
 }
 
 impl Default for TranslateConfig {
@@ -1004,7 +1007,7 @@ impl Default for TranslateConfig {
             unknown_opcode_policy: ShaderUnknownOpcodePolicy::Exact,
             translate_policy_bits: 0,
             device_caps: DeviceCaps::default(),
-            ir_visit_budget: 65_536,
+            ir_visit_budget: 262_144,
             watchdog_threshold_ms: 200,
             color_output_types: [ColorOutputType::Float; MAX_COLOR_OUTPUT_TARGETS],
             fixed_state_point_size: None,
@@ -1031,6 +1034,7 @@ impl Default for TranslateConfig {
             isa: ShaderIsa::Maxwell,
             linked_tsc: false,
             xfb: None,
+            per_primitive_generics: 0,
         }
     }
 }
@@ -1218,6 +1222,10 @@ impl ShaderCacheKey {
     /// Computes the exact same [`ShaderCacheKey`] as [`Self::compute_for_config`] from a
     /// precomputed [`ShaderBytecodeDigest`] in O(1) time.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "hashes every field of the configuration in one place"
+    )]
     pub fn compute_from_digest(digest: ShaderBytecodeDigest, config: &TranslateConfig) -> Self {
         let stage = digest.stage;
         let mut hasher = Self::hash_base_from_digest(
@@ -1305,7 +1313,16 @@ impl ShaderCacheKey {
                     hasher.write_u64(u64::from(config.compute_shared_memory_bytes));
                 }
             }
-            ShaderStage::Task | ShaderStage::Mesh => hasher.write_u64(0),
+            // The mesh registers are part of the bytecode (`mesh::attach_mesh_state`).
+            ShaderStage::Task | ShaderStage::Mesh => {
+                hasher.write_u64(config.viewport_swizzle.packed());
+                hasher.write_u64(u64::from(config.convert_depth_mode_minus_one_to_one));
+                hasher.write_u64(
+                    config
+                        .fixed_state_point_size
+                        .map_or(0, |bits| u64::from(bits) | (1 << 32)),
+                );
+            }
         }
         if config.unnormalized_tex_mask != 0 {
             let lo =
@@ -1339,6 +1356,11 @@ impl ShaderCacheKey {
             ] {
                 hasher.write_u64(w);
             }
+        }
+        if stage == ShaderStage::Fragment && config.per_primitive_generics != 0 {
+            const PER_PRIMITIVE_TAG: u64 = 0x5644_5050_5249_0001;
+            hasher.write_u64(PER_PRIMITIVE_TAG);
+            hasher.write_u64(u64::from(config.per_primitive_generics));
         }
         if config.linked_tsc {
             const LINKED_TSC_TAG: u64 = 0x5644_4C54_5343_0001;

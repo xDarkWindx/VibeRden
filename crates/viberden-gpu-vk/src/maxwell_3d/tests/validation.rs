@@ -1580,21 +1580,32 @@ fn w26a1_d2_last_geo_stage_and_tess_validation() {
 
     // 1) Last active pre-rasterization geometry stage selection (#304 [D2]).
     assert_eq!(
-        resolve_last_geometry_stage(false, false),
+        resolve_last_geometry_stage(Maxwell3dTopology::TriangleList, false, false),
         ShaderStage::Vertex
     );
     assert_eq!(
-        resolve_last_geometry_stage(true, false),
+        resolve_last_geometry_stage(Maxwell3dTopology::TriangleList, true, false),
         ShaderStage::TessEval
     );
     assert_eq!(
-        resolve_last_geometry_stage(false, true),
+        resolve_last_geometry_stage(Maxwell3dTopology::TriangleList, false, true),
         ShaderStage::Geometry
     );
     assert_eq!(
-        resolve_last_geometry_stage(true, true),
+        resolve_last_geometry_stage(Maxwell3dTopology::TriangleList, true, true),
         ShaderStage::Geometry
     );
+    // A mesh program closes a mesh pipeline, alone or after a task program.
+    for (task, has_second_program) in [(false, false), (true, true)] {
+        assert_eq!(
+            resolve_last_geometry_stage(
+                Maxwell3dTopology::MeshGroups { task },
+                false,
+                has_second_program
+            ),
+            ShaderStage::Mesh
+        );
+    }
 
     // 2) Clip-space adjustments + user_clip_enable route ONLY to last_geo_stage, while
     //    per-stage unnormalized_tex_mask stays isolated per stage.

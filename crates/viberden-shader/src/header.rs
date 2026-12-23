@@ -130,6 +130,9 @@ fn parse_stage_and_sph(common0: u32) -> Result<(MaxwellSphType, ShaderStage), Sh
         3 => ShaderStage::TessEval,
         4 => ShaderStage::Geometry,
         5 => ShaderStage::Fragment,
+        // Never in a guest header: `mesh::attach_mesh_state` writes these.
+        6 => ShaderStage::Task,
+        7 => ShaderStage::Mesh,
         _ => {
             return Err(ShaderError::InvalidHeader {
                 reason: "unsupported shader_type in common0",
@@ -143,6 +146,8 @@ fn parse_stage_and_sph(common0: u32) -> Result<(MaxwellSphType, ShaderStage), Sh
                 | ShaderStage::TessControl
                 | ShaderStage::TessEval
                 | ShaderStage::Geometry
+                | ShaderStage::Task
+                | ShaderStage::Mesh
         ),
         MaxwellSphType::Ps => stage == ShaderStage::Fragment,
     };

@@ -171,6 +171,8 @@ impl Maxwell3dVkSession {
                 | ShaderStage::TessControl
                 | ShaderStage::TessEval
                 | ShaderStage::Geometry
+                | ShaderStage::Task
+                | ShaderStage::Mesh
                 | ShaderStage::Fragment
         ) || slot >= MAX_TEXTURE_2D_SLOTS
         {

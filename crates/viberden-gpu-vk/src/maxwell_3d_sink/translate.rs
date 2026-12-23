@@ -14,6 +14,7 @@ use viberden_shader::{
 
 use super::cbufs::stage_const_buffers;
 use super::exact_draw::{ValidatedDrawContext, build_vertex_input_types_from_attribs};
+use super::mesh_programs::MeshDrawState;
 use super::worker::{
     ActiveSessionKey, CachedShaderTranslation, CachedStageTranslation, OptionalDrawStages,
     WorkerMsg,
@@ -315,6 +316,7 @@ impl VkMaxwell3dSink {
         alpha_test: Option<viberden_shader::AlphaTestConfig>,
         dual_source_blend: bool,
         xfb_config: Option<&Arc<XfbConfig>>,
+        mesh: Option<&MeshDrawState>,
     ) -> Result<(CachedStageTranslation, CachedStageTranslation), GpuExecError> {
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
@@ -372,6 +374,7 @@ impl VkMaxwell3dSink {
                 c.dual_source_blend = dual_src;
                 c.demote_to_helper_invocation = demote;
                 c.linked_tsc = linked_tsc;
+                c.per_primitive_generics = mesh.map_or(0, MeshDrawState::per_primitive_generics);
                 c
             },
         )?;
@@ -396,6 +399,7 @@ impl VkMaxwell3dSink {
         ctx: &ValidatedDrawContext,
         topology: Maxwell3dTopology,
         xfb_config: Option<&Arc<XfbConfig>>,
+        mesh: Option<&MeshDrawState>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<OptionalDrawStages, GpuExecError> {
         let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
@@ -405,7 +409,9 @@ impl VkMaxwell3dSink {
             ShaderIsa::Maxwell
         };
         let linked_tsc = ctx.via_header_index;
-        let last_geo = if cmd.gs_program.enabled {
+        let last_geo = if mesh.is_some() {
+            ShaderStage::Mesh
+        } else if cmd.gs_program.enabled {
             ShaderStage::Geometry
         } else if cmd.tes_program.enabled {
             ShaderStage::TessEval
@@ -429,6 +435,18 @@ impl VkMaxwell3dSink {
                 &self.dirty_ssbos,
                 bus,
             )?;
+            let (stage, bc, dig) = match mesh {
+                Some(state) => {
+                    let (bc, dig) = self.mesh_programs.attach(
+                        prog.gpu_va.get(),
+                        &bc,
+                        ShaderStage::Mesh,
+                        state,
+                    )?;
+                    (ShaderStage::Mesh, bc, dig)
+                }
+                None => (stage, bc, dig),
+            };
             let is_last_geo = stage == last_geo;
             let (_, tr, bc_out, _) =
                 self.translate_stage_with_device_caps_sync(&bc, dig, ctx, err_op, |base| {
@@ -471,7 +489,17 @@ impl VkMaxwell3dSink {
             BIND_GROUP_STAGE_GEOMETRY,
             "maxwell3d_gs_translate_failed",
         )?;
-        let out = OptionalDrawStages { tcs, tes, gs };
+        // Task and mesh are the first and last stages of a mesh pipeline, so the mesh program goes
+        // where a geometry program would.
+        let out = if mesh.is_some() {
+            OptionalDrawStages {
+                tcs,
+                tes: None,
+                gs: tes,
+            }
+        } else {
+            OptionalDrawStages { tcs, tes, gs }
+        };
         if out.has_ssbos() && !self.device_caps_synced {
             let target_key = ActiveSessionKey::from_slice(
                 ctx.pixel_width,

@@ -12,12 +12,12 @@ use super::{
     DrawArraysIndirectCommand, DrawElementsIndirectCommand, GpuExecError, GpuMemoryBus,
     MAX_CONST_BUFFER_SLOTS, MAX_GPU_VA_40_EXCLUSIVE, Maxwell3dAlphaTestState, Maxwell3dBlendState,
     Maxwell3dClearTargets, Maxwell3dConstBufferBinding, Maxwell3dDepthState,
-    Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dLogicOpState, Maxwell3dMsaaMode,
-    Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget,
-    Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dTransformFeedback,
-    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dWindowOrigin,
-    Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS, NativeRootTables,
-    validate_indirect_draw_range,
+    Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dLogicOpState, Maxwell3dMeshState,
+    Maxwell3dMsaaMode, Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState,
+    Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip,
+    Maxwell3dTransformFeedback, Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport,
+    Maxwell3dWindowOrigin, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS,
+    NativeRootTables, validate_indirect_draw_range,
 };
 
 /// Report of the counter of samples that pass the depth test.
@@ -361,6 +361,9 @@ pub struct Maxwell3dDrawSnapshot {
     pub msaa_mode: Maxwell3dMsaaMode,
     /// `true` for Switch 2 / Ampere 3D (`0xC797`) draws (`false` for Switch 1 Maxwell `0xB197`).
     pub is_ampere_shader: bool,
+    /// Mesh pipeline registers: `Some` when [`Self::vertex_program`] (and [`Self::tes_program`]) hold
+    /// task/mesh programs and the vertex or index count is a number of workgroups.
+    pub mesh: Option<Maxwell3dMeshState>,
     /// Ampere 3D inline root tables mapped to constant buffer banks `24..=31` (`None` on Switch 1).
     pub native_root_tables: Option<Box<NativeRootTables>>,
     /// Decoded transform feedback (stream-out) state when `TRANSFORM_FEEDBACK_ENABLE != 0`.
@@ -682,6 +685,7 @@ fn build_draw_snapshot_common(
         user_clip_op: state.user_clip_op,
         msaa_mode,
         is_ampere_shader: state.is_ampere_shader,
+        mesh: state.mesh,
         native_root_tables: state.native_root_tables.take(),
         transform_feedback: state.transform_feedback.take(),
     })

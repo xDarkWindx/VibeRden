@@ -35,7 +35,7 @@ use super::residency::{build_rt_resident_key, build_zeta_resident_key};
 use super::ssbos::{
     FetchedDrawSsbos, for_each_changed_byte_span, trim_greedy_draw_ssbos_against_non_ssbos,
 };
-use super::state::resolve_draw_rasterizer_and_bias;
+use super::state::{first_stage, resolve_draw_rasterizer_and_bias};
 use super::storage_images::{
     ResidentStorageImageAcc, check_cross_class_storage_image_aliases_with_extra_tex,
     fetch_stage_graphics_storage_images_resident, write_storage_image_readbacks_to_bus_gob_swap,
@@ -446,7 +446,7 @@ impl VkMaxwell3dSink {
         {
             let root_tables = cmd.native_root_tables.as_deref();
             fetch_stage_graphics_storage_images_resident(
-                ShaderStage::Vertex,
+                first_stage(cmd),
                 &vs_tr_ref.resources.storage_images,
                 &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
                 root_tables,
@@ -607,7 +607,7 @@ impl VkMaxwell3dSink {
             (
                 &mut vs_bank,
                 vs_bank_memo,
-                ShaderStage::Vertex,
+                first_stage(cmd),
                 &vs_tr_ref.resources.textures_2d,
                 vs_key_ref,
                 &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
@@ -1190,11 +1190,14 @@ impl VkMaxwell3dSink {
                             c
                         })
                         .collect();
-                    let (vs_u, fs_u) = compute_unnormalized_tex_masks(&stripped_norm);
-                    let (vs_ui, vs_si, fs_ui, fs_si) = compute_integer_tex_masks(&stripped_norm);
-                    let (vs_sb, _, _, _, fs_sb) = compute_sampled_buffer_tex_masks(&stripped_norm);
+                    let (vs_u, fs_u) =
+                        compute_unnormalized_tex_masks(&stripped_norm, first_stage(cmd));
+                    let (vs_ui, vs_si, fs_ui, fs_si) =
+                        compute_integer_tex_masks(&stripped_norm, first_stage(cmd));
+                    let (vs_sb, _, _, _, fs_sb) =
+                        compute_sampled_buffer_tex_masks(&stripped_norm, first_stage(cmd));
                     let (unnorm_mask, uint_mask, sint_mask, sampled_buffer_mask) =
-                        if stage == ShaderStage::Vertex {
+                        if stage == first_stage(cmd) {
                             (vs_u, vs_ui, vs_si, vs_sb)
                         } else {
                             (fs_u, fs_ui, fs_si, fs_sb)
@@ -2712,7 +2715,7 @@ impl VkMaxwell3dSink {
         let (mut vs_unnorm, mut fs_unnorm) = if normal_textures.is_empty() {
             (vs_bank.unnorm_mask, fs_bank.unnorm_mask)
         } else {
-            let (vu, fu) = compute_unnormalized_tex_masks(&normal_textures);
+            let (vu, fu) = compute_unnormalized_tex_masks(&normal_textures, first_stage(cmd));
             (vu | vs_bank.unnorm_mask, fu | fs_bank.unnorm_mask)
         };
         let (mut vs_unsigned_tex, mut vs_signed_tex, mut fs_unsigned_tex, mut fs_signed_tex) =
@@ -2724,7 +2727,8 @@ impl VkMaxwell3dSink {
                     fs_bank.sint_mask,
                 )
             } else {
-                let (vui, vsi, fui, fsi) = compute_integer_tex_masks(&normal_textures);
+                let (vui, vsi, fui, fsi) =
+                    compute_integer_tex_masks(&normal_textures, first_stage(cmd));
                 (
                     vui | vs_bank.uint_mask,
                     vsi | vs_bank.sint_mask,
@@ -2737,7 +2741,7 @@ impl VkMaxwell3dSink {
                 let bit = 1u128 << binding.slot;
                 if !*normalized_coords {
                     match binding.stage {
-                        ShaderStage::Vertex => vs_unnorm |= bit,
+                        s if s == first_stage(cmd) => vs_unnorm |= bit,
                         ShaderStage::Fragment => fs_unnorm |= bit,
                         _ => {}
                     }
@@ -2755,13 +2759,13 @@ impl VkMaxwell3dSink {
                 };
                 if is_uint_vk_format(vk_fmt) || aspect == vk::ImageAspectFlags::STENCIL {
                     match binding.stage {
-                        ShaderStage::Vertex => vs_unsigned_tex |= bit,
+                        s if s == first_stage(cmd) => vs_unsigned_tex |= bit,
                         ShaderStage::Fragment => fs_unsigned_tex |= bit,
                         _ => {}
                     }
                 } else if is_sint_vk_format(vk_fmt) {
                     match binding.stage {
-                        ShaderStage::Vertex => vs_signed_tex |= bit,
+                        s if s == first_stage(cmd) => vs_signed_tex |= bit,
                         ShaderStage::Fragment => fs_signed_tex |= bit,
                         _ => {}
                     }
@@ -2777,7 +2781,8 @@ impl VkMaxwell3dSink {
                 fs_bank.sampled_buffer_mask,
             )
         } else {
-            let (vs, tcs, tes, gs, fs) = compute_sampled_buffer_tex_masks(&normal_textures);
+            let (vs, tcs, tes, gs, fs) =
+                compute_sampled_buffer_tex_masks(&normal_textures, first_stage(cmd));
             (
                 vs | vs_bank.sampled_buffer_mask,
                 tcs,

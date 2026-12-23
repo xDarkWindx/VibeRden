@@ -16,7 +16,7 @@ import traceback
 
 import renderdoc as rd
 
-ACTION_KINDS = ('Drawcall', 'Dispatch', 'Clear', 'Copy', 'Resolve', 'Present')
+ACTION_KINDS = ('Drawcall', 'MeshDispatch', 'Dispatch', 'Clear', 'Copy', 'Resolve', 'Present')
 HISTORY_FLAGS = ('sampleMasked', 'backfaceCulled', 'depthClipped', 'depthBoundsFailed', 'viewClipped', 'scissorClipped',
                  'shaderDiscarded', 'depthTestFailed', 'stencilTestFailed', 'unboundPS', 'directShaderWrite')
 

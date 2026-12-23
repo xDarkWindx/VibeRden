@@ -13,6 +13,8 @@ use crate::contract::ShaderError;
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 /// SPIR-V 1.3 version word (`0x00010300`).
 pub const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
+/// SPIR-V 1.4 version word (`0x00010400`), the lowest `SPV_EXT_mesh_shader` accepts.
+pub const SPIRV_VERSION_1_4: u32 = 0x0001_0400;
 
 const OP_EXT_INST_IMPORT: u16 = 11;
 const OP_MEMORY_MODEL: u16 = 14;
@@ -105,6 +107,7 @@ const OP_VECTOR_EXTRACT_DYNAMIC: u16 = 77;
 const OP_IMAGE_QUERY_LOD: u16 = 105;
 const OP_ATOMIC_LOAD: u16 = 227;
 const OP_IS_HELPER_INVOCATION_EXT: u16 = 5381;
+const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
 
 fn result_id_offset(opcode: u16) -> Option<usize> {
     match opcode {
@@ -203,6 +206,7 @@ fn is_terminator(opcode: u16) -> bool {
             | OP_RETURN
             | OP_RETURN_VALUE
             | OP_UNREACHABLE
+            | OP_EMIT_MESH_TASKS_EXT
     )
 }
 

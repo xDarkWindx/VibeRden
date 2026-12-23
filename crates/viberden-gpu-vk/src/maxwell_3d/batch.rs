@@ -11,7 +11,10 @@ use ash::vk::{
 };
 use viberden_types::{ContentEpoch, GpuFenceSeq, ImageHandle, PageIndex};
 
-use super::barriers::{cmd_post_render_pass_general_barrier, cmd_resident_surface_barrier_layers};
+use super::barriers::{
+    cmd_post_render_pass_general_barrier, cmd_resident_surface_barrier_layers,
+    graphics_shader_stages,
+};
 use super::descriptors::create_reusable_descriptor_pool;
 use super::fused_draw::DrawTransient;
 use super::perf::Vk3dPerfAtomics;
@@ -610,9 +613,7 @@ impl Maxwell3dVkSession {
             unsafe {
                 dev.cmd_pipeline_barrier(
                     cb,
-                    Stg::COMPUTE_SHADER
-                        .bitor(Stg::VERTEX_SHADER)
-                        .bitor(Stg::FRAGMENT_SHADER),
+                    Stg::COMPUTE_SHADER.bitor(graphics_shader_stages(&self.device_limits)),
                     Stg::TRANSFER,
                     vk::DependencyFlags::empty(),
                     std::slice::from_ref(&pre_bar),

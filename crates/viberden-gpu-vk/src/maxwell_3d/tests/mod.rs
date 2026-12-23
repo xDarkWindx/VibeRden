@@ -270,6 +270,12 @@ fn test_device_limits() -> Maxwell3dDeviceLimits {
     Maxwell3dDeviceLimits {
         shader_float16: true,
         shader_fp32_denorm_flush: true,
+        mesh_shader: false,
+        mesh_subgroup_size_32: false,
+        max_mesh_draw_groups: 0,
+        max_task_payload_bytes: 0,
+        max_mesh_output_vertices: 0,
+        max_mesh_output_primitives: 0,
         max_vertex_input_attributes: 16,
         max_vertex_input_bindings: 16,
         max_vertex_input_attribute_offset: 2047,

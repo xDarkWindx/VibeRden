@@ -247,6 +247,13 @@ impl AmpereLowerCtx<'_> {
 
     /// Returns the 0..31 guest warp lane ID (`raw_lane & 31` on Wave64+ hosts).
     pub(super) fn guest_lane_id(&mut self) -> ValueId {
+        if self.is_mesh_pipeline_stage() {
+            // One warp runs the whole workgroup, so the lane is the thread.
+            return self.emit(
+                Some(IrType::U32),
+                Inst::LoadSysVal(SysVal::LocalInvocationId(0)),
+            );
+        }
         let raw = self.emit(
             Some(IrType::U32),
             Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
@@ -361,6 +368,9 @@ impl AmpereLowerCtx<'_> {
             58 => self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::SubgroupLeMask)),
             59 => self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::SubgroupGtMask)),
             60 => self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::SubgroupGeMask)),
+            // Shading rate: every fragment is 1x1 (width in byte 1, height in byte 2) without
+            // variable-rate shading.
+            132 => self.const_u32(0x0001_0100),
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset: insn.offset,
@@ -1087,7 +1097,62 @@ impl AmpereLowerCtx<'_> {
         }
     }
 
-    pub(super) fn lower_isberd(&mut self, insn: &AmpereInsn, guard: Option<ValueId>) {
+    fn is_mesh_pipeline_stage(&self) -> bool {
+        matches!(self.header.stage, ShaderStage::Task | ShaderStage::Mesh)
+    }
+
+    /// Byte address of a stage buffer access: `Ra + offset`.
+    ///
+    /// Bits `64..75` must be zero, `75` is `.32`, `76..78` the region (`3` attributes, `0` map),
+    /// `78` `.SKEW` (the programs compute the full address themselves) and `79` the output buffer
+    /// (`Vibeden lowering/attribute.h:128`).
+    fn isbe_address(&mut self, insn: &AmpereInsn) -> Result<ValueId, ShaderError> {
+        if insn.bits(64, 11) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "unknown stage buffer access mode",
+            });
+        }
+        let reg = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
+        let offset = self.const_u32(insn.bits(40, 24));
+        if reg == REG_RZ {
+            return Ok(offset);
+        }
+        let base = self.read_u32(reg);
+        Ok(self.emit(Some(IrType::U32), Inst::IAdd(base, offset)))
+    }
+
+    fn lower_mesh_isberd(
+        &mut self,
+        insn: &AmpereInsn,
+        guard: Option<ValueId>,
+    ) -> Result<(), ShaderError> {
+        if insn.bits(75, 3) != 0b111 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "stage buffer read that is not a 32-bit attribute",
+            });
+        }
+        let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
+        let byte_address = self.isbe_address(insn)?;
+        let load = if insn.bits(79, 1) != 0 {
+            Inst::LoadIsbeOutput { byte_address }
+        } else {
+            Inst::LoadIsbeInput { byte_address }
+        };
+        let value = self.emit(Some(IrType::U32), load);
+        self.write_u32(dst, value, guard);
+        Ok(())
+    }
+
+    pub(super) fn lower_isberd(
+        &mut self,
+        insn: &AmpereInsn,
+        guard: Option<ValueId>,
+    ) -> Result<(), ShaderError> {
+        if self.is_mesh_pipeline_stage() {
+            return self.lower_mesh_isberd(insn, guard);
+        }
         let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
         let offset_reg = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
         let imm = insn.bits(40, 16);
@@ -1115,7 +1180,7 @@ impl AmpereLowerCtx<'_> {
                 },
             );
             self.write_f32(dst, f, guard);
-            return;
+            return Ok(());
         }
         let base = self.read_u32(offset_reg);
         let val = if skew {
@@ -1125,6 +1190,7 @@ impl AmpereLowerCtx<'_> {
             base
         };
         self.write_u32(dst, val, guard);
+        Ok(())
     }
 
     pub(super) fn lower_isbewr(
@@ -1132,12 +1198,42 @@ impl AmpereLowerCtx<'_> {
         insn: &AmpereInsn,
         guard: Option<ValueId>,
     ) -> Result<(), ShaderError> {
+        if !self.is_mesh_pipeline_stage() {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "ISBEWR outside a task or mesh program",
+            });
+        }
+        let (word, region, output) = (
+            insn.bits(75, 1) != 0,
+            insn.bits(76, 2),
+            insn.bits(79, 1) != 0,
+        );
+        if !output || !matches!((region, word), (0, _) | (3, true)) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "stage buffer write that is not to the output attributes or map",
+            });
+        }
         let data = u8::try_from(insn.bits(32, 8)).unwrap_or(REG_RZ);
-        let imm = insn.bits(40, 16);
-        let attr = attr_from_byte_offset(imm, insn.offset)?;
-        let val = self.read_f32(data);
+        let byte_address = self.isbe_address(insn)?;
+        let value = self.read_u32(data);
         self.emit_predicated_side_effect(guard, |c| {
-            c.emit(None, Inst::StoreAttr { attr, value: val });
+            c.emit(
+                None,
+                if region == 3 {
+                    Inst::StoreIsbeAttr {
+                        byte_address,
+                        value,
+                    }
+                } else {
+                    Inst::StoreIsbeMap {
+                        byte_address,
+                        value,
+                        word,
+                    }
+                },
+            );
         });
         Ok(())
     }

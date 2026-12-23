@@ -79,6 +79,7 @@ pub(crate) struct VkContextHandles {
     device: Option<ash::Device>,
     pub(crate) depth_bias_control: Option<ash::ext::depth_bias_control::Device>,
     pub(crate) transform_feedback: Option<ash::ext::transform_feedback::Device>,
+    pub(crate) mesh_shader: Option<ash::ext::mesh_shader::Device>,
     pub(crate) queue: vk::Queue,
     pub(crate) command_pool: vk::CommandPool,
     pub(crate) command_buffer: vk::CommandBuffer,
@@ -324,6 +325,7 @@ fn create_instance_and_surface(
         device: None,
         depth_bias_control: None,
         transform_feedback: None,
+        mesh_shader: None,
         queue: vk::Queue::null(),
         command_pool: vk::CommandPool::null(),
         command_buffer: vk::CommandBuffer::null(),
@@ -468,6 +470,8 @@ impl LogicalDeviceFeatureFlags {
     const SAMPLER_FILTER_MINMAX: u64 = 0x8000_0000;
     const TRANSFORM_FEEDBACK: u64 = 1 << 32;
     const SUBGROUP_SIZE_CONTROL: u64 = 1 << 33;
+    const MESH_SHADER: u64 = 1 << 34;
+    const MESH_SUBGROUP_SIZE_32: u64 = 1 << 35;
     const STORAGE_BUFFER_ARRAY_INDEXING: u64 = 1 << 36;
     const OCCLUSION_QUERY_PRECISE: u64 = 1 << 37;
     const ALL: Self = Self(u64::MAX);
@@ -631,6 +635,7 @@ const EXT_ROBUSTNESS2: &str = "VK_EXT_robustness2";
 const EXT_SHADER_ATOMIC_FLOAT: &str = "VK_EXT_shader_atomic_float";
 const EXT_DEPTH_BIAS_CONTROL: &str = "VK_EXT_depth_bias_control";
 const EXT_TRANSFORM_FEEDBACK: &str = "VK_EXT_transform_feedback";
+const EXT_MESH_SHADER: &str = "VK_EXT_mesh_shader";
 
 const fn select_optional_ssbo_atomic_features(
     has_robust2_ext: bool,
@@ -685,7 +690,9 @@ struct ProbedOptionalFeatures {
     shader_draw_parameters: bool,
     depth_bias_force_unorm: bool,
     transform_feedback: bool,
+    mesh_shader: bool,
     subgroup_size_control: bool,
+    mesh_subgroup_size_32: bool,
     storage_buffer_array_indexing: bool,
     max_compute_workgroup_subgroups: u32,
 }
@@ -733,6 +740,9 @@ fn probe_optional_ssbo_atomic_features(
     let has_transform_feedback_ext = raw_exts
         .iter()
         .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_TRANSFORM_FEEDBACK);
+    let has_mesh_shader_ext = raw_exts
+        .iter()
+        .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_MESH_SHADER);
 
     let mut vk11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -741,6 +751,7 @@ fn probe_optional_ssbo_atomic_features(
     let mut f32_atomic = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
     let mut depth_bias_ctrl = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
     let mut transform_fb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
+    let mut mesh_feat = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
     let mut feats2 = vk::PhysicalDeviceFeatures2::default()
         .push_next(&mut vk11)
         .push_next(&mut vk12)
@@ -756,6 +767,9 @@ fn probe_optional_ssbo_atomic_features(
     }
     if has_transform_feedback_ext {
         feats2 = feats2.push_next(&mut transform_fb);
+    }
+    if has_mesh_shader_ext {
+        feats2 = feats2.push_next(&mut mesh_feat);
     }
     // SAFETY: `pdev` reports Vulkan >= 1.3; chained feature structs stay alive across the call.
     unsafe { instance.get_physical_device_features2(pdev, &mut feats2) };
@@ -802,17 +816,28 @@ fn probe_optional_ssbo_atomic_features(
     let transform_feedback_ok = has_transform_feedback_ext
         && transform_fb.transform_feedback == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::TRANSFORM_FEEDBACK);
+    // Task and mesh are used together: a game that draws with one binds the other to most draws.
+    let mesh_shader_ok = has_mesh_shader_ext
+        && mesh_feat.task_shader == vk::TRUE
+        && mesh_feat.mesh_shader == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::MESH_SHADER);
     let storage_buffer_array_indexing_ok = vk12.shader_storage_buffer_array_non_uniform_indexing
         == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::STORAGE_BUFFER_ARRAY_INDEXING);
-    let subgroup_size_control_ok = vk13.subgroup_size_control == vk::TRUE
-        && props_subgroup_ctrl
-            .required_subgroup_size_stages
-            .contains(vk::ShaderStageFlags::COMPUTE)
-        && props_subgroup_ctrl.min_subgroup_size <= 32
-        && props_subgroup_ctrl.max_subgroup_size >= 32
-        && props_subgroup_ctrl.max_compute_workgroup_subgroups > 0
+    let subgroup_size_32 = |stages: vk::ShaderStageFlags| {
+        vk13.subgroup_size_control == vk::TRUE
+            && props_subgroup_ctrl
+                .required_subgroup_size_stages
+                .contains(stages)
+            && props_subgroup_ctrl.min_subgroup_size <= 32
+            && props_subgroup_ctrl.max_subgroup_size >= 32
+            && props_subgroup_ctrl.max_compute_workgroup_subgroups > 0
+    };
+    let subgroup_size_control_ok = subgroup_size_32(vk::ShaderStageFlags::COMPUTE)
         && allow_features.contains(LogicalDeviceFeatureFlags::SUBGROUP_SIZE_CONTROL);
+    let mesh_subgroup_size_32_ok = mesh_shader_ok
+        && subgroup_size_32(vk::ShaderStageFlags::TASK_EXT | vk::ShaderStageFlags::MESH_EXT)
+        && allow_features.contains(LogicalDeviceFeatureFlags::MESH_SUBGROUP_SIZE_32);
     Ok(ProbedOptionalFeatures {
         robust_buffer_access2: en_robust2,
         shader_buffer_f32_atomic_add: f32_add_ok,
@@ -826,7 +851,9 @@ fn probe_optional_ssbo_atomic_features(
         shader_draw_parameters: shader_draw_parameters_ok,
         depth_bias_force_unorm: depth_bias_force_unorm_ok,
         transform_feedback: transform_feedback_ok,
+        mesh_shader: mesh_shader_ok,
         subgroup_size_control: subgroup_size_control_ok,
+        mesh_subgroup_size_32: mesh_subgroup_size_32_ok,
         storage_buffer_array_indexing: storage_buffer_array_indexing_ok,
         max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
@@ -868,6 +895,9 @@ fn init_logical_device(
     }
     if opt.transform_feedback {
         append_unique_ext(&mut final_exts, EXT_TRANSFORM_FEEDBACK);
+    }
+    if opt.mesh_shader {
+        append_unique_ext(&mut final_exts, EXT_MESH_SHADER);
     }
     let e_cs = to_cstrings(&final_exts)?;
     let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
@@ -920,6 +950,12 @@ fn init_logical_device(
     if opt.subgroup_size_control {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SUBGROUP_SIZE_CONTROL;
     }
+    if opt.mesh_shader {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::MESH_SHADER;
+    }
+    if opt.mesh_subgroup_size_32 {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::MESH_SUBGROUP_SIZE_32;
+    }
     if opt.storage_buffer_array_indexing {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::STORAGE_BUFFER_ARRAY_INDEXING;
     }
@@ -943,7 +979,7 @@ fn init_logical_device(
         .dynamic_rendering(true)
         .synchronization2(true)
         .shader_demote_to_helper_invocation(opt.shader_demote_to_helper_invocation)
-        .subgroup_size_control(opt.subgroup_size_control);
+        .subgroup_size_control(opt.subgroup_size_control || opt.mesh_subgroup_size_32);
     let mut en_maint1 =
         vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default().swapchain_maintenance1(true);
     let mut en_robust2_feat =
@@ -955,6 +991,9 @@ fn init_logical_device(
         .least_representable_value_force_unorm_representation(true);
     let mut en_transform_fb_feat =
         vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default().transform_feedback(true);
+    let mut en_mesh_feat = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+        .task_shader(true)
+        .mesh_shader(true);
     let mut dev_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&q_info))
         .enabled_extension_names(&e_ptrs)
@@ -977,6 +1016,9 @@ fn init_logical_device(
     if opt.transform_feedback {
         dev_info = dev_info.push_next(&mut en_transform_fb_feat);
     }
+    if opt.mesh_shader {
+        dev_info = dev_info.push_next(&mut en_mesh_feat);
+    }
     // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en11`, `en12`, `en13`, and optional feature structs live across the call.
     let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }
         .map_err(|e| vk_err("vkCreateDevice", e))?;
@@ -986,6 +1028,9 @@ fn init_logical_device(
     h.transform_feedback = opt
         .transform_feedback
         .then(|| ash::ext::transform_feedback::Device::new(&h.instance, &device));
+    h.mesh_shader = opt
+        .mesh_shader
+        .then(|| ash::ext::mesh_shader::Device::new(&h.instance, &device));
     h.physical_device = pdev;
     h.queue_family_index = qfi;
     // SAFETY: `h.instance` and `pdev` are valid handles.
@@ -1529,12 +1574,27 @@ impl VkHeadlessContext {
             .contains(LogicalDeviceFeatureFlags::TRANSFORM_FEEDBACK)
     }
 
+    /// Returns whether `VK_EXT_mesh_shader` (`taskShader` + `meshShader`) was enabled on the logical
+    /// device.
+    #[must_use]
+    pub const fn mesh_shader_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::MESH_SHADER)
+    }
+
     /// Returns whether shaders can index an array of storage buffers by a value that differs between
     /// invocations (`shaderStorageBufferArrayNonUniformIndexing`).
     #[must_use]
     pub const fn storage_buffer_array_indexing_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::STORAGE_BUFFER_ARRAY_INDEXING)
+    }
+
+    /// Returns whether task and mesh stages can require a subgroup size of 32.
+    #[must_use]
+    pub const fn mesh_required_subgroup_size_32_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::MESH_SUBGROUP_SIZE_32)
     }
 
     /// Returns whether Vulkan 1.0 `logicOp` was enabled on the logical device.

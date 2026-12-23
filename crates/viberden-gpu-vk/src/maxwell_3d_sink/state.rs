@@ -10,7 +10,7 @@ use viberden_gpu_core::maxwell::{
     Maxwell3dWindowOriginMode,
 };
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat};
-use viberden_shader::{AttrId, ShaderIsa};
+use viberden_shader::{AttrId, ShaderIsa, ShaderStage};
 
 use super::ranges::gpu_ranges_alias;
 use super::surface_io::decode_supported_zeta_format;
@@ -207,7 +207,8 @@ pub(super) fn resolve_draw_depth_bias(
         Maxwell3dTopology::TriangleList
         | Maxwell3dTopology::TriangleStrip
         | Maxwell3dTopology::TriangleFan
-        | Maxwell3dTopology::Patches => match polygon_mode {
+        | Maxwell3dTopology::Patches
+        | Maxwell3dTopology::MeshGroups { .. } => match polygon_mode {
             PolygonMode::Point => offset.point_enable,
             PolygonMode::Line => offset.line_enable,
             PolygonMode::Fill => offset.fill_enable,
@@ -304,6 +305,49 @@ pub const fn map_maxwell_topology(raw: u32) -> Result<Maxwell3dTopology, GpuExec
             op: "maxwell3d_topology",
         }),
     }
+}
+
+/// Topology of the pipeline that runs `cmd`: its mesh programs, or the primitive it assembles.
+pub(super) const fn draw_topology(
+    cmd: &Maxwell3dDrawSnapshot,
+) -> Result<Maxwell3dTopology, GpuExecError> {
+    if cmd.mesh.is_some() {
+        // The tessellation slot holds the mesh program when a task program fills the vertex slot.
+        return Ok(Maxwell3dTopology::MeshGroups {
+            task: cmd.tes_program.enabled,
+        });
+    }
+    map_maxwell_topology(cmd.topology)
+}
+
+/// Stage of the program in the vertex slot of `cmd`.
+pub(super) const fn first_stage(cmd: &Maxwell3dDrawSnapshot) -> ShaderStage {
+    match (cmd.mesh.is_some(), cmd.tes_program.enabled) {
+        (false, _) => ShaderStage::Vertex,
+        (true, true) => ShaderStage::Task,
+        (true, false) => ShaderStage::Mesh,
+    }
+}
+
+/// The draw a mesh pipeline runs for `cmd`: workgroups instead of vertices, with nothing left of
+/// the vertex input state the guest keeps bound.
+pub(super) fn mesh_draw_command(cmd: &Maxwell3dDrawSnapshot) -> Maxwell3dDrawSnapshot {
+    let groups = cmd.index_buffer.map_or(cmd.vertex_count, |ib| ib.count);
+    let mut mesh = cmd.clone();
+    mesh.topology = 4;
+    mesh.vertex_streams.clear();
+    mesh.vertex_attribs.clear();
+    mesh.index_buffer = None;
+    mesh.vertex_first = 0;
+    mesh.vertex_count = groups;
+    mesh.instance_count = 1;
+    mesh.base_vertex = 0;
+    mesh.base_instance = 0;
+    mesh.draw_instance_offset = 0;
+    mesh.primitive_restart.enable = false;
+    // The geometry slot holds the primitive header, already in `mesh.mesh`.
+    mesh.gs_program.enabled = false;
+    mesh
 }
 
 #[inline]

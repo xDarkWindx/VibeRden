@@ -1,7 +1,7 @@
 //! Vertex input layout and bounds.
 
 use ash::vk;
-use viberden_shader::GeometryInputTopology;
+use viberden_shader::{GeometryInputTopology, ShaderStage};
 
 use super::Res;
 use super::limits::Maxwell3dDeviceLimits;
@@ -19,9 +19,33 @@ pub enum Maxwell3dTopology {
     TriangleStrip,
     TriangleFan,
     Patches,
+    /// The draw runs workgroups of a mesh pipeline: its count is a number of groups and nothing is
+    /// fetched from vertex or index buffers.
+    MeshGroups {
+        /// A task program runs before the mesh program.
+        task: bool,
+    },
 }
 
 impl Maxwell3dTopology {
+    /// Stage of the program in the first pipeline slot (`vs_*`).
+    #[must_use]
+    pub const fn first_stage(self) -> ShaderStage {
+        match self {
+            Self::MeshGroups { task: true } => ShaderStage::Task,
+            Self::MeshGroups { task: false } => ShaderStage::Mesh,
+            _ => ShaderStage::Vertex,
+        }
+    }
+
+    /// Stage of the program in the slot before the fragment stage (`gs_*`), when there is one.
+    #[must_use]
+    pub const fn last_slot_stage(self) -> ShaderStage {
+        match self {
+            Self::MeshGroups { .. } => ShaderStage::Mesh,
+            _ => ShaderStage::Geometry,
+        }
+    }
     /// Decodes a Maxwell 3D `Begin.PrimitiveTopology` raw nibble (`NV9097_BEGIN_OP_*`).
     pub const fn from_maxwell_raw(raw: u32) -> Res<Self> {
         match raw {
@@ -41,7 +65,8 @@ impl Maxwell3dTopology {
             Self::PointList => vk::PrimitiveTopology::POINT_LIST,
             Self::LineList => vk::PrimitiveTopology::LINE_LIST,
             Self::LineStrip => vk::PrimitiveTopology::LINE_STRIP,
-            Self::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
+            // A mesh pipeline has no input assembly: the mesh program declares its output.
+            Self::TriangleList | Self::MeshGroups { .. } => vk::PrimitiveTopology::TRIANGLE_LIST,
             Self::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
             Self::TriangleFan => vk::PrimitiveTopology::TRIANGLE_FAN,
             Self::Patches => vk::PrimitiveTopology::PATCH_LIST,
@@ -54,9 +79,11 @@ impl Maxwell3dTopology {
         match self {
             Self::PointList => GeometryInputTopology::Points,
             Self::LineList | Self::LineStrip => GeometryInputTopology::Lines,
-            Self::TriangleList | Self::TriangleStrip | Self::TriangleFan | Self::Patches => {
-                GeometryInputTopology::Triangles
-            }
+            Self::TriangleList
+            | Self::TriangleStrip
+            | Self::TriangleFan
+            | Self::Patches
+            | Self::MeshGroups { .. } => GeometryInputTopology::Triangles,
         }
     }
 }

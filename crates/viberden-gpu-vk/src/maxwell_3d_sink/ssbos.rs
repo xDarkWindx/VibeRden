@@ -1278,6 +1278,7 @@ pub(super) fn trim_greedy_draw_ssbos_against_non_ssbos(
     reason = "fetches VS and FS SSBOs with optional Ampere inline root tables and alias tracking"
 )]
 pub(super) fn fetch_all_draw_ssbos_recorded_into<C: AsRef<[u8]>>(
+    first_stage: ShaderStage,
     vs_ssbos: &[SsboBinding],
     fs_ssbos: &[SsboBinding],
     opt_stages: Option<&OptionalDrawStages>,
@@ -1295,7 +1296,7 @@ pub(super) fn fetch_all_draw_ssbos_recorded_into<C: AsRef<[u8]>>(
     out_owners: Vec<SsboRangeOwner>,
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
     let mut fetch_res = fetch_stage_ssbos_with_root_tables(
-        ShaderStage::Vertex,
+        first_stage,
         vs_ssbos,
         cbufs,
         native_root_tables,
@@ -1373,6 +1374,7 @@ fn fetch_all_draw_ssbos_recorded<C: AsRef<[u8]>>(
     perf: Option<&Vk3dPerfAtomics>,
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
     fetch_all_draw_ssbos_recorded_into(
+        ShaderStage::Vertex,
         vs_ssbos,
         fs_ssbos,
         None,

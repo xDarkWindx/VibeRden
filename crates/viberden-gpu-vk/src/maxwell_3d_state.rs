@@ -967,6 +967,8 @@ pub(crate) fn validate_texture_2d_upload(
             | ShaderStage::TessControl
             | ShaderStage::TessEval
             | ShaderStage::Geometry
+            | ShaderStage::Task
+            | ShaderStage::Mesh
             | ShaderStage::Fragment
     ) {
         return Err(E::RecorderStateViolation("unsupported_texture_2d_stage"));

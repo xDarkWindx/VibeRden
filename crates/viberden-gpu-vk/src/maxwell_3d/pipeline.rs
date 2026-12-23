@@ -6,6 +6,9 @@ use std::sync::Arc;
 use ash::vk;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{DepthD24EarlyZMode, PolicyId, PolicySet};
+use viberden_shader::mesh::{
+    MeshProgramState, mesh_info, per_primitive_generics, split_mesh_state,
+};
 use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, DRAW_INSTANCE_OFFSET_PUSH_CONSTANT,
     MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest, ShaderCacheKey, ShaderError,
@@ -123,6 +126,8 @@ pub struct Maxwell3dVkPipeline {
     /// The vertex stage reads the instance ID, so each draw pushes its
     /// [`DRAW_INSTANCE_OFFSET_PUSH_CONSTANT`].
     pub(crate) reads_instance_id: bool,
+    /// Drawn with `vkCmdDrawMeshTasksEXT`: the vertex count is the number of workgroups.
+    pub(crate) is_mesh: bool,
 }
 
 impl fmt::Debug for Maxwell3dVkPipeline {
@@ -399,7 +404,8 @@ const fn effective_polygon_mode(topology: Maxwell3dTopology, mode: PolygonMode) 
         Maxwell3dTopology::TriangleList
         | Maxwell3dTopology::TriangleStrip
         | Maxwell3dTopology::TriangleFan
-        | Maxwell3dTopology::Patches => mode,
+        | Maxwell3dTopology::Patches
+        | Maxwell3dTopology::MeshGroups { .. } => mode,
     }
 }
 
@@ -530,11 +536,17 @@ pub(crate) fn compute_pipeline_key(
     )
 }
 
-/// Resolves the last pre-rasterization geometry stage (`GS` if active, else `TES` if active,
-/// else `VS`) so clip-space adjustments (`convert_depth_mode_minus_one_to_one`, `viewport_swizzle`,
+/// Resolves the last pre-rasterization geometry stage (`Mesh` in a mesh pipeline, else `GS` if
+/// active, else `TES` if active, else `VS`) so clip-space adjustments (`convert_depth_mode_minus_one_to_one`, `viewport_swizzle`,
 /// `fixed_state_point_size`, `user_clip_enable`) apply ONLY to the final geometry stage (`#304 [D2]`).
-pub(crate) const fn resolve_last_geometry_stage(has_tes: bool, has_gs: bool) -> ShaderStage {
-    if has_gs {
+pub(crate) const fn resolve_last_geometry_stage(
+    topology: Maxwell3dTopology,
+    has_tes: bool,
+    has_gs: bool,
+) -> ShaderStage {
+    if matches!(topology, Maxwell3dTopology::MeshGroups { .. }) {
+        ShaderStage::Mesh
+    } else if has_gs {
         ShaderStage::Geometry
     } else if has_tes {
         ShaderStage::TessEval
@@ -616,23 +628,24 @@ pub(crate) fn stage_translate_config_with_xfb(
     xfb: Option<&Arc<XfbConfig>>,
 ) -> TranslateConfig {
     let mut cfg = base.clone();
+    let in_first_slot = stage == topology.first_stage();
     cfg.isa = rast.shader_isa;
     cfg.y_negate = rast.y_negate;
     cfg.unnormalized_tex_mask = match stage {
-        ShaderStage::Vertex => rast.vs_unnormalized_tex_mask,
+        _ if in_first_slot => rast.vs_unnormalized_tex_mask,
         ShaderStage::TessControl => rast.tcs_unnormalized_tex_mask,
         ShaderStage::TessEval => rast.tes_unnormalized_tex_mask,
-        ShaderStage::Geometry => rast.gs_unnormalized_tex_mask,
+        ShaderStage::Geometry | ShaderStage::Mesh => rast.gs_unnormalized_tex_mask,
         _ => 0,
     };
     cfg.sampled_buffer_tex_mask = match stage {
-        ShaderStage::Vertex => rast.vs_sampled_buffer_tex_mask,
+        _ if in_first_slot => rast.vs_sampled_buffer_tex_mask,
         ShaderStage::TessControl => rast.tcs_sampled_buffer_tex_mask,
         ShaderStage::TessEval => rast.tes_sampled_buffer_tex_mask,
-        ShaderStage::Geometry => rast.gs_sampled_buffer_tex_mask,
+        ShaderStage::Geometry | ShaderStage::Mesh => rast.gs_sampled_buffer_tex_mask,
         _ => 0,
     };
-    if stage == ShaderStage::Vertex {
+    if in_first_slot {
         cfg.uint_tex_mask = rast.vs_uint_tex_mask;
         cfg.sint_tex_mask = rast.vs_sint_tex_mask;
     }
@@ -685,6 +698,74 @@ pub(super) fn validate_tessellation_pair(
     }
     if patch_control_points == 0 || patch_control_points > 32 {
         return Err(E::RecorderStateViolation("invalid_patch_control_points"));
+    }
+    Ok(())
+}
+
+/// Refuses the geometry or mesh slot when the device lacks the feature of its stage.
+fn validate_last_slot_stage(
+    topology: Maxwell3dTopology,
+    gs_bytecode: Option<&[u8]>,
+    device_limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if let Maxwell3dTopology::MeshGroups { task } = topology {
+        if !device_limits.mesh_shader {
+            return Err(E::UnsupportedDeviceFeature("VK_EXT_mesh_shader"));
+        }
+        if task != gs_bytecode.is_some() {
+            return Err(E::RecorderStateViolation(
+                "mesh_pipeline_programs_do_not_match_topology",
+            ));
+        }
+    } else if gs_bytecode.is_some() && !device_limits.geometry_shader {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 geometryShader required for Geometry stage",
+        ));
+    }
+    Ok(())
+}
+
+/// Mesh registers stored in `mesh_bytecode`, or `None` outside a mesh pipeline.
+fn mesh_state_of(
+    topology: Maxwell3dTopology,
+    mesh_bytecode: &[u8],
+) -> Res<Option<MeshProgramState>> {
+    if !matches!(topology, Maxwell3dTopology::MeshGroups { .. }) {
+        return Ok(None);
+    }
+    let body = mesh_bytecode.get(MAXWELL_HEADER_BYTES..).unwrap_or(&[]);
+    let (state, _) = split_mesh_state(ShaderStage::Mesh, body).map_err(E::Shader)?;
+    Ok(Some(state))
+}
+
+/// Fragment inputs the mesh program writes per primitive, which the fragment stage has to declare
+/// the same way.
+pub(crate) fn mesh_per_primitive_generics(
+    topology: Maxwell3dTopology,
+    mesh_bytecode: &[u8],
+) -> Res<u32> {
+    Ok(mesh_state_of(topology, mesh_bytecode)?
+        .map_or(0, |s| per_primitive_generics(&s.primitive_header)))
+}
+
+/// Checks the outputs of a mesh program and its input from the task program against the device.
+fn validate_mesh_limits(
+    topology: Maxwell3dTopology,
+    mesh_bytecode: &[u8],
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    let Some(state) = mesh_state_of(topology, mesh_bytecode)? else {
+        return Ok(());
+    };
+    let header = MaxwellHeader::parse(mesh_bytecode).map_err(E::Shader)?;
+    let info = mesh_info(&header.raw, &state).map_err(E::Shader)?;
+    if info.max_vertices > limits.max_mesh_output_vertices
+        || info.max_primitives > limits.max_mesh_output_primitives
+        || info.payload_words.saturating_mul(4) > limits.max_task_payload_bytes
+    {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_mesh_output_exceeds_device_limits",
+        ));
     }
     Ok(())
 }
@@ -782,10 +863,14 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
         )?;
     validate_rasterizer_extras(topology, rasterizer_state, device_limits)?;
     vertex_layout.validate_against(device_limits)?;
-    let last_geo = resolve_last_geometry_stage(eval_bytecode.is_some(), gs_bytecode.is_some());
+    validate_last_slot_stage(topology, gs_bytecode, device_limits)?;
+    let last_geo =
+        resolve_last_geometry_stage(topology, eval_bytecode.is_some(), gs_bytecode.is_some());
+    let first_stage = topology.first_stage();
+    let last_slot_stage = topology.last_slot_stage();
     let mut vs_cfg = stage_translate_config_with_xfb(
         translate_config,
-        ShaderStage::Vertex,
+        first_stage,
         last_geo,
         rasterizer_state,
         topology,
@@ -793,10 +878,8 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     );
     vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(vertex_layout);
     let vs_cache_key = match vs_digest {
-        Some(d) if d.stage == ShaderStage::Vertex => {
-            ShaderCacheKey::compute_from_digest(d, &vs_cfg)
-        }
-        _ => compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?,
+        Some(d) if d.stage == first_stage => ShaderCacheKey::compute_from_digest(d, &vs_cfg),
+        _ => compute_shader_cache_key(vs_bytecode, first_stage, &vs_cfg)?,
     };
     let ctrl_cache_key = match ctrl_bytecode {
         Some(ctrl_bytes) => {
@@ -836,14 +919,9 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     };
     let gs_cache_key = match gs_bytecode {
         Some(gs_bytes) => {
-            if !device_limits.geometry_shader {
-                return Err(E::MissingBaselineFeature(
-                    "Vulkan 1.0 geometryShader required for Geometry stage",
-                ));
-            }
             let gs_cfg = stage_translate_config_with_xfb(
                 translate_config,
-                ShaderStage::Geometry,
+                last_slot_stage,
                 last_geo,
                 rasterizer_state,
                 topology,
@@ -851,7 +929,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
             );
             Some(compute_shader_cache_key(
                 gs_bytes,
-                ShaderStage::Geometry,
+                last_slot_stage,
                 &gs_cfg,
             )?)
         }
@@ -877,6 +955,8 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
             .copied()
             .any(blend_state_uses_dual_source);
     fs_cfg.demote_to_helper_invocation = device_limits.shader_demote_to_helper_invocation;
+    fs_cfg.per_primitive_generics =
+        mesh_per_primitive_generics(topology, gs_bytecode.unwrap_or(vs_bytecode))?;
     let fs_cache_key = match fs_digest {
         Some(d) if d.stage == ShaderStage::Fragment => {
             ShaderCacheKey::compute_from_digest(d, &fs_cfg)
@@ -1103,6 +1183,7 @@ fn create_modules_and_build_pipeline(
         inputs.blend_states,
         &inputs.rasterizer_state,
         inputs.sample_count,
+        inputs.device_limits.mesh_subgroup_size_32,
     );
     destroy_shader_modules(dev, &created);
 
@@ -1138,21 +1219,24 @@ pub(super) struct MergedStageBindings {
     pub(super) tex2d: Vec<Tex2dBindingSpec>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one resource list per stage plus the state that adds bindings to them"
+)]
 fn merge_all_graphics_stage_bindings(
     vs_r: &viberden_shader::ResourceInfo,
     ctrl_r: Option<&viberden_shader::ResourceInfo>,
     eval_r: Option<&viberden_shader::ResourceInfo>,
     gs_r: Option<&viberden_shader::ResourceInfo>,
     fs_r: &viberden_shader::ResourceInfo,
+    topology: Maxwell3dTopology,
     rast: &RasterizerState,
     limits: &Maxwell3dDeviceLimits,
 ) -> Res<MergedStageBindings> {
+    let first = topology.first_stage();
+    let last = topology.last_slot_stage();
     let cbuf = merge_cbuf_bindings_stages(&[
-        (
-            ShaderStage::Vertex,
-            vk::ShaderStageFlags::VERTEX,
-            &vs_r.cbufs,
-        ),
+        (first, stage_to_vk_flags(first), &vs_r.cbufs),
         (
             ShaderStage::TessControl,
             vk::ShaderStageFlags::TESSELLATION_CONTROL,
@@ -1164,8 +1248,8 @@ fn merge_all_graphics_stage_bindings(
             eval_r.map_or(&[][..], |r| &r.cbufs),
         ),
         (
-            ShaderStage::Geometry,
-            vk::ShaderStageFlags::GEOMETRY,
+            last,
+            stage_to_vk_flags(last),
             gs_r.map_or(&[][..], |r| &r.cbufs),
         ),
         (
@@ -1175,18 +1259,18 @@ fn merge_all_graphics_stage_bindings(
         ),
     ])?;
     let ssbo = merge_ssbo_bindings(&[
-        (ShaderStage::Vertex, &vs_r.ssbos),
+        (first, &vs_r.ssbos),
         (
             ShaderStage::TessControl,
             ctrl_r.map_or(&[][..], |r| &r.ssbos),
         ),
         (ShaderStage::TessEval, eval_r.map_or(&[][..], |r| &r.ssbos)),
-        (ShaderStage::Geometry, gs_r.map_or(&[][..], |r| &r.ssbos)),
+        (last, gs_r.map_or(&[][..], |r| &r.ssbos)),
         (ShaderStage::Fragment, &fs_r.ssbos),
     ])?;
     validate_ssbo_feature_gates(&ssbo, limits)?;
     let storage_img = merge_storage_image_bindings(&[
-        (ShaderStage::Vertex, &vs_r.storage_images),
+        (first, &vs_r.storage_images),
         (
             ShaderStage::TessControl,
             ctrl_r.map_or(&[][..], |r| &r.storage_images),
@@ -1195,18 +1279,15 @@ fn merge_all_graphics_stage_bindings(
             ShaderStage::TessEval,
             eval_r.map_or(&[][..], |r| &r.storage_images),
         ),
-        (
-            ShaderStage::Geometry,
-            gs_r.map_or(&[][..], |r| &r.storage_images),
-        ),
+        (last, gs_r.map_or(&[][..], |r| &r.storage_images)),
         (ShaderStage::Fragment, &fs_r.storage_images),
     ])?;
     validate_storage_image_feature_gates(&storage_img, limits)?;
     let tex2d = merge_tex2d_bindings_stages(
         &[
             (
-                ShaderStage::Vertex,
-                vk::ShaderStageFlags::VERTEX,
+                first,
+                stage_to_vk_flags(first),
                 &vs_r.textures_2d,
                 rast.vs_sampled_buffer_tex_mask,
             ),
@@ -1223,8 +1304,8 @@ fn merge_all_graphics_stage_bindings(
                 rast.tes_sampled_buffer_tex_mask,
             ),
             (
-                ShaderStage::Geometry,
-                vk::ShaderStageFlags::GEOMETRY,
+                last,
+                stage_to_vk_flags(last),
                 gs_r.map_or(&[][..], |r| &r.textures_2d),
                 rast.gs_sampled_buffer_tex_mask,
             ),
@@ -1305,7 +1386,9 @@ fn lookup_pretranslated_stage(
         let borrow = cell.borrow();
         let (vs_opt, fs_opt) = borrow.as_ref()?;
         let hit = match stage {
-            ShaderStage::Vertex => vs_opt.as_ref().filter(|(k, _)| *k == key),
+            ShaderStage::Vertex | ShaderStage::Task | ShaderStage::Mesh => {
+                vs_opt.as_ref().filter(|(k, _)| *k == key)
+            }
             ShaderStage::Fragment => fs_opt.as_ref().filter(|(k, _)| *k == key),
             _ => None,
         };
@@ -1317,9 +1400,11 @@ fn translate_pre_frag_stages(
     inputs: &CompilePipelineInputs<'_>,
     last_geo: ShaderStage,
 ) -> Res<TranslatedPreFragStages> {
+    let first = inputs.topology.first_stage();
+    let last_slot = inputs.topology.last_slot_stage();
     let mut vs_cfg = stage_translate_config_with_xfb(
         inputs.translate_config,
-        ShaderStage::Vertex,
+        first,
         last_geo,
         &inputs.rasterizer_state,
         inputs.topology,
@@ -1327,11 +1412,11 @@ fn translate_pre_frag_stages(
     );
     vs_cfg.isa = inputs.isa;
     vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(inputs.vertex_layout);
-    let vs = match lookup_pretranslated_stage(inputs.vs_bytecode, ShaderStage::Vertex, &vs_cfg) {
+    let vs = match lookup_pretranslated_stage(inputs.vs_bytecode, first, &vs_cfg) {
         Some(tr) => tr,
         None => translate_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?,
     };
-    if vs.stage != ShaderStage::Vertex {
+    if vs.stage != first {
         return Err(E::Shader(ShaderError::UnsupportedStage(vs.stage)));
     }
     validate_spirv_structure(&vs.spirv).map_err(E::Shader)?;
@@ -1357,14 +1442,14 @@ fn translate_pre_frag_stages(
     let eval = translate_optional_stage(inputs.tes_bytecode, ShaderStage::TessEval, &eval_cfg)?;
     let mut gs_cfg = stage_translate_config_with_xfb(
         inputs.translate_config,
-        ShaderStage::Geometry,
+        last_slot,
         last_geo,
         &inputs.rasterizer_state,
         inputs.topology,
         inputs.xfb,
     );
     gs_cfg.isa = inputs.isa;
-    let gs = translate_optional_stage(inputs.gs_bytecode, ShaderStage::Geometry, &gs_cfg)?;
+    let gs = translate_optional_stage(inputs.gs_bytecode, last_slot, &gs_cfg)?;
     // Validate programmable PointSize on the last active geometry stage (`GS > TES > VS`, [B3]).
     let last_geo_outputs = select_last_geo_output_attrs(
         last_geo,
@@ -1426,11 +1511,9 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs.rasterizer_state.patch_control_points,
         inputs.device_limits,
     )?;
-    if inputs.gs_bytecode.is_some() && !inputs.device_limits.geometry_shader {
-        return Err(E::MissingBaselineFeature(
-            "Vulkan 1.0 geometryShader required for Geometry stage",
-        ));
-    }
+    validate_last_slot_stage(inputs.topology, inputs.gs_bytecode, inputs.device_limits)?;
+    let mesh_bytecode = inputs.gs_bytecode.unwrap_or(inputs.vs_bytecode);
+    validate_mesh_limits(inputs.topology, mesh_bytecode, inputs.device_limits)?;
     let (depth_vk_format, _depth_emulated_via_d32, quantize_frag_depth_unorm24) =
         resolve_pipeline_depth_contract(
             inputs.depth_format,
@@ -1453,8 +1536,11 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         .vertex_layout
         .validate_against(inputs.device_limits)?;
 
-    let last_geo =
-        resolve_last_geometry_stage(inputs.tes_bytecode.is_some(), inputs.gs_bytecode.is_some());
+    let last_geo = resolve_last_geometry_stage(
+        inputs.topology,
+        inputs.tes_bytecode.is_some(),
+        inputs.gs_bytecode.is_some(),
+    );
     let pre = translate_pre_frag_stages(inputs, last_geo)?;
 
     let mut fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
@@ -1478,6 +1564,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
             .copied()
             .any(blend_state_uses_dual_source);
     fs_cfg.demote_to_helper_invocation = inputs.device_limits.shader_demote_to_helper_invocation;
+    fs_cfg.per_primitive_generics = mesh_per_primitive_generics(inputs.topology, mesh_bytecode)?;
     let fs_res =
         match lookup_pretranslated_stage(inputs.fs_bytecode, ShaderStage::Fragment, &fs_cfg) {
             Some(tr) => tr,
@@ -1498,8 +1585,11 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         gs: pre.gs.as_ref().map(|r| r.spirv.as_slice()),
         fs: &fs_res.spirv,
     };
-    validate_graphics_subgroup_caps(&spirv_set, inputs.device_limits)?;
-    validate_vs_inputs_against_layout(&pre.vs.resources.input_attrs, inputs.vertex_layout)?;
+    validate_graphics_subgroup_caps(&spirv_set, inputs.topology, inputs.device_limits)?;
+    let is_mesh = matches!(inputs.topology, Maxwell3dTopology::MeshGroups { .. });
+    if !is_mesh {
+        validate_vs_inputs_against_layout(&pre.vs.resources.input_attrs, inputs.vertex_layout)?;
+    }
 
     let merged = merge_all_graphics_stage_bindings(
         &pre.vs.resources,
@@ -1507,6 +1597,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         pre.eval.as_ref().map(|r| &r.resources),
         pre.gs.as_ref().map(|r| &r.resources),
         &fs_res.resources,
+        inputs.topology,
         &inputs.rasterizer_state,
         inputs.device_limits,
     )?;
@@ -1532,11 +1623,12 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         .into_iter()
         .filter(|l| *l != vk::DescriptorSetLayout::null())
         .collect();
-    let reads_instance_id = pre
-        .vs
-        .resources
-        .sys_vals
-        .contains(&viberden_shader::SysVal::InstanceIndex);
+    let reads_instance_id = !is_mesh
+        && pre
+            .vs
+            .resources
+            .sys_vals
+            .contains(&viberden_shader::SysVal::InstanceIndex);
     let push_ranges = [vk::PushConstantRange {
         stage_flags: vk::ShaderStageFlags::VERTEX,
         offset: DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.offset,
@@ -1580,6 +1672,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         tex2d_bindings: merged.tex2d,
         storage_image_bindings: merged.storage_img,
         reads_instance_id,
+        is_mesh,
     })
 }
 
@@ -1600,6 +1693,7 @@ fn destroy_layouts(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "internal helper groups validated Vulkan graphics pipeline creation inputs"
 )]
 fn build_graphics_pipeline(
@@ -1622,15 +1716,26 @@ fn build_graphics_pipeline(
     blend_states: &[BlendState],
     rasterizer_state: &RasterizerState,
     sample_count: Maxwell3dSampleCount,
+    mesh_subgroup_size_32: bool,
 ) -> Res<vk::Pipeline> {
     let (vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod) = mods;
+    let is_mesh = matches!(topology, Maxwell3dTopology::MeshGroups { .. });
+    // A mesh warp has 32 lanes and its lane exchanges name lanes by number, so the host subgroup has
+    // to hold exactly those.
+    let mut warp_size = [
+        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32),
+        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32),
+    ];
+    let [first_warp, last_warp] = &mut warp_size;
     let mut stages = Vec::with_capacity(5);
-    stages.push(
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vert_mod)
-            .name(c"main"),
-    );
+    let mut first_stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(stage_to_vk_flags(topology.first_stage()))
+        .module(vert_mod)
+        .name(c"main");
+    if is_mesh && mesh_subgroup_size_32 {
+        first_stage = first_stage.push_next(first_warp);
+    }
+    stages.push(first_stage);
     if let Some(tc) = ctrl_mod {
         stages.push(
             vk::PipelineShaderStageCreateInfo::default()
@@ -1648,12 +1753,14 @@ fn build_graphics_pipeline(
         );
     }
     if let Some(gm) = geom_mod {
-        stages.push(
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::GEOMETRY)
-                .module(gm)
-                .name(c"main"),
-        );
+        let mut last_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(stage_to_vk_flags(topology.last_slot_stage()))
+            .module(gm)
+            .name(c"main");
+        if is_mesh && mesh_subgroup_size_32 {
+            last_stage = last_stage.push_next(last_warp);
+        }
+        stages.push(last_stage);
     }
     // VUID-VkGraphicsPipelineCreateInfo-pStages-06894: omit FRAGMENT stage when rasterizerDiscardEnable is true.
     if !rasterizer_state.rasterizer_discard_enable {
@@ -1744,8 +1851,6 @@ fn build_graphics_pipeline(
         .patch_control_points(rasterizer_state.patch_control_points);
     let mut gp = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
-        .vertex_input_state(&vi)
-        .input_assembly_state(&ia)
         .viewport_state(&vp)
         .rasterization_state(&rs)
         .multisample_state(&ms)
@@ -1754,6 +1859,9 @@ fn build_graphics_pipeline(
         .dynamic_state(&ds)
         .layout(layout)
         .push_next(&mut rendering);
+    if !is_mesh {
+        gp = gp.vertex_input_state(&vi).input_assembly_state(&ia);
+    }
     if eval_mod.is_some() {
         gp = gp.tessellation_state(&tess_state);
     }
@@ -1898,7 +2006,7 @@ impl Maxwell3dVkSession {
             && gs_bytecode.is_none()
             && xfb.is_none()
             && let (Some(vs_d), Some(fs_d)) = (vs_digest, fs_digest)
-            && vs_d.stage == ShaderStage::Vertex
+            && vs_d.stage == topology.first_stage()
             && fs_d.stage == ShaderStage::Fragment
         {
             let cur_evicted = self.pool.pipelines_evicted();

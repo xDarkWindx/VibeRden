@@ -687,10 +687,13 @@ pub(super) fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, 
             emit_extract_u32_partition(b, mask_vec)?
         }
         SysVal::LocalInvocationId(comp) | SysVal::WorkgroupId(comp) => {
-            if b.stage != ShaderStage::Compute {
+            if !matches!(
+                b.stage,
+                ShaderStage::Compute | ShaderStage::Task | ShaderStage::Mesh
+            ) {
                 return Err(ShaderError::InvalidSpirv {
                     word_offset: 0,
-                    reason: "LocalInvocationId/WorkgroupId only valid in compute stage",
+                    reason: "LocalInvocationId/WorkgroupId only valid in compute, task or mesh stage",
                 });
             }
             if comp >= 3 {

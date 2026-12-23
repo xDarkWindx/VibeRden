@@ -12,6 +12,7 @@ use viberden_types::ByteLen;
 use super::cbufs::{read_cbuf_word, read_native_root_table_word, stage_const_buffers};
 use super::ranges::{PhysRangeCache, gpu_ranges_alias};
 use super::ssbos::{record_ssbo_alias_reject, reject_overlapping_writable_ssbos_diag};
+use super::state::first_stage;
 use super::tic::{
     DESCRIPTOR_BYTES, DecodedTexture2d, decode_tic_metadata_with_format,
     format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag, tic_format_info,
@@ -270,7 +271,7 @@ pub(super) fn fetch_all_draw_storage_images_with_gob_swap(
     let mut acc = StageStorageImageAcc::default();
     let root_tables = cmd.native_root_tables.as_deref();
     fetch_stage_graphics_storage_images_diag(
-        ShaderStage::Vertex,
+        first_stage(cmd),
         vs_imgs,
         &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
         root_tables,

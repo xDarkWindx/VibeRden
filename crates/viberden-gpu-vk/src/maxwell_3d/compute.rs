@@ -12,7 +12,7 @@ use ash::vk::{
 
 use super::barriers::{
     cmd_resident_surface_barrier, cmd_resident_surface_barrier_layers,
-    cmd_resident_surface_barrier_mip,
+    cmd_resident_surface_barrier_mip, graphics_shader_stages,
 };
 use super::batch::{MAX_BATCHED_RESIDENT_OPS, SOFT_BATCHED_RESIDENT_OPS};
 use super::descriptors::{
@@ -1213,9 +1213,7 @@ impl Maxwell3dVkSession {
                 unsafe {
                     dev.cmd_pipeline_barrier(
                         cb,
-                        Stg::VERTEX_INPUT
-                            .bitor(Stg::VERTEX_SHADER)
-                            .bitor(Stg::FRAGMENT_SHADER),
+                        Stg::VERTEX_INPUT.bitor(graphics_shader_stages(&self.device_limits)),
                         Stg::COMPUTE_SHADER,
                         vk::DependencyFlags::empty(),
                         &[],

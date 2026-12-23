@@ -19,6 +19,7 @@ mod exact_draw;
 mod geometry;
 mod handles;
 mod lands_in_flight;
+mod mesh_programs;
 mod ranges;
 mod residency;
 mod shader_code;
@@ -85,6 +86,7 @@ pub use handles::{
     VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
 pub use lands_in_flight::InFlightLand;
+use mesh_programs::MeshProgramCache;
 use ranges::PhysRangeCache;
 pub(crate) use shader_code::ShaderBytecodeCache;
 #[cfg(test)]
@@ -331,6 +333,7 @@ pub struct VkMaxwell3dSink {
     scratch_alias_raw: Vec<(u64, u64)>,
     scratch_alias_non_ssbo: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
     scratch_alias_all: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+    mesh_programs: MeshProgramCache,
     scratch_cbuf_ids: Vec<u64>,
     scratch_resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
     scratch_blend_states: Vec<BlendState>,
@@ -590,6 +593,7 @@ impl VkMaxwell3dSink {
             scratch_alias_raw: Vec::new(),
             scratch_alias_non_ssbo: Vec::new(),
             scratch_alias_all: Vec::new(),
+            mesh_programs: MeshProgramCache::default(),
             scratch_cbuf_ids: Vec::new(),
             scratch_resident_ubos: Vec::new(),
             scratch_blend_states: Vec::new(),
@@ -1146,6 +1150,7 @@ impl VkMaxwell3dSink {
     )]
     fn fetch_draw_ssbos_recorded<C: AsRef<[u8]>>(
         &mut self,
+        first_stage: ShaderStage,
         vs_ssbos: &[SsboBinding],
         fs_ssbos: &[SsboBinding],
         opt_stages: Option<&OptionalDrawStages>,
@@ -1170,6 +1175,7 @@ impl VkMaxwell3dSink {
         let mut owners = std::mem::take(&mut self.scratch_ssbo_owners);
         owners.clear();
         let res = fetch_all_draw_ssbos_recorded_into(
+            first_stage,
             vs_ssbos,
             fs_ssbos,
             opt_stages,

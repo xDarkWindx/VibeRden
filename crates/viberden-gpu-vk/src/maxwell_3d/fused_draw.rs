@@ -250,9 +250,10 @@ fn record_draw_invocation(
     pipe: &Maxwell3dVkPipeline,
     kind: DrawKind<'_>,
     transient: &DrawTransient,
+    mesh_dev: Option<&ash::ext::mesh_shader::Device>,
 ) -> Res<()> {
     record_counted(dev, cb, transient.zpass_query, || {
-        record_draw_invocation_cached(dev, cb, pipe, kind, transient, None)
+        record_draw_invocation_cached(dev, cb, pipe, kind, transient, None, mesh_dev)
     })
 }
 
@@ -263,7 +264,18 @@ pub(super) fn record_draw_invocation_cached(
     kind: DrawKind<'_>,
     transient: &DrawTransient,
     bound_ib: Option<&mut Option<(vk::Buffer, u64, vk::IndexType)>>,
+    mesh_dev: Option<&ash::ext::mesh_shader::Device>,
 ) -> Res<()> {
+    if pipe.is_mesh {
+        let mesh_dev = mesh_dev.ok_or(E::UnsupportedDeviceFeature("VK_EXT_mesh_shader"))?;
+        let DrawKind::Arrays { vertex_count, .. } = kind else {
+            return Err(E::RecorderStateViolation("mesh_draw_with_index_buffer"));
+        };
+        // SAFETY: `VK_EXT_mesh_shader` is enabled, the mesh pipeline, viewport, scissor and
+        // descriptors are bound inside rendering, and the sink checked the group count.
+        unsafe { mesh_dev.cmd_draw_mesh_tasks(cb, vertex_count, 1, 1) };
+        return Ok(());
+    }
     if pipe.reads_instance_id {
         let (DrawKind::Arrays {
             instance_id_offset, ..
@@ -1074,7 +1086,7 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
-            record_draw_invocation(dev, cb, pipe, kind, transient)?;
+            record_draw_invocation(dev, cb, pipe, kind, transient, h.mesh_shader.as_ref())?;
             // SAFETY: Dynamic rendering pass was opened in this function.
             unsafe { dev.cmd_end_rendering(cb) };
             cmd_ssbo_write_barrier_if_needed(dev, cb, &transient.ssbos);
@@ -1397,6 +1409,7 @@ impl Maxwell3dVkSession {
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "internal fused draw orchestrator consumes prevalidated uploads and dynamic state"
     )]
     pub(super) fn execute_draw_fused_inner(
@@ -1511,6 +1524,7 @@ impl Maxwell3dVkSession {
                 self.record_fused_rendering_pass(
                     h.depth_bias_control.as_ref(),
                     h.transform_feedback.as_ref(),
+                    h.mesh_shader.as_ref(),
                     dev,
                     cb,
                     req,
@@ -2396,6 +2410,7 @@ impl Maxwell3dVkSession {
         &self,
         depth_bias_ctrl: Option<&ash::ext::depth_bias_control::Device>,
         tfb_dev: Option<&ash::ext::transform_feedback::Device>,
+        mesh_dev: Option<&ash::ext::mesh_shader::Device>,
         dev: &ash::Device,
         cb: vk::CommandBuffer,
         req: &FusedDrawRequest<'_>,
@@ -2497,7 +2512,7 @@ impl Maxwell3dVkSession {
             let tfb = tfb_dev.ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
             cmd_begin_xfb(tfb, cb, xfb);
         }
-        let draw_res = record_draw_invocation(dev, cb, pipe, req.kind, transient);
+        let draw_res = record_draw_invocation(dev, cb, pipe, req.kind, transient, mesh_dev);
         if let Some(ref xfb) = transient.xfb {
             let tfb = tfb_dev.ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
             cmd_end_xfb(tfb, cb, xfb);

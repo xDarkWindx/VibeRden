@@ -460,6 +460,15 @@ pub(super) struct OptionalDrawStages {
     pub(super) gs: Option<TranslatedStage>,
 }
 
+/// Guest bind group of the program in the geometry slot of the pipeline. A mesh program there is
+/// bound to the tessellation evaluation slot of the guest.
+const fn geometry_slot_bind_group(stage: ShaderStage) -> usize {
+    match stage {
+        ShaderStage::Mesh => BIND_GROUP_STAGE_TESS_EVAL,
+        _ => BIND_GROUP_STAGE_GEOMETRY,
+    }
+}
+
 impl OptionalDrawStages {
     fn for_each_stage(&self, mut f: impl FnMut(ShaderStage, usize, &TranslateResult)) {
         if let Some((_, ref tr)) = self.tcs {
@@ -469,7 +478,7 @@ impl OptionalDrawStages {
             f(ShaderStage::TessEval, BIND_GROUP_STAGE_TESS_EVAL, tr);
         }
         if let Some((_, ref tr)) = self.gs {
-            f(ShaderStage::Geometry, BIND_GROUP_STAGE_GEOMETRY, tr);
+            f(tr.stage, geometry_slot_bind_group(tr.stage), tr);
         }
     }
 
@@ -484,7 +493,7 @@ impl OptionalDrawStages {
             f(ShaderStage::TessEval, BIND_GROUP_STAGE_TESS_EVAL, tr)?;
         }
         if let Some((_, ref tr)) = self.gs {
-            f(ShaderStage::Geometry, BIND_GROUP_STAGE_GEOMETRY, tr)?;
+            f(tr.stage, geometry_slot_bind_group(tr.stage), tr)?;
         }
         Ok(())
     }

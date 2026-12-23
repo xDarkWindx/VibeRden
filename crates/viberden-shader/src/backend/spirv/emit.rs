@@ -10,6 +10,7 @@ use crate::backend::spirv::emit_io::{
 };
 use crate::backend::spirv::emit_mem::SsboArrayVar;
 use crate::backend::spirv::emit_mem::{MemEmitOutcome, emit_mem_inst};
+use crate::backend::spirv::emit_mesh::{MeshRegions, emit_isbe_inst};
 use crate::backend::spirv::ops::{
     BUILTIN_BASE_INSTANCE, BUILTIN_CLIP_DISTANCE, BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH,
     BUILTIN_FRONT_FACING, BUILTIN_HELPER_INVOCATION, BUILTIN_INSTANCE_INDEX, BUILTIN_INVOCATION_ID,
@@ -39,10 +40,12 @@ use crate::backend::spirv::ops::{
     STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
 use crate::backend::spirv::ops::{
-    OP_BITWISE_AND, OP_SAMPLED_IMAGE, OP_SHIFT_RIGHT_LOGICAL, STORAGE_PUSH_CONSTANT,
+    DEC_PER_PRIMITIVE_EXT, EXEC_MODE_OUTPUT_LINES_EXT, EXEC_MODE_OUTPUT_PRIMITIVES_EXT,
+    EXEC_MODE_OUTPUT_TRIANGLES_EXT, OP_BITWISE_AND, OP_SAMPLED_IMAGE, OP_SHIFT_RIGHT_LOGICAL,
+    STORAGE_PUSH_CONSTANT,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
-use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
+use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3, SPIRV_VERSION_1_4};
 use crate::contract::{
     ColorOutputType, DRAW_INSTANCE_OFFSET_PUSH_CONSTANT, DeviceCaps, GeometryInputTopology,
     GeometryOutputTopology, MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage, TessellationDomain,
@@ -58,6 +61,7 @@ use crate::ir::{
     BINDLESS_HEAP_SAMPLER_BINDING, BINDLESS_HEAP_SAMPLER_COUNT, BINDLESS_HEAP_SET,
     BINDLESS_HEAP_TARGETS, BINDLESS_HEAP_TEXTURE_COUNT,
 };
+use crate::mesh::MeshTopology;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum VarKey {
@@ -174,6 +178,7 @@ pub(super) struct SpirvBuilder<'a> {
         BTreeMap<StorageImageHandle, (u32, u32, StorageImageDim, StorageImageFormat)>,
     pub(super) local_mem_var: Option<(u32, u32)>,
     pub(super) shared_mem_var: Option<(u32, u32)>,
+    pub(super) mesh_regions: Option<MeshRegions>,
     pub(super) hmma_168_fn_id: Option<u32>,
 }
 
@@ -232,6 +237,7 @@ impl<'a> SpirvBuilder<'a> {
             storage_image_vars: BTreeMap::new(),
             local_mem_var: None,
             shared_mem_var: None,
+            mesh_regions: None,
             hmma_168_fn_id: None,
         };
         b.glsl_ext_id = b.alloc_id();
@@ -1135,7 +1141,21 @@ impl<'a> SpirvBuilder<'a> {
             OP_DECORATE,
             &[id, DEC_LOCATION, u32::from(loc)],
         );
-        if self.stage == ShaderStage::Fragment {
+        let per_primitive = self.stage == ShaderStage::Fragment
+            && self
+                .config
+                .per_primitive_generics
+                .checked_shr(u32::from(loc))
+                .is_some_and(|bits| bits & 1 != 0);
+        if per_primitive {
+            // Written once per primitive by a mesh program: nothing to interpolate.
+            self.capabilities.enable(SpvCapabilities::MESH_SHADING_EXT);
+            push_op(
+                &mut self.annotations,
+                OP_DECORATE,
+                &[id, DEC_PER_PRIMITIVE_EXT],
+            );
+        } else if self.stage == ShaderStage::Fragment {
             match self
                 .input_generic_imap
                 .get(&loc)
@@ -2310,6 +2330,10 @@ fn emit_block_inst(
             val_map,
         )?)),
         &Inst::LoadSysVal(sv) => Ok(Some(emit_sysval_inst(b, sv)?)),
+        Inst::LoadIsbeInput { .. }
+        | Inst::LoadIsbeOutput { .. }
+        | Inst::StoreIsbeAttr { .. }
+        | Inst::StoreIsbeMap { .. } => emit_isbe_inst(b, cur_label, inst, val_map),
         _ => match emit_mem_inst(b, cur_label, inst, val_map)? {
             MemEmitOutcome::HandledValue(id) => Ok(Some(id)),
             MemEmitOutcome::HandledVoid => Ok(None),
@@ -2449,6 +2473,25 @@ fn emit_stage_execution_modes(
                 push_op(words, OP_EXECUTION_MODE, &[main_fn_id, out_mode]);
             }
         }
+        ShaderStage::Task | ShaderStage::Mesh => {
+            if let Some(mesh) = &b.ir_program.mesh {
+                let mut mode = |operands: &[u32]| {
+                    let mut ops = vec![main_fn_id];
+                    ops.extend_from_slice(operands);
+                    push_op(words, OP_EXECUTION_MODE, &ops);
+                };
+                mode(&[EXEC_MODE_LOCAL_SIZE, mesh.threads, 1, 1]);
+                if stage == ShaderStage::Mesh {
+                    mode(&[EXEC_MODE_OUTPUT_VERTICES, mesh.max_vertices]);
+                    mode(&[EXEC_MODE_OUTPUT_PRIMITIVES_EXT, mesh.max_primitives]);
+                    mode(&[match mesh.topology {
+                        MeshTopology::Points => EXEC_MODE_OUTPUT_POINTS,
+                        MeshTopology::Lines => EXEC_MODE_OUTPUT_LINES_EXT,
+                        MeshTopology::Triangles => EXEC_MODE_OUTPUT_TRIANGLES_EXT,
+                    }]);
+                }
+            }
+        }
         ShaderStage::Compute => {
             let local_size = if b.config.compute_local_size == [1, 1, 1] {
                 b.ir_program.compute_local_size
@@ -2467,7 +2510,7 @@ fn emit_stage_execution_modes(
                 ],
             );
         }
-        _ => {}
+        ShaderStage::Vertex => {}
     }
     if b.capabilities.contains(SpvCapabilities::TRANSFORM_FEEDBACK) {
         push_op(words, OP_EXECUTION_MODE, &[main_fn_id, EXEC_MODE_XFB]);
@@ -2481,6 +2524,22 @@ fn emit_stage_execution_modes(
     }
 }
 
+/// Ids of the variables declared in the global section `words`.
+fn global_variables(words: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut rest = words;
+    while let Some(&head) = rest.first() {
+        let count = usize::try_from(head >> 16).unwrap_or(1).max(1);
+        if head & 0xFFFF == u32::from(OP_VARIABLE)
+            && let Some(&id) = rest.get(2)
+        {
+            out.push(id);
+        }
+        rest = rest.get(count..).unwrap_or(&[]);
+    }
+    out
+}
+
 fn assemble_spirv_module(
     b: &SpirvBuilder<'_>,
     stage: ShaderStage,
@@ -2489,7 +2548,14 @@ fn assemble_spirv_module(
     quantize_frag_depth: bool,
     early_fragment_tests: bool,
 ) -> Vec<u32> {
-    let mut words = vec![SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, b.next_id, 0];
+    // `SPV_EXT_mesh_shader` needs SPIR-V 1.4, where the entry point lists every global variable.
+    let mesh_shading = b.capabilities.contains(SpvCapabilities::MESH_SHADING_EXT);
+    let version = if mesh_shading {
+        SPIRV_VERSION_1_4
+    } else {
+        SPIRV_VERSION_1_3
+    };
+    let mut words = vec![SPIRV_MAGIC, version, 0, b.next_id, 0];
     b.capabilities.emit_into(&mut words);
     if b.capabilities
         .contains(SpvCapabilities::ATOMIC_FLOAT32_ADD_EXT)
@@ -2535,6 +2601,14 @@ fn assemble_spirv_module(
         );
     }
 
+    if mesh_shading {
+        push_op(
+            &mut words,
+            OP_EXTENSION,
+            &encode_literal_string("SPV_EXT_mesh_shader"),
+        );
+    }
+
     let mut ext_ops = vec![b.glsl_ext_id];
     ext_ops.extend_from_slice(&encode_literal_string("GLSL.std.450"));
     push_op(&mut words, OP_EXT_INST_IMPORT, &ext_ops);
@@ -2545,7 +2619,11 @@ fn assemble_spirv_module(
     // during body emission when emit_spirv is called directly without collect_resources).
     let mut ep_ops = vec![exec_model, main_fn_id];
     ep_ops.extend_from_slice(&encode_literal_string("main"));
-    ep_ops.extend_from_slice(&b.interface_order);
+    if mesh_shading {
+        ep_ops.extend(global_variables(&b.types_consts_vars));
+    } else {
+        ep_ops.extend_from_slice(&b.interface_order);
+    }
     push_op(&mut words, OP_ENTRY_POINT, &ep_ops);
 
     emit_stage_execution_modes(
@@ -2703,6 +2781,9 @@ fn declare_program_resources(
     }
     b.declare_local_mem(program.resources.local_mem_words);
     b.declare_shared_mem(program.resources.shared_mem_words);
+    if let Some(mesh) = &program.mesh {
+        b.declare_mesh_regions(mesh);
+    }
     Ok(DeclaredResources {
         fixed_ps_var,
         clip_init,
@@ -2766,6 +2847,26 @@ fn validate_stage_metadata(
                 });
             }
             b.capabilities.enable(SpvCapabilities::GEOMETRY);
+        }
+        ShaderStage::Task | ShaderStage::Mesh => {
+            if !b.device_caps.supports_mesh_shader {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "task and mesh programs require DeviceCaps::supports_mesh_shader",
+                });
+            }
+            if program.mesh.is_none() {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "task or mesh stage without its execution metadata",
+                });
+            }
+            if program.resources.shared_mem_words != 0 {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "shared memory in a task or mesh program (its size is unknown)",
+                });
+            }
         }
         _ => {}
     }
@@ -2929,7 +3030,8 @@ pub fn emit_spirv_with_config(
         ShaderStage::Geometry => 3,
         ShaderStage::Fragment => 4,
         ShaderStage::Compute => 5,
-        other => return Err(ShaderError::UnsupportedStage(other)),
+        ShaderStage::Task => 5364,
+        ShaderStage::Mesh => 5365,
     };
 
     let mut b = SpirvBuilder::new(program, config, *caps);
@@ -2991,10 +3093,16 @@ pub fn emit_spirv_with_config(
         b.hmma_168_fn_id = Some(fn_id);
     }
 
+    // A task or mesh program becomes a function its entry point calls (`emit_mesh`).
+    let program_fn_id = if program.mesh.is_some() {
+        b.alloc_id()
+    } else {
+        main_fn_id
+    };
     push_op(
         &mut b.body,
         OP_FUNCTION,
-        &[b.ty_void, main_fn_id, 0, b.ty_fn],
+        &[b.ty_void, program_fn_id, 0, b.ty_fn],
     );
     let mut val_map: BTreeMap<ValueId, u32> = BTreeMap::new();
     let mut block_exit_labels: BTreeMap<BlockId, u32> = BTreeMap::new();
@@ -3089,6 +3197,9 @@ pub fn emit_spirv_with_config(
         }
     }
     push_op(&mut b.body, OP_FUNCTION_END, &[]);
+    if let Some(mesh) = &program.mesh {
+        b.emit_mesh_entry_point(mesh, main_fn_id, program_fn_id)?;
+    }
     Ok(assemble_spirv_module(
         &b,
         program.stage,

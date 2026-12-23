@@ -3,6 +3,8 @@
 use ash::vk;
 use ash::vk::{AccessFlags as Acc, ImageLayout as Lay};
 
+use super::limits::Maxwell3dDeviceLimits;
+
 pub(super) fn make_readback_host_barrier(
     buffer: vk::Buffer,
     size: u64,
@@ -16,6 +18,24 @@ pub(super) fn make_readback_host_barrier(
         size,
         ..Default::default()
     }
+}
+
+/// Every shader stage a graphics draw of this device can read resources from. Stages of a feature
+/// that is off must not be named in a stage mask.
+pub(super) fn graphics_shader_stages(limits: &Maxwell3dDeviceLimits) -> vk::PipelineStageFlags {
+    let mut stages =
+        vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER;
+    if limits.tessellation_shader {
+        stages |= vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER
+            | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER;
+    }
+    if limits.geometry_shader {
+        stages |= vk::PipelineStageFlags::GEOMETRY_SHADER;
+    }
+    if limits.mesh_shader {
+        stages |= vk::PipelineStageFlags::TASK_SHADER_EXT | vk::PipelineStageFlags::MESH_SHADER_EXT;
+    }
+    stages
 }
 
 fn resident_layout_sync(layout: Lay) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
@@ -32,13 +52,13 @@ fn resident_layout_sync(layout: Lay) -> (vk::PipelineStageFlags2, vk::AccessFlag
                 | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
         ),
         Lay::SHADER_READ_ONLY_OPTIMAL => (
-            vk::PipelineStageFlags2::VERTEX_SHADER
+            vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS
                 | vk::PipelineStageFlags2::FRAGMENT_SHADER
                 | vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         ),
         Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
-            vk::PipelineStageFlags2::VERTEX_SHADER
+            vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS
                 | vk::PipelineStageFlags2::FRAGMENT_SHADER
                 | vk::PipelineStageFlags2::COMPUTE_SHADER
                 | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
@@ -56,7 +76,7 @@ fn resident_layout_sync(layout: Lay) -> (vk::PipelineStageFlags2, vk::AccessFlag
         Lay::GENERAL => (
             vk::PipelineStageFlags2::COMPUTE_SHADER
                 | vk::PipelineStageFlags2::FRAGMENT_SHADER
-                | vk::PipelineStageFlags2::VERTEX_SHADER
+                | vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS
                 | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
                 | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                 | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
@@ -90,7 +110,7 @@ pub(super) fn cmd_post_render_pass_general_barrier(dev: &ash::Device, cb: vk::Co
                 | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
         )
         .dst_stage_mask(
-            vk::PipelineStageFlags2::VERTEX_SHADER
+            vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS
                 | vk::PipelineStageFlags2::FRAGMENT_SHADER
                 | vk::PipelineStageFlags2::COMPUTE_SHADER
                 | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT

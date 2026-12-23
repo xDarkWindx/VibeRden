@@ -1883,7 +1883,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
     let root_tables = cmd.native_root_tables.as_deref();
     let epochs = CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos);
     fetch_stage_cbufs_cached(
-        ShaderStage::Vertex,
+        vs_tr.stage,
         &vs_tr.resources.cbufs,
         vs_tr.resources.dynamic_cbuf_mask,
         vs_cpu_read_mask,

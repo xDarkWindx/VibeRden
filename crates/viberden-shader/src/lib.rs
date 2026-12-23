@@ -12,6 +12,7 @@ pub mod contract;
 pub mod frontend;
 pub mod header;
 pub mod ir;
+pub mod mesh;
 
 pub use backend::spirv::{
     SPIRV_MAGIC, SPIRV_VERSION_1_3, emit_spirv, emit_spirv_with_config, emit_spirv_with_outputs,
@@ -159,8 +160,15 @@ pub fn translate_ampere_parts(
     let watchdog = IrPassWatchdog::new(ampere_cfg.watchdog_threshold_ms);
     let mut watchdog_alerts = Vec::new();
 
+    let (mesh, code) = if matches!(header.stage, ShaderStage::Task | ShaderStage::Mesh) {
+        let (state, code) = mesh::split_mesh_state(header.stage, code)?;
+        (Some(mesh::mesh_info(&header.raw, &state)?), code)
+    } else {
+        (None, code)
+    };
     let t_lower = Instant::now();
     let mut lowered = lower_ampere(header, code, &ampere_cfg)?;
+    lowered.program.mesh = mesh;
     let lower_ms = u64::try_from(t_lower.elapsed().as_millis()).unwrap_or(u64::MAX);
     let ir_nodes = lowered.program.node_count();
     if let Some(report) = watchdog.check(cache_key, "ampere_lower", lower_ms, ir_nodes) {

@@ -16,7 +16,7 @@ use viberden_types::ImageHandle;
 
 use super::barriers::{
     cmd_resident_surface_barrier, cmd_resident_surface_barrier_layers,
-    cmd_resident_surface_barrier_mip,
+    cmd_resident_surface_barrier_mip, graphics_shader_stages,
 };
 use super::descriptors::{
     VERTEX_INDEX_RING_ALIGN, alloc_transient_buffer, bind_bindless_heap,
@@ -1101,13 +1101,14 @@ impl Maxwell3dVkSession {
 
         let t_rec = self.perf.start_timer();
         let cb = self.acquire_batched_command_buffer()?;
-        let (dev, depth_bias_ctrl, tfb_dev) = {
+        let (dev, depth_bias_ctrl, tfb_dev, mesh_dev) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (h, dev) = dev_handles(ctx)?;
             (
                 dev.clone(),
                 h.depth_bias_control.clone(),
                 h.transform_feedback.clone(),
+                h.mesh_shader.clone(),
             )
         };
         self.flush_pending_cp_barriers_all(&dev, cb);
@@ -1174,7 +1175,7 @@ impl Maxwell3dVkSession {
                     dev.cmd_pipeline_barrier(
                         cb,
                         Stg::TRANSFER,
-                        Stg::VERTEX_SHADER.bitor(Stg::FRAGMENT_SHADER),
+                        graphics_shader_stages(&self.device_limits),
                         vk::DependencyFlags::empty(),
                         &[],
                         &ubo_bars,
@@ -2052,6 +2053,7 @@ impl Maxwell3dVkSession {
                     req.kind,
                     transient,
                     Some(&mut self.bound_ib),
+                    mesh_dev.as_ref(),
                 );
                 if let Some(ref xfb) = transient.xfb {
                     let tfb = tfb_dev

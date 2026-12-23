@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 use viberden_shader::frontend::ampere::pack_instructions;
 use viberden_shader::ir::{CmpOp, Inst, IrProgram, PointerArray, ValueId, pack_table_entry};
+use viberden_shader::mesh::{MeshProgramState, attach_mesh_state};
 use viberden_shader::{
     AtomicOp, DeviceCaps, GeometryOutputTopology, MAXWELL_HEADER_BYTES, MaxwellHeader, PixelImap,
     ShaderCacheKey, ShaderError, ShaderIsa, ShaderStage, ShaderUnknownOpcodePolicy, TexTarget,
@@ -3243,5 +3244,65 @@ fn ampere_gather_and_gradient_samples_write_two_half_results_per_register() {
             [Halves(a, b), Untouched(13), Untouched(14), Untouched(15)],
             "{name}.F16 RZ"
         );
+    }
+}
+
+/// `ISBEWR.O{.MAP | .ATTR}.32 [addr_reg + offset], data`.
+const fn enc_isbewr(addr_reg: u8, data: u8, offset: u32, attributes: bool) -> [u32; 4] {
+    let region = if attributes { 3 << 12 } else { 0 };
+    let w2 = (1 << 11) | region | (1 << 15);
+    [
+        pt_w0(0x927, 0, addr_reg),
+        data as u32 | (offset << 8),
+        w2,
+        0,
+    ]
+}
+
+/// `ISBERD.ATTR.32 dst, [offset]` of the region a task hands to the mesh.
+const fn enc_isberd(dst: u8, offset: u32) -> [u32; 4] {
+    [pt_w0(0x923, dst, 255), offset << 8, 7 << 11, 0]
+}
+
+#[test]
+fn ampere_task_and_mesh_programs_validate_with_spirv_val() {
+    // Position (0..4) and generic 0.xy per vertex, 64 vertices and 126 triangles at most.
+    let header = MaxwellHeader::synthetic_vertex(&[], 0xF, &[(0, 0x3)]);
+    let state = |stage| MeshProgramState {
+        stage,
+        shader_a: 4 | 64 << 4 | 126 << 13,
+        shader_b: 32 << 20,
+        init: 32 | 16 << 12 | 16 << 22,
+        consumer_generics: 1,
+        consumer_primitive_id: false,
+        primitive_header: [0; MAXWELL_HEADER_BYTES],
+    };
+    let mesh = [
+        enc_isberd(2, 8),
+        enc_isbewr(255, 2, 0, true),
+        enc_isbewr(255, 2, 0, false),
+        enc_exit(),
+    ];
+    let task = [
+        enc_mov32i(3, 5),
+        enc_isbewr(255, 3, 4, true),
+        enc_isbewr(255, 3, 8, true),
+        enc_exit(),
+    ];
+    let config = TranslateConfig {
+        device_caps: DeviceCaps {
+            supports_mesh_shader: true,
+            ..DeviceCaps::default()
+        },
+        ..TranslateConfig::default()
+    };
+    for (stage, insns) in [(ShaderStage::Mesh, mesh), (ShaderStage::Task, task)] {
+        let program = build_ampere_stream(header, &insns);
+        let program = attach_mesh_state(&program, &state(stage)).expect("attach");
+        let result = translate_ampere_to_spirv(&program, &config).expect("translate");
+        assert_eq!(result.stage, stage);
+        assert_spirv_val_passes("ampere_task_and_mesh", &result.spirv);
+        // Without the extension there is no other way to run it.
+        assert!(translate_ampere_to_spirv(&program, &TranslateConfig::default()).is_err());
     }
 }

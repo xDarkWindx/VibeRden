@@ -21,7 +21,8 @@ use super::pipeline::{Maxwell3dVkPipeline, MergedStageBindings, StageSpirvSet, s
 use super::ssbos::ResidentSsboBuffers;
 use super::targets::TransientGraphicsStorageImage;
 use super::vertex::{
-    DUMMY_ZERO_VERTEX_INDEX_BYTES, Maxwell3dVertexLayout, find_vertex_buffer_bytes,
+    DUMMY_ZERO_VERTEX_INDEX_BYTES, Maxwell3dTopology, Maxwell3dVertexLayout,
+    find_vertex_buffer_bytes,
 };
 use super::{Maxwell3dSharedSsboGroup, Res};
 use crate::bindless_heap::BindlessHeap;
@@ -2037,7 +2038,8 @@ pub(crate) fn validate_spirv_subgroup_caps(
         ShaderStage::Geometry => vk::ShaderStageFlags::GEOMETRY,
         ShaderStage::Fragment => vk::ShaderStageFlags::FRAGMENT,
         ShaderStage::Compute => vk::ShaderStageFlags::COMPUTE,
-        _ => vk::ShaderStageFlags::empty(),
+        ShaderStage::Task => vk::ShaderStageFlags::TASK_EXT,
+        ShaderStage::Mesh => vk::ShaderStageFlags::MESH_EXT,
     };
     if stage_flag.is_empty() || !supported_stages.contains(stage_flag) {
         return Err(E::MissingBaselineFeature(
@@ -2054,21 +2056,29 @@ pub(crate) fn validate_spirv_subgroup_caps(
 
 pub(super) fn validate_graphics_subgroup_caps(
     spirv: &StageSpirvSet<'_>,
+    topology: Maxwell3dTopology,
     limits: &Maxwell3dDeviceLimits,
 ) -> Res<()> {
     for (stage, words_opt) in [
-        (ShaderStage::Vertex, Some(spirv.vs)),
+        (topology.first_stage(), Some(spirv.vs)),
         (ShaderStage::TessControl, spirv.tcs),
         (ShaderStage::TessEval, spirv.tes),
-        (ShaderStage::Geometry, spirv.gs),
+        (topology.last_slot_stage(), spirv.gs),
         (ShaderStage::Fragment, Some(spirv.fs)),
     ] {
         if let Some(words) = words_opt {
+            let (min_size, size) = if limits.mesh_subgroup_size_32
+                && matches!(stage, ShaderStage::Task | ShaderStage::Mesh)
+            {
+                (32, 32)
+            } else {
+                (limits.min_subgroup_size, limits.subgroup_size)
+            };
             validate_spirv_subgroup_caps(
                 words,
                 stage,
-                limits.min_subgroup_size,
-                limits.subgroup_size,
+                min_size,
+                size,
                 limits.subgroup_supported_operations,
                 limits.subgroup_supported_stages,
             )?;
@@ -2101,6 +2111,8 @@ pub(super) fn validate_storage_image_feature_gates(
                     | ShaderStage::TessControl
                     | ShaderStage::TessEval
                     | ShaderStage::Geometry
+                    | ShaderStage::Task
+                    | ShaderStage::Mesh
             )
     }) && !limits.vertex_pipeline_stores_and_atomics
     {
@@ -2165,6 +2177,8 @@ pub(super) fn validate_ssbo_feature_gates(
                     | ShaderStage::TessControl
                     | ShaderStage::TessEval
                     | ShaderStage::Geometry
+                    | ShaderStage::Task
+                    | ShaderStage::Mesh
             )
     }) && !limits.vertex_pipeline_stores_and_atomics
     {

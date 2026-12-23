@@ -1282,12 +1282,15 @@ fn w22c_tic_mipmaps_bc1_array_cube_3d_swizzle_and_unnorm_mask() {
         astc_gpu_block_dims: None,
         normalized_coords,
     };
-    let (vs_m, fs_m) = compute_unnormalized_tex_masks(&[
-        make_tex(ShaderStage::Vertex, 2, false),
-        make_tex(ShaderStage::Vertex, 3, true),
-        make_tex(ShaderStage::Fragment, 0, false),
-        make_tex(ShaderStage::Fragment, 128, false),
-    ]);
+    let (vs_m, fs_m) = compute_unnormalized_tex_masks(
+        &[
+            make_tex(ShaderStage::Vertex, 2, false),
+            make_tex(ShaderStage::Vertex, 3, true),
+            make_tex(ShaderStage::Fragment, 0, false),
+            make_tex(ShaderStage::Fragment, 128, false),
+        ],
+        ShaderStage::Vertex,
+    );
     assert_eq!(vs_m, 1u128 << 2);
     assert_eq!(fs_m, 1u128 << 0);
 }

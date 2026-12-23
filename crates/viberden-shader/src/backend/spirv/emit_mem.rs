@@ -1524,7 +1524,13 @@ fn emit_local_shared_barrier_inst(
             Ok(MemEmitOutcome::HandledVoid)
         }
         Inst::ControlBarrier => {
-            if !matches!(b.stage, ShaderStage::Compute | ShaderStage::TessControl) {
+            if !matches!(
+                b.stage,
+                ShaderStage::Compute
+                    | ShaderStage::TessControl
+                    | ShaderStage::Task
+                    | ShaderStage::Mesh
+            ) {
                 return Err(ShaderError::UnsupportedFeature {
                     offset: 0,
                     detail: "control barrier outside Compute or TessControl stage",

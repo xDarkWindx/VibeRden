@@ -904,6 +904,22 @@ mod tests {
             Err(ContainerError::MissingKey("key_area_key_application"))
         );
 
+        // A base published without what its update replaces says so, instead of failing on the
+        // section that lies past the end of the file.
+        let mut sparse = no_npdm.clone();
+        let mut header: [u8; NCA_HEADER_SIZE] = sparse[..NCA_HEADER_SIZE].try_into().unwrap();
+        let xts = NintendoAes128Xts::new(&header_key);
+        xts.decrypt_sectors(0, &mut header).unwrap();
+        header[0x400 + 0x170] = 1;
+        header[0x244..0x248].copy_from_slice(&0x00FF_FFFF_u32.to_le_bytes());
+        xts.encrypt_sectors(0, &mut header).unwrap();
+        sparse[..NCA_HEADER_SIZE].copy_from_slice(&header);
+        let nsp_sparse = build_synthetic_pfs0(&[("prog.nca", &sparse)]);
+        assert_eq!(
+            NspProgramExtractor::extract(Cursor::new(nsp_sparse), &keys),
+            Err(ContainerError::SparseContent)
+        );
+
         // Cover ContainerError Display and source() for all variants.
         let errs: &[(ContainerError, &str, bool)] = &[
             (
@@ -947,6 +963,7 @@ mod tests {
                 false,
             ),
             (ContainerError::InvalidUtf8, "UTF-8", false),
+            (ContainerError::SparseContent, "update", false),
             (ContainerError::InvalidField("bad"), "bad", false),
             (
                 ContainerError::UnsupportedEncryption(9),

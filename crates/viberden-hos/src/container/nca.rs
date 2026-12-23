@@ -170,6 +170,9 @@ pub struct NcaFsHeaderInfo {
     pub ctr_iv_upper8: [u8; 8],
     /// Parsed BKTR `NcaPatchInfo` metadata when `encryption_type == NcaEncryptionType::AesCtrEx`.
     pub bktr: Option<NcaBktrInfo>,
+    /// Whether parts of the section were left out of the file (`NcaSparseInfo::generation != 0`):
+    /// publishers drop from the base what the title's update replaces.
+    pub is_sparse: bool,
 }
 
 /// Decrypted `NCA3` header summary.
@@ -513,6 +516,9 @@ impl<R: Read + Seek> NcaArchive<R> {
         reader.read_exact(&mut raw_header)?;
 
         let header = Self::parse_header_only(&raw_header, keys)?;
+        if header.fs_headers.iter().flatten().any(|fs| fs.is_sparse) {
+            return Err(ContainerError::SparseContent);
+        }
         for section in header.sections.iter().flatten() {
             let _ = check_range(section.offset, section.size, nca_size)?;
         }
@@ -958,6 +964,7 @@ fn parse_fs_header(fs_hdr: &[u8]) -> Result<NcaFsHeaderInfo, ContainerError> {
 
     let upper_iv_le = read_u64_le(fs_hdr, 0x140)?;
     let ctr_iv_upper8 = upper_iv_le.to_be_bytes();
+    let is_sparse = read_u16_le(fs_hdr, 0x170)? != 0;
 
     Ok(NcaFsHeaderInfo {
         version,
@@ -968,6 +975,7 @@ fn parse_fs_header(fs_hdr: &[u8]) -> Result<NcaFsHeaderInfo, ContainerError> {
         data_size,
         ctr_iv_upper8,
         bktr,
+        is_sparse,
     })
 }
 

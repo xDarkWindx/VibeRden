@@ -117,6 +117,8 @@ pub enum ContainerError {
     MissingExefs,
     /// `ExeFS` partition does not contain `main.npdm`.
     MissingNpdm,
+    /// Parts of an NCA were left out of the file because the title's update replaces them.
+    SparseContent,
     /// Low-level cryptographic primitive error.
     Crypto(CryptoError),
 }
@@ -170,6 +172,11 @@ impl fmt::Display for ContainerError {
             Self::MissingProgramNca => f.write_str("NSP archive contains no Program NCA"),
             Self::MissingExefs => f.write_str("Program NCA contains no ExeFS section"),
             Self::MissingNpdm => f.write_str("ExeFS partition contains no main.npdm"),
+            Self::SparseContent => f.write_str(
+                "this file was published without the parts that the title's update replaces \
+                 (sparse NCA); it cannot run without that update, and joining the two is not \
+                 supported yet",
+            ),
             Self::Crypto(err) => write!(f, "container crypto error: {err}"),
         }
     }

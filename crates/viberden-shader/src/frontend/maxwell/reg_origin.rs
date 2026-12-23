@@ -9,9 +9,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::frontend::maxwell::lower::{preds_provably_equal, preds_provably_opposite};
 use crate::ir::{CmpOp, Inst, IrProgram, LocalId, ValueId};
 
-const MAX_EXPR_DEPTH: u32 = 12;
+const MAX_EXPR_DEPTH: usize = 12;
 
 fn is_zero_or_carry(
     program: &IrProgram,
@@ -102,29 +103,45 @@ impl OriginExpr {
         reg_of: &dyn Fn(LocalId) -> Option<u8>,
         simplify: &dyn Fn(ValueId) -> ValueId,
     ) -> Self {
-        Self::at_depth(program, value, reg_of, simplify, 0)
+        Self::on_path(program, value, reg_of, simplify, &[])
     }
 
-    fn at_depth(
+    /// `path` has one step per value walked through: the predicate that must hold, or not hold, for
+    /// the walk to matter. Instructions under one predicate build a pointer in steps, and the value
+    /// a step leaves when the predicate fails is not what the next step under it reads.
+    fn on_path(
         program: &IrProgram,
         value: ValueId,
         reg_of: &dyn Fn(LocalId) -> Option<u8>,
         simplify: &dyn Fn(ValueId) -> ValueId,
-        depth: u32,
+        path: &[Option<(ValueId, bool)>],
     ) -> Self {
-        if depth >= MAX_EXPR_DEPTH {
+        if path.len() >= MAX_EXPR_DEPTH {
             return Self::Unrelated;
         }
-        let sub = |id| {
-            Box::new(Self::at_depth(
-                program,
-                id,
-                reg_of,
-                simplify,
-                depth.saturating_add(1),
-            ))
+        let step = |id, given| {
+            let path: Vec<_> = path.iter().copied().chain([given]).collect();
+            Box::new(Self::on_path(program, id, reg_of, simplify, &path))
         };
-        match program.get_inst(simplify(value)).map(|n| &n.inst) {
+        let sub = |id| step(id, None);
+        let value = simplify(value);
+        if let Some(&Inst::Select {
+            cond,
+            if_true,
+            if_false,
+            ..
+        }) = program.get_inst(value).map(|n| &n.inst)
+        {
+            for &(known, holds) in path.iter().flatten() {
+                if preds_provably_equal(program, cond, known) {
+                    return *sub(if holds { if_true } else { if_false });
+                }
+                if preds_provably_opposite(program, cond, known) {
+                    return *sub(if holds { if_false } else { if_true });
+                }
+            }
+        }
+        match program.get_inst(value).map(|n| &n.inst) {
             Some(&Inst::LoadCbuf {
                 binding,
                 byte_offset,
@@ -151,8 +168,14 @@ impl OriginExpr {
                 (a, b) => Self::Joined(Box::new(a), Box::new(b)),
             },
             Some(&Inst::Select {
-                if_true, if_false, ..
-            }) => match (*sub(if_true), *sub(if_false)) {
+                cond,
+                if_true,
+                if_false,
+                ..
+            }) => match (
+                *step(if_true, Some((cond, true))),
+                *step(if_false, Some((cond, false))),
+            ) {
                 (Self::Unrelated, Self::Unrelated) => Self::Unrelated,
                 (a, b) => Self::Either(Box::new(a), Box::new(b)),
             },
@@ -286,7 +309,7 @@ pub(super) fn solve(blocks: &[BlockFlow]) -> Vec<EntryOrigins> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockFlow, CbufWord, OriginExpr, RegOrigin, solve};
+    use super::{BTreeMap, BlockFlow, CbufWord, OriginExpr, RegOrigin, solve};
 
     const LO: CbufWord = CbufWord {
         binding: 0,
@@ -335,6 +358,56 @@ mod tests {
             assert_eq!(entry[at].get(&3), None, "block {at}");
         }
         assert_eq!(entry[3].get(&5), Some(&RegOrigin::Based(LO)));
+    }
+
+    #[test]
+    fn steps_under_one_predicate_are_read_as_one() {
+        use crate::ShaderStage;
+        use crate::ir::{Inst, IrProgram, IrType, ValueId};
+
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let block = prog.new_block();
+        let mut u32s = |inst| prog.emit(block, Some(IrType::U32), inst);
+        let pointer = u32s(Inst::LoadCbuf {
+            binding: LO.binding,
+            byte_offset: LO.byte_offset,
+        });
+        let index = u32s(Inst::ConstU32(64));
+        let junk = u32s(Inst::ConstU32(7));
+        let moved = u32s(Inst::IAdd(pointer, index));
+        let [p, q] = [true, false].map(|b| prog.emit(block, Some(IrType::U1), Inst::ConstBool(b)));
+        let p = prog.emit(block, Some(IrType::U1), Inst::LogicalAnd(p, q));
+        let q = prog.emit(block, Some(IrType::U1), Inst::LogicalOr(p, q));
+        let not_p = prog.emit(block, Some(IrType::U1), Inst::LogicalNot(p));
+        let mut either = |cond, if_true, if_false| {
+            let select = Inst::Select {
+                ty: IrType::U32,
+                cond,
+                if_true,
+                if_false,
+            };
+            prog.emit(block, Some(IrType::U32), select)
+        };
+        // `@P0 IADD R1 = pointer + index; @P0 MOV R0 = R1`, with R0 the pointer before.
+        let cases: [(ValueId, ValueId, bool); 4] = [
+            (p, p, true),
+            (not_p, p, false),
+            (p, q, false),
+            (not_p, not_p, true),
+        ];
+        let read = cases.map(|(outer, inner, known)| {
+            let step = either(inner, moved, junk);
+            (either(outer, step, pointer), known)
+        });
+        let otherwise = either(p, junk, moved);
+        let otherwise = either(p, pointer, otherwise);
+        for (value, known) in read.into_iter().chain([(otherwise, true)]) {
+            let origin = OriginExpr::of(&prog, value, &|_| None, &|id| id);
+            assert_eq!(
+                origin.resolve(&BTreeMap::new()),
+                known.then_some(RegOrigin::Based(LO))
+            );
+        }
     }
 
     #[test]

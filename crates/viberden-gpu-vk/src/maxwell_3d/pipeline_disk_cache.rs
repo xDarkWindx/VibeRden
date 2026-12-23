@@ -29,7 +29,7 @@ impl PipelineCacheIdentity {
 
 const PIPELINE_CACHE_DISK_MAGIC: [u8; 8] = *b"VBPCA001";
 const PIPELINE_CACHE_DISK_HEADER_LEN: usize = 48;
-/// Maximum persisted `VkPipelineCache` driver payload size accepted from disk (`64 MiB`, `#322 [B2]`).
+/// Maximum persisted `VkPipelineCache` driver payload size accepted from disk (`#322 [B2]`).
 pub const MAX_PIPELINE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Deterministic 64-bit FNV-1a content hash used for disk cache checksums and GPU decode caches.

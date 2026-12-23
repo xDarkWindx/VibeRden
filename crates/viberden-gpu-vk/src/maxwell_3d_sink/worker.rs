@@ -1077,13 +1077,14 @@ fn make_tex(tex: &DecodedTexture2d) -> (ShaderStage, u32, Maxwell3dTextureUpload
 }
 
 impl WorkerState {
-    fn save_pipeline_cache_if_configured(&self) {
+    fn save_pipeline_cache_if_configured(&mut self) {
         let (Some(path), Some(session)) = (
             self.config.pipeline_cache_path.as_deref(),
-            self.session.as_ref(),
+            self.session.as_mut(),
         ) else {
             return;
         };
+        session.wait_for_pipeline_cache_save();
         let res = session.pipeline_cache_identity().and_then(|identity| {
             let bytes = session.export_pipeline_cache_bytes()?;
             if bytes.is_empty() {
@@ -1092,18 +1093,37 @@ impl WorkerState {
             save_pipeline_cache_to_disk(path, &identity, &bytes)?;
             Ok(true)
         });
-        match res {
+        self.pipeline_cache_save_reporter()(res);
+    }
+
+    /// Keeps the pipelines built so far even if the session never ends cleanly.
+    fn save_new_pipelines(&mut self) {
+        let Some(path) = self.config.pipeline_cache_path.clone() else {
+            return;
+        };
+        let report = self.pipeline_cache_save_reporter();
+        let interval = self.config.pipeline_cache_save_interval;
+        if let Some(session) = self.session.as_mut()
+            && let Err(err) = session.save_new_pipelines_in_background(path, interval, report)
+        {
+            self.pipeline_cache_save_reporter()(Err(err));
+        }
+    }
+
+    fn pipeline_cache_save_reporter(
+        &self,
+    ) -> impl FnOnce(Result<bool, VkBackendError>) + Send + 'static {
+        let saved = Arc::clone(&self.pipeline_cache_saved);
+        let errors = Arc::clone(&self.pipeline_cache_save_errors);
+        let last_error = Arc::clone(&self.last_pipeline_cache_save_error);
+        move |res| match res {
             Ok(true) => {
-                self.pipeline_cache_saved.fetch_add(1, Ordering::Relaxed);
+                saved.fetch_add(1, Ordering::Relaxed);
             }
             Ok(false) => {}
             Err(err) => {
-                self.pipeline_cache_save_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                *self
-                    .last_pipeline_cache_save_error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(err.to_string());
+                errors.fetch_add(1, Ordering::Relaxed);
+                *last_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(err.to_string());
             }
         }
     }
@@ -2285,6 +2305,7 @@ impl WorkerState {
             self.sync_resident_batch_flushes();
         }
         self.drain_completed_eager_ssbos();
+        self.save_new_pipelines();
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per worker message")]

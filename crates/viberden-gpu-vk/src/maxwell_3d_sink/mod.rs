@@ -39,7 +39,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
 use viberden_gpu_core::maxwell::{
@@ -175,6 +175,9 @@ pub struct VkMaxwell3dSinkConfig {
     pub resolution_scale: ResolutionScale,
     /// Optional on-disk path for persisting the validated `VkPipelineCache` blob (`#312 [D6]`).
     pub pipeline_cache_path: Option<std::path::PathBuf>,
+    /// Time between saves of the pipeline cache while the game runs. The end of the session always
+    /// saves it.
+    pub pipeline_cache_save_interval: Duration,
     /// GPU residency validation mode for texture decode caching (`#375 [D5]`).
     pub residency_mode: GpuResidencyMode,
     /// Optional direct WSI swapchain hosted on the sink's single Vulkan context for zero-copy
@@ -196,6 +199,7 @@ impl Default for VkMaxwell3dSinkConfig {
             device_name_filter: None,
             resolution_scale: ResolutionScale::Native,
             pipeline_cache_path: None,
+            pipeline_cache_save_interval: Duration::from_secs(30),
             residency_mode: GpuResidencyMode::Exact,
             window_present: None,
             shader_builds: Arc::default(),

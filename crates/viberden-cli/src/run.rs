@@ -5201,6 +5201,7 @@ impl CliMaxwellGpuBackend {
             window_present,
             turing_gob_swap,
             gpu_profile: viberden_policy::read_env_gpu_profile(),
+            ..VkMaxwell3dSinkConfig::default()
         });
         let present_handle = sink_3d.present_handle();
         // When `--present-hwnd` is configured, `VkMaxwell3dSink::new` eagerly initializes its

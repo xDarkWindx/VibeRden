@@ -15,6 +15,7 @@ mod fused_draw;
 mod limits;
 mod perf;
 mod pipeline;
+mod pipeline_cache_saver;
 mod pipeline_disk_cache;
 mod present;
 mod requests;
@@ -88,6 +89,7 @@ pub(crate) use pipeline::{
     compute_pipeline_key_with_depth_policy, compute_pipeline_key_with_depth_policy_and_digests,
     translate_config_for_rts, with_pretranslated_draw_stages,
 };
+use pipeline_cache_saver::PipelineCacheSaver;
 pub use pipeline_disk_cache::{
     MAX_PIPELINE_CACHE_BYTES, PipelineCacheIdentity, decode_pipeline_cache_blob,
     encode_pipeline_cache_blob, load_pipeline_cache_from_disk, save_pipeline_cache_to_disk,
@@ -409,6 +411,7 @@ pub struct Maxwell3dVkSession {
     general_transfer_read_pending: bool,
     pool: PipelineCompilePool,
     shader_builds: Arc<ShaderBuildCounters>,
+    pipeline_cache_saver: PipelineCacheSaver,
     /// Single-owner zero-alloc pipeline lookup cache mirroring `pool` for standard VS+FS draws
     /// with precomputed digests (cleared before `pool.destroy_cached_pipelines` and on eviction).
     local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
@@ -620,6 +623,7 @@ impl Maxwell3dVkSession {
             gfx_read_ssbo_as_geom: false,
             general_transfer_read_pending: false,
             pool,
+            pipeline_cache_saver: PipelineCacheSaver::new(config.shader_builds.snapshot().built),
             shader_builds: Arc::clone(&config.shader_builds),
             local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
@@ -860,6 +864,7 @@ impl Maxwell3dVkSession {
         let _ = self.flush_pending_batch();
         // Strictly join all background compile workers BEFORE touching any Vulkan handles.
         self.pool.shutdown_workers();
+        self.pipeline_cache_saver.wait();
         let Some(ctx) = self.context.as_ref() else {
             return WaitOutcome::Completed;
         };

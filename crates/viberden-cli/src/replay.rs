@@ -670,6 +670,7 @@ fn replay_maxwell_doc(
         window_present: None,
         turing_gob_swap: false,
         gpu_profile: viberden_policy::read_env_gpu_profile(),
+        ..VkMaxwell3dSinkConfig::default()
     });
     let sess = MaxwellTraceReplaySession::new(ReplayLimits::default())
         .map_err(|e| err_ctx("maxwell replay session", e))?;

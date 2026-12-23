@@ -2859,6 +2859,10 @@ fn rtx_w27c_sink_forwards_resolution_scale_and_device_filter() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one cache file goes through every state it can be found in"
+)]
 fn rtx_w27f_sink_disk_pipeline_cache_cold_save_warm_reload_and_corrupt_rebuild() {
     let (w, h) = (4u32, 4u32);
     let (rt_va, vb_va, prog_va, cmd_va) = (
@@ -2929,6 +2933,37 @@ fn rtx_w27f_sink_disk_pipeline_cache_cold_save_warm_reload_and_corrupt_rebuild()
     assert_eq!(sink1.pipeline_cache_save_errors(), 0);
     assert!(sink1.last_pipeline_cache_save_error().is_none());
     assert!(cache_path.is_file());
+
+    // The pipelines also reach the disk while the session is still running.
+    std::fs::remove_file(&cache_path).unwrap();
+    let mut live_exec = MaxwellChannelExecutor::new(
+        ChannelHandle::from_raw_parts(5, 32).unwrap(),
+        GpuExecLimits::default(),
+    )
+    .unwrap();
+    let mut live_sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        validation: true,
+        pipeline_cache_path: Some(cache_path.clone()),
+        pipeline_cache_save_interval: std::time::Duration::ZERO,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    live_exec
+        .submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(cmd_va, pb.len())],
+            &mut bus,
+            &mut live_sink,
+        )
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while live_sink.pipeline_cache_saved() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(live_sink.pipeline_cache_saved(), 1);
+    assert_eq!(live_sink.pipeline_cache_save_errors(), 0);
+    assert!(cache_path.is_file());
+    live_sink.shutdown_worker();
+    assert_eq!(live_sink.pipeline_cache_saved(), 2);
 
     // 2. Warm run: valid disk cache loaded -> draws green (0 VL) and re-saves on drop.
     let mut exec2 = MaxwellChannelExecutor::new(

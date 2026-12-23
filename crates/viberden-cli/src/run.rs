@@ -36,9 +36,9 @@ use viberden_gpu_core::{
     SurfaceMemoryLayout, SurfaceRect, VrTraceCodec, VrTraceLimits, VrTraceMetadata, encode_trace,
 };
 use viberden_gpu_vk::{
-    VkFermi2dSink, VkFermi2dSinkConfig, VkKeplerComputeSink, VkKeplerComputeSinkConfig,
-    VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
-    VkMaxwell3dWindowPresentConfig,
+    QueuedFrame, VkFermi2dSink, VkFermi2dSinkConfig, VkKeplerComputeSink,
+    VkKeplerComputeSinkConfig, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle, VkMaxwell3dSink,
+    VkMaxwell3dSinkConfig, VkMaxwell3dWindowPresentConfig,
 };
 use viberden_hos::homebrew::{
     DEFAULT_ARGV, DEFAULT_MAIN_STACK_SIZE, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig,
@@ -17027,6 +17027,7 @@ impl Drop for ViPresentQueueGuard {
 struct PresentQueueJob {
     info: viberden_hos::PresentedFrameInfo,
     steps: u64,
+    on_its_way: Option<QueuedFrame>,
 }
 
 #[expect(
@@ -17269,6 +17270,7 @@ fn install_vi_present_hook(
     // prevents the guest from overwriting any framebuffer slot until its read/blit completes.
     if trace_cb.is_none() && (direct_present.is_some() || stream_frames) {
         let syncpoint_notify = nvdrv_state.lock().ok().map(|nv| nv.syncpoint_notify());
+        let queue_handle = direct_present.clone();
         if let Ok(mut vi_guard) = vi_state.lock() {
             let (present_completed_frame, present_sync) = vi_guard.set_async_present_mode(true);
             let (tx, rx) = std::sync::mpsc::sync_channel::<PresentQueueJob>(4);
@@ -17293,6 +17295,7 @@ fn install_vi_present_hook(
                             started,
                             turing_gob_swap,
                         );
+                        drop(job.on_its_way);
                         let completed_frame = job.info.frame_number;
                         present_completed_frame.store(completed_frame, Ordering::Release);
                         if let Ok(mut guard) = present_sync.0.lock() {
@@ -17319,9 +17322,14 @@ fn install_vi_present_hook(
                     if let Some(ref notify) = syncpoint_notify {
                         notify.begin_in_flight();
                     }
-                    let sent = tx_lock
-                        .lock()
-                        .is_ok_and(|sender| sender.send(PresentQueueJob { info, steps }).is_ok());
+                    let job = PresentQueueJob {
+                        info,
+                        steps,
+                        on_its_way: queue_handle
+                            .as_ref()
+                            .map(VkMaxwell3dPresentHandle::frame_queued),
+                    };
+                    let sent = tx_lock.lock().is_ok_and(|sender| sender.send(job).is_ok());
                     if !sent && let Some(ref notify) = syncpoint_notify {
                         notify.end_in_flight();
                         notify.bump_and_notify();

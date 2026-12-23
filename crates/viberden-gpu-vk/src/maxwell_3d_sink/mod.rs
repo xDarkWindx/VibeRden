@@ -81,9 +81,10 @@ use draw::{LastDrawShadersCache, RtZetaMemo, StageTexBankMemo};
 use exact_draw::RtAliasValidKey;
 pub(crate) use exact_draw::span_to_gpu_range;
 use geometry::GeomBufferCache;
+use handles::QueuedFrames;
 pub use handles::{
-    EarlySsboLandCallback, LandedSsbo, LandedSsbos, ResidentLandCommitFn, ResidentRearmFn,
-    VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
+    EarlySsboLandCallback, LandedSsbo, LandedSsbos, QueuedFrame, ResidentLandCommitFn,
+    ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
 pub use lands_in_flight::InFlightLand;
 use mesh_programs::MeshProgramCache;
@@ -318,6 +319,7 @@ pub struct VkMaxwell3dSink {
     pre_land_under_budget: bool,
     pre_land_clean_keys: FxHashSet<ResidentSurfaceKey>,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
+    queued_frames: Arc<QueuedFrames>,
     perf: Arc<Vk3dPerfAtomics>,
     async_error: Arc<Mutex<Option<String>>>,
     draw_req_pool: DrawReqPool,
@@ -575,6 +577,7 @@ impl VkMaxwell3dSink {
             pre_land_under_budget: false,
             pre_land_clean_keys: FxHashSet::default(),
             swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
+            queued_frames: Arc::default(),
             perf,
             async_error: Arc::new(Mutex::new(None)),
             draw_req_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_DRAW_REQS))),
@@ -906,6 +909,7 @@ impl VkMaxwell3dSink {
             worker_tx: Arc::clone(&self.worker_tx_shared),
             shader_builds: Arc::clone(&self.config.shader_builds),
             swapchain_stats: Arc::clone(&self.swapchain_stats),
+            queued_frames: Arc::clone(&self.queued_frames),
         })
     }
 
@@ -1408,6 +1412,7 @@ impl VkMaxwell3dSink {
             let worker_early_ssbo_lander = Arc::clone(&self.early_ssbo_lander);
             let worker_has_early_ssbo_lander = Arc::clone(&self.has_early_ssbo_lander);
             let worker_swapchain_stats = Arc::clone(&self.swapchain_stats);
+            let worker_queued_frames = Arc::clone(&self.queued_frames);
             let worker_perf = Arc::clone(&self.perf);
             let worker_async_error = Arc::clone(&self.async_error);
             let worker_draw_req_pool = Arc::clone(&self.draw_req_pool);
@@ -1459,6 +1464,8 @@ impl VkMaxwell3dSink {
                         early_ssbo_lander: worker_early_ssbo_lander,
                         has_early_ssbo_lander: worker_has_early_ssbo_lander,
                         swapchain_stats: worker_swapchain_stats,
+                        queued_frames: worker_queued_frames,
+                        waiting_captures: VecDeque::new(),
                         perf: worker_perf,
                         async_error: worker_async_error,
                         draw_req_pool: worker_draw_req_pool,

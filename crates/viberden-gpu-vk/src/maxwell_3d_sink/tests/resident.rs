@@ -2545,6 +2545,89 @@ fn resident_vram_direct_swapchain_present_and_flip_zero_vl_errors() {
     win.destroy();
 }
 
+/// The guest gets the image on screen back when it queues the next one, so a capture taken then
+/// must come from the next one.
+#[cfg(windows)]
+#[test]
+fn capture_waits_for_the_queued_frame_instead_of_reading_an_image_being_redrawn() {
+    use viberden_policy::GpuResidencyMode;
+    use viberden_session::DisplayConfig;
+
+    use super::super::VkMaxwell3dWindowPresentConfig;
+    use crate::win32_headless::{ThreadDpiScope, Win32HiddenWindow};
+
+    let _dpi = ThreadDpiScope::enter_per_monitor_v2();
+    let win = Win32HiddenWindow::create().unwrap();
+    win.resize(128, 128, 8192).unwrap();
+
+    let (w, h) = (64u32, 64u32);
+    let bytes = usize::try_from(w * h * 4).unwrap();
+    let (first_va, second_va) = (0x0050_0000u64, 0x0060_0000u64);
+    let mut bus = ResidentTestBus::new(0xD_0000_0000);
+    let mut phys = [Vec::new(), Vec::new()];
+    for (va, ranges) in [first_va, second_va].into_iter().zip(&mut phys) {
+        bus.inner.map_zero(va, bytes);
+        bus.resolve_gpu_physical_ranges(
+            GpuVAddr::new(va),
+            ByteLen::new(u64::try_from(bytes).unwrap()),
+            ranges,
+        )
+        .unwrap();
+    }
+    let [first, second] = phys;
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        validation: true,
+        residency_mode: GpuResidencyMode::Resident,
+        window_present: Some(VkMaxwell3dWindowPresentConfig {
+            hwnd: win.hwnd(),
+            display: DisplayConfig::default(),
+        }),
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    let handle = sink.present_handle().unwrap();
+    let mut paint = |va: u64, rgba: [f32; 4]| {
+        sink.clear(&make_direct_present_clear(va, w, h, rgba, None), &mut bus)
+            .unwrap();
+        sink.flush_pending_async_msgs().unwrap();
+    };
+
+    paint(first_va, [1.0, 0.0, 0.0, 1.0]);
+    assert!(handle.try_present_resident(first, w, h, false).unwrap());
+
+    // The guest queues the second frame, gets the first image back and starts drawing on it.
+    let on_its_way = handle.frame_queued();
+    paint(second_va, [0.0, 0.0, 1.0, 1.0]);
+    paint(first_va, [0.0, 1.0, 0.0, 1.0]);
+    let shot = std::thread::scope(|s| {
+        let capture = s.spawn(|| handle.capture_screenshot().unwrap());
+        // Long enough for a capture that does not wait to come back, and for the idle repaint.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!capture.is_finished(), "the second frame is not shown yet");
+        assert!(handle.try_present_resident(second, w, h, false).unwrap());
+        capture.join().unwrap()
+    });
+    drop(on_its_way);
+    let px = screenshot_px_at(&shot, 64, 64);
+    assert!(px[2] > 200 && px[0] < 50 && px[1] < 50, "{px:?}");
+
+    // With nothing on its way the frame on screen is safe to read again.
+    let again = handle.capture_screenshot().unwrap();
+    assert_eq!(screenshot_px_at(&again, 64, 64), px);
+
+    // A queued frame that never gets shown must not hold a capture back.
+    let given_up = handle.frame_queued();
+    std::thread::scope(|s| {
+        let capture = s.spawn(|| handle.capture_screenshot().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(given_up);
+        assert_eq!(screenshot_px_at(&capture.join().unwrap(), 64, 64), px);
+    });
+
+    let report = sink.finish().unwrap();
+    assert_eq!(report.error_count, 0, "{:?}", report.messages);
+    win.destroy();
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,

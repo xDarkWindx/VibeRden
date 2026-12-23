@@ -1,6 +1,7 @@
 //! Worker thread that owns the Vulkan session, its messages and recycled requests.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
@@ -20,7 +21,7 @@ use viberden_types::{ChannelHandle, ContentEpoch, PageIndex};
 use super::bindless_heap::{BindlessHeapFetch, heap_texture_uploads};
 use super::dirty_ssbo::{DirtySsboIndex, ssbo_producer_id};
 use super::exact_draw::ValidatedDrawContext;
-use super::handles::EarlySsboLandCallback;
+use super::handles::{EarlySsboLandCallback, QueuedFrames};
 use super::ssbos::{SsboBytes, merge_depth_fallback_logs};
 use super::texture_cache::ArmedRegionEpochs;
 use super::tic::DecodedTexture2d;
@@ -1014,6 +1015,9 @@ pub(super) struct WorkerState {
     pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
     pub(super) has_early_ssbo_lander: Arc<AtomicBool>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
+    pub(super) queued_frames: Arc<QueuedFrames>,
+    /// Who asked for a screenshot while a queued frame was still on its way to the screen.
+    pub(super) waiting_captures: VecDeque<SyncSender<Result<PresentedScreenshot, VkBackendError>>>,
     pub(super) perf: Arc<Vk3dPerfAtomics>,
     pub(super) async_error: Arc<Mutex<Option<String>>>,
     pub(super) draw_req_pool: DrawReqPool,
@@ -2044,9 +2048,12 @@ impl WorkerState {
         let Some(session) = self.session.as_mut() else {
             return Ok(false);
         };
-        let res = session.try_present_resident(phys_ranges, width, height, crop, flip_v);
+        let mut shot = None;
+        let shot_out = (!self.waiting_captures.is_empty()).then_some(&mut shot);
+        let res = session.try_present_resident(phys_ranges, width, height, crop, flip_v, shot_out);
         self.sync_resident_batch_flushes();
         self.sync_swapchain_stats();
+        self.answer_waiting_capture(shot);
         res
     }
 
@@ -2073,9 +2080,31 @@ impl WorkerState {
             .ok_or(VkBackendError::RecorderStateViolation(
                 "missing_active_vk_session",
             ))?;
-        let res = session.present_rgba8_fallback(src_rgba, src_w, src_h, flip_v);
+        let mut shot = None;
+        let shot_out = (!self.waiting_captures.is_empty()).then_some(&mut shot);
+        let res = session.present_rgba8_fallback(src_rgba, src_w, src_h, flip_v, shot_out);
         self.sync_swapchain_stats();
+        self.answer_waiting_capture(shot);
         res
+    }
+
+    fn answer_waiting_capture(&mut self, shot: Option<PresentedScreenshot>) {
+        if let Some(shot) = shot
+            && let Some(reply) = self.waiting_captures.pop_front()
+        {
+            let _ = reply.send(Ok(shot));
+        }
+    }
+
+    /// Repaints the frame on screen for each waiting capture, unless a queued frame is on its way:
+    /// that one takes the capture, because the guest may already be drawing over this one.
+    fn serve_waiting_captures(&mut self) {
+        while !self.waiting_captures.is_empty() && !self.queued_frames.any() {
+            let res = self.handle_capture_window_screenshot();
+            if let Some(reply) = self.waiting_captures.pop_front() {
+                let _ = reply.send(res);
+            }
+        }
     }
 
     fn handle_capture_window_screenshot(&mut self) -> Result<PresentedScreenshot, VkBackendError> {
@@ -2090,7 +2119,12 @@ impl WorkerState {
         res
     }
 
+    /// A queued frame repaints the window anyway, and until it does the guest may be drawing over
+    /// the one on screen.
     fn poll_idle_window_repaint(&mut self) {
+        if self.queued_frames.any() {
+            return;
+        }
         if let Some(session) = self.session.as_mut() {
             let _ = session.poll_window_repaint();
             self.sync_swapchain_stats();
@@ -2696,7 +2730,8 @@ impl WorkerState {
                 let _ = reply.send(self.handle_set_window_display(display));
             }
             WorkerMsg::CaptureWindowScreenshot { reply } => {
-                let _ = reply.send(self.handle_capture_window_screenshot());
+                self.waiting_captures.push_back(reply);
+                self.serve_waiting_captures();
             }
             WorkerMsg::EndSubmitEagerLand => {
                 self.has_eager_ssbo_pending = false;
@@ -2760,8 +2795,9 @@ impl WorkerState {
             ));
         };
         window.display = display;
+        let repaint = !self.queued_frames.any();
         if let Some(session) = self.session.as_mut() {
-            let _ = session.set_window_display(display)?;
+            let _ = session.set_window_display(display, repaint)?;
         }
         Ok(())
     }
@@ -2782,6 +2818,7 @@ impl WorkerState {
                         if !self.handle_msg(msg) {
                             break 'win_loop;
                         }
+                        self.serve_waiting_captures();
                         match rx.try_recv() {
                             Ok(next) => msg = next,
                             Err(mpsc::TryRecvError::Empty) => {
@@ -2797,6 +2834,7 @@ impl WorkerState {
                         } else {
                             self.poll_idle_window_repaint();
                         }
+                        self.serve_waiting_captures();
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }

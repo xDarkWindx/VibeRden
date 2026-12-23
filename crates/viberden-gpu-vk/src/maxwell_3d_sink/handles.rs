@@ -30,6 +30,31 @@ pub struct VkMaxwell3dPresentHandle {
     pub(super) worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
     pub(super) shader_builds: Arc<ShaderBuildCounters>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
+    pub(super) queued_frames: Arc<QueuedFrames>,
+}
+
+/// Counts the frames the guest queued that are not on screen yet.
+///
+/// The guest gets the image on screen back as soon as it queues the next one, so while there are
+/// any it may already be drawing over the last frame shown.
+#[derive(Debug, Default)]
+pub(super) struct QueuedFrames(AtomicU64);
+
+impl QueuedFrames {
+    pub(super) fn any(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+}
+
+/// One frame the guest queued. Drop it when the frame is on screen or was given up.
+#[derive(Debug)]
+#[must_use = "dropping it says the frame is on screen"]
+pub struct QueuedFrame(Arc<QueuedFrames>);
+
+impl Drop for QueuedFrame {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl fmt::Debug for VkMaxwell3dPresentHandle {
@@ -41,6 +66,13 @@ impl fmt::Debug for VkMaxwell3dPresentHandle {
 }
 
 impl VkMaxwell3dPresentHandle {
+    /// Announces a frame the guest queued. Call it before the guest can get another image to draw
+    /// on.
+    pub fn frame_queued(&self) -> QueuedFrame {
+        self.queued_frames.0.fetch_add(1, Ordering::AcqRel);
+        QueuedFrame(Arc::clone(&self.queued_frames))
+    }
+
     fn current_worker_tx(&self) -> Option<SyncSender<WorkerMsg>> {
         self.worker_tx
             .lock()
@@ -149,7 +181,8 @@ impl VkMaxwell3dPresentHandle {
         self.shader_builds.snapshot()
     }
 
-    /// Captures a canonical `RGBA8` screenshot of the most recently presented swapchain frame.
+    /// Captures a canonical `RGBA8` screenshot of the frame on screen, or of the next one shown when
+    /// the guest already queued it.
     pub fn capture_screenshot(&self) -> Result<PresentedScreenshot, VkBackendError> {
         let tx = self
             .current_worker_tx()

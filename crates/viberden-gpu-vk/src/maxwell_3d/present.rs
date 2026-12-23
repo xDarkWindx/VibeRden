@@ -50,15 +50,21 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
-    /// Presents with `display` from now on and repaints the last frame with it.
+    /// Presents with `display` from now on, and repaints the last frame with it if `repaint`.
     ///
     /// Returns `false` when this session hosts no window.
-    pub(crate) fn set_window_display(&mut self, display: DisplayConfig) -> Res<bool> {
+    pub(crate) fn set_window_display(
+        &mut self,
+        display: DisplayConfig,
+        repaint: bool,
+    ) -> Res<bool> {
         let Some(core) = self.swapchain.as_mut() else {
             return Ok(false);
         };
         core.set_display(display);
-        self.poll_window_repaint()?;
+        if repaint {
+            self.poll_window_repaint()?;
+        }
         Ok(true)
     }
 
@@ -339,6 +345,7 @@ impl Maxwell3dVkSession {
         height: u32,
         crop: Option<[u32; 4]>,
         flip_v: bool,
+        screenshot_out: Option<&mut Option<PresentedScreenshot>>,
     ) -> Res<bool> {
         let t_pres = Instant::now();
         if self.swapchain.is_none() {
@@ -353,7 +360,7 @@ impl Maxwell3dVkSession {
             Vk3dPerfAtomics::add_ns(&self.perf.wk_pres_ns, t_pres);
             return Ok(false);
         };
-        let presented = self.present_resident_by_key(&key, crop, flip_v, None, None)?;
+        let presented = self.present_resident_by_key(&key, crop, flip_v, None, screenshot_out)?;
         if presented {
             self.last_presented = LastPresentedSource::Resident { key, crop, flip_v };
         }
@@ -368,13 +375,14 @@ impl Maxwell3dVkSession {
         src_w: u32,
         src_h: u32,
         flip_v: bool,
+        screenshot_out: Option<&mut Option<PresentedScreenshot>>,
     ) -> Res<()> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let sc = self
             .swapchain
             .as_mut()
             .ok_or(E::SwapchainStateViolation("window_swapchain_not_attached"))?;
-        sc.present_rgba8_with_flip(ctx, src_rgba, src_w, src_h, flip_v, None)?;
+        sc.present_rgba8_with_flip(ctx, src_rgba, src_w, src_h, flip_v, screenshot_out)?;
         self.last_presented = LastPresentedSource::CpuFallback { flip_v };
         Ok(())
     }

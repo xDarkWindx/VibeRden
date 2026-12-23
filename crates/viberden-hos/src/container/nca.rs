@@ -935,7 +935,9 @@ fn parse_fs_header(fs_hdr: &[u8]) -> Result<NcaFsHeaderInfo, ContainerError> {
         let aes_ctr_ex_size = read_u64_le(fs_hdr, 0x128)?;
         let aes_ctr_ex_header = read_array::<16>(fs_hdr, 0x130)?;
 
-        if indirect_size == 0 || aes_ctr_ex_size == 0 {
+        // A patch that only moves data of the base stores no bytes of its own: its table of counters
+        // is empty (the manual of an update, for one).
+        if indirect_size == 0 {
             return Err(ContainerError::InvalidField("bktr patch info empty table"));
         }
         let indirect_end = indirect_offset
@@ -1121,6 +1123,12 @@ mod tests {
             parse_fs_header(&empty_ind),
             Err(ContainerError::InvalidField("bktr patch info empty table"))
         );
+
+        // An update that stores no bytes of its own has no counters.
+        let mut only_moves = hdr;
+        only_moves[0x128..0x130].copy_from_slice(&0u64.to_le_bytes());
+        let bktr = parse_fs_header(&only_moves).unwrap().bktr.unwrap();
+        assert_eq!((bktr.indirect_size, bktr.aes_ctr_ex_size), (0x8000, 0));
 
         // Overlapping indirect and aes_ctr_ex tables fail closed.
         let mut overlap = hdr;

@@ -2841,6 +2841,9 @@ impl VkMaxwell3dSink {
                 .chain(resident_tex_with_norm.iter().map(|(b, _)| b.sample_grid)),
         )?
         .unwrap_or_default();
+        rasterizer_state.geometry_passthrough = opt_stages_ref
+            .map(|stages| stages.passthrough)
+            .unwrap_or_default();
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
         rasterizer_state.vs_uint_tex_mask = vs_unsigned_tex;

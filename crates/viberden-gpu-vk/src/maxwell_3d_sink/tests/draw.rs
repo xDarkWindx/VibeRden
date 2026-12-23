@@ -14,6 +14,7 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_gpu_core::pipeline::GpuVAddrRange;
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat, i2m_reg};
+use viberden_policy::GpuResidencyMode;
 use viberden_session::ResolutionScale;
 use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_shader::{
@@ -42,10 +43,11 @@ use super::super::worker::{
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig, vk_err_to_exec_err};
 use super::fixed_function::build_user_clip_test_pb;
 use super::{
-    PRED_PT, SparseBus, bl_full_rect, build_shader_stream, enc_ald, enc_ast, enc_bra, enc_exit,
-    enc_ipa, enc_ldc_b32, enc_mov32i, enc_nop, enc_texs_rgba_2d, encode_f32s, encode_vertex_attrib,
-    make_gpfifo_entry, make_tic_a8b8g8r8, make_tsc, push_bind_rt0, push_bind_viewport, push_inc,
-    push_non_inc, push_one, push_programs_and_vb, sample_draw_snapshot, va_hi, va_lo,
+    PRED_PT, ResidentTestBus, SparseBus, bl_full_rect, build_shader_stream, enc_ald, enc_ast,
+    enc_bra, enc_exit, enc_ipa, enc_ldc_b32, enc_mov32i, enc_nop, enc_texs_rgba_2d, encode_f32s,
+    encode_vertex_attrib, make_gpfifo_entry, make_tic_a8b8g8r8, make_tsc, push_bind_rt0,
+    push_bind_viewport, push_inc, push_non_inc, push_one, push_programs_and_vb,
+    sample_draw_snapshot, va_hi, va_lo,
 };
 use crate::VkBackendError;
 use crate::maxwell_3d::{Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexFormat};
@@ -2410,8 +2412,17 @@ fn mrt_precondition_rejects_dim_mismatch_and_aliasing() {
 
 #[test]
 fn rtx_a_pass_through_geometry_program_draws_what_the_vertex_program_wrote() {
+    for (salt, mode) in [
+        (0, GpuResidencyMode::Exact),
+        (1, GpuResidencyMode::Resident),
+    ] {
+        pass_through_geometry_draws(mode, salt);
+    }
+}
+
+fn pass_through_geometry_draws(residency_mode: GpuResidencyMode, salt: u32) {
     let (rt_va, prog_va, vb_va) = (0x0010_0000u64, 0x0030_0000u64, 0x0040_0000u64);
-    let mut bus = SparseBus::default();
+    let mut bus = ResidentTestBus::new(0x6_0000_0000);
     let mut exec = MaxwellChannelExecutor::new(
         ChannelHandle::from_raw_parts(1, 13).unwrap(),
         GpuExecLimits::default(),
@@ -2419,15 +2430,17 @@ fn rtx_a_pass_through_geometry_program_draws_what_the_vertex_program_wrote() {
     .unwrap();
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
         validation: true,
+        residency_mode,
         ..VkMaxwell3dSinkConfig::default()
     });
-    bus.map_zero(rt_va, 4 * 4 * 4);
+    bus.inner.map_zero(rt_va, 4 * 4 * 4);
     // A driver keeps what it compiled before, so each run has programs of its own: a red from the
     // vertices and a blue from the pixels that differ as half floats and that 8 bits round to 0.
     let run = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .subsec_micros();
+        .unwrap_or_default()
+        .subsec_micros()
+        ^ salt;
     let unseen = |n: u32| f32::from_bits((1.0f32 / 1024.0).to_bits() | (n << 13));
     let (red, blue) = (unseen(run % 1000), unseen(run / 1000));
     let vs = build_shader_stream(
@@ -2471,10 +2484,10 @@ fn rtx_a_pass_through_geometry_program_draws_what_the_vertex_program_wrote() {
             &[enc_mov32i(1, mask), enc_ast(1, 0x3A0, 0), enc_exit()],
         )
     };
-    bus.write_bytes(prog_va, &vs);
-    bus.write_bytes(prog_va + 0x400, &fs);
-    bus.write_bytes(prog_va + 0x800, &geometry(0));
-    bus.write_bytes(prog_va + 0xC00, &geometry(1));
+    bus.inner.write_bytes(prog_va, &vs);
+    bus.inner.write_bytes(prog_va + 0x400, &fs);
+    bus.inner.write_bytes(prog_va + 0x800, &geometry(0));
+    bus.inner.write_bytes(prog_va + 0xC00, &geometry(1));
     let verts: Vec<u8> = [
         -1.0f32, -1.0, 0.5, 1.0, //
         3.0, -1.0, 0.5, 1.0, //
@@ -2483,7 +2496,7 @@ fn rtx_a_pass_through_geometry_program_draws_what_the_vertex_program_wrote() {
     .iter()
     .flat_map(|v| v.to_le_bytes())
     .collect();
-    bus.write_bytes(vb_va, &verts);
+    bus.inner.write_bytes(vb_va, &verts);
 
     for (seq, gs_off, pixel) in [(1, 0x800, [0u8; 4]), (2, 0xC00, [0, 255, 0, 255])] {
         let mut pb = Vec::new();
@@ -2501,7 +2514,7 @@ fn rtx_a_pass_through_geometry_program_draws_what_the_vertex_program_wrote() {
         push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
         push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
         push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
-        bus.write_words(0x0050_0000, &pb);
+        bus.inner.write_words(0x0050_0000, &pb);
         exec.submit_gpfifo_with_3d_sink(
             WorkSeq::new(seq),
             &[make_gpfifo_entry(0x0050_0000, pb.len())],
@@ -2509,8 +2522,11 @@ fn rtx_a_pass_through_geometry_program_draws_what_the_vertex_program_wrote() {
             &mut sink,
         )
         .unwrap();
-        for px in bus.read_bytes(rt_va, 4 * 4 * 4).as_chunks::<4>().0 {
-            assert_eq!(px, &pixel, "program at {gs_off:#x}");
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        for px in bus.inner.read_bytes(rt_va, 4 * 4 * 4).as_chunks::<4>().0 {
+            assert_eq!(px, &pixel, "{residency_mode:?} program at {gs_off:#x}");
         }
     }
     assert_eq!(sink.finish().unwrap().error_count, 0);

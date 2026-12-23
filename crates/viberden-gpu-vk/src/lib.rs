@@ -83,7 +83,7 @@ pub use maxwell_3d_state::{
     DepthState, FrontFace, LogicOp, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter,
     Maxwell3dSampleCount, Maxwell3dSamplerConfig, Maxwell3dSamplerReduction,
     Maxwell3dTexture2dUpload, MaxwellDepthFormat, PolygonMode, PrimitiveRestartMode,
-    RasterizerState, StencilFaceState, StencilOp, StencilState,
+    RasterizerState, SampleGrid, StencilFaceState, StencilOp, StencilState,
 };
 pub use present_passes::{
     PresentPassExecutor, PresentPassRecipe, background_clear_rgba_f32, build_push_constants,

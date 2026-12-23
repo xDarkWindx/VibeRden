@@ -950,7 +950,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
     fs_cfg.alpha_test = canonical_at;
     fs_cfg.lower_left_frag_coord_height_bits = rasterizer_state.lower_left_frag_coord_height_bits;
-    fs_cfg.sample_grid = rasterizer_state.sample_grid;
+    fs_cfg.sample_grid = rasterizer_state.sample_grid.0;
     fs_cfg.alpha_to_coverage = rasterizer_state.alpha_to_coverage;
     fs_cfg.y_negate = rasterizer_state.y_negate;
     fs_cfg.mandated_early_z = rasterizer_state.mandated_early_z;
@@ -1564,7 +1564,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     fs_cfg.alpha_test = canonical_alpha_test(inputs.rasterizer_state.alpha_test);
     fs_cfg.lower_left_frag_coord_height_bits =
         inputs.rasterizer_state.lower_left_frag_coord_height_bits;
-    fs_cfg.sample_grid = inputs.rasterizer_state.sample_grid;
+    fs_cfg.sample_grid = inputs.rasterizer_state.sample_grid.0;
     fs_cfg.alpha_to_coverage = inputs.rasterizer_state.alpha_to_coverage;
     fs_cfg.y_negate = inputs.rasterizer_state.y_negate;
     fs_cfg.mandated_early_z = inputs.rasterizer_state.mandated_early_z;

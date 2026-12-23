@@ -22,7 +22,7 @@ use crate::maxwell_3d::{
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
     DepthState, FrontFace, LogicOp, Maxwell3dSampleCount, PolygonMode, PrimitiveRestartMode,
-    RasterizerState, StencilFaceState, StencilOp, StencilState,
+    RasterizerState, SampleGrid, StencilFaceState, StencilOp, StencilState,
 };
 
 /// Maps a raw Maxwell `StencilOp::Op` code (D3D `1..=8` or GL `0x1E00..`) to [`StencilOp`].
@@ -1016,10 +1016,10 @@ pub(super) fn resolve_draw_rasterizer_and_bias(
             primitive_restart_mode,
             logic_op,
             lower_left_frag_coord_height_bits,
-            sample_grid: [
+            sample_grid: SampleGrid([
                 u8::try_from(across).unwrap_or(1),
                 u8::try_from(down).unwrap_or(1),
-            ],
+            ]),
             alpha_to_coverage: cmd.alpha_to_coverage && cmd.msaa_mode.sample_count() > 1,
             y_negate: cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft,
             mandated_early_z: cmd.mandated_early_z,

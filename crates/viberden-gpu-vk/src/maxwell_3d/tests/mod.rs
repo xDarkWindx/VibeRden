@@ -24,8 +24,8 @@ use super::vertex::{
 use super::viewport::{Maxwell3dScissor, Maxwell3dViewport};
 use super::{Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession};
 use crate::maxwell_3d_state::{
-    BlendState, DepthState, Maxwell3dMipCopyRegion, Maxwell3dSamplerConfig, Maxwell3dTextureUpload,
-    RasterizerState, StencilState,
+    BlendState, DepthState, ListRestart, Maxwell3dMipCopyRegion, Maxwell3dSamplerConfig,
+    Maxwell3dTextureUpload, RasterizerState, StencilState,
 };
 use crate::{VkHeadlessConfig, VkHeadlessContext};
 
@@ -272,6 +272,7 @@ fn test_device_limits() -> Maxwell3dDeviceLimits {
         shader_fp32_denorm_flush: true,
         mesh_shader: false,
         mesh_subgroup_size_32: false,
+        list_restart: ListRestart::default(),
         max_mesh_draw_groups: 0,
         max_task_payload_bytes: 0,
         max_mesh_output_vertices: 0,

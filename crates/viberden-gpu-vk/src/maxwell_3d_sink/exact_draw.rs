@@ -35,8 +35,8 @@ use super::state::{
     DEPTH_ONLY_COLOR_FORMAT, draw_topology, first_stage, is_emulated_topology, map_draw_alpha_test,
     map_draw_blend_states_into, map_draw_depth_state, map_draw_rasterizer_state, map_draw_scissor,
     map_draw_stencil_state, map_maxwell_rt_format, map_maxwell_vertex_format,
-    map_maxwell_vertex_layout_for_inputs_into, mesh_draw_command, resolve_draw_rasterizer_and_bias,
-    resolve_draw_viewport, resolve_fixed_point_size_bits,
+    map_maxwell_vertex_layout_for_inputs_into, mesh_draw_command, resolve_draw_primitive_restart,
+    resolve_draw_rasterizer_and_bias, resolve_draw_viewport, resolve_fixed_point_size_bits,
     resolve_lower_left_frag_coord_height_bits, validate_zeta_capabilities,
 };
 use super::storage_images::{
@@ -752,8 +752,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             return Err(e);
                         }
                     };
+                    // The restart follows the draw, not the register state the preamble is keyed on:
+                    // it depends on whether the draw is indexed and on the guest's own topology.
+                    let host_restart = self.host_list_restart();
                     if topology != cached.last_topology
-                        || (cmd.primitive_restart.enable && is_emulated_topology(cmd.topology))
+                        || resolve_draw_primitive_restart(cmd, host_restart)
+                            != Ok(cached.base_rasterizer_state.primitive_restart_mode)
                     {
                         let fp = resolve_fixed_point_size_bits(
                             topology,
@@ -768,6 +772,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             cached.invert_point_coord_y,
                             cached.alpha_test,
                             cached.lower_left_frag_coord_height_bits,
+                            host_restart,
                         ) {
                             Ok((rs, db)) => {
                                 cached.last_topology = topology;
@@ -1369,6 +1374,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     invert_point_coord_y,
                     alpha_test,
                     lower_left_frag_coord_height_bits,
+                    self.host_list_restart(),
                 )
             {
                 let sh_gmmu_gen = sh_mru.gmmu_gen;
@@ -1626,7 +1632,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             fetched_ssbos.writebacks,
         );
 
-        let kind = resolve_worker_draw_kind(cmd, bus)?;
+        let host_restart = self.host_list_restart();
+        let kind = resolve_worker_draw_kind(cmd, host_restart, bus)?;
         let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, cmd, &kind, bus)?;
         let (mut full_rt_pixels, mut initial_rt_pixels, mut swizzled_rt_pixels) =
             read_all_rt_pixels(
@@ -1663,6 +1670,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             invert_point_coord_y,
             alpha_test,
             lower_left_frag_coord_height_bits,
+            host_restart,
         )?;
         let (vs_unnorm, fs_unnorm) = compute_unnormalized_tex_masks(&textures_2d, first_stage(cmd));
         let (vs_unsigned_tex, vs_signed_tex, fs_unsigned_tex, fs_signed_tex) =

@@ -432,15 +432,10 @@ pub(super) fn validate_rasterizer_extras(
         ));
     }
     if rasterizer_state.primitive_restart_mode == PrimitiveRestartMode::Enabled
-        && !matches!(
-            topology,
-            Maxwell3dTopology::LineStrip
-                | Maxwell3dTopology::TriangleStrip
-                | Maxwell3dTopology::TriangleFan
-        )
+        && !limits.list_restart.covers(topology)
     {
-        return Err(E::RecorderStateViolation(
-            "primitive_restart_non_strip_topology",
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_list_restart_unsupported",
         ));
     }
     Ok(())

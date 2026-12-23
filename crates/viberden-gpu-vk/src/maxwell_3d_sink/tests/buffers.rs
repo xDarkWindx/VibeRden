@@ -26,7 +26,7 @@ use super::{
     push_one, push_programs_and_vb, sample_draw_snapshot, va_hi, va_lo,
 };
 use crate::maxwell_3d::Maxwell3dTopology;
-use crate::maxwell_3d_state::RasterizerState;
+use crate::maxwell_3d_state::{ListRestart, RasterizerState};
 
 #[test]
 fn fetch_stage_cbufs_zero_pads_dynamic_indexed_cbuf() {
@@ -542,6 +542,7 @@ fn w22b_probe_and_fetch_stage_ssbos_sub_align_and_unmapped_fail_closed() {
         false,
         None,
         None,
+        ListRestart::default(),
     )
     .unwrap();
     assert!(rast.mandated_early_z);

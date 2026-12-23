@@ -80,8 +80,8 @@ pub use maxwell_3d_sink::{
 };
 pub use maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
-    DepthState, FrontFace, LogicOp, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter,
-    Maxwell3dSampleCount, Maxwell3dSamplerConfig, Maxwell3dSamplerReduction,
+    DepthState, FrontFace, ListRestart, LogicOp, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode,
+    Maxwell3dFilter, Maxwell3dSampleCount, Maxwell3dSamplerConfig, Maxwell3dSamplerReduction,
     Maxwell3dTexture2dUpload, MaxwellDepthFormat, PolygonMode, PrimitiveRestartMode,
     RasterizerState, SampleGrid, StencilFaceState, StencilOp, StencilState,
 };

@@ -14,7 +14,7 @@ use viberden_shader::{ShaderIsa, ShaderStage, Texture2dBinding, texture_2d_descr
 use crate::VkBackendError as E;
 use crate::VkHeadlessContext;
 use crate::context_probe::vk_err;
-use crate::maxwell_3d::map_target_format;
+use crate::maxwell_3d::{Maxwell3dTopology, map_target_format};
 use crate::resident_surfaces::FxHashMap;
 use crate::resources::{create_2d_image_and_mem_with_samples, dev_handles};
 
@@ -140,6 +140,45 @@ pub enum PrimitiveRestartMode {
     #[default]
     Disabled,
     Enabled,
+}
+
+/// List topologies whose primitives the host can restart; strips and fans always can.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ListRestart {
+    /// Point, line and triangle lists.
+    pub lists: bool,
+    pub patches: bool,
+}
+
+impl ListRestart {
+    /// The value as one byte, to publish it to another thread.
+    #[must_use]
+    pub(crate) const fn to_bits(self) -> u8 {
+        (self.lists as u8) | ((self.patches as u8) << 1)
+    }
+
+    #[must_use]
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self {
+            lists: bits & 1 != 0,
+            patches: bits & 2 != 0,
+        }
+    }
+
+    /// Whether the host restarts primitives of `topology`.
+    #[must_use]
+    pub const fn covers(self, topology: Maxwell3dTopology) -> bool {
+        match topology {
+            Maxwell3dTopology::PointList
+            | Maxwell3dTopology::LineList
+            | Maxwell3dTopology::TriangleList => self.lists,
+            Maxwell3dTopology::Patches => self.patches,
+            Maxwell3dTopology::LineStrip
+            | Maxwell3dTopology::TriangleStrip
+            | Maxwell3dTopology::TriangleFan => true,
+            Maxwell3dTopology::MeshGroups { .. } => false,
+        }
+    }
 }
 
 /// Framebuffer logical operation (`LOGIC_OP.operation`, `0x1500..=0x150F`).

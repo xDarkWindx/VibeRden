@@ -988,6 +988,7 @@ pub(super) struct WorkerState {
     pub(super) format_storage_support:
         Arc<Mutex<crate::resident_surfaces::FxHashMap<vk::Format, bool>>>,
     pub(super) dual_src_blend_supported: Arc<AtomicBool>,
+    pub(super) list_restart: Arc<AtomicU8>,
     pub(super) demote_supported: Arc<AtomicBool>,
     pub(super) storage_image_extended_formats_supported: Arc<AtomicBool>,
     /// `DEVICE_LOCAL` heap bytes of the live device (`0` until the worker opens it); sizes the
@@ -1270,6 +1271,10 @@ impl WorkerState {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) =
                 session.query_standard_format_storage_support();
+            self.list_restart.store(
+                session.device_limits().list_restart.to_bits(),
+                Ordering::Release,
+            );
             self.dual_src_blend_supported
                 .store(session.device_limits().dual_src_blend, Ordering::Release);
             self.demote_supported.store(

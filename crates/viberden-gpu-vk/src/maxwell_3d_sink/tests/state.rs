@@ -23,7 +23,7 @@ use crate::maxwell_3d::{
     Maxwell3dVertexStreamLayout, Maxwell3dViewport,
 };
 use crate::maxwell_3d_state::{
-    BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, RasterizerState,
+    BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, ListRestart, RasterizerState,
 };
 
 #[test]
@@ -814,72 +814,13 @@ fn resolve_draw_depth_bias_zero_factors_and_nan_sanitization() {
 #[test]
 fn w19_primitive_restart_and_rasterizer_bias_resolver() {
     use super::super::state::resolve_draw_primitive_restart;
-    use crate::maxwell_3d_state::{PolygonMode, PrimitiveRestartMode};
+    use crate::maxwell_3d_state::PolygonMode;
+    use crate::maxwell_3d_state::PrimitiveRestartMode::{Disabled, Enabled};
     use viberden_gpu_core::maxwell::{
         Maxwell3dIndexBufferSnapshot, Maxwell3dPrimitiveRestartState,
     };
-    // Primitive restart: non-indexed is no-op, U16/U32 strip accepted, bad index/topology rejected.
-    let ib16 = Maxwell3dIndexBufferSnapshot {
-        range: viberden_gpu_core::pipeline::GpuVAddrRange::new(
-            GpuVAddr::new(0x1000),
-            ByteLen::new(16),
-        )
-        .unwrap(),
-        gpu_va: GpuVAddr::new(0x1000),
-        limit: GpuVAddr::new(0x100F),
-        format_bytes: 2,
-        first: 0,
-        count: 7,
-    };
-    let ib32 = Maxwell3dIndexBufferSnapshot {
-        format_bytes: 4,
-        ..ib16
-    };
-    let rs_u16 = Maxwell3dPrimitiveRestartState {
-        enable: true,
-        index: 0xFFFF,
-    };
-    assert_eq!(
-        resolve_draw_primitive_restart(Maxwell3dTopology::TriangleStrip, None, rs_u16),
-        Ok(PrimitiveRestartMode::Disabled)
-    );
-    assert_eq!(
-        resolve_draw_primitive_restart(Maxwell3dTopology::TriangleStrip, Some(&ib16), rs_u16),
-        Ok(PrimitiveRestartMode::Enabled)
-    );
-    assert_eq!(
-        resolve_draw_primitive_restart(
-            Maxwell3dTopology::LineStrip,
-            Some(&ib32),
-            Maxwell3dPrimitiveRestartState {
-                enable: true,
-                index: u32::MAX
-            }
-        ),
-        Ok(PrimitiveRestartMode::Enabled)
-    );
-    assert!(matches!(
-        resolve_draw_primitive_restart(Maxwell3dTopology::TriangleList, Some(&ib16), rs_u16),
-        Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_primitive_restart_topology"
-        })
-    ));
-    assert!(matches!(
-        resolve_draw_primitive_restart(
-            Maxwell3dTopology::TriangleStrip,
-            Some(&ib16),
-            Maxwell3dPrimitiveRestartState {
-                enable: true,
-                index: 0x1234
-            }
-        ),
-        Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_primitive_restart_index"
-        })
-    ));
-
-    // Verify resolve_draw_rasterizer_and_bias propagates all fields cleanly.
-    let mut snap = sample_draw_snapshot(Maxwell3dRenderTarget {
+    let host = |lists, patches| ListRestart { lists, patches };
+    let rt = Maxwell3dRenderTarget {
         layer_stride: 0,
         is_volume: false,
         slot: 0,
@@ -889,12 +830,51 @@ fn w19_primitive_restart_and_rasterizer_bias_resolver() {
         depth: 1,
         format: 0xD5,
         layout: Maxwell3dSurfaceLayout::Linear,
-        range: viberden_gpu_core::pipeline::GpuVAddrRange::new(
-            GpuVAddr::new(0x1000),
-            ByteLen::new(64),
-        )
-        .unwrap(),
-    });
+        range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(64)).unwrap(),
+    };
+    let restarting = |topology: u32, format_bytes: Option<u8>, index: u32| {
+        let mut cmd = sample_draw_snapshot(rt);
+        cmd.topology = topology;
+        cmd.primitive_restart = Maxwell3dPrimitiveRestartState {
+            enable: true,
+            index,
+        };
+        cmd.index_buffer = format_bytes.map(|format_bytes| Maxwell3dIndexBufferSnapshot {
+            range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(16)).unwrap(),
+            gpu_va: GpuVAddr::new(0x1000),
+            limit: GpuVAddr::new(0x100F),
+            format_bytes,
+            first: 0,
+            count: 7,
+        });
+        cmd
+    };
+    // Strips always restart on the host; a list does where the host can, and otherwise runs on
+    // indices rebuilt without the marks. A draw without indices has nothing to restart, and neither
+    // has one whose indices cannot reach the restart index.
+    for (topology, format_bytes, index, host, expected) in [
+        (5, None, 0xFFFF, host(false, false), Disabled),
+        (5, Some(2), 0xFFFF, host(false, false), Enabled),
+        (3, Some(4), u32::MAX, host(false, false), Enabled),
+        (2, Some(2), 0xFFFF, host(true, true), Enabled),
+        (4, Some(2), 0xFFFF, host(true, false), Enabled),
+        (4, Some(2), 0xFFFF, host(false, true), Disabled),
+        (0xE, Some(2), 0xFFFF, host(false, true), Enabled),
+        (0xE, Some(2), 0xFFFF, host(true, false), Disabled),
+        (7, Some(2), 0xFFFF, host(true, true), Disabled),
+        (5, Some(2), u32::MAX, host(true, true), Disabled),
+        (5, Some(1), 0x100, host(true, true), Disabled),
+        (5, Some(2), 0x1234, host(true, true), Enabled),
+        (4, Some(4), 0xFFFF, host(true, true), Disabled),
+    ] {
+        assert_eq!(
+            resolve_draw_primitive_restart(&restarting(topology, format_bytes, index), host),
+            Ok(expected),
+            "{topology} {format_bytes:?}"
+        );
+    }
+    // Verify resolve_draw_rasterizer_and_bias propagates all fields cleanly.
+    let mut snap = sample_draw_snapshot(rt);
     snap.rasterize_enable = false;
     snap.polygon_mode_front = 0x1B01;
     snap.polygon_mode_back = 0x1B01;
@@ -906,12 +886,29 @@ fn w19_primitive_restart_and_rasterizer_bias_resolver() {
         true,
         None,
         None,
+        ListRestart::default(),
     )
     .unwrap();
     assert_eq!(rs_out.fixed_point_size_bits, Some(3.0_f32.to_bits()));
     assert!(rs_out.rasterizer_discard_enable);
     assert!(rs_out.invert_point_coord_y);
     assert_eq!(rs_out.polygon_mode, PolygonMode::Line);
+    assert_eq!(rs_out.patch_control_points, 0);
+
+    // The patch size counts only where there are patches.
+    snap.patch_vertices = 4;
+    for (topology, points) in [
+        (Maxwell3dTopology::TriangleList, 0),
+        (Maxwell3dTopology::Patches, 4),
+    ] {
+        let base = RasterizerState::default();
+        let restart = ListRestart::default();
+        let (rs, _) = resolve_draw_rasterizer_and_bias(
+            &snap, topology, &base, None, false, None, None, restart,
+        )
+        .unwrap();
+        assert_eq!(rs.patch_control_points, points, "{topology:?}");
+    }
 }
 
 #[test]

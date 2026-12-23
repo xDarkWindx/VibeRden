@@ -2667,6 +2667,7 @@ impl VkMaxwell3dSink {
         let t_geom = self.perf.start_timer();
         let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
         self.geom_buffer_cache.begin_draw();
+        let host_restart = self.host_list_restart();
         let geom_epochs = GeomEpochSnapshot::capture(bus, &self.dirty_ssbos);
         let has_dirty_ssbos_geom = self.dirty_ssbos.count() > 0;
         let (kind, resident_ib, cached_max_index, vertex_end) = resolve_worker_draw_kind_cached(
@@ -2675,6 +2676,7 @@ impl VkMaxwell3dSink {
             has_dirty_ssbos_geom,
             &mut self.geom_buffer_cache,
             allow_resident_geom,
+            host_restart,
             bus,
         )?;
         let mut vertex_buffers = std::mem::take(&mut self.scratch_vertex_buffers);
@@ -2709,6 +2711,7 @@ impl VkMaxwell3dSink {
                 invert_point_coord_y,
                 alpha_test,
                 lower_left_frag_coord_height_bits,
+                host_restart,
             )?,
         };
         let (mut vs_unnorm, mut fs_unnorm) = if normal_textures.is_empty() {

@@ -2048,6 +2048,21 @@ fn rtx_w19_frag_depth_and_sample_mask() {
 
 #[test]
 fn rtx_w19_polygon_offset_primitive_restart_and_logic_op() {
+    draw_two_triangles_across_a_restart(5, 0xFFFF, &[0, 1, 2, 0xFFFF, 3, 4, 5]);
+}
+
+#[test]
+fn a_restart_drops_the_triangle_a_list_leaves_unfinished() {
+    draw_two_triangles_across_a_restart(4, 0xFFFF, &[0, 1, 2, 5, 0xFFFF, 3, 4, 5]);
+}
+
+#[test]
+fn a_draw_restarts_at_the_index_the_guest_chose() {
+    draw_two_triangles_across_a_restart(5, 7, &[0, 1, 2, 7, 3, 4, 5]);
+    draw_two_triangles_across_a_restart(4, 7, &[0, 1, 2, 5, 7, 3, 4, 5]);
+}
+
+fn draw_two_triangles_across_a_restart(topology: u32, restart_index: u32, indices: &[u16]) {
     let (w, h) = (8u32, 8u32);
     let (rt_va, zeta_va, vb_va, ib_va, prog_va, cmd_va) = (
         0x0010_0000u32,
@@ -2074,10 +2089,8 @@ fn rtx_w19_polygon_offset_primitive_restart_and_logic_op() {
     .flat_map(|f| f.to_le_bytes())
     .collect();
     bus.write_bytes(u64::from(vb_va), &verts);
-    let indices: Vec<u8> = [0u16, 1, 2, 0xFFFF, 3, 4, 5]
-        .iter()
-        .flat_map(|i| i.to_le_bytes())
-        .collect();
+    let index_count = u32::try_from(indices.len()).unwrap();
+    let indices: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
     bus.write_bytes(u64::from(ib_va), &indices);
 
     let vs = build_shader_stream(
@@ -2169,7 +2182,7 @@ fn rtx_w19_polygon_offset_primitive_restart_and_logic_op() {
         (7 << 27) | (0x01 << 21),
     );
     // Enable depth test Less + negative polygon offset depth bias so z=0.5 passes Less against 0.5!
-    // Also enable LOGIC_OP Xor (red XOR blue = magenta with alpha 0) and PRIMITIVE_RESTART 0xFFFF!
+    // Also enable LOGIC_OP Xor (red XOR blue = magenta with alpha 0) and PRIMITIVE_RESTART!
     push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_ENABLE, 1);
     push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_FUNC, 0x201);
     push_one(&mut pb, maxwell3d_reg::POLYGON_OFFSET_FILL_ENABLE, 1);
@@ -2177,15 +2190,19 @@ fn rtx_w19_polygon_offset_primitive_restart_and_logic_op() {
     push_one(&mut pb, maxwell3d_reg::LOGIC_OP_ENABLE, 1);
     push_one(&mut pb, maxwell3d_reg::LOGIC_OP_FUNC, 0x1506); // Xor
     push_one(&mut pb, maxwell3d_reg::PRIMITIVE_RESTART_ENABLE, 1);
-    push_one(&mut pb, maxwell3d_reg::PRIMITIVE_RESTART_INDEX, 0xFFFF);
-    // Indexed TriangleStrip (topology 5) with 7 U16 indices (format 1 = U16).
+    push_one(
+        &mut pb,
+        maxwell3d_reg::PRIMITIVE_RESTART_INDEX,
+        restart_index,
+    );
+    // Index format 1 = U16.
     push_inc(
         &mut pb,
         maxwell3d_reg::INDEX_BUFFER_BASE,
-        &[0, ib_va, 0, ib_va + 13, 1, 0, 7],
+        &[0, ib_va, 0, ib_va + index_count * 2 - 1, 1, 0, index_count],
     );
-    push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 5);
-    push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_COUNT, 7);
+    push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, topology);
+    push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_COUNT, index_count);
     push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
     bus.write_words(cmd_va, &pb);
     exec.submit_gpfifo_with_3d_sink(

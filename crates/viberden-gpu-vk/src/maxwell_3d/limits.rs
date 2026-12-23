@@ -5,7 +5,7 @@ use viberden_shader::DeviceCaps as ShaderDeviceCaps;
 
 use super::Res;
 use super::descriptors::UBO_RING_ALIGN;
-use crate::maxwell_3d_state::Maxwell3dSampleCount;
+use crate::maxwell_3d_state::{ListRestart, Maxwell3dSampleCount};
 use crate::resources::dev_handles;
 use crate::{VkBackendError as E, VkHeadlessContext};
 
@@ -104,6 +104,8 @@ pub struct Maxwell3dDeviceLimits {
     pub mesh_shader: bool,
     /// Whether task and mesh stages can require a subgroup size of 32, the size of a guest warp.
     pub mesh_subgroup_size_32: bool,
+    /// List topologies the device can restart (`VK_EXT_primitive_topology_list_restart`).
+    pub list_restart: ListRestart,
     /// Most workgroups one draw can start along X, for both task and mesh pipelines.
     pub max_mesh_draw_groups: u32,
     /// `VkPhysicalDeviceMeshShaderPropertiesEXT::maxTaskPayloadSize`.
@@ -299,6 +301,7 @@ impl Maxwell3dDeviceLimits {
             transform_feedback: false,
             mesh_shader: false,
             mesh_subgroup_size_32: false,
+            list_restart: ListRestart::from_bits(0),
             max_mesh_draw_groups: 0,
             max_task_payload_bytes: 0,
             max_mesh_output_vertices: 0,
@@ -478,6 +481,7 @@ impl Maxwell3dDeviceLimits {
         out.transform_feedback = context.transform_feedback_enabled();
         out.mesh_shader = context.mesh_shader_enabled();
         out.mesh_subgroup_size_32 = context.mesh_required_subgroup_size_32_enabled();
+        out.list_restart = context.list_restart();
         let [task_groups, ..] = mesh_props.max_task_work_group_count;
         let [mesh_groups, ..] = mesh_props.max_mesh_work_group_count;
         out.max_mesh_draw_groups = task_groups

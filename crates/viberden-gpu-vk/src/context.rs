@@ -25,6 +25,7 @@ use crate::context_probe::{
     physical_device_rank, select_headless_surface_kind, select_physical_device,
     swapchain_maintenance1_feature_ready, to_cstrings, verify_instance_reqs, vk_err,
 };
+use crate::maxwell_3d_state::ListRestart;
 #[cfg(windows)]
 use crate::win32_headless::{
     ThreadDpiScope, Win32HiddenWindow, create_vk_surface_for_external_hwnd, validate_external_hwnd,
@@ -474,6 +475,8 @@ impl LogicalDeviceFeatureFlags {
     const MESH_SUBGROUP_SIZE_32: u64 = 1 << 35;
     const STORAGE_BUFFER_ARRAY_INDEXING: u64 = 1 << 36;
     const OCCLUSION_QUERY_PRECISE: u64 = 1 << 37;
+    const LIST_RESTART: u64 = 1 << 38;
+    const PATCH_LIST_RESTART: u64 = 1 << 39;
     const ALL: Self = Self(u64::MAX);
 
     const fn contains(self, bit: u64) -> bool {
@@ -636,6 +639,7 @@ const EXT_SHADER_ATOMIC_FLOAT: &str = "VK_EXT_shader_atomic_float";
 const EXT_DEPTH_BIAS_CONTROL: &str = "VK_EXT_depth_bias_control";
 const EXT_TRANSFORM_FEEDBACK: &str = "VK_EXT_transform_feedback";
 const EXT_MESH_SHADER: &str = "VK_EXT_mesh_shader";
+const EXT_LIST_RESTART: &str = "VK_EXT_primitive_topology_list_restart";
 
 const fn select_optional_ssbo_atomic_features(
     has_robust2_ext: bool,
@@ -694,6 +698,8 @@ struct ProbedOptionalFeatures {
     subgroup_size_control: bool,
     mesh_subgroup_size_32: bool,
     storage_buffer_array_indexing: bool,
+    list_restart: bool,
+    patch_list_restart: bool,
     max_compute_workgroup_subgroups: u32,
 }
 
@@ -743,6 +749,9 @@ fn probe_optional_ssbo_atomic_features(
     let has_mesh_shader_ext = raw_exts
         .iter()
         .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_MESH_SHADER);
+    let has_list_restart_ext = raw_exts
+        .iter()
+        .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_LIST_RESTART);
 
     let mut vk11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -752,6 +761,7 @@ fn probe_optional_ssbo_atomic_features(
     let mut depth_bias_ctrl = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
     let mut transform_fb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
     let mut mesh_feat = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+    let mut restart_feat = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
     let mut feats2 = vk::PhysicalDeviceFeatures2::default()
         .push_next(&mut vk11)
         .push_next(&mut vk12)
@@ -770,6 +780,9 @@ fn probe_optional_ssbo_atomic_features(
     }
     if has_mesh_shader_ext {
         feats2 = feats2.push_next(&mut mesh_feat);
+    }
+    if has_list_restart_ext {
+        feats2 = feats2.push_next(&mut restart_feat);
     }
     // SAFETY: `pdev` reports Vulkan >= 1.3; chained feature structs stay alive across the call.
     unsafe { instance.get_physical_device_features2(pdev, &mut feats2) };
@@ -838,6 +851,8 @@ fn probe_optional_ssbo_atomic_features(
     let mesh_subgroup_size_32_ok = mesh_shader_ok
         && subgroup_size_32(vk::ShaderStageFlags::TASK_EXT | vk::ShaderStageFlags::MESH_EXT)
         && allow_features.contains(LogicalDeviceFeatureFlags::MESH_SUBGROUP_SIZE_32);
+    let list_restart_ok = restart_feat.primitive_topology_list_restart == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::LIST_RESTART);
     Ok(ProbedOptionalFeatures {
         robust_buffer_access2: en_robust2,
         shader_buffer_f32_atomic_add: f32_add_ok,
@@ -855,6 +870,11 @@ fn probe_optional_ssbo_atomic_features(
         subgroup_size_control: subgroup_size_control_ok,
         mesh_subgroup_size_32: mesh_subgroup_size_32_ok,
         storage_buffer_array_indexing: storage_buffer_array_indexing_ok,
+        list_restart: list_restart_ok,
+        patch_list_restart: list_restart_ok
+            && restart_feat.primitive_topology_patch_list_restart == vk::TRUE
+            && allow_features.contains(LogicalDeviceFeatureFlags::TESSELLATION_SHADER)
+            && allow_features.contains(LogicalDeviceFeatureFlags::PATCH_LIST_RESTART),
         max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
 }
@@ -898,6 +918,9 @@ fn init_logical_device(
     }
     if opt.mesh_shader {
         append_unique_ext(&mut final_exts, EXT_MESH_SHADER);
+    }
+    if opt.list_restart {
+        append_unique_ext(&mut final_exts, EXT_LIST_RESTART);
     }
     let e_cs = to_cstrings(&final_exts)?;
     let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
@@ -956,6 +979,12 @@ fn init_logical_device(
     if opt.mesh_subgroup_size_32 {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::MESH_SUBGROUP_SIZE_32;
     }
+    if opt.list_restart {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::LIST_RESTART;
+    }
+    if opt.patch_list_restart {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::PATCH_LIST_RESTART;
+    }
     if opt.storage_buffer_array_indexing {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::STORAGE_BUFFER_ARRAY_INDEXING;
     }
@@ -994,6 +1023,9 @@ fn init_logical_device(
     let mut en_mesh_feat = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
         .task_shader(true)
         .mesh_shader(true);
+    let mut en_restart_feat = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default()
+        .primitive_topology_list_restart(true)
+        .primitive_topology_patch_list_restart(opt.patch_list_restart);
     let mut dev_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&q_info))
         .enabled_extension_names(&e_ptrs)
@@ -1018,6 +1050,9 @@ fn init_logical_device(
     }
     if opt.mesh_shader {
         dev_info = dev_info.push_next(&mut en_mesh_feat);
+    }
+    if opt.list_restart {
+        dev_info = dev_info.push_next(&mut en_restart_feat);
     }
     // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en11`, `en12`, `en13`, and optional feature structs live across the call.
     let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }
@@ -1588,6 +1623,20 @@ impl VkHeadlessContext {
     pub const fn storage_buffer_array_indexing_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::STORAGE_BUFFER_ARRAY_INDEXING)
+    }
+
+    /// Returns the list topologies whose primitives the device can restart
+    /// (`VK_EXT_primitive_topology_list_restart`).
+    #[must_use]
+    pub const fn list_restart(&self) -> ListRestart {
+        ListRestart {
+            lists: self
+                .enabled_features
+                .contains(LogicalDeviceFeatureFlags::LIST_RESTART),
+            patches: self
+                .enabled_features
+                .contains(LogicalDeviceFeatureFlags::PATCH_LIST_RESTART),
+        }
     }
 
     /// Returns whether task and mesh stages can require a subgroup size of 32.

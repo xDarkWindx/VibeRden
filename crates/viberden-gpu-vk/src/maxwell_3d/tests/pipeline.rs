@@ -33,7 +33,8 @@ use super::{
     test_device_limits, val_ctx, vs_passthrough_pos,
 };
 use crate::maxwell_3d_state::{
-    BlendFactor, BlendOp, BlendState, DepthState, MaxwellDepthFormat, RasterizerState, StencilState,
+    BlendFactor, BlendOp, BlendState, DepthState, ListRestart, MaxwellDepthFormat, RasterizerState,
+    StencilState,
 };
 use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -1157,12 +1158,31 @@ fn w19_rasterizer_extras_and_depth_bias_validators_gate_features() {
     assert!(
         validate_rasterizer_extras(Maxwell3dTopology::TriangleStrip, &restart_rs, &limits).is_ok()
     );
-    assert_eq!(
-        validate_rasterizer_extras(Maxwell3dTopology::TriangleList, &restart_rs, &limits),
-        Err(VkBackendError::RecorderStateViolation(
-            "primitive_restart_non_strip_topology"
-        ))
-    );
+    // A list restarts only where the device says so, patches apart from the rest.
+    for (list_restart, topology, restarts) in [
+        ((false, false), Maxwell3dTopology::TriangleList, false),
+        ((false, false), Maxwell3dTopology::Patches, false),
+        ((true, false), Maxwell3dTopology::TriangleList, true),
+        ((true, false), Maxwell3dTopology::PointList, true),
+        ((true, false), Maxwell3dTopology::Patches, false),
+        ((true, true), Maxwell3dTopology::Patches, true),
+    ] {
+        limits.list_restart = ListRestart {
+            lists: list_restart.0,
+            patches: list_restart.1,
+        };
+        assert_eq!(
+            validate_rasterizer_extras(topology, &restart_rs, &limits),
+            if restarts {
+                Ok(())
+            } else {
+                Err(VkBackendError::UnsupportedDeviceFeature(
+                    "maxwell3d_list_restart_unsupported",
+                ))
+            },
+            "{topology:?}"
+        );
+    }
     limits.extra_features = 0;
     assert_eq!(
         validate_rasterizer_extras(Maxwell3dTopology::TriangleList, &line_rs, &limits),

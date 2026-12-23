@@ -3,11 +3,10 @@
 use std::collections::BTreeMap;
 
 use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot, Maxwell3dIndexBufferSnapshot,
-    Maxwell3dLogicOpState, Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState,
-    Maxwell3dStencilFaceState, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dVertexAttrib,
-    Maxwell3dVertexStream, Maxwell3dViewportSnapshot, Maxwell3dWindowOrigin,
-    Maxwell3dWindowOriginMode,
+    GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot, Maxwell3dLogicOpState,
+    Maxwell3dPolygonOffsetState, Maxwell3dStencilFaceState, Maxwell3dStencilState,
+    Maxwell3dSurfaceClip, Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewportSnapshot,
+    Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode,
 };
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat};
 use viberden_shader::{AttrId, ShaderIsa, ShaderStage};
@@ -21,8 +20,8 @@ use crate::maxwell_3d::{
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
-    DepthState, FrontFace, LogicOp, Maxwell3dSampleCount, PolygonMode, PrimitiveRestartMode,
-    RasterizerState, SampleGrid, StencilFaceState, StencilOp, StencilState,
+    DepthState, FrontFace, ListRestart, LogicOp, Maxwell3dSampleCount, PolygonMode,
+    PrimitiveRestartMode, RasterizerState, SampleGrid, StencilFaceState, StencilOp, StencilState,
 };
 
 /// Maps a raw Maxwell `StencilOp::Op` code (D3D `1..=8` or GL `0x1E00..`) to [`StencilOp`].
@@ -238,43 +237,47 @@ pub(super) fn resolve_draw_depth_bias(
 }
 
 pub(super) fn resolve_draw_primitive_restart(
-    topology: Maxwell3dTopology,
-    indexed: Option<&Maxwell3dIndexBufferSnapshot>,
-    restart: Maxwell3dPrimitiveRestartState,
+    cmd: &Maxwell3dDrawSnapshot,
+    host: ListRestart,
 ) -> Result<PrimitiveRestartMode, GpuExecError> {
-    if !restart.enable {
+    if restart_marker(cmd).is_none() {
         return Ok(PrimitiveRestartMode::Disabled);
     }
-    let Some(ib) = indexed else {
-        // Non-indexed draws have no index buffer; primitive restart is a no-op.
+    // The rewritten indices of a list hold whole primitives only; a strip still marks each run.
+    let list = matches!(
+        map_maxwell_topology(cmd.topology)?,
+        Maxwell3dTopology::PointList
+            | Maxwell3dTopology::LineList
+            | Maxwell3dTopology::TriangleList
+            | Maxwell3dTopology::Patches
+    );
+    if list && draw_rewrites_indices(cmd, host) {
         return Ok(PrimitiveRestartMode::Disabled);
-    };
-    if !matches!(
-        topology,
-        Maxwell3dTopology::LineStrip
-            | Maxwell3dTopology::TriangleStrip
-            | Maxwell3dTopology::TriangleFan
-    ) {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_primitive_restart_topology",
-        });
-    }
-    let expected = match ib.format_bytes {
-        1 => u32::from(u8::MAX),
-        2 => u32::from(u16::MAX),
-        4 => u32::MAX,
-        _ => {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_primitive_restart_index",
-            });
-        }
-    };
-    if restart.index != expected {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_primitive_restart_index",
-        });
     }
     Ok(PrimitiveRestartMode::Enabled)
+}
+
+/// Index that cuts a primitive of `cmd` short, or `None` when none can. The whole register is
+/// compared with the fetched index: `0xFFFF_FFFF` never matches a 16-bit one.
+pub(super) const fn restart_marker(cmd: &Maxwell3dDrawSnapshot) -> Option<u32> {
+    let Some(ib) = cmd.index_buffer else {
+        return None;
+    };
+    let index = cmd.primitive_restart.index;
+    if cmd.primitive_restart.enable && index <= largest_index(ib.format_bytes) {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// Largest index of a format, the only value a host restarts at.
+const fn largest_index(format_bytes: u8) -> u32 {
+    match format_bytes {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        _ => u32::MAX,
+    }
 }
 
 /// Maps a raw Maxwell `RenderTargetFormat` code to [`MaxwellRtFormat`], failing closed on unknown codes.
@@ -353,6 +356,24 @@ pub(super) fn mesh_draw_command(cmd: &Maxwell3dDrawSnapshot) -> Maxwell3dDrawSna
 #[inline]
 pub(super) const fn is_emulated_topology(raw: u32) -> bool {
     matches!(raw, 2 | 7 | 8)
+}
+
+/// Whether `cmd` runs with an index stream rebuilt on the CPU: its topology has no host counterpart,
+/// it restarts a list the host cannot restart, or it restarts at an index of its own choice.
+pub(super) const fn draw_rewrites_indices(cmd: &Maxwell3dDrawSnapshot, host: ListRestart) -> bool {
+    if is_emulated_topology(cmd.topology) {
+        return true;
+    }
+    let (Some(marker), Some(ib)) = (restart_marker(cmd), cmd.index_buffer) else {
+        return false;
+    };
+    if marker != largest_index(ib.format_bytes) {
+        return true;
+    }
+    match map_maxwell_topology(cmd.topology) {
+        Ok(topology) => !host.covers(topology),
+        Err(_) => false,
+    }
 }
 
 /// Maps a raw Maxwell `ComparisonOp` code (D3D `1..=8` or GL `0x200..=0x207`, `maxwell_3d.h:963-980`).
@@ -984,6 +1005,7 @@ pub(super) fn resolve_draw_rasterizer_and_bias(
     invert_point_coord_y: bool,
     alpha_test: Option<viberden_shader::AlphaTestConfig>,
     lower_left_frag_coord_height_bits: Option<u32>,
+    host_restart: ListRestart,
 ) -> Result<(RasterizerState, DepthBiasParams), GpuExecError> {
     let polygon_mode = resolve_draw_polygon_mode(
         topology,
@@ -994,12 +1016,7 @@ pub(super) fn resolve_draw_rasterizer_and_bias(
     let logic_op = map_maxwell_logic_op(cmd.logic_op)?;
     let (depth_bias_mode, depth_bias) =
         resolve_draw_depth_bias(topology, polygon_mode, cmd.polygon_offset);
-    let primitive_restart_mode = if matches!(cmd.topology, 7 | 8) {
-        // Quads / QuadStrip expand to TriangleList on the host with restart runs resolved inline.
-        PrimitiveRestartMode::Disabled
-    } else {
-        resolve_draw_primitive_restart(topology, cmd.index_buffer.as_ref(), cmd.primitive_restart)?
-    };
+    let primitive_restart_mode = resolve_draw_primitive_restart(cmd, host_restart)?;
     let viewport_swizzle =
         viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
     let (across, down) = cmd.msaa_mode.scale_xy();

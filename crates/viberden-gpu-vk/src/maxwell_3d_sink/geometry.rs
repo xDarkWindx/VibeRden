@@ -10,7 +10,7 @@ use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::{effective_mapping_epochs, set_page_stamp};
 use super::ssbo_cache::SsboContentCache;
-use super::state::is_emulated_topology;
+use super::state::{draw_rewrites_indices, restart_marker};
 use super::texture_cache::{ArmedRegionEpochs, RegionEpochs};
 use super::tic::check_surface_limit;
 use super::worker::{WorkerDrawKind, compute_stream_attr_ends};
@@ -19,6 +19,7 @@ use crate::maxwell_3d::{
     MaxIndexScan, Maxwell3dIndexType, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
     ResidentSsboUpdate, stream_max_attr_end,
 };
+use crate::maxwell_3d_state::ListRestart;
 use crate::resident_surfaces::FxHashMap;
 
 /// Draw kind, resident index buffer, maximum index and end of the vertex range.
@@ -1363,7 +1364,7 @@ pub(super) fn fetch_draw_vertex_buffers(
     kind: &WorkerDrawKind,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<(u32, Vec<u8>)>, GpuExecError> {
-    let vertex_end = draw_vertex_end(kind, cmd.primitive_restart.enable);
+    let vertex_end = draw_vertex_end(kind, restart_marker(cmd).is_some());
     let instance_end = u64::from(cmd.base_instance).saturating_add(u64::from(cmd.instance_count));
     let mut vertex_buffers = Vec::with_capacity(vertex_layout.streams.len());
     for stream_layout in &vertex_layout.streams {
@@ -1521,14 +1522,15 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
 
 /// Expands Maxwell `LineLoop` (`2`), `Quads` (`7`), and `QuadStrip` (`8`) draws into standard
 /// Vulkan `LineStrip` / `TriangleList` `U32` indexed draws, matching Tegra quad triangulation
-/// (`Vibeden/src/video_core/host_shaders/vulkan_quad_indexed.comp:32-35`).
+/// (`Vibeden/src/video_core/host_shaders/vulkan_quad_indexed.comp:32-35`). A list only loses the
+/// primitives a restart cuts short, and a strip gets the mark the host restarts at.
 #[expect(clippy::too_many_lines, reason = "one arm per emulated topology")]
 fn expand_emulated_topology_draw_kind(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(WorkerDrawKind, MaxIndexScan, u64), GpuExecError> {
     let mut src_indices: Vec<u32> = Vec::new();
-    let restart_marker: Option<u32>;
+    let marker = restart_marker(cmd);
     let vertex_offset: i32;
     let cached_max_idx: Option<Option<u32>>;
     let vertex_end: u64;
@@ -1553,16 +1555,6 @@ fn expand_emulated_topology_draw_kind(
         } else {
             Vec::new()
         };
-        let marker = if cmd.primitive_restart.enable {
-            Some(match ib.format_bytes {
-                1 => u32::from(u8::MAX),
-                2 => u32::from(u16::MAX),
-                _ => u32::MAX,
-            })
-        } else {
-            None
-        };
-        restart_marker = marker;
         let mut max_idx: Option<u32> = None;
         match ib.format_bytes {
             1 => {
@@ -1613,7 +1605,6 @@ fn expand_emulated_topology_draw_kind(
             .unwrap_or(0)
         });
     } else {
-        restart_marker = None;
         vertex_offset = 0;
         cached_max_idx = None;
         vertex_end = u64::from(cmd.vertex_first).saturating_add(u64::from(cmd.vertex_count));
@@ -1654,19 +1645,30 @@ fn expand_emulated_topology_draw_kind(
                     }
                 }
             }
-            2 => {
-                // LineLoop: close run of >= 2 vertices back to its first vertex.
-                if let Some(&first) = run.first()
-                    && run.len() >= 2
-                {
+            2 | 3 | 5 | 6 | 9 => {
+                if run.len() >= 2 {
                     if !out.is_empty() {
                         out.push(u32::MAX);
                     }
                     out.extend_from_slice(run);
-                    out.push(first);
+                    if cmd.topology == 2 {
+                        // LineLoop: closes back to its first vertex.
+                        out.extend(run.first());
+                    }
                 }
             }
-            _ => {}
+            _ => {
+                let per_primitive = match cmd.topology {
+                    0 => 1,
+                    1 => 2,
+                    4 => 3,
+                    _ => usize::try_from(cmd.patch_vertices)
+                        .unwrap_or(usize::MAX)
+                        .max(1),
+                };
+                let whole = run.len().saturating_sub(run.len() % per_primitive);
+                out.extend_from_slice(run.get(..whole).unwrap_or_default());
+            }
         }
     };
 
@@ -1674,12 +1676,12 @@ fn expand_emulated_topology_draw_kind(
         7 => (src_indices.len() / 4).saturating_mul(6),
         8 => (src_indices.len().saturating_sub(2) / 2).saturating_mul(6),
         2 => src_indices.len().saturating_add(1),
-        _ => 0,
+        _ => src_indices.len(),
     };
     check_surface_limit(estimated_out.saturating_mul(4))?;
     out_indices.reserve(estimated_out);
 
-    if let Some(marker) = restart_marker {
+    if let Some(marker) = marker {
         for run in src_indices.split(|&v| v == marker) {
             emit_run(run, &mut out_indices);
         }
@@ -1726,9 +1728,10 @@ pub(super) fn resolve_worker_draw_kind_cached(
     has_dirty_ssbos: bool,
     geom_cache: &mut GeomBufferCache,
     allow_resident: bool,
+    host_restart: ListRestart,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<ResolvedDrawKind, GpuExecError> {
-    if is_emulated_topology(cmd.topology) {
+    if draw_rewrites_indices(cmd, host_restart) {
         let (kind, max_idx, vertex_end) = expand_emulated_topology_draw_kind(cmd, bus)?;
         return Ok((kind, None, max_idx, vertex_end));
     }
@@ -1758,7 +1761,7 @@ pub(super) fn resolve_worker_draw_kind_cached(
     let slice_bytes = u64::from(ib.count).saturating_mul(elem_bytes);
     let needed = start_byte.saturating_add(slice_bytes);
     let clamped_len = needed.min(ib.range.len().get());
-    let restart = cmd.primitive_restart.enable;
+    let restart = restart_marker(cmd).is_some();
     let vertex_end_from_max = |max_idx: Option<u32>| -> u64 {
         max_idx.map_or(0, |m| {
             u64::try_from(
@@ -1916,9 +1919,10 @@ pub(super) fn resolve_worker_draw_kind_cached(
 
 pub(super) fn resolve_worker_draw_kind(
     cmd: &Maxwell3dDrawSnapshot,
+    host_restart: ListRestart,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<WorkerDrawKind, GpuExecError> {
-    if is_emulated_topology(cmd.topology) {
+    if draw_rewrites_indices(cmd, host_restart) {
         let (kind, _, _) = expand_emulated_topology_draw_kind(cmd, bus)?;
         return Ok(kind);
     }
@@ -1939,7 +1943,7 @@ pub(super) fn resolve_worker_draw_kind(
             read_bounded_gpu_buffer(ib.gpu_va, needed.min(ib.range.len().get()), bus)?;
         if ib.format_bytes == 1 {
             // 8-bit indices need an optional Vulkan feature: widen, keeping the restart marker.
-            let restart = cmd.primitive_restart.enable;
+            let restart = restart_marker(cmd).is_some();
             indices = indices
                 .iter()
                 .flat_map(|&i| {

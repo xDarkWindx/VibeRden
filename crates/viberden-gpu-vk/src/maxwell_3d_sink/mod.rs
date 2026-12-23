@@ -36,7 +36,7 @@ mod worker;
 mod zpass_reports;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -66,7 +66,7 @@ use crate::maxwell_3d::{
     Vk3dPerfAtomics, Vk3dPerfSnapshot, ZPassLedger, is_report_page_id,
 };
 use crate::maxwell_3d_pool::ShaderBuildCounters;
-use crate::maxwell_3d_state::{BlendState, Maxwell3dSampleCount};
+use crate::maxwell_3d_state::{BlendState, ListRestart, Maxwell3dSampleCount};
 use crate::rdc_capture::RdcCapture;
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap, FxHashSet, ResidentSurfaceKey};
 use crate::window_presenter::SwapchainPresentStats;
@@ -263,6 +263,8 @@ pub struct VkMaxwell3dSink {
     format_storage_support: Arc<Mutex<FxHashMap<ash::vk::Format, bool>>>,
     local_format_storage_cache: FxHashMap<ash::vk::Format, bool>,
     dual_src_blend_supported: Arc<AtomicBool>,
+    /// [`ListRestart`] of the host as bits; nothing until the worker opens its session.
+    list_restart: Arc<AtomicU8>,
     demote_supported: Arc<AtomicBool>,
     storage_image_extended_formats_supported: Arc<AtomicBool>,
     /// `DEVICE_LOCAL` heap bytes of the live device (`0` until the worker opens it); sizes the
@@ -525,6 +527,7 @@ impl VkMaxwell3dSink {
             format_storage_support: Arc::new(Mutex::new(FxHashMap::default())),
             local_format_storage_cache: FxHashMap::default(),
             dual_src_blend_supported: Arc::new(AtomicBool::new(false)),
+            list_restart: Arc::new(AtomicU8::new(0)),
             demote_supported: Arc::new(AtomicBool::new(false)),
             storage_image_extended_formats_supported: Arc::new(AtomicBool::new(true)),
             device_local_bytes: Arc::new(AtomicU64::new(0)),
@@ -962,6 +965,11 @@ impl VkMaxwell3dSink {
         sink
     }
 
+    /// List topologies the host restarts by itself.
+    fn host_list_restart(&self) -> ListRestart {
+        ListRestart::from_bits(self.list_restart.load(Ordering::Acquire))
+    }
+
     /// Returns `true` if the dedicated Vulkan owner thread has been lazily spawned.
     #[must_use]
     pub const fn has_spawned_worker(&self) -> bool {
@@ -1388,6 +1396,7 @@ impl VkMaxwell3dSink {
             let worker_d24_unorm_s8_supported = Arc::clone(&self.d24_unorm_s8_supported);
             let worker_format_storage_support = Arc::clone(&self.format_storage_support);
             let worker_dual_src_blend = Arc::clone(&self.dual_src_blend_supported);
+            let worker_list_restart = Arc::clone(&self.list_restart);
             let worker_demote = Arc::clone(&self.demote_supported);
             let worker_si_ext_fmts = Arc::clone(&self.storage_image_extended_formats_supported);
             let worker_device_local_bytes = Arc::clone(&self.device_local_bytes);
@@ -1440,6 +1449,7 @@ impl VkMaxwell3dSink {
                         d24_unorm_s8_supported: worker_d24_unorm_s8_supported,
                         format_storage_support: worker_format_storage_support,
                         dual_src_blend_supported: worker_dual_src_blend,
+                        list_restart: worker_list_restart,
                         demote_supported: worker_demote,
                         storage_image_extended_formats_supported: worker_si_ext_fmts,
                         device_local_bytes: worker_device_local_bytes,

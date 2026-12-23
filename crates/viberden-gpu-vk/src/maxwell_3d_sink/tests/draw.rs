@@ -48,6 +48,7 @@ use super::{
 };
 use crate::VkBackendError;
 use crate::maxwell_3d::{Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexFormat};
+use crate::maxwell_3d_state::ListRestart;
 
 #[test]
 fn lazy_worker_never_spawns_without_3d_ops_and_rejects_invalid_snapshots() {
@@ -1276,7 +1277,7 @@ fn edge_cases_cover_draw_base_vertex_instance_rt_and_finish() {
     arrays_cmd.vertex_count = 6;
     for bv in [7i32, -3i32] {
         arrays_cmd.base_vertex = bv;
-        match resolve_worker_draw_kind(&arrays_cmd, &mut bus).unwrap() {
+        match resolve_worker_draw_kind(&arrays_cmd, ListRestart::default(), &mut bus).unwrap() {
             WorkerDrawKind::Arrays {
                 vertex_count,
                 first_vertex,
@@ -1300,7 +1301,8 @@ fn edge_cases_cover_draw_base_vertex_instance_rt_and_finish() {
     });
     for bv in [7i32, -3i32] {
         indexed_cmd.base_vertex = bv;
-        match resolve_worker_draw_kind(&indexed_cmd, &mut idx_bus).unwrap() {
+        match resolve_worker_draw_kind(&indexed_cmd, ListRestart::default(), &mut idx_bus).unwrap()
+        {
             WorkerDrawKind::Indexed {
                 index_count,
                 first_index,
@@ -1313,6 +1315,49 @@ fn edge_cases_cover_draw_base_vertex_instance_rt_and_finish() {
             }
             WorkerDrawKind::Arrays { .. } => panic!("expected Indexed draw"),
         }
+    }
+    // Where the host does not restart lists, only the whole primitives of each run are left.
+    let marked: [u16; 9] = [0, 1, 2, 3, 0xFFFF, 4, 5, 6, 7];
+    let bytes: Vec<u8> = marked.iter().flat_map(|i| i.to_le_bytes()).collect();
+    idx_bus.write_bytes(0x1000, &bytes);
+    indexed_cmd.index_buffer = Some(Maxwell3dIndexBufferSnapshot {
+        gpu_va: GpuVAddr::new(0x1000),
+        limit: GpuVAddr::new(0x1011),
+        range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(18)).unwrap(),
+        format_bytes: 2,
+        first: 0,
+        count: 9,
+    });
+    indexed_cmd.primitive_restart.enable = true;
+    indexed_cmd.primitive_restart.index = 0xFFFF;
+    indexed_cmd.patch_vertices = 4;
+    for (topology, expected) in [
+        (0, &[0, 1, 2, 3, 4, 5, 6, 7][..]),
+        (1, &[0, 1, 2, 3, 4, 5, 6, 7]),
+        (4, &[0, 1, 2, 4, 5, 6]),
+        (0xE, &[0, 1, 2, 3, 4, 5, 6, 7]),
+    ] {
+        indexed_cmd.topology = topology;
+        let kind = resolve_worker_draw_kind(&indexed_cmd, ListRestart::default(), &mut idx_bus);
+        let Ok(WorkerDrawKind::Indexed { indices, .. }) = kind else {
+            panic!("expected Indexed draw")
+        };
+        let words: Vec<u32> = indices
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(words, expected, "{topology}");
+        let able = ListRestart {
+            lists: true,
+            patches: true,
+        };
+        let kind = resolve_worker_draw_kind(&indexed_cmd, able, &mut idx_bus);
+        let Ok(WorkerDrawKind::Indexed { indices, .. }) = kind else {
+            panic!("expected Indexed draw")
+        };
+        assert_eq!(indices, bytes, "{topology}");
     }
     d = base_draw.clone();
     d.rt0 = None;

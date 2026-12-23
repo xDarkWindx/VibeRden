@@ -30,7 +30,7 @@ use super::worker::{
 use crate::maxwell_3d::{
     Maxwell3dClearColor, ResidentSurfaceSnapshot, Vk3dPerfAtomics, map_rt_format_to_vk,
 };
-use crate::maxwell_3d_state::{Maxwell3dSampleCount, MaxwellDepthFormat};
+use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{ResidentSurfaceKey, ranges_overlap};
 
 /// A clear only touches the aspects the bound depth buffer has (`Vibeden`
@@ -169,7 +169,7 @@ impl VkMaxwell3dSink {
             let host_depth_fmt = map_zeta_host_depth(zfmt)?;
             Some(build_zeta_resident_key(
                 &zeta,
-                host_depth_fmt.to_vk(),
+                host_depth_fmt,
                 DrawnLayers::First,
                 &mut self.phys_range_cache,
                 bus,
@@ -180,15 +180,16 @@ impl VkMaxwell3dSink {
         let superseded_image_ids = {
             let mut target_keys = Vec::new();
             if let Some(ref surface) = pre_color_key {
-                target_keys.push((&surface.key, is_full_rect));
+                target_keys.push(surface.next(is_full_rect));
             }
-            if let Some(TargetSurface { ref key, .. }) = pre_zeta_key {
+            if let Some(ref surface) = pre_zeta_key {
                 let full_zeta_clear = is_full_rect
                     && clear_depth.is_some()
-                    && (key.zeta_guest_format == Some(0x0A) || clear_stencil.is_some());
-                target_keys.push((key, full_zeta_clear));
+                    && (surface.key.zeta_guest_format == Some(0x0A) || clear_stencil.is_some());
+                target_keys.push(surface.next(full_zeta_clear));
             }
             self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?
+                .superseded
         };
 
         let mut color_req: Option<Box<WorkerResidentClearColorReq>> = None;
@@ -199,6 +200,7 @@ impl VkMaxwell3dSink {
                 key,
                 footprint,
                 packing,
+                ..
             } = surface;
             {
                 let clear_color = match fmt.numeric() {
@@ -281,6 +283,7 @@ impl VkMaxwell3dSink {
                 key,
                 footprint,
                 packing,
+                ..
             } = surface;
             let zeta = cmd
                 .zeta
@@ -498,16 +501,7 @@ impl VkMaxwell3dSink {
                     }
                     let new_id = self.alloc_image_id();
                     z.pre_assigned_image_id = Some(new_id);
-                    let base_format = match z.depth_format {
-                        MaxwellDepthFormat::D32SfloatS8Uint => ash::vk::Format::D32_SFLOAT_S8_UINT,
-                        MaxwellDepthFormat::D24UnormS8Uint => {
-                            if self.d24_unorm_s8_supported.load(Ordering::Acquire) {
-                                ash::vk::Format::D24_UNORM_S8_UINT
-                            } else {
-                                ash::vk::Format::D32_SFLOAT_S8_UINT
-                            }
-                        }
-                    };
+                    let base_format = self.host_depth_format(z.depth_format);
                     let footprint_bytes = usize::try_from(
                         u64::from(z.key.width)
                             .saturating_mul(u64::from(z.key.height))

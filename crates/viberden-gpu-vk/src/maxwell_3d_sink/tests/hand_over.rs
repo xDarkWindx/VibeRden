@@ -1,0 +1,320 @@
+//! Images that take on the GPU what others drew on the same guest memory: guest memory has to end
+//! with the bytes that it gets when each of them goes through it.
+
+use std::sync::atomic::Ordering;
+
+use viberden_gpu_core::maxwell::{
+    Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dRenderTarget,
+    Maxwell3dScissor as CoreScissor, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
+    Maxwell3dWindowOrigin, Maxwell3dZetaTarget, block_linear_footprint_bytes,
+};
+use viberden_gpu_core::pipeline::GpuVAddrRange;
+use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat};
+use viberden_policy::{GpuResidencyMode, PolicySet};
+use viberden_types::{ByteLen, GpuVAddr};
+
+use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
+use super::ResidentTestBus;
+
+const MEMORY: u64 = 0x0040_0000;
+const MEMORY_LEN: usize = 0x4_0000;
+
+/// Rows one after the other, or blocks of `1 << n` rows of GOBs.
+#[derive(Debug, Clone, Copy)]
+enum Rows {
+    Pitch(u32),
+    Blocks(u8),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Format {
+    Color(MaxwellRtFormat),
+    Depth(MaxwellZetaFormat),
+}
+
+/// A surface `at` bytes from the start of the memory of the test.
+#[derive(Debug, Clone, Copy)]
+struct Surface {
+    at: u64,
+    size: (u32, u32),
+    rows: Rows,
+    format: Format,
+}
+
+const fn color(at: u64, size: (u32, u32), rows: Rows, format: MaxwellRtFormat) -> Surface {
+    Surface {
+        at,
+        size,
+        rows,
+        format: Format::Color(format),
+    }
+}
+
+const fn depth(at: u64, size: (u32, u32), rows: Rows, format: MaxwellZetaFormat) -> Surface {
+    Surface {
+        at,
+        size,
+        rows,
+        format: Format::Depth(format),
+    }
+}
+
+impl Surface {
+    fn clear(&self) -> Maxwell3dClearSnapshot {
+        let (width, height) = self.size;
+        let texel = match self.format {
+            Format::Color(format) => format.bytes_per_pixel(),
+            Format::Depth(format) => format.bytes_per_pixel(),
+        };
+        let (layout, len) = match self.rows {
+            Rows::Pitch(pitch) => (
+                Maxwell3dSurfaceLayout::Linear,
+                ByteLen::new(u64::from(pitch * height)),
+            ),
+            Rows::Blocks(block_height_log2) => (
+                Maxwell3dSurfaceLayout::BlockLinear {
+                    block_height_log2,
+                    block_depth_log2: 0,
+                },
+                block_linear_footprint_bytes(width * texel, height, 1, block_height_log2, 0)
+                    .unwrap(),
+            ),
+        };
+        let address = GpuVAddr::new(MEMORY + self.at);
+        let range = GpuVAddrRange::new(address, len).unwrap();
+        let (mut rt, mut zeta) = (None, None);
+        match self.format {
+            Format::Color(format) => {
+                rt = Some(Maxwell3dRenderTarget {
+                    layer_stride: 0,
+                    is_volume: false,
+                    slot: 0,
+                    address,
+                    width: match self.rows {
+                        Rows::Pitch(pitch) => pitch,
+                        Rows::Blocks(_) => width,
+                    },
+                    height,
+                    depth: 1,
+                    format: format.raw(),
+                    layout,
+                    range,
+                });
+            }
+            Format::Depth(format) => {
+                zeta = Some(Maxwell3dZetaTarget {
+                    address,
+                    width,
+                    height,
+                    depth: 1,
+                    layer_stride: 0,
+                    is_volume: false,
+                    format: format.raw(),
+                    layout,
+                    enabled: true,
+                    range,
+                });
+            }
+        }
+        Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            clear_r: rt.is_some(),
+            clear_g: rt.is_some(),
+            clear_b: rt.is_some(),
+            clear_a: rt.is_some(),
+            clear_z: zeta.is_some(),
+            clear_s: zeta.is_some(),
+            rt,
+            zeta,
+            clear_color: [1.0, 0.0, 1.0, 0.0],
+            clear_color_bits: [3, 2, 1, 0],
+            clear_depth: 0.625,
+            clear_stencil: 0x5A,
+            // The rest of the surface keeps what memory had.
+            scissor: Some(CoreScissor {
+                enabled: true,
+                min_x: 1,
+                max_x: 7,
+                min_y: 2,
+                max_y: 5,
+            }),
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        }
+    }
+}
+
+/// Bytes that look random and are the same on every run.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        // Half of the words are depths, so that a surface of them has no value to clamp.
+        let bits = (state >> 32) as u32;
+        if state & (1 << 20) == 0 {
+            (f32::from((bits >> 16) as u16) / 65535.0).to_le_bytes()
+        } else {
+            (bits & 0x3F7F_FFFF).to_le_bytes()
+        }
+    };
+    (0..len / 4).flat_map(|_| next()).collect()
+}
+
+struct Outcome {
+    memory: Vec<u8>,
+    hand_overs: u64,
+    /// How many times the work of the GPU was brought to guest memory while drawing.
+    landings: u64,
+}
+
+fn draw_all(alias: &str, turing_gob_swap: bool, surfaces: &[Surface]) -> Outcome {
+    let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    bus.inner.write_bytes(MEMORY, &noise(9, MEMORY_LEN));
+    let policies = PolicySet::resolve(&[], Some(&format!("image_alias={alias}")));
+    assert!(policies.problems.is_empty(), "{:?}", policies.problems);
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        policies: policies.effective,
+        validation: true,
+        residency_mode: GpuResidencyMode::Resident,
+        turing_gob_swap,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    for surface in surfaces {
+        sink.clear(&surface.clear(), &mut bus).unwrap();
+    }
+    let landings = bus.land_calls;
+    let hand_overs = sink.perf.hand_overs.load(Ordering::Relaxed);
+    sink.land_handle()
+        .land_all_dirty_surfaces(&mut bus)
+        .unwrap();
+    assert_eq!(sink.finish().unwrap().error_count, 0);
+    Outcome {
+        memory: bus.inner.read_bytes(MEMORY, MEMORY_LEN),
+        hand_overs,
+        landings,
+    }
+}
+
+/// Draws a corner of each of `surfaces` in turn both ways. Every surface but the first takes the
+/// bytes of the ones before.
+fn assert_same_bytes(turing_gob_swap: bool, surfaces: &[Surface]) {
+    let through_memory = draw_all("land", turing_gob_swap, surfaces);
+    let on_gpu = draw_all("gpu", turing_gob_swap, surfaces);
+    let expected = u64::try_from(surfaces.len()).unwrap() - 1;
+    assert_eq!(
+        (through_memory.hand_overs, through_memory.landings > 0),
+        (0, true)
+    );
+    assert_eq!(
+        (on_gpu.hand_overs, on_gpu.landings),
+        (expected, 0),
+        "{surfaces:?}"
+    );
+    let differs = through_memory
+        .memory
+        .iter()
+        .zip(&on_gpu.memory)
+        .position(|(a, b)| a != b);
+    if let Some(at) = differs {
+        let line = |bytes: &[u8]| bytes[at & !15..(at & !15) + 16].to_vec();
+        panic!(
+            "byte {at:#x}: {:02x?} through memory, {:02x?} on the GPU\nswap={turing_gob_swap} {surfaces:?}",
+            line(&through_memory.memory),
+            line(&on_gpu.memory),
+        );
+    }
+}
+
+#[test]
+fn colors_of_every_size_take_each_other_s_bytes() {
+    use MaxwellRtFormat as F;
+    let old = color(0x1000, (100, 60), Rows::Blocks(1), F::A8B8G8R8Unorm);
+    for new in [
+        color(0x1000, (100, 60), Rows::Blocks(1), F::R32Uint),
+        color(0x1000, (50, 60), Rows::Blocks(0), F::R16G16B16A16Uint),
+        color(0x1000, (25, 60), Rows::Blocks(2), F::R32G32B32A32Uint),
+        color(0x1000, (90, 33), Rows::Blocks(1), F::R16G16Uint),
+        color(0x1000, (101, 40), Rows::Blocks(3), F::R16Uint),
+        color(0x1000, (203, 40), Rows::Blocks(0), F::R8Uint),
+        color(0x1000, (30, 21), Rows::Pitch(256), F::A8B8G8R8Unorm),
+        color(0x1000, (64, 21), Rows::Pitch(256), F::R32Uint),
+    ] {
+        for turing_gob_swap in [false, true] {
+            assert_same_bytes(turing_gob_swap, &[old, new, old]);
+        }
+    }
+}
+
+#[test]
+fn what_is_left_on_either_side_is_kept() {
+    use MaxwellRtFormat as F;
+    let small = |at| color(at, (64, 16), Rows::Blocks(0), F::A8B8G8R8Unorm);
+    let large = color(0x2000, (256, 64), Rows::Blocks(2), F::A8B8G8R8Unorm);
+    // Inside, over the start and over the end of a drawn surface, and over two of them at once.
+    assert_same_bytes(false, &[large, small(0x5200)]);
+    assert_same_bytes(false, &[large, small(0x1C00)]);
+    assert_same_bytes(false, &[large, small(0x1_1A00)]);
+    let two = draw_all("gpu", false, &[small(0x1000), small(0x4000), large]);
+    // The first one is apart, so only the other gives its bytes.
+    assert_eq!((two.hand_overs, two.landings), (1, 0));
+    assert_same_bytes(false, &[small(0x2200), small(0x2A00), small(0x2600)]);
+}
+
+#[test]
+fn depth_takes_the_bytes_of_color_and_gives_them_back() {
+    use MaxwellRtFormat as F;
+    let old = color(0x1000, (64, 64), Rows::Blocks(1), F::A8B8G8R8Unorm);
+    for format in [
+        MaxwellZetaFormat::Z32Float,
+        MaxwellZetaFormat::Z24UnormS8Uint,
+        MaxwellZetaFormat::S8Z24Unorm,
+        MaxwellZetaFormat::X8Z24Unorm,
+        MaxwellZetaFormat::V8Z24Unorm,
+        MaxwellZetaFormat::Z32FloatX24S8Uint,
+        MaxwellZetaFormat::Z16Unorm,
+    ] {
+        for (at, size, rows) in [
+            (0x1000, (30, 50), Rows::Blocks(1)),
+            (0x0E00, (61, 27), Rows::Blocks(2)),
+        ] {
+            let new = depth(at, size, rows, format);
+            for turing_gob_swap in [false, true] {
+                assert_same_bytes(turing_gob_swap, &[old, new, old]);
+            }
+        }
+    }
+}
+
+#[test]
+fn bytes_that_the_guest_wrote_later_come_from_memory() {
+    use MaxwellRtFormat as F;
+    // The new surface goes on past the end of the old one.
+    let old = color(0x1000, (64, 32), Rows::Blocks(0), F::A8B8G8R8Unorm);
+    let new = color(0x2000, (64, 64), Rows::Blocks(1), F::R32Uint);
+    let mut outcomes = Vec::new();
+    for alias in ["land", "gpu"] {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &noise(9, MEMORY_LEN));
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], Some(&format!("image_alias={alias}"))).effective,
+            validation: true,
+            residency_mode: GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        sink.clear(&old.clear(), &mut bus).unwrap();
+        bus.cpu_write(MEMORY + 0x3000, &noise(77, 0x1000));
+        sink.clear(&new.clear(), &mut bus).unwrap();
+        let hand_overs = sink.perf.hand_overs.load(Ordering::Relaxed);
+        assert_eq!(hand_overs, u64::from(alias == "gpu"));
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        outcomes.push(bus.inner.read_bytes(MEMORY, MEMORY_LEN));
+    }
+    assert!(outcomes[0] == outcomes[1], "guest memory differs");
+}

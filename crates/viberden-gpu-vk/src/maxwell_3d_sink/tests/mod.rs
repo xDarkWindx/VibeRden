@@ -5,6 +5,7 @@ mod clear;
 mod draw;
 mod drawn_textures;
 mod fixed_function;
+mod hand_over;
 mod resident;
 mod shaders;
 mod state;
@@ -642,6 +643,33 @@ impl GpuMemoryBus for ResidentTestBus {
         self.producer_ranges
             .insert(image_id, (phys_ranges.to_vec(), work_seq.get()));
         Ok(())
+    }
+
+    fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
+        self.producer_ranges.remove(&image_id);
+        Ok(())
+    }
+
+    /// Fails on bytes that an image still owes, like the real one.
+    fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+        let end = phys.saturating_add(dst.len() as u64);
+        let owed = self.producer_ranges.values().any(|(ranges, _)| {
+            ranges
+                .iter()
+                .any(|&(start, len)| start < end && phys < start.saturating_add(len))
+        });
+        let start = phys.saturating_sub(self.phys_offset);
+        let there = self
+            .inner
+            .mem
+            .range(start..end.saturating_sub(self.phys_offset));
+        if owed || there.clone().count() != dst.len() {
+            return false;
+        }
+        for (byte, (_, value)) in dst.iter_mut().zip(there) {
+            *byte = *value;
+        }
+        true
     }
 
     fn land_gpu_image_producer_ranges(

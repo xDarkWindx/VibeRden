@@ -30,18 +30,18 @@ use super::{
     TranslatedStage, VkMaxwell3dSinkConfig,
 };
 use crate::maxwell_3d::{
-    DirtySurfaceReadback, DrawKind, FusedDrawRequest, HeapDrawInput, MAX_COLOR_ATTACHMENTS,
-    MaxIndexScan, Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
-    Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput,
-    Maxwell3dTessellationStages, Maxwell3dTopology, Maxwell3dVertexLayout, Maxwell3dViewport,
-    Maxwell3dVkSession, PipelineCacheIdentity, ResidentBlit2dReq, ResidentBlit2dResult,
-    ResidentClearColorReq, ResidentClearResult, ResidentClearZetaReq, ResidentComputeOutput,
-    ResidentComputeReq, ResidentComputeUbo, ResidentDrawOutput, ResidentDrawRequest,
-    ResidentGraphicsStorageImageReq, ResidentRtAttachmentReq, ResidentSsboUpdate,
-    ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, ResidentTexBinding,
-    ResidentZetaAttachmentReq, SsboReadback, Vk3dPerfAtomics, XfbBufferTarget, ZPassLedger,
-    ZPassReportTarget, is_report_page_id, load_pipeline_cache_from_disk,
-    save_pipeline_cache_to_disk,
+    DirtySurfaceReadback, DrawKind, FusedDrawRequest, HandOverReq, HeapDrawInput,
+    MAX_COLOR_ATTACHMENTS, MaxIndexScan, Maxwell3dClearColor, Maxwell3dDrawDesc,
+    Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup,
+    Maxwell3dStorageImageInput, Maxwell3dTessellationStages, Maxwell3dTopology,
+    Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCacheIdentity,
+    ResidentBlit2dReq, ResidentBlit2dResult, ResidentClearColorReq, ResidentClearResult,
+    ResidentClearZetaReq, ResidentComputeOutput, ResidentComputeReq, ResidentComputeUbo,
+    ResidentDrawOutput, ResidentDrawRequest, ResidentGraphicsStorageImageReq,
+    ResidentRtAttachmentReq, ResidentSsboUpdate, ResidentSurfaceReadbackBytes,
+    ResidentSurfaceSnapshot, ResidentTexBinding, ResidentZetaAttachmentReq, SsboReadback,
+    Vk3dPerfAtomics, XfbBufferTarget, ZPassLedger, ZPassReportTarget, is_report_page_id,
+    load_pipeline_cache_from_disk, save_pipeline_cache_to_disk,
 };
 use crate::maxwell_3d_state::{
     BlendState, DepthBiasParams, DepthState, Maxwell3dSampleCount, Maxwell3dTextureUpload,
@@ -716,6 +716,12 @@ pub(super) enum WorkerMsg {
     ResidentBlit2dAsync {
         req: Box<WorkerResidentBlit2dReq>,
         optimistic_sync: Option<OptimisticSurfaceSync>,
+    },
+    /// A new image takes the bytes that others hold of its guest memory.
+    HandOverAsync {
+        target: ActiveSessionKey,
+        req: Box<HandOverReq>,
+        optimistic_sync: OptimisticSurfaceSync,
     },
     ResidentCompute {
         target: ActiveSessionKey,
@@ -2533,6 +2539,34 @@ impl WorkerState {
                     before_epoch,
                     force_bump,
                     optimistic_sync,
+                );
+            }
+            WorkerMsg::HandOverAsync {
+                target,
+                req,
+                optimistic_sync,
+            } => {
+                self.flush_eager_ssbo_on_phase_boundary();
+                let before_rev = self.current_snapshot_rev();
+                let before_topo_rev = self.current_topology_rev();
+                let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
+                let res = self
+                    .ensure_session_resident(&target)
+                    .and_then(|session| session.resident_hand_over(*req));
+                let failed = res.is_err();
+                if let Err(err) = res {
+                    let mut slot = self
+                        .async_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    slot.get_or_insert_with(|| err.to_string());
+                }
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    failed,
+                    Some(optimistic_sync),
                 );
             }
             WorkerMsg::ResidentCompute { target, req, reply } => {

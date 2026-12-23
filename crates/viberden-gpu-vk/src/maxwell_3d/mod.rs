@@ -13,6 +13,7 @@ mod copy_images;
 mod descriptors;
 mod formats;
 mod fused_draw;
+mod hand_over;
 mod limits;
 mod perf;
 mod pipeline;
@@ -80,6 +81,8 @@ pub use formats::{
     map_zeta_format_to_host_depth, pixel_format_to_maxwell_rt, tic_format_aspect,
 };
 use fused_draw::DrawTransient;
+use hand_over::SurfaceBytesPass;
+pub(crate) use hand_over::{HandOverReq, TargetFormat};
 pub use limits::Maxwell3dDeviceLimits;
 pub(crate) use perf::Vk3dPerfAtomics;
 pub use perf::Vk3dPerfSnapshot;
@@ -355,6 +358,8 @@ pub struct Maxwell3dVkSession {
     bindless_heap: Option<BindlessHeap>,
     /// Lazily-created Vulkan compute ASTC -> BC3 transcoder (`astc_decode=gpu`).
     astc_gpu: Option<crate::astc_gpu::AstcGpuTranscoder>,
+    /// Made by the first hand-over between surfaces.
+    surface_bytes: Option<SurfaceBytesPass>,
     /// Zero 1x1 textures behind the heap's empty slots (one per heap target) and its sampler.
     heap_null_textures: Vec<ResidentTextureImage>,
     heap_null_sampler: vk::Sampler,
@@ -582,6 +587,7 @@ impl Maxwell3dVkSession {
             bound_textures: FxHashMap::default(),
             bindless_heap: None,
             astc_gpu: None,
+            surface_bytes: None,
             heap_null_textures: Vec::new(),
             heap_null_sampler: vk::Sampler::null(),
             heap_sampler_pins: FxHashSet::default(),
@@ -956,6 +962,9 @@ impl Maxwell3dVkSession {
         }
         if let Some(astc_gpu) = self.astc_gpu.take() {
             astc_gpu.destroy(ctx);
+        }
+        if let Some(pass) = self.surface_bytes.take() {
+            pass.destroy(ctx, dev);
         }
         for tex in std::mem::take(&mut self.heap_null_textures) {
             tex.destroy(ctx);

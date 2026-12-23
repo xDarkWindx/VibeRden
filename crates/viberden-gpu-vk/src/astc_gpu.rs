@@ -67,7 +67,7 @@ fn bytes_to_spv_words(bytes: &[u8]) -> Res<Vec<u32>> {
     Ok(words)
 }
 
-fn create_compute_pipeline(
+pub(crate) fn create_compute_pipeline(
     dev: &ash::Device,
     spv_bytes: &[u8],
     ds_layout: vk::DescriptorSetLayout,

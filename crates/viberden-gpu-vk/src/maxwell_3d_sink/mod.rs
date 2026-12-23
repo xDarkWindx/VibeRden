@@ -18,6 +18,7 @@ mod dirty_ssbo;
 mod draw;
 mod exact_draw;
 mod geometry;
+mod hand_over;
 mod handles;
 mod landings;
 mod lands_in_flight;
@@ -52,8 +53,8 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{
-    AstcDecodeMode, FeedbackBarrierMode, GpuProfileConfig, GpuResidencyMode, PageRewatchMode,
-    PolicySet,
+    AstcDecodeMode, FeedbackBarrierMode, GpuProfileConfig, GpuResidencyMode, ImageAliasMode,
+    PageRewatchMode, PolicySet,
 };
 use viberden_session::{DisplayConfig, ResolutionScale, VSyncMode};
 use viberden_shader::{
@@ -71,7 +72,7 @@ use crate::maxwell_3d::{
     Vk3dPerfSnapshot, ZPassLedger, is_report_page_id,
 };
 use crate::maxwell_3d_pool::ShaderBuildCounters;
-use crate::maxwell_3d_state::{BlendState, ListRestart, Maxwell3dSampleCount};
+use crate::maxwell_3d_state::{BlendState, ListRestart, Maxwell3dSampleCount, MaxwellDepthFormat};
 use crate::rdc_capture::RdcCapture;
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap, FxHashSet, ResidentSurfaceKey};
 use crate::window_presenter::SwapchainPresentStats;
@@ -233,6 +234,8 @@ pub struct VkMaxwell3dSink {
     allow_d24_unorm_s8: bool,
     translate_config: TranslateConfig,
     device_caps_synced: bool,
+    /// Images take what others hold of the same guest memory without going through it.
+    image_alias_on_gpu: bool,
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
     synced_compute_limits: Arc<Mutex<Option<crate::kepler_compute_sink::ComputeDeviceLimits>>>,
     cached_compute_limits: Option<crate::kepler_compute_sink::ComputeDeviceLimits>,
@@ -424,6 +427,8 @@ impl VkMaxwell3dSink {
             TranslateConfig::from_policy_set(&config.policies, ShaderDeviceCaps::default());
         let residency_mode = config.residency_mode;
         let turing_gob_swap = config.turing_gob_swap;
+        let image_alias_on_gpu = residency_mode == GpuResidencyMode::Resident
+            && config.policies.image_alias_mode() == ImageAliasMode::Gpu;
         let has_window_present = config.window_present.is_some();
         let initial_vsync = config
             .window_present
@@ -482,6 +487,7 @@ impl VkMaxwell3dSink {
             allow_d24_unorm_s8: true,
             translate_config,
             device_caps_synced: false,
+            image_alias_on_gpu,
             synced_device_caps: Arc::new(Mutex::new(None)),
             synced_compute_limits: Arc::new(Mutex::new(None)),
             cached_compute_limits: None,
@@ -735,6 +741,20 @@ impl VkMaxwell3dSink {
         self.pending_async.push(msg, &tx).inspect_err(|_| {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
         })
+    }
+
+    /// The format that the device keeps depth in.
+    pub(super) fn host_depth_format(&self, format: MaxwellDepthFormat) -> ash::vk::Format {
+        match format {
+            MaxwellDepthFormat::D24UnormS8Uint
+                if self.d24_unorm_s8_supported.load(Ordering::Acquire) =>
+            {
+                ash::vk::Format::D24_UNORM_S8_UINT
+            }
+            MaxwellDepthFormat::D24UnormS8Uint | MaxwellDepthFormat::D32SfloatS8Uint => {
+                ash::vk::Format::D32_SFLOAT_S8_UINT
+            }
+        }
     }
 
     #[inline]

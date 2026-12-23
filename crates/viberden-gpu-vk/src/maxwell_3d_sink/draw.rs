@@ -30,6 +30,7 @@ use super::exact_draw::{ValidatedDrawContext, span_to_gpu_range};
 use super::geometry::{
     GeomEpochSnapshot, fetch_draw_vertex_buffers_cached_into, resolve_worker_draw_kind_cached,
 };
+use super::hand_over::NextSurface;
 use super::ranges::effective_mapping_epochs;
 use super::residency::{TargetSurface, build_rt_resident_key, build_zeta_resident_key};
 use super::resident_textures::try_resolve_resident_tex_binding;
@@ -361,7 +362,7 @@ impl VkMaxwell3dSink {
         } else {
             0
         };
-        let cur_topology_for_memo = self.topology_epoch.load(Ordering::Acquire);
+        let mut cur_topology_for_memo = self.topology_epoch.load(Ordering::Acquire);
         let cur_land_for_memo = self.land_epoch.load(Ordering::Acquire);
 
         let mut rt_keys = std::mem::take(&mut self.scratch_rt_keys);
@@ -430,7 +431,7 @@ impl VkMaxwell3dSink {
                     .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
                 let surface = build_zeta_resident_key(
                     &zeta,
-                    depth_format.to_vk(),
+                    depth_format,
                     drawn_layers,
                     &mut self.phys_range_cache,
                     bus,
@@ -444,15 +445,18 @@ impl VkMaxwell3dSink {
             } else {
                 None
             };
-            let mut target_keys: Vec<(&ResidentSurfaceKey, bool)> = rt_keys
+            let mut target_keys: Vec<NextSurface<'_>> = rt_keys
                 .iter()
                 .flatten()
-                .map(|target| (&target.surface.key, false))
+                .map(|target| target.surface.next(false))
                 .collect();
             if let Some((ref zeta, _)) = zeta_key_info {
-                target_keys.push((&zeta.key, false));
+                target_keys.push(zeta.next(false));
             }
-            let _ = self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
+            let landed =
+                self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
+            // Nothing after this point names the surfaces that gave their bytes away.
+            cur_topology_for_memo = cur_topology_for_memo.wrapping_add(landed.handed_over);
         }
 
         let t_simg = self.perf.start_timer();
@@ -524,9 +528,14 @@ impl VkMaxwell3dSink {
         let storage_img_writebacks = simg_acc.writebacks;
         let storage_img_ranges = simg_acc.ranges;
         if !resident_storage_images.is_empty() {
-            let rsi_targets: Vec<(&ResidentSurfaceKey, bool)> = resident_storage_images
+            // The targets are settled by now, and these could take one of them.
+            let rsi_targets: Vec<NextSurface<'_>> = resident_storage_images
                 .iter()
-                .map(|r| (&r.key, false))
+                .map(|r| NextSurface {
+                    key: &r.key,
+                    full_overwrite: false,
+                    image: None,
+                })
                 .collect();
             let _ = self.pre_land_for_resident_keys(&rsi_targets, &mut snapshots, &target, bus)?;
             for rsi in &resident_storage_images {
@@ -2891,6 +2900,7 @@ impl VkMaxwell3dSink {
                                 key,
                                 footprint,
                                 packing,
+                                ..
                             },
                         rt,
                         format: fmt,
@@ -2989,6 +2999,7 @@ impl VkMaxwell3dSink {
                         key,
                         footprint,
                         packing,
+                        ..
                     } = surface;
                     let footprint = *footprint;
                     let (is_hit, is_dirty, snap_handle) = {

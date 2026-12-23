@@ -14,13 +14,14 @@ use viberden_policy::GpuResidencyMode;
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::VkMaxwell3dSink;
+use super::hand_over::NextSurface;
 use super::residency::build_fermi2d_resident_key;
 use super::worker::{ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg, WorkerResidentBlit2dReq};
 use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, read_fermi2d_surface_layer,
     read_fermi2d_surface_layer_with_gob_swap, write_fermi2d_surface_layer,
 };
-use crate::maxwell_3d::{ResidentSurfaceSnapshot, Vk3dPerfAtomics};
+use crate::maxwell_3d::{ResidentSurfaceSnapshot, TargetFormat, Vk3dPerfAtomics};
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{
     ResidentSurfaceKey, ResidentSurfacePackingMeta, normalize_phys_ranges, ranges_overlap,
@@ -193,12 +194,28 @@ impl VkMaxwell3dSink {
             }
             return Ok(false);
         }
+        let packing = |surface: &Fermi2dSurface, bpp_bytes| ResidentSurfacePackingMeta::Fermi2d {
+            surface: *surface,
+            bpp_bytes,
+        };
+        let (src_packing, dst_packing) = (packing(&op.src, src_bpp), packing(&op.dst, dst_bpp));
         let target_keys = [
-            (&src_key, false),
-            (&dst_key, dst_full_overwrite && !is_verify_blit),
+            NextSurface {
+                key: &src_key,
+                full_overwrite: false,
+                image: (!src_is_depth_copy)
+                    .then_some((TargetFormat::Color(src_vk_format), &src_packing)),
+            },
+            NextSurface {
+                key: &dst_key,
+                full_overwrite: dst_full_overwrite && !is_verify_blit,
+                image: (!dst_is_depth_copy)
+                    .then_some((TargetFormat::Color(dst_vk_format), &dst_packing)),
+            },
         ];
-        let superseded_image_ids =
-            self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
+        let superseded_image_ids = self
+            .pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?
+            .superseded;
 
         let src_snap = snapshots.iter().find(|s| s.key == src_key);
         let src_hit = src_snap.is_some_and(|s| {

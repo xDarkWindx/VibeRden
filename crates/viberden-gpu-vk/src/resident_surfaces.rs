@@ -1135,6 +1135,15 @@ impl ResidentSurfaceTable {
         removed
     }
 
+    /// Takes a surface out whether guest memory has its bytes or not: another one gets them.
+    pub(crate) fn take_out(&mut self, key: &ResidentSurfaceKey) -> Option<ResidentSurfaceEntry> {
+        let entry = self.remove_by_key(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.footprint_bytes);
+        self.mark_topology_changed();
+        self.mark_snapshot_changed();
+        Some(entry)
+    }
+
     /// Evicts the specified clean entries by key (used for 75% high-watermark trim `[D1]`).
     pub(crate) fn evict_by_keys(
         &mut self,

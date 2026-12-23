@@ -57,6 +57,8 @@ pub(crate) struct Vk3dPerfAtomics {
     /// Storage buffers bound as zeros because nothing is mapped at their address. Always counted.
     pub(crate) unmapped_ssbos: AtomicU64,
     pub(crate) land_pre_calls: AtomicU64,
+    /// Images that took their bytes from others on the GPU.
+    pub(crate) hand_overs: AtomicU64,
     pub(crate) land_tic_calls: AtomicU64,
     pub(crate) image_landings: ImageLandings,
     pub(crate) texel_buffers: TexelBufferCounts,
@@ -172,6 +174,7 @@ impl Vk3dPerfAtomics {
             ssbo_ro_misses: self.ssbo_ro_misses.load(Ordering::Relaxed),
             ssbo_rw_count: self.ssbo_rw_count.load(Ordering::Relaxed),
             land_pre_calls: self.land_pre_calls.load(Ordering::Relaxed),
+            hand_overs: self.hand_overs.load(Ordering::Relaxed),
             land_tic_calls: self.land_tic_calls.load(Ordering::Relaxed),
             land_rblit_calls: self.land_rblit_calls.load(Ordering::Relaxed),
             land_bus_calls: self.land_bus_calls.load(Ordering::Relaxed),
@@ -259,6 +262,7 @@ pub struct Vk3dPerfSnapshot {
     pub ssbo_ro_misses: u64,
     pub ssbo_rw_count: u64,
     pub land_pre_calls: u64,
+    pub hand_overs: u64,
     pub land_tic_calls: u64,
     pub land_rblit_calls: u64,
     pub land_bus_calls: u64,

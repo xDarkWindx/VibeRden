@@ -13,6 +13,7 @@ use viberden_policy::GpuResidencyMode;
 use viberden_types::ByteLen;
 
 use super::VkMaxwell3dSink;
+use super::hand_over::NextSurface;
 use super::ranges::PhysRangeCache;
 use super::surface_io::{rt_pixel_width_and_format, validate_zeta_surface};
 use super::target_layers::{DrawnLayers, array_ranges};
@@ -23,13 +24,23 @@ use super::worker::{
 use crate::cache_budget::CacheBudget;
 use crate::fermi_2d_sink::map_fermi2d_format_to_vk;
 use crate::maxwell_3d::{
-    ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, Vk3dPerfAtomics, map_rt_format_to_vk,
+    ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, TargetFormat, Vk3dPerfAtomics,
+    map_rt_format_to_vk,
 };
-use crate::maxwell_3d_state::Maxwell3dSampleCount;
+use crate::maxwell_3d_state::{Maxwell3dSampleCount, MaxwellDepthFormat};
 use crate::resident_surfaces::{
     ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
     canonical_resident_color_format, normalize_phys_ranges, ranges_overlap,
 };
+
+/// What it took to have the surfaces of an operation ready.
+#[derive(Debug, Default)]
+pub(super) struct PreLanded {
+    /// Images that the operation covers, which are not worth keeping.
+    pub(super) superseded: Vec<u64>,
+    /// Surfaces that got their bytes from others on the GPU. Each one changed the topology.
+    pub(super) handed_over: u64,
+}
 
 impl VkMaxwell3dSink {
     #[expect(
@@ -38,11 +49,11 @@ impl VkMaxwell3dSink {
     )]
     pub(super) fn pre_land_for_resident_keys(
         &mut self,
-        target_keys: &[(&ResidentSurfaceKey, bool)],
+        target_keys: &[NextSurface<'_>],
         snapshots: &mut Arc<[ResidentSurfaceSnapshot]>,
         target: &ActiveSessionKey,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<Vec<u64>, GpuExecError> {
+    ) -> Result<PreLanded, GpuExecError> {
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
         let cur_mirror_epoch = self.effective_mirror_epoch();
         if !is_verify
@@ -51,18 +62,23 @@ impl VkMaxwell3dSink {
             && self.pre_land_under_budget
             && target_keys
                 .iter()
-                .all(|&(k, _)| self.pre_land_clean_keys.contains(k))
+                .all(|next| self.pre_land_clean_keys.contains(next.key))
         {
-            return Ok(Vec::new());
+            return Ok(PreLanded::default());
         }
         let t_pre_land = self.perf.start_timer();
         let mut landed_any = false;
+        let mut handed_over = 0_u64;
         let mut superseded_image_ids: Vec<u64> = Vec::new();
         let mut clean_now: Vec<usize> = Vec::new();
-        let land_handle = &self.cached_land_handle;
-        let use_dirty_index =
-            self.cached_mirror_epoch != 0 && Arc::ptr_eq(snapshots, &self.mirror.snapshots);
-        for (tk_idx, &(key, full_overwrite)) in target_keys.iter().enumerate() {
+        for (tk_idx, next) in target_keys.iter().enumerate() {
+            let &NextSurface {
+                key,
+                full_overwrite,
+                ..
+            } = next;
+            let use_dirty_index =
+                self.cached_mirror_epoch != 0 && Arc::ptr_eq(snapshots, &self.mirror.snapshots);
             if !is_verify
                 && cur_mirror_epoch != 0
                 && cur_mirror_epoch == self.last_pre_land_mirror_epoch
@@ -70,7 +86,6 @@ impl VkMaxwell3dSink {
             {
                 continue;
             }
-            let mut needs_land = false;
             let mut has_alias = false;
             let mut skipped_covered = false;
             let mut check_snap = |snap: &ResidentSurfaceSnapshot| {
@@ -95,7 +110,6 @@ impl VkMaxwell3dSink {
                     }
                     return;
                 }
-                needs_land = true;
                 has_alias = true;
             };
             if use_dirty_index {
@@ -109,7 +123,14 @@ impl VkMaxwell3dSink {
                     check_snap(snap);
                 }
             }
-            if has_alias {
+            if has_alias
+                && use_dirty_index
+                && self.try_hand_over(next, target_keys, &superseded_image_ids, target, bus)?
+            {
+                handed_over = handed_over.saturating_add(1);
+                *snapshots = Arc::clone(&self.mirror.snapshots);
+            } else if has_alias {
+                let land_handle = &self.cached_land_handle;
                 land_handle.count_target_landing(key, snapshots);
                 if land_handle.land_overlapping_phys_ranges(&key.phys_ranges, bus)? > 0 {
                     landed_any = true;
@@ -118,6 +139,9 @@ impl VkMaxwell3dSink {
                 clean_now.push(tk_idx);
             }
         }
+        let land_handle = &self.cached_land_handle;
+        let use_dirty_index =
+            self.cached_mirror_epoch != 0 && Arc::ptr_eq(snapshots, &self.mirror.snapshots);
         let mut rem_count = snapshots.len();
         let mut rem_bytes: u64 = if use_dirty_index {
             self.mirror.total_bytes
@@ -135,7 +159,7 @@ impl VkMaxwell3dSink {
         if rem_count >= high_count || rem_bytes >= budget.expected {
             let mut candidates: Vec<&ResidentSurfaceSnapshot> = snapshots
                 .iter()
-                .filter(|s| !target_keys.iter().any(|&(k, _)| k == &s.key))
+                .filter(|s| !target_keys.iter().any(|next| next.key == &s.key))
                 .collect();
             candidates.sort_by_key(|s| s.last_used_seq);
             let mut victim_keys = Vec::new();
@@ -196,8 +220,8 @@ impl VkMaxwell3dSink {
                 self.pre_land_clean_keys.clear();
             }
             for tk_idx in clean_now {
-                if let Some(&(k, _)) = target_keys.get(tk_idx) {
-                    self.pre_land_clean_keys.insert(k.clone());
+                if let Some(next) = target_keys.get(tk_idx) {
+                    self.pre_land_clean_keys.insert(next.key.clone());
                 }
             }
         } else {
@@ -206,7 +230,10 @@ impl VkMaxwell3dSink {
             self.pre_land_clean_keys.clear();
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.pre_land_ns, t_pre_land);
-        Ok(superseded_image_ids)
+        Ok(PreLanded {
+            superseded: superseded_image_ids,
+            handed_over,
+        })
     }
 
     pub(super) fn query_resident_surfaces(
@@ -358,6 +385,7 @@ pub(super) struct TargetSurface {
     pub(super) key: ResidentSurfaceKey,
     /// Bytes from the start of the surface to its end.
     pub(super) footprint: u64,
+    pub(super) format: TargetFormat,
     pub(super) packing: ResidentSurfacePackingMeta,
 }
 
@@ -445,13 +473,14 @@ pub(super) fn build_rt_resident_key(
             zeta_guest_format: None,
         },
         footprint,
+        format: TargetFormat::Color(vk_format),
         packing,
     })
 }
 
 pub(super) fn build_zeta_resident_key(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
-    depth_vk_format: vk::Format,
+    depth_format: MaxwellDepthFormat,
     drawn: DrawnLayers,
     phys_cache: &mut PhysRangeCache,
     bus: &dyn GpuMemoryBus,
@@ -508,10 +537,11 @@ pub(super) fn build_zeta_resident_key(
             layout: ResidentSurfaceLayout::from_guest(zeta.layout, row_bytes),
             sample_count: Maxwell3dSampleCount::S1,
             is_depth_stencil: true,
-            canonical_format: depth_vk_format,
+            canonical_format: depth_format.to_vk(),
             zeta_guest_format: Some(zeta.format),
         },
         footprint,
+        format: TargetFormat::Depth(depth_format),
         packing: ResidentSurfacePackingMeta::DepthStencil {
             zeta: *zeta,
             layer_phys_ranges,

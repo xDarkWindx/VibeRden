@@ -1,0 +1,556 @@
+//! Moves what a game drew from the images that hold it to the one it draws to next, when both are
+//! on the same guest memory. [`HandOver`] says which bytes go where.
+
+use ash::vk;
+use ash::vk::ImageLayout as Lay;
+use ash::vk::MemoryPropertyFlags as Mpf;
+
+use super::barriers::cmd_resident_surface_barrier;
+use super::{DrawTransient, Maxwell3dVkSession, Res, finished_err};
+use crate::VkBackendError as E;
+use crate::astc_gpu::create_compute_pipeline;
+use crate::context::VkHeadlessContext;
+use crate::context_probe::vk_err;
+use crate::maxwell_3d_state::MaxwellDepthFormat;
+use crate::resident_surfaces::{
+    ResidentSurfaceEntry, ResidentSurfaceKey, ResidentSurfacePackingMeta,
+};
+use crate::resources::{VkBufferEntry, dev_handles};
+use crate::surface_bytes::{Conventions, HandOver, Job, Part};
+
+const SURFACE_BYTES_SPV: &[u8] = include_bytes!("../../shaders/surface_bytes.spv");
+const PUSH_BYTES: u32 = 52;
+const _: () = assert!(PUSH_BYTES as usize == Job::WORDS * 4);
+/// Smallest buffer; it grows with the surfaces.
+const MIN_BUFFER_BYTES: u64 = 4 << 20;
+
+/// What the image of the new surface is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetFormat {
+    Color(vk::Format),
+    Depth(MaxwellDepthFormat),
+}
+
+/// The new surface and those of plain bytes, each with the number that its image gets.
+#[derive(Debug)]
+pub(crate) struct HandOverReq {
+    pub(crate) plan: HandOver,
+    pub(crate) format: TargetFormat,
+    pub(crate) packing: ResidentSurfacePackingMeta,
+    pub(crate) image_id: u64,
+    /// In the order of [`HandOver::rest`].
+    pub(crate) rest: Vec<(ResidentSurfacePackingMeta, u64)>,
+    /// The bytes of [`HandOver::from_memory`], one after the other.
+    pub(crate) from_memory: Vec<u8>,
+    pub(crate) turing_gob_swap: bool,
+}
+
+/// The shader that converts the bytes and the buffer that they go through.
+pub(super) struct SurfaceBytesPass {
+    set_layout: vk::DescriptorSetLayout,
+    pipe_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    buffer: Option<(VkBufferEntry, vk::DescriptorPool, vk::DescriptorSet)>,
+}
+
+impl SurfaceBytesPass {
+    fn new(dev: &ash::Device) -> Res<Self> {
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: `dev` is live and `info` outlives the call.
+        let set_layout = unsafe { dev.create_descriptor_set_layout(&info, None) }
+            .map_err(|r| vk_err("vkCreateDescriptorSetLayout(surface_bytes)", r))?;
+        match create_compute_pipeline(dev, SURFACE_BYTES_SPV, set_layout, PUSH_BYTES) {
+            Ok((pipe_layout, pipeline)) => Ok(Self {
+                set_layout,
+                pipe_layout,
+                pipeline,
+                buffer: None,
+            }),
+            Err(err) => {
+                // SAFETY: nothing uses the layout that was just made.
+                unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+                Err(err)
+            }
+        }
+    }
+
+    /// The device must be idle.
+    pub(super) fn destroy(self, ctx: &VkHeadlessContext, dev: &ash::Device) {
+        if let Some((buffer, pool, _)) = self.buffer {
+            buffer.destroy(ctx);
+            // SAFETY: the device is idle.
+            unsafe { dev.destroy_descriptor_pool(pool, None) };
+        }
+        // SAFETY: the device is idle.
+        unsafe { dev.destroy_pipeline(self.pipeline, None) };
+        // SAFETY: the device is idle.
+        unsafe { dev.destroy_pipeline_layout(self.pipe_layout, None) };
+        // SAFETY: the device is idle.
+        unsafe { dev.destroy_descriptor_set_layout(self.set_layout, None) };
+    }
+
+    /// The buffer with room for `bytes` and the set that binds it.
+    fn buffer_for(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        dev: &ash::Device,
+        bytes: u64,
+        transient: &mut DrawTransient,
+    ) -> Res<(vk::Buffer, vk::DescriptorSet)> {
+        if let Some((buffer, _, set)) = &self.buffer
+            && buffer.size_bytes >= bytes
+        {
+            return Ok((buffer.buffer, *set));
+        }
+        let size = bytes.max(MIN_BUFFER_BYTES).next_power_of_two();
+        let buffer = VkBufferEntry::create(
+            ctx,
+            size,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST,
+            Mpf::DEVICE_LOCAL,
+            false,
+        )?;
+        let (pool, set) = match self.bind(dev, buffer.buffer) {
+            Ok(bound) => bound,
+            Err(err) => {
+                buffer.destroy(ctx);
+                return Err(err);
+            }
+        };
+        let handle = buffer.buffer;
+        if let Some((old, old_pool, _)) = self.buffer.replace((buffer, pool, set)) {
+            transient.owned_buffers.push(old);
+            transient.extra_desc_pools.push(old_pool);
+        }
+        Ok((handle, set))
+    }
+
+    fn bind(
+        &self,
+        dev: &ash::Device,
+        buffer: vk::Buffer,
+    ) -> Res<(vk::DescriptorPool, vk::DescriptorSet)> {
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)];
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&sizes);
+        // SAFETY: `dev` is live and `info` outlives the call.
+        let pool = unsafe { dev.create_descriptor_pool(&info, None) }
+            .map_err(|r| vk_err("vkCreateDescriptorPool(surface_bytes)", r))?;
+        let layouts = [self.set_layout];
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&layouts);
+        // SAFETY: the pool has room for this one set.
+        let set = match unsafe { dev.allocate_descriptor_sets(&info) }
+            .map(|sets| sets.first().copied())
+        {
+            Ok(Some(set)) => set,
+            res => {
+                // SAFETY: nothing uses the pool that was just made.
+                unsafe { dev.destroy_descriptor_pool(pool, None) };
+                let res = res.err().unwrap_or(vk::Result::ERROR_UNKNOWN);
+                return Err(vk_err("vkAllocateDescriptorSets(surface_bytes)", res));
+            }
+        };
+        let whole = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .range(vk::WHOLE_SIZE)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&whole)];
+        // SAFETY: no command buffer uses the new set yet and `buffer` is live.
+        unsafe { dev.update_descriptor_sets(&write, &[]) };
+        Ok((pool, set))
+    }
+}
+
+/// Where an image has its texels in the buffer, for the copies between the two.
+fn copies_of(part: &Part, plan: &HandOver) -> Vec<vk::BufferImageCopy> {
+    let key = &part.key;
+    let copy = |offset, row_length, aspect| {
+        vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .buffer_row_length(row_length)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: key.width,
+                height: key.height,
+                depth: 1,
+            })
+    };
+    let Some(texels) = part.texels else {
+        let at = plan.at(part.bytes.start);
+        return vec![copy(at, 0, vk::ImageAspectFlags::COLOR)];
+    };
+    let (offset, row_length) = (texels.texels, texels.texels_row_len);
+    if !key.is_depth_stencil {
+        return vec![copy(offset, row_length, vk::ImageAspectFlags::COLOR)];
+    }
+    let mut copies = vec![copy(offset, row_length, vk::ImageAspectFlags::DEPTH)];
+    if part.bytes.has_stencil() {
+        copies.push(copy(
+            texels.stencil,
+            texels.stencil_row_len,
+            vk::ImageAspectFlags::STENCIL,
+        ));
+    }
+    copies
+}
+
+fn aspects_of(entry: &ResidentSurfaceEntry) -> vk::ImageAspectFlags {
+    if !entry.key.is_depth_stencil {
+        vk::ImageAspectFlags::COLOR
+    } else if entry.base_format == vk::Format::D32_SFLOAT {
+        vk::ImageAspectFlags::DEPTH
+    } else {
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+    }
+}
+
+/// Lets what one step wrote in the buffer be seen by the next one.
+fn cmd_buffer_step(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    (src_stage, src_access): (vk::PipelineStageFlags2, vk::AccessFlags2),
+    (dst_stage, dst_access): (vk::PipelineStageFlags2, vk::AccessFlags2),
+) {
+    let barrier = [vk::MemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)];
+    let info = vk::DependencyInfo::default().memory_barriers(&barrier);
+    // SAFETY: `dev` enables `synchronization2` and `cb` is recording outside a render pass.
+    unsafe { dev.cmd_pipeline_barrier2(cb, &info) };
+}
+
+const COPY_WRITE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
+    vk::PipelineStageFlags2::ALL_TRANSFER,
+    vk::AccessFlags2::TRANSFER_WRITE,
+);
+const COPY_READ: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
+    vk::PipelineStageFlags2::ALL_TRANSFER,
+    vk::AccessFlags2::TRANSFER_READ,
+);
+const SHADER_READ_WRITE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
+    vk::PipelineStageFlags2::COMPUTE_SHADER,
+    vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::SHADER_STORAGE_READ.as_raw()
+            | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw(),
+    ),
+);
+/// Whoever used the buffer before in the same queue.
+const ANY_STEP: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
+    vk::PipelineStageFlags2::from_raw(
+        vk::PipelineStageFlags2::ALL_TRANSFER.as_raw()
+            | vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw(),
+    ),
+    vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::TRANSFER_WRITE.as_raw() | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw(),
+    ),
+);
+
+impl Maxwell3dVkSession {
+    /// Makes the new surface and those of the rest, with the bytes that the old ones held.
+    pub(crate) fn resident_hand_over(&mut self, req: HandOverReq) -> Res<()> {
+        let mut transient = DrawTransient::empty();
+        // The table lets go of the old images first, so that making room cannot take one of them.
+        let mut sources = Vec::with_capacity(req.plan.sources.len());
+        for part in &req.plan.sources {
+            match self.resident_surfaces.take_out(&part.key) {
+                Some(entry) => sources.push(entry),
+                None => {
+                    self.retire_resident_surfaces(sources)?;
+                    return Err(E::RecorderStateViolation("hand_over_source_is_gone"));
+                }
+            }
+        }
+        let res = self.record_hand_over(&req, &mut sources, &mut transient);
+        self.pending_transient.merge_from(&mut transient);
+        self.retire_resident_surfaces(sources)?;
+        res?;
+
+        let made = std::iter::once((&req.plan.target.key, req.image_id))
+            .chain(req.plan.rest.iter().zip(req.rest.iter().map(|&(_, id)| id)));
+        for (key, _) in made {
+            let entry = self
+                .resident_surfaces
+                .get_mut(key)
+                .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?;
+            entry.dirty_on_gpu = true;
+            entry.producer_gen = entry.producer_gen.saturating_add(1);
+        }
+        self.resident_surfaces.mark_snapshot_changed();
+
+        let can_defer = self.can_defer_current_op(false, false, vk::DescriptorPool::null());
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        if !can_defer {
+            self.submit_pending_batch_async()?;
+        }
+        Ok(())
+    }
+
+    fn make_hand_over_images(&mut self, req: &HandOverReq) -> Res<()> {
+        let mut protected = Vec::with_capacity(req.rest.len().saturating_add(1));
+        let target = &req.plan.target.key;
+        let id = Some(req.image_id);
+        let packing = req.packing.clone();
+        let handle = match req.format {
+            TargetFormat::Color(format) => self.ensure_resident_color_entry_with_id(
+                None, target, format, packing, false, false, &protected, id,
+            )?,
+            TargetFormat::Depth(format) => self.ensure_resident_zeta_entry_with_id(
+                None, target, format, packing, false, false, &protected, id,
+            )?,
+        };
+        protected.extend(handle);
+        for (key, (packing, id)) in req.plan.rest.iter().zip(&req.rest) {
+            let handle = self.ensure_resident_color_entry_with_id(
+                None,
+                key,
+                key.canonical_format,
+                packing.clone(),
+                false,
+                false,
+                &protected,
+                Some(*id),
+            )?;
+            protected.extend(handle);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "records the steps from the old images to the new ones in their order"
+    )]
+    fn record_hand_over(
+        &mut self,
+        req: &HandOverReq,
+        sources: &mut [ResidentSurfaceEntry],
+        transient: &mut DrawTransient,
+    ) -> Res<()> {
+        let plan = &req.plan;
+        self.make_hand_over_images(req)?;
+        let cb = self.acquire_batched_command_buffer()?;
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let dev = dev_handles(ctx)?.1.clone();
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let from_memory = if req.from_memory.is_empty() {
+            None
+        } else {
+            let len = u64::try_from(req.from_memory.len())
+                .map_err(|_| E::RecorderStateViolation("hand_over_upload_size_mismatch"))?;
+            let host = Mpf::HOST_VISIBLE | Mpf::HOST_COHERENT;
+            let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+            let buffer = VkBufferEntry::create(ctx, len, usage, host, false)?;
+            let written = buffer.write_host(ctx, &req.from_memory);
+            let handle = buffer.buffer;
+            transient.owned_buffers.push(buffer);
+            written?;
+            Some(handle)
+        };
+        if self.surface_bytes.is_none() {
+            self.surface_bytes = Some(SurfaceBytesPass::new(&dev)?);
+        }
+        let pass = self.surface_bytes.as_mut().ok_or_else(finished_err)?;
+        let (buffer, set) = pass.buffer_for(ctx, &dev, plan.buffer_bytes, transient)?;
+        let (pipe_layout, pipeline) = (pass.pipe_layout, pass.pipeline);
+
+        // The bytes that no texel has are zero, as in a surface that goes to guest memory.
+        cmd_buffer_step(&dev, cb, ANY_STEP, COPY_WRITE);
+        // SAFETY: the buffer has `plan.len` bytes, a multiple of four, and no pass is open.
+        unsafe { dev.cmd_fill_buffer(cb, buffer, 0, plan.len, 0) };
+        cmd_buffer_step(&dev, cb, COPY_WRITE, COPY_WRITE);
+        if let Some(upload) = from_memory {
+            let mut at = 0_u64;
+            let copies: Vec<vk::BufferCopy> = plan
+                .from_memory
+                .iter()
+                .map(|&(start, len)| {
+                    let copy = vk::BufferCopy {
+                        src_offset: at,
+                        dst_offset: plan.at(start),
+                        size: len,
+                    };
+                    at = at.saturating_add(len);
+                    copy
+                })
+                .collect();
+            // SAFETY: the upload has the bytes of each piece, which are inside the buffer.
+            unsafe { dev.cmd_copy_buffer(cb, upload, buffer, &copies) };
+        }
+        for (part, entry) in plan.sources.iter().zip(sources.iter_mut()) {
+            cmd_resident_surface_barrier(
+                &dev,
+                cb,
+                entry.image,
+                aspects_of(entry),
+                entry.current_layout,
+                Lay::TRANSFER_SRC_OPTIMAL,
+            );
+            entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+            for copy in copies_of(part, plan) {
+                // SAFETY: the image is in this layout and the plan has room for its texels.
+                unsafe {
+                    dev.cmd_copy_image_to_buffer(
+                        cb,
+                        entry.image,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        buffer,
+                        &[copy],
+                    );
+                }
+            }
+        }
+
+        let conventions = |format: vk::Format| Conventions {
+            turing_gob_swap: req.turing_gob_swap,
+            host_depth_is_24_bits: format == vk::Format::D24_UNORM_S8_UINT,
+        };
+        let mut to_guest = Vec::with_capacity(plan.sources.len());
+        for (part, entry) in plan.sources.iter().zip(sources.iter()) {
+            if let Some(texels) = &part.texels {
+                let job = part.bytes.job_to_guest(
+                    texels,
+                    (0, plan.start),
+                    (part.bytes.start, part.bytes.len),
+                    conventions(entry.base_format),
+                );
+                to_guest.push(job.ok_or(E::RecorderStateViolation("hand_over_job"))?);
+            }
+        }
+        let target_format = self
+            .resident_surfaces
+            .get(&plan.target.key)
+            .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?
+            .base_format;
+        let from_guest = plan
+            .target
+            .texels
+            .as_ref()
+            .map(|texels| {
+                plan.target
+                    .bytes
+                    .job_from_guest(
+                        texels,
+                        plan.at(plan.target.bytes.start),
+                        conventions(target_format),
+                    )
+                    .ok_or(E::RecorderStateViolation("hand_over_job"))
+            })
+            .transpose()?;
+        if !to_guest.is_empty() || from_guest.is_some() {
+            // SAFETY: `cb` is recording and the pipeline is live.
+            unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline) };
+            // SAFETY: the set was made for the only set of this layout.
+            unsafe {
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipe_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+            }
+        }
+        let run = |job: &Job| {
+            let mut bytes = [0_u8; Job::WORDS * 4];
+            for (at, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(job.constants) {
+                *at = word.to_ne_bytes();
+            }
+            // SAFETY: the layout has these many bytes of push constants for compute.
+            unsafe {
+                dev.cmd_push_constants(cb, pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            }
+            // SAFETY: the pipeline and its set are bound, and no pass is open.
+            unsafe { dev.cmd_dispatch(cb, job.groups.0, job.groups.1, 1) };
+        };
+        let mut last = COPY_WRITE;
+        if !to_guest.is_empty() {
+            cmd_buffer_step(&dev, cb, last, SHADER_READ_WRITE);
+            // Each of them writes the bytes of its own surface.
+            to_guest.iter().for_each(run);
+            last = SHADER_READ_WRITE;
+        }
+        if let Some(job) = &from_guest {
+            cmd_buffer_step(&dev, cb, last, SHADER_READ_WRITE);
+            run(job);
+            last = (last.0 | SHADER_READ_WRITE.0, last.1 | SHADER_READ_WRITE.1);
+        }
+        cmd_buffer_step(&dev, cb, last, COPY_READ);
+
+        let target = std::iter::once((&plan.target.key, copies_of(&plan.target, plan)));
+        let rest = plan.rest.iter().map(|key| {
+            let start = key
+                .phys_ranges
+                .first()
+                .map_or(plan.start, |&(start, _)| start);
+            let copy = vk::BufferImageCopy::default()
+                .buffer_offset(plan.at(start))
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: key.width,
+                    height: key.height,
+                    depth: 1,
+                });
+            (key, vec![copy])
+        });
+        for (key, copies) in target.chain(rest) {
+            self.fill_hand_over_image(&dev, cb, buffer, key, &copies)?;
+        }
+        Ok(())
+    }
+
+    fn fill_hand_over_image(
+        &mut self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        buffer: vk::Buffer,
+        key: &ResidentSurfaceKey,
+        copies: &[vk::BufferImageCopy],
+    ) -> Res<()> {
+        let general = self.use_general_resident_layout;
+        let entry = self
+            .resident_surfaces
+            .get_mut(key)
+            .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?;
+        let (image, aspects) = (entry.image, aspects_of(entry));
+        let to = Lay::TRANSFER_DST_OPTIMAL;
+        cmd_resident_surface_barrier(dev, cb, image, aspects, entry.current_layout, to);
+        entry.current_layout = to;
+        for copy in copies {
+            // SAFETY: the image is in this layout and the buffer holds the texels of each copy.
+            unsafe { dev.cmd_copy_buffer_to_image(cb, buffer, image, to, &[*copy]) };
+        }
+        if general {
+            cmd_resident_surface_barrier(dev, cb, image, aspects, to, Lay::GENERAL);
+            entry.current_layout = Lay::GENERAL;
+        }
+        Ok(())
+    }
+}

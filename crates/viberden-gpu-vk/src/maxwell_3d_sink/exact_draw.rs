@@ -47,6 +47,7 @@ use super::surface_io::{
     decode_supported_zeta_format, fetch_initial_zeta_for_draw, read_all_rt_pixels,
     rt_pixel_width_and_format, write_draw_readbacks_to_bus_gob_swap,
 };
+use super::target_layers::DrawnLayers;
 use super::texture_cache::ArmedRegionEpochs;
 use super::textures::{
     common_sample_grid, compute_integer_tex_masks, compute_sampled_buffer_tex_masks,
@@ -1530,6 +1531,17 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.scratch_ctx_rts = ctx.rts;
             self.scratch_ctx_formats = ctx.formats;
             return res;
+        }
+        let drawn = DrawnLayers::of(&vs_tr, opt_stages.as_ref());
+        if ctx.rts.iter().flatten().any(|rt| drawn.in_rt(rt) > 1)
+            || match &ctx.zeta {
+                Some(zeta) => drawn.in_zeta(zeta)? > 1,
+                None => false,
+            }
+        {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_layered_target_without_residency",
+            });
         }
         let t_simg = self.perf.start_timer();
         let (storage_images, storage_img_writebacks, storage_img_ranges) =

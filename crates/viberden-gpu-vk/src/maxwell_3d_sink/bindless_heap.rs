@@ -17,29 +17,31 @@ use super::ranges::{
     PhysRangeCache, PhysRangeList, effective_mapping_epochs, page_stamps_overlap_phys,
     phys_len_ranges_overlap_end_ranges, region_idx_overlaps_phys, va_range_overlaps_any,
 };
+use super::resident_textures::{TextureLevel, starts_with, try_resolve_resident_tex_binding};
 use super::texture_cache::{
     ArmedRegionEpochs, DrawScratchBuffers, RegionEpochs, TextureDecodeCache, TextureDecodeCacheKey,
     read_armed_region_epoch,
 };
 use super::textures::{
     ResidentTexLookupCtx, is_sint_vk_format, is_uint_vk_format, resolve_tic_texture,
-    tic_dirty_overlap_phys_ranges, try_resolve_resident_tex_binding,
+    tic_dirty_overlap_phys_ranges,
 };
 use super::tic::{
     DESCRIPTOR_BYTES, DecodedTexture2d, TicDecodedData, build_sampler_from_tsc,
     compute_block_linear_mip_layout_stack, compute_tic_cache_footprint, map_tic_texture_type,
     read_from_snapshot, read_tic_texture_data_with_gob_swap, read_tic_texture_data_with_reader_ex,
     retarget_decoded_texture, tic_format_info, tic_host_swizzle, tic_is_stencil_sampling,
-    vk_formats_alias_compatible,
 };
+
 use super::worker::{ActiveSessionKey, WorkerMsg, empty_bytes_arc};
 use crate::maxwell_3d::{
     MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
-    map_tic_format_to_vk, tic_format_aspect,
+    map_tic_format_to_vk,
 };
+
 use crate::maxwell_3d_state::{Maxwell3dSamplerConfig, Maxwell3dTextureUpload};
 use crate::resident_surfaces::{
-    FxHashMap, ResidentSurfaceKey, ResidentSurfaceLayout, normalize_phys_ranges, ranges_overlap,
+    FxHashMap, ResidentSurfaceKey, normalize_phys_ranges, ranges_overlap,
 };
 
 /// Heap slot, guest range, region epoch and page stamps of a texture under watch.
@@ -101,7 +103,6 @@ pub(super) fn try_build_heap_mip_chain_candidate(
             tic.texture_type,
             TextureType::Texture2D | TextureType::Texture2DNoMipmap
         )
-        && tic.depth == 1
         && (tic.res_min_mip_level != 0 || eff_max_mip != 0);
     if !(is_cube || is_array_assemble || is_mip_2d) {
         return None;
@@ -274,6 +275,14 @@ pub(super) fn heap_tic_target(tic: &TicDescriptor) -> Option<TexTarget> {
         || tic.texture_type == TextureType::Texture1DBuffer
         || tic.header_version == TicHeaderVersion::OneDBuffer
         || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
+    {
+        return None;
+    }
+    // Shaders declare every texture of the heap as float, and a view of another kind cannot stand
+    // there. Reading such a texture would only cost its way from the GPU to guest memory.
+    if tic_is_stencil_sampling(tic)
+        || map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb)
+            .is_ok_and(|format| is_uint_vk_format(format) || is_sint_vk_format(format))
     {
         return None;
     }
@@ -693,11 +702,11 @@ pub(super) fn fetch_bindless_heap(
                             .land_overlapping_phys_ranges(&overlap_phys, bus)
                         {
                             if landed > 0 {
-                                res_ctx
-                                    .land_handle
-                                    .perf
-                                    .land_tic_calls
-                                    .fetch_add(1, Ordering::Relaxed);
+                                res_ctx.land_handle.count_texture_landing(
+                                    &decoded_tic,
+                                    res_ctx.snapshots,
+                                    &overlap_phys,
+                                );
                             }
                         } else {
                             out.skipped = out.skipped.saturating_add(1);
@@ -968,6 +977,7 @@ impl CachedHeapMipChainSlot {
             sampler: self.sampler,
             source: ResidentTexSource::MipChainAssemble {
                 mips: self.mips.clone(),
+                guest_levels: Arc::default(),
                 mip_levels: self.mip_levels,
                 array_layers: self.array_layers,
                 cube_compatible: self.cube_compatible,
@@ -1139,65 +1149,10 @@ fn match_candidate_against_snapshot(
     snap: &ResidentSurfaceSnapshot,
     bus: &dyn GpuMemoryBus,
 ) -> Option<Option<CachedHeapResidentSlot>> {
-    if snap.key.phys_ranges.as_ref() != c.phys_ranges.as_ref() || snap.key.height != c.tic.height {
+    if !starts_with(&snap.key, &c.phys_ranges) {
         return None;
     }
-    let width_matches = if snap.key.width == c.tic.width {
-        true
-    } else if c.tic.width < snap.key.width
-        && c.tic.header_version == TicHeaderVersion::BlockLinear
-        && matches!(snap.key.layout, ResidentSurfaceLayout::BlockLinear { .. })
-    {
-        let tic_row = u64::from(c.tic.width).saturating_mul(u64::from(snap.key.bpp_bytes));
-        let snap_row = u64::from(snap.key.width).saturating_mul(u64::from(snap.key.bpp_bytes));
-        tic_row.div_ceil(64) == snap_row.div_ceil(64)
-    } else {
-        false
-    };
-    if !width_matches {
-        return None;
-    }
-    let layout_matches = match (c.tic.header_version, snap.key.layout) {
-        (TicHeaderVersion::Pitch, ResidentSurfaceLayout::Linear { pitch_bytes }) => {
-            c.tic.pitch_bytes == pitch_bytes
-        }
-        (
-            TicHeaderVersion::BlockLinear,
-            ResidentSurfaceLayout::BlockLinear {
-                block_height_log2,
-                block_depth_log2,
-            },
-        ) => {
-            c.tic.block_size_log2[1] == block_height_log2
-                && c.tic.block_size_log2[2] == block_depth_log2
-        }
-        _ => false,
-    };
-    if !layout_matches {
-        return None;
-    }
-    let sampler = Maxwell3dSamplerConfig::default();
-    let r32_as_d32_alias = !snap.key.is_depth_stencil
-        && snap.base_format == vk::Format::R32_SFLOAT
-        && c.vk_format == vk::Format::D32_SFLOAT
-        && sampler.compare_op.is_none();
-    if snap.key.is_depth_stencil {
-        let depth_compatible = tic_format_aspect(c.tic.format) == vk::ImageAspectFlags::DEPTH
-            || matches!(
-                c.vk_format,
-                vk::Format::D32_SFLOAT
-                    | vk::Format::D24_UNORM_S8_UINT
-                    | vk::Format::D32_SFLOAT_S8_UINT
-                    | vk::Format::R32_SFLOAT
-                    | vk::Format::R32_UINT
-                    | vk::Format::X8_D24_UNORM_PACK32
-            );
-        if !depth_compatible {
-            return None;
-        }
-    } else if !r32_as_d32_alias && !vk_formats_alias_compatible(snap.base_format, c.vk_format) {
-        return None;
-    }
+    let view = TextureLevel::whole(&c.tic, c.vk_format)?.view_of(&snap.key, snap.base_format)?;
     if !snap.dirty_on_gpu {
         let foot: u64 = c.phys_ranges.iter().map(|&(_, l)| l).sum();
         let clean_valid = !snap.page_stamps.is_empty()
@@ -1211,28 +1166,16 @@ fn match_candidate_against_snapshot(
             return Some(None);
         }
     }
-    let aspect = if snap.key.is_depth_stencil {
-        vk::ImageAspectFlags::DEPTH
-    } else if r32_as_d32_alias {
-        vk::ImageAspectFlags::COLOR
-    } else {
-        tic_format_aspect(c.tic.format)
-    };
-    let eff_vk_format = if snap.key.is_depth_stencil || r32_as_d32_alias {
-        snap.base_format
-    } else {
-        c.vk_format
-    };
-    let copy_extent = (c.tic.width < snap.key.width).then_some((c.tic.width, c.tic.height));
+    let copy_extent = view.copied.then_some((c.tic.width, c.tic.height));
     Some(Some(CachedHeapResidentSlot {
         slot: c.slot,
         handle: snap.handle,
         surface_key: snap.key.clone(),
-        vk_format: eff_vk_format,
-        aspect,
+        vk_format: view.vk_format,
+        aspect: view.aspect,
         swizzle: c.swizzle,
         view_type: c.view_type,
-        sampler,
+        sampler: Maxwell3dSamplerConfig::default(),
         copy_extent,
         crop_dirty: copy_extent.is_some(),
     }))
@@ -1274,7 +1217,7 @@ impl CachedBindlessHeapState {
                 self.dirty_mip_chain_slots.push(idx);
             }
             if let Ok(vec_idx) = u32::try_from(idx) {
-                for (k, ..) in mc.mips.iter() {
+                for MipChainSlice { surface: k, .. } in mc.mips.iter() {
                     for &(s, l) in k.phys_ranges.iter() {
                         if l > 0 {
                             self.crop_mip_intervals.push(CropMipInterval {
@@ -2344,7 +2287,10 @@ impl CachedBindlessHeapState {
                     let mut all_slices_ok =
                         !has_slot_bit(&self.scratch_resolved_slot_bits, mc.slot);
                     if all_slices_ok {
-                        for (slice_key, ..) in mc.mips.iter() {
+                        for MipChainSlice {
+                            surface: slice_key, ..
+                        } in mc.mips.iter()
+                        {
                             let Some(&(fp, _)) = slice_key.phys_ranges.first() else {
                                 all_slices_ok = false;
                                 break;
@@ -2525,7 +2471,7 @@ impl CachedBindlessHeapState {
                     if mc
                         .mips
                         .iter()
-                        .any(|(k, ..)| ranges_overlap(&k.phys_ranges, active_write_ranges))
+                        .any(|s| ranges_overlap(&s.surface.phys_ranges, active_write_ranges))
                     {
                         mc.dirty = true;
                         kept_dirty_mcs.push(idx);
@@ -2589,7 +2535,7 @@ impl CachedBindlessHeapState {
             let overlaps_active = mc
                 .mips
                 .iter()
-                .any(|(k, ..)| ranges_overlap(&k.phys_ranges, active_write_ranges));
+                .any(|s| ranges_overlap(&s.surface.phys_ranges, active_write_ranges));
             mc.dirty = overlaps_active;
             if overlaps_active {
                 self.dirty_mip_chain_slots.push(idx);
@@ -2622,6 +2568,18 @@ impl CachedBindlessHeapState {
 mod tests {
     use super::*;
     use crate::maxwell_3d_state::Maxwell3dSampleCount;
+    use crate::resident_surfaces::ResidentSurfaceLayout;
+
+    fn one_level(phys_ranges: &[(u64, u64)], side: u32) -> MipChainSlice {
+        MipChainSlice {
+            surface: dummy_surface_key(phys_ranges),
+            handle: None,
+            layer: 0,
+            mip: 0,
+            width: side,
+            height: side,
+        }
+    }
 
     fn dummy_surface_key(phys_ranges: &[(u64, u64)]) -> ResidentSurfaceKey {
         ResidentSurfaceKey {
@@ -2746,7 +2704,7 @@ mod tests {
         // to exercise `prefix_max_end` backward traversal when querying [0x45_0000, 0x46_0000).
         let mc_wide = CachedHeapMipChainSlot {
             slot: 10,
-            mips: Arc::from([(dummy_surface_key(&[(0x30_0000, 0x20_0000)]), 0, 0, 64, 64)]),
+            mips: Arc::from([one_level(&[(0x30_0000, 0x20_0000)], 64)]),
             mip_levels: 1,
             array_layers: 1,
             cube_compatible: false,
@@ -2759,7 +2717,7 @@ mod tests {
         };
         let mc_narrow = CachedHeapMipChainSlot {
             slot: 11,
-            mips: Arc::from([(dummy_surface_key(&[(0x35_0000, 0x1_0000)]), 0, 0, 32, 32)]),
+            mips: Arc::from([one_level(&[(0x35_0000, 0x1_0000)], 32)]),
             mip_levels: 1,
             array_layers: 1,
             cube_compatible: false,

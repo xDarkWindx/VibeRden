@@ -16,9 +16,8 @@ use viberden_shader::{MaxwellHeader, ShaderStage, TexTarget, texture_2d_descript
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::super::ranges::PhysRangeCache;
-use super::super::textures::{
-    ResidentTexLookupCtx, fetch_maxwell_textures_2d_inner, try_resolve_resident_tex_binding,
-};
+use super::super::resident_textures::try_resolve_resident_tex_binding;
+use super::super::textures::{ResidentTexLookupCtx, fetch_maxwell_textures_2d_inner};
 use super::super::worker::{ActiveSessionKey, WorkerMsg, should_publish_resident_snapshot};
 use super::super::{BIND_GROUP_STAGE_FRAGMENT, VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use super::draw::setup_texs_depth_blend_bus;

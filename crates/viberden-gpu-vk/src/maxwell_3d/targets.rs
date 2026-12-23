@@ -15,11 +15,11 @@ use super::{COLOR_RANGE, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, finishe
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::{
     BlendFactor, BlendState, Maxwell3dSampleCount, MaxwellDepthFormat, MaxwellDepthTarget,
-    verify_msaa_image_format_sample_count,
+    target_view_type, verify_msaa_image_format_sample_count,
 };
 use crate::resident_surfaces::{FxHashMap, ResidentSurfacePackingMeta, ResidentSurfaceViewKey};
 use crate::resources::{
-    VkBufferEntry, create_2d_image_and_mem, create_2d_image_and_mem_with_samples, dev_handles,
+    VkBufferEntry, create_2d_array_image_mutable_with_formats, create_2d_image_and_mem, dev_handles,
 };
 use crate::{VkBackendError as E, VkHeadlessContext};
 
@@ -73,6 +73,7 @@ pub(super) struct MaxwellColorTarget {
     pub(super) resolve_image: Option<(vk::Image, vk::DeviceMemory)>,
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) layers: u32,
     pub(super) rt_format: MaxwellRtFormat,
     pub(super) vk_format: vk::Format,
     pub(super) supports_blend: bool,
@@ -147,6 +148,7 @@ impl MaxwellColorTarget {
         height: u32,
         rt_format: MaxwellRtFormat,
         sample_count: Maxwell3dSampleCount,
+        layers: u32,
     ) -> Res<Self> {
         if sample_count.is_multisampled() && rt_format.numeric().is_integer() {
             return Err(E::UnsupportedPacket("unsupported_maxwell_msaa_integer_rt"));
@@ -157,20 +159,22 @@ impl MaxwellColorTarget {
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST);
         verify_msaa_image_format_sample_count(ctx, vk_format, usage, sample_count)?;
-        let (image, memory) = create_2d_image_and_mem_with_samples(
+        let (image, memory) = create_2d_array_image_mutable_with_formats(
             ctx,
             width,
             height,
+            layers,
             vk_format,
-            usage,
+            &[],
             sample_count.to_vk(),
+            usage,
         )?;
         let (_, dev) = dev_handles(ctx)?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(target_view_type(layers))
             .format(vk_format)
-            .subresource_range(COLOR_RANGE);
+            .subresource_range(COLOR_RANGE.layer_count(layers.max(1)));
         // SAFETY: `image` is bound to valid device memory on `dev`.
         let view = match unsafe { dev.create_image_view(&view_info, None) } {
             Ok(v) => v,
@@ -207,6 +211,7 @@ impl MaxwellColorTarget {
             resolve_image,
             width,
             height,
+            layers,
             rt_format,
             vk_format,
             supports_blend,
@@ -283,13 +288,39 @@ pub(super) struct CachedFeedbackImage {
     pub(super) last_used: u64,
 }
 
-/// Persistent cached multi-mip image assembled GPU-to-GPU from per-mip resident surfaces.
-/// Only mips whose `(source_image_id, source_producer_gen)` changed are copied per draw.
+/// What a level of a [`CachedMipChainImage`] was copied from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LevelContent {
+    Surface { image_id: u64, producer_gen: u64 },
+    Guest(u64),
+}
+
+/// Persistent image of a texture whose levels were drawn one by one. Only the levels whose source
+/// changed are copied per draw.
 pub(super) struct CachedMipChainImage {
     pub(super) fb: PooledFeedbackImage,
-    pub(super) mip_sources: Vec<(u64, u64)>,
-    pub(super) mip_layouts: Vec<vk::ImageLayout>,
+    /// By layer and level. A level that is not here was never written.
+    pub(super) levels: FxHashMap<(u32, u32), LevelContent>,
     pub(super) last_used: u64,
+}
+
+impl CachedMipChainImage {
+    pub(super) fn holds(&self, layer: u32, mip: u32, content: LevelContent) -> bool {
+        self.levels.get(&(layer, mip)) == Some(&content)
+    }
+
+    /// Notes that a level will hold `content`, and gives the layout that it is in.
+    pub(super) fn replace_level(
+        &mut self,
+        layer: u32,
+        mip: u32,
+        content: LevelContent,
+    ) -> vk::ImageLayout {
+        match self.levels.insert((layer, mip), content) {
+            Some(_) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            None => vk::ImageLayout::UNDEFINED,
+        }
+    }
 }
 
 impl PooledFeedbackImage {
@@ -398,10 +429,7 @@ pub(super) fn reclaim_transient_pools(
     for surf in transient.retired_surfaces.drain(..) {
         let poolable = !surf.key.is_3d
             && surf.key.depth <= 1
-            && !matches!(
-                surf.packing_meta,
-                ResidentSurfacePackingMeta::StorageImage { .. }
-            );
+            && !matches!(surf.packing_meta, ResidentSurfacePackingMeta::Layers { .. });
         if poolable
             && resident_surface_pool.len() < MAX_POOLED_SURFACES
             && resident_surface_pool_bytes.saturating_add(surf.footprint_bytes)
@@ -582,7 +610,8 @@ impl Maxwell3dVkSession {
         if color_changed {
             let mut created = Vec::with_capacity(formats.len());
             for &fmt in formats {
-                match MaxwellColorTarget::create(ctx, render_w, render_h, fmt, self.sample_count) {
+                match MaxwellColorTarget::create(ctx, render_w, render_h, fmt, self.sample_count, 1)
+                {
                     Ok(t) => created.push(t),
                     Err(e) => {
                         for t in created {
@@ -601,6 +630,7 @@ impl Maxwell3dVkSession {
                 render_h,
                 desired_depth_fmt,
                 self.sample_count,
+                1,
             ) {
                 Ok(d) => Some(d),
                 Err(e) => {
@@ -659,7 +689,7 @@ impl Maxwell3dVkSession {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
         let new_target =
-            MaxwellColorTarget::create(ctx, new_w, new_h, rt_format, self.sample_count)?;
+            MaxwellColorTarget::create(ctx, new_w, new_h, rt_format, self.sample_count, 1)?;
         if let Some(old) = self.targets.first_mut() {
             let prev = std::mem::replace(old, new_target);
             prev.destroy(dev);
@@ -690,7 +720,7 @@ impl Maxwell3dVkSession {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
         let new_depth =
-            MaxwellDepthTarget::create(ctx, new_w, new_h, depth_format, self.sample_count)?;
+            MaxwellDepthTarget::create(ctx, new_w, new_h, depth_format, self.sample_count, 1)?;
         if let Some(old_depth) = self.depth_target.replace(new_depth) {
             old_depth.destroy(dev);
         }

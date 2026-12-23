@@ -10,7 +10,7 @@ use viberden_gpu_core::maxwell::{
     Maxwell3dDrawSnapshot, NativeRootTables,
 };
 use viberden_hw_spec::maxwell::{
-    MsaaMode, TextureHandle, TextureType, TicDescriptor, TicHeaderVersion, TscDescriptor,
+    MsaaMode, TextureHandle, TextureType, TicDescriptor, TscDescriptor,
 };
 use viberden_shader::{ShaderStage, TexTarget, Texture2dBinding, texture_2d_descriptor_binding};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
@@ -22,34 +22,23 @@ use super::descriptor_cache::{
     DescriptorPoolCache, tic_raw_address_is_unmapped,
 };
 use super::handles::VkMaxwell3dLandHandle;
-use super::ranges::{PhysRangeCache, PhysRangeList};
+use super::ranges::PhysRangeCache;
+use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_resident_tex_binding};
 use super::state::first_stage;
 use super::texture_cache::{DrawScratchBuffers, RegionEpochs, TextureDecodeCache};
 use super::tic::{
-    BlockLinearMipLayout, DecodedTexture2d, build_sampler_from_tsc,
-    compute_block_linear_mip_layout_stack, compute_tic_cache_footprint, decode_tic_metadata_only,
-    format_tic_diagnostic, format_tic_unmapped_diagnostic, make_null_decoded_texture_2d,
-    read_descriptor_words, read_tic_texture_data_with_gob_swap, retarget_decoded_texture,
-    tic_format_info, tic_host_swizzle, tic_is_stencil_sampling, vk_formats_alias_compatible,
+    DecodedTexture2d, build_sampler_from_tsc, compute_tic_cache_footprint,
+    decode_tic_metadata_only, format_tic_diagnostic, format_tic_unmapped_diagnostic,
+    make_null_decoded_texture_2d, read_descriptor_words, read_tic_texture_data_with_gob_swap,
+    retarget_decoded_texture,
 };
+
 use super::worker::{CbufData, OptionalDrawStages, empty_bytes_arc};
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
-use crate::maxwell_3d::{
-    MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
-    map_tic_format_to_vk, tic_format_aspect,
-};
-use crate::maxwell_3d_state::{MAX_TEXTURE_2D_SLOTS, Maxwell3dSamplerConfig, SampleGrid};
-use crate::resident_surfaces::{FxHashMap, ResidentSurfaceLayout, ranges_overlap};
+use crate::maxwell_3d::{ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource};
 
-/// The resident surface behind a mip level and how to view it.
-type ResidentMipSource = (
-    ResidentSurfaceSnapshot,
-    GpuVAddr,
-    u64,
-    bool,
-    vk::ImageAspectFlags,
-    vk::Format,
-);
+use crate::maxwell_3d_state::{MAX_TEXTURE_2D_SLOTS, Maxwell3dSamplerConfig, SampleGrid};
+use crate::resident_surfaces::{FxHashMap, ranges_overlap};
 
 /// Fetches and decodes all referenced 2D textures for `stage` from guest TIC/TSC descriptor pools
 /// and GPU memory.
@@ -111,606 +100,6 @@ pub(super) fn candidate_snapshots<'a>(
         Some(indices) => snapshots.get(*indices.get(pos)?),
         None => snapshots.get(pos),
     })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "matches a texture against each resident surface kind in priority order"
-)]
-pub(super) fn try_resolve_resident_tex_binding(
-    tic: &TicDescriptor,
-    stage: ShaderStage,
-    slot: u32,
-    target: TexTarget,
-    sampler: Maxwell3dSamplerConfig,
-    speculative_heap: bool,
-    ctx: &mut ResidentTexLookupCtx<'_>,
-    bus: &mut dyn GpuMemoryBus,
-) -> Result<(bool, Option<PhysRangeList>), GpuExecError> {
-    if ctx.snapshots.is_empty() {
-        return Ok((false, None));
-    }
-    let sample_grid = tex_sample_grid(tic, target);
-    let target = target.on_sample_grid();
-    let view_type = match target {
-        TexTarget::Color2D => vk::ImageViewType::TYPE_2D,
-        TexTarget::ColorArray2D => vk::ImageViewType::TYPE_2D_ARRAY,
-        TexTarget::ColorCube => vk::ImageViewType::CUBE,
-        TexTarget::Color3D => vk::ImageViewType::TYPE_3D,
-        _ => return Ok((false, None)),
-    };
-    let is_3d = target == TexTarget::Color3D;
-    let expected_layers = if target == TexTarget::ColorCube
-        && tic.texture_type == TextureType::TextureCubemap
-    {
-        6
-    } else if target == TexTarget::ColorArray2D && tic.texture_type == TextureType::Texture2DArray {
-        tic.depth.max(1)
-    } else {
-        1
-    };
-    let eff_max_mip = if tic.texture_type == TextureType::Texture2DNoMipmap {
-        0
-    } else if tic.res_max_mip_level >= tic.res_min_mip_level {
-        tic.res_max_mip_level.min(tic.max_mip_level)
-    } else {
-        tic.max_mip_level
-    };
-    if !matches!(
-        tic.texture_type,
-        TextureType::Texture2D
-            | TextureType::Texture2DNoMipmap
-            | TextureType::Texture2DArray
-            | TextureType::TextureCubemap
-            | TextureType::Texture3D
-    ) || (target == TexTarget::ColorCube && tic.texture_type != TextureType::TextureCubemap)
-        || (is_3d != (tic.texture_type == TextureType::Texture3D))
-    {
-        return Ok((false, None));
-    }
-    let stencil_sampling = tic_is_stencil_sampling(tic);
-    // Bindless texture heap is float-only; stencil views sample as unsigned integer (`S8_UINT`).
-    if speculative_heap && stencil_sampling {
-        return Ok((false, None));
-    }
-    let Ok(vk_format) = map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb) else {
-        return Ok((false, None));
-    };
-
-    // Multi-mip 2D, non-zero single-mip 2D, 2DArray, or 6-face Cubemap BlockLinear view (e.g.
-    // bloom/HZB downsample chains or IBL reflection cubemaps where each face/mip is rendered or
-    // computed as a separate resident surface at its exact block-linear offset).
-    let is_cube = target == TexTarget::ColorCube;
-    let is_array_assemble = target == TexTarget::ColorArray2D
-        && tic.texture_type == TextureType::Texture2DArray
-        && expected_layers > 1
-        && expected_layers <= 64
-        && tic.header_version == TicHeaderVersion::BlockLinear;
-    if is_cube || is_array_assemble || tic.res_min_mip_level != 0 || eff_max_mip != 0 {
-        let fallback_to_single =
-            is_array_assemble && tic.res_min_mip_level == 0 && eff_max_mip == 0;
-        let assembled = (|| -> Result<bool, GpuExecError> {
-            if tic.header_version != TicHeaderVersion::BlockLinear
-                || (!is_cube
-                    && !is_array_assemble
-                    && (expected_layers != 1
-                        || tic.depth != 1
-                        || view_type != vk::ImageViewType::TYPE_2D))
-                || (is_cube && expected_layers != 6)
-                || tic.res_min_mip_level > eff_max_mip
-                || eff_max_mip > tic.max_mip_level
-                || eff_max_mip > 12
-            {
-                return Ok(false);
-            }
-            // Fast O(1) rejection before allocating `mip_layouts`: when mip 0 starts at `tic.address`,
-            // a multi-mip, array, or cubemap resident assembly can only succeed if mip 0's first
-            // physical address matches at least one live resident surface snapshot.
-            if tic.res_min_mip_level == 0
-                && (speculative_heap
-                    || tic.res_min_mip_level != eff_max_mip
-                    || is_cube
-                    || is_array_assemble)
-                && let Some(first_map) = ctx.snapshot_first_phys
-                && let Ok(pr0) = ctx
-                    .phys_range_cache
-                    .resolve(tic.address, ByteLen::new(4096), bus)
-                && let Some(&(first_phys, _)) = pr0.first()
-                && !first_map.contains_key(&first_phys)
-            {
-                return Ok(false);
-            }
-            let Some(fmt_info) = tic_format_info(tic.format) else {
-                return Ok(false);
-            };
-            if fmt_info.block_w != 1 || fmt_info.block_h != 1 {
-                return Ok(false);
-            }
-            let total_mips = u32::from(tic.max_mip_level).saturating_add(1);
-            let Ok((mip_layouts_arr, mip_count, layer_stride)) =
-                compute_block_linear_mip_layout_stack(
-                    tic.width,
-                    tic.height,
-                    1,
-                    u32::from(fmt_info.block_w),
-                    u32::from(fmt_info.block_h),
-                    fmt_info.bytes_per_block,
-                    tic.block_size_log2[1],
-                    tic.block_size_log2[2],
-                    tic.tile_width_in_gobs,
-                    false,
-                    false,
-                    total_mips,
-                )
-            else {
-                return Ok(false);
-            };
-            let mip_layouts = mip_layouts_arr.get(..mip_count).unwrap_or(&[]);
-            let find_mip_snap = |base_va: GpuVAddr,
-                                 mip: BlockLinearMipLayout,
-                                 ctx: &mut ResidentTexLookupCtx<'_>,
-                                 bus: &mut dyn GpuMemoryBus|
-             -> Result<Option<ResidentMipSource>, GpuExecError> {
-                let Some(mip_va_u64) = base_va.get().checked_add(mip.offset) else {
-                    return Ok(None);
-                };
-                let mip_va = GpuVAddr::new(mip_va_u64);
-                let phys_ranges =
-                    ctx.phys_range_cache
-                        .resolve(mip_va, ByteLen::new(mip.footprint), bus)?;
-                let Some(&(first_phys, _)) = phys_ranges.first() else {
-                    return Ok(None);
-                };
-                let cand_indices: Option<&[usize]> =
-                    if let Some(first_map) = ctx.snapshot_first_phys {
-                        let Some(indices) = first_map.get(&first_phys) else {
-                            return Ok(None);
-                        };
-                        Some(indices.as_slice())
-                    } else {
-                        None
-                    };
-                for snap in candidate_snapshots(ctx.snapshots, cand_indices) {
-                    if snap.key.is_3d || snap.key.array_layers != 1 || snap.key.height != mip.height
-                    {
-                        continue;
-                    }
-                    let phys_ok = snap.key.phys_ranges.as_ref() == phys_ranges.as_ref()
-                        || (snap.key.phys_ranges.first().map(|&(s, _)| s)
-                            == phys_ranges.first().map(|&(s, _)| s)
-                            && crate::resident_surfaces::ranges_cover(
-                                &snap.key.phys_ranges,
-                                &phys_ranges,
-                            ));
-                    if !phys_ok {
-                        continue;
-                    }
-                    let width_matches = if snap.key.width == mip.width {
-                        true
-                    } else if mip.width < snap.key.width
-                        && matches!(snap.key.layout, ResidentSurfaceLayout::BlockLinear { .. })
-                    {
-                        let tic_row =
-                            u64::from(mip.width).saturating_mul(u64::from(snap.key.bpp_bytes));
-                        let snap_row =
-                            u64::from(snap.key.width).saturating_mul(u64::from(snap.key.bpp_bytes));
-                        tic_row.div_ceil(64) == snap_row.div_ceil(64)
-                    } else {
-                        false
-                    };
-                    if !width_matches {
-                        continue;
-                    }
-                    let layout_matches = matches!(
-                        snap.key.layout,
-                        ResidentSurfaceLayout::BlockLinear {
-                            block_height_log2,
-                            block_depth_log2,
-                        } if block_height_log2 == mip.height_log2
-                            && block_depth_log2 == mip.depth_log2
-                    );
-                    if !layout_matches {
-                        continue;
-                    }
-                    let r32_as_d32_alias = !snap.key.is_depth_stencil
-                        && snap.base_format == vk::Format::R32_SFLOAT
-                        && vk_format == vk::Format::D32_SFLOAT
-                        && sampler.compare_op.is_none();
-                    if snap.key.is_depth_stencil {
-                        if stencil_sampling
-                            && !matches!(
-                                snap.base_format,
-                                vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT
-                            )
-                        {
-                            continue;
-                        }
-                        let depth_compatible = tic_format_aspect(tic.format)
-                            == vk::ImageAspectFlags::DEPTH
-                            || matches!(
-                                vk_format,
-                                vk::Format::D32_SFLOAT
-                                    | vk::Format::D24_UNORM_S8_UINT
-                                    | vk::Format::D32_SFLOAT_S8_UINT
-                                    | vk::Format::R32_SFLOAT
-                                    | vk::Format::R32_UINT
-                                    | vk::Format::X8_D24_UNORM_PACK32
-                            );
-                        if !depth_compatible {
-                            continue;
-                        }
-                    } else if !r32_as_d32_alias
-                        && !vk_formats_alias_compatible(snap.base_format, vk_format)
-                    {
-                        continue;
-                    }
-                    if !snap.dirty_on_gpu {
-                        let clean_valid = !snap.page_stamps.is_empty()
-                            && ((snap.region_write_epoch.is_some()
-                                && bus.region_write_epoch_for_gpu_range(
-                                    mip_va,
-                                    ByteLen::new(mip.footprint),
-                                ) == snap.region_write_epoch)
-                                || bus.validate_gpu_page_epochs_for_range(
-                                    mip_va,
-                                    ByteLen::new(mip.footprint),
-                                    &snap.page_stamps,
-                                ));
-                        if !clean_valid {
-                            ctx.skipped_stale_resident = true;
-                            continue;
-                        }
-                    }
-                    let aspect = if snap.key.is_depth_stencil {
-                        if stencil_sampling {
-                            vk::ImageAspectFlags::STENCIL
-                        } else {
-                            vk::ImageAspectFlags::DEPTH
-                        }
-                    } else if r32_as_d32_alias {
-                        vk::ImageAspectFlags::COLOR
-                    } else {
-                        tic_format_aspect(tic.format)
-                    };
-                    let eff_vk_format = if snap.key.is_depth_stencil || r32_as_d32_alias {
-                        snap.base_format
-                    } else {
-                        vk_format
-                    };
-                    return Ok(Some((
-                        snap.clone(),
-                        mip_va,
-                        mip.footprint,
-                        mip.width < snap.key.width,
-                        aspect,
-                        eff_vk_format,
-                    )));
-                }
-                Ok(None)
-            };
-
-            if !is_cube && !is_array_assemble && tic.res_min_mip_level == eff_max_mip {
-                let Some(&mip) = mip_layouts.get(usize::from(tic.res_min_mip_level)) else {
-                    return Ok(false);
-                };
-                let Some((snap, mip_va, mip_footprint, needs_crop_copy, aspect, eff_vk_format)) =
-                    find_mip_snap(tic.address, mip, ctx, bus)?
-                else {
-                    return Ok(false);
-                };
-                if let Ok(r) =
-                    viberden_gpu_core::GpuVAddrRange::new(mip_va, ByteLen::new(mip_footprint))
-                {
-                    ctx.out_guest_ranges.push(r);
-                }
-                let swizzle = tic_host_swizzle(tic);
-                let is_feedback = ranges_overlap(&snap.key.phys_ranges, ctx.active_write_ranges);
-                let source = if is_feedback || needs_crop_copy {
-                    ctx.feedback_copies.fetch_add(1, Ordering::Relaxed);
-                    ResidentTexSource::FeedbackCopy {
-                        handle: snap.handle,
-                        surface_key: snap.key.clone(),
-                        vk_format: eff_vk_format,
-                        aspect,
-                        swizzle,
-                        copy_extent: needs_crop_copy.then_some((mip.width, mip.height)),
-                    }
-                } else {
-                    ctx.as_tex_hits.fetch_add(1, Ordering::Relaxed);
-                    ResidentTexSource::Direct {
-                        handle: snap.handle,
-                        surface_key: snap.key.clone(),
-                        vk_format: eff_vk_format,
-                        aspect,
-                        swizzle,
-                    }
-                };
-                ctx.out_bindings.push((
-                    ResidentTexBinding {
-                        stage,
-                        slot,
-                        sampler,
-                        source,
-                        view_type,
-                        sample_grid,
-                    },
-                    tic.normalized_coords,
-                ));
-                return Ok(true);
-            }
-
-            // Multi-mip 2D, 2DArray, or 6-face Cubemap view (any `res_min_mip_level..=eff_max_mip`):
-            // assemble GPU-to-GPU when every face/mip slice is backed by a compatible resident surface.
-            let mip_count_u32 =
-                u32::from(eff_max_mip.saturating_sub(tic.res_min_mip_level)).saturating_add(1);
-            let total_slices = usize::try_from(expected_layers)
-                .unwrap_or(1)
-                .saturating_mul(usize::try_from(mip_count_u32).unwrap_or(1));
-            let mut assembled_slices: Vec<MipChainSlice> = Vec::new();
-            let mut guest_ranges: Vec<viberden_gpu_core::GpuVAddrRange> = Vec::new();
-            let mut common_base_fmt: Option<vk::Format> = None;
-            let mut common_aspect = vk::ImageAspectFlags::COLOR;
-            let mut common_eff_fmt = vk_format;
-            for layer in 0..expected_layers {
-                let Some(layer_va_u64) = tic
-                    .address
-                    .get()
-                    .checked_add(u64::from(layer).saturating_mul(layer_stride))
-                else {
-                    return Ok(false);
-                };
-                let layer_va = GpuVAddr::new(layer_va_u64);
-                for m in tic.res_min_mip_level..=eff_max_mip {
-                    let Some(&mip) = mip_layouts.get(usize::from(m)) else {
-                        return Ok(false);
-                    };
-                    let Some((snap, mip_va, mip_footprint, _, aspect, eff_vk_format)) =
-                        find_mip_snap(layer_va, mip, ctx, bus)?
-                    else {
-                        return Ok(false);
-                    };
-                    if snap.key.is_depth_stencil {
-                        return Ok(false);
-                    }
-                    if !snap.dirty_on_gpu {
-                        ctx.any_clean_resident_hit = true;
-                    }
-                    if assembled_slices.is_empty() {
-                        assembled_slices.reserve(total_slices);
-                        guest_ranges.reserve(total_slices);
-                    }
-                    if let Some(prev_base) = common_base_fmt {
-                        if prev_base != snap.base_format {
-                            return Ok(false);
-                        }
-                    } else {
-                        common_base_fmt = Some(snap.base_format);
-                        common_aspect = aspect;
-                        common_eff_fmt = eff_vk_format;
-                    }
-                    if let Ok(r) =
-                        viberden_gpu_core::GpuVAddrRange::new(mip_va, ByteLen::new(mip_footprint))
-                    {
-                        guest_ranges.push(r);
-                    }
-                    let dst_mip = u32::from(m.saturating_sub(tic.res_min_mip_level));
-                    assembled_slices.push((snap.key, layer, dst_mip, mip.width, mip.height));
-                }
-            }
-            let swizzle = tic_host_swizzle(tic);
-            ctx.out_guest_ranges.extend(guest_ranges);
-            ctx.as_tex_hits.fetch_add(1, Ordering::Relaxed);
-            ctx.out_bindings.push((
-                ResidentTexBinding {
-                    stage,
-                    slot,
-                    sampler,
-                    source: ResidentTexSource::MipChainAssemble {
-                        mips: Arc::from(assembled_slices),
-                        mip_levels: mip_count_u32,
-                        array_layers: expected_layers,
-                        cube_compatible: is_cube,
-                        vk_format: common_eff_fmt,
-                        aspect: common_aspect,
-                        swizzle,
-                    },
-                    view_type,
-                    sample_grid,
-                },
-                tic.normalized_coords,
-            ));
-            Ok(true)
-        })()?;
-        if assembled {
-            return Ok((true, None));
-        }
-        if !fallback_to_single {
-            return Ok((false, None));
-        }
-    }
-
-    let mut mip0_tic = *tic;
-    let exact_full_footprint =
-        expected_layers > 1 || (tic.max_mip_level == 0 && tic.res_max_mip_level == 0);
-    if expected_layers == 1 {
-        mip0_tic.max_mip_level = 0;
-        mip0_tic.res_max_mip_level = 0;
-    }
-    let Some(footprint) = compute_tic_cache_footprint(&mip0_tic) else {
-        return Ok((false, None));
-    };
-    let phys_ranges = ctx
-        .phys_range_cache
-        .resolve(tic.address, ByteLen::new(footprint), bus)?;
-    let Some(&(first_phys, _)) = phys_ranges.first() else {
-        return Ok((false, None));
-    };
-    let cand_indices: Option<&[usize]> = if let Some(first_map) = ctx.snapshot_first_phys {
-        let Some(indices) = first_map.get(&first_phys) else {
-            return Ok((false, exact_full_footprint.then_some(phys_ranges)));
-        };
-        Some(indices.as_slice())
-    } else {
-        None
-    };
-    let expected_depth = if is_3d { tic.depth.max(1) } else { 1 };
-    for snap in candidate_snapshots(ctx.snapshots, cand_indices) {
-        if snap.key.is_3d != is_3d
-            || snap.key.depth != expected_depth
-            || snap.key.array_layers != expected_layers
-        {
-            continue;
-        }
-        let phys_ok = snap.key.phys_ranges.as_ref() == phys_ranges.as_ref()
-            || (snap.key.phys_ranges.first().map(|&(s, _)| s)
-                == phys_ranges.first().map(|&(s, _)| s)
-                && crate::resident_surfaces::ranges_cover(&snap.key.phys_ranges, &phys_ranges));
-        if !phys_ok {
-            continue;
-        }
-        if snap.key.height != tic.height {
-            continue;
-        }
-        let width_matches = if snap.key.width == tic.width {
-            true
-        } else if tic.width < snap.key.width
-            && tic.header_version == TicHeaderVersion::BlockLinear
-            && matches!(snap.key.layout, ResidentSurfaceLayout::BlockLinear { .. })
-        {
-            // Block-linear render targets on Tegra pad their width to a 64-byte GOB multiple
-            // while TIC descriptors carry the logical unpadded width (`tic.width < snap.key.width`).
-            let tic_row = u64::from(tic.width).saturating_mul(u64::from(snap.key.bpp_bytes));
-            let snap_row = u64::from(snap.key.width).saturating_mul(u64::from(snap.key.bpp_bytes));
-            tic_row.div_ceil(64) == snap_row.div_ceil(64)
-        } else {
-            false
-        };
-        if !width_matches {
-            continue;
-        }
-        let layout_matches = match (tic.header_version, snap.key.layout) {
-            (TicHeaderVersion::Pitch, ResidentSurfaceLayout::Linear { pitch_bytes }) => {
-                tic.pitch_bytes == pitch_bytes
-            }
-            (
-                TicHeaderVersion::BlockLinear,
-                ResidentSurfaceLayout::BlockLinear {
-                    block_height_log2,
-                    block_depth_log2,
-                },
-            ) => {
-                tic.block_size_log2[1] == block_height_log2
-                    && tic.block_size_log2[2] == block_depth_log2
-            }
-            _ => false,
-        };
-        if !layout_matches {
-            continue;
-        }
-        let r32_as_d32_alias = !snap.key.is_depth_stencil
-            && snap.base_format == vk::Format::R32_SFLOAT
-            && vk_format == vk::Format::D32_SFLOAT
-            && sampler.compare_op.is_none();
-        if snap.key.is_depth_stencil {
-            if stencil_sampling
-                && !matches!(
-                    snap.base_format,
-                    vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT
-                )
-            {
-                continue;
-            }
-            let depth_compatible = tic_format_aspect(tic.format) == vk::ImageAspectFlags::DEPTH
-                || matches!(
-                    vk_format,
-                    vk::Format::D32_SFLOAT
-                        | vk::Format::D24_UNORM_S8_UINT
-                        | vk::Format::D32_SFLOAT_S8_UINT
-                        | vk::Format::R32_SFLOAT
-                        | vk::Format::R32_UINT
-                        | vk::Format::X8_D24_UNORM_PACK32
-                );
-            if !depth_compatible {
-                continue;
-            }
-        } else if !r32_as_d32_alias && !vk_formats_alias_compatible(snap.base_format, vk_format) {
-            continue;
-        }
-        if !snap.dirty_on_gpu {
-            let clean_valid = !snap.page_stamps.is_empty()
-                && ((snap.region_write_epoch.is_some()
-                    && bus.region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint))
-                        == snap.region_write_epoch)
-                    || bus.validate_gpu_page_epochs_for_range(
-                        tic.address,
-                        ByteLen::new(footprint),
-                        &snap.page_stamps,
-                    ));
-            if !clean_valid {
-                ctx.skipped_stale_resident = true;
-                continue;
-            }
-        }
-        if let Ok(r) = viberden_gpu_core::GpuVAddrRange::new(tic.address, ByteLen::new(footprint)) {
-            ctx.out_guest_ranges.push(r);
-        }
-        let aspect = if snap.key.is_depth_stencil {
-            if stencil_sampling {
-                vk::ImageAspectFlags::STENCIL
-            } else {
-                vk::ImageAspectFlags::DEPTH
-            }
-        } else if r32_as_d32_alias {
-            vk::ImageAspectFlags::COLOR
-        } else {
-            tic_format_aspect(tic.format)
-        };
-        let eff_vk_format = if snap.key.is_depth_stencil || r32_as_d32_alias {
-            snap.base_format
-        } else {
-            vk_format
-        };
-        let swizzle = tic_host_swizzle(tic);
-        let needs_crop_copy = tic.width < snap.key.width;
-        let is_feedback = ranges_overlap(&snap.key.phys_ranges, ctx.active_write_ranges);
-        let source = if is_feedback || needs_crop_copy {
-            ctx.feedback_copies.fetch_add(1, Ordering::Relaxed);
-            ResidentTexSource::FeedbackCopy {
-                handle: snap.handle,
-                surface_key: snap.key.clone(),
-                vk_format: eff_vk_format,
-                aspect,
-                swizzle,
-                copy_extent: needs_crop_copy.then_some((tic.width, tic.height)),
-            }
-        } else {
-            ctx.as_tex_hits.fetch_add(1, Ordering::Relaxed);
-            ResidentTexSource::Direct {
-                handle: snap.handle,
-                surface_key: snap.key.clone(),
-                vk_format: eff_vk_format,
-                aspect,
-                swizzle,
-            }
-        };
-        if !snap.dirty_on_gpu {
-            ctx.any_clean_resident_hit = true;
-        }
-        ctx.out_bindings.push((
-            ResidentTexBinding {
-                stage,
-                slot,
-                sampler,
-                source,
-                view_type,
-                sample_grid,
-            },
-            tic.normalized_coords,
-        ));
-        return Ok((true, None));
-    }
-    Ok((false, exact_full_footprint.then_some(phys_ranges)))
 }
 
 #[expect(
@@ -1440,6 +829,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                     rctx.as_tex_hits.fetch_add(1, Ordering::Relaxed);
                                     ResidentTexSource::MipChainAssemble {
                                         mips: Arc::clone(mips),
+                                        guest_levels: Arc::default(),
                                         mip_levels: *mip_levels,
                                         array_layers: *array_layers,
                                         cube_compatible: *cube_compatible,
@@ -1706,6 +1096,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                             }
                             ResidentTexSource::MipChainAssemble {
                                 mips,
+                                guest_levels,
                                 mip_levels,
                                 array_layers,
                                 cube_compatible,
@@ -1715,7 +1106,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                             } => {
                                 // Cache dirty-on-GPU mip chains / cubemaps directly on the TIC slot
                                 // so IBL/bloom draws bypass per-draw mip layout + snapshot scans.
-                                if !rctx.any_clean_resident_hit {
+                                if !rctx.any_clean_resident_hit && guest_levels.is_empty() {
                                     *fast_resident = Some(Box::new(CachedResidentTexFast {
                                         target: tex.target,
                                         topology_epoch: rctx.topology_epoch,
@@ -1808,6 +1199,8 @@ pub(super) fn resolve_tic_texture(
 ) -> Result<Option<DecodedTexture2d>, GpuExecError> {
     let mut resident_ctx = resident_ctx;
     let mut last_vk_error = last_vk_error;
+    let mut cache = cache;
+    let mut scratch = scratch;
     let shader_target = target;
     let target = target.on_sample_grid();
     if header_pool.address.get() == 0 || header_id > header_pool.limit {
@@ -1942,7 +1335,7 @@ pub(super) fn resolve_tic_texture(
         bus,
     ) {
         if !overlap_phys.is_empty()
-            && let Some(res_ctx) = resident_ctx.as_deref()
+            && let Some(res_ctx) = resident_ctx.as_deref_mut()
         {
             // During speculative bindless heap walks, a stale TIC pointing into a transient
             // render-graph pool currently occupied by active dirty RTs with different physical
@@ -1960,15 +1353,31 @@ pub(super) fn resolve_tic_texture(
                     ));
                 }
             }
+            if !speculative_heap
+                && let Some(cache) = cache.as_deref_mut()
+                && let Some(scratch) = scratch.as_deref_mut()
+                && try_bind_partly_drawn_texture(
+                    &tic,
+                    header_words,
+                    stage,
+                    slot,
+                    shader_target,
+                    sampler,
+                    res_ctx,
+                    cache,
+                    scratch,
+                    bus,
+                )?
+            {
+                return Ok(None);
+            }
             let landed = res_ctx
                 .land_handle
                 .land_overlapping_phys_ranges(&overlap_phys, bus)?;
             if landed > 0 {
                 res_ctx
                     .land_handle
-                    .perf
-                    .land_tic_calls
-                    .fetch_add(1, Ordering::Relaxed);
+                    .count_texture_landing(&tic, res_ctx.snapshots, &overlap_phys);
             }
         }
         true

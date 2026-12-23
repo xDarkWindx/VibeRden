@@ -7,20 +7,20 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Instant;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
+use viberden_hw_spec::maxwell::TicDescriptor;
 use viberden_session::DisplayConfig;
 use viberden_types::{ContentEpoch, PageIndex};
 
 use super::dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays, ssbo_producer_id};
 use super::lands_in_flight::InFlightLand;
-use super::surface_io::{pack_dirty_storage_image_layers, pack_dirty_surface_for_guest};
+use super::surface_io::pack_dirty_surface_for_guest;
+use super::target_layers::pack_layers;
 use super::vk_err_to_exec_err;
 use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
 use crate::VkBackendError;
-use crate::maxwell_3d::{Vk3dPerfAtomics, is_report_page_id};
+use crate::maxwell_3d::{ResidentSurfaceSnapshot, Vk3dPerfAtomics, is_report_page_id};
 use crate::maxwell_3d_pool::{ShaderBuildCounters, ShaderBuildSnapshot};
-use crate::resident_surfaces::{
-    DirtySurfaceIndex, ResidentSurfacePackingMeta, normalize_phys_ranges,
-};
+use crate::resident_surfaces::{DirtySurfaceIndex, ResidentSurfaceKey, normalize_phys_ranges};
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
 
 /// Thread-safe handle for zero-copy VRAM-to-swapchain presentation hosted on [`VkMaxwell3dSink`]'s
@@ -606,6 +606,27 @@ impl VkMaxwell3dLandHandle {
         self.land_filtered_with(None, commit, Some(rearm))
     }
 
+    pub(super) fn count_texture_landing(
+        &self,
+        tic: &TicDescriptor,
+        snapshots: &[ResidentSurfaceSnapshot],
+        phys_ranges: &[(u64, u64)],
+    ) {
+        self.perf.land_tic_calls.fetch_add(1, Ordering::Relaxed);
+        self.perf
+            .image_landings
+            .record_texture(tic, snapshots, phys_ranges);
+    }
+
+    pub(super) fn count_target_landing(
+        &self,
+        target: &ResidentSurfaceKey,
+        snapshots: &[ResidentSurfaceSnapshot],
+    ) {
+        self.perf.land_pre_calls.fetch_add(1, Ordering::Relaxed);
+        self.perf.image_landings.record_target(target, snapshots);
+    }
+
     /// Lands all dirty resident surfaces whose physical backing overlaps `ranges`.
     pub fn land_overlapping_phys_ranges(
         &self,
@@ -654,6 +675,8 @@ impl VkMaxwell3dLandHandle {
         let Some(tx) = tx else {
             return Ok(0);
         };
+        // Only the guest's own accesses renew the tracking of what they touched.
+        let guest_access = phys_ranges.clone().filter(|_| rearm.is_some());
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if tx
             .send(WorkerMsg::ReadbackDirtySurfaces {
@@ -668,17 +691,19 @@ impl VkMaxwell3dLandHandle {
             .recv()
             .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
             .map_err(|e| vk_err_to_exec_err(&e))?;
+        if let Some(ranges) = guest_access.filter(|_| !readbacks.is_empty()) {
+            self.perf
+                .image_landings
+                .record_guest_access(readbacks.iter().map(|rb| &rb.key), &ranges);
+        }
 
         let mut landed = 0u64;
         for rb in readbacks {
             let mut single_buf = Vec::new();
             let mut multi_bufs: Vec<Vec<u8>> = Vec::new();
             let mut writes: Vec<(u64, &[u8])> = Vec::new();
-            if let ResidentSurfacePackingMeta::StorageImage {
-                layer_phys_ranges, ..
-            } = &rb.packing_meta
-            {
-                multi_bufs = pack_dirty_storage_image_layers(&rb, self.turing_gob_swap)?;
+            if let Some((packed, layer_phys_ranges)) = pack_layers(&rb, self.turing_gob_swap)? {
+                multi_bufs = packed;
                 for (layer_bytes, phys_list) in multi_bufs.iter().zip(layer_phys_ranges.iter()) {
                     let mut offset = 0usize;
                     for &(phys_start, range_len) in phys_list {

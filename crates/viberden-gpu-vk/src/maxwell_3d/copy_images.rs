@@ -1,0 +1,390 @@
+//! Images that hold copies of what the GPU drew: one surface, or the levels and layers of a
+//! texture that were drawn one by one.
+
+use std::ops::BitOr;
+use std::sync::atomic::Ordering;
+
+use ash::vk;
+use ash::vk::{BufferUsageFlags as BufUse, ImageLayout as Lay, MemoryPropertyFlags as Mpf};
+
+use super::barriers::{cmd_resident_surface_barrier, cmd_resident_surface_barrier_mip};
+use super::fused_draw::DrawTransient;
+use super::requests::GuestLevel;
+use super::targets::{CachedMipChainImage, LevelContent, PooledFeedbackImage};
+use super::{Maxwell3dVkSession, MipChainSlice, Res, finished_err};
+use crate::VkBackendError as E;
+use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey, ResidentSurfaceTable};
+use crate::resources::{
+    VkBufferEntry, compatible_formats_for, copy_format_for_view,
+    create_2d_mip_array_image_mutable_with_flags, dev_handles,
+};
+
+/// What tells one image of copies from another in the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CopyImageShape {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) mip_levels: u32,
+    pub(super) array_layers: u32,
+    pub(super) cube_compatible: bool,
+    pub(super) format: vk::Format,
+    pub(super) sample_count: vk::SampleCountFlags,
+}
+
+/// A texture to be put together.
+pub(super) struct MipChainRequest<'a> {
+    pub(super) slices: &'a [MipChainSlice],
+    pub(super) guest_levels: &'a [GuestLevel],
+    pub(super) mip_levels: u32,
+    pub(super) array_layers: u32,
+    pub(super) cube_compatible: bool,
+    pub(super) vk_format: vk::Format,
+    pub(super) aspect: vk::ImageAspectFlags,
+    pub(super) swizzle: [vk::ComponentSwizzle; 4],
+    pub(super) view_type: vk::ImageViewType,
+}
+
+/// One level of one layer to be written before the image is sampled.
+pub(super) struct MipChainCopy {
+    source: MipChainCopySource,
+    image: vk::Image,
+    /// Everything that the image holds, which changes layout together.
+    aspect: vk::ImageAspectFlags,
+    /// What the source holds of it.
+    copied: vk::ImageAspectFlags,
+    layer: u32,
+    mip: u32,
+    width: u32,
+    height: u32,
+    old_layout: Lay,
+}
+
+enum MipChainCopySource {
+    Surface(ResidentSurfaceKey),
+    Buffer(vk::Buffer),
+}
+
+impl MipChainCopy {
+    pub(super) const fn surface(&self) -> Option<&ResidentSurfaceKey> {
+        match &self.source {
+            MipChainCopySource::Surface(key) => Some(key),
+            MipChainCopySource::Buffer(_) => None,
+        }
+    }
+}
+
+impl Maxwell3dVkSession {
+    /// An image of copies of `shape`, one that is no longer used if there is any.
+    pub(super) fn take_copy_image(&mut self, shape: CopyImageShape) -> Res<PooledFeedbackImage> {
+        if let Some(pos) = self.feedback_image_pool.iter().position(|p| {
+            CopyImageShape {
+                width: p.width,
+                height: p.height,
+                mip_levels: p.mip_levels,
+                array_layers: p.array_layers,
+                cube_compatible: p.cube_compatible,
+                format: p.base_format,
+                sample_count: p.sample_count,
+            } == shape
+        }) {
+            return Ok(self.feedback_image_pool.swap_remove(pos));
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (image, memory) = create_2d_mip_array_image_mutable_with_flags(
+            ctx,
+            shape.width,
+            shape.height,
+            shape.mip_levels,
+            shape.array_layers,
+            shape.format,
+            compatible_formats_for(shape.format),
+            shape.sample_count,
+            vk::ImageUsageFlags::TRANSFER_DST
+                .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
+                .bitor(vk::ImageUsageFlags::SAMPLED),
+            if shape.cube_compatible {
+                vk::ImageCreateFlags::CUBE_COMPATIBLE
+            } else {
+                vk::ImageCreateFlags::empty()
+            },
+        )?;
+        Ok(PooledFeedbackImage {
+            width: shape.width,
+            height: shape.height,
+            mip_levels: shape.mip_levels,
+            array_layers: shape.array_layers,
+            cube_compatible: shape.cube_compatible,
+            base_format: shape.format,
+            sample_count: shape.sample_count,
+            image,
+            memory,
+            views: FxHashMap::default(),
+        })
+    }
+
+    /// The view of the image that holds the levels of `req`. `copies` gets those that changed
+    /// since the image last held them.
+    pub(super) fn prepare_mip_chain_assemble(
+        &mut self,
+        req: &MipChainRequest<'_>,
+        transient: &mut DrawTransient,
+        copies: &mut Vec<MipChainCopy>,
+    ) -> Res<(vk::Image, vk::ImageView)> {
+        const MAX_CACHED_MIP_CHAINS: usize = 256;
+        if req.view_type == vk::ImageViewType::CUBE_ARRAY && !self.device_limits.image_cube_array()
+        {
+            return Err(E::UnsupportedDeviceFeature("image_cube_array"));
+        }
+        let first = req.slices.first().ok_or_else(finished_err)?;
+        let (width, height) = req
+            .slices
+            .iter()
+            .map(|s| (s.layer, s.mip, s.width, s.height))
+            .chain(
+                req.guest_levels
+                    .iter()
+                    .map(|l| (l.layer, l.mip, l.width, l.height)),
+            )
+            .find_map(|(layer, mip, w, h)| (layer == 0 && mip == 0).then_some((w, h)))
+            .ok_or_else(finished_err)?;
+        let mip_levels = req.mip_levels.max(1);
+        let array_layers = req.array_layers.max(1);
+        let (first_image_id, format, aspect_all) = {
+            let entry = self
+                .resident_surfaces
+                .find(&first.surface, first.handle)
+                .and_then(|handle| self.resident_surfaces.get_by_handle(handle))
+                .ok_or_else(finished_err)?;
+            (
+                entry.image_id,
+                copy_format_for_view(entry.base_format, req.vk_format),
+                entry.aspects(),
+            )
+        };
+        self.feedback_copy_seq = self.feedback_copy_seq.saturating_add(1);
+        let fb_seq = self.feedback_copy_seq;
+        let cache_key = (
+            first_image_id,
+            width,
+            height,
+            mip_levels,
+            array_layers,
+            req.cube_compatible,
+            format,
+        );
+        if !self.mip_chain_cache.contains_key(&cache_key) {
+            self.perf.wk_mc_misses.fetch_add(1, Ordering::Relaxed);
+            if self.mip_chain_cache.len() >= MAX_CACHED_MIP_CHAINS {
+                let heap_ref = self.bindless_heap.as_ref();
+                if let Some(victim_key) = self
+                    .mip_chain_cache
+                    .iter()
+                    .filter(|(_, v)| {
+                        v.last_used != fb_seq
+                            && !heap_ref.is_some_and(|h| {
+                                v.fb.views
+                                    .values()
+                                    .any(|&view| h.any_slot_contains_view(view))
+                            })
+                    })
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(&k, _)| k)
+                    && let Some(evicted) = self.mip_chain_cache.remove(&victim_key)
+                {
+                    self.perf.wk_mc_evicts.fetch_add(1, Ordering::Relaxed);
+                    transient.pooled_feedback_images.push(evicted.fb);
+                }
+            }
+            let fb = self.take_copy_image(CopyImageShape {
+                width,
+                height,
+                mip_levels,
+                array_layers,
+                cube_compatible: req.cube_compatible,
+                format,
+                sample_count: vk::SampleCountFlags::TYPE_1,
+            })?;
+            self.mip_chain_cache.insert(
+                cache_key,
+                CachedMipChainImage {
+                    fb,
+                    levels: FxHashMap::default(),
+                    last_used: fb_seq,
+                },
+            );
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let cached = self
+            .mip_chain_cache
+            .get_mut(&cache_key)
+            .ok_or_else(finished_err)?;
+        cached.last_used = fb_seq;
+        let view = cached
+            .fb
+            .get_or_create_view(dev, (req.vk_format, req.aspect, req.swizzle, req.view_type))?;
+        let image = cached.fb.image;
+        for slice in req.slices {
+            let handle = self
+                .resident_surfaces
+                .find(&slice.surface, slice.handle)
+                .ok_or_else(finished_err)?;
+            let entry = self
+                .resident_surfaces
+                .get_by_handle(handle)
+                .ok_or_else(finished_err)?;
+            let content = LevelContent::Surface {
+                image_id: entry.image_id,
+                producer_gen: entry.producer_gen,
+            };
+            if !cached.holds(slice.layer, slice.mip, content) {
+                self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
+                self.perf.wk_mc_copies.fetch_add(1, Ordering::Relaxed);
+                copies.push(MipChainCopy {
+                    source: MipChainCopySource::Surface(slice.surface.clone()),
+                    image,
+                    aspect: aspect_all,
+                    copied: aspect_all,
+                    layer: slice.layer,
+                    mip: slice.mip,
+                    width: slice.width,
+                    height: slice.height,
+                    old_layout: cached.replace_level(slice.layer, slice.mip, content),
+                });
+            }
+        }
+        for level in req.guest_levels {
+            let content = LevelContent::Guest(level.content_id);
+            if !cached.holds(level.layer, level.mip, content) {
+                let len = u64::try_from(level.pixels.len())
+                    .map_err(|_| E::RecorderStateViolation("mip_chain_level_size_overflow"))?;
+                let buf = VkBufferEntry::create(
+                    ctx,
+                    len.max(4),
+                    BufUse::TRANSFER_SRC,
+                    Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT),
+                    false,
+                )?;
+                let buffer = buf.buffer;
+                let written = buf.write_host(ctx, &level.pixels);
+                transient.owned_buffers.push(buf);
+                written?;
+                self.perf.wk_mc_copies.fetch_add(1, Ordering::Relaxed);
+                copies.push(MipChainCopy {
+                    source: MipChainCopySource::Buffer(buffer),
+                    image,
+                    aspect: aspect_all,
+                    copied: req.aspect,
+                    layer: level.layer,
+                    mip: level.mip,
+                    width: level.width,
+                    height: level.height,
+                    old_layout: cached.replace_level(level.layer, level.mip, content),
+                });
+            }
+        }
+        Ok((image, view))
+    }
+}
+
+/// Records `copies`, outside of a render pass. `general_read_pending` is set when a source stayed
+/// in the general layout, which later writes to it have to wait for.
+pub(super) fn record_mip_chain_copies(
+    surfaces: &mut ResidentSurfaceTable,
+    general_read_pending: &mut bool,
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    copies: &[MipChainCopy],
+) -> Res<()> {
+    for copy in copies {
+        let source = match &copy.source {
+            MipChainCopySource::Surface(key) => {
+                let entry = surfaces.get_mut(key).ok_or_else(finished_err)?;
+                if entry.current_layout == Lay::GENERAL {
+                    // Copies read from the general layout, and earlier writes were already waited
+                    // for. A change of layout here would stall the next write to the surface.
+                    *general_read_pending = true;
+                } else {
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        entry.image,
+                        copy.aspect,
+                        entry.current_layout,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                    );
+                    entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                }
+                Ok((entry.image, entry.current_layout))
+            }
+            MipChainCopySource::Buffer(buffer) => Err(*buffer),
+        };
+        let barrier = |old_layout, new_layout| {
+            cmd_resident_surface_barrier_mip(
+                dev,
+                cb,
+                copy.image,
+                copy.aspect,
+                copy.mip,
+                copy.layer,
+                old_layout,
+                new_layout,
+            );
+        };
+        barrier(copy.old_layout, Lay::TRANSFER_DST_OPTIMAL);
+        let target = vk::ImageSubresourceLayers {
+            aspect_mask: copy.copied,
+            mip_level: copy.mip,
+            base_array_layer: copy.layer,
+            layer_count: 1,
+        };
+        let extent = vk::Extent3D {
+            width: copy.width,
+            height: copy.height,
+            depth: 1,
+        };
+        match source {
+            Ok((image, layout)) => {
+                let region = [vk::ImageCopy::default()
+                    .src_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: copy.copied,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_subresource(target)
+                    .extent(extent)];
+                // SAFETY: `image` is in `layout`, the level of `copy.image` is in
+                // `TRANSFER_DST_OPTIMAL`, their texels have the same size and `extent` fits both.
+                unsafe {
+                    dev.cmd_copy_image(
+                        cb,
+                        image,
+                        layout,
+                        copy.image,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+            }
+            Err(buffer) => {
+                let region = [vk::BufferImageCopy::default()
+                    .image_subresource(target)
+                    .image_extent(extent)];
+                // SAFETY: `buffer` holds the texels of the level, tightly packed, and the level of
+                // `copy.image` is in `TRANSFER_DST_OPTIMAL`.
+                unsafe {
+                    dev.cmd_copy_buffer_to_image(
+                        cb,
+                        buffer,
+                        copy.image,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+            }
+        }
+        barrier(Lay::TRANSFER_DST_OPTIMAL, Lay::SHADER_READ_ONLY_OPTIMAL);
+    }
+    Ok(())
+}

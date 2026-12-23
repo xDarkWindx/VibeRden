@@ -81,6 +81,18 @@ pub(crate) struct FusedDrawOutput {
     pub xfb_readbacks: Vec<(u8, Vec<u8>)>,
 }
 
+/// One level of one layer of a texture that is put together, with the texels of guest memory.
+#[derive(Debug, Clone)]
+pub(crate) struct GuestLevel {
+    pub(crate) layer: u32,
+    pub(crate) mip: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// Changes with the texels.
+    pub(crate) content_id: u64,
+    pub(crate) pixels: Arc<[u8]>,
+}
+
 /// Source for a resident RT/ZETA sampled as a 2D texture in a draw (`Lote 3C-1`).
 #[derive(Debug, Clone)]
 pub(crate) enum ResidentTexSource {
@@ -107,6 +119,8 @@ pub(crate) enum ResidentTexSource {
     MipChainAssemble {
         /// Ordered `(surface_key, dst_layer, dst_mip, width, height)` for each face/mip slice.
         mips: Arc<[MipChainSlice]>,
+        /// The levels that no surface holds.
+        guest_levels: Arc<[GuestLevel]>,
         mip_levels: u32,
         array_layers: u32,
         cube_compatible: bool,

@@ -134,6 +134,7 @@ pub(super) fn cmd_post_render_pass_general_barrier(dev: &ash::Device, cb: vk::Co
     unsafe { dev.cmd_pipeline_barrier2(cb, &dep_info) };
 }
 
+/// Changes the layout of a whole surface.
 pub(super) fn cmd_resident_surface_barrier(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
@@ -142,7 +143,15 @@ pub(super) fn cmd_resident_surface_barrier(
     old_layout: Lay,
     new_layout: Lay,
 ) {
-    cmd_resident_surface_barrier_layers(dev, cb, image, aspect_mask, 1, old_layout, new_layout);
+    cmd_resident_surface_barrier_layers(
+        dev,
+        cb,
+        image,
+        aspect_mask,
+        vk::REMAINING_ARRAY_LAYERS,
+        old_layout,
+        new_layout,
+    );
 }
 
 #[expect(

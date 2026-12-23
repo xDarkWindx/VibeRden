@@ -19,16 +19,20 @@ mod draw;
 mod exact_draw;
 mod geometry;
 mod handles;
+mod landings;
 mod lands_in_flight;
 mod mesh_programs;
 mod ranges;
 mod residency;
+mod resident_textures;
 mod shader_code;
 mod ssbo_cache;
 mod ssbos;
 mod state;
 mod storage_images;
 mod surface_io;
+mod surface_mirror;
+mod target_layers;
 mod texture_cache;
 mod textures;
 mod tic;
@@ -63,8 +67,8 @@ use crate::fermi_2d_sink::{
 };
 use crate::maxwell_3d::{
     DirtySurfaceRanges, Maxwell3dClearColor, Maxwell3dScissor, Maxwell3dVertexLayout,
-    ResidentComputeReq, ResidentRtAttachmentReq, ResidentSurfaceSnapshot, ResidentTexBinding,
-    Vk3dPerfAtomics, Vk3dPerfSnapshot, ZPassLedger, is_report_page_id,
+    ResidentComputeReq, ResidentRtAttachmentReq, ResidentTexBinding, Vk3dPerfAtomics,
+    Vk3dPerfSnapshot, ZPassLedger, is_report_page_id,
 };
 use crate::maxwell_3d_pool::ShaderBuildCounters;
 use crate::maxwell_3d_state::{BlendState, ListRestart, Maxwell3dSampleCount};
@@ -87,6 +91,7 @@ pub use handles::{
     EarlySsboLandCallback, LandedSsbo, LandedSsbos, QueuedFrame, ResidentLandCommitFn,
     ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
+pub(crate) use landings::ImageLandings;
 pub use lands_in_flight::InFlightLand;
 use mesh_programs::MeshProgramCache;
 use ranges::PhysRangeCache;
@@ -119,6 +124,7 @@ pub use surface_io::{
     read_rt_pixels_from_bus, read_rt_pixels_with_swizzled, read_zeta_d32_from_bus,
     write_rt_readback_to_bus, write_rt_readback_with_swizzled, write_zeta_d32_to_bus,
 };
+use surface_mirror::SurfaceMirror;
 use texture_cache::{DrawScratchBuffers, TextureDecodeCache};
 pub use textures::fetch_maxwell_textures_2d;
 pub(crate) use textures::{
@@ -309,16 +315,7 @@ pub struct VkMaxwell3dSink {
     next_pre_mark_seq: u64,
     local_mirror_bumps: u64,
     has_optimistic_snapshots: bool,
-    cached_snapshots: Arc<[ResidentSurfaceSnapshot]>,
-    cached_snap_by_key: FxHashMap<ResidentSurfaceKey, usize>,
-    cached_snapshot_first_phys: FxHashMap<u64, Vec<usize>>,
-    /// Sorted, merged physical ranges across all surfaces in `cached_snapshots` for O(log N)
-    /// overlap checks in `StageTexBankMemo` topology revalidation.
-    cached_snapshot_phys_ranges: Vec<(u64, u64)>,
-    cached_snapshot_phys_min: u64,
-    cached_snapshot_phys_max: u64,
-    cached_dirty_snap_indices: Vec<usize>,
-    cached_snapshot_total_bytes: u64,
+    mirror: SurfaceMirror,
     cached_mirror_epoch: u64,
     last_pre_land_mirror_epoch: u64,
     pre_land_under_budget: bool,
@@ -362,22 +359,13 @@ pub struct VkMaxwell3dSink {
     scratch_raw_watched_pages: Vec<(PageIndex, ContentEpoch)>,
     scratch_raw_watched_tex_pages: Vec<(PageIndex, ContentEpoch)>,
     scratch_raw_watched_desc_words: Vec<(GpuVAddr, [u32; 8])>,
-    scratch_compute_tex_phys: Vec<(u64, u64)>,
-    scratch_compute_static_pr: Vec<(u64, u64)>,
     scratch_compute_rw_meta: Vec<compute_ssbos::WrittenWindow>,
     scratch_compute_dirty_rw_targets: Vec<(u64, u64, u64, u64)>,
     scratch_compute_newly_dirty_ssbos: Vec<DirtySurfaceRanges>,
     scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     scratch_ctx_rts: Vec<Option<Maxwell3dRenderTarget>>,
     scratch_ctx_formats: Vec<MaxwellRtFormat>,
-    scratch_rt_keys: Vec<
-        Option<(
-            ResidentSurfaceKey,
-            u64,
-            Maxwell3dRenderTarget,
-            MaxwellRtFormat,
-        )>,
-    >,
+    scratch_rt_keys: Vec<Option<draw::DrawnTarget>>,
     scratch_active_write_ranges: Vec<(u64, u64)>,
     scratch_res_tex_bindings: Vec<(ResidentTexBinding, bool)>,
     scratch_res_tex_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
@@ -570,14 +558,7 @@ impl VkMaxwell3dSink {
             next_pre_mark_seq: 0,
             local_mirror_bumps: 0,
             has_optimistic_snapshots: false,
-            cached_snapshots: Arc::from([]),
-            cached_snap_by_key: FxHashMap::default(),
-            cached_snapshot_first_phys: FxHashMap::default(),
-            cached_snapshot_phys_ranges: Vec::new(),
-            cached_snapshot_phys_min: u64::MAX,
-            cached_snapshot_phys_max: 0,
-            cached_dirty_snap_indices: Vec::new(),
-            cached_snapshot_total_bytes: 0,
+            mirror: SurfaceMirror::default(),
             cached_mirror_epoch: 0,
             last_pre_land_mirror_epoch: 0,
             pre_land_under_budget: false,
@@ -625,8 +606,6 @@ impl VkMaxwell3dSink {
             scratch_raw_watched_pages: Vec::new(),
             scratch_raw_watched_tex_pages: Vec::new(),
             scratch_raw_watched_desc_words: Vec::new(),
-            scratch_compute_tex_phys: Vec::new(),
-            scratch_compute_static_pr: Vec::new(),
             scratch_compute_rw_meta: Vec::new(),
             scratch_compute_dirty_rw_targets: Vec::new(),
             scratch_compute_newly_dirty_ssbos: Vec::new(),
@@ -810,6 +789,13 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn perf_snapshot(&self) -> Vk3dPerfSnapshot {
         self.perf.snapshot()
+    }
+
+    /// The most frequent reasons to send drawn images through guest memory: what asked for it, the
+    /// surfaces that were there and how often it happened.
+    #[must_use]
+    pub fn image_landings(&self, count: usize) -> Vec<(String, u64)> {
+        self.perf.image_landings.most_frequent(count)
     }
 
     /// Returns a cloneable [`VkMaxwell3dLandHandle`] for on-demand landing of dirty resident surfaces.
@@ -1055,7 +1041,7 @@ impl VkMaxwell3dSink {
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.cached_mirror_epoch = 0;
         self.has_optimistic_snapshots = false;
-        self.cached_snapshots = Arc::from([]);
+        self.mirror = SurfaceMirror::default();
         self.cached_bindless_heap = None;
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();
@@ -1545,7 +1531,7 @@ impl VkMaxwell3dSink {
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.cached_mirror_epoch = 0;
         self.has_optimistic_snapshots = false;
-        self.cached_snapshots = Arc::from([]);
+        self.mirror = SurfaceMirror::default();
         self.cached_bindless_heap = None;
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();

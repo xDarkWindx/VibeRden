@@ -117,7 +117,7 @@ pub(super) fn encode_u24_le_to_f32_le(z24_words_le: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(super) fn decode_f32_le_to_u24_le(bytes: &mut [u8]) {
+pub(crate) fn decode_f32_le_to_u24_le(bytes: &mut [u8]) {
     for chunk in bytes.as_chunks_mut::<4>().0 {
         let z = f32_to_z24(f32::from_le_bytes(*chunk));
         *chunk = z.to_le_bytes();

@@ -340,6 +340,7 @@ impl VkMaxwell3dSink {
                     enabled: true,
                     range,
                 },
+                layer_phys_ranges: Vec::new(),
             })
         };
         let src_packing_meta = if src_is_depth_copy {
@@ -403,7 +404,7 @@ impl VkMaxwell3dSink {
             && self.device_caps_synced
             && self.worker.is_some()
             && self.cached_mirror_epoch != 0
-            && Arc::ptr_eq(&snapshots, &self.cached_snapshots)
+            && Arc::ptr_eq(&snapshots, &self.mirror.snapshots)
             && snapshots.len()
                 < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
         {
@@ -414,7 +415,8 @@ impl VkMaxwell3dSink {
             let mut added_unknown_storage = false;
 
             let src_existing = self
-                .cached_snap_by_key
+                .mirror
+                .by_key
                 .get(&req.src_key)
                 .and_then(|&idx| snapshots.get(idx));
             let src_img_id = if let Some(s) = src_existing {
@@ -476,7 +478,8 @@ impl VkMaxwell3dSink {
             };
 
             let dst_existing = self
-                .cached_snap_by_key
+                .mirror
+                .by_key
                 .get(&req.dst_key)
                 .and_then(|&idx| snapshots.get(idx));
             let (dst_img_id, mut dst_snap_next) = if let Some(s) = dst_existing {

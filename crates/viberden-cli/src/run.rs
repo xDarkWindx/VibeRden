@@ -4277,6 +4277,8 @@ struct CliGpuExecDiagnostics {
     exec_error_first_of_kind: BTreeMap<String, String>,
     /// First-seen reason why a Fermi 2D blit fell back to the Layer 1 CPU path.
     first_2d_cpu_fallback: Option<String>,
+    /// Drawn images that had to go through guest memory to be sampled, the most frequent first.
+    image_landings: Vec<(String, u64)>,
     /// Optional weak sink to flush each distinct GPU execution error immediately on first occurrence.
     live_session_log: LiveSessionLogWeak,
     /// Cumulative wall-time breakdown of GPU submission, compute, 2D blits, and presentation.
@@ -4373,6 +4375,7 @@ impl CliGpuExecDiagnostics {
         self.resident_2d_blits = sink_3d.resident_2d_blits();
         self.rt_verify_mismatches = sink_3d.rt_verify_mismatches();
         self.rt_verify_skipped = sink_3d.rt_verify_skipped();
+        self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
         self.vk3d_perf = sink_3d.perf_snapshot();
         self.compute_perf = sink_compute.perf_snapshot();
     }
@@ -9985,6 +9988,9 @@ fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
         diag.video_resume_failures
     )
 }
+
+/// Reasons to send a drawn image through guest memory that the log of a session names.
+const MAX_IMAGE_LANDINGS_IN_LOG: usize = 16;
 
 /// The waits of threads for the translation of the code of another one, when there were any.
 fn format_wake_waits_line(stats: &WakeWaitStats) -> Option<String> {
@@ -17937,6 +17943,9 @@ fn finish_run_session_artifacts(
         if health.exit_marker == Some(ExitMarker::Unclean) {
             writer.record_critical_error("stop", &stop_reason_label(summary.report.stop_reason))?;
             write_unclean_crash_diagnostics(&mut writer, summary)?;
+        }
+        for (kind, count) in &summary.gpu_exec_diag.image_landings {
+            writer.write_config_line(&format!("[Stop] image_landings: count={count} {kind}"))?;
         }
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Perf,

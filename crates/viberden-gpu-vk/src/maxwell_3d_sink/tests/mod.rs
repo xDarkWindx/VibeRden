@@ -3,6 +3,7 @@
 mod buffers;
 mod clear;
 mod draw;
+mod drawn_textures;
 mod fixed_function;
 mod resident;
 mod shaders;

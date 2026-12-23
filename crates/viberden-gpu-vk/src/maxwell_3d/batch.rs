@@ -21,7 +21,7 @@ use super::perf::Vk3dPerfAtomics;
 use super::present::LastPresentedSource;
 use super::ssbos::{EagerReadbackJob, EagerSkip, PendingEagerSsboReadback, StagedEagerReadback};
 use super::targets::{PooledFeedbackImage, reclaim_transient_pools};
-use super::{Maxwell3dVkSession, Res, finished_err};
+use super::{FeedbackCopyKey, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context_probe::vk_err;
@@ -367,11 +367,11 @@ impl Maxwell3dVkSession {
         let mut evicted_fb: Vec<PooledFeedbackImage> = Vec::new();
         for r in &retired {
             if let Some(h) = r.handle {
-                let stale_keys: Vec<(ImageHandle, u32, u32)> = self
+                let stale_keys: Vec<FeedbackCopyKey> = self
                     .feedback_copy_cache
                     .keys()
                     .copied()
-                    .filter(|&(fh, _, _)| fh == h)
+                    .filter(|&(fh, ..)| fh == h)
                     .collect();
                 for k in stale_keys {
                     if let Some(old) = self.feedback_copy_cache.remove(&k) {

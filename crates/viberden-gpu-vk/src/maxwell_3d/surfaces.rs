@@ -24,10 +24,11 @@ use super::requests::{
     DirtySurfaceReadback, MarkCleanOutcome, ResidentClearColorReq, ResidentClearResult,
     ResidentClearZetaReq, ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot,
 };
+use super::surface_images::{cube_flag, surface_bytes};
 use super::target_io::{
     decode_f32_le_to_u24_le, encode_u24_le_to_f32_le, record_depth_fallback_if_emulated,
 };
-use super::{COLOR_LAYERS, Maxwell3dVkSession, Res, finished_err};
+use super::{COLOR_LAYERS, FeedbackCopyKey, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::maxwell_3d_state::{
     DEPTH_LAYERS, MaxwellDepthFormat, STENCIL_LAYERS, resolve_host_depth_vk_format,
@@ -37,10 +38,7 @@ use crate::resident_surfaces::{
     FxHashMap, IDENTITY_SWIZZLE, ResidentSurfaceEntry, ResidentSurfaceKey,
     ResidentSurfacePackingMeta, ResidentSurfaceTable,
 };
-use crate::resources::{
-    VkBufferEntry, compatible_formats_for, create_2d_array_image_mutable_with_formats,
-    create_2d_image_mutable_with_formats, dev_handles,
-};
+use crate::resources::{VkBufferEntry, create_2d_mip_array_image_mutable_with_flags, dev_handles};
 
 impl Maxwell3dVkSession {
     pub(crate) fn resident_surface_snapshots(&self) -> Arc<[ResidentSurfaceSnapshot]> {
@@ -118,11 +116,11 @@ impl Maxwell3dVkSession {
             let _ = self.wait_swapchain_idle();
             for r in &retired {
                 if let Some(h) = r.handle {
-                    let stale_keys: Vec<(ImageHandle, u32, u32)> = self
+                    let stale_keys: Vec<FeedbackCopyKey> = self
                         .feedback_copy_cache
                         .keys()
                         .copied()
-                        .filter(|&(fh, _, _)| fh == h)
+                        .filter(|&(fh, ..)| fh == h)
                         .collect();
                     for k in stale_keys {
                         if let Some(old) = self.feedback_copy_cache.remove(&k) {
@@ -216,58 +214,27 @@ impl Maxwell3dVkSession {
                 .fetch_add(overlap_retired.len() as u64, Ordering::Relaxed);
             self.retire_resident_surfaces(overlap_retired)?;
         }
-        let footprint_bytes = usize::try_from(
-            u64::from(key.width)
-                .saturating_mul(u64::from(key.height))
-                .saturating_mul(u64::from(key.bpp_bytes)),
-        )
-        .unwrap_or(usize::MAX);
-        let storage_alias_fmt =
-            crate::kepler_compute_sink::storage_image_linear_vk_format(vk_format);
-        let supports_storage = self.cached_format_supports_storage(storage_alias_fmt)?;
-        let layers = key.array_layers.max(1);
-        let (image, memory, views) = if let Some(pos) =
-            self.resident_surface_pool.iter().position(|p| {
-                !p.is_depth_stencil
-                    && p.width == key.width
-                    && p.height == key.height
-                    && p.array_layers == layers
-                    && p.base_format == vk_format
-                    && p.sample_count == key.sample_count
-                    && p.supports_storage == supports_storage
-            }) {
+        let (footprint_bytes, layers) = (surface_bytes(key), key.array_layers.max(1));
+        let supports_storage = self.surface_supports_storage(vk_format)?;
+        let pooled = self.resident_surface_pool.iter().position(|p| {
+            !p.is_depth_stencil
+                && !key.is_3d
+                && p.width == key.width
+                && p.height == key.height
+                && p.array_layers == layers
+                && p.base_format == vk_format
+                && p.sample_count == key.sample_count
+                && p.supports_storage == supports_storage
+        });
+        let (image, memory, views) = if let Some(pos) = pooled {
             let pooled = self.resident_surface_pool.swap_remove(pos);
             self.resident_surface_pool_bytes = self
                 .resident_surface_pool_bytes
                 .saturating_sub(pooled.footprint_bytes);
             (pooled.image, pooled.memory, pooled.views)
         } else {
-            let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
-                .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
-                .bitor(vk::ImageUsageFlags::TRANSFER_DST)
-                .bitor(vk::ImageUsageFlags::SAMPLED);
-            let mut extra_flags = vk::ImageCreateFlags::empty();
-            if supports_storage {
-                usage = usage.bitor(vk::ImageUsageFlags::STORAGE);
-                if storage_alias_fmt != vk_format {
-                    extra_flags = extra_flags.bitor(vk::ImageCreateFlags::EXTENDED_USAGE);
-                }
-            }
-            let compat = compatible_formats_for(vk_format);
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (img, mem) = crate::resources::create_2d_mip_array_image_mutable_with_flags(
-                ctx,
-                key.width,
-                key.height,
-                1,
-                layers,
-                vk_format,
-                compat,
-                key.sample_count.to_vk(),
-                usage,
-                extra_flags,
-            )?;
-            (img, mem, FxHashMap::default())
+            let (image, memory) = self.create_color_surface_image(key, vk_format)?;
+            (image, memory, FxHashMap::default())
         };
         let image_id =
             pre_assigned_image_id.unwrap_or_else(|| self.resident_surfaces.allocate_image_id());
@@ -338,40 +305,8 @@ impl Maxwell3dVkSession {
                 .fetch_add(overlap_retired.len() as u64, Ordering::Relaxed);
             self.retire_resident_surfaces(overlap_retired)?;
         }
-        let layers = key.array_layers.max(1);
-        let depth = key.depth.max(1);
-        let footprint_bytes = usize::try_from(
-            u64::from(key.width)
-                .saturating_mul(u64::from(key.height))
-                .saturating_mul(u64::from(depth))
-                .saturating_mul(u64::from(layers))
-                .saturating_mul(u64::from(key.bpp_bytes)),
-        )
-        .unwrap_or(usize::MAX);
-        let usage = vk::ImageUsageFlags::STORAGE
-            .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
-            .bitor(vk::ImageUsageFlags::TRANSFER_DST)
-            .bitor(vk::ImageUsageFlags::SAMPLED);
-        let compat = compatible_formats_for(vk_format);
-        let (image, memory) = {
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            if key.is_3d {
-                crate::resources::create_3d_image_mutable_with_formats(
-                    ctx, key.width, key.height, depth, vk_format, compat, usage,
-                )?
-            } else {
-                create_2d_array_image_mutable_with_formats(
-                    ctx,
-                    key.width,
-                    key.height,
-                    layers,
-                    vk_format,
-                    compat,
-                    key.sample_count.to_vk(),
-                    usage,
-                )?
-            }
-        };
+        let footprint_bytes = surface_bytes(key);
+        let (image, memory) = self.create_color_surface_image(key, vk_format)?;
         let image_id = self.resident_surfaces.allocate_image_id();
         let entry = ResidentSurfaceEntry {
             handle: None,
@@ -484,18 +419,13 @@ impl Maxwell3dVkSession {
             &mut self.d24_emulated_via_d32_count,
             &mut self.depth_fallback_logs,
         );
-        let footprint_bytes = usize::try_from(
-            u64::from(key.width)
-                .saturating_mul(u64::from(key.height))
-                .saturating_mul(u64::from(key.bpp_bytes)),
-        )
-        .unwrap_or(usize::MAX);
+        let (footprint_bytes, layers) = (surface_bytes(key), key.array_layers.max(1));
         let (image, memory, views) = if let Some(pos) =
             self.resident_surface_pool.iter().position(|p| {
                 p.is_depth_stencil
                     && p.width == key.width
                     && p.height == key.height
-                    && p.array_layers == 1
+                    && p.array_layers == layers
                     && p.base_format == vk_format
                     && p.sample_count == key.sample_count
             }) {
@@ -510,14 +440,17 @@ impl Maxwell3dVkSession {
                 .bitor(vk::ImageUsageFlags::TRANSFER_DST)
                 .bitor(vk::ImageUsageFlags::SAMPLED);
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (img, mem) = create_2d_image_mutable_with_formats(
+            let (img, mem) = create_2d_mip_array_image_mutable_with_flags(
                 ctx,
                 key.width,
                 key.height,
+                1,
+                layers,
                 vk_format,
                 &[],
                 key.sample_count.to_vk(),
                 usage,
+                cube_flag(key),
             )?;
             (img, mem, FxHashMap::default())
         };
@@ -1080,8 +1013,10 @@ impl Maxwell3dVkSession {
             } else {
                 vk::ImageAspectFlags::DEPTH
             };
+            let layers = key.array_layers.max(1);
             let d_u64 = u64::from(width)
                 .checked_mul(u64::from(height))
+                .and_then(|px| px.checked_mul(u64::from(layers)))
                 .and_then(|px| px.checked_mul(4))
                 .ok_or_else(|| E::ReadbackError(String::from("depth_readback_size_overflow")))?;
             let d_usize = usize::try_from(d_u64)
@@ -1090,7 +1025,7 @@ impl Maxwell3dVkSession {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 VkBufferEntry::create_readback(ctx, d_u64, BufUse::TRANSFER_DST)?
             };
-            let s_u64 = u64::from(width).saturating_mul(u64::from(height));
+            let s_u64 = d_u64.wrapping_shr(2);
             let s_usize = usize::try_from(s_u64).unwrap_or(0);
             let s_staging = if has_stencil {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -1113,7 +1048,7 @@ impl Maxwell3dVkSession {
                 };
                 cmd_resident_surface_barrier(dev, cb, image, aspect, old_layout, read_src_layout);
                 let d_copy = [vk::BufferImageCopy::default()
-                    .image_subresource(DEPTH_LAYERS)
+                    .image_subresource(DEPTH_LAYERS.layer_count(layers))
                     .image_extent(vk::Extent3D {
                         width,
                         height,
@@ -1132,7 +1067,7 @@ impl Maxwell3dVkSession {
                 let mut post_bars = vec![make_readback_host_barrier(d_staging.buffer, d_u64)];
                 if let Some(ref ss) = s_staging {
                     let s_copy = [vk::BufferImageCopy::default()
-                        .image_subresource(STENCIL_LAYERS)
+                        .image_subresource(STENCIL_LAYERS.layer_count(layers))
                         .image_extent(vk::Extent3D {
                             width,
                             height,
@@ -1175,7 +1110,7 @@ impl Maxwell3dVkSession {
                     }
                     let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                     let mut depth_bytes = d_staging.read_host(ctx, d_usize)?;
-                    if let ResidentSurfacePackingMeta::DepthStencil { zeta } = packing_meta
+                    if let ResidentSurfacePackingMeta::DepthStencil { zeta, .. } = packing_meta
                         && let Some(zfmt) = MaxwellZetaFormat::from_raw(zeta.format)
                         && matches!(
                             zfmt,

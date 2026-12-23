@@ -1,0 +1,657 @@
+//! Textures that the GPU drew, sampled without a trip through guest memory.
+
+use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryReader, block_linear_footprint_bytes};
+use viberden_gpu_core::maxwell::{
+    Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool,
+    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget,
+    Maxwell3dScissor as CoreScissor, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
+    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
+};
+use viberden_gpu_core::pipeline::GpuVAddrRange;
+use viberden_hw_spec::maxwell::{MaxwellRtFormat, TicDescriptor};
+use viberden_policy::GpuResidencyMode;
+use viberden_shader::{MaxwellHeader, PixelImap, TexTarget};
+use viberden_types::{ByteLen, GpuVAddr};
+
+use super::super::bindless_heap::heap_tic_target;
+use super::super::target_layers::read_rt_layers;
+use super::super::tic::compute_block_linear_mip_layout_stack;
+use super::super::{BIND_GROUP_STAGE_FRAGMENT, VkMaxwell3dSink, VkMaxwell3dSinkConfig};
+use super::draw::setup_texs_depth_blend_bus;
+use super::{
+    ResidentTestBus, build_shader_stream, enc_ald, enc_ast, enc_exit, enc_ipa, enc_ldc_b32,
+    enc_mov32i, enc_texs_rgba_2d, encode_f32s, make_tic_a8b8g8r8, make_tsc, sample_draw_snapshot,
+};
+
+const TARGET: u64 = 0x0032_0000;
+const TEXTURE: u64 = 0x0040_0000;
+const HEADERS: u64 = 0x0023_0000;
+const SAMPLERS: u64 = 0x0024_0000;
+const CONSTANTS: u64 = 0x0022_0000;
+const VERTICES: u64 = 0x0020_0000;
+const PROGRAMS: u64 = 0x0011_0000;
+const COLORS: u64 = 0x0026_0000;
+const SIDE: u32 = 16;
+
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// A surface of `width` x `height` texels in blocks of `1 << block_height_log2` rows of GOBs.
+fn block_surface(at: u64, width: u32, height: u32, block_height_log2: u8) -> Maxwell3dRenderTarget {
+    let len = block_linear_footprint_bytes(width * 4, height, 1, block_height_log2, 0).unwrap();
+    Maxwell3dRenderTarget {
+        layer_stride: 0,
+        is_volume: false,
+        slot: 0,
+        address: GpuVAddr::new(at),
+        width,
+        height,
+        depth: 1,
+        format: MaxwellRtFormat::A8B8G8R8Unorm.raw(),
+        layout: Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2: 0,
+        },
+        range: GpuVAddrRange::new(GpuVAddr::new(at), len).unwrap(),
+    }
+}
+
+/// One renderer with a program that shows one texture at a time.
+struct Scene {
+    bus: ResidentTestBus,
+    sink: VkMaxwell3dSink,
+    show: Maxwell3dDrawSnapshot,
+}
+
+impl Scene {
+    fn new(residency_mode: GpuResidencyMode) -> Self {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        let (vertices, _) = setup_texs_depth_blend_bus(&mut bus.inner, SIDE, SIDE);
+        let vertices = u64::try_from(vertices).unwrap();
+        bus.inner.map_zero(TARGET, 0x1000);
+        bus.inner.map_zero(TEXTURE, 0x1_0000);
+        bus.inner.write_words(CONSTANTS, &[0]);
+
+        let target = Maxwell3dRenderTarget {
+            width: SIDE * 4,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            ..block_surface(TARGET, SIDE, SIDE, 0)
+        };
+        let mut show = sample_draw_snapshot(target);
+        show.vertex_program.gpu_va = GpuVAddr::new(0x0010_0000);
+        show.fragment_program.gpu_va = GpuVAddr::new(0x0010_0400);
+        show.const_buffers[BIND_GROUP_STAGE_FRAGMENT][0] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(CONSTANTS),
+            size: 16,
+        });
+        show.vertex_streams = vec![Maxwell3dVertexStream {
+            index: 0,
+            gpu_va: GpuVAddr::new(VERTICES),
+            limit: GpuVAddr::new(VERTICES + vertices - 1),
+            stride: 0x18,
+            divisor: 0,
+            instanced: false,
+            range: GpuVAddrRange::new(GpuVAddr::new(VERTICES), ByteLen::new(vertices)).unwrap(),
+        }];
+        let attribute = |location, offset, size| Maxwell3dVertexAttrib {
+            location,
+            stream: 0,
+            offset,
+            format: 7,
+            size,
+            bgra: false,
+            constant: false,
+        };
+        show.vertex_attribs = vec![attribute(0, 0, 0x01), attribute(1, 16, 0x12)];
+        let side = u16::try_from(SIDE).unwrap();
+        show.viewport.clip.width = side;
+        show.viewport.clip.height = side;
+        show.tic_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(HEADERS),
+            limit: 0,
+        };
+        show.tsc_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(SAMPLERS),
+            limit: 0,
+        };
+        let sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        Self { bus, sink, show }
+    }
+
+    /// Paints the rows from `first_row` of `surface`.
+    fn paint(&mut self, surface: Maxwell3dRenderTarget, first_row: u32, clear_color: [f32; 4]) {
+        let clear = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(surface),
+            zeta: None,
+            clear_color,
+            clear_color_bits: [0; 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: (first_row > 0).then(|| CoreScissor {
+                enabled: true,
+                min_x: 0,
+                max_x: u16::try_from(surface.width).unwrap(),
+                min_y: u16::try_from(first_row).unwrap(),
+                max_y: u16::try_from(surface.height).unwrap(),
+            }),
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        self.sink.clear(&clear, &mut self.bus).unwrap();
+    }
+
+    /// Sets the whole of `surface` to `depth`.
+    fn paint_depth(&mut self, surface: Maxwell3dZetaTarget, depth: f32) {
+        let clear = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: None,
+            zeta: Some(surface),
+            clear_color: [0.0; 4],
+            clear_color_bits: [0; 4],
+            clear_depth: depth,
+            clear_stencil: 0,
+            clear_r: false,
+            clear_g: false,
+            clear_b: false,
+            clear_a: false,
+            clear_z: true,
+            clear_s: true,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        self.sink.clear(&clear, &mut self.bus).unwrap();
+    }
+
+    /// The colour that level `level` of the texture of `header` has at a quarter of its width and
+    /// height, and how many times the GPU's work was brought to guest memory for that.
+    fn sample(&mut self, header: [u32; 8], level: u32) -> ([u8; 4], u64) {
+        let bytes = |words: [u32; 8]| words.map(u32::to_le_bytes).concat();
+        // The nearest texel of one level, whatever the size of the triangle.
+        let mut sampler = make_tsc(2, 2, 1, 1);
+        sampler[1] = (sampler[1] & !(3 << 6)) | (2 << 6);
+        sampler[2] = (level << 8) | (level << 20);
+        self.bus.cpu_write(HEADERS, &bytes(header));
+        self.bus.cpu_write(SAMPLERS, &bytes(sampler));
+        let before = self.bus.land_calls;
+        self.sink.draw(&self.show, &mut self.bus).unwrap();
+        let landings = self.bus.land_calls - before;
+        let target = [(self.bus.phys_offset + TARGET, u64::from(SIDE * SIDE * 4))];
+        self.sink
+            .land_handle()
+            .land_overlapping_phys_ranges(&target, &mut self.bus)
+            .unwrap();
+        let mut texel = [0; 4];
+        self.bus
+            .read_gpu(GpuVAddr::new(TARGET), &mut texel)
+            .unwrap();
+        (texel, landings)
+    }
+
+    /// Fills each layer of `surface` with one of `colors`, all in one draw whose vertex program
+    /// sends each instance to a layer.
+    fn paint_layers(
+        &mut self,
+        surface: Maxwell3dRenderTarget,
+        colors: &[[f32; 4]],
+    ) -> Result<(), GpuExecError> {
+        let vertex = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF), (1, 0xF)], 0xF, &[(0, 0xF)]),
+            &[
+                enc_ald(0, 0x80, 3),
+                enc_ast(0, 0x70, 3),
+                enc_ald(4, 0x90, 3),
+                enc_ast(4, 0x80, 3),
+                enc_ald(8, 0x2F8, 0),
+                enc_ast(8, 0x64, 0),
+                enc_exit(),
+            ],
+        );
+        let fragment = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::ScreenLinear; 4])], 0xF, false),
+            &[
+                enc_ipa(0, 0x20),
+                enc_ipa(1, 0x21),
+                enc_ipa(2, 0x22),
+                enc_ipa(3, 0x23),
+                enc_exit(),
+            ],
+        );
+        self.bus.inner.write_bytes(PROGRAMS, &vertex);
+        self.bus.inner.write_bytes(PROGRAMS + 0x400, &fragment);
+        let bytes = encode_f32s(colors.as_flattened());
+        self.bus.cpu_write(COLORS, &bytes);
+        let len = u64::try_from(bytes.len()).unwrap();
+
+        let mut draw = self.show.clone();
+        draw.rt0 = Some(surface);
+        draw.render_targets = vec![Some(surface)];
+        draw.vertex_program.gpu_va = GpuVAddr::new(PROGRAMS);
+        draw.fragment_program.gpu_va = GpuVAddr::new(PROGRAMS + 0x400);
+        draw.vertex_streams.push(Maxwell3dVertexStream {
+            index: 1,
+            gpu_va: GpuVAddr::new(COLORS),
+            limit: GpuVAddr::new(COLORS + len - 1),
+            stride: 16,
+            divisor: 1,
+            instanced: true,
+            range: GpuVAddrRange::new(GpuVAddr::new(COLORS), ByteLen::new(len)).unwrap(),
+        });
+        draw.vertex_attribs[1] = Maxwell3dVertexAttrib {
+            stream: 1,
+            offset: 0,
+            size: 0x01,
+            ..draw.vertex_attribs[1]
+        };
+        draw.instance_count = u32::try_from(colors.len()).unwrap();
+        draw.viewport.scale = [8.0, 8.0, 1.0];
+        draw.viewport.translate = [8.0, 8.0, 0.0];
+        self.sink.draw(&draw, &mut self.bus).map(drop)
+    }
+
+    /// Makes the program that shows a texture read cube `cube` of an array, along `direction`.
+    fn show_cube(&mut self, cube: u32, direction: [f32; 3]) {
+        // TEX, with the cube in the first register and the direction in the next three.
+        const TEX_CUBE_ARRAY: u64 =
+            (0xC038 << 48) | (0xF << 31) | (0b111 << 28) | (0xFF << 20) | (0b111 << 16) | (4 << 8);
+        let [x, y, z] = direction.map(f32::to_bits);
+        let fragment = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(4, cube),
+                enc_mov32i(5, x),
+                enc_mov32i(6, y),
+                enc_mov32i(7, z),
+                TEX_CUBE_ARRAY,
+                enc_exit(),
+            ],
+        );
+        self.bus.cpu_write(PROGRAMS + 0x800, &fragment);
+        self.show.fragment_program.gpu_va = GpuVAddr::new(PROGRAMS + 0x800);
+    }
+
+    /// Makes the program that shows a texture read depth `r` of a volume.
+    fn show_depth(&mut self, r: f32) {
+        let interpolated = [
+            PixelImap::Perspective,
+            PixelImap::Perspective,
+            PixelImap::Unused,
+            PixelImap::Unused,
+        ];
+        let volume = (enc_texs_rgba_2d(0, 2, 4, 6, 0) & !(0xF << 53)) | (11 << 53);
+        let fragment = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[(0, interpolated)], 0xF, false),
+            &[
+                enc_ipa(4, 0x20),
+                enc_ipa(5, 0x21),
+                enc_ldc_b32(6, 0, 4),
+                volume,
+                enc_exit(),
+            ],
+        );
+        self.bus.inner.write_bytes(PROGRAMS + 0x800, &fragment);
+        self.show.fragment_program.gpu_va = GpuVAddr::new(PROGRAMS + 0x800);
+        self.bus.cpu_write(CONSTANTS + 4, &r.to_le_bytes());
+    }
+
+    /// Asserts that guest memory gets every layer of `surface` in its colour.
+    fn assert_layers_land(&mut self, surface: Maxwell3dRenderTarget, colors: &[[f32; 4]]) {
+        let start = self.bus.phys_offset + surface.address.get();
+        self.sink
+            .land_handle()
+            .land_overlapping_phys_ranges(&[(start, surface.range.len().get())], &mut self.bus)
+            .unwrap();
+        let layers = u32::try_from(colors.len()).unwrap();
+        let pixels = read_rt_layers(&surface, layers, false, &mut self.bus).unwrap();
+        let texels = usize::try_from(surface.width * surface.height).unwrap();
+        let expected: Vec<u8> = colors
+            .iter()
+            .flat_map(|&color| bytes_of(color).repeat(texels))
+            .collect();
+        assert!(pixels == expected, "a layer has another colour");
+    }
+
+    fn finish(self) {
+        assert_eq!(self.sink.finish().unwrap().error_count, 0);
+    }
+}
+
+const fn bytes_of(color: [f32; 4]) -> [u8; 4] {
+    let mut bytes = [0; 4];
+    let mut i = 0;
+    while i < 4 {
+        bytes[i] = if color[i] > 0.5 { 255 } else { 0 };
+        i += 1;
+    }
+    bytes
+}
+
+#[test]
+fn a_level_that_no_pass_drew_comes_from_memory() {
+    const LEVELS: u32 = 3;
+    let (layouts, _, _) =
+        compute_block_linear_mip_layout_stack(64, 64, 1, 1, 1, 4, 3, 0, 0, false, false, LEVELS)
+            .unwrap();
+    let level = |i: usize| {
+        let l = &layouts[i];
+        block_surface(TEXTURE + l.offset, l.width, l.height, l.height_log2)
+    };
+    let mut header = make_tic_a8b8g8r8(TEXTURE, 64, 64, true, 3, 1);
+    header[3] |= (LEVELS - 1) << 28;
+    header[7] = (LEVELS - 1) << 4;
+    let last = level(2);
+    let fill = |color: [f32; 4]| {
+        bytes_of(color).repeat(usize::try_from(last.range.len().get() / 4).unwrap())
+    };
+
+    for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {
+        let mut scene = Scene::new(mode);
+        scene.paint(level(0), 0, RED);
+        scene.paint(level(1), 0, GREEN);
+        scene.bus.cpu_write(last.address.get(), &fill(BLUE));
+        for (i, color) in [RED, GREEN, BLUE].into_iter().enumerate() {
+            let shown = scene.sample(header, u32::try_from(i).unwrap());
+            assert_eq!(shown, (bytes_of(color), 0), "{mode:?} level {i}");
+        }
+        // What the guest writes there next, and what the GPU does.
+        scene.bus.cpu_write(last.address.get(), &fill(GREEN));
+        assert_eq!(scene.sample(header, 2), (bytes_of(GREEN), 0), "{mode:?}");
+        scene.paint(last, 0, RED);
+        assert_eq!(scene.sample(header, 2), (bytes_of(RED), 0), "{mode:?}");
+        scene.paint(level(1), 0, BLUE);
+        assert_eq!(scene.sample(header, 1), (bytes_of(BLUE), 0), "{mode:?}");
+        scene.finish();
+    }
+}
+
+#[test]
+fn a_depth_level_that_no_pass_drew_comes_from_memory() {
+    const LEVELS: u32 = 3;
+    const FLOATS: u32 = 0x7;
+    const UNORMS: u32 = 0x2;
+    // Format of the surfaces and of the texture, its components and the texel of depth 0.8.
+    let formats: [(u32, u32, u32, &[u8]); 3] = [
+        (0x0A, 0x2F, FLOATS, &0.8_f32.to_le_bytes()),
+        (0x16, 0x2B, UNORMS, &13_421_772_u32.to_le_bytes()),
+        (0x13, 0x3A, UNORMS, &52_428_u16.to_le_bytes()),
+    ];
+    for (surface_format, texture_format, components, far) in formats {
+        let texel_bytes = u32::try_from(far.len()).unwrap();
+        let (layouts, _, _) = compute_block_linear_mip_layout_stack(
+            64,
+            64,
+            1,
+            1,
+            1,
+            texel_bytes,
+            3,
+            0,
+            0,
+            false,
+            false,
+            LEVELS,
+        )
+        .unwrap();
+        let level = |i: usize| {
+            let l = &layouts[i];
+            let at = GpuVAddr::new(TEXTURE + l.offset);
+            Maxwell3dZetaTarget {
+                layer_stride: 0,
+                is_volume: false,
+                address: at,
+                width: l.width,
+                height: l.height,
+                depth: 1,
+                format: surface_format,
+                layout: Maxwell3dSurfaceLayout::BlockLinear {
+                    block_height_log2: l.height_log2,
+                    block_depth_log2: 0,
+                },
+                enabled: true,
+                range: GpuVAddrRange::new(at, ByteLen::new(l.footprint)).unwrap(),
+            }
+        };
+        let mut header = make_tic_a8b8g8r8(TEXTURE, 64, 64, true, 3, 1);
+        header[0] = texture_format | (header[0] & (0xFFF << 19));
+        for component in 0..4 {
+            header[0] |= components << (7 + 3 * component);
+        }
+        header[3] |= (LEVELS - 1) << 28;
+        header[7] = (LEVELS - 1) << 4;
+        let last = level(2);
+        let texels = usize::try_from(last.range.len().get()).unwrap() / far.len();
+
+        for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {
+            let mut scene = Scene::new(mode);
+            scene.paint_depth(level(0), 0.2);
+            scene.paint_depth(level(1), 0.4);
+            scene.bus.cpu_write(last.address.get(), &far.repeat(texels));
+            for (i, red) in [(0, 51), (1, 102), (2, 204), (0, 51)] {
+                let ([shown, ..], landings) = scene.sample(header, i);
+                assert_eq!(
+                    (shown, landings),
+                    (red, 0),
+                    "{mode:?} format {texture_format:#x} level {i}"
+                );
+            }
+            scene.paint_depth(last, 0.2);
+            let ([shown, ..], landings) = scene.sample(header, 2);
+            assert_eq!((shown, landings), (51, 0), "{mode:?}");
+            scene.finish();
+        }
+    }
+}
+
+#[test]
+fn an_array_of_cubes_shows_the_faces_that_were_drawn_one_by_one() {
+    const CUBES: u32 = 2;
+    const LEVELS: u32 = 2;
+    const DIRECTIONS: [[f32; 3]; 6] = [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ];
+    let (layouts, _, layer_stride) =
+        compute_block_linear_mip_layout_stack(16, 16, 1, 1, 1, 4, 1, 0, 0, false, false, LEVELS)
+            .unwrap();
+    let face = |layer: u32, level: usize| {
+        let l = &layouts[level];
+        let at = TEXTURE + u64::from(layer) * layer_stride + l.offset;
+        block_surface(at, l.width, l.height, l.height_log2)
+    };
+    // Every face and level has a red of its own.
+    let red = |layer: u32, level: u32| layer * LEVELS * 10 + level * 10 + 5;
+    let mut header = make_tic_a8b8g8r8(TEXTURE, 16, 16, true, 1, 8);
+    header[3] |= (LEVELS - 1) << 28;
+    header[5] |= (CUBES - 1) << 16;
+    header[7] = (LEVELS - 1) << 4;
+
+    for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {
+        let mut scene = Scene::new(mode);
+        // The last level of the last face comes from the guest.
+        let (written_layer, written_level) = (CUBES * 6 - 1, LEVELS - 1);
+        for layer in 0..CUBES * 6 {
+            for level in 0..LEVELS {
+                let surface = face(layer, usize::try_from(level).unwrap());
+                let red = red(layer, level);
+                if (layer, level) == (written_layer, written_level) {
+                    let texels = usize::try_from(surface.range.len().get() / 4).unwrap();
+                    let texel = [u8::try_from(red).unwrap(), 0, 0, 255];
+                    scene
+                        .bus
+                        .cpu_write(surface.address.get(), &texel.repeat(texels));
+                } else {
+                    let red = f32::from(u16::try_from(red).unwrap()) / 255.0;
+                    scene.paint(surface, 0, [red, 0.0, 0.0, 1.0]);
+                }
+            }
+        }
+        for cube in 0..CUBES {
+            for (side, direction) in (0..).zip(DIRECTIONS) {
+                scene.show_cube(cube, direction);
+                for level in 0..LEVELS {
+                    let ([shown, ..], landings) = scene.sample(header, level);
+                    assert_eq!(
+                        (u32::from(shown), landings),
+                        (red(cube * 6 + side, level), 0),
+                        "{mode:?} cube {cube} side {side} level {level}"
+                    );
+                }
+            }
+        }
+        scene.finish();
+    }
+}
+
+#[test]
+fn a_texture_shows_the_rows_that_it_has_of_a_taller_surface() {
+    // A quarter of 12 rows is above the fourth row, a quarter of 16 is below it.
+    let header = make_tic_a8b8g8r8(TEXTURE, 16, 12, true, 1, 1);
+    for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {
+        let mut scene = Scene::new(mode);
+        let surface = block_surface(TEXTURE, 16, 16, 1);
+        scene.paint(surface, 0, RED);
+        scene.paint(surface, 4, BLUE);
+        assert_eq!(scene.sample(header, 0), (bytes_of(RED), 0), "{mode:?}");
+        scene.finish();
+    }
+}
+
+#[test]
+fn a_texture_reads_the_bytes_of_a_surface_with_the_channels_in_another_order() {
+    let header = make_tic_a8b8g8r8(TEXTURE, 16, 16, true, 1, 1);
+    for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {
+        let mut scene = Scene::new(mode);
+        let surface = Maxwell3dRenderTarget {
+            format: MaxwellRtFormat::A8R8G8B8Unorm.raw(),
+            ..block_surface(TEXTURE, 16, 16, 1)
+        };
+        scene.paint(surface, 0, RED);
+        assert_eq!(scene.sample(header, 0), (bytes_of(BLUE), 0), "{mode:?}");
+        scene.finish();
+    }
+}
+
+#[test]
+fn the_heap_leaves_out_textures_that_are_not_read_as_float() {
+    let color = make_tic_a8b8g8r8(TEXTURE, 16, 16, true, 1, 1);
+    // G24R8 with unsigned stencil and normalized depth.
+    let depth_stencil = |swizzle: u32| {
+        let mut words = color;
+        words[0] = 0x0E | (4 << 7) | (2 << 10) | (2 << 13) | (2 << 16) | (swizzle * 0o1111 << 19);
+        words
+    };
+    let integer = {
+        let mut words = color;
+        words[0] = (words[0] & !(0o7777 << 7)) | (4 * 0o1111 << 7);
+        words
+    };
+    let target = |words| heap_tic_target(&TicDescriptor::decode(words).unwrap());
+    assert_eq!(target(color), Some(TexTarget::Color2D));
+    assert_eq!(target(depth_stencil(3)), Some(TexTarget::Color2D));
+    assert_eq!(target(depth_stencil(2)), None);
+    assert_eq!(target(integer), None);
+}
+
+#[test]
+fn one_draw_fills_every_slice_of_a_volume() {
+    let colors = [RED, GREEN, BLUE, RED];
+    let len = block_linear_footprint_bytes(SIDE * 4, SIDE, 4, 1, 2).unwrap();
+    let volume = Maxwell3dRenderTarget {
+        depth: 4,
+        is_volume: true,
+        layout: Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2: 1,
+            block_depth_log2: 2,
+        },
+        range: GpuVAddrRange::new(GpuVAddr::new(TEXTURE), len).unwrap(),
+        ..block_surface(TEXTURE, SIDE, SIDE, 1)
+    };
+    let mut header = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 1, 2);
+    header[3] |= 2 << 6;
+    header[5] |= 3 << 16;
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    scene.paint_layers(volume, &colors).unwrap();
+    for (slice, color) in (0u8..).zip(colors) {
+        scene.show_depth((f32::from(slice) + 0.5) / 4.0);
+        let shown = scene.sample(header, 0);
+        assert_eq!(shown, (bytes_of(color), 0), "slice {slice}");
+    }
+    scene.assert_layers_land(volume, &colors);
+    scene.finish();
+}
+
+#[test]
+fn one_draw_fills_every_layer_of_an_array() {
+    let first = block_surface(TEXTURE, SIDE, SIDE, 1);
+    // Layers that follow each other, and layers with a gap between them.
+    for stride in [0x400, 0x1000] {
+        let array = Maxwell3dRenderTarget {
+            depth: 3,
+            layer_stride: stride,
+            range: GpuVAddrRange::new(GpuVAddr::new(TEXTURE), ByteLen::new(3 * u64::from(stride)))
+                .unwrap(),
+            ..first
+        };
+        let mut scene = Scene::new(GpuResidencyMode::Resident);
+        scene.bus.cpu_write(
+            TEXTURE + u64::from(stride) * 2,
+            &bytes_of(BLUE).repeat(usize::try_from(first.range.len().get() / 4).unwrap()),
+        );
+        // The last layer keeps what the guest wrote there.
+        scene.paint_layers(array, &[RED, GREEN]).unwrap();
+        scene.assert_layers_land(array, &[RED, GREEN, BLUE]);
+        scene.finish();
+    }
+}
+
+#[test]
+fn a_draw_that_picks_no_layer_reaches_the_first() {
+    let array = Maxwell3dRenderTarget {
+        depth: 2,
+        layer_stride: 0x400,
+        range: GpuVAddrRange::new(GpuVAddr::new(TEXTURE), ByteLen::new(0x800)).unwrap(),
+        ..block_surface(TEXTURE, SIDE, SIDE, 1)
+    };
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    scene.paint_layers(array, &[RED, GREEN]).unwrap();
+    scene.paint(array, 0, BLUE);
+    scene.assert_layers_land(array, &[BLUE, GREEN]);
+    scene.finish();
+}
+
+#[test]
+fn the_exact_path_refuses_what_it_cannot_draw() {
+    let array = Maxwell3dRenderTarget {
+        depth: 2,
+        layer_stride: 0x400,
+        range: GpuVAddrRange::new(GpuVAddr::new(TEXTURE), ByteLen::new(0x800)).unwrap(),
+        ..block_surface(TEXTURE, SIDE, SIDE, 1)
+    };
+    let refused = Scene::new(GpuResidencyMode::Exact).paint_layers(array, &[RED, GREEN]);
+    assert_eq!(
+        refused,
+        Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_layered_target_without_residency"
+        })
+    );
+}

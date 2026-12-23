@@ -15,6 +15,7 @@ use viberden_types::ByteLen;
 use super::VkMaxwell3dSink;
 use super::ranges::PhysRangeCache;
 use super::surface_io::{rt_pixel_width_and_format, validate_zeta_surface};
+use super::target_layers::{DrawnLayers, array_ranges};
 use super::worker::{
     ActiveSessionKey, CachedDrawPreamblePayload, LastDrawPreambleCache, MAX_RECYCLED_PREAMBLE_ARCS,
     WorkerMsg, empty_bytes_arc,
@@ -26,8 +27,8 @@ use crate::maxwell_3d::{
 };
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{
-    ResidentSurfaceKey, ResidentSurfaceLayout, canonical_resident_color_format,
-    normalize_phys_ranges, ranges_overlap,
+    ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
+    canonical_resident_color_format, normalize_phys_ranges, ranges_overlap,
 };
 
 impl VkMaxwell3dSink {
@@ -60,7 +61,7 @@ impl VkMaxwell3dSink {
         let mut clean_now: Vec<usize> = Vec::new();
         let land_handle = &self.cached_land_handle;
         let use_dirty_index =
-            self.cached_mirror_epoch != 0 && Arc::ptr_eq(snapshots, &self.cached_snapshots);
+            self.cached_mirror_epoch != 0 && Arc::ptr_eq(snapshots, &self.mirror.snapshots);
         for (tk_idx, &(key, full_overwrite)) in target_keys.iter().enumerate() {
             if !is_verify
                 && cur_mirror_epoch != 0
@@ -98,7 +99,7 @@ impl VkMaxwell3dSink {
                 has_alias = true;
             };
             if use_dirty_index {
-                for &idx in &self.cached_dirty_snap_indices {
+                for &idx in &self.mirror.drawn {
                     if let Some(snap) = snapshots.get(idx) {
                         check_snap(snap);
                     }
@@ -109,7 +110,7 @@ impl VkMaxwell3dSink {
                 }
             }
             if has_alias {
-                self.perf.land_pre_calls.fetch_add(1, Ordering::Relaxed);
+                land_handle.count_target_landing(key, snapshots);
                 if land_handle.land_overlapping_phys_ranges(&key.phys_ranges, bus)? > 0 {
                     landed_any = true;
                 }
@@ -119,7 +120,7 @@ impl VkMaxwell3dSink {
         }
         let mut rem_count = snapshots.len();
         let mut rem_bytes: u64 = if use_dirty_index {
-            self.cached_snapshot_total_bytes
+            self.mirror.total_bytes
         } else {
             snapshots
                 .iter()
@@ -214,10 +215,10 @@ impl VkMaxwell3dSink {
     ) -> Result<Arc<[ResidentSurfaceSnapshot]>, GpuExecError> {
         let cur_epoch = self.mirror_epoch.load(Ordering::Acquire);
         if self.cached_mirror_epoch == cur_epoch
-            && self.cached_snapshots.len()
+            && self.mirror.snapshots.len()
                 < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
         {
-            return Ok(Arc::clone(&self.cached_snapshots));
+            return Ok(Arc::clone(&self.mirror.snapshots));
         }
         let t_q = self.perf.start_timer();
         self.perf
@@ -235,48 +236,14 @@ impl VkMaxwell3dSink {
         }
         let snaps = self.finish_worker_reply(reply_rx.recv())?;
         if self.mirror_epoch.load(Ordering::Acquire) == cur_epoch {
-            self.cached_snapshots = Arc::clone(&snaps);
-            self.rebuild_cached_snapshot_indices();
+            self.mirror.replace(snaps);
             self.cached_mirror_epoch = cur_epoch;
             self.has_optimistic_snapshots = false;
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
+            return Ok(Arc::clone(&self.mirror.snapshots));
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
         Ok(snaps)
-    }
-
-    pub(super) fn rebuild_cached_snapshot_indices(&mut self) {
-        self.cached_snap_by_key.clear();
-        self.cached_snapshot_first_phys.clear();
-        self.cached_snapshot_phys_ranges.clear();
-        self.cached_dirty_snap_indices.clear();
-        let mut total_bytes = 0u64;
-        for (idx, s) in self.cached_snapshots.iter().enumerate() {
-            total_bytes =
-                total_bytes.saturating_add(u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX));
-            if s.dirty_on_gpu {
-                self.cached_dirty_snap_indices.push(idx);
-            }
-            self.cached_snap_by_key.insert(s.key.clone(), idx);
-            self.cached_snapshot_phys_ranges
-                .extend_from_slice(&s.key.phys_ranges);
-            if let Some(&(first_phys, _)) = s.key.phys_ranges.first() {
-                self.cached_snapshot_first_phys
-                    .entry(first_phys)
-                    .or_default()
-                    .push(idx);
-            }
-        }
-        normalize_phys_ranges(&mut self.cached_snapshot_phys_ranges);
-        let (smin, smax) = match (
-            self.cached_snapshot_phys_ranges.first(),
-            self.cached_snapshot_phys_ranges.last(),
-        ) {
-            (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
-            _ => (u64::MAX, 0),
-        };
-        self.cached_snapshot_phys_min = smin;
-        self.cached_snapshot_phys_max = smax;
-        self.cached_snapshot_total_bytes = total_bytes;
     }
 
     /// Applies an optimistic sink-side resident surface table update matching an in-flight async
@@ -288,23 +255,11 @@ impl VkMaxwell3dSink {
         removed_ids: &[u64],
         added_new_color_surface: bool,
     ) -> (usize, u64) {
-        let mut topology_changed = !removed_ids.is_empty();
-        for s in &added {
-            if !self.cached_snap_by_key.contains_key(&s.key) {
-                topology_changed = true;
-            }
-        }
-        let mut next: Vec<ResidentSurfaceSnapshot> =
-            Vec::with_capacity(self.cached_snapshots.len().saturating_add(added.len()));
-        for s in self.cached_snapshots.iter() {
-            if removed_ids.contains(&s.image_id) || added.iter().any(|a| a.key == s.key) {
-                continue;
-            }
-            next.push(s.clone());
-        }
-        next.extend(added);
-        self.cached_snapshots = Arc::from(next);
-        self.rebuild_cached_snapshot_indices();
+        let topology_changed = !removed_ids.is_empty()
+            || added
+                .iter()
+                .any(|s| !self.mirror.by_key.contains_key(&s.key));
+        self.mirror.update(added, removed_ids);
         self.local_mirror_bumps = self.local_mirror_bumps.wrapping_add(1);
         if topology_changed {
             self.topology_epoch.fetch_add(1, Ordering::Release);
@@ -314,10 +269,7 @@ impl VkMaxwell3dSink {
         if added_new_color_surface {
             self.has_optimistic_snapshots = true;
         }
-        (
-            self.cached_snapshots.len(),
-            self.cached_dirty_snap_indices.len() as u64,
-        )
+        (self.mirror.snapshots.len(), self.mirror.drawn.len() as u64)
     }
 
     pub(super) fn readback_resident_surface_for_verify(
@@ -401,17 +353,32 @@ pub(super) fn is_scattered_fermi2d(surf: &Fermi2dSurface) -> bool {
     })
 }
 
+/// A surface that a draw or a clear writes.
+pub(super) struct TargetSurface {
+    pub(super) key: ResidentSurfaceKey,
+    /// Bytes from the start of the surface to its end.
+    pub(super) footprint: u64,
+    pub(super) packing: ResidentSurfacePackingMeta,
+}
+
 pub(super) fn build_rt_resident_key(
     rt: &Maxwell3dRenderTarget,
     format: MaxwellRtFormat,
+    drawn: DrawnLayers,
     phys_cache: &mut PhysRangeCache,
     bus: &dyn GpuMemoryBus,
-) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
+) -> Result<TargetSurface, GpuExecError> {
     let (pixel_width, _) = rt_pixel_width_and_format(rt)?;
     let bpp = format.bytes_per_pixel();
     let row_bytes = pixel_width
         .checked_mul(bpp)
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    let layers = drawn.in_rt(rt);
+    let depth = if rt.is_volume { layers } else { 1 };
+    let mut packing = ResidentSurfacePackingMeta::Color {
+        rt: *rt,
+        effective_format: format,
+    };
     let (phys_ranges, footprint) = match rt.layout {
         Maxwell3dSurfaceLayout::Linear => {
             let footprint = u64::from(rt.width)
@@ -424,22 +391,52 @@ pub(super) fn build_rt_resident_key(
             block_height_log2,
             block_depth_log2,
         } => {
-            let runs =
-                BlockLinearRuns::new(row_bytes, rt.height, 1, block_height_log2, block_depth_log2)?;
+            let runs = BlockLinearRuns::new(
+                row_bytes,
+                rt.height,
+                depth,
+                block_height_log2,
+                block_depth_log2,
+            )?;
             check_resident_runs(runs)?;
-            let phys_ranges = phys_cache.resolve_runs(rt.address, runs, bus)?;
-            (phys_ranges, runs.extent().get())
+            let (phys_ranges, footprint, layer_phys_ranges) = if layers <= 1 {
+                let phys_ranges = phys_cache.resolve_runs(rt.address, runs, bus)?;
+                (phys_ranges, runs.extent().get(), Vec::new())
+            } else if rt.is_volume {
+                let phys_ranges = phys_cache.resolve_runs(rt.address, runs, bus)?;
+                let slices = vec![phys_ranges.to_vec()];
+                (phys_ranges, runs.extent().get(), slices)
+            } else {
+                let (by_layer, all) =
+                    array_ranges(rt.address, rt.layer_stride, layers, runs, phys_cache, bus)?;
+                (Arc::from(all), rt.range.len().get(), by_layer)
+            };
+            if !layer_phys_ranges.is_empty() {
+                packing = ResidentSurfacePackingMeta::Layers {
+                    width: pixel_width,
+                    height: rt.height,
+                    depth,
+                    array_layers: if rt.is_volume { 1 } else { layers },
+                    bpp_bytes: bpp,
+                    is_pitch: false,
+                    pitch_bytes: 0,
+                    block_height_log2,
+                    block_depth_log2,
+                    layer_phys_ranges,
+                };
+            }
+            (phys_ranges, footprint)
         }
     };
     let vk_format = map_rt_format_to_vk(format);
-    Ok((
-        ResidentSurfaceKey {
+    Ok(TargetSurface {
+        key: ResidentSurfaceKey {
             phys_ranges,
             width: pixel_width,
             height: rt.height,
-            depth: 1,
-            is_3d: false,
-            array_layers: 1,
+            depth,
+            is_3d: depth > 1,
+            array_layers: if rt.is_volume { 1 } else { layers },
             bpp_bytes: bpp,
             layout: ResidentSurfaceLayout::from_guest(rt.layout, rt.width),
             sample_count: Maxwell3dSampleCount::S1,
@@ -448,17 +445,21 @@ pub(super) fn build_rt_resident_key(
             zeta_guest_format: None,
         },
         footprint,
-    ))
+        packing,
+    })
 }
 
 pub(super) fn build_zeta_resident_key(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
     depth_vk_format: vk::Format,
+    drawn: DrawnLayers,
     phys_cache: &mut PhysRangeCache,
     bus: &dyn GpuMemoryBus,
-) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
+) -> Result<TargetSurface, GpuExecError> {
     let (zfmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
     let bpp = zfmt.bytes_per_pixel();
+    let layers = drawn.in_zeta(zeta)?;
+    let mut layer_phys_ranges = Vec::new();
     let (phys_ranges, footprint) = match zeta.layout {
         Maxwell3dSurfaceLayout::Linear => {
             let footprint = u64::try_from(total_usize)
@@ -478,18 +479,31 @@ pub(super) fn build_zeta_resident_key(
                 block_depth_log2,
             )?;
             check_resident_runs(runs)?;
-            let phys_ranges = phys_cache.resolve_runs(zeta.address, runs, bus)?;
-            (phys_ranges, runs.extent().get())
+            if layers <= 1 {
+                let phys_ranges = phys_cache.resolve_runs(zeta.address, runs, bus)?;
+                (phys_ranges, runs.extent().get())
+            } else {
+                let (by_layer, all) = array_ranges(
+                    zeta.address,
+                    zeta.layer_stride,
+                    layers,
+                    runs,
+                    phys_cache,
+                    bus,
+                )?;
+                layer_phys_ranges = by_layer;
+                (Arc::from(all), zeta.range.len().get())
+            }
         }
     };
-    Ok((
-        ResidentSurfaceKey {
+    Ok(TargetSurface {
+        key: ResidentSurfaceKey {
             phys_ranges,
             width: zeta.width,
             height: zeta.height,
             depth: 1,
             is_3d: false,
-            array_layers: 1,
+            array_layers: layers,
             bpp_bytes: bpp,
             layout: ResidentSurfaceLayout::from_guest(zeta.layout, row_bytes),
             sample_count: Maxwell3dSampleCount::S1,
@@ -498,7 +512,11 @@ pub(super) fn build_zeta_resident_key(
             zeta_guest_format: Some(zeta.format),
         },
         footprint,
-    ))
+        packing: ResidentSurfacePackingMeta::DepthStencil {
+            zeta: *zeta,
+            layer_phys_ranges,
+        },
+    })
 }
 
 pub(super) fn build_fermi2d_resident_key(

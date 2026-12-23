@@ -37,7 +37,8 @@ use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context::{ValidationReport, VkHeadlessConfig, VkHeadlessContext};
 use crate::maxwell_3d::{
-    Maxwell3dDeviceLimits, validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps,
+    GuestLevel, Maxwell3dDeviceLimits, MipChainSlice, validate_shared_ssbo_group_bounds,
+    validate_spirv_subgroup_caps,
 };
 #[cfg(test)]
 use crate::maxwell_3d_sink::fetch_maxwell_sass_bundles;
@@ -979,21 +980,15 @@ pub(crate) struct StorageImageWriteback {
     pub(crate) block_depth_log2: u8,
 }
 
+/// A texture that is put together from surfaces and guest memory.
 #[derive(Debug, Clone)]
 pub(crate) struct ComputeMipAssembleReq {
-    /// `(surface_key, dst_layer, dst_mip, width, height)` for each face/mip slice.
-    pub(crate) slices: Vec<(
-        crate::resident_surfaces::ResidentSurfaceKey,
-        u32,
-        u32,
-        u32,
-        u32,
-    )>,
+    pub(crate) slices: Arc<[MipChainSlice]>,
+    pub(crate) guest_levels: Arc<[GuestLevel]>,
     pub(crate) mip_levels: u32,
     pub(crate) array_layers: u32,
     pub(crate) cube_compatible: bool,
-    pub(crate) vk_format: vk::Format,
-    pub(crate) aspect: vk::ImageAspectFlags,
+    pub(crate) view_type: vk::ImageViewType,
 }
 
 #[derive(Debug, Clone)]
@@ -1020,7 +1015,7 @@ pub(crate) struct ComputeSampledTextureReq {
     pub(crate) sampler: Maxwell3dSamplerConfig,
     /// When set, binds an existing resident VRAM surface directly instead of uploading `pixels`.
     pub(crate) resident_surface: Option<crate::resident_surfaces::ResidentSurfaceKey>,
-    /// When set, assembles a multi-mip 2D or 6-face cubemap GPU-to-GPU from resident surfaces.
+    /// When set, puts the texture together on the GPU instead of uploading `pixels`.
     pub(crate) resident_assemble: Option<ComputeMipAssembleReq>,
     /// Non-zero content ID from `TextureCache` so static read-only textures stay VRAM-resident.
     pub(crate) content_id: u64,
@@ -1755,35 +1750,41 @@ fn fetch_compute_textures_2d_with_counter(
     )
 }
 
-pub(crate) type ComputeResidentTexMatcher<'a> = &'a mut dyn FnMut(
-    &TicDescriptor,
-    &[GpuVAddrRange],
-    u32,
-    u32,
-    u32,
-    bool,
-    u32,
-    u8,
-    u8,
-    vk::Format,
-    vk::ImageAspectFlags,
-    bool,
-    &mut dyn GpuMemoryBus,
-) -> Result<
-    Option<(
-        crate::resident_surfaces::ResidentSurfaceKey,
-        vk::Format,
-        vk::ImageAspectFlags,
-    )>,
-    GpuExecError,
->;
+/// A texture of a dispatch that the GPU drew.
+pub(crate) struct DrawnTexture {
+    pub(crate) image: DrawnTextureImage,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) aspect: vk::ImageAspectFlags,
+    pub(crate) swizzle: [vk::ComponentSwizzle; 4],
+    /// Guest memory of the texture, layer by layer.
+    pub(crate) ranges: Vec<GpuVAddrRange>,
+}
 
-pub(crate) type ComputeStaticTexLookup<'a> =
-    &'a mut dyn FnMut(
-        &TicDescriptor,
-        [u32; 8],
-        &mut dyn GpuMemoryBus,
+pub(crate) enum DrawnTextureImage {
+    Surface(crate::resident_surfaces::ResidentSurfaceKey),
+    Assembled(ComputeMipAssembleReq),
+}
+
+/// Where the textures of a dispatch come from when surfaces stay on the GPU.
+pub(crate) trait ComputeTextureSource {
+    /// The texture of `tic` from surfaces, `None` when it has to be read from guest memory.
+    fn drawn(
+        &mut self,
+        tic: &TicDescriptor,
+        tic_words: [u32; 8],
+        target: TexTarget,
+        sampler: Maxwell3dSamplerConfig,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<Option<DrawnTexture>, GpuExecError>;
+
+    /// The texture of `tic` from guest memory.
+    fn decode(
+        &mut self,
+        tic: &TicDescriptor,
+        tic_words: [u32; 8],
+        bus: &mut dyn GpuMemoryBus,
     ) -> Result<TicDecodedData, GpuExecError>;
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -1809,7 +1810,6 @@ pub(crate) fn fetch_compute_textures_2d_inner(
         last_err,
         origins,
         None,
-        None,
     )
 }
 
@@ -1827,8 +1827,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
     mut null_tex_counter: Option<&mut u64>,
     mut last_err: Option<&mut Option<String>>,
     mut origins: Option<&mut Vec<ComputeRangeOrigin>>,
-    mut resident_matcher: Option<ComputeResidentTexMatcher<'_>>,
-    mut static_tex_lookup: Option<ComputeStaticTexLookup<'_>>,
+    mut source: Option<&mut dyn ComputeTextureSource>,
 ) -> Result<ComputeSampledTextureFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut ranges = Vec::with_capacity(bindings.len());
@@ -1995,314 +1994,66 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 op: "kepler_compute_sampler_filter_minmax_unsupported",
             });
         }
-        // Fast path: match a single-mip (mip 0 or res_min == eff_max) 2D/2DArray resident VRAM
-        // surface directly (zero landing, zero CPU detile, zero staging upload).
-        let eff_max_mip = if tic.texture_type == TextureType::Texture2DNoMipmap {
-            0
-        } else if tic.res_max_mip_level >= tic.res_min_mip_level {
-            tic.res_max_mip_level.min(tic.max_mip_level)
-        } else {
-            tic.max_mip_level
-        };
-        let eff_min_mip = if tic.texture_type == TextureType::Texture2DNoMipmap {
-            0
-        } else {
-            tic.res_min_mip_level.min(tic.max_mip_level)
-        };
-        if matches!(
-            tex.target,
-            TexTarget::Color2D | TexTarget::ColorArray2D | TexTarget::Color3D
-        ) && matches!(
-            tic.texture_type,
-            TextureType::Texture2D
-                | TextureType::Texture2DNoMipmap
-                | TextureType::Texture2DArray
-                | TextureType::Texture3D
-        ) && eff_min_mip == eff_max_mip
-            && let Some(matcher) = resident_matcher.as_deref_mut()
+        if let Some(source) = source.as_deref_mut()
+            && let Some(drawn) = source.drawn(&tic, tic_words, shader_target, sampler, bus)?
         {
-            let mut single_mip_tic = tic;
-            single_mip_tic.res_min_mip_level = eff_min_mip;
-            single_mip_tic.res_max_mip_level = eff_min_mip;
-            if eff_min_mip == 0 && tex.target == TexTarget::Color2D {
-                single_mip_tic.max_mip_level = 0;
-            }
-            if let Ok(meta) = decode_tic_metadata_with_format(&single_mip_tic)
-                && validate_compute_tic_view(&tic, &meta).is_ok()
-                && let Some(retargeted) = retarget_decoded_texture(meta, tex.target)
-            {
-                let single_slice_info: Option<(Vec<GpuVAddrRange>, u32, u32, u8, u8)> =
-                    if eff_min_mip == 0 && retargeted.array_layers == 1 {
-                        GpuVAddrRange::new(
-                            tic.address,
-                            ByteLen::new(retargeted.guest_footprint.max(1)),
-                        )
-                        .ok()
-                        .map(|r| {
-                            (
-                                vec![r],
-                                retargeted.width,
-                                retargeted.height,
-                                tic.block_size_log2[1],
-                                tic.block_size_log2[2],
-                            )
-                        })
-                    } else if tic.header_version == TicHeaderVersion::BlockLinear
-                        && let Some(fmt_info) = tic_format_info(tic.format)
-                    {
-                        let total_mips = u32::from(tic.max_mip_level).saturating_add(1);
-                        compute_block_linear_mip_layout_with_tile_width(
-                            tic.width,
-                            tic.height,
-                            1,
-                            u32::from(fmt_info.block_w),
-                            u32::from(fmt_info.block_h),
-                            fmt_info.bytes_per_block,
-                            tic.block_size_log2[1],
-                            tic.block_size_log2[2],
-                            tic.tile_width_in_gobs,
-                            false,
-                            false,
-                            total_mips,
-                        )
-                        .ok()
-                        .and_then(|(mips, layer_stride)| {
-                            let mip = *mips.get(usize::from(eff_min_mip))?;
-                            let mip_base = tic.address.checked_add(ByteLen::new(mip.offset))?;
-                            let mut slice_ranges = Vec::with_capacity(
-                                usize::try_from(retargeted.array_layers).unwrap_or(1),
-                            );
-                            for layer in 0..retargeted.array_layers {
-                                let loff = u64::from(layer).checked_mul(layer_stride)?;
-                                let lva = mip_base.checked_add(ByteLen::new(loff))?;
-                                slice_ranges.push(
-                                    GpuVAddrRange::new(lva, ByteLen::new(mip.footprint.max(1)))
-                                        .ok()?,
-                                );
-                            }
-                            Some((
-                                slice_ranges,
-                                mip.width,
-                                mip.height,
-                                mip.height_log2,
-                                mip.depth_log2,
-                            ))
-                        })
-                    } else {
-                        None
-                    };
-                if let Some((slice_ranges, mw, mh, bh, bd)) = single_slice_info
-                    && let Some((surface_key, eff_vk_format, eff_aspect)) = matcher(
-                        &single_mip_tic,
-                        &slice_ranges,
-                        mw,
-                        mh,
-                        retargeted.depth.max(1),
-                        tex.target == TexTarget::Color3D,
-                        retargeted.array_layers,
-                        bh,
-                        bd,
-                        retargeted.vk_format,
-                        retargeted.aspect,
-                        sampler.compare_op.is_some(),
-                        bus,
-                    )?
-                {
-                    for (layer_idx, &range) in slice_ranges.iter().enumerate() {
-                        ranges.push((range, false));
-                        if let Some(orig) = origins.as_deref_mut() {
-                            orig.push(ComputeRangeOrigin::SampledTex {
-                                binding: tex.binding,
-                                tic_va: tic.address.get(),
-                                res_min_mip: tic.res_min_mip_level,
-                                res_max_mip: tic.res_max_mip_level,
-                                max_mip: tic.max_mip_level,
-                                base_layer: tic.base_layer,
-                                layer: layer_idx,
-                                cbuf_slot: cb_slot,
-                                cbuf_off: tex.cbuf_byte_offset,
-                            });
-                        }
-                    }
-                    reqs.push(ComputeSampledTextureReq {
-                        binding: tex.binding,
-                        target: retargeted.target,
-                        is_texel_buffer: false,
-                        vk_format: eff_vk_format,
-                        aspect: eff_aspect,
-                        width: mw,
-                        height: mh,
-                        depth: retargeted.depth,
-                        array_layers: retargeted.array_layers,
-                        mip_levels: 1,
-                        swizzle: retargeted.swizzle,
-                        mip_regions: Arc::from([]),
-                        pixels: Arc::from([]),
-                        metadata_only: false,
-                        normalized_coords: tic.normalized_coords,
-                        sample_grid,
-                        sampler,
-                        resident_surface: Some(surface_key),
-                        resident_assemble: None,
-                        content_id: 0,
-                    });
-                    continue;
-                }
-            }
-        }
-        // Fast path 2: GPU-to-GPU assembly for multi-mip Color2D or 6-face ColorCube whose
-        // individual face/mip slices are resident in `ResidentSurfaceTable` (zero landing!).
-        if matches!(tex.target, TexTarget::Color2D | TexTarget::ColorCube)
-            && matches!(
-                tic.texture_type,
-                TextureType::Texture2D
-                    | TextureType::Texture2DNoMipmap
-                    | TextureType::TextureCubemap
-            )
-            && tic.header_version == TicHeaderVersion::BlockLinear
-            && eff_min_mip == 0
-            && eff_max_mip <= 12
-            && (tex.target == TexTarget::ColorCube || eff_max_mip > 0)
-            && let Some(matcher) = resident_matcher.as_deref_mut()
-            && let Some(fmt_info) = tic_format_info(tic.format)
-            && let Ok(meta) = decode_tic_metadata_with_format(&tic)
-            && validate_compute_tic_view(&tic, &meta).is_ok()
-            && let Some(retargeted) = retarget_decoded_texture(meta, tex.target)
-        {
-            let expected_layers: u32 = if tex.target == TexTarget::ColorCube {
-                6
-            } else {
-                1
+            let (resident_surface, resident_assemble) = match drawn.image {
+                DrawnTextureImage::Surface(key) => (Some(key), None),
+                DrawnTextureImage::Assembled(req) => (None, Some(req)),
             };
-            let total_mips = u32::from(tic.max_mip_level).saturating_add(1);
-            let mip_count = u32::from(eff_max_mip).saturating_add(1);
-            if retargeted.array_layers == expected_layers
-                && let Ok((mips, layer_stride)) = compute_block_linear_mip_layout_with_tile_width(
-                    tic.width,
-                    tic.height,
-                    1,
-                    u32::from(fmt_info.block_w),
-                    u32::from(fmt_info.block_h),
-                    fmt_info.bytes_per_block,
-                    tic.block_size_log2[1],
-                    tic.block_size_log2[2],
-                    tic.tile_width_in_gobs,
-                    false,
-                    false,
-                    total_mips,
-                )
-            {
-                let total_slices = usize::try_from(expected_layers)
-                    .unwrap_or(1)
-                    .saturating_mul(usize::try_from(mip_count).unwrap_or(1));
-                let mut asm_slices = Vec::with_capacity(total_slices);
-                let mut asm_ranges = Vec::with_capacity(total_slices);
-                let mut eff_fmt = retargeted.vk_format;
-                let mut eff_asp = retargeted.aspect;
-                let mut all_ok = true;
-                'layer_loop: for layer in 0..expected_layers {
-                    let Some(loff) = u64::from(layer).checked_mul(layer_stride) else {
-                        all_ok = false;
-                        break;
-                    };
-                    for m in 0..=eff_max_mip {
-                        let Some(&mip) = mips.get(usize::from(m)) else {
-                            all_ok = false;
-                            break 'layer_loop;
-                        };
-                        let Some(slice_va) = tic
-                            .address
-                            .checked_add(ByteLen::new(loff.saturating_add(mip.offset)))
-                        else {
-                            all_ok = false;
-                            break 'layer_loop;
-                        };
-                        let Ok(range) =
-                            GpuVAddrRange::new(slice_va, ByteLen::new(mip.footprint.max(1)))
-                        else {
-                            all_ok = false;
-                            break 'layer_loop;
-                        };
-                        let Some((skey, m_fmt, m_asp)) = matcher(
-                            &tic,
-                            std::slice::from_ref(&range),
-                            mip.width,
-                            mip.height,
-                            1,
-                            false,
-                            1,
-                            mip.height_log2,
-                            mip.depth_log2,
-                            retargeted.vk_format,
-                            retargeted.aspect,
-                            sampler.compare_op.is_some(),
-                            bus,
-                        )?
-                        else {
-                            all_ok = false;
-                            break 'layer_loop;
-                        };
-                        if asm_slices.is_empty() {
-                            eff_fmt = m_fmt;
-                            eff_asp = m_asp;
-                        }
-                        asm_slices.push((skey, layer, u32::from(m), mip.width, mip.height));
-                        asm_ranges.push((range, layer));
-                    }
-                }
-                if all_ok && asm_slices.len() == total_slices {
-                    for (range, layer) in asm_ranges {
-                        ranges.push((range, false));
-                        if let Some(orig) = origins.as_deref_mut() {
-                            orig.push(ComputeRangeOrigin::SampledTex {
-                                binding: tex.binding,
-                                tic_va: tic.address.get(),
-                                res_min_mip: tic.res_min_mip_level,
-                                res_max_mip: tic.res_max_mip_level,
-                                max_mip: tic.max_mip_level,
-                                base_layer: tic.base_layer,
-                                layer: usize::try_from(layer).unwrap_or(0),
-                                cbuf_slot: cb_slot,
-                                cbuf_off: tex.cbuf_byte_offset,
-                            });
-                        }
-                    }
-                    reqs.push(ComputeSampledTextureReq {
+            let (array_layers, mip_levels) = resident_assemble
+                .as_ref()
+                .map(|req| (req.array_layers, req.mip_levels))
+                .or_else(|| Some((resident_surface.as_ref()?.array_layers, 1)))
+                .unwrap_or((1, 1));
+            for (index, range) in (0u32..).zip(drawn.ranges) {
+                ranges.push((range, false));
+                if let Some(orig) = origins.as_deref_mut() {
+                    let layer = index.checked_div(mip_levels).unwrap_or(0);
+                    orig.push(ComputeRangeOrigin::SampledTex {
                         binding: tex.binding,
-                        target: retargeted.target,
-                        is_texel_buffer: false,
-                        vk_format: eff_fmt,
-                        aspect: eff_asp,
-                        width: retargeted.width,
-                        height: retargeted.height,
-                        depth: 1,
-                        array_layers: expected_layers,
-                        mip_levels: mip_count,
-                        swizzle: retargeted.swizzle,
-                        mip_regions: Arc::from([]),
-                        pixels: Arc::from([]),
-                        metadata_only: false,
-                        normalized_coords: tic.normalized_coords,
-                        sample_grid,
-                        sampler,
-                        resident_surface: None,
-                        resident_assemble: Some(ComputeMipAssembleReq {
-                            slices: asm_slices,
-                            mip_levels: mip_count,
-                            array_layers: expected_layers,
-                            cube_compatible: tex.target == TexTarget::ColorCube,
-                            vk_format: eff_fmt,
-                            aspect: eff_asp,
-                        }),
-                        content_id: 0,
+                        tic_va: tic.address.get(),
+                        res_min_mip: tic.res_min_mip_level,
+                        res_max_mip: tic.res_max_mip_level,
+                        max_mip: tic.max_mip_level,
+                        base_layer: tic.base_layer,
+                        layer: usize::try_from(layer).unwrap_or(0),
+                        cbuf_slot: cb_slot,
+                        cbuf_off: tex.cbuf_byte_offset,
                     });
-                    continue;
                 }
             }
+            reqs.push(ComputeSampledTextureReq {
+                binding: tex.binding,
+                target: tex.target,
+                is_texel_buffer: false,
+                vk_format: drawn.vk_format,
+                aspect: drawn.aspect,
+                width: tic.width,
+                height: tic.height,
+                depth: if tex.target == TexTarget::Color3D {
+                    tic.depth
+                } else {
+                    1
+                },
+                array_layers,
+                mip_levels,
+                swizzle: drawn.swizzle,
+                mip_regions: Arc::from([]),
+                pixels: Arc::from([]),
+                metadata_only: false,
+                normalized_coords: tic.normalized_coords,
+                sample_grid,
+                sampler,
+                resident_surface,
+                resident_assemble,
+                content_id: 0,
+            });
+            continue;
         }
         let decoded = {
-            let dec_res = if let Some(lookup) = static_tex_lookup.as_deref_mut() {
-                lookup(&tic, tic_words, bus)
+            let dec_res = if let Some(source) = source.as_deref_mut() {
+                source.decode(&tic, tic_words, bus)
             } else {
                 read_tic_texture_data_with_gob_swap_diag(
                     &tic,

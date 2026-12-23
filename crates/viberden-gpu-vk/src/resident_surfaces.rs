@@ -172,6 +172,26 @@ pub(crate) struct ResidentSurfaceKey {
     pub(crate) zeta_guest_format: Option<u32>,
 }
 
+impl ResidentSurfaceKey {
+    /// Layers that a draw can reach: the slices of a volume or the layers of an array.
+    pub(crate) fn target_layers(&self) -> u32 {
+        if self.is_3d {
+            self.depth.max(1)
+        } else {
+            self.array_layers.max(1)
+        }
+    }
+
+    /// The view that a draw writes the surface through.
+    pub(crate) fn target_view_type(&self) -> vk::ImageViewType {
+        if self.is_3d || self.array_layers > 1 {
+            vk::ImageViewType::TYPE_2D_ARRAY
+        } else {
+            vk::ImageViewType::TYPE_2D
+        }
+    }
+}
+
 impl PartialEq for ResidentSurfaceKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -243,12 +263,15 @@ pub(crate) enum ResidentSurfacePackingMeta {
     },
     DepthStencil {
         zeta: Maxwell3dZetaTarget,
+        /// Guest memory of each layer, in order. Empty when there is only one.
+        layer_phys_ranges: Vec<Vec<(u64, u64)>>,
     },
     Fermi2d {
         surface: Fermi2dSurface,
         bpp_bytes: u32,
     },
-    StorageImage {
+    /// Color of a volume, of an array or of what a shader stored to.
+    Layers {
         width: u32,
         height: u32,
         depth: u32,
@@ -657,6 +680,17 @@ pub(crate) struct ResidentSurfaceEntry {
 }
 
 impl ResidentSurfaceEntry {
+    /// Every aspect of the image.
+    pub(crate) fn aspects(&self) -> vk::ImageAspectFlags {
+        if !self.key.is_depth_stencil {
+            vk::ImageAspectFlags::COLOR
+        } else if self.base_format == vk::Format::D32_SFLOAT {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        }
+    }
+
     /// Returns a cached `VkImageView` for `(vk_format, aspect, swizzle, view_type)`, creating it on demand.
     pub(crate) fn get_or_create_view(
         &mut self,
@@ -676,6 +710,11 @@ impl ResidentSurfaceEntry {
         let needs_srgb_usage_strip = self.supports_storage
             && !self.key.is_depth_stencil
             && crate::kepler_compute_sink::storage_image_linear_vk_format(vk_format) != vk_format;
+        let layer_count = match view_type {
+            vk::ImageViewType::TYPE_2D_ARRAY => self.key.target_layers(),
+            vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_3D => 1,
+            _ => self.key.array_layers.max(1),
+        };
         let mut view_info = vk::ImageViewCreateInfo::default()
             .image(self.image)
             .view_type(view_type)
@@ -691,7 +730,7 @@ impl ResidentSurfaceEntry {
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
-                layer_count: self.key.array_layers.max(1),
+                layer_count,
             });
         if needs_srgb_usage_strip {
             view_info = view_info.push_next(&mut srgb_usage_info);
@@ -828,6 +867,17 @@ impl ResidentSurfaceTable {
     #[must_use]
     pub(crate) fn handle_for_key(&self, key: &ResidentSurfaceKey) -> Option<ImageHandle> {
         self.key_to_handle.get(key).copied()
+    }
+
+    /// The surface of `key`, which was at `last_seen` some time ago.
+    pub(crate) fn find(
+        &self,
+        key: &ResidentSurfaceKey,
+        last_seen: Option<ImageHandle>,
+    ) -> Option<ImageHandle> {
+        last_seen
+            .filter(|&handle| self.slots.get(handle).is_ok())
+            .or_else(|| self.handle_for_key(key))
     }
 
     #[must_use]

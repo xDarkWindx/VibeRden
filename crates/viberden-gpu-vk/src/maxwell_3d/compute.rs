@@ -10,11 +10,9 @@ use ash::vk::{
     PipelineStageFlags as Stg,
 };
 
-use super::barriers::{
-    cmd_resident_surface_barrier, cmd_resident_surface_barrier_layers,
-    cmd_resident_surface_barrier_mip, graphics_shader_stages,
-};
+use super::barriers::{cmd_resident_surface_barrier_layers, graphics_shader_stages};
 use super::batch::{MAX_BATCHED_RESIDENT_OPS, SOFT_BATCHED_RESIDENT_OPS};
+use super::copy_images::{MipChainCopy, MipChainRequest, record_mip_chain_copies};
 use super::descriptors::{
     MAX_POOLED_BUFFERS, MAX_POOLED_IMAGES, alloc_transient_buffer, ensure_upload_ring,
     validate_shared_ssbo_group_bounds,
@@ -25,8 +23,7 @@ use super::requests::{
     ResidentComputeOutput, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
 };
 use super::targets::reclaim_transient_pools;
-use super::textures::MipChainCopy;
-use super::{Maxwell3dVkSession, Res, finished_err};
+use super::{Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::{
     Maxwell3dMipCopyRegion, Maxwell3dTextureUpload, ResidentImageViewKey, ResidentTextureImage,
@@ -233,7 +230,7 @@ impl Maxwell3dVkSession {
                 protected_keys.push(k.clone());
             }
             if let Some(ref asm) = tex.resident_assemble {
-                for (sk, _, _, _, _) in &asm.slices {
+                for MipChainSlice { surface: sk, .. } in asm.slices.iter() {
                     protected_keys.push(sk.clone());
                 }
             }
@@ -300,22 +297,18 @@ impl Maxwell3dVkSession {
                     .get(tex_idx)
                     .and_then(|s| *s)
                     .ok_or_else(finished_err)?;
-                let view_type = if asm.cube_compatible {
-                    vk::ImageViewType::CUBE
-                } else if asm.array_layers > 1 {
-                    vk::ImageViewType::TYPE_2D_ARRAY
-                } else {
-                    vk::ImageViewType::TYPE_2D
-                };
                 let (_, view) = self.prepare_mip_chain_assemble(
-                    &asm.slices,
-                    asm.mip_levels,
-                    asm.array_layers,
-                    asm.cube_compatible,
-                    asm.vk_format,
-                    asm.aspect,
-                    tex.swizzle,
-                    view_type,
+                    &MipChainRequest {
+                        slices: &asm.slices,
+                        guest_levels: &asm.guest_levels,
+                        mip_levels: asm.mip_levels,
+                        array_layers: asm.array_layers,
+                        cube_compatible: asm.cube_compatible,
+                        vk_format: tex.vk_format,
+                        aspect: tex.aspect,
+                        swizzle: tex.swizzle,
+                        view_type: asm.view_type,
+                    },
                     &mut transient,
                     &mut cp_mip_chain_copies,
                 )?;
@@ -1144,7 +1137,8 @@ impl Maxwell3dVkSession {
             let haz_mip = !self.cp_dirty_surfaces.is_empty()
                 && cp_mip_chain_copies
                     .iter()
-                    .any(|(k, ..)| self.cp_dirty_surfaces.contains(k));
+                    .filter_map(MipChainCopy::surface)
+                    .any(|k| self.cp_dirty_surfaces.contains(k));
             let haz_ssbo = !self.cp_dirty_ssbos.is_empty()
                 && (req.ssbos.iter().any(|(_, s, _)| {
                     matches!(
@@ -1337,92 +1331,13 @@ impl Maxwell3dVkSession {
             }
 
             // Assemble any multi-mip 2D / 6-face cubemap resident sampled textures GPU-to-GPU.
-            for (
-                src_key,
-                dst_img,
-                aspect_all,
-                dst_layer,
-                dst_mip,
-                w,
-                h,
-                old_dst_layout,
-                target_layout,
-            ) in &cp_mip_chain_copies
-            {
-                let (src_image, src_layout) = {
-                    let entry = self
-                        .resident_surfaces
-                        .get_mut(src_key)
-                        .ok_or_else(finished_err)?;
-                    if entry.current_layout == Lay::GENERAL {
-                        self.general_transfer_read_pending = true;
-                        (entry.image, Lay::GENERAL)
-                    } else {
-                        cmd_resident_surface_barrier(
-                            dev,
-                            cb,
-                            entry.image,
-                            *aspect_all,
-                            entry.current_layout,
-                            Lay::TRANSFER_SRC_OPTIMAL,
-                        );
-                        entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
-                        (entry.image, Lay::TRANSFER_SRC_OPTIMAL)
-                    }
-                };
-                cmd_resident_surface_barrier_mip(
-                    dev,
-                    cb,
-                    *dst_img,
-                    *aspect_all,
-                    *dst_mip,
-                    *dst_layer,
-                    *old_dst_layout,
-                    Lay::TRANSFER_DST_OPTIMAL,
-                );
-                let src_sub = vk::ImageSubresourceLayers {
-                    aspect_mask: *aspect_all,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                };
-                let dst_sub = vk::ImageSubresourceLayers {
-                    aspect_mask: *aspect_all,
-                    mip_level: *dst_mip,
-                    base_array_layer: *dst_layer,
-                    layer_count: 1,
-                };
-                let region = [vk::ImageCopy::default()
-                    .src_subresource(src_sub)
-                    .dst_subresource(dst_sub)
-                    .extent(vk::Extent3D {
-                        width: *w,
-                        height: *h,
-                        depth: 1,
-                    })];
-                // SAFETY: `src_image` (mip 0) is in `src_layout` (`GENERAL` or `TRANSFER_SRC_OPTIMAL`),
-                // `dst_img` (`dst_layer`, `dst_mip`) is `TRANSFER_DST_OPTIMAL`, matching format and extent.
-                unsafe {
-                    dev.cmd_copy_image(
-                        cb,
-                        src_image,
-                        src_layout,
-                        *dst_img,
-                        Lay::TRANSFER_DST_OPTIMAL,
-                        &region,
-                    );
-                }
-                cmd_resident_surface_barrier_mip(
-                    dev,
-                    cb,
-                    *dst_img,
-                    *aspect_all,
-                    *dst_mip,
-                    *dst_layer,
-                    Lay::TRANSFER_DST_OPTIMAL,
-                    *target_layout,
-                );
-            }
+            record_mip_chain_copies(
+                &mut self.resident_surfaces,
+                &mut self.general_transfer_read_pending,
+                dev,
+                cb,
+                &cp_mip_chain_copies,
+            )?;
 
             // Upload any newly-cached static read-only compute sampled textures.
             if !cp_static_tex_uploads.is_empty() {

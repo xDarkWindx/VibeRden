@@ -3,6 +3,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::maxwell_3d_sink::ImageLandings;
+
 /// Single-owner Vulkan 1.3 Maxwell 3D offscreen rendering session consuming `viberden-shader` SPIR-V.
 /// Zero-allocation atomic performance counters shared across `VkMaxwell3dSink` and its worker.
 #[derive(Debug, Default)]
@@ -55,6 +57,7 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) unmapped_ssbos: AtomicU64,
     pub(crate) land_pre_calls: AtomicU64,
     pub(crate) land_tic_calls: AtomicU64,
+    pub(crate) image_landings: ImageLandings,
     pub(crate) land_rblit_calls: AtomicU64,
     pub(crate) land_bus_calls: AtomicU64,
     pub(crate) land_host_calls: AtomicU64,

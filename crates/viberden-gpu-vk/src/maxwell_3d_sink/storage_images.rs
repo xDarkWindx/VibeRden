@@ -514,7 +514,7 @@ pub(super) fn fetch_stage_graphics_storage_images_resident(
                             .to_vec();
                         (Some(slice_pixels), rwe)
                     };
-                    let packing_meta = ResidentSurfacePackingMeta::StorageImage {
+                    let packing_meta = ResidentSurfacePackingMeta::Layers {
                         width: layout.width,
                         height: layout.height,
                         depth: 1,

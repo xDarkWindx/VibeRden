@@ -873,6 +873,16 @@ pub(crate) const fn compatible_formats_for(format: vk::Format) -> &'static [vk::
     }
 }
 
+/// The format of an image that receives the texels of a `surface` image and is viewed as `view`:
+/// a copy between images keeps the bits, whatever the two formats call them.
+pub(crate) fn copy_format_for_view(surface: vk::Format, view: vk::Format) -> vk::Format {
+    if surface == view || compatible_formats_for(surface).contains(&view) {
+        surface
+    } else {
+        view
+    }
+}
+
 /// Creates a 2D `DEVICE_LOCAL` image with optional `MUTABLE_FORMAT` + `VkImageFormatListCreateInfo`
 /// when `compatible_formats.len() > 1` so sRGB/UNORM alias views can share one `VkImage`.
 pub(crate) fn create_2d_image_mutable_with_formats(
@@ -1035,6 +1045,7 @@ pub(crate) fn create_3d_image_mutable_with_formats(
     vk_format: vk::Format,
     compatible_formats: &[vk::Format],
     usage: vk::ImageUsageFlags,
+    extra_flags: vk::ImageCreateFlags,
 ) -> Res<(vk::Image, vk::DeviceMemory)> {
     let d = depth.max(1);
     if width == 0 || height == 0 || d == 0 {
@@ -1043,9 +1054,9 @@ pub(crate) fn create_3d_image_mutable_with_formats(
     let (h, dev) = dev_handles(ctx)?;
     let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(compatible_formats);
     let flags = if compatible_formats.len() > 1 {
-        vk::ImageCreateFlags::MUTABLE_FORMAT
+        extra_flags | vk::ImageCreateFlags::MUTABLE_FORMAT
     } else {
-        vk::ImageCreateFlags::empty()
+        extra_flags
     };
     let mut img_info = vk::ImageCreateInfo::default()
         .flags(flags)

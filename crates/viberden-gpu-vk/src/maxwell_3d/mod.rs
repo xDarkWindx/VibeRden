@@ -9,6 +9,7 @@ mod barriers;
 mod batch;
 mod blit;
 mod compute;
+mod copy_images;
 mod descriptors;
 mod formats;
 mod fused_draw;
@@ -21,6 +22,7 @@ mod present;
 mod requests;
 mod resident_draw;
 mod ssbos;
+mod surface_images;
 mod surfaces;
 mod target_io;
 mod targets;
@@ -97,7 +99,7 @@ pub use pipeline_disk_cache::{
 pub(crate) use pipeline_disk_cache::{fnv1a_64, fnv1a_128_fast};
 use present::LastPresentedSource;
 pub(crate) use requests::{
-    DirtySurfaceReadback, DrawKind, FusedDrawRequest, HeapDrawInput, ResidentBlit2dReq,
+    DirtySurfaceReadback, DrawKind, FusedDrawRequest, GuestLevel, HeapDrawInput, ResidentBlit2dReq,
     ResidentBlit2dResult, ResidentClearColorReq, ResidentClearResult, ResidentClearZetaReq,
     ResidentComputeOutput, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
     ResidentDrawOutput, ResidentDrawRequest, ResidentGraphicsStorageImageReq,
@@ -107,6 +109,7 @@ pub(crate) use requests::{
 use resident_draw::{ActivePassFastKey, ActiveRenderPassKey, ResidentDrawScratch};
 use ssbos::ResidentSsboBuffers;
 pub(crate) use ssbos::{NULL_SSBO_CONTENT_ID, diff_and_update_shadow};
+pub(crate) use target_io::decode_f32_le_to_u24_le;
 use target_io::record_depth_fallback_if_emulated;
 #[cfg(test)]
 pub(crate) use target_io::{
@@ -135,8 +138,17 @@ pub(crate) type SsboReadback = (u64, Vec<(usize, Vec<u8>)>);
 /// A surface that just became dirty on the GPU and the physical `(start, len)` ranges behind it.
 pub(crate) type DirtySurfaceRanges = (u64, Arc<[(u64, u64)]>);
 
-/// A resident surface that backs one mip level, then its level, layer, width and height.
-pub(crate) type MipChainSlice = (ResidentSurfaceKey, u32, u32, u32, u32);
+/// One level of one layer of a texture, held by a surface.
+#[derive(Debug, Clone)]
+pub(crate) struct MipChainSlice {
+    pub(crate) surface: ResidentSurfaceKey,
+    /// Where the surface was when it was looked up: spares the search for `surface`.
+    pub(crate) handle: Option<ImageHandle>,
+    pub(crate) layer: u32,
+    pub(crate) mip: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
 
 /// Highest non-restart index of a draw: outer `None` is not scanned, inner `None` is no such index.
 pub(crate) type MaxIndexScan = Option<Option<u32>>;
@@ -307,6 +319,8 @@ struct LocalPipelineCacheEntry {
     pipe: Arc<Maxwell3dVkPipeline>,
 }
 
+/// Source surface, width, height and format of a copy.
+type FeedbackCopyKey = (ImageHandle, u32, u32, vk::Format);
 type MipChainCacheKey = (u64, u32, u32, u32, u32, bool, vk::Format);
 
 #[expect(
@@ -319,6 +333,7 @@ pub struct Maxwell3dVkSession {
     last_presented: LastPresentedSource,
     targets: Vec<MaxwellColorTarget>,
     depth_target: Option<MaxwellDepthTarget>,
+    layered_stand_ins: surface_images::LayeredStandIns,
     native_width: u32,
     native_height: u32,
     resolution_scale: ResolutionScale,
@@ -351,7 +366,7 @@ pub struct Maxwell3dVkSession {
     resident_texture_evict_gen: u64,
     resident_surfaces: ResidentSurfaceTable,
     format_blend_cache: FxHashMap<vk::Format, bool>,
-    format_storage_cache: FxHashMap<vk::Format, bool>,
+    format_features: FxHashMap<vk::Format, vk::FormatFeatureFlags>,
     compute_state: ResidentComputeState,
     unkeyed_texture_seq: u64,
     sampler_cache: FxHashMap<Maxwell3dSamplerConfig, SamplerCacheEntry>,
@@ -389,7 +404,7 @@ pub struct Maxwell3dVkSession {
     feedback_image_pool: Vec<PooledFeedbackImage>,
     resident_surface_pool: Vec<PooledResidentSurface>,
     resident_surface_pool_bytes: usize,
-    feedback_copy_cache: FxHashMap<(ImageHandle, u32, u32), CachedFeedbackImage>,
+    feedback_copy_cache: FxHashMap<FeedbackCopyKey, CachedFeedbackImage>,
     mip_chain_cache: FxHashMap<MipChainCacheKey, CachedMipChainImage>,
     feedback_copy_seq: u64,
     depth_to_r32_pool: Vec<VkBufferEntry>,
@@ -469,6 +484,7 @@ impl Maxwell3dVkSession {
             render_h,
             rt_format,
             config.sample_count,
+            1,
         )?;
         let (_, dev) = dev_handles(&context)?;
         let depth_target = match MaxwellDepthTarget::create(
@@ -477,6 +493,7 @@ impl Maxwell3dVkSession {
             render_h,
             config.depth_format,
             config.sample_count,
+            1,
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -548,6 +565,7 @@ impl Maxwell3dVkSession {
             last_presented: LastPresentedSource::None,
             targets: vec![target],
             depth_target: Some(depth_target),
+            layered_stand_ins: surface_images::LayeredStandIns::default(),
             native_width: config.width,
             native_height: config.height,
             resolution_scale: config.resolution_scale,
@@ -572,7 +590,7 @@ impl Maxwell3dVkSession {
             resident_texture_evict_gen: 0,
             resident_surfaces: ResidentSurfaceTable::from_device_local(device_local_bytes),
             format_blend_cache,
-            format_storage_cache: FxHashMap::default(),
+            format_features: FxHashMap::default(),
             compute_state: ResidentComputeState::default(),
             unkeyed_texture_seq: 0,
             sampler_cache: FxHashMap::default(),
@@ -992,6 +1010,7 @@ impl Maxwell3dVkSession {
         if let Some(buf) = self.stencil_readback_staging.take() {
             buf.destroy(ctx);
         }
+        std::mem::take(&mut self.layered_stand_ins).destroy(dev);
         if let Some(depth) = self.depth_target.take() {
             depth.destroy(dev);
         }

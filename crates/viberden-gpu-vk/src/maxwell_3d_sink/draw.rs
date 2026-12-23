@@ -31,7 +31,8 @@ use super::geometry::{
     GeomEpochSnapshot, fetch_draw_vertex_buffers_cached_into, resolve_worker_draw_kind_cached,
 };
 use super::ranges::effective_mapping_epochs;
-use super::residency::{build_rt_resident_key, build_zeta_resident_key};
+use super::residency::{TargetSurface, build_rt_resident_key, build_zeta_resident_key};
+use super::resident_textures::try_resolve_resident_tex_binding;
 use super::ssbos::{
     FetchedDrawSsbos, for_each_changed_byte_span, trim_greedy_draw_ssbos_against_non_ssbos,
 };
@@ -40,10 +41,8 @@ use super::storage_images::{
     ResidentStorageImageAcc, check_cross_class_storage_image_aliases_with_extra_tex,
     fetch_stage_graphics_storage_images_resident, write_storage_image_readbacks_to_bus_gob_swap,
 };
-use super::surface_io::{
-    decode_supported_zeta_format, map_zeta_host_depth, read_rt_pixels_from_bus_gob_swap,
-    read_zeta_raw_with_swizzled_gob_swap, unpack_zeta_depth_stencil,
-};
+use super::surface_io::{decode_supported_zeta_format, map_zeta_host_depth};
+use super::target_layers::{DrawnLayers, read_rt_layers, read_zeta_layers};
 use super::texture_cache::{
     ArmedRegionEpochs, RegionEpochs, TextureDecodeCache, read_armed_region_epoch,
 };
@@ -52,7 +51,7 @@ use super::textures::{
     compute_integer_tex_masks, compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
     fetch_maxwell_textures_2d_inner_diag, is_sint_vk_format, is_uint_vk_format,
     read_stage_tex_handles, resolve_tic_texture, tic_dirty_overlap_phys_ranges,
-    try_resolve_resident_tex_binding, validate_desc_words,
+    validate_desc_words,
 };
 use super::tic::{
     DecodedTexture2d, build_sampler_from_tsc, compute_tic_cache_footprint, tic_host_swizzle,
@@ -66,9 +65,9 @@ use super::worker::{
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
 use crate::maxwell_3d::{
     MAX_COLOR_ATTACHMENTS, Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexLayout,
-    Maxwell3dViewport, ResidentRtAttachmentReq, ResidentSurfaceSnapshot, ResidentTexBinding,
-    ResidentTexSource, ResidentZetaAttachmentReq, Vk3dPerfAtomics, XfbBufferTarget,
-    is_bc_vk_format, map_rt_format_to_vk, map_tic_format_to_vk,
+    Maxwell3dViewport, MipChainSlice, ResidentRtAttachmentReq, ResidentSurfaceSnapshot,
+    ResidentTexBinding, ResidentTexSource, ResidentZetaAttachmentReq, Vk3dPerfAtomics,
+    XfbBufferTarget, is_bc_vk_format, map_rt_format_to_vk, map_tic_format_to_vk,
 };
 use crate::maxwell_3d_state::{
     DepthState, Maxwell3dMipCopyRegion, Maxwell3dSampleCount, Maxwell3dSamplerConfig,
@@ -79,11 +78,17 @@ use crate::resident_surfaces::{
     ranges_overlap,
 };
 
-/// Key, footprint, target, format and handle of a render target the GPU already owns.
+/// A color target of a draw and the surface that stands for it.
+pub(super) struct DrawnTarget {
+    surface: TargetSurface,
+    rt: Maxwell3dRenderTarget,
+    format: MaxwellRtFormat,
+}
+
+/// Key, packing, format and handle of a color target that the GPU already owns.
 type DirtyRt = (
     ResidentSurfaceKey,
-    u64,
-    Maxwell3dRenderTarget,
+    ResidentSurfacePackingMeta,
     MaxwellRtFormat,
     ImageHandle,
 );
@@ -107,6 +112,7 @@ pub(super) struct RtZetaMemo {
     zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
     depth_format: Option<MaxwellDepthFormat>,
     zeta_writes: bool,
+    drawn_layers: DrawnLayers,
     gmmu_gen: u64,
     host_epoch: Option<u64>,
     topology_epoch: u64,
@@ -321,6 +327,7 @@ impl VkMaxwell3dSink {
                 Some(&payload.stream_attr_ends),
             ),
         };
+        let drawn_layers = DrawnLayers::of(vs_tr_ref, opt_stages_ref);
         let need_depth =
             depth_state.test_enable || depth_state.write_enable || depth_state.bounds_test_enable;
         let need_ds = need_depth || ctx.stencil_state.enable;
@@ -366,11 +373,8 @@ impl VkMaxwell3dSink {
             u64,
             Option<viberden_gpu_core::Maxwell3dZetaTarget>,
         )> = None;
-        let mut zeta_key_info: Option<(
-            ResidentSurfaceKey,
-            u64,
-            viberden_gpu_core::Maxwell3dZetaTarget,
-        )> = None;
+        let mut zeta_key_info: Option<(TargetSurface, viberden_gpu_core::Maxwell3dZetaTarget)> =
+            None;
 
         if !is_verify_mode
             && let Some(gmmu_gen) = cur_gmmu_for_memo
@@ -387,6 +391,7 @@ impl VkMaxwell3dSink {
                     && m.zeta == (if need_ds { cmd.zeta } else { None })
                     && m.depth_format == (if need_ds { Some(depth_format) } else { None })
                     && m.zeta_writes == zeta_writes
+                    && m.drawn_layers == drawn_layers
                     && m.formats.get(..m.fmt_len) == Some(&ctx.formats[..])
                     && m.rts.get(..m.rt_len) == Some(&ctx.rts[..])
             })
@@ -402,10 +407,19 @@ impl VkMaxwell3dSink {
         } else {
             for (opt_rt, fmt) in ctx.rts.iter().zip(ctx.formats.iter().copied()) {
                 if let Some(rt) = opt_rt {
-                    let (key, footprint) =
-                        build_rt_resident_key(rt, fmt, &mut self.phys_range_cache, bus)?;
-                    active_write_ranges.extend_from_slice(&key.phys_ranges);
-                    rt_keys.push(Some((key, footprint, *rt, fmt)));
+                    let surface = build_rt_resident_key(
+                        rt,
+                        fmt,
+                        drawn_layers,
+                        &mut self.phys_range_cache,
+                        bus,
+                    )?;
+                    active_write_ranges.extend_from_slice(&surface.key.phys_ranges);
+                    rt_keys.push(Some(DrawnTarget {
+                        surface,
+                        rt: *rt,
+                        format: fmt,
+                    }));
                 } else {
                     rt_keys.push(None);
                 }
@@ -414,28 +428,29 @@ impl VkMaxwell3dSink {
                 let zeta = cmd
                     .zeta
                     .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
-                let (key, footprint) = build_zeta_resident_key(
+                let surface = build_zeta_resident_key(
                     &zeta,
                     depth_format.to_vk(),
+                    drawn_layers,
                     &mut self.phys_range_cache,
                     bus,
                 )?;
                 // Only writable ZETA requires FeedbackCopy when sampled; read-only ZETA is bound in
                 // `DEPTH_STENCIL_READ_ONLY_OPTIMAL` and can be depth-tested and sampled directly.
                 if zeta_writes {
-                    active_write_ranges.extend_from_slice(&key.phys_ranges);
+                    active_write_ranges.extend_from_slice(&surface.key.phys_ranges);
                 }
-                Some((key, footprint, zeta))
+                Some((surface, zeta))
             } else {
                 None
             };
             let mut target_keys: Vec<(&ResidentSurfaceKey, bool)> = rt_keys
                 .iter()
                 .flatten()
-                .map(|(k, _, _, _)| (k, false))
+                .map(|target| (&target.surface.key, false))
                 .collect();
-            if let Some((ref zk, _, _)) = zeta_key_info {
-                target_keys.push((zk, false));
+            if let Some((ref zeta, _)) = zeta_key_info {
+                target_keys.push((&zeta.key, false));
             }
             let _ = self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
         }
@@ -532,8 +547,8 @@ impl VkMaxwell3dSink {
             .flatten();
         let land_handle = &self.cached_land_handle;
         let snapshot_first_phys =
-            if self.cached_mirror_epoch != 0 && Arc::ptr_eq(&snapshots, &self.cached_snapshots) {
-                Some(&self.cached_snapshot_first_phys)
+            if self.cached_mirror_epoch != 0 && Arc::ptr_eq(&snapshots, &self.mirror.snapshots) {
+                Some(&self.mirror.by_first_phys)
             } else {
                 None
             };
@@ -585,26 +600,7 @@ impl VkMaxwell3dSink {
             0
         };
         let use_snap_map_tex =
-            self.cached_mirror_epoch != 0 && Arc::ptr_eq(&snapshots, &self.cached_snapshots);
-        let snap_phys_ranges = self.cached_snapshot_phys_ranges.as_slice();
-        let snap_phys_min = self.cached_snapshot_phys_min;
-        let snap_phys_max = self.cached_snapshot_phys_max;
-        let overlaps_cached_snaps = |ranges: &[(u64, u64)], rmin: u64, rmax: u64| -> bool {
-            if ranges.is_empty() || rmin >= snap_phys_max || rmax <= snap_phys_min {
-                return false;
-            }
-            ranges.iter().any(|&(s, l)| {
-                if l == 0 {
-                    return false;
-                }
-                let e = s.saturating_add(l);
-                if s >= snap_phys_max || e <= snap_phys_min {
-                    return false;
-                }
-                let idx = snap_phys_ranges.partition_point(|&(rs, rl)| rs.saturating_add(rl) <= s);
-                snap_phys_ranges.get(idx).is_some_and(|&(rs, _)| rs < e)
-            })
-        };
+            self.cached_mirror_epoch != 0 && Arc::ptr_eq(&snapshots, &self.mirror.snapshots);
         for (bank, bank_memo, stage, bindings, shader_key_opt, stage_cbufs) in [
             (
                 &mut vs_bank,
@@ -670,7 +666,7 @@ impl VkMaxwell3dSink {
                         true
                     } else if use_snap_map_tex
                         && m.normal_tex_phys_valid
-                        && !overlaps_cached_snaps(
+                        && !self.mirror.covers_any(
                             &m.normal_tex_phys_ranges,
                             m.normal_tex_phys_min,
                             m.normal_tex_phys_max,
@@ -689,7 +685,7 @@ impl VkMaxwell3dSink {
                                     !ranges_overlap(&surface_key.phys_ranges, &active_write_ranges)
                                 }
                                 ResidentTexSource::MipChainAssemble { mips, .. } => {
-                                    mips.iter().all(|(k, ..)| {
+                                    mips.iter().all(|MipChainSlice { surface: k, .. }| {
                                         !ranges_overlap(&k.phys_ranges, &active_write_ranges)
                                     })
                                 }
@@ -732,7 +728,8 @@ impl VkMaxwell3dSink {
                                         surface_key,
                                         ..
                                     } => self
-                                        .cached_snap_by_key
+                                        .mirror
+                                        .by_key
                                         .get(surface_key)
                                         .and_then(|&idx| snapshots.get(idx))
                                         .is_some_and(|s| {
@@ -750,24 +747,30 @@ impl VkMaxwell3dSink {
                                             }
                                         }),
                                     ResidentTexSource::MipChainAssemble { mips, .. } => {
-                                        mips.iter().all(|(mip_key, _, _, _, _)| {
-                                            self.cached_snap_by_key
-                                                .get(mip_key)
-                                                .and_then(|&idx| snapshots.get(idx))
-                                                .is_some_and(|s| {
-                                                    if s.dirty_on_gpu {
-                                                        true
-                                                    } else {
-                                                        all_dirty_now = false;
-                                                        if s.page_stamps.is_empty() {
-                                                            false
-                                                        } else {
-                                                            clean_res_stamps.push(&s.page_stamps);
+                                        mips.iter().all(
+                                            |MipChainSlice {
+                                                 surface: mip_key, ..
+                                             }| {
+                                                self.mirror
+                                                    .by_key
+                                                    .get(mip_key)
+                                                    .and_then(|&idx| snapshots.get(idx))
+                                                    .is_some_and(|s| {
+                                                        if s.dirty_on_gpu {
                                                             true
+                                                        } else {
+                                                            all_dirty_now = false;
+                                                            if s.page_stamps.is_empty() {
+                                                                false
+                                                            } else {
+                                                                clean_res_stamps
+                                                                    .push(&s.page_stamps);
+                                                                true
+                                                            }
                                                         }
-                                                    }
-                                                })
-                                        })
+                                                    })
+                                            },
+                                        )
                                     }
                                 });
                         // Capture lock-free region epochs BEFORE `validate_gpu_page_epochs` so any
@@ -782,7 +785,7 @@ impl VkMaxwell3dSink {
                                 .iter()
                                 .all(|stamps| bus.validate_gpu_page_epochs(stamps));
                         let normal_disjoint = m.topology_epoch == cur_topology_for_memo
-                            || !overlaps_cached_snaps(
+                            || !self.mirror.covers_any(
                                 &m.normal_tex_phys_ranges,
                                 m.normal_tex_phys_min,
                                 m.normal_tex_phys_max,
@@ -1220,6 +1223,14 @@ impl VkMaxwell3dSink {
                         .get(res_bind_base..)
                         .unwrap_or_default()
                         .to_vec();
+                    // Any of these levels may be drawn next, which the memo would not notice.
+                    let has_guest_levels = resident_bindings.iter().any(|(binding, _)| {
+                        matches!(
+                            &binding.source,
+                            ResidentTexSource::MipChainAssemble { guest_levels, .. }
+                                if !guest_levels.is_empty()
+                        )
+                    });
                     let saved_write_ranges = if resident_bindings.is_empty() {
                         Vec::new()
                     } else {
@@ -1303,7 +1314,8 @@ impl VkMaxwell3dSink {
                                 ResidentTexSource::Direct { surface_key, .. }
                                 | ResidentTexSource::FeedbackCopy { surface_key, .. } => {
                                     if let Some(s) = self
-                                        .cached_snap_by_key
+                                        .mirror
+                                        .by_key
                                         .get(surface_key)
                                         .and_then(|&idx| snapshots.get(idx))
                                     {
@@ -1320,9 +1332,13 @@ impl VkMaxwell3dSink {
                                     }
                                 }
                                 ResidentTexSource::MipChainAssemble { mips, .. } => {
-                                    for (mip_key, _, _, _, _) in mips.iter() {
+                                    for MipChainSlice {
+                                        surface: mip_key, ..
+                                    } in mips.iter()
+                                    {
                                         if let Some(s) = self
-                                            .cached_snap_by_key
+                                            .mirror
+                                            .by_key
                                             .get(mip_key)
                                             .and_then(|&idx| snapshots.get(idx))
                                         {
@@ -1416,7 +1432,9 @@ impl VkMaxwell3dSink {
                         as_tex_hits,
                         fb_copies,
                     };
-                    if let Some(mh) = stage_memo_hash {
+                    if let Some(mh) = stage_memo_hash
+                        && !has_guest_levels
+                    {
                         if bank_memo.len() >= 16_384 && !bank_memo.contains_key(&mh) {
                             bank_memo.clear();
                         }
@@ -1686,11 +1704,11 @@ impl VkMaxwell3dSink {
                                         .land_overlapping_phys_ranges(&overlap_phys, bus)
                                     {
                                         if landed > 0 {
-                                            res_tex_ctx
-                                                .land_handle
-                                                .perf
-                                                .land_tic_calls
-                                                .fetch_add(1, Ordering::Relaxed);
+                                            res_tex_ctx.land_handle.count_texture_landing(
+                                                &decoded_tic,
+                                                res_tex_ctx.snapshots,
+                                                &overlap_phys,
+                                            );
                                         }
                                     } else {
                                         cleared_tics.push(slot);
@@ -1908,8 +1926,10 @@ impl VkMaxwell3dSink {
                                         *swizzle,
                                         *copy_extent,
                                     ),
+                                    // Textures of the heap are drawn in full or not bound.
                                     ResidentTexSource::MipChainAssemble {
                                         mips,
+                                        guest_levels: _,
                                         mip_levels,
                                         array_layers,
                                         cube_compatible,
@@ -2403,8 +2423,10 @@ impl VkMaxwell3dSink {
                                             crop_dirty: copy_extent.is_some(),
                                         });
                                     }
+                                    // Textures of the heap are drawn in full or not bound.
                                     ResidentTexSource::MipChainAssemble {
                                         mips,
+                                        guest_levels: _,
                                         mip_levels,
                                         array_layers,
                                         cube_compatible,
@@ -2631,7 +2653,7 @@ impl VkMaxwell3dSink {
         let active_zeta_target = cached_rt_zeta_hit
             .as_ref()
             .and_then(|(_, _, z)| *z)
-            .or_else(|| zeta_key_info.as_ref().map(|(_, _, z)| *z));
+            .or_else(|| zeta_key_info.as_ref().map(|&(_, z)| z));
         if !fetched_ssbos.ranges.is_empty() {
             let non_ssbo_ranges = &mut self.scratch_non_ssbo_ranges;
             non_ssbo_ranges.clear();
@@ -2832,7 +2854,7 @@ impl VkMaxwell3dSink {
             verify_pre_rt_pixels.push(vec![0u8; dummy_len]);
         }
         let use_snap_map =
-            self.cached_mirror_epoch != 0 && Arc::ptr_eq(&snapshots, &self.cached_snapshots);
+            self.cached_mirror_epoch != 0 && Arc::ptr_eq(&snapshots, &self.mirror.snapshots);
         let lookup_snap = |map: &FxHashMap<ResidentSurfaceKey, usize>,
                            k: &ResidentSurfaceKey|
          -> Option<&ResidentSurfaceSnapshot> {
@@ -2851,8 +2873,7 @@ impl VkMaxwell3dSink {
             .then(|| Vec::with_capacity(rt_keys.len()));
         let mut memo_zeta_entry: Option<(
             ResidentSurfaceKey,
-            u64,
-            viberden_gpu_core::Maxwell3dZetaTarget,
+            ResidentSurfacePackingMeta,
             ImageHandle,
         )> = None;
         let mut verify_pre_depth: Option<Vec<u8>> = None;
@@ -2864,7 +2885,17 @@ impl VkMaxwell3dSink {
                 (Some(cached_reqs), None, true)
             } else {
                 for opt_rt_key in &rt_keys {
-                    let Some((key, footprint, rt, fmt)) = opt_rt_key else {
+                    let Some(DrawnTarget {
+                        surface:
+                            TargetSurface {
+                                key,
+                                footprint,
+                                packing,
+                            },
+                        rt,
+                        format: fmt,
+                    }) = opt_rt_key
+                    else {
                         if let Some(ref mut v) = all_rt_dirty_handles {
                             v.push(None);
                         }
@@ -2882,7 +2913,7 @@ impl VkMaxwell3dSink {
                         continue;
                     };
                     let (is_hit, is_dirty, snap_handle) = {
-                        let snap = lookup_snap(&self.cached_snap_by_key, key);
+                        let snap = lookup_snap(&self.mirror.by_key, key);
                         let dirty = snap.is_some_and(|s| s.dirty_on_gpu);
                         let hit = snap.is_some_and(|s| {
                             s.dirty_on_gpu
@@ -2902,7 +2933,7 @@ impl VkMaxwell3dSink {
                     };
                     if is_dirty && let Some(h) = snap_handle {
                         if let Some(ref mut v) = all_rt_dirty_handles {
-                            v.push(Some((key.clone(), *footprint, *rt, *fmt, h)));
+                            v.push(Some((key.clone(), packing.clone(), *fmt, h)));
                         }
                     } else {
                         all_rt_dirty_handles = None;
@@ -2924,8 +2955,12 @@ impl VkMaxwell3dSink {
                         {
                             page_stamps = stamps;
                         }
-                        let px =
-                            read_rt_pixels_from_bus_gob_swap(rt, self.config.turing_gob_swap, bus)?;
+                        let px = read_rt_layers(
+                            rt,
+                            key.target_layers(),
+                            self.config.turing_gob_swap,
+                            bus,
+                        )?;
                         if is_verify {
                             verify_pre_rt_pixels.push(px.clone());
                         }
@@ -2943,18 +2978,21 @@ impl VkMaxwell3dSink {
                         rt_format: *fmt,
                         vk_format,
                         initial_pixels,
-                        packing_meta: ResidentSurfacePackingMeta::Color {
-                            rt: *rt,
-                            effective_format: *fmt,
-                        },
+                        packing_meta: packing.clone(),
                         region_write_epoch,
                         page_stamps: Arc::from(page_stamps),
                     }));
                 }
 
-                let z_req = if let Some((ref key, footprint, zeta)) = zeta_key_info {
+                let z_req = if let Some((ref surface, zeta)) = zeta_key_info {
+                    let TargetSurface {
+                        key,
+                        footprint,
+                        packing,
+                    } = surface;
+                    let footprint = *footprint;
                     let (is_hit, is_dirty, snap_handle) = {
-                        let snap = lookup_snap(&self.cached_snap_by_key, key);
+                        let snap = lookup_snap(&self.mirror.by_key, key);
                         let dirty = snap.is_some_and(|s| s.dirty_on_gpu);
                         let hit = snap.is_some_and(|s| {
                             s.dirty_on_gpu
@@ -2973,7 +3011,7 @@ impl VkMaxwell3dSink {
                         (hit, dirty, snap.and_then(|s| s.handle))
                     };
                     if is_dirty && let Some(h) = snap_handle {
-                        memo_zeta_entry = Some((key.clone(), footprint, zeta, h));
+                        memo_zeta_entry = Some((key.clone(), packing.clone(), h));
                     } else {
                         all_rt_dirty_handles = None;
                     }
@@ -2994,19 +3032,13 @@ impl VkMaxwell3dSink {
                         {
                             page_stamps = stamps;
                         }
-                        let (zeta_fmt, raw_zeta, _) = read_zeta_raw_with_swizzled_gob_swap(
+                        let (d, s) = read_zeta_layers(
                             &zeta,
-                            bus,
-                            Some(&mut self.scratch_buffers),
+                            key.target_layers(),
                             self.config.turing_gob_swap,
+                            &mut self.scratch_buffers,
+                            bus,
                         )?;
-                        let (d, s) = unpack_zeta_depth_stencil(
-                            zeta_fmt,
-                            &raw_zeta,
-                            true,
-                            zeta_fmt.has_stencil(),
-                        )?;
-                        self.scratch_buffers.return_zeta_linear(raw_zeta);
                         if is_verify {
                             verify_pre_depth.clone_from(&d);
                             verify_pre_stencil.clone_from(&s);
@@ -3024,7 +3056,7 @@ impl VkMaxwell3dSink {
                         depth_format,
                         initial_depth,
                         initial_stencil,
-                        packing_meta: ResidentSurfacePackingMeta::DepthStencil { zeta },
+                        packing_meta: packing.clone(),
                         region_write_epoch,
                         page_stamps: Arc::from(page_stamps),
                     })
@@ -3050,7 +3082,7 @@ impl VkMaxwell3dSink {
                     let mut memo_rts = Vec::with_capacity(rt_entries.len());
                     let mut rt_hit_count = 0u64;
                     for opt_entry in &rt_entries {
-                        if let Some((key, _fp, rt, fmt, h)) = opt_entry {
+                        if let Some((key, packing, fmt, h)) = opt_entry {
                             rt_hit_count = rt_hit_count.saturating_add(1);
                             memo_rts.push(Some(ResidentRtAttachmentReq {
                                 handle: Some(*h),
@@ -3058,10 +3090,7 @@ impl VkMaxwell3dSink {
                                 rt_format: *fmt,
                                 vk_format: map_rt_format_to_vk(*fmt),
                                 initial_pixels: None,
-                                packing_meta: ResidentSurfacePackingMeta::Color {
-                                    rt: *rt,
-                                    effective_format: *fmt,
-                                },
+                                packing_meta: packing.clone(),
                                 region_write_epoch: None,
                                 page_stamps: empty_page_stamps(),
                             }));
@@ -3069,14 +3098,14 @@ impl VkMaxwell3dSink {
                             memo_rts.push(None);
                         }
                     }
-                    let memo_zeta = memo_zeta_entry.as_ref().map(|(key, _fp, zeta, h)| {
+                    let memo_zeta = memo_zeta_entry.as_ref().map(|(key, packing, h)| {
                         ResidentZetaAttachmentReq {
                             handle: Some(*h),
                             key: key.clone(),
                             depth_format,
                             initial_depth: None,
                             initial_stencil: None,
-                            packing_meta: ResidentSurfacePackingMeta::DepthStencil { zeta: *zeta },
+                            packing_meta: packing.clone(),
                             region_write_epoch: None,
                             page_stamps: empty_page_stamps(),
                         }
@@ -3096,6 +3125,7 @@ impl VkMaxwell3dSink {
                             zeta: if need_ds { cmd.zeta } else { None },
                             depth_format: if need_ds { Some(depth_format) } else { None },
                             zeta_writes,
+                            drawn_layers,
                             gmmu_gen,
                             host_epoch: cur_host_for_memo,
                             topology_epoch: cur_topology_for_memo,
@@ -3106,11 +3136,11 @@ impl VkMaxwell3dSink {
                                 || rt_keys.iter().any(Option::is_some)
                             {
                                 let mut r = Vec::new();
-                                for (k, ..) in rt_keys.iter().flatten() {
-                                    r.extend_from_slice(&k.phys_ranges);
+                                for target in rt_keys.iter().flatten() {
+                                    r.extend_from_slice(&target.surface.key.phys_ranges);
                                 }
-                                if zeta_writes && let Some((ref zk, ..)) = zeta_key_info {
-                                    r.extend_from_slice(&zk.phys_ranges);
+                                if zeta_writes && let Some((ref zeta, _)) = zeta_key_info {
+                                    r.extend_from_slice(&zeta.key.phys_ranges);
                                 }
                                 r
                             } else {
@@ -3145,8 +3175,19 @@ impl VkMaxwell3dSink {
             let (v_tcs_bc, v_tes_bc, v_gs_bc) = v_opt_stages
                 .as_ref()
                 .map_or((None, None, None), OptionalDrawStages::bytecodes);
-            let synth_res_textures =
-                self.synthesize_verify_resident_textures(&resident_tex_with_norm)?;
+            // The exact path draws the first layer only.
+            let layered = rt_keys
+                .iter()
+                .flatten()
+                .any(|t| t.surface.key.target_layers() > 1)
+                || zeta_key_info
+                    .as_ref()
+                    .is_some_and(|(zeta, _)| zeta.key.target_layers() > 1);
+            let synth_res_textures = if layered {
+                None
+            } else {
+                self.synthesize_verify_resident_textures(&resident_tex_with_norm)?
+            };
             if let Some(mut extra_tex) = synth_res_textures {
                 let mut verify_textures = normal_textures.clone();
                 verify_textures.append(&mut extra_tex);
@@ -3236,9 +3277,7 @@ impl VkMaxwell3dSink {
             || resident_storage_images
                 .iter()
                 .filter(|r| r.writable)
-                .all(|r| {
-                    lookup_snap(&self.cached_snap_by_key, &r.key).is_some_and(|s| s.dirty_on_gpu)
-                });
+                .all(|r| lookup_snap(&self.mirror.by_key, &r.key).is_some_and(|s| s.dirty_on_gpu));
         let mut uploaded_draw_textures: Vec<(u64, TexTarget, bool)> = Vec::new();
         for t in &normal_textures {
             if t.content_id != 0 && !t.is_texel_buffer && !t.pixels.is_empty() {
@@ -3473,12 +3512,13 @@ impl VkMaxwell3dSink {
         };
 
         let all_rts_already_dirty = memo_hit_all_dirty
-            || rt_keys.iter().flatten().all(|(k, ..)| {
-                lookup_snap(&self.cached_snap_by_key, k).is_some_and(|s| s.dirty_on_gpu)
+            || rt_keys.iter().flatten().all(|target| {
+                lookup_snap(&self.mirror.by_key, &target.surface.key)
+                    .is_some_and(|s| s.dirty_on_gpu)
             });
         let zeta_already_dirty = memo_hit_all_dirty
-            || zeta_key_info.as_ref().is_none_or(|(zk, ..)| {
-                lookup_snap(&self.cached_snap_by_key, zk).is_some_and(|s| s.dirty_on_gpu)
+            || zeta_key_info.as_ref().is_none_or(|(zeta, _)| {
+                lookup_snap(&self.mirror.by_key, &zeta.key).is_some_and(|s| s.dirty_on_gpu)
             });
         self.scratch_active_write_ranges = active_write_ranges;
         if has_any_resident_write && let Some(ref mut heap) = self.cached_bindless_heap {
@@ -3531,26 +3571,26 @@ impl VkMaxwell3dSink {
             && self.device_caps_synced
             && self.worker.is_some()
             && self.cached_mirror_epoch != 0
-            && Arc::ptr_eq(&snapshots, &self.cached_snapshots)
+            && Arc::ptr_eq(&snapshots, &self.mirror.snapshots)
         {
             let all_present = rt_keys
                 .iter()
                 .flatten()
-                .all(|(k, ..)| lookup_snap(&self.cached_snap_by_key, k).is_some())
+                .all(|t| lookup_snap(&self.mirror.by_key, &t.surface.key).is_some())
                 && zeta_key_info
                     .as_ref()
-                    .is_none_or(|(zk, ..)| lookup_snap(&self.cached_snap_by_key, zk).is_some())
+                    .is_none_or(|(z, _)| lookup_snap(&self.mirror.by_key, &z.key).is_some())
                 && req
                     .resident_storage_images
                     .iter()
                     .filter(|r| r.writable)
-                    .all(|r| lookup_snap(&self.cached_snap_by_key, &r.key).is_some());
+                    .all(|r| lookup_snap(&self.mirror.by_key, &r.key).is_some());
             if all_present {
                 let mut added_snaps: Vec<ResidentSurfaceSnapshot> = Vec::new();
                 let mut pre_mark_ranges: Vec<(u64, u64)> = Vec::new();
                 let mut newly_dirty_producers = Vec::new();
-                for (k, ..) in rt_keys.iter().flatten() {
-                    if let Some(s) = lookup_snap(&self.cached_snap_by_key, k)
+                for target in rt_keys.iter().flatten() {
+                    if let Some(s) = lookup_snap(&self.mirror.by_key, &target.surface.key)
                         && !s.dirty_on_gpu
                         && !added_snaps.iter().any(|a| a.key == s.key)
                     {
@@ -3562,8 +3602,8 @@ impl VkMaxwell3dSink {
                     }
                 }
                 if zeta_writes
-                    && let Some((zk, ..)) = zeta_key_info.as_ref()
-                    && let Some(s) = lookup_snap(&self.cached_snap_by_key, zk)
+                    && let Some((zeta, _)) = zeta_key_info.as_ref()
+                    && let Some(s) = lookup_snap(&self.mirror.by_key, &zeta.key)
                     && !s.dirty_on_gpu
                     && !added_snaps.iter().any(|a| a.key == s.key)
                 {
@@ -3574,7 +3614,7 @@ impl VkMaxwell3dSink {
                     added_snaps.push(next);
                 }
                 for r in req.resident_storage_images.iter().filter(|r| r.writable) {
-                    if let Some(s) = lookup_snap(&self.cached_snap_by_key, &r.key)
+                    if let Some(s) = lookup_snap(&self.mirror.by_key, &r.key)
                         && !s.dirty_on_gpu
                         && !added_snaps.iter().any(|a| a.key == s.key)
                     {
@@ -3672,17 +3712,18 @@ impl VkMaxwell3dSink {
         let t_post = self.perf.start_timer();
 
         let work_seq = self.next_work_seq();
-        for ((img_id, _, newly_dirty), (key, _, _, _)) in
-            out.rt_ids().iter().zip(rt_keys.iter().flatten())
+        for ((img_id, _, newly_dirty), target) in out.rt_ids().iter().zip(rt_keys.iter().flatten())
         {
             if *newly_dirty {
-                bus.mark_gpu_image_producer_ranges(*img_id, &key.phys_ranges, work_seq)?;
+                bus.mark_gpu_image_producer_ranges(
+                    *img_id,
+                    &target.surface.key.phys_ranges,
+                    work_seq,
+                )?;
             }
         }
-        if let (Some((img_id, _, true)), Some((z_key, _, _))) =
-            (out.zeta_id, zeta_key_info.as_ref())
-        {
-            bus.mark_gpu_image_producer_ranges(img_id, &z_key.phys_ranges, work_seq)?;
+        if let (Some((img_id, _, true)), Some((zeta, _))) = (out.zeta_id, zeta_key_info.as_ref()) {
+            bus.mark_gpu_image_producer_ranges(img_id, &zeta.key.phys_ranges, work_seq)?;
         }
         for ((img_id, _, newly_dirty), phys) in
             out.storage_img_ids.iter().zip(writable_rsi_phys.iter())
@@ -3742,17 +3783,18 @@ impl VkMaxwell3dSink {
                 let (exact_rts, exact_depth_opt, exact_stencil_opt, _, _, _) =
                     self.finish_worker_reply(v_rx.recv())?;
                 for (opt_key, exact_px) in rt_keys.iter().zip(exact_rts.iter()) {
-                    if let Some((key, _, _, _)) = opt_key
-                        && let Some((res_px, _)) = self.readback_resident_surface_for_verify(key)?
+                    if let Some(target) = opt_key
+                        && let Some((res_px, _)) =
+                            self.readback_resident_surface_for_verify(&target.surface.key)?
                         && res_px != *exact_px
                     {
                         self.rt_verify_mismatches.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                if let Some((ref z_key, _, _)) = zeta_key_info
+                if let Some((ref zeta, _)) = zeta_key_info
                     && zeta_writes
                     && let Some((res_depth, res_stencil)) =
-                        self.readback_resident_surface_for_verify(z_key)?
+                        self.readback_resident_surface_for_verify(&zeta.key)?
                 {
                     if let Some(exact_d) = exact_depth_opt
                         && res_depth != exact_d

@@ -587,7 +587,7 @@ pub fn write_zeta_d32_to_bus(
     write_zeta_raw_to_bus(zeta, d32_bytes, bus)
 }
 
-type UnpackedZetaDs = (Option<Vec<u8>>, Option<Vec<u8>>);
+pub(super) type UnpackedZetaDs = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 fn unpack_z24_s8(raw: &[u8], depth_out: Option<&mut [u8]>, stencil_out: Option<&mut [u8]>) {
     let (src_chunks, _) = raw.as_chunks::<4>();
@@ -1044,7 +1044,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                 }
             }
         }
-        ResidentSurfacePackingMeta::DepthStencil { zeta } => {
+        ResidentSurfacePackingMeta::DepthStencil { zeta, .. } => {
             let (zeta_fmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
             let mut raw_zeta = vec![0u8; total_usize];
             pack_zeta_depth_stencil(
@@ -1168,7 +1168,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                 }
             }
         }
-        ResidentSurfacePackingMeta::StorageImage { .. } => Err(GpuExecError::InvalidSurface(
+        ResidentSurfacePackingMeta::Layers { .. } => Err(GpuExecError::InvalidSurface(
             "storage_image_uses_layer_packer",
         )),
     }
@@ -1178,7 +1178,7 @@ pub(super) fn pack_dirty_storage_image_layers(
     rb: &DirtySurfaceReadback,
     turing_gob_swap: bool,
 ) -> Result<Vec<Vec<u8>>, GpuExecError> {
-    let ResidentSurfacePackingMeta::StorageImage {
+    let ResidentSurfacePackingMeta::Layers {
         width,
         height,
         depth,

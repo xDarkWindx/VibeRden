@@ -1940,8 +1940,18 @@ impl Maxwell3dVkSession {
     }
 
     pub(super) fn cached_format_supports_storage(&mut self, vk_format: vk::Format) -> Res<bool> {
-        if let Some(&supports) = self.format_storage_cache.get(&vk_format) {
-            return Ok(supports);
+        Ok(self
+            .cached_format_features(vk_format)?
+            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE))
+    }
+
+    /// What an image of `vk_format` can be used for.
+    pub(super) fn cached_format_features(
+        &mut self,
+        vk_format: vk::Format,
+    ) -> Res<vk::FormatFeatureFlags> {
+        if let Some(&features) = self.format_features.get(&vk_format) {
+            return Ok(features);
         }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, _) = dev_handles(ctx)?;
@@ -1950,11 +1960,9 @@ impl Maxwell3dVkSession {
             h.instance
                 .get_physical_device_format_properties(h.physical_device, vk_format)
         };
-        let supports = props
-            .optimal_tiling_features
-            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
-        self.format_storage_cache.insert(vk_format, supports);
-        Ok(supports)
+        let features = props.optimal_tiling_features;
+        self.format_features.insert(vk_format, features);
+        Ok(features)
     }
 
     pub(crate) fn query_standard_format_storage_support(

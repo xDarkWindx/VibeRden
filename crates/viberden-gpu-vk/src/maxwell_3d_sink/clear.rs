@@ -12,7 +12,7 @@ use viberden_policy::GpuResidencyMode;
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::VkMaxwell3dSink;
-use super::residency::{build_rt_resident_key, build_zeta_resident_key};
+use super::residency::{TargetSurface, build_rt_resident_key, build_zeta_resident_key};
 use super::state::{validate_zeta_capabilities, validate_zeta_matches};
 use super::surface_io::{
     decode_supported_zeta_format, is_full_target_rect, map_zeta_host_depth,
@@ -22,6 +22,7 @@ use super::surface_io::{
     unpack_zeta_depth_stencil, validate_zeta_surface, write_rt_readback_slice_gob_swap,
     write_zeta_raw_slice_gob_swap,
 };
+use super::target_layers::DrawnLayers;
 use super::worker::{
     ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg, WorkerResidentClearColorReq,
     WorkerResidentClearZetaReq,
@@ -30,7 +31,7 @@ use crate::maxwell_3d::{
     Maxwell3dClearColor, ResidentSurfaceSnapshot, Vk3dPerfAtomics, map_rt_format_to_vk,
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, MaxwellDepthFormat};
-use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfacePackingMeta, ranges_overlap};
+use crate::resident_surfaces::{ResidentSurfaceKey, ranges_overlap};
 
 /// A clear only touches the aspects the bound depth buffer has (`Vibeden`
 /// `vk_rasterizer.cpp` `RasterizerVulkan::Clear`).
@@ -150,6 +151,7 @@ impl VkMaxwell3dSink {
                 Some(build_rt_resident_key(
                     &rt,
                     fmt,
+                    DrawnLayers::First,
                     &mut self.phys_range_cache,
                     bus,
                 )?)
@@ -168,6 +170,7 @@ impl VkMaxwell3dSink {
             Some(build_zeta_resident_key(
                 &zeta,
                 host_depth_fmt.to_vk(),
+                DrawnLayers::First,
                 &mut self.phys_range_cache,
                 bus,
             )?)
@@ -176,14 +179,14 @@ impl VkMaxwell3dSink {
         };
         let superseded_image_ids = {
             let mut target_keys = Vec::new();
-            if let Some((ref k, _)) = pre_color_key {
-                target_keys.push((k, is_full_rect));
+            if let Some(ref surface) = pre_color_key {
+                target_keys.push((&surface.key, is_full_rect));
             }
-            if let Some((ref k, _)) = pre_zeta_key {
+            if let Some(TargetSurface { ref key, .. }) = pre_zeta_key {
                 let full_zeta_clear = is_full_rect
                     && clear_depth.is_some()
-                    && (k.zeta_guest_format == Some(0x0A) || clear_stencil.is_some());
-                target_keys.push((k, full_zeta_clear));
+                    && (key.zeta_guest_format == Some(0x0A) || clear_stencil.is_some());
+                target_keys.push((key, full_zeta_clear));
             }
             self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?
         };
@@ -191,7 +194,12 @@ impl VkMaxwell3dSink {
         let mut color_req: Option<Box<WorkerResidentClearColorReq>> = None;
         let mut color_key_for_verify: Option<(ResidentSurfaceKey, Maxwell3dClearColor)> = None;
 
-        if let (Some(rt), Some(fmt), Some((key, footprint))) = (rt_opt, format_opt, pre_color_key) {
+        if let (Some(rt), Some(fmt), Some(surface)) = (rt_opt, format_opt, pre_color_key) {
+            let TargetSurface {
+                key,
+                footprint,
+                packing,
+            } = surface;
             {
                 let clear_color = match fmt.numeric() {
                     RenderTargetNumericClass::Uint => {
@@ -259,10 +267,7 @@ impl VkMaxwell3dSink {
                     clear_color,
                     initial_pixels,
                     clear_rect: (!is_full_rect).then_some(rect),
-                    packing_meta: ResidentSurfacePackingMeta::Color {
-                        rt,
-                        effective_format: fmt,
-                    },
+                    packing_meta: packing,
                     region_write_epoch,
                     page_stamps: Arc::from(page_stamps),
                     pre_assigned_image_id: None,
@@ -271,7 +276,12 @@ impl VkMaxwell3dSink {
         }
 
         let mut zeta_req: Option<Box<WorkerResidentClearZetaReq>> = None;
-        if let Some((key, footprint)) = pre_zeta_key {
+        if let Some(surface) = pre_zeta_key {
+            let TargetSurface {
+                key,
+                footprint,
+                packing,
+            } = surface;
             let zeta = cmd
                 .zeta
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
@@ -333,7 +343,7 @@ impl VkMaxwell3dSink {
                 initial_depth,
                 initial_stencil,
                 clear_rect: (!is_full_rect).then_some(rect),
-                packing_meta: ResidentSurfacePackingMeta::DepthStencil { zeta },
+                packing_meta: packing,
                 region_write_epoch,
                 page_stamps: Arc::from(page_stamps),
                 pre_assigned_image_id: None,
@@ -379,7 +389,7 @@ impl VkMaxwell3dSink {
             && self.device_caps_synced
             && self.worker.is_some()
             && self.cached_mirror_epoch != 0
-            && Arc::ptr_eq(&snapshots, &self.cached_snapshots)
+            && Arc::ptr_eq(&snapshots, &self.mirror.snapshots)
             && snapshots.len()
                 < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
         {
@@ -394,7 +404,8 @@ impl VkMaxwell3dSink {
 
             if let Some(ref mut c) = color_req {
                 let existing = self
-                    .cached_snap_by_key
+                    .mirror
+                    .by_key
                     .get(&c.key)
                     .and_then(|&idx| snapshots.get(idx));
                 let (img_id, mut snap) = if let Some(s) = existing {
@@ -460,7 +471,8 @@ impl VkMaxwell3dSink {
 
             if let Some(ref mut z) = zeta_req {
                 let existing = self
-                    .cached_snap_by_key
+                    .mirror
+                    .by_key
                     .get(&z.key)
                     .and_then(|&idx| snapshots.get(idx));
                 let (img_id, mut snap) = if let Some(s) = existing {

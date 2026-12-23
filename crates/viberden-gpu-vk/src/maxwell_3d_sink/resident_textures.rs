@@ -1,0 +1,911 @@
+//! Textures that the GPU drew: which surfaces stand for their levels, without guest memory.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use ash::vk;
+use viberden_gpu_core::GpuVAddrRange;
+use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
+use viberden_hw_spec::maxwell::{
+    MsaaMode, TextureFormat, TextureType, TicDescriptor, TicHeaderVersion,
+};
+use viberden_shader::{ShaderStage, TexTarget};
+use viberden_types::{ByteLen, GpuVAddr};
+
+use super::ranges::PhysRangeList;
+use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
+use super::textures::{ResidentTexLookupCtx, candidate_snapshots, tex_sample_grid};
+use super::tic::{
+    BlockLinearMipLayout, compute_block_linear_mip_layout_stack, compute_tic_cache_footprint,
+    tic_format_info, tic_host_swizzle, tic_is_stencil_sampling, vk_formats_alias_compatible,
+};
+use crate::maxwell_3d::{
+    GuestLevel, MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
+    decode_f32_le_to_u24_le, map_tic_format_to_vk, tic_format_aspect,
+};
+use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig, SampleGrid};
+use crate::resident_surfaces::{
+    ResidentSurfaceKey, ResidentSurfaceLayout, ranges_cover, ranges_overlap,
+};
+
+/// Bytes of a row of texels in one GOB, the unit in which block-linear memory counts widths.
+const GOB_ROW_BYTES: u64 = 64;
+/// Levels of the largest texture (4096 texels wide) that is put together from surfaces.
+const MAX_CHAIN_LEVEL: u8 = 12;
+/// Layers of the largest array that is put together from surfaces.
+const MAX_CHAIN_LAYERS: u32 = 256;
+
+/// One level of a texture, as its header lays it out.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TextureLevel {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) depth: u32,
+    pub(super) layers: u32,
+    pub(super) is_3d: bool,
+    pub(super) layout: ResidentSurfaceLayout,
+    pub(super) format: TextureFormat,
+    pub(super) vk_format: vk::Format,
+    /// The shader reads the stencil of a depth format.
+    pub(super) reads_stencil: bool,
+    /// The sampler compares depths.
+    pub(super) compares: bool,
+}
+
+/// How the image of a surface stands for a [`TextureLevel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LevelView {
+    pub(super) vk_format: vk::Format,
+    pub(super) aspect: vk::ImageAspectFlags,
+    /// Only a copy will do: the level is a part of the surface, or reads its bits as another
+    /// format.
+    pub(super) copied: bool,
+}
+
+impl TextureLevel {
+    /// The layout of the only level of `tic`.
+    pub(super) fn layout_of(tic: &TicDescriptor) -> Option<ResidentSurfaceLayout> {
+        match tic.header_version {
+            TicHeaderVersion::Pitch => Some(ResidentSurfaceLayout::Linear {
+                pitch_bytes: tic.pitch_bytes,
+            }),
+            TicHeaderVersion::BlockLinear => Some(ResidentSurfaceLayout::BlockLinear {
+                block_height_log2: tic.block_size_log2[1],
+                block_depth_log2: tic.block_size_log2[2],
+            }),
+            _ => None,
+        }
+    }
+
+    /// The first level of `tic`, a flat texture that is read as float.
+    pub(super) fn whole(tic: &TicDescriptor, vk_format: vk::Format) -> Option<Self> {
+        Some(Self {
+            width: tic.width,
+            height: tic.height,
+            depth: 1,
+            layers: 1,
+            is_3d: false,
+            layout: Self::layout_of(tic)?,
+            format: tic.format,
+            vk_format,
+            reads_stencil: false,
+            compares: false,
+        })
+    }
+
+    /// The view that shows this level on a surface that starts at the same address, `None` when
+    /// their texels are not the same ones.
+    pub(super) fn view_of(&self, key: &ResidentSurfaceKey, base: vk::Format) -> Option<LevelView> {
+        let texel_bytes = tic_format_info(self.format)
+            .filter(|info| info.block_w == 1 && info.block_h == 1)?
+            .bytes_per_block;
+        if key.layout != self.layout
+            || key.bpp_bytes != texel_bytes
+            || key.is_3d != self.is_3d
+            || key.depth != self.depth
+            || key.array_layers != self.layers
+        {
+            return None;
+        }
+        let whole = key.width == self.width && key.height == self.height;
+        if !whole && !self.is_corner_of(key) {
+            return None;
+        }
+        // Copies are flat images.
+        self.view_of_texels(key, base, whole)
+            .filter(|view| !(view.copied && self.is_3d))
+    }
+
+    fn view_of_texels(
+        &self,
+        key: &ResidentSurfaceKey,
+        base: vk::Format,
+        whole: bool,
+    ) -> Option<LevelView> {
+        if key.is_depth_stencil {
+            return self.view_of_depth(base, !whole);
+        }
+        let view = |vk_format, aspect, copied| LevelView {
+            vk_format,
+            aspect,
+            copied,
+        };
+        // A shader that reads a depth texture without comparing gets the same number from R32F.
+        if base == vk::Format::R32_SFLOAT
+            && self.vk_format == vk::Format::D32_SFLOAT
+            && !self.compares
+        {
+            return Some(view(base, vk::ImageAspectFlags::COLOR, !whole));
+        }
+        let aspect = tic_format_aspect(self.format);
+        if vk_formats_alias_compatible(base, self.vk_format) {
+            return Some(view(self.vk_format, aspect, !whole));
+        }
+        (aspect == vk::ImageAspectFlags::COLOR).then(|| view(self.vk_format, aspect, true))
+    }
+
+    fn view_of_depth(&self, base: vk::Format, copied: bool) -> Option<LevelView> {
+        let has_stencil = matches!(
+            base,
+            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT
+        );
+        if self.reads_stencil && !has_stencil {
+            return None;
+        }
+        let reads_depth = tic_format_aspect(self.format) == vk::ImageAspectFlags::DEPTH
+            || matches!(
+                self.vk_format,
+                vk::Format::D32_SFLOAT
+                    | vk::Format::D24_UNORM_S8_UINT
+                    | vk::Format::D32_SFLOAT_S8_UINT
+                    | vk::Format::R32_SFLOAT
+                    | vk::Format::R32_UINT
+                    | vk::Format::X8_D24_UNORM_PACK32
+            );
+        reads_depth.then_some(LevelView {
+            vk_format: base,
+            aspect: if self.reads_stencil {
+                vk::ImageAspectFlags::STENCIL
+            } else {
+                vk::ImageAspectFlags::DEPTH
+            },
+            copied,
+        })
+    }
+
+    /// Whether the texels of this level are the first ones of `key`, a larger surface. Games draw
+    /// on surfaces rounded up to whole blocks and sample the part that they need.
+    fn is_corner_of(&self, key: &ResidentSurfaceKey) -> bool {
+        if self.is_3d || self.layers != 1 || self.width > key.width || self.height > key.height {
+            return false;
+        }
+        let gobs = |width: u32| {
+            u64::from(width)
+                .saturating_mul(u64::from(key.bpp_bytes))
+                .div_ceil(GOB_ROW_BYTES)
+        };
+        match self.layout {
+            ResidentSurfaceLayout::Linear { .. } => true,
+            ResidentSurfaceLayout::BlockLinear { .. } => gobs(self.width) == gobs(key.width),
+        }
+    }
+}
+
+/// Whether the memory of `key` starts with that of a texture level.
+pub(super) fn starts_with(key: &ResidentSurfaceKey, level: &[(u64, u64)]) -> bool {
+    let first = |ranges: &[(u64, u64)]| ranges.first().map(|&(start, _)| start);
+    key.phys_ranges.as_ref() == level
+        || (first(&key.phys_ranges) == first(level) && ranges_cover(&key.phys_ranges, level))
+}
+
+/// Whether the surface holds what the memory at `address` holds, or something newer.
+fn is_current(
+    surface: &ResidentSurfaceSnapshot,
+    address: GpuVAddr,
+    len: ByteLen,
+    bus: &dyn GpuMemoryBus,
+) -> bool {
+    surface.dirty_on_gpu
+        || (!surface.page_stamps.is_empty()
+            && ((surface.region_write_epoch.is_some()
+                && bus.region_write_epoch_for_gpu_range(address, len)
+                    == surface.region_write_epoch)
+                || bus.validate_gpu_page_epochs_for_range(address, len, &surface.page_stamps)))
+}
+
+/// A texture of the kinds that surfaces can stand for.
+struct SampledTexture<'a> {
+    tic: &'a TicDescriptor,
+    stage: ShaderStage,
+    slot: u32,
+    sampler: Maxwell3dSamplerConfig,
+    view_type: vk::ImageViewType,
+    sample_grid: Option<SampleGrid>,
+    vk_format: vk::Format,
+    layers: u32,
+    first_level: u8,
+    last_level: u8,
+}
+
+/// A surface found for a level, and where the level is in guest memory.
+struct FoundLevel {
+    surface: ResidentSurfaceSnapshot,
+    view: LevelView,
+    range: GpuVAddrRange,
+}
+
+/// Where the levels of one layer are.
+struct ChainLayout {
+    levels: [BlockLinearMipLayout; 16],
+    count: usize,
+    layer_stride: u64,
+    texel_bytes: u32,
+}
+
+impl ChainLayout {
+    fn level(&self, level: u8) -> Option<BlockLinearMipLayout> {
+        self.levels
+            .get(..self.count)?
+            .get(usize::from(level))
+            .copied()
+    }
+}
+
+/// What surfaces and guest memory give of a texture that is put together level by level.
+#[derive(Default)]
+struct Chain {
+    slices: Vec<MipChainSlice>,
+    guest: Vec<GuestLevel>,
+    ranges: Vec<GpuVAddrRange>,
+    base: Option<vk::Format>,
+    view: Option<LevelView>,
+    any_drawn: bool,
+}
+
+impl<'a> SampledTexture<'a> {
+    fn new(
+        tic: &'a TicDescriptor,
+        stage: ShaderStage,
+        slot: u32,
+        target: TexTarget,
+        sampler: Maxwell3dSamplerConfig,
+    ) -> Option<Self> {
+        use TextureType as T;
+        let sample_grid = tex_sample_grid(tic, target);
+        let (view_type, layers) = match (target.on_sample_grid(), tic.texture_type) {
+            (
+                TexTarget::Color2D,
+                T::Texture2D | T::Texture2DNoMipmap | T::Texture2DArray | T::TextureCubemap,
+            ) => (vk::ImageViewType::TYPE_2D, 1),
+            (TexTarget::ColorArray2D, T::Texture2DArray) => {
+                (vk::ImageViewType::TYPE_2D_ARRAY, tic.depth.max(1))
+            }
+            (TexTarget::ColorArray2D, T::Texture2D | T::Texture2DNoMipmap | T::TextureCubemap) => {
+                (vk::ImageViewType::TYPE_2D_ARRAY, 1)
+            }
+            (TexTarget::ColorCube, T::TextureCubemap) => (vk::ImageViewType::CUBE, 6),
+            (TexTarget::ColorArrayCube, T::TextureCubeArray) => (
+                vk::ImageViewType::CUBE_ARRAY,
+                tic.depth.max(1).saturating_mul(6),
+            ),
+            (TexTarget::Color3D, T::Texture3D) => (vk::ImageViewType::TYPE_3D, 1),
+            _ => return None,
+        };
+        let last_level = if tic.texture_type == T::Texture2DNoMipmap {
+            0
+        } else if tic.res_max_mip_level >= tic.res_min_mip_level {
+            tic.res_max_mip_level.min(tic.max_mip_level)
+        } else {
+            tic.max_mip_level
+        };
+        Some(Self {
+            tic,
+            stage,
+            slot,
+            sampler,
+            view_type,
+            sample_grid,
+            vk_format: map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb).ok()?,
+            layers,
+            first_level: tic.res_min_mip_level,
+            last_level,
+        })
+    }
+
+    fn is_3d(&self) -> bool {
+        self.view_type == vk::ImageViewType::TYPE_3D
+    }
+
+    fn is_cube(&self) -> bool {
+        matches!(
+            self.view_type,
+            vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY
+        )
+    }
+
+    fn has_one_level(&self) -> bool {
+        self.first_level == 0 && self.last_level == 0
+    }
+
+    /// Whether the texture has several levels, faces or layers, each of which may be a surface of
+    /// its own.
+    fn is_chain(&self) -> bool {
+        !self.has_one_level() || self.is_cube() || self.layers > 1
+    }
+
+    /// Whether [`Self::chain_layout`] applies.
+    fn can_be_put_together(&self) -> bool {
+        self.tic.header_version == TicHeaderVersion::BlockLinear
+            && !self.is_3d()
+            && self.layers <= MAX_CHAIN_LAYERS
+            && self.first_level <= self.last_level
+            && self.last_level <= self.tic.max_mip_level
+            && self.last_level <= MAX_CHAIN_LEVEL
+    }
+
+    fn chain_layout(&self) -> Option<ChainLayout> {
+        let info = tic_format_info(self.tic.format)
+            .filter(|info| info.block_w == 1 && info.block_h == 1)?;
+        let (levels, count, layer_stride) = compute_block_linear_mip_layout_stack(
+            self.tic.width,
+            self.tic.height,
+            1,
+            1,
+            1,
+            info.bytes_per_block,
+            self.tic.block_size_log2[1],
+            self.tic.block_size_log2[2],
+            self.tic.tile_width_in_gobs,
+            false,
+            false,
+            u32::from(self.tic.max_mip_level).saturating_add(1),
+        )
+        .ok()?;
+        Some(ChainLayout {
+            levels,
+            count,
+            layer_stride,
+            texel_bytes: info.bytes_per_block,
+        })
+    }
+
+    fn level(&self, width: u32, height: u32, layout: ResidentSurfaceLayout) -> TextureLevel {
+        TextureLevel {
+            width,
+            height,
+            depth: 1,
+            layers: 1,
+            is_3d: false,
+            layout,
+            format: self.tic.format,
+            vk_format: self.vk_format,
+            reads_stencil: tic_is_stencil_sampling(self.tic),
+            compares: self.sampler.compare_op.is_some(),
+        }
+    }
+
+    /// The surface that shows `level`, at `range`.
+    fn find(
+        level: &TextureLevel,
+        range: GpuVAddrRange,
+        phys_ranges: &[(u64, u64)],
+        ctx: &mut ResidentTexLookupCtx<'_>,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<FoundLevel> {
+        let &(first_phys, _) = phys_ranges.first()?;
+        let candidates = match ctx.snapshot_first_phys {
+            Some(first_map) => Some(first_map.get(&first_phys)?.as_slice()),
+            None => None,
+        };
+        for surface in candidate_snapshots(ctx.snapshots, candidates) {
+            if !starts_with(&surface.key, phys_ranges) {
+                continue;
+            }
+            let Some(view) = level.view_of(&surface.key, surface.base_format) else {
+                continue;
+            };
+            if !is_current(surface, range.gpu_va(), range.len(), bus) {
+                ctx.skipped_stale_resident = true;
+                continue;
+            }
+            return Some(FoundLevel {
+                surface: surface.clone(),
+                view,
+                range,
+            });
+        }
+        None
+    }
+
+    fn bind(
+        &self,
+        source: ResidentTexSource,
+        ranges: impl IntoIterator<Item = GpuVAddrRange>,
+        ctx: &mut ResidentTexLookupCtx<'_>,
+    ) {
+        let counter = match source {
+            ResidentTexSource::FeedbackCopy { .. } => ctx.feedback_copies,
+            _ => ctx.as_tex_hits,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        ctx.out_guest_ranges.extend(ranges);
+        ctx.out_bindings.push((
+            ResidentTexBinding {
+                stage: self.stage,
+                slot: self.slot,
+                sampler: self.sampler,
+                source,
+                view_type: self.view_type,
+                sample_grid: self.sample_grid,
+            },
+            self.tic.normalized_coords,
+        ));
+    }
+
+    /// Binds the image of one surface, or a copy of the `extent` of it that the texture shows.
+    fn bind_surface(
+        &self,
+        found: FoundLevel,
+        extent: (u32, u32),
+        ctx: &mut ResidentTexLookupCtx<'_>,
+    ) -> bool {
+        let FoundLevel {
+            surface,
+            view,
+            range,
+        } = found;
+        let swizzle = tic_host_swizzle(self.tic);
+        // A draw cannot sample an image that it also writes.
+        let is_written = ranges_overlap(&surface.key.phys_ranges, ctx.active_write_ranges);
+        if is_written && self.is_3d() {
+            return false;
+        }
+        let source = if view.copied || is_written {
+            ResidentTexSource::FeedbackCopy {
+                handle: surface.handle,
+                surface_key: surface.key,
+                vk_format: view.vk_format,
+                aspect: view.aspect,
+                swizzle,
+                copy_extent: view.copied.then_some(extent),
+            }
+        } else {
+            ResidentTexSource::Direct {
+                handle: surface.handle,
+                surface_key: surface.key,
+                vk_format: view.vk_format,
+                aspect: view.aspect,
+                swizzle,
+            }
+        };
+        self.bind(source, [range], ctx);
+        true
+    }
+
+    /// Binds a texture whose levels are all surfaces.
+    fn bind_drawn_chain(
+        &self,
+        ctx: &mut ResidentTexLookupCtx<'_>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        if !self.can_be_put_together() {
+            return Ok(false);
+        }
+        // Cheap way out for the many textures that no surface has to do with.
+        if self.first_level == 0
+            && let Some(first_map) = ctx.snapshot_first_phys
+            && let Ok(ranges) =
+                ctx.phys_range_cache
+                    .resolve(self.tic.address, ByteLen::new(4096), bus)
+            && let Some(&(first_phys, _)) = ranges.first()
+            && !first_map.contains_key(&first_phys)
+        {
+            return Ok(false);
+        }
+        let Some(layout) = self.chain_layout() else {
+            return Ok(false);
+        };
+        let mut chain = Chain::default();
+        for (layer, index) in self.slices() {
+            let Some((level, range)) = self.slice(&layout, layer, index) else {
+                return Ok(false);
+            };
+            chain.ranges.push(range);
+            let Some(found) = self.find_slice(&level, range, ctx, bus)? else {
+                return Ok(false);
+            };
+            if !found.surface.dirty_on_gpu {
+                ctx.any_clean_resident_hit = true;
+            }
+            if self.layers == 1 && self.first_level == self.last_level {
+                return Ok(self.bind_surface(found, (level.width, level.height), ctx));
+            }
+            if !chain.add(found, layer, self.level_in_view(index), &level) {
+                return Ok(false);
+            }
+        }
+        Ok(self.bind_chain(chain, ctx))
+    }
+
+    /// Binds a texture that the GPU drew only in part: what no surface holds comes from memory.
+    fn bind_partly_drawn_chain(
+        &self,
+        header: [u32; 8],
+        ctx: &mut ResidentTexLookupCtx<'_>,
+        cache: &mut TextureDecodeCache,
+        scratch: &mut DrawScratchBuffers,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        if !self.is_chain()
+            || !self.can_be_put_together()
+            || self.tic.msaa_mode != MsaaMode::Msaa1x1
+        {
+            return Ok(false);
+        }
+        let Some(layout) = self.chain_layout() else {
+            return Ok(false);
+        };
+        let mut chain = Chain::default();
+        let mut missing = Vec::new();
+        for (layer, index) in self.slices() {
+            let Some((level, range)) = self.slice(&layout, layer, index) else {
+                return Ok(false);
+            };
+            chain.ranges.push(range);
+            if let Some(found) = self.find_slice(&level, range, ctx, bus)? {
+                chain.any_drawn |= found.surface.dirty_on_gpu;
+                if !chain.add(found, layer, self.level_in_view(index), &level) {
+                    return Ok(false);
+                }
+            } else {
+                missing.push((layer, index, range));
+            }
+        }
+        // Without a level that only the GPU has, the texture is one like any other. Texels decoded
+        // from memory have no stencil.
+        let Some(base) = chain.base.filter(|_| chain.any_drawn) else {
+            return Ok(false);
+        };
+        if tic_is_stencil_sampling(self.tic) {
+            return Ok(false);
+        }
+        for (layer, index, range) in missing {
+            let Some(level) = layout.level(index) else {
+                return Ok(false);
+            };
+            let phys_ranges = ctx
+                .phys_range_cache
+                .resolve(range.gpu_va(), range.len(), bus)?;
+            let tic = level_header(self.tic, &level, range.gpu_va());
+            let under_surface = ctx.land_handle.overlaps_dirty_phys_ranges(&phys_ranges);
+            if under_surface
+                && ctx
+                    .land_handle
+                    .land_overlapping_phys_ranges(&phys_ranges, bus)?
+                    > 0
+            {
+                ctx.land_handle
+                    .count_texture_landing(&tic, ctx.snapshots, &phys_ranges);
+            }
+            if compute_tic_cache_footprint(&tic) != Some(level.footprint) {
+                return Ok(false);
+            }
+            // No header has these last words, so the key is that of no texture.
+            let [w0, w1, w2, w3, ..] = header;
+            let place = (layer << 8) | u32::from(index);
+            let key = [w0, w1, w2, w3, u32::MAX, level.width, level.height, place];
+            let decoded =
+                cache.get_or_decode_with_fast_path(&tic, key, bus, scratch, under_surface)?;
+            let texels = u64::from(level.width).saturating_mul(u64::from(level.height));
+            let texel_bytes = match decoded.vk_format {
+                vk::Format::D32_SFLOAT => 4,
+                vk::Format::D16_UNORM => 2,
+                _ => layout.texel_bytes,
+            };
+            if decoded.vk_format != self.vk_format
+                || decoded.content_id == 0
+                || u64::try_from(decoded.pixels.len()).ok()
+                    != texels.checked_mul(u64::from(texel_bytes))
+            {
+                return Ok(false);
+            }
+            let Some(pixels) = texels_beside(base, decoded.vk_format, decoded.pixels) else {
+                return Ok(false);
+            };
+            chain.guest.push(GuestLevel {
+                layer,
+                mip: self.level_in_view(index),
+                width: level.width,
+                height: level.height,
+                content_id: decoded.content_id,
+                pixels,
+            });
+        }
+        Ok(self.bind_chain(chain, ctx))
+    }
+
+    fn slices(&self) -> impl Iterator<Item = (u32, u8)> + use<> {
+        let levels = self.first_level..=self.last_level;
+        (0..self.layers).flat_map(move |layer| levels.clone().map(move |level| (layer, level)))
+    }
+
+    fn level_in_view(&self, level: u8) -> u32 {
+        u32::from(level.saturating_sub(self.first_level))
+    }
+
+    fn slice(
+        &self,
+        layout: &ChainLayout,
+        layer: u32,
+        index: u8,
+    ) -> Option<(TextureLevel, GpuVAddrRange)> {
+        let mip = layout.level(index)?;
+        let offset = u64::from(layer)
+            .checked_mul(layout.layer_stride)?
+            .checked_add(mip.offset)?;
+        let address = self.tic.address.checked_add(ByteLen::new(offset))?;
+        let level = self.level(
+            mip.width,
+            mip.height,
+            ResidentSurfaceLayout::BlockLinear {
+                block_height_log2: mip.height_log2,
+                block_depth_log2: mip.depth_log2,
+            },
+        );
+        Some((
+            level,
+            GpuVAddrRange::new(address, ByteLen::new(mip.footprint)).ok()?,
+        ))
+    }
+
+    fn find_slice(
+        &self,
+        level: &TextureLevel,
+        range: GpuVAddrRange,
+        ctx: &mut ResidentTexLookupCtx<'_>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<Option<FoundLevel>, GpuExecError> {
+        let phys_ranges = ctx
+            .phys_range_cache
+            .resolve(range.gpu_va(), range.len(), bus)?;
+        // The image that the levels are copied to has one sample per texel.
+        Ok(Self::find(level, range, &phys_ranges, ctx, bus)
+            .filter(|found| found.surface.key.sample_count == Maxwell3dSampleCount::S1))
+    }
+
+    fn bind_chain(&self, chain: Chain, ctx: &mut ResidentTexLookupCtx<'_>) -> bool {
+        let Some(view) = chain.view else {
+            return false;
+        };
+        let source = ResidentTexSource::MipChainAssemble {
+            mips: Arc::from(chain.slices),
+            guest_levels: Arc::from(chain.guest),
+            mip_levels: self.level_in_view(self.last_level).saturating_add(1),
+            array_layers: self.layers,
+            cube_compatible: self.is_cube(),
+            vk_format: view.vk_format,
+            aspect: view.aspect,
+            swizzle: tic_host_swizzle(self.tic),
+        };
+        self.bind(source, chain.ranges, ctx);
+        true
+    }
+
+    /// Binds a texture that one surface holds, with every layer of it. Gives the memory of the
+    /// texture when there is none and it was looked up in full.
+    fn bind_whole(
+        &self,
+        ctx: &mut ResidentTexLookupCtx<'_>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(bool, Option<PhysRangeList>), GpuExecError> {
+        let is_whole_footprint =
+            self.layers > 1 || (self.tic.max_mip_level == 0 && self.tic.res_max_mip_level == 0);
+        let mut first_level = *self.tic;
+        if self.layers == 1 {
+            first_level.max_mip_level = 0;
+            first_level.res_max_mip_level = 0;
+        }
+        let (Some(footprint), Some(layout)) = (
+            compute_tic_cache_footprint(&first_level),
+            TextureLevel::layout_of(self.tic),
+        ) else {
+            return Ok((false, None));
+        };
+        let phys_ranges =
+            ctx.phys_range_cache
+                .resolve(self.tic.address, ByteLen::new(footprint), bus)?;
+        let level = TextureLevel {
+            depth: if self.is_3d() {
+                self.tic.depth.max(1)
+            } else {
+                1
+            },
+            layers: self.layers,
+            is_3d: self.is_3d(),
+            ..self.level(self.tic.width, self.tic.height, layout)
+        };
+        if let Ok(range) = GpuVAddrRange::new(self.tic.address, ByteLen::new(footprint))
+            && let Some(found) = Self::find(&level, range, &phys_ranges, ctx, bus)
+        {
+            let is_clean = !found.surface.dirty_on_gpu;
+            if self.bind_surface(found, (level.width, level.height), ctx) {
+                ctx.any_clean_resident_hit |= is_clean;
+                return Ok((true, None));
+            }
+        }
+        Ok((false, is_whole_footprint.then_some(phys_ranges)))
+    }
+}
+
+impl Chain {
+    /// Adds the level `mip` of `layer`. `false` when its image cannot be copied to the others'.
+    fn add(&mut self, found: FoundLevel, layer: u32, mip: u32, level: &TextureLevel) -> bool {
+        let base = found.surface.base_format;
+        let first = *self.base.get_or_insert(base);
+        if first != base && found.surface.key.is_depth_stencil {
+            return false;
+        }
+        self.view.get_or_insert(found.view);
+        self.slices.push(MipChainSlice {
+            surface: found.surface.key,
+            handle: found.surface.handle,
+            layer,
+            mip,
+            width: level.width,
+            height: level.height,
+        });
+        true
+    }
+}
+
+/// Decoded texels of `format`, as a copy to an image that holds levels of `base` surfaces takes
+/// them. `None` when they cannot share one image.
+fn texels_beside(base: vk::Format, format: vk::Format, texels: Arc<[u8]>) -> Option<Arc<[u8]>> {
+    use vk::Format as F;
+    match (format, base) {
+        (F::D32_SFLOAT, F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT | F::R32_SFLOAT)
+        | (F::D16_UNORM, F::D16_UNORM) => Some(texels),
+        (F::D32_SFLOAT, F::D24_UNORM_S8_UINT) => {
+            let mut words = texels.to_vec();
+            decode_f32_le_to_u24_le(&mut words);
+            Some(Arc::from(words))
+        }
+        (F::D16_UNORM, F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT) => {
+            let depths = texels.as_chunks::<2>().0;
+            Some(
+                depths
+                    .iter()
+                    .flat_map(|&z| (f32::from(u16::from_le_bytes(z)) / 65_535.0).to_le_bytes())
+                    .collect(),
+            )
+        }
+        (F::D32_SFLOAT | F::D16_UNORM, _) => None,
+        _ => Some(texels),
+    }
+}
+
+/// The header of one `level` of `tic` as a texture of its own.
+fn level_header(tic: &TicDescriptor, level: &BlockLinearMipLayout, at: GpuVAddr) -> TicDescriptor {
+    TicDescriptor {
+        address: at,
+        texture_type: TextureType::Texture2DNoMipmap,
+        width: level.width,
+        height: level.height,
+        depth: 1,
+        base_layer: 0,
+        max_mip_level: 0,
+        res_min_mip_level: 0,
+        res_max_mip_level: 0,
+        block_size_log2: [tic.block_size_log2[0], level.height_log2, level.depth_log2],
+        tile_width_in_gobs: if level.tiled_row_bytes == level.row_bytes {
+            0
+        } else {
+            tic.tile_width_in_gobs
+        },
+        ..*tic
+    }
+}
+
+/// Binds the texture of `tic` from the surfaces that hold all of it. When there are none, gives
+/// the memory of the texture if it was looked up in full.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "names the slot and the texture of one lookup"
+)]
+pub(super) fn try_resolve_resident_tex_binding(
+    tic: &TicDescriptor,
+    stage: ShaderStage,
+    slot: u32,
+    target: TexTarget,
+    sampler: Maxwell3dSamplerConfig,
+    speculative_heap: bool,
+    ctx: &mut ResidentTexLookupCtx<'_>,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(bool, Option<PhysRangeList>), GpuExecError> {
+    if ctx.snapshots.is_empty() {
+        return Ok((false, None));
+    }
+    // The heap declares every texture as float, and a stencil reads as an integer.
+    if speculative_heap && tic_is_stencil_sampling(tic) {
+        return Ok((false, None));
+    }
+    let Some(texture) = SampledTexture::new(tic, stage, slot, target, sampler) else {
+        return Ok((false, None));
+    };
+    if texture.is_chain() && !texture.is_3d() {
+        if texture.bind_drawn_chain(ctx, bus)? {
+            return Ok((true, None));
+        }
+        // An array may be one surface with all of its layers.
+        if !texture.has_one_level() || texture.is_cube() {
+            return Ok((false, None));
+        }
+    }
+    if !texture.has_one_level() {
+        return Ok((false, None));
+    }
+    texture.bind_whole(ctx, bus)
+}
+
+/// Binds the texture of `tic` from the surfaces that hold some of its levels, and the rest of it
+/// from guest memory. `header` are the words of `tic`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "names the slot and the texture of one lookup"
+)]
+pub(super) fn try_bind_partly_drawn_texture(
+    tic: &TicDescriptor,
+    header: [u32; 8],
+    stage: ShaderStage,
+    slot: u32,
+    target: TexTarget,
+    sampler: Maxwell3dSamplerConfig,
+    ctx: &mut ResidentTexLookupCtx<'_>,
+    cache: &mut TextureDecodeCache,
+    scratch: &mut DrawScratchBuffers,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<bool, GpuExecError> {
+    let Some(texture) = SampledTexture::new(tic, stage, slot, target, sampler) else {
+        return Ok(false);
+    };
+    texture.bind_partly_drawn_chain(header, ctx, cache, scratch, bus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_depths_become_what_the_drawn_levels_hold() {
+        let copied = |base, format, texels: &[u8]| texels_beside(base, format, Arc::from(texels));
+        let (half, all) = (0.5f32.to_le_bytes(), 1.0f32.to_le_bytes());
+        let floats = [half, all].concat();
+
+        // An image of 24 bits takes them as whole numbers.
+        let unorm = copied(
+            vk::Format::D24_UNORM_S8_UINT,
+            vk::Format::D32_SFLOAT,
+            &floats,
+        );
+        let words: Vec<u32> = unorm
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&word| u32::from_le_bytes(word))
+            .collect();
+        assert_eq!(words, [0x80_0000, 0xFF_FFFF]);
+
+        // One of floats takes 16 bits as floats, and floats as they are.
+        let (z16, float) = (vk::Format::D16_UNORM, vk::Format::D32_SFLOAT_S8_UINT);
+        let widened = copied(float, z16, &[0, 0, 0xFF, 0xFF]).unwrap();
+        assert_eq!(*widened, [0.0f32.to_le_bytes(), all].concat());
+        let kept = copied(float, vk::Format::D32_SFLOAT, &floats).unwrap();
+        assert_eq!(*kept, floats);
+
+        // Depths never go beside colours of another kind, and colours are not touched.
+        let colour = vk::Format::R8G8B8A8_UNORM;
+        assert!(copied(colour, vk::Format::D32_SFLOAT, &floats).is_none());
+        assert_eq!(*copied(colour, colour, &floats).unwrap(), floats);
+    }
+}

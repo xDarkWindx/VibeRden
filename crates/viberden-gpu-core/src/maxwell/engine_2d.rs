@@ -80,7 +80,10 @@ pub mod fermi2d_reg {
 /// Sample origin convention for Fermi 2D `PIXELS_FROM_MEMORY` blits (`sample_mode` bit 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fermi2dOrigin {
-    /// Pixel-center sampling (`0`): destination pixel `d` samples at `src_0 + (d + 0.5) * step`.
+    /// Texel-center sampling (`0`): destination pixel `d` samples at `src_0 + d * step + 0.5`.
+    ///
+    /// The half is of a source texel, not of a step: Mesa's `nvc0_blit_eng2d` starts a mirrored
+    /// blit at `x - 1`, and drivers start one that halves a surface at `0.5` to average its texels.
     Center,
     /// Pixel-corner sampling (`1`): destination pixel `d` samples at `src_0 + d * step`.
     Corner,
@@ -110,16 +113,15 @@ pub enum Fermi2dFilter {
 /// Using `i128` avoids any overflow across the full `i64` 32.32 fixed-point and `u32` index range.
 #[must_use]
 pub fn sample_coord_fixed_2x(src_0: i64, step: i64, dst_index: u32, origin: Fermi2dOrigin) -> i128 {
-    let offset_2x: i128 = match origin {
-        Fermi2dOrigin::Center => 1,
+    let half_texel_2x: i128 = match origin {
+        Fermi2dOrigin::Center => 1 << 32,
         Fermi2dOrigin::Corner => 0,
     };
-    let factor = i128::from(dst_index)
+    i128::from(dst_index)
+        .wrapping_mul(i128::from(step))
+        .wrapping_add(i128::from(src_0))
         .wrapping_mul(2)
-        .wrapping_add(offset_2x);
-    i128::from(src_0)
-        .wrapping_mul(2)
-        .wrapping_add(factor.wrapping_mul(i128::from(step)))
+        .wrapping_add(half_texel_2x)
 }
 
 /// Memory layout of a Fermi 2D source or destination surface.
@@ -887,12 +889,17 @@ mod tests {
             }
         );
 
-        // Same 2x scale with Center origin (bit 0 = 0, bit 4 = 1) samples at src_0 + (d + 0.5) * step
-        // (pixels 11..=41 and 7..=21).
+        // Same 2x scale with Center origin (bit 0 = 0, bit 4 = 1), from 10.5 and 6: half a texel more
+        // is 11..=41 and 6.5..=20.5.
         call(
             &mut eng,
             fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE,
             1 << 4,
+        )?;
+        call(
+            &mut eng,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_FRAC,
+            0x8000_0000,
         )?;
         let op3 = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 6)?
             .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit op"))?;
@@ -901,11 +908,12 @@ mod tests {
             op3.src_rect,
             Fermi2dRect {
                 x0: 11,
-                y0: 7,
+                y0: 6,
                 x1: 42,
-                y1: 22,
+                y1: 21,
             }
         );
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_FRAC, 0)?;
 
         // Exact boundary blit covering [0..64) x [0..32) must succeed.
         call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0)?;
@@ -1301,7 +1309,7 @@ mod tests {
             );
         }
 
-        // Flipped X & Y (du_dx = -1.0, dv_dy = -1.0) from (3.0, 2.0) across 3x2 must succeed.
+        // Flipped X & Y (du_dx = -1.0, dv_dy = -1.0) from (2.0, 1.0) across 3x2 must succeed.
         call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 3)?;
         call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 2)?;
         call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_FRAC, 0)?;
@@ -1316,8 +1324,8 @@ mod tests {
             fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT,
             u32::MAX,
         )?;
-        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 3)?;
-        let flipped = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 2)?
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 2)?;
+        let flipped = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 1)?
             .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit op"))?;
         assert_eq!(flipped.du_dx, -(1_i64 << 32));
         assert_eq!(flipped.dv_dy, -(1_i64 << 32));
@@ -1331,12 +1339,12 @@ mod tests {
             }
         );
 
-        // Exact out-of-bounds boundaries: flipped past 0 (src_x0 = 2, width = 3 -> last = -0.5)
-        // and exact max_px == src_limit (src_x0 = 4 -> first = 3.5 >= 3).
-        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 2)?;
-        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 2).is_err());
-        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 4)?;
-        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 2).is_err());
+        // Exact out-of-bounds boundaries: flipped past 0 (src_x0 = 1, width = 3 -> last = -0.5)
+        // and exact max_px == src_limit (src_x0 = 3 -> first = 3.5 >= 3).
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 1)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 1).is_err());
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 3)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 1).is_err());
 
         // Direct check of sample_coord_fixed_2x for both origins.
         assert_eq!(
@@ -1346,6 +1354,11 @@ mod tests {
         assert_eq!(
             sample_coord_fixed_2x(0, 1_i64 << 32, 2, Fermi2dOrigin::Corner),
             4_i128 << 32
+        );
+        // Halving a surface from 0.5: pixel 2 falls between texels 4 and 5.
+        assert_eq!(
+            sample_coord_fixed_2x(1 << 31, 2_i64 << 32, 2, Fermi2dOrigin::Center),
+            10_i128 << 32
         );
         Ok(())
     }

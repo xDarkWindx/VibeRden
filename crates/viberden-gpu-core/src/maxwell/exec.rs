@@ -6720,7 +6720,8 @@ mod tests {
         push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 8, 0);
         push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 9, src_va as u32);
 
-        // 2x upscale (2x2 -> 4x4) with Point filter: du_dx = 0.5, dv_dy = 0.5.
+        // 2x upscale (2x2 -> 4x4) with Point filter: du_dx = 0.5, dv_dy = 0.5,
+        // starting at -0.25.
         push_one(
             &mut words,
             2,
@@ -6749,16 +6750,26 @@ mod tests {
             &mut words,
             2,
             fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_FRAC,
-            0,
+            0xC000_0000,
         );
-        push_one(&mut words, 2, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0);
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT,
+            u32::MAX,
+        );
         push_one(
             &mut words,
             2,
             fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_FRAC,
-            0,
+            0xC000_0000,
         );
-        push_one(&mut words, 2, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0);
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT,
+            u32::MAX,
+        );
 
         bus.write_words(pb_va, &words);
         let entry = make_gpfifo_entry(pb_va, words.len());
@@ -8666,6 +8677,12 @@ mod tests {
         exec.submit_gpfifo(WorkSeq::new(work_seq), &[entry], bus)
     }
 
+    /// Where drivers start a blit whose first pixel begins at texel boundary `edge`, for
+    /// `Fermi2dOrigin::Center`.
+    const fn center_start(edge: i64, step: i64) -> i64 {
+        (edge << 32) + (step >> 1) - (FIXED_32_32_ONE >> 1)
+    }
+
     #[test]
     fn fermi_2d_gpfifo_exact_32_32_point_scaling_both_steps_and_flipped() {
         let mut bus = MockGpuBus::new(0);
@@ -8714,7 +8731,7 @@ mod tests {
                     sample_mode: 0,
                     du_dx,
                     dv_dy: FIXED_32_32_ONE,
-                    src_x0: 0,
+                    src_x0: center_start(0, du_dx),
                     src_y0: 0,
                 },
             )
@@ -8749,8 +8766,8 @@ mod tests {
                 sample_mode: 0,
                 du_dx: -FIXED_32_32_ONE,
                 dv_dy: -FIXED_32_32_ONE,
-                src_x0: 3_i64 << 32,
-                src_y0: 2_i64 << 32,
+                src_x0: center_start(3, -FIXED_32_32_ONE),
+                src_y0: center_start(2, -FIXED_32_32_ONE),
             },
         )
         .unwrap();
@@ -8760,7 +8777,7 @@ mod tests {
         assert_eq!([row0[0], row0[4], row0[8]], [60, 50, 40]);
         assert_eq!([row1[0], row1[4], row1[8]], [30, 20, 10]);
 
-        // Flipped + fractional scale (du_dx = -0x0_99999999, src_x0 = 3.0) -> [30, 30, 20, 10, 10].
+        // Flipped + fractional scale (du_dx = -0x0_99999999, from x = 3.0) -> [30, 30, 20, 10, 10].
         bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 64]).unwrap();
         run_gpfifo_fermi2d_linear(
             &mut bus,
@@ -8784,7 +8801,7 @@ mod tests {
                 sample_mode: 0,
                 du_dx: -0x0_9999_9999_i64,
                 dv_dy: FIXED_32_32_ONE,
-                src_x0: 3_i64 << 32,
+                src_x0: center_start(3, -0x0_9999_9999_i64),
                 src_y0: 0,
             },
         )
@@ -8966,7 +8983,7 @@ mod tests {
                 du_dx: FIXED_32_32_ONE,
                 dv_dy: -FIXED_32_32_ONE,
                 src_x0: 0,
-                src_y0: 2_i64 << 32,
+                src_y0: center_start(2, -FIXED_32_32_ONE),
             },
         )
         .unwrap();
@@ -9009,8 +9026,8 @@ mod tests {
         assert_eq!(bus.read_vec(dst_va, 4)[0], 78);
 
         // 7. Corner origin (sample_mode = 1) vs Center origin (sample_mode = 0) with 2x downscale:
-        //    src row = [10, 20, 30, 40], du_dx = 2.0, src_x0 = 0.0, blit_w = 2:
-        //    Corner -> pixels 0, 2 => [10, 30]; Center -> pixels 1, 3 => [20, 40].
+        //    src row = [10, 20, 30, 40], du_dx = 2.0, src_x0 = 0.5, blit_w = 2:
+        //    Corner -> 0.5, 2.5 => [10, 30]; Center -> 1.0, 3.0 => [20, 40].
         let row_4: [u8; 16] = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
         bus.write_gpu(GpuVAddr::new(src_va), &row_4).unwrap();
         for (idx, (sample_mode, expected)) in [(1_u32, [10_u8, 30]), (0_u32, [20_u8, 40])]
@@ -9040,7 +9057,7 @@ mod tests {
                     sample_mode,
                     du_dx: 2_i64 << 32,
                     dv_dy: FIXED_32_32_ONE,
-                    src_x0: 0,
+                    src_x0: FIXED_32_32_ONE >> 1,
                     src_y0: 0,
                 },
             )
@@ -9095,7 +9112,7 @@ mod tests {
                 sample_mode: 0, // Point + Center
                 du_dx: 0x0_8000_0000,
                 dv_dy: FIXED_32_32_ONE,
-                src_x0: 0,
+                src_x0: center_start(0, 0x0_8000_0000),
                 src_y0: 0,
             },
         )
@@ -9108,7 +9125,7 @@ mod tests {
         assert_eq!(&scaled[16..20], &t2);
         assert_eq!(&scaled[20..24], &t2);
 
-        // Scaled + X-flipped 0xD1 (3x1 -> 6x1, src_x0 = 3.0, DU_DX = -0.5) must reverse all bytes.
+        // Scaled + X-flipped 0xD1 (3x1 -> 6x1, from x = 3.0, DU_DX = -0.5) must reverse all bytes.
         bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 64]).unwrap();
         run_gpfifo_fermi2d_linear(
             &mut bus,
@@ -9132,7 +9149,7 @@ mod tests {
                 sample_mode: 0,
                 du_dx: -0x0_8000_0000,
                 dv_dy: FIXED_32_32_ONE,
-                src_x0: 3_i64 << 32,
+                src_x0: center_start(3, -0x0_8000_0000),
                 src_y0: 0,
             },
         )
@@ -9168,7 +9185,7 @@ mod tests {
                 sample_mode: 1 << 4, // Bilinear
                 du_dx: 0x0_8000_0000,
                 dv_dy: FIXED_32_32_ONE,
-                src_x0: 0,
+                src_x0: center_start(0, 0x0_8000_0000),
                 src_y0: 0,
             },
         )

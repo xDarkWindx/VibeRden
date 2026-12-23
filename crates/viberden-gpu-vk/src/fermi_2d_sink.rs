@@ -168,19 +168,56 @@ fn intersect_rects(a: Fermi2dRect, b: Fermi2dRect) -> Option<Fermi2dRect> {
     }
 }
 
-/// Converts an exact integer 32.32 fixed-point coordinate in `[0, max_dim]` to `i32`, failing
-/// closed on non-zero fractional bits or out-of-bounds values (zero silent truncation/clamping).
-fn fixed_32_32_to_i32_exact(val: i128, max_dim: u32) -> Result<i32, GpuExecError> {
-    if (val & 0xFFFF_FFFF) != 0 {
+/// Where `vkCmdBlitImage` has to read one axis of a blit, `[start, end)` in whole source texels, for
+/// the destination pixels `from..to` counted from the start of the rectangle.
+///
+/// Vulkan samples pixel `d` at `start + (d + 0.5) * step`. The engine samples it at
+/// `src_0 + d * step`, plus half a texel for [`Fermi2dOrigin::Center`].
+fn source_span(
+    (src_0, step): (i64, i64),
+    origin: Fermi2dOrigin,
+    (from, to): (u32, u32),
+    limit: u32,
+) -> Result<(i32, i32), GpuExecError> {
+    let (src_0, step) = (i128::from(src_0), i128::from(step));
+    let at = |start: i128, pixel: u32| start.saturating_add(step.saturating_mul(i128::from(pixel)));
+    let (start, end) = match origin {
+        // A start or an end between two texels can only be approached (Vibeden `fermi_2d.cpp:79-99`):
+        // `floor(step / 2)` whole texels stand for the half step, and the length is rounded, since
+        // drivers cut the step off after a few digits.
+        Fermi2dOrigin::Corner => {
+            let start = at(src_0.saturating_sub((step >> 33) << 32), from) >> 32;
+            let len = at(0, to).saturating_sub(at(0, from));
+            let texels = len.saturating_add((1 << 31) - 1) >> 32;
+            (start, start.saturating_add(texels))
+        }
+        Fermi2dOrigin::Center => {
+            let start = src_0.saturating_add(1 << 31).saturating_sub(step >> 1);
+            (whole_texel(at(start, from))?, whole_texel(at(start, to))?)
+        }
+    };
+    if start < 0 || end > i128::from(limit) {
+        return Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"));
+    }
+    let to_i32 = |texel: i128| {
+        i32::try_from(texel).map_err(|_| GpuExecError::InvalidSurface("fermi2d_coord_overflow"))
+    };
+    Ok((to_i32(start)?, to_i32(end)?))
+}
+
+/// The texel boundary that a 32.32 coordinate stands on.
+///
+/// The step is rounded, so the far end of a wide blit is off by a little. Samplers place a sample
+/// with 8 bits below the texel; anything farther from a boundary would show and is refused.
+fn whole_texel(coord: i128) -> Result<i128, GpuExecError> {
+    const SAMPLER_PRECISION: i128 = 1 << 24;
+    let nearest = coord.saturating_add(1 << 31) >> 32;
+    if coord.abs_diff(nearest << 32) > SAMPLER_PRECISION.unsigned_abs() {
         return Err(GpuExecError::UnsupportedOp {
             op: "fermi2d_fractional_src_coord",
         });
     }
-    let int_part = val >> 32;
-    if int_part < 0 || int_part > i128::from(max_dim) {
-        return Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"));
-    }
-    i32::try_from(int_part).map_err(|_| GpuExecError::InvalidSurface("fermi2d_coord_overflow"))
+    Ok(nearest)
 }
 
 pub(crate) type BlitOffsetPair = ([vk::Offset3D; 2], [vk::Offset3D; 2]);
@@ -227,50 +264,16 @@ pub(crate) fn compute_fermi2d_blit_regions(
         None => op.dst_rect,
     };
 
-    let off_col_start = i128::from(clipped_dst.x0.saturating_sub(op.dst_rect.x0));
-    let off_row_start = i128::from(clipped_dst.y0.saturating_sub(op.dst_rect.y0));
-    let off_col_end = i128::from(clipped_dst.x1.saturating_sub(op.dst_rect.x0));
-    let off_row_end = i128::from(clipped_dst.y1.saturating_sub(op.dst_rect.y0));
-
-    // Per Tegra Fermi 2D / Vibeden `fermi_2d.cpp:79-99`, `Origin::Corner` shifts the source start
-    // by `floor(step / 2)` whole texels into Vulkan's pixel-center blit coordinate space.
-    let (adj_src_x0, adj_src_y0) = if op.origin == Fermi2dOrigin::Corner {
-        (
-            i128::from(op.src_x0).saturating_sub(i128::from((op.du_dx >> 33) << 32)),
-            i128::from(op.src_y0).saturating_sub(i128::from((op.dv_dy >> 33) << 32)),
-        )
-    } else {
-        (i128::from(op.src_x0), i128::from(op.src_y0))
-    };
-
-    let src_col0 = adj_src_x0.saturating_add(off_col_start.saturating_mul(i128::from(op.du_dx)));
-    let src_row0 = adj_src_y0.saturating_add(off_row_start.saturating_mul(i128::from(op.dv_dy)));
-    let src_col1 = adj_src_x0.saturating_add(off_col_end.saturating_mul(i128::from(op.du_dx)));
-    let src_row1 = adj_src_y0.saturating_add(off_row_end.saturating_mul(i128::from(op.dv_dy)));
-
-    let (left_s, top_s, right_s, bottom_s) = if op.origin == Fermi2dOrigin::Corner {
-        let to_floor_i32 = |val: i128, max_dim: u32| -> Result<i32, GpuExecError> {
-            let int_part = val >> 32;
-            if val < 0 || int_part < 0 || int_part > i128::from(max_dim) {
-                return Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"));
-            }
-            i32::try_from(int_part)
-                .map_err(|_| GpuExecError::InvalidSurface("fermi2d_coord_overflow"))
-        };
-        (
-            to_floor_i32(src_col0, op.src.width)?,
-            to_floor_i32(src_row0, op.src.height)?,
-            to_floor_i32(src_col1, op.src.width)?,
-            to_floor_i32(src_row1, op.src.height)?,
-        )
-    } else {
-        (
-            fixed_32_32_to_i32_exact(src_col0, op.src.width)?,
-            fixed_32_32_to_i32_exact(src_row0, op.src.height)?,
-            fixed_32_32_to_i32_exact(src_col1, op.src.width)?,
-            fixed_32_32_to_i32_exact(src_row1, op.src.height)?,
-        )
-    };
+    let columns = (
+        clipped_dst.x0.saturating_sub(op.dst_rect.x0),
+        clipped_dst.x1.saturating_sub(op.dst_rect.x0),
+    );
+    let rows = (
+        clipped_dst.y0.saturating_sub(op.dst_rect.y0),
+        clipped_dst.y1.saturating_sub(op.dst_rect.y0),
+    );
+    let (left_s, right_s) = source_span((op.src_x0, op.du_dx), op.origin, columns, op.src.width)?;
+    let (top_s, bottom_s) = source_span((op.src_y0, op.dv_dy), op.origin, rows, op.src.height)?;
     if left_s == right_s || top_s == bottom_s {
         return Err(GpuExecError::InvalidSurface("fermi2d_degenerate_src_rect"));
     }
@@ -1272,7 +1275,7 @@ mod tests {
 
     use super::{
         VkFermi2dSink, VkFermi2dSinkConfig, compute_fermi2d_blit_regions,
-        fermi2d_surface_footprint_bytes, map_fermi2d_format_to_vk,
+        fermi2d_surface_footprint_bytes, map_fermi2d_format_to_vk, source_span,
     };
 
     #[derive(Default)]
@@ -1705,6 +1708,7 @@ mod tests {
         let mut op2 = base_op(dst_lin, dst_bl);
         op2.du_dx = 2i64 << 32;
         op2.dv_dy = 2i64 << 32;
+        (op2.src_x0, op2.src_y0) = (1 << 31, 1 << 31);
         op2.origin = Fermi2dOrigin::Center;
         op2.filter = Fermi2dFilter::Bilinear;
         sink.blit_2d(&op2, &mut bus).unwrap();
@@ -1769,9 +1773,10 @@ mod tests {
                              sample_mode: u32,
                              du_dx_frac: u32,
                              du_dx_int: u32,
-                             src_x0_int: u32,
+                             src_x0: (u32, u32),
                              dst_block_linear: bool|
          -> Vec<u32> {
+            let (src_x0_frac, src_x0_int) = src_x0;
             let mut pb = Vec::new();
             pb.extend_from_slice(&[hdr_inc(0x0000, 1), 0x902D]);
             pb.push(hdr_inc(fermi2d_reg::DST_BASE, 10));
@@ -1807,7 +1812,18 @@ mod tests {
             ]);
             pb.push(hdr_inc(fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
             pb.extend_from_slice(&[
-                0, 0, dst_w, 1, du_dx_frac, du_dx_int, 0, 1, 0, src_x0_int, 0, 0,
+                0,
+                0,
+                dst_w,
+                1,
+                du_dx_frac,
+                du_dx_int,
+                0,
+                1,
+                src_x0_frac,
+                src_x0_int,
+                0,
+                0,
             ]);
             pb
         };
@@ -1839,21 +1855,27 @@ mod tests {
         };
 
         // 1. Corner + Point 4->2 (origin=Corner=1<<0, du_dx=2.0): CPU fallback yields exact corners [10, 30], 0 Vk blits.
-        let pb_corner = build_blit_pb(2, 0x01, 0, 2, 0, false);
+        let pb_corner = build_blit_pb(2, 0x01, 0, 2, (0, 0), false);
         submit_pb(&pb_corner, &mut bus, &mut sink_2d).unwrap();
         let out_corner = bus.read_bytes(dst_va, 8);
         assert_eq!([out_corner[0], out_corner[4]], [10, 30]);
         assert_eq!(sink_2d.blits_executed(), 0);
 
-        // 2. Center + Point 4->2 (origin=Center=0, du_dx=2.0): Vulkan blit yields centers [20, 40].
-        let pb_center = build_blit_pb(2, 0x00, 0, 2, 0, false);
+        // 2. Center 4->2 (origin=Center=0, du_dx=2.0) samples the middles of texels 0 and 2, which a
+        // Vulkan blit cannot reach. From 0.5 it samples between two texels, as a Vulkan blit does.
+        let pb_center = build_blit_pb(2, 0x00, 0, 2, (0, 0), false);
         submit_pb(&pb_center, &mut bus, &mut sink_2d).unwrap();
         let out_center = bus.read_bytes(dst_va, 8);
-        assert_eq!([out_center[0], out_center[4]], [20, 40]);
+        assert_eq!([out_center[0], out_center[4]], [10, 30]);
+        assert_eq!(sink_2d.blits_executed(), 0);
+        let pb_average = build_blit_pb(2, 0x10, 0, 2, (1 << 31, 0), false);
+        submit_pb(&pb_average, &mut bus, &mut sink_2d).unwrap();
+        let out_average = bus.read_bytes(dst_va, 8);
+        assert_eq!([out_average[0], out_average[4]], [15, 35]);
         assert_eq!(sink_2d.blits_executed(), 1);
 
         // 3. Negative step (du_dx = -1.0, src_x0 = 3) on linear surfaces -> CPU fallback reverses row [40, 30, 20, 10].
-        let pb_neg = build_blit_pb(4, 0x01, 0, (-1_i32).cast_unsigned(), 3, false);
+        let pb_neg = build_blit_pb(4, 0x01, 0, (-1_i32).cast_unsigned(), (0, 3), false);
         submit_pb(&pb_neg, &mut bus, &mut sink_2d).unwrap();
         let out_neg = bus.read_bytes(dst_va, 16);
         assert_eq!(
@@ -1862,16 +1884,16 @@ mod tests {
         );
 
         // 4. Fractional step (du_dx = 1.5) & Corner+Bilinear (0x11) on linear surfaces -> CPU fallback succeeds.
-        let pb_frac = build_blit_pb(2, 0x01, 0x8000_0000, 1, 0, false);
+        let pb_frac = build_blit_pb(2, 0x01, 0x8000_0000, 1, (0, 0), false);
         submit_pb(&pb_frac, &mut bus, &mut sink_2d).unwrap();
-        let pb_corner_lin = build_blit_pb(2, 0x11, 0, 2, 0, false);
+        let pb_corner_lin = build_blit_pb(2, 0x11, 0, 2, (0, 0), false);
         submit_pb(&pb_corner_lin, &mut bus, &mut sink_2d).unwrap();
 
         // 5. Corner scaled (du_dx = 2.0) onto BlockLinear falls back cleanly to CPU `execute_blit2d`
         // without invoking `sink_2d` (closing `#315 [B1]`).
         let before_bl_blits = sink_2d.blits_executed();
         bus.write_bytes(dst_va, &[0u8; 512]);
-        let pb_bl_fallback = build_blit_pb(2, 0x01, 0, 2, 0, true);
+        let pb_bl_fallback = build_blit_pb(2, 0x01, 0, 2, (0, 0), true);
         submit_pb(&pb_bl_fallback, &mut bus, &mut sink_2d).unwrap();
         assert_eq!(sink_2d.blits_executed(), before_bl_blits);
 
@@ -1903,8 +1925,9 @@ mod tests {
                         sample_mode: u32,
                         du_dx_frac: u32,
                         du_dx_int: u32,
-                        src_x0_int: u32|
+                        src_x0: (u32, u32)|
          -> (Vec<u8>, Vec<u8>, u64) {
+            let (src_x0_frac, src_x0_int) = src_x0;
             let mut pb = Vec::new();
             pb.extend_from_slice(&[hdr_inc(0x0000, 1), 0x902D]);
             pb.push(hdr_inc(fermi2d_reg::DST_BASE, 10));
@@ -1940,7 +1963,18 @@ mod tests {
             ]);
             pb.push(hdr_inc(fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
             pb.extend_from_slice(&[
-                0, 0, dst_w, 1, du_dx_frac, du_dx_int, 0, 1, 0, src_x0_int, 0, 0,
+                0,
+                0,
+                dst_w,
+                1,
+                du_dx_frac,
+                du_dx_int,
+                0,
+                1,
+                src_x0_frac,
+                src_x0_int,
+                0,
+                0,
             ]);
             let pb_bytes: Vec<u8> = pb.iter().flat_map(|w| w.to_le_bytes()).collect();
 
@@ -1993,21 +2027,22 @@ mod tests {
             )
         };
 
-        // 0. Vulkan-accelerated Center/Point 4->2 reduction: direct GPU vs CPU oracle parity.
-        let (cpu_center, vk_center, blits_center) = run_pair(4, 2, 0x00, 0, 2, 0);
+        // 0. Vulkan-accelerated Center/Bilinear 4->2 average: direct GPU vs CPU oracle parity.
+        let (cpu_center, vk_center, blits_center) = run_pair(4, 2, 0x10, 0, 2, (1 << 31, 0));
         assert_eq!(blits_center, 1);
         assert_eq!(vk_center, cpu_center);
+        assert_eq!([vk_center[0], vk_center[4]], [6, 26]);
 
         // 1. 4->6 Center/Point du_dx = 2/3 (0xAAAA_AAAA).
-        let (cpu_two_thirds, vk_two_thirds, _) = run_pair(4, 6, 0x00, 0xAAAA_AAAA, 0, 0);
+        let (cpu_two_thirds, vk_two_thirds, _) = run_pair(4, 6, 0x00, 0xAAAA_AAAA, 0, (0, 0));
         assert_eq!(vk_two_thirds, cpu_two_thirds);
 
         // 2. Mirrored du_dx = -1.
-        let (cpu_neg, vk_neg, _) = run_pair(4, 4, 0x01, 0, (-1_i32).cast_unsigned(), 3);
+        let (cpu_neg, vk_neg, _) = run_pair(4, 4, 0x01, 0, (-1_i32).cast_unsigned(), (0, 3));
         assert_eq!(vk_neg, cpu_neg);
 
         // 3. Corner/Point 2x reduction -> red bytes [1, 21, 41, 61].
-        let (cpu_half, vk_half, _) = run_pair(8, 4, 0x01, 0, 2, 0);
+        let (cpu_half, vk_half, _) = run_pair(8, 4, 0x01, 0, 2, (0, 0));
         assert_eq!(vk_half, cpu_half);
         assert_eq!(
             [vk_half[0], vk_half[4], vk_half[8], vk_half[12]],
@@ -2015,7 +2050,7 @@ mod tests {
         );
 
         // 4. Corner/Point 3x reduction -> red bytes [1, 31, 61, 91].
-        let (cpu_third, vk_third, _) = run_pair(12, 4, 0x01, 0, 3, 0);
+        let (cpu_third, vk_third, _) = run_pair(12, 4, 0x01, 0, 3, (0, 0));
         assert_eq!(vk_third, cpu_third);
         assert_eq!(
             [vk_third[0], vk_third[4], vk_third[8], vk_third[12]],
@@ -2023,7 +2058,7 @@ mod tests {
         );
 
         // 5. Corner + Bilinear (0x11).
-        let (cpu_cb, vk_cb, _) = run_pair(8, 4, 0x11, 0, 2, 0);
+        let (cpu_cb, vk_cb, _) = run_pair(8, 4, 0x11, 0, 2, (0, 0));
         assert_eq!(vk_cb, cpu_cb);
     }
 
@@ -2054,6 +2089,8 @@ mod tests {
         let gpfifo_entry = |va: u64, words: usize| -> u64 { (va & !0x3) | ((words as u64) << 42) };
         let build_pb =
             |src_bl: bool, dst_bl: bool, sample_mode: u32, target_dst_va: u64| -> Vec<u8> {
+                // Center samples at 1.0 and 3.0, on the texels that Vulkan samples too.
+                let src_x0_frac = if sample_mode & 1 == 0 { 1 << 31 } else { 0 };
                 let mut pb = Vec::new();
                 pb.extend_from_slice(&[hdr_inc(0x0000, 1), 0x902D]);
                 pb.push(hdr_inc(fermi2d_reg::DST_BASE, 10));
@@ -2088,7 +2125,7 @@ mod tests {
                     sample_mode,
                 ]);
                 pb.push(hdr_inc(fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
-                pb.extend_from_slice(&[0, 0, 2, 1, 0, 2, 0, 1, 0, 0, 0, 0]);
+                pb.extend_from_slice(&[0, 0, 2, 1, 0, 2, 0, 1, src_x0_frac, 0, 0, 0]);
                 pb.iter().flat_map(|w| w.to_le_bytes()).collect()
             };
 
@@ -2248,6 +2285,46 @@ mod tests {
                 op: "fermi2d_format"
             })
         ));
+    }
+
+    #[test]
+    fn a_source_is_placed_where_the_engine_samples_it() {
+        const ONE: i64 = 1 << 32;
+        let span = |src_0, step, origin, width, limit| {
+            source_span((src_0, step), origin, (0, width), limit)
+        };
+        let (center, corner) = (Fermi2dOrigin::Center, Fermi2dOrigin::Corner);
+        // Halving a surface, as Lovers in a Dangerous Spacetime does with its two samples a pixel.
+        assert_eq!(span(ONE / 2, 2 * ONE, center, 1920, 3840), Ok((0, 3840)));
+        assert_eq!(span(0, ONE, center, 1080, 1080), Ok((0, 1080)));
+        // Enlarging 1280 texels to 1920 pixels: the last digit of the step is lost.
+        let step = 2 * ONE / 3;
+        assert_eq!(
+            span(step / 2 - ONE / 2, step, center, 1920, 1280),
+            Ok((0, 1280))
+        );
+        let part = source_span((step / 2 - ONE / 2, step), center, (3, 9), 1280);
+        assert_eq!(part, Ok((2, 6)));
+        // Between two texels, a Vulkan blit would show another picture.
+        let refused = Err(GpuExecError::UnsupportedOp {
+            op: "fermi2d_fractional_src_coord",
+        });
+        assert_eq!(span(0, 2 * ONE, center, 1920, 3840), refused);
+        assert_eq!(
+            span(ONE / 2 + ONE / 200, 2 * ONE, center, 1920, 4000),
+            refused
+        );
+        assert_eq!(
+            span(ONE / 2 + ONE / 300, 2 * ONE, center, 1920, 4000),
+            Ok((0, 3840))
+        );
+        // The step of Pokémon Legends: Z-A for two texels over 160 pixels has ten digits.
+        assert_eq!(span(0, 0x0332_0000, corner, 160, 240), Ok((0, 2)));
+        assert_eq!(span(0, 0x02D8_0000, corner, 90, 135), Ok((0, 1)));
+
+        let outside = Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"));
+        assert_eq!(span(ONE / 2, 2 * ONE, center, 1920, 3839), outside);
+        assert_eq!(span(-ONE, ONE, center, 8, 8), outside);
     }
 
     #[test]

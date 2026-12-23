@@ -5076,35 +5076,10 @@ error={err_msg}
             snapshot.is_ampere_shader,
             bus,
         )?;
-        let (final_arc, code_hash): (Arc<[u8]>, u64) = if snapshot.is_ampere_shader && has_brx {
-            let mut buf = code_arc.to_vec();
-            viberden_shader::attach_ampere_jump_tables(&mut buf, 0, |bank, offset| {
-                let cb = usize::try_from(bank)
-                    .ok()
-                    .and_then(|b| snapshot.qmd.constant_buffers.get(b).copied())
-                    .filter(|cb| cb.valid && cb.address.get() != 0)
-                    .ok_or(GpuExecError::InvalidSurface(
-                        "kepler_compute_missing_jump_table_cbuf",
-                    ))?;
-                let end = u64::from(offset)
-                    .checked_add(4)
-                    .ok_or(GpuExecError::InvalidSurface(
-                        "kepler_compute_jump_table_oob",
-                    ))?;
-                if end > u64::from(cb.size) {
-                    return Err(GpuExecError::InvalidSurface(
-                        "kepler_compute_jump_table_oob",
-                    ));
-                }
-                let addr = cb.address.get().checked_add(u64::from(offset)).ok_or(
-                    GpuExecError::InvalidSurface("kepler_compute_jump_table_oob"),
-                )?;
-                let mut buf = [0u8; 4];
-                bus.read_gpu(GpuVAddr::new(addr), &mut buf)?;
-                Ok(u32::from_le_bytes(buf))
-            })?;
-            let h = crate::maxwell_3d::fnv1a_64(&buf);
-            (Arc::from(buf), h)
+        let (final_arc, code_hash) = if has_brx {
+            let code = with_jump_tables(&code_arc, snapshot, bus)?;
+            let hash = crate::maxwell_3d::fnv1a_64(&code);
+            (code, hash)
         } else {
             (code_arc, cached_hash)
         };
@@ -5572,6 +5547,41 @@ impl Drop for VkKeplerComputeSink {
     }
 }
 
+/// `code` followed by the jump tables its indirect branches read from the constant buffers.
+fn with_jump_tables(
+    code: &[u8],
+    snapshot: &KeplerComputeDispatchSnapshot,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Arc<[u8]>, GpuExecError> {
+    let out_of_bounds = GpuExecError::InvalidSurface("kepler_compute_jump_table_oob");
+    let read_word = |bank: u32, offset: u32| {
+        let cb = usize::try_from(bank)
+            .ok()
+            .and_then(|b| snapshot.qmd.constant_buffers.get(b).copied())
+            .filter(|cb| cb.valid && cb.address.get() != 0)
+            .ok_or(GpuExecError::InvalidSurface(
+                "kepler_compute_missing_jump_table_cbuf",
+            ))?;
+        if u64::from(offset).saturating_add(4) > u64::from(cb.size) {
+            return Err(out_of_bounds.clone());
+        }
+        let addr = cb.address.get().checked_add(u64::from(offset));
+        let mut word = [0u8; 4];
+        bus.read_gpu(
+            GpuVAddr::new(addr.ok_or_else(|| out_of_bounds.clone())?),
+            &mut word,
+        )?;
+        Ok(u32::from_le_bytes(word))
+    };
+    let mut buf = code.to_vec();
+    if snapshot.is_ampere_shader {
+        viberden_shader::attach_ampere_jump_tables(&mut buf, 0, read_word)?;
+    } else {
+        viberden_shader::frontend::maxwell::attach_jump_tables(&mut buf, 0, read_word)?;
+    }
+    Ok(Arc::from(buf))
+}
+
 impl KeplerComputeSink for VkKeplerComputeSink {
     #[expect(
         clippy::too_many_lines,
@@ -5599,35 +5609,10 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             snapshot.is_ampere_shader,
             bus,
         )?;
-        let (final_arc, code_hash): (Arc<[u8]>, u64) = if snapshot.is_ampere_shader && has_brx {
-            let mut buf = code_arc.to_vec();
-            viberden_shader::attach_ampere_jump_tables(&mut buf, 0, |bank, offset| {
-                let cb = usize::try_from(bank)
-                    .ok()
-                    .and_then(|b| snapshot.qmd.constant_buffers.get(b).copied())
-                    .filter(|cb| cb.valid && cb.address.get() != 0)
-                    .ok_or(GpuExecError::InvalidSurface(
-                        "kepler_compute_missing_jump_table_cbuf",
-                    ))?;
-                let end = u64::from(offset)
-                    .checked_add(4)
-                    .ok_or(GpuExecError::InvalidSurface(
-                        "kepler_compute_jump_table_oob",
-                    ))?;
-                if end > u64::from(cb.size) {
-                    return Err(GpuExecError::InvalidSurface(
-                        "kepler_compute_jump_table_oob",
-                    ));
-                }
-                let addr = cb.address.get().checked_add(u64::from(offset)).ok_or(
-                    GpuExecError::InvalidSurface("kepler_compute_jump_table_oob"),
-                )?;
-                let mut buf = [0u8; 4];
-                bus.read_gpu(GpuVAddr::new(addr), &mut buf)?;
-                Ok(u32::from_le_bytes(buf))
-            })?;
-            let h = crate::maxwell_3d::fnv1a_64(&buf);
-            (Arc::from(buf), h)
+        let (final_arc, code_hash) = if has_brx {
+            let code = with_jump_tables(&code_arc, snapshot, bus)?;
+            let hash = crate::maxwell_3d::fnv1a_64(&code);
+            (code, hash)
         } else {
             (code_arc, cached_hash)
         };
@@ -6179,6 +6164,67 @@ mod tests {
                 "maxwell3d_shader_missing_exit"
             ))
         );
+    }
+
+    /// `BRX` reads its targets from a constant buffer; the words follow the code of either chip.
+    #[test]
+    fn a_compute_shader_carries_the_jump_table_of_its_constant_buffer() {
+        let code = pack_bundles(&[
+            (0x3820u64 << 48) | (3u64 << 20) | PRED_PT | (9u64 << 8) | 8, // IMNMX R8, R9, 3
+            (0x3848u64 << 48) | (2u64 << 20) | PRED_PT | (8u64 << 8) | 8, // SHL R8, R8, 2
+            // LDC R8, c[2][R8 + 0x10]
+            (0xEF94u64 << 48) | (2u64 << 36) | (0x10u64 << 20) | PRED_PT | (8u64 << 8) | 8,
+            (0xE250u64 << 48) | PRED_PT | (8u64 << 8) | 0xF, // BRX R8
+            enc_exit(),
+        ]);
+        let table = [0u32, 8, 16, 24];
+        let mut bus = SparseBus::default();
+        bus.map_zero(0x4_0000, 0x10);
+        for (offset, entry) in (0x4_0010u64..).step_by(4).zip(table) {
+            bus.write_bytes(offset, &entry.to_le_bytes());
+        }
+        let mut snapshot = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x3_0000),
+            qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
+            tex_header_pool: ComputeDescriptorPool::default(),
+            tex_sampler_pool: ComputeDescriptorPool::default(),
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+            is_ampere_shader: false,
+        };
+        let refused =
+            |snapshot: &KeplerComputeDispatchSnapshot, bus: &mut SparseBus| match with_jump_tables(
+                &code, snapshot, bus,
+            ) {
+                Err(GpuExecError::InvalidSurface(why)) => why,
+                other => panic!("expected a refusal, got {other:?}"),
+            };
+        assert_eq!(
+            refused(&snapshot, &mut bus),
+            "kepler_compute_missing_jump_table_cbuf"
+        );
+        snapshot.qmd.constant_buffers[2] = QmdConstBuffer {
+            address: GpuVAddr::new(0x4_0000),
+            size: 0x1F,
+            valid: true,
+        };
+        assert_eq!(
+            refused(&snapshot, &mut bus),
+            "kepler_compute_jump_table_oob"
+        );
+        snapshot.qmd.constant_buffers[2].size = 0x20;
+        let whole = with_jump_tables(&code, &snapshot, &mut bus).unwrap();
+        let (body, tail) = whole.split_at(code.len());
+        assert_eq!(body, code);
+        let words: Vec<u32> = tail
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        assert_eq!(words[..4], table);
     }
 
     #[test]

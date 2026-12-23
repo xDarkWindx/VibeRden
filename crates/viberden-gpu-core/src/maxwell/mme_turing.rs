@@ -974,7 +974,7 @@ impl TuringMmeInterpreter {
         macro_index: usize,
         params: &[u32],
         regs: &mut R,
-        mut bus: Option<&mut dyn GpuMemoryReader>,
+        mut bus: Option<&mut (dyn GpuMemoryReader + '_)>,
         out: &mut Vec<MmeEmittedMethod>,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
         let Some(slot) = snap.positions.get(macro_index) else {
@@ -1053,7 +1053,7 @@ impl TuringMmeInterpreter {
         start_pc: u32,
         params: &[u32],
         regs: &mut R,
-        bus: Option<&mut dyn GpuMemoryReader>,
+        bus: Option<&mut (dyn GpuMemoryReader + '_)>,
         out: &mut Vec<MmeEmittedMethod>,
         track_provisional: bool,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
@@ -1134,7 +1134,7 @@ fn execute_program<R: MmeRegisterFile>(
     dma_raw_bytes: &mut Vec<u8>,
     dma_reads_delta: &mut u64,
     regs: &mut R,
-    mut bus: Option<&mut dyn GpuMemoryReader>,
+    mut bus: Option<&mut (dyn GpuMemoryReader + '_)>,
     out: &mut Vec<MmeEmittedMethod>,
     track_provisional: bool,
 ) -> Result<TuringMmeExecReport, TuringMmeError> {
@@ -1451,7 +1451,7 @@ fn exec_alu_op<R: MmeRegisterFile>(
     address_high: u32,
     address_low: u32,
     regs: &mut R,
-    bus: &mut Option<&mut dyn GpuMemoryReader>,
+    bus: &mut Option<&mut (dyn GpuMemoryReader + '_)>,
 ) -> Result<u32, TuringMmeError> {
     let value = match op_lane {
         0 => {

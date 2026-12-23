@@ -210,7 +210,7 @@ const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
     set_mask_range(&mut mask, 0x04C7, 0x04CA); // BLEND_COLOR[0..4] (tracked via blend_state_gen)
     set_mask_range(&mut mask, 0x04CF, 0x04DF); // BLEND_BASE[0..8] + BLEND_ENABLE[0..8] (blend_state_gen)
     set_mask_range(&mut mask, 0x050D, 0x050E); // GLOBAL_BASE_{VERTEX,INSTANCE}_INDEX
-    set_mask_bit(&mut mask, 0x0556); // RENDER_ENABLE_OVERRIDE (unused by draw state)
+    set_mask_bit(&mut mask, 0x0556); // RENDER_ENABLE_MODE (decides whether to draw, not what)
     set_mask_range(&mut mask, 0x0585, 0x0586); // DRAW_{END,BEGIN}
     set_mask_range(&mut mask, 0x05F2, 0x05F8); // INDEX_BUFFER_*
     set_mask_bit(&mut mask, 0x0652); // PRIMITIVE_TOPOLOGY_CONTROL

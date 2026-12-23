@@ -213,6 +213,15 @@ pub mod maxwell3d_reg {
     pub const STENCIL_BACK_OP_ZPASS: u16 = 0x0568;
     /// `STENCIL_BACK_OP.func` (`0x15A4 / 4`).
     pub const STENCIL_BACK_OP_FUNC: u16 = 0x0569;
+    /// `RENDER_ENABLE_ADDRESS_HIGH` (`0x1550 / 4`), where the condition of modes `2..=4` lives.
+    pub const RENDER_ENABLE_ADDRESS_HIGH: u16 = 0x0554;
+    /// `RENDER_ENABLE_ADDRESS_LOW` (`0x1554 / 4`).
+    pub const RENDER_ENABLE_ADDRESS_LOW: u16 = 0x0555;
+    /// `RENDER_ENABLE_MODE` (`0x1558 / 4`: `0` = never, `1` = always, `2` = if the report is not
+    /// zero, `3` / `4` = if the two reports at the address are equal / differ).
+    pub const RENDER_ENABLE_MODE: u16 = 0x0556;
+    /// `RENDER_ENABLE_OVERRIDE` (`0x1944 / 4`: `0` = use the mode, `1` = always, `2` = never).
+    pub const RENDER_ENABLE_OVERRIDE: u16 = 0x0651;
     /// `FRAMEBUFFER_SRGB` (`0x15B8 / 4`, power-on default `1`).
     pub const FRAMEBUFFER_SRGB: u16 = 0x056E;
     /// `DEPTH_BIAS` (`0x15BC / 4`, IEEE-754 `f32`, 2x Vulkan constant depth bias factor).
@@ -2272,6 +2281,8 @@ pub struct Maxwell3dEngine {
     provisional_scratch: ProvisionalRegScratch,
     draw_indexed: bool,
     draw_instance_offset: u32,
+    /// What the condition of `RENDER_ENABLE_MODE` `2..=4` said when the mode was written.
+    render_condition: bool,
     #[expect(
         clippy::vec_box,
         reason = "the boxes are recycled as they are, moving the large state would defeat the pool"
@@ -2344,6 +2355,8 @@ impl Maxwell3dEngine {
         for rt in 0u16..8 {
             regs.set_reset_default(maxwell3d_reg::COLOR_MASK_BASE.wrapping_add(rt), 0x1111);
         }
+        // A guest that never touches conditional rendering draws.
+        regs.set_reset_default(maxwell3d_reg::RENDER_ENABLE_MODE, 1);
         regs.set_reset_default(maxwell3d_reg::FRAMEBUFFER_SRGB, 1);
         regs.set_reset_default(maxwell3d_reg::POINT_SIZE, 1.0_f32.to_bits());
         regs.set_reset_default(maxwell3d_reg::GL_FRONT_FACE, 0x0900);
@@ -2413,6 +2426,7 @@ impl Maxwell3dEngine {
             provisional_scratch: ProvisionalRegScratch::default(),
             draw_indexed: false,
             draw_instance_offset: 0,
+            render_condition: true,
             draw_state_pool: Vec::new(),
             draw_delta_pool: Vec::new(),
             cached_draw_state: None,
@@ -2618,15 +2632,7 @@ impl Maxwell3dEngine {
                 "non-macro method arrived while macro call was pending",
             ));
         }
-        self.apply_non_macro_method(
-            pos,
-            channel,
-            dispatch.method,
-            dispatch.argument,
-            out,
-            None,
-            None,
-        )
+        self.apply_non_macro_method(pos, channel, dispatch.method, dispatch.argument, bus, out)
     }
 
     /// Fast path for a single direct non-macro or macro 3D method from the streaming puller.
@@ -2676,7 +2682,7 @@ impl Maxwell3dEngine {
                 "non-macro method arrived while macro call was pending",
             ))
         } else {
-            self.apply_non_macro_method(pos, channel, method, argument, out, None, None)
+            self.apply_non_macro_method(pos, channel, method, argument, bus, out)
         }
     }
 
@@ -2923,30 +2929,17 @@ impl Maxwell3dEngine {
             ));
         }
 
-        self.apply_non_macro_method(
-            pos,
-            channel,
-            dispatch.method,
-            dispatch.argument,
-            out,
-            None,
-            None,
-        )
+        self.apply_non_macro_method(pos, channel, dispatch.method, dispatch.argument, bus, out)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "optional macro rollback logs avoid full const_buffers and NativeRootTables clones on hot macro calls"
-    )]
     fn apply_non_macro_method<O: Op3dOut>(
         &mut self,
         pos: WritePos,
         channel: ChannelHandle,
         method: u16,
         argument: u32,
+        bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut O,
-        cb_undo: Option<&mut Vec<(usize, usize, Option<Maxwell3dConstBufferBinding>)>>,
-        rt_undo: Option<&mut Vec<(usize, usize, u32, u64)>>,
     ) -> Result<(), MaxwellFrontError> {
         if !is_special_3d_method(method) {
             let _ = self.regs.write(method, argument)?;
@@ -2963,7 +2956,89 @@ impl Maxwell3dEngine {
             self.regs
                 .write_shadow_direct(MAXWELL_3D_SHADOW_RAM_CONTROL, argument);
         }
-        self.apply_side_effects_and_triggers(pos, channel, method, resolved, out, cb_undo, rt_undo)
+        if method == maxwell3d_reg::RENDER_ENABLE_MODE {
+            return self.latch_render_condition(resolved, bus);
+        }
+        self.apply_side_effects_and_triggers(pos, channel, method, resolved, out, None, None)
+    }
+
+    /// Whether draws and clears are executed now. The ones that are not still move the registers
+    /// and the instance counter, they only paint nothing.
+    fn rendering_enabled(&self) -> bool {
+        match self.regs.read(maxwell3d_reg::RENDER_ENABLE_OVERRIDE) {
+            1 => true,
+            2 => false,
+            _ => match self.regs.read(maxwell3d_reg::RENDER_ENABLE_MODE) {
+                0 => false,
+                1 => true,
+                _ => self.render_condition,
+            },
+        }
+    }
+
+    /// Evaluates the condition of a `RENDER_ENABLE_MODE` write. The hardware reads the reports when
+    /// the mode is written, not at each draw.
+    fn latch_render_condition(
+        &mut self,
+        mode: u32,
+        bus: Option<&mut (dyn GpuMemoryReader + '_)>,
+    ) -> Result<(), MaxwellFrontError> {
+        // Two reports of 16 bytes: a 64-bit value (or a sequence and a mode) and a timestamp.
+        let len = match mode {
+            0 | 1 => return Ok(()),
+            2 => 8,
+            3 | 4 => 24,
+            raw => {
+                return Err(MaxwellFrontError::Spec(
+                    MaxwellSpecError::InvalidEnumField {
+                        field: "render_enable_mode",
+                        raw,
+                    },
+                ));
+            }
+        };
+        let address = combine_gpu_va_40(
+            self.regs.read(maxwell3d_reg::RENDER_ENABLE_ADDRESS_HIGH),
+            self.regs.read(maxwell3d_reg::RENDER_ENABLE_ADDRESS_LOW),
+            "maxwell3d_render_enable",
+        )?;
+        let mut reports = [0_u8; 24];
+        let read = match (bus, reports.get_mut(..len)) {
+            (Some(bus), Some(dst)) => bus.read_gpu(address, dst).is_ok(),
+            _ => false,
+        };
+        if !read {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "render enable condition is not readable",
+            ));
+        }
+        let [
+            a0,
+            a1,
+            a2,
+            a3,
+            b0,
+            b1,
+            b2,
+            b3,
+            ..,
+            c0,
+            c1,
+            c2,
+            c3,
+            d0,
+            d1,
+            d2,
+            d3,
+        ] = reports;
+        let first = ([a0, a1, a2, a3], [b0, b1, b2, b3]);
+        let second = ([c0, c1, c2, c3], [d0, d1, d2, d3]);
+        self.render_condition = match mode {
+            2 => first.0 != [0; 4] && first.1 != [0; 4],
+            3 => first == second,
+            _ => first != second,
+        };
+        Ok(())
     }
 
     fn process_macro_dispatch<O: Op3dOut>(
@@ -3094,7 +3169,7 @@ impl Maxwell3dEngine {
                         macro_index,
                         params,
                         &mut provisional_view,
-                        bus,
+                        bus.as_deref_mut(),
                         &mut emitted,
                     )
                     .map(|_| ())
@@ -3149,6 +3224,7 @@ impl Maxwell3dEngine {
         let prev_draw_gen = self.regs.draw_state_gen();
         let draw_indexed_snapshot = self.draw_indexed;
         let draw_instance_offset_snapshot = self.draw_instance_offset;
+        let render_condition_snapshot = self.render_condition;
         let (prev_rt_sel, prev_rt_off) = self.native_root_tables.selected_offset();
         let mut mme_snapshot: Option<Box<MaxwellMmeState>> = None;
         let mut upload_snapshot: Option<Box<MaxwellI2mState>> = None;
@@ -3212,6 +3288,9 @@ impl Maxwell3dEngine {
                     self.regs
                         .write_shadow_direct(MAXWELL_3D_SHADOW_RAM_CONTROL, item.arg);
                 }
+                if m == maxwell3d_reg::RENDER_ENABLE_MODE {
+                    return self.latch_render_condition(resolved, bus.as_deref_mut());
+                }
                 self.apply_side_effects_and_triggers(
                     pos,
                     channel,
@@ -3233,6 +3312,7 @@ impl Maxwell3dEngine {
                 self.last_front_draw = None;
                 self.draw_indexed = draw_indexed_snapshot;
                 self.draw_instance_offset = draw_instance_offset_snapshot;
+                self.render_condition = render_condition_snapshot;
                 if let Some(mme) = mme_snapshot {
                     self.mme = *mme;
                 }
@@ -3536,7 +3616,7 @@ impl Maxwell3dEngine {
                 let native_size = u64::from(size_hi)
                     .wrapping_shl(32)
                     .wrapping_add(u64::from(size_lo));
-                let op_opt = if native_size == 0 {
+                let op_opt = if native_size == 0 || !self.rendering_enabled() {
                     None
                 } else {
                     let max_len = super::MAX_GPU_VA_40_EXCLUSIVE.wrapping_sub(start_va.get());
@@ -3655,10 +3735,11 @@ impl Maxwell3dEngine {
                 if max_emitted < 1 {
                     return false;
                 }
-                let Some(&p0) = params.first() else {
+                // Modes with a condition go through the general path, which reads it.
+                let Some(&p0 @ 0..=1) = params.first() else {
                     return false;
                 };
-                let _ = self.regs.write(0x0556, p0);
+                let _ = self.regs.write(maxwell3d_reg::RENDER_ENABLE_MODE, p0);
                 self.turing_mme.record_hle_execution(1, 0);
                 true
             }
@@ -3789,7 +3870,7 @@ impl Maxwell3dEngine {
                 if max_emitted < 1 {
                     return false;
                 }
-                let (Some(&p0), Some(&p1), Some(&p2), Some(bus)) =
+                let (Some(&p0 @ 0..=1), Some(&p1), Some(&p2), Some(bus)) =
                     (params.first(), params.get(1), params.get(2), bus)
                 else {
                     return false;
@@ -3804,9 +3885,10 @@ impl Maxwell3dEngine {
                 let w4 = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
                 let w5 = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
                 let differ = (w0 ^ w4) | (w1 ^ w5);
-                let _ = self
-                    .regs
-                    .write(0x0556, if differ != 0 { p0 ^ 1 } else { p0 });
+                let _ = self.regs.write(
+                    maxwell3d_reg::RENDER_ENABLE_MODE,
+                    if differ != 0 { p0 ^ 1 } else { p0 },
+                );
                 self.turing_mme.record_hle_execution(1, 1);
                 true
             }
@@ -4322,7 +4404,7 @@ impl Maxwell3dEngine {
                 let native_size = u64::from(size_hi)
                     .wrapping_shl(32)
                     .wrapping_add(u64::from(size_lo));
-                let op_opt = if native_size == 0 {
+                let op_opt = if native_size == 0 || !self.rendering_enabled() {
                     None
                 } else {
                     let max_len = super::MAX_GPU_VA_40_EXCLUSIVE.wrapping_sub(start_va.get());
@@ -4787,11 +4869,16 @@ impl Maxwell3dEngine {
                 }
             }
             maxwell3d_reg::CLEAR_SURFACE => {
-                self.decode_clear_surface(pos, channel, resolved, out)?;
+                if self.rendering_enabled() {
+                    self.decode_clear_surface(pos, channel, resolved, out)?;
+                }
             }
             maxwell3d_reg::DRAW_END => {
-                if self.draw_indexed {
-                    self.draw_indexed = false;
+                let indexed = std::mem::take(&mut self.draw_indexed);
+                if !self.rendering_enabled() {
+                    return Ok(());
+                }
+                if indexed {
                     self.decode_draw_indexed(pos, channel, out)?;
                 } else {
                     let first = self.regs.read(maxwell3d_reg::VERTEX_BUFFER_FIRST);
@@ -4802,6 +4889,9 @@ impl Maxwell3dEngine {
             }
             maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST => {
                 self.draw_instance_offset = 0;
+                if !self.rendering_enabled() {
+                    return Ok(());
+                }
                 let first = resolved & 0xFFFF;
                 let count = resolved.wrapping_shr(16) & 0x0FFF;
                 let topology = resolved.wrapping_shr(28) & 0x7;
@@ -4811,6 +4901,9 @@ impl Maxwell3dEngine {
                 self.draw_instance_offset = self.draw_instance_offset.checked_add(1).ok_or(
                     MaxwellFrontError::InvalidEngineConfig("draw_instance_offset overflow"),
                 )?;
+                if !self.rendering_enabled() {
+                    return Ok(());
+                }
                 let first = resolved & 0xFFFF;
                 let count = resolved.wrapping_shr(16) & 0x0FFF;
                 let topology = resolved.wrapping_shr(28) & 0x7;
@@ -6593,6 +6686,7 @@ const fn build_special_3d_method_mask() -> [u64; SPECIAL_3D_METHOD_MASK_WORDS] {
     );
     mark(&mut mask, maxwell3d_reg::INDEX_BUFFER_COUNT);
     mark(&mut mask, maxwell3d_reg::DRAW_BEGIN);
+    mark(&mut mask, maxwell3d_reg::RENDER_ENABLE_MODE);
     mark(&mut mask, maxwell3d_reg::CLEAR_SURFACE);
     mark(&mut mask, maxwell3d_reg::DRAW_END);
     mark(&mut mask, maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST);
@@ -8495,6 +8589,251 @@ mod tests {
             ops.iter().map(instances).collect::<Vec<_>>(),
             [(8, 5, 1), (15, 6, 2)]
         );
+        Ok(())
+    }
+
+    /// Sixteen-byte reports at `0x4000`, the only memory these tests can read.
+    struct ReportBus([u32; 8]);
+
+    impl crate::maxwell::GpuMemoryReader for ReportBus {
+        fn read_gpu(
+            &mut self,
+            gpu_va: GpuVAddr,
+            dst: &mut [u8],
+        ) -> Result<(), crate::maxwell::GpuExecError> {
+            let bytes: Vec<u8> = self.0.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let at = usize::try_from(gpu_va.get().wrapping_sub(0x4000)).unwrap_or(usize::MAX);
+            let src = at
+                .checked_add(dst.len())
+                .and_then(|end| bytes.get(at..end))
+                .ok_or(crate::maxwell::GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(dst.len() as u64),
+                })?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn render_enable_decides_whether_draws_and_clears_are_executed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::maxwell::mme_turing_hle::NativeMacroHleId;
+        const SUBSEQUENT: u32 = (1 << 26) | 4;
+
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        setup_rt0(&mut eng, 0x0010_0000, 16, 4, &mut ops)?;
+        for (m, v) in [
+            (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+            (maxwell3d_reg::AMPERE_INDEX_BUFFER_SIZE_BASE + 1, 6),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 1, 0x0020_0000),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 3, 0x0020_0005),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 4, 1),
+            (maxwell3d_reg::RENDER_ENABLE_ADDRESS_LOW, 0x4000),
+        ] {
+            write_reg(&mut eng, m, v, &mut ops)?;
+        }
+        // Every way to ask for a draw or a clear: how many reach the renderer, and the instance the
+        // next draw starts at.
+        let mut run = |eng: &mut Maxwell3dEngine| -> Result<usize, Box<dyn std::error::Error>> {
+            ops.clear();
+            for (m, v) in [
+                (maxwell3d_reg::CLEAR_SURFACE, 0x3C),
+                (maxwell3d_reg::DRAW_BEGIN, 4),
+                (maxwell3d_reg::DRAW_END, 0),
+                (maxwell3d_reg::DRAW_BEGIN, SUBSEQUENT),
+                (maxwell3d_reg::INDEX_BUFFER_COUNT, 3),
+                (maxwell3d_reg::DRAW_END, 0),
+                (maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST, 3 << 16),
+                (maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT, 3 << 16),
+            ] {
+                write_reg(eng, m, v, &mut ops)?;
+            }
+            for (id, params) in [
+                (
+                    NativeMacroHleId::IndexedDraw,
+                    &[SUBSEQUENT, 0, 0x0020_0000, 1, 3][..],
+                ),
+                (
+                    NativeMacroHleId::InstancedIndexedDraw,
+                    &[SUBSEQUENT, 3, 2, 0, 0, 0][..],
+                ),
+            ] {
+                assert!(eng.try_run_direct_turing_hle(id, pos(0), ch()?, params, None, &mut ops));
+            }
+            assert_eq!(eng.draw_instance_offset, 4);
+            assert!(!eng.draw_indexed);
+            Ok(ops.len())
+        };
+        let set_mode = |eng: &mut Maxwell3dEngine, mode: u32, reports: [u32; 8]| {
+            eng.call_method_with_bus(
+                pos(0),
+                ch()?,
+                dispatch(maxwell3d_reg::RENDER_ENABLE_MODE, mode, true),
+                Some(&mut ReportBus(reports)),
+                &mut Vec::new(),
+            )
+        };
+
+        assert_eq!(run(&mut eng)?, 7, "a guest that never touches it draws");
+        let same = [5, 6, 0, 0, 5, 6, 9, 9];
+        let low_differs = [5, 6, 0, 0, 4, 6, 0, 0];
+        let high_differs = [5, 6, 0, 0, 5, 7, 0, 0];
+        for (mode, reports, executes) in [
+            (0, same, false),
+            (1, same, true),
+            (2, same, true),
+            (2, [0, 6, 1, 1, 1, 1, 1, 1], false),
+            (2, [5, 0, 1, 1, 1, 1, 1, 1], false),
+            (3, same, true),
+            (3, low_differs, false),
+            (3, high_differs, false),
+            (4, same, false),
+            (4, low_differs, true),
+            (4, high_differs, true),
+        ] {
+            set_mode(&mut eng, mode, reports)?;
+            let want = if executes { 7 } else { 0 };
+            assert_eq!(run(&mut eng)?, want, "mode {mode} with {reports:?}");
+        }
+
+        // The override wins over the mode, whichever was written last.
+        let mut none = Vec::new();
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::RENDER_ENABLE_OVERRIDE,
+            2,
+            &mut none,
+        )?;
+        assert_eq!(run(&mut eng)?, 0);
+        set_mode(&mut eng, 0, same)?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::RENDER_ENABLE_OVERRIDE,
+            1,
+            &mut none,
+        )?;
+        assert_eq!(run(&mut eng)?, 7);
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::RENDER_ENABLE_OVERRIDE,
+            0,
+            &mut none,
+        )?;
+        assert_eq!(run(&mut eng)?, 0);
+
+        // A mode that does not exist and a condition that cannot be read are not guessed.
+        assert!(set_mode(&mut eng, 5, same).is_err());
+        assert!(
+            write_reg(&mut eng, maxwell3d_reg::RENDER_ENABLE_MODE, 3, &mut none).is_err(),
+            "no memory to read the condition from"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn macros_that_write_render_enable_read_its_condition() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::maxwell::mme_turing_hle::NativeMacroHleId;
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        setup_rt0(&mut eng, 0x0010_0000, 16, 4, &mut ops)?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::RENDER_ENABLE_ADDRESS_LOW,
+            0x4000,
+            &mut ops,
+        )?;
+        let equal = ReportBus([5, 6, 0, 0, 5, 6, 0, 0]);
+        let differ = ReportBus([5, 6, 0, 0, 5, 7, 0, 0]);
+
+        // The native macros decide 0 and 1 by themselves and leave the other modes to the program.
+        for (id, params, mut bus, want) in [
+            (
+                NativeMacroHleId::RenderEnableMode,
+                &[0][..],
+                equal,
+                Some(false),
+            ),
+            (
+                NativeMacroHleId::RenderEnableMode,
+                &[1][..],
+                differ,
+                Some(true),
+            ),
+        ] {
+            assert!(eng.try_run_direct_turing_hle(
+                id,
+                pos(0),
+                ch()?,
+                params,
+                Some(&mut bus),
+                &mut ops
+            ));
+            assert_eq!(Some(eng.rendering_enabled()), want);
+        }
+        for (id, params) in [
+            (NativeMacroHleId::RenderEnableMode, &[3][..]),
+            (NativeMacroHleId::ConditionalRender, &[3, 0, 0x4000][..]),
+        ] {
+            let mut bus = ReportBus([5, 6, 0, 0, 5, 7, 0, 0]);
+            assert!(!eng.try_run_direct_turing_hle(
+                id,
+                pos(0),
+                ch()?,
+                params,
+                Some(&mut bus),
+                &mut ops
+            ));
+            assert!(eng.rendering_enabled(), "a refused macro changes nothing");
+        }
+        for (p0, second, want) in [(1, 6, true), (1, 7, false), (0, 6, false), (0, 7, true)] {
+            let mut bus = ReportBus([5, 6, 0, 0, 5, second, 0, 0]);
+            assert!(eng.try_run_direct_turing_hle(
+                NativeMacroHleId::ConditionalRender,
+                pos(0),
+                ch()?,
+                &[p0, 0, 0x4000],
+                Some(&mut bus),
+                &mut ops,
+            ));
+            assert_eq!(eng.rendering_enabled(), want, "{p0} {second}");
+        }
+
+        // A program that writes the mode itself: the condition is read, and a later failure in the
+        // same program takes it back.
+        let program = [
+            mme_set_addr_and_send_param(maxwell3d_reg::RENDER_ENABLE_MODE, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_BEGIN, true),
+            mme_nop(),
+        ];
+        upload_macro(&mut eng, 0, 0, &program, &mut ops)?;
+        let mut run = |eng: &mut Maxwell3dEngine, mode: u32, begin: u32, second: u32| {
+            let mut bus = ReportBus([5, 6, 0, 0, 5, second, 0, 0]);
+            let args = [0, mode, begin];
+            for (i, &arg) in args.iter().enumerate() {
+                let step = u16::from(i != 0);
+                eng.call_method_with_bus(
+                    pos(0),
+                    ch()?,
+                    dispatch(
+                        maxwell3d_reg::MACRO_REGISTERS_START + step,
+                        arg,
+                        i + 1 == args.len(),
+                    ),
+                    Some(&mut bus),
+                    &mut ops,
+                )?;
+            }
+            Ok::<_, MaxwellFrontError>(())
+        };
+        run(&mut eng, 3, 4, 6)?;
+        assert!(eng.rendering_enabled());
+        run(&mut eng, 3, 4, 7)?;
+        assert!(!eng.rendering_enabled());
+        assert!(run(&mut eng, 3, (3 << 26) | 4, 6).is_err());
+        assert!(!eng.rendering_enabled(), "the failed program is undone");
         Ok(())
     }
 

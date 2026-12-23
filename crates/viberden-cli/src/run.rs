@@ -4979,7 +4979,10 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
     }
 
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
-        let label = format_gpu_exec_error_label(err, None, self.inner.last_vk_error(), None);
+        // Most dispatches run on the device of the 3D sink, which then holds the detail.
+        let sink_3d = self.sink_3d.try_borrow().ok();
+        let error_3d = sink_3d.as_deref().and_then(|sink| sink.last_vk_error());
+        let label = format_gpu_exec_error_label(err, error_3d, self.inner.last_vk_error(), None);
         let label = if matches!(err, GpuExecError::UnmappedGpuVa { .. }) {
             format!("{label} [sink=compute]")
         } else {

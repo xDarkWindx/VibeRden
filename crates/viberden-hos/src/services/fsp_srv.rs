@@ -50,6 +50,9 @@ pub trait SaveDataBackend: Send + Sync {
 
     /// Whether `key` already holds saved files.
     fn holds_save_data(&self, key: SaveDataKey) -> bool;
+
+    /// Removes `key` with everything in it. Nothing to remove is not an error.
+    fn delete_save_data(&self, key: SaveDataKey) -> Result<(), ResultCode>;
 }
 
 /// Programs of one application differ in the last hexadecimal digit of their identifier.
@@ -61,6 +64,11 @@ fn is_save_of_another_application(key: SaveDataKey, program_id: u64) -> bool {
     let owner = u64::from_le_bytes([p0, p1, p2, p3, p4, p5, p6, p7]);
     (owner ^ program_id) & !PROGRAM_INDEX_MASK != 0
 }
+
+/// Horizon OS `SaveDataType::Cache`.
+const SAVE_DATA_TYPE_CACHE: u8 = 5;
+/// Spaces the system looks for a cache storage in: the memory card first, then the console.
+const CACHE_STORAGE_SPACES: [u8; 2] = [4, 1];
 
 /// Horizon OS `SaveDataSpaceId::Temporary` (`3`, non-persistent across sessions).
 pub const SAVE_DATA_SPACE_TEMPORARY: u8 = 3;
@@ -174,6 +182,11 @@ pub const FSP_PROXY_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 32,
         name: "ExtendSaveDataFileSystem",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 33,
+        name: "DeleteCacheStorage",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -623,6 +636,44 @@ impl FileSystemProxy {
                 .is_some_and(|backend| backend.holds_save_data(key))
     }
 
+    /// Deletes one cache storage of the running application, named by its index.
+    fn handle_delete_cache_storage(
+        &self,
+        ctx: &IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        let Some(index) = req.raw_in.first_chunk::<2>() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let mut attr = [0; 0x40];
+        attr[..8].copy_from_slice(&ctx.program_id().get().to_le_bytes());
+        attr[0x20] = SAVE_DATA_TYPE_CACHE;
+        attr[0x22..0x24].copy_from_slice(index);
+        let Ok(mut opened) = self.save_data_fs.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        for space in CACHE_STORAGE_SPACES {
+            let key = (space, attr);
+            let backend = self.save_data_backend.as_ref();
+            let stored = backend.is_some_and(|backend| backend.holds_save_data(key));
+            match opened.get(&key) {
+                None if !stored => continue,
+                // Still mounted by the program.
+                Some(fs) if Arc::strong_count(fs) > 1 => {
+                    return IpcResponse::err(ResultCode::FS_TARGET_LOCKED);
+                }
+                _ => {}
+            }
+            // Dropped first: a host folder cannot go while its file system holds it.
+            opened.remove(&key);
+            return match backend.map_or(Ok(()), |backend| backend.delete_save_data(key)) {
+                Ok(()) => IpcResponse::ok(),
+                Err(rc) => IpcResponse::err(rc),
+            };
+        }
+        IpcResponse::err(ResultCode::FS_TARGET_NOT_FOUND)
+    }
+
     fn open_or_create_save_data(&self, key: SaveDataKey) -> Result<SaveDataFsHandle, ResultCode> {
         let Ok(mut map) = self.save_data_fs.lock() else {
             return Err(ResultCode::KERNEL_INVALID_STATE);
@@ -1024,6 +1075,7 @@ impl ServiceHandler for FileSystemProxy {
                 }
                 IpcResponse::ok()
             }
+            33 => self.handle_delete_cache_storage(ctx, req),
             34 => {
                 if req.raw_in.len() < 4 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -3300,6 +3352,9 @@ mod tests {
             fn holds_save_data(&self, key: SaveDataKey) -> bool {
                 key.1[..8] == self.0.to_le_bytes()
             }
+            fn delete_save_data(&self, _: SaveDataKey) -> Result<(), ResultCode> {
+                Ok(())
+            }
         }
 
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
@@ -3337,6 +3392,43 @@ mod tests {
         create[0x40 + 0x24] = 1;
         assert_eq!(ask(22, &create), ResultCode::SUCCESS);
         assert_eq!(ask(51, &open(demo)), ResultCode::SUCCESS);
+    }
+
+    #[test]
+    fn a_cache_storage_is_deleted_by_index_and_only_while_nothing_holds_it() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("fsp-srv", || Box::new(FileSystemProxy::new()))
+            .expect("reg");
+        let (_, fsp) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mut mem = MockGuestMem::new();
+        let mut ask = |cmd, raw: &[u8]| {
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw);
+            send_cmif(&mut router, &mut kernel, caller, fsp, &mut mem, &req).result
+        };
+        let create = |save_type: u8, index: u8| {
+            let mut raw = [0_u8; 0x90];
+            raw[0x20] = save_type;
+            raw[0x22] = index;
+            raw[0x40 + 0x24] = 1;
+            raw
+        };
+        // The account save with the same index is another thing.
+        assert_eq!(ask(22, &create(1, 2)), ResultCode::SUCCESS);
+        assert_eq!(ask(33, &[2, 0]), ResultCode::FS_TARGET_NOT_FOUND);
+        assert_eq!(ask(22, &create(5, 2)), ResultCode::SUCCESS);
+        assert_eq!(ask(33, &[1, 0]), ResultCode::FS_TARGET_NOT_FOUND);
+        assert_eq!(ask(33, &[2, 0]), ResultCode::SUCCESS);
+        assert_eq!(ask(33, &[2, 0]), ResultCode::FS_TARGET_NOT_FOUND);
+        // Mounted.
+        let mut open = [0_u8; 0x48];
+        open[0] = 1;
+        open[8 + 0x20] = 5;
+        open[8 + 0x22] = 2;
+        assert_eq!(ask(51, &open), ResultCode::SUCCESS);
+        assert_eq!(ask(33, &[2, 0]), ResultCode::FS_TARGET_LOCKED);
     }
 
     #[test]
@@ -4332,6 +4424,9 @@ mod tests {
                     fail_commit: Arc::clone(&self.fail_commit),
                 }))
             }
+            fn delete_save_data(&self, _: SaveDataKey) -> Result<(), ResultCode> {
+                Ok(())
+            }
             fn holds_save_data(&self, _key: SaveDataKey) -> bool {
                 false
             }
@@ -4498,6 +4593,9 @@ mod tests {
             ) -> Result<Box<dyn VirtualSdFs>, ResultCode> {
                 self.opens.fetch_add(1, Ordering::SeqCst);
                 Ok(Box::new(MemorySdFs::new()))
+            }
+            fn delete_save_data(&self, _: SaveDataKey) -> Result<(), ResultCode> {
+                Ok(())
             }
             fn holds_save_data(&self, _key: SaveDataKey) -> bool {
                 false

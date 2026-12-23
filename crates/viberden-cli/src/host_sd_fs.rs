@@ -841,6 +841,21 @@ impl SaveDataBackend for HostSaveDataBackend {
         fs::read_dir(self.canonical_save_root.join(title_hex).join(leaf_hex))
             .is_ok_and(|mut entries| entries.next().is_some())
     }
+
+    fn delete_save_data(&self, key: SaveDataKey) -> Result<(), ResultCode> {
+        let (title_hex, leaf_hex) = format_save_data_subpath(key, self.fallback_program_id);
+        let dir = self.canonical_save_root.join(title_hex).join(leaf_hex);
+        let resolved = match fs::canonicalize(&dir) {
+            Ok(resolved) => resolved,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(map_io_error(&err)),
+        };
+        // A link that leads elsewhere is not this save.
+        if resolved != dir {
+            return Err(ResultCode::FS_PERMISSION_DENIED);
+        }
+        fs::remove_dir_all(&resolved).map_err(|err| map_io_error(&err))
+    }
 }
 
 #[cfg(test)]
@@ -857,6 +872,28 @@ mod tests {
     };
 
     use super::{DEFAULT_HOST_SD_FREE_BYTES, DEFAULT_HOST_SD_TOTAL_BYTES, HostSdFs, map_io_error};
+
+    fn deletes_one_save_and_leaves_the_next(backend: &super::HostSaveDataBackend) {
+        use super::SaveDataBackend;
+        let cache = |index: u8| {
+            let mut attr = [0_u8; 0x40];
+            attr[0] = 9;
+            attr[0x20] = 5;
+            attr[0x22] = index;
+            (1_u8, attr)
+        };
+        for index in [1, 2] {
+            let mut save = backend.open_save_data(cache(index)).unwrap();
+            let file = NormalizedSdPath::parse_str("/data").unwrap();
+            save.create_file(&file, 4).unwrap();
+            assert!(backend.holds_save_data(cache(index)));
+        }
+        assert_eq!(backend.delete_save_data(cache(1)), Ok(()));
+        assert!(!backend.holds_save_data(cache(1)));
+        assert!(backend.holds_save_data(cache(2)));
+        // Nothing there any more.
+        assert_eq!(backend.delete_save_data(cache(1)), Ok(()));
+    }
 
     static SD_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1522,6 +1559,7 @@ mod tests {
         // Intermediate `<save_root>/<title_hex>` being a regular file fails closed before creating
         // any child directory.
         let backend_guard = HostSaveDataBackend::new(&save_root, 0).unwrap();
+        deletes_one_save_and_leaves_the_next(&backend_guard);
         let mut blocked_attr = [0_u8; 0x40];
         blocked_attr[0..8].copy_from_slice(&0x0100_0000_0000_DEAD_u64.to_le_bytes());
         blocked_attr[8..24].copy_from_slice(&[0x11; 16]);

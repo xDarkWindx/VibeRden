@@ -715,11 +715,6 @@ pub(crate) fn render_system_section(
                     runtime.locale.time_zone = String::from("Auto");
                     actions.save_settings = true;
                 }
-                ui.label(
-                    RichText::new("(em breve / CLI headless)")
-                        .small()
-                        .color(Color32::from_rgb(150, 155, 168)),
-                );
             });
             ui.end_row();
         });

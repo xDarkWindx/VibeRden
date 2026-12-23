@@ -7,6 +7,7 @@ mod args;
 mod control_server;
 mod frame_stream;
 mod gamepad;
+mod host_clock;
 mod host_crash;
 mod host_romfs;
 pub(crate) mod host_sd_fs;

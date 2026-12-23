@@ -8460,6 +8460,8 @@ struct BootHostResources<'a> {
     controller: viberden_session::ControllerStyle,
     audio_sink: Option<&'a Arc<dyn viberden_hos::services::AudioPcmSink>>,
     cheats: Option<&'a Arc<viberden_hos::CheatProgram>>,
+    /// None keeps the fixed clock of the tests.
+    clock: Option<&'a viberden_hos::services::time::SessionClock>,
 }
 
 const fn controller_style_to_hid_npad_style(
@@ -8810,6 +8812,9 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .map_err(|rc| format!("failed to register named port `sm:`: {rc}"))?;
     let mut registry = ServiceRegistry::new();
     let mut service_set = ServiceSet::new();
+    if let Some(clock) = resources.clock {
+        service_set.set_clock(clock.clone());
+    }
     if let Some(locale) = resources.locale {
         apply_session_locale_to_services(&mut service_set, locale);
     }
@@ -15575,12 +15580,7 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
             "`--speed-limit` is not yet wired to `frame_pacer` in headless CLI execution",
         ));
     }
-    if args.log.locale.time_zone != "Auto" {
-        return Err(format!(
-            "`--timezone {}` is not yet wired to `time_service` in headless CLI execution",
-            args.log.locale.time_zone
-        ));
-    }
+    crate::host_clock::check_zone(&args.log.locale.time_zone)?;
     if let Some(gpu_filter) = args.log.gpu.as_deref() {
         let ctx = viberden_gpu_vk::VkHeadlessContext::new(&viberden_gpu_vk::VkHeadlessConfig {
             require_validation: false,
@@ -18062,6 +18062,7 @@ struct GuestBackendExecParams<'a> {
     dram_bytes: u64,
     audio_sink: Option<&'a Arc<dyn viberden_hos::services::AudioPcmSink>>,
     cheats: Option<&'a Arc<viberden_hos::CheatProgram>>,
+    clock: &'a viberden_hos::services::time::SessionClock,
     runtime: SingleCpuRuntimeOptions<'a>,
 }
 
@@ -18091,6 +18092,7 @@ fn execute_run_guest_backend_a32(
         dram_bytes,
         audio_sink,
         cheats,
+        clock,
         runtime,
     } = params;
     let effective_save_dir = resolve_save_dir(args.log.save_dir.as_deref(), args.sd_dir.as_deref());
@@ -18101,6 +18103,7 @@ fn execute_run_guest_backend_a32(
         controller: args.log.controller,
         audio_sink,
         cheats,
+        clock: Some(clock),
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -18271,6 +18274,7 @@ fn execute_run_guest_backend(
         dram_bytes,
         audio_sink,
         cheats,
+        clock,
         runtime,
     } = params;
     let effective_save_dir = resolve_save_dir(args.log.save_dir.as_deref(), args.sd_dir.as_deref());
@@ -18281,6 +18285,7 @@ fn execute_run_guest_backend(
         controller: args.log.controller,
         audio_sink,
         cheats,
+        clock: Some(clock),
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -18742,6 +18747,20 @@ fn run_guest_image_with_meta(
         }
     };
 
+    let clock = match crate::host_clock::session_clock(&args.log.locale.time_zone) {
+        Ok((clock, line)) => {
+            if let Some(log) = session_log.as_ref()
+                && let Ok(mut writer) = log.lock()
+            {
+                writer.write_config_line(&line)?;
+            }
+            clock
+        }
+        Err(err) => {
+            finish_session_log_on_error(session_log.as_ref(), "clock", &err, 0);
+            return Err(err);
+        }
+    };
     let exec_result = execute_run_guest_backend(
         GuestBackendExecParams {
             args,
@@ -18752,6 +18771,7 @@ fn run_guest_image_with_meta(
             dram_bytes: meta.dram_bytes,
             audio_sink: audio_sink.as_ref(),
             cheats: meta.mod_report.as_ref().map(|r| &r.cheats),
+            clock: &clock,
             runtime: SingleCpuRuntimeOptions {
                 vk_validation,
                 gpu_adapter: args.log.gpu.clone(),
@@ -33018,12 +33038,14 @@ mod tests {
         );
         base_run.log.display.speed_limiter.limit_percent = 100;
 
-        base_run.log.locale.time_zone = String::from("America/Sao_Paulo");
+        base_run.log.locale.time_zone = String::from("America/Nowhere");
         assert!(
             run_nro(base_run, Ok(None))
                 .unwrap_err()
-                .contains("time_service")
+                .contains("America/Nowhere")
         );
+        base_run.log.locale.time_zone = String::from("America/Sao_Paulo");
+        assert!(super::validate_headless_run_options(base_run).is_ok());
         base_run.log.locale.time_zone = String::from("Auto");
 
         for unsupported_policy in ["present_filter=fsr1", "present_filter=bicubic"] {

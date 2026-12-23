@@ -385,6 +385,13 @@ fn apply_runtime_settings_to_run(
     if !args.log.explicit.region {
         args.log.locale.region = rt.locale.region;
     }
+    if !args.log.explicit.time_zone {
+        // The settings window saves the name while it is being typed.
+        match crate::host_clock::check_zone(&rt.locale.time_zone) {
+            Ok(()) => args.log.locale.time_zone.clone_from(&rt.locale.time_zone),
+            Err(err) => args.log.config_notes.push(format!("{err}; using Auto")),
+        }
+    }
     if !args.log.explicit.profile_name {
         args.log
             .locale
@@ -451,9 +458,6 @@ fn apply_runtime_settings_to_run(
         && rt.display.speed_limiter.limit_percent != 100
     {
         ignored_unwired.push("speed_limit");
-    }
-    if rt.locale.time_zone != "Auto" {
-        ignored_unwired.push("time_zone");
     }
     if !ignored_unwired.is_empty() {
         args.log.config_notes.push(format!(
@@ -665,7 +669,7 @@ mod tests {
         assert_eq!(run_nsp.log.locale.docked_mode, DockedMode::Handheld);
         assert_eq!(run_nsp.log.locale.language, SystemLanguage::Japanese);
         assert_eq!(run_nsp.log.locale.region, SystemRegion::Japan);
-        assert_eq!(run_nsp.log.locale.time_zone, "Auto");
+        assert_eq!(run_nsp.log.locale.time_zone, "Asia/Tokyo");
         assert_eq!(run_nsp.log.controller, ControllerStyle::GameCube);
         // Without `--frame-tcp`, display presentation preferences stay default.
         assert_eq!(
@@ -678,7 +682,7 @@ mod tests {
                 .log
                 .config_notes
                 .iter()
-                .any(|n| n.contains("nand_dir") && n.contains("vsync") && n.contains("time_zone"))
+                .any(|n| n.contains("nand_dir") && n.contains("vsync"))
         );
 
         // 2. Explicit CLI flags + `VIBERDEN_POLICY` override config without duplicate policy keys.

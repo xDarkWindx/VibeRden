@@ -127,6 +127,7 @@ pub(crate) struct RunCliExplicit {
     pub(crate) docked_mode: bool,
     pub(crate) language: bool,
     pub(crate) region: bool,
+    pub(crate) time_zone: bool,
     pub(crate) controller: bool,
     pub(crate) gamepad_layout: bool,
     pub(crate) profile_name: bool,
@@ -942,6 +943,7 @@ fn finalize_display_locale(
     }
     if let Some(tz) = scratch.timezone {
         log.locale.time_zone = tz;
+        log.explicit.time_zone = true;
     }
     if let Some(name) = scratch.profile_name {
         log.locale.profile_name = name;

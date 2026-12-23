@@ -458,6 +458,28 @@ pub(crate) struct StageSsboAcc {
 }
 
 impl StageSsboAcc {
+    /// Binds zeros in place of a buffer the guest left without an address.
+    ///
+    /// Shaders commonly leave optional or disabled pointers as zero; hardware reads zero through
+    /// them and ignores writes rather than faulting the draw or dispatch.
+    pub(super) fn push_null(&mut self, stage: ShaderStage, ssbo: &SsboBinding) {
+        static ZEROS: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
+        let len = usize::try_from(ssbo.min_byte_range.clamp(4, 4096)).unwrap_or(64);
+        let len = len.saturating_add(3) & !3;
+        let bytes = if ssbo.writable {
+            // Zeros of its own, dropped with the draw: what the shader writes here must not show up
+            // in the zeros that everything else reads.
+            SsboBytes::from(vec![0u8; len])
+        } else {
+            let zeros = ZEROS.get_or_init(|| Arc::new(vec![0u8; 4096]));
+            let mut zeros =
+                SsboBytes::shared(Arc::clone(zeros), crate::maxwell_3d::NULL_SSBO_CONTENT_ID);
+            zeros.truncate(len);
+            zeros
+        };
+        self.null_slices.push((stage, ssbo.binding, bytes));
+    }
+
     #[inline]
     pub(crate) fn clear(&mut self) {
         self.slices.clear();
@@ -515,6 +537,36 @@ pub(crate) fn fetch_stage_ssbos_with_cache(
         None,
         None,
     )
+}
+
+/// Turns the failed probe of a buffer that starts at an address nothing is mapped at into `None`,
+/// and counts it.
+///
+/// A program declares every buffer it can reach, so this does not mean that it reads this one: the
+/// address can be a field of a null structure or an element past the end of an array, behind a
+/// branch that is not taken. Refusing the draw for it would be stricter than the hardware, which
+/// only looks at an address when it is used.
+pub(super) fn mapped_or_null<T>(
+    probed: Result<T, GpuExecError>,
+    _ssbo: &SsboBinding,
+    aligned_base: u64,
+    bus: &mut dyn GpuMemoryBus,
+    perf: Option<&Vk3dPerfAtomics>,
+) -> Result<Option<T>, GpuExecError> {
+    match probed {
+        Err(GpuExecError::UnmappedGpuVa { .. })
+            if matches!(
+                bus.read_gpu(GpuVAddr::new(aligned_base), &mut [0u8; 4]),
+                Err(GpuExecError::UnmappedGpuVa { .. })
+            ) =>
+        {
+            if let Some(p) = perf {
+                p.unmapped_ssbos.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
 }
 
 #[expect(
@@ -591,19 +643,7 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
             u64::from_le_bytes(addr_le)
         };
         if guest_va == 0 {
-            // Tegra/Ampere shaders commonly leave optional/disabled SSBO pointers as 0 (NULL);
-            // hardware returns 0 on reads and ignores writes rather than faulting the draw/dispatch.
-            static ZERO_SSBO_4K: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
-            let dummy_len =
-                usize::try_from(u64::from(ssbo.min_byte_range).clamp(4, 4096)).unwrap_or(64);
-            let dummy_len = (dummy_len.saturating_add(3)) & !3;
-            let zero_buf = ZERO_SSBO_4K.get_or_init(|| Arc::new(vec![0u8; 4096]));
-            let mut sb = SsboBytes::shared(
-                Arc::clone(zero_buf),
-                crate::maxwell_3d::NULL_SSBO_CONTENT_ID,
-            );
-            sb.truncate(dummy_len);
-            acc.null_slices.push((stage, ssbo.binding, sb));
+            acc.push_null(stage, ssbo);
             continue;
         }
         let aligned_base = guest_va & !align_mask;
@@ -613,7 +653,7 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
             .max(4);
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
-        let (bytes, cap_hit) = match content_cache.as_deref_mut() {
+        let probed = match content_cache.as_deref_mut() {
             Some(cache) if !ssbo.writable => cache.get_or_probe(
                 aligned_base,
                 min_bytes,
@@ -621,21 +661,25 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
                 dirty_surfaces,
                 perf,
                 bus,
-            )?,
+            ),
             _ => {
                 if ssbo.writable
                     && let Some(p) = perf
                 {
                     p.ssbo_rw_count.fetch_add(1, Ordering::Relaxed);
                 }
-                let (bytes, cap_hit) = probe_contiguous_mapped_ssbo_with_dirty(
+                probe_contiguous_mapped_ssbo_with_dirty(
                     aligned_base,
                     min_bytes,
                     dirty_surfaces,
                     bus,
-                )?;
-                (SsboBytes::from(bytes), cap_hit)
+                )
+                .map(|(bytes, cap_hit)| (SsboBytes::from(bytes), cap_hit))
             }
+        };
+        let Some((bytes, cap_hit)) = mapped_or_null(probed, ssbo, aligned_base, bus, perf)? else {
+            acc.push_null(stage, ssbo);
+            continue;
         };
         acc.any_cap_hit |= cap_hit;
         let phys_len = u64::try_from(bytes.len())

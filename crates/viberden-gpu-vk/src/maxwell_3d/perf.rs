@@ -51,6 +51,8 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) ssbo_ro_hits: AtomicU64,
     pub(crate) ssbo_ro_misses: AtomicU64,
     pub(crate) ssbo_rw_count: AtomicU64,
+    /// Storage buffers bound as zeros because nothing is mapped at their address. Always counted.
+    pub(crate) unmapped_ssbos: AtomicU64,
     pub(crate) land_pre_calls: AtomicU64,
     pub(crate) land_tic_calls: AtomicU64,
     pub(crate) land_rblit_calls: AtomicU64,

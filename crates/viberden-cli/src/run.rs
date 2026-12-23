@@ -4271,6 +4271,7 @@ struct CliGpuExecDiagnostics {
     bindless_heap_textures: u64,
     bindless_heap_null_slots: u64,
     zero_cbuf_bindings: u64,
+    unmapped_ssbo_bindings: u64,
     oob_vertex_index_draws: u64,
     volatile_promotions: u64,
     epoch_fast_hits: u64,
@@ -4371,6 +4372,7 @@ impl CliGpuExecDiagnostics {
         self.zero_cbuf_bindings = sink_3d
             .zero_cbuf_bindings()
             .saturating_add(sink_compute.zero_cbuf_bindings());
+        self.unmapped_ssbo_bindings = sink_3d.unmapped_ssbo_bindings();
         self.oob_vertex_index_draws = sink_3d.oob_vertex_index_draws();
         self.volatile_promotions = sink_3d.volatile_promotions();
         self.epoch_fast_hits = sink_3d.epoch_fast_hits();
@@ -15086,7 +15088,7 @@ fn append_text_gpu_exec_diag(
         Some(diag) => {
             let _ = writeln!(
                 out,
-                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} pipeline_cache_save_errors={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} null_texture_bindings={} zero_cbuf_bindings={} oob_vertex_index_draws={} volatile_promotions={} epoch_fast_hits={} epoch_fallback_hits={} texture_verify_mismatches={} resident_rt_hits={} resident_rt_misses={} resident_rt_landings={} resident_rt_as_tex_hits={} resident_rt_feedback_copies={} resident_2d_blits={} rt_verify_mismatches={} rt_verify_skipped={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} pipeline_cache_save_errors={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} null_texture_bindings={} zero_cbuf_bindings={} unmapped_ssbo_bindings={} oob_vertex_index_draws={} volatile_promotions={} epoch_fast_hits={} epoch_fallback_hits={} texture_verify_mismatches={} resident_rt_hits={} resident_rt_misses={} resident_rt_landings={} resident_rt_as_tex_hits={} resident_rt_feedback_copies={} resident_2d_blits={} rt_verify_mismatches={} rt_verify_skipped={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
                 report.gpu_counters.vi_queued_frames,
                 report.gpu_counters.vi_displayed_frames,
                 report.gpu_counters.nvdrv_gpfifo_submits_rejected,
@@ -15111,6 +15113,7 @@ fn append_text_gpu_exec_diag(
                 diag.ssbo_alias_rejects,
                 diag.null_texture_bindings,
                 diag.zero_cbuf_bindings,
+                diag.unmapped_ssbo_bindings,
                 diag.oob_vertex_index_draws,
                 diag.volatile_promotions,
                 diag.epoch_fast_hits,
@@ -15312,7 +15315,7 @@ fn format_run_report_json(
 fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
     let _ = write!(
         out,
-        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"pipeline_cache_save_errors\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"null_texture_bindings\":{},\"zero_cbuf_bindings\":{},\"oob_vertex_index_draws\":{},\"volatile_promotions\":{},\"epoch_fast_hits\":{},\"epoch_fallback_hits\":{},\"texture_verify_mismatches\":{},\"resident_rt_hits\":{},\"resident_rt_misses\":{},\"resident_rt_landings\":{},\"resident_rt_as_tex_hits\":{},\"resident_rt_feedback_copies\":{},\"resident_2d_blits\":{},\"rt_verify_mismatches\":{},\"rt_verify_skipped\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
+        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"pipeline_cache_save_errors\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"null_texture_bindings\":{},\"zero_cbuf_bindings\":{},\"unmapped_ssbo_bindings\":{},\"oob_vertex_index_draws\":{},\"volatile_promotions\":{},\"epoch_fast_hits\":{},\"epoch_fallback_hits\":{},\"texture_verify_mismatches\":{},\"resident_rt_hits\":{},\"resident_rt_misses\":{},\"resident_rt_landings\":{},\"resident_rt_as_tex_hits\":{},\"resident_rt_feedback_copies\":{},\"resident_2d_blits\":{},\"rt_verify_mismatches\":{},\"rt_verify_skipped\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
         diag.vk_validation,
         diag.submits_ok,
         diag.clears_3d,
@@ -15333,6 +15336,7 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
         diag.ssbo_alias_rejects,
         diag.null_texture_bindings,
         diag.zero_cbuf_bindings,
+        diag.unmapped_ssbo_bindings,
         diag.oob_vertex_index_draws,
         diag.volatile_promotions,
         diag.epoch_fast_hits,
@@ -17511,7 +17515,7 @@ fn write_unclean_crash_diagnostics(
     }
 
     writer.write_config_line(&format!(
-        "[Crash] gpu_diag vi_queued={} vi_displayed={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} compute_dispatches={} nvdrv_rejected={} null_texture_bindings={} zero_cbuf_bindings={} oob_vertex_index_draws={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={}",
+        "[Crash] gpu_diag vi_queued={} vi_displayed={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} compute_dispatches={} nvdrv_rejected={} null_texture_bindings={} zero_cbuf_bindings={} unmapped_ssbo_bindings={} oob_vertex_index_draws={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={}",
         report.gpu_counters.vi_queued_frames,
         report.gpu_counters.vi_displayed_frames,
         diag.submits_ok,
@@ -17524,6 +17528,7 @@ fn write_unclean_crash_diagnostics(
         report.gpu_counters.nvdrv_gpfifo_submits_rejected,
         diag.null_texture_bindings,
         diag.zero_cbuf_bindings,
+        diag.unmapped_ssbo_bindings,
         diag.oob_vertex_index_draws,
         diag.nvdec_submits,
         diag.nvdec_errors,
@@ -21365,7 +21370,7 @@ mod tests {
         assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
         assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4,\"cheats_loaded\":0,\"cheat_files_unmatched\":0}"));
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"oob_vertex_index_draws\":0,\"volatile_promotions\":0,\"epoch_fast_hits\":0,\"epoch_fallback_hits\":0,\"texture_verify_mismatches\":0,\"resident_rt_hits\":0,\"resident_rt_misses\":0,\"resident_rt_landings\":0,\"resident_rt_as_tex_hits\":0,\"resident_rt_feedback_copies\":0,\"resident_2d_blits\":0,\"rt_verify_mismatches\":0,\"rt_verify_skipped\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"shaders_ignoring_shading_rate\":191,\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"unmapped_ssbo_bindings\":0,\"oob_vertex_index_draws\":0,\"volatile_promotions\":0,\"epoch_fast_hits\":0,\"epoch_fallback_hits\":0,\"texture_verify_mismatches\":0,\"resident_rt_hits\":0,\"resident_rt_misses\":0,\"resident_rt_landings\":0,\"resident_rt_as_tex_hits\":0,\"resident_rt_feedback_copies\":0,\"resident_2d_blits\":0,\"rt_verify_mismatches\":0,\"rt_verify_skipped\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"shaders_ignoring_shading_rate\":191,\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
         assert!(json_diag.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
@@ -21379,7 +21384,7 @@ mod tests {
             Some(&romfs_diag),
         );
         assert!(text_diag.contains(
-            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 blits_2d_cpu_fallback=2 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 pipeline_cache_save_errors=1 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 null_texture_bindings=0 zero_cbuf_bindings=0 oob_vertex_index_draws=0 volatile_promotions=0 epoch_fast_hits=0 epoch_fallback_hits=0 texture_verify_mismatches=0 resident_rt_hits=0 resident_rt_misses=0 resident_rt_landings=0 resident_rt_as_tex_hits=0 resident_rt_feedback_copies=0 resident_2d_blits=0 rt_verify_mismatches=0 rt_verify_skipped=0 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 blits_2d_cpu_fallback=2 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 pipeline_cache_save_errors=1 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 null_texture_bindings=0 zero_cbuf_bindings=0 unmapped_ssbo_bindings=0 oob_vertex_index_draws=0 volatile_promotions=0 epoch_fast_hits=0 epoch_fallback_hits=0 texture_verify_mismatches=0 resident_rt_hits=0 resident_rt_misses=0 resident_rt_landings=0 resident_rt_as_tex_hits=0 resident_rt_feedback_copies=0 resident_2d_blits=0 rt_verify_mismatches=0 rt_verify_skipped=0 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
         ));
         assert!(text_diag.contains("last_pipeline_cache_save_error: disk full\n"));
         assert!(text_diag.contains("shaders_ignoring_shading_rate: 191\n"));
@@ -33874,7 +33879,7 @@ mod tests {
             "[Crash][service_gap] kind=unimplemented_command service=\"non_causal_high\" cmd=0x99 hits=3 causal=false"
         );
         assert!(text.contains(
-            "[Crash] gpu_diag vi_queued=3 vi_displayed=2 submits_ok=11 clears_3d=4 draws_3d=5 blits_2d=6 blits_2d_cpu_fallback=2 dma_ops=8 compute_dispatches=3 nvdrv_rejected=1 null_texture_bindings=9 zero_cbuf_bindings=10 oob_vertex_index_draws=12 nvdec_submits=1 nvdec_errors=2 vic_submits=4 vic_errors=5"
+            "[Crash] gpu_diag vi_queued=3 vi_displayed=2 submits_ok=11 clears_3d=4 draws_3d=5 blits_2d=6 blits_2d_cpu_fallback=2 dma_ops=8 compute_dispatches=3 nvdrv_rejected=1 null_texture_bindings=9 zero_cbuf_bindings=10 unmapped_ssbo_bindings=0 oob_vertex_index_draws=12 nvdec_submits=1 nvdec_errors=2 vic_submits=4 vic_errors=5"
         ));
 
         let _ = fs::remove_dir_all(&dir);

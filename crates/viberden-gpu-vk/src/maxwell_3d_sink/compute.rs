@@ -16,7 +16,7 @@ use super::cbufs::fetch_compute_cbufs_cached_into;
 use super::dirty_ssbo::{ssbo_producer_id, subtract_dirty_spans};
 use super::ssbo_cache::{JoinWatch, Joining};
 use super::ssbos::{
-    SsboBytes, SsboWritebackEntry, find_overlapping_writable_alias_pair_with_scratch,
+    SsboWritebackEntry, find_overlapping_writable_alias_pair_with_scratch, mapped_or_null,
 };
 use super::textures::candidate_snapshots;
 use super::tic::{
@@ -179,20 +179,7 @@ impl VkMaxwell3dSink {
             addr_le.copy_from_slice(addr_slice);
             let guest_va = u64::from_le_bytes(addr_le);
             if guest_va == 0 {
-                static ZERO_CS_SSBO_4K: std::sync::OnceLock<Arc<Vec<u8>>> =
-                    std::sync::OnceLock::new();
-                let dummy_len =
-                    usize::try_from(u64::from(ssbo.min_byte_range).clamp(4, 4096)).unwrap_or(64);
-                let dummy_len = (dummy_len.saturating_add(3)) & !3;
-                let zero_buf = ZERO_CS_SSBO_4K.get_or_init(|| Arc::new(vec![0u8; 4096]));
-                let mut sb = SsboBytes::shared(
-                    Arc::clone(zero_buf),
-                    crate::maxwell_3d::NULL_SSBO_CONTENT_ID,
-                );
-                sb.truncate(dummy_len);
-                ssbo_acc
-                    .null_slices
-                    .push((ShaderStage::Compute, ssbo.binding, sb));
+                ssbo_acc.push_null(ShaderStage::Compute, ssbo);
                 continue;
             }
             let aligned_base = guest_va & !align_mask;
@@ -202,7 +189,7 @@ impl VkMaxwell3dSink {
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
                 .max(4);
             let min_aligned = (min_bytes.saturating_add(3)) & !3;
-            let (bytes, cap_hit) = self.ssbo_content_cache.get_or_probe_for_access(
+            let probed = self.ssbo_content_cache.get_or_probe_for_access(
                 aligned_base,
                 min_bytes,
                 u64::from(align),
@@ -210,7 +197,13 @@ impl VkMaxwell3dSink {
                 Some(&self.dirty_surfaces),
                 Some(&self.perf),
                 bus,
-            )?;
+            );
+            let Some((bytes, cap_hit)) =
+                mapped_or_null(probed, ssbo, aligned_base, bus, Some(&self.perf))?
+            else {
+                ssbo_acc.push_null(ShaderStage::Compute, ssbo);
+                continue;
+            };
             if join_watch.joined(&self.ssbo_content_cache)? {
                 ssbo_acc.clear();
                 resident_rw_meta.clear();

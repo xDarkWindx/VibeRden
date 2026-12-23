@@ -1080,6 +1080,12 @@ impl VkMaxwell3dSink {
         )
     }
 
+    /// Storage buffers bound as zeros because nothing is mapped at the address the guest gave.
+    #[must_use]
+    pub fn unmapped_ssbo_bindings(&self) -> u64 {
+        self.perf.unmapped_ssbos.load(Ordering::Relaxed)
+    }
+
     /// Cumulative zero-filled fallback constant buffer bindings in 3D draws.
     #[must_use]
     pub fn zero_cbuf_bindings(&self) -> u64 {

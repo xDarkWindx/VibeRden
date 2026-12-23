@@ -22,6 +22,7 @@ use crate::ipc::{
 use crate::kernel_objects::KSharedMemory;
 use crate::memory_types::MemoryPermission;
 use crate::result::ResultCode;
+use crate::services::time_zone::{self, RuleView, TIME_ZONE_RULE_SIZE};
 
 /// Default session base POSIX timestamp (`2025-01-01T00:00:00Z`).
 pub const DEFAULT_BASE_POSIX_SECS: i64 = 1_735_689_600;
@@ -47,39 +48,6 @@ pub const LOCATION_NAME_SIZE: usize = 0x24;
 pub const RULE_VERSION_SIZE: usize = 0x10;
 /// Exact wire size of `ClockSnapshot` (`0xD0` bytes).
 pub const CLOCK_SNAPSHOT_SIZE: usize = 0xD0;
-/// Exact wire size of `Tz::Rule` (`0x4000` bytes).
-pub const TIME_ZONE_RULE_SIZE: usize = 0x4000;
-/// Deterministic timezone rule database version string.
-pub const TIME_ZONE_RULE_VERSION: &str = "2024a";
-
-/// Built-in IANA location names exposed by `ITimeZoneService::LoadLocationNameList`.
-///
-/// Always starts with `"UTC"` (the default device location).
-pub const TIME_ZONE_LOCATION_NAMES: &[&str] = &[
-    "UTC",
-    "Etc/GMT",
-    "America/New_York",
-    "America/Chicago",
-    "America/Denver",
-    "America/Los_Angeles",
-    "Europe/London",
-    "Europe/Paris",
-    "Europe/Berlin",
-    "Asia/Tokyo",
-    "Asia/Seoul",
-    "Asia/Shanghai",
-    "Australia/Sydney",
-];
-
-const TZ_MAX_TIMES: i32 = 1000;
-const TZ_MAX_TYPES: i32 = 128;
-const TZ_MAX_CHARS: i32 = 50;
-const TZ_RULE_TTIS_OFFSET: usize = 0x2338;
-const TZ_RULE_TTINFO_SIZE: usize = 0x10;
-const TZ_RULE_CHARS_OFFSET: usize = 0x2B38;
-const TZ_RULE_CHARS_LEN: usize = 512;
-const TZ_RULE_DEFAULT_TYPE_OFFSET: usize = 0x2D38;
-
 /// Static command table for `time::IStaticService`.
 pub const TIME_STATIC_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
@@ -1260,18 +1228,19 @@ impl TimeZoneService {
         let Ok(start) = usize::try_from(index) else {
             return IpcResponse::err(ResultCode::TIME_INVALID_ARGUMENT);
         };
-        let slice = TIME_ZONE_LOCATION_NAMES.get(start..).unwrap_or(&[]);
-        let count = slice.len().min(max_slots);
+        let count = time_zone::location_count()
+            .saturating_sub(start)
+            .min(max_slots);
         let Some(byte_len) = count.checked_mul(LOCATION_NAME_SIZE) else {
             return IpcResponse::err(ResultCode::TIME_OVERFLOW);
         };
         let mut out_buf = vec![0u8; byte_len];
-        if let Some(selected) = slice.get(..count) {
-            for (i, &name) in selected.iter().enumerate() {
-                if let Some(off) = i.checked_mul(LOCATION_NAME_SIZE) {
-                    write_bytes(&mut out_buf, off, name.as_bytes());
-                }
-            }
+        let (slots, _) = out_buf.as_chunks_mut::<LOCATION_NAME_SIZE>();
+        for (slot, name) in slots
+            .iter_mut()
+            .zip(time_zone::location_names().skip(start))
+        {
+            write_bytes(slot, 0, name);
         }
         let Ok(count_u32) = u32::try_from(count) else {
             return IpcResponse::err(ResultCode::TIME_OVERFLOW);
@@ -1296,13 +1265,10 @@ impl TimeZoneService {
         if cap < TIME_ZONE_RULE_SIZE {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
         }
-        let Some(name) = decode_cstr(name_raw) else {
+        let Some(rule) = decode_cstr(name_raw).and_then(|name| time_zone::rule(name.as_bytes()))
+        else {
             return IpcResponse::err(ResultCode::TIME_INVALID_ARGUMENT);
         };
-        if !TIME_ZONE_LOCATION_NAMES.contains(&name) {
-            return IpcResponse::err(ResultCode::TIME_INVALID_ARGUMENT);
-        }
-        let rule = encode_utc_time_zone_rule();
         IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out: Vec::new(),
@@ -1320,11 +1286,11 @@ impl TimeZoneService {
         let Some(rule_bytes) = req.buffers_a.first() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
         };
-        let (ut_offset, is_dst, zone_name) = match parse_rule_ut_offset(rule_bytes) {
-            Ok(v) => v,
-            Err(rc) => return IpcResponse::err(rc),
-        };
-        match posix_to_calendar_bytes_with_offset(posix_time, ut_offset, is_dst, zone_name) {
+        let local = RuleView::new(rule_bytes).and_then(|rule| rule.offset_at(posix_time));
+        match local.and_then(|local| {
+            let is_dst = i32::from(local.is_dst);
+            posix_to_calendar_bytes_with_offset(posix_time, local.ut_offset, is_dst, local.name)
+        }) {
             Ok(bytes) => IpcResponse::ok_raw(bytes.to_vec()),
             Err(rc) => IpcResponse::err(rc),
         }
@@ -1334,16 +1300,16 @@ impl TimeZoneService {
         let Some(cal_raw) = req.raw_in.get(..8) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        let ut_offset = if use_in_rule {
+        let rule = if use_in_rule {
             let Some(rule_bytes) = req.buffers_a.first() else {
                 return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
             };
-            match parse_rule_ut_offset(rule_bytes) {
-                Ok((off, _, _)) => off,
+            match RuleView::new(rule_bytes) {
+                Ok(rule) => Some(rule),
                 Err(rc) => return IpcResponse::err(rc),
             }
         } else {
-            0
+            None
         };
         let Some(&cap) = req.buffer_c_lens.first() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
@@ -1351,24 +1317,30 @@ impl TimeZoneService {
         if cap < 8 {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
         }
-        match calendar_bytes_to_posix_with_offset(cal_raw, ut_offset) {
-            Ok(Some(posix)) => IpcResponse {
-                result: ResultCode::SUCCESS,
-                raw_out: 1_u32.to_le_bytes().to_vec(),
-                out_buffers_b: Vec::new(),
-                out_buffers_c: vec![(0, posix.to_le_bytes().to_vec())],
-                out_objects: Vec::new(),
-                always_move_handles: false,
+        let moments =
+            utc_calendar_bytes_to_posix(cal_raw).and_then(|as_utc| match (as_utc, &rule) {
+                (None, _) => Ok(Vec::new()),
+                (Some(utc), None) => Ok(vec![utc]),
+                (Some(local), Some(rule)) => rule.moments_of(local),
+            });
+        let mut moments = match moments {
+            Ok(moments) => moments,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        moments.truncate(cap / 8);
+        let count = u32::try_from(moments.len()).unwrap_or(0);
+        let bytes: Vec<u8> = moments.iter().flat_map(|t| t.to_le_bytes()).collect();
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: count.to_le_bytes().to_vec(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: if bytes.is_empty() {
+                Vec::new()
+            } else {
+                vec![(0, bytes)]
             },
-            Ok(None) => IpcResponse {
-                result: ResultCode::SUCCESS,
-                raw_out: 0_u32.to_le_bytes().to_vec(),
-                out_buffers_b: Vec::new(),
-                out_buffers_c: Vec::new(),
-                out_objects: Vec::new(),
-                always_move_handles: false,
-            },
-            Err(rc) => IpcResponse::err(rc),
+            out_objects: Vec::new(),
+            always_move_handles: false,
         }
     }
 }
@@ -1403,14 +1375,14 @@ impl ServiceHandler for TimeZoneService {
                 IpcResponse::ok()
             }
             2 => {
-                let count = u32::try_from(TIME_ZONE_LOCATION_NAMES.len()).unwrap_or(0);
+                let count = u32::try_from(time_zone::location_count()).unwrap_or(0);
                 IpcResponse::ok_raw(count.to_le_bytes().to_vec())
             }
             3 => Self::handle_load_location_name_list(req),
             4 => Self::handle_load_time_zone_rule(req),
             5 => {
                 let mut ver = [0u8; RULE_VERSION_SIZE];
-                write_bytes(&mut ver, 0, TIME_ZONE_RULE_VERSION.as_bytes());
+                write_bytes(&mut ver, 0, time_zone::rule_version());
                 IpcResponse::ok_raw(ver.to_vec())
             }
             6 => match self.clock.snapshot() {
@@ -1437,10 +1409,12 @@ impl ServiceHandler for TimeZoneService {
                 IpcResponse::ok()
             }
             8 => {
-                if req.buffers_a.is_empty() && req.buffers_x.is_empty() {
+                let Some(file) = req.buffers_a.first().or_else(|| req.buffers_x.first()) else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
-                }
-                let rule = encode_utc_time_zone_rule();
+                };
+                let Some(rule) = time_zone::rule_from_file(file) else {
+                    return IpcResponse::err(ResultCode::TIME_INVALID_ARGUMENT);
+                };
                 if let Some(&cap) = req.buffer_b_lens.first() {
                     if cap < TIME_ZONE_RULE_SIZE {
                         return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
@@ -1506,80 +1480,6 @@ fn encode_system_clock_context(
     write_i64_le(&mut out, 0x08, steady_time_point);
     write_bytes(&mut out, 0x10, &clock_source_id);
     out
-}
-
-/// Encodes a valid `0x4000`-byte Horizon OS `Tz::Rule` representing pure UTC (`ut_offset = 0`).
-#[must_use]
-pub fn encode_utc_time_zone_rule() -> Vec<u8> {
-    let mut buf = vec![0u8; TIME_ZONE_RULE_SIZE];
-    // timecnt = 0 (0x00), typecnt = 1 (0x04), charcnt = 4 (0x08).
-    write_i32_le(&mut buf, 0x00, 0);
-    write_i32_le(&mut buf, 0x04, 1);
-    write_i32_le(&mut buf, 0x08, 4);
-    // ttis[0] at 0x2338: tt_utoff = 0, tt_isdst = 0, tt_desigidx = 0 (already zeroed).
-    // chars at 0x2B38: "UTC\0".
-    write_bytes(&mut buf, TZ_RULE_CHARS_OFFSET, b"UTC\0");
-    // defaulttype = 0 at 0x2D38 (already zeroed).
-    buf
-}
-
-fn parse_rule_ut_offset(rule: &[u8]) -> Result<(i32, i32, [u8; 8]), ResultCode> {
-    if rule.len() < TIME_ZONE_RULE_SIZE {
-        return Err(ResultCode::KERNEL_INVALID_SIZE);
-    }
-    let timecnt = read_i32_le(rule, 0x00).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
-    let typecnt = read_i32_le(rule, 0x04).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
-    let charcnt = read_i32_le(rule, 0x08).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
-    if !(0..=TZ_MAX_TIMES).contains(&timecnt)
-        || !(0..=TZ_MAX_TYPES).contains(&typecnt)
-        || !(0..=TZ_MAX_CHARS).contains(&charcnt)
-    {
-        return Err(ResultCode::TIME_ZONE_OUT_OF_RANGE);
-    }
-    let default_type =
-        read_i32_le(rule, TZ_RULE_DEFAULT_TYPE_OFFSET).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
-    let type_idx = if typecnt == 0 {
-        return Ok((0, 0, *b"UTC\0\0\0\0\0"));
-    } else if (0..typecnt).contains(&default_type) {
-        usize::try_from(default_type).map_err(|_| ResultCode::TIME_ZONE_OUT_OF_RANGE)?
-    } else {
-        0
-    };
-    let tt_off = TZ_RULE_TTIS_OFFSET
-        .checked_add(
-            type_idx
-                .checked_mul(TZ_RULE_TTINFO_SIZE)
-                .ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?,
-        )
-        .ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
-    let ut_offset = read_i32_le(rule, tt_off).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
-    let is_dst = i32::from(rule.get(tt_off.saturating_add(4)).copied().unwrap_or(0) != 0);
-    let desig_idx =
-        read_i32_le(rule, tt_off.saturating_add(8)).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
-    let desig_usize = usize::try_from(desig_idx).map_err(|_| ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
-    if desig_usize >= TZ_RULE_CHARS_LEN {
-        return Err(ResultCode::TIME_ZONE_OUT_OF_RANGE);
-    }
-    let mut zone_name = [0u8; 8];
-    let name_start = TZ_RULE_CHARS_OFFSET
-        .checked_add(desig_usize)
-        .ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
-    if let Some(chars_tail) =
-        rule.get(name_start..TZ_RULE_CHARS_OFFSET.saturating_add(TZ_RULE_CHARS_LEN))
-    {
-        let nul = chars_tail
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(chars_tail.len())
-            .min(7);
-        if let Some(src) = chars_tail.get(..nul) {
-            write_bytes(&mut zone_name, 0, src);
-        }
-    }
-    if zone_name[0] == 0 {
-        zone_name = *b"UTC\0\0\0\0\0";
-    }
-    Ok((ut_offset, is_dst, zone_name))
 }
 
 /// Pure checked UTC conversion from `posix_time` to `CalendarTime (8 B) + CalendarAdditionalInfo (24 B)`.
@@ -1824,10 +1724,6 @@ fn write_u32_le(dst: &mut [u8], offset: usize, value: u32) {
     write_bytes(dst, offset, &value.to_le_bytes());
 }
 
-fn write_i32_le(dst: &mut [u8], offset: usize, value: i32) {
-    write_bytes(dst, offset, &value.to_le_bytes());
-}
-
 fn write_i64_le(dst: &mut [u8], offset: usize, value: i64) {
     write_bytes(dst, offset, &value.to_le_bytes());
 }
@@ -1843,13 +1739,6 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..end)?;
     let arr: [u8; 4] = slice.try_into().ok()?;
     Some(u32::from_le_bytes(arr))
-}
-
-fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
-    let end = offset.checked_add(4)?;
-    let slice = bytes.get(offset..end)?;
-    let arr: [u8; 4] = slice.try_into().ok()?;
-    Some(i32::from_le_bytes(arr))
 }
 
 fn read_i64_le(bytes: &[u8], offset: usize) -> Option<i64> {
@@ -2643,7 +2532,7 @@ mod tests {
         let total = u32::from_le_bytes(cnt_resp.raw_out[0..4].try_into().expect("u32"));
         assert_eq!(
             total,
-            u32::try_from(TIME_ZONE_LOCATION_NAMES.len()).expect("u32")
+            u32::try_from(time_zone::location_count()).expect("u32")
         );
 
         let list_b = BufferDescriptorABW {
@@ -2673,7 +2562,8 @@ mod tests {
             u32::from_le_bytes(list_resp.raw_out[0..4].try_into().expect("u32")),
             4
         );
-        assert_eq!(&mem.read_raw(BUF_B0_VA, 4), b"UTC\0");
+        let first: Vec<u8> = time_zone::location_names().next().expect("a name").to_vec();
+        assert_eq!(mem.read_raw(BUF_B0_VA, first.len()), first);
 
         let mut utc_loc = [0u8; LOCATION_NAME_SIZE];
         utc_loc[..3].copy_from_slice(b"UTC");
@@ -2706,7 +2596,7 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]),
         );
         assert_eq!(ver_resp.result, ResultCode::SUCCESS);
-        assert_eq!(&ver_resp.raw_out[..6], b"2024a\0");
+        assert_eq!(&ver_resp.raw_out[..7], b"230326\0");
 
         let loc_upd = send_cmif(
             &mut router,
@@ -3110,7 +3000,7 @@ mod tests {
             ),
         );
         assert_eq!(list_r.result, ResultCode::SUCCESS);
-        assert_eq!(&mem.read_raw(BUF_B0_VA, 8), b"Etc/GMT\0");
+        assert_eq!(&mem.read_raw(BUF_B0_VA, 8), b"CST6CDT\0");
 
         let mut utc_loc = [0u8; LOCATION_NAME_SIZE];
         utc_loc[..3].copy_from_slice(b"UTC");
@@ -3175,15 +3065,9 @@ mod tests {
             ResultCode::KERNEL_INVALID_SIZE
         );
 
-        // Custom rule with ut_offset = +3600, is_dst = 1, name = "CEST\0", plus edge cases of parse_rule_ut_offset.
-        let mut custom_rule = encode_utc_time_zone_rule();
-        write_i32_le(&mut custom_rule, TZ_RULE_TTIS_OFFSET, 3600);
-        custom_rule[TZ_RULE_TTIS_OFFSET + 4] = 1;
-        write_bytes(&mut custom_rule, TZ_RULE_CHARS_OFFSET, b"CEST\0");
-        assert_eq!(
-            parse_rule_ut_offset(&custom_rule),
-            Ok((3600, 1, *b"CEST\0\0\0\0"))
-        );
+        // The rule of a place the program loaded gives that place's clock: Paris in the summer of 2024.
+        let summer = 1_720_000_000_i64;
+        let custom_rule = time_zone::rule(b"Europe/Paris").expect("listed");
         mem.write_raw(BUF_A0_VA, &custom_rule);
         let rule_a = BufferDescriptorABW {
             address: BUF_A0_VA,
@@ -3204,11 +3088,11 @@ mod tests {
                 &[],
                 &[],
                 100,
-                &0_i64.to_le_bytes(),
+                &summer.to_le_bytes(),
             ),
         );
         assert_eq!(cal_cest.result, ResultCode::SUCCESS);
-        assert_eq!(cal_cest.raw_out[4], 1); // 01:00:00 in +01:00
+        assert_eq!(cal_cest.raw_out[4], 11); // 09:46:40 UT
         assert_eq!(&cal_cest.raw_out[0x10..0x15], b"CEST\0");
         assert_eq!(
             i32::from_le_bytes(cal_cest.raw_out[0x18..0x1C].try_into().expect("i32")),
@@ -3216,34 +3100,34 @@ mod tests {
         );
         assert_eq!(
             i32::from_le_bytes(cal_cest.raw_out[0x1C..0x20].try_into().expect("i32")),
-            3600
+            7200
         );
 
-        // parse_rule_ut_offset edge cases: short slice, out-of-range counts, typecnt == 0, empty chars.
-        assert_eq!(
-            parse_rule_ut_offset(&[0u8; 16]),
-            Err(ResultCode::KERNEL_INVALID_SIZE)
+        // Cmd 201 goes back from that clock to the moment.
+        let posix_c = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 16,
+        };
+        let back = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tz_u,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[rule_a],
+                &[],
+                &[posix_c],
+                201,
+                &cal_cest.raw_out[..8],
+            ),
         );
-        for off in [0x00_usize, 0x04, 0x08] {
-            let mut bad = encode_utc_time_zone_rule();
-            write_i32_le(&mut bad, off, 9999);
-            assert_eq!(
-                parse_rule_ut_offset(&bad),
-                Err(ResultCode::TIME_ZONE_OUT_OF_RANGE)
-            );
-        }
-        let mut zero_types = encode_utc_time_zone_rule();
-        write_i32_le(&mut zero_types, 0x04, 0);
-        assert_eq!(
-            parse_rule_ut_offset(&zero_types),
-            Ok((0, 0, *b"UTC\0\0\0\0\0"))
-        );
-        let mut empty_name = encode_utc_time_zone_rule();
-        empty_name[TZ_RULE_CHARS_OFFSET] = 0;
-        assert_eq!(
-            parse_rule_ut_offset(&empty_name),
-            Ok((0, 0, *b"UTC\0\0\0\0\0"))
-        );
+        assert_eq!(back.result, ResultCode::SUCCESS);
+        assert_eq!(back.raw_out[..4], 1_u32.to_le_bytes());
+        assert_eq!(mem.read_raw(posix_c.address, 8), summer.to_le_bytes());
 
         // Direct utc_calendar_bytes_to_posix tests (valid + invalid month/hour/minute/second).
         assert_eq!(utc_calendar_bytes_to_posix(&cal_epoch[..8]), Ok(Some(0)));
@@ -4068,18 +3952,30 @@ mod tests {
             size: TIME_ZONE_RULE_SIZE as u64,
             flags: 0,
         }];
-        assert_eq!(
-            send_cmif(
+        // Cmd 8 reads the file it is given, and refuses what is not one.
+        let tokyo = time_zone::file(b"Asia/Tokyo").expect("listed");
+        let tokyo_desc = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: tokyo.len() as u64,
+            flags: 0,
+        }];
+        for (desc, expected) in [
+            (&a_desc, ResultCode::TIME_INVALID_ARGUMENT),
+            (&tokyo_desc, ResultCode::SUCCESS),
+        ] {
+            let resp = send_cmif(
                 &mut router,
                 &mut kernel,
                 caller,
                 tz_sess,
                 &mut mem,
-                &build_cmif_req(false, &[], &[], &a_desc, &b_desc, &[], 8, &[]),
-            )
-            .result,
-            ResultCode::SUCCESS
-        );
+                &build_cmif_req(false, &[], &[], desc, &b_desc, &[], 8, &[]),
+            );
+            assert_eq!(resp.result, expected);
+            mem.write_raw(BUF_A0_VA, tokyo);
+        }
+        let rule = mem.read_raw(BUF_B0_VA, TIME_ZONE_RULE_SIZE);
+        assert_eq!(Some(rule), time_zone::rule(b"Asia/Tokyo"));
         let tz_ev = send_cmif(
             &mut router,
             &mut kernel,

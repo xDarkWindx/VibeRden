@@ -47,6 +47,7 @@ pub mod ssl;
 pub mod stubs;
 pub mod telemetry;
 pub mod time;
+pub mod time_zone;
 pub mod vi;
 
 use std::collections::BTreeMap;
@@ -305,10 +306,10 @@ pub use telemetry::{
 pub use time::{
     CLOCK_SNAPSHOT_SIZE, DEFAULT_BASE_POSIX_SECS, LOCATION_NAME_SIZE, RULE_VERSION_SIZE,
     SESSION_CLOCK_SOURCE_ID, SessionClock, SteadyClock, SystemClock, SystemClockState,
-    TIME_SHARED_MEMORY_SIZE, TIME_ZONE_LOCATION_NAMES, TIME_ZONE_RULE_SIZE, TIME_ZONE_RULE_VERSION,
-    TimeServiceKind, TimeStaticService, TimeZoneService, encode_utc_time_zone_rule,
+    TIME_SHARED_MEMORY_SIZE, TimeServiceKind, TimeStaticService, TimeZoneService,
     posix_to_utc_calendar_bytes, utc_calendar_bytes_to_posix,
 };
+pub use time_zone::TIME_ZONE_RULE_SIZE;
 pub use vi::{
     APPLICATION_DISPLAY_SERVICE_COMMANDS, ApplicationDisplayService, BUFFER_HISTORY_CAPACITY,
     BUFFER_HISTORY_INFO_SIZE, BinderBufferQueue, BinderStatus, BufferHistoryInfo, BufferSlotState,

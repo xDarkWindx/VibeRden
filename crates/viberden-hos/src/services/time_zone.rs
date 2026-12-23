@@ -92,6 +92,30 @@ pub fn rule(name: &[u8]) -> Option<Vec<u8>> {
     file(name).and_then(rule_from_file)
 }
 
+/// Seconds a listed location adds to UT at `time`.
+#[must_use]
+pub fn ut_offset(name: &[u8], time: i64) -> Option<i32> {
+    let rule = rule(name)?;
+    let local = RuleView::new(&rule).and_then(|r| r.offset_at(time)).ok()?;
+    Some(local.ut_offset)
+}
+
+/// The first listed location that adds to UT the given seconds at each given moment.
+#[must_use]
+pub fn location_with_offsets(samples: &[(i64, i32)]) -> Option<&'static str> {
+    location_names()
+        .find(|name| {
+            rule(name).is_some_and(|rule| {
+                RuleView::new(&rule).is_ok_and(|view| {
+                    samples.iter().all(|&(time, seconds)| {
+                        view.offset_at(time).is_ok_and(|at| at.ut_offset == seconds)
+                    })
+                })
+            })
+        })
+        .and_then(|name| core::str::from_utf8(name).ok())
+}
+
 /// The compiled zone file of a location.
 pub(super) fn file(name: &[u8]) -> Option<&'static [u8]> {
     let entry = (0..location_count())
@@ -634,6 +658,19 @@ mod tests {
             let want = (want.0, want.1, want.2.to_owned());
             assert_eq!(offset(zone, time), want, "{zone} {time}");
         }
+    }
+
+    #[test]
+    fn a_place_is_found_by_its_offsets() {
+        const WINTER: i64 = 1_768_435_200; // 2026-01-15
+        const SUMMER: i64 = 1_784_073_600; // 2026-07-15
+        for (winter, summer) in [(-10_800, -10_800), (-18_000, -14_400), (3_600, 7_200)] {
+            let name = location_with_offsets(&[(WINTER, winter), (SUMMER, summer)]).expect("place");
+            assert_eq!(ut_offset(name.as_bytes(), WINTER), Some(winter), "{name}");
+            assert_eq!(ut_offset(name.as_bytes(), SUMMER), Some(summer), "{name}");
+        }
+        assert_eq!(location_with_offsets(&[(WINTER, 1)]), None);
+        assert_eq!(ut_offset(b"Nowhere", WINTER), None);
     }
 
     #[test]

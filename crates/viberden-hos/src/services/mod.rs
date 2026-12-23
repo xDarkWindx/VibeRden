@@ -484,7 +484,15 @@ impl ServiceSet {
         }
     }
 
-    /// Returns the deterministic [`SessionClock`] owned by this session.
+    /// Runs the session on `clock` instead of the fixed one; before [`Self::register_into`].
+    pub fn set_clock(&mut self, clock: SessionClock) {
+        if let Ok(mut settings) = self.system_settings_state.lock() {
+            settings.device_time_zone_location_name = clock.location();
+        }
+        self.clock = clock;
+    }
+
+    /// Returns the [`SessionClock`] of this session, by default a deterministic one.
     #[must_use]
     pub fn clock(&self) -> SessionClock {
         self.clock.clone()

@@ -307,6 +307,9 @@ pub struct SystemClockState {
 #[derive(Debug, Clone)]
 pub struct SessionClock {
     state: Arc<Mutex<SystemClockState>>,
+    location: [u8; LOCATION_NAME_SIZE],
+    /// `Tz::Rule` of `location`; none means UTC.
+    rule: Option<Arc<Vec<u8>>>,
 }
 
 impl PartialEq for SessionClock {
@@ -339,6 +342,36 @@ impl SessionClock {
                 clock_source_id,
                 update_counter: 1,
             })),
+            location: *b"UTC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            rule: None,
+        }
+    }
+
+    /// Puts the device in `location`, or returns `None` when the system does not list it.
+    #[must_use]
+    pub fn in_location(mut self, location: &str) -> Option<Self> {
+        let rule = time_zone::rule(location.as_bytes())?;
+        self.location = [0; LOCATION_NAME_SIZE];
+        write_bytes(&mut self.location, 0, location.as_bytes());
+        self.rule = Some(Arc::new(rule));
+        Some(self)
+    }
+
+    /// Name of the place the device is in, filled up with zeros.
+    #[must_use]
+    pub const fn location(&self) -> [u8; LOCATION_NAME_SIZE] {
+        self.location
+    }
+
+    fn device_rule(&self) -> Result<Option<RuleView<'_>>, ResultCode> {
+        self.rule.as_deref().map(|r| RuleView::new(r)).transpose()
+    }
+
+    /// `CalendarTime` and `CalendarAdditionalInfo` of `posix_time` where the device is.
+    fn calendar_bytes(&self, posix_time: i64) -> Result<[u8; 0x20], ResultCode> {
+        match self.device_rule()? {
+            Some(rule) => calendar_bytes_in(&rule, posix_time),
+            None => posix_to_utc_calendar_bytes(posix_time),
         }
     }
 
@@ -733,11 +766,11 @@ impl TimeStaticService {
         } else {
             0
         };
-        let user_cal = match posix_to_utc_calendar_bytes(user_secs) {
+        let user_cal = match self.clock.calendar_bytes(user_secs) {
             Ok(b) => b,
             Err(rc) => return IpcResponse::err(rc),
         };
-        let net_cal = match posix_to_utc_calendar_bytes(net_secs) {
+        let net_cal = match self.clock.calendar_bytes(net_secs) {
             Ok(b) => b,
             Err(rc) => return IpcResponse::err(rc),
         };
@@ -761,7 +794,7 @@ impl TimeStaticService {
         }
         write_i64_le(&mut snap, 0x90, elapsed);
         write_bytes(&mut snap, 0x98, &state.clock_source_id);
-        write_bytes(&mut snap, 0xA8, b"UTC");
+        write_bytes(&mut snap, 0xA8, &self.clock.location());
         if let Some(slot) = snap.get_mut(0xCD) {
             *slot = time_type;
         }
@@ -1286,17 +1319,13 @@ impl TimeZoneService {
         let Some(rule_bytes) = req.buffers_a.first() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
         };
-        let local = RuleView::new(rule_bytes).and_then(|rule| rule.offset_at(posix_time));
-        match local.and_then(|local| {
-            let is_dst = i32::from(local.is_dst);
-            posix_to_calendar_bytes_with_offset(posix_time, local.ut_offset, is_dst, local.name)
-        }) {
+        match RuleView::new(rule_bytes).and_then(|rule| calendar_bytes_in(&rule, posix_time)) {
             Ok(bytes) => IpcResponse::ok_raw(bytes.to_vec()),
             Err(rc) => IpcResponse::err(rc),
         }
     }
 
-    fn handle_to_posix_time(req: &IpcRequest<'_>, use_in_rule: bool) -> IpcResponse {
+    fn handle_to_posix_time(&self, req: &IpcRequest<'_>, use_in_rule: bool) -> IpcResponse {
         let Some(cal_raw) = req.raw_in.get(..8) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
@@ -1309,7 +1338,10 @@ impl TimeZoneService {
                 Err(rc) => return IpcResponse::err(rc),
             }
         } else {
-            None
+            match self.clock.device_rule() {
+                Ok(rule) => rule,
+                Err(rc) => return IpcResponse::err(rc),
+            }
         };
         let Some(&cap) = req.buffer_c_lens.first() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
@@ -1360,11 +1392,7 @@ impl ServiceHandler for TimeZoneService {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => {
-                let mut loc = [0u8; LOCATION_NAME_SIZE];
-                write_bytes(&mut loc, 0, b"UTC");
-                IpcResponse::ok_raw(loc.to_vec())
-            }
+            0 => IpcResponse::ok_raw(self.clock.location().to_vec()),
             1 => {
                 if !self.kind.can_write_timezone() {
                     return IpcResponse::err(ResultCode::TIME_PERMISSION_DENIED);
@@ -1389,7 +1417,7 @@ impl ServiceHandler for TimeZoneService {
                 Ok(state) => {
                     // Out<LocationName> (0x24 B) + 4 B alignment pad + Out<SteadyClockTimePoint> (0x18 B) = 0x40 B.
                     let mut out = [0u8; 0x40];
-                    write_bytes(&mut out, 0x00, b"UTC");
+                    write_bytes(&mut out, 0x00, &self.clock.location());
                     write_i64_le(&mut out, 0x28, 0);
                     write_bytes(&mut out, 0x30, &state.clock_source_id);
                     IpcResponse::ok_raw(out.to_vec())
@@ -1449,13 +1477,13 @@ impl ServiceHandler for TimeZoneService {
                 let Some(posix_time) = read_i64_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                match posix_to_utc_calendar_bytes(posix_time) {
+                match self.clock.calendar_bytes(posix_time) {
                     Ok(bytes) => IpcResponse::ok_raw(bytes.to_vec()),
                     Err(rc) => IpcResponse::err(rc),
                 }
             }
-            201 => Self::handle_to_posix_time(req, true),
-            202 => Self::handle_to_posix_time(req, false),
+            201 => self.handle_to_posix_time(req, true),
+            202 => self.handle_to_posix_time(req, false),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -1485,6 +1513,12 @@ fn encode_system_clock_context(
 /// Pure checked UTC conversion from `posix_time` to `CalendarTime (8 B) + CalendarAdditionalInfo (24 B)`.
 pub fn posix_to_utc_calendar_bytes(posix_time: i64) -> Result<[u8; 0x20], ResultCode> {
     posix_to_calendar_bytes_with_offset(posix_time, 0, 0, *b"UTC\0\0\0\0\0")
+}
+
+fn calendar_bytes_in(rule: &RuleView<'_>, posix_time: i64) -> Result<[u8; 0x20], ResultCode> {
+    let local = rule.offset_at(posix_time)?;
+    let is_dst = i32::from(local.is_dst);
+    posix_to_calendar_bytes_with_offset(posix_time, local.ut_offset, is_dst, local.name)
 }
 
 fn posix_to_calendar_bytes_with_offset(
@@ -3986,5 +4020,66 @@ mod tests {
         );
         assert_eq!(tz_ev.result, ResultCode::SUCCESS);
         assert_eq!(tz_ev.copy_handles.len(), 1);
+    }
+
+    #[test]
+    fn a_device_in_a_place_shows_the_local_time_of_that_place() {
+        use crate::ipc::wire::BufferDescriptorC;
+        use crate::services::test_harness::BUF_C0_VA;
+
+        const NOON_UTC: i64 = 1_784_116_800; // 2026-07-15T12:00:00Z
+        let clock = SessionClock::with_base(NOON_UTC, SESSION_CLOCK_SOURCE_ID)
+            .in_location("America/New_York")
+            .expect("listed");
+        assert_eq!(clock.clone().in_location("America/Nowhere"), None);
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let shared = clock.clone();
+        router
+            .registry_mut()
+            .register("time:u", move || {
+                Box::new(TimeStaticService::new(
+                    TimeServiceKind::User,
+                    shared.clone(),
+                ))
+            })
+            .expect("register time:u");
+        let (_gh, sess) = open_direct_session(&mut kernel, &mut router, "time:u");
+        let mut mem = MockGuestMem::new();
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, sess, &mut mem, &req);
+        let zone = resolve_move_session(&kernel, resp.move_handles[0]);
+
+        for cmd in [0, 6] {
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]);
+            let resp = send_cmif(&mut router, &mut kernel, caller, zone, &mut mem, &req);
+            assert!(resp.raw_out.starts_with(b"America/New_York\0"), "{cmd}");
+        }
+
+        // 12:00 UTC is 08:00 there, in the summer time.
+        let calendar = [0xEA, 0x07, 7, 15, 8, 0, 0, 0];
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 101, &NOON_UTC.to_le_bytes());
+        let resp = send_cmif(&mut router, &mut kernel, caller, zone, &mut mem, &req);
+        assert_eq!(resp.raw_out[..8], calendar);
+        assert_eq!(&resp.raw_out[16..20], b"EDT\0");
+        let out = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 16,
+        };
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[out], 202, &calendar);
+        let resp = send_cmif(&mut router, &mut kernel, caller, zone, &mut mem, &req);
+        assert_eq!(resp.raw_out[..4], 1_u32.to_le_bytes());
+        assert_eq!(mem.read_raw(BUF_C0_VA, 8), NOON_UTC.to_le_bytes());
+
+        let out = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE).expect("u16"),
+        };
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[out], 400, &[0]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        let snap = mem.read_raw(BUF_C0_VA, CLOCK_SNAPSHOT_SIZE);
+        assert_eq!(snap[0x50..0x58], calendar);
+        assert!(snap[0xA8..].starts_with(b"America/New_York\0"));
     }
 }

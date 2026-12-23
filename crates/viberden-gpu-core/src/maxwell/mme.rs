@@ -40,17 +40,22 @@ const MME_SHADOW_SCRATCH_BASE: u16 = 0x0D00;
 /// Configurable execution ceilings preventing guest infinite loops and method floods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MmeLimits {
-    /// Maximum MME instructions executed in a single macro invocation (default: `65_536`).
+    /// Maximum MME instructions executed in a single macro invocation (default: `1_000_000`).
     pub max_steps: u32,
-    /// Maximum GPU engine methods emitted in a single macro invocation (default: `16_384`).
+    /// Maximum GPU engine methods emitted in a single macro invocation (default: `1_000_000`).
     pub max_emitted_methods: usize,
 }
+
+/// The MME itself has no such limits, and titles do run macros that emit tens of thousands of
+/// methods: only a macro that would never end may reach this.
+const DEFAULT_MAX_STEPS: u32 = 1_000_000;
 
 impl Default for MmeLimits {
     fn default() -> Self {
         Self {
-            max_steps: 65_536,
-            max_emitted_methods: 16_384,
+            max_steps: DEFAULT_MAX_STEPS,
+            // An instruction emits one method at most.
+            max_emitted_methods: DEFAULT_MAX_STEPS as usize,
         }
     }
 }
@@ -2374,6 +2379,31 @@ mod tests {
         );
 
         // 6. Infinite loop hits StepBudgetExceeded and increments counter.
+        Ok(())
+    }
+
+    #[test]
+    fn the_default_limits_let_a_long_macro_finish() -> Result<(), MmeError> {
+        const ROUNDS: u32 = 60_000;
+        let mut mme = MaxwellMmeState::new(MmeLimits::default())?;
+        // r1 rounds of: emit r1 to method 0x600, subtract one, again while not zero.
+        upload_macro(
+            &mut mme,
+            4,
+            40,
+            &[
+                enc_addi(2, false, 2, 0, 0x600),
+                enc_addi(4, false, 0, 1, 0),
+                enc_addi(1, false, 1, 1, -1),
+                enc_branch(true, true, false, 1, -2),
+                enc_addi(1, true, 0, 0, 0),
+                nop(),
+            ],
+        );
+        let mut out = Vec::new();
+        mme.execute_macro(4, &[ROUNDS], |_| 0, &mut out)?;
+        assert_eq!(out.len(), usize::try_from(ROUNDS).unwrap_or(0));
+        assert_eq!(out.last().map(|m| (m.method, m.arg)), Some((0x600, 1)));
         Ok(())
     }
 

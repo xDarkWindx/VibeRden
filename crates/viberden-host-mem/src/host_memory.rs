@@ -5391,8 +5391,8 @@ mod tests {
         let mut stamps: Vec<(PageIndex, ContentEpoch)> = (0..PAGES)
             .map(|page| (PageIndex::new(page), ContentEpoch::new(0)))
             .collect();
-        let mut stale = Vec::new();
-        host.refresh_dirty_physical_page_epochs(&mut stamps, &mut stale);
+        let mut changed = Vec::new();
+        host.refresh_dirty_physical_page_epochs(&mut stamps, &mut changed);
 
         // Two runs in page 0, one from page 0 into page 1, one that goes back within page 1, and two
         // in page 3 of which the second starts first.
@@ -5427,9 +5427,9 @@ mod tests {
         host.read_physical_bytes(GuestPAddr::new(0), &mut ram)
             .unwrap();
         assert_eq!(ram, expected);
-        stale.clear();
-        host.refresh_dirty_physical_page_epochs(&mut stamps, &mut stale);
-        assert_eq!(stale, [0, 1, 3]);
+        changed.clear();
+        host.refresh_dirty_physical_page_epochs(&mut stamps, &mut changed);
+        assert_eq!(changed, [0, 1, 3]);
     }
 
     #[test]

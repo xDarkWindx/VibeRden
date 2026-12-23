@@ -358,3 +358,39 @@ fn surfaces_in_pieces_of_memory_give_and_take_the_right_bytes() {
         assert_eq!(outcome.hand_overs, hand_overs, "image_alias={alias}");
     }
 }
+
+#[test]
+fn a_surface_that_is_written_whole_still_keeps_what_was_around_it() {
+    use MaxwellRtFormat as F;
+    let small = |at| color(at, (64, 16), Rows::Blocks(0), F::A8B8G8R8Unorm);
+    // One is all under the new surface, and the other sticks out of its end.
+    let old = [small(0x2400), small(0x3800)];
+    let new = color(0x2000, (64, 32), Rows::Blocks(1), F::R32Uint);
+    let outcomes = ["land", "gpu"].map(|alias| {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &noise(9, MEMORY_LEN));
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], Some(&format!("image_alias={alias}"))).effective,
+            validation: true,
+            residency_mode: GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        for surface in &old {
+            sink.clear(&surface.clear(), &mut bus).unwrap();
+        }
+        let whole = Maxwell3dClearSnapshot {
+            scissor: None,
+            ..new.clear()
+        };
+        sink.clear(&whole, &mut bus).unwrap();
+        let ways = (sink.perf.hand_overs.load(Ordering::Relaxed), bus.land_calls);
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        (ways, bus.inner.read_bytes(MEMORY, MEMORY_LEN))
+    });
+    let [(through_memory, expected), (on_gpu, got)] = outcomes;
+    assert_eq!((through_memory.0, on_gpu), (0, (1, 0)));
+    assert!(expected == got, "guest memory differs");
+}

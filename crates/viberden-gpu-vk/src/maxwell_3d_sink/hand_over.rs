@@ -32,6 +32,14 @@ pub(super) struct NextSurface<'a> {
     pub(super) image: Option<(TargetFormat, &'a ResidentSurfacePackingMeta)>,
 }
 
+/// How the direct way went for one surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandedOver {
+    Done,
+    /// The bytes have to go through guest memory, and why.
+    Refused(&'static str),
+}
+
 impl TargetSurface {
     pub(super) const fn next(&self, full_overwrite: bool) -> NextSurface<'_> {
         NextSurface {
@@ -90,8 +98,8 @@ impl VkMaxwell3dSink {
     /// around it go to surfaces of plain bytes, so guest memory is as old as before and each byte
     /// still has one image that owes it.
     ///
-    /// `Ok(false)` when the bytes have to go through guest memory. `kept` are surfaces that the
-    /// same operation uses, which have to stay.
+    /// `kept` are surfaces that the same operation uses, which have to stay, and `superseded` those
+    /// that another one of them takes the place of.
     pub(super) fn try_hand_over(
         &mut self,
         next: &NextSurface<'_>,
@@ -99,18 +107,21 @@ impl VkMaxwell3dSink {
         superseded: &[u64],
         target: &ActiveSessionKey,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<bool, GpuExecError> {
+    ) -> Result<HandedOver, GpuExecError> {
         let Some((format, packing)) = next.image else {
-            return Ok(false);
+            return Ok(HandedOver::Refused("only_from_memory"));
         };
-        if !self.image_alias_on_gpu
-            || !self.device_caps_synced
-            || self.worker.is_none()
-            || self.cached_mirror_epoch == 0
-            || self.mirror.snapshots.len() >= RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
-            || self.mirror.by_key.contains_key(next.key)
-        {
-            return Ok(false);
+        if !self.image_alias_on_gpu {
+            return Ok(HandedOver::Refused("policy"));
+        }
+        if !self.device_caps_synced || self.worker.is_none() || self.cached_mirror_epoch == 0 {
+            return Ok(HandedOver::Refused("no_session"));
+        }
+        if self.mirror.snapshots.len() >= RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64) {
+            return Ok(HandedOver::Refused("too_many_surfaces"));
+        }
+        if self.mirror.by_key.contains_key(next.key) {
+            return Ok(HandedOver::Refused("already_there"));
         }
         let snapshots = Arc::clone(&self.mirror.snapshots);
         let under = |snap: &&ResidentSurfaceSnapshot| {
@@ -123,11 +134,12 @@ impl VkMaxwell3dSink {
         if drawn.iter().chain(&clean).any(|snap| {
             superseded.contains(&snap.image_id) || kept.iter().any(|other| *other.key == snap.key)
         }) {
-            return Ok(false);
+            return Ok(HandedOver::Refused("in_use"));
         }
         let sources: Vec<&ResidentSurfaceKey> = drawn.iter().map(|snap| &snap.key).collect();
-        let Some(plan) = HandOver::plan(next.key, &sources) else {
-            return Ok(false);
+        let plan = match HandOver::plan(next.key, &sources) {
+            Ok(plan) => plan,
+            Err(why) => return Ok(HandedOver::Refused(why)),
         };
         let mut from_memory = Vec::new();
         for &(start, len) in &plan.from_memory {
@@ -136,14 +148,14 @@ impl VkMaxwell3dSink {
                 .ok()
                 .and_then(|len| at.checked_add(len))
             else {
-                return Ok(false);
+                return Ok(HandedOver::Refused("too_many_bytes"));
             };
             from_memory.resize(end, 0);
             let read = from_memory
                 .get_mut(at..)
                 .is_some_and(|bytes| bus.read_physical_bytes(start, bytes));
             if !read {
-                return Ok(false);
+                return Ok(HandedOver::Refused("memory_is_owed"));
             }
         }
 
@@ -237,6 +249,6 @@ impl VkMaxwell3dSink {
         if let Some(heap) = &mut self.cached_bindless_heap {
             heap.mark_crop_dirty_for_ranges(&owed);
         }
-        Ok(true)
+        Ok(HandedOver::Done)
     }
 }

@@ -407,37 +407,40 @@ pub(crate) struct HandOver {
 }
 
 impl HandOver {
-    /// `None` when the bytes have to go through guest memory.
+    /// `Err` says why the bytes have to go through guest memory.
     pub(crate) fn plan(
         target: &ResidentSurfaceKey,
         sources: &[&ResidentSurfaceKey],
-    ) -> Option<Self> {
+    ) -> Result<Self, &'static str> {
         let all_reach_the_target = sources
             .iter()
             .all(|key| ranges_overlap(&key.phys_ranges, &target.phys_ranges));
         if sources.is_empty() || !all_reach_the_target {
-            return None;
+            return Err("nothing_to_take");
         }
-        let new = sorted_apart(target.phys_ranges.to_vec())?;
+        let new = sorted_apart(target.phys_ranges.to_vec()).ok_or("a_byte_twice")?;
         // One byte has one surface that owes it.
         let old = sorted_apart(
             sources
                 .iter()
                 .flat_map(|key| key.phys_ranges.iter().copied())
                 .collect(),
-        )?;
+        )
+        .ok_or("a_byte_of_two")?;
         let from_memory = without(&new, &old);
         let rest = without(&old, &new)
             .into_iter()
             .map(|(start, len)| plain_surfaces(start, len))
-            .collect::<Option<Vec<_>>>()?
+            .collect::<Option<Vec<_>>>()
+            .ok_or("rest_is_not_words")?
             .concat();
 
         let mut memory = [new, old].concat();
         normalize_phys_ranges(&mut memory);
         let len = memory
             .iter()
-            .try_fold(0_u64, |sum, &(_, len)| sum.checked_add(len))?;
+            .try_fold(0_u64, |sum, &(_, len)| sum.checked_add(len))
+            .ok_or("too_many_bytes")?;
         let mut plan = Self {
             memory,
             len,
@@ -460,12 +463,15 @@ impl HandOver {
             plan.at(only.physical)
         } else {
             let at = plan.buffer_bytes.next_multiple_of(PART_ALIGN);
-            plan.buffer_bytes = at.checked_add(target.bytes.len)?;
+            plan.buffer_bytes = at.saturating_add(target.bytes.len);
             at
         });
         plan.place(&mut target);
         plan.target = target;
-        (plan.buffer_bytes <= MAX_BUFFER_BYTES).then_some(plan)
+        if plan.buffer_bytes > MAX_BUFFER_BYTES {
+            return Err("too_many_bytes");
+        }
+        Ok(plan)
     }
 
     /// Gives the texels of `part` a place in the buffer when its guest bytes cannot be them.
@@ -510,11 +516,11 @@ impl HandOver {
 }
 
 impl Part {
-    fn new(key: &ResidentSurfaceKey) -> Option<Self> {
-        Some(Self {
+    fn new(key: &ResidentSurfaceKey) -> Result<Self, &'static str> {
+        Ok(Self {
             key: key.clone(),
-            bytes: SurfaceBytes::of(key)?,
-            pieces: pieces_of(key)?,
+            bytes: SurfaceBytes::of(key).ok_or("shape")?,
+            pieces: pieces_of(key).ok_or("pieces")?,
             guest_at: None,
             texels: None,
         })
@@ -654,7 +660,7 @@ mod tests {
                 phys_ranges: Arc::from(bad),
                 ..tiled(0, 64, 16)
             };
-            assert!(HandOver::plan(&all, &[&bad]).is_none());
+            assert!(HandOver::plan(&all, &[&bad]).is_err());
         }
     }
 
@@ -682,23 +688,23 @@ mod tests {
     #[test]
     fn what_the_shader_cannot_move_goes_through_memory() {
         let (old, new) = (tiled(0x1000, 64, 16), tiled(0x1800, 64, 16));
-        assert!(HandOver::plan(&new, &[&old]).is_some());
+        assert!(HandOver::plan(&new, &[&old]).is_ok());
         // Two layers, two owners of a byte, and a surface elsewhere.
         let layers = ResidentSurfaceKey {
             array_layers: 2,
             ..old.clone()
         };
-        assert!(HandOver::plan(&new, &[&layers]).is_none());
-        assert!(HandOver::plan(&layers, &[&new]).is_none());
-        assert!(HandOver::plan(&new, &[&old, &tiled(0x1400, 64, 16)]).is_none());
-        assert!(HandOver::plan(&new, &[&old, &tiled(0x9000, 64, 16)]).is_none());
-        assert!(HandOver::plan(&new, &[]).is_none());
+        assert!(HandOver::plan(&new, &[&layers]).is_err());
+        assert!(HandOver::plan(&layers, &[&new]).is_err());
+        assert!(HandOver::plan(&new, &[&old, &tiled(0x1400, 64, 16)]).is_err());
+        assert!(HandOver::plan(&new, &[&old, &tiled(0x9000, 64, 16)]).is_err());
+        assert!(HandOver::plan(&new, &[]).is_err());
         // More than one buffer holds.
         let huge = |start| ResidentSurfaceKey {
             phys_ranges: Arc::from([(start, 65 << 20)]),
             ..linear(start, 16 << 10, 65 << 6)
         };
-        assert!(HandOver::plan(&huge(0), &[&huge(4096)]).is_some());
-        assert!(HandOver::plan(&huge(0), &[&huge(64 << 20)]).is_none());
+        assert!(HandOver::plan(&huge(0), &[&huge(4096)]).is_ok());
+        assert!(HandOver::plan(&huge(0), &[&huge(64 << 20)]).is_err());
     }
 }

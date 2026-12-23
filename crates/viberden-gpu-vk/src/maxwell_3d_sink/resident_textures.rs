@@ -785,7 +785,7 @@ impl<'a> SampledTexture<'a> {
         };
         let Some(plan) = self
             .as_surface(phys_ranges)
-            .and_then(|level| HandOver::plan(&level, &[&surface.key]))
+            .and_then(|level| HandOver::plan(&level, &[&surface.key]).ok())
             .filter(|plan| plan.from_memory.is_empty())
         else {
             return false;

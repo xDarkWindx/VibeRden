@@ -33,13 +33,15 @@ impl ImageLandings {
         self.record(kind, dirty_under(snapshots, phys_ranges), phys_ranges);
     }
 
-    /// A surface that the GPU draws on where another one is.
+    /// A surface that the GPU draws on where another one is, which could not hand its bytes over
+    /// because of `why`.
     pub(super) fn record_target(
         &self,
         target: &ResidentSurfaceKey,
         snapshots: &[ResidentSurfaceSnapshot],
+        why: &'static str,
     ) {
-        let mut kind = String::from("target ");
+        let mut kind = format!("target ({why}) ");
         describe_surface(&mut kind, target, None);
         self.record(
             kind,

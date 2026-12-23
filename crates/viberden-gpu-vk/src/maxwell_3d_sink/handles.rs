@@ -622,9 +622,12 @@ impl VkMaxwell3dLandHandle {
         &self,
         target: &ResidentSurfaceKey,
         snapshots: &[ResidentSurfaceSnapshot],
+        why: &'static str,
     ) {
         self.perf.land_pre_calls.fetch_add(1, Ordering::Relaxed);
-        self.perf.image_landings.record_target(target, snapshots);
+        self.perf
+            .image_landings
+            .record_target(target, snapshots, why);
     }
 
     /// Lands all dirty resident surfaces whose physical backing overlaps `ranges`.

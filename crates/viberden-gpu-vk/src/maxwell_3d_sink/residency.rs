@@ -13,7 +13,7 @@ use viberden_policy::GpuResidencyMode;
 use viberden_types::ByteLen;
 
 use super::VkMaxwell3dSink;
-use super::hand_over::NextSurface;
+use super::hand_over::{HandedOver, NextSurface};
 use super::ranges::PhysRangeCache;
 use super::surface_io::{rt_pixel_width_and_format, validate_zeta_surface};
 use super::target_layers::{DrawnLayers, array_ranges};
@@ -88,6 +88,7 @@ impl VkMaxwell3dSink {
             }
             let mut has_alias = false;
             let mut skipped_covered = false;
+            let superseded_by_others = superseded_image_ids.len();
             let mut check_snap = |snap: &ResidentSurfaceSnapshot| {
                 if !snap.dirty_on_gpu
                     || snap.key == *key
@@ -123,17 +124,29 @@ impl VkMaxwell3dSink {
                     check_snap(snap);
                 }
             }
-            if has_alias
-                && use_dirty_index
-                && self.try_hand_over(next, target_keys, &superseded_image_ids, target, bus)?
-            {
-                handed_over = handed_over.saturating_add(1);
-                *snapshots = Arc::clone(&self.mirror.snapshots);
-            } else if has_alias {
-                let land_handle = &self.cached_land_handle;
-                land_handle.count_target_landing(key, snapshots);
-                if land_handle.land_overlapping_phys_ranges(&key.phys_ranges, bus)? > 0 {
-                    landed_any = true;
+            if has_alias {
+                let way = if use_dirty_index {
+                    // The new image takes the bytes of the covered ones too.
+                    let by_others = superseded_image_ids
+                        .get(..superseded_by_others)
+                        .unwrap_or_default();
+                    self.try_hand_over(next, target_keys, by_others, target, bus)?
+                } else {
+                    HandedOver::Refused("old_snapshots")
+                };
+                match way {
+                    HandedOver::Done => {
+                        superseded_image_ids.truncate(superseded_by_others);
+                        handed_over = handed_over.saturating_add(1);
+                        *snapshots = Arc::clone(&self.mirror.snapshots);
+                    }
+                    HandedOver::Refused(why) => {
+                        let land_handle = &self.cached_land_handle;
+                        land_handle.count_target_landing(key, snapshots, why);
+                        if land_handle.land_overlapping_phys_ranges(&key.phys_ranges, bus)? > 0 {
+                            landed_any = true;
+                        }
+                    }
                 }
             } else if !skipped_covered {
                 clean_now.push(tk_idx);

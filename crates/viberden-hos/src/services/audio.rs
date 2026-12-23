@@ -1238,6 +1238,10 @@ impl AudioOutManager {
     }
 
     fn handle_open_audio_out(&self, req: &IpcRequest<'_>, auto: bool) -> IpcResponse {
+        let name = select_in_buffer(req, auto).map_or_else(String::new, decode_cstr);
+        if !name.is_empty() && name != DEFAULT_DEVICE_OUT_NAME {
+            return IpcResponse::err(AUDIO_RESULT_NOT_FOUND);
+        }
         let Ok(raw_rate) = read_u32_le(req.raw_in, 0) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
@@ -4340,6 +4344,22 @@ mod tests {
             env.call(mgr, 99, &[]).result,
             ResultCode::KERNEL_NOT_IMPLEMENTED
         );
+
+        // A name other than the default device's is not found; an empty one is the default device.
+        let a_name = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            flags: 0,
+        }];
+        for (name, result) in [
+            ("DeviceOu", AUDIO_RESULT_NOT_FOUND),
+            ("DeviceOut", AUDIO_RESULT_INSUFFICIENT_BUFFER),
+            ("", AUDIO_RESULT_INSUFFICIENT_BUFFER),
+        ] {
+            env.mem.write_raw(BUF_A0_VA, &encode_device_name(name));
+            let r = env.call_bufs(mgr, 1, &[0u8; 8], &[], &a_name, &[], &[]);
+            assert_eq!(r.result, result, "{name:?}");
+        }
 
         // Open up to AUDIO_OUT_MAX_SESSIONS; next fails with OUT_OF_SESSIONS.
         let mut opened = Vec::new();

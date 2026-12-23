@@ -1544,6 +1544,8 @@ pub struct Maxwell3dDrawState {
     pub polygon_offset: Maxwell3dPolygonOffsetState,
     /// Primitive restart enable and index sentinel.
     pub primitive_restart: Maxwell3dPrimitiveRestartState,
+    /// Vertices of one patch (`PATCH_VERTICES`, `0x0373`), for draws of the patch topology.
+    pub patch_vertices: u32,
     /// Framebuffer logic-op state.
     pub logic_op: Maxwell3dLogicOpState,
     /// Whether hardware early fragment tests are mandated (`MANDATED_EARLY_Z`, `0x0210 / 4 = 0x0084`).
@@ -6047,6 +6049,7 @@ impl Maxwell3dEngine {
                 enable: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_ENABLE) != 0,
                 index: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_INDEX),
             },
+            patch_vertices: self.regs.read(maxwell3d_reg::PATCH_VERTICES),
             mandated_early_z: self.regs.read(maxwell3d_reg::MANDATED_EARLY_Z) != 0,
             user_clip_enable: self.user_clip_enable(),
             user_clip_op: pack_user_clip_op_mask(self.user_clip_op()),

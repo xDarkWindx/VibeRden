@@ -369,6 +369,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub polygon_offset: Maxwell3dPolygonOffsetState,
     /// Primitive restart enable and index sentinel.
     pub primitive_restart: Maxwell3dPrimitiveRestartState,
+    /// Vertices of one patch (`PATCH_VERTICES`, `0x0373`), for draws of the patch topology.
+    pub patch_vertices: u32,
     /// Framebuffer logic-op state.
     pub logic_op: Maxwell3dLogicOpState,
     /// Whether hardware early fragment tests are mandated (`MANDATED_EARLY_Z`, `0x0210 / 4 = 0x0084`).
@@ -705,6 +707,7 @@ fn build_draw_snapshot_common(
         polygon_mode_back: state.polygon_mode_back,
         polygon_offset: state.polygon_offset,
         primitive_restart: state.primitive_restart,
+        patch_vertices: state.patch_vertices,
         logic_op: state.logic_op,
         mandated_early_z: state.mandated_early_z,
         user_clip_enable: state.user_clip_enable,

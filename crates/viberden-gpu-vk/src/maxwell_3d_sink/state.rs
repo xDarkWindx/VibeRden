@@ -1014,6 +1014,11 @@ pub(super) fn resolve_draw_rasterizer_and_bias(
             polygon_mode,
             depth_bias_mode,
             primitive_restart_mode,
+            // Other topologies ignore it, and the pipeline is keyed on it.
+            patch_control_points: match topology {
+                Maxwell3dTopology::Patches => cmd.patch_vertices,
+                _ => 0,
+            },
             logic_op,
             lower_left_frag_coord_height_bits,
             sample_grid: SampleGrid([

@@ -469,6 +469,7 @@ fn sample_draw_snapshot(rt: Maxwell3dRenderTarget) -> Maxwell3dDrawSnapshot {
         polygon_mode_back: 0x1B02,
         polygon_offset: viberden_gpu_core::maxwell::Maxwell3dPolygonOffsetState::default(),
         primitive_restart: viberden_gpu_core::maxwell::Maxwell3dPrimitiveRestartState::default(),
+        patch_vertices: 0,
         logic_op: viberden_gpu_core::maxwell::Maxwell3dLogicOpState {
             enable: false,
             op: 0x1503,

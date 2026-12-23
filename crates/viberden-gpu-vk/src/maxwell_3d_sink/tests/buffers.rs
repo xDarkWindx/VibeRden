@@ -801,6 +801,71 @@ fn a_buffer_ends_at_the_size_the_guest_declared() {
     assert_eq!(bound(false, VA, 0x100), 0x1000);
 }
 
+/// The size is known before the buffer is read, so the rest of its heap stays unread.
+#[test]
+fn a_buffer_that_a_draw_writes_is_read_up_to_its_declared_size() {
+    const VA: u64 = 0x4_0000;
+    struct CountingBus {
+        inner: ResidentTestBus,
+        read: usize,
+    }
+    impl GpuMemoryReader for CountingBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            self.read += dst.len();
+            self.inner.read_gpu(gpu_va, dst)
+        }
+    }
+    impl GpuMemoryBus for CountingBus {
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            self.inner.write_gpu(gpu_va, src)
+        }
+        fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+            self.inner.increment_syncpoint(id)
+        }
+        fn timestamp_ns(&self) -> u64 {
+            self.inner.timestamp_ns()
+        }
+        fn resolve_gpu_physical_ranges(
+            &self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+            out: &mut Vec<(u64, u64)>,
+        ) -> Result<(), GpuExecError> {
+            self.inner.resolve_gpu_physical_ranges(gpu_va, len, out)
+        }
+    }
+    let mut bus = CountingBus {
+        inner: ResidentTestBus::new(0x10_0000),
+        read: 0,
+    };
+    bus.inner.inner.map_zero(VA, 0x4000);
+    for (size, len) in [(0x100u64, 0x100usize), (0x8000, 0x4000), (0, 0x4000)] {
+        let ssbo = viberden_shader::SsboBinding {
+            binding: 160,
+            cbuf_binding: 0,
+            cbuf_byte_offset: 0,
+            min_byte_range: 16,
+            writable: true,
+            write_extent: viberden_shader::SsboWriteExtent::default(),
+            array: None,
+            size_follows: true,
+        };
+        let cbuf = [VA.to_le_bytes(), size.to_le_bytes()].concat();
+        let mut acc = StageSsboAcc::default();
+        bus.read = 0;
+        fetch_stage_ssbos(
+            ShaderStage::Fragment,
+            &[ssbo],
+            &[(ShaderStage::Fragment, 0u32, cbuf)],
+            16,
+            &mut bus,
+            &mut acc,
+        )
+        .unwrap();
+        assert_eq!((acc.slices[0].2.len(), bus.read), (len, len), "{size:#x}");
+    }
+}
+
 #[test]
 fn w22b_b2_negative_static_ssbo_offset_passes_fetch_stage_ssbos() {
     // [B2] Negative static offset (-4) in shader translates to min_byte_range == 4

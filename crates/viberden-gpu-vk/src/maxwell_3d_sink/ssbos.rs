@@ -252,23 +252,28 @@ pub(super) fn probe_contiguous_mapped_ssbo(
     min_bytes: u64,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(Vec<u8>, bool), GpuExecError> {
-    probe_contiguous_mapped_ssbo_with_dirty(aligned_base, min_bytes, None, bus)
+    probe_contiguous_mapped_ssbo_with_dirty(aligned_base, min_bytes, None, None, bus)
 }
 
+/// Reads a buffer from `aligned_base` to where memory stops being mapped, or to `declared` bytes
+/// where the guest gave a size: up to 16 MiB follow a buffer in its heap, and reading them for every
+/// draw took longer than the rest of the draw.
 fn probe_contiguous_mapped_ssbo_with_dirty(
     aligned_base: u64,
     min_bytes: u64,
+    declared: Option<usize>,
     dirty_surfaces: Option<&DirtySurfaceIndex>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(Vec<u8>, bool), GpuExecError> {
     if let Some((lo, cap_hit)) =
         probe_contiguous_mapped_len(aligned_base, min_bytes, dirty_surfaces, bus)?
     {
-        let total_usize = usize::try_from(lo)
+        let mapped = usize::try_from(lo)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-        let mut full = vec![0u8; total_usize];
-        bus.read_gpu(GpuVAddr::new(aligned_base), &mut full)?;
-        return Ok((full, cap_hit));
+        let len = declared.map_or(mapped, |declared| declared.min(mapped));
+        let mut bytes = vec![0u8; len];
+        bus.read_gpu(GpuVAddr::new(aligned_base), &mut bytes)?;
+        return Ok((bytes, cap_hit && len == mapped));
     }
     probe_contiguous_mapped_ssbo_fallback(aligned_base, min_bytes, bus)
 }
@@ -612,12 +617,26 @@ pub(super) fn ssbo_guest_address(
     }
 }
 
-/// Ends `bytes`, which start `sub_offset` before the buffer and run as far as memory is mapped, at
-/// the size the guest declared for the buffer. Returns whether that shortened them.
+/// Length of a buffer up to the size that the guest declared for it, counted from `sub_offset` bytes
+/// before its start. `None` where the guest declared none.
 ///
 /// What follows a buffer in a heap belongs to something else: bound with it, it joins this buffer to
 /// its neighbours and counts as written when the shader writes. The size never goes below
 /// `min_len`, the bytes the shader is known to reach.
+fn declared_len(ssbo: &SsboBinding, cbuf: &[u8], sub_offset: u64, min_len: u64) -> Option<usize> {
+    let size = usize::try_from(ssbo.cbuf_byte_offset)
+        .ok()
+        .filter(|_| ssbo.size_follows)
+        .and_then(|address| cbuf.get(address.checked_add(8)?..address.checked_add(16)?))
+        .and_then(|word| Some(u64::from_le_bytes(word.try_into().ok()?)))
+        // Zero, or bits past the first word: something else is stored there.
+        .filter(|&size| size != 0 && u32::try_from(size).is_ok())?;
+    let end = sub_offset.saturating_add(size).saturating_add(3) & !3;
+    usize::try_from(end.max(min_len)).ok()
+}
+
+/// Ends `bytes`, which start `sub_offset` before the buffer and run as far as memory is mapped, at
+/// [`declared_len`]. Returns whether that shortened them.
 pub(super) fn cut_at_declared_size(
     ssbo: &SsboBinding,
     cbuf: &[u8],
@@ -625,18 +644,7 @@ pub(super) fn cut_at_declared_size(
     min_len: u64,
     bytes: &mut SsboBytes,
 ) -> bool {
-    let size = usize::try_from(ssbo.cbuf_byte_offset)
-        .ok()
-        .filter(|_| ssbo.size_follows)
-        .and_then(|address| cbuf.get(address.checked_add(8)?..address.checked_add(16)?))
-        .and_then(|word| Some(u64::from_le_bytes(word.try_into().ok()?)))
-        // Zero, or bits past the first word: something else is stored there.
-        .filter(|&size| size != 0 && u32::try_from(size).is_ok());
-    let Some(size) = size else {
-        return false;
-    };
-    let end = sub_offset.saturating_add(size).saturating_add(3) & !3;
-    let Ok(len) = usize::try_from(end.max(min_len)) else {
+    let Some(len) = declared_len(ssbo, cbuf, sub_offset, min_len) else {
         return false;
     };
     let shorter = len < bytes.len();
@@ -718,6 +726,7 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
                 probe_contiguous_mapped_ssbo_with_dirty(
                     aligned_base,
                     min_bytes,
+                    declared_len(ssbo, sizes, sub_offset, min_aligned),
                     dirty_surfaces,
                     bus,
                 )

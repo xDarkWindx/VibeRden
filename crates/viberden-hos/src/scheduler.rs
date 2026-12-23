@@ -4,7 +4,7 @@
 //! deterministic priority selection (lower value = higher priority, `ideal_core` preference,
 //! FIFO tie-breaking), `affinity_mask` filtering, timer wakeups, and `WaitSynchronization`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use viberden_hw_spec::PlatformFacts;
 use viberden_types::{GuestVAddr, KernelObjectHandle};
@@ -74,6 +74,9 @@ pub struct KernelScheduler {
     condvar_waiters: Vec<KernelObjectHandle>,
     address_arbiter_waiters: Vec<KernelObjectHandle>,
     paused_threads: BTreeSet<KernelObjectHandle>,
+    /// Threads that wait for another one to stop, each with that other one
+    /// ([`Self::wait_for_stop`]).
+    stop_waits: BTreeMap<KernelObjectHandle, KernelObjectHandle>,
     /// Per core, the thread that keeps it whatever the priorities say ([`Self::pin_thread`]).
     pinned: Vec<Option<KernelObjectHandle>>,
     next_thread_id: u64,
@@ -94,6 +97,7 @@ impl KernelScheduler {
             condvar_waiters: Vec::new(),
             address_arbiter_waiters: Vec::new(),
             paused_threads: BTreeSet::new(),
+            stop_waits: BTreeMap::new(),
             pinned: vec![None; usize::from(core_count)],
             next_thread_id: 1,
         }
@@ -194,7 +198,7 @@ impl KernelScheduler {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
         thread.state = ThreadState::Runnable;
-        if !self.paused_threads.contains(&handle) {
+        if !self.is_held_back(handle) {
             self.ready_queue.push_back(handle);
             self.reschedule(objects);
         }
@@ -205,6 +209,70 @@ impl KernelScheduler {
     #[must_use]
     pub fn is_paused(&self, handle: KernelObjectHandle) -> bool {
         self.paused_threads.contains(&handle)
+    }
+
+    /// Whether `handle` is paused and has nothing left to do first: a pinned thread goes on until it
+    /// unpins itself.
+    fn is_held_back(&self, handle: KernelObjectHandle) -> bool {
+        self.paused_threads.contains(&handle) && !self.is_pinned(handle)
+    }
+
+    /// Makes `caller` wait until the paused `target` has stopped.
+    ///
+    /// `caller` gets no core while `target` is pinned. A runner that plays cores in parallel also
+    /// keeps `caller` from running while `target` is still on its way out of another core, and then
+    /// calls [`Self::end_stop_wait`].
+    pub(crate) fn wait_for_stop(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        caller: KernelObjectHandle,
+        target: KernelObjectHandle,
+    ) {
+        self.stop_waits.insert(caller, target);
+        if self.is_pinned(target) {
+            self.give_up_core_to_stop(objects, caller);
+            self.reschedule(objects);
+        }
+    }
+
+    /// The thread that `caller` waits for to stop.
+    pub(crate) fn stop_wait(&self, caller: KernelObjectHandle) -> Option<KernelObjectHandle> {
+        self.stop_waits.get(&caller).copied()
+    }
+
+    /// Ends [`Self::wait_for_stop`].
+    pub(crate) fn end_stop_wait(&mut self, caller: KernelObjectHandle) {
+        self.stop_waits.remove(&caller);
+    }
+
+    /// Ends every wait for a thread that is not pinned: with all cores on one host thread, it stopped
+    /// when it lost its core.
+    pub(crate) fn end_settled_stop_waits(&mut self) {
+        let Self {
+            stop_waits, pinned, ..
+        } = self;
+        stop_waits.retain(|_, target| pinned.contains(&Some(*target)));
+    }
+
+    fn waits_for_pinned(&self, handle: KernelObjectHandle) -> bool {
+        self.stop_wait(handle)
+            .is_some_and(|target| self.is_pinned(target))
+    }
+
+    fn give_up_core_to_stop(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        caller: KernelObjectHandle,
+    ) {
+        let Ok(thread) = get_thread_mut(objects, caller) else {
+            return;
+        };
+        if thread.state == ThreadState::Running {
+            thread.state = ThreadState::Runnable;
+            thread.current_core = None;
+            self.detach_from_running_and_ready(caller);
+            self.ready_queue.push_front(caller);
+        }
     }
 
     /// Keeps `handle` on `core` until [`Self::unpin_thread`]: no other thread gets the core, not even
@@ -219,7 +287,7 @@ impl KernelScheduler {
     ) -> bool {
         let can_run = get_thread(objects, handle)
             .is_ok_and(|t| matches!(t.state, ThreadState::Running | ThreadState::Runnable))
-            && !self.paused_threads.contains(&handle);
+            && !self.waits_for_pinned(handle);
         let Some(slot) = self
             .pinned
             .get_mut(usize::from(core))
@@ -237,6 +305,14 @@ impl KernelScheduler {
             self.ready_queue.push_front(other);
         }
         self.assign_running(objects, core, handle);
+        let waiting: Vec<_> = self
+            .stop_waits
+            .iter()
+            .filter_map(|(&caller, &target)| (target == handle).then_some(caller))
+            .collect();
+        for caller in waiting {
+            self.give_up_core_to_stop(objects, caller);
+        }
         self.reschedule(objects);
         true
     }
@@ -251,15 +327,18 @@ impl KernelScheduler {
             return;
         };
         *slot = None;
-        // Its core mask may have changed meanwhile.
+        let paused = self.paused_threads.contains(&handle);
+        // It may have been paused meanwhile, and its core mask may have changed.
         if let Ok(t) = get_thread_mut(objects, handle)
             && let Some(core) = t.current_core
-            && t.affinity_mask & (1u64 << core) == 0
+            && (paused || t.affinity_mask & (1u64 << core) == 0)
         {
             t.state = ThreadState::Runnable;
             t.current_core = None;
             self.detach_from_running_and_ready(handle);
-            self.ready_queue.push_back(handle);
+            if !paused {
+                self.ready_queue.push_back(handle);
+            }
         }
         self.reschedule(objects);
     }
@@ -268,10 +347,8 @@ impl KernelScheduler {
         self.pinned.contains(&Some(handle))
     }
 
-    /// Pauses `handle`, detaching it from any running core or ready queue until resumed.
-    ///
-    /// A pinned thread stops at once too. The console lets it go on until it unpins itself and makes
-    /// the caller wait for that.
+    /// Pauses `handle`, detaching it from any running core or ready queue until resumed. A pinned
+    /// thread goes on until it unpins itself; see [`Self::wait_for_stop`].
     pub fn pause_thread(
         &mut self,
         objects: &mut KernelObjectStore,
@@ -284,7 +361,9 @@ impl KernelScheduler {
         if !self.paused_threads.insert(handle) {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
-        self.forget_pin(handle);
+        if self.is_pinned(handle) {
+            return Ok(());
+        }
         if matches!(state, ThreadState::Running | ThreadState::Runnable) {
             self.detach_from_running_and_ready(handle);
             let thread = get_thread_mut(objects, handle)?;
@@ -434,7 +513,7 @@ impl KernelScheduler {
                         thread.state = ThreadState::Runnable;
                         thread.wake_tick = None;
                         thread.wait_result = ResultCode::SUCCESS;
-                        if !self.paused_threads.contains(&handle) {
+                        if !self.is_held_back(handle) {
                             self.ready_queue.push_back(handle);
                         }
                         woken = woken.saturating_add(1);
@@ -446,7 +525,7 @@ impl KernelScheduler {
                         thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
                         thread.wait_index = None;
                         self.sync_waiters.retain(|&h| h != handle);
-                        if !self.paused_threads.contains(&handle) {
+                        if !self.is_held_back(handle) {
                             self.ready_queue.push_back(handle);
                         }
                         woken = woken.saturating_add(1);
@@ -459,7 +538,7 @@ impl KernelScheduler {
                         thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
                         self.condvar_waiters.retain(|&h| h != handle);
                         self.address_arbiter_waiters.retain(|&h| h != handle);
-                        if !self.paused_threads.contains(&handle) {
+                        if !self.is_held_back(handle) {
                             self.ready_queue.push_back(handle);
                         }
                         woken = woken.saturating_add(1);
@@ -626,7 +705,7 @@ impl KernelScheduler {
             thread.wait_index = None;
             self.sync_waiters.retain(|&h| h != target);
             self.timed_waiters.retain(|&h| h != target);
-            if !self.paused_threads.contains(&target) {
+            if !self.is_held_back(target) {
                 self.ready_queue.push_back(target);
             }
             self.reschedule(objects);
@@ -898,7 +977,7 @@ impl KernelScheduler {
         t.waiting_condvar_addr = None;
         t.wait_objects.clear();
         t.wait_result = result;
-        if !self.paused_threads.contains(&thread) {
+        if !self.is_held_back(thread) {
             self.ready_queue.push_back(thread);
         }
         Ok(())
@@ -1204,9 +1283,13 @@ impl KernelScheduler {
         }
         let core_bit = 1u64 << core;
         let has_paused = !self.paused_threads.is_empty();
+        let has_stop_waits = !self.stop_waits.is_empty();
         let mut best: Option<(usize, u8, bool)> = None;
         for (pos, &handle) in self.ready_queue.iter().enumerate() {
-            if (has_paused && self.paused_threads.contains(&handle)) || self.is_pinned(handle) {
+            if (has_paused && self.paused_threads.contains(&handle))
+                || self.is_pinned(handle)
+                || (has_stop_waits && self.waits_for_pinned(handle))
+            {
                 continue;
             }
             let Ok(thread) = get_thread(objects, handle) else {
@@ -1262,7 +1345,7 @@ impl KernelScheduler {
                 t.wait_objects.clear();
                 t.wait_result = ResultCode::SUCCESS;
                 t.wait_index = Some(idx);
-                if !self.paused_threads.contains(&waiter) {
+                if !self.is_held_back(waiter) {
                     self.ready_queue.push_back(waiter);
                 }
             }
@@ -1286,6 +1369,7 @@ impl KernelScheduler {
         self.condvar_waiters.retain(|&h| h != handle);
         self.address_arbiter_waiters.retain(|&h| h != handle);
         let _ = self.paused_threads.remove(&handle);
+        self.end_stop_wait(handle);
         self.forget_pin(handle);
     }
 
@@ -2476,16 +2560,112 @@ mod tests {
         assert_eq!(sched.running_thread(0), Some(better));
         assert_eq!(sched.running_thread(2), Some(holder));
 
-        // A thread that ends or is paused leaves no pin behind.
-        assert!(sched.pin_thread(&mut objects, 2, holder));
-        sched.pause_thread(&mut objects, holder).unwrap();
-        assert!(!sched.pin_thread(&mut objects, 2, holder), "paused");
+        // A thread that ends leaves no pin behind.
         let next = start(&mut sched, &mut objects, 60, 0b100);
-        assert_eq!(sched.running_thread(2), Some(next));
         assert!(sched.pin_thread(&mut objects, 2, next));
+        assert_eq!(sched.running_thread(2), Some(next));
         sched.exit_thread(&mut objects, next).unwrap();
-        sched.resume_thread(&mut objects, holder).unwrap();
         assert_eq!(sched.running_thread(2), Some(holder));
+
+        // Unpinned, it keeps a core of its mask before an equal thread, and leaves any other core
+        // even if nobody else wants it.
+        let equal = start(&mut sched, &mut objects, 50, 0b100);
+        assert!(sched.pin_thread(&mut objects, 2, holder));
+        sched.unpin_thread(&mut objects, holder);
+        assert_eq!(sched.running_thread(2), Some(holder));
+        sched.exit_thread(&mut objects, equal).unwrap();
+        assert!(sched.pin_thread(&mut objects, 2, holder));
+        sched
+            .set_thread_core_mask(&mut objects, holder, 1, 0b10)
+            .unwrap();
+        sched.unpin_thread(&mut objects, holder);
+        assert_eq!(sched.running_thread(2), None);
+        assert_eq!(sched.running_thread(1), Some(holder));
+
+        // Pinned to core 1, it does not wake on core 0, which is idle and its first choice.
+        sched.exit_thread(&mut objects, better).unwrap();
+        assert!(sched.pin_thread(&mut objects, 1, holder));
+        sched
+            .set_thread_core_mask(&mut objects, holder, 0, 0b11)
+            .unwrap();
+        sched.sleep_thread_until(&mut objects, holder, 200).unwrap();
+        sched.advance_tick(&mut objects, 200);
+        assert_eq!(sched.running_thread(0), None);
+        assert_eq!(sched.running_thread(1), Some(holder));
+    }
+
+    #[test]
+    fn who_pauses_a_pinned_thread_waits_until_it_unpins_itself() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let mut start = |sched: &mut KernelScheduler, core: i32| {
+            let t = sched
+                .create_thread(&mut objects, make_params(44, core, 1 << core))
+                .unwrap();
+            sched.start_thread(&mut objects, t).unwrap();
+            t
+        };
+        let holder = start(&mut sched, 0);
+        let pauser = start(&mut sched, 1);
+        let other = start(&mut sched, 1);
+        let running = |sched: &KernelScheduler| [sched.running_thread(0), sched.running_thread(1)];
+
+        // The pin comes first: the holder goes on, even past a wait, and the pauser leaves its core.
+        assert!(sched.pin_thread(&mut objects, 0, holder));
+        sched.pause_thread(&mut objects, holder).unwrap();
+        sched.wait_for_stop(&mut objects, pauser, holder);
+        assert_eq!(running(&sched), [Some(holder), Some(other)]);
+        sched.sleep_thread_until(&mut objects, holder, 100).unwrap();
+        sched.advance_tick(&mut objects, 100);
+        assert_eq!(sched.running_thread(0), Some(holder));
+        sched.exit_thread(&mut objects, other).unwrap();
+        assert_eq!(running(&sched), [Some(holder), None]);
+        assert!(!sched.pin_thread(&mut objects, 1, pauser), "it waits");
+        sched.end_settled_stop_waits();
+        assert_eq!(sched.stop_wait(pauser), Some(holder));
+        sched.unpin_thread(&mut objects, holder);
+        assert_eq!(running(&sched), [None, Some(pauser)]);
+        sched.end_settled_stop_waits();
+        assert_eq!(sched.stop_wait(pauser), None);
+        sched.resume_thread(&mut objects, holder).unwrap();
+        assert_eq!(sched.running_thread(0), Some(holder));
+
+        // The pin comes after: the interrupt that stops the holder finds that it asked to go on.
+        sched.pause_thread(&mut objects, holder).unwrap();
+        sched.wait_for_stop(&mut objects, pauser, holder);
+        assert_eq!(running(&sched), [None, Some(pauser)]);
+        assert!(sched.pin_thread(&mut objects, 0, holder));
+        assert_eq!(running(&sched), [Some(holder), None]);
+        sched.exit_thread(&mut objects, holder).unwrap();
+        assert_eq!(running(&sched), [None, Some(pauser)]);
+        assert_eq!(sched.stop_wait(pauser), Some(holder));
+        sched.end_stop_wait(pauser);
+        assert_eq!(sched.stop_wait(pauser), None);
+    }
+
+    #[test]
+    fn an_address_wait_that_times_out_leaves_the_others_waiting() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let at = GuestVAddr::new(0x2000_0008);
+        let [timed, endless] = [Some(100), None].map(|wake_tick| {
+            let t = sched
+                .create_thread(&mut objects, make_params(44, 0, 0b0001))
+                .unwrap();
+            sched.start_thread(&mut objects, t).unwrap();
+            sched
+                .block_on_address_arbiter(&mut objects, t, at, wake_tick)
+                .unwrap();
+            t
+        });
+        sched.advance_tick(&mut objects, 100);
+        assert_eq!(sched.running_thread(0), Some(timed));
+        assert_eq!(
+            sched.peek_address_arbiter_waiter(&objects, at),
+            Some(endless)
+        );
     }
 
     #[test]
@@ -2525,6 +2705,28 @@ mod tests {
         sched
             .sleep_thread(&mut objects, t2, 0, 0, PlatformFacts::SWITCH1)
             .unwrap();
+        assert_eq!(sched.running_thread(0), Some(t1));
+
+        // A sleep or a wait that ends during the pause does not bring it back.
+        sched.exit_thread(&mut objects, t2).unwrap();
+        sched.sleep_thread_until(&mut objects, t1, 100).unwrap();
+        sched.pause_thread(&mut objects, t1).unwrap();
+        sched.advance_tick(&mut objects, 100);
+        assert_eq!(sched.running_thread(0), None);
+        sched.resume_thread(&mut objects, t1).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t1));
+        for paused in [false, true] {
+            assert_eq!(
+                sched.wait_synchronization(&mut objects, t1, &[], -1, 0, PlatformFacts::SWITCH1),
+                Ok(WaitSyncOutcome::Blocked)
+            );
+            if paused {
+                sched.pause_thread(&mut objects, t1).unwrap();
+            }
+            sched.cancel_synchronization(&mut objects, t1).unwrap();
+            assert_eq!(sched.running_thread(0), (!paused).then_some(t1));
+        }
+        sched.resume_thread(&mut objects, t1).unwrap();
         assert_eq!(sched.running_thread(0), Some(t1));
     }
 }

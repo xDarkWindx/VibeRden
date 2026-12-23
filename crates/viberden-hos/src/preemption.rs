@@ -93,6 +93,7 @@ impl CoreTurns {
                 pin_if_asked(kernel, mem, core, thread);
             }
         }
+        kernel.scheduler_mut().end_settled_stop_waits();
         self.0 = (0..kernel.scheduler().core_count())
             .map(|core| kernel.scheduler().running_thread(core))
             .collect();

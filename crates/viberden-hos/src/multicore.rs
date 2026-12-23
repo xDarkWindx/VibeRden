@@ -204,7 +204,9 @@ struct SharedMultiCoreState<P, I, H> {
     in_flight_thread: Vec<Option<KernelObjectHandle>>,
     active_running_cores: usize,
     pending_icache: Vec<PendingCoreIcache>,
-    context_checkpoint_target: Option<KernelObjectHandle>,
+    /// Threads that asked for the registers of the paused thread they wait for, each with the
+    /// address that gets them.
+    context_reads: BTreeMap<KernelObjectHandle, GuestVAddr>,
     faulting_thread: Option<KernelObjectHandle>,
     snapshot_request: bool,
     stop_reason: Option<StopReason>,
@@ -234,6 +236,26 @@ where
             .iter()
             .enumerate()
             .find_map(|(idx, &slot)| (idx != own_core && slot == Some(handle)).then_some(idx))
+    }
+
+    fn write_thread_context(
+        &mut self,
+        target: KernelObjectHandle,
+        out_context: GuestVAddr,
+    ) -> ResultCode {
+        let Some(ts) = self.threads.get(&target) else {
+            return ResultCode::KERNEL_INVALID_HANDLE;
+        };
+        let encoded =
+            build_live_a64_thread_context(&self.kernel, target, &ts.ctx, ts.pending_writeback);
+        if self
+            .hle_mem
+            .write_bytes(out_context, WriterId::HleService(0), &encoded)
+            .is_err()
+        {
+            return ResultCode::KERNEL_INVALID_POINTER;
+        }
+        ResultCode::SUCCESS
     }
 
     fn count_blocked_threads(&self) -> usize {
@@ -583,7 +605,7 @@ where
                 in_flight_thread: vec![None; n],
                 active_running_cores: 0,
                 pending_icache,
-                context_checkpoint_target: None,
+                context_reads: BTreeMap::new(),
                 faulting_thread: None,
                 snapshot_request: false,
                 stop_reason: None,
@@ -878,9 +900,7 @@ fn run_core_worker<C, E, P, I, H>(
                 // Checkpoint or unload previously loaded thread if preempted, migrated, or requested.
                 if let Some(prev) = loaded_thread {
                     let switching_away = scheduled != Some(prev);
-                    let checkpoint_requested =
-                        st.context_checkpoint_target == Some(prev) || st.snapshot_request;
-                    if switching_away || checkpoint_requested {
+                    if switching_away || st.snapshot_request {
                         match core.context() {
                             Ok(ctx) => {
                                 if let Some(ts) = st.threads.get_mut(&prev) {
@@ -903,9 +923,6 @@ fn run_core_worker<C, E, P, I, H>(
                             if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
                                 *slot = None;
                             }
-                            sched_cv.notify_all();
-                        } else if st.context_checkpoint_target == Some(prev) {
-                            st.context_checkpoint_target = None;
                             sched_cv.notify_all();
                         }
                     }
@@ -946,6 +963,31 @@ fn run_core_worker<C, E, P, I, H>(
                         .unwrap_or_else(PoisonError::into_inner);
                     st = guard;
                     continue;
+                }
+
+                // A thread that stopped another one goes on once that one has left its core: the guest
+                // reads the stack and the registers of what it stopped.
+                if let Some(target) = st.kernel.scheduler().stop_wait(next_handle) {
+                    if st.kernel.scheduler().is_paused(target)
+                        && let Some(other_idx) = st.find_in_flight_other(target, core_idx)
+                    {
+                        if let Some(ih) = interrupts.get(other_idx) {
+                            ih.request(InterruptMask::BREAK_LOOP);
+                        }
+                        let (guard, _) = sched_cv
+                            .wait_timeout(st, Duration::from_micros(200))
+                            .unwrap_or_else(PoisonError::into_inner);
+                        st = guard;
+                        continue;
+                    }
+                    st.kernel.scheduler_mut().end_stop_wait(next_handle);
+                    if let Some(out_context) = st.context_reads.remove(&next_handle) {
+                        let rc = st.write_thread_context(target, out_context);
+                        if let Some(ts) = st.threads.get_mut(&next_handle) {
+                            let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
+                        }
+                        loaded_thread = None;
+                    }
                 }
 
                 // Apply any deferred SVC wakeup writeback and load context into core if needed.
@@ -1231,47 +1273,8 @@ fn run_core_worker<C, E, P, I, H>(
                             st.tls_allocator.release_slot(exec.tls_va);
                         }
                     }
-                    SvcOutcome::GetThreadContext3 {
-                        target,
-                        out_context,
-                    } => {
-                        // If `target` is live on another core, ask that core to checkpoint first.
-                        if let Some(other_idx) = st.find_in_flight_other(target, core_idx) {
-                            st.context_checkpoint_target = Some(target);
-                            if let Some(ih) = interrupts.get(other_idx) {
-                                ih.request(InterruptMask::BREAK_LOOP);
-                            }
-                            let (guard, _) = sched_cv
-                                .wait_timeout(st, Duration::from_millis(2))
-                                .unwrap_or_else(PoisonError::into_inner);
-                            st = guard;
-                            if st.context_checkpoint_target == Some(target) {
-                                st.context_checkpoint_target = None;
-                            }
-                        }
-                        let rc = if let Some(ts) = st.threads.get(&target) {
-                            let encoded = build_live_a64_thread_context(
-                                &st.kernel,
-                                target,
-                                &ts.ctx,
-                                ts.pending_writeback,
-                            );
-                            if st
-                                .hle_mem
-                                .write_bytes(out_context, WriterId::HleService(0), &encoded)
-                                .is_err()
-                            {
-                                ResultCode::KERNEL_INVALID_POINTER
-                            } else {
-                                ResultCode::SUCCESS
-                            }
-                        } else {
-                            ResultCode::KERNEL_INVALID_HANDLE
-                        };
-                        let _ = ctx.set_gpr(0, u64::from(rc.raw()));
-                        if let Some(ts) = st.threads.get_mut(&run_handle) {
-                            let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
-                        }
+                    SvcOutcome::GetThreadContext3 { out_context, .. } => {
+                        st.context_reads.insert(run_handle, out_context);
                     }
                     SvcOutcome::Continue => {}
                 }

@@ -2392,7 +2392,12 @@ impl KernelState {
         }
         match activity {
             ThreadActivity::Paused => {
-                result_to_empty_response(self.scheduler.pause_thread(&mut self.objects, obj_h))
+                let paused = self.scheduler.pause_thread(&mut self.objects, obj_h);
+                if paused.is_ok() {
+                    self.scheduler
+                        .wait_for_stop(&mut self.objects, caller, obj_h);
+                }
+                result_to_empty_response(paused)
             }
             ThreadActivity::Runnable => {
                 result_to_empty_response(self.scheduler.resume_thread(&mut self.objects, obj_h))
@@ -2401,7 +2406,7 @@ impl KernelState {
     }
 
     fn handle_get_thread_context3(
-        &self,
+        &mut self,
         caller: KernelObjectHandle,
         out_context: GuestVAddr,
         handle: u32,
@@ -2422,6 +2427,8 @@ impl KernelState {
         if thread.state == ThreadState::Terminated || !self.scheduler.is_paused(obj_h) {
             return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         }
+        self.scheduler
+            .wait_for_stop(&mut self.objects, caller, obj_h);
         SvcResponse {
             result: ResultCode::KERNEL_NOT_IMPLEMENTED,
             payload: SvcPayload::None,

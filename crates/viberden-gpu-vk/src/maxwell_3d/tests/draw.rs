@@ -1848,6 +1848,85 @@ fn execute_draw_fused_produces_exact_color_depth_stencil_readback() {
     session.finish().unwrap();
 }
 
+/// Draws a green triangle over the whole target in a submission of its own.
+fn lone_green_draw(session: &mut Maxwell3dVkSession) -> Vec<u8> {
+    let verts = encode_f32s(&[
+        -1.0, -1.0, 0.25, 1.0, //
+        3.0, -1.0, 0.25, 1.0, //
+        -1.0, 3.0, 0.25, 1.0,
+    ]);
+    let layout = Maxwell3dVertexLayout {
+        streams: vec![Maxwell3dVertexStreamLayout::vertex(0, 16)],
+        attributes: vec![Maxwell3dVertexAttribute {
+            location: 0,
+            binding: 0,
+            offset: 0,
+            format: Maxwell3dVertexFormat::Float4,
+        }],
+    };
+    let desc = Maxwell3dDrawDesc {
+        vs_bytecode: &vs_passthrough_pos(),
+        gs_bytecode: None,
+        fs_bytecode: &fs_solid_color(0.0, 1.0, 0.0, 1.0),
+        topology: Maxwell3dTopology::TriangleList,
+        vertex_layout: &layout,
+        vertex_buffers: &[(0, &verts)],
+        cbufs: &[],
+        viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
+        scissor: Maxwell3dScissor::full_target(4, 4),
+        depth_state: DepthState::default(),
+        stencil_state: StencilState::default(),
+        blend_state: BlendState::default(),
+        rasterizer_state: RasterizerState::default(),
+    };
+    let mut out = session
+        .execute_draw_fused(FusedDrawRequest {
+            xfb_config: None,
+            xfb_buffers: &[],
+            initial_rt_pixels: &[vec![0u8; 4 * 4 * 4]],
+            depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
+            initial_depth: None,
+            depth_u24_high_byte_zeroed: false,
+            initial_stencil: None,
+            textures: &[],
+            heap: None,
+            desc: &desc,
+            tessellation: None,
+            extra_blend_states: &[],
+            ssbos: &[],
+            shared_ssbos: &[],
+            storage_images: &[],
+            kind: DrawKind::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+                instance_id_offset: 0,
+            },
+            readback_color_count: 1,
+            readback_depth: false,
+            readback_stencil: false,
+            readback_rt_bufs: Vec::new(),
+            readback_depth_buf: None,
+            readback_stencil_buf: None,
+        })
+        .unwrap();
+    out.color_raw.remove(0)
+}
+
+#[test]
+fn a_draw_that_goes_out_alone_counts_its_samples_without_a_report() {
+    let mut session = new_session(4, 4, PixelFormat::Rgba8Unorm);
+    let counter = viberden_types::ChannelHandle::from_raw_parts(1, 1).unwrap();
+    session.select_zpass_counter(Some(counter));
+    for draws in 1..4 {
+        let _ = lone_green_draw(&mut session);
+        // Only a query that was added up can be used again.
+        assert_eq!(session.zpass.ledger.total(counter), 16 * draws);
+    }
+    assert_eq!(session.finish().unwrap().error_count, 0);
+}
+
 #[test]
 fn fused_draw_failure_does_not_mark_unsubmitted_texture_as_cached() {
     let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);

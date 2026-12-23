@@ -351,9 +351,9 @@ impl Maxwell3dVkSession {
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(completed);
         }
-        self.zpass.settle(dev, completed);
+        let counted = self.zpass.settle(dev, completed);
         self.recycle_stale_eager_readbacks(completed);
-        Ok(())
+        counted
     }
 
     pub(super) fn retire_resident_surfaces(
@@ -952,8 +952,9 @@ impl Maxwell3dVkSession {
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
         Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
         if res.is_ok() {
-            self.zpass.settle(&dev, next_fence.get());
+            let counted = self.zpass.settle(&dev, next_fence.get());
             self.flush_gpu_prof_timestamps();
+            return counted;
         }
         res
     }

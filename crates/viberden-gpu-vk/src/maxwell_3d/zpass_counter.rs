@@ -286,12 +286,12 @@ impl ZPassCounters {
         }
     }
 
-    pub(super) fn settle(&mut self, dev: &ash::Device, completed: u64) {
+    pub(super) fn settle(&mut self, dev: &ash::Device, completed: u64) -> Res<()> {
         let free = &mut self.free;
+        let mut outcome = Ok(());
         self.ledger.settle(completed, |slot| {
             let mut samples = [0u64; 1];
-            // SAFETY: the submission that used the query finished and `samples` holds one value. A
-            // query whose draw was never recorded has no result and counts nothing.
+            // SAFETY: the submission that used the query finished and `samples` holds one value.
             let read = unsafe {
                 dev.get_query_pool_results(
                     slot.pool,
@@ -303,8 +303,14 @@ impl ZPassCounters {
             // SAFETY: `hostQueryReset` is enabled and the GPU no longer uses the query.
             unsafe { dev.reset_query_pool(slot.pool, slot.index, 1) };
             free.push(slot);
-            if read.is_ok() { samples[0] } else { 0 }
+            counted_samples(read, samples[0]).unwrap_or_else(|e| {
+                if outcome.is_ok() {
+                    outcome = Err(e);
+                }
+                0
+            })
         });
+        outcome
     }
 
     /// Destroys the queries. The device must be idle.
@@ -314,6 +320,16 @@ impl ZPassCounters {
             // SAFETY: the caller waited for the device.
             unsafe { dev.destroy_query_pool(pool, None) };
         }
+    }
+}
+
+/// Samples of a query that was read once its submission finished. A query whose draw was never
+/// recorded has no result and counts nothing.
+fn counted_samples(read: Result<(), vk::Result>, samples: u64) -> Res<u64> {
+    match read {
+        Ok(()) => Ok(samples),
+        Err(vk::Result::NOT_READY) => Ok(0),
+        Err(e) => Err(vk_err("vkGetQueryPoolResults", e)),
     }
 }
 
@@ -461,8 +477,7 @@ impl Maxwell3dVkSession {
                 .map_err(|e| vk_err("vkWaitSemaphores", e))?;
             Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
         }
-        self.zpass.settle(dev, completed.max(fence));
-        Ok(())
+        self.zpass.settle(dev, completed.max(fence))
     }
 
     /// Takes the report bytes of these pages (all of them without `ids`), waiting for the draws they
@@ -503,7 +518,10 @@ mod tests {
     use viberden_gpu_core::counter_report_bytes;
     use viberden_types::ChannelHandle;
 
-    use super::{QuerySlot, ZPassLedger, ZPassReportTarget, is_report_page_id, report_page_id};
+    use super::{
+        QuerySlot, ZPassLedger, ZPassReportTarget, counted_samples, is_report_page_id,
+        report_page_id,
+    };
     use crate::maxwell_3d::NULL_SSBO_CONTENT_ID;
 
     fn counter(index: u32) -> ChannelHandle {
@@ -533,6 +551,13 @@ mod tests {
 
     fn report(value: u64, offset: u16) -> Vec<u8> {
         counter_report_bytes(value, u64::from(offset)).to_vec()
+    }
+
+    #[test]
+    fn only_a_query_without_a_draw_counts_nothing() {
+        assert_eq!(counted_samples(Ok(()), 7).unwrap(), 7);
+        assert_eq!(counted_samples(Err(vk::Result::NOT_READY), 7).unwrap(), 0);
+        assert!(counted_samples(Err(vk::Result::ERROR_DEVICE_LOST), 7).is_err());
     }
 
     #[test]

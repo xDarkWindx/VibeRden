@@ -1010,7 +1010,7 @@ fn edge_cases_cover_tic_rt_cbuf_clear_and_draw_boundaries() {
     let mut msaa_tic = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
     msaa_tic[7] |= 1 << 8; // Msaa2x1
     bus.write_words(header_va, &msaa_tic);
-    let mut read_msaa = |target, query_only, bus: &mut SparseBus| {
+    let read_msaa = |target, query_only, bus: &mut SparseBus| {
         fetch_maxwell_textures_2d(
             ShaderStage::Fragment,
             &[Texture2dBinding {

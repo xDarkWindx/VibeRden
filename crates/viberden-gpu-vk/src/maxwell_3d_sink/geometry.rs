@@ -1666,8 +1666,9 @@ fn expand_emulated_topology_draw_kind(
                         .unwrap_or(usize::MAX)
                         .max(1),
                 };
-                let whole = run.len().saturating_sub(run.len() % per_primitive);
-                out.extend_from_slice(run.get(..whole).unwrap_or_default());
+                for primitive in run.chunks_exact(per_primitive) {
+                    out.extend_from_slice(primitive);
+                }
             }
         }
     };

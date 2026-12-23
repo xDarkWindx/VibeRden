@@ -3990,7 +3990,7 @@ mod tests {
             quiet: zero,
             limit: zero,
         };
-        let mut thread = m.kernel_mut().objects_mut().get_mut(child).unwrap();
+        let thread = m.kernel_mut().objects_mut().get_mut(child).unwrap();
         thread.as_thread_mut().unwrap().priority = child_priority;
         run_on_parallel_cores(m, main_h)
     }

@@ -32,7 +32,7 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
-    Maxwell3dZPassReport, PixelFormat, PresentLayer, PresentTransform, SurfaceBacking,
+    Maxwell3dReportWrite, PixelFormat, PresentLayer, PresentTransform, SurfaceBacking,
     SurfaceMemoryLayout, SurfaceRect, VrTraceCodec, VrTraceLimits, VrTraceMetadata, encode_trace,
 };
 use viberden_gpu_vk::{
@@ -4854,15 +4854,15 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
             .clear_zpass_counter(counter)
     }
 
-    fn report_zpass_counter(
+    fn write_report(
         &mut self,
-        report: &Maxwell3dZPassReport,
+        report: &Maxwell3dReportWrite,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         self.sink
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
-            .report_zpass_counter(report, bus)
+            .write_report(report, bus)
     }
 
     fn notify_inline_cbuf_writes(&mut self, writes: &[(u64, &[u8])]) {

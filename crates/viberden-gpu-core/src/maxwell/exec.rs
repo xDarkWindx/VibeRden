@@ -29,8 +29,8 @@ use super::{
     DmaOperandLayout, DmaRemapPayload, DrawStateGens, FailClosed3dSink, Fermi2dEngine,
     Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, InlineCbufBatch,
     KeplerComputeSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dCounter,
-    Maxwell3dDrawSink, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dReport,
-    Maxwell3dZPassCounterOp, Maxwell3dZPassReport, MaxwellComputeEngine, MaxwellFrontError,
+    Maxwell3dDrawSink, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dReport, Maxwell3dReportValue,
+    Maxwell3dReportWrite, Maxwell3dZPassCounterOp, MaxwellComputeEngine, MaxwellFrontError,
     MaxwellOp, MaxwellOpKind, MmeLimits, NativeQmdScheduler, NativeRootTables, Puller,
     PullerLimits, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction, TuringMmeProgramSnapshot,
     TuringMmeSharedContext,
@@ -2894,6 +2894,20 @@ impl MaxwellBackExecutor {
         Ok(())
     }
 
+    /// Writes a report of the 3D engine and meets the acquires that wait for its value.
+    fn write_report(
+        &self,
+        report: &Maxwell3dReportWrite,
+        sink_3d: &mut dyn Maxwell3dDrawSink,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        sink_3d.write_report(report, bus)?;
+        if let Maxwell3dReportValue::Known(value) = report.value {
+            self.waiters.landed(report.addr, value);
+        }
+        Ok(())
+    }
+
     /// Enables or disables per-op `Instant::now()` timing collection on this back executor.
     pub fn set_timing_enabled(&mut self, enabled: bool) {
         self.timing_enabled = enabled;
@@ -3237,8 +3251,12 @@ impl MaxwellBackExecutor {
             } => {
                 self.last_op_tag = "3d_semaphore_report";
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
-                let res =
-                    self.release_semaphore(bus, addr, payload, ByteLen::new(u64::from(byte_len)));
+                let report = Maxwell3dReportWrite {
+                    value: Maxwell3dReportValue::Known(payload),
+                    addr,
+                    byte_len,
+                };
+                let res = self.write_report(&report, sink_3d, bus);
                 if let Some(t) = t_3o {
                     stats.m3d_op_ns = stats
                         .m3d_op_ns
@@ -3268,22 +3286,21 @@ impl MaxwellBackExecutor {
             } => {
                 self.last_op_tag = "3d_counter_report";
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
-                let done = match counter {
-                    Maxwell3dCounter::ZPassPixelCount => {
-                        let report = Maxwell3dZPassReport {
-                            channel,
-                            addr,
-                            byte_len,
-                        };
-                        sink_3d.report_zpass_counter(&report, bus)
-                    }
+                let value = match counter {
+                    Maxwell3dCounter::ZPassPixelCount => Maxwell3dReportValue::ZPass(channel),
                     // Nothing increments this counter. The guest still gets a report with its
                     // timestamp, so it does not wait forever for one.
                     Maxwell3dCounter::Other(kind) => {
                         stats.count_uncounted_report(kind);
-                        self.release_semaphore(bus, addr, 0, ByteLen::new(u64::from(byte_len)))
+                        Maxwell3dReportValue::Known(0)
                     }
                 };
+                let report = Maxwell3dReportWrite {
+                    value,
+                    addr,
+                    byte_len,
+                };
+                let done = self.write_report(&report, sink_3d, bus);
                 let res = count_or_skip(done, sink_3d, &mut stats.semaphore_releases);
                 if let Some(t) = t_3o {
                     stats.m3d_op_ns = stats

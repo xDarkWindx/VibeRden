@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use ash::vk;
-use viberden_gpu_core::counter_report_bytes;
+use viberden_gpu_core::maxwell::{Maxwell3dReportValue, counter_report_bytes};
 use viberden_types::{ChannelHandle, GpuFenceSeq};
 
 use super::perf::Vk3dPerfAtomics;
@@ -65,7 +65,7 @@ pub(super) type LoneDrawQuery = (QuerySlot, vk::QueryControlFlags);
 enum CounterEvent {
     Samples(ChannelHandle, QuerySlot),
     Clear(ChannelHandle),
-    Report(ChannelHandle, ZPassReportTarget),
+    Report(Maxwell3dReportValue, ZPassReportTarget),
 }
 
 /// Report bytes of one guest page that did not reach guest memory yet.
@@ -143,13 +143,13 @@ impl ZPassLedger {
         self.recording.push(CounterEvent::Clear(counter));
     }
 
-    pub(crate) fn report(&mut self, counter: ChannelHandle, target: ZPassReportTarget) {
+    pub(crate) fn report(&mut self, value: Maxwell3dReportValue, target: ZPassReportTarget) {
         let page = self
             .pages
             .entry(target.page)
             .or_insert_with(ReportPage::new);
         page.waiting = page.waiting.saturating_add(1);
-        self.recording.push(CounterEvent::Report(counter, target));
+        self.recording.push(CounterEvent::Report(value, target));
     }
 
     fn samples(&mut self, counter: ChannelHandle, query: QuerySlot) {
@@ -183,8 +183,11 @@ impl ZPassLedger {
                     CounterEvent::Clear(counter) => {
                         self.totals.insert(counter, 0);
                     }
-                    CounterEvent::Report(counter, target) => {
-                        let value = self.totals.get(&counter).copied().unwrap_or(0);
+                    CounterEvent::Report(value, target) => {
+                        let value = match value {
+                            Maxwell3dReportValue::ZPass(counter) => self.total(counter),
+                            Maxwell3dReportValue::Known(value) => u64::from(value),
+                        };
                         let report = counter_report_bytes(value, target.timestamp_ns);
                         if let Some(page) = self.pages.get_mut(&target.page) {
                             page.waiting = page.waiting.saturating_sub(1);
@@ -439,13 +442,15 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
-    pub(crate) fn report_zpass_counter(
+    pub(crate) fn write_report(
         &mut self,
-        counter: ChannelHandle,
+        value: Maxwell3dReportValue,
         target: ZPassReportTarget,
     ) -> Res<()> {
-        self.end_zpass_stretch()?;
-        self.zpass.ledger.report(counter, target);
+        if matches!(value, Maxwell3dReportValue::ZPass(_)) {
+            self.end_zpass_stretch()?;
+        }
+        self.zpass.ledger.report(value, target);
         self.seal_zpass_without_batch();
         Ok(())
     }
@@ -515,7 +520,7 @@ impl Maxwell3dVkSession {
 #[cfg(test)]
 mod tests {
     use ash::vk;
-    use viberden_gpu_core::counter_report_bytes;
+    use viberden_gpu_core::{Maxwell3dReportValue, counter_report_bytes};
     use viberden_types::ChannelHandle;
 
     use super::{
@@ -565,15 +570,15 @@ mod tests {
         let mut ledger = ZPassLedger::default();
         let (a, b) = (counter(1), counter(2));
         ledger.samples(a, query(10));
-        ledger.report(a, target(0, 0, 16));
+        ledger.report(Maxwell3dReportValue::ZPass(a), target(0, 0, 16));
         ledger.samples(b, query(7));
         ledger.samples(a, query(5));
-        ledger.report(a, target(0, 16, 16));
-        ledger.report(b, target(1, 0x40, 4));
+        ledger.report(Maxwell3dReportValue::ZPass(a), target(0, 16, 16));
+        ledger.report(Maxwell3dReportValue::ZPass(b), target(1, 0x40, 4));
         ledger.seal(1);
         ledger.clear(a);
         ledger.samples(a, query(3));
-        ledger.report(a, target(0, 64, 16));
+        ledger.report(Maxwell3dReportValue::ZPass(a), target(0, 64, 16));
         assert!(ledger.records_report_of(Some(&[report_page_id(0)])));
         assert!(!ledger.records_report_of(Some(&[report_page_id(1)])));
         ledger.seal(2);
@@ -612,18 +617,24 @@ mod tests {
         let mut ledger = ZPassLedger::default();
         let a = counter(1);
         ledger.samples(a, query(4));
-        ledger.report(a, target(0, 0xFF0, 16));
+        ledger.report(Maxwell3dReportValue::ZPass(a), target(0, 0xFF0, 16));
         ledger.samples(a, query(1));
-        ledger.report(a, target(0, 0xFF0, 16));
+        ledger.report(Maxwell3dReportValue::ZPass(a), target(0, 0xFF0, 16));
+        ledger.report(Maxwell3dReportValue::ZPass(a), target(0, 0x20, 16));
+        ledger.report(Maxwell3dReportValue::Known(77), target(0, 0x20, 16));
         ledger.seal(9);
         settle(&mut ledger, 9);
-        ledger.report(a, target(0, 0, 16));
+        ledger.report(Maxwell3dReportValue::ZPass(a), target(0, 0, 16));
         ledger.settle_without_draws();
         assert_eq!(
             ledger.take_pages(None),
             [(
                 report_page_id(0),
-                vec![(0, report(5, 0)), (0xFF0, report(5, 0xFF0))]
+                vec![
+                    (0, report(5, 0)),
+                    (0x20, report(77, 0x20)),
+                    (0xFF0, report(5, 0xFF0))
+                ]
             )]
         );
     }

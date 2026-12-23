@@ -20,15 +20,32 @@ use super::{
     NativeRootTables, validate_indirect_draw_range,
 };
 
-/// Report of the counter of samples that pass the depth test.
+/// Value of a report of the 3D engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Maxwell3dZPassReport {
-    /// Channel the counter belongs to.
-    pub channel: ChannelHandle,
+pub enum Maxwell3dReportValue {
+    /// Samples that passed the depth test, counted for this channel.
+    ZPass(ChannelHandle),
+    /// Payload of a semaphore release, or the zero of a counter that is not implemented.
+    Known(u32),
+}
+
+/// Report that the 3D engine writes to guest memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Maxwell3dReportWrite {
+    pub value: Maxwell3dReportValue,
     /// Destination GPU virtual address.
     pub addr: GpuVAddr,
     /// Report size in bytes (`4` or `16`).
     pub byte_len: u8,
+}
+
+impl Maxwell3dReportWrite {
+    /// Writes the report to guest memory now.
+    pub fn write(&self, value: u64, bus: &mut dyn GpuMemoryBus) -> Result<(), GpuExecError> {
+        let bytes = counter_report_bytes(value, bus.timestamp_ns());
+        let wanted = bytes.get(..usize::from(self.byte_len));
+        bus.write_gpu(self.addr, wanted.unwrap_or(&bytes))
+    }
 }
 
 /// Bytes of a counter report, of which the first `byte_len` (`4` or `16`) are written: the value,
@@ -104,17 +121,20 @@ pub trait Maxwell3dDrawSink {
         Ok(())
     }
 
-    /// Writes a counter to guest memory, in the order of the stream: the value covers every draw
+    /// Writes a report to guest memory, in the order of the stream: a counter covers every draw
     /// before the report and none after it. The bytes may land later, as long as every reader of
     /// `bus` finds them.
-    fn report_zpass_counter(
+    fn write_report(
         &mut self,
-        _report: &Maxwell3dZPassReport,
-        _bus: &mut dyn GpuMemoryBus,
+        report: &Maxwell3dReportWrite,
+        bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_zpass_report_sink",
-        })
+        match report.value {
+            Maxwell3dReportValue::Known(value) => report.write(u64::from(value), bus),
+            Maxwell3dReportValue::ZPass(_) => Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_zpass_report_sink",
+            }),
+        }
     }
 
     /// Notifies the 3D sink that tracked inline `CONST_BUFFER_DATA` writes modified the exact
@@ -744,7 +764,7 @@ mod tests {
 
     use super::{
         FailClosed3dSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
-        Maxwell3dDrawSnapshot, Maxwell3dZPassReport, counter_report_bytes,
+        Maxwell3dDrawSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite,
         execute_const_buffer_update,
     };
     use crate::{
@@ -1959,14 +1979,19 @@ mod tests {
                 Ok(())
             }
 
-            fn report_zpass_counter(
+            fn write_report(
                 &mut self,
-                report: &Maxwell3dZPassReport,
+                report: &Maxwell3dReportWrite,
                 bus: &mut dyn GpuMemoryBus,
             ) -> Result<(), GpuExecError> {
-                assert_eq!(report.channel, test_channel());
-                let bytes = counter_report_bytes(self.samples, bus.timestamp_ns());
-                bus.write_gpu(report.addr, &bytes[..usize::from(report.byte_len)])
+                let value = match report.value {
+                    Maxwell3dReportValue::Known(value) => u64::from(value),
+                    Maxwell3dReportValue::ZPass(channel) => {
+                        assert_eq!(channel, test_channel());
+                        self.samples
+                    }
+                };
+                report.write(value, bus)
             }
         }
 

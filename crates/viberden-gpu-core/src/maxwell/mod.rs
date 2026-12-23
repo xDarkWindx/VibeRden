@@ -84,9 +84,10 @@ pub use exec::{
 };
 pub use exec_3d::{
     FailClosed3dSink, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
-    Maxwell3dIndexBufferSnapshot, Maxwell3dShaderProgramSnapshot, Maxwell3dViewportSnapshot,
-    Maxwell3dZPassReport, counter_report_bytes, fetch_draw_arrays_indirect_command,
-    fetch_draw_elements_indirect_command, resolve_optional_stage_programs,
+    Maxwell3dIndexBufferSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite,
+    Maxwell3dShaderProgramSnapshot, Maxwell3dViewportSnapshot, counter_report_bytes,
+    fetch_draw_arrays_indirect_command, fetch_draw_elements_indirect_command,
+    resolve_optional_stage_programs,
 };
 pub use mme::{
     LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,

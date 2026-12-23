@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
-use viberden_gpu_core::Maxwell3dZPassReport;
+use viberden_gpu_core::Maxwell3dReportWrite;
 use viberden_gpu_core::maxwell::{
     BlockLinearRuns, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
     Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
@@ -538,12 +538,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter)))
     }
 
-    fn report_zpass_counter(
+    fn write_report(
         &mut self,
-        report: &Maxwell3dZPassReport,
+        report: &Maxwell3dReportWrite,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        self.write_zpass_report(report, bus)
+        self.write_report_in_order(report, bus)
     }
 
     fn notify_inline_cbuf_writes(&mut self, writes: &[(u64, &[u8])]) {

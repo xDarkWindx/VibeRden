@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ash::vk;
-use viberden_gpu_core::maxwell::GpuExecError;
+use viberden_gpu_core::maxwell::{GpuExecError, Maxwell3dReportValue};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
 use viberden_session::{DisplayConfig, ResolutionScale};
@@ -658,7 +658,7 @@ type WorkerDrawReply = Result<
 pub(super) enum ZPassMsg {
     Select(Option<ChannelHandle>),
     Clear(ChannelHandle),
-    Report(ChannelHandle, ZPassReportTarget),
+    Report(Maxwell3dReportValue, ZPassReportTarget),
     /// Value after every draw sent before.
     Read(ChannelHandle, SyncSender<Result<u64, VkBackendError>>),
 }
@@ -2183,7 +2183,7 @@ impl WorkerState {
             match msg {
                 ZPassMsg::Select(counter) => ledger.select(counter),
                 ZPassMsg::Clear(counter) => ledger.clear(counter),
-                ZPassMsg::Report(counter, target) => ledger.report(counter, target),
+                ZPassMsg::Report(value, target) => ledger.report(value, target),
                 ZPassMsg::Read(counter, reply) => {
                     let _ = reply.send(Ok(ledger.total(counter)));
                 }
@@ -2197,7 +2197,7 @@ impl WorkerState {
                 Ok(())
             }
             ZPassMsg::Clear(counter) => session.clear_zpass_counter(counter),
-            ZPassMsg::Report(counter, target) => session.report_zpass_counter(counter, target),
+            ZPassMsg::Report(value, target) => session.write_report(value, target),
             ZPassMsg::Read(counter, reply) => {
                 let _ = reply.send(session.read_zpass_counter(counter));
                 Ok(())

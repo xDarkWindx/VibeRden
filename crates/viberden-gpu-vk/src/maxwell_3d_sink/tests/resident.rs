@@ -3090,6 +3090,7 @@ fn resident_steady_state_draws_and_clears_keep_mirror_epoch_warm() {
 }
 
 /// Draws over a 4x4 target with the depth-test counter on and off, and four reports in between.
+/// Before and after them come reports whose value is known at once.
 fn push_counted_draws(pb: &mut Vec<u32>, reports_va: u32) {
     let draw = |pb: &mut Vec<u32>, w: u32, h: u32| {
         push_inc(pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
@@ -3097,13 +3098,18 @@ fn push_counted_draws(pb: &mut Vec<u32>, reports_va: u32) {
         push_one(pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
         push_one(pb, maxwell3d_reg::DRAW_END, 0);
     };
-    let report = |pb: &mut Vec<u32>, slot: u32| {
+    let counter_report = |pb: &mut Vec<u32>, slot: u32, counter: u32| {
+        let addr = reports_va.saturating_add(slot << 4);
+        let query = 2 | (counter << 23);
         push_inc(
             pb,
             maxwell3d_reg::REPORT_SEMAPHORE_BASE,
-            &[0, reports_va.saturating_add(slot << 4), 0, 2 | (21 << 23)],
+            &[0, addr, 0x77, query],
         );
     };
+    let report = |pb: &mut Vec<u32>, slot: u32| counter_report(pb, slot, 21);
+    let shader_invocations = |pb: &mut Vec<u32>, slot: u32| counter_report(pb, slot, 5);
+    shader_invocations(pb, 4);
     push_one(pb, maxwell3d_reg::CLEAR_REPORT_VALUE, 1);
     push_one(pb, maxwell3d_reg::ZPASS_PIXEL_COUNT_ENABLE, 1);
     report(pb, 0);
@@ -3118,11 +3124,16 @@ fn push_counted_draws(pb: &mut Vec<u32>, reports_va: u32) {
     push_one(pb, maxwell3d_reg::CLEAR_REPORT_VALUE, 1);
     draw(pb, 1, 1);
     report(pb, 3);
+    // The last report of a place wins, whatever it counts.
+    report(pb, 5);
+    shader_invocations(pb, 5);
+    // A semaphore release, which writes its payload.
+    counter_report(pb, 6, 0);
 }
 
 #[test]
 fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
-    const REPORTS: u32 = 0x0030_0FC0;
+    const REPORTS: u32 = 0x0030_0F90;
     let (rt_va, vb_va, prog_va, cmd_va) = (
         0x0010_0000u32,
         0x0014_0000u32,
@@ -3187,7 +3198,7 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
             .unwrap();
         };
         let reports = |bus: &ResidentTestBus| {
-            [0u64, 1, 2, 3].map(|slot| {
+            [0u64, 1, 2, 3, 4, 5, 6].map(|slot| {
                 let at = u64::from(REPORTS) + slot * 16;
                 let word = |off| bus.inner.mem[&(at + off)];
                 (
@@ -3196,11 +3207,14 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
                 )
             })
         };
-        let want = [0, 18, 21, 1].map(|samples| (samples, 1_000_000));
+        let want = [0, 18, 21, 1, 0, 0, 0x77].map(|value| (value, 1_000_000));
         submit(&mut bus, &mut sink, &setup);
         submit(&mut bus, &mut sink, &counted);
         if mode == GpuResidencyMode::Resident {
-            assert_eq!(reports(&bus), [(0, 0); 4], "nobody read them yet");
+            // Only the zero that came before the page had to wait is there.
+            let mut unread = [(0, 0); 7];
+            unread[4] = want[4];
+            assert_eq!(reports(&bus), unread, "nobody read them yet");
             assert_eq!(sink.land_handle().dirty_ssbo_count(), 1);
             sink.flush_dirty_ssbos(&mut bus).unwrap();
             assert_eq!(sink.land_handle().dirty_ssbo_count(), 0);
@@ -3208,7 +3222,7 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
         assert_eq!(reports(&bus), want, "{mode:?}");
 
         // Someone else reads the page while the draws are still being recorded.
-        bus.inner.write_bytes(u64::from(REPORTS), &[0xAA; 64]);
+        bus.inner.write_bytes(u64::from(REPORTS), &[0xAA; 112]);
         submit(&mut bus, &mut sink, &counted);
         if mode == GpuResidencyMode::Resident {
             let mut phys = Vec::new();

@@ -802,6 +802,16 @@ impl DirtySsboIndex {
             .any(|r| r.content_id != content_id && ranges_overlap(&r.phys_ranges, &page))
     }
 
+    pub(super) fn has_record(&self, content_id: u64) -> bool {
+        self.count.load(Ordering::Acquire) > 0
+            && self
+                .records
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|r| r.content_id == content_id)
+    }
+
     /// Registers the bytes of a report on the page `(virtual, physical)`. Returns `true` when the page had no
     /// record, so the caller must mark it as written by the GPU.
     pub(super) fn insert_report(

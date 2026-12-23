@@ -385,8 +385,7 @@ impl XciProgramExtractor {
             }
         }
 
-        let (entry, rights_id) =
-            pick_program(&programs, index).ok_or(ContainerError::MissingProgramNca)?;
+        let (entry, rights_id) = pick_program(&programs, index)?;
         secure.verify_entry_hash(entry)?;
         let (program_nca_offset, program_nca_size) =
             (secure.entry_stream_offset(entry)?, entry.size);

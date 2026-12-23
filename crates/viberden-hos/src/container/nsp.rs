@@ -157,8 +157,7 @@ impl NspProgramExtractor {
             }
         }
 
-        let (entry, rights_id) =
-            pick_program(&programs, index).ok_or(ContainerError::MissingProgramNca)?;
+        let (entry, rights_id) = pick_program(&programs, index)?;
         let (program_nca_offset, program_nca_size) = (pfs0.entry_stream_offset(entry)?, entry.size);
         let ticket_titlekey = find_ticket_titlekey(&tickets, rights_id);
 
@@ -255,17 +254,23 @@ impl NspProgramExtractor {
 }
 
 /// Program `index` among the ones of a package, each with its ID. Programs of one title (the games
-/// of a collection) differ in the last digit of the ID and come in any order in the file. The only
-/// program of a package is index 0 whatever its ID.
-pub(crate) fn pick_program<T: Copy>(programs: &[(u64, T)], index: u8) -> Option<T> {
-    const INDEX_MASK: u64 = 0xF;
-    if let ([(_, only)], 0) = (programs, index) {
-        return Some(*only);
+/// of a collection) differ in the last digits of the ID and come in any order in the file. The only
+/// program of a package is index 0 whatever its ID, except in an update, which may bring any one of
+/// a collection.
+pub(crate) fn pick_program<T: Copy>(programs: &[(u64, T)], index: u8) -> Result<T, ContainerError> {
+    const INDEX_MASK: u64 = 0xFF;
+    const UPDATE_BIT: u64 = 0x800;
+    if let ([(id, only)], 0) = (programs, index)
+        && id & UPDATE_BIT == 0
+    {
+        return Ok(*only);
     }
+    let &(first_id, _) = programs.first().ok_or(ContainerError::MissingProgramNca)?;
     programs
         .iter()
         .find(|(id, _)| id & INDEX_MASK == u64::from(index))
         .map(|&(_, program)| program)
+        .ok_or(ContainerError::MissingProgram { index, first_id })
 }
 
 pub(crate) fn nca_has_romfs_section(hdr_info: &NcaHeaderInfo) -> bool {
@@ -574,6 +579,10 @@ mod tests {
         ];
         let nsp = build_synthetic_pfs0(&files);
         let xci = build_synthetic_xci(&files);
+        let missing = |index, first: u64| ContainerError::MissingProgram {
+            index,
+            first_id: 0x0100_0000_0001_0000 | first,
+        };
         for (index, id) in [
             (0, Some(0x0100_0000_0001_0000)),
             (1, Some(0x0100_0000_0001_0001)),
@@ -586,7 +595,7 @@ mod tests {
             ] {
                 match program {
                     Ok(program) => assert_eq!(Some(program.title_id), id),
-                    Err(err) => assert_eq!((err, id), (ContainerError::MissingProgramNca, None)),
+                    Err(err) => assert_eq!((err, id), (missing(3, 2), None)),
                 }
             }
         }
@@ -597,13 +606,23 @@ mod tests {
             ("game_2.nca", &games[1]),
             ("key.tik", &ticket),
         ]);
-        assert!(matches!(
-            NspProgramExtractor::extract(Cursor::new(games_only), &keys),
-            Err(ContainerError::MissingProgramNca)
-        ));
+        let none = NspProgramExtractor::extract(Cursor::new(games_only), &keys);
+        assert_eq!(none.map(|program| program.title_id), Err(missing(0, 1)));
         let one = build_synthetic_pfs0(&[("game.nca", &games[0]), ("key.tik", &ticket)]);
         let one = NspProgramExtractor::extract(Cursor::new(one), &keys).unwrap();
         assert_eq!(one.title_id, 0x0100_0000_0001_0001);
+        // The only program of an update belongs to the one it has the index of.
+        let update = nca(
+            NcaContentType::Program,
+            0x0100_0000_0001_0801,
+            rights_id,
+            None,
+        );
+        let update = build_synthetic_pfs0(&[("game.nca", &update), ("key.tik", &ticket)]);
+        for (index, found) in [(0, Err(missing(0, 0x801))), (1, Ok(0x0100_0000_0001_0801))] {
+            let program = NspProgramExtractor::extract_program(Cursor::new(&update), &keys, index);
+            assert_eq!(program.map(|program| program.title_id), found);
+        }
 
         let only_program = build_synthetic_pfs0(&[("program.nca", &program), ("key.tik", &ticket)]);
         assert!(matches!(
@@ -1043,6 +1062,14 @@ mod tests {
                 false,
             ),
             (ContainerError::MissingProgramNca, "no Program NCA", false),
+            (
+                ContainerError::MissingProgram {
+                    index: 2,
+                    first_id: 1,
+                },
+                "no program 2",
+                false,
+            ),
             (ContainerError::MissingExefs, "no ExeFS", false),
             (ContainerError::MissingNpdm, "no main.npdm", false),
             (

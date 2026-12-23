@@ -115,6 +115,12 @@ pub enum ContainerError {
     MissingKey(&'static str),
     /// Outer `.nsp` archive does not contain a `Program` NCA.
     MissingProgramNca,
+    /// The archive has programs, but none with this index.
+    MissingProgram {
+        index: u8,
+        /// ID of the first one that it has.
+        first_id: u64,
+    },
     /// `Program` NCA does not contain an `ExeFS` partition.
     MissingExefs,
     /// `ExeFS` partition does not contain `main.npdm`.
@@ -172,6 +178,10 @@ impl fmt::Display for ContainerError {
             Self::UnsupportedHashType(ty) => write!(f, "unsupported NCA hash type {ty}"),
             Self::MissingKey(name) => write!(f, "missing required key: {name}"),
             Self::MissingProgramNca => f.write_str("NSP archive contains no Program NCA"),
+            Self::MissingProgram { index, first_id } => write!(
+                f,
+                "the archive has program 0x{first_id:016X}, but no program {index}"
+            ),
             Self::MissingExefs => f.write_str("Program NCA contains no ExeFS section"),
             Self::MissingNpdm => f.write_str("ExeFS partition contains no main.npdm"),
             Self::SparseContent => f.write_str(

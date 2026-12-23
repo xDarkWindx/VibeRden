@@ -8557,6 +8557,8 @@ fn apply_controller_style_to_hid_state(
 struct RunSessionMeta {
     dram_bytes: u64,
     update_title_id: Option<u64>,
+    /// ID in an update that has nothing for the program that runs.
+    update_of_others: Option<u64>,
     mod_report: Option<crate::mods::ModLoadReport>,
     firmware: Option<Arc<crate::firmware::Firmware>>,
     program: ProgramSwitch,
@@ -8580,6 +8582,7 @@ impl Default for RunSessionMeta {
         Self {
             dram_bytes: DEFAULT_CLI_DRAM_BYTES,
             update_title_id: None,
+            update_of_others: None,
             mod_report: None,
             firmware: None,
             program: ProgramSwitch::default(),
@@ -16106,13 +16109,20 @@ struct ContainerOverlayOutput {
     meta: RunSessionMeta,
 }
 
+/// What an update has for one program of its title.
+enum UpdateProgram {
+    Found(Box<viberden_hos::container::ExtractedNspProgram>),
+    /// It leaves the program alone and brings others, the first of them with this ID.
+    OnlyOthers(u64),
+}
+
 /// The program that the update brings for `program_index`. An update may leave out any program of a
-/// collection but the first.
+/// collection.
 fn extract_update_program(
     path: &Path,
     keys: &viberden_hos::container::KeySet,
     program_index: u8,
-) -> Result<Option<viberden_hos::container::ExtractedNspProgram>, String> {
+) -> Result<UpdateProgram, String> {
     use viberden_hos::container::{ContainerError, NspProgramExtractor, XciProgramExtractor};
     let is_xci = is_xci_container_file(path);
     let kind = if is_xci { ".xci" } else { ".nsp" };
@@ -16124,8 +16134,10 @@ fn extract_update_program(
         NspProgramExtractor::extract_program(file, keys, program_index)
     };
     match program {
-        Ok(program) => Ok(Some(program)),
-        Err(ContainerError::MissingProgramNca) if program_index != 0 => Ok(None),
+        Ok(program) => Ok(UpdateProgram::Found(Box::new(program))),
+        Err(ContainerError::MissingProgram { first_id, .. }) => {
+            Ok(UpdateProgram::OnlyOthers(first_id))
+        }
         Err(err) => Err(format!(
             "failed to extract `{kind}` `{}`: {err}",
             path.display()
@@ -16144,15 +16156,30 @@ fn apply_update_and_dlc_overlays(
         romfs_layers.push(base);
     }
     let mut update_title_id = None;
-    if let Some(upd) = input.update_path
-        && let Some(upd_prog) = extract_update_program(upd, keys, input.program_index)?
-    {
-        if !is_compatible_update_title_id(input.base_title_id, upd_prog.title_id) {
+    let mut update_of_others = None;
+    let update = match input.update_path {
+        Some(path) => Some((
+            path,
+            extract_update_program(path, keys, input.program_index)?,
+        )),
+        None => None,
+    };
+    if let Some((_, update)) = &update {
+        let title_id = match update {
+            UpdateProgram::Found(program) => program.title_id,
+            UpdateProgram::OnlyOthers(title_id) => *title_id,
+        };
+        if !is_compatible_update_title_id(input.base_title_id, title_id) {
             return Err(format!(
-                "incompatible `--update` title_id 0x{:016X} for base title_id 0x{:016X}",
-                upd_prog.title_id, input.base_title_id
+                "incompatible `--update` title_id 0x{title_id:016X} for base title_id 0x{:016X}",
+                input.base_title_id
             ));
         }
+        if matches!(update, UpdateProgram::OnlyOthers(_)) {
+            update_of_others = Some(title_id);
+        }
+    }
+    if let Some((upd, UpdateProgram::Found(upd_prog))) = update {
         update_title_id = Some(upd_prog.title_id);
         exefs = viberden_hos::container::overlay_exefs(&exefs, &upd_prog.exefs);
 
@@ -16220,6 +16247,7 @@ fn apply_update_and_dlc_overlays(
         meta: RunSessionMeta {
             dram_bytes: input.dram_bytes,
             update_title_id,
+            update_of_others,
             mod_report,
             ..RunSessionMeta::default()
         },
@@ -16367,6 +16395,7 @@ fn run_nup_target(
         RunSessionMeta {
             dram_bytes,
             update_title_id,
+            update_of_others: None,
             mod_report,
             ..RunSessionMeta::default()
         },
@@ -18208,6 +18237,11 @@ fn open_run_session_log(
     }
     if let Some(upd_tid) = ctx.meta.update_title_id {
         writer.write_config_line(&format!("[Log] update_title_id=0x{upd_tid:016X}"))?;
+    }
+    if let Some(id) = ctx.meta.update_of_others {
+        writer.write_config_line(&format!(
+            "[Log] update_title_id=none update_is_for=0x{id:016X}"
+        ))?;
     }
     if let Some(mod_rep) = ctx.meta.mod_report {
         writer.write_config_line(&format!("[Log] mods: {mod_rep}"))?;
@@ -33311,30 +33345,46 @@ mod tests {
         )
         .unwrap();
         let keys = super::load_keyset_from_path(&keys_path).unwrap();
-        let (base_prog, base_store) =
-            super::extract_container_program_and_romfs(&base_xci, true, &keys, 0).unwrap();
-        let err = super::apply_update_and_dlc_overlays(
-            &super::ContainerOverlayInput {
-                base_title_id: base_prog.title_id,
-                base_container_path: &base_xci,
-                program_index: 0,
-                base_romfs_meta: None,
-                update_path: Some(&bad_upd_nsp),
-                dlc_path: None,
-                mod_dir: None,
-                disabled_mods: &[],
-                dram_bytes: TEST_DRAM_BYTES,
-            },
-            base_prog.exefs,
-            base_store,
-            &keys,
-        )
-        .err()
-        .unwrap();
+        let with_update = |update: &std::path::Path| {
+            let (base_prog, base_store) =
+                super::extract_container_program_and_romfs(&base_xci, true, &keys, 0).unwrap();
+            super::apply_update_and_dlc_overlays(
+                &super::ContainerOverlayInput {
+                    base_title_id: base_prog.title_id,
+                    base_container_path: &base_xci,
+                    program_index: 0,
+                    base_romfs_meta: None,
+                    update_path: Some(update),
+                    dlc_path: None,
+                    mod_dir: None,
+                    disabled_mods: &[],
+                    dram_bytes: TEST_DRAM_BYTES,
+                },
+                base_prog.exefs,
+                base_store,
+                &keys,
+            )
+        };
+        let err = with_update(&bad_upd_nsp).err().unwrap();
         assert!(
             err.contains("incompatible `--update` title_id"),
             "err={err}"
         );
+        // An update of another program of the title changes nothing in this one.
+        let other_tid = 0x0100_0000_0000_0801_u64;
+        let other_nsp = tmp.0.join("other.nsp");
+        let other = crate::inspect::tests::build_synthetic_nocrypto_nsp_with_title_id(
+            other_tid,
+            &build_synthetic_npdm_64bit(other_tid, 0x40_0000),
+            &nso,
+            None,
+            header_key,
+        );
+        fs::write(&other_nsp, other).unwrap();
+        let out = with_update(&other_nsp).unwrap();
+        assert_eq!(out.meta.update_title_id, None);
+        assert_eq!(out.meta.update_of_others, Some(other_tid));
+        assert_eq!(out.exefs.npdm_bytes, base_npdm);
 
         assert_w26c_e2e_mod_nand_gpu_and_present_filter(
             &tmp.0,

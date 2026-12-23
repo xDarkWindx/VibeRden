@@ -657,6 +657,12 @@ impl AmpereLowerCtx<'_> {
         let dst = u8::try_from(insn.bits(16, if uniform { 6 } else { 8 })).unwrap_or(255);
         let a = extract_source(insn, 0, uniform, false)?;
         let b = extract_source(insn, 1, uniform, true)?;
+        if insn.bits(72, 1) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere LEA modifier of the shifted value",
+            });
+        }
         let hi_reg = u8::try_from(insn.bits(64, if uniform { 6 } else { 8 })).unwrap_or(255);
         let sign_ext = insn.bits(73, 1) != 0;
         let carry_in = insn.bits(74, 1) != 0;

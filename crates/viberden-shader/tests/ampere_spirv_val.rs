@@ -1873,6 +1873,21 @@ const fn enc_lea_hi_cbuf(dst: u8, a: u8, bank: u8, byte_off: u16, shift: u8) -> 
     [pt_w0(0xA11, dst, a), w1, w2, 0]
 }
 
+#[test]
+fn a_lea_that_changes_the_shifted_value_is_refused() {
+    let lea = enc_lea_hi_cbuf(3, 0, 0, 0x184, 2);
+    let mut changed = lea;
+    changed[2] |= 1 << 8;
+    let cfg = TranslateConfig::default();
+    let translate =
+        |insn| translate_ampere_compute_to_spirv(&pack_instructions(&[insn, enc_exit()]), 0, &cfg);
+    assert!(translate(lea).is_ok());
+    assert!(matches!(
+        translate(changed),
+        Err(ShaderError::UnsupportedFeature { offset: 0, .. })
+    ));
+}
+
 const fn enc_sts_typed(addr_reg: u8, data_reg: u8, offset24: i32, mem_type: u8) -> [u32; 4] {
     // 0x388 STS: addr at 24..31, data at 32..39, offset at 40..63, mem_type at 73..75 (w2[11:9])
     let off = (offset24.cast_unsigned()) & 0xFF_FFFF;

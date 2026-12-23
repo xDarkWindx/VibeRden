@@ -248,6 +248,15 @@ pub mod maxwell3d_reg {
     pub const INDEX_BUFFER_BASE: u16 = 0x05F2;
     /// `INDEX_BUFFER_COUNT` (`0x17E0 / 4`).
     pub const INDEX_BUFFER_COUNT: u16 = 0x05F8;
+    /// `DRAW_INDEX_BUFFER32_BEGIN_END_INSTANCE_FIRST` (`0x17E4 / 4`): a whole indexed draw in one
+    /// word (`first` 15:0, `count` 27:16, `topology` 31:28). The 16-bit and 8-bit forms follow it.
+    pub const INDEX_BUFFER32_INSTANCE_FIRST: u16 = 0x05F9;
+    /// `DRAW_INDEX_BUFFER8_BEGIN_END_INSTANCE_FIRST` (`0x17EC / 4`).
+    pub const INDEX_BUFFER8_INSTANCE_FIRST: u16 = 0x05FB;
+    /// `DRAW_INDEX_BUFFER32_BEGIN_END_INSTANCE_SUBSEQUENT` (`0x17F0 / 4`), then 16-bit and 8-bit.
+    pub const INDEX_BUFFER32_INSTANCE_SUBSEQUENT: u16 = 0x05FC;
+    /// `DRAW_INDEX_BUFFER8_BEGIN_END_INSTANCE_SUBSEQUENT` (`0x17F8 / 4`).
+    pub const INDEX_BUFFER8_INSTANCE_SUBSEQUENT: u16 = 0x05FE;
     /// `DEPTH_BIAS_CLAMP` (`0x187C / 4`, IEEE-754 `f32`).
     pub const DEPTH_BIAS_CLAMP: u16 = 0x061F;
     /// `VERTEX_STREAM_INSTANCES[0]` base (`0x1880 / 4`), `32` streams.
@@ -4875,7 +4884,7 @@ impl Maxwell3dEngine {
                     }
                     let f = m0.arg & 0xFFFF;
                     let c = m0.arg.wrapping_shr(16) & 0x0FFF;
-                    let t = m0.arg.wrapping_shr(28) & 0x7;
+                    let t = m0.arg.wrapping_shr(28);
                     if f != expected_first || c != expected_count || t != expected_topo {
                         break;
                     }
@@ -5062,10 +5071,9 @@ impl Maxwell3dEngine {
                 if !self.rendering_enabled() {
                     return Ok(());
                 }
-                let first = resolved & 0xFFFF;
-                let count = resolved.wrapping_shr(16) & 0x0FFF;
-                let topology = resolved.wrapping_shr(28) & 0x7;
-                out.push_draw_arrays(self, pos, channel, first, count, topology)?;
+                let small = SmallDraw::decode(resolved);
+                let topology = self.resolve_topology(small.topology)?;
+                out.push_draw_arrays(self, pos, channel, small.first, small.count, topology)?;
             }
             maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT => {
                 self.draw_instance_offset = self.draw_instance_offset.checked_add(1).ok_or(
@@ -5074,10 +5082,40 @@ impl Maxwell3dEngine {
                 if !self.rendering_enabled() {
                     return Ok(());
                 }
-                let first = resolved & 0xFFFF;
-                let count = resolved.wrapping_shr(16) & 0x0FFF;
-                let topology = resolved.wrapping_shr(28) & 0x7;
-                out.push_draw_arrays(self, pos, channel, first, count, topology)?;
+                let small = SmallDraw::decode(resolved);
+                let topology = self.resolve_topology(small.topology)?;
+                out.push_draw_arrays(self, pos, channel, small.first, small.count, topology)?;
+            }
+            maxwell3d_reg::INDEX_BUFFER32_INSTANCE_FIRST
+                ..=maxwell3d_reg::INDEX_BUFFER8_INSTANCE_SUBSEQUENT => {
+                let subsequent = method >= maxwell3d_reg::INDEX_BUFFER32_INSTANCE_SUBSEQUENT;
+                self.draw_instance_offset = if subsequent {
+                    self.draw_instance_offset.checked_add(1).ok_or(
+                        MaxwellFrontError::InvalidEngineConfig("draw_instance_offset overflow"),
+                    )?
+                } else {
+                    0
+                };
+                if !self.rendering_enabled() {
+                    return Ok(());
+                }
+                let index_format_bytes: u8 =
+                    match method.wrapping_sub(maxwell3d_reg::INDEX_BUFFER32_INSTANCE_FIRST) % 3 {
+                        0 => 4,
+                        1 => 2,
+                        _ => 1,
+                    };
+                let small = SmallDraw::decode(resolved);
+                let topology = self.resolve_topology(small.topology)?;
+                self.push_draw_indexed(
+                    pos,
+                    channel,
+                    small.first,
+                    small.count,
+                    index_format_bytes,
+                    topology,
+                    out,
+                )?;
             }
             maxwell3d_reg::ZPASS_PIXEL_COUNT_ENABLE => {
                 let enabled = resolved & 1 != 0;
@@ -5192,11 +5230,16 @@ impl Maxwell3dEngine {
     }
 
     fn active_topology(&self) -> Result<u32, MaxwellFrontError> {
+        self.resolve_topology(self.regs.read(maxwell3d_reg::DRAW_BEGIN) & 0xFFFF)
+    }
+
+    /// The topology a draw that asks for `requested` is assembled with.
+    fn resolve_topology(&self, requested: u32) -> Result<u32, MaxwellFrontError> {
         let control = self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL);
         if control == 1 {
             let override_topo = self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE);
             return match override_topo {
-                0x0 => Ok(self.regs.read(maxwell3d_reg::DRAW_BEGIN) & 0xFFFF),
+                0x0 => Ok(requested),
                 0x1 => Ok(0x0),
                 0x2 => Ok(0x1),
                 0x3..=0x5 | 0xA..=0xE => Ok(override_topo),
@@ -5208,7 +5251,7 @@ impl Maxwell3dEngine {
                 )),
             };
         }
-        Ok(self.regs.read(maxwell3d_reg::DRAW_BEGIN) & 0xFFFF)
+        Ok(requested)
     }
 
     fn decode_clear_surface<O: Op3dOut>(
@@ -5346,11 +5389,6 @@ impl Maxwell3dEngine {
         out: &mut O,
     ) -> Result<(), MaxwellFrontError> {
         let base = maxwell3d_reg::INDEX_BUFFER_BASE;
-        let start_va = combine_gpu_va_40(
-            self.regs.read(base),
-            self.regs.read(base.wrapping_add(1)),
-            "maxwell3d_index_start",
-        )?;
         let index_format_bytes: u8 = match self.regs.read(base.wrapping_add(4)) {
             0 => 1,
             1 => 2,
@@ -5364,7 +5402,38 @@ impl Maxwell3dEngine {
         let first_index = self.regs.read(base.wrapping_add(5));
         let index_count = self.regs.read(base.wrapping_add(6));
         let topology = self.active_topology()?;
+        self.push_draw_indexed(
+            pos,
+            channel,
+            first_index,
+            index_count,
+            index_format_bytes,
+            topology,
+            out,
+        )
+    }
 
+    /// Emits an indexed draw from the index buffer the registers name.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per value the caller already decoded"
+    )]
+    fn push_draw_indexed<O: Op3dOut>(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        first_index: u32,
+        index_count: u32,
+        index_format_bytes: u8,
+        topology: u32,
+        out: &mut O,
+    ) -> Result<(), MaxwellFrontError> {
+        let base = maxwell3d_reg::INDEX_BUFFER_BASE;
+        let start_va = combine_gpu_va_40(
+            self.regs.read(base),
+            self.regs.read(base.wrapping_add(1)),
+            "maxwell3d_index_start",
+        )?;
         let ib_len = if self.ampere_mode {
             // Turing/Ampere (`0xC597`/`0xC797`) removed `SET_INDEX_BUFFER_C/D` (`0x17D0`/`0x17D4`)
             // and replaced them with 40-bit `SET_INDEX_BUFFER_SIZE_A/B` at `0x0238`/`0x023C`
@@ -6847,6 +6916,23 @@ const fn high_u16(word: u32) -> u16 {
 
 const SPECIAL_3D_METHOD_MASK_WORDS: usize = 64;
 
+/// The one-word form of a draw (`DRAW_*_BEGIN_END_INSTANCE_*`).
+struct SmallDraw {
+    first: u32,
+    count: u32,
+    topology: u32,
+}
+
+impl SmallDraw {
+    const fn decode(raw: u32) -> Self {
+        Self {
+            first: raw & 0xFFFF,
+            count: raw.wrapping_shr(16) & 0x0FFF,
+            topology: raw.wrapping_shr(28),
+        }
+    }
+}
+
 const fn build_special_3d_method_mask() -> [u64; SPECIAL_3D_METHOD_MASK_WORDS] {
     #[expect(
         clippy::indexing_slicing,
@@ -6901,6 +6987,11 @@ const fn build_special_3d_method_mask() -> [u64; SPECIAL_3D_METHOD_MASK_WORDS] {
     mark(&mut mask, maxwell3d_reg::DRAW_END);
     mark(&mut mask, maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST);
     mark(&mut mask, maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT);
+    mark_range(
+        &mut mask,
+        maxwell3d_reg::INDEX_BUFFER32_INSTANCE_FIRST,
+        maxwell3d_reg::INDEX_BUFFER8_INSTANCE_SUBSEQUENT,
+    );
     mark(&mut mask, maxwell3d_reg::ZPASS_PIXEL_COUNT_ENABLE);
     mark(&mut mask, maxwell3d_reg::CLEAR_REPORT_VALUE);
     mark(&mut mask, maxwell3d_reg::REPORT_SEMAPHORE_QUERY);
@@ -7474,6 +7565,96 @@ mod tests {
                 zeta_range: Some(_),
                 ..
             })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn one_word_draws_carry_their_range_size_topology_and_instance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        setup_rt0(&mut eng, 0x0001_0000, 64, 64, &mut ops)?;
+        let base = maxwell3d_reg::INDEX_BUFFER_BASE;
+        // The format register says 32 bits: the size of a one-word draw is the method's.
+        for (method, value) in [(base + 1, 0x50_0000), (base + 3, 0x50_0FFF), (base + 4, 2)] {
+            write_reg(&mut eng, method, value, &mut ops)?;
+        }
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+
+        let first = maxwell3d_reg::INDEX_BUFFER32_INSTANCE_FIRST;
+        let next = maxwell3d_reg::INDEX_BUFFER32_INSTANCE_SUBSEQUENT;
+        for (method, bytes, instance) in [
+            (first, 4, 0),
+            (first + 1, 2, 0),
+            (first + 2, 1, 0),
+            (next, 4, 1),
+            (next + 1, 2, 2),
+            (next + 2, 1, 3),
+            (first + 1, 2, 0),
+        ] {
+            let before = ops.len();
+            write_reg(&mut eng, method, 0xE096_0120, &mut ops)?;
+            assert_eq!(ops.len(), before + 1, "{method:#x}");
+            let Some(Maxwell3dOpKind::DrawIndexed {
+                first_index: 0x120,
+                index_count: 0x96,
+                index_format_bytes,
+                index_buffer,
+                state,
+            }) = ops.last().map(|o| &o.kind)
+            else {
+                panic!("{method:#x}: {:?}", ops.last());
+            };
+            assert_eq!(*index_format_bytes, bytes, "{method:#x}");
+            assert_eq!(index_buffer.len(), ByteLen::new(0x1000));
+            assert_eq!((state.topology, state.base_instance), (0xE, instance));
+        }
+
+        // Without an index buffer count of its own, it leaves the next plain draw alone.
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawArrays { state, .. }) if state.topology == 4
+        ));
+
+        // The separate topology replaces the one of the word, in both kinds of one-word draw.
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL,
+            1,
+            &mut ops,
+        )?;
+        write_reg(&mut eng, maxwell3d_reg::TOPOLOGY_OVERRIDE, 5, &mut ops)?;
+        write_reg(&mut eng, first, 0x4003_0000, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawIndexed { state, .. }) if state.topology == 5
+        ));
+        let arrays = maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST;
+        write_reg(&mut eng, arrays, 0x4003_0000, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawArrays { state, .. }) if state.topology == 5
+        ));
+        write_reg(&mut eng, maxwell3d_reg::TOPOLOGY_OVERRIDE, 0, &mut ops)?;
+        write_reg(&mut eng, arrays, 0xE003_0000, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawArrays { state, .. }) if state.topology == 0xE
+        ));
+
+        // Nothing is painted while the guest has drawing turned off, but the instance still moves.
+        write_reg(&mut eng, maxwell3d_reg::RENDER_ENABLE_MODE, 0, &mut ops)?;
+        let before = ops.len();
+        write_reg(&mut eng, first, 0x4003_0000, &mut ops)?;
+        write_reg(&mut eng, next, 0x4003_0000, &mut ops)?;
+        assert_eq!(ops.len(), before);
+        write_reg(&mut eng, maxwell3d_reg::RENDER_ENABLE_MODE, 1, &mut ops)?;
+        write_reg(&mut eng, next, 0x4003_0000, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawIndexed { state, .. }) if state.base_instance == 2
         ));
         Ok(())
     }

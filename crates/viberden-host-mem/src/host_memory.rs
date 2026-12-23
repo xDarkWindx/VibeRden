@@ -11,10 +11,10 @@ use viberden_memory_model::{
     ArmRoPagesOutcome, CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite,
     CpuWriteAction, CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DisarmOutcome,
     DrainStats, EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr,
-    KernelZeroKind, PageLedger, PageLedgerError, PageProtectionState, ProducerDiscardReason,
-    ProducerOwner, ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket,
-    WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with, decide_cpu_read,
-    decide_cpu_write,
+    KernelZeroKind, PageLedger, PageLedgerError, PageProtectionState, PageSnapshot,
+    ProducerDiscardReason, ProducerOwner, ReadTrapMode, ReadbackError, ReadbackLandingResult,
+    ReadbackTicket, WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with,
+    decide_cpu_read, decide_cpu_write,
 };
 use viberden_types::{
     ByteLen, ContentEpoch, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
@@ -147,11 +147,16 @@ fn scan_write_producers(
     start_page: u64,
     end_page: u64,
 ) -> Result<Option<LandRequest>, HostMemoryError> {
-    let Some((page, snap)) = ledger
+    ledger
         .first_producer_or_landing_in_range(PageIndex::new(start_page), PageIndex::new(end_page))?
-    else {
-        return Ok(None);
-    };
+        .map_or(Ok(None), |(page, snap)| land_before_write(page, &snap))
+}
+
+/// The landing that has to finish before guest RAM of `page` may be written or watched.
+fn land_before_write(
+    page: PageIndex,
+    snap: &PageSnapshot,
+) -> Result<Option<LandRequest>, HostMemoryError> {
     let decision = decide_cpu_write(CpuWriteDecisionInput {
         protection_state: snap.protection_state,
         producer_fence_seq: snap.max_producer_fence_seq(),
@@ -2384,6 +2389,7 @@ impl<T, L> HostMemory<T, L> {
         let mut state = self.lock_gate()?;
         let owner = ProducerOwner::Image(image_handle);
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+        let stamps_before = state.ledger.armed_invalidation_epoch();
         let mut changed_pages: Vec<PageIndex> = Vec::new();
         for &(start, end) in &merged {
             let batch = state.ledger.mark_gpu_producer_batch_only(
@@ -2417,7 +2423,9 @@ impl<T, L> HostMemory<T, L> {
                 &self.fastmem_protection_updates,
             )?;
         }
-        if bump_epochs_if_unchanged || !changed_pages.is_empty() {
+        // A page that stays `NoAccess` can still gain bytes that someone else had stamped.
+        let stamps_ended = state.ledger.armed_invalidation_epoch() != stamps_before;
+        if bump_epochs_if_unchanged || stamps_ended || !changed_pages.is_empty() {
             for &(start, end) in &merged {
                 self.bump_region_write_epochs(
                     GuestPAddr::new(start),
@@ -3309,7 +3317,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             return Err(HostMemoryError::SessionClosing);
         };
         let mut unique_pages = Vec::new();
-        let mut non_empty_spans = Vec::new();
+        let mut spans = 0usize;
         for &(paddr, len) in ranges {
             if len.is_zero() {
                 continue;
@@ -3317,7 +3325,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             let _ = self.device_memory.validate_physical_range(paddr, len)?;
             let (start_page, end_page) = page_span_for_range(paddr, len)
                 .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
-            non_empty_spans.push((start_page, end_page));
+            spans = spans.saturating_add(1);
             for page_idx in start_page..end_page {
                 unique_pages.push(PageIndex::new(page_idx));
             }
@@ -3325,7 +3333,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
         if unique_pages.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        if non_empty_spans.len() > 1 {
+        if spans > 1 {
             unique_pages.sort_unstable();
             unique_pages.dedup();
         }
@@ -3333,14 +3341,12 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
         let mut budget = self.retry_budget(u64::try_from(unique_pages.len()).unwrap_or(u64::MAX));
         loop {
             let mut state = self.lock_gate()?;
-            let mut producer_req = None;
-            for &(start_page, end_page) in &non_empty_spans {
-                if let Some(req) = scan_write_producers(&state.ledger, start_page, end_page)? {
-                    producer_req = Some(req);
-                    break;
-                }
-            }
-            if let Some(req) = producer_req {
+            // Only a producer of these very bytes has to land: one that merely shares a page keeps
+            // the page `NoAccess`, which already traps the CPU writes the stamps must notice.
+            let producer = state.ledger.first_producer_of_bytes(ranges)?;
+            if let Some((page, snap)) = producer
+                && let Some(req) = land_before_write(page, &snap)?
+            {
                 if !land_producers {
                     self.arm_ro_deferred_live_producer
                         .fetch_add(1, Ordering::Relaxed);
@@ -3351,19 +3357,21 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 continue;
             }
 
-            let (changed_pages, stamps) =
-                match state.ledger.arm_ro_and_snapshot_pages(&unique_pages)? {
-                    ArmRoPagesOutcome::Armed {
-                        changed_pages,
-                        stamps,
-                    } => (changed_pages, stamps),
-                    ArmRoPagesOutcome::Volatile => return Ok(None),
-                    ArmRoPagesOutcome::ProducerBlocked => {
-                        return Err(HostMemoryError::CoherenceFault(
-                            CoherenceFaultKind::LedgerError,
-                        ));
-                    }
-                };
+            let (changed_pages, stamps) = match state
+                .ledger
+                .arm_ro_and_snapshot_pages(&unique_pages, ranges)?
+            {
+                ArmRoPagesOutcome::Armed {
+                    changed_pages,
+                    stamps,
+                } => (changed_pages, stamps),
+                ArmRoPagesOutcome::Volatile => return Ok(None),
+                ArmRoPagesOutcome::ProducerBlocked => {
+                    return Err(HostMemoryError::CoherenceFault(
+                        CoherenceFaultKind::LedgerError,
+                    ));
+                }
+            };
 
             if !changed_pages.is_empty()
                 && let Some(binding) = &self.fastmem

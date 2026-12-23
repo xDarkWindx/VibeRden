@@ -484,11 +484,11 @@ pub enum DisarmOutcome {
     NotActive,
 }
 
-/// Result of [`PageLedger::record_guest_ram_write`].
 /// Outcome of [`PageLedger::arm_ro_and_snapshot_pages`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArmRoPagesOutcome {
-    /// All pages are armed as `Armed`; returns pages whose protection state changed and all
+    /// Every page is watched, either `Armed` or, beside a producer of other bytes, already
+    /// `NoAccess`; returns pages whose protection state changed and all
     /// `(PageIndex, ContentEpoch)` snapshots.
     Armed {
         /// Pages that transitioned into `Armed` and require fastmem protection synchronization.
@@ -498,10 +498,11 @@ pub enum ArmRoPagesOutcome {
     },
     /// At least one page is `Volatile`; no pages were mutated.
     Volatile,
-    /// At least one page is `Producer` or `Landing`; no pages were mutated.
+    /// A GPU producer holds at least one of the bytes asked for; no pages were mutated.
     ProducerBlocked,
 }
 
+/// Result of [`PageLedger::record_guest_ram_write`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CpuWriteOutcome {
     /// Write recorded, `ContentEpoch` bumped, and host transitions computed.
@@ -1045,6 +1046,11 @@ impl PageRecord {
     }
 
     #[inline]
+    const fn is_gpu_dirty(self) -> bool {
+        self.has_any_producer() || self.protection_state.is_producer_or_landing()
+    }
+
+    #[inline]
     const fn required_host_access_4k(self, read_trap_mode: ReadTrapMode) -> HostPageAccess {
         if matches!(read_trap_mode, ReadTrapMode::Verify)
             && (self.live_buffers > 0 || self.live_images > 0)
@@ -1141,6 +1147,11 @@ pub struct PageLedger {
     /// Set of guest pages currently in [`PageProtectionState::Volatile`], enabling O(volatile)
     /// per-frame aging without scanning untouched DRAM.
     volatile_pages: BTreeSet<PageIndex>,
+    /// `Producer`/`Landing` pages whose current `ContentEpoch` was handed out as a stamp for bytes
+    /// that no producer of the page holds. Small images share 4 KiB pages, so a page can be
+    /// GPU-dirty for one of them and plain guest RAM for another; `NoAccess` already traps every
+    /// CPU write the stamp has to notice.
+    stamped_beside_producer: BTreeSet<PageIndex>,
     /// Monotonic counter bumped whenever any `PageProtectionState::Armed` page has its
     /// `ContentEpoch` advanced or transitions out of `Armed` (write-watch disarm, producer mark,
     /// or unwatch), enabling O(1) validation of RO-armed texture/descriptor pools.
@@ -1219,6 +1230,7 @@ impl PageLedger {
             counters: PageLedgerCounters::default(),
             recovery_discards: Vec::new(),
             volatile_pages: BTreeSet::new(),
+            stamped_beside_producer: BTreeSet::new(),
             armed_invalidation_epoch: 0,
             region_armed_invalidation_epochs: vec![0u64; region_count].into_boxed_slice(),
             dirty_armed_regions: Vec::new(),
@@ -1388,7 +1400,7 @@ impl PageLedger {
     }
 
     /// Returns `true` iff every `(page, expected_epoch)` in `stamps` is in bounds, still holds
-    /// `expected_epoch`, and has no active GPU producer or in-flight landing.
+    /// `expected_epoch`, and has no active GPU producer or in-flight landing over stamped bytes.
     ///
     /// Caches the active chunk slice across consecutive stamps to avoid per-page chunk lookups
     /// and [`PageSnapshot`] copies.
@@ -1413,8 +1425,7 @@ impl PageLedger {
                 let in_chunk = usize::try_from(p % CHUNK_PAGES_U64).unwrap_or(usize::MAX);
                 chunk.get(in_chunk).is_some_and(|rec| {
                     rec.content_epoch == expected_epoch
-                        && !rec.has_any_producer()
-                        && !rec.protection_state.is_producer_or_landing()
+                        && (!rec.is_gpu_dirty() || self.stamped_beside_producer.contains(&page))
                 })
             } else {
                 expected_epoch == ContentEpoch::ZERO
@@ -1453,8 +1464,7 @@ impl PageLedger {
                 let in_chunk = usize::try_from(p % CHUNK_PAGES_U64).unwrap_or(usize::MAX);
                 chunk.get(in_chunk).is_some_and(|rec| {
                     rec.content_epoch == expected_epoch
-                        && !rec.has_any_producer()
-                        && !rec.protection_state.is_producer_or_landing()
+                        && (!rec.is_gpu_dirty() || self.stamped_beside_producer.contains(&page))
                 })
             } else {
                 expected_epoch == ContentEpoch::ZERO
@@ -1493,15 +1503,15 @@ impl PageLedger {
                 chunk
                     .get(in_chunk)
                     .map_or((ContentEpoch::ZERO, false), |rec| {
-                        (
-                            rec.content_epoch,
-                            rec.has_any_producer() || rec.protection_state.is_producer_or_landing(),
-                        )
+                        (rec.content_epoch, rec.is_gpu_dirty())
                     })
             } else {
                 (ContentEpoch::ZERO, false)
             };
-            if producer_blocked || cur_epoch != *expected_epoch {
+            let clean = cur_epoch == *expected_epoch
+                && (!producer_blocked || self.stamped_beside_producer.contains(page));
+            if !clean {
+                // A new epoch beside a producer says nothing about whose bytes it covers.
                 if !producer_blocked {
                     *expected_epoch = cur_epoch;
                 }
@@ -1815,10 +1825,58 @@ impl PageLedger {
         Ok(self.recompute_host_page_ranges(&recompute_ranges))
     }
 
-    /// Outcome of batch-arming a set of pages in [`PageLedger::arm_ro_and_snapshot_pages`].
+    /// Returns the first page in `ranges` where a GPU producer holds bytes inside `ranges`,
+    /// passing over pages where producers only hold other bytes.
+    pub fn first_producer_of_bytes(
+        &self,
+        ranges: &[(GuestPAddr, ByteLen)],
+    ) -> Result<Option<(PageIndex, PageSnapshot)>, PageLedgerError> {
+        for &(paddr, len) in ranges {
+            if len.is_zero() {
+                continue;
+            }
+            let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+            let end = paddr.get().saturating_add(len.get());
+            let mut from = start_page;
+            while let Some((page, snap)) =
+                self.first_producer_or_landing_in_range(from, end_page)?
+            {
+                if self.producer_holds_page_bytes(page, paddr.get(), end) {
+                    return Ok(Some((page, snap)));
+                }
+                from = PageIndex::new(page.get().saturating_add(1));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `true` when a producer of `page` holds a byte of `[start, end)` that lies in `page`. A dirty
+    /// page without a known owner counts as fully held.
+    fn producer_holds_page_bytes(&self, page: PageIndex, start: u64, end: u64) -> bool {
+        let (page_start, page_end) = page_byte_bounds(page);
+        let (start, end) = (start.max(page_start), end.min(page_end));
+        let holds = |owner: &ProducerOwner| {
+            self.producer_extents
+                .get(owner)
+                .is_none_or(|extents| extent_slice_intersects_range(extents, start, end))
+        };
+        match self.page_producers.get(&page) {
+            None => true,
+            Some(PageProducerOwners::Single(owner)) => holds(owner),
+            Some(PageProducerOwners::Many(owners)) => owners.iter().any(holds),
+        }
+    }
+
+    /// Watches `pages`, the pages of `ranges`, for writes and returns a `(PageIndex, ContentEpoch)`
+    /// stamp for each.
+    ///
+    /// A page that a GPU producer holds only outside `ranges` keeps its producer: it is stamped
+    /// with an epoch of its own, which ends as soon as the page is written or a producer reaches
+    /// bytes it did not hold.
     pub fn arm_ro_and_snapshot_pages(
         &mut self,
         pages: &[PageIndex],
+        ranges: &[(GuestPAddr, ByteLen)],
     ) -> Result<ArmRoPagesOutcome, PageLedgerError> {
         for &page in pages {
             self.validate_page(page)?;
@@ -1826,26 +1884,30 @@ impl PageLedger {
             match rec.protection_state {
                 PageProtectionState::Volatile => return Ok(ArmRoPagesOutcome::Volatile),
                 PageProtectionState::Producer | PageProtectionState::Landing(_) => {
-                    return Ok(ArmRoPagesOutcome::ProducerBlocked);
+                    if ranges.iter().any(|&(paddr, len)| {
+                        let start = paddr.get();
+                        let end = start.saturating_add(len.get());
+                        let (page_start, page_end) = page_byte_bounds(page);
+                        start < page_end
+                            && end > page_start
+                            && self.producer_holds_page_bytes(page, start, end)
+                    }) {
+                        return Ok(ArmRoPagesOutcome::ProducerBlocked);
+                    }
                 }
-                PageProtectionState::Armed => {}
-                PageProtectionState::Quiet if rec.has_any_watch() => {}
-                PageProtectionState::Untracked | PageProtectionState::Quiet => {
-                    if rec.watch_images.checked_add(1).is_none() {
-                        return Err(PageLedgerError::RefCountOverflow { page });
-                    }
-                    let Ok(raw_idx) = u32::try_from(page.get()) else {
-                        return Err(PageLedgerError::PageOutOfBounds {
-                            page,
-                            total_pages: self.total_guest_pages,
-                        });
-                    };
-                    if ImageHandle::from_raw_parts(raw_idx, u32::MAX).is_none() {
-                        return Err(PageLedgerError::PageOutOfBounds {
-                            page,
-                            total_pages: self.total_guest_pages,
-                        });
-                    }
+                PageProtectionState::Armed
+                | PageProtectionState::Untracked
+                | PageProtectionState::Quiet => {}
+            }
+            if !rec.has_any_watch() {
+                if rec.watch_images.checked_add(1).is_none() {
+                    return Err(PageLedgerError::RefCountOverflow { page });
+                }
+                if stamp_watch_owner(page).is_none() {
+                    return Err(PageLedgerError::PageOutOfBounds {
+                        page,
+                        total_pages: self.total_guest_pages,
+                    });
                 }
             }
         }
@@ -1853,34 +1915,31 @@ impl PageLedger {
         let mut changed_pages = Vec::new();
         let mut stamps = Vec::with_capacity(pages.len());
         for &page in pages {
-            if let Some(rec) = self.ensure_record_mut(page) {
-                match rec.protection_state {
-                    PageProtectionState::Armed => {
-                        stamps.push((page, rec.content_epoch));
-                    }
-                    PageProtectionState::Quiet if rec.has_any_watch() => {
-                        rec.protection_state = PageProtectionState::Armed;
-                        let epoch = rec.content_epoch;
-                        changed_pages.push(page);
-                        stamps.push((page, epoch));
-                    }
-                    PageProtectionState::Untracked | PageProtectionState::Quiet => {
-                        let epoch = rec.content_epoch;
-                        rec.watch_images = rec.watch_images.saturating_add(1);
-                        rec.protection_state = PageProtectionState::Armed;
-                        if let Ok(raw_idx) = u32::try_from(page.get())
-                            && let Some(handle) = ImageHandle::from_raw_parts(raw_idx, u32::MAX)
-                        {
-                            let owner = ResourceOwner::Image(handle);
-                            let next_page = PageIndex::new(page.get().saturating_add(1));
-                            let _ = self.watch_owners.insert(owner, vec![(page, next_page)]);
-                        }
-                        changed_pages.push(page);
-                        stamps.push((page, epoch));
-                    }
-                    PageProtectionState::Volatile
-                    | PageProtectionState::Producer
-                    | PageProtectionState::Landing(_) => {}
+            let state = self.read_record_or_default(page).protection_state;
+            if state.is_producer_or_landing() && !self.stamped_beside_producer.contains(&page) {
+                // Older stamps of this page never proved which bytes the producer holds.
+                let epoch = self.content_epoch_clock.advance()?;
+                if let Some(rec) = self.ensure_record_mut(page) {
+                    rec.content_epoch = epoch;
+                }
+                let _ = self.stamped_beside_producer.insert(page);
+            }
+            let Some(rec) = self.ensure_record_mut(page) else {
+                continue;
+            };
+            if matches!(
+                state,
+                PageProtectionState::Untracked | PageProtectionState::Quiet
+            ) {
+                rec.protection_state = PageProtectionState::Armed;
+                changed_pages.push(page);
+            }
+            stamps.push((page, rec.content_epoch));
+            if !rec.has_any_watch() {
+                rec.watch_images = rec.watch_images.saturating_add(1);
+                if let Some(owner) = stamp_watch_owner(page) {
+                    let next_page = PageIndex::new(page.get().saturating_add(1));
+                    let _ = self.watch_owners.insert(owner, vec![(page, next_page)]);
                 }
             }
         }
@@ -1891,6 +1950,54 @@ impl PageLedger {
             changed_pages,
             stamps,
         })
+    }
+
+    /// Ends the stamps handed out beside a producer on `[start_page, end_page)`, which was written.
+    fn end_stamps_beside_producer(&mut self, start_page: PageIndex, end_page: PageIndex) {
+        while let Some(&page) = self
+            .stamped_beside_producer
+            .range(start_page..end_page)
+            .next()
+        {
+            let _ = self.stamped_beside_producer.remove(&page);
+            self.bump_armed_invalidation_for_page(page);
+        }
+    }
+
+    /// Ends the stamps handed out beside a producer on every page where `owner` is about to hold
+    /// bytes of `[range_start, range_end)` that it did not hold yet.
+    fn end_stamps_reached_by_producer(
+        &mut self,
+        owner: ProducerOwner,
+        start_page: PageIndex,
+        end_page: PageIndex,
+        range_start: u64,
+        range_end: u64,
+    ) {
+        if self.stamped_beside_producer.is_empty() {
+            return;
+        }
+        let held = self
+            .producer_extents
+            .get(&owner)
+            .map_or(&[][..], Vec::as_slice);
+        let reached: Vec<PageIndex> = self
+            .stamped_beside_producer
+            .range(start_page..end_page)
+            .copied()
+            .filter(|&page| {
+                let (page_start, page_end) = page_byte_bounds(page);
+                !extent_slice_covers_range(
+                    held,
+                    range_start.max(page_start),
+                    range_end.min(page_end),
+                )
+            })
+            .collect();
+        for page in reached {
+            let _ = self.stamped_beside_producer.remove(&page);
+            self.bump_armed_invalidation_for_page(page);
+        }
     }
 
     /// Revalidates `span` against `space` (`§7.1`) and registers an idempotent multi-segment
@@ -2006,6 +2113,7 @@ impl PageLedger {
         };
         self.next_arm_gen = arm_gen;
 
+        self.end_stamps_reached_by_producer(owner, start_page, end_page, range_start, range_end);
         let extents = self.producer_extents.entry(owner).or_default();
         subtract_extent_range(extents, range_start, range_end, |_| true);
         extents.push(ProducerExtent {
@@ -2097,6 +2205,7 @@ impl PageLedger {
         };
         self.next_arm_gen = arm_gen;
 
+        self.end_stamps_reached_by_producer(owner, start_page, end_page, range_start, range_end);
         let extents = self.producer_extents.entry(owner).or_default();
         subtract_extent_range(extents, range_start, range_end, |_| true);
         extents.push(ProducerExtent {
@@ -3141,6 +3250,7 @@ impl PageLedger {
         let mut affected_images = false;
         let rewatch = self.rewatch;
 
+        self.end_stamps_beside_producer(start_page, end_page);
         let mut invalidated_armed = false;
         let mut any_prot_changed = false;
         let mut last_armed_reg = usize::MAX;
@@ -3209,6 +3319,7 @@ impl PageLedger {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         let next_epoch = self.content_epoch_clock.advance()?;
         let rewatch = self.rewatch;
+        self.end_stamps_beside_producer(start_page, end_page);
         let mut invalidated_armed = false;
         let mut any_prot_changed = false;
         let mut last_armed_reg = usize::MAX;
@@ -3690,6 +3801,8 @@ impl PageLedger {
 
     #[inline]
     fn clear_producer_state_on_empty_page(&mut self, page: PageIndex) {
+        // Its stamps live on: the page settles as `Armed` under the watch they registered.
+        let _ = self.stamped_beside_producer.remove(&page);
         let mut invalidated_armed = false;
         let mut left_volatile = false;
         if let Some(rec) = self.ensure_record_mut(page) {
@@ -3838,7 +3951,8 @@ impl PageLedger {
         if invalidated_armed {
             self.bump_armed_invalidation_for_page(page);
         }
-        if clear_landings && !self.page_landings.is_empty() {
+        if clear_landings {
+            let _ = self.stamped_beside_producer.remove(&page);
             let _ = self.page_landings.remove(&page);
         }
     }
@@ -3891,6 +4005,24 @@ fn subtract_extent_range(
         }
     }
     *extents = updated;
+}
+
+/// The watch that keeps a stamped page trapped after nothing else watches it.
+fn stamp_watch_owner(page: PageIndex) -> Option<ResourceOwner> {
+    let index = u32::try_from(page.get()).ok()?;
+    ImageHandle::from_raw_parts(index, u32::MAX).map(ResourceOwner::Image)
+}
+
+/// `true` when `extents`, sorted by address, hold every byte of `[start, end)`.
+fn extent_slice_covers_range(extents: &[ProducerExtent], start: u64, end: u64) -> bool {
+    let mut held_to = start;
+    for ext in extents {
+        if held_to >= end || ext.paddr.get() > held_to {
+            break;
+        }
+        held_to = held_to.max(ext.end_paddr());
+    }
+    held_to >= end
 }
 
 fn extent_slice_intersects_range(extents: &[ProducerExtent], start: u64, end: u64) -> bool {
@@ -4053,7 +4185,7 @@ mod tests {
     use crate::address_space::StaleSpanError;
 
     use super::{
-        ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind,
+        ArmRoPagesOutcome, ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind,
         HostMappingEligibility, HostPageAccess, PAGE_LEDGER_CHUNK_PAGES, PageLedger,
         PageLedgerError, PageProtectionState, PageRewatchConfig, PageSnapshot,
         ProducerDiscardReason, ProducerDiscardRecord, ProducerExtent, ProducerOwner,
@@ -8572,7 +8704,13 @@ mod tests {
         let armed_p1 = PageIndex::new(513);
 
         let _ = ledger
-            .arm_ro_and_snapshot_pages(&[armed_p0, armed_p1])
+            .arm_ro_and_snapshot_pages(
+                &[armed_p0, armed_p1],
+                &[
+                    (GuestPAddr::new(armed_p0.get() * PAGE), ByteLen::new(PAGE)),
+                    (GuestPAddr::new(armed_p1.get() * PAGE), ByteLen::new(PAGE)),
+                ],
+            )
             .unwrap();
         assert_eq!(ledger.region_armed_invalidation_epoch(0), Some(0));
         assert_eq!(ledger.region_armed_invalidation_epoch(1), Some(0));
@@ -8629,5 +8767,204 @@ mod tests {
         assert_eq!(ledger.region_armed_invalidation_epoch(0), Some(1));
         let drained2: Vec<_> = ledger.drain_dirty_armed_regions().collect();
         assert_eq!(drained2, vec![(0, 1)]);
+    }
+
+    /// Page 1 with `owner` holding bytes 0..512 of it.
+    fn ledger_with_a_shared_page(owner: ProducerOwner) -> PageLedger {
+        let mut ledger = PageLedger::new(
+            64,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        mark_bytes(&mut ledger, owner, 0, 512, 1);
+        ledger
+    }
+
+    fn mark_bytes(
+        ledger: &mut PageLedger,
+        owner: ProducerOwner,
+        offset: u64,
+        len: u64,
+        work_seq: u64,
+    ) {
+        ledger
+            .mark_gpu_producer_batch_only(
+                owner,
+                GuestPAddr::new(PAGE + offset),
+                ByteLen::new(len),
+                WorkSeq::new(work_seq),
+                GpuFenceSeq::new(work_seq),
+            )
+            .unwrap();
+    }
+
+    fn stamp_bytes(ledger: &mut PageLedger, offset: u64, len: u64) -> ArmRoPagesOutcome {
+        ledger
+            .arm_ro_and_snapshot_pages(
+                &[PageIndex::new(1)],
+                &[(GuestPAddr::new(PAGE + offset), ByteLen::new(len))],
+            )
+            .unwrap()
+    }
+
+    fn stamps_of(outcome: ArmRoPagesOutcome) -> Vec<(PageIndex, ContentEpoch)> {
+        match outcome {
+            ArmRoPagesOutcome::Armed { stamps, .. } => stamps,
+            other => panic!("not stamped: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_page_is_stamped_beside_a_producer_of_other_bytes() {
+        let neighbour = test_img_prod(7);
+        let mut ledger = ledger_with_a_shared_page(neighbour);
+
+        assert_eq!(
+            stamp_bytes(&mut ledger, 256, 1024),
+            ArmRoPagesOutcome::ProducerBlocked
+        );
+        let ArmRoPagesOutcome::Armed {
+            changed_pages,
+            stamps,
+        } = stamp_bytes(&mut ledger, 512, 1024)
+        else {
+            panic!("the producer holds none of these bytes");
+        };
+        assert_eq!(changed_pages, []);
+        assert!(ledger.all_page_epochs_clean(&stamps));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
+        );
+
+        // The neighbour draws again over the bytes it already held.
+        let armed_epoch = ledger.armed_invalidation_epoch();
+        mark_bytes(&mut ledger, neighbour, 0, 512, 2);
+        assert!(ledger.all_page_epochs_clean(&stamps));
+        assert_eq!(ledger.armed_invalidation_epoch(), armed_epoch);
+        let mut dirty = Vec::new();
+        ledger.collect_dirty_page_epochs(&stamps, &mut dirty);
+        assert_eq!(dirty, []);
+    }
+
+    #[test]
+    fn a_stamp_beside_a_producer_ends_when_its_bytes_may_have_changed() {
+        let neighbour = test_img_prod(7);
+        let ends = |change: &dyn Fn(&mut PageLedger)| {
+            let mut ledger = ledger_with_a_shared_page(neighbour);
+            let stamps = stamps_of(stamp_bytes(&mut ledger, 512, 1024));
+            let armed_epoch = ledger.armed_invalidation_epoch();
+            change(&mut ledger);
+            let mut dirty = Vec::new();
+            ledger.collect_dirty_page_epochs(&stamps, &mut dirty);
+            assert_eq!(dirty.is_empty(), ledger.all_page_epochs_clean(&stamps));
+            (
+                !ledger.all_page_epochs_clean(&stamps),
+                ledger.armed_invalidation_epoch() != armed_epoch,
+            )
+        };
+        let write = |ledger: &mut PageLedger, kind| {
+            ledger
+                .record_guest_ram_write(GuestPAddr::new(PAGE), ByteLen::new(512), kind, None)
+                .unwrap()
+        };
+
+        // The same producer grows over them, or another one draws there.
+        assert_eq!(ends(&|l| mark_bytes(l, neighbour, 0, 513, 2)), (true, true));
+        assert_eq!(
+            ends(&|l| mark_bytes(l, test_img_prod(8), 1024, 64, 2)),
+            (true, true)
+        );
+        // The neighbour lands, which writes the page.
+        assert_eq!(
+            ends(&|l| drop(write(l, EmulatorWriteKind::ReadbackLanding))),
+            (true, true)
+        );
+        assert_eq!(
+            ends(&|l| drop(l.record_producer_overlay_write(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(512),
+                None
+            ))),
+            (true, true)
+        );
+        // The neighbour is thrown away: the page is watched for the stamp, so it still notices.
+        let discard = |l: &mut PageLedger| {
+            let _ = l.discard_producer_owner_for_recovery(
+                neighbour,
+                ProducerDiscardReason::PolicyEvictionRecovery,
+            );
+        };
+        assert_eq!(ends(&discard), (false, false));
+        assert_eq!(
+            ends(&|l| {
+                discard(l);
+                drop(write(l, EmulatorWriteKind::CpuTrapWrite));
+            }),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn an_older_stamp_stays_ended_when_another_range_of_its_page_is_stamped() {
+        let mut ledger = PageLedger::new(
+            64,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let mut whole = stamps_of(stamp_bytes(&mut ledger, 0, PAGE));
+        mark_bytes(&mut ledger, test_img_prod(7), 0, 512, 1);
+        assert!(!ledger.all_page_epochs_clean(&whole));
+
+        let beside = stamps_of(stamp_bytes(&mut ledger, 512, 1024));
+        assert!(ledger.all_page_epochs_clean(&beside));
+        assert!(!ledger.all_page_epochs_clean(&whole));
+
+        // Refreshing it must not hand it the epoch that was proven for the other range.
+        let mut dirty = Vec::new();
+        ledger.refresh_dirty_page_epochs(&mut whole, &mut dirty);
+        assert_eq!(dirty, [0]);
+        assert!(!ledger.all_page_epochs_clean(&whole));
+        dirty.clear();
+        let mut beside_again = beside.clone();
+        ledger.refresh_dirty_page_epochs(&mut beside_again, &mut dirty);
+        assert_eq!((dirty.as_slice(), &beside_again), (&[][..], &beside));
+    }
+
+    #[test]
+    fn a_producer_of_bytes_is_found_past_pages_it_only_shares() {
+        let mut ledger = ledger_with_a_shared_page(test_img_prod(7));
+        let at = |page: u64, offset: u64, len: u64| {
+            (GuestPAddr::new(page * PAGE + offset), ByteLen::new(len))
+        };
+        assert_eq!(
+            ledger.first_producer_of_bytes(&[at(0, 0, PAGE), at(1, 512, 3 * PAGE)]),
+            Ok(None)
+        );
+        ledger
+            .mark_gpu_producer_batch_only(
+                test_img_prod(8),
+                at(3, 0, 0).0,
+                ByteLen::new(1),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let found = ledger
+            .first_producer_of_bytes(&[at(0, 0, PAGE), at(1, 512, 3 * PAGE)])
+            .unwrap();
+        assert_eq!(found.map(|(page, _)| page), Some(PageIndex::new(3)));
+        assert_eq!(
+            ledger
+                .first_producer_of_bytes(&[at(1, 511, 1)])
+                .unwrap()
+                .map(|(page, _)| page),
+            Some(PageIndex::new(1))
+        );
     }
 }

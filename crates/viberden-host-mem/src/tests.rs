@@ -6552,6 +6552,68 @@ fn try_arm_ro_defers_on_live_producer_without_landing() {
 }
 
 #[test]
+fn small_images_of_one_page_do_not_land_each_other() {
+    let land_calls = Arc::new(AtomicUsize::new(0));
+    let land_calls_cb = Arc::clone(&land_calls);
+    let host = HostMemory::new(
+        HostMemoryConfig {
+            dram_bytes: ByteLen::new(64 * 1024),
+            host_page_size: host_page_4k(),
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::Owner,
+            write_log_max_writers: 4,
+            write_log_capacity_per_writer: 64,
+            max_land_revalidation_retries: 4,
+        },
+        FlatGuestMap::new(),
+        HookLander::new(move |_| {
+            land_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Err(CoherenceFaultKind::ReadbackFailed)
+        }),
+    )
+    .unwrap();
+    let level = |index: u64| {
+        (
+            GuestPAddr::new(GUEST_PAGE_SIZE + index * 512),
+            ByteLen::new(512),
+        )
+    };
+    let draw = |index: u32, seq: u64| {
+        host.advance_image_producer_work_seq(
+            make_image_handle(index + 1),
+            &[level(u64::from(index))],
+            GpuFenceSeq::new(seq),
+            WorkSeq::new(seq),
+        )
+        .unwrap();
+    };
+
+    draw(0, 1);
+    let stamps = host
+        .arm_ro_and_snapshot_physical_pages(&[level(1)])
+        .unwrap();
+    assert_eq!(land_calls.load(Ordering::SeqCst), 0);
+    assert!(host.validate_physical_page_epochs(&stamps));
+
+    // The first level is drawn again, then a third one: only the bytes of the second matter to it,
+    // but a producer that was not there before ends its stamp without the page changing protection.
+    let epoch = host.region_write_epoch_for_ranges(&[level(1)]);
+    draw(0, 2);
+    assert!(host.validate_physical_page_epochs(&stamps));
+    assert_eq!(host.region_write_epoch_for_ranges(&[level(1)]), epoch);
+    draw(1, 3);
+    assert!(!host.validate_physical_page_epochs(&stamps));
+    assert_ne!(host.region_write_epoch_for_ranges(&[level(1)]), epoch);
+
+    // Whoever asks for bytes that a producer holds still waits for them.
+    assert!(
+        host.arm_ro_and_snapshot_physical_pages(&[level(1)])
+            .is_err()
+    );
+    assert_eq!(land_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn o1_region_write_epoch_tracks_2mib_regions_independently() {
     let hp = probe_host_page_size().unwrap();
     let dram_bytes = ByteLen::new(6 * 1024 * 1024);

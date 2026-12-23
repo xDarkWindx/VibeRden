@@ -169,6 +169,7 @@ impl KernelScheduler {
             priority,
             ideal_core,
             current_core: None,
+            last_core: None,
             affinity_mask,
             state: ThreadState::Created,
             signaled: false,
@@ -1160,6 +1161,7 @@ impl KernelScheduler {
         if let Ok(t) = get_thread_mut(objects, handle) {
             t.state = ThreadState::Running;
             t.current_core = Some(core);
+            t.last_core = Some(core);
         }
     }
 

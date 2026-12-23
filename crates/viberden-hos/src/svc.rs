@@ -19,9 +19,9 @@ use crate::handle_table::{
     GuestHandle, HandleTableError, INVALID_GUEST_HANDLE, KHandleTable, ResolvedHandle,
 };
 use crate::kernel_objects::{
-    KClientPort, KClientSession, KEvent, KObject, KResourceLimit, KSharedMemory, KTransferMemory,
-    KWritableEvent, KernelObjectStore, LimitableResource, ThreadActivity, ThreadState,
-    valid_core_mask,
+    KClientPort, KClientSession, KEvent, KObject, KResourceLimit, KSharedMemory, KThread,
+    KTransferMemory, KWritableEvent, KernelObjectStore, LimitableResource, ThreadActivity,
+    ThreadState, valid_core_mask,
 };
 use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState, PageInfo};
 use crate::page_table::{
@@ -2347,8 +2347,7 @@ impl KernelState {
                     .get(caller)
                     .ok()
                     .and_then(KObject::as_thread)
-                    .and_then(|t| t.current_core)
-                    .unwrap_or(0);
+                    .map_or(0, KThread::core_number);
                 SvcResponse::ok(SvcPayload::U32(u32::from(core)))
             }
             SvcRequest::GetThreadId { handle } => {
@@ -3166,10 +3165,7 @@ impl KernelState {
                 return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
             };
             let ticks = if obj_h == caller
-                && (info_sub_id == u64::MAX
-                    || thread
-                        .current_core
-                        .is_some_and(|c| u64::from(c) == info_sub_id))
+                && (info_sub_id == u64::MAX || u64::from(thread.core_number()) == info_sub_id)
             {
                 self.system_tick
             } else {
@@ -4156,6 +4152,44 @@ mod tests {
             k.dispatch_svc(main_t, SvcRequest::ExitThread, None).result,
             ResultCode::SUCCESS
         );
+    }
+
+    /// The scheduler gives a core to a more important thread while the host core that runs the old
+    /// one has not noticed yet; what the old thread asks in between must not change its core.
+    #[test]
+    fn a_thread_that_has_just_lost_its_core_still_knows_its_number() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let start = |k: &mut KernelState, priority: u8, tls_addr: u64| {
+            let params = ThreadCreateParams {
+                entry: GuestVAddr::new(HOS_ASLR_START_39),
+                arg: 0,
+                stack_top: GuestVAddr::new(0x1_0001_0000),
+                tls_addr: GuestVAddr::new(tls_addr),
+                priority,
+                ideal_core: 2,
+                affinity_mask: 0b0100,
+            };
+            let created = k.dispatch_svc(main_t, SvcRequest::CreateThread(params), None);
+            let SvcPayload::Handle(handle) = created.payload else {
+                panic!("expected thread handle, got {:?}", created.payload);
+            };
+            let handle = handle.raw();
+            let object = k.resolve_thread_handle(main_t, handle).unwrap();
+            let started = k.dispatch_svc(main_t, SvcRequest::StartThread { handle }, None);
+            assert_eq!(started.result, ResultCode::SUCCESS);
+            object
+        };
+        let old = start(&mut k, 56, 0x1_0002_0000);
+        assert_eq!(k.scheduler().running_thread(2), Some(old));
+        let new = start(&mut k, 44, 0x1_0002_0200);
+        assert_eq!(k.scheduler().running_thread(2), Some(new));
+        for thread in [old, new] {
+            assert_eq!(
+                k.dispatch_svc(thread, SvcRequest::GetCurrentProcessorNumber, None)
+                    .payload,
+                SvcPayload::U32(2)
+            );
+        }
     }
 
     #[test]

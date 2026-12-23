@@ -126,6 +126,8 @@ pub struct KThread {
     pub ideal_core: u8,
     /// Core currently executing this thread when `state == ThreadState::Running`.
     pub current_core: Option<u8>,
+    /// Core this thread was last given, kept while it waits for its next turn.
+    pub last_core: Option<u8>,
     /// Bitmask of permitted CPU cores.
     pub affinity_mask: u64,
     /// Current lifecycle/scheduling state.
@@ -150,6 +152,21 @@ pub struct KThread {
     pub waiting_condvar_addr: Option<GuestVAddr>,
     /// Guest handle tag written into user-space mutex words during CAS handover.
     pub mutex_owner_handle: u32,
+}
+
+impl KThread {
+    /// Core that answers `svcGetCurrentProcessorNumber` for this thread.
+    ///
+    /// A core still runs a thread for a moment after the scheduler gave its place to another one,
+    /// so the question can come from a thread that no core belongs to. It is then as if the thread
+    /// had asked just before it lost its place. Guests keep the answer for the life of the thread
+    /// and pick the data they do not lock by it: any other number makes two cores share that data.
+    #[must_use]
+    pub fn core_number(&self) -> u8 {
+        self.current_core
+            .or(self.last_core)
+            .unwrap_or(self.ideal_core)
+    }
 }
 
 /// Horizon OS kernel event object (`KReadableEvent` / service-owned event).

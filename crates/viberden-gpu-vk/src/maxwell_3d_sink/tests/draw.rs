@@ -2422,12 +2422,20 @@ fn rtx_a_pass_through_geometry_program_draws_what_the_vertex_program_wrote() {
         ..VkMaxwell3dSinkConfig::default()
     });
     bus.map_zero(rt_va, 4 * 4 * 4);
+    // A driver keeps what it compiled before, so each run has programs of its own: a red from the
+    // vertices and a blue from the pixels that differ as half floats and that 8 bits round to 0.
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_micros();
+    let unseen = |n: u32| f32::from_bits((1.0f32 / 1024.0).to_bits() | (n << 13));
+    let (red, blue) = (unseen(run % 1000), unseen(run / 1000));
     let vs = build_shader_stream(
         MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[(0, 0xF)]),
         &[
             enc_ald(0, 0x80, 3),
             enc_ast(0, 0x70, 3),
-            enc_mov32i(4, 0.0f32.to_bits()),
+            enc_mov32i(4, red.to_bits()),
             enc_mov32i(5, 1.0f32.to_bits()),
             enc_mov32i(6, 0.0f32.to_bits()),
             enc_mov32i(7, 1.0f32.to_bits()),
@@ -2444,7 +2452,7 @@ fn rtx_a_pass_through_geometry_program_draws_what_the_vertex_program_wrote() {
         &[
             enc_ipa(0, 0x20),
             enc_ipa(1, 0x21),
-            enc_ipa(2, 0x22),
+            enc_mov32i(2, blue.to_bits()),
             enc_ipa(3, 0x23),
             enc_exit(),
         ],

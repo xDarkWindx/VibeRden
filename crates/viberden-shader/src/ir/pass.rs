@@ -163,6 +163,7 @@ pub fn collect_resources(
     let mut outputs: BTreeSet<AttrId> = BTreeSet::new();
     let mut sys_vals: BTreeSet<SysVal> = BTreeSet::new();
     let mut uses_discard = false;
+    let mut emits_vertices = false;
 
     for block in &program.blocks {
         for node in &block.insts {
@@ -220,6 +221,9 @@ pub fn collect_resources(
                 }
                 Inst::Discard => {
                     uses_discard = true;
+                }
+                Inst::EmitVertex => {
+                    emits_vertices = true;
                 }
                 Inst::LoadGlobalU32 { .. }
                 | Inst::SsboInBounds { .. }
@@ -284,6 +288,7 @@ pub fn collect_resources(
     }
 
     program.resources.bindless_heap_bindings = heap_bindings;
+    program.resources.emits_vertices = emits_vertices;
     finalize_collected_resources(
         program,
         cbuf_max,

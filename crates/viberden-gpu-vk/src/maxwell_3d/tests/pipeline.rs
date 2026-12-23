@@ -11,7 +11,7 @@ use viberden_shader::MaxwellHeader;
 
 use super::super::limits::Maxwell3dDeviceLimits;
 use super::super::pipeline::{
-    AsyncPipelineCompileMode, PipelineCompileRequest, compute_pipeline_key,
+    AsyncPipelineCompileMode, PipelineCompileRequest, compute_pipeline_key, nothing_is_emitted,
     resolve_pipeline_depth_contract, validate_depth_bias_params, validate_rasterizer_extras,
 };
 use super::super::pipeline_disk_cache::{
@@ -2177,4 +2177,21 @@ fn switch2_pipeline_key_distinguishes_shader_isa_and_normalizes_alpha_test_ref()
             ref_bits: 0,
         })
     );
+}
+
+#[test]
+fn only_a_geometry_program_that_writes_no_vertex_leaves_the_fragment_program_out() {
+    let silent = viberden_shader::ResourceInfo::default();
+    let writes = viberden_shader::ResourceInfo {
+        emits_vertices: true,
+        ..silent.clone()
+    };
+    let triangles = Maxwell3dTopology::TriangleList;
+    assert!(nothing_is_emitted(triangles, Some(&silent)));
+    assert!(!nothing_is_emitted(triangles, Some(&writes)));
+    // Without a geometry program the vertices go straight to the rasterizer, and a mesh program
+    // writes its own by other means.
+    assert!(!nothing_is_emitted(triangles, None));
+    let mesh = Maxwell3dTopology::MeshGroups { task: false };
+    assert!(!nothing_is_emitted(mesh, Some(&silent)));
 }

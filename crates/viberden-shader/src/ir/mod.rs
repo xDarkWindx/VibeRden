@@ -1313,6 +1313,8 @@ pub struct ResourceInfo {
     pub input_generic_imap: BTreeMap<u8, PixelImap>,
     pub sys_vals: Vec<SysVal>,
     pub uses_discard: bool,
+    /// True when a geometry program writes a vertex on some path.
+    pub emits_vertices: bool,
     /// The shader picks a shading rate per primitive (`AST a[0x5c]`). The host shades every pixel.
     pub ignores_shading_rate: bool,
     pub bindless: BindlessMeta,

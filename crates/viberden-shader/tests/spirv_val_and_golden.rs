@@ -3113,6 +3113,7 @@ fn a_viewport_mask_says_where_a_pass_through_primitive_goes() {
         assert_spirv_val_ok(label, &res.spirv);
         assert_eq!(count_spirv_op(&res.spirv, EMIT_VERTEX), 3, "{label}");
         assert_eq!(output_vertices(&res.spirv), Some(3), "{label}");
+        assert!(res.resources.emits_vertices, "{label}");
         assert!(!res.resources.output_attrs.contains(&AttrId::ViewportIndex));
     }
 
@@ -3133,6 +3134,7 @@ fn a_viewport_mask_says_where_a_pass_through_primitive_goes() {
     let res = passthrough_geometry(&[store(255), enc_exit()]).unwrap();
     assert_spirv_val_ok("passthrough_mask_zero", &res.spirv);
     assert_eq!(count_spirv_op(&res.spirv, EMIT_VERTEX), 0);
+    assert!(!res.resources.emits_vertices);
     assert!(res.resources.output_attrs.contains(&AttrId::Generic(0, 3)));
 
     // Two viewports: the primitive goes to both.

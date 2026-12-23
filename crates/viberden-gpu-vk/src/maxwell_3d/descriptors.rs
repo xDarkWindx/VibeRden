@@ -2086,7 +2086,7 @@ pub(super) fn validate_graphics_subgroup_caps(
         (ShaderStage::TessControl, spirv.tcs),
         (ShaderStage::TessEval, spirv.tes),
         (topology.last_slot_stage(), spirv.gs),
-        (ShaderStage::Fragment, Some(spirv.fs)),
+        (ShaderStage::Fragment, spirv.fs),
     ] {
         if let Some(words) = words_opt {
             let (min_size, size) = if limits.mesh_subgroup_size_32

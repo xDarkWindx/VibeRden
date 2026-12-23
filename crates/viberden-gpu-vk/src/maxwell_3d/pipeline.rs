@@ -1113,7 +1113,8 @@ pub(super) struct StageSpirvSet<'a> {
     pub(super) tcs: Option<&'a [u32]>,
     pub(super) tes: Option<&'a [u32]>,
     pub(super) gs: Option<&'a [u32]>,
-    pub(super) fs: &'a [u32],
+    /// `None` when no fragment can come.
+    pub(super) fs: Option<&'a [u32]>,
 }
 
 fn destroy_shader_modules(dev: &ash::Device, mods: &[vk::ShaderModule]) {
@@ -1128,8 +1129,21 @@ type GraphicsStageModules = (
     Option<vk::ShaderModule>,
     Option<vk::ShaderModule>,
     Option<vk::ShaderModule>,
-    vk::ShaderModule,
+    Option<vk::ShaderModule>,
 );
+
+/// Whether the last program before the rasterizer is a geometry program that never writes a vertex.
+///
+/// Such a pipeline has to be built without its fragment program. The AMD driver (seen with
+/// 32.0.32029 on an RX 9070 XT) compiles it to nothing, as no fragment can come, and then gives
+/// that result to every later pipeline with the same fragment program, which draws nothing.
+pub(super) fn nothing_is_emitted(
+    topology: Maxwell3dTopology,
+    last: Option<&viberden_shader::ResourceInfo>,
+) -> bool {
+    !matches!(topology, Maxwell3dTopology::MeshGroups { .. })
+        && last.is_some_and(|resources| !resources.emits_vertices)
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -1165,7 +1179,10 @@ fn create_modules_and_build_pipeline(
             Some(w) => Some(create_stage(w)?),
             None => None,
         };
-        let frag_mod = create_stage(spirv.fs)?;
+        let frag_mod = match spirv.fs {
+            Some(w) => Some(create_stage(w)?),
+            None => None,
+        };
         Ok((vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod))
     })();
     let (vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod) = match build_mods {
@@ -1594,7 +1611,8 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         tcs: pre.ctrl.as_ref().map(|r| r.spirv.as_slice()),
         tes: pre.eval.as_ref().map(|r| r.spirv.as_slice()),
         gs: pre.gs.as_ref().map(|r| r.spirv.as_slice()),
-        fs: &fs_res.spirv,
+        fs: (!nothing_is_emitted(inputs.topology, pre.gs.as_ref().map(|r| &r.resources)))
+            .then_some(fs_res.spirv.as_slice()),
     };
     validate_graphics_subgroup_caps(&spirv_set, inputs.topology, inputs.device_limits)?;
     let is_mesh = matches!(inputs.topology, Maxwell3dTopology::MeshGroups { .. });
@@ -1716,7 +1734,7 @@ fn build_graphics_pipeline(
         Option<vk::ShaderModule>,
         Option<vk::ShaderModule>,
         Option<vk::ShaderModule>,
-        vk::ShaderModule,
+        Option<vk::ShaderModule>,
     ),
     color_vk_formats: &[vk::Format],
     depth_vk_format: vk::Format,
@@ -1774,7 +1792,9 @@ fn build_graphics_pipeline(
         stages.push(last_stage);
     }
     // VUID-VkGraphicsPipelineCreateInfo-pStages-06894: omit FRAGMENT stage when rasterizerDiscardEnable is true.
-    if !rasterizer_state.rasterizer_discard_enable {
+    if let Some(frag_mod) = frag_mod
+        && !rasterizer_state.rasterizer_discard_enable
+    {
         stages.push(
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)

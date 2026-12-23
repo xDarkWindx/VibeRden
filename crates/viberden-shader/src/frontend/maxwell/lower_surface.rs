@@ -353,12 +353,14 @@ impl LowerCtx<'_> {
         }
         let size = (raw >> 51) & 7;
         let is_signed = match size {
-            0 => false,
+            // 6 leaves the type to the descriptor (`SD32`): bindless images are declared this way, and
+            // the 32 bits are the same.
+            0 | 6 => false,
             1 => true,
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
-                    detail: "SUATOM only supports 32-bit U32/S32 atomics",
+                    detail: "SUATOM only supports 32-bit atomics",
                 });
             }
         };

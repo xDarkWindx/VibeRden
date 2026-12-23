@@ -665,7 +665,7 @@ fn fixture_i2f_s32_rn_neg() -> Vec<u8> {
 
 #[test]
 fn golden_corpus_pins_emitted_spirv_to_translator_revision() {
-    assert_eq!(TRANSLATOR_REVISION, 42);
+    assert_eq!(TRANSLATOR_REVISION, 43);
     let cfg = TranslateConfig::default();
 
     let fixtures: [(&str, Vec<u8>); 15] = [
@@ -4784,6 +4784,15 @@ fn spirv_val_validates_w23b_storage_images_suld_sust_suatom() {
     let res_atom = translate_maxwell_to_spirv(&stream_atom, &TranslateConfig::default()).unwrap();
     assert_eq!(res_atom.resources.storage_images.len(), 2);
     assert_spirv_val_ok("w23b_suatom_u32_s32", &res_atom.spirv);
+
+    // Size 6 (`SD32`) leaves the type to the descriptor: the 32 bits of `U32`. 64-bit stays out.
+    let sized = |size: u64| {
+        let atom = (suatom_s32_min & !(7u64 << 51)) | (size << 51);
+        let code = [enc_ldc_b32(8, 0, 0x20), atom, enc_exit()];
+        translate_maxwell_to_spirv(&build_stream(fs_hdr, &code), &TranslateConfig::default())
+    };
+    assert_eq!(sized(6).unwrap().spirv, sized(0).unwrap().spirv);
+    assert!(sized(2).is_err());
 
     // 4. Fail-closed: SUATOM.CAS, non-IGN clamp, BA mode, empty swizzle.
     for bad in [

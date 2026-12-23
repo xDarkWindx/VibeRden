@@ -25,9 +25,9 @@ pub const NIFM_DEFAULT_CLIENT_ID: u64 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum NifmRequestState {
-    /// Not submitted (or invalid/offline).
+    /// Not submitted, or submitted and rejected.
     NotSubmitted = 1,
-    /// Submitted and held offline.
+    /// Submitted and waiting for the network (never reached offline).
     OnHold = 2,
     /// Accepted (never reached offline).
     Accepted = 3,
@@ -348,7 +348,6 @@ impl ServiceHandler for NifmGeneralService {
 pub struct NifmRequest {
     service_name: &'static str,
     nifm_state: Option<Arc<Mutex<NifmState>>>,
-    state: NifmRequestState,
     requirement_preset: u32,
     confirmation_option: u8,
     event1: Option<KernelObjectHandle>,
@@ -363,7 +362,6 @@ impl NifmRequest {
         Self {
             service_name,
             nifm_state: None,
-            state: NifmRequestState::NotSubmitted,
             requirement_preset: 0,
             confirmation_option: 0,
             event1: None,
@@ -378,7 +376,6 @@ impl NifmRequest {
         Self {
             service_name,
             nifm_state: Some(state),
-            state: NifmRequestState::NotSubmitted,
             requirement_preset: 0,
             confirmation_option: 0,
             event1: None,
@@ -387,10 +384,10 @@ impl NifmRequest {
         }
     }
 
-    /// Updates the request state and signals `event1` (or latches a pending signal if `event1`
-    /// has not been lazily created yet via `GetSystemEventReadableHandles`).
-    fn update_state(&mut self, ctx: &mut IpcContext<'_>, new_state: NifmRequestState) {
-        self.state = new_state;
+    /// Rejects a submitted request at once, as a console without a network does: the state is back
+    /// to not submitted and `event1` tells it (latched until `GetSystemEventReadableHandles`
+    /// creates the event). `RequestClient::SubmitAndWait` waits for as long as a request is held.
+    fn reject_offline(&mut self, ctx: &mut IpcContext<'_>) {
         if let Some(ev1) = self.event1 {
             let _ = ctx.signal_event(ev1);
             self.event1_pending_signal = false;
@@ -450,7 +447,11 @@ impl ServiceHandler for NifmRequest {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => IpcResponse::ok_raw((self.state as u32).to_le_bytes().to_vec()),
+            0 => IpcResponse::ok_raw(
+                (NifmRequestState::NotSubmitted as u32)
+                    .to_le_bytes()
+                    .to_vec(),
+            ),
             1 => {
                 if let Some(state) = &self.nifm_state
                     && let Ok(mut guard) = state.lock()
@@ -460,16 +461,9 @@ impl ServiceHandler for NifmRequest {
                 IpcResponse::err(NIFM_NO_INTERNET_CONNECTION)
             }
             2 => self.handle_get_events(ctx),
-            3 => {
-                if self.state != NifmRequestState::NotSubmitted {
-                    self.update_state(ctx, NifmRequestState::NotSubmitted);
-                }
-                IpcResponse::ok()
-            }
+            3 => IpcResponse::ok(),
             4 => {
-                if self.state == NifmRequestState::NotSubmitted {
-                    self.update_state(ctx, NifmRequestState::OnHold);
-                }
+                self.reject_offline(ctx);
                 IpcResponse::ok()
             }
             6 => {
@@ -769,7 +763,7 @@ mod tests {
             kernel.handle_table().resolve(ev2.copy_handles[0]).unwrap()
         );
 
-        // Submit (4) -> OnHold (2); Cancel (3) -> NotSubmitted (1).
+        // Submit (4) is rejected at once and Cancel (3) finds nothing to do: NotSubmitted (1).
         assert_eq!(
             send_cmif(
                 &mut router,
@@ -790,7 +784,7 @@ mod tests {
             &mut mem,
             &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
         );
-        assert_eq!(u32::from_le_bytes(st1.raw_out[..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(st1.raw_out[..4].try_into().unwrap()), 1);
         assert_eq!(
             send_cmif(
                 &mut router,
@@ -1075,7 +1069,7 @@ mod tests {
             ResultCode::KERNEL_TIMED_OUT
         );
 
-        // Submit (4) transitions NotSubmitted -> OnHold and signals event1.
+        // Submit (4) is rejected at once: event1 is signaled and the request is not held.
         let submit1 = send_cmif(
             &mut router,
             &mut kernel,
@@ -1095,7 +1089,7 @@ mod tests {
         );
         assert_eq!(
             req_state(&mut router, &mut kernel, caller, req_sess, &mut mem),
-            NifmRequestState::OnHold as u32
+            NifmRequestState::NotSubmitted as u32
         );
 
         // Reset event1 -> WaitSynchronization(0) times out again.
@@ -1110,51 +1104,7 @@ mod tests {
             ResultCode::KERNEL_TIMED_OUT
         );
 
-        // Submit (4) while already OnHold must not re-signal event1.
-        let submit_dup = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            req_sess,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
-        );
-        assert_eq!(submit_dup.result, ResultCode::SUCCESS);
-        assert_eq!(
-            wait_event_poll(&mut kernel, caller, ev1).0,
-            ResultCode::KERNEL_TIMED_OUT
-        );
-
-        // Cancel (3) transitions OnHold -> NotSubmitted and signals event1.
-        let cancel1 = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            req_sess,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
-        );
-        assert_eq!(cancel1.result, ResultCode::SUCCESS);
-        assert_eq!(
-            wait_event_poll(&mut kernel, caller, ev1),
-            (ResultCode::SUCCESS, SvcPayload::U32(0))
-        );
-        assert_eq!(
-            req_state(&mut router, &mut kernel, caller, req_sess, &mut mem),
-            NifmRequestState::NotSubmitted as u32
-        );
-
-        // Reset event1 again -> Submit a second time -> signals again, GetResult stays offline.
-        assert_eq!(
-            kernel
-                .dispatch_svc(caller, SvcRequest::ResetSignal { handle: ev1 }, None)
-                .result,
-            ResultCode::SUCCESS
-        );
-        assert_eq!(
-            wait_event_poll(&mut kernel, caller, ev1).0,
-            ResultCode::KERNEL_TIMED_OUT
-        );
+        // A second Submit signals again and GetResult stays offline.
         let submit2 = send_cmif(
             &mut router,
             &mut kernel,
@@ -1204,7 +1154,7 @@ mod tests {
         assert_eq!(submit.result, ResultCode::SUCCESS);
         assert_eq!(
             req_state(&mut router, &mut kernel, caller, req_sess, &mut mem),
-            NifmRequestState::OnHold as u32
+            NifmRequestState::NotSubmitted as u32
         );
 
         // Lazily created event1 must start signaled; event2 remains unsignaled.
@@ -1254,16 +1204,16 @@ mod tests {
             ResultCode::KERNEL_TIMED_OUT
         );
 
-        // Subsequent Cancel (3) signals event1 normally and GetResult stays offline.
-        let cancel = send_cmif(
+        // The next Submit (4) signals event1 normally and GetResult stays offline.
+        let submit2 = send_cmif(
             &mut router,
             &mut kernel,
             caller,
             req_sess,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
         );
-        assert_eq!(cancel.result, ResultCode::SUCCESS);
+        assert_eq!(submit2.result, ResultCode::SUCCESS);
         assert_eq!(
             wait_event_poll(&mut kernel, caller, ev1),
             (ResultCode::SUCCESS, SvcPayload::U32(0))

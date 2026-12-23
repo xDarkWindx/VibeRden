@@ -196,7 +196,7 @@ fn source_span(
             (whole_texel(at(start, from))?, whole_texel(at(start, to))?)
         }
     };
-    if start < 0 || end > i128::from(limit) {
+    if start.min(end) < 0 || start.max(end) > i128::from(limit) {
         return Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"));
     }
     let to_i32 = |texel: i128| {

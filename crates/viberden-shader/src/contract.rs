@@ -1044,7 +1044,8 @@ pub struct TranslateConfig {
     /// Bitmask of texture binding ranks (`0..128`) that are sampled buffer textures (`Dim = Buffer`).
     pub sampled_buffer_tex_mask: u128,
     /// Samples of a pixel across and down in the multisampled textures the shader fetches from.
-    /// They are bound as the grid of their samples (see `sample_grid`). Default `[1, 1]`.
+    /// They are bound as the grid of their samples (see `sample_grid`). Default `[1, 1]`. Powers of
+    /// two, across at least as many as down, like the modes of the hardware.
     pub tex_sample_grid: [u8; 2],
     /// When `true`, `S2R SR_Y_DIRECTION (18)` returns `-1.0_f32` instead of `+1.0_f32`.
     /// Default `false`.

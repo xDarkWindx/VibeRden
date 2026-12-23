@@ -1702,7 +1702,10 @@ fn expand_emulated_topology_draw_kind(
             vertex_end,
         ));
     }
-    let mut out_bytes = Vec::with_capacity(out_indices.len().saturating_mul(4));
+    // Every loop that a restart ends has one more index than was estimated.
+    let out_len = out_indices.len().saturating_mul(4);
+    check_surface_limit(out_len)?;
+    let mut out_bytes = Vec::with_capacity(out_len);
     for idx in out_indices {
         out_bytes.extend_from_slice(&idx.to_le_bytes());
     }

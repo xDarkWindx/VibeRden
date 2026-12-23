@@ -17,6 +17,7 @@ use super::dirty_ssbo::{ssbo_producer_id, subtract_dirty_spans};
 use super::ssbo_cache::{JoinWatch, Joining};
 use super::ssbos::{
     SsboWritebackEntry, find_overlapping_writable_alias_pair_with_scratch, mapped_or_null,
+    ssbo_guest_address,
 };
 use super::textures::candidate_snapshots;
 use super::tic::{
@@ -167,17 +168,7 @@ impl VkMaxwell3dSink {
                 .find(|(st, slot, _)| *st == ShaderStage::Compute && *slot == ssbo.cbuf_binding)
                 .map(|(_, _, data)| data.as_ref())
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
-            let off = usize::try_from(ssbo.cbuf_byte_offset)
-                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-            let end = off
-                .checked_add(8)
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-            let addr_slice = cbuf_bytes
-                .get(off..end)
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-            let mut addr_le = [0u8; 8];
-            addr_le.copy_from_slice(addr_slice);
-            let guest_va = u64::from_le_bytes(addr_le);
+            let guest_va = ssbo_guest_address(ssbo, cbuf_bytes, bus)?;
             if guest_va == 0 {
                 ssbo_acc.push_null(ShaderStage::Compute, ssbo);
                 continue;

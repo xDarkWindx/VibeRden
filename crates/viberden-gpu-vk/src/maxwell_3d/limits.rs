@@ -86,6 +86,8 @@ pub struct Maxwell3dDeviceLimits {
     pub shader_demote_to_helper_invocation: bool,
     /// Whether the bindless texture heap descriptor-indexing features are enabled.
     pub bindless_texture_heap: bool,
+    /// Whether shaders can index an array of storage buffers with a non-uniform value.
+    pub storage_buffer_array_indexing: bool,
     /// Whether Vulkan 1.2 `shaderFloat16` is enabled.
     pub shader_float16: bool,
     /// Whether Vulkan 1.2 `shaderDenormFlushToZeroFloat32` is supported.
@@ -264,6 +266,7 @@ impl Maxwell3dDeviceLimits {
             max_fragment_dual_src_attachments: limits.max_fragment_dual_src_attachments,
             shader_demote_to_helper_invocation: false,
             bindless_texture_heap: false,
+            storage_buffer_array_indexing: false,
             shader_float16: false,
             shader_fp32_denorm_flush: false,
             depth_bias_force_unorm: false,
@@ -432,6 +435,7 @@ impl Maxwell3dDeviceLimits {
         out.shader_demote_to_helper_invocation =
             context.shader_demote_to_helper_invocation_enabled();
         out.bindless_texture_heap = context.bindless_texture_heap_enabled();
+        out.storage_buffer_array_indexing = context.storage_buffer_array_indexing_enabled();
         out.shader_float16 = context.shader_float16_enabled();
         out.shader_fp32_denorm_flush = vk12_props.shader_denorm_flush_to_zero_float32 == vk::TRUE;
         out.depth_bias_force_unorm = context.depth_bias_force_unorm_enabled();

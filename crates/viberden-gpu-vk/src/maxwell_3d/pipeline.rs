@@ -10,7 +10,8 @@ use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, DRAW_INSTANCE_OFFSET_PUSH_CONSTANT,
     MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest, ShaderCacheKey, ShaderError,
     ShaderIsa, ShaderStage, SsboBinding, TranslateConfig, TranslateResult, XfbConfig,
-    resolve_descriptor_binding, translate_to_spirv, validate_spirv_structure,
+    array_element_binding, resolve_descriptor_binding, split_array_binding, translate_to_spirv,
+    validate_spirv_structure,
 };
 
 use super::descriptors::{
@@ -958,11 +959,17 @@ pub(super) fn merge_ssbo_bindings(
     let mut out = Vec::new();
     for &(stage, list) in stage_lists {
         for (idx, ssbo) in list.iter().enumerate() {
-            let slot =
+            let last =
                 u32::try_from(idx).map_err(|_| E::RecorderStateViolation("ssbo_slot_overflow"))?;
-            let expected =
+            resolve_descriptor_binding(stage, BindingClass::Ssbo, last).map_err(E::Shader)?;
+            // Element `n` of an array comes `n` places after the first one, which has the slot.
+            let (_, element) = split_array_binding(ssbo.binding);
+            let slot = last
+                .checked_sub(element)
+                .ok_or(E::RecorderStateViolation("ssbo_slot_overflow"))?;
+            let first =
                 resolve_descriptor_binding(stage, BindingClass::Ssbo, slot).map_err(E::Shader)?;
-            if ssbo.binding != expected {
+            if ssbo.binding != array_element_binding(first, element) {
                 return Err(E::Shader(ShaderError::ResourceBindingError {
                     reason: "SSBO binding does not match deterministic binding plan",
                 }));

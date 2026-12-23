@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use viberden_shader::frontend::ampere::pack_instructions;
-use viberden_shader::ir::{Inst, IrProgram, ValueId};
+use viberden_shader::ir::{CmpOp, Inst, IrProgram, PointerArray, ValueId, pack_table_entry};
 use viberden_shader::{
-    AtomicOp, GeometryOutputTopology, MAXWELL_HEADER_BYTES, MaxwellHeader, PixelImap,
+    AtomicOp, DeviceCaps, GeometryOutputTopology, MAXWELL_HEADER_BYTES, MaxwellHeader, PixelImap,
     ShaderCacheKey, ShaderError, ShaderIsa, ShaderStage, ShaderUnknownOpcodePolicy, TexTarget,
     TranslateConfig, attach_ampere_jump_tables, cbuf_descriptor_binding,
-    discover_ampere_jump_tables, translate_ampere_compute_to_spirv, translate_ampere_to_spirv,
-    translate_to_spirv, validate_spirv_structure,
+    discover_ampere_jump_tables, split_array_binding, ssbo_descriptor_binding,
+    translate_ampere_compute_to_spirv, translate_ampere_to_spirv, translate_to_spirv,
+    validate_spirv_structure,
 };
 
 #[expect(
@@ -1765,6 +1766,105 @@ const fn enc_iadd3_cbuf_pred(
     [w0(0xA10, pred, neg, dst, a), w1, w2, 0]
 }
 
+/// `op` with a constant buffer word as the second source: `R[dst] = R[a] * c[bank][byte_off] + R[c]`.
+const fn enc_mul_add_cbuf(op: u32, dst: u8, a: u8, bank: u8, byte_off: u16, c: u8) -> [u32; 4] {
+    let w1 = ((byte_off as u32) << 6) | ((bank as u32 & 0x1F) << 22);
+    let w2 = (c as u32) | (7 << 17) | (0xF << 23);
+    [pt_w0(op, dst, a), w1, w2, 0]
+}
+
+/// Constant buffer locations of the storage buffers that a compute program with `insns` binds.
+#[expect(
+    clippy::panic,
+    reason = "a program that does not translate fails the test"
+)]
+fn storage_pointers(label: &str, insns: &[[u32; 4]]) -> Vec<(u32, u32)> {
+    let cfg = TranslateConfig {
+        compute_local_size: [32, 1, 1],
+        ..TranslateConfig::default()
+    };
+    let res = translate_ampere_compute_to_spirv(&pack_instructions(insns), 256, &cfg)
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    assert_spirv_val_passes(label, &res.spirv);
+    res.resources
+        .ssbos
+        .iter()
+        .map(|s| (s.cbuf_binding, s.cbuf_byte_offset))
+        .collect()
+}
+
+/// Ocarina's culling programs append to a list whose counter is 12 bytes into the buffer, and write
+/// the address as `1 * c[0][0xC0] + c[1][0]`. Taking the addend for the pointer bound address 12,
+/// which is not mapped, so the counter stayed at zero and the plants were never drawn. Bank 1 holds
+/// the constants of the compiler, bank 0 the pointers of the driver.
+#[test]
+fn a_pointer_multiplied_by_one_is_the_base_of_the_sum() {
+    const IMAD: u32 = 0xA24;
+    const IMAD_WIDE: u32 = 0xA25;
+    let counter = [
+        enc_uldc(8, 0, 0x118, 5),
+        enc_ldc64(6, 255, 1, 0),
+        enc_mov32i(4, 1),
+        enc_mul_add_cbuf(IMAD_WIDE, 2, 4, 0, 0xC0, 6),
+        enc_mul_add_cbuf(IMAD, 5, 4, 0, 0xC4, 255),
+        enc_iadd3_reg(3, 3, 5, 255, 7, false, 7),
+        enc_stg_desc_pred(7, false, 2, 4, 8, 0, 4),
+    ];
+    let entry = [
+        enc_ldc64(10, 255, 0, 0xC0),
+        enc_ldg_desc_pred(7, false, 12, 10, 8, 16, 4),
+    ];
+    let list = vec![(0, 0xC0)];
+    let program = |parts: &[&[[u32; 4]]]| -> Vec<[u32; 4]> {
+        let mut insns = parts.concat();
+        insns.push(enc_exit());
+        insns
+    };
+    // The access that tells which term is the pointer may come after the sum.
+    for (label, insns) in [
+        (
+            "sum_after_the_plain_access",
+            program(&[&counter[..1], &entry, &counter[1..]]),
+        ),
+        ("sum_before_the_plain_access", program(&[&counter, &entry])),
+        ("sum_alone", program(&[&counter])),
+        (
+            "one_from_another_block",
+            program(&[
+                &counter[..3],
+                &[
+                    enc_isetp_imm(0, 255, 0, 2, false),
+                    enc_bra(16, 0, false),
+                    enc_nop(),
+                ],
+                &counter[3..],
+            ]),
+        ),
+    ] {
+        assert_eq!(storage_pointers(label, &insns), list, "{label}");
+    }
+
+    // The addend is the pointer when its high word is the one that the access goes through.
+    let addend = program(&[&[
+        enc_uldc(8, 0, 0x118, 5),
+        enc_ldc64(6, 255, 0, 0xC0),
+        enc_mov32i(4, 1),
+        enc_mul_add_cbuf(IMAD_WIDE, 2, 4, 1, 0, 6),
+        enc_stg_desc_pred(7, false, 2, 4, 8, 0, 4),
+    ]]);
+    assert_eq!(storage_pointers("pointer_as_addend", &addend), list);
+
+    // With any other factor the product is an offset, even from a word that is a pointer elsewhere.
+    let scaled = program(&[&[
+        enc_uldc(8, 0, 0x118, 5),
+        enc_ldc64(6, 255, 0, 0xC0),
+        enc_mov32i(4, 2),
+        enc_mul_add_cbuf(IMAD_WIDE, 2, 4, 1, 0, 6),
+        enc_stg_desc_pred(7, false, 2, 4, 8, 0, 4),
+    ]]);
+    assert_eq!(storage_pointers("scaled_offset", &scaled), list);
+}
+
 const fn enc_lea_hi_cbuf(dst: u8, a: u8, bank: u8, byte_off: u16, shift: u8) -> [u32; 4] {
     // 0xA11 LEA.HI form 5 (src1=cbuf), sign_ext=1 (bit 73), dst_high=1 (bit 80)
     let w1 = ((byte_off as u32) << 6) | ((bank as u32 & 0x1F) << 22);
@@ -2606,6 +2706,357 @@ fn ampere_red_finds_the_buffer_from_the_high_word_of_a_uniform_pair() {
     )));
     assert!(lower(0).is_err(), "a 32-bit address has no high word");
 }
+
+const fn enc_ldc64(dst: u8, offset_reg: u8, bank: u32, byte_off: u32) -> [u32; 4] {
+    let [a, b, _, d] = enc_ldc(dst, offset_reg, bank, byte_off);
+    [a, b, 5 << 9, d]
+}
+
+/// `insn` under the guard `P<pred>`.
+const fn under(pred: u8, insn: [u32; 4]) -> [u32; 4] {
+    let [a, b, c, d] = insn;
+    [(a & !0xF000) | ((pred as u32) << 12), b, c, d]
+}
+
+/// `MOV Rdst, Rsrc`.
+const fn enc_mov_reg(dst: u8, src: u8) -> [u32; 4] {
+    [pt_w0(0x202, dst, 0), src as u32, 0xF << 8, 0]
+}
+
+const fn ldg(dst: u8, addr_reg: u8, offset24: i32, mem_type: u8) -> [u32; 4] {
+    enc_ldg_desc_pred(7, false, dst, addr_reg, 4, offset24, mem_type)
+}
+
+fn ssbo_locations(result: &viberden_shader::TranslateResult) -> Vec<(u32, u32, bool)> {
+    let ssbos = result.resources.ssbos.iter();
+    ssbos
+        .map(|s| (s.cbuf_binding, s.cbuf_byte_offset, s.writable))
+        .collect()
+}
+
+/// `(set binding, element, constant buffer offset, writable)` of each buffer.
+fn array_elements(result: &viberden_shader::TranslateResult) -> Vec<(u32, u32, u32, bool)> {
+    let ssbos = result.resources.ssbos.iter();
+    ssbos
+        .map(|s| {
+            let (binding, element) = split_array_binding(s.binding);
+            (binding, element, s.cbuf_byte_offset, s.writable)
+        })
+        .collect()
+}
+
+fn descriptor_indexing_config() -> TranslateConfig {
+    TranslateConfig {
+        device_caps: DeviceCaps {
+            supports_descriptor_indexing: true,
+            ..DeviceCaps::default()
+        },
+        ..TranslateConfig::default()
+    }
+}
+
+#[test]
+fn ampere_pointer_survives_copies_under_other_predicates() {
+    // Mesh programs of Ocarina (0400486024DEC000) compute a pointer under P0, copy it under P2 and
+    // read through it under P3, all the same condition. The register may hold the high word of
+    // another address before that.
+    let insns = [
+        enc_ldc64(2, 255, 0, 0x780),
+        enc_mov_reg(6, 3),
+        under(0, enc_ldc64(2, 255, 0, 0x788)),
+        under(1, enc_mov_reg(6, 2)),
+        under(1, enc_mov_reg(7, 3)),
+        under(2, ldg(8, 6, 0x54, 4)),
+        enc_exit(),
+    ];
+    let guarded_only = [&insns[2..]].concat();
+    let result = translate_ampere_compute_to_spirv(
+        &pack_instructions(&guarded_only),
+        0,
+        &TranslateConfig::default(),
+    )
+    .expect("translate");
+    assert_eq!(ssbo_locations(&result), [(0, 0x788, false)]);
+
+    let after_high_word = [
+        enc_ldc64(2, 255, 0, 0x788),
+        enc_mov_reg(6, 3),
+        under(1, enc_mov_reg(6, 2)),
+        under(1, enc_mov_reg(7, 3)),
+        under(2, ldg(8, 6, 0x54, 4)),
+        enc_exit(),
+    ];
+    let result = translate_ampere_compute_to_spirv(
+        &pack_instructions(&after_high_word),
+        0,
+        &TranslateConfig::default(),
+    )
+    .expect("translate");
+    assert_eq!(ssbo_locations(&result), [(0, 0x788, false)]);
+}
+
+#[test]
+fn ampere_pointer_array_is_an_array_of_descriptors() {
+    // R12 = index * 16; c[4][R12 + 0x80] leads to a table whose entry at 8 is a pointer. The
+    // pointer is used in a later block, and the element has to reach it.
+    let insns = [
+        enc_ldc(3, 255, 0, 0x10),
+        enc_shf_l_imm(12, 3, 4, 255, false),
+        enc_bra(16, 0, false),
+        enc_nop(),
+        enc_ldc64(4, 12, 4, 0x80),
+        enc_bra(16, 0, false),
+        enc_nop(),
+        ldg(6, 4, 8, 5),
+        ldg(8, 6, 4, 6),
+        enc_stg_desc_pred(7, false, 6, 8, 4, 0x40, 4),
+        enc_exit(),
+    ];
+    let code = pack_instructions(&insns);
+    let config = descriptor_indexing_config();
+    let result = translate_ampere_compute_to_spirv(&code, 0, &config).expect("translate");
+    assert_spirv_val_passes("ampere_pointer_array", &result.spirv);
+    let elements = (0..16).map(|i| (i, 0x80 + i * 16));
+    let expected: Vec<_> = elements
+        .clone()
+        .map(|(i, at)| {
+            (
+                ssbo_descriptor_binding(ShaderStage::Compute, 0),
+                i,
+                at,
+                false,
+            )
+        })
+        .chain(elements.map(|(i, at)| {
+            let entry = pack_table_entry(at, 8).expect("entry");
+            let binding = ssbo_descriptor_binding(ShaderStage::Compute, 16);
+            (binding, i, entry, true)
+        }))
+        .collect();
+    assert_eq!(array_elements(&result), expected);
+    let refused = translate_ampere_compute_to_spirv(&code, 0, &TranslateConfig::default());
+    assert!(refused.is_err());
+}
+
+/// The opposite of the guard `P<pred>`, for [`under`].
+const fn not(pred: u8) -> u8 {
+    pred | 8
+}
+
+/// Constant buffer offsets of the pointers that the program only reads through.
+fn read_only_offsets(result: &viberden_shader::TranslateResult) -> Vec<u32> {
+    let read_only = array_elements(result).into_iter().filter(|e| !e.3);
+    read_only.map(|(_, _, at, _)| at).collect()
+}
+
+#[test]
+fn ampere_pointer_chosen_by_a_condition_binds_both_buffers() {
+    // R4 = P0 ? c[4][0x80] : c[4][0xB0], also through a copy, and with the condition of the second
+    // write in another predicate.
+    let choose = [
+        enc_ldc(3, 255, 0, 0x10),
+        enc_isetp_imm(0, 3, 0, 2, false),
+        under(0, enc_ldc64(4, 255, 4, 0x80)),
+        under(not(0), enc_ldc64(4, 255, 4, 0xB0)),
+    ];
+    let read = |pointer: u8| {
+        [
+            ldg(6, pointer, 8, 4),
+            enc_ldc64(8, 255, 0, 0x780),
+            enc_stg_desc_pred(7, false, 8, 6, 4, 0, 4),
+            enc_exit(),
+        ]
+    };
+    let copy = [enc_mov_reg(10, 4), enc_mov_reg(11, 5)];
+    for (label, insns) in [
+        ("ampere_pointer_select", [&choose[..], &read(4)].concat()),
+        (
+            "ampere_pointer_select_copy",
+            [&choose[..], &copy, &read(10)].concat(),
+        ),
+    ] {
+        let code = pack_instructions(&insns);
+        let config = descriptor_indexing_config();
+        let result = translate_ampere_compute_to_spirv(&code, 0, &config).expect(label);
+        assert_spirv_val_passes(label, &result.spirv);
+        let offsets = read_only_offsets(&result);
+        assert_eq!(offsets.get(..2), Some(&[0x80, 0xB0][..]), "{label}");
+    }
+
+    // Without the second write the register may hold anything: only one buffer is known.
+    let one = [&choose[..3], &under_all(0, &read(4))[..]].concat();
+    let config = descriptor_indexing_config();
+    let result = translate_ampere_compute_to_spirv(&pack_instructions(&one), 0, &config)
+        .expect("one pointer");
+    assert_eq!(
+        ssbo_locations(&result),
+        [(0, 0x780, true), (4, 0x80, false)]
+    );
+}
+
+fn under_all(pred: u8, insns: &[[u32; 4]]) -> Vec<[u32; 4]> {
+    insns.iter().map(|&insn| under(pred, insn)).collect()
+}
+
+#[test]
+fn ampere_r2ur_writes_only_when_a_lane_runs_it() {
+    let lower = |guard: u8| {
+        let insns = [
+            enc_ldc(3, 255, 0, 0x10),
+            enc_isetp_imm(0, 3, 0, 2, false),
+            under(guard, enc_r2ur(4, 3)),
+            enc_exit(),
+        ];
+        lower_compute(&insns).expect("lower").program
+    };
+    let kept = |program: &IrProgram| {
+        ir_insts(program)
+            .into_iter()
+            .filter(|inst| match inst {
+                Inst::Select { cond, .. } => matches!(
+                    program.get_inst(*cond).map(|node| &node.inst),
+                    Some(Inst::CmpU32 { op: CmpOp::Ne, lhs, .. }) if matches!(
+                        program.get_inst(*lhs).map(|node| &node.inst),
+                        Some(Inst::SubgroupBallot { .. })
+                    )
+                ),
+                _ => false,
+            })
+            .count()
+    };
+    assert_eq!(kept(&lower(7)), 0);
+    assert_eq!(kept(&lower(0)), 1);
+}
+
+#[test]
+fn ampere_buffer_loads_need_no_branch_with_robust_access() {
+    const OP_SELECTION_MERGE: u32 = 247;
+    let insns = [
+        enc_ldc(3, 255, 0, 0x10),
+        enc_ldc64(4, 255, 0, 0x780),
+        ldg(6, 4, 8, 4),
+        ldg(7, 4, 0x20, 4),
+        enc_ldc64(8, 255, 0, 0x790),
+        enc_stg_desc_pred(7, false, 8, 6, 4, 0, 4),
+        enc_stg_desc_pred(7, false, 8, 7, 4, 4, 4),
+        enc_exit(),
+    ];
+    let branches = |supports_robust_buffer_access2: bool| {
+        let config = TranslateConfig {
+            device_caps: DeviceCaps {
+                supports_robust_buffer_access2,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+        let result = translate_ampere_compute_to_spirv(&pack_instructions(&insns), 0, &config)
+            .expect("translate");
+        assert_spirv_val_passes("ampere_robust_loads", &result.spirv);
+        let mut words = &result.spirv[5..];
+        let mut found = 0;
+        while let Some(&word) = words.first() {
+            found += usize::from(word & 0xFFFF == OP_SELECTION_MERGE);
+            words = &words[(word >> 16) as usize..];
+        }
+        found
+    };
+    // The stores keep their guard.
+    assert_eq!(branches(true), 2);
+    assert_eq!(branches(false), 4);
+}
+
+#[test]
+fn ampere_pointer_arrays_that_overlap_share_their_descriptors() {
+    // c[6][R12 + 0x18], c[6][R12 + 0x18 + 3 * 48] and c[6][R12 + 0x20], with R12 = index * 48. The
+    // last one is another field of the same records, so it shares nothing.
+    let insns = [
+        enc_ldc(3, 255, 0, 0x10),
+        enc_imad_imm(12, 3, 48),
+        enc_ldc64(4, 12, 6, 0x18),
+        enc_ldc64(6, 12, 6, 0x18 + 3 * 48),
+        enc_ldc64(8, 12, 6, 0x20),
+        ldg(10, 4, 0, 4),
+        enc_stg_desc_pred(7, false, 6, 10, 4, 0, 4),
+        ldg(11, 8, 0, 4),
+        enc_stg_desc_pred(7, false, 6, 11, 4, 4, 4),
+        enc_exit(),
+    ];
+    let code = pack_instructions(&insns);
+    let config = descriptor_indexing_config();
+    let result = translate_ampere_compute_to_spirv(&code, 0, &config).expect("translate");
+    assert_spirv_val_passes("ampere_pointer_arrays_that_overlap", &result.spirv);
+    let expected: Vec<_> = (0..19)
+        .map(|i| {
+            (
+                ssbo_descriptor_binding(ShaderStage::Compute, 0),
+                i,
+                0x18 + i * 48,
+                true,
+            )
+        })
+        .chain((0..16).map(|i| {
+            let binding = ssbo_descriptor_binding(ShaderStage::Compute, 19);
+            (binding, i, 0x20 + i * 48, false)
+        }))
+        .collect();
+    assert_eq!(array_elements(&result), expected);
+}
+
+#[test]
+fn ampere_pointer_array_access_keeps_its_element() {
+    let lowered = lower_compute(&[
+        enc_ldc(3, 255, 0, 0x10),
+        enc_imad_imm(12, 3, 48),
+        enc_ldc64(4, 12, 6, 0x18),
+        ldg(6, 4, 0x20, 4),
+        enc_exit(),
+    ])
+    .expect("lower");
+    let program = &lowered.program;
+    let inst = |v: ValueId| program.get_inst(v).map(|n| &n.inst);
+    let accesses: Vec<_> = ir_insts(program)
+        .into_iter()
+        .filter_map(|i| match *i {
+            Inst::LoadGlobalU32 {
+                cbuf_binding,
+                cbuf_byte_offset,
+                byte_offset,
+                ..
+            } => Some((cbuf_binding, cbuf_byte_offset, byte_offset)),
+            _ => None,
+        })
+        .collect();
+    let array = PointerArray {
+        first: 0x18,
+        stride: 48,
+        entry: None,
+    };
+    let [(6, location, offset)] = accesses[..] else {
+        panic!("{accesses:?}");
+    };
+    assert_eq!(PointerArray::unpack(location), Some(array));
+    let Some(&Inst::ElementOffset {
+        element,
+        byte_offset,
+    }) = inst(offset)
+    else {
+        panic!("the access does not say which element it is for");
+    };
+    // The element is the offset that the pointer was read at.
+    let pointer_words = ir_insts(program).into_iter().filter(
+        |i| matches!(i, Inst::LoadCbufDynamic { byte_offset, .. } if *byte_offset == element),
+    );
+    assert_eq!(pointer_words.count(), 1);
+    // The offset counts from the start of the binding: address - (pointer & -align).
+    let Some(&Inst::ISub(_, start)) = inst(byte_offset) else {
+        panic!("offset is not measured from a start");
+    };
+    let Some(&Inst::BitAnd(_, mask)) = inst(start) else {
+        panic!("start is not aligned down");
+    };
+    assert_eq!(inst(mask), Some(&Inst::ConstU32(!15)));
+}
+
 #[test]
 fn ampere_sured_is_an_atomic_without_a_result() {
     // Game word: SURED.D.2D.OR.U32 c[0][0x210], R4, R0. The bits of the destination are zero.

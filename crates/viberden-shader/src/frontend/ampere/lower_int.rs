@@ -8,10 +8,10 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::ampere::decode::{
-    AmpereInsn, OperandKind, PRED_PT, REG_RZ, UREG_URZ, extract_source,
+    AmpereInsn, Operand, OperandKind, PRED_PT, REG_RZ, UREG_URZ, extract_source,
 };
 use crate::frontend::ampere::lower::{AmpereLowerCtx, CbufOrigin};
-use crate::ir::{CmpOp, Inst, IrType, ValueId};
+use crate::ir::{CmpOp, Inst, IrType, ValueId, split_table_entry};
 
 impl AmpereLowerCtx<'_> {
     fn ineg(&mut self, v: ValueId) -> ValueId {
@@ -44,10 +44,82 @@ impl AmpereLowerCtx<'_> {
         (sum, carry)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "IADD3 folds the pointer arithmetic idioms of its three operand forms in one place"
-    )]
+    /// Origin of the sum of `terms` written to `dst`: the only one of them that is a pointer.
+    ///
+    /// Several terms may come from constant buffers, because offsets and strides do too. The
+    /// pointer is then the one some other access already goes through, or else the one that is not
+    /// a constant of the compiler. When that leaves none or more than one, the sum has no origin: a
+    /// guess would enter `known_ssbos` and decide later sums.
+    fn sum_origin(&self, dst: u8, uniform: bool, terms: &[Operand]) -> Option<CbufOrigin> {
+        let mut origins: Vec<CbufOrigin> = Vec::with_capacity(terms.len());
+        for term in terms {
+            let origin = if term.negate {
+                None
+            } else {
+                self.operand_origin(*term)
+            };
+            match origin {
+                Some(origin) => {
+                    if !origins.iter().any(|o| o.base() == origin.base()) {
+                        origins.push(origin);
+                    }
+                }
+                None => {
+                    if self.awaits_origin(dst, uniform, term.kind) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let known = |o: &CbufOrigin| self.known_ssbos.contains(&o.base());
+        if origins.len() > 1 {
+            // Data loaded from a buffer looks like an entry of a table. It is one only when some
+            // access uses it as an address.
+            origins.retain(|o| !o.is_table_entry() || known(o));
+        }
+        if origins.len() > 1 && origins.iter().any(known) {
+            origins.retain(known);
+        }
+        if origins.len() > 1 {
+            origins.retain(|o| !o.is_compiler_constant());
+        }
+        let &[origin] = origins.as_slice() else {
+            return None;
+        };
+        let (bank, byte_offset) = origin.base();
+        Some(CbufOrigin::Based { bank, byte_offset })
+    }
+
+    /// Whether `term` is the value `dst` had when the block began, whose origin the first passes do
+    /// not know (`R_ptr += stride` in a loop). The other terms must not pass for the pointer then,
+    /// or the stride would enter `known_ssbos`.
+    fn awaits_origin(&self, dst: u8, uniform: bool, term: OperandKind) -> bool {
+        if !self.suppress_live_in_cbuf || !self.use_locals {
+            return false;
+        }
+        match term {
+            OperandKind::Reg(r) if !uniform => {
+                r != REG_RZ && r == dst && !self.block_written_regs.contains(&dst)
+            }
+            OperandKind::Ureg(u) if uniform => {
+                u != UREG_URZ && u == dst && !self.block_written_uregs.contains(&dst)
+            }
+            _ => false,
+        }
+    }
+
+    /// The other factor of a product with the constant 1.
+    ///
+    /// Compilers write a 64-bit sum as `IMAD.WIDE.U32 R, 1, x, y`, so the pointer can be the factor
+    /// as well as the addend.
+    fn factor_of_one(&self, a: Operand, b: Operand) -> Option<Operand> {
+        if self.is_one(a) {
+            Some(b)
+        } else {
+            self.is_one(b).then_some(a)
+        }
+    }
+
     pub(super) fn lower_iadd3(
         &mut self,
         insn: &AmpereInsn,
@@ -66,84 +138,7 @@ impl AmpereLowerCtx<'_> {
         let carry0_idx = u8::try_from(insn.bits(87, 3)).unwrap_or(PRED_PT);
         let carry0_neg = insn.bits(90, 1) != 0;
 
-        let zero_reg = if uniform { UREG_URZ } else { REG_RZ };
-        let orig_a = if a.negate {
-            None
-        } else {
-            self.operand_origin(a)
-        };
-        let orig_b = if b.negate {
-            None
-        } else {
-            self.operand_origin(b)
-        };
-        let orig_c = if c.negate {
-            None
-        } else {
-            self.operand_origin(c)
-        };
-        // In-place update of a block live-in register whose incoming origin is still unknown
-        // (e.g. `R_ptr += stride_cbuf` inside a loop on the initial probe pass) must not treat
-        // the stride operand as the pointer base, which would poison `known_ssbos` with strides.
-        let is_live_in_self = |kind: OperandKind, orig: Option<CbufOrigin>| -> bool {
-            if !self.use_locals || dst == zero_reg || orig.is_some() {
-                return false;
-            }
-            match kind {
-                OperandKind::Reg(r) if !uniform => {
-                    r == dst && !self.block_written_regs.contains(&dst)
-                }
-                OperandKind::Ureg(u) if uniform => {
-                    u == dst && !self.block_written_uregs.contains(&dst)
-                }
-                _ => false,
-            }
-        };
-        let live_in_accum = self.suppress_live_in_cbuf
-            && (is_live_in_self(a.kind, orig_a)
-                || is_live_in_self(b.kind, orig_b)
-                || is_live_in_self(c.kind, orig_c));
-        let propagated_origin = if live_in_accum {
-            None
-        } else {
-            let mut unique: [Option<CbufOrigin>; 3] = [None, None, None];
-            let mut count = 0usize;
-            for cand in [orig_a, orig_b, orig_c].into_iter().flatten() {
-                if !unique
-                    .iter()
-                    .take(count)
-                    .any(|o| o.is_some_and(|x| x.base() == cand.base()))
-                    && let Some(slot) = unique.get_mut(count)
-                {
-                    *slot = Some(cand);
-                    count = count.saturating_add(1);
-                }
-            }
-            match count {
-                1 => unique.first().copied().flatten().map(|o| {
-                    let (bank, byte_offset) = o.base();
-                    CbufOrigin::Based { bank, byte_offset }
-                }),
-                2 | 3 => {
-                    let mut ssbo_match: Option<(u32, u32)> = None;
-                    let mut ssbo_hits = 0usize;
-                    for cand in unique.into_iter().take(count).flatten() {
-                        let base = cand.base();
-                        if self.known_ssbos.contains(&base) {
-                            ssbo_match = Some(base);
-                            ssbo_hits = ssbo_hits.saturating_add(1);
-                        }
-                    }
-                    if ssbo_hits == 1 {
-                        ssbo_match
-                            .map(|(bank, byte_offset)| CbufOrigin::Based { bank, byte_offset })
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        };
+        let origin = self.sum_origin(dst, uniform, &[a, b, c]);
 
         let mut op_a = self.eval_operand_u32(a, insn.offset)?;
         let mut op_b = self.eval_operand_u32(b, insn.offset)?;
@@ -161,7 +156,7 @@ impl AmpereLowerCtx<'_> {
             }
             let ab = self.emit(Some(IrType::U32), Inst::IAdd(op_a, op_b));
             let res = self.emit(Some(IrType::U32), Inst::IAdd(ab, op_c));
-            self.write_dst_with_origin(dst, res, uniform, guard, propagated_origin);
+            self.write_dst_with_origin(dst, res, uniform, guard, origin);
             return Ok(());
         }
 
@@ -245,7 +240,7 @@ impl AmpereLowerCtx<'_> {
             total_carry = self.emit(Some(IrType::U32), Inst::IAdd(total_carry, k3));
         }
 
-        self.write_dst_with_origin(dst, sum, uniform, guard, propagated_origin);
+        self.write_dst_with_origin(dst, sum, uniform, guard, origin);
         if ovf0 != PRED_PT {
             let zero = self.const_u32(0);
             let has_carry = self.emit(
@@ -294,6 +289,7 @@ impl AmpereLowerCtx<'_> {
         let mut op_a = self.eval_operand_u32(a, insn.offset)?;
         let mut op_b = self.eval_operand_u32(b, insn.offset)?;
         let mut op_c = self.eval_operand_u32(c, insn.offset)?;
+        let factor = self.factor_of_one(a, b).filter(|_| !neg_a && !b.negate);
         if neg_a {
             op_a = self.ineg(op_a);
         }
@@ -327,17 +323,13 @@ impl AmpereLowerCtx<'_> {
             carry = self.emit(Some(IrType::U32), Inst::BitOr(carry, k2));
         }
 
-        // Preserve cbuf origin when `IMAD dst, a, b, c` adds an offset to a cbuf base in `c`
-        // (or copies a cbuf base via `IMAD dst, src, 1, RZ`).
-        let origin = if !c.negate
-            && let Some(o) = self.operand_origin(c)
-        {
-            let (bank, byte_offset) = o.base();
-            Some(CbufOrigin::Based { bank, byte_offset })
-        } else if c.is_zero_reg() && !neg_a && !b.negate && matches!(b.kind, OperandKind::Imm(1)) {
-            self.operand_origin(a)
+        let origin = if c.is_zero_reg() {
+            // A copy: `IMAD dst, src, 1, RZ`.
+            factor.and_then(|factor| self.operand_origin(factor))
         } else {
-            None
+            let terms = [Some(c), factor];
+            let terms: Vec<_> = terms.into_iter().flatten().collect();
+            self.sum_origin(dst, uniform, &terms)
         };
 
         self.write_dst_with_origin(dst, sum, uniform, guard, origin);
@@ -441,10 +433,9 @@ impl AmpereLowerCtx<'_> {
 
         if wide {
             if dst != zero_reg {
-                let lo_orig = self.operand_origin(c).map(|o| {
-                    let (bank, byte_offset) = o.base();
-                    CbufOrigin::Based { bank, byte_offset }
-                });
+                let terms = [Some(c), self.factor_of_one(a, b).filter(|_| !b.negate)];
+                let terms: Vec<_> = terms.into_iter().flatten().collect();
+                let lo_orig = self.sum_origin(dst, uniform, &terms);
                 let hi_orig = match c.kind {
                     OperandKind::Cbuf { bank, byte_offset } if byte_offset.is_multiple_of(4) => {
                         Some(CbufOrigin::Exact {
@@ -1509,7 +1500,7 @@ fn merge_or_origins(x: Option<CbufOrigin>, y: Option<CbufOrigin>) -> Option<Cbuf
                 bank: b2,
                 byte_offset: o2,
             }),
-        ) if b1 == b2 => {
+        ) if b1 == b2 && split_table_entry(o1).1.is_none() && split_table_entry(o2).1.is_none() => {
             if o1 == o2 {
                 Some(CbufOrigin::Exact {
                     bank: b1,

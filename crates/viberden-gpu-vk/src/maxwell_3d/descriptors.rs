@@ -11,7 +11,7 @@ use ash::vk::{
 };
 use viberden_shader::{
     BindingClass, BindingPlanEntry, CbufBinding, MAX_SSBO_BIND_RANGE, ResourceAccess, ShaderStage,
-    build_binding_plan, resolve_descriptor_binding,
+    build_binding_plan, resolve_descriptor_binding, split_array_binding,
 };
 
 use super::fused_draw::DrawTransient;
@@ -117,6 +117,7 @@ pub(crate) struct CbufBindingSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SsboBindingSpec {
     pub(crate) stage: ShaderStage,
+    /// Slot of the buffer, or of the first element of its array.
     pub(crate) slot: u32,
     pub(crate) descriptor_binding: u32,
     pub(crate) writable: bool,
@@ -230,7 +231,17 @@ fn create_set0_descriptor_layout(
             access: ResourceAccess::ReadOnly,
         });
     }
+    // The elements of an array of descriptors share a binding.
+    let ssbo_len = |binding: u32| {
+        let elements = ssbo_bindings
+            .iter()
+            .filter(|spec| split_array_binding(spec.descriptor_binding).0 == binding);
+        u32::try_from(elements.count()).unwrap_or(u32::MAX).max(1)
+    };
     for spec in ssbo_bindings {
+        if split_array_binding(spec.descriptor_binding).1 != 0 {
+            continue;
+        }
         plan_entries.push(BindingPlanEntry {
             binding: spec.descriptor_binding,
             class: BindingClass::Ssbo,
@@ -287,7 +298,11 @@ fn create_set0_descriptor_layout(
             vk::DescriptorSetLayoutBinding::default()
                 .binding(entry.binding)
                 .descriptor_type(desc_ty)
-                .descriptor_count(1)
+                .descriptor_count(if entry.class == BindingClass::Ssbo {
+                    ssbo_len(entry.binding)
+                } else {
+                    1
+                })
                 .stage_flags(stage_to_vk_flags(entry.stage))
         })
         .collect();
@@ -1821,10 +1836,12 @@ fn allocate_and_write_set0_descriptor_set(
                 );
             }
             for (binding, sb_info) in ssbo_infos {
+                let (binding, element) = split_array_binding(*binding);
                 $push(
                     vk::WriteDescriptorSet::default()
                         .dst_set(desc_set)
-                        .dst_binding(*binding)
+                        .dst_binding(binding)
+                        .dst_array_element(element)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(std::slice::from_ref(sb_info)),
                 );

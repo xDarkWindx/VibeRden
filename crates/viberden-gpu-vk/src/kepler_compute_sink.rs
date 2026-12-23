@@ -28,7 +28,8 @@ use viberden_shader::{
     CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
     MaxwellHeader, MaxwellSphType, ResourceInfo, ShaderIsa, ShaderStage, TRANSLATOR_REVISION,
     TexTarget, Texture2dBinding, TranslateConfig, TranslateResult, cbuf_descriptor_binding,
-    hash_spirv_words, translate_ampere_compute_to_spirv, translate_maxwell_parts,
+    hash_spirv_words, split_table_entry, translate_ampere_compute_to_spirv,
+    translate_maxwell_parts,
 };
 use viberden_types::{ByteLen, GpuFenceSeq, GpuVAddr};
 
@@ -706,7 +707,8 @@ pub(crate) fn collect_required_compute_cbuf_slots_inline(
         add_slot(cb.binding, cb.max_byte_offset.saturating_add(4).max(16));
     }
     for ssbo in ssbos {
-        add_slot(ssbo.cbuf_binding, ssbo.cbuf_byte_offset.saturating_add(8));
+        let (pointer_offset, _) = split_table_entry(ssbo.cbuf_byte_offset);
+        add_slot(ssbo.cbuf_binding, pointer_offset.saturating_add(8));
     }
     for tex in textures {
         add_slot(
@@ -742,7 +744,8 @@ pub(crate) fn collect_required_compute_cbuf_slots(
         add_slot(cb.binding, cb.max_byte_offset.saturating_add(4).max(16));
     }
     for ssbo in ssbos {
-        add_slot(ssbo.cbuf_binding, ssbo.cbuf_byte_offset.saturating_add(8));
+        let (pointer_offset, _) = split_table_entry(ssbo.cbuf_byte_offset);
+        add_slot(ssbo.cbuf_binding, pointer_offset.saturating_add(8));
     }
     for tex in textures {
         add_slot(
@@ -3133,13 +3136,20 @@ pub(crate) fn create_compute_pipeline(
 ) -> Result<CachedComputePipeline, E> {
     validate_spirv_words(spirv)?;
     let (_, dev) = dev_handles(ctx)?;
-    let layout_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = bindings
+    // The elements of an array of descriptors share a binding.
+    let mut counts: BTreeMap<u32, (vk::DescriptorType, u32)> = BTreeMap::new();
+    for &(binding, ty) in bindings {
+        let (binding, _) = viberden_shader::split_array_binding(binding);
+        let (_, count) = counts.entry(binding).or_insert((ty, 0));
+        *count = count.saturating_add(1);
+    }
+    let layout_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = counts
         .iter()
-        .map(|&(binding, ty)| {
+        .map(|(&binding, &(ty, count))| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding)
                 .descriptor_type(ty)
-                .descriptor_count(1)
+                .descriptor_count(count)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         })
         .collect();
@@ -4572,11 +4582,13 @@ impl ComputeWorker {
             bi = bi.saturating_add(1);
         }
         for &(binding, _, _, _) in &state.ssbo_descs {
+            let (binding, element) = viberden_shader::split_array_binding(binding);
             if let Some(info) = buf_infos.get(bi) {
                 writes.push(
                     vk::WriteDescriptorSet::default()
                         .dst_set(desc_set)
                         .dst_binding(binding)
+                        .dst_array_element(element)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(std::slice::from_ref(info)),
                 );
@@ -7381,6 +7393,7 @@ mod tests {
             writable: true,
             min_byte_range: 16,
             write_extent: viberden_shader::SsboWriteExtent::default(),
+            array: None,
         });
         assert_eq!(
             validate_compute_shader_resources(&resources, &caps, &limits),
@@ -8555,6 +8568,7 @@ mod tests {
                 writable: false,
                 min_byte_range: 16,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
+                array: None,
             },
             viberden_shader::SsboBinding {
                 binding: 1313,
@@ -8563,6 +8577,7 @@ mod tests {
                 writable: true,
                 min_byte_range: 16,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
+                array: None,
             },
         ];
         let mut acc = StageSsboAcc::default();

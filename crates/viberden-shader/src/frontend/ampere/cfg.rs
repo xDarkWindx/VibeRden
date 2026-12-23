@@ -638,7 +638,8 @@ pub(super) struct BlockOriginSnapshot {
     pub(super) uregs: BTreeMap<u8, CbufOrigin>,
     pub(super) guarded_regs: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
     pub(super) guarded_uregs: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
-    pub(super) sole_guarded_regs: BTreeMap<u8, CbufOrigin>,
+    /// By `(is uniform, register)`.
+    pub(super) sole_guarded: BTreeMap<(bool, u8), CbufOrigin>,
 }
 
 fn apply_summary(entry: &BlockOriginSnapshot, summary: &BlockOriginSummary) -> BlockOriginSnapshot {
@@ -670,19 +671,22 @@ fn apply_summary(entry: &BlockOriginSnapshot, summary: &BlockOriginSummary) -> B
     for (&k, &v) in &summary.gen_guarded_uregs {
         out_guarded_uniform.insert(k, v);
     }
-    let mut out_sgr = entry.sole_guarded_regs.clone();
-    for k in &summary.killed_regs {
-        out_sgr.remove(k);
-    }
-    for (&k, &v) in &summary.gen_sole_guarded_regs {
-        out_sgr.insert(k, v);
-    }
+    let mut out_sole = entry.sole_guarded.clone();
+    out_sole.retain(|(uniform, r), _| {
+        let killed = if *uniform {
+            &summary.killed_uregs
+        } else {
+            &summary.killed_regs
+        };
+        !killed.contains(r)
+    });
+    out_sole.extend(&summary.gen_sole_guarded);
     BlockOriginSnapshot {
         regs: out_r,
         uregs: out_u,
         guarded_regs: out_guarded_regs,
         guarded_uregs: out_guarded_uniform,
-        sole_guarded_regs: out_sgr,
+        sole_guarded: out_sole,
     }
 }
 
@@ -763,10 +767,7 @@ fn propagate_block_origins(
                         &mut existing.guarded_uregs,
                         &out_snap.guarded_uregs,
                     );
-                    let c5 = merge_origin_map(
-                        &mut existing.sole_guarded_regs,
-                        &out_snap.sole_guarded_regs,
-                    );
+                    let c5 = merge_origin_map(&mut existing.sole_guarded, &out_snap.sole_guarded);
                     if c1 || c2 || c3 || c4 || c5 {
                         work.push_back(s_idx);
                     }
@@ -875,9 +876,12 @@ pub(super) fn lower_general_cfg(
     Ok(final_out)
 }
 
-fn merge_origin_map(dst: &mut BTreeMap<u8, CbufOrigin>, src: &BTreeMap<u8, CbufOrigin>) -> bool {
+fn merge_origin_map<K: Copy + Ord>(
+    dst: &mut BTreeMap<K, CbufOrigin>,
+    src: &BTreeMap<K, CbufOrigin>,
+) -> bool {
     let mut changed = false;
-    let updates: Vec<(u8, Option<CbufOrigin>)> = dst
+    let updates: Vec<(K, Option<CbufOrigin>)> = dst
         .iter()
         .filter_map(|(&k, &v)| match src.get(&k) {
             Some(&sv) => {

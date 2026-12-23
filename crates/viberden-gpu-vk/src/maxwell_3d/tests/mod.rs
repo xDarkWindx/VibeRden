@@ -319,6 +319,7 @@ fn test_device_limits() -> Maxwell3dDeviceLimits {
         max_fragment_dual_src_attachments: 1,
         shader_demote_to_helper_invocation: true,
         bindless_texture_heap: false,
+        storage_buffer_array_indexing: true,
         depth_bias_force_unorm: false,
         transform_feedback: true,
         extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,

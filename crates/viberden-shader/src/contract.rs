@@ -10,7 +10,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 39;
+pub const TRANSLATOR_REVISION: u32 = 40;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -190,6 +190,27 @@ pub const fn ssbo_descriptor_binding(stage: ShaderStage, slot: u32) -> u32 {
         .saturating_add(slot)
 }
 
+/// Bits of a resource binding that hold the Vulkan `Binding`; the rest are the array element.
+const ARRAY_ELEMENT_SHIFT: u32 = 16;
+
+/// Resource binding of `element` in the array of descriptors at the Vulkan `Binding` `binding`.
+///
+/// Like any other it is unique in the program, so it can be a key. Only what creates a set layout or
+/// writes a descriptor needs the two parts ([`split_array_binding`]).
+#[must_use]
+pub const fn array_element_binding(binding: u32, element: u32) -> u32 {
+    binding | element << ARRAY_ELEMENT_SHIFT
+}
+
+/// Vulkan `Binding` and array element of a resource binding.
+#[must_use]
+pub const fn split_array_binding(binding: u32) -> (u32, u32) {
+    (
+        binding & ((1 << ARRAY_ELEMENT_SHIFT) - 1),
+        binding >> ARRAY_ELEMENT_SHIFT,
+    )
+}
+
 /// Vulkan `Binding` index in `DescriptorSet 0` for 2D combined image sampler `rank` in `stage`.
 #[must_use]
 pub const fn texture_2d_descriptor_binding(stage: ShaderStage, rank: u32) -> u32 {
@@ -325,6 +346,8 @@ pub struct DeviceCaps {
     pub supports_float16: bool,
     pub supports_int8: bool,
     pub supports_buffer_device_address: bool,
+    /// `VkPhysicalDeviceVulkan12Features::shaderStorageBufferArrayNonUniformIndexing` (gates global
+    /// memory through an array of pointers).
     pub supports_descriptor_indexing: bool,
     pub supports_mesh_shader: bool,
     /// `VK_EXT_shader_atomic_float::shaderBufferFloat32AtomicAdd` (gates `RED.ADD.F32`/`ATOM.F32`, §8.3.1).

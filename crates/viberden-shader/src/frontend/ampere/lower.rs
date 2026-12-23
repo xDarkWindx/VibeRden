@@ -15,11 +15,13 @@ use crate::frontend::ampere::decode::{
     classify, decode_instructions,
 };
 use crate::frontend::ampere::jump_table;
+use crate::frontend::ampere::lower_ptr_array::{ElementPointer, array_index};
+use crate::frontend::ampere::lower_ptr_select::GuardedPointer;
 use crate::header::MaxwellHeader;
 use crate::ir::pass::{IrPassBudget, MemoCache, trace_unique_cbuf_origin};
 use crate::ir::{
-    BlockId, CbufBinding, CmpOp, GeometryInfo, Inst, IrProgram, IrType, LocalId, TessControlInfo,
-    TessEvalInfo, ValueId,
+    BlockId, CbufBinding, CmpOp, GeometryInfo, Inst, IrProgram, IrType, LocalId, PointerArray,
+    TessControlInfo, TessEvalInfo, ValueId,
 };
 
 /// Result of lowering Ampere `SM_86`/`SM_87` 128-bit SASS bytecode into an [`IrProgram`].
@@ -42,6 +44,56 @@ pub(super) enum CbufOrigin {
 }
 
 impl CbufOrigin {
+    /// Bank of the values that are not from a constant buffer: offsets into one, and [`Self::ONE`].
+    const INDEX_BANK: u32 = u32::MAX;
+
+    /// The constant 1. Multiplying by it keeps a pointer, and the register that holds it is often
+    /// written in another block. Not the packed form of any [`PointerArray`], which is odd.
+    pub(super) const ONE: Self = Self::Exact {
+        bank: Self::INDEX_BANK,
+        byte_offset: 0,
+    };
+
+    /// Bank where the shader compiler puts the constants it takes out of the program. The offsets
+    /// it adds to pointers are there, and no pointer is.
+    const COMPILER_BANK: u32 = 1;
+
+    /// Origin of an offset into `array`. Kept with the origins because it has to follow the
+    /// register through the control flow the same way.
+    fn index(array: PointerArray) -> Option<Self> {
+        Some(Self::Exact {
+            bank: Self::INDEX_BANK,
+            byte_offset: array.pack()?,
+        })
+    }
+
+    /// The value is, or was computed from, a pointer of an array.
+    pub(super) fn is_pointer_array(self) -> bool {
+        !self.is_index() && PointerArray::unpack(self.base().1).is_some()
+    }
+
+    pub(super) const fn is_index(self) -> bool {
+        self.base().0 == Self::INDEX_BANK
+    }
+
+    fn as_index(self) -> Option<PointerArray> {
+        let (bank, array) = self.base();
+        (bank == Self::INDEX_BANK)
+            .then(|| PointerArray::unpack(array))
+            .flatten()
+    }
+
+    /// The value comes from a table in memory, not from the constant buffer itself.
+    #[must_use]
+    pub(super) const fn is_table_entry(self) -> bool {
+        crate::ir::split_table_entry(self.base().1).1.is_some()
+    }
+
+    /// Whether the compiler put the value in the program's constants.
+    pub(super) const fn is_compiler_constant(self) -> bool {
+        self.base().0 == Self::COMPILER_BANK
+    }
+
     #[must_use]
     pub(super) const fn base(self) -> (u32, u32) {
         match self {
@@ -60,7 +112,7 @@ pub(super) struct BlockOriginSummary {
     pub(super) gen_uregs: BTreeMap<u8, CbufOrigin>,
     pub(super) gen_guarded_regs: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
     pub(super) gen_guarded_uregs: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
-    pub(super) gen_sole_guarded_regs: BTreeMap<u8, CbufOrigin>,
+    pub(super) gen_sole_guarded: BTreeMap<(bool, u8), CbufOrigin>,
     pub(super) killed_regs: BTreeSet<u8>,
     pub(super) killed_uregs: BTreeSet<u8>,
     pub(super) killed_preds: BTreeSet<u8>,
@@ -118,9 +170,14 @@ pub fn lower_ampere(
                     break;
                 }
             }
-            AmpereOpKind::Plain => {
-                ctx.lower_instruction(insn)?;
-            }
+            AmpereOpKind::Plain => match ctx.lower_instruction(insn) {
+                // A later access may tell where this address points, and only the general path takes
+                // more than one pass over the program.
+                Err(_) if ctx.origin_missing => {
+                    return cfg::lower_general_cfg(header, &insns, &indirect_branches, config);
+                }
+                lowered => lowered?,
+            },
             _ => {
                 // Control-flow ops should have taken general CFG path.
                 return cfg::lower_general_cfg(header, &insns, &indirect_branches, config);
@@ -172,11 +229,17 @@ pub(super) struct AmpereLowerCtx<'a> {
     pub(super) ureg_origins: BTreeMap<u8, CbufOrigin>,
     guarded_reg_origins: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
     guarded_ureg_origins: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
-    /// Registers that have no unconditional origin and were only written under a guard with a
-    /// single pointer base (not invalidated by predicate spills/restores like `P2R` -> `LOP3`).
-    pub(super) sole_guarded_reg_origins: BTreeMap<u8, CbufOrigin>,
+    /// Registers, by `(is uniform, register)`, that have no unconditional origin and were only
+    /// written under a guard with a single pointer base (not invalidated by predicate
+    /// spills/restores like `P2R` -> `LOP3`).
+    pub(super) sole_guarded_origins: BTreeMap<(bool, u8), CbufOrigin>,
     pub(super) cur_guard: AmpereGuard,
     cur_guard_uniform: bool,
+    /// Value of the guard, unless the instruction always runs.
+    pub(super) cur_condition: Option<ValueId>,
+    /// Pointers that registers, by `(is uniform, register)`, hold under a condition of the current
+    /// block (`lower_ptr_select`).
+    pub(super) guarded_pointers: BTreeMap<(bool, u8), Vec<GuardedPointer>>,
     pub(super) block_written_regs: BTreeSet<u8>,
     pub(super) block_written_uregs: BTreeSet<u8>,
     block_written_preds: BTreeSet<u8>,
@@ -185,6 +248,10 @@ pub(super) struct AmpereLowerCtx<'a> {
     pub(super) suppress_live_in_cbuf: bool,
     pub(super) origin_missing: bool,
     pub(super) known_ssbos: BTreeSet<(u32, u32)>,
+    /// Array element that a value of the current block points into (`lower_ptr_array`).
+    pub(super) element_pointers: BTreeMap<ValueId, ElementPointer>,
+    /// Locals with the element of each register, by `(is uniform, register)`.
+    pub(super) element_locals: BTreeMap<(bool, u8), [LocalId; 2]>,
     bindless_budget: IrPassBudget,
     bindless_memo: MemoCache<CbufBinding>,
 }
@@ -259,9 +326,11 @@ impl<'a> AmpereLowerCtx<'a> {
             ureg_origins: BTreeMap::new(),
             guarded_reg_origins: BTreeMap::new(),
             guarded_ureg_origins: BTreeMap::new(),
-            sole_guarded_reg_origins: BTreeMap::new(),
+            sole_guarded_origins: BTreeMap::new(),
             cur_guard: AmpereGuard::ALWAYS,
             cur_guard_uniform: false,
+            cur_condition: None,
+            guarded_pointers: BTreeMap::new(),
             block_written_regs: BTreeSet::new(),
             block_written_uregs: BTreeSet::new(),
             block_written_preds: BTreeSet::new(),
@@ -270,6 +339,8 @@ impl<'a> AmpereLowerCtx<'a> {
             suppress_live_in_cbuf: false,
             origin_missing: false,
             known_ssbos: BTreeSet::new(),
+            element_pointers: BTreeMap::new(),
+            element_locals: BTreeMap::new(),
             bindless_budget: IrPassBudget::new(config.ir_visit_budget),
             bindless_memo: MemoCache::default(),
         }
@@ -310,13 +381,28 @@ impl<'a> AmpereLowerCtx<'a> {
         self.dirty_preds = [false; 7];
         self.dirty_uregs = [false; 63];
         self.dirty_upreds = [false; 7];
+        let guarded = entry.guarded_regs.iter().map(|(r, (_, o))| (r, o));
+        let sole = entry.sole_guarded.iter().map(|(&key, o)| (key, o));
+        let holders = (entry.regs.iter().chain(guarded)).map(|(&r, o)| ((false, r), o));
+        let guarded = entry.guarded_uregs.iter().map(|(r, (_, o))| (r, o));
+        let uniform_holders = (entry.uregs.iter().chain(guarded)).map(|(&r, o)| ((true, r), o));
+        for (key, _) in holders
+            .chain(uniform_holders)
+            .chain(sole)
+            .filter(|(_, origin)| origin.is_pointer_array())
+        {
+            self.element_locals(key);
+        }
+        self.element_pointers.clear();
         self.reg_origins = entry.regs;
         self.ureg_origins = entry.uregs;
         self.guarded_reg_origins = entry.guarded_regs;
         self.guarded_ureg_origins = entry.guarded_uregs;
-        self.sole_guarded_reg_origins = entry.sole_guarded_regs;
+        self.sole_guarded_origins = entry.sole_guarded;
         self.cur_guard = AmpereGuard::ALWAYS;
         self.cur_guard_uniform = false;
+        self.cur_condition = None;
+        self.guarded_pointers.clear();
         self.block_written_regs.clear();
         self.block_written_uregs.clear();
         self.block_written_preds.clear();
@@ -326,17 +412,11 @@ impl<'a> AmpereLowerCtx<'a> {
     pub(super) fn take_block_origin_summary(&self) -> BlockOriginSummary {
         let mut gpr_origins = BTreeMap::new();
         let mut gpr_guarded = BTreeMap::new();
-        let mut gpr_sole_guarded = BTreeMap::new();
         for &r in &self.block_written_regs {
             if let Some(&o) = self.reg_origins.get(&r) {
                 gpr_origins.insert(r, o);
-            } else {
-                if let Some(&go) = self.guarded_reg_origins.get(&r) {
-                    gpr_guarded.insert(r, go);
-                }
-                if let Some(&so) = self.sole_guarded_reg_origins.get(&r) {
-                    gpr_sole_guarded.insert(r, so);
-                }
+            } else if let Some(&go) = self.guarded_reg_origins.get(&r) {
+                gpr_guarded.insert(r, go);
             }
         }
         let mut uniform_origins = BTreeMap::new();
@@ -353,7 +433,17 @@ impl<'a> AmpereLowerCtx<'a> {
             gen_uregs: uniform_origins,
             gen_guarded_regs: gpr_guarded,
             gen_guarded_uregs: uniform_guarded,
-            gen_sole_guarded_regs: gpr_sole_guarded,
+            gen_sole_guarded: (self.sole_guarded_origins.iter())
+                .filter(|((uniform, r), _)| {
+                    let written = if *uniform {
+                        &self.block_written_uregs
+                    } else {
+                        &self.block_written_regs
+                    };
+                    written.contains(r)
+                })
+                .map(|(&key, &origin)| (key, origin))
+                .collect(),
             killed_regs: self.block_written_regs.clone(),
             killed_uregs: self.block_written_uregs.clone(),
             killed_preds: self.block_written_preds.clone(),
@@ -521,6 +611,7 @@ impl<'a> AmpereLowerCtx<'a> {
         if let Some(slot) = self.regs.get_mut(idx) {
             *slot = Some(v);
         }
+        self.load_element((false, reg), v);
         v
     }
 
@@ -543,9 +634,12 @@ impl<'a> AmpereLowerCtx<'a> {
         if reg == REG_RZ {
             return;
         }
+        let origin = origin.or_else(|| self.index_origin(val));
         let idx = usize::from(reg);
+        let mut kept = None;
         let final_val = if let Some(cond) = guard {
             let old = self.read_u32(reg);
+            kept = Some((cond, old));
             self.emit(
                 Some(IrType::U32),
                 Inst::Select {
@@ -558,6 +652,7 @@ impl<'a> AmpereLowerCtx<'a> {
         } else {
             val
         };
+        self.follow_element((false, reg), origin, val, kept, final_val);
         if let Some(slot) = self.regs.get_mut(idx) {
             *slot = Some(final_val);
         }
@@ -567,9 +662,16 @@ impl<'a> AmpereLowerCtx<'a> {
             *slot = true;
         }
         self.block_written_regs.insert(reg);
+        if let Some(joined) = self.join_guarded_pointer((false, reg), origin, val, kept, final_val)
+        {
+            self.guarded_reg_origins.remove(&reg);
+            self.sole_guarded_origins.remove(&(false, reg));
+            self.reg_origins.insert(reg, joined);
+            return;
+        }
         if guard.is_none() {
             self.guarded_reg_origins.remove(&reg);
-            self.sole_guarded_reg_origins.remove(&reg);
+            self.sole_guarded_origins.remove(&(false, reg));
             if let Some(orig) = origin {
                 self.reg_origins.insert(reg, orig);
             } else {
@@ -580,7 +682,7 @@ impl<'a> AmpereLowerCtx<'a> {
             match (prev_uncond, origin) {
                 (Some(prev), Some(new_o)) if prev.base() == new_o.base() => {
                     self.guarded_reg_origins.remove(&reg);
-                    self.sole_guarded_reg_origins.remove(&reg);
+                    self.sole_guarded_origins.remove(&(false, reg));
                     if prev != new_o {
                         let (bank, byte_offset) = prev.base();
                         self.reg_origins
@@ -594,25 +696,11 @@ impl<'a> AmpereLowerCtx<'a> {
                         && let Some(orig) = origin
                     {
                         self.guarded_reg_origins.insert(reg, (self.cur_guard, orig));
-                        if prev_uncond.is_none() {
-                            let (bank, byte_offset) = orig.base();
-                            match self.sole_guarded_reg_origins.get(&reg).copied() {
-                                None => {
-                                    self.sole_guarded_reg_origins
-                                        .insert(reg, CbufOrigin::Based { bank, byte_offset });
-                                }
-                                Some(prev_sole) if prev_sole.base() == (bank, byte_offset) => {}
-                                Some(_) => {
-                                    self.sole_guarded_reg_origins.remove(&reg);
-                                }
-                            }
-                        } else {
-                            self.sole_guarded_reg_origins.remove(&reg);
-                        }
                     } else {
                         self.guarded_reg_origins.remove(&reg);
-                        self.sole_guarded_reg_origins.remove(&reg);
                     }
+                    let pointer = origin.filter(|_| !self.cur_guard_uniform);
+                    self.track_sole_pointer((false, reg), prev_uncond, pointer);
                 }
             }
         }
@@ -645,6 +733,7 @@ impl<'a> AmpereLowerCtx<'a> {
         if let Some(slot) = self.uregs.get_mut(idx) {
             *slot = Some(v);
         }
+        self.load_element((true, ureg), v);
         v
     }
 
@@ -662,9 +751,12 @@ impl<'a> AmpereLowerCtx<'a> {
         if ureg >= UREG_URZ {
             return;
         }
+        let origin = origin.or_else(|| self.index_origin(val));
         let idx = usize::from(ureg);
+        let mut kept = None;
         let final_val = if let Some(cond) = guard {
             let old = self.read_ur(ureg);
+            kept = Some((cond, old));
             self.emit(
                 Some(IrType::U32),
                 Inst::Select {
@@ -677,6 +769,7 @@ impl<'a> AmpereLowerCtx<'a> {
         } else {
             val
         };
+        self.follow_element((true, ureg), origin, val, kept, final_val);
         if let Some(slot) = self.uregs.get_mut(idx) {
             *slot = Some(final_val);
         }
@@ -686,17 +779,27 @@ impl<'a> AmpereLowerCtx<'a> {
             *slot = true;
         }
         self.block_written_uregs.insert(ureg);
+        if let Some(joined) = self.join_guarded_pointer((true, ureg), origin, val, kept, final_val)
+        {
+            self.guarded_ureg_origins.remove(&ureg);
+            self.sole_guarded_origins.remove(&(true, ureg));
+            self.ureg_origins.insert(ureg, joined);
+            return;
+        }
         if guard.is_none() {
             self.guarded_ureg_origins.remove(&ureg);
+            self.sole_guarded_origins.remove(&(true, ureg));
             if let Some(orig) = origin {
                 self.ureg_origins.insert(ureg, orig);
             } else {
                 self.ureg_origins.remove(&ureg);
             }
         } else {
-            match (self.ureg_origins.get(&ureg).copied(), origin) {
+            let prev_uncond = self.ureg_origins.get(&ureg).copied();
+            match (prev_uncond, origin) {
                 (Some(prev), Some(new_o)) if prev.base() == new_o.base() => {
                     self.guarded_ureg_origins.remove(&ureg);
+                    self.sole_guarded_origins.remove(&(true, ureg));
                     if prev != new_o {
                         let (bank, byte_offset) = prev.base();
                         self.ureg_origins
@@ -714,6 +817,7 @@ impl<'a> AmpereLowerCtx<'a> {
                     } else {
                         self.guarded_ureg_origins.remove(&ureg);
                     }
+                    self.track_sole_pointer((true, ureg), prev_uncond, origin);
                 }
             }
         }
@@ -1017,8 +1121,44 @@ impl<'a> AmpereLowerCtx<'a> {
         }
     }
 
+    /// Origin of a value that is not from a constant buffer.
+    fn index_origin(&self, value: ValueId) -> Option<CbufOrigin> {
+        if let Some(Inst::ConstU32(1)) = self.program.get_inst(value).map(|n| &n.inst) {
+            return Some(CbufOrigin::ONE);
+        }
+        CbufOrigin::index(array_index(&self.program, value)?)
+    }
+
+    pub(super) fn is_one(&self, op: Operand) -> bool {
+        let origin = match op.kind {
+            OperandKind::Imm(imm) => return imm == 1,
+            OperandKind::Reg(r) => self.tracked_reg_origin(r),
+            OperandKind::Ureg(ur) => self.tracked_ureg_origin(ur),
+            OperandKind::Cbuf { .. } => None,
+        };
+        origin == Some(CbufOrigin::ONE)
+    }
+
+    /// Pointer array that `reg` (or uniform register) is an offset into.
+    pub(super) fn array_index_in(&self, reg: u8, uniform: bool) -> Option<PointerArray> {
+        let origin = if uniform {
+            self.tracked_ureg_origin(reg)
+        } else {
+            self.tracked_reg_origin(reg)
+        };
+        origin?.as_index()
+    }
+
     /// Returns the cbuf provenance of vector register `reg` under the active instruction guard.
     pub(super) fn reg_origin(&self, reg: u8) -> Option<CbufOrigin> {
+        self.tracked_reg_origin(reg).filter(|o| !o.is_index())
+    }
+
+    fn tracked_reg_origin(&self, reg: u8) -> Option<CbufOrigin> {
+        // Under its condition, the one pointer says more than the two that the register can hold.
+        if let Some(origin) = self.guarded_pointer_origin((false, reg)) {
+            return Some(origin);
+        }
         if let Some(&orig) = self.reg_origins.get(&reg) {
             return Some(orig);
         }
@@ -1029,11 +1169,25 @@ impl<'a> AmpereLowerCtx<'a> {
         {
             return Some(orig);
         }
-        None
+        self.sole_pointer_origin((false, reg))
+    }
+
+    fn sole_pointer_origin(&self, key: (bool, u8)) -> Option<CbufOrigin> {
+        if self.cur_guard.is_always_true() {
+            return None;
+        }
+        self.sole_guarded_origins.get(&key).copied()
     }
 
     /// Returns the cbuf provenance of uniform register `ureg` under the active instruction guard.
     pub(super) fn ureg_origin(&self, ureg: u8) -> Option<CbufOrigin> {
+        self.tracked_ureg_origin(ureg).filter(|o| !o.is_index())
+    }
+
+    fn tracked_ureg_origin(&self, ureg: u8) -> Option<CbufOrigin> {
+        if let Some(origin) = self.guarded_pointer_origin((true, ureg)) {
+            return Some(origin);
+        }
         if let Some(&orig) = self.ureg_origins.get(&ureg) {
             return Some(orig);
         }
@@ -1044,7 +1198,7 @@ impl<'a> AmpereLowerCtx<'a> {
         {
             return Some(orig);
         }
-        None
+        self.sole_pointer_origin((true, ureg))
     }
 
     pub(super) fn operand_origin(&self, op: Operand) -> Option<CbufOrigin> {
@@ -1086,6 +1240,8 @@ impl<'a> AmpereLowerCtx<'a> {
         tracked: Option<CbufOrigin>,
         insn_offset: u32,
     ) -> Result<(u32, u32, Option<ValueId>), ShaderError> {
+        // A handle in a table is not a constant buffer word.
+        let tracked = tracked.filter(|origin| !origin.is_table_entry());
         if tracked.is_none()
             && self.config.device_caps.supports_bindless_texture_heap
             && trace_unique_cbuf_origin(
@@ -1371,6 +1527,7 @@ impl<'a> AmpereLowerCtx<'a> {
         self.cur_guard = raw_guard;
         self.cur_guard_uniform = info.uniform;
         let guard = self.eval_guard(raw_guard, info.uniform);
+        self.cur_condition = guard;
 
         // Exact opcodes checked before ALU base-op dispatch.
         match op {

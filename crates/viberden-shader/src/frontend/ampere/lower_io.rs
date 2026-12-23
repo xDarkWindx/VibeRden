@@ -385,7 +385,19 @@ impl AmpereLowerCtx<'_> {
         let part_base = self.warp_partition_base();
         let val = self.shuffle_idx_in_warp(src_val, lane, part_base);
         let orig = self.reg_origin(src);
-        self.write_ur_with_origin(dst, val, None, orig);
+        // Without a lane to read from, the instruction does not run.
+        let any_lane = (!raw_guard.is_always_true()).then(|| {
+            self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Ne,
+                    signed: false,
+                    lhs: ballot,
+                    rhs: zero,
+                },
+            )
+        });
+        self.write_ur_with_origin(dst, val, any_lane, orig);
     }
 
     pub(super) fn lower_p2r(&mut self, insn: &AmpereInsn, uniform: bool, guard: Option<ValueId>) {

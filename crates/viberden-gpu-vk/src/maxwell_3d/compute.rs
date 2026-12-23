@@ -1032,11 +1032,13 @@ impl Maxwell3dVkSession {
                 }
             }
             for &(binding, _, _, _) in &ssbo_descs {
+                let (binding, element) = viberden_shader::split_array_binding(binding);
                 if let Some(info) = next_buf_info.next() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(set)
                             .dst_binding(binding)
+                            .dst_array_element(element)
                             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                             .buffer_info(std::slice::from_ref(info)),
                     );

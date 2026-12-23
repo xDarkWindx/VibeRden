@@ -401,7 +401,8 @@ pub struct SsboBinding {
     pub binding: u32,
     /// Guest Maxwell constant buffer bank holding the SSBO base address (`0..18`).
     pub cbuf_binding: u32,
-    /// Byte offset of the base address within `cbuf_binding`.
+    /// Byte offset of the base address within `cbuf_binding`, or a table entry
+    /// ([`split_table_entry`]).
     pub cbuf_byte_offset: u32,
     /// True when any instruction writes (`STG`/`ATOM`/`ATOMCAS`/`RED`) to this SSBO.
     pub writable: bool,
@@ -409,6 +410,13 @@ pub struct SsboBinding {
     pub min_byte_range: u32,
     /// Proven upper bound on bytes written relative to the guest base pointer (when `writable`).
     pub write_extent: SsboWriteExtent,
+    /// The pointer array this buffer is an element of, bound as one array of descriptors
+    /// ([`split_array_binding`](crate::contract::split_array_binding)). It holds every array of the
+    /// program that shares elements with it ([`PointerArray::index_of`]).
+    ///
+    /// The shader may never use the element, so its pointer can be anything: past the end of the
+    /// constant buffer or not an address at all.
+    pub array: Option<PointerArray>,
 }
 
 /// Pure SSA IR instruction (Ampere superset).
@@ -759,6 +767,16 @@ pub enum Inst {
         byte_offset: ValueId,
         access_bytes: u8,
     },
+    /// `byte_offset` in the buffer that the array element at the constant buffer offset `element`
+    /// points to.
+    ///
+    /// The offset operand of an access whose `cbuf_byte_offset` is a [`PointerArray`] must be one of
+    /// these. Its bytes count from where the buffer is bound: the pointer rounded down to
+    /// `DeviceCaps::effective_ssbo_offset_align`.
+    ElementOffset {
+        element: ValueId,
+        byte_offset: ValueId,
+    },
     /// Global SSBO 32-bit store (`STG`, Model `(a)` resolved to cbuf base + dynamic byte offset).
     StoreGlobalU32 {
         cbuf_binding: u32,
@@ -995,6 +1013,153 @@ impl TexTarget {
             Self::ColorArray2D | Self::ColorArray2DMs | Self::Color3D | Self::ColorCube => 3,
             Self::ColorArrayCube => 4,
         }
+    }
+}
+
+/// Names a storage buffer whose address is not in a constant buffer but in a table: the entry
+/// `entry_offset` bytes past the address held by `c[bank][holder_offset]`.
+///
+/// The result takes the place of the constant buffer offset in every storage buffer access and in
+/// [`SsboBinding`]. `None` if an offset is unaligned or does not fit (table past 256 KiB).
+#[must_use]
+pub const fn pack_table_entry(holder_offset: u32, entry_offset: u32) -> Option<u32> {
+    if holder_offset > 0xFFFC || entry_offset >= 0x3_FFFC || (holder_offset | entry_offset) & 3 != 0
+    {
+        return None;
+    }
+    Some(((entry_offset >> 2).saturating_add(1) << 16) | holder_offset)
+}
+
+/// Splits the pointer location of a storage buffer into the constant buffer offset and, when the
+/// address is an entry of a table, the offset of the entry ([`pack_table_entry`]).
+#[must_use]
+pub const fn split_table_entry(pointer_offset: u32) -> (u32, Option<u32>) {
+    match pointer_offset >> 16 {
+        0 => (pointer_offset, None),
+        entry => (pointer_offset & 0xFFFF, Some(entry.saturating_sub(1) << 2)),
+    }
+}
+
+/// Pointer that a shader takes from an array in a constant buffer with a run-time index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PointerArray {
+    /// Constant buffer offset of element zero.
+    pub first: u32,
+    /// Bytes between elements.
+    pub stride: u32,
+    /// `None` when the element is the pointer. Otherwise the element leads to a table, and the
+    /// pointer is the table entry at this offset ([`pack_table_entry`]).
+    pub entry: Option<u32>,
+}
+
+impl PointerArray {
+    /// Elements a shader can reach. The real bound is not in the shader; an index past this one
+    /// reads zero, as it does past the end of the constant buffer.
+    pub const MAX_LEN: u32 = 16;
+
+    /// Where the pointer of each of the first `len` elements is, as in
+    /// [`SsboBinding::cbuf_byte_offset`].
+    pub fn locations(self, len: u32) -> impl Iterator<Item = u32> {
+        (0..len)
+            .map_while(move |i| self.first.checked_add(i.checked_mul(self.stride)?))
+            .take_while(|&element| element <= 0xFFF8)
+            .map_while(move |element| match self.entry {
+                None => Some(element),
+                Some(entry) => pack_table_entry(element, entry),
+            })
+    }
+
+    /// Index in this array of element zero of `other`, when all of `other` can be in it.
+    #[must_use]
+    pub const fn index_of(self, other: Self) -> Option<u32> {
+        let same_entry = match (self.entry, other.entry) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        if !same_entry || self.stride != other.stride {
+            return None;
+        }
+        match other.first.checked_sub(self.first) {
+            // No quotient for a stride of zero.
+            Some(bytes) if bytes.is_multiple_of(self.stride) => bytes.checked_div(self.stride),
+            _ => None,
+        }
+    }
+
+    /// Packs the array to take the place of a constant buffer offset in the instructions.
+    ///
+    /// Bit 0 tells it from [`pack_table_entry`]. `None` if an offset is unaligned or does not fit.
+    #[must_use]
+    pub const fn pack(self) -> Option<u32> {
+        let entry = match self.entry {
+            None => 0,
+            Some(entry) if entry.is_multiple_of(4) && entry <= 0x3F8 => {
+                (entry >> 2).saturating_add(1)
+            }
+            Some(_) => return None,
+        };
+        if self.first > 0xFFFC
+            || self.first & 3 != 0
+            || self.stride == 0
+            || self.stride > 0x7F8
+            || self.stride & 7 != 0
+        {
+            return None;
+        }
+        Some(entry << 24 | (self.stride >> 3) << 16 | self.first | 1)
+    }
+
+    /// The array in a location made by [`Self::pack`].
+    #[must_use]
+    pub const fn unpack(location: u32) -> Option<Self> {
+        if location & 1 == 0 {
+            return None;
+        }
+        Some(Self {
+            first: location & 0xFFFC,
+            stride: (location >> 16 & 0xFF) << 3,
+            entry: match location >> 24 {
+                0 => None,
+                entry => Some(entry.saturating_sub(1) << 2),
+            },
+        })
+    }
+}
+
+/// Location of the low word of an address, from the location of its high word.
+#[must_use]
+pub const fn low_word_location(high: u32) -> Option<u32> {
+    const fn low_word(high: u32) -> Option<u32> {
+        match high.checked_sub(4) {
+            Some(low) if low.is_multiple_of(8) => Some(low),
+            _ => None,
+        }
+    }
+    if let Some(array) = PointerArray::unpack(high) {
+        let (first, entry) = match array.entry {
+            None => match low_word(array.first) {
+                Some(first) => (first, None),
+                None => return None,
+            },
+            Some(entry) => match low_word(entry) {
+                Some(entry) => (array.first, Some(entry)),
+                None => return None,
+            },
+        };
+        return PointerArray {
+            first,
+            stride: array.stride,
+            entry,
+        }
+        .pack();
+    }
+    match split_table_entry(high) {
+        (offset, None) => low_word(offset),
+        (holder, Some(entry)) => match low_word(entry) {
+            Some(entry) => pack_table_entry(holder, entry),
+            None => None,
+        },
     }
 }
 

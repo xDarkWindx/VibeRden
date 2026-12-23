@@ -9,7 +9,12 @@
 use crate::contract::{MAX_UBOS_PER_STAGE, ShaderError};
 use crate::frontend::ampere::decode::{AmpereGuard, AmpereInsn, PRED_PT, REG_RZ, UREG_URZ};
 use crate::frontend::ampere::lower::{AmpereLowerCtx, CbufOrigin};
-use crate::ir::{AtomicOp, BarrierScope, CmpOp, Inst, IrType, ValueId};
+use crate::frontend::ampere::lower_ptr_array::GlobalAddress;
+use crate::ir::pass::static_word_index;
+use crate::ir::{
+    AtomicOp, BarrierScope, CmpOp, Inst, IrType, PointerArray, ValueId, low_word_location,
+    pack_table_entry, split_table_entry,
+};
 
 fn sign_extend_24(raw: u32) -> i32 {
     ((raw << 8).cast_signed()) >> 8
@@ -93,9 +98,11 @@ impl AmpereLowerCtx<'_> {
         } else {
             Some(self.read_u32(offset_reg))
         };
+        let index_array = self.array_index_in(offset_reg, false);
         self.lower_cbuf_load_common(
             dst,
             dyn_idx,
+            index_array,
             imm_off,
             bank,
             width,
@@ -139,7 +146,18 @@ impl AmpereLowerCtx<'_> {
         } else {
             None
         };
-        self.lower_cbuf_load_common(dst, dyn_idx, imm_off, bank, width, true, guard, insn.offset)
+        let index_array = self.array_index_in(idx_reg, true);
+        self.lower_cbuf_load_common(
+            dst,
+            dyn_idx,
+            index_array,
+            imm_off,
+            bank,
+            width,
+            true,
+            guard,
+            insn.offset,
+        )
     }
 
     #[expect(
@@ -150,6 +168,7 @@ impl AmpereLowerCtx<'_> {
         &mut self,
         dst: u8,
         dyn_idx: Option<ValueId>,
+        index_array: Option<PointerArray>,
         imm_off: i32,
         bank: u32,
         width: u32,
@@ -193,6 +212,11 @@ impl AmpereLowerCtx<'_> {
                 let extracted = self.extract_subword(word, base_off, width);
                 self.write_dst(dst, extracted, uniform, guard);
             } else {
+                let array = index_array.filter(|_| word_count > 1).and_then(|array| {
+                    let first = array.first.checked_add_signed(imm_off)?;
+                    Some(PointerArray { first, ..array })
+                });
+                let mut words = Vec::with_capacity(usize::from(word_count));
                 for k in 0..word_count {
                     let off_k = if k == 0 {
                         base_off
@@ -200,15 +224,37 @@ impl AmpereLowerCtx<'_> {
                         let d = self.const_u32(u32::from(k).saturating_mul(4));
                         self.emit(Some(IrType::U32), Inst::IAdd(base_off, d))
                     };
-                    let val = self.emit(
+                    words.push(self.emit(
                         Some(IrType::U32),
                         Inst::LoadCbufDynamic {
                             binding: bank,
                             byte_offset: off_k,
                         },
-                    );
+                    ));
+                }
+                if array.is_some() {
+                    self.track_element(words.get(..2).unwrap_or_default(), base_off);
+                }
+                for (k, val) in (0u8..).zip(words) {
                     if dst != zero_reg {
-                        self.write_dst(dst.saturating_add(k), val, uniform, guard);
+                        let origin = array.filter(|_| k < 2).and_then(|array| {
+                            let word = u32::from(k).saturating_mul(4);
+                            let array = PointerArray {
+                                first: array.first.checked_add(word)?,
+                                ..array
+                            };
+                            Some(CbufOrigin::Exact {
+                                bank,
+                                byte_offset: array.pack()?,
+                            })
+                        });
+                        self.write_dst_with_origin(
+                            dst.saturating_add(k),
+                            val,
+                            uniform,
+                            guard,
+                            origin,
+                        );
                     }
                 }
             }
@@ -246,10 +292,93 @@ impl AmpereLowerCtx<'_> {
         Ok(())
     }
 
+    /// Bytes from the start of the storage buffer `origin` names to the address with low word
+    /// `address_lo`.
+    ///
+    /// The start of a buffer of a table is its address rounded down to the alignment of the host,
+    /// which is where it is bound; the backend adds the rest for the others.
+    fn ssbo_byte_offset(
+        &mut self,
+        origin: CbufOrigin,
+        address_lo: ValueId,
+        insn_offset: u32,
+    ) -> Result<ValueId, ShaderError> {
+        let (bank, location) = origin.base();
+        let exact = matches!(origin, CbufOrigin::Exact { .. });
+        let (holder, Some(entry)) = split_table_entry(location) else {
+            if exact {
+                return Ok(self.const_u32(0));
+            }
+            let base_lo = self.read_cbuf_u32(bank, location, insn_offset)?;
+            return Ok(self.emit(Some(IrType::U32), Inst::ISub(address_lo, base_lo)));
+        };
+        let mask = self
+            .config
+            .device_caps
+            .effective_ssbo_offset_align()
+            .saturating_sub(1);
+        if exact {
+            let mask = self.const_u32(mask);
+            return Ok(self.emit(Some(IrType::U32), Inst::BitAnd(address_lo, mask)));
+        }
+        let byte_offset = self.const_u32(entry);
+        let base_lo = self.emit(
+            Some(IrType::U32),
+            Inst::LoadGlobalU32 {
+                cbuf_binding: bank,
+                cbuf_byte_offset: holder,
+                byte_offset,
+                access_bytes: 4,
+            },
+        );
+        let keep = self.const_u32(!mask);
+        let start = self.emit(Some(IrType::U32), Inst::BitAnd(base_lo, keep));
+        Ok(self.emit(Some(IrType::U32), Inst::ISub(address_lo, start)))
+    }
+
+    /// Address whose low bits select the bytes of a sub-word access to `target`.
+    fn ssbo_byte_address(
+        &mut self,
+        target: GlobalAddress,
+        insn_offset: u32,
+    ) -> Result<ValueId, ShaderError> {
+        if let Some(element) = target.element {
+            return Ok(element.address_lo);
+        }
+        let byte_offset = self.buffer_offset(target, 0);
+        if split_table_entry(target.location).1.is_some() {
+            // Measured from an aligned start already (`ssbo_byte_offset`).
+            return Ok(byte_offset);
+        }
+        let base_lo = self.read_cbuf_u32(target.bank, target.location, insn_offset)?;
+        Ok(self.emit(Some(IrType::U32), Inst::IAdd(byte_offset, base_lo)))
+    }
+
+    /// Location of the pointer that word `word` of a load from `(location, byte_offset)` holds,
+    /// when the load reads a fixed entry of a table a constant buffer points to.
+    pub(super) fn table_entry_origin(
+        &self,
+        bank: u32,
+        location: u32,
+        byte_offset: ValueId,
+        word: u32,
+    ) -> Option<CbufOrigin> {
+        if PointerArray::unpack(location).is_some() || split_table_entry(location).1.is_some() {
+            return None;
+        }
+        let entry =
+            static_word_index(&self.program, byte_offset)?.checked_add(word.checked_mul(4)?)?;
+        Some(CbufOrigin::Exact {
+            bank,
+            byte_offset: pack_table_entry(location, entry)?,
+        })
+    }
+
     /// Resolves an Ampere 64-bit global address `(reg, uniform, signed_offset24)` into Model `(a)`
     /// `(cbuf_binding, cbuf_byte_offset, dynamic_byte_offset)`.
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "Ampere global address encodes GPR + UREG + signed 24-bit displacement"
     )]
     fn resolve_global_ssbo_addr(
@@ -261,8 +390,10 @@ impl AmpereLowerCtx<'_> {
         uniform_pair: bool,
         offset24: u32,
         insn_offset: u32,
-    ) -> Result<(u32, u32, ValueId), ShaderError> {
+    ) -> Result<GlobalAddress, ShaderError> {
         let signed_off = sign_extend_24(offset24).cast_unsigned();
+        let offset_uniform = (use_uniform && uniform_reg < UREG_URZ).then_some(uniform_reg);
+        let buffer = GlobalAddress::buffer;
         let add_delta = |ctx: &mut Self, base: ValueId, delta: u32| -> ValueId {
             if delta == 0 {
                 base
@@ -277,33 +408,28 @@ impl AmpereLowerCtx<'_> {
         // (`use_uniform == false`), so when `use_uniform` is still true here `uniform_reg` is a real
         // uniform address operand to add to the effective byte offset.
         if reg < REG_RZ {
-            let r_orig = self.reg_origin(reg).or_else(|| {
-                // Predicated global memory ops may use a pointer computed under a predicate that
-                // was subsequently spilled/restored into another predicate register (`P2R`->`LOP3`).
-                // If `reg` has no unconditional origin and only a single guarded pointer base,
-                // that base is the only valid SSBO on any path where the predicated access fires.
-                if self.cur_guard.is_always_true() {
-                    None
-                } else {
-                    self.sole_guarded_reg_origins.get(&reg).copied()
-                }
-            });
+            let r_orig = self.reg_origin(reg);
             let r_lo = self.read_u32(reg);
             if let Some(orig) = r_orig {
                 let (bank, byte_offset) = orig.base();
-                let mut dyn_off = match orig {
-                    CbufOrigin::Exact { .. } => self.const_u32(0),
-                    CbufOrigin::Based { .. } | CbufOrigin::Pair { .. } => {
-                        let base_lo = self.read_cbuf_u32(bank, byte_offset, insn_offset)?;
-                        self.emit(Some(IrType::U32), Inst::ISub(r_lo, base_lo))
-                    }
-                };
+                if PointerArray::unpack(byte_offset).is_some() {
+                    return self.pointer_array_address(
+                        orig,
+                        reg,
+                        offset_uniform,
+                        false,
+                        signed_off,
+                        insn_offset,
+                    );
+                }
+                let mut dyn_off = self.ssbo_byte_offset(orig, r_lo, insn_offset)?;
                 if use_uniform && uniform_reg < UREG_URZ {
                     let u_val = self.read_ur(uniform_reg);
                     dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, u_val));
                 }
                 self.known_ssbos.insert((bank, byte_offset));
-                return Ok((bank, byte_offset, add_delta(self, dyn_off, signed_off)));
+                let dyn_off = add_delta(self, dyn_off, signed_off);
+                return Ok(buffer(bank, byte_offset, dyn_off));
             }
             // If the low word lost provenance (e.g. mixed scalar+pointer `IADD3`), check the
             // paired high register (`reg + 1`): an exact high-word origin `c[bank][off + 4]`
@@ -318,18 +444,33 @@ impl AmpereLowerCtx<'_> {
                     bank,
                     byte_offset: hi_off,
                 }) = self.reg_origin(reg.saturating_add(1))
+                && let Some(lo_off) = low_word_location(hi_off)
             {
-                let lo_off = hi_off.saturating_sub(4);
-                if hi_off >= 4 && lo_off.is_multiple_of(8) {
-                    let base_lo = self.read_cbuf_u32(bank, lo_off, insn_offset)?;
-                    let mut dyn_off = self.emit(Some(IrType::U32), Inst::ISub(r_lo, base_lo));
-                    if use_uniform && uniform_reg < UREG_URZ {
-                        let u_val = self.read_ur(uniform_reg);
-                        dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, u_val));
-                    }
-                    self.known_ssbos.insert((bank, lo_off));
-                    return Ok((bank, lo_off, add_delta(self, dyn_off, signed_off)));
+                if PointerArray::unpack(lo_off).is_some() {
+                    return self.pointer_array_address(
+                        CbufOrigin::Based {
+                            bank,
+                            byte_offset: lo_off,
+                        },
+                        reg,
+                        offset_uniform,
+                        false,
+                        signed_off,
+                        insn_offset,
+                    );
                 }
+                let based = CbufOrigin::Based {
+                    bank,
+                    byte_offset: lo_off,
+                };
+                let mut dyn_off = self.ssbo_byte_offset(based, r_lo, insn_offset)?;
+                if use_uniform && uniform_reg < UREG_URZ {
+                    let u_val = self.read_ur(uniform_reg);
+                    dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, u_val));
+                }
+                self.known_ssbos.insert((bank, lo_off));
+                let dyn_off = add_delta(self, dyn_off, signed_off);
+                return Ok(buffer(bank, lo_off, dyn_off));
             }
         }
 
@@ -338,20 +479,25 @@ impl AmpereLowerCtx<'_> {
             let u_orig = self.ureg_origin(uniform_reg);
             if let Some(orig) = u_orig {
                 let (bank, byte_offset) = orig.base();
+                if PointerArray::unpack(byte_offset).is_some() {
+                    return self.pointer_array_address(
+                        orig,
+                        reg,
+                        offset_uniform,
+                        true,
+                        signed_off,
+                        insn_offset,
+                    );
+                }
                 let u_lo = self.read_ur(uniform_reg);
-                let mut dyn_off = match orig {
-                    CbufOrigin::Exact { .. } => self.const_u32(0),
-                    CbufOrigin::Based { .. } | CbufOrigin::Pair { .. } => {
-                        let base_lo = self.read_cbuf_u32(bank, byte_offset, insn_offset)?;
-                        self.emit(Some(IrType::U32), Inst::ISub(u_lo, base_lo))
-                    }
-                };
+                let mut dyn_off = self.ssbo_byte_offset(orig, u_lo, insn_offset)?;
                 if reg != REG_RZ {
                     let r_val = self.read_u32(reg);
                     dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, r_val));
                 }
                 self.known_ssbos.insert((bank, byte_offset));
-                return Ok((bank, byte_offset, add_delta(self, dyn_off, signed_off)));
+                let dyn_off = add_delta(self, dyn_off, signed_off);
+                return Ok(buffer(bank, byte_offset, dyn_off));
             }
             if !self.probing_origins
                 && uniform_pair
@@ -361,19 +507,34 @@ impl AmpereLowerCtx<'_> {
                     bank,
                     byte_offset: hi_off,
                 }) = self.ureg_origin(uniform_reg.saturating_add(1))
+                && let Some(lo_off) = low_word_location(hi_off)
             {
-                let lo_off = hi_off.saturating_sub(4);
-                if hi_off >= 4 && lo_off.is_multiple_of(8) {
-                    let base_lo = self.read_cbuf_u32(bank, lo_off, insn_offset)?;
-                    let u_lo = self.read_ur(uniform_reg);
-                    let mut dyn_off = self.emit(Some(IrType::U32), Inst::ISub(u_lo, base_lo));
-                    if reg != REG_RZ {
-                        let r_val = self.read_u32(reg);
-                        dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, r_val));
-                    }
-                    self.known_ssbos.insert((bank, lo_off));
-                    return Ok((bank, lo_off, add_delta(self, dyn_off, signed_off)));
+                if PointerArray::unpack(lo_off).is_some() {
+                    return self.pointer_array_address(
+                        CbufOrigin::Based {
+                            bank,
+                            byte_offset: lo_off,
+                        },
+                        reg,
+                        offset_uniform,
+                        true,
+                        signed_off,
+                        insn_offset,
+                    );
                 }
+                let based = CbufOrigin::Based {
+                    bank,
+                    byte_offset: lo_off,
+                };
+                let u_lo = self.read_ur(uniform_reg);
+                let mut dyn_off = self.ssbo_byte_offset(based, u_lo, insn_offset)?;
+                if reg != REG_RZ {
+                    let r_val = self.read_u32(reg);
+                    dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, r_val));
+                }
+                self.known_ssbos.insert((bank, lo_off));
+                let dyn_off = add_delta(self, dyn_off, signed_off);
+                return Ok(buffer(bank, lo_off, dyn_off));
             }
         }
 
@@ -387,7 +548,8 @@ impl AmpereLowerCtx<'_> {
                     dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, u_val));
                 }
                 self.known_ssbos.insert((bank, byte_offset));
-                return Ok((bank, byte_offset, add_delta(self, dyn_off, signed_off)));
+                let dyn_off = add_delta(self, dyn_off, signed_off);
+                return Ok(buffer(bank, byte_offset, dyn_off));
             }
         }
 
@@ -401,13 +563,15 @@ impl AmpereLowerCtx<'_> {
                     self.read_u32(reg)
                 };
                 self.known_ssbos.insert((bank, byte_offset));
-                return Ok((bank, byte_offset, add_delta(self, dyn_off, signed_off)));
+                let dyn_off = add_delta(self, dyn_off, signed_off);
+                return Ok(buffer(bank, byte_offset, dyn_off));
             }
         }
 
         self.origin_missing = true;
         if self.probing_origins {
-            return Ok((0, 0, self.const_u32(0)));
+            let zero = self.const_u32(0);
+            return Ok(buffer(0, 0, zero));
         }
         Err(ShaderError::UnsupportedFeature {
             offset: insn_offset,
@@ -415,6 +579,10 @@ impl AmpereLowerCtx<'_> {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one load per access size, each with its robust form"
+    )]
     pub(super) fn lower_ldg(
         &mut self,
         insn: &AmpereInsn,
@@ -453,7 +621,7 @@ impl AmpereLowerCtx<'_> {
                 detail: "Ampere LDG unsupported memory type",
             });
         }
-        let (cbuf_binding, cbuf_byte_offset, byte_offset) = self.resolve_global_ssbo_addr(
+        let target = self.resolve_global_ssbo_addr(
             reg,
             reg_pair,
             use_uniform,
@@ -485,6 +653,13 @@ impl AmpereLowerCtx<'_> {
             }
         };
 
+        let GlobalAddress {
+            bank: cbuf_binding,
+            location: cbuf_byte_offset,
+            ..
+        } = target;
+        let byte_offset = self.buffer_offset(target, 0);
+
         match mem_type {
             0..=3 => {
                 let access_bytes = if mem_type < 2 { 1u8 } else { 2u8 };
@@ -497,8 +672,7 @@ impl AmpereLowerCtx<'_> {
                         access_bytes,
                     },
                 );
-                let base_lo = self.read_cbuf_u32(cbuf_binding, cbuf_byte_offset, insn.offset)?;
-                let eff_byte = self.emit(Some(IrType::U32), Inst::IAdd(byte_offset, base_lo));
+                let eff_byte = self.ssbo_byte_address(target, insn.offset)?;
                 let extracted = self.extract_subword(word, eff_byte, mem_type);
                 let final_v = apply_zero(self, extracted);
                 self.write_u32(dst, final_v, guard);
@@ -535,12 +709,12 @@ impl AmpereLowerCtx<'_> {
                     },
                 );
                 let zero = self.const_u32(0);
+                let mut words = Vec::with_capacity(usize::from(count));
                 for k in 0..count {
                     let off_k = if k == 0 {
                         byte_offset
                     } else {
-                        let d = self.const_u32(u32::from(k).saturating_mul(4));
-                        self.emit(Some(IrType::U32), Inst::IAdd(byte_offset, d))
+                        self.buffer_offset(target, u32::from(k).saturating_mul(4))
                     };
                     let raw = self.emit(
                         Some(IrType::U32),
@@ -561,8 +735,14 @@ impl AmpereLowerCtx<'_> {
                         },
                     );
                     let final_v = apply_zero(self, bounded);
+                    words.push(final_v);
                     if dst != REG_RZ {
-                        self.write_u32(dst.saturating_add(k), final_v, guard);
+                        let origin = if zero_pred.is_none() {
+                            self.loaded_pointer_origin(target, &words)
+                        } else {
+                            None
+                        };
+                        self.write_u32_with_origin(dst.saturating_add(k), final_v, guard, origin);
                     }
                 }
             }
@@ -611,7 +791,7 @@ impl AmpereLowerCtx<'_> {
                 detail: "Ampere STG unsupported memory type",
             });
         }
-        let (cbuf_binding, cbuf_byte_offset, byte_offset) = self.resolve_global_ssbo_addr(
+        let target = self.resolve_global_ssbo_addr(
             reg,
             reg_pair,
             use_uniform,
@@ -631,9 +811,8 @@ impl AmpereLowerCtx<'_> {
                     (0xFFFFu32, 16u32)
                 };
                 let src_val = self.read_u32(data);
-                let base_lo = self.read_cbuf_u32(cbuf_binding, cbuf_byte_offset, insn.offset)?;
+                let eff_byte = self.ssbo_byte_address(target, insn.offset)?;
                 self.emit_predicated_side_effect(guard, |c| {
-                    let eff_byte = c.emit(Some(IrType::U32), Inst::IAdd(byte_offset, base_lo));
                     let c3 = c.const_u32(3);
                     let sh = c.emit(Some(IrType::U32), Inst::Shl(eff_byte, c3));
                     let cmask = c.const_u32(shift_mask);
@@ -643,26 +822,19 @@ impl AmpereLowerCtx<'_> {
                     let clear_mask = c.emit(Some(IrType::U32), Inst::BitNot(lane_mask));
                     let val_masked = c.emit(Some(IrType::U32), Inst::BitAnd(src_val, wmask));
                     let ins_bits = c.emit(Some(IrType::U32), Inst::Shl(val_masked, bit_off));
-                    let _ = c.emit(
-                        Some(IrType::U32),
-                        Inst::AtomicGlobalU32 {
-                            cbuf_binding,
-                            cbuf_byte_offset,
-                            byte_offset,
-                            op: AtomicOp::And,
-                            value: clear_mask,
-                        },
-                    );
-                    let _ = c.emit(
-                        Some(IrType::U32),
-                        Inst::AtomicGlobalU32 {
-                            cbuf_binding,
-                            cbuf_byte_offset,
-                            byte_offset,
-                            op: AtomicOp::Or,
-                            value: ins_bits,
-                        },
-                    );
+                    let byte_offset = c.buffer_offset(target, 0);
+                    for (op, value) in [(AtomicOp::And, clear_mask), (AtomicOp::Or, ins_bits)] {
+                        let _ = c.emit(
+                            Some(IrType::U32),
+                            Inst::AtomicGlobalU32 {
+                                cbuf_binding: target.bank,
+                                cbuf_byte_offset: target.location,
+                                byte_offset,
+                                op,
+                                value,
+                            },
+                        );
+                    }
                 });
             }
             4..=6 => {
@@ -690,20 +862,15 @@ impl AmpereLowerCtx<'_> {
                     vals.push(self.read_u32(r));
                 }
                 self.emit_predicated_side_effect(guard, |c| {
-                    for (k, &v) in vals.iter().enumerate() {
-                        let off_k = if k == 0 {
-                            byte_offset
-                        } else {
-                            let d = c.const_u32(u32::try_from(k).unwrap_or(0).saturating_mul(4));
-                            c.emit(Some(IrType::U32), Inst::IAdd(byte_offset, d))
-                        };
+                    for (k, &value) in (0u32..).zip(&vals) {
+                        let byte_offset = c.buffer_offset(target, k.saturating_mul(4));
                         c.emit(
                             None,
                             Inst::StoreGlobalU32 {
-                                cbuf_binding,
-                                cbuf_byte_offset,
-                                byte_offset: off_k,
-                                value: v,
+                                cbuf_binding: target.bank,
+                                cbuf_byte_offset: target.location,
+                                byte_offset,
+                                value,
                             },
                         );
                     }
@@ -764,7 +931,7 @@ impl AmpereLowerCtx<'_> {
                 detail: "Ampere ATOMG/RED unsupported type",
             });
         };
-        let (cbuf_binding, cbuf_byte_offset, byte_offset) = self.resolve_global_ssbo_addr(
+        let target = self.resolve_global_ssbo_addr(
             reg,
             reg_pair,
             use_uniform,
@@ -774,6 +941,19 @@ impl AmpereLowerCtx<'_> {
             insn.offset,
         )?;
         let val = self.read_u32(data);
+        let atomic = |c: &mut Self| {
+            let byte_offset = c.buffer_offset(target, 0);
+            c.emit(
+                Some(IrType::U32),
+                Inst::AtomicGlobalU32 {
+                    cbuf_binding: target.bank,
+                    cbuf_byte_offset: target.location,
+                    byte_offset,
+                    op,
+                    value: val,
+                },
+            )
+        };
         if guard.is_some() {
             let res_local = if dst == REG_RZ {
                 None
@@ -790,16 +970,7 @@ impl AmpereLowerCtx<'_> {
                 Some(loc)
             };
             self.emit_predicated_side_effect(guard, |c| {
-                let old = c.emit(
-                    Some(IrType::U32),
-                    Inst::AtomicGlobalU32 {
-                        cbuf_binding,
-                        cbuf_byte_offset,
-                        byte_offset,
-                        op,
-                        value: val,
-                    },
-                );
+                let old = atomic(c);
                 if let Some(loc) = res_local {
                     c.emit(
                         None,
@@ -815,16 +986,7 @@ impl AmpereLowerCtx<'_> {
                 self.write_u32(dst, loaded, None);
             }
         } else {
-            let old = self.emit(
-                Some(IrType::U32),
-                Inst::AtomicGlobalU32 {
-                    cbuf_binding,
-                    cbuf_byte_offset,
-                    byte_offset,
-                    op,
-                    value: val,
-                },
-            );
+            let old = atomic(self);
             if dst != REG_RZ {
                 self.write_u32(dst, old, None);
             }
@@ -1494,21 +1656,14 @@ impl AmpereLowerCtx<'_> {
             let c2 = c.const_u32(2);
             for k in 0..words {
                 let delta = k.saturating_mul(4);
-                let val = if let Some((cbuf_binding, cbuf_byte_offset, base_byte_off)) =
-                    resolved_global
-                {
-                    let g_off = if delta == 0 {
-                        base_byte_off
-                    } else {
-                        let d = c.const_u32(delta);
-                        c.emit(Some(IrType::U32), Inst::IAdd(base_byte_off, d))
-                    };
+                let val = if let Some(target) = resolved_global {
+                    let byte_offset = c.buffer_offset(target, delta);
                     let loaded = c.emit(
                         Some(IrType::U32),
                         Inst::LoadGlobalU32 {
-                            cbuf_binding,
-                            cbuf_byte_offset,
-                            byte_offset: g_off,
+                            cbuf_binding: target.bank,
+                            cbuf_byte_offset: target.location,
+                            byte_offset,
                             access_bytes: 4,
                         },
                     );

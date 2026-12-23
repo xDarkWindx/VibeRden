@@ -428,6 +428,7 @@ fn w22b_probe_and_fetch_stage_ssbos_sub_align_and_unmapped_fail_closed() {
         writable: true,
         min_byte_range: 8,
         write_extent: viberden_shader::SsboWriteExtent::default(),
+        array: None,
     };
     let mut acc = StageSsboAcc::default();
     let cbufs_both = vec![
@@ -524,6 +525,7 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
         writable: true,
         min_byte_range: 8,
         write_extent: viberden_shader::SsboWriteExtent::default(),
+        array: None,
     };
     // [B1] DeviceCaps propagation: effective_align = 32 -> guest_va 0x10010 aligns to 0x10000
     // (sub_offset = 16) and supports_buffer_f32_atomic_add = true propagates to translate_config.
@@ -675,6 +677,7 @@ fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
         min_byte_range: 16,
         writable: false,
         write_extent: viberden_shader::SsboWriteExtent::default(),
+        array: None,
     }];
     let mut acc = StageSsboAcc::default();
     fetch_stage_ssbos(
@@ -812,6 +815,7 @@ fn w22p1_delta1_ssbo_overlapping_writable_alias_and_diff_writeback() {
                 writable: w0,
                 min_byte_range: 4,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
+                array: None,
             },
             SsboBinding {
                 binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1),
@@ -820,6 +824,7 @@ fn w22p1_delta1_ssbo_overlapping_writable_alias_and_diff_writeback() {
                 writable: w1,
                 min_byte_range: 4,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
+                array: None,
             },
         ]
     };
@@ -967,6 +972,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
                 writable: w0,
                 min_byte_range: 4,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
+                array: None,
             },
             SsboBinding {
                 binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1),
@@ -975,6 +981,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
                 writable: w1,
                 min_byte_range: 4,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
+                array: None,
             },
         ]
     };
@@ -1637,5 +1644,45 @@ fn probe25_3d_greedy_ssbo_tail_trim_overcap_and_cross_class() {
     assert!(
         diag.as_deref()
             .is_some_and(|m| m.contains("storage_image="))
+    );
+}
+
+/// A storage buffer whose address is an entry of a table in GPU memory: the constant buffer holds
+/// the pointer to the table. A null or unmapped pointer reads as a null buffer, as on hardware.
+#[test]
+fn table_entry_ssbo_address_is_read_through_the_table() {
+    use super::super::ssbos::ssbo_guest_address;
+    use viberden_shader::SsboBinding;
+
+    let mut bus = SparseBus::default();
+    bus.map_zero(0x2_0000, 64);
+    bus.write_bytes(0x2_0018, &0x5_4320u64.to_le_bytes());
+    let mut cbuf = vec![0u8; 32];
+    cbuf[8..16].copy_from_slice(&0x2_0000u64.to_le_bytes());
+    cbuf[16..24].copy_from_slice(&0x9_0000u64.to_le_bytes());
+    let at = |cbuf_byte_offset: u32| SsboBinding {
+        binding: 0,
+        cbuf_binding: 0,
+        cbuf_byte_offset,
+        writable: false,
+        min_byte_range: 4,
+        write_extent: viberden_shader::SsboWriteExtent::default(),
+        array: None,
+    };
+    let entry = |holder| at(viberden_shader::ir::pack_table_entry(holder, 0x18).unwrap());
+
+    // Without an entry the pointer itself is the address.
+    assert_eq!(ssbo_guest_address(&at(8), &cbuf, &mut bus), Ok(0x2_0000));
+    assert_eq!(ssbo_guest_address(&entry(8), &cbuf, &mut bus), Ok(0x5_4320));
+    // The table changes while the constant buffer stays the same.
+    bus.write_bytes(0x2_0018, &0x6_0000u64.to_le_bytes());
+    assert_eq!(ssbo_guest_address(&entry(8), &cbuf, &mut bus), Ok(0x6_0000));
+    // Null pointer, then a pointer to unmapped memory.
+    assert_eq!(ssbo_guest_address(&entry(0), &cbuf, &mut bus), Ok(0));
+    assert_eq!(ssbo_guest_address(&entry(16), &cbuf, &mut bus), Ok(0));
+    // The pointer lies past the end of the constant buffer.
+    assert_eq!(
+        ssbo_guest_address(&entry(32), &cbuf, &mut bus),
+        Err(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))
     );
 }

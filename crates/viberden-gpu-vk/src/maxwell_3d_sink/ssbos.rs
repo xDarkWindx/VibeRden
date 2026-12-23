@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, NativeRootTables};
-use viberden_shader::{MAX_SSBO_BIND_RANGE, ShaderStage, SsboBinding};
+use viberden_shader::{MAX_SSBO_BIND_RANGE, ShaderStage, SsboBinding, split_table_entry};
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::ranges::{gpu_ranges_alias, sorted_end_ranges_overlap};
@@ -548,7 +548,7 @@ pub(crate) fn fetch_stage_ssbos_with_cache(
 /// only looks at an address when it is used.
 pub(super) fn mapped_or_null<T>(
     probed: Result<T, GpuExecError>,
-    _ssbo: &SsboBinding,
+    ssbo: &SsboBinding,
     aligned_base: u64,
     bus: &mut dyn GpuMemoryBus,
     perf: Option<&Vk3dPerfAtomics>,
@@ -560,12 +560,55 @@ pub(super) fn mapped_or_null<T>(
                 Err(GpuExecError::UnmappedGpuVa { .. })
             ) =>
         {
-            if let Some(p) = perf {
+            // An array element is expected to be no address at all.
+            if let Some(p) = perf.filter(|_| ssbo.array.is_none()) {
                 p.unmapped_ssbos.fetch_add(1, Ordering::Relaxed);
             }
             Ok(None)
         }
         other => other.map(Some),
+    }
+}
+
+/// Guest address of `ssbo`: the pointer in the constant buffer bytes `cbuf`, or the entry of the
+/// table that pointer leads to. Zero is a null buffer.
+///
+/// The entry is read from guest memory on every draw, because the table can change while the
+/// constant buffer that leads to it stays the same. Hardware reads zero through a null or unmapped
+/// pointer, so an entry that cannot be read is a null buffer too.
+pub(super) fn ssbo_guest_address(
+    ssbo: &SsboBinding,
+    cbuf: &[u8],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<u64, GpuExecError> {
+    const OOB: GpuExecError = GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob");
+    let (pointer_offset, entry) = split_table_entry(ssbo.cbuf_byte_offset);
+    let off = usize::try_from(pointer_offset).map_err(|_| OOB)?;
+    let pointer = cbuf
+        .get(off..off.saturating_add(8))
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_le_bytes);
+    let Some(pointer) = pointer else {
+        return if ssbo.array.is_some() {
+            Ok(0)
+        } else {
+            Err(OOB)
+        };
+    };
+    let Some(entry_offset) = entry else {
+        return Ok(pointer);
+    };
+    let Some(entry_va) = pointer
+        .checked_add(u64::from(entry_offset))
+        .filter(|_| pointer != 0)
+    else {
+        return Ok(0);
+    };
+    let mut raw = [0u8; 8];
+    match bus.read_gpu(GpuVAddr::new(entry_va), &mut raw) {
+        Ok(()) => Ok(u64::from_le_bytes(raw)),
+        Err(GpuExecError::UnmappedGpuVa { .. }) => Ok(0),
+        Err(e) => Err(e),
     }
 }
 
@@ -594,33 +637,13 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
                 for (dst, &w) in rt_bytes.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
                     *dst = w.to_le_bytes();
                 }
-                let off = usize::try_from(ssbo.cbuf_byte_offset)
-                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-                let end = off
-                    .checked_add(8)
-                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-                let addr_slice = rt_bytes
-                    .get(off..end)
-                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-                let mut addr_le = [0u8; 8];
-                addr_le.copy_from_slice(addr_slice);
-                u64::from_le_bytes(addr_le)
+                ssbo_guest_address(ssbo, &rt_bytes, bus)?
             } else if let Some(cbuf_bytes) = cbufs
                 .iter()
                 .find(|(st, slot, _)| *st == stage && *slot == ssbo.cbuf_binding)
                 .map(|(_, _, data)| data.as_ref())
             {
-                let off = usize::try_from(ssbo.cbuf_byte_offset)
-                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-                let end = off
-                    .checked_add(8)
-                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-                let addr_slice = cbuf_bytes
-                    .get(off..end)
-                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-                let mut addr_le = [0u8; 8];
-                addr_le.copy_from_slice(addr_slice);
-                u64::from_le_bytes(addr_le)
+                ssbo_guest_address(ssbo, cbuf_bytes, bus)?
             } else {
                 0
             }
@@ -630,17 +653,7 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
                 .find(|(st, slot, _)| *st == stage && *slot == ssbo.cbuf_binding)
                 .map(|(_, _, data)| data.as_ref())
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
-            let off = usize::try_from(ssbo.cbuf_byte_offset)
-                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-            let end = off
-                .checked_add(8)
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-            let addr_slice = cbuf_bytes
-                .get(off..end)
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
-            let mut addr_le = [0u8; 8];
-            addr_le.copy_from_slice(addr_slice);
-            u64::from_le_bytes(addr_le)
+            ssbo_guest_address(ssbo, cbuf_bytes, bus)?
         };
         if guest_va == 0 {
             acc.push_null(stage, ssbo);

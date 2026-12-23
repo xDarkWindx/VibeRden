@@ -10,6 +10,8 @@ mod lower_fp;
 mod lower_int;
 mod lower_io;
 mod lower_mem;
+mod lower_ptr_array;
+mod lower_ptr_select;
 mod lower_tex;
 mod structurize;
 

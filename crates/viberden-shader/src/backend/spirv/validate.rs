@@ -44,6 +44,7 @@ const OP_IMAGE_TEXEL_POINTER: u16 = 60;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
+const OP_COPY_OBJECT: u16 = 83;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_SAMPLED_IMAGE: u16 = 86;
@@ -134,6 +135,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_VARIABLE
         | OP_LOAD
         | OP_ACCESS_CHAIN
+        | OP_COPY_OBJECT
         | OP_IMAGE_TEXEL_POINTER
         | OP_COMPOSITE_CONSTRUCT
         | OP_COMPOSITE_EXTRACT
@@ -380,6 +382,7 @@ pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
                 OP_LOAD
                     | OP_STORE
                     | OP_ACCESS_CHAIN
+                    | OP_COPY_OBJECT
                     | OP_IMAGE_TEXEL_POINTER
                     | OP_COMPOSITE_CONSTRUCT
                     | OP_SAMPLED_IMAGE

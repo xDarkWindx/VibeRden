@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::contract::{
-    BindingClass, ShaderCacheKey, ShaderError, cbuf_descriptor_binding, resolve_descriptor_binding,
+    BindingClass, ShaderCacheKey, ShaderError, array_element_binding, cbuf_descriptor_binding,
+    resolve_descriptor_binding,
 };
 use crate::ir::{
     AttrId, BlockId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, LocalId,
-    SsboBinding, SsboWriteExtent, StorageImageBinding, StorageImageDim, StorageImageFormat,
-    StorageImageHandle, SysVal, TexTarget, Texture2dBinding, ValueId,
+    PointerArray, SsboBinding, SsboWriteExtent, StorageImageBinding, StorageImageDim,
+    StorageImageFormat, StorageImageHandle, SysVal, TexTarget, Texture2dBinding, ValueId,
+    split_table_entry,
 };
 
 /// Bounded node-visit budget preventing runaway IR analysis passes (§8.3).
@@ -122,7 +124,7 @@ pub const MAX_LOCAL_MEM_WORDS: u32 = 16_384;
 /// Maximum workgroup shared memory words (`48 KiB`, Maxwell `SM_53` hardware cap, `[B5]`).
 pub const MAX_SHARED_MEM_WORDS: u32 = 12_288;
 
-fn static_word_index(program: &IrProgram, val: ValueId) -> Option<u32> {
+pub(crate) fn static_word_index(program: &IrProgram, val: ValueId) -> Option<u32> {
     match program.get_inst(val).map(|n| &n.inst)? {
         Inst::ConstU32(w) => Some(*w),
         Inst::IAdd(a, b) => match (
@@ -322,6 +324,7 @@ fn record_storage_image_inst(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "internal helper splitting resource finalization from IR walk"
 )]
 fn finalize_collected_resources(
@@ -376,29 +379,61 @@ fn finalize_collected_resources(
     };
     let mut ssbos = Vec::with_capacity(ssbo_map.len());
     let mut uses_ssbo_writes = false;
-    for (idx, ((cbuf_binding, cbuf_byte_offset), (writable, min_byte_range))) in
-        ssbo_map.into_iter().enumerate()
-    {
-        let slot = u32::try_from(idx).unwrap_or(u32::MAX);
-        let binding = resolve_descriptor_binding(program.stage, BindingClass::Ssbo, slot)?;
-        if writable {
-            uses_ssbo_writes = true;
+    let mut arrays: Vec<SsboArray> = Vec::new();
+    let mut slot = 0u32;
+    for ((cbuf_binding, location), (writable, min_byte_range)) in ssbo_map {
+        uses_ssbo_writes |= writable;
+        if let Some(array) = PointerArray::unpack(location) {
+            SsboArray::add(
+                &mut arrays,
+                SsboArray {
+                    cbuf_binding,
+                    array,
+                    len: PointerArray::MAX_LEN,
+                    writable,
+                    min_byte_range,
+                },
+            );
+            continue;
         }
         let write_extent = if writable {
             write_extents
-                .get(&(cbuf_binding, cbuf_byte_offset))
+                .get(&(cbuf_binding, location))
                 .copied()
                 .unwrap_or_default()
         } else {
             SsboWriteExtent::default()
         };
         ssbos.push(SsboBinding {
-            binding,
+            binding: resolve_descriptor_binding(program.stage, BindingClass::Ssbo, slot)?,
             cbuf_binding,
-            cbuf_byte_offset,
+            cbuf_byte_offset: location,
             writable,
             min_byte_range,
             write_extent,
+            array: None,
+        });
+        slot = slot.saturating_add(1);
+    }
+    for array in arrays {
+        let binding = resolve_descriptor_binding(program.stage, BindingClass::Ssbo, slot)?;
+        for (element, location) in (0..).zip(array.array.locations(array.len)) {
+            ssbos.push(SsboBinding {
+                binding: array_element_binding(binding, element),
+                cbuf_binding: array.cbuf_binding,
+                cbuf_byte_offset: location,
+                writable: array.writable,
+                min_byte_range: array.min_byte_range,
+                write_extent: SsboWriteExtent::default(),
+                array: Some(array.array),
+            });
+            // Each element takes one of the descriptors a stage can have.
+            slot = slot.saturating_add(1);
+        }
+    }
+    if slot > BindingClass::Ssbo.max_per_stage() {
+        return Err(ShaderError::ResourceBindingError {
+            reason: "logical descriptor index exceeds per-stage class cap",
         });
     }
     program.resources.ssbos = ssbos;
@@ -647,6 +682,38 @@ fn record_tex_inst(inst: &Inst, tex_keys: &mut TexKeyMap) -> Result<(), ShaderEr
     Ok(())
 }
 
+/// Pointer arrays of the program that become one array of descriptors.
+#[derive(Debug, Clone, Copy)]
+struct SsboArray {
+    cbuf_binding: u32,
+    array: PointerArray,
+    len: u32,
+    writable: bool,
+    min_byte_range: u32,
+}
+
+impl SsboArray {
+    /// Adds `new` to the one of `arrays` it shares elements with, or as another one.
+    ///
+    /// A constant buffer often holds several arrays one after the other. Since none has a known
+    /// length, each would bind the elements of the next ones again. `new` must not start before an
+    /// earlier array of the same kind.
+    fn add(arrays: &mut Vec<Self>, new: Self) {
+        for old in arrays.iter_mut() {
+            if old.cbuf_binding == new.cbuf_binding
+                && let Some(index) = old.array.index_of(new.array)
+                && index <= old.len
+            {
+                old.len = old.len.max(index.saturating_add(new.len));
+                old.writable |= new.writable;
+                old.min_byte_range = old.min_byte_range.max(new.min_byte_range);
+                return;
+            }
+        }
+        arrays.push(new);
+    }
+}
+
 fn record_ssbo_inst(
     program: &IrProgram,
     inst: &Inst,
@@ -697,7 +764,10 @@ fn record_ssbo_inst(
         _ => return,
     };
     let cbuf_entry = cbuf_max.entry(key.0).or_insert(0);
-    *cbuf_entry = (*cbuf_entry).max(key.1.saturating_add(4));
+    // The constant buffer may end before the last element an index could reach.
+    if PointerArray::unpack(key.1).is_none() {
+        *cbuf_entry = (*cbuf_entry).max(split_table_entry(key.1).0.saturating_add(4));
+    }
     let min_range = static_ssbo_min_range(program, byte_offset, width_bytes);
     let entry = ssbo_map.entry(key).or_insert((writable, 4));
     entry.0 |= writable;

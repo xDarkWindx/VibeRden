@@ -8,6 +8,7 @@ use crate::backend::spirv::emit_io::{
     emit_store_attr_vertex_inst, emit_sysval_inst, emit_terminator_inst, emit_tex_inst,
     input_var_key, ir_writes_frag_depth, output_var_key,
 };
+use crate::backend::spirv::emit_mem::SsboArrayVar;
 use crate::backend::spirv::emit_mem::{MemEmitOutcome, emit_mem_inst};
 use crate::backend::spirv::ops::{
     BUILTIN_BASE_INSTANCE, BUILTIN_CLIP_DISTANCE, BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH,
@@ -160,10 +161,15 @@ pub(super) struct SpirvBuilder<'a> {
     /// bindless heap. Set by `emit_tex_inst` around one instruction; [`Self::lookup_tex_var`] then
     /// returns [`HEAP_TEX_PTR`] and [`Self::load_tex`] builds the value from the heap.
     pub(super) tex_heap: Option<(u32, TexTarget)>,
+    /// Block type behind each pointer type to a storage buffer block.
+    pub(super) ssbo_blocks: BTreeMap<u32, u32>,
     pub(super) ssbo_u32_types: Option<(u32, u32)>,
     pub(super) ssbo_f32_types: Option<(u32, u32)>,
     pub(super) ssbo_vars: BTreeMap<(u32, u32), (u32, u32)>,
-    pub(super) ssbo_f32_vars: BTreeMap<(u32, u32), u32>,
+    pub(super) ssbo_f32_vars: BTreeMap<u32, u32>,
+    pub(super) ssbo_arrays: Vec<SsboArrayVar>,
+    /// SPIR-V result of each [`Inst::ElementOffset`], with the element it is for.
+    pub(super) element_offsets: BTreeMap<u32, u32>,
     pub(super) storage_image_vars:
         BTreeMap<StorageImageHandle, (u32, u32, StorageImageDim, StorageImageFormat)>,
     pub(super) local_mem_var: Option<(u32, u32)>,
@@ -216,10 +222,13 @@ impl<'a> SpirvBuilder<'a> {
             heap_image_vars: BTreeMap::new(),
             heap_sampler_var: None,
             tex_heap: None,
+            ssbo_blocks: BTreeMap::new(),
             ssbo_u32_types: None,
             ssbo_f32_types: None,
             ssbo_vars: BTreeMap::new(),
             ssbo_f32_vars: BTreeMap::new(),
+            ssbo_arrays: Vec::new(),
+            element_offsets: BTreeMap::new(),
             storage_image_vars: BTreeMap::new(),
             local_mem_var: None,
             shared_mem_var: None,
@@ -1612,11 +1621,11 @@ impl<'a> SpirvBuilder<'a> {
         var_id
     }
 
-    fn decorate_non_uniform(&mut self, id: u32) {
+    pub(super) fn decorate_non_uniform(&mut self, id: u32) {
         push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_NON_UNIFORM]);
     }
 
-    fn emit_u32_op(&mut self, op: u16, a: u32, b: u32) -> u32 {
+    pub(super) fn emit_u32_op(&mut self, op: u16, a: u32, b: u32) -> u32 {
         let id = self.alloc_id();
         push_op(&mut self.body, op, &[self.ty_u32, id, a, b]);
         id
@@ -2687,12 +2696,7 @@ fn declare_program_resources(
         )?;
     }
     for ssbo in &program.resources.ssbos {
-        b.declare_ssbo(
-            ssbo.binding,
-            ssbo.cbuf_binding,
-            ssbo.cbuf_byte_offset,
-            ssbo.writable,
-        );
+        b.declare_ssbo(ssbo, &program.resources.ssbos)?;
     }
     for img in &program.resources.storage_images {
         b.declare_storage_image(*img)?;

@@ -468,6 +468,7 @@ impl LogicalDeviceFeatureFlags {
     const SAMPLER_FILTER_MINMAX: u64 = 0x8000_0000;
     const TRANSFORM_FEEDBACK: u64 = 1 << 32;
     const SUBGROUP_SIZE_CONTROL: u64 = 1 << 33;
+    const STORAGE_BUFFER_ARRAY_INDEXING: u64 = 1 << 36;
     const OCCLUSION_QUERY_PRECISE: u64 = 1 << 37;
     const ALL: Self = Self(u64::MAX);
 
@@ -685,6 +686,7 @@ struct ProbedOptionalFeatures {
     depth_bias_force_unorm: bool,
     transform_feedback: bool,
     subgroup_size_control: bool,
+    storage_buffer_array_indexing: bool,
     max_compute_workgroup_subgroups: u32,
 }
 
@@ -800,6 +802,9 @@ fn probe_optional_ssbo_atomic_features(
     let transform_feedback_ok = has_transform_feedback_ext
         && transform_fb.transform_feedback == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::TRANSFORM_FEEDBACK);
+    let storage_buffer_array_indexing_ok = vk12.shader_storage_buffer_array_non_uniform_indexing
+        == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::STORAGE_BUFFER_ARRAY_INDEXING);
     let subgroup_size_control_ok = vk13.subgroup_size_control == vk::TRUE
         && props_subgroup_ctrl
             .required_subgroup_size_stages
@@ -822,6 +827,7 @@ fn probe_optional_ssbo_atomic_features(
         depth_bias_force_unorm: depth_bias_force_unorm_ok,
         transform_feedback: transform_feedback_ok,
         subgroup_size_control: subgroup_size_control_ok,
+        storage_buffer_array_indexing: storage_buffer_array_indexing_ok,
         max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
 }
@@ -914,6 +920,9 @@ fn init_logical_device(
     if opt.subgroup_size_control {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SUBGROUP_SIZE_CONTROL;
     }
+    if opt.storage_buffer_array_indexing {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::STORAGE_BUFFER_ARRAY_INDEXING;
+    }
     let mut en11 = vk::PhysicalDeviceVulkan11Features::default()
         .shader_draw_parameters(opt.shader_draw_parameters);
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -927,6 +936,7 @@ fn init_logical_device(
         .shader_output_viewport_index(opt.shader_viewport_index_layer)
         .shader_output_layer(opt.shader_viewport_index_layer)
         .shader_sampled_image_array_non_uniform_indexing(opt.bindless_texture_heap)
+        .shader_storage_buffer_array_non_uniform_indexing(opt.storage_buffer_array_indexing)
         .descriptor_binding_sampled_image_update_after_bind(opt.bindless_texture_heap)
         .descriptor_binding_partially_bound(opt.bindless_texture_heap);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -1517,6 +1527,14 @@ impl VkHeadlessContext {
     pub const fn transform_feedback_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::TRANSFORM_FEEDBACK)
+    }
+
+    /// Returns whether shaders can index an array of storage buffers by a value that differs between
+    /// invocations (`shaderStorageBufferArrayNonUniformIndexing`).
+    #[must_use]
+    pub const fn storage_buffer_array_indexing_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::STORAGE_BUFFER_ARRAY_INDEXING)
     }
 
     /// Returns whether Vulkan 1.0 `logicOp` was enabled on the logical device.

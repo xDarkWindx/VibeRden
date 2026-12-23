@@ -11,19 +11,21 @@ use crate::backend::spirv::ops::{
     OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_EXCHANGE, OP_ATOMIC_FADD_EXT, OP_ATOMIC_IADD,
     OP_ATOMIC_LOAD, OP_ATOMIC_OR, OP_ATOMIC_SMAX, OP_ATOMIC_SMIN, OP_ATOMIC_UMAX, OP_ATOMIC_UMIN,
     OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND, OP_BRANCH, OP_BRANCH_CONDITIONAL,
-    OP_COMPOSITE_CONSTRUCT, OP_CONTROL_BARRIER, OP_DECORATE, OP_IADD, OP_IEQUAL, OP_IMAGE_READ,
-    OP_IMAGE_TEXEL_POINTER, OP_IMAGE_WRITE, OP_ISUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND,
-    OP_LOGICAL_OR, OP_LOOP_MERGE, OP_MEMBER_DECORATE, OP_MEMORY_BARRIER, OP_PHI, OP_SELECT,
-    OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_POINTER,
-    OP_TYPE_STRUCT, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL,
-    OP_VARIABLE, SCOPE_DEVICE, SCOPE_INVOCATION, SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_ALL,
-    SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE, STORAGE_IMAGE, STORAGE_PRIVATE,
-    STORAGE_STORAGE_BUFFER, STORAGE_UNIFORM_CONSTANT, STORAGE_WORKGROUP, push_op,
+    OP_COMPOSITE_CONSTRUCT, OP_CONTROL_BARRIER, OP_COPY_OBJECT, OP_DECORATE, OP_IADD, OP_IEQUAL,
+    OP_IMAGE_READ, OP_IMAGE_TEXEL_POINTER, OP_IMAGE_WRITE, OP_ISUB, OP_LABEL, OP_LOAD,
+    OP_LOGICAL_AND, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_MEMBER_DECORATE, OP_MEMORY_BARRIER, OP_PHI,
+    OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE,
+    OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_UDIV, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL,
+    OP_ULESS_THAN, OP_ULESS_THAN_EQUAL, OP_VARIABLE, SCOPE_DEVICE, SCOPE_INVOCATION,
+    SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_ALL, SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE,
+    STORAGE_IMAGE, STORAGE_PRIVATE, STORAGE_STORAGE_BUFFER, STORAGE_UNIFORM_CONSTANT,
+    STORAGE_WORKGROUP, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeKey};
-use crate::contract::{ShaderError, ShaderStage};
+use crate::contract::{ShaderError, ShaderStage, split_array_binding};
 use crate::ir::{
-    AtomicOp, BarrierScope, Inst, StorageImageBinding, StorageImageDim, StorageImageFormat, ValueId,
+    AtomicOp, BarrierScope, Inst, PointerArray, SsboBinding, StorageImageBinding, StorageImageDim,
+    StorageImageFormat, ValueId, split_table_entry,
 };
 
 impl SpirvBuilder<'_> {
@@ -146,6 +148,7 @@ impl SpirvBuilder<'_> {
             pointee: self.ty_u32,
         });
         let pair = (ptr_struct, ptr_elem);
+        self.ssbo_blocks.insert(ptr_struct, struct_ty);
         self.ssbo_u32_types = Some(pair);
         pair
     }
@@ -181,61 +184,79 @@ impl SpirvBuilder<'_> {
             pointee: self.ty_f32,
         });
         let pair = (ptr_struct, ptr_elem);
+        self.ssbo_blocks.insert(ptr_struct, struct_ty);
         self.ssbo_f32_types = Some(pair);
         pair
     }
 
+    /// Declares the variable of `ssbo`, one of `all`. The elements of a pointer array share one, an
+    /// array of blocks.
     pub(super) fn declare_ssbo(
         &mut self,
-        binding: u32,
-        cbuf_binding: u32,
-        cbuf_byte_offset: u32,
-        writable: bool,
-    ) {
-        if self
-            .ssbo_vars
-            .contains_key(&(cbuf_binding, cbuf_byte_offset))
-        {
-            return;
+        ssbo: &SsboBinding,
+        all: &[SsboBinding],
+    ) -> Result<(), ShaderError> {
+        let (binding, element) = split_array_binding(ssbo.binding);
+        let key = (ssbo.cbuf_binding, ssbo.cbuf_byte_offset);
+        if element != 0 || (ssbo.array.is_none() && self.ssbo_vars.contains_key(&key)) {
+            return Ok(());
         }
-        let (ptr_struct, _) = self.ensure_ssbo_u32_types();
-        let var_id = self.alloc_id();
-        push_op(
-            &mut self.annotations,
-            OP_DECORATE,
-            &[var_id, DEC_DESCRIPTOR_SET, 0],
-        );
-        push_op(
-            &mut self.annotations,
-            OP_DECORATE,
-            &[var_id, DEC_BINDING, binding],
-        );
-        if !writable {
+        let len = ssbo.array.map(|_| {
+            let elements = all
+                .iter()
+                .filter(|other| split_array_binding(other.binding).0 == binding);
+            u32::try_from(elements.count()).unwrap_or(u32::MAX)
+        });
+        if len.is_some() {
+            if !self.device_caps.supports_descriptor_indexing {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "an array of pointers requires DeviceCaps::supports_descriptor_indexing",
+                });
+            }
+            self.capabilities
+                .enable(SpvCapabilities::SHADER_NON_UNIFORM);
+            self.capabilities
+                .enable(SpvCapabilities::STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+        }
+        let (ptr_block, _) = self.ensure_ssbo_u32_types();
+        let var_id = self.declare_ssbo_var(ptr_block, len, binding);
+        if !ssbo.writable {
             push_op(
                 &mut self.annotations,
                 OP_DECORATE,
                 &[var_id, DEC_NON_WRITABLE],
             );
         }
-        push_op(
-            &mut self.types_consts_vars,
-            OP_VARIABLE,
-            &[ptr_struct, var_id, STORAGE_STORAGE_BUFFER],
-        );
-        self.ssbo_vars
-            .insert((cbuf_binding, cbuf_byte_offset), (var_id, binding));
+        match (ssbo.array, len) {
+            (Some(array), Some(len)) => self.ssbo_arrays.push(SsboArrayVar {
+                cbuf_binding: ssbo.cbuf_binding,
+                array,
+                len,
+                var: var_id,
+                binding,
+            }),
+            _ => {
+                self.ssbo_vars.insert(key, (var_id, binding));
+            }
+        }
+        Ok(())
     }
 
-    fn declare_ssbo_f32_alias(
-        &mut self,
-        cbuf_binding: u32,
-        cbuf_byte_offset: u32,
-        binding: u32,
-    ) -> u32 {
-        if let Some(&var_id) = self.ssbo_f32_vars.get(&(cbuf_binding, cbuf_byte_offset)) {
-            return var_id;
-        }
-        let (ptr_struct, _) = self.ensure_ssbo_f32_types();
+    /// Declares a variable of the block behind `ptr_block`, or of `len` of them.
+    fn declare_ssbo_var(&mut self, ptr_block: u32, len: Option<u32>, binding: u32) -> u32 {
+        let ptr_var = match len {
+            None => ptr_block,
+            Some(len) => {
+                let elem = self.ssbo_blocks.get(&ptr_block).copied().unwrap_or(0);
+                let len_const = self.const_u32(len);
+                let pointee = self.intern_type(SpvTypeKey::Array { elem, len_const });
+                self.intern_type(SpvTypeKey::Pointer {
+                    storage: STORAGE_STORAGE_BUFFER,
+                    pointee,
+                })
+            }
+        };
         let var_id = self.alloc_id();
         push_op(
             &mut self.annotations,
@@ -250,10 +271,19 @@ impl SpirvBuilder<'_> {
         push_op(
             &mut self.types_consts_vars,
             OP_VARIABLE,
-            &[ptr_struct, var_id, STORAGE_STORAGE_BUFFER],
+            &[ptr_var, var_id, STORAGE_STORAGE_BUFFER],
         );
-        self.ssbo_f32_vars
-            .insert((cbuf_binding, cbuf_byte_offset), var_id);
+        var_id
+    }
+
+    /// The variable of the blocks at `binding`, seen as `f32` words.
+    fn declare_ssbo_f32_alias(&mut self, binding: u32, len: Option<u32>) -> u32 {
+        if let Some(&var_id) = self.ssbo_f32_vars.get(&binding) {
+            return var_id;
+        }
+        let (ptr_block, _) = self.ensure_ssbo_f32_types();
+        let var_id = self.declare_ssbo_var(ptr_block, len, binding);
+        self.ssbo_f32_vars.insert(binding, var_id);
         var_id
     }
 
@@ -285,7 +315,8 @@ impl SpirvBuilder<'_> {
         if word_count == 0 || self.shared_mem_var.is_some() {
             return;
         }
-        let len_id = self.const_u32(word_count);
+        let spare = u32::from(has_spare_shared_word(word_count));
+        let len_id = self.const_u32(word_count.saturating_add(spare));
         let arr_ty = self.intern_type(SpvTypeKey::Array {
             elem: self.ty_u32,
             len_const: len_id,
@@ -306,18 +337,21 @@ impl SpirvBuilder<'_> {
     }
 }
 
-/// Computes `word_idx = (byte_offset + sub_off) >> 2` and a full-width prefix + upper-bound
-/// guard using `OpArrayLength`:
-/// `in_bounds = (eff >= sub_off) && (width <= physical_bytes) && (eff <= physical_bytes - width)`
-/// (`#239 [B1]`, `#249 [B1]`, `#253`, consuming 0 bytes of push constants).
-fn emit_ssbo_word_index_checked(
+/// Bytes between the bound start of a storage buffer and the address the guest holds.
+///
+/// Zero for a table entry or an array element: the frontend measured its byte offset from the bound
+/// start already, because the address is not at a fixed place of a constant buffer.
+fn emit_ssbo_sub_offset(
     b: &mut SpirvBuilder<'_>,
-    ssbo_var: u32,
     cbuf_binding: u32,
     cbuf_byte_offset: u32,
-    byte_offset_id: u32,
-    width_bytes: u32,
-) -> Result<(u32, u32), ShaderError> {
+) -> Result<u32, ShaderError> {
+    let zero_id = b.const_u32(0);
+    if split_table_entry(cbuf_byte_offset).1.is_some()
+        || PointerArray::unpack(cbuf_byte_offset).is_some()
+    {
+        return Ok(zero_id);
+    }
     let (cbuf_var_id, _) =
         b.cbuf_vars
             .get(&cbuf_binding)
@@ -326,7 +360,6 @@ fn emit_ssbo_word_index_checked(
                 word_offset: 0,
                 reason: "undeclared cbuf binding for SSBO sub-alignment",
             })?;
-    let zero_id = b.const_u32(0);
     let vec_idx = b.const_u32(cbuf_byte_offset / 16);
     let comp_idx = b.const_u32((cbuf_byte_offset % 16) / 4);
     let cbuf_ptr = b.alloc_id();
@@ -356,18 +389,268 @@ fn emit_ssbo_word_index_checked(
         OP_BITWISE_AND,
         &[b.ty_u32, sub_off, addr_lo, mask_id],
     );
-    let eff_byte_off = b.alloc_id();
+    Ok(sub_off)
+}
+
+/// The variable of an array of storage buffers.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SsboArrayVar {
+    cbuf_binding: u32,
+    array: PointerArray,
+    len: u32,
+    var: u32,
+    binding: u32,
+}
+
+/// A checked access to one word of a storage buffer.
+#[derive(Clone, Copy)]
+struct SsboAccess {
+    binding: u32,
+    /// Blocks in the variable, when it is an array.
+    len: Option<u32>,
+    /// Pointer to the block.
+    block: u32,
+    /// Array element of the block, when it is only known at run time.
+    element: Option<u32>,
+    word_idx: u32,
+    in_bounds: u32,
+}
+
+impl SsboAccess {
+    /// Pointer of type `ptr_elem` to the word. Only for use where `in_bounds` is true.
+    fn word_ptr(&self, b: &mut SpirvBuilder<'_>, ptr_elem: u32) -> u32 {
+        let zero_id = b.const_u32(0);
+        let ptr = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_ACCESS_CHAIN,
+            &[ptr_elem, ptr, self.block, zero_id, self.word_idx],
+        );
+        if self.element.is_some() {
+            b.decorate_non_uniform(ptr);
+        }
+        ptr
+    }
+}
+
+/// Pointer to the block at `element` of the array of blocks `var`.
+fn emit_ssbo_element_ptr(
+    b: &mut SpirvBuilder<'_>,
+    ptr_block: u32,
+    var: u32,
+    element: Option<u32>,
+) -> u32 {
+    let Some(element) = element else {
+        return var;
+    };
+    let block = b.alloc_id();
     push_op(
         &mut b.body,
-        OP_IADD,
-        &[b.ty_u32, eff_byte_off, byte_offset_id, sub_off],
+        OP_ACCESS_CHAIN,
+        &[ptr_block, block, var, element],
     );
+    b.decorate_non_uniform(block);
+    block
+}
+
+/// The block that an access goes to.
+struct SsboTarget {
+    binding: u32,
+    /// Number of descriptors in the binding, if it is an array.
+    len: Option<u32>,
+    block: u32,
+    /// For an array, the descriptor's index and whether the array has the wanted element.
+    element: Option<(u32, u32)>,
+}
+
+fn emit_ssbo_target(
+    b: &mut SpirvBuilder<'_>,
+    cbuf_binding: u32,
+    location: u32,
+    byte_offset_id: u32,
+) -> Result<SsboTarget, ShaderError> {
+    const UNDECLARED: ShaderError = ShaderError::InvalidSpirv {
+        word_offset: 0,
+        reason: "undeclared SSBO binding (run collect_resources first)",
+    };
+    // The descriptor index and whether it is inside the array.
+    let (var, binding, len, element) = match PointerArray::unpack(location) {
+        None => {
+            let key = (cbuf_binding, location);
+            let &(var, binding) = b.ssbo_vars.get(&key).ok_or(UNDECLARED)?;
+            (var, binding, None, None)
+        }
+        Some(array) => {
+            let mut arrays = b.ssbo_arrays.iter();
+            let &declared = arrays
+                .find(|declared| {
+                    declared.cbuf_binding == cbuf_binding
+                        && declared
+                            .array
+                            .index_of(array)
+                            .is_some_and(|index| index < declared.len)
+                })
+                .ok_or(UNDECLARED)?;
+            let &element =
+                b.element_offsets
+                    .get(&byte_offset_id)
+                    .ok_or(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "access to a pointer array without its element",
+                    })?;
+            let first = b.const_u32(declared.array.first);
+            let stride = b.const_u32(array.stride);
+            let len = b.const_u32(declared.len);
+            let zero = b.const_u32(0);
+            let from_first = b.emit_u32_op(OP_ISUB, element, first);
+            let index = b.emit_u32_op(OP_UDIV, from_first, stride);
+            let inside = b.alloc_id();
+            push_op(&mut b.body, OP_ULESS_THAN, &[b.ty_bool, inside, index, len]);
+            // Even a length query must name a descriptor that exists.
+            let index_or_first = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_SELECT,
+                &[b.ty_u32, index_or_first, inside, index, zero],
+            );
+            b.decorate_non_uniform(index_or_first);
+            (
+                declared.var,
+                declared.binding,
+                Some(declared.len),
+                Some((index_or_first, inside)),
+            )
+        }
+    };
+    let (ptr_block, _) = b.ensure_ssbo_u32_types();
+    let block = emit_ssbo_element_ptr(b, ptr_block, var, element.map(|(index, _)| index));
+    Ok(SsboTarget {
+        binding,
+        len,
+        block,
+        element,
+    })
+}
+
+/// Finds the word of a read that `robustBufferAccess2` answers with zero when it is out of bounds,
+/// so that the read needs no branch: a shader has thousands of them, and each branch costs the
+/// driver's compiler and the GPU.
+///
+/// The result has no valid `in_bounds`.
+fn emit_robust_ssbo_word(
+    b: &mut SpirvBuilder<'_>,
+    cbuf_binding: u32,
+    location: u32,
+    byte_offset_id: u32,
+) -> Result<SsboAccess, ShaderError> {
+    /// Its last byte is at 4 GiB, past the largest range that a descriptor can have.
+    const OUT_OF_BOUNDS_WORD: u32 = u32::MAX >> 2;
+    let target = emit_ssbo_target(b, cbuf_binding, location, byte_offset_id)?;
+    let (byte_offset, mut valid) =
+        emit_ssbo_byte_offset(b, cbuf_binding, location, byte_offset_id)?;
+    if let Some((_, inside)) = target.element {
+        let both = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_LOGICAL_AND,
+            &[b.ty_bool, both, inside, valid],
+        );
+        valid = both;
+    }
+    let two = b.const_u32(2);
+    let word = b.emit_u32_op(OP_SHIFT_RIGHT_LOGICAL, byte_offset, two);
+    let outside = b.const_u32(OUT_OF_BOUNDS_WORD);
+    let word_idx = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_SELECT,
+        &[b.ty_u32, word_idx, valid, word, outside],
+    );
+    Ok(SsboAccess {
+        binding: target.binding,
+        len: target.len,
+        block: target.block,
+        element: target.element.map(|(index, _)| index),
+        word_idx,
+        in_bounds: valid,
+    })
+}
+
+/// Finds the block that an access goes to and checks its bounds ([`emit_ssbo_word_index_checked`]).
+fn emit_ssbo_access(
+    b: &mut SpirvBuilder<'_>,
+    cbuf_binding: u32,
+    location: u32,
+    byte_offset_id: u32,
+    width_bytes: u32,
+) -> Result<SsboAccess, ShaderError> {
+    let SsboTarget {
+        binding,
+        len,
+        block,
+        element,
+    } = emit_ssbo_target(b, cbuf_binding, location, byte_offset_id)?;
+    let index = element.map(|(index, _)| index);
+    let (word_idx, mut in_bounds) = emit_ssbo_word_index_checked(
+        b,
+        block,
+        cbuf_binding,
+        location,
+        byte_offset_id,
+        width_bytes,
+    )?;
+    if let Some((_, inside)) = element {
+        let both = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_LOGICAL_AND,
+            &[b.ty_bool, both, inside, in_bounds],
+        );
+        in_bounds = both;
+    }
+    Ok(SsboAccess {
+        binding,
+        len,
+        block,
+        element: index,
+        word_idx,
+        in_bounds,
+    })
+}
+
+/// Computes the offset of an access from the start of its binding, and whether it is valid: it is
+/// not when the sum wraps around.
+fn emit_ssbo_byte_offset(
+    b: &mut SpirvBuilder<'_>,
+    cbuf_binding: u32,
+    cbuf_byte_offset: u32,
+    byte_offset_id: u32,
+) -> Result<(u32, u32), ShaderError> {
+    let sub_off = emit_ssbo_sub_offset(b, cbuf_binding, cbuf_byte_offset)?;
+    let eff_byte_off = b.emit_u32_op(OP_IADD, byte_offset_id, sub_off);
     let no_wrap_prefix = b.alloc_id();
     push_op(
         &mut b.body,
         OP_UGREATER_THAN_EQUAL,
         &[b.ty_bool, no_wrap_prefix, eff_byte_off, sub_off],
     );
+    Ok((eff_byte_off, no_wrap_prefix))
+}
+
+/// Computes `word_idx = (byte_offset + sub_off) >> 2` and a full-width prefix + upper-bound
+/// guard using `OpArrayLength`:
+/// `in_bounds = (eff >= sub_off) && (width <= physical_bytes) && (eff <= physical_bytes - width)`
+/// (`#239 [B1]`, `#249 [B1]`, `#253`, consuming 0 bytes of push constants).
+fn emit_ssbo_word_index_checked(
+    b: &mut SpirvBuilder<'_>,
+    ssbo_var: u32,
+    cbuf_binding: u32,
+    cbuf_byte_offset: u32,
+    byte_offset_id: u32,
+    width_bytes: u32,
+) -> Result<(u32, u32), ShaderError> {
+    let (eff_byte_off, no_wrap_prefix) =
+        emit_ssbo_byte_offset(b, cbuf_binding, cbuf_byte_offset, byte_offset_id)?;
 
     let shift_two = b.const_u32(2);
     let phys_words = b.alloc_id();
@@ -486,6 +769,58 @@ where
     push_op(&mut b.body, OP_BRANCH, &[merge_lbl]);
     push_op(&mut b.body, OP_LABEL, &[merge_lbl]);
     *cur_label = merge_lbl;
+}
+
+/// Whether the shared array is declared with one more word than the program has, which nothing
+/// writes. Every device has room for it below 32 KiB; an array that large may fill what it has.
+const fn has_spare_shared_word(word_count: u32) -> bool {
+    word_count < 8192
+}
+
+/// Reads a word of the shared array, or zero past its end.
+///
+/// Out-of-bounds reads go to the spare word instead of around a branch: programs that keep a table
+/// in shared memory read it hundreds of times, and each branch costs the driver's compiler and the
+/// GPU.
+fn emit_shared_word_or_zero(
+    b: &mut SpirvBuilder<'_>,
+    var_id: u32,
+    word_count: u32,
+    word_index_id: u32,
+) -> u32 {
+    let limit = b.const_u32(word_count);
+    let in_bounds = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ULESS_THAN,
+        &[b.ty_bool, in_bounds, word_index_id, limit],
+    );
+    let index = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_SELECT,
+        &[b.ty_u32, index, in_bounds, word_index_id, limit],
+    );
+    let ptr_elem = b.intern_type(SpvTypeKey::Pointer {
+        storage: STORAGE_WORKGROUP,
+        pointee: b.ty_u32,
+    });
+    let elem_ptr = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ACCESS_CHAIN,
+        &[ptr_elem, elem_ptr, var_id, index],
+    );
+    let loaded = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, loaded, elem_ptr]);
+    let zero = b.const_u32(0);
+    let res = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_SELECT,
+        &[b.ty_u32, res, in_bounds, loaded, zero],
+    );
+    res
 }
 
 /// Emits a bounds-checked read or atomic on a fixed-size `Private` or `Workgroup` u32 array.
@@ -758,34 +1093,15 @@ fn emit_global_atomic_u32(
     op: AtomicOp,
     val_id: u32,
 ) -> Result<u32, ShaderError> {
-    let &(ssbo_var, binding) =
-        b.ssbo_vars
-            .get(&(cbuf_binding, cbuf_byte_offset))
-            .ok_or(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "undeclared SSBO binding (run collect_resources first)",
-            })?;
-    let (word_idx, in_bounds) = emit_ssbo_word_index_checked(
-        b,
-        ssbo_var,
-        cbuf_binding,
-        cbuf_byte_offset,
-        byte_offset_id,
-        1,
-    )?;
-    let zero_id = b.const_u32(0);
+    let access = emit_ssbo_access(b, cbuf_binding, cbuf_byte_offset, byte_offset_id, 1)?;
+    let in_bounds = access.in_bounds;
     let scope_id = b.const_u32(SCOPE_DEVICE);
     let sem_id = b.const_u32(SEMANTICS_NONE);
 
     if let Some(spv_op) = atomic_u32_opcode(op) {
         let (_, ptr_elem) = b.ensure_ssbo_u32_types();
         return Ok(emit_guarded_u32(b, cur_label, in_bounds, |b| {
-            let elem_ptr = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_ACCESS_CHAIN,
-                &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
-            );
+            let elem_ptr = access.word_ptr(b, ptr_elem);
             let res = b.alloc_id();
             push_op(
                 &mut b.body,
@@ -800,12 +1116,7 @@ fn emit_global_atomic_u32(
         let (_, ptr_elem) = b.ensure_ssbo_u32_types();
         let is_inc = op == AtomicOp::Inc;
         return Ok(emit_guarded_u32_cfg(b, cur_label, in_bounds, |b, cur| {
-            let elem_ptr = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_ACCESS_CHAIN,
-                &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
-            );
+            let elem_ptr = access.word_ptr(b, ptr_elem);
             emit_atomic_inc_dec_loop(b, cur, b.ty_u32, elem_ptr, scope_id, sem_id, val_id, is_inc)
         }));
     }
@@ -819,15 +1130,14 @@ fn emit_global_atomic_u32(
     }
     b.capabilities
         .enable(SpvCapabilities::ATOMIC_FLOAT32_ADD_EXT);
-    let f32_var = b.declare_ssbo_f32_alias(cbuf_binding, cbuf_byte_offset, binding);
-    let (_, ptr_elem_f32) = b.ensure_ssbo_f32_types();
+    let f32_var = b.declare_ssbo_f32_alias(access.binding, access.len);
+    let (ptr_block_f32, ptr_elem_f32) = b.ensure_ssbo_f32_types();
+    let access = SsboAccess {
+        block: emit_ssbo_element_ptr(b, ptr_block_f32, f32_var, access.element),
+        ..access
+    };
     Ok(emit_guarded_u32(b, cur_label, in_bounds, |b| {
-        let elem_ptr = b.alloc_id();
-        push_op(
-            &mut b.body,
-            OP_ACCESS_CHAIN,
-            &[ptr_elem_f32, elem_ptr, f32_var, zero_id, word_idx],
-        );
+        let elem_ptr = access.word_ptr(b, ptr_elem_f32);
         let val_f32 = b.alloc_id();
         push_op(&mut b.body, OP_BITCAST, &[b.ty_f32, val_f32, val_id]);
         let res_f32 = b.alloc_id();
@@ -851,26 +1161,13 @@ fn emit_global_cas_u32(
     cmp_id: u32,
     val_id: u32,
 ) -> Result<u32, ShaderError> {
-    let &(ssbo_var, _) =
-        b.ssbo_vars
-            .get(&(cbuf_binding, cbuf_byte_offset))
-            .ok_or(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "undeclared SSBO binding (run collect_resources first)",
-            })?;
-    let (word_idx, in_bounds) =
-        emit_ssbo_word_index_checked(b, ssbo_var, cbuf_binding, cbuf_byte_offset, off_id, 4)?;
+    let access = emit_ssbo_access(b, cbuf_binding, cbuf_byte_offset, off_id, 4)?;
+    let in_bounds = access.in_bounds;
     let (_, ptr_elem) = b.ensure_ssbo_u32_types();
-    let zero_id = b.const_u32(0);
     let scope_id = b.const_u32(SCOPE_DEVICE);
     let sem_id = b.const_u32(SEMANTICS_NONE);
     Ok(emit_guarded_u32(b, cur_label, in_bounds, |b| {
-        let elem_ptr = b.alloc_id();
-        push_op(
-            &mut b.body,
-            OP_ACCESS_CHAIN,
-            &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
-        );
+        let elem_ptr = access.word_ptr(b, ptr_elem);
         let v = b.alloc_id();
         push_op(
             &mut b.body,
@@ -903,31 +1200,27 @@ fn emit_global_mem_inst(
             byte_offset,
             access_bytes,
         } => {
-            let &(ssbo_var, _) = b.ssbo_vars.get(&(cbuf_binding, cbuf_byte_offset)).ok_or(
-                ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "undeclared SSBO binding (run collect_resources first)",
-                },
-            )?;
             let off_id = lookup_val(byte_offset, val_map)?;
-            let (word_idx, in_bounds) = emit_ssbo_word_index_checked(
+            let (_, ptr_elem) = b.ensure_ssbo_u32_types();
+            // A 16-bit read at the last byte of a buffer starts inside it and ends outside: it is out
+            // of bounds although its word is not.
+            if b.device_caps.supports_robust_buffer_access2 && access_bytes != 2 {
+                let ptr = emit_robust_ssbo_word(b, cbuf_binding, cbuf_byte_offset, off_id)?
+                    .word_ptr(b, ptr_elem);
+                let v = b.alloc_id();
+                push_op(&mut b.body, OP_LOAD, &[b.ty_u32, v, ptr]);
+                return Ok(MemEmitOutcome::HandledValue(v));
+            }
+            let access = emit_ssbo_access(
                 b,
-                ssbo_var,
                 cbuf_binding,
                 cbuf_byte_offset,
                 off_id,
                 u32::from(access_bytes),
             )?;
-            let (_, ptr_elem) = b.ensure_ssbo_u32_types();
-            let zero_id = b.const_u32(0);
-            let res = emit_guarded_u32(b, cur_label, in_bounds, |b| {
-                let elem_ptr = b.alloc_id();
+            let res = emit_guarded_u32(b, cur_label, access.in_bounds, |b| {
+                let elem_ptr = access.word_ptr(b, ptr_elem);
                 let v = b.alloc_id();
-                push_op(
-                    &mut b.body,
-                    OP_ACCESS_CHAIN,
-                    &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
-                );
                 push_op(&mut b.body, OP_LOAD, &[b.ty_u32, v, elem_ptr]);
                 v
             });
@@ -939,31 +1232,12 @@ fn emit_global_mem_inst(
             byte_offset,
             value,
         } => {
-            let &(ssbo_var, _) = b.ssbo_vars.get(&(cbuf_binding, cbuf_byte_offset)).ok_or(
-                ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "undeclared SSBO binding (run collect_resources first)",
-                },
-            )?;
             let off_id = lookup_val(byte_offset, val_map)?;
             let val_id = lookup_val(value, val_map)?;
-            let (word_idx, in_bounds) = emit_ssbo_word_index_checked(
-                b,
-                ssbo_var,
-                cbuf_binding,
-                cbuf_byte_offset,
-                off_id,
-                4,
-            )?;
+            let access = emit_ssbo_access(b, cbuf_binding, cbuf_byte_offset, off_id, 4)?;
             let (_, ptr_elem) = b.ensure_ssbo_u32_types();
-            let zero_id = b.const_u32(0);
-            emit_guarded_void(b, cur_label, in_bounds, |b| {
-                let elem_ptr = b.alloc_id();
-                push_op(
-                    &mut b.body,
-                    OP_ACCESS_CHAIN,
-                    &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
-                );
+            emit_guarded_void(b, cur_label, access.in_bounds, |b| {
+                let elem_ptr = access.word_ptr(b, ptr_elem);
                 push_op(&mut b.body, OP_STORE, &[elem_ptr, val_id]);
             });
             Ok(MemEmitOutcome::HandledVoid)
@@ -1015,22 +1289,21 @@ fn emit_global_mem_inst(
             byte_offset,
             width_bytes,
         } => {
-            let &(ssbo_var, _) = b.ssbo_vars.get(&(cbuf_binding, cbuf_byte_offset)).ok_or(
-                ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "undeclared SSBO binding (run collect_resources first)",
-                },
-            )?;
             let off_id = lookup_val(byte_offset, val_map)?;
-            let (_, in_bounds) = emit_ssbo_word_index_checked(
-                b,
-                ssbo_var,
-                cbuf_binding,
-                cbuf_byte_offset,
-                off_id,
-                width_bytes,
-            )?;
-            Ok(MemEmitOutcome::HandledValue(in_bounds))
+            let access = emit_ssbo_access(b, cbuf_binding, cbuf_byte_offset, off_id, width_bytes)?;
+            Ok(MemEmitOutcome::HandledValue(access.in_bounds))
+        }
+        Inst::ElementOffset {
+            element,
+            byte_offset,
+        } => {
+            // A new id, so that the element can be found from the operand of the access.
+            let element = lookup_val(element, val_map)?;
+            let byte_offset = lookup_val(byte_offset, val_map)?;
+            let id = b.alloc_id();
+            push_op(&mut b.body, OP_COPY_OBJECT, &[b.ty_u32, id, byte_offset]);
+            b.element_offsets.insert(id, element);
+            Ok(MemEmitOutcome::HandledValue(id))
         }
         _ => Ok(MemEmitOutcome::NotMem),
     }
@@ -1212,19 +1485,23 @@ fn emit_local_shared_barrier_inst(
                 val_map,
                 "shared memory load outside Compute stage",
             )?;
-            let res = emit_guarded_array_read(
-                b,
-                cur_label,
-                arr_var,
-                word_count,
-                STORAGE_WORKGROUP,
-                idx_id,
-                |b, elem_ptr| {
-                    let v = b.alloc_id();
-                    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, v, elem_ptr]);
-                    v
-                },
-            );
+            let res = if has_spare_shared_word(word_count) {
+                emit_shared_word_or_zero(b, arr_var, word_count, idx_id)
+            } else {
+                emit_guarded_array_read(
+                    b,
+                    cur_label,
+                    arr_var,
+                    word_count,
+                    STORAGE_WORKGROUP,
+                    idx_id,
+                    |b, elem_ptr| {
+                        let v = b.alloc_id();
+                        push_op(&mut b.body, OP_LOAD, &[b.ty_u32, v, elem_ptr]);
+                        v
+                    },
+                )
+            };
             Ok(MemEmitOutcome::HandledValue(res))
         }
         Inst::StoreSharedU32 { word_index, value } => {
@@ -1254,12 +1531,12 @@ fn emit_local_shared_barrier_inst(
                 });
             }
             let exec_scope = b.const_u32(SCOPE_WORKGROUP);
-            let (mem_scope_val, sem_val) = if b.stage == ShaderStage::Compute {
-                (SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_WORKGROUP)
-            } else {
+            let (mem_scope_val, sem_val) = if b.stage == ShaderStage::TessControl {
                 // VUID-StandaloneSpirv-ExecutionModel-07320: TessellationControl under GLSL450
                 // memory model must use Invocation memory scope (not Workgroup) with None semantics.
                 (SCOPE_INVOCATION, SEMANTICS_NONE)
+            } else {
+                (SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_WORKGROUP)
             };
             let mem_scope = b.const_u32(mem_scope_val);
             let sem = b.const_u32(sem_val);
@@ -1743,9 +2020,9 @@ mod tests {
             uless_ops >= 5,
             "expected OOB OpULessThan guards on STL/LDL/STS/LDS/ATOMS"
         );
-        assert!(
-            sel_merges >= 5,
-            "expected OpSelectionMerge guards (no destructive UMin clamp)"
+        assert_eq!(
+            sel_merges, 4,
+            "STL, LDL, STS and ATOMS are guarded; LDS reads a spare word instead"
         );
         assert_eq!(ctrl_bars, 1, "expected BAR OpControlBarrier");
         assert_eq!(

@@ -349,9 +349,9 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// Constant-buffer word `value` is, or is an offset from.
-    pub(super) fn base_word_of(&self, value: ValueId) -> Option<CbufWord> {
+    pub(super) fn base_word_of(&self, value: ValueId, guard: Option<ValueId>) -> Option<CbufWord> {
         match self
-            .describe_origin(value, None)
+            .describe_origin(value, guard)
             .resolve(&self.entry_origins)?
         {
             RegOrigin::Pair(..) => None,
@@ -360,9 +360,9 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// Exact constant-buffer word `value` holds without any non-zero offset added.
-    pub(super) fn exact_word_of(&self, value: ValueId) -> Option<CbufWord> {
+    pub(super) fn exact_word_of(&self, value: ValueId, guard: Option<ValueId>) -> Option<CbufWord> {
         match self
-            .describe_origin(value, None)
+            .describe_origin(value, guard)
             .resolve(&self.entry_origins)?
         {
             RegOrigin::Exact(word) => Some(word),

@@ -13,8 +13,12 @@ use crate::ir::{CmpOp, Inst, IrProgram, LocalId, ValueId};
 
 const MAX_EXPR_DEPTH: u32 = 12;
 
-fn is_zero_or_carry(program: &IrProgram, value: ValueId) -> bool {
-    let inst_of = |id| program.get_inst(id).map(|n| &n.inst);
+fn is_zero_or_carry(
+    program: &IrProgram,
+    value: ValueId,
+    simplify: &dyn Fn(ValueId) -> ValueId,
+) -> bool {
+    let inst_of = |id| program.get_inst(simplify(id)).map(|n| &n.inst);
     match inst_of(value) {
         Some(Inst::ConstU32(0)) => true,
         Some(&Inst::Select {
@@ -131,9 +135,9 @@ impl OriginExpr {
             Some(&Inst::LoadLocal(local)) => reg_of(local).map_or(Self::Unrelated, Self::Register),
             Some(&(Inst::BitcastU32ToF32(src) | Inst::BitcastF32ToU32(src))) => *sub(src),
             Some(&Inst::IAdd(a, b)) => {
-                if is_zero_or_carry(program, simplify(a)) {
+                if is_zero_or_carry(program, a, simplify) {
                     *sub(b)
-                } else if is_zero_or_carry(program, simplify(b)) {
+                } else if is_zero_or_carry(program, b, simplify) {
                     *sub(a)
                 } else {
                     match (*sub(a), *sub(b)) {

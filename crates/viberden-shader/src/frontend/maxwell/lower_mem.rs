@@ -15,8 +15,11 @@ use crate::ir::{AtomicOp, BarrierScope, CmpOp, Inst, IrType, ValueId};
 impl LowerCtx<'_> {
     /// Strips the carry of a 64-bit addition from its high half: `IADD.CC lo; IADD.X hi` leaves
     /// `hi + (lo < operand ? 1 : 0)`, with `lo` the low half this access goes through.
-    fn strip_carry_of(&self, hi_val: ValueId, lo_val: ValueId) -> ValueId {
-        let inst_of = |val| self.program.get_inst(val).map(|n| &n.inst);
+    fn strip_carry_of(&self, hi_val: ValueId, lo_val: ValueId, guard: Option<ValueId>) -> ValueId {
+        let inst_of = |val| {
+            let val = self.resolve_u32_under_guard(val, guard);
+            self.program.get_inst(val).map(|n| &n.inst)
+        };
         if let Some(&Inst::IAdd(high, carry)) = inst_of(hi_val)
             && let Some(&Inst::Select {
                 cond,
@@ -41,13 +44,12 @@ impl LowerCtx<'_> {
 
     fn ssbo_hi_reg_matches(
         &mut self,
-        (hi_reg, lo_val): (u8, ValueId),
-        expected_binding: u32,
-        expected_off: u32,
+        (hi_val, lo_val): (ValueId, ValueId),
+        (expected_binding, expected_off): (u32, u32),
+        guard: Option<ValueId>,
         offset: u32,
     ) -> Result<bool, ShaderError> {
-        let hi_val = self.read_u32(hi_reg);
-        let hi_val = self.strip_carry_of(hi_val, lo_val);
+        let hi_val = self.strip_carry_of(hi_val, lo_val, guard);
         match self.resolve_bindless_cbuf(hi_val, offset) {
             Ok((b, o)) if b == expected_binding && o == expected_off => return Ok(true),
             Err(err @ ShaderError::PassBudgetExceeded { .. }) => return Err(err),
@@ -71,9 +73,13 @@ impl LowerCtx<'_> {
         Ok(false)
     }
 
+    /// Constant buffer descriptor behind the address of an access that runs under `guard`, and the
+    /// byte offset from it. The registers are read as the access sees them: a pointer loaded under
+    /// the same predicate is that pointer, whatever the registers held before.
     fn resolve_ssbo_addr(
         &mut self,
         addr: GlobalMemAddr,
+        guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(u32, u32, ValueId), ShaderError> {
         if !addr.extended_64 {
@@ -94,8 +100,10 @@ impl LowerCtx<'_> {
                 detail: "unaligned 64-bit global address register pair",
             });
         }
-        let hi_reg = addr.addr_reg.saturating_add(1);
         let base_val = self.read_u32(addr.addr_reg);
+        let base_val = self.resolve_u32_under_guard(base_val, guard);
+        let hi_val = self.read_u32(addr.addr_reg.saturating_add(1));
+        let hi_val = self.resolve_u32_under_guard(hi_val, guard);
         let imm_off = i32::try_from(addr.offset)
             .map_err(|_| ShaderError::UnsupportedFeature {
                 offset,
@@ -107,9 +115,9 @@ impl LowerCtx<'_> {
         match self.resolve_bindless_cbuf(base_val, offset) {
             Ok((cbuf_binding, cbuf_byte_offset)) => {
                 if self.ssbo_hi_reg_matches(
-                    (hi_reg, base_val),
-                    cbuf_binding,
-                    cbuf_byte_offset.saturating_add(4),
+                    (hi_val, base_val),
+                    (cbuf_binding, cbuf_byte_offset.saturating_add(4)),
+                    guard,
                     offset,
                 )? {
                     let dyn_off = self.const_u32(imm_off);
@@ -126,9 +134,9 @@ impl LowerCtx<'_> {
             match self.resolve_bindless_cbuf(lhs, offset) {
                 Ok((cbuf_binding, cbuf_byte_offset)) => {
                     if self.ssbo_hi_reg_matches(
-                        (hi_reg, base_val),
-                        cbuf_binding,
-                        cbuf_byte_offset.saturating_add(4),
+                        (hi_val, base_val),
+                        (cbuf_binding, cbuf_byte_offset.saturating_add(4)),
+                        guard,
                         offset,
                     )? {
                         let dyn_off = self.add_byte_delta(rhs, imm_off);
@@ -142,9 +150,9 @@ impl LowerCtx<'_> {
             match self.resolve_bindless_cbuf(rhs, offset) {
                 Ok((cbuf_binding, cbuf_byte_offset)) => {
                     if self.ssbo_hi_reg_matches(
-                        (hi_reg, base_val),
-                        cbuf_binding,
-                        cbuf_byte_offset.saturating_add(4),
+                        (hi_val, base_val),
+                        (cbuf_binding, cbuf_byte_offset.saturating_add(4)),
+                        guard,
                         offset,
                     )? {
                         let dyn_off = self.add_byte_delta(lhs, imm_off);
@@ -161,9 +169,8 @@ impl LowerCtx<'_> {
         // known, and the run-time part is the distance from there. The high register must remain
         // exact (modulo carry from IADD.CC/IADD.X) so non-zero high-word additions still fail closed.
         if !hi_mismatch {
-            let hi_val = self.read_u32(hi_reg);
-            if let Some(lo) = self.base_word_of(base_val)
-                && self.exact_word_of(hi_val)
+            if let Some(lo) = self.base_word_of(base_val, guard)
+                && self.exact_word_of(hi_val, guard)
                     == Some(CbufWord {
                         binding: lo.binding,
                         byte_offset: lo.byte_offset.saturating_add(4),
@@ -241,7 +248,7 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let desc = decode_ldg(raw);
         let (cbuf_binding, cbuf_byte_offset, byte_offset) =
-            self.resolve_ssbo_addr(desc.addr, offset)?;
+            self.resolve_ssbo_addr(desc.addr, guard, offset)?;
         match desc.size {
             GlobalMemSize::B32 => {
                 let val = self.emit(
@@ -356,7 +363,7 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let desc = decode_stg(raw, offset)?;
         let (cbuf_binding, cbuf_byte_offset, byte_offset) =
-            self.resolve_ssbo_addr(desc.addr, offset)?;
+            self.resolve_ssbo_addr(desc.addr, guard, offset)?;
         if matches!(
             desc.size,
             GlobalMemSize::U8 | GlobalMemSize::S8 | GlobalMemSize::U16 | GlobalMemSize::S16
@@ -528,7 +535,7 @@ impl LowerCtx<'_> {
         }
 
         let (cbuf_binding, cbuf_byte_offset, byte_offset) =
-            self.resolve_ssbo_addr(desc.addr, offset)?;
+            self.resolve_ssbo_addr(desc.addr, guard, offset)?;
 
         if desc.op == GlobalAtomOp::Cas {
             if !desc.operand_reg.is_multiple_of(2) {

@@ -3472,6 +3472,48 @@ fn spirv_val_validates_w22b_ssbo_ldg64_stg64_subword_and_predicated_atom() {
     assert_spirv_val_ok("w22b_ssbo_ldg64_stg64_subword_pred_atom", &res.spirv);
 }
 
+/// An access and the pointer it uses can run under one predicate. The registers keep what they held
+/// before when it is false, but then the access does not run either, so the pointer is known.
+#[test]
+fn a_pointer_loaded_under_the_predicate_of_the_access_is_resolved() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let isetp_ne: u64 =
+        (0x5B60u64 << 48) | (5u64 << 49) | PRED_PT | (255u64 << 20) | (12u64 << 8) | (7u64 << 3);
+    let p0 = |word| with_pred(word, 0, false);
+    let not_p0 = |word| with_pred(word, 0, true);
+    let c0 = |byte: u64| (byte / 4) << 20;
+    // LDG.E.32 R0, [R6]; STG.E.32 [R6], R12
+    let ldg = (0xEED4u64 << 48) | (1u64 << 45) | PRED_PT | (6u64 << 8);
+    let stg = (0xEEDCu64 << 48) | (1u64 << 45) | PRED_PT | (6u64 << 8) | 12;
+    let mov = |dest: u64, byte| (0x4C98u64 << 48) | (15u64 << 39) | c0(byte) | PRED_PT | dest;
+    // ISCADD.CC R6, R12, c0[byte], 2; IADD.X R7, RZ, c0[byte + 4]
+    let iscadd_cc = |byte| {
+        (0x4C18u64 << 48) | (1u64 << 47) | (2u64 << 39) | c0(byte) | PRED_PT | (12u64 << 8) | 6
+    };
+    let iadd_x =
+        |byte: u64| (0x4C10u64 << 48) | (1u64 << 43) | c0(byte + 4) | PRED_PT | (255u64 << 8) | 7;
+    let translate = |body: &[u64]| {
+        let mut words = vec![enc_mov32i(12, 1), isetp_ne];
+        words.extend_from_slice(body);
+        words.push(enc_exit());
+        translate_maxwell_to_spirv(&build_stream(fs_hdr, &words), &TranslateConfig::default())
+    };
+    let whole = translate(&[p0(mov(6, 0x110)), p0(mov(7, 0x114)), p0(ldg)]).unwrap();
+    assert_eq!(whole.resources.ssbos.len(), 1);
+    assert_eq!(whole.resources.ssbos[0].cbuf_byte_offset, 0x110);
+    assert_spirv_val_ok("predicated_pointer_whole", &whole.spirv);
+
+    let indexed = translate(&[p0(iscadd_cc(0x310)), p0(iadd_x(0x310)), p0(stg)]).unwrap();
+    assert_eq!(indexed.resources.ssbos.len(), 1);
+    assert_eq!(indexed.resources.ssbos[0].cbuf_byte_offset, 0x310);
+    assert_spirv_val_ok("predicated_pointer_indexed", &indexed.spirv);
+
+    // With the opposite predicate, or none, the pointer the access reads is not the one loaded.
+    for access in [not_p0(ldg), ldg] {
+        assert!(translate(&[p0(mov(6, 0x110)), p0(mov(7, 0x114)), access]).is_err());
+    }
+}
+
 #[test]
 fn spirv_val_validates_w22a_lop3_dest_pred_and_iadd_cc_x() {
     let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);

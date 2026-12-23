@@ -21563,6 +21563,7 @@ mod tests {
             "\"romfs_diag\":{\"romfs_io_errors\":0,\"romfs_open_files\":2,\"romfs_evictions\":0}"
         ));
         assert!(!json_zero.contains("last_shader_watchdog"));
+        assert!(!json_zero.contains("uncounted_reports"));
         assert!(!json_zero.contains("last_pipeline_cache_save_error"));
         assert!(!json_zero.contains("romfs_last_io_error"));
         let text_zero = super::format_run_report_text(
@@ -21578,8 +21579,60 @@ mod tests {
                 .contains("romfs_diag: romfs_io_errors=0 romfs_open_files=2 romfs_evictions=0\n")
         );
         assert!(!text_zero.contains("last_shader_watchdog"));
+        assert!(!text_zero.contains("uncounted_reports"));
         assert!(!text_zero.contains("last_pipeline_cache_save_error"));
         assert!(!text_zero.contains("romfs_last_io_error"));
+    }
+
+    #[test]
+    fn the_shared_3d_sink_writes_a_report_to_memory() {
+        use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, GpuMemoryReader};
+        use viberden_gpu_core::{Maxwell3dDrawSink, Maxwell3dReportValue, Maxwell3dReportWrite};
+        use viberden_types::GpuVAddr;
+
+        #[derive(Default)]
+        struct WrittenBytes(Vec<(u64, Vec<u8>)>);
+        impl GpuMemoryReader for WrittenBytes {
+            fn read_gpu(&mut self, _: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for WrittenBytes {
+            fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                self.0.push((gpu_va.get(), src.to_vec()));
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn timestamp_ns(&self) -> u64 {
+                0
+            }
+        }
+
+        let mut vk_sink = viberden_gpu_vk::VkMaxwell3dSink::new(
+            viberden_gpu_vk::VkMaxwell3dSinkConfig::default(),
+        );
+        let diag = std::sync::Mutex::new(super::CliGpuExecDiagnostics::new(false));
+        let cell = std::cell::RefCell::new(&mut vk_sink);
+        let mut shared = super::SharedMaxwell3dSink {
+            sink: &cell,
+            skipped: &super::SkippedGpuOps {
+                diag: &diag,
+                live: None,
+            },
+            timing_enabled: false,
+            sink3d_ns: 0,
+        };
+        let report = Maxwell3dReportWrite {
+            value: Maxwell3dReportValue::Known(0x78),
+            addr: GpuVAddr::new(0x3000),
+            byte_len: 4,
+        };
+        let mut bus = WrittenBytes::default();
+        shared.write_report(&report, &mut bus).unwrap();
+        assert_eq!(bus.0, [(0x3000, vec![0x78, 0, 0, 0])]);
     }
 
     #[test]
@@ -34065,6 +34118,7 @@ mod tests {
         .unwrap();
         let clean_text = fs::read_to_string(&clean_path).unwrap();
         assert!(!clean_text.contains("[Crash]"));
+        assert!(!clean_text.contains("uncounted_reports"));
         assert!(clean_text.contains("[Exit] status=clean"));
 
         let _ = fs::remove_dir_all(&dir);

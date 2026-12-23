@@ -60,7 +60,7 @@ pub use engine_3d::{
     Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportClipControl, Maxwell3dWindowOrigin,
     Maxwell3dWindowOriginMode, Maxwell3dZPassCounterOp, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES,
     NUM_RENDER_TARGETS, NUM_TRANSFORM_FEEDBACK_BUFFERS, NativeRootTables, STREAM_OUT_LAYOUT_WORDS,
-    maxwell3d_reg, validate_indirect_draw_range,
+    Undrawn, maxwell3d_reg, validate_indirect_draw_range,
 };
 pub use engine_compute::{
     AMPERE_COMPUTE_REG_COUNT, ComputeDescriptorPool, FailClosedComputeSink,

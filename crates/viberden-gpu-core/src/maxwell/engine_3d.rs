@@ -133,6 +133,14 @@ pub mod maxwell3d_reg {
     pub const CLEAR_CONTROL: u16 = 0x043E;
     /// `VERTEX_ATTRIB_FORMAT[0]` base (`0x1160 / 4`), `32` attributes.
     pub const VERTEX_ATTRIB_FORMAT_BASE: u16 = 0x0458;
+    /// Last word of `DRAW_TEXTURE` (`0x10AC / 4`): starts the draw.
+    pub const DRAW_TEXTURE_SRC_Y0: u16 = 0x042B;
+    /// `INLINE_INDEX_4X8` (`0x1300 / 4`): four indices in the word.
+    pub const INLINE_INDEX_4X8: u16 = 0x04C0;
+    /// `DRAW_INLINE_INDEX` (`0x15E8 / 4`): one index in the word.
+    pub const DRAW_INLINE_INDEX: u16 = 0x057A;
+    /// `INLINE_INDEX_2X16` (`0x15EC / 4`): two indices in the word.
+    pub const INLINE_INDEX_2X16: u16 = 0x057B;
     /// `VERTEX_ARRAY_INSTANCE_FIRST` (`0x1214 / 4`).
     pub const VERTEX_ARRAY_INSTANCE_FIRST: u16 = 0x0485;
     /// `VERTEX_ARRAY_INSTANCE_SUBSEQUENT` (`0x1218 / 4`).
@@ -2438,6 +2446,23 @@ impl Op3dOut for Vec<Front3dOp> {
     }
 }
 
+/// Draws that were left out because their kind is not implemented.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Undrawn {
+    /// Draws whose indices come in the pushbuffer (`DRAW_INLINE_INDEX` and its shorter forms).
+    pub inline_indexed: u64,
+    /// `DRAW_TEXTURE`, a rectangle filled from a texture without shaders of the guest.
+    pub textures: u64,
+}
+
+impl Undrawn {
+    /// Adds the draws of `other`.
+    pub const fn merge_from(&mut self, other: Self) {
+        self.inline_indexed = self.inline_indexed.saturating_add(other.inline_indexed);
+        self.textures = self.textures.saturating_add(other.textures);
+    }
+}
+
 /// Pure Maxwell 3D (`0xB197`) and Ampere 3D (`0xC797`) engine owning its shadow register bank,
 /// MME/MME64 state, native root tables, and inline upload state.
 #[expect(
@@ -2464,6 +2489,9 @@ pub struct Maxwell3dEngine {
     macro_rt_undo_scratch: Vec<(usize, usize, u32, u64)>,
     provisional_scratch: ProvisionalRegScratch,
     draw_indexed: bool,
+    /// The indices of the next draw come in the pushbuffer.
+    draw_inline_indexed: bool,
+    undrawn: Undrawn,
     draw_instance_offset: u32,
     /// What the condition of `RENDER_ENABLE_MODE` `2..=4` said when the mode was written.
     render_condition: bool,
@@ -2609,6 +2637,8 @@ impl Maxwell3dEngine {
             macro_rt_undo_scratch: Vec::new(),
             provisional_scratch: ProvisionalRegScratch::default(),
             draw_indexed: false,
+            draw_inline_indexed: false,
+            undrawn: Undrawn::default(),
             draw_instance_offset: 0,
             render_condition: true,
             draw_state_pool: Vec::new(),
@@ -5007,6 +5037,11 @@ impl Maxwell3dEngine {
         self.apply_post_commit_triggers(pos, channel, method, resolved, out)
     }
 
+    /// Draws that were left out since the last call because their kind is not implemented.
+    pub(crate) fn take_undrawn(&mut self) -> Undrawn {
+        std::mem::take(&mut self.undrawn)
+    }
+
     fn apply_post_commit_triggers<O: Op3dOut>(
         &mut self,
         pos: WritePos,
@@ -5026,6 +5061,16 @@ impl Maxwell3dEngine {
             }
             maxwell3d_reg::INDEX_BUFFER_COUNT => {
                 self.draw_indexed = true;
+            }
+            maxwell3d_reg::DRAW_INLINE_INDEX
+            | maxwell3d_reg::INLINE_INDEX_2X16
+            | maxwell3d_reg::INLINE_INDEX_4X8 => {
+                self.draw_inline_indexed = true;
+            }
+            maxwell3d_reg::DRAW_TEXTURE_SRC_Y0 => {
+                if self.rendering_enabled() {
+                    self.undrawn.textures = self.undrawn.textures.saturating_add(1);
+                }
             }
             maxwell3d_reg::DRAW_BEGIN => {
                 // `DRAW_BEGIN` bits [27:26] encode instance-ID sequence control
@@ -5059,7 +5104,12 @@ impl Maxwell3dEngine {
             }
             maxwell3d_reg::DRAW_END => {
                 let indexed = std::mem::take(&mut self.draw_indexed);
+                let inline_indexed = std::mem::take(&mut self.draw_inline_indexed);
                 if !self.rendering_enabled() {
+                    return Ok(());
+                }
+                if inline_indexed {
+                    self.undrawn.inline_indexed = self.undrawn.inline_indexed.saturating_add(1);
                     return Ok(());
                 }
                 if indexed {
@@ -6992,6 +7042,10 @@ const fn build_special_3d_method_mask() -> [u64; SPECIAL_3D_METHOD_MASK_WORDS] {
         i2m_reg::LOAD_INLINE_DATA,
     );
     mark(&mut mask, maxwell3d_reg::INDEX_BUFFER_COUNT);
+    mark(&mut mask, maxwell3d_reg::DRAW_INLINE_INDEX);
+    mark(&mut mask, maxwell3d_reg::INLINE_INDEX_2X16);
+    mark(&mut mask, maxwell3d_reg::INLINE_INDEX_4X8);
+    mark(&mut mask, maxwell3d_reg::DRAW_TEXTURE_SRC_Y0);
     mark(&mut mask, maxwell3d_reg::DRAW_BEGIN);
     mark(&mut mask, maxwell3d_reg::RENDER_ENABLE_MODE);
     mark(&mut mask, maxwell3d_reg::CLEAR_SURFACE);
@@ -7075,8 +7129,8 @@ mod tests {
         DrawArraysIndirectCommand, DrawElementsIndirectCommand, Maxwell3dEngine, Maxwell3dOp,
         Maxwell3dOpKind, Maxwell3dShaderSlot, Maxwell3dStencilFaceState, Maxwell3dSurfaceClip,
         Maxwell3dSurfaceLayout, Maxwell3dTessDomain, Maxwell3dTessOutputPrimitives,
-        Maxwell3dTessSpacing, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, ampere_3d_reg,
-        low_u16, maxwell3d_reg, validate_indirect_draw_range,
+        Maxwell3dTessSpacing, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, Undrawn,
+        ampere_3d_reg, low_u16, maxwell3d_reg, validate_indirect_draw_range,
     };
     use crate::{
         maxwell::{
@@ -9758,6 +9812,46 @@ mod tests {
         assert_eq!(state.blend_states[0].alpha_op, 0x8006);
         assert_eq!(state.blend_states[0].src_alpha_factor, 0xC001);
         assert_eq!(state.blend_states[0].dst_alpha_factor, 0x4000);
+        Ok(())
+    }
+
+    #[test]
+    fn draws_of_a_kind_that_is_not_implemented_are_counted_and_not_guessed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+        for (method, word) in [
+            (maxwell3d_reg::DRAW_INLINE_INDEX, 2),
+            (maxwell3d_reg::INLINE_INDEX_2X16, 0x0001_0000),
+            (maxwell3d_reg::INLINE_INDEX_4X8, 0x0302_0100),
+        ] {
+            write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+            write_reg(&mut eng, method, word, &mut ops)?;
+            ops.clear();
+            write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+            assert_eq!(ops, [], "method {method:#x}");
+        }
+        write_reg(&mut eng, maxwell3d_reg::DRAW_TEXTURE_SRC_Y0, 0, &mut ops)?;
+        assert_eq!(
+            eng.take_undrawn(),
+            Undrawn {
+                inline_indexed: 3,
+                textures: 1
+            }
+        );
+
+        // The next draw is an ordinary one again.
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert!(matches!(
+            ops.as_slice(),
+            [Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { .. },
+                ..
+            }]
+        ));
+        assert_eq!(eng.take_undrawn(), Undrawn::default());
         Ok(())
     }
 

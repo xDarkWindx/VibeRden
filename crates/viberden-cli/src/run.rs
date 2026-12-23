@@ -4452,6 +4452,14 @@ impl CliGpuExecDiagnostics {
         self.compute_dispatches = self
             .compute_dispatches
             .saturating_add(stats.compute_dispatches);
+        for (kind, count) in [
+            ("inline_index", stats.undrawn.inline_indexed),
+            ("texture", stats.undrawn.textures),
+        ] {
+            for _ in 0..count {
+                self.record_err(format!("maxwell3d_draw_not_implemented: {kind}"));
+            }
+        }
         self.uncounted_reports = self
             .uncounted_reports
             .saturating_add(stats.uncounted_reports);
@@ -36443,6 +36451,21 @@ mod tests {
             "live_text={live_text}"
         );
         assert_eq!(diag.exec_errors.len(), 2);
+
+        // Draws that were left out are errors, one kind for each kind of draw.
+        diag.record_ok(viberden_gpu_core::maxwell::SubmitStats {
+            undrawn: viberden_gpu_core::maxwell::Undrawn {
+                inline_indexed: 2,
+                textures: 1,
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            diag.exec_errors
+                .get("maxwell3d_draw_not_implemented: inline_index"),
+            Some(&2)
+        );
+        assert_eq!(diag.exec_errors.len(), 4);
 
         // End-of-session summary must still emit full totals alongside live lines.
         let report = RunReport {

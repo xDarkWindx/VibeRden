@@ -37,7 +37,7 @@ use super::{
     back_op::Front3dOp,
     block_linear_footprint_bytes,
     engine_2d::sample_coord_fixed_2x,
-    engine_3d::DEFAULT_MAX_INLINE_UPLOAD_BYTES,
+    engine_3d::{DEFAULT_MAX_INLINE_UPLOAD_BYTES, Undrawn},
     exec_3d::{
         build_draw_arrays_snapshot_into, build_draw_indexed_snapshot_into,
         restore_draw_state_scratch,
@@ -732,6 +732,8 @@ pub struct SubmitStats {
     pub uncounted_reports: u64,
     /// Which counters those were, one bit for each number in `REPORT_SEMAPHORE_QUERY`.
     pub uncounted_report_kinds: u32,
+    /// Draws that were left out because their kind is not implemented.
+    pub undrawn: Undrawn,
     /// Wall time spent fetching/decoding GPFIFO pushbuffer entries (ns).
     pub fetch_ns: u64,
     /// Wall time spent in `Maxwell3dEngine::call_method_with_bus` (including MME macros) (ns).
@@ -799,6 +801,7 @@ impl SubmitStats {
             .uncounted_reports
             .saturating_add(other.uncounted_reports);
         self.uncounted_report_kinds |= other.uncounted_report_kinds;
+        self.undrawn.merge_from(other.undrawn);
         self.fetch_ns = self.fetch_ns.saturating_add(other.fetch_ns);
         self.m3d_front_ns = self.m3d_front_ns.saturating_add(other.m3d_front_ns);
         self.m3d_op_ns = self.m3d_op_ns.saturating_add(other.m3d_op_ns);
@@ -2442,6 +2445,7 @@ impl MaxwellFrontExecutor {
                 }
             }
         })();
+        stats.undrawn.merge_from(self.maxwell_3d.take_undrawn());
         self.puller = puller;
         ops_3d.clear();
         self.ops_3d_scratch = ops_3d;

@@ -109,6 +109,12 @@ fn page_span_for_range(paddr: GuestPAddr, len: ByteLen) -> Option<(u64, u64)> {
     ))
 }
 
+/// Whether a write at `next` goes on in the page where the write of `len` bytes at `start` ended.
+fn continues_in_page(start: GuestPAddr, len: ByteLen, next: GuestPAddr) -> bool {
+    let last = start.get().saturating_add(len.get().saturating_sub(1));
+    next >= start && GuestPAddr::new(last).page_index() == next.page_index()
+}
+
 pub(crate) fn prevalidate_ledger_range(
     ledger: &PageLedger,
     paddr: GuestPAddr,
@@ -2631,15 +2637,6 @@ impl<T, L> HostMemory<T, L> {
             let _ = self
                 .device_memory
                 .validate_physical_range(paddr, byte_len)?;
-            let (start_page, end_page) = page_span_for_range(paddr, byte_len).ok_or(
-                HostMemoryError::PhysicalRangeOverflow {
-                    paddr,
-                    len: byte_len,
-                },
-            )?;
-            for page_idx in start_page..end_page {
-                affected_pages.push(PageIndex::new(page_idx));
-            }
             validated_writes.push((paddr, byte_len, bytes));
         }
 
@@ -2702,8 +2699,26 @@ impl<T, L> HostMemory<T, L> {
         }
         let mut cleared_pages: Vec<PageIndex> = Vec::new();
 
+        // A page is tracked as a whole, so runs that follow each other in one share a single round.
+        let mut written: Vec<(GuestPAddr, ByteLen)> = Vec::new();
         for (paddr, byte_len, bytes) in validated_writes {
             self.device_memory.write_physical(paddr, bytes)?;
+            match written.last_mut() {
+                Some((start, len)) if continues_in_page(*start, *len, paddr) => {
+                    let end = paddr.get().saturating_add(byte_len.get());
+                    *len = ByteLen::new(len.get().max(end.saturating_sub(start.get())));
+                }
+                _ => written.push((paddr, byte_len)),
+            }
+        }
+        for (paddr, byte_len) in written {
+            let (start_page, end_page) = page_span_for_range(paddr, byte_len).ok_or(
+                HostMemoryError::PhysicalRangeOverflow {
+                    paddr,
+                    len: byte_len,
+                },
+            )?;
+            affected_pages.extend((start_page..end_page).map(PageIndex::new));
             self.bump_region_write_epochs(paddr, byte_len);
             let invalidated = self
                 .exclusive_monitor
@@ -5339,6 +5354,82 @@ mod tests {
             super::effective_shared_protect_runs(&ledger, &reserved, 60, 8, rw),
             [(60, 8, VmProtect::NoAccess)]
         );
+    }
+
+    #[test]
+    fn landed_runs_keep_the_bytes_between_them_and_renew_every_page_they_touch() {
+        use viberden_types::{GpuFenceSeq, ImageHandle, WorkSeq};
+
+        const PAGES: u64 = 4;
+        let hp = probe_host_page_size().unwrap();
+        let dram_bytes = ByteLen::new(hp.get().max(GUEST_PAGE_SIZE) * PAGES);
+        let cfg = HostMemoryConfig {
+            dram_bytes,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::default(),
+            write_log_max_writers: 2,
+            write_log_capacity_per_writer: 8,
+            max_land_revalidation_retries: 2,
+        };
+        let memory = DeviceMemory::new_aligned(dram_bytes, hp).unwrap();
+        let host =
+            HostMemory::with_device_memory(memory, cfg, FlatGuestMap::new(), NoopProducerLander)
+                .unwrap();
+        let owner = ImageHandle::from_raw_parts(1, 1).unwrap();
+        let everything = [(GuestPAddr::new(0), ByteLen::new(PAGES * GUEST_PAGE_SIZE))];
+        host.device_memory
+            .write_physical(GuestPAddr::new(0), &[7; 0x4000])
+            .unwrap();
+        host.mark_image_producer_physical_ranges(
+            owner,
+            &everything,
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+        let mut stamps: Vec<(PageIndex, ContentEpoch)> = (0..PAGES)
+            .map(|page| (PageIndex::new(page), ContentEpoch::new(0)))
+            .collect();
+        let mut stale = Vec::new();
+        host.refresh_dirty_physical_page_epochs(&mut stamps, &mut stale);
+
+        // Two runs in page 0, one from page 0 into page 1, one that goes back within page 1, and two
+        // in page 3 of which the second starts first.
+        let runs: [(u64, &[u8]); 7] = [
+            (0x10, &[1; 4]),
+            (0x20, &[2; 4]),
+            (0xFFC, &[3; 8]),
+            (0x1100, &[4; 4]),
+            (0x1080, &[5; 4]),
+            (0x3010, &[6; 4]),
+            (0x3004, &[8; 4]),
+        ];
+        let writes: Vec<(GuestPAddr, &[u8])> = runs
+            .iter()
+            .map(|&(at, bytes)| (GuestPAddr::new(at), bytes))
+            .collect();
+        let epoch = || {
+            let state = host.lock_gate().unwrap();
+            state.ledger.current_content_epoch().get()
+        };
+        let before = epoch();
+        host.commit_ssbo_producer_landing_bytes(owner, &everything, &writes, GpuFenceSeq::new(1))
+            .unwrap();
+        assert_eq!(epoch() - before, 3, "one for every span of pages");
+
+        let mut expected = [7_u8; 0x4000];
+        for (at, bytes) in runs {
+            let at = usize::try_from(at).unwrap();
+            expected[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut ram = [0_u8; 0x4000];
+        host.read_physical_bytes(GuestPAddr::new(0), &mut ram)
+            .unwrap();
+        assert_eq!(ram, expected);
+        stale.clear();
+        host.refresh_dirty_physical_page_epochs(&mut stamps, &mut stale);
+        assert_eq!(stale, [0, 1, 3]);
     }
 
     #[test]

@@ -34,72 +34,55 @@ pub(super) type EagerReadbackJob = (u64, vk::Buffer, Vec<(usize, usize, u64)>, u
 /// Content id, source buffer, dirty `start..end` and staging offset of one SSBO copy.
 type DirtyCopyJob = (u64, vk::Buffer, usize, usize, u64);
 
-/// Read-only 4 KiB page-granular diff between `shadow` and a mapped `HOST_CACHED` GPU staging
-/// slice, returning only changed `(offset, bytes)` spans without mutating `shadow`.
+/// Offset of the first 32-bit word at or after `from` that is equal in both slices (`equal`), or that
+/// differs. Both slices have the same length; a shorter tail counts as a word.
+fn next_word(old: &[u8], new: &[u8], from: usize, equal: bool) -> Option<usize> {
+    let (old_words, old_tail) = old.get(from..)?.as_chunks::<4>();
+    let (new_words, new_tail) = new.get(from..)?.as_chunks::<4>();
+    let words = old_words
+        .iter()
+        .zip(new_words)
+        .position(|(a, b)| (a == b) == equal)
+        .or_else(|| {
+            (!old_tail.is_empty() && (old_tail == new_tail) == equal).then_some(old_words.len())
+        })?;
+    Some(from.saturating_add(words.saturating_mul(4)))
+}
+
+/// Runs of 32-bit words, as `(offset, bytes)`, that the GPU changed in a buffer since `shadow` was
+/// taken. `shadow` stays as it is.
+///
+/// Equal words between two runs are left out. The GPU did not change them, but the guest CPU may
+/// have done so after the upload, and writing them back would undo that.
 pub(crate) fn diff_against_shadow(shadow: &[u8], live: &[u8]) -> Vec<(usize, Vec<u8>)> {
     const PAGE: usize = 4096;
-    let len = shadow.len().min(live.len());
     let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut page_start = 0usize;
-    while page_start < len {
-        let page_end = page_start.saturating_add(PAGE).min(len);
-        if let (Some(sh_pg), Some(lv_pg)) = (
-            shadow.get(page_start..page_end),
-            live.get(page_start..page_end),
-        ) && sh_pg != lv_pg
-        {
-            // One span covers everything between the first and last change of a page, so strided GPU
-            // writes give one writeback per page instead of hundreds. Scan in 8-byte words first to
-            // tighten unchanged prefix/suffix bytes quickly.
-            let pg_len = sh_pg.len();
-            let mut first = 0usize;
-            for (sh_w, lv_w) in sh_pg
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .zip(lv_pg.as_chunks::<8>().0.iter())
-            {
-                if sh_w != lv_w {
-                    break;
+    for (page, (old, new)) in shadow.chunks(PAGE).zip(live.chunks(PAGE)).enumerate() {
+        let len = old.len().min(new.len());
+        let (Some(old), Some(new)) = (old.get(..len), new.get(..len)) else {
+            continue;
+        };
+        if old == new {
+            continue;
+        }
+        let page_start = page.saturating_mul(PAGE);
+        let mut at = 0;
+        while let Some(start) = next_word(old, new, at, false) {
+            at = next_word(old, new, start, true).unwrap_or(len);
+            let abs_start = page_start.saturating_add(start);
+            let bytes = new.get(start..at).unwrap_or_default();
+            match out.last_mut() {
+                Some((prev, run)) if prev.saturating_add(run.len()) == abs_start => {
+                    run.extend_from_slice(bytes);
                 }
-                first = first.saturating_add(8);
-            }
-            while first < pg_len && sh_pg.get(first) == lv_pg.get(first) {
-                first = first.saturating_add(1);
-            }
-            let mut last = pg_len;
-            while last.saturating_sub(first) >= 8 {
-                let prev = last.saturating_sub(8);
-                if sh_pg.get(prev..last) != lv_pg.get(prev..last) {
-                    break;
-                }
-                last = prev;
-            }
-            while last > first
-                && sh_pg.get(last.saturating_sub(1)) == lv_pg.get(last.saturating_sub(1))
-            {
-                last = last.saturating_sub(1);
-            }
-            if first < last
-                && let Some(slice) = lv_pg.get(first..last)
-            {
-                let abs_first = page_start.saturating_add(first);
-                if let Some((prev_start, prev_bytes)) = out.last_mut()
-                    && prev_start.saturating_add(prev_bytes.len()) == abs_first
-                {
-                    prev_bytes.extend_from_slice(slice);
-                } else {
-                    out.push((abs_first, slice.to_vec()));
-                }
+                _ => out.push((abs_start, bytes.to_vec())),
             }
         }
-        page_start = page_end;
     }
     out
 }
 
-/// Fast 4 KiB page-granular diff between a shadow buffer and a persistently mapped `HOST_CACHED`
-/// GPU buffer, updating `shadow` in place and returning only the changed `(offset, bytes)` spans.
+/// Like [`diff_against_shadow`], and brings `shadow` up to date.
 pub(crate) fn diff_and_update_shadow(shadow: &mut [u8], live: &[u8]) -> Vec<(usize, Vec<u8>)> {
     let spans = diff_against_shadow(shadow, live);
     for (start, bytes) in &spans {
@@ -1321,6 +1304,28 @@ mod tests {
     }
 
     #[test]
+    fn a_landing_leaves_out_the_words_the_gpu_did_not_change() {
+        let shadow = vec![0_u8; 4096 * 2];
+        let mut gpu = shadow.clone();
+        gpu[8] = 1;
+        gpu[400..408].fill(2);
+        gpu[4096 + 4092] = 3;
+        // The guest CPU wrote these after the upload, one in every gap.
+        let mut ram = shadow.clone();
+        for at in [0, 12, 396, 408, 4000, 4096, 8184] {
+            ram[at] = 9;
+        }
+        let mut expected = ram.clone();
+        expected[8] = 1;
+        expected[400..408].fill(2);
+        expected[4096 + 4092] = 3;
+        for (at, bytes) in diff_against_shadow(&shadow, &gpu) {
+            ram[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+        assert_eq!(ram, expected);
+    }
+
+    #[test]
     fn diff_against_shadow_word_scan_matches_unaligned_and_multi_page_changes() {
         let mut shadow = vec![0xA5_u8; 4096 * 3 + 13];
         let mut live = shadow.clone();
@@ -1338,10 +1343,10 @@ mod tests {
 
         let spans = diff_against_shadow(&shadow, &live);
         assert_eq!(spans.len(), 3);
-        assert_eq!(spans[0].0, 17);
-        assert_eq!(spans[0].1, &live[17..=25]);
-        assert_eq!(spans[1].0, 8186);
-        assert_eq!(spans[1].1, &live[8186..8203]);
+        assert_eq!(spans[0].0, 16);
+        assert_eq!(spans[0].1, &live[16..28]);
+        assert_eq!(spans[1].0, 8184);
+        assert_eq!(spans[1].1, &live[8184..8204]);
         assert_eq!(spans[2].0, last);
         assert_eq!(spans[2].1, &[0x5A]);
 

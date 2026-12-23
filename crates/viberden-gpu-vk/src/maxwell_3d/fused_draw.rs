@@ -958,6 +958,9 @@ impl Maxwell3dVkSession {
         force_unorm_depth_bias: bool,
         transient: &mut DrawTransient,
     ) -> Res<Maxwell3dResourceReadbacks> {
+        // This draw goes out alone. What it takes from the ring and the descriptor pool must not
+        // belong to a batch that is still open: sending that one recycles both.
+        self.flush_pending_batch()?;
         let (width, height, color_targets): (u32, u32, Vec<(Lay, vk::Image, vk::ImageView)>) = {
             let t0 = self.targets.first().ok_or_else(finished_err)?;
             let mut list = Vec::with_capacity(self.targets.len());
@@ -1424,6 +1427,8 @@ impl Maxwell3dVkSession {
         depth_bias: (f32, f32, f32),
         transient: &mut DrawTransient,
     ) -> Res<FusedDrawOutput> {
+        // As in `execute_draw_with_transient`.
+        self.flush_pending_batch()?;
         let mut transient_bound_keys: Vec<(u8, u32)> = Vec::new();
         let tex_uploads = self.prepare_fused_texture_uploads(
             req.textures,

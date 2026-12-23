@@ -14,7 +14,7 @@ use super::super::limits::Maxwell3dDeviceLimits;
 use super::super::pipeline::{
     AsyncPipelineCompileMode, PipelineCompileRequest, validate_programmable_point_size,
 };
-use super::super::requests::{DrawKind, FusedDrawRequest};
+use super::super::requests::{DrawKind, FusedDrawRequest, ResidentSsboUpdate};
 use super::super::targets::verify_color_target_format_supported;
 use super::super::vertex::{
     Maxwell3dIndexType, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
@@ -1912,6 +1912,24 @@ fn lone_green_draw(session: &mut Maxwell3dVkSession) -> Vec<u8> {
         })
         .unwrap();
     out.color_raw.remove(0)
+}
+
+#[test]
+fn a_draw_that_goes_out_alone_keeps_its_resources_when_a_batch_was_open() {
+    let mut session = new_session(4, 4, PixelFormat::Rgba8Unorm);
+    for content_id in 1..4 {
+        // The upload stays in an open batch, which goes out before the draw.
+        session
+            .upload_resident_ssbos(&[ResidentSsboUpdate::Upload {
+                content_id,
+                bytes: Arc::new(vec![0x5A; 4096]),
+                host_cached: false,
+            }])
+            .unwrap();
+        assert!(session.pending_cb.is_some());
+        assert_eq!(lone_green_draw(&mut session), [0, 255, 0, 255].repeat(16));
+    }
+    assert_eq!(session.finish().unwrap().error_count, 0);
 }
 
 #[test]

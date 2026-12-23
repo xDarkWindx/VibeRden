@@ -50,22 +50,47 @@ pub(crate) struct HandOverReq {
 pub(crate) struct ConvertedLevel {
     /// From the surface, its only source, to the level. The surface keeps its bytes.
     pub(crate) plan: HandOver,
-    /// The shader reads the stencil, not the depth.
-    pub(crate) reads_stencil: bool,
+    pub(crate) texels: LevelTexels,
     pub(crate) turing_gob_swap: bool,
 }
 
+/// The texels that the image of a converted level gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LevelTexels {
+    /// The level is the whole image, which has only what the shader reads.
+    Read { stencil: bool },
+    /// Everything that the levels beside it have, which are those of drawn surfaces.
+    All,
+}
+
 impl ConvertedLevel {
-    /// The copy of the texels that the shader reads, from the buffer to an image of only them.
-    pub(super) fn copy(&self) -> Res<vk::BufferImageCopy> {
-        let copies = copies_of(&self.plan.target);
-        let mut copy = *copies
-            .get(usize::from(self.reads_stencil))
-            .ok_or(E::RecorderStateViolation("converted_level_has_no_stencil"))?;
-        if self.reads_stencil {
-            copy.image_subresource.aspect_mask = vk::ImageAspectFlags::COLOR;
+    /// The copies from the buffer to `level` of an image that holds `aspects`.
+    pub(super) fn copies(
+        &self,
+        aspects: vk::ImageAspectFlags,
+        (mip, layer): (u32, u32),
+    ) -> Res<Vec<vk::BufferImageCopy>> {
+        let mut copies = copies_of(&self.plan.target);
+        match self.texels {
+            LevelTexels::Read { stencil: false } => copies.truncate(1),
+            LevelTexels::Read { stencil: true } => {
+                copies = copies.into_iter().skip(1).collect();
+                for copy in &mut copies {
+                    copy.image_subresource.aspect_mask = vk::ImageAspectFlags::COLOR;
+                }
+            }
+            LevelTexels::All => {
+                copies.retain(|copy| aspects.contains(copy.image_subresource.aspect_mask));
+            }
         }
-        Ok(copy)
+        if copies.is_empty() {
+            return Err(E::RecorderStateViolation("converted_level_has_no_texels"));
+        }
+        for copy in &mut copies {
+            copy.image_subresource.mip_level = mip;
+            copy.image_subresource.base_array_layer = layer;
+        }
+        Ok(copies)
     }
 }
 

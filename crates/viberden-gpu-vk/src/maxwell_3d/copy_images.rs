@@ -57,6 +57,7 @@ pub(super) struct MipChainCopy {
     aspect: vk::ImageAspectFlags,
     /// What the source holds of it.
     copied: vk::ImageAspectFlags,
+    format: vk::Format,
     layer: u32,
     mip: u32,
     width: u32,
@@ -235,10 +236,13 @@ impl Maxwell3dVkSession {
                 },
             );
         }
-        let bytes_run = first
-            .converted
-            .as_ref()
-            .map(|level| self.bytes_run(level.plan.buffer_bytes, transient))
+        let bytes_run = req
+            .slices
+            .iter()
+            .filter_map(|slice| slice.converted.as_ref())
+            .map(|level| level.plan.buffer_bytes)
+            .max()
+            .map(|bytes| self.bytes_run(bytes, transient))
             .transpose()?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
@@ -260,9 +264,21 @@ impl Maxwell3dVkSession {
                 .resident_surfaces
                 .get_by_handle(handle)
                 .ok_or_else(finished_err)?;
-            let content = LevelContent::Surface {
-                image_id: entry.image_id,
-                producer_gen: entry.producer_gen,
+            let (image_id, producer_gen) = (entry.image_id, entry.producer_gen);
+            let content = match &slice.converted {
+                Some(level) => {
+                    let key = &level.plan.target.key;
+                    LevelContent::Converted {
+                        image_id,
+                        producer_gen,
+                        start: key.phys_ranges.first().map_or(0, |&(start, _)| start),
+                        layout: key.layout,
+                    }
+                }
+                None => LevelContent::Surface {
+                    image_id,
+                    producer_gen,
+                },
             };
             if !cached.holds(slice.layer, slice.mip, content) {
                 self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
@@ -279,6 +295,7 @@ impl Maxwell3dVkSession {
                     image,
                     aspect: aspect_all,
                     copied: aspect_all,
+                    format,
                     layer: slice.layer,
                     mip: slice.mip,
                     width: slice.width,
@@ -309,6 +326,7 @@ impl Maxwell3dVkSession {
                     image,
                     aspect: aspect_all,
                     copied: req.aspect,
+                    format,
                     layer: level.layer,
                     mip: level.mip,
                     width: level.width,
@@ -391,19 +409,19 @@ pub(super) fn record_mip_chain_copies(
                     &[source],
                     Conventions {
                         turing_gob_swap: level.turing_gob_swap,
-                        host_depth_is_24_bits: false,
+                        host_depth_is_24_bits: copy.format == vk::Format::D24_UNORM_S8_UINT,
                     },
                 )?;
-                let region = [level.copy()?];
-                // SAFETY: the pass left the texels of the level in its buffer, and `copy.image`,
-                // which has this one level, is in `TRANSFER_DST_OPTIMAL`.
+                let regions = level.copies(copy.aspect, (copy.mip, copy.layer))?;
+                // SAFETY: the pass left the texels of the level in its buffer, and the level of
+                // `copy.image` is in `TRANSFER_DST_OPTIMAL`.
                 unsafe {
                     dev.cmd_copy_buffer_to_image(
                         cb,
                         run.buffer,
                         copy.image,
                         Lay::TRANSFER_DST_OPTIMAL,
-                        &region,
+                        &regions,
                     );
                 }
             }

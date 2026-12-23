@@ -8,7 +8,7 @@ use viberden_gpu_core::maxwell::{
     Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
 };
 use viberden_gpu_core::pipeline::GpuVAddrRange;
-use viberden_hw_spec::maxwell::{MaxwellRtFormat, TicDescriptor};
+use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat, TicDescriptor};
 use viberden_policy::{GpuResidencyMode, PolicySet};
 use viberden_shader::{MaxwellHeader, PixelImap, TexTarget};
 use viberden_types::{ByteLen, GpuVAddr};
@@ -172,7 +172,7 @@ impl Scene {
             clear_color: [0.0; 4],
             clear_color_bits: [0; 4],
             clear_depth: depth,
-            clear_stencil: 0,
+            clear_stencil: 0x5A,
             clear_r: false,
             clear_g: false,
             clear_b: false,
@@ -860,4 +860,119 @@ fn a_chain_with_depth_and_color_levels_goes_through_memory() {
     let levels = [0, 1].map(|level| scene.sample(header, level).0[0]);
     assert_eq!(levels, [64, 191]);
     scene.finish();
+}
+
+/// Every way to show a texture whose first two levels were drawn as such. The next two are in a
+/// surface with rows of 512 bytes, or only in guest memory.
+fn show_partly_drawn_chain(format: u32, in_rows: bool) {
+    const PAINTED: [f32; 4] = [64.0 / 255.0, 144.0 / 255.0, 128.0 / 255.0, 62.0 / 255.0];
+    const PITCH: u32 = 512;
+    const LEVELS: u32 = 4;
+    let is_color = format == 0x08;
+    let is_stencil = format == 0x0E;
+    let (levels, _, _) =
+        compute_block_linear_mip_layout_stack(64, 64, 1, 1, 1, 4, 3, 0, 0, false, false, LEVELS)
+            .unwrap();
+    let rows_at = TEXTURE + levels[2].offset;
+    let rows_len = levels[3].offset + levels[3].footprint - levels[2].offset;
+    let rows = Maxwell3dRenderTarget {
+        width: PITCH,
+        height: u32::try_from(rows_len).unwrap() / PITCH,
+        layout: Maxwell3dSurfaceLayout::Linear,
+        range: GpuVAddrRange::new(GpuVAddr::new(rows_at), ByteLen::new(rows_len)).unwrap(),
+        ..block_surface(rows_at, 64, 16, 0)
+    };
+    let mut header = header_of(TEXTURE, (64, 64), 3, format, 2);
+    header[3] |= (LEVELS - 1) << 28;
+    header[7] = (LEVELS - 1) << 4;
+    if is_stencil {
+        // Red, which is the stencil, in every channel.
+        header[0] = (header[0] & !(0xFFF << 19)) | (0o2222 << 19);
+    }
+    let paint_level = |scene: &mut Scene, i: usize, value: f32| {
+        let l = &levels[i];
+        let color = block_surface(TEXTURE + l.offset, l.width, l.height, l.height_log2);
+        if is_color {
+            scene.paint(color, 0, [value; 4]);
+        } else {
+            let depth = Maxwell3dZetaTarget {
+                layer_stride: 0,
+                is_volume: false,
+                address: color.address,
+                width: l.width,
+                height: l.height,
+                depth: 1,
+                format: MaxwellZetaFormat::Z24UnormS8Uint.raw(),
+                layout: color.layout,
+                enabled: true,
+                range: color.range,
+            };
+            scene.paint_depth(depth, value);
+        }
+    };
+    let ways = [
+        (GpuResidencyMode::Exact, "image_alias=land"),
+        (GpuResidencyMode::Resident, "image_alias=land"),
+        (GpuResidencyMode::Resident, "image_alias=gpu"),
+    ];
+    let shown = ways.map(|(mode, policy)| {
+        let mut scene = Scene::with_policy(mode, policy);
+        if is_stencil {
+            scene.show_byte();
+        }
+        let len = usize::try_from(rows_len).unwrap();
+        scene.bus.cpu_write(rows_at, &noise(5, len));
+        paint_level(&mut scene, 0, 0.2);
+        paint_level(&mut scene, 1, 0.4);
+        if in_rows {
+            scene.paint(rows, 2, PAINTED);
+        }
+        let mut shown = Vec::new();
+        for step in 0..3 {
+            match step {
+                // Nothing changed in the first step, and in the second one all of it does.
+                1 if in_rows => scene.paint(rows, 0, PAINTED),
+                1 => scene.bus.cpu_write(rows_at, &noise(6, len)),
+                2 => paint_level(&mut scene, 0, 0.6),
+                _ => {}
+            }
+            for level in [2, 0, 3, 1, 2] {
+                let landings = scene.draw_texture(header, level);
+                let may_land = in_rows && policy == "image_alias=land";
+                assert!(
+                    landings == 0 || may_land,
+                    "{policy} level {level}: {landings}"
+                );
+                shown.push(scene.bus.inner.read_bytes(TARGET, 0x400));
+            }
+        }
+        scene.finish();
+        shown
+    });
+    let [exact, land, gpu] = shown;
+    assert_ne!(exact[0], exact[5], "the bytes did not change");
+    for (i, expected) in exact.iter().enumerate() {
+        assert!(
+            expected == &land[i],
+            "format {format:#x}, through memory, draw {i}"
+        );
+        assert!(
+            expected == &gpu[i],
+            "format {format:#x}, on the GPU, draw {i}"
+        );
+    }
+}
+
+#[test]
+fn levels_beside_drawn_ones_come_from_a_surface_that_has_their_bytes_in_another_way() {
+    for format in [0x08, 0x29, 0x0E] {
+        show_partly_drawn_chain(format, true);
+    }
+}
+
+#[test]
+fn the_stencil_of_levels_that_no_pass_drew_comes_from_memory() {
+    for format in [0x29, 0x0E] {
+        show_partly_drawn_chain(format, false);
+    }
 }

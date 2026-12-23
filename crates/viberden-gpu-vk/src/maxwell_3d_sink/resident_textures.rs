@@ -21,8 +21,9 @@ use super::tic::{
     vk_formats_alias_compatible,
 };
 use crate::maxwell_3d::{
-    ConvertedLevel, GuestLevel, MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding,
-    ResidentTexSource, decode_f32_le_to_u24_le, map_tic_format_to_vk, tic_format_aspect,
+    ConvertedLevel, GuestLevel, LevelTexels, MipChainSlice, ResidentSurfaceSnapshot,
+    ResidentTexBinding, ResidentTexSource, decode_f32_le_to_u24_le, map_tic_format_to_vk,
+    tic_format_aspect,
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig, SampleGrid};
 use crate::resident_surfaces::{
@@ -258,6 +259,8 @@ impl ChainLayout {
 #[derive(Default)]
 struct Chain {
     slices: Vec<MipChainSlice>,
+    /// Come after `slices` in the image: the first one there is a drawn surface.
+    converted: Vec<MipChainSlice>,
     guest: Vec<GuestLevel>,
     ranges: Vec<GpuVAddrRange>,
     base: Option<vk::Format>,
@@ -524,7 +527,8 @@ impl<'a> SampledTexture<'a> {
         Ok(self.bind_chain(chain, ctx))
     }
 
-    /// Binds a texture that the GPU drew only in part: what no surface holds comes from memory.
+    /// Binds a texture that the GPU drew only in part. What no surface holds as such comes from one
+    /// that has its bytes in another way, or from memory.
     fn bind_partly_drawn_chain(
         &self,
         header: [u32; 8],
@@ -558,14 +562,16 @@ impl<'a> SampledTexture<'a> {
                 missing.push((layer, index, range));
             }
         }
-        // Without a level that only the GPU has, the texture is one like any other. Texels decoded
-        // from memory have no stencil.
+        // Without a level that only the GPU has, the texture is one like any other.
         let Some(base) = chain.base.filter(|_| chain.any_drawn) else {
             return Ok(ctx.goes_through_memory("no_level_drawn"));
         };
-        if tic_is_stencil_sampling(self.tic) {
-            return Ok(ctx.goes_through_memory("stencil"));
-        }
+        let reads_stencil = tic_is_stencil_sampling(self.tic);
+        let texel_format = if reads_stencil {
+            vk::Format::R8_UINT
+        } else {
+            self.vk_format
+        };
         for (layer, index, range) in missing {
             let Some(level) = layout.level(index) else {
                 return Ok(ctx.goes_through_memory("chain_layout"));
@@ -575,6 +581,16 @@ impl<'a> SampledTexture<'a> {
                 .resolve(range.gpu_va(), range.len(), bus)?;
             let tic = level_header(self.tic, &level, range.gpu_va());
             let under_surface = ctx.land_handle.overlaps_dirty_phys_ranges(&phys_ranges);
+            if under_surface {
+                let mip = self.level_in_view(index);
+                match self.converted_slice(&tic, &phys_ranges, (layer, mip), &chain, ctx) {
+                    Ok(slice) => {
+                        chain.converted.push(slice);
+                        continue;
+                    }
+                    Err(why) => ctx.through_memory = why,
+                }
+            }
             if under_surface
                 && ctx
                     .land_handle
@@ -597,9 +613,10 @@ impl<'a> SampledTexture<'a> {
             let texel_bytes = match decoded.vk_format {
                 vk::Format::D32_SFLOAT => 4,
                 vk::Format::D16_UNORM => 2,
+                vk::Format::R8_UINT if reads_stencil => 1,
                 _ => layout.texel_bytes,
             };
-            if decoded.vk_format != self.vk_format
+            if decoded.vk_format != texel_format
                 || decoded.content_id == 0
                 || u64::try_from(decoded.pixels.len()).ok()
                     != texels.checked_mul(u64::from(texel_bytes))
@@ -619,6 +636,82 @@ impl<'a> SampledTexture<'a> {
             });
         }
         Ok(self.bind_chain(chain, ctx) || ctx.goes_through_memory("level_views"))
+    }
+
+    /// The level of the header `tic`, which no surface holds as such, for the image that `chain` is
+    /// copied to. `Err` says why its bytes have to go through memory.
+    fn converted_slice(
+        &self,
+        tic: &TicDescriptor,
+        phys_ranges: &PhysRangeList,
+        (layer, mip): (u32, u32),
+        chain: &Chain,
+        ctx: &ResidentTexLookupCtx<'_>,
+    ) -> Result<MipChainSlice, &'static str> {
+        let level = SampledTexture {
+            tic,
+            stage: self.stage,
+            slot: self.slot,
+            sampler: self.sampler,
+            view_type: vk::ImageViewType::TYPE_2D,
+            sample_grid: None,
+            vk_format: self.vk_format,
+            layers: 1,
+            first_level: 0,
+            last_level: 0,
+        };
+        let mut slice = level.converted(phys_ranges, LevelTexels::All, ctx)?;
+        let beside = chain.slices.first().ok_or("no_level_drawn")?;
+        let target = slice.converted.as_ref().map(|level| &level.plan.target);
+        let target = target.ok_or("shape")?;
+        // Depth of 16 bits is the only one whose texels in the image are not a float or 24 bits.
+        let has_same_texels = target.key.is_depth_stencil == beside.surface.is_depth_stencil
+            && chain.base != Some(vk::Format::D16_UNORM);
+        if !has_same_texels {
+            return Err("level_format");
+        }
+        if tic_is_stencil_sampling(tic) && !target.bytes.has_stencil() {
+            return Err("stencil");
+        }
+        (slice.layer, slice.mip) = (layer, mip);
+        Ok(slice)
+    }
+
+    /// The texture, which has one level, as a copy of the bytes of the only drawn surface that has
+    /// them.
+    fn converted(
+        &self,
+        phys_ranges: &PhysRangeList,
+        texels: LevelTexels,
+        ctx: &ResidentTexLookupCtx<'_>,
+    ) -> Result<MipChainSlice, &'static str> {
+        let turing_gob_swap = ctx.converts_with_gob_swap.ok_or("policy")?;
+        let mut drawn = ctx
+            .snapshots
+            .iter()
+            .filter(|snap| snap.dirty_on_gpu && ranges_overlap(&snap.key.phys_ranges, phys_ranges));
+        let surface = drawn.next().ok_or("nothing_drawn")?;
+        if drawn.next().is_some() {
+            return Err("several_surfaces");
+        }
+        let level = self.as_surface(phys_ranges).ok_or("texture_shape")?;
+        let plan = HandOver::plan(&level, &[&surface.key])?;
+        if !plan.from_memory.is_empty() {
+            return Err("partly_in_memory");
+        }
+        Ok(MipChainSlice {
+            surface: surface.key.clone(),
+            handle: surface.handle,
+            layer: 0,
+            mip: 0,
+            width: self.tic.width,
+            height: self.tic.height,
+            converted: Some(Arc::new(ConvertedLevel {
+                plan,
+                texels,
+                turing_gob_swap,
+            })),
+        })
     }
 
     fn slices(&self) -> impl Iterator<Item = (u32, u8)> + use<> {
@@ -675,7 +768,7 @@ impl<'a> SampledTexture<'a> {
             return false;
         };
         let source = ResidentTexSource::MipChainAssemble {
-            mips: Arc::from(chain.slices),
+            mips: chain.slices.into_iter().chain(chain.converted).collect(),
             guest_levels: Arc::from(chain.guest),
             mip_levels: self.level_in_view(self.last_level).saturating_add(1),
             array_layers: self.layers,
@@ -773,41 +866,20 @@ impl<'a> SampledTexture<'a> {
         phys_ranges: &PhysRangeList,
         ctx: &mut ResidentTexLookupCtx<'_>,
     ) -> Result<(), &'static str> {
-        let turing_gob_swap = ctx.converts_with_gob_swap.ok_or("policy")?;
-        let mut drawn = ctx
-            .snapshots
-            .iter()
-            .filter(|snap| snap.dirty_on_gpu && ranges_overlap(&snap.key.phys_ranges, phys_ranges));
-        let surface = drawn.next().ok_or("nothing_drawn")?;
-        if drawn.next().is_some() {
-            return Err("several_surfaces");
-        }
-        let level = self.as_surface(phys_ranges).ok_or("texture_shape")?;
-        let plan = HandOver::plan(&level, &[&surface.key])?;
-        if !plan.from_memory.is_empty() {
-            return Err("partly_in_memory");
-        }
-        let range = GpuVAddrRange::new(self.tic.address, ByteLen::new(plan.target.bytes.len))
-            .map_err(|_| "address")?;
         let reads_stencil = tic_is_stencil_sampling(self.tic);
+        let texels = LevelTexels::Read {
+            stencil: reads_stencil,
+        };
+        let slice = self.converted(phys_ranges, texels, ctx)?;
+        let target = slice.converted.as_ref().map(|level| &level.plan.target);
+        let target = target.ok_or("shape")?;
+        let range = GpuVAddrRange::new(self.tic.address, ByteLen::new(target.bytes.len))
+            .map_err(|_| "address")?;
         // What the texture is when guest memory has it.
-        let (vk_format, aspect) = match (reads_stencil, plan.target.key.is_depth_stencil) {
+        let (vk_format, aspect) = match (reads_stencil, target.key.is_depth_stencil) {
             (true, _) => (vk::Format::R8_UINT, vk::ImageAspectFlags::COLOR),
             (false, true) => (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH),
             (false, false) => (self.vk_format, vk::ImageAspectFlags::COLOR),
-        };
-        let slice = MipChainSlice {
-            surface: surface.key.clone(),
-            handle: surface.handle,
-            layer: 0,
-            mip: 0,
-            width: self.tic.width,
-            height: self.tic.height,
-            converted: Some(Arc::new(ConvertedLevel {
-                plan,
-                reads_stencil,
-                turing_gob_swap,
-            })),
         };
         let source = ResidentTexSource::MipChainAssemble {
             mips: Arc::from([slice]),

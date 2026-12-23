@@ -84,7 +84,7 @@ pub use formats::{
 };
 use fused_draw::DrawTransient;
 use hand_over::SurfaceBytesPass;
-pub(crate) use hand_over::{ConvertedLevel, HandOverReq, TargetFormat};
+pub(crate) use hand_over::{ConvertedLevel, HandOverReq, LevelTexels, TargetFormat};
 pub use limits::Maxwell3dDeviceLimits;
 pub(crate) use perf::Vk3dPerfAtomics;
 pub use perf::Vk3dPerfSnapshot;
@@ -157,8 +157,8 @@ pub(crate) struct MipChainSlice {
     pub(crate) mip: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    /// How the level gets its texels when they are not those of `surface`. Such a level is the
-    /// whole texture.
+    /// How the level gets its texels when they are not those of `surface`. The first slice has it
+    /// only when the level is the whole texture.
     pub(crate) converted: Option<Arc<ConvertedLevel>>,
 }
 

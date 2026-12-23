@@ -18,7 +18,7 @@ use crate::maxwell_3d_state::{
     BlendFactor, BlendState, Maxwell3dSampleCount, MaxwellDepthFormat, MaxwellDepthTarget,
     target_view_type, verify_msaa_image_format_sample_count,
 };
-use crate::resident_surfaces::{FxHashMap, ResidentSurfaceViewKey};
+use crate::resident_surfaces::{FxHashMap, ResidentSurfaceLayout, ResidentSurfaceViewKey};
 use crate::resources::{
     VkBufferEntry, create_2d_array_image_mutable_with_formats, create_2d_image_and_mem, dev_handles,
 };
@@ -292,7 +292,17 @@ pub(super) struct CachedFeedbackImage {
 /// What a level of a [`CachedMipChainImage`] was copied from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LevelContent {
-    Surface { image_id: u64, producer_gen: u64 },
+    Surface {
+        image_id: u64,
+        producer_gen: u64,
+    },
+    /// The bytes of a surface that the level has from `start` on, in this layout.
+    Converted {
+        image_id: u64,
+        producer_gen: u64,
+        start: u64,
+        layout: ResidentSurfaceLayout,
+    },
     Guest(u64),
 }
 

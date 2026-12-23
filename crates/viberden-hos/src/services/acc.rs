@@ -37,11 +37,34 @@ const PRESELECTED_USER_PARAM_SIZE: usize = 0x88;
 pub const DEFAULT_PROFILE_NAME: &str = "VibeRden";
 /// Expected byte size of `StoreSaveDataThumbnail` input buffer (`0x24000`).
 pub const SAVE_DATA_THUMBNAIL_SIZE: usize = 0x24000;
-/// Deterministic minimal JPEG profile image returned by `IProfile::{GetImageSize, LoadImage}`.
-const DEFAULT_PROFILE_IMAGE: &[u8] = &[
-    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
-    0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9,
-];
+
+/// Picture of the default user (`IProfile::{GetImageSize, LoadImage}`): a 256x256 baseline JPEG of
+/// one flat colour, the size and kind the console keeps for every user. Its Huffman tables have one
+/// bit for "same colour as before" and one for "nothing else in this block", so all the picture
+/// past the first 16x16 pixels is zeros.
+fn default_profile_image() -> Vec<u8> {
+    // SOI, JFIF header and one quantization table, all 8.
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16];
+    jpeg.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+    jpeg.extend_from_slice(&[0xFF, 0xDB, 0, 67, 0]);
+    jpeg.extend_from_slice(&[8; 64]);
+    // Frame: 8 bits, 256x256, Y sampled 2x2 and Cb, Cr 1x1, all with table 0.
+    jpeg.extend_from_slice(&[
+        0xFF, 0xC0, 0, 17, 8, 1, 0, 1, 0, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+    ]);
+    // DC codes: `0` = no change, `10` = 5 bits of change, `110` = 6 bits.
+    jpeg.extend_from_slice(&[0xFF, 0xC4, 0, 22, 0x00]);
+    jpeg.extend_from_slice(&[1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 6]);
+    // AC codes: `0` = end of block.
+    jpeg.extend_from_slice(&[0xFF, 0xC4, 0, 20, 0x10]);
+    jpeg.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    jpeg.extend_from_slice(&[0xFF, 0xDA, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+    // First 16x16 pixels: Y -16, Cb +27, Cr -35 from the middle. The other 255 change nothing.
+    jpeg.extend_from_slice(&[0x9E, 0x02, 0xDB, 0x38]);
+    jpeg.extend_from_slice(&[0; 382]);
+    jpeg.extend_from_slice(&[0x0F, 0xFF, 0xD9]);
+    jpeg
+}
 
 /// Static command table for `acc:u0` (`IAccountServiceForApplication`).
 pub const ACC_U0_COMMANDS: &[ServiceCmdMeta] = &[
@@ -677,17 +700,13 @@ impl ServiceHandler for ProfileService {
                 IpcResponse::ok_raw(guard.encode_profile_base().to_vec())
             }
             10 => {
-                let sz = u32::try_from(DEFAULT_PROFILE_IMAGE.len()).unwrap_or(0);
+                let sz = u32::try_from(default_profile_image().len()).unwrap_or(0);
                 IpcResponse::ok_raw(sz.to_le_bytes().to_vec())
             }
             11 => {
-                let sz = u32::try_from(DEFAULT_PROFILE_IMAGE.len()).unwrap_or(0);
-                write_out_buffer_response(
-                    req,
-                    DEFAULT_PROFILE_IMAGE,
-                    DEFAULT_PROFILE_IMAGE.len(),
-                    sz.to_le_bytes().to_vec(),
-                )
+                let image = default_profile_image();
+                let sz = u32::try_from(image.len()).unwrap_or(0);
+                write_out_buffer_response(req, &image, image.len(), sz.to_le_bytes().to_vec())
             }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
@@ -1598,7 +1617,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use viberden_hw_spec::PlatformFacts;
 
-        use super::{AccountService, AccountState, DEFAULT_PROFILE_IMAGE, DEFAULT_USER_ID};
+        use super::{AccountService, AccountState, DEFAULT_USER_ID};
 
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");
@@ -1632,7 +1651,6 @@ mod tests {
         );
         assert_eq!(r_sz.result, ResultCode::SUCCESS);
         let img_sz = u32::from_le_bytes(r_sz.raw_out[..4].try_into().expect("u32")) as usize;
-        assert_eq!(img_sz, DEFAULT_PROFILE_IMAGE.len());
         let b_img = [BufferDescriptorABW {
             address: TEST_BUF_VA,
             size: img_sz as u64,
@@ -1647,6 +1665,22 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &b_img, &[], 11, &[]),
         );
         assert_eq!(r_img.result, ResultCode::SUCCESS);
-        assert_eq!(mem.read_raw(TEST_BUF_VA, img_sz), DEFAULT_PROFILE_IMAGE);
+        let image = mem.read_raw(TEST_BUF_VA, img_sz);
+        // Walks the segments as a decoder does: a 256x256 frame in three components, then the scan.
+        assert_eq!(image[..2], [0xFF, 0xD8]);
+        let mut at = 2;
+        let mut frame = None;
+        while image[at + 1] != 0xDA {
+            assert_eq!(image[at], 0xFF, "segment at {at}");
+            if image[at + 1] == 0xC0 {
+                frame = Some(&image[at + 5..at + 10]);
+            }
+            at += 2 + usize::from(u16::from_be_bytes([image[at + 2], image[at + 3]]));
+        }
+        assert_eq!(frame, Some(&[1, 0, 1, 0, 3][..]));
+        // Six blocks of two bits for each of the 255 squares after the first, which takes 32 bits.
+        let scan = &image[at + 14..];
+        assert_eq!(scan.len(), 4 + 382 + 1 + 2);
+        assert_eq!(scan[scan.len() - 2..], [0xFF, 0xD9]);
     }
 }

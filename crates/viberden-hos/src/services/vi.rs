@@ -971,8 +971,10 @@ impl BinderBufferQueue {
             0 | 6 => i32::try_from(self.default_width).unwrap_or(i32::MAX),
             1 | 7 => i32::try_from(self.default_height).unwrap_or(i32::MAX),
             2 => i32::try_from(self.default_format).unwrap_or(i32::MAX),
-            3..=5 => 1,
-            8..=10 | 13 => 0,
+            4 | 5 => 1,
+            // 3 (`NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS`): the console's queue keeps none back. The
+            // Vulkan driver adds the answer to the images a game asks for.
+            3 | 8..=10 | 13 => 0,
             11 => i32::from_le_bytes(self.sticky_transform.to_le_bytes()),
             12 => i32::try_from(self.max_buffer_count()).unwrap_or(i32::MAX),
             _ => {
@@ -3161,7 +3163,7 @@ mod tests {
             (0, 1280),
             (1, 720),
             (2, 1),
-            (3, 1),
+            (3, 0),
             (4, 1),
             (5, 1),
             (6, 1280),

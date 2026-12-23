@@ -19042,6 +19042,20 @@ mod tests {
         run_nro_with_dram_override(args, env_policy, dram)
     }
 
+    /// Connects to the control pipe of a run that another thread is starting. A busy machine takes
+    /// seconds to get there.
+    #[cfg(windows)]
+    fn connect_control_pipe(name: &str) -> fs::File {
+        let start = std::time::Instant::now();
+        loop {
+            match fs::OpenOptions::new().read(true).write(true).open(name) {
+                Ok(pipe) => return pipe,
+                Err(err) => assert!(start.elapsed().as_secs() < 30, "{name}: {err}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+
     static RUN_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct RunTempDir(PathBuf);
@@ -26942,7 +26956,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn e2e_periodic_stats_window_streams_live_log_tail_before_quit() {
-        use std::fs::OpenOptions;
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::time::Duration;
 
@@ -26981,15 +26994,7 @@ mod tests {
             },
         };
         let handle = std::thread::spawn(move || run_nro(&run_args, Ok(None)));
-        let mut client = None;
-        for _ in 0..80_usize {
-            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
-                client = Some(f);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        let mut f = client.expect("periodic control pipe ready");
+        let mut f = connect_control_pipe(&pipe_name);
         let mut r = BufReader::new(f.try_clone().unwrap());
 
         // Wait > 1.0s for at least one periodic `[Stats][perf]` emission while guest is still running!
@@ -27150,7 +27155,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn e2e_control_pipe_live_status_input_and_quit_halts_looping_guest() {
-        use std::fs::OpenOptions;
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::time::Duration;
 
@@ -27192,16 +27196,8 @@ mod tests {
         let handle = std::thread::spawn(move || run_nro(&run_args, Ok(None)));
 
         // Connect #1: query `status` and verify `steps > 0` + health fields + `input` fails closed.
-        let mut c1 = None;
-        for _ in 0..80_usize {
-            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
-                c1 = Some(f);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
         {
-            let mut f = c1.expect("control pipe should become ready");
+            let mut f = connect_control_pipe(&pipe_name);
             let mut r = BufReader::new(f.try_clone().unwrap());
             // Poll `status` until the guest finishes boot and executes at least one quantum.
             let mut resp1 = String::new();
@@ -27256,16 +27252,8 @@ mod tests {
         }
 
         // Connect #2 (reconnect): query `status` again, then send `quit`!
-        let mut c2 = None;
-        for _ in 0..80_usize {
-            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
-                c2 = Some(f);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
         {
-            let mut f = c2.expect("second client should reconnect cleanly");
+            let mut f = connect_control_pipe(&pipe_name);
             let mut r = BufReader::new(f.try_clone().unwrap());
             writeln!(f, "{{\"id\":3,\"method\":\"status\"}}").unwrap();
             f.flush().unwrap();
@@ -27540,7 +27528,6 @@ mod tests {
     #[cfg(all(windows, feature = "dynarmic"))]
     #[test]
     fn e2e_verify_base_control_pipe_quit_halts_looping_guest() {
-        use std::fs::OpenOptions;
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::time::Duration;
 
@@ -27575,15 +27562,7 @@ mod tests {
             },
         };
         let h = std::thread::spawn(move || run_nro(&run_args, Ok(None)));
-        let mut client = None;
-        for _ in 0..80_usize {
-            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
-                client = Some(f);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        let mut f = client.expect("verify-base control pipe ready");
+        let mut f = connect_control_pipe(&pipe_name);
         let mut r = BufReader::new(f.try_clone().unwrap());
         let mut resp = String::new();
         for _ in 0..150_usize {

@@ -3638,7 +3638,7 @@ impl Vi2Session {
                 i32::try_from(present_width).unwrap_or(i32::MAX),
                 i32::try_from(present_height).unwrap_or(i32::MAX),
             ],
-            fence: fence_opt,
+            fences: [fence_opt, None, None, None],
             swap_interval: u32::try_from(swap_interval).unwrap_or(1),
             refresh_hz: u32::try_from(refresh_hz).unwrap_or(60),
         };

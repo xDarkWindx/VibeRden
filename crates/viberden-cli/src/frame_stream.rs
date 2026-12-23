@@ -1519,7 +1519,7 @@ mod tests {
             offset: 0,
             transform: 0,
             crop: [0, 0, 0, 0],
-            fence: None,
+            fences: [None; 4],
             swap_interval: 1,
             refresh_hz: 60,
         };
@@ -1665,7 +1665,7 @@ mod tests {
             offset: 0,
             transform: 0,
             crop: [0, 0, 0, 0],
-            fence: None,
+            fences: [None; 4],
             swap_interval: 1,
             refresh_hz: 60,
         };
@@ -1815,7 +1815,7 @@ mod tests {
             crop: [0, 0, 0, 0],
             buffer_handle: 1,
             offset: 0,
-            fence: None,
+            fences: [None; 4],
             swap_interval: 1,
             refresh_hz: 60,
         };

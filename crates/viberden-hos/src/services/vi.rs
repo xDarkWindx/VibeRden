@@ -41,6 +41,8 @@ pub const DISPLAY_MODE_SIZE: usize = 0x10;
 pub const NATIVE_WINDOW_SIZE: usize = 0x28;
 /// Byte size of Android/NVIDIA `NvGraphicBuffer` (`0x16C`).
 pub const NV_GRAPHIC_BUFFER_SIZE: usize = 0x16C;
+/// Fences a `NvMultiFence` holds.
+pub const MAX_ACQUIRE_FENCES: usize = 4;
 /// Byte size of Android `QueueBufferInput` body (`84`).
 pub const QUEUE_BUFFER_INPUT_SIZE: usize = 84;
 /// Byte size of Android `QueueBufferOutput` (`16`).
@@ -280,9 +282,9 @@ pub struct PresentedFrameInfo {
     pub transform: u32,
     /// Crop rectangle `[left, top, right, bottom]` (`QueueBufferInput + 0x0C..0x1C`).
     pub crop: [i32; 4],
-    /// Optional Host1x acquire syncpoint fence `(syncpoint_id, threshold)` that must finish before
+    /// Host1x acquire syncpoint fences `(syncpoint_id, threshold)`: all of them must finish before
     /// the framebuffer contents are presented/read back.
-    pub fence: Option<(u32, u32)>,
+    pub fences: [Option<(u32, u32)>; MAX_ACQUIRE_FENCES],
     /// Display refresh intervals this frame stays on screen (`QueueBufferInput + 0x2C`, `1..=4`;
     /// `1` = 60 FPS, `2` = 30 FPS on a 60 Hz panel).
     pub swap_interval: u32,
@@ -1143,14 +1145,16 @@ fn decode_presented_frame_info(
         sticky_transform
     };
     let transform = raw_transform & !TRANSFORM_INVERSE_DISPLAY;
-    let fence = read_u32_le(queue_input, 48).and_then(|num_fences| {
-        if num_fences == 0 {
-            return None;
-        }
-        let id = read_i32_le(queue_input, 52)?;
-        let val = read_u32_le(queue_input, 56)?;
-        u32::try_from(id).ok().map(|sp_id| (sp_id, val))
-    });
+    let num_fences =
+        usize::try_from(read_u32_le(queue_input, 48).unwrap_or(0)).unwrap_or(usize::MAX);
+    let mut fences = [None; MAX_ACQUIRE_FENCES];
+    for (i, fence) in fences.iter_mut().enumerate().take(num_fences) {
+        let at = i.saturating_mul(8).saturating_add(52);
+        let id = read_i32_le(queue_input, at)?;
+        let threshold = read_u32_le(queue_input, at.saturating_add(4))?;
+        // A negative id is an empty slot of the list.
+        *fence = u32::try_from(id).ok().map(|sp_id| (sp_id, threshold));
+    }
 
     let raw_swap_interval = read_i32_le(queue_input, 0x2C).unwrap_or(1);
     let swap_interval = u32::try_from(normalize_swap_interval(raw_swap_interval)).unwrap_or(1);
@@ -1166,7 +1170,7 @@ fn decode_presented_frame_info(
         offset,
         transform,
         crop,
-        fence,
+        fences,
         swap_interval,
         refresh_hz: 60,
     })
@@ -5457,7 +5461,7 @@ mod tests {
                     offset: 0x4000,
                     transform: 0x02,
                     crop: [4, 8, 640, 360],
-                    fence: None,
+                    fences: [None; MAX_ACQUIRE_FENCES],
                     swap_interval: 1,
                     refresh_hz: 60,
                 },
@@ -5472,7 +5476,7 @@ mod tests {
                     offset: 0x8000,
                     transform: 0x01,
                     crop: [0, 0, 0, 0],
-                    fence: None,
+                    fences: [None; MAX_ACQUIRE_FENCES],
                     swap_interval: 1,
                     refresh_hz: 60,
                 },
@@ -5485,6 +5489,34 @@ mod tests {
                 .map(|i| i.buffer_handle),
             Some(0x33)
         );
+    }
+
+    #[test]
+    fn every_fence_of_a_queued_frame_is_kept() {
+        let mut gbuf = vec![0u8; NV_GRAPHIC_BUFFER_SIZE];
+        write_bytes_at(&mut gbuf, 0x04, &1280_u32.to_le_bytes());
+        let mut q = [0u8; QUEUE_BUFFER_INPUT_SIZE];
+        for (i, (id, threshold)) in [(1_i32, 10_u32), (-1, 0), (3, 30), (4, 40)]
+            .iter()
+            .enumerate()
+        {
+            write_bytes_at(&mut q, 52 + i * 8, &id.to_le_bytes());
+            write_bytes_at(&mut q, 56 + i * 8, &threshold.to_le_bytes());
+        }
+        for (count, fences) in [
+            (0_u32, [None; MAX_ACQUIRE_FENCES]),
+            (1, [Some((1, 10)), None, None, None]),
+            (3, [Some((1, 10)), None, Some((3, 30)), None]),
+            // The list holds four, whatever the count says.
+            (
+                u32::MAX,
+                [Some((1, 10)), None, Some((3, 30)), Some((4, 40))],
+            ),
+        ] {
+            write_bytes_at(&mut q, 48, &count.to_le_bytes());
+            let info = decode_presented_frame_info(1, &gbuf, &q).expect("decode");
+            assert_eq!(info.fences, fences, "{count}");
+        }
     }
 
     #[test]

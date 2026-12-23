@@ -17182,14 +17182,21 @@ fn execute_vi_present_job(
 ) {
     // Snapshot `gpu_diag` and drop its lock BEFORE waiting on GPU or reading guest memory.
     if direct_present.is_some() || stream_frames || trace_cb.is_some() {
-        if let Some((sp_id, sp_val)) = info.fence {
-            let _ = viberden_hos::services::nvdrv::wait_syncpoint_blocking(
+        for (sp_id, threshold) in info.fences.into_iter().flatten() {
+            let (result, _) = viberden_hos::services::nvdrv::wait_syncpoint_blocking(
                 nvdrv_cb,
                 sp_id,
-                sp_val,
+                threshold,
                 Some(std::time::Duration::from_secs(5)),
             );
-        } else {
+            // The frame is shown all the same, maybe before it is drawn: say so.
+            if result != viberden_hos::services::nvdrv::NvResult::Success
+                && let Ok(mut diag) = diag_cb.lock()
+            {
+                diag.record_err(format!("present_fence_not_reached: {result:?}"));
+            }
+        }
+        if info.fences.iter().all(Option::is_none) {
             viberden_hos::services::nvdrv::drain_gpu_backend(nvdrv_cb);
         }
     }
@@ -28459,7 +28466,7 @@ mod tests {
             offset,
             transform: 0,
             crop: [0; 4],
-            fence: None,
+            fences: [None; 4],
             swap_interval: 1,
             refresh_hz: 60,
         };
@@ -30843,7 +30850,7 @@ mod tests {
                 offset: 0,
                 transform: crate::frame_stream::TRANSFORM_FLIP_H,
                 crop: [0, 0, 0, 0],
-                fence: None,
+                fences: [None; 4],
                 swap_interval: 1,
                 refresh_hz: 60,
             },
@@ -31617,7 +31624,7 @@ mod tests {
             offset: 0,
             transform: 0,
             crop: [0; 4],
-            fence: None,
+            fences: [None; 4],
             swap_interval: 1,
             refresh_hz: 60,
         };
@@ -36067,7 +36074,7 @@ mod tests {
             crop: [0, 0, 0, 0],
             buffer_handle: 1,
             offset: 0,
-            fence: None,
+            fences: [None; 4],
             swap_interval: 1,
             refresh_hz: 60,
         };
@@ -36157,7 +36164,7 @@ mod tests {
             crop: [0, 0, 0, 0],
             buffer_handle: handle1,
             offset: 0,
-            fence: None,
+            fences: [None; 4],
             swap_interval: 1,
             refresh_hz: 60,
         };

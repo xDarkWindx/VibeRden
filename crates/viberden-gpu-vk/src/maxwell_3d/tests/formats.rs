@@ -406,7 +406,7 @@ fn w22c_map_tic_format_exhaustive_and_validate_upload() {
     let si = ComponentType::Sint;
     // Exhaustive table-driven check of supported map_tic_format_to_vk arms
     // (UNORM/SNORM/UINT/SINT/FLOAT/sRGB/depth/BC).
-    let tic_cases: [(u8, [ComponentType; 4], bool, vk::Format); 48] = [
+    let tic_cases: [(u8, [ComponentType; 4], bool, vk::Format); 50] = [
         (0x08, [s, s, s, s], false, vk::Format::R8G8B8A8_SNORM),
         (0x08, [ui, ui, ui, ui], false, vk::Format::R8G8B8A8_UINT),
         (0x08, [si, si, si, si], false, vk::Format::R8G8B8A8_SINT),
@@ -424,6 +424,8 @@ fn w22c_map_tic_format_exhaustive_and_validate_upload() {
         (0x18, [ui, ui, ui, ui], false, vk::Format::R8G8_UINT),
         (0x18, [si, si, si, si], false, vk::Format::R8G8_SINT),
         (0x15, [u, u, u, u], false, vk::Format::B5G6R5_UNORM_PACK16),
+        (0x12, [u, u, u, u], false, vk::Format::B4G4R4A4_UNORM_PACK16),
+        (0x14, [u, u, u, u], false, vk::Format::A1R5G5B5_UNORM_PACK16),
         (0x1B, [u, u, u, u], false, vk::Format::R16_UNORM),
         (0x1B, [s, s, s, s], false, vk::Format::R16_SNORM),
         (0x1B, [ui, ui, ui, ui], false, vk::Format::R16_UINT),
@@ -481,8 +483,7 @@ fn w22c_map_tic_format_exhaustive_and_validate_upload() {
         map_tic_format_to_vk(TextureFormat::Z16, [u, ui, ui, ui], false),
         Ok(vk::Format::D16_UNORM)
     );
-    // Fail closed on mixed component_types, unverified 16-bit packed formats (0x14, 0x12),
-    // and invalid component type pairings.
+    // Fail closed on mixed component_types and invalid component type pairings.
     for (tf, ct) in [
         (TextureFormat::A8B8G8R8, [u, s, u, u]),
         (TextureFormat::G8R8, [u, s, u, u]),
@@ -492,8 +493,8 @@ fn w22c_map_tic_format_exhaustive_and_validate_upload() {
         (TextureFormat::R32G32, [s, s, s, s]),
         (TextureFormat::A2B10G10R10, [si, si, si, si]),
         (TextureFormat::B5G6R5, [u, u, s, u]),
-        (TextureFormat::A1B5G5R5, [u, u, u, u]),
-        (TextureFormat::A4B4G4R4, [u, u, u, u]),
+        (TextureFormat::A1B5G5R5, [u, u, u, s]),
+        (TextureFormat::A4B4G4R4, [ui, ui, ui, ui]),
         (TextureFormat::DXT1, [u, u, u, s]),
         (TextureFormat::DXT23, [u, s, u, u]),
         (TextureFormat::DXT23, [s, s, s, s]),

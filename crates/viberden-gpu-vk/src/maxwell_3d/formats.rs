@@ -241,6 +241,14 @@ pub const fn map_tic_format_to_vk(
         0x15 if uniform_ct && matches!(c0, ComponentType::Unorm) && !srgb => {
             Ok(vk::Format::B5G6R5_UNORM_PACK16)
         }
+        // A4B4G4R4 and A1B5G5R5 use the packed formats every Vulkan device samples; their channels
+        // sit in other places there, which `tic_host_swizzle` undoes.
+        0x12 if uniform_ct && matches!(c0, ComponentType::Unorm) && !srgb => {
+            Ok(vk::Format::B4G4R4A4_UNORM_PACK16)
+        }
+        0x14 if uniform_ct && matches!(c0, ComponentType::Unorm) && !srgb => {
+            Ok(vk::Format::A1R5G5B5_UNORM_PACK16)
+        }
         0x1B if uniform_ct && !srgb => match c0 {
             // R16
             ComponentType::Unorm => Ok(vk::Format::R16_UNORM),

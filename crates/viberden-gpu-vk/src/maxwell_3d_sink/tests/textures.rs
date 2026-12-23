@@ -29,7 +29,7 @@ use super::super::tic::{
     ceil_div_u32, check_surface_limit, compute_block_linear_mip_layout,
     compute_tic_cache_footprint, decode_astc_2d_mip_chain, map_tsc_compare_op,
     map_tsc_max_anisotropy, read_from_snapshot, read_tic_texture_data,
-    read_tic_texture_data_with_gob_swap_diag,
+    read_tic_texture_data_with_gob_swap_diag, tic_host_swizzle,
 };
 use super::super::worker::session_needs_recreate_for_samples;
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
@@ -2457,4 +2457,35 @@ fn twin_descriptors_in_one_batch_share_a_content_id() {
         c.content_id, a.content_id,
         "other bytes are another texture"
     );
+}
+
+#[test]
+fn packed_16_bit_textures_read_each_guest_channel_from_its_own_bits() {
+    use vk::ComponentSwizzle as S;
+    // First bit of the guest R, G, B, A, and of the host channels, within the 16-bit texel.
+    for (format, guest, host) in [
+        // A4B4G4R4 on B4G4R4A4_UNORM_PACK16.
+        (
+            0x12u32,
+            [0, 4, 8, 12],
+            [(S::R, 4), (S::G, 8), (S::B, 12), (S::A, 0)],
+        ),
+        // A1B5G5R5 on A1R5G5B5_UNORM_PACK16.
+        (
+            0x14,
+            [0, 5, 10, 15],
+            [(S::R, 10), (S::G, 5), (S::B, 0), (S::A, 15)],
+        ),
+    ] {
+        let bit = |channel: S| host.iter().find(|(c, _)| *c == channel).unwrap().1;
+        let mut words = make_tic_a8b8g8r8(0x1000, 8, 8, true, 0, 1);
+        words[0] = (words[0] & !0x7F) | format;
+        let plain = TicDescriptor::decode(words).unwrap();
+        assert_eq!(tic_host_swizzle(&plain).map(bit), guest);
+        // X takes the guest B, W is the constant one.
+        words[0] = (words[0] & !(7 << 19) & !(7 << 28)) | (4 << 19) | (7 << 28);
+        let mixed = tic_host_swizzle(&TicDescriptor::decode(words).unwrap());
+        assert_eq!(bit(mixed[0]), guest[2]);
+        assert_eq!(mixed[3], S::ONE);
+    }
 }

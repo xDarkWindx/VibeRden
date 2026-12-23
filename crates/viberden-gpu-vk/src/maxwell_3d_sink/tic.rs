@@ -1792,10 +1792,32 @@ pub(crate) fn tic_is_stencil_sampling(tic: &TicDescriptor) -> bool {
     swizzle.contains(&stencil) && !swizzle.contains(&depth)
 }
 
+/// Host channel that holds the guest channel `source` of a packed 16-bit format whose host format
+/// has the same bits under other channel names.
+fn packed_host_channel(
+    format: TextureFormat,
+    source: vk::ComponentSwizzle,
+) -> vk::ComponentSwizzle {
+    use vk::ComponentSwizzle as S;
+    match (format.raw(), source) {
+        // A4B4G4R4 (alpha in the top bits) read as B4G4R4A4.
+        (0x12, S::R) => S::A,
+        (0x12, S::G) => S::R,
+        (0x12, S::B) => S::G,
+        (0x12, S::A) => S::B,
+        // A1B5G5R5 read as A1R5G5B5.
+        (0x14, S::R) => S::B,
+        (0x14, S::B) => S::R,
+        _ => source,
+    }
+}
+
 /// Component swizzle of `tic` on its host format. Depth-stencil formats bind either their depth or
 /// stencil aspect (both returned in `R` by Vulkan), remapping the selected channel to `R`.
 pub(super) fn tic_host_swizzle(tic: &TicDescriptor) -> [vk::ComponentSwizzle; 4] {
-    let swizzle = tic.swizzle.map(map_tic_swizzle);
+    let swizzle = tic
+        .swizzle
+        .map(|source| packed_host_channel(tic.format, map_tic_swizzle(source)));
     let (depth, stencil) = match tic.format.raw() {
         0x0E | 0x29 => (vk::ComponentSwizzle::G, vk::ComponentSwizzle::R),
         0x05 | 0x0D | 0x2A | 0x2B | 0x30 => (vk::ComponentSwizzle::R, vk::ComponentSwizzle::G),

@@ -8610,7 +8610,7 @@ const PL_FONT_SLOT_ALIGN: usize = 0x1000;
 /// Built-in fonts (licences in `assets/fonts/README.md`). Titles look up glyphs without checking
 /// for failure, so serving an empty font crashes them.
 const BUILTIN_TEXT_FONT: &[u8] = include_bytes!("../assets/fonts/OpenSans-Regular.ttf");
-const BUILTIN_EXTENSION_FONT: &[u8] = include_bytes!("../assets/fonts/YuzuOSSExtension.ttf");
+const BUILTIN_EXTENSION_FONT: &[u8] = include_bytes!("../assets/fonts/SymbolsComplete.ttf");
 const PL_EXTENSION_FONT_INDEX: usize =
     viberden_hos::services::SharedFontType::NintendoExtended.index();
 
@@ -31924,6 +31924,16 @@ mod tests {
         drop(huge_file);
         let err_over_cap = super::load_shared_font_image(Some(&exact_dir)).unwrap_err();
         assert!(err_over_cap.contains("is larger than PL_SHARED_MEMORY_SIZE"));
+    }
+
+    /// Games look up button pictures in the extension font and crash on a missing glyph.
+    #[test]
+    fn the_built_in_symbol_font_has_every_code_of_the_console_block() {
+        let font = ttf_parser::Face::parse(super::BUILTIN_EXTENSION_FONT, 0).unwrap();
+        let missing: Vec<char> = ('\u{E000}'..='\u{E1FF}')
+            .filter(|&code| font.glyph_index(code).is_none())
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]

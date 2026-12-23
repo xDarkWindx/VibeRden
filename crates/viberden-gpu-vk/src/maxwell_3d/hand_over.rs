@@ -307,7 +307,7 @@ impl BytesRun {
             for job in &to_guest {
                 self.dispatch(dev, cb, job);
             }
-            last = (last.0 | SHADER_READ_WRITE.0, last.1 | SHADER_READ_WRITE.1);
+            last = (last.0 | SHADER_WRITE.0, last.1 | SHADER_WRITE.1);
         }
         let gathered: Vec<vk::BufferCopy> = plan
             .gathered()
@@ -327,7 +327,7 @@ impl BytesRun {
         if let Some(job) = &from_guest {
             cmd_buffer_step(dev, cb, last, SHADER_READ_WRITE);
             self.dispatch(dev, cb, job);
-            last = (last.0 | SHADER_READ_WRITE.0, last.1 | SHADER_READ_WRITE.1);
+            last = (last.0 | SHADER_WRITE.0, last.1 | SHADER_WRITE.1);
         }
         cmd_buffer_step(dev, cb, last, COPY_READ);
         Ok(())
@@ -415,6 +415,10 @@ const SHADER_READ_WRITE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
         vk::AccessFlags2::SHADER_STORAGE_READ.as_raw()
             | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw(),
     ),
+);
+const SHADER_WRITE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
+    vk::PipelineStageFlags2::COMPUTE_SHADER,
+    vk::AccessFlags2::SHADER_STORAGE_WRITE,
 );
 /// Whoever used the buffer before in the same queue.
 const ANY_STEP: (vk::PipelineStageFlags2, vk::AccessFlags2) = (

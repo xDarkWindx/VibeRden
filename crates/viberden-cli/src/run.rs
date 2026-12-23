@@ -410,6 +410,7 @@ impl DynamicGpuProducerLander {
                 let page_range = [(paddr.get(), GUEST_PAGE_SIZE)];
                 let surf_n = cb_handle
                     .land_overlapping_phys_ranges_with_rearm(
+                        "cpu access",
                         &page_range,
                         &mut |image_id, writes, still_current| {
                             commit_image_landing_to_host(&host, image_id, writes, still_current)
@@ -523,6 +524,7 @@ impl DynamicGpuProducerLander {
             .collect();
         if !phys_ranges.is_empty() {
             let _ = handle.land_overlapping_phys_ranges_with_rearm(
+                "service access",
                 &phys_ranges,
                 &mut |image_id, writes, still_current| {
                     commit_image_landing_to_host(host, image_id, writes, still_current)
@@ -2269,6 +2271,7 @@ fn land_phys_ranges_with_guards(
         };
         let primary_host = primary.host();
         let landed = handle.land_overlapping_phys_ranges_with_rearm(
+            if exact_ssbos { "gpu read" } else { "gpu write" },
             phys_ranges,
             &mut |image_id, writes, still_current| {
                 let mut all_committed = true;
@@ -3179,13 +3182,8 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         if len_u64 == 0 {
             return Some(true);
         }
-        if let Some(h) = self.land_handle {
-            let single = [(phys, len_u64)];
-            if (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
-                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
-            {
-                return None;
-            }
+        if self.owes_physical_range(phys, len_u64) {
+            return None;
         }
         self.guards
             .first()?
@@ -3200,14 +3198,18 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         if len_u64 == 0 {
             return true;
         }
-        if let Some(h) = self.land_handle {
-            let single = [(phys, len_u64)];
-            if (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+        !self.owes_physical_range(phys, len_u64) && self.read_marked_physical_bytes(phys, dst)
+    }
+
+    fn owes_physical_range(&self, phys: u64, len: u64) -> bool {
+        let single = [(phys, len)];
+        self.land_handle.is_some_and(|h| {
+            (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
                 || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
-            {
-                return false;
-            }
-        }
+        })
+    }
+
+    fn read_marked_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
         self.guards.first().is_some_and(|primary| {
             primary
                 .read_physical_bytes(GuestPAddr::new(phys), dst)
@@ -3773,6 +3775,14 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
         self.inner.read_physical_bytes(phys, dst)
+    }
+
+    fn owes_physical_range(&self, phys: u64, len: u64) -> bool {
+        self.inner.owes_physical_range(phys, len)
+    }
+
+    fn read_marked_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+        self.inner.read_marked_physical_bytes(phys, dst)
     }
 
     fn armed_invalidation_epoch(&self) -> Option<u64> {

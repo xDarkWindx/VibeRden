@@ -586,6 +586,7 @@ impl VkMaxwell3dSink {
             converts_with_gob_swap: self
                 .image_alias_on_gpu
                 .then_some(self.config.turing_gob_swap),
+            not_converted: "",
             out_heap_candidates: Vec::new(),
             out_heap_mip_candidates: Vec::new(),
         };
@@ -1718,7 +1719,7 @@ impl VkMaxwell3dSink {
                                         if landed > 0 {
                                             res_tex_ctx.land_handle.count_texture_landing(
                                                 &decoded_tic,
-                                                res_tex_ctx.snapshots,
+                                                &res_tex_ctx,
                                                 &overlap_phys,
                                             );
                                         }

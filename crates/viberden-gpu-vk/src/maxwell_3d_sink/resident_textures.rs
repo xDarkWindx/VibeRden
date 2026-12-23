@@ -582,7 +582,7 @@ impl<'a> SampledTexture<'a> {
                     > 0
             {
                 ctx.land_handle
-                    .count_texture_landing(&tic, ctx.snapshots, &phys_ranges);
+                    .count_texture_landing(&tic, ctx, &phys_ranges);
             }
             if compute_tic_cache_footprint(&tic) != Some(level.footprint) {
                 return Ok(false);
@@ -767,33 +767,28 @@ impl<'a> SampledTexture<'a> {
     }
 
     /// Binds a texture whose bytes are in one surface that lays them out in another way or takes
-    /// them for something else, as a copy that the GPU converts.
+    /// them for something else, as a copy that the GPU converts. `Err` says why there is none.
     fn bind_converted(
         &self,
         phys_ranges: &PhysRangeList,
         ctx: &mut ResidentTexLookupCtx<'_>,
-    ) -> bool {
-        let Some(turing_gob_swap) = ctx.converts_with_gob_swap else {
-            return false;
-        };
+    ) -> Result<(), &'static str> {
+        let turing_gob_swap = ctx.converts_with_gob_swap.ok_or("policy")?;
         let mut drawn = ctx
             .snapshots
             .iter()
             .filter(|snap| snap.dirty_on_gpu && ranges_overlap(&snap.key.phys_ranges, phys_ranges));
-        let (Some(surface), None) = (drawn.next(), drawn.next()) else {
-            return false;
-        };
-        let Some(plan) = self
-            .as_surface(phys_ranges)
-            .and_then(|level| HandOver::plan(&level, &[&surface.key]).ok())
-            .filter(|plan| plan.from_memory.is_empty())
-        else {
-            return false;
-        };
-        let Ok(range) = GpuVAddrRange::new(self.tic.address, ByteLen::new(plan.target.bytes.len))
-        else {
-            return false;
-        };
+        let surface = drawn.next().ok_or("nothing_drawn")?;
+        if drawn.next().is_some() {
+            return Err("several_surfaces");
+        }
+        let level = self.as_surface(phys_ranges).ok_or("texture_shape")?;
+        let plan = HandOver::plan(&level, &[&surface.key])?;
+        if !plan.from_memory.is_empty() {
+            return Err("partly_in_memory");
+        }
+        let range = GpuVAddrRange::new(self.tic.address, ByteLen::new(plan.target.bytes.len))
+            .map_err(|_| "address")?;
         let reads_stencil = tic_is_stencil_sampling(self.tic);
         // What the texture is when guest memory has it.
         let (vk_format, aspect) = match (reads_stencil, plan.target.key.is_depth_stencil) {
@@ -825,7 +820,7 @@ impl<'a> SampledTexture<'a> {
             swizzle: tic_host_swizzle(self.tic),
         };
         self.bind(source, [range], ctx);
-        true
+        Ok(())
     }
 }
 
@@ -847,7 +842,13 @@ impl Chain {
     fn add(&mut self, found: FoundLevel, layer: u32, mip: u32, level: &TextureLevel) -> bool {
         let base = found.surface.base_format;
         let first = *self.base.get_or_insert(base);
-        if first != base && found.surface.key.is_depth_stencil {
+        // Depth and color, or two kinds of depth, are not copied to one another.
+        let is_depth = found.surface.key.is_depth_stencil;
+        let others_are_depth = self
+            .slices
+            .first()
+            .map_or(is_depth, |slice| slice.surface.is_depth_stencil);
+        if others_are_depth != is_depth || (first != base && is_depth) {
             return false;
         }
         self.view.get_or_insert(found.view);
@@ -928,6 +929,7 @@ pub(super) fn try_resolve_resident_tex_binding(
     ctx: &mut ResidentTexLookupCtx<'_>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(bool, Option<PhysRangeList>), GpuExecError> {
+    ctx.not_converted = "levels_or_layers";
     if ctx.snapshots.is_empty() {
         return Ok((false, None));
     }
@@ -951,14 +953,16 @@ pub(super) fn try_resolve_resident_tex_binding(
         return Ok((false, None));
     }
     let (bound, phys_ranges) = texture.bind_whole(ctx, bus)?;
-    if !bound
-        && !speculative_heap
-        && let Some(phys_ranges) = &phys_ranges
-        && texture.bind_converted(phys_ranges, ctx)
-    {
-        return Ok((true, None));
-    }
-    Ok((bound, phys_ranges))
+    ctx.not_converted = match &phys_ranges {
+        _ if bound => return Ok((true, phys_ranges)),
+        _ if speculative_heap => "heap",
+        None => "footprint",
+        Some(phys_ranges) => match texture.bind_converted(phys_ranges, ctx) {
+            Ok(()) => return Ok((true, None)),
+            Err(why) => why,
+        },
+    };
+    Ok((false, phys_ranges))
 }
 
 /// Binds the texture of `tic` from the surfaces that hold some of its levels, and the rest of it

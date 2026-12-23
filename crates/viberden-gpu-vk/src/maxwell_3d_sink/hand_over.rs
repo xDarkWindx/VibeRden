@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use viberden_gpu_core::maxwell::{
     Fermi2dSurface, Fermi2dSurfaceLayout, GpuExecError, GpuMemoryBus,
 };
-use viberden_types::GpuVAddr;
+use viberden_types::{GpuVAddr, WorkSeq};
 
 use super::VkMaxwell3dSink;
 use super::residency::TargetSurface;
@@ -141,22 +141,16 @@ impl VkMaxwell3dSink {
             Ok(plan) => plan,
             Err(why) => return Ok(HandedOver::Refused(why)),
         };
-        let mut from_memory = Vec::new();
-        for &(start, len) in &plan.from_memory {
-            let at = from_memory.len();
-            let Some(end) = usize::try_from(len)
-                .ok()
-                .and_then(|len| at.checked_add(len))
-            else {
-                return Ok(HandedOver::Refused("too_many_bytes"));
-            };
-            from_memory.resize(end, 0);
-            let read = from_memory
-                .get_mut(at..)
-                .is_some_and(|bytes| bus.read_physical_bytes(start, bytes));
-            if !read {
-                return Ok(HandedOver::Refused("memory_is_owed"));
-            }
+        if plan
+            .rest
+            .iter()
+            .any(|key| self.mirror.by_key.contains_key(key))
+        {
+            return Ok(HandedOver::Refused("rest_is_there"));
+        }
+        let owed = |&(start, len): &(u64, u64)| bus.owes_physical_range(start, len);
+        if plan.from_memory.iter().any(owed) {
+            return Ok(HandedOver::Refused("memory_is_owed"));
         }
 
         self.check_async_error()?;
@@ -208,18 +202,15 @@ impl VkMaxwell3dSink {
         self.dirty_surfaces
             .pre_mark(pre_mark_seq, Arc::from(owed.as_slice()));
         let work_seq = self.next_work_seq();
-        for snap in &added {
-            let marked =
-                bus.mark_gpu_image_producer_ranges(snap.image_id, &snap.key.phys_ranges, work_seq);
-            if let Err(err) = marked {
-                self.dirty_surfaces.retire_pre_marks(pre_mark_seq);
-                self.cached_mirror_epoch = 0;
+        let new_ids: Vec<u64> = added.iter().map(|snap| snap.image_id).collect();
+        let taken = take_memory(&added, &plan.from_memory, work_seq, bus);
+        let from_memory = match taken {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.give_up_hand_over(&new_ids, pre_mark_seq, bus);
                 return Err(err);
             }
-        }
-        for old in &drawn {
-            bus.discard_gpu_image_producer(old.image_id)?;
-        }
+        };
         let (expected_surface_count, expected_dirty_count) =
             self.apply_optimistic_surface_updates(added, &removed, unknown_storage);
         let sent = self.send_async_worker_msg(WorkerMsg::HandOverAsync {
@@ -240,9 +231,16 @@ impl VkMaxwell3dSink {
             },
         });
         if let Err(err) = sent {
-            self.dirty_surfaces.retire_pre_marks(pre_mark_seq);
-            self.cached_mirror_epoch = 0;
+            self.give_up_hand_over(&new_ids, pre_mark_seq, bus);
             return Err(err);
+        }
+        // Only now do the old ones owe nothing: an access of the guest that lands in between finds
+        // either them or the new ones at the worker.
+        for old in &drawn {
+            if let Err(err) = bus.discard_gpu_image_producer(old.image_id) {
+                self.cached_mirror_epoch = 0;
+                return Err(err);
+            }
         }
         self.perf.hand_overs.fetch_add(1, Ordering::Relaxed);
         self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
@@ -251,4 +249,50 @@ impl VkMaxwell3dSink {
         }
         Ok(HandedOver::Done)
     }
+
+    /// Leaves the old images owing what they did. The error that led here goes to the caller.
+    fn give_up_hand_over(
+        &mut self,
+        new_ids: &[u64],
+        pre_mark_seq: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) {
+        for &image_id in new_ids {
+            // One that was not marked yet has nothing to discard.
+            let _ = bus.discard_gpu_image_producer(image_id);
+        }
+        self.dirty_surfaces.retire_pre_marks(pre_mark_seq);
+        self.cached_mirror_epoch = 0;
+    }
+}
+
+/// Makes the images of `added` the owners of their bytes, and gives what guest memory has of them
+/// in `ranges`, one after the other. The mark comes first: a write of the guest is either in the
+/// bytes that are read or waits for the new image.
+fn take_memory(
+    added: &[ResidentSurfaceSnapshot],
+    ranges: &[(u64, u64)],
+    work_seq: WorkSeq,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<u8>, GpuExecError> {
+    for snap in added {
+        bus.mark_gpu_image_producer_ranges(snap.image_id, &snap.key.phys_ranges, work_seq)?;
+    }
+    let len = ranges
+        .iter()
+        .fold(0_u64, |sum, &(_, len)| sum.saturating_add(len));
+    let unreadable = GpuExecError::InvalidSurface("hand_over_memory_is_not_readable");
+    let mut bytes = vec![0; usize::try_from(len).map_err(|_| unreadable.clone())?];
+    let mut left = bytes.as_mut_slice();
+    for &(start, len) in ranges {
+        let (piece, others) = usize::try_from(len)
+            .ok()
+            .and_then(|len| left.split_at_mut_checked(len))
+            .ok_or_else(|| unreadable.clone())?;
+        if !bus.read_marked_physical_bytes(start, piece) {
+            return Err(unreadable);
+        }
+        left = others;
+    }
+    Ok(bytes)
 }

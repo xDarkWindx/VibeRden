@@ -697,7 +697,7 @@ pub(super) fn fetch_bindless_heap(
                             if landed > 0 {
                                 res_ctx.land_handle.count_texture_landing(
                                     &decoded_tic,
-                                    res_ctx.snapshots,
+                                    res_ctx,
                                     &overlap_phys,
                                 );
                             }

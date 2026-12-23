@@ -55,7 +55,7 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreLanded, GpuExecError> {
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
-        let cur_mirror_epoch = self.effective_mirror_epoch();
+        let mut cur_mirror_epoch = self.effective_mirror_epoch();
         if !is_verify
             && cur_mirror_epoch != 0
             && cur_mirror_epoch == self.last_pre_land_mirror_epoch
@@ -138,6 +138,8 @@ impl VkMaxwell3dSink {
                     HandedOver::Done => {
                         superseded_image_ids.truncate(superseded_by_others);
                         handed_over = handed_over.saturating_add(1);
+                        // What is known of the next targets was true before these images.
+                        cur_mirror_epoch = 0;
                         *snapshots = Arc::clone(&self.mirror.snapshots);
                     }
                     HandedOver::Refused(why) => {

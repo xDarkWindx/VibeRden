@@ -106,7 +106,7 @@ impl ComputeTextureSource for DispatchTextures<'_> {
             if landed > 0 {
                 self.lookup
                     .land_handle
-                    .count_texture_landing(tic, self.lookup.snapshots, ranges);
+                    .count_texture_landing(tic, &self.lookup, ranges);
             }
         }
         self.cache
@@ -677,6 +677,7 @@ impl VkMaxwell3dSink {
                     converts_with_gob_swap: self
                         .image_alias_on_gpu
                         .then_some(self.config.turing_gob_swap),
+                    not_converted: "",
                     out_heap_candidates: Vec::new(),
                     out_heap_mip_candidates: Vec::new(),
                 },

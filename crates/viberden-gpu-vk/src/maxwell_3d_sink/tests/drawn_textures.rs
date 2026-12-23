@@ -817,3 +817,47 @@ fn a_texture_that_goes_past_a_surface_shows_what_memory_has_there() {
     assert_eq!(scene.sample(header, 0), (bytes_of(GREEN), 1));
     scene.finish();
 }
+
+#[test]
+fn a_chain_with_depth_and_color_levels_goes_through_memory() {
+    const FLOATS: u32 = 7;
+    let (layouts, _, _) =
+        compute_block_linear_mip_layout_stack(64, 64, 1, 1, 1, 4, 3, 0, 0, false, false, 2)
+            .unwrap();
+    let [first, second] = [0, 1].map(|i: usize| layouts[i]);
+    let at = GpuVAddr::new(TEXTURE + first.offset);
+    let depth = Maxwell3dZetaTarget {
+        layer_stride: 0,
+        is_volume: false,
+        address: at,
+        width: first.width,
+        height: first.height,
+        depth: 1,
+        format: 0x0A,
+        layout: Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2: first.height_log2,
+            block_depth_log2: 0,
+        },
+        enabled: true,
+        range: GpuVAddrRange::new(at, ByteLen::new(first.footprint)).unwrap(),
+    };
+    let color = Maxwell3dRenderTarget {
+        format: MaxwellRtFormat::R32Float.raw(),
+        ..block_surface(
+            TEXTURE + second.offset,
+            second.width,
+            second.height,
+            second.height_log2,
+        )
+    };
+    let mut header = header_of(TEXTURE, (64, 64), 3, 0x0F, FLOATS);
+    header[3] |= 1 << 28;
+    header[7] = 1 << 4;
+    // Either of them may be the first one that the texture finds.
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    scene.paint_depth(depth, 0.25);
+    scene.paint(color, 0, [0.75, 0.0, 0.0, 0.0]);
+    let levels = [0, 1].map(|level| scene.sample(header, level).0[0]);
+    assert_eq!(levels, [64, 191]);
+    scene.finish();
+}

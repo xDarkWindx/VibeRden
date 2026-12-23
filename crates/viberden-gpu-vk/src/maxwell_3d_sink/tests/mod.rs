@@ -550,6 +550,10 @@ struct ResidentTestBus {
     pages_moved_from: std::collections::HashMap<u64, u64>,
     producer_ranges: std::collections::HashMap<u64, (Vec<(u64, u64)>, u64)>,
     mark_calls: u64,
+    /// The mark that fails, counted from one.
+    failing_mark: Option<u64>,
+    /// What the guest writes right before the next mark.
+    write_before_mark: Option<(u64, Vec<u8>)>,
     land_calls: u64,
     rejected_land_calls: u64,
     write_epoch: u64,
@@ -566,6 +570,8 @@ impl ResidentTestBus {
             pages_moved_from: std::collections::HashMap::new(),
             producer_ranges: std::collections::HashMap::new(),
             mark_calls: 0,
+            failing_mark: None,
+            write_before_mark: None,
             land_calls: 0,
             rejected_land_calls: 0,
             write_epoch: 1,
@@ -689,7 +695,13 @@ impl GpuMemoryBus for ResidentTestBus {
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
     ) -> Result<(), GpuExecError> {
+        if let Some((va, bytes)) = self.write_before_mark.take() {
+            self.cpu_write(va, &bytes);
+        }
         self.mark_calls = self.mark_calls.saturating_add(1);
+        if self.failing_mark == Some(self.mark_calls) {
+            return Err(GpuExecError::InvalidSurface("mark_that_fails"));
+        }
         self.producer_ranges
             .insert(image_id, (phys_ranges.to_vec(), work_seq.get()));
         Ok(())
@@ -702,12 +714,20 @@ impl GpuMemoryBus for ResidentTestBus {
 
     /// Fails on bytes that an image still owes, like the real one.
     fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
-        let end = phys.saturating_add(dst.len() as u64);
-        let owed = self.producer_ranges.values().any(|(ranges, _)| {
+        !self.owes_physical_range(phys, dst.len() as u64)
+            && self.read_marked_physical_bytes(phys, dst)
+    }
+
+    fn owes_physical_range(&self, phys: u64, len: u64) -> bool {
+        let end = phys.saturating_add(len);
+        self.producer_ranges.values().any(|(ranges, _)| {
             ranges
                 .iter()
                 .any(|&(start, len)| start < end && phys < start.saturating_add(len))
-        });
+        })
+    }
+
+    fn read_marked_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
         let mut there = 0;
         self.for_each_page(phys, dst.len(), |va, part| {
             let bytes = self.inner.mem.range(va..va + part.len() as u64);
@@ -716,7 +736,7 @@ impl GpuMemoryBus for ResidentTestBus {
                 there += 1;
             }
         });
-        !owed && there == dst.len()
+        there == dst.len()
     }
 
     fn land_gpu_image_producer_ranges(

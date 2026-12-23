@@ -21,14 +21,15 @@ const MAX_SURFACES: usize = 3;
 pub(crate) struct ImageLandings(Mutex<BTreeMap<String, u64>>);
 
 impl ImageLandings {
-    /// A texture that no resident surface could stand for.
+    /// A texture that no resident surface could stand for, nor be converted to because of `why`.
     pub(super) fn record_texture(
         &self,
         tic: &TicDescriptor,
         snapshots: &[ResidentSurfaceSnapshot],
         phys_ranges: &[(u64, u64)],
+        why: &'static str,
     ) {
-        let mut kind = String::from("texture ");
+        let mut kind = format!("texture ({why}) ");
         describe_texture(&mut kind, tic);
         self.record(kind, dirty_under(snapshots, phys_ranges), phys_ranges);
     }
@@ -50,14 +51,18 @@ impl ImageLandings {
         );
     }
 
-    /// The guest reads or writes the memory of a surface.
-    pub(super) fn record_guest_access<'a>(
+    /// `by` reads or writes the memory of a surface by its address.
+    pub(super) fn record_access<'a>(
         &self,
+        by: &'static str,
         surfaces: impl IntoIterator<Item = &'a ResidentSurfaceKey>,
         phys_ranges: &[(u64, u64)],
     ) {
+        let len = phys_ranges
+            .iter()
+            .fold(0_u64, |sum, &(_, len)| sum.saturating_add(len));
         self.record(
-            String::from("guest access"),
+            format!("{by} of 0x{len:x}"),
             surfaces.into_iter().map(|key| (key, None)),
             phys_ranges,
         );
@@ -181,16 +186,19 @@ mod tests {
     #[test]
     fn the_most_frequent_landings_come_first_with_what_was_there() {
         let landings = ImageLandings::default();
-        landings.record_guest_access([&surface(0x1000, 7)], &[(0x1040, 4)]);
+        landings.record_access("cpu access", [&surface(0x1000, 7)], &[(0x1040, 4)]);
         for _ in 0..2 {
-            landings.record_guest_access([&surface(0x1000, 9)], &[(0xF00, 0x200)]);
+            landings.record_access("cpu access", [&surface(0x1000, 9)], &[(0xF00, 0x200)]);
         }
         let surface = |width| format!("{width}x1x1 layers=1 texel=4 pitch=256");
         assert_eq!(
             landings.most_frequent(5),
             [
-                (format!("guest access <- {} at=+0x100", surface(9)), 2),
-                (format!("guest access <- {} at=-0x40", surface(7)), 1),
+                (
+                    format!("cpu access of 0x200 <- {} at=+0x100", surface(9)),
+                    2
+                ),
+                (format!("cpu access of 0x4 <- {} at=-0x40", surface(7)), 1),
             ]
         );
         assert_eq!(landings.most_frequent(1).len(), 1);
@@ -200,7 +208,7 @@ mod tests {
     fn a_session_with_too_many_kinds_counts_the_rest_together() {
         let landings = ImageLandings::default();
         for width in 0..300 {
-            landings.record_guest_access([&surface(0, width)], &[(0, 4)]);
+            landings.record_access("cpu access", [&surface(0, width)], &[(0, 4)]);
         }
         let kinds = landings.most_frequent(usize::MAX);
         assert_eq!(kinds.len(), MAX_KINDS + 1);

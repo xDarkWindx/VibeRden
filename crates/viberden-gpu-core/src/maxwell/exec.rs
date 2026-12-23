@@ -425,6 +425,18 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         false
     }
 
+    /// Whether the GPU still owes bytes of this physical range to guest memory.
+    fn owes_physical_range(&self, _phys: u64, _len: u64) -> bool {
+        true
+    }
+
+    /// Like [`Self::read_physical_bytes`], for who has just marked the range as its own
+    /// ([`Self::mark_gpu_image_producer_ranges`]) and starts from what guest memory has: from the
+    /// mark on, the guest cannot write there.
+    fn read_marked_physical_bytes(&self, _phys: u64, _dst: &mut [u8]) -> bool {
+        false
+    }
+
     /// Returns the monotonic epoch bumped only when a `PageProtectionState::Armed` guest page is
     /// written, unwatched, or claimed by a GPU producer.
     fn armed_invalidation_epoch(&self) -> Option<u64> {

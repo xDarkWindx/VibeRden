@@ -89,6 +89,8 @@ pub(super) struct ResidentTexLookupCtx<'a> {
     /// Reads what a surface holds under another layout or format without guest memory
     /// (`image_alias=gpu`): whether the console swaps the halves of GOBs like Turing does.
     pub(super) converts_with_gob_swap: Option<bool>,
+    /// Why the last texture that was looked up could not be converted, for the log.
+    pub(super) not_converted: &'static str,
     pub(super) out_heap_candidates: Vec<CachedHeapCandidateSlot>,
     pub(super) out_heap_mip_candidates: Vec<CachedHeapMipChainCandidate>,
 }
@@ -1380,7 +1382,7 @@ pub(super) fn resolve_tic_texture(
             if landed > 0 {
                 res_ctx
                     .land_handle
-                    .count_texture_landing(&tic, res_ctx.snapshots, &overlap_phys);
+                    .count_texture_landing(&tic, res_ctx, &overlap_phys);
             }
         }
         true

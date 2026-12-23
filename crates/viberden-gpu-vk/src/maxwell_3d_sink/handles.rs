@@ -15,6 +15,7 @@ use super::dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays, ssbo
 use super::lands_in_flight::InFlightLand;
 use super::surface_io::pack_dirty_surface_for_guest;
 use super::target_layers::pack_layers;
+use super::textures::ResidentTexLookupCtx;
 use super::vk_err_to_exec_err;
 use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
 use crate::VkBackendError;
@@ -565,13 +566,15 @@ impl VkMaxwell3dLandHandle {
         if !self.dirty_surfaces.overlaps(phys_ranges) {
             return Ok(0);
         }
-        self.land_filtered_with(Some(phys_ranges.to_vec()), commit, None)
+        self.land_filtered_with("", Some(phys_ranges.to_vec()), commit, None)
     }
 
     /// Lands all dirty resident surfaces whose physical backing overlaps `phys_ranges`,
     /// committing guest writes via `commit` and renewing RO tracking via `rearm` (`#381 [O2]`).
+    /// `by` tells in the log who wanted the memory.
     pub fn land_overlapping_phys_ranges_with_rearm(
         &self,
+        by: &'static str,
         phys_ranges: &[(u64, u64)],
         commit: &mut ResidentLandCommitFn<'_>,
         rearm: &mut ResidentRearmFn<'_>,
@@ -579,7 +582,7 @@ impl VkMaxwell3dLandHandle {
         if phys_ranges.is_empty() || !self.dirty_surfaces.overlaps(phys_ranges) {
             return Ok(0);
         }
-        self.land_filtered_with(Some(phys_ranges.to_vec()), commit, Some(rearm))
+        self.land_filtered_with(by, Some(phys_ranges.to_vec()), commit, Some(rearm))
     }
 
     /// Lands all dirty resident surfaces to guest RAM via `commit(image_id, writes, still_current)`.
@@ -590,7 +593,7 @@ impl VkMaxwell3dLandHandle {
         if self.dirty_surface_count() == 0 {
             return Ok(0);
         }
-        self.land_filtered_with(None, commit, None)
+        self.land_filtered_with("", None, commit, None)
     }
 
     /// Lands all dirty resident surfaces to guest RAM via `commit` and renews RO tracking via
@@ -603,19 +606,22 @@ impl VkMaxwell3dLandHandle {
         if self.dirty_surface_count() == 0 {
             return Ok(0);
         }
-        self.land_filtered_with(None, commit, Some(rearm))
+        self.land_filtered_with("", None, commit, Some(rearm))
     }
 
     pub(super) fn count_texture_landing(
         &self,
         tic: &TicDescriptor,
-        snapshots: &[ResidentSurfaceSnapshot],
+        lookup: &ResidentTexLookupCtx<'_>,
         phys_ranges: &[(u64, u64)],
     ) {
         self.perf.land_tic_calls.fetch_add(1, Ordering::Relaxed);
-        self.perf
-            .image_landings
-            .record_texture(tic, snapshots, phys_ranges);
+        self.perf.image_landings.record_texture(
+            tic,
+            lookup.snapshots,
+            phys_ranges,
+            lookup.not_converted,
+        );
     }
 
     pub(super) fn count_target_landing(
@@ -650,19 +656,21 @@ impl VkMaxwell3dLandHandle {
 
     fn land_filtered_with(
         &self,
+        by: &'static str,
         phys_ranges: Option<Vec<(u64, u64)>>,
         commit: &mut ResidentLandCommitFn<'_>,
         rearm: Option<&mut ResidentRearmFn<'_>>,
     ) -> Result<u64, GpuExecError> {
         let t_land = Instant::now();
         self.perf.vk_land_calls.fetch_add(1, Ordering::Relaxed);
-        let res = self.land_filtered_with_inner(phys_ranges, commit, rearm);
+        let res = self.land_filtered_with_inner(by, phys_ranges, commit, rearm);
         Vk3dPerfAtomics::add_ns(&self.perf.vk_land_ns, t_land);
         res
     }
 
     fn land_filtered_with_inner(
         &self,
+        by: &'static str,
         phys_ranges: Option<Vec<(u64, u64)>>,
         commit: &mut ResidentLandCommitFn<'_>,
         mut rearm: Option<&mut ResidentRearmFn<'_>>,
@@ -697,7 +705,7 @@ impl VkMaxwell3dLandHandle {
         if let Some(ranges) = guest_access.filter(|_| !readbacks.is_empty()) {
             self.perf
                 .image_landings
-                .record_guest_access(readbacks.iter().map(|rb| &rb.key), &ranges);
+                .record_access(by, readbacks.iter().map(|rb| &rb.key), &ranges);
         }
 
         let mut landed = 0u64;

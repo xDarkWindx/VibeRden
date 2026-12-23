@@ -394,3 +394,63 @@ fn a_surface_that_is_written_whole_still_keeps_what_was_around_it() {
     assert_eq!((through_memory.0, on_gpu), (0, (1, 0)));
     assert!(expected == got, "guest memory differs");
 }
+
+fn sink_with(alias: &str) -> VkMaxwell3dSink {
+    VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        policies: PolicySet::resolve(&[], Some(&format!("image_alias={alias}"))).effective,
+        validation: true,
+        residency_mode: GpuResidencyMode::Resident,
+        ..VkMaxwell3dSinkConfig::default()
+    })
+}
+
+#[test]
+fn a_write_of_the_guest_at_the_last_moment_is_not_lost() {
+    use MaxwellRtFormat as F;
+    // The new surface goes on past the end of the old one, and the guest writes there.
+    let old = color(0x1000, (64, 32), Rows::Blocks(0), F::A8B8G8R8Unorm);
+    let new = color(0x2000, (64, 64), Rows::Blocks(1), F::R32Uint);
+    let written = noise(5, 0x100);
+    let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    bus.inner.write_bytes(MEMORY, &noise(9, MEMORY_LEN));
+    let mut sink = sink_with("gpu");
+    sink.clear(&old.clear(), &mut bus).unwrap();
+    bus.write_before_mark = Some((MEMORY + 0x4F00, written.clone()));
+    sink.clear(&new.clear(), &mut bus).unwrap();
+    assert_eq!(sink.perf.hand_overs.load(Ordering::Relaxed), 1);
+    sink.land_handle()
+        .land_all_dirty_surfaces(&mut bus)
+        .unwrap();
+    assert_eq!(sink.finish().unwrap().error_count, 0);
+    assert_eq!(bus.inner.read_bytes(MEMORY + 0x4F00, 0x100), written);
+}
+
+#[test]
+fn an_error_leaves_the_bytes_with_the_old_surface() {
+    use MaxwellRtFormat as F;
+    // The new surface is in the middle of the old one, so there are others for the rest.
+    let old = color(0x1000, (64, 64), Rows::Blocks(1), F::A8B8G8R8Unorm);
+    let new = color(0x2000, (64, 16), Rows::Blocks(1), F::R32Uint);
+    let through_memory = draw_all("land", false, &[old, new]);
+    for failing in 1..=3 {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &noise(9, MEMORY_LEN));
+        let mut sink = sink_with("gpu");
+        sink.clear(&old.clear(), &mut bus).unwrap();
+        let owners: Vec<u64> = bus.producer_ranges.keys().copied().collect();
+        bus.failing_mark = Some(bus.mark_calls + failing);
+        sink.clear(&new.clear(), &mut bus).unwrap_err();
+        let left: Vec<u64> = bus.producer_ranges.keys().copied().collect();
+        assert_eq!(left, owners, "mark {failing}");
+        // The same operation works when it is tried again.
+        sink.clear(&new.clear(), &mut bus).unwrap();
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        assert!(
+            bus.inner.read_bytes(MEMORY, MEMORY_LEN) == through_memory.memory,
+            "mark {failing}"
+        );
+    }
+}

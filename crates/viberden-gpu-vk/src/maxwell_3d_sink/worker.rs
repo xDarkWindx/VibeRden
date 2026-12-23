@@ -542,6 +542,8 @@ pub(super) enum ResidentDrawInputs {
         blend_override: Option<Vec<BlendState>>,
         base_rasterizer_state: RasterizerState,
         depth_bias: DepthBiasParams,
+        /// What `base_rasterizer_state` was worked out for. The worker may tell more at any time.
+        host_restart: crate::maxwell_3d_state::ListRestart,
     },
 }
 

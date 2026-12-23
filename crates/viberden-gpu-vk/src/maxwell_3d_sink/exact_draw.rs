@@ -864,6 +864,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             blend_override,
                             base_rasterizer_state: cached.base_rasterizer_state,
                             depth_bias: cached.depth_bias,
+                            host_restart,
                         },
                         cached.lower_left_frag_coord_height_bits,
                         cached.fixed_point_size_bits,
@@ -1359,6 +1360,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             .storage_image_extended_formats_supported
             .load(Ordering::Acquire);
         if on_gpu {
+            let host_restart = self.host_list_restart();
             if !has_opt_stages
                 && !has_xfb
                 && state_epoch != 0
@@ -1376,7 +1378,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     invert_point_coord_y,
                     alpha_test,
                     lower_left_frag_coord_height_bits,
-                    self.host_list_restart(),
+                    host_restart,
                 )
             {
                 let sh_gmmu_gen = sh_mru.gmmu_gen;
@@ -1487,6 +1489,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         blend_override: None,
                         base_rasterizer_state: cached.base_rasterizer_state,
                         depth_bias: cached.depth_bias,
+                        host_restart,
                     },
                     cached.lower_left_frag_coord_height_bits,
                     cached.fixed_point_size_bits,

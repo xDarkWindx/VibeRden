@@ -2708,7 +2708,10 @@ impl VkMaxwell3dSink {
         let t_geom = self.perf.start_timer();
         let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
         self.geom_buffer_cache.begin_draw();
-        let host_restart = self.host_list_restart();
+        let host_restart = match &inputs {
+            ResidentDrawInputs::Cached { host_restart, .. } => *host_restart,
+            ResidentDrawInputs::Owned { .. } => self.host_list_restart(),
+        };
         let geom_epochs = GeomEpochSnapshot::capture(bus, &self.dirty_ssbos);
         let has_dirty_ssbos_geom = self.dirty_ssbos.count() > 0;
         let (kind, resident_ib, cached_max_index, vertex_end) = resolve_worker_draw_kind_cached(

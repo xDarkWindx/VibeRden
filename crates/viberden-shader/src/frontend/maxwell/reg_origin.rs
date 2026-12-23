@@ -32,11 +32,15 @@ fn is_zero_or_carry(
                 && matches!(inst_of(if_false), Some(Inst::ConstU32(0)))
                 && matches!(
                     inst_of(cond),
-                    Some(Inst::CmpU32 {
-                        op: CmpOp::Lt,
-                        signed: false,
-                        ..
-                    })
+                    // A constant is the flag as the shader starts, before any sum has set it.
+                    Some(
+                        Inst::ConstBool(_)
+                            | Inst::CmpU32 {
+                                op: CmpOp::Lt,
+                                signed: false,
+                                ..
+                            }
+                    )
                 )
         }
         _ => false,
@@ -509,6 +513,18 @@ mod tests {
                 if_false: c0,
             },
         );
+        let flag = prog.emit(blk, Some(IrType::U1), Inst::ConstBool(false));
+        let first_carry = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::Select {
+                ty: IrType::U32,
+                cond: flag,
+                if_true: c1,
+                if_false: c0,
+            },
+        );
+        let add_first_carry = prog.emit(blk, Some(IrType::U32), Inst::IAdd(r1, first_carry));
         let add_zero = prog.emit(blk, Some(IrType::U32), Inst::IAdd(bitcast, c0));
         let add_carry = prog.emit(blk, Some(IrType::U32), Inst::IAdd(r1, carry));
         let add_bad_cmp = prog.emit(blk, Some(IrType::U32), Inst::IAdd(r1, bad_cmp));
@@ -520,10 +536,12 @@ mod tests {
             OriginExpr::of(&prog, add_zero, &reg_of, &id),
             OriginExpr::Register(1)
         );
-        assert_eq!(
-            OriginExpr::of(&prog, add_carry, &reg_of, &id),
-            OriginExpr::Register(1)
-        );
+        for sum in [add_carry, add_first_carry] {
+            assert_eq!(
+                OriginExpr::of(&prog, sum, &reg_of, &id),
+                OriginExpr::Register(1)
+            );
+        }
         assert_eq!(
             OriginExpr::of(&prog, add_bad_cmp, &reg_of, &id),
             OriginExpr::Sum(

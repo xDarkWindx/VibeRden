@@ -3,7 +3,8 @@
 //! `SHF`/`USHF`, `PRMT`/`UPRMT`, `SGXT`/`USGXT`, `BMSK`/`UBMSK`, `POPC`/`UPOPC`, `FLO`/`UFLO`,
 //! `BREV`/`UBREV`, `PLOP3`/`UPLOP3`, `IDP`).
 //!
-//! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/ampere/{ops_alu,ops_int}.cpp`.
+//! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/ampere/{ops_alu,ops_int}.cpp`, and
+//! the `SHF` types against `lowering/shift.h` there: its `ops_int.cpp` stops 64-bit shifts at 32.
 
 use crate::contract::ShaderError;
 use crate::frontend::ampere::decode::{
@@ -777,6 +778,10 @@ impl AmpereLowerCtx<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one funnel shift covers both widths, directions and halves"
+    )]
     pub(super) fn lower_shf(
         &mut self,
         insn: &AmpereInsn,
@@ -787,11 +792,14 @@ impl AmpereLowerCtx<'_> {
         let low_op = extract_source(insn, 0, uniform, false)?;
         let shift_op = extract_source(insn, 1, uniform, false)?;
         let high_op = extract_source(insn, 2, uniform, false)?;
+        // Type at 73..74: S64, U64, S32, U32. Both words always take part; the type sets how far the
+        // pair can move (64 or 32 bits) and what fills it from the top.
         let ty_bits = insn.bits(73, 2);
+        let is_64 = ty_bits < 2;
+        let is_signed = ty_bits & 1 == 0;
         let wrap = insn.bits(75, 1) != 0;
         let right = insn.bits(76, 1) != 0;
         let dst_high = insn.bits(80, 1) != 0;
-        let is_signed = ty_bits == 2;
 
         // Fast paths for common immediate shifts
         if let OperandKind::Imm(imm) = shift_op.kind
@@ -831,10 +839,13 @@ impl AmpereLowerCtx<'_> {
         let c0 = self.const_u32(0);
         let c31 = self.const_u32(31);
         let c32 = self.const_u32(32);
+        let (width, wrap_mask) = if is_64 { (64, 63) } else { (32, 31) };
         let amt = if wrap {
-            self.emit(Some(IrType::U32), Inst::BitAnd(raw_amt, c31))
+            let mask = self.const_u32(wrap_mask);
+            self.emit(Some(IrType::U32), Inst::BitAnd(raw_amt, mask))
         } else {
-            self.emit(Some(IrType::U32), Inst::UMin(raw_amt, c32))
+            let max = self.const_u32(width);
+            self.emit(Some(IrType::U32), Inst::UMin(raw_amt, max))
         };
         let is_zero = self.emit(
             Some(IrType::U1),
@@ -845,7 +856,7 @@ impl AmpereLowerCtx<'_> {
                 rhs: c0,
             },
         );
-        let is_32 = self.emit(
+        let past_word = self.emit(
             Some(IrType::U1),
             Inst::CmpU32 {
                 op: CmpOp::Ge,
@@ -873,11 +884,16 @@ impl AmpereLowerCtx<'_> {
                         ty: IrType::U32,
                     },
                 );
+                let crossed = if is_64 {
+                    self.shf_crossed_word(lo, safe_amt, amt, true, false)
+                } else {
+                    lo
+                };
                 self.emit(
                     Some(IrType::U32),
                     Inst::Select {
-                        cond: is_32,
-                        if_true: lo,
+                        cond: past_word,
+                        if_true: crossed,
                         if_false: r1,
                         ty: IrType::U32,
                     },
@@ -888,7 +904,7 @@ impl AmpereLowerCtx<'_> {
                 self.emit(
                     Some(IrType::U32),
                     Inst::Select {
-                        cond: is_32,
+                        cond: past_word,
                         if_true: c0,
                         if_false: shifted,
                         ty: IrType::U32,
@@ -902,7 +918,7 @@ impl AmpereLowerCtx<'_> {
             } else {
                 self.emit(Some(IrType::U32), Inst::ShrU(hi, safe_amt))
             };
-            let at_32 = if is_signed {
+            let emptied = if is_signed {
                 self.emit(Some(IrType::U32), Inst::ShrS(hi, c31))
             } else {
                 c0
@@ -910,8 +926,8 @@ impl AmpereLowerCtx<'_> {
             self.emit(
                 Some(IrType::U32),
                 Inst::Select {
-                    cond: is_32,
-                    if_true: at_32,
+                    cond: past_word,
+                    if_true: emptied,
                     if_false: shifted,
                     ty: IrType::U32,
                 },
@@ -930,11 +946,16 @@ impl AmpereLowerCtx<'_> {
                     ty: IrType::U32,
                 },
             );
+            let crossed = if is_64 {
+                self.shf_crossed_word(hi, safe_amt, amt, false, is_signed)
+            } else {
+                hi
+            };
             self.emit(
                 Some(IrType::U32),
                 Inst::Select {
-                    cond: is_32,
-                    if_true: hi,
+                    cond: past_word,
+                    if_true: crossed,
                     if_false: r1,
                     ty: IrType::U32,
                 },
@@ -942,6 +963,52 @@ impl AmpereLowerCtx<'_> {
         };
         self.write_dst(dst, res, uniform, guard);
         Ok(())
+    }
+
+    /// Result word of a 64-bit `SHF` that moved by 32 bits or more: only `word`, which came across from
+    /// the other half, is left in it. `over` is the amount past 32 (`amt & 31`), and an amount of 64
+    /// leaves nothing but the fill.
+    fn shf_crossed_word(
+        &mut self,
+        word: ValueId,
+        over: ValueId,
+        amt: ValueId,
+        left: bool,
+        is_signed: bool,
+    ) -> ValueId {
+        let moved = if left {
+            Inst::Shl(word, over)
+        } else if is_signed {
+            Inst::ShrS(word, over)
+        } else {
+            Inst::ShrU(word, over)
+        };
+        let moved = self.emit(Some(IrType::U32), moved);
+        let fill = if is_signed {
+            let c31 = self.const_u32(31);
+            self.emit(Some(IrType::U32), Inst::ShrS(word, c31))
+        } else {
+            self.const_u32(0)
+        };
+        let c64 = self.const_u32(64);
+        let all_out = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ge,
+                signed: false,
+                lhs: amt,
+                rhs: c64,
+            },
+        );
+        self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: all_out,
+                if_true: fill,
+                if_false: moved,
+                ty: IrType::U32,
+            },
+        )
     }
 
     pub(super) fn lower_imnmx(
@@ -1458,5 +1525,171 @@ fn merge_or_origins(x: Option<CbufOrigin>, y: Option<CbufOrigin>) -> Option<Cbuf
         }
         (Some(o), None) | (None, Some(o)) => Some(o),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::contract::TranslateConfig;
+    use crate::frontend::ampere::decode::pack_instructions;
+    use crate::frontend::ampere::lower::lower_ampere;
+    use crate::header::MaxwellHeader;
+    use crate::ir::{BlockId, CmpOp, Inst, ValueId};
+
+    const S64: u32 = 0;
+    const U64: u32 = 1;
+    const S32: u32 = 2;
+    const U32: u32 = 3;
+
+    fn low_word(pair: u64) -> u32 {
+        u32::try_from(pair & 0xFFFF_FFFF).unwrap()
+    }
+
+    /// Runs `SHF R0, R1, R2, R3` in a fragment program and returns the word it leaves in colour 0.
+    fn run_shf(ty: u32, wrap: bool, right: bool, dst_high: bool, pair: u64, amount: u32) -> u32 {
+        let mov = |dst: u32, imm: u32| [0x802 | (7 << 12) | (dst << 16), imm, 0xF00, 0];
+        let shf_w2 = 3
+            | (ty << 9)
+            | (u32::from(wrap) << 11)
+            | (u32::from(right) << 12)
+            | (u32::from(dst_high) << 16);
+        let bytes = pack_instructions(&[
+            mov(1, low_word(pair)),
+            mov(2, amount),
+            mov(3, low_word(pair >> 32)),
+            [0x219 | (7 << 12) | (1 << 24), 2, shf_w2, 0],
+            [0x0000_794D, 0, 0, 0],
+        ]);
+        let hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x1, false))
+            .expect("synthetic fragment header");
+        let program = lower_ampere(&hdr, &bytes, &TranslateConfig::default())
+            .expect("SHF lowers")
+            .program;
+
+        let mut values: BTreeMap<ValueId, u32> = BTreeMap::new();
+        let mut locals = BTreeMap::new();
+        let mut nodes = program.blocks[0].insts.iter();
+        let enter = |id: BlockId| {
+            let block = program.blocks.iter().find(|b| b.id == id);
+            block.expect("branch target exists").insts.iter()
+        };
+        while let Some(node) = nodes.next() {
+            let v = |id: ValueId| values[&id];
+            let word = match node.inst {
+                Inst::ConstU32(c) | Inst::ConstF32(c) => c,
+                Inst::ConstBool(b) => u32::from(b),
+                Inst::BitcastU32ToF32(a) | Inst::BitcastF32ToU32(a) => v(a),
+                Inst::BitAnd(a, b) => v(a) & v(b),
+                Inst::BitOr(a, b) => v(a) | v(b),
+                Inst::UMin(a, b) => v(a).min(v(b)),
+                Inst::ISub(a, b) => v(a).wrapping_sub(v(b)),
+                Inst::Shl(a, b) => v(a) << v(b),
+                Inst::ShrU(a, b) => v(a) >> v(b),
+                Inst::ShrS(a, b) => (v(a).cast_signed() >> v(b)).cast_unsigned(),
+                Inst::CmpU32 {
+                    op,
+                    signed: false,
+                    lhs,
+                    rhs,
+                } => u32::from(match op {
+                    CmpOp::Eq => v(lhs) == v(rhs),
+                    CmpOp::Ge => v(lhs) >= v(rhs),
+                    other => panic!("unexpected compare {other:?}"),
+                }),
+                Inst::Select {
+                    cond,
+                    if_true,
+                    if_false,
+                    ..
+                } => v(if v(cond) != 0 { if_true } else { if_false }),
+                Inst::LoadLocal(local) => locals.get(&local).copied().unwrap_or(0),
+                Inst::StoreLocal { local, value } => {
+                    locals.insert(local, v(value));
+                    continue;
+                }
+                Inst::Branch(target) => {
+                    nodes = enter(target);
+                    continue;
+                }
+                Inst::CondBranch {
+                    cond,
+                    true_block,
+                    false_block,
+                    ..
+                } => {
+                    nodes = enter(if v(cond) != 0 {
+                        true_block
+                    } else {
+                        false_block
+                    });
+                    continue;
+                }
+                Inst::StoreAttr { value, .. } => return v(value),
+                ref other => panic!("unexpected instruction {other:?}"),
+            };
+            values.insert(node.id, word);
+        }
+        panic!("the program stored no colour")
+    }
+
+    #[test]
+    fn shf_moves_the_pair_as_far_as_its_type_allows() {
+        const PAIR: u64 = 0x9234_5678_ABCD_EF01;
+        let signed = PAIR.cast_signed();
+        for amount in [0, 1, 7, 31, 32, 33, 45, 63, 64, 65, 200] {
+            // A 64-bit shift past 32 goes on inside the word that crossed over; one of 64 empties the pair.
+            let right = PAIR.checked_shr(amount).unwrap_or(0);
+            let left = PAIR.checked_shl(amount).unwrap_or(0);
+            let arith = (signed >> amount.min(63)).cast_unsigned();
+            // A 32-bit shift stops at 32.
+            let stop = amount.min(32);
+            for (high, at) in [(false, 0), (true, 32)] {
+                let word = |x: u64| low_word(x >> at);
+                let ctx = format!("amount {amount} high {high}");
+                assert_eq!(
+                    run_shf(U64, false, true, high, PAIR, amount),
+                    word(right),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    run_shf(S64, false, true, high, PAIR, amount),
+                    word(arith),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    run_shf(U64, false, false, high, PAIR, amount),
+                    word(left),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    run_shf(U32, false, true, high, PAIR, amount),
+                    word(PAIR >> stop),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    run_shf(U32, false, false, high, PAIR, amount),
+                    word(PAIR << stop),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    run_shf(S32, false, true, high, PAIR, amount),
+                    word((signed >> stop).cast_unsigned()),
+                    "{ctx}"
+                );
+                // `.W` takes the amount modulo the width of the type.
+                assert_eq!(
+                    run_shf(U64, true, true, high, PAIR, amount),
+                    word(PAIR >> (amount % 64)),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    run_shf(U32, true, true, high, PAIR, amount),
+                    word(PAIR >> (amount % 32)),
+                    "{ctx}"
+                );
+            }
+        }
     }
 }

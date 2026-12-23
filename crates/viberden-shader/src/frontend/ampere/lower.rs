@@ -1519,7 +1519,7 @@ impl<'a> AmpereLowerCtx<'a> {
             0xB69 => return self.lower_tmml(insn, guard),
             0xB97 => return self.lower_suld(insn, guard),
             0xB9B | 0xB9D => return self.lower_sust(insn, guard),
-            0x593 => return self.lower_suatom(insn, guard),
+            0x593 | 0x59F => return self.lower_suatom(insn, guard),
             // Packed integer dot product
             0x226 | 0x826 => {
                 self.lower_idp(insn, guard);

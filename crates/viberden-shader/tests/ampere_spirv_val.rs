@@ -9,11 +9,11 @@ use std::process::{Command, Stdio};
 use viberden_shader::frontend::ampere::pack_instructions;
 use viberden_shader::ir::{Inst, IrProgram, ValueId};
 use viberden_shader::{
-    GeometryOutputTopology, MAXWELL_HEADER_BYTES, MaxwellHeader, PixelImap, ShaderCacheKey,
-    ShaderError, ShaderIsa, ShaderStage, ShaderUnknownOpcodePolicy, TexTarget, TranslateConfig,
-    attach_ampere_jump_tables, cbuf_descriptor_binding, discover_ampere_jump_tables,
-    translate_ampere_compute_to_spirv, translate_ampere_to_spirv, translate_to_spirv,
-    validate_spirv_structure,
+    AtomicOp, GeometryOutputTopology, MAXWELL_HEADER_BYTES, MaxwellHeader, PixelImap,
+    ShaderCacheKey, ShaderError, ShaderIsa, ShaderStage, ShaderUnknownOpcodePolicy, TexTarget,
+    TranslateConfig, attach_ampere_jump_tables, cbuf_descriptor_binding,
+    discover_ampere_jump_tables, translate_ampere_compute_to_spirv, translate_ampere_to_spirv,
+    translate_to_spirv, validate_spirv_structure,
 };
 
 #[expect(
@@ -226,7 +226,7 @@ const fn enc_lop3_reg(dst: u8, a: u8, b: u8, c: u8, lut: u8) -> [u32; 4] {
 }
 
 const fn enc_shf_l_imm(dst: u8, low: u8, shift: u32, high: u8, dst_high: bool) -> [u32; 4] {
-    // 0x819 SHF imm: type=1 (U32) at 73..74 (w2[10:9]), dst_high at 80 (w2[16])
+    // 0x819 SHF imm: type=1 (U64) at 73..74 (w2[10:9]), dst_high at 80 (w2[16])
     let w2 = (high as u32) | (1 << 9) | ((dst_high as u32) << 16);
     [pt_w0(0x819, dst, low), shift, w2, 0]
 }
@@ -2605,4 +2605,192 @@ fn ampere_red_finds_the_buffer_from_the_high_word_of_a_uniform_pair() {
         }
     )));
     assert!(lower(0).is_err(), "a 32-bit address has no high word");
+}
+#[test]
+fn ampere_sured_is_an_atomic_without_a_result() {
+    // Game word: SURED.D.2D.OR.U32 c[0][0x210], R4, R0. The bits of the destination are zero.
+    let insns = [
+        enc_mov32i(0, 0x1234),
+        [0x0400_759F, 0x6000_8400, 0x0310_E000, 0x0001_E200],
+        enc_sts_typed(255, 0, 0, 4),
+        enc_exit(),
+    ];
+    let program = lower_compute(&insns).expect("lower").program;
+    let lowered = ir_insts(&program);
+    assert!(lowered.iter().any(|i| matches!(
+        i,
+        Inst::ImageAtomicU32 {
+            op: AtomicOp::Or,
+            ..
+        }
+    )));
+    let stored = lowered.iter().find_map(|i| match i {
+        Inst::StoreSharedU32 { value, .. } => program.get_inst(*value).map(|n| &n.inst),
+        _ => None,
+    });
+    assert_eq!(stored, Some(&Inst::ConstU32(0x1234)));
+}
+
+#[test]
+fn ampere_tld4_ptp_with_run_time_offsets_gathers_once_per_texel() {
+    let insns = [
+        enc_mov32i(10, 0x3F00_0000),
+        enc_mov32i(11, 0x3E80_0000),
+        enc_ldc(0, 255, 3, 0x20),
+        enc_ldc(1, 255, 3, 0x24),
+        [0x0A0C_7B63, 0x3000_3000, 0x001E_AF0D, 0x000F_C200],
+        enc_exit(),
+    ];
+    let program = lower_compute(&insns).expect("lower").program;
+    let constant = |v: ValueId| match program.get_inst(v).map(|n| &n.inst) {
+        Some(&Inst::ConstU32(c)) => Some(c),
+        _ => None,
+    };
+    let field = |v: Option<ValueId>| match program.get_inst(v?).map(|n| &n.inst)? {
+        &Inst::BitFieldExtract {
+            base,
+            offset,
+            count,
+            signed: true,
+        } => {
+            let Some(&Inst::LoadCbuf { byte_offset, .. }) = program.get_inst(base).map(|n| &n.inst)
+            else {
+                return None;
+            };
+            Some((byte_offset, constant(offset)?, constant(count)?))
+        }
+        _ => None,
+    };
+    let mut gathers = Vec::new();
+    for node in program.blocks.iter().flat_map(|b| &b.insts) {
+        if let Inst::GatherTex { offset, .. } = &node.inst {
+            let texel = ir_insts(&program).into_iter().find_map(|i| match i {
+                Inst::Vec4ExtractF32 { vec, component } if *vec == node.id => Some(*component),
+                _ => None,
+            });
+            gathers.push((field(offset[0]), field(offset[1]), texel));
+        }
+    }
+    let expected = [(0x20, 0), (0x20, 16), (0x24, 0), (0x24, 16)].map(|(word, bit)| {
+        let axis = |bit| Some((word, bit, 6));
+        (axis(bit), axis(bit + 8), Some(3))
+    });
+    assert_eq!(gathers, expected);
+}
+
+/// A result of a texture instruction as the shader sees it: which component of which sample.
+#[derive(Debug, PartialEq, Eq)]
+enum TexResult {
+    /// Not written by the instruction.
+    Untouched(u32),
+    /// `(sample, component)`, the samples counted in program order.
+    Full((usize, u8)),
+    /// Two results in one register, the low half first.
+    Halves((usize, u8), (usize, u8)),
+}
+
+/// What `R12..R16` hold after `insn`, having held their own numbers.
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a program that does not decode as written fails the test"
+)]
+fn texture_results(setup: &[[u32; 4]], insn: [u32; 4]) -> Vec<TexResult> {
+    let mut insns = setup.to_vec();
+    insns.extend((12..16).map(|r| enc_mov32i(r, u32::from(r))));
+    insns.push(insn);
+    insns.extend((12..16).map(|r| enc_sts(255, r, u32::from(r) * 4)));
+    insns.push(enc_exit());
+    let program = lower_compute(&insns).expect("lower").program;
+    let value_of = |v: ValueId| program.get_inst(v).map(|n| &n.inst);
+    let samples: Vec<ValueId> = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|n| {
+            matches!(
+                n.inst,
+                Inst::GatherTex { .. } | Inst::GatherTexPtp { .. } | Inst::SampleTexGrad { .. }
+            )
+        })
+        .map(|n| n.id)
+        .collect();
+    let component = |v: ValueId| match value_of(v) {
+        Some(Inst::Vec4ExtractF32 { vec, component }) => {
+            let sample = samples.iter().position(|s| s == vec).expect("a sample");
+            (sample, *component)
+        }
+        other => panic!("not a component of a sample: {other:?}"),
+    };
+    ir_insts(&program)
+        .into_iter()
+        .filter_map(|i| match i {
+            Inst::StoreSharedU32 { value, .. } => Some(match value_of(*value) {
+                Some(&Inst::ConstU32(untouched)) => TexResult::Untouched(untouched),
+                Some(&Inst::BitcastF32ToU32(full)) => TexResult::Full(component(full)),
+                Some(&Inst::PackHalf2x16(low, high)) => {
+                    TexResult::Halves(component(low), component(high))
+                }
+                other => panic!("unexpected value {other:?}"),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn ampere_gather_and_gradient_samples_write_two_half_results_per_register() {
+    use TexResult::{Full, Halves, Untouched};
+    const F16: u32 = 1 << 15;
+    const PTP: u32 = 2 << 12;
+    let with = |op: u32, second: u8, modifiers: u32| {
+        // Coordinates in R10:R11, offsets or derivatives from R0, all four components.
+        let w2 = u32::from(second) | (0xF << 8) | modifiers;
+        [0x0A0C_7000 | op, 0x3000_3000, w2, 0x000F_C200]
+    };
+    let constant = [enc_mov32i(0, 0x0102_3F00), enc_mov32i(1, 0x203F_1F01)];
+    let run_time = [enc_ldc(0, 255, 3, 0x20), enc_ldc(1, 255, 3, 0x24)];
+    for (name, setup, op, modifiers, texels) in [
+        (
+            "TLD4",
+            &constant,
+            0xB63,
+            0,
+            [(0, 0), (0, 1), (0, 2), (0, 3)],
+        ),
+        (
+            "PTP",
+            &constant,
+            0xB63,
+            PTP,
+            [(0, 0), (0, 1), (0, 2), (0, 3)],
+        ),
+        // One gather per texel, each giving its last component.
+        (
+            "run-time PTP",
+            &run_time,
+            0xB63,
+            PTP,
+            [(0, 3), (1, 3), (2, 3), (3, 3)],
+        ),
+        ("TXD", &constant, 0xB6C, 0, [(0, 0), (0, 1), (0, 2), (0, 3)]),
+    ] {
+        let [a, b, c, d] = texels;
+        assert_eq!(
+            texture_results(setup, with(op, 14, modifiers)),
+            [Full(a), Full(b), Full(c), Full(d)],
+            "{name}"
+        );
+        assert_eq!(
+            texture_results(setup, with(op, 13, modifiers | F16)),
+            [Halves(a, b), Halves(c, d), Untouched(14), Untouched(15)],
+            "{name}.F16"
+        );
+        // The second register discarded.
+        assert_eq!(
+            texture_results(setup, with(op, 255, modifiers | F16)),
+            [Halves(a, b), Untouched(13), Untouched(14), Untouched(15)],
+            "{name}.F16 RZ"
+        );
+    }
 }

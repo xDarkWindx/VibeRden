@@ -114,13 +114,12 @@ impl AmpereLowerCtx<'_> {
         sample: ValueId,
         guard: Option<ValueId>,
     ) {
-        let mut stored = 0u8;
-        let mut half_vals = [None; 4];
-        for comp in 0..4u8 {
-            if ((mask >> comp) & 1) == 0 {
+        let mut values = [None; 4];
+        for (value, comp) in values.iter_mut().zip(0..4u8) {
+            if (mask >> comp) & 1 == 0 {
                 continue;
             }
-            let val = if depth_compare {
+            *value = Some(if depth_compare {
                 if comp < 3 {
                     sample
                 } else {
@@ -134,42 +133,40 @@ impl AmpereLowerCtx<'_> {
                         component: comp,
                     },
                 )
-            };
-            if half {
-                if let Some(slot) = half_vals.get_mut(usize::from(stored)) {
-                    *slot = Some(val);
-                }
-            } else {
-                // Ampere TEX/TLD always splits outputs into `(dest, dest+1)` and
-                // `(dest_b, dest_b+1)`: `dest_b == REG_RZ` intentionally discards channels 2..3.
-                let target = if stored < 2 {
-                    if dest < REG_RZ {
-                        dest.saturating_add(stored)
-                    } else {
-                        REG_RZ
-                    }
-                } else if dest_b < REG_RZ {
-                    dest_b.saturating_add(stored.saturating_sub(2))
-                } else {
-                    REG_RZ
-                };
-                if target < REG_RZ {
-                    self.write_f32(target, val, guard);
-                }
-            }
-            stored = stored.saturating_add(1);
+            });
         }
-        if half {
-            let zero_f = self.const_f32(0.0f32.to_bits());
-            let c0 = half_vals[0].unwrap_or(zero_f);
-            let c1 = half_vals[1].unwrap_or(zero_f);
-            let lo_pack = self.emit(Some(IrType::U32), Inst::PackHalf2x16(c0, c1));
-            self.write_u32(dest, lo_pack, guard);
-            if stored > 2 && dest_b < REG_RZ {
-                let c2 = half_vals[2].unwrap_or(zero_f);
-                let c3 = half_vals[3].unwrap_or(zero_f);
-                let hi_pack = self.emit(Some(IrType::U32), Inst::PackHalf2x16(c2, c3));
-                self.write_u32(dest_b, hi_pack, guard);
+        self.write_tex_values(dest, dest_b, half, values, guard);
+    }
+
+    /// Writes the components that the mask kept (`None` for the others) without gaps: one per
+    /// register, in `(dest, dest+1)` and `(dest_b, dest_b+1)`, or as `.F16` (`half`) two per
+    /// register, in `dest` and `dest_b`. `RZ` discards what would go there.
+    fn write_tex_values(
+        &mut self,
+        dest: u8,
+        dest_b: u8,
+        half: bool,
+        values: [Option<ValueId>; 4],
+        guard: Option<ValueId>,
+    ) {
+        let mut kept = values.into_iter().flatten();
+        for register in [dest, dest_b] {
+            let Some(first) = kept.next() else {
+                return;
+            };
+            let second = kept.next();
+            if register == REG_RZ {
+                continue;
+            }
+            if half {
+                let second = second.unwrap_or_else(|| self.const_f32(0.0f32.to_bits()));
+                let packed = self.emit(Some(IrType::U32), Inst::PackHalf2x16(first, second));
+                self.write_u32(register, packed, guard);
+                continue;
+            }
+            self.write_f32(register, first, guard);
+            if let Some(second) = second {
+                self.write_f32(register.saturating_add(1), second, guard);
             }
         }
     }
@@ -553,13 +550,32 @@ impl AmpereLowerCtx<'_> {
         Ok(())
     }
 
+    /// Signed 6-bit x and y texel offsets of a gather, in bytes `first_byte` and `first_byte + 1`.
+    fn gather_offset(&mut self, packed: ValueId, first_byte: u32) -> [Option<ValueId>; 3] {
+        let count = self.const_u32(6);
+        let mut axis = |byte: u32| {
+            let offset = self.const_u32(byte.saturating_mul(8));
+            Some(self.emit(
+                Some(IrType::U32),
+                Inst::BitFieldExtract {
+                    base: packed,
+                    offset,
+                    count,
+                    signed: true,
+                },
+            ))
+        };
+        [axis(first_byte), axis(first_byte.saturating_add(1)), None]
+    }
+
     /// The four texel offsets of `TLD4.PTP`: signed 6-bit x and y in the bytes of two registers.
+    /// `None` when they are only known at run time.
     fn constant_ptp_offsets(
         &mut self,
         words: [u8; 2],
         target: TexTarget,
         insn_offset: u32,
-    ) -> Result<[[i32; 2]; 4], ShaderError> {
+    ) -> Result<Option<[[i32; 2]; 4]>, ShaderError> {
         if matches!(target, TexTarget::ColorCube | TexTarget::ColorArrayCube) {
             return Err(ShaderError::UnsupportedFeature {
                 offset: insn_offset,
@@ -570,10 +586,7 @@ impl AmpereLowerCtx<'_> {
         for (pair, reg) in offsets.chunks_mut(2).zip(words) {
             let value = self.read_u32(reg);
             let Some(Inst::ConstU32(packed)) = self.program.get_inst(value).map(|n| &n.inst) else {
-                return Err(ShaderError::UnsupportedFeature {
-                    offset: insn_offset,
-                    detail: "Ampere TLD4.PTP requires compile-time constant offsets",
-                });
+                return Ok(None);
             };
             let bytes = packed
                 .to_le_bytes()
@@ -582,9 +595,13 @@ impl AmpereLowerCtx<'_> {
                 texel.copy_from_slice(xy);
             }
         }
-        Ok(offsets)
+        Ok(Some(offsets))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "decodes the operands of every TLD4 form in register order"
+    )]
     pub(super) fn lower_tld4(
         &mut self,
         insn: &AmpereInsn,
@@ -599,6 +616,7 @@ impl AmpereLowerCtx<'_> {
         let mask = insn.bits(72, 4);
         let offset_mode = insn.bits(76, 2);
         let depth_compare = insn.bits(78, 1) != 0;
+        let half = insn.bits(79, 1) != 0;
         let component = u8::try_from(insn.bits(87, 2)).unwrap_or(0);
         if mask == 0 || offset_mode > 2 {
             return Err(ShaderError::UnsupportedFeature {
@@ -671,38 +689,22 @@ impl AmpereLowerCtx<'_> {
                 });
             }
         };
+        let mut runtime_offsets = None;
         let texel_offsets = if offset_mode == 2 {
             let words = [reg_at(next), reg_at(next.saturating_add(1))];
             next = next.saturating_add(2);
-            Some(self.constant_ptp_offsets(words, target, insn.offset)?)
+            let constant = self.constant_ptp_offsets(words, target, insn.offset)?;
+            if constant.is_none() {
+                runtime_offsets = Some(words);
+            }
+            constant
         } else {
             None
         };
         let offset = if offset_mode == 1 {
             let packed = self.read_u32(reg_at(next));
             next = next.saturating_add(1);
-            let c0 = self.const_u32(0);
-            let c6 = self.const_u32(6);
-            let c8 = self.const_u32(8);
-            let ox = self.emit(
-                Some(IrType::U32),
-                Inst::BitFieldExtract {
-                    base: packed,
-                    offset: c0,
-                    count: c6,
-                    signed: true,
-                },
-            );
-            let oy = self.emit(
-                Some(IrType::U32),
-                Inst::BitFieldExtract {
-                    base: packed,
-                    offset: c8,
-                    count: c6,
-                    signed: true,
-                },
-            );
-            [Some(ox), Some(oy), None]
+            self.gather_offset(packed, 0)
         } else {
             [None, None, None]
         };
@@ -711,6 +713,42 @@ impl AmpereLowerCtx<'_> {
         } else {
             None
         };
+        if let Some(words) = runtime_offsets {
+            // `ConstOffsets` needs constants. Each of its four results is the (i0, j0) texel, the
+            // last component, of a gather with that one offset.
+            let mut texels = [None; 4];
+            for (texel, component_index) in texels.iter_mut().zip(0u8..) {
+                if mask >> component_index & 1 == 0 {
+                    continue;
+                }
+                let [low, high] = words;
+                let word = if component_index < 2 { low } else { high };
+                let packed = self.read_u32(word);
+                let offset = self.gather_offset(packed, u32::from(component_index % 2) * 2);
+                let sample = self.emit(
+                    Some(IrType::Vec4F32),
+                    Inst::GatherTex {
+                        cbuf_binding,
+                        cbuf_byte_offset,
+                        heap_handle,
+                        target,
+                        coords,
+                        component,
+                        dref,
+                        offset,
+                    },
+                );
+                *texel = Some(self.emit(
+                    Some(IrType::F32),
+                    Inst::Vec4ExtractF32 {
+                        vec: sample,
+                        component: 3,
+                    },
+                ));
+            }
+            self.write_tex_values(dest, dest_b, half, texels, guard);
+            return Ok(());
+        }
         let gather = if let Some(ptp_offsets) = texel_offsets {
             Inst::GatherTexPtp {
                 cbuf_binding,
@@ -735,7 +773,7 @@ impl AmpereLowerCtx<'_> {
             }
         };
         let sample = self.emit(Some(IrType::Vec4F32), gather);
-        self.write_tex_results(dest, dest_b, mask, false, false, sample, guard);
+        self.write_tex_results(dest, dest_b, mask, half, false, sample, guard);
         Ok(())
     }
 
@@ -758,6 +796,7 @@ impl AmpereLowerCtx<'_> {
         let (target, _) = decode_tex_dim(insn.bits(61, 3), insn.offset)?;
         let dest_b = u8::try_from(insn.bits(64, 8)).unwrap_or(REG_RZ);
         let mask = insn.bits(72, 4);
+        let half = insn.bits(79, 1) != 0;
         let coords = match target {
             TexTarget::Color2D => [
                 Some(self.read_f32(coord_reg)),
@@ -801,7 +840,7 @@ impl AmpereLowerCtx<'_> {
                 offset: [None, None, None],
             },
         );
-        self.write_tex_results(dest, dest_b, mask, false, false, sample, guard);
+        self.write_tex_results(dest, dest_b, mask, half, false, sample, guard);
         Ok(())
     }
 
@@ -1114,7 +1153,13 @@ impl AmpereLowerCtx<'_> {
         insn: &AmpereInsn,
         guard: Option<ValueId>,
     ) -> Result<(), ShaderError> {
-        let dest = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
+        // `SURED` is the form that returns nothing: no destination and a shorter operation field.
+        let reduction = insn.op12() == 0x59F;
+        let dest = if reduction {
+            REG_RZ
+        } else {
+            u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ)
+        };
         let coord_reg = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
         let data_reg = u8::try_from(insn.bits(32, 8)).unwrap_or(REG_RZ);
         let cbuf_byte_offset = insn.bits(40, 14).saturating_mul(4);
@@ -1127,7 +1172,7 @@ impl AmpereLowerCtx<'_> {
         }
         let (dim, _) = decode_surface_dim(insn.bits(61, 3), insn.offset)?;
         let ty_bits = insn.bits(73, 3);
-        let atom_code = insn.bits(87, 4);
+        let atom_code = insn.bits(87, if reduction { 3 } else { 4 });
         if ty_bits > 1 {
             return Err(ShaderError::UnsupportedFeature {
                 offset: insn.offset,

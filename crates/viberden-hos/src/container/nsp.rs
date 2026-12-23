@@ -131,7 +131,7 @@ impl NspProgramExtractor {
         }
 
         // 2. Locate the Program NCA by decrypting only the 0xC00-byte header of each `.nca`.
-        let mut found_program = None;
+        let mut found_program: Option<(u64, u64, u64, [u8; 16])> = None;
         for entry in &entries {
             if !has_ascii_extension(&entry.name, ".nca") {
                 continue;
@@ -143,14 +143,20 @@ impl NspProgramExtractor {
             let mut raw_header = [0u8; NCA_HEADER_SIZE];
             pfs0.read_entry_range_exact(entry, 0, &mut raw_header)?;
             let hdr_info = NcaArchive::<R>::parse_header_only(&raw_header, keys)?;
-            if hdr_info.content_type == NcaContentType::Program {
+            if hdr_info.content_type == NcaContentType::Program
+                && is_started_before(hdr_info.title_id, found_program.map(|(id, ..)| id))
+            {
                 let nca_offset = pfs0.entry_stream_offset(entry)?;
-                found_program = Some((nca_offset, entry.size, hdr_info.rights_id));
-                break;
+                found_program = Some((
+                    hdr_info.title_id,
+                    nca_offset,
+                    entry.size,
+                    hdr_info.rights_id,
+                ));
             }
         }
 
-        let (program_nca_offset, program_nca_size, rights_id) =
+        let (_, program_nca_offset, program_nca_size, rights_id) =
             found_program.ok_or(ContainerError::MissingProgramNca)?;
         let ticket_titlekey = find_ticket_titlekey(&tickets, rights_id);
 
@@ -246,6 +252,12 @@ impl NspProgramExtractor {
     }
 }
 
+/// Of the programs of one package, the console starts the one with the lowest ID: the others (the
+/// games of a collection) are index 1, 2... of the same title, in any order in the file.
+pub(crate) fn is_started_before(title_id: u64, found: Option<u64>) -> bool {
+    found.is_none_or(|found| title_id < found)
+}
+
 pub(crate) fn nca_has_romfs_section(hdr_info: &NcaHeaderInfo) -> bool {
     hdr_info
         .fs_headers
@@ -288,7 +300,7 @@ mod tests {
         NcaEncryptionType, NcaSectionCrypto, NcaSectionReader,
     };
     use crate::container::pfs0::build_synthetic_pfs0;
-    use crate::container::{build_synthetic_xci, read_package_control};
+    use crate::container::{XciProgramExtractor, build_synthetic_xci, read_package_control};
 
     struct SyntheticNcaSpec<'a> {
         content_type: NcaContentType,
@@ -541,12 +553,35 @@ mod tests {
             assert_eq!(read.npdm.as_deref(), Some(b"META-NPDM".as_slice()));
         }
 
+        // The games of a collection are programs of the same title and may come first in the file.
+        let game = nca(
+            NcaContentType::Program,
+            0x0100_0000_0001_0001,
+            rights_id,
+            None,
+        );
+        let files: [(&str, &[u8]); 4] = [
+            ("game.nca", &game),
+            ("program.nca", &program),
+            ("game_2.nca", &game),
+            ("key.tik", &ticket),
+        ];
+        let nsp = Cursor::new(build_synthetic_pfs0(&files));
+        let xci = Cursor::new(build_synthetic_xci(&files));
+        for started in [
+            NspProgramExtractor::extract(nsp, &keys).unwrap(),
+            XciProgramExtractor::extract(xci, &keys).unwrap(),
+        ] {
+            assert_eq!(started.title_id, 0x0100_0000_0001_0000);
+        }
+
         let only_program = build_synthetic_pfs0(&[("program.nca", &program), ("key.tik", &ticket)]);
         assert!(matches!(
             read_package_control(Cursor::new(only_program), &keys),
             Err(ContainerError::InvalidField(_))
         ));
-        let no_ticket = build_synthetic_pfs0(&files[..3]);
+        let no_ticket =
+            build_synthetic_pfs0(&[("control.nca", &control), ("program.nca", &program)]);
         assert!(read_package_control(Cursor::new(no_ticket), &keys).is_err());
     }
 

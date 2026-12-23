@@ -10,8 +10,8 @@ use crate::container::crypto::sha256;
 use crate::container::keys::KeySet;
 use crate::container::nca::{NCA_HEADER_SIZE, NcaArchive, NcaContentType};
 use crate::container::nsp::{
-    ExtractedNspProgram, ExtractedRomFs, find_ticket_titlekey, nca_has_romfs_section,
-    parse_common_ticket,
+    ExtractedNspProgram, ExtractedRomFs, find_ticket_titlekey, is_started_before,
+    nca_has_romfs_section, parse_common_ticket,
 };
 use crate::container::{ContainerError, check_range, read_array, read_u32_le, read_u64_le};
 
@@ -363,7 +363,7 @@ impl XciProgramExtractor {
         }
 
         let min_hdr = u64::try_from(NCA_HEADER_SIZE).map_err(|_| ContainerError::Overflow)?;
-        let mut found_program = None;
+        let mut found_program: Option<(u64, u64, u64, [u8; 16])> = None;
         for entry in &entries {
             if !has_ascii_extension(&entry.name, ".nca") || entry.size < min_hdr {
                 continue;
@@ -371,15 +371,21 @@ impl XciProgramExtractor {
             let mut raw_header = [0u8; NCA_HEADER_SIZE];
             secure.read_entry_range_exact(entry, 0, &mut raw_header)?;
             let hdr_info = NcaArchive::<R>::parse_header_only(&raw_header, keys)?;
-            if hdr_info.content_type == NcaContentType::Program {
+            if hdr_info.content_type == NcaContentType::Program
+                && is_started_before(hdr_info.title_id, found_program.map(|(id, ..)| id))
+            {
                 secure.verify_entry_hash(entry)?;
                 let nca_offset = secure.entry_stream_offset(entry)?;
-                found_program = Some((nca_offset, entry.size, hdr_info.rights_id));
-                break;
+                found_program = Some((
+                    hdr_info.title_id,
+                    nca_offset,
+                    entry.size,
+                    hdr_info.rights_id,
+                ));
             }
         }
 
-        let (program_nca_offset, program_nca_size, rights_id) =
+        let (_, program_nca_offset, program_nca_size, rights_id) =
             found_program.ok_or(ContainerError::MissingProgramNca)?;
         let ticket_titlekey = find_ticket_titlekey(&tickets, rights_id);
 

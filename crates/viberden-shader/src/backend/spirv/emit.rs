@@ -3100,9 +3100,9 @@ mod tests {
     use super::*;
     use crate::backend::spirv::ops::{
         CAP_GROUP_NON_UNIFORM, DEC_NO_CONTRACTION, GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS,
-        GLSL_FLOOR, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_NMAX, GLSL_NMIN,
-        GLSL_ROUND_EVEN, GLSL_SABS, GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC,
-        GLSL_UMAX, GLSL_UMIN, OP_BITCAST, OP_BITFIELD_INSERT, OP_BITFIELD_S_EXTRACT,
+        GLSL_FLOOR, GLSL_FMA, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_NMAX,
+        GLSL_NMIN, GLSL_ROUND_EVEN, GLSL_SABS, GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT,
+        GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN, OP_BITCAST, OP_BITFIELD_INSERT, OP_BITFIELD_S_EXTRACT,
         OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT,
         OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F,
         OP_CONVERT_U_TO_F, OP_DEMOTE_TO_HELPER_INVOCATION, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL,
@@ -3117,6 +3117,52 @@ mod tests {
     use crate::ir::IrPassBudget;
     use crate::ir::collect_resources;
     use crate::ir::{CmpOp, SysVal};
+
+    #[test]
+    fn every_float_sum_and_product_is_rounded_on_its_own() {
+        let mut prog = IrProgram::new(ShaderStage::Vertex);
+        let blk = prog.new_block();
+        let [x, y, z] = [0, 1, 2].map(|component| {
+            prog.emit(
+                blk,
+                Some(IrType::F32),
+                Inst::LoadAttr {
+                    attr: AttrId::Generic(0, component),
+                },
+            )
+        });
+        let product = prog.emit(blk, Some(IrType::F32), Inst::FMul(x, y));
+        let sum = prog.emit(blk, Some(IrType::F32), Inst::FAdd(product, z));
+        let fused = prog.emit(blk, Some(IrType::F32), Inst::FFma(sum, x, y));
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Position(0),
+                value: fused,
+            },
+        );
+        let _ = prog.emit(blk, None, Inst::Return);
+        collect_resources(&mut prog, &mut IrPassBudget::new(64)).unwrap();
+
+        let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
+        validate_spirv_structure(&spv).unwrap();
+        let insts = spv_insts(&spv);
+        let alone: std::collections::BTreeSet<u32> = insts
+            .iter()
+            .filter(|&&(op, ops)| op == OP_DECORATE && ops.get(1) == Some(&DEC_NO_CONTRACTION))
+            .map(|&(_, ops)| ops[0])
+            .collect();
+        let arithmetic: std::collections::BTreeSet<u32> = insts
+            .iter()
+            .filter(|&&(op, ops)| {
+                op == OP_FADD || op == OP_FMUL || (op == OP_EXT_INST && ops[3] == GLSL_FMA)
+            })
+            .map(|&(_, ops)| ops[1])
+            .collect();
+        assert_eq!(arithmetic.len(), 3);
+        assert_eq!(alone, arithmetic);
+    }
 
     #[test]
     fn emit_spirv_handles_imul_logical_xor_and_rejects_bad_attr_components() {

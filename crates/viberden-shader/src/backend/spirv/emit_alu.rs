@@ -5,15 +5,15 @@ use std::collections::BTreeMap;
 use crate::backend::spirv::emit::{SpirvBuilder, VarKey};
 use crate::backend::spirv::emit_io::emit_extract_u32_partition;
 use crate::backend::spirv::ops::{
-    GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FIND_SMSB, GLSL_FIND_UMSB, GLSL_FLOOR,
-    GLSL_FMA, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_NMAX, GLSL_NMIN, GLSL_ROUND_EVEN, GLSL_SABS,
-    GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN,
+    DEC_NO_CONTRACTION, GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FIND_SMSB, GLSL_FIND_UMSB,
+    GLSL_FLOOR, GLSL_FMA, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_NMAX, GLSL_NMIN, GLSL_ROUND_EVEN,
+    GLSL_SABS, GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN,
     GLSL_UNPACK_HALF_2X16, OP_BIT_COUNT, OP_BIT_REVERSE, OP_BITCAST, OP_BITFIELD_INSERT,
     OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
     OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
-    OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_EXT_INST,
-    OP_F_CONVERT, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FUNCTION, OP_FUNCTION_CALL,
-    OP_FUNCTION_END, OP_FUNCTION_PARAMETER, OP_GROUP_NON_UNIFORM_ALL,
+    OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE,
+    OP_EXT_INST, OP_F_CONVERT, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FUNCTION,
+    OP_FUNCTION_CALL, OP_FUNCTION_END, OP_FUNCTION_PARAMETER, OP_GROUP_NON_UNIFORM_ALL,
     OP_GROUP_NON_UNIFORM_ALL_EQUAL, OP_GROUP_NON_UNIFORM_ANY, OP_GROUP_NON_UNIFORM_BALLOT,
     OP_GROUP_NON_UNIFORM_SHUFFLE, OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN,
     OP_GROUP_NON_UNIFORM_SHUFFLE_UP, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR, OP_IADD, OP_IEQUAL, OP_IMUL,
@@ -48,6 +48,14 @@ fn emit_binary(
     let res = b.alloc_id();
     push_op(&mut b.body, op, &[ty, res, la, lb]);
     Ok(res)
+}
+
+/// Keeps the driver from merging this operation with its neighbours. The guest rounds after every
+/// instruction, so two programs that share the math of a position get the same depth, and games
+/// draw with an equal-depth test over a depth pass that ran another program.
+fn round_alone(b: &mut SpirvBuilder<'_>, id: u32) -> u32 {
+    push_op(&mut b.annotations, OP_DECORATE, &[id, DEC_NO_CONTRACTION]);
+    id
 }
 
 fn emit_unary(
@@ -126,8 +134,14 @@ pub(super) fn emit_alu_inst(
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<Option<u32>, ShaderError> {
     let res = match *inst {
-        Inst::FAdd(a, c) => emit_binary(b, OP_FADD, b.ty_f32, a, c, val_map)?,
-        Inst::FMul(a, c) => emit_binary(b, OP_FMUL, b.ty_f32, a, c, val_map)?,
+        Inst::FAdd(a, c) => {
+            let sum = emit_binary(b, OP_FADD, b.ty_f32, a, c, val_map)?;
+            round_alone(b, sum)
+        }
+        Inst::FMul(a, c) => {
+            let product = emit_binary(b, OP_FMUL, b.ty_f32, a, c, val_map)?;
+            round_alone(b, product)
+        }
         Inst::FDiv(a, c) => emit_binary(b, OP_FDIV, b.ty_f32, a, c, val_map)?,
         Inst::FFma(a, m, c) => {
             let (la, lm, lc) = (
@@ -141,7 +155,7 @@ pub(super) fn emit_alu_inst(
                 OP_EXT_INST,
                 &[b.ty_f32, id, b.glsl_ext_id, GLSL_FMA, la, lm, lc],
             );
-            id
+            round_alone(b, id)
         }
         Inst::FNeg(a) => emit_unary(b, OP_FNEGATE, b.ty_f32, a, val_map)?,
         Inst::FAbs(a) => emit_glsl_unary(b, GLSL_FABS, b.ty_f32, a, val_map)?,

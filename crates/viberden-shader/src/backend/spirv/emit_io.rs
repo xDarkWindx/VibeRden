@@ -136,85 +136,66 @@ pub(super) fn output_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey
     }
 }
 
+/// Applies the viewport swizzle and the OpenGL depth range to the components of a position.
+pub(super) fn swizzled_clip_position(
+    b: &mut SpirvBuilder<'_>,
+    position: [u32; 4],
+) -> Result<[u32; 4], ShaderError> {
+    let mut comps = position;
+    if !b.config.viewport_swizzle.is_identity() {
+        for (dst, lane) in comps.iter_mut().zip(b.config.viewport_swizzle.lanes()) {
+            let source =
+                position
+                    .get(usize::from(lane >> 1))
+                    .copied()
+                    .ok_or(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "viewport swizzle lane out of range (must be < 8)",
+                    })?;
+            *dst = if (lane & 1) != 0 {
+                let neg = b.alloc_id();
+                push_op(&mut b.body, OP_FNEGATE, &[b.ty_f32, neg, source]);
+                neg
+            } else {
+                source
+            };
+        }
+    }
+    if b.config.convert_depth_mode_minus_one_to_one {
+        let half = b.const_f32(0.5_f32.to_bits());
+        let sum = b.alloc_id();
+        let scaled = b.alloc_id();
+        push_op(&mut b.body, OP_FADD, &[b.ty_f32, sum, comps[2], comps[3]]);
+        push_op(&mut b.body, OP_FMUL, &[b.ty_f32, scaled, sum, half]);
+        comps[2] = scaled;
+    }
+    Ok(comps)
+}
+
 fn emit_vertex_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<(), ShaderError> {
     let Some(&pos_var) = b.io_vars.get(&VarKey::OutputPosition) else {
         return Ok(());
     };
-    if !b.config.viewport_swizzle.is_identity() {
-        let lanes = b.config.viewport_swizzle.lanes();
-        if lanes.iter().any(|&lane| lane >= 8) {
-            return Err(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "viewport swizzle lane out of range (must be < 8)",
-            });
-        }
-        let loaded_pos = b.alloc_id();
-        push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, loaded_pos, pos_var]);
-        let mut comps = [0u32; 4];
-        for (dst, &lane) in comps.iter_mut().zip(lanes.iter()) {
-            let src_idx = u32::from(lane >> 1);
-            let extracted = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_EXTRACT,
-                &[b.ty_f32, extracted, loaded_pos, src_idx],
-            );
-            *dst = if (lane & 1) != 0 {
-                let neg = b.alloc_id();
-                push_op(&mut b.body, OP_FNEGATE, &[b.ty_f32, neg, extracted]);
-                neg
-            } else {
-                extracted
-            };
-        }
-        let swizzled = b.alloc_id();
-        push_op(
-            &mut b.body,
-            OP_COMPOSITE_CONSTRUCT,
-            &[
-                b.ty_vec4_f32,
-                swizzled,
-                comps[0],
-                comps[1],
-                comps[2],
-                comps[3],
-            ],
-        );
-        push_op(&mut b.body, OP_STORE, &[pos_var, swizzled]);
+    if b.config.viewport_swizzle.is_identity() && !b.config.convert_depth_mode_minus_one_to_one {
+        return Ok(());
     }
-    if b.config.convert_depth_mode_minus_one_to_one {
-        let depth_pos = b.alloc_id();
-        let z_val = b.alloc_id();
-        let w_val = b.alloc_id();
-        let sum_val = b.alloc_id();
-        let half_val = b.const_f32(0.5_f32.to_bits());
-        let scaled_z = b.alloc_id();
-        let idx_z = b.const_u32(2);
-        let ptr_z = b.alloc_id();
-        push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, depth_pos, pos_var]);
+    let loaded = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, loaded, pos_var]);
+    let mut comps = [0u32; 4];
+    for (index, dst) in (0u32..).zip(comps.iter_mut()) {
+        *dst = b.alloc_id();
         push_op(
             &mut b.body,
             OP_COMPOSITE_EXTRACT,
-            &[b.ty_f32, z_val, depth_pos, 2],
+            &[b.ty_f32, *dst, loaded, index],
         );
-        push_op(
-            &mut b.body,
-            OP_COMPOSITE_EXTRACT,
-            &[b.ty_f32, w_val, depth_pos, 3],
-        );
-        push_op(&mut b.body, OP_FADD, &[b.ty_f32, sum_val, z_val, w_val]);
-        push_op(
-            &mut b.body,
-            OP_FMUL,
-            &[b.ty_f32, scaled_z, sum_val, half_val],
-        );
-        push_op(
-            &mut b.body,
-            OP_ACCESS_CHAIN,
-            &[b.ty_ptr_out_f32, ptr_z, pos_var, idx_z],
-        );
-        push_op(&mut b.body, OP_STORE, &[ptr_z, scaled_z]);
     }
+    let swizzled = swizzled_clip_position(b, comps)?;
+    let position = b.alloc_id();
+    let mut operands = vec![b.ty_vec4_f32, position];
+    operands.extend(swizzled);
+    push_op(&mut b.body, OP_COMPOSITE_CONSTRUCT, &operands);
+    push_op(&mut b.body, OP_STORE, &[pos_var, position]);
     Ok(())
 }
 

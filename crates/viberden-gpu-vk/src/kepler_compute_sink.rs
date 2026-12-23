@@ -2608,6 +2608,31 @@ pub(crate) struct FetchedComputeSsbos {
     pub(crate) range_owners: Vec<SsboRangeOwner>,
 }
 
+impl FetchedComputeSsbos {
+    /// Names a buffer range for the log: where it is, the end the shader is known to need, and the
+    /// bindings it was merged from.
+    pub(crate) fn describe_range(&self, idx: usize) -> Option<String> {
+        let &(range, writable) = self.ranges.get(idx)?;
+        let start = range.gpu_va().get();
+        let members = match self.range_owners.get(idx) {
+            Some(&SsboRangeOwner::SharedGroup(group)) => self.shared_groups.get(group),
+            _ => None,
+        }
+        .map_or_else(String::new, |group| {
+            let parts = group
+                .members
+                .iter()
+                .map(|&(_, binding, offset, len)| format!(" {binding}@+0x{offset:x}+0x{len:x}"));
+            format!(" members:{}", parts.collect::<String>())
+        });
+        Some(format!(
+            "buffer 0x{start:x}+0x{:x} (writable={writable} needed=0x{:x}{members})",
+            range.len().get(),
+            self.range_min_ends.get(idx)?.saturating_sub(start),
+        ))
+    }
+}
+
 fn validate_coalesced_compute_ssbo_span(span_len: u64) -> Result<usize, GpuExecError> {
     if span_len > MAX_SSBO_BIND_RANGE {
         return Err(GpuExecError::UnsupportedOp {

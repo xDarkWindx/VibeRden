@@ -880,12 +880,6 @@ impl VkMaxwell3dSink {
                 &mut self.scratch_alias_spans,
                 &mut self.scratch_alias_raw,
             )?
-            .map(|(i, j)| {
-                (
-                    fetched_ssbos.ranges.get(i).copied(),
-                    fetched_ssbos.ranges.get(j).copied(),
-                )
-            })
         } else {
             if !fetched_ssbos.ranges.is_empty() {
                 let non_ssbo_ranges = &mut self.scratch_alias_non_ssbo;
@@ -906,21 +900,35 @@ impl VkMaxwell3dSink {
                 &mut self.scratch_alias_spans,
                 &mut self.scratch_alias_raw,
             )?
-            .map(|(i, j)| (all_ranges.get(i).copied(), all_ranges.get(j).copied()))
         };
         if let Some((a, b)) = alias_pair {
-            let detail = if let (Some((range_i, writable_i)), Some((range_j, writable_j))) = (a, b)
-            {
-                format!(
-                    "maxwell3d_ssbo_overlapping_writable_alias: range_a=0x{:x}+0x{:x} (writable={writable_i}) aliases range_b=0x{:x}+0x{:x} (writable={writable_j})",
-                    range_i.gpu_va().get(),
-                    range_i.len().get(),
-                    range_j.gpu_va().get(),
-                    range_j.len().get(),
-                )
-            } else {
-                String::from("maxwell3d_ssbo_overlapping_writable_alias")
+            let images = storage_img_ranges.len();
+            let describe = |idx: usize| {
+                fetched_ssbos.describe_range(idx).unwrap_or_else(|| {
+                    let idx = idx.saturating_sub(fetched_ssbos.ranges.len());
+                    let (kind, range) = storage_img_ranges.get(idx).map_or_else(
+                        || {
+                            (
+                                "texture",
+                                sampled_tex_ranges.get(idx.saturating_sub(images)),
+                            )
+                        },
+                        |range| ("image", Some(range)),
+                    );
+                    range.map_or_else(String::new, |&(range, writable)| {
+                        format!(
+                            "{kind} 0x{:x}+0x{:x} (writable={writable})",
+                            range.gpu_va().get(),
+                            range.len().get()
+                        )
+                    })
+                })
             };
+            let detail = format!(
+                "maxwell3d_ssbo_overlapping_writable_alias: {} aliases {}",
+                describe(a),
+                describe(b)
+            );
             compute_sink.note_resident_alias_reject(detail);
             return Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_ssbo_overlapping_writable_alias",

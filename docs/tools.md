@@ -445,7 +445,7 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
   um processo vivo (`python -I tools/windows/host_stacks.py viberden-cli.exe`), com símbolos do PDB
   ao lado do executável e o `dbghelp.dll` do Windows SDK. É o primeiro passo em travamento do host
   (`steps` parados no `status`, `quit` sem resposta): o snapshot `[Guest]` do log só mostra threads do
-  guest, e o perfil do `perf` não vê thread bloqueada a gravação inteira. Suspende uma thread por vez
+  guest e o semáforo que cada canal da GPU espera (`[Guest][gpu_wait]`, com valor pedido e lido), e o perfil do `perf` não vê thread bloqueada a gravação inteira. Suspende uma thread por vez
   só durante a leitura e não escreve na memória do alvo.
 - [`tools/windows/symbolize_pdb.py`](../tools/windows/symbolize_pdb.py): endereço de crash
   (`modulo+0x...` ou RVA) → função e `arquivo:linha`, com o PDB do mesmo build.
@@ -509,9 +509,10 @@ Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
   headless continua rodando normalmente.
 - **Como funciona:** o helper local `parsec_vdd_keepalive.ps1` (fora do git, na pasta de scratch da
   sessão) abre o adaptador Parsec Virtual Display (`GUID 00b41627-04c4-429e-a26e-0265cf50c8fa`),
-  envia `IOCTL_ADD` (`0x0022e004`), mantém o heartbeat `IOCTL_UPDATE` (`0x0022a008`) a cada
-  `100 ms` durante `-DurationSeconds`, e envia `IOCTL_REMOVE` (`0x0022e008`) no bloco `finally` ao
-  encerrar.
+  envia `IOCTL_ADD` (`0x0022e004`), mantém o heartbeat `IOCTL_UPDATE` (`0x0022a00c`) a cada
+  `100 ms` durante `-DurationSeconds`, e envia `IOCTL_REMOVE` (`0x0022a008`) no bloco `finally` ao
+  encerrar. Medido no driver `0.45`: sem esse heartbeat a tela some em menos de `6 s`, e
+  `0x0022e008` devolve erro.
 - **Execução (PowerShell 5.1, como processo daemon em background):**
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File "<caminho>\parsec_vdd_keepalive.ps1" -DurationSeconds 14400

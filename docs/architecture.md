@@ -378,6 +378,20 @@ instante:** o jogo guarda dado por núcleo sem trava contando com isso
 (`Longshot/host/hos_thread.c:147-153`); um escalonador de host que rode duas threads "do mesmo
 núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
 
+**Thread que pede para não perder o núcleo (`preemption.rs`).** O SDK pega as travas de espera ativa
+com `disable_count` levantado na TLS. Se ela perde o núcleo para uma de prioridade maior que quer a
+mesma trava, a segunda gira para sempre no núcleo de que a primeira precisa (medido na abertura do
+Ocarina). Como no kernel real, a interrupção fixa a thread no núcleo e levanta `interrupt_flag`; ela
+devolve o núcleo com `svcSynchronizePreemptionState`. Só interrupção fixa: quem sai por SVC própria
+não fixa. O núcleo dela fica parado enquanto ela espera alguma coisa.
+
+**Pausa que só volta com a thread parada.** `svcSetThreadActivity(Paused)` e `svcGetThreadContext3` só
+devolvem o controle depois que o alvo se soltou do núcleo fixado e saiu do núcleo do host em que
+rodava. O coletor de lixo do guest lê a pilha e os registradores de quem parou: voltar antes entregava
+valores velhos, e parar o dono de uma trava de espera ativa travava quem a quer. A cópia dos
+registradores é uma escrita pendente de quem pediu (`PendingSvcWriteback::ThreadContext`), feita quando
+ele volta a rodar. Se alguém retomou o alvo nesse meio-tempo, a resposta é `InvalidState`, sem copiar.
+
 ### 5.2 Matriz de propriedade: quem escreve o quê e como cada dado cruza
 
 | Dado / Estado | Único escritor (dono) | Quem lê | Como cruza threads |
@@ -408,6 +422,11 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
   motivo (`GlobalDrainReason`) e contador explícitos.
 - A captura de sessão (§9.2) usa esperas nomeadas. Não aguarda canais suspensos
   em dependências futuras nem amplia as permissões de dreno global.
+- **Prioridade no host (`SessionPriorityGuard`):** durante a sessão o processo roda um nível acima do
+  normal. O guest passa trabalho de um núcleo a outro o tempo todo, e em prioridade normal cada
+  passagem espera a vez dos programas que ocupam o PC. Prioridade escolhida pelo usuário é mantida;
+  a efetiva sai no log (`[Host] process_priority=`). Medido no Ocarina com 16 núcleos ocupados, até o
+  primeiro quadro: `78` a mais de `110 s` antes, `~20 s` depois; `9 s` com o PC livre nos dois casos.
 - **Como o modelo evolui depois de traces reais (sem quebrar donos):**
   - Se traces reais provarem teto de CPU na GPU Reference Thread, o estágio `Puller/Motores` pode
     ser destacado para uma thread `GpuFront` enviando pacotes `BackOp` por valor (via `BackOpSink`
@@ -426,6 +445,17 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
     `Back` aterrissar as faixas; revalida `invalidation_epoch` após a leitura. Uploads de programa
     MME64 emitidos *de dentro* de uma macro compute retornam erro explícito contado no modo
     enfileirado (inalterados em `exact`).
+  - **Acquire cumprido continua cumprido (`AcquireWaiters`).** O canal estacionado só relê o
+    semáforo de tempos em tempos; um contador que vai de `N` a `N+1` entre duas leituras passaria
+    pelo alvo de um `AcquireEqual` sem ser visto, e o canal pararia para sempre (medido no Ocarina
+    ao carregar o save; `Vibeden 6db94afb`). O `Front` registra a espera (espaço de endereços,
+    endereço, valor, comparação) **antes** de ler o semáforo, senão um valor que chega e some entre a
+    leitura e o registro se perde. Todo release que o `Back` escreve (puller, relatório 3D, DMA, QMD)
+    marca as esperas que cumpre, inclusive o relatório de contador que o emulador não implementa, e a
+    marca só sai quando o canal retoma, fecha ou passa a esperar outra coisa. Escrita da CPU do guest
+    não marca: quem a vê é a releitura. Vale igual em `exact` e no replay, que lista o canal que nunca
+    retomou. O contador `acql` diz quantos canais passaram por um valor já trocado; na parada, o log
+    nomeia cada espera em `[Guest][gpu_wait]`.
   - Se gravação Vulkan virar teto medido, uma `GpuRender` thread consome pacotes imutáveis de
     `Handle<Domain>` + parâmetros copiados emitidos por `GpuBack` — **nunca ponteiros para caches**.
 - **Trabalho de quadro em 1..N executores.** Em `exact`, executar na chamadora, sem fila.
@@ -943,6 +973,14 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   Política `page_rewatch=always|learned` (`exact` = `always`), a decidir no primeiro trace pesado
   junto com `fastmem_fault_site` (§6.3); o `Vibeden` mediu o teto de não re-proteger (`42dd5b7d`).
   *Grau: hipótese quanto ao tamanho do efeito.*
+- **Páginas quentes das janelas de SSBO (`page_rewatch=learned`, `ssbo_cache.rs`).** A página que a
+  CPU reescreve em 4 submissões seguidas fica sem proteção e passa a ser comparada com uma sombra uma
+  vez por submissão GPFIFO. Quatro regras, cada uma nascida de um dado errado: promover uma página
+  **nunca** dá a janela por conferida (as que já eram quentes guardavam o quadro anterior, e o HUD do
+  Ocarina piscava); a página só deixa de ser quente depois de armada de novo, senão ninguém mais avisa
+  das escritas dela; a cópia do host recebe sempre os bytes novos, mesmo se um draw anterior ainda a
+  divide (ela é clonada); e a página pulada porque a GPU tem bytes mais novos dela volta a contar como
+  não vista, para o primeiro draw depois do pouso comparar de novo.
 
 ### 7.3 Comportamento no modo `exact` (oráculo) e contrato de Readback/Landing
 - Antes de cada operação GPU que lê faixas de memória, o estágio `Back` drena o `CpuWriteLog`
@@ -968,7 +1006,10 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
      Preservar trechos disjuntos e contar exclusões por motivo (escrita GPU mais nova,
      pouso mais novo, dono inativo ou escrita CPU). Ver Vibeden `384a544d` e `07291c61`.
   2. Ao pousar, aplica os bytes **somente** nas sub-faixas que não receberam escrita CPU desde
-     `guest_content_epoch` (evidência: `Vibeden f9d2d0c9`, `a44d2ad0`, `a86c1f8c`).
+     `guest_content_epoch` (evidência: `Vibeden f9d2d0c9`, `a44d2ad0`, `a86c1f8c`). O pouso de
+     SSBO compara com a sombra do que foi enviado e grava só as palavras de 32 bits que a GPU mudou:
+     as que ficam entre duas mudanças podem ter escrita da CPU posterior ao envio, e gravar o trecho
+     inteiro as desfazia.
   3. Validar juntos ticket, faixas e tokens antes de alterar estado. Exigir cobertura
      inequívoca de cada byte solicitado pelo dono e geração capturados. Rejeitar lacunas,
      sobreposições nas faixas pedidas, domínio incorreto e tokens estranhos ou duplicados.
@@ -1186,6 +1227,29 @@ e permitindo inserir anéis SPSC depois sem reescrever os estágios:
   escreveu; draw que escreve alvo que um draw anterior do mesmo pass amostrou; e clear depois de
   draws, que ganha pass próprio (`Longshot/gpu/vk/vk_draw.cpp:8245-8250, 8303-8307, 8342-8344`).
   Amostragem e escrita no mesmo draw seguem a regra de auto-realimentação abaixo.
+- **Render enable (`RENDER_ENABLE_MODE`/`OVERRIDE`).** O `Front` avalia a condição quando o modo é
+  escrito, como o hardware, e não a cada draw. Draw e clear desligados continuam movendo registradores e
+  o contador de instâncias, só não pintam. A leitura do relatório segue a regra de posição do §5.3.
+- **Contador de amostras do teste de profundidade (`zpass_counter.rs`, `zpass_reports.rs`).** O guest lê
+  um contador que cresce; uma query Vulkan mede um trecho dentro de um render pass. O razão guarda
+  trechos, zeragens e relatórios na ordem do stream e soma quando a GPU conclui. O relatório pousa
+  depois: a página fica registrada como escrita pela GPU, e quem a lê espera o valor. Query sem draw
+  conta zero; qualquer outro erro do Vulkan sobe em vez de virar zero amostras. Contador que nada
+  incrementa ainda entrega relatório com horário, para o guest não esperar para sempre, e entra em
+  `uncounted_reports`, fora dos erros de GPU.
+- **Todo relatório da 3D passa pelo sink (`write_report`).** O de valor já conhecido (payload, horário,
+  contador sem implementação) é escrito na hora, **salvo** se a página já tem contagem pendente: aí espera
+  junto. Escrever direto pousaria a página e pararia a CPU até a GPU concluir (medido no FE: `7,5` mil
+  pousos em `20 s`, contra `~50`).
+- **Página de relatório não tem `VkBuffer`:** os bytes só existem no razão. Por isso a janela de SSBO só
+  deixa de pousar uma página quando o registro pendente é do **próprio** `content_id`; página escrita por
+  outra janela, por uma superfície ou por relatório pousa antes do uso (`owns_va`,
+  `retain_pages_not_owned_by`).
+- **Fatia de volume block-linear (`BlockLinearRuns`).** Um bloco guarda as fatias em sequência, então a
+  fatia sozinha é uma lista de trechos com as outras no meio. A faixa física de um alvo exclui as vizinhas;
+  fatia em trechos demais passa pela memória do guest em vez de residir na GPU.
+- **Alvos que dividem memória** só recusam o draw se ele usa os dois: o jogo deixa ligados os alvos de
+  outra passada, e o hardware não toca no que o fragment não escreve.
 
 **Acessos usados pelo Back (§7.4).** Preservar no Front as faixas e a natureza do
 acesso. No Back, resolver também a interseção física e o intervalo de aspectos, mips e
@@ -1257,8 +1321,7 @@ estourar o L2 em `e7713307` → `346935d1`):
   - A IR e o modelo de recursos já reservam lugar para **ponteiros dinâmicos coalescidos com
     bounds reais** (`VK_KHR_buffer_device_address` / `VK_EXT_descriptor_indexing` no Vulkan 1.3+),
     **descritores bindless carregados de buffer ou memória (incluindo `clamp`/`select`/`phi` de
-    handle)**, **estágios mesh/task** (implementados quando entrar o primeiro consumidor Switch 2)
-    e **descritores nulos tipados**.
+    handle)**, **estágios mesh/task** e **descritores nulos tipados**.
   - **Zero teto fixo arbitrário silencioso** (ex.: 16 slots estáticos quebrando ponteiros fora de
     ordem na RE Engine / PRAGMATA — relato de sessão local no `Vibeden`, 2026-12-09): limites reais
     de hardware são escalados ou contados/logados, nunca truncados ou zerados em silêncio.
@@ -1292,6 +1355,25 @@ estourar o L2 em `e7713307` → `346935d1`):
   silenciosamente.
 - **Falha fechada e visível:** instrução desconhecida ou bit não modelado gera erro explícito e
   contador (no `exact` recusa; mitigação com aviso só se declarada em política).
+- **Mesh e task (`mesh.rs`, `emit_mesh.rs`).** Os programas vêm ligados aos slots de vértice e de
+  tesselação; só `SET_MESH_CONTROL` e os registradores de mesh dizem o que são, e o slot de geometria traz
+  apenas o cabeçalho das saídas por primitiva. Esse estado é gravado entre o cabeçalho e o código, então
+  todo cache por bytes do programa continua válido. A contagem do draw é de grupos, e a que passa do
+  limite do aparelho é recusada com erro. O programa do guest
+  vira função comum, e a entrada espera o grupo inteiro antes de copiar as regiões para as saídas.
+- **Estrutura do fluxo (`structurize.rs`).** Sai da árvore de dominadores, sem copiar código: o bloco a que
+  vários caminhos chegam fica logo depois do trecho que o domina, e quem sai de vários trechos de uma vez
+  grava o destino numa variável de rota. Laço com mais de uma entrada ganha um cabeçalho próprio. A identidade de um bloco inclui só as barreiras `B0..B15` que algum caminho
+  ainda espera (`barriers.rs`): levar barreira morta duplicava o código comum, e uma votação passava a contar
+  só parte das threads. O salto para si mesmo que o compilador põe no fim encerra o programa.
+- **Contas exatas.** Toda operação de ponto flutuante sai com `NoContraction`: o arredondamento de `FMUL`
+  seguido de `FADD` é visível no guest.
+- **Constante lida em posição calculada** declara os 64 KiB do hardware, e o descritor cobre só o que o
+  guest ligou. Depois disso lê-se zero, como no Tegra; host sem `robustBufferAccess2` recebe zeros até o
+  tamanho declarado, e o que não liga 64 KiB é recusado na abertura. O teto antigo de 16 KiB apagava a cor
+  das folhas do Ocarina.
+- **Cache de pipelines salvo durante a partida (`pipeline_cache_saver.rs`):** a cada 30 s, numa thread
+  própria, se algo novo foi compilado. Salvar só no fim perdia tudo quando a sessão não terminava limpa.
 - **Compilação fora do caminho do quadro:** quando habilitada por política, o `Shader Compile Pool`
   recebe `(ShaderCacheKey, SnapshotImutável)` e devolve o SPIR-V / pipeline compilado sem tocar
   estado mutável da GPU.
@@ -1372,6 +1454,13 @@ storage e extensões de amostragem (Wave 22B/22C).
   resolvíveis por `cbuf`, ativa-se exclusivamente o modelo de tabela de páginas na GPU descrito em
   §8.3 (falta explícita em cruzamento de página de 4 KiB e atualização ordenada da tabela na
   submissão), nunca leitura silenciosa de zero nem BDA bruto.
+- **Origem de um ponteiro (`sum_origin`, `lower_ptr_array.rs`, `lower_ptr_select.rs`).** Numa soma com
+  vários termos vindos de constantes, o ponteiro é o que outro acesso já usa como endereço; se nenhum ou mais
+  de um serve, vale o que não está no banco de constantes do compilador; se ainda há dúvida, a soma fica sem
+  origem, porque um palpite contaminaria as seguintes. Além do ponteiro direto em `c[banco][offset]`:
+  entrada de tabela apontada por constante (relida a cada draw), array de ponteiros com índice de execução
+  (todos os elementos alcançáveis ligados como um array de descritores, índice não uniforme) e escolha entre
+  dois ponteiros por condição (os dois ligados).
 - **Responsabilidades de resolução, tempo de vida, ordenação e publicação:**
   1. **Resolução `(guest_va, range, epoch)` e sub-alinhamento (`minStorageBufferOffsetAlignment`):**
      `viberden-gpu-core` produz os descritores lógicos do draw/dispatch; o backend (`viberden-gpu-vk`,
@@ -1404,7 +1493,9 @@ storage e extensões de amostragem (Wave 22B/22C).
      mesmo draw em que ao menos um seja gravável (`maxwell3d_ssbo_overlapping_writable_alias`) até o
      cache de buffers com backing compartilhado; o repasse de pares explícitos `(addr, logical_size)`
      pelo sink fica planejado para quando metadados de descritor/API fornecerem limites explícitos.
-     Se `aligned_base` não estiver mapeado ou uma faixa explícita cruzar páginas não mapeadas,
+     Buffer com ponteiro nulo ou que começa em endereço não mapeado é ligado a zeros e contado
+     (`unmapped_ssbo_bindings`): o programa declara todo buffer que alcança, mesmo atrás de desvio não
+     tomado, e o hardware só olha o endereço quando o usa. Faixa explícita que cruza página não mapeada
      **falha fechado** antes do draw. Em tempo de execução no shader, além do gate obrigatório
      **`VK_EXT_robustness2` (`robustBufferAccess2 = true`)** (verificado na RX 9070 XT com `4` B e na
      RTX 5060 Ti com `1` B; falha fechada se ausente), **todo acesso `LDG`/`STG`/`ATOM`/`ATOM.CAS`/`RED`
@@ -1422,6 +1513,9 @@ storage e extensões de amostragem (Wave 22B/22C).
   3. **Tempo de vida do buffer de host:** o rastreador de submissão de `viberden-gpu-vk` retém
      posse/referência do `VkBuffer` e de sua alocação até a conclusão do `GpuFenceSeq` associado na
      timeline semaphore, impedindo liberação ou reuso enquanto o `VkCommandBuffer` estiver em voo.
+     Bytes postos no anel de upload e as cópias que os leem são gravados no mesmo passo: uma submissão
+     entre os dois deixaria a cópia num lote posterior, lendo um anel já reciclado. Cópias do mesmo lote
+     que escrevem os mesmos bytes ganham barreira entre si.
   4. **Ordenação GPU (`VkMemoryBarrier2`):** antes de draws/dispatches que acessam `SSBO`, o
      `Recorder` emite `VkMemoryBarrier2` com `stageMask` e `accessMask` explícitos
      (`SHADER_STORAGE_READ_BIT`, `SHADER_STORAGE_WRITE_BIT` e `TRANSFER_*` em fronteiras de

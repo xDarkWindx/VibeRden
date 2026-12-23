@@ -260,7 +260,7 @@ custo que levem o `Back` sozinho a `~19 ms/f`, o que daria o mesmo quadro sem co
 
 ---
 
-## 10. Ocarina (`04004860224DEC000`), homebrews e confiança nas medidas (`1441d5c1`)
+## 10. Ocarina (`04004860224DEC000`), homebrews e confiança nas medidas (tabela: `fa8ebc23`; homebrews: `1441d5c1`)
 
 AMD RX 9070 XT, build controlada limpa, `--stats medium`, sem captura de quadros. Referência de velocidade:
 Vibeden `e6822ae5` na mesma máquina, que tem artefatos no mundo. Referência de imagem do mundo: Vibeden em
@@ -268,19 +268,26 @@ NVIDIA.
 
 | Cena | VibeRden | Vibeden | Grau |
 | --- | --- | --- | --- |
-| Cutscene inicial, sem apertar nada | **`44,3 / 44,8 / 44,4 FPS`** (antes: `8,6`) | `~48–51` | medido, 3 rodadas de `87 s` |
+| Cutscene inicial, sem apertar nada | **`44,0 / 44,7 / 44,0 FPS`** (antes: `8,6`) | `~48–51` | medido, 3 rodadas de `40 s`, `benchmark_valid=true` |
 | Menu de carregar | `~58` (antes: `~5`) | — | medido, 1 rodada |
-| Mundo do save | `~1,5`, tela preta, `benchmark_valid=false` | `~57` | **não comparável**: `~9–33` mil comandos recusados |
-| FE, Praça (controle) | `33,4 / 31,4 / 33,1` | `60,2` | medido, sem mudança |
+| Mundo do save | `0,3–2,3 FPS`, imagem certa, `gpu_device_errors=0` | `~57`, com artefatos | medido, 1 rodada com captura (`benchmark_valid=false`); a velocidade fica para a próxima rodada |
+| FE, Praça (controle) | `27,5 / 26,5 / 26,6` (`bd5eb8bd`: `33,7 / 33,9 / 34,4`) | `60,2` | medido, 3 rodadas de `20 s`, `benchmark_valid=true` |
 
 - **Causa dos `8,6 FPS`:** cinco janelas de `16 MiB` sobrepostas do mesmo SSBO, cada uma com seu buffer;
   gravar em uma obrigava a ler as outras de volta (`~5` esperas de GPU por quadro). Corrigido em `81c75d20`.
 - **Gargalo atual da cutscene:** espera em série pela GPU (motor 3D `~67%`, todas as threads de CPU
   `< 26%`). Próximo custo visível: texturas do compute (`cp_ms tex`), `~2,5 ms` por quadro.
-- **Imagem:** cutscene e menu conferem a olho com a referência. O mundo falha por recursos ausentes:
-  `maxwell3d_mrt_rt_overlap`; atributos de VS nos offsets `0x40f0` e `0x0150`; endereço global que não resolve para
-  um cbuf (VS `0x90`, FS `0x7a0`, CS `0x2f0`/`0x740`); tabela `BRX` em `0x9910`; `TLD4.PTP` com offset variável
-  (CS `0x480`); opcode `0x59f` (CS `0x5040`); registrador especial de `S2R` no FS `0x37c0`.
+- **O FE perdeu `~7 FPS` com as correções de imagem** (bissecção de `bd5eb8bd` até aqui, medido). Uma parte era defeito
+  e foi corrigida: relatório escrito direto numa página com contagem pendente parava a CPU (`7,5` mil pousos em
+  `20 s`, `23,5 FPS`). O resto continua: `+3–4 ms` de CPU por quadro no `Back`, somados entre as correções (o maior
+  passo é `fa74c811`, a cópia da janela de SSBO na CPU), e a CPU do guest que lê a página de relatórios do quadro atual
+  (`~1.500` pousos, contra `~770`). Sem as queries de oclusão o FPS fica dentro do ruído: elas não são o custo.
+- **Imagem:** cutscene, menu e mundo conferem a olho com a referência, também com a câmera em movimento.
+- **Núcleos do PC:** com 8 núcleos físicos, 3 ficam para a GPU e as 6 CPUs do guest dividem 5
+  (`HostThreadPlacement`). Efeito no FPS não medido.
+- **Travas:** `40` aberturas seguidas e `13` carregamentos do save sem trava, e mais `10` e `5` na build final. A abertura prendia por duas causas: a
+  thread do guest perdia o núcleo com uma trava de espera ativa na mão (`5f63b45b`), e o valor de um semáforo era
+  sobrescrito antes de o canal estacionado olhar (`e4bfa456`).
 - **Aberto em `81c75d20`:** a primeira escrita numa janela já guardada só para leitura não junta as vizinhas.
 
 **Homebrews.** Rodavam com `128 MiB` de memória, e o OpenGL não iniciava (`1441d5c1`). O `argv` padrão também não

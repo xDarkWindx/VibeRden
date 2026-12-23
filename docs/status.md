@@ -4,7 +4,7 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-22 · branch `dev` (pós-Wave 29; Waves 1–29 + Delta-1/2 + A32 + GUI integradas; `cargo xtask check` GREEN em `c2e0627` no Linux com llvmpipe: `2867` testes em 52 suítes; GPU física e ponte `dynarmic` no Windows não conferidas nessa rodada)
+Atualizado: 2026-12-23 · branch `dev` (pós-Wave 29; Waves 1–29 + Delta-1/2 + A32 + GUI integradas; `cargo xtask check` GREEN em `c2e0627` no Linux com llvmpipe: `2867` testes em 52 suítes; GREEN também no Windows com a RX 9070 XT, código de `fa8ebc23`: `3073` testes em 52 suítes, com tela virtual ParsecVDD)
 
 ---
 
@@ -12,7 +12,7 @@ Atualizado: 2026-12-22 · branch `dev` (pós-Wave 29; Waves 1–29 + Delta-1/2 +
 
 **Marco atual (Wave 29 integrada, `cargo xtask check` GREEN: `2867` testes em 52 suítes, `61/61` `viberden-shader` `spirv-val` + golden corpus):**
 - **Base Switch 1 madura (Waves 1–27 + Delta-1/2 + A32 + GUI, unanimidade AMD + NVIDIA em `f57597f`, `#325`/`#327`/`#329`/`#330`, `0 [B]`):**
-  - CPU A64 + A32 (`Interp` + `dynarmic-base` + `verify-base`), `viberden-shader` (`TRANSLATOR_REVISION 21`, `spirv-val` + corpus golden), `VkMaxwell3dSink` + `VkKeplerComputeSink` + `VkFermi2dSink` + `PresentPassExecutor` (filtros `nearest|bilinear|bicubic|lanczos|gaussian|scaleforce|fsr1` e AA `none|fxaa|smaa`), `VkPipelineCache` privado em disco, `TextureDecodeCache` + ASTC 2D LDR puro em Rust, VIC/NVDEC contratos + compositor VIC, `.vrtrace` round-trip validado, SaveData persistente, `NSP`/`XCI`/`--update`/`--mod-dir` e GUI nativa (`viberden-theme` + `viberden-gui` + `viberden.ps1 gui`).
+  - CPU A64 + A32 (`Interp` + `dynarmic-base` + `verify-base`), `viberden-shader` (`TRANSLATOR_REVISION 42`, `spirv-val` + corpus golden), `VkMaxwell3dSink` + `VkKeplerComputeSink` + `VkFermi2dSink` + `PresentPassExecutor` (filtros `nearest|bilinear|bicubic|lanczos|gaussian|scaleforce|fsr1` e AA `none|fxaa|smaa`), `VkPipelineCache` privado em disco, `TextureDecodeCache` + ASTC 2D LDR puro em Rust, VIC/NVDEC contratos + compositor VIC, `.vrtrace` round-trip validado, SaveData persistente, `NSP`/`XCI`/`--update`/`--mod-dir` e GUI nativa (`viberden-theme` + `viberden-gui` + `viberden.ps1 gui`).
 - **Bring-up comercial Switch 1 + diagnósticos e caminhos (`03e2ba5..e835a65`):**
   - DRAM comercial 4–12 GiB via `DramLayout` para `Nsp`/`Xci`/`Exefs` (`6568ce3`).
   - Cabeçalho `[Host]` (OS, CPU, núcleos, RAM, GPU/driver/API/VRAM, caminhos de exe/ROM/update/RomFS) + `[Stop]` gravado e descarregado **antes** do teardown de GPU/memória + `[Crash]`/`[Process]`/`[Panic]` garantidos no `.log` único (`03e2ba5`, `84f750a`, `d7f62a6`, `bb4a045..007e6c3`).
@@ -28,6 +28,11 @@ Atualizado: 2026-12-22 · branch `dev` (pós-Wave 29; Waves 1–29 + Delta-1/2 +
     - 15 SVCs Switch 1 + 8 `InfoType` (`GetThreadContext3` ao vivo, `Map/UnmapPhysicalMemory` por buracos + NPDM `system_resource_size`, `WaitForAddress`/`SignalToAddress` com fila dedicada, `AliasRegionExtraSize = 28`).
     - 13 novos serviços HOS (`ro`, `ptm`, `mm`, `fatal:u`/`p`, `spl`, `ngc`, `mii`, `nfp`/`nfc`, `bcat`, `caps`, `ldn`, `olsc`, `hwopus` com TOC RFC 6716) + 10 serviços expandidos (`fsp-srv`, `acc`, `set`, `time`, `aoc`, `pl`, `nvdrv`, `applet`, `hid`, `audio`/`audin:u`) = 97 serviços e 127 tabelas em `hos_catalog`.
     - `viberden-shader`: 40 opcodes Switch 1 (FP64→FP32, `TMML`, `AL2P`, `PIXLD`, `CSET`/`CSETP`, `SURED`, `VMAD`/`VMNMX`/`VSETP`, `DEPBAR`, `CAL`), `NaN`/`NUM`, sub-32-bit, `compute_local_size` do QMD, `y_negate` de `window_origin`, `INC`/`DEC` CAS e `ColorArray2DMs`.
+  - **Switch 2 adiantado (RX 9070 XT, `dynarmic`):**
+    - *Ocarina* (`0400486024DEC000`): `40` aberturas seguidas sem trava (antes, cerca de 1 em 4) e mais `10/10` na build final, `13/13` e `5/5` carregamentos do save, mundo igual à referência da NVIDIA e HUD estável. Falta velocidade no mundo.
+    - `amberlith-ounce-1.31.0` (`quick`, sem `nvn2`, que exige o NVN em alto nível): `1046` passam, `11` falham, `0` quebram. Falham `ldn` (6) e um caso cada de tamanho de save, foto de perfil e `mii`, mais dois que contam com o contador a 19,2 MHz do Switch 1 (`cntfrq_el0` e a data de um arquivo novo).
+    - Opcodes Ampere sem tradução (param com erro claro): `double`, atômicos em memória compartilhada, formas *bindless* de textura e imagem, `ULDCG`, `AL2P` e `UBRA`, entre outros.
+    - Lacunas conhecidas, sem travamento nem corrupção observados: contador de pixels não acorda quem espera pelo valor dele (o canal só relê de tempos em tempos); limite de invocações por grupo de malha não conferido (o de grupos é); sobreposição RT/ZETA conferida pela faixa inteira; a primeira escrita numa janela de SSBO guardada só para leitura não junta as vizinhas (custa pousos).
   - **Pendências abertas para próximo lote:** `#348 [D1]` (`LDC.IS` declara 18 UBOs e `fetch_stage_cbufs` ainda rejeita slot vazio com `maxwell3d_missing_cbuf`), `#348 [D2]` (preencher `demote_to_helper_invocation`, `dual_source_blend`, `vertex_input_types`, `uint`/`sint`/`sampled_buffer_tex_mask` em `viberden-gpu-vk`), `#330 [D1]`, `#325 [D1]`/`[D2]`, `#323 [D2]/[D3]/[D4]/[D6]/[D7]`, `#304 [D1]/[D2]` e `D-A32W1-1`.
 
 | Prioridade | Item | Estado | Próximo passo |
@@ -82,8 +87,8 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Jogo | Cena de referência | Âncora | Meta inicial |
 | --- | --- | --- | --- |
 | **Pokopia** (`0400A3A01EE4C000`) | Cena leve (primeiro alvo NX2) | A fixar após abrir em `exact` | 60 FPS estáveis, imagem certa |
-| **Ocarina** (`0400486024DEC000`) | Embaixo da sacada (mundo ainda preto; por ora, a cutscene inicial) | Cutscene: `~44,5 FPS`, contra `~48–51` do Vibeden ([medidas](tasks/vibeden-parity.md)) | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
-| **FE** (`04007EF01F8AE000`) | Praça | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
+| **Ocarina** (`0400486024DEC000`) | Embaixo da sacada, pelo save | Mundo: imagem certa, `0,3–2,3 FPS`. Cutscene inicial: `44,0–44,7 FPS`, contra `~48–51` do Vibeden ([medidas](tasks/vibeden-parity.md)) | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
+| **FE** (`04007EF01F8AE000`) | Praça | `26,5–27,5 FPS` (era `33,7–34,4` em `bd5eb8bd`, antes das correções de imagem; [causa](tasks/vibeden-parity.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; `72 FPS` (20% acima do Vibeden) |
 | **Bananza** (`040074A01BF12000`) | Caverna | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 
 ---

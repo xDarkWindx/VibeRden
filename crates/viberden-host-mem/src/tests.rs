@@ -4319,7 +4319,7 @@ fn write_physical_bytes_triggers_gpu_producer_land_first_outside_gate() {
     });
 
     let host =
-        Arc::new(HostMemory::new(small_config(4, 4, 8, 4), FlatGuestMap::new(), lander).unwrap());
+        Arc::new(HostMemory::new(small_config(4, 4, 8, 2), FlatGuestMap::new(), lander).unwrap());
     *host_slot.lock().unwrap() = Some(Arc::clone(&host));
     host.register_writer(hle).unwrap();
 
@@ -4357,6 +4357,32 @@ fn write_physical_bytes_triggers_gpu_producer_land_first_outside_gate() {
     assert_eq!(entries.first().map(|e| e.writer), Some(hle));
     assert_eq!(entries.first().map(|e| e.paddr), Some(write_paddr));
     assert_eq!(entries.first().map(|e| e.len), Some(ByteLen::new(6)));
+
+    // A range with more producers than the limit lands them all: each one landed is progress.
+    host.with_ledger_mut(|l| {
+        for page in 0..4 {
+            let seq = 10 + page;
+            l.mark_gpu_producer(
+                owner,
+                GuestPAddr::new(page * PAGE),
+                ByteLen::new(PAGE),
+                WorkSeq::new(seq),
+                GpuFenceSeq::new(seq),
+            )
+            .unwrap();
+        }
+    })
+    .unwrap();
+    let whole = ByteLen::new(4 * PAGE);
+    host.kernel_zero_physical_range(
+        GuestPAddr::new(0),
+        whole,
+        hle,
+        KernelZeroKind::FreshAllocationZero,
+    )
+    .unwrap();
+    assert_eq!(host.counters().land_first_retries, 5);
+    assert_eq!(host.counters().max_revalidation_retries_exceeded, 0);
 
     // Retry exhaustion when GPU producer is never cleared fails closed with ReadbackFailed.
     let stuck_host = HostMemory::new(

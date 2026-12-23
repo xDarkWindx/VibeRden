@@ -124,6 +124,23 @@ pub(crate) fn prevalidate_ledger_range(
     Ok(())
 }
 
+/// How many times one access may land a producer or see its mapping change before it is refused.
+///
+/// A range may hold a producer per page, and each landing shows one of them: landing another page
+/// than the last time is progress and starts the count again, at most once per page.
+struct RetryBudget {
+    left: u32,
+    landed: Option<PageIndex>,
+    pages: u64,
+}
+
+/// Pages a guest range touches, whatever its alignment.
+const fn guest_page_count(addr: GuestVAddr, len: ByteLen) -> u64 {
+    (addr.get() & GUEST_PAGE_MASK)
+        .saturating_add(len.get())
+        .div_ceil(GUEST_PAGE_SIZE)
+}
+
 fn scan_write_producers(
     ledger: &PageLedger,
     start_page: u64,
@@ -3180,13 +3197,21 @@ impl<T, L> HostMemory<T, L> {
         })
     }
 
-    fn consume_retry_budget(&self, retries: &mut u32) -> Result<(), CoherenceFaultKind> {
-        if *retries >= self.max_land_revalidation_retries {
+    const fn retry_budget(&self, pages: u64) -> RetryBudget {
+        RetryBudget {
+            left: self.max_land_revalidation_retries,
+            landed: None,
+            pages,
+        }
+    }
+
+    fn consume_retry_budget(&self, budget: &mut RetryBudget) -> Result<(), CoherenceFaultKind> {
+        let Some(left) = budget.left.checked_sub(1) else {
             self.max_revalidation_retries_exceeded
                 .fetch_add(1, Ordering::Relaxed);
             return Err(CoherenceFaultKind::ReadbackFailed);
-        }
-        *retries = retries.saturating_add(1);
+        };
+        budget.left = left;
         Ok(())
     }
 }
@@ -3195,9 +3220,15 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
     fn wait_and_land_outside_gate(
         &self,
         req: LandRequest,
-        retries: &mut u32,
+        budget: &mut RetryBudget,
     ) -> Result<(), HostMemoryError> {
-        self.consume_retry_budget(retries)
+        if budget.landed.replace(req.page) != Some(req.page)
+            && let Some(pages) = budget.pages.checked_sub(1)
+        {
+            budget.pages = pages;
+            budget.left = self.max_land_revalidation_retries;
+        }
+        self.consume_retry_budget(budget)
             .map_err(HostMemoryError::CoherenceFault)?;
         self.land_first_retries.fetch_add(1, Ordering::Relaxed);
         match self
@@ -3272,8 +3303,8 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             unique_pages.dedup();
         }
 
-        let mut retries: u32 = 0;
-        for _attempt in 0..=self.max_land_revalidation_retries {
+        let mut budget = self.retry_budget(u64::try_from(unique_pages.len()).unwrap_or(u64::MAX));
+        loop {
             let mut state = self.lock_gate()?;
             let mut producer_req = None;
             for &(start_page, end_page) in &non_empty_spans {
@@ -3289,7 +3320,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     return Ok(None);
                 }
                 drop(state);
-                self.wait_and_land_outside_gate(req, &mut retries)?;
+                self.wait_and_land_outside_gate(req, &mut budget)?;
                 continue;
             }
 
@@ -3324,11 +3355,6 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
 
             return Ok(Some(stamps));
         }
-        self.max_revalidation_retries_exceeded
-            .fetch_add(1, Ordering::Relaxed);
-        Err(HostMemoryError::CoherenceFault(
-            CoherenceFaultKind::ReadbackFailed,
-        ))
     }
 
     /// Zero-initializes a 4 KiB-aligned physical range `[paddr, paddr + len)` before virtual
@@ -3354,12 +3380,12 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
         let (start_page, end_page) = page_span_for_range(paddr, len)
             .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
 
-        let mut retries: u32 = 0;
-        for _attempt in 0..=self.max_land_revalidation_retries {
+        let mut budget = self.retry_budget(end_page.saturating_sub(start_page));
+        loop {
             let mut state = self.lock_gate()?;
             if let Some(req) = scan_write_producers(&state.ledger, start_page, end_page)? {
                 drop(state);
-                self.wait_and_land_outside_gate(req, &mut retries)?;
+                self.wait_and_land_outside_gate(req, &mut budget)?;
                 continue;
             }
             if !has_content_epoch_headroom(state.ledger.current_content_epoch(), 1) {
@@ -3413,11 +3439,6 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             }
             return Ok(());
         }
-        self.max_revalidation_retries_exceeded
-            .fetch_add(1, Ordering::Relaxed);
-        Err(HostMemoryError::CoherenceFault(
-            CoherenceFaultKind::ReadbackFailed,
-        ))
     }
 
     /// Coherently writes raw bytes `src` to physical guest DRAM `[paddr, paddr + src.len())`
@@ -3455,12 +3476,12 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
         let (start_page, end_page) = page_span_for_range(paddr, len)
             .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
 
-        let mut retries: u32 = 0;
-        for _attempt in 0..=self.max_land_revalidation_retries {
+        let mut budget = self.retry_budget(end_page.saturating_sub(start_page));
+        loop {
             let mut state = self.lock_gate()?;
             if let Some(req) = scan_write_producers(&state.ledger, start_page, end_page)? {
                 drop(state);
-                self.wait_and_land_outside_gate(req, &mut retries)?;
+                self.wait_and_land_outside_gate(req, &mut budget)?;
                 continue;
             }
             if !has_content_epoch_headroom(state.ledger.current_content_epoch(), 1) {
@@ -3511,11 +3532,6 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             }
             return Ok(());
         }
-        self.max_revalidation_retries_exceeded
-            .fetch_add(1, Ordering::Relaxed);
-        Err(HostMemoryError::CoherenceFault(
-            CoherenceFaultKind::ReadbackFailed,
-        ))
     }
 }
 
@@ -3642,7 +3658,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             return Err(fault(addr, len, CoherenceFaultKind::Other));
         };
 
-        let mut retries: u32 = 0;
+        let mut budget = self.retry_budget(guest_page_count(addr, len));
         if skip_producer_land && mark_exclusive_core.is_none() {
             // Fast path for GPU-coherent reads (`DirtySurfaceIndex` already landed exact overlaps):
             // `DeviceMemory::read_physical` uses relaxed byte atomics over a session-lifetime backing
@@ -3665,13 +3681,12 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             if self.translator.current_mapping_epoch() == epoch {
                 return Ok(());
             }
-            self.consume_retry_budget(&mut retries)
+            self.consume_retry_budget(&mut budget)
                 .map_err(|kind| fault(addr, len, kind))?;
             self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
         }
 
-        let mut needs_shadow_verify = None;
-        for _attempt in 0..=self.max_land_revalidation_retries {
+        let needs_shadow_verify = loop {
             let state = self
                 .lock_gate()
                 .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
@@ -3691,14 +3706,14 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 } else {
                     drop(state);
                     self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
-                    self.wait_and_land_outside_gate(req, &mut retries)
+                    self.wait_and_land_outside_gate(req, &mut budget)
                         .map_err(|err| Self::map_land_err(addr, len, err))?;
                     continue;
                 }
             }
             if self.translator.current_mapping_epoch() != epoch {
                 drop(state);
-                self.consume_retry_budget(&mut retries)
+                self.consume_retry_budget(&mut budget)
                     .map_err(|kind| fault(addr, len, kind))?;
                 self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -3753,13 +3768,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     }
                 }
             }
-            needs_shadow_verify = Some(shadow_verify);
-            break;
-        }
-        let Some(needs_shadow_verify) = needs_shadow_verify else {
-            self.max_revalidation_retries_exceeded
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed));
+            break shadow_verify;
         };
 
         if needs_shadow_verify {
@@ -3854,10 +3863,10 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         overlay_bytes: Option<&[u8]>,
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<(std::sync::MutexGuard<'a, CoherenceState>, bool), GuestAccessError> {
-        let mut retries: u32 = 0;
+        let mut budget = self.retry_budget(guest_page_count(addr, len));
         let overlay_enabled =
             overlay_bytes.is_some() && self.producer_cpu_write_overlay.load(Ordering::Acquire);
-        for _attempt in 0..=self.max_land_revalidation_retries {
+        loop {
             let state = self
                 .lock_gate()
                 .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
@@ -3891,7 +3900,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             {
                 drop(state);
                 self.producer_write_lands.fetch_add(1, Ordering::Relaxed);
-                self.wait_and_land_outside_gate(req, &mut retries)
+                self.wait_and_land_outside_gate(req, &mut budget)
                     .map_err(|err| Self::map_land_err(addr, len, err))?;
                 continue;
             }
@@ -3919,7 +3928,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             }
             if self.translator.current_mapping_epoch() != epoch {
                 drop(state);
-                self.consume_retry_budget(&mut retries)
+                self.consume_retry_budget(&mut budget)
                     .map_err(|kind| fault(addr, len, kind))?;
                 self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -3990,15 +3999,12 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 };
                 drop(state);
                 self.producer_write_lands.fetch_add(1, Ordering::Relaxed);
-                self.wait_and_land_outside_gate(req, &mut retries)
+                self.wait_and_land_outside_gate(req, &mut budget)
                     .map_err(|err| Self::map_land_err(addr, len, err))?;
                 continue;
             }
             return Ok((state, false));
         }
-        self.max_revalidation_retries_exceeded
-            .fetch_add(1, Ordering::Relaxed);
-        Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed))
     }
 
     fn atomic_load_u32_with_scratch(
@@ -4020,8 +4026,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(fault(addr, len, CoherenceFaultKind::Other));
         };
-        let mut retries: u32 = 0;
-        for _attempt in 0..=self.max_land_revalidation_retries {
+        let mut budget = self.retry_budget(guest_page_count(addr, len));
+        loop {
             let state = self
                 .lock_gate()
                 .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
@@ -4037,14 +4043,14 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 } else {
                     drop(state);
                     self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
-                    self.wait_and_land_outside_gate(req, &mut retries)
+                    self.wait_and_land_outside_gate(req, &mut budget)
                         .map_err(|err| Self::map_land_err(addr, len, err))?;
                     continue;
                 }
             }
             if self.translator.current_mapping_epoch() != epoch {
                 drop(state);
-                self.consume_retry_budget(&mut retries)
+                self.consume_retry_budget(&mut budget)
                     .map_err(|kind| fault(addr, len, kind))?;
                 self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -4065,9 +4071,6 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             }
             return Ok(value);
         }
-        self.max_revalidation_retries_exceeded
-            .fetch_add(1, Ordering::Relaxed);
-        Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed))
     }
 
     fn atomic_load_u64_with_scratch(
@@ -4089,8 +4092,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(fault(addr, len, CoherenceFaultKind::Other));
         };
-        let mut retries: u32 = 0;
-        for _attempt in 0..=self.max_land_revalidation_retries {
+        let mut budget = self.retry_budget(guest_page_count(addr, len));
+        loop {
             let state = self
                 .lock_gate()
                 .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
@@ -4106,14 +4109,14 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 } else {
                     drop(state);
                     self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
-                    self.wait_and_land_outside_gate(req, &mut retries)
+                    self.wait_and_land_outside_gate(req, &mut budget)
                         .map_err(|err| Self::map_land_err(addr, len, err))?;
                     continue;
                 }
             }
             if self.translator.current_mapping_epoch() != epoch {
                 drop(state);
-                self.consume_retry_budget(&mut retries)
+                self.consume_retry_budget(&mut budget)
                     .map_err(|kind| fault(addr, len, kind))?;
                 self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -4134,9 +4137,6 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             }
             return Ok(value);
         }
-        self.max_revalidation_retries_exceeded
-            .fetch_add(1, Ordering::Relaxed);
-        Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed))
     }
 
     fn atomic_compare_exchange_u32_with_scratch(

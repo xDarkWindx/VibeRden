@@ -12436,7 +12436,8 @@ where
                 }
                 false
             },
-        )?;
+        )
+        .inspect_err(|_| log_host_memory_stop(opts.session_log.as_ref(), host))?;
         (report, watch)
     };
     present_guard.finish();
@@ -12675,7 +12676,8 @@ where
                 }
                 false
             },
-        )?;
+        )
+        .inspect_err(|_| log_host_memory_stop(opts.session_log.as_ref(), host))?;
         (report, watch)
     };
     present_guard.finish();
@@ -12978,7 +12980,8 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
             },
         )
         .map_err(|err| format!("multicore guest execution failed: {err}"));
-    let report = finalize_observer_hid_sync(run_res, hid_sync_error)?;
+    let report = finalize_observer_hid_sync(run_res, hid_sync_error)
+        .inspect_err(|_| log_host_memory_stop(opts.session_log.as_ref(), host))?;
     present_guard.finish();
     let swapchain_stop = snapshot_swapchain_present(opts.live_input.as_ref());
     log_run_stop_with_swapchain(

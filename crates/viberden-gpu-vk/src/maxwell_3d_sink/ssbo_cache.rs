@@ -768,12 +768,17 @@ impl SsboContentCache {
             });
         }
     }
-    pub(crate) fn flush_pending_cpu_overlays_for(&mut self, content_id: u64) {
+    /// Hands the CPU writes over a dirty window to its GPU buffer and to the host copy that the
+    /// window at `entry_base` may keep.
+    fn flush_pending_cpu_overlays_for(&mut self, entry_base: u64, content_id: u64) {
         if !self.dirty_ssbos.has_pending_overlays() {
             return;
         }
         let patches = self.dirty_ssbos.take_overlays_for(content_id);
         if !patches.is_empty() {
+            if let Some(entry) = self.entries.get_mut(&entry_base) {
+                entry.patch_host_bytes(&patches);
+            }
             self.pending_updates.push(ResidentSsboUpdate::Patch {
                 content_id,
                 patches,
@@ -1257,7 +1262,7 @@ impl SsboContentCache {
             if fully_covered_by_dirty {
                 entry.last_used = seq;
                 let cid = entry.content_id;
-                self.flush_pending_cpu_overlays_for(cid);
+                self.flush_pending_cpu_overlays_for(entry_base, cid);
                 return Some((cid, rel_off));
             }
         }
@@ -1269,7 +1274,7 @@ impl SsboContentCache {
             entry.last_used = seq;
             entry.content_id
         };
-        self.flush_pending_cpu_overlays_for(cid);
+        self.flush_pending_cpu_overlays_for(entry_base, cid);
         Some((cid, rel_off))
     }
 
@@ -1520,7 +1525,7 @@ impl SsboContentCache {
             entry.content_id
         };
         self.hits = self.hits.saturating_add(1);
-        self.flush_pending_cpu_overlays_for(cid);
+        self.flush_pending_cpu_overlays_for(entry_base, cid);
         Some((cid, rel_off))
     }
 
@@ -1618,16 +1623,18 @@ impl SsboContentCache {
                 // incrementally patch any CPU-modified non-dirty pages in this shared window
                 // (O(1) fast path when clean) and flush pending CPU overlays before binding.
                 let cid = entry.content_id;
-                let ssbo_bytes = entry.to_ssbo_bytes(rel_off, avail_len);
-                let cap_hit = entry.cap_hit;
                 entry.last_used = seq;
                 let _ = self.refresh_gpu_dirty_clean_pages(entry_base, dirty_surfaces, bus);
                 self.hits = self.hits.saturating_add(1);
                 if let Some(p) = perf {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                self.flush_pending_cpu_overlays_for(cid);
-                return Ok((ssbo_bytes, cap_hit));
+                self.flush_pending_cpu_overlays_for(entry_base, cid);
+                let entry = self
+                    .entries
+                    .get(&entry_base)
+                    .ok_or(GpuExecError::InvalidSurface("ssbo_gpu_dirty_missing"))?;
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
             }
             let cur_armed = bus.armed_invalidation_epoch();
             let armed_fast_hit = same_gmmu
@@ -2082,7 +2089,7 @@ impl SsboContentCache {
                                     host_cached: true,
                                 });
                             } else {
-                                if retain_host_bytes && !entry.host_cached {
+                                if retain_host_bytes {
                                     entry.bytes = Some(Arc::new(full_buf.clone()));
                                 }
                                 self.pending_updates.push(ResidentSsboUpdate::Patch {
@@ -3068,6 +3075,57 @@ mod hot_page_tests {
         fn hot_pages(&self) -> usize {
             self.cache.entries[&VA].hot_pages.len()
         }
+    }
+
+    /// A window the shader writes keeps a host copy that later uploads and other readers use.
+    #[test]
+    fn the_host_copy_of_a_written_window_follows_a_rewrite_of_most_of_its_pages() {
+        let mut window = Window::new(false);
+        let read = |window: &mut Window| {
+            let (seen, _) = window
+                .cache
+                .get_or_probe_for_access(VA, 4, 16, true, None, None, &mut window.bus)
+                .unwrap();
+            assert!(seen[..] == window.bus.ram, "host copy");
+        };
+        read(&mut window);
+        assert!(window.cache.entries[&VA].host_cached);
+        for page in 0..PAGES {
+            window.bus.cpu_write(page, 0x5A);
+        }
+        window.cache.on_submit_boundary();
+        read(&mut window);
+    }
+
+    /// The GPU wrote page 0, and the CPU then wrote bytes of the same page through a method.
+    #[test]
+    fn the_host_copy_of_a_dirty_window_takes_the_cpu_writes_over_it() {
+        let mut window = Window::new(false);
+        let content_id = window.cache.entries[&VA].content_id;
+        let _ = window.cache.mark_entry_gpu_dirty(VA, content_id);
+        let page = PAGE as u64;
+        window.cache.dirty_ssbos.insert_dirty_spans(
+            VA,
+            content_id,
+            1,
+            &[(0, page)],
+            &[(0, page)],
+            &[(0, VA, page)],
+        );
+        assert!(
+            window
+                .cache
+                .dirty_ssbos
+                .try_record_overlays(&[(VA + 8, &[0xAB; 4])])
+        );
+        window.bus.cpu_write(5, 0x77);
+        window.cache.on_submit_boundary();
+        let (seen, _) = window
+            .cache
+            .get_or_probe_for_access(VA, 4, 16, false, None, None, &mut window.bus)
+            .unwrap();
+        assert_eq!(seen[8..12], [0xAB; 4]);
+        assert_eq!(seen[5 * PAGE], 0x77);
     }
 
     /// A page the CPU rewrites before every submit turns hot, and a second one later. The submit

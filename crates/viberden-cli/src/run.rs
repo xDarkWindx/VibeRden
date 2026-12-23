@@ -4474,8 +4474,8 @@ impl CliGpuExecDiagnostics {
             ("inline_index", stats.undrawn.inline_indexed),
             ("texture", stats.undrawn.textures),
         ] {
-            for _ in 0..count {
-                self.record_err(format!("maxwell3d_draw_not_implemented: {kind}"));
+            if count > 0 {
+                self.record_errs(format!("maxwell3d_draw_not_implemented: {kind}"), count);
             }
         }
         self.uncounted_reports = self
@@ -4600,13 +4600,18 @@ impl CliGpuExecDiagnostics {
     }
 
     fn record_err(&mut self, label: String) {
+        self.record_errs(label, 1);
+    }
+
+    /// Notes an error that came `times` times.
+    fn record_errs(&mut self, label: String, times: u64) {
         let kind = gpu_exec_error_kind(&label);
         if let Some(count) = self
             .exec_error_first_of_kind
             .get(&kind)
             .and_then(|first| self.exec_errors.get_mut(first))
         {
-            *count = count.saturating_add(1);
+            *count = count.saturating_add(times);
         } else if self.exec_errors.len() < MAX_GPU_EXEC_ERROR_KINDS {
             let first_rank = self.exec_error_order.len().saturating_add(1);
             let sanitized = label.replace(['\r', '\n'], " ");
@@ -4615,9 +4620,9 @@ impl CliGpuExecDiagnostics {
             ));
             let _ = self.exec_error_first_of_kind.insert(kind, label.clone());
             self.exec_error_order.push(label.clone());
-            let _ = self.exec_errors.insert(label, 1);
+            let _ = self.exec_errors.insert(label, times);
         } else {
-            self.exec_errors_overflow = self.exec_errors_overflow.saturating_add(1);
+            self.exec_errors_overflow = self.exec_errors_overflow.saturating_add(times);
         }
     }
 }

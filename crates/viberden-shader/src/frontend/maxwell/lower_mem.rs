@@ -308,7 +308,7 @@ impl LowerCtx<'_> {
                 } else {
                     4
                 };
-                if !desc.dest_reg.is_multiple_of(words) {
+                if usize::from(desc.dest_reg) != REG_RZ && !desc.dest_reg.is_multiple_of(words) {
                     return Err(ShaderError::UnsupportedFeature {
                         offset,
                         detail: "unaligned LDG multi-word destination register",
@@ -439,7 +439,8 @@ impl LowerCtx<'_> {
                 });
             }
         };
-        if !desc.data_reg.is_multiple_of(words) {
+        // `RZ` is every register of a tuple: compilers clear 16 bytes with one store of it.
+        if usize::from(desc.data_reg) != REG_RZ && !desc.data_reg.is_multiple_of(words) {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
                 detail: "unaligned STG multi-word data register",

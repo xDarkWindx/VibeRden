@@ -3472,6 +3472,41 @@ fn spirv_val_validates_w22b_ssbo_ldg64_stg64_subword_and_predicated_atom() {
     assert_spirv_val_ok("w22b_ssbo_ldg64_stg64_subword_pred_atom", &res.spirv);
 }
 
+/// `RZ` stands for every register of a tuple: `STG.128 [R6], RZ` clears 16 bytes, `LDG.64 RZ`
+/// only touches memory. Any other tuple starts at a multiple of its size.
+#[test]
+fn a_multi_word_global_access_takes_the_zero_register() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let access = |op: u64, size: u64, reg: u64| -> u64 {
+        (op << 48) | (size << 48) | (1u64 << 45) | PRED_PT | (6u64 << 8) | reg
+    };
+    let (ldg, stg, b64, b128) = (0xEED0u64, 0xEED8u64, 5u64, 6u64);
+    let translate = |word: u64| {
+        let stream = build_stream(
+            fs_hdr,
+            &[
+                enc_ldc_b32(6, 0, 0),
+                enc_ldc_b32(7, 0, 4),
+                word,
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        translate_maxwell_to_spirv(&stream, &TranslateConfig::default())
+    };
+    for (name, op, size) in [
+        ("ldg64_rz", ldg, b64),
+        ("ldg128_rz", ldg, b128),
+        ("stg64_rz", stg, b64),
+        ("stg128_rz", stg, b128),
+    ] {
+        let res = translate(access(op, size, 255)).unwrap();
+        assert_spirv_val_ok(name, &res.spirv);
+        assert_eq!(res.resources.ssbos[0].writable, op == stg, "{name}");
+        assert!(translate(access(op, size, 9)).is_err(), "{name} from R9");
+    }
+}
+
 /// A material table keeps texture indices the shader reads at run time: such a handle indexes the
 /// bindless heap. A handle that is one constant buffer word is still bound by its location, also when
 /// another block loads it.

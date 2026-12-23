@@ -3249,12 +3249,13 @@ impl MaxwellBackExecutor {
                         };
                         sink_3d.report_zpass_counter(&report, bus)
                     }
-                    Maxwell3dCounter::Other(kind) => report_unimplemented_counter(
-                        bus, addr, byte_len,
-                    )
-                    .and(Err(GpuExecError::UnsupportedOp {
-                        op: unimplemented_counter_label(kind),
-                    })),
+                    // Nothing increments this counter. The guest still gets a report with its
+                    // timestamp, so it does not wait forever for one.
+                    Maxwell3dCounter::Other(kind) => self
+                        .release_semaphore(bus, addr, 0, ByteLen::new(u64::from(byte_len)))
+                        .and(Err(GpuExecError::UnsupportedOp {
+                            op: unimplemented_counter_label(kind),
+                        })),
                 };
                 let res = count_or_skip(done, sink_3d, &mut stats.semaphore_releases);
                 if let Some(t) = t_3o {
@@ -4922,16 +4923,6 @@ fn evaluate_semaphore_acquire(
     bus.read_gpu(addr, &mut raw)?;
     let word = u32::from_le_bytes(raw);
     Ok(evaluate_acquire_word(word, payload, op))
-}
-
-/// Reports a counter that nothing increments: the guest still gets a report with its timestamp, so
-/// it does not wait forever for one.
-fn report_unimplemented_counter(
-    bus: &mut dyn GpuMemoryBus,
-    addr: GpuVAddr,
-    byte_len: u8,
-) -> Result<(), GpuExecError> {
-    write_semaphore_release(bus, addr, 0, ByteLen::new(u64::from(byte_len)))
 }
 
 /// Names a counter that is not implemented by its number in `REPORT_SEMAPHORE_QUERY`.

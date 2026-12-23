@@ -987,13 +987,11 @@ impl LowerCtx<'_> {
                 detail: "BAR non-zero barrier ID or thread count not supported",
             });
         }
-        if guard.is_some() {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "predicated BAR control barrier not supported",
-            });
-        }
-        self.emit(None, Inst::ControlBarrier);
+        // The barrier waits for every thread of the group, so a shader that ends on the console
+        // gives them all the same predicate.
+        self.emit_predicated_side_effect(guard, |ctx| {
+            ctx.emit(None, Inst::ControlBarrier);
+        });
         Ok(())
     }
 
@@ -1695,11 +1693,18 @@ mod tests {
             bar_sync & !(1u64 << 44),
             bar_sync | (1u64 << 8),
             bar_sync | (1u64 << 20),
-            bar_sync & !(0xFu64 << 16),
         ] {
             assert!(lower_comp(&[bad, EXIT], &cfg).is_err());
         }
         assert!(lower_frag(&[bar_sync, EXIT], &cfg).is_err()); // BAR outside compute
+        // `@P0 BAR` waits only on the path where P0 holds.
+        let under_p0 = lower_comp(&[bar_sync & !PRED_PT, EXIT], &cfg).unwrap();
+        let insts = collect_insts(&under_p0);
+        let branch = insts
+            .iter()
+            .position(|i| matches!(i, Inst::CondBranch { .. }));
+        let barrier = insts.iter().position(|i| matches!(i, Inst::ControlBarrier));
+        assert!(branch.is_some() && branch < barrier);
     }
 
     #[test]

@@ -745,6 +745,8 @@ fn ampere_fragment_predicated_demote_kill_branches_to_merge() {
 
 #[test]
 fn ampere_compute_ldg_stg_atomg_lds_sts_ldl_stl_surface_and_loop_validates_with_spirv_val() {
+    let mut barrier_under_p0 = enc_bar_sync();
+    barrier_under_p0[0] &= !0xF000;
     let insns: &[[u32; 4]] = &[
         // 0: S2R R0 = TID.X (33), S2UR UR6 = CTAID.X (37), R2UR UR7 = R0
         enc_s2r(0, 33),
@@ -783,7 +785,8 @@ fn ampere_compute_ldg_stg_atomg_lds_sts_ldl_stl_surface_and_loop_validates_with_
         enc_iadd3_reg(10, 10, 8, 255, 7, false, 7),
         enc_isetp_imm(0, 10, 4, 1, false),
         enc_bra(-304, 0, false),
-        // 25: EXIT
+        // 25: @P0 BAR.SYNC, EXIT
+        barrier_under_p0,
         enc_exit(),
     ];
 

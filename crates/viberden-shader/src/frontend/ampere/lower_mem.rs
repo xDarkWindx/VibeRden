@@ -1391,19 +1391,12 @@ impl AmpereLowerCtx<'_> {
         let _ = CmpOp::Eq;
     }
 
-    pub(super) fn lower_bar(
-        &mut self,
-        insn: &AmpereInsn,
-        raw_guard: AmpereGuard,
-    ) -> Result<(), ShaderError> {
-        if !raw_guard.is_always_true() {
-            return Err(ShaderError::UnsupportedFeature {
-                offset: insn.offset,
-                detail: "Ampere predicated BAR.SYNC not supported",
-            });
-        }
-        self.emit(None, Inst::ControlBarrier);
-        Ok(())
+    /// The barrier waits for every thread of the group, so a shader that ends on the console gives
+    /// them all the same predicate.
+    pub(super) fn lower_bar(&mut self, guard: Option<ValueId>) {
+        self.emit_predicated_side_effect(guard, |c| {
+            c.emit(None, Inst::ControlBarrier);
+        });
     }
 
     pub(super) fn lower_membar(&mut self, insn: &AmpereInsn, guard: Option<ValueId>) {

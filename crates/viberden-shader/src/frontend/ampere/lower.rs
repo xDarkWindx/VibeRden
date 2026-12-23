@@ -1629,7 +1629,10 @@ impl<'a> AmpereLowerCtx<'a> {
                 return Ok(());
             }
             // Barriers & No-ops
-            0x31D | 0xB1D => return self.lower_bar(insn, raw_guard),
+            0x31D | 0xB1D => {
+                self.lower_bar(guard);
+                return Ok(());
+            }
             0x992 => {
                 self.lower_membar(insn, guard);
                 return Ok(());

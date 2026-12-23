@@ -3341,6 +3341,7 @@ fn spirv_val_validates_w22b_local_shared_memory_and_barriers() {
         shared_ld,
         isetp_ne_p0,
         atoms_add_p0,
+        bar_sync_0 & !PRED_PT, // @P0
         membar_gl,
         enc_exit(),
     ];
@@ -3365,6 +3366,9 @@ fn spirv_val_validates_w22b_local_shared_memory_and_barriers() {
         &res_comp.spirv,
     );
     assert!(res_comp.resources.shared_mem_words >= 401);
+    // Two of BAR, two of MEMBAR.
+    assert_eq!(count_spirv_op(&res_comp.spirv, 224), 2);
+    assert_eq!(count_spirv_op(&res_comp.spirv, 225), 2);
 }
 
 #[test]

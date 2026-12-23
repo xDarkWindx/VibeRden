@@ -41,6 +41,7 @@ use crate::runner::{
 use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::KernelState;
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
+use crate::translation_wait::{TranslationWatch, WakeWaitStats};
 
 /// Monotonic wall-clock `CNTPCT_EL0` source shared across all guest CPU cores and the host timer.
 #[derive(Debug)]
@@ -143,6 +144,9 @@ pub trait MultiCoreCpuEnv: CpuEnv {
     /// Drains any pending `IC *` maintenance operations recorded by this core.
     fn drain_icache_invalidation(&mut self) -> IcacheDrain;
 
+    /// Hands over the counter to [`TranslationWatch::note`] on every [`CpuEnv::read_code`].
+    fn watch_translation(&mut self, watch: TranslationWatch);
+
     /// Optional hook invoked once at the start of the OS worker thread running `core_id`
     /// (e.g., to apply host physical-core thread placement).
     fn on_worker_thread_start(&mut self, _core_id: u8) {}
@@ -204,6 +208,11 @@ struct SharedMultiCoreState<P, I, H> {
     in_flight_thread: Vec<Option<KernelObjectHandle>>,
     active_running_cores: usize,
     pending_icache: Vec<PendingCoreIcache>,
+    /// Per core, what it has to translate.
+    translation: Vec<TranslationWatch>,
+    /// Per core, the core whose call last changed the thread it runs.
+    woken_by: Vec<Option<usize>>,
+    wake_waits: WakeWaitStats,
     faulting_thread: Option<KernelObjectHandle>,
     snapshot_request: bool,
     stop_reason: Option<StopReason>,
@@ -301,7 +310,7 @@ where
     }
 
     fn notify_changed_cores(
-        &self,
+        &mut self,
         before: &[Option<KernelObjectHandle>],
         skip_core: Option<usize>,
         interrupts: &[CpuInterruptHandle],
@@ -313,6 +322,9 @@ where
             let prev = before.get(idx).copied().flatten();
             if now != prev {
                 any_changed = true;
+                if let Some(slot) = self.woken_by.get_mut(idx) {
+                    *slot = skip_core.filter(|&waker| waker != idx);
+                }
                 if skip_core != Some(idx)
                     && let Some(ih) = interrupts.get(idx)
                 {
@@ -412,6 +424,7 @@ where
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
+            wake_waits: self.wake_waits,
         }
     }
 }
@@ -605,6 +618,9 @@ where
                 in_flight_thread: vec![None; n],
                 active_running_cores: 0,
                 pending_icache,
+                translation: (0..n).map(|_| TranslationWatch::default()).collect(),
+                woken_by: vec![None; n],
+                wake_waits: WakeWaitStats::default(),
                 faulting_thread: None,
                 snapshot_request: false,
                 stop_reason: None,
@@ -850,10 +866,22 @@ fn run_core_worker<C, E, P, I, H>(
     let mut loaded_thread: Option<KernelObjectHandle> = None;
     // This core runs a thread that only borrows it while the owner's IPC request is served.
     let mut core_is_lent = false;
+    // The lock goes from the end of a call straight into going back to the guest. Letting go of it in
+    // between lets the thread this call woke get ahead of the one that made the call, by as long as
+    // the host takes to hand the lock back; on the console the caller is back in the guest at once.
+    let mut held = None;
+    let (watch, wake_wait) = {
+        let st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let watch = st.translation.get(core_idx).cloned().unwrap_or_default();
+        (watch, st.config.wake_wait)
+    };
+    env.watch_translation(watch.clone());
 
     loop {
-        let (run_handle, budget, tick_now) = {
-            let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let (run_handle, budget, tick_now, waker) = {
+            let mut st = held
+                .take()
+                .unwrap_or_else(|| shared.lock().unwrap_or_else(PoisonError::into_inner));
             loop {
                 if st.stop_reason.is_some() || st.fatal_error.is_some() {
                     if let Some(prev) = loaded_thread.take() {
@@ -1070,14 +1098,21 @@ fn run_core_worker<C, E, P, I, H>(
                     st.config.quantum_ticks
                 };
                 let tick_now = clock.now_ticks();
-                break (next_handle, budget, tick_now);
+                let waker = st
+                    .woken_by
+                    .get_mut(core_idx)
+                    .and_then(Option::take)
+                    .and_then(|waker| st.translation.get(waker).cloned());
+                break (next_handle, budget, tick_now, waker);
             }
         };
 
         // Execute guest code outside the kernel lock (true parallel execution across all cores).
+        let waited = waker.and_then(|waker| waker.wait(wake_wait));
         env.set_ticks_remaining(budget);
         env.set_cntpct_el0(tick_now);
         let halt = core.run(&mut env);
+        watch.clear();
         let executed = env.ticks_executed();
         let local_icache = env.drain_icache_invalidation();
 
@@ -1093,6 +1128,9 @@ fn run_core_worker<C, E, P, I, H>(
         let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
         st.active_running_cores = st.active_running_cores.saturating_sub(1);
         st.total_steps = st.total_steps.saturating_add(executed);
+        if let Some(waited) = waited {
+            st.wake_waits.add(waited, wake_wait);
+        }
         st.broadcast_icache_drain(&local_icache, core_idx, interrupts);
 
         let now_tick = clock.now_ticks();
@@ -1335,6 +1373,7 @@ fn run_core_worker<C, E, P, I, H>(
                 if is_yield && still_on_this_core {
                     drop(st);
                     thread::yield_now();
+                    continue;
                 }
             }
             HaltReason::Breakpoint { pc, imm } => {
@@ -1411,6 +1450,7 @@ fn run_core_worker<C, E, P, I, H>(
                 return;
             }
         }
+        held = Some(st);
     }
 }
 

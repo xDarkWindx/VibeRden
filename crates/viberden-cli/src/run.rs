@@ -94,6 +94,7 @@ use viberden_hos::services::{
 use viberden_hos::svc::{KernelConfig, KernelState, SvcPayload, SvcRequest};
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
+use viberden_hos::translation_wait::{TranslationWatch, WakeWaitStats};
 #[cfg(feature = "dynarmic")]
 use viberden_host_mem::{DeviceMemory, FastmemArena};
 use viberden_host_mem::{
@@ -1431,6 +1432,7 @@ struct HostMultiCoreCpuEnv<'a> {
     clock: Arc<SharedGuestClock>,
     icache_scratch: Vec<PendingIcacheOp>,
     worker_affinity_mask: usize,
+    translation: TranslationWatch,
 }
 
 #[cfg(feature = "dynarmic")]
@@ -1448,6 +1450,7 @@ impl<'a> HostMultiCoreCpuEnv<'a> {
             clock,
             icache_scratch: Vec::new(),
             worker_affinity_mask,
+            translation: TranslationWatch::default(),
         })
     }
 }
@@ -1455,6 +1458,7 @@ impl<'a> HostMultiCoreCpuEnv<'a> {
 #[cfg(feature = "dynarmic")]
 impl CpuEnv for HostMultiCoreCpuEnv<'_> {
     fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        self.translation.note();
         self.cpu.read_code(addr)
     }
     fn read_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
@@ -1585,6 +1589,9 @@ impl MultiCoreCpuEnv for HostMultiCoreCpuEnv<'_> {
     fn drain_icache_invalidation(&mut self) -> IcacheDrain {
         let full_clear = self.cpu.drain_icache_ops(&mut self.icache_scratch);
         convert_icache_ops(full_clear, &self.icache_scratch)
+    }
+    fn watch_translation(&mut self, watch: TranslationWatch) {
+        self.translation = watch;
     }
     fn on_worker_thread_start(&mut self, _core_id: u8) {
         if self.worker_affinity_mask != 0 {
@@ -9949,6 +9956,18 @@ fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
     )
 }
 
+/// The waits of woken threads for the translation of their waker's code, when there were any.
+fn format_wake_waits_line(stats: &WakeWaitStats) -> Option<String> {
+    (stats.waits > 0).then(|| {
+        format!(
+            "wake_waits: waits={} limit_hits={} waited_ms={}",
+            stats.waits,
+            stats.limit_hits,
+            stats.waited.as_millis()
+        )
+    })
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ActiveHidSources {
     xinput: bool,
@@ -13527,6 +13546,7 @@ fn build_run_report(
         service_gaps: ipc.gaps().clone(),
         gpu_counters: ipc.gpu_counters(),
         ipc_diag: ipc.ipc_diag_stats(),
+        wake_waits: WakeWaitStats::default(),
     }
 }
 
@@ -17522,6 +17542,11 @@ fn log_run_stop_with_swapchain(
     {
         let ipc_line = format_ipc_diag_summary_line(&report.ipc_diag);
         write_res = writer.write_config_line(&format!("[Stop] {}", ipc_line.trim_end()));
+        if write_res.is_ok()
+            && let Some(waits) = format_wake_waits_line(&report.wake_waits)
+        {
+            write_res = writer.write_config_line(&format!("[Stop] {waits}"));
+        }
     }
     if write_res.is_ok()
         && let Some((sw_stats, sw_dropped)) = swapchain_present
@@ -21525,6 +21550,7 @@ mod tests {
                 nvdrv_gpfifo_entries_rejected: 11,
             },
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         let json = super::format_run_report_json(
             &resolved,
@@ -21689,6 +21715,7 @@ mod tests {
             service_gaps: ServiceGapReport::default(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         let mut zero_gpu = super::CliGpuExecDiagnostics::new(false);
         zero_gpu.pipelines_evicted = 9;
@@ -26613,6 +26640,7 @@ mod tests {
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let vk_val_diag = super::CliGpuExecDiagnostics::new(true);
@@ -26788,6 +26816,7 @@ mod tests {
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let mut dump_err_diag = clean_diag.clone();
@@ -29223,6 +29252,7 @@ mod tests {
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let summary = super::RunArtifactSummary {
@@ -34094,6 +34124,7 @@ mod tests {
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         report.svc_histogram.insert(0x21, 7);
         report.svc_histogram.insert(0x26, 1);
@@ -34330,6 +34361,7 @@ mod tests {
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         finish_run_session_artifacts(
             &empty_args,
@@ -34375,6 +34407,7 @@ mod tests {
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         finish_run_session_artifacts(
             &clean_args,
@@ -35429,6 +35462,7 @@ mod tests {
             service_gaps: ServiceGapReport::default(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         let mut text = String::new();
         super::append_text_gpu_exec_diag(&mut text, &report, Some(&gpu_diag));
@@ -35841,6 +35875,7 @@ mod tests {
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         super::log_run_stop_with_swapchain(
             log_arc.as_ref(),
@@ -36337,6 +36372,7 @@ mod tests {
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            wake_waits: viberden_hos::translation_wait::WakeWaitStats::default(),
         };
         finish_run_session_artifacts(
             &args,

@@ -34,6 +34,7 @@ use crate::result::ResultCode;
 use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::{BreakEvent, KernelState, SvcId};
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
+use crate::translation_wait::{WakeWait, WakeWaitStats};
 
 /// Default per-thread execution quantum in ticks (`10_000`).
 pub const DEFAULT_QUANTUM_TICKS: u64 = 10_000;
@@ -158,6 +159,8 @@ pub struct RunnerConfig {
     /// runner switches to `CpuCore::step` (budget `1`), and otherwise caps `run()` budget to
     /// `steps_left - guard`. Default `0` (exact single-instruction interpreter backends).
     pub max_run_overshoot_guard: u64,
+    /// How long a woken thread waits for the core of the thread that woke it to translate code.
+    pub wake_wait: WakeWait,
 }
 
 impl RunnerConfig {
@@ -204,6 +207,7 @@ impl Default for RunnerConfig {
             halt_on_unimplemented_svc: false,
             single_step: false,
             max_run_overshoot_guard: 0,
+            wake_wait: WakeWait::default(),
         }
     }
 }
@@ -391,6 +395,8 @@ pub struct RunReport {
     pub gpu_counters: HeadlessGpuCounters,
     /// Live snapshot of defensive IPC buffer, truncation, and chunked-streaming counters.
     pub ipc_diag: IpcDiagStats,
+    /// Waits of woken threads for the translation of the code of the thread that woke them.
+    pub wake_waits: WakeWaitStats,
 }
 
 /// Per-thread architectural execution state tracked by [`GuestMachine`].
@@ -1379,6 +1385,7 @@ where
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
+            wake_waits: WakeWaitStats::default(),
         }
     }
 }
@@ -1536,6 +1543,7 @@ mod tests {
     use crate::result::ResultCode;
     use crate::scheduler::ThreadCreateParams;
     use crate::svc::{KernelConfig, KernelState, SvcId, SvcPayload, SvcRequest};
+    use crate::translation_wait::{TranslationWatch, WakeWait};
 
     // Minimal AArch64 encodings supported by our deterministic test CPU core:
     const OP_NOP: u32 = 0xD503_201F;
@@ -1551,6 +1559,8 @@ mod tests {
     const OP_COUNT_SLOWLY: u32 = 0xDEAD_0005; // forever: 5 ms, X10 += 1 and [COUNTER_VA] = X10
     const OP_FAULT_IF_COUNTING: u32 = 0xDEAD_0006; // [COUNTER_VA] must not change for 20 ms
     const OP_NEXT_ARGS: u32 = 0xDEAD_0007; // once [COUNTER_VA] != 0: X0, X1 = X20, X21 = X22, X23
+    const OP_RAISE_LATE: u32 = 0xDEAD_0008; // 20 ms, then [COUNTER_VA] = 1
+    const OP_FAULT_UNLESS_RAISED: u32 = 0xDEAD_0009; // [COUNTER_VA] must not be 0
     const COUNTER_VA: u64 = 0x4000_0004;
     const SPIN_LOCK_VA: u64 = 0x4000_0000;
     const CONTEXT_VA: u64 = 0x4000_1000;
@@ -1571,6 +1581,7 @@ mod tests {
         cntpct: u64,
         clear_exclusive_calls: u32,
         pending_icache: IcacheDrain,
+        translation: TranslationWatch,
     }
 
     impl MockRunnerEnv {
@@ -1583,6 +1594,7 @@ mod tests {
                 cntpct: 0,
                 clear_exclusive_calls: 0,
                 pending_icache: IcacheDrain::None,
+                translation: TranslationWatch::default(),
             }
         }
 
@@ -1670,6 +1682,7 @@ mod tests {
 
     impl CpuEnv for MockRunnerEnv {
         fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            self.translation.note();
             self.code.get(&addr.get()).copied().ok_or(CpuMemoryFault {
                 addr,
                 size: ByteLen::new(4),
@@ -1812,6 +1825,9 @@ mod tests {
         fn drain_icache_invalidation(&mut self) -> IcacheDrain {
             std::mem::take(&mut self.pending_icache)
         }
+        fn watch_translation(&mut self, watch: TranslationWatch) {
+            self.translation = watch;
+        }
     }
 
     impl GuestRunnerEnv for MockRunnerEnv {
@@ -1915,7 +1931,11 @@ mod tests {
                     env.add_ticks(1);
                     HaltReason::StepComplete
                 }
-                OP_COUNT_SLOWLY | OP_FAULT_IF_COUNTING | OP_NEXT_ARGS => {
+                OP_COUNT_SLOWLY
+                | OP_FAULT_IF_COUNTING
+                | OP_NEXT_ARGS
+                | OP_RAISE_LATE
+                | OP_FAULT_UNLESS_RAISED => {
                     let counter = GuestVAddr::new(COUNTER_VA);
                     let mut done = true;
                     match word {
@@ -1924,6 +1944,14 @@ mod tests {
                             self.ctx.x[10] = self.ctx.x[10].wrapping_add(1);
                             env.map_ram(counter, &self.ctx.x[10].to_le_bytes()[..4]);
                             done = false;
+                        }
+                        OP_RAISE_LATE => {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            env.map_ram(counter, &1_u32.to_le_bytes());
+                        }
+                        OP_FAULT_UNLESS_RAISED if env.read_ram_u32(counter) != 0 => {}
+                        OP_FAULT_UNLESS_RAISED => {
+                            return HaltReason::UndefinedInstruction { pc, opcode: word };
                         }
                         OP_NEXT_ARGS if env.read_ram_u32(counter) == 0 => done = false,
                         OP_NEXT_ARGS => {
@@ -3890,6 +3918,26 @@ mod tests {
         let report = run_on_parallel_cores(m, main_h);
         assert_eq!(report.stop_reason, StopReason::ProcessExited);
         assert_eq!(report.svc_histogram.get(&0x36).copied(), Some(1));
+    }
+
+    #[test]
+    fn a_woken_thread_waits_for_the_code_its_waker_has_to_translate() {
+        let (mut m, main_h, _) = two_thread_machine(
+            &[op_svc(0x09), OP_RAISE_LATE, op_svc(0x0A)], // StartThread, .., ExitThread
+            &[OP_FAULT_UNLESS_RAISED, op_svc(0x07)],      // ExitProcess
+            1,
+            1_000,
+        );
+        m.env.map_ram(GuestVAddr::new(COUNTER_VA), &[0; 4]);
+        let long = std::time::Duration::from_secs(20);
+        m.config.wake_wait = WakeWait {
+            quiet: long,
+            limit: long,
+        };
+        let report = run_on_parallel_cores(m, main_h);
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(report.wake_waits.waits, 1);
+        assert_eq!(report.wake_waits.limit_hits, 0);
     }
 
     /// A thread on core 1 pauses `main` while it holds a spin lock, and then wants the lock.

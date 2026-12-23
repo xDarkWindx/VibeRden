@@ -25,6 +25,7 @@ pub mod services;
 pub mod svc;
 pub mod svc_abi;
 pub mod svc_table;
+pub mod translation_wait;
 pub mod user_mutex;
 
 pub use cheats::{CheatEngine, CheatParseError, CheatProgram};

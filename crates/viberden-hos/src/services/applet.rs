@@ -13,7 +13,7 @@
 //!   [`DebugFunctions`].
 
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -299,6 +299,9 @@ pub struct AppletState {
     pub home_button_short_pressed_blocked: bool,
     /// Set to `true` by `SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled` (cmd `900`).
     pub request_exit_to_library_applet_at_execute_next_program_enabled: bool,
+    /// Data and journal sizes the application gave each save (`ExtendSaveData`), by save type and
+    /// user. Saves are folders of the host and never run out of room: the sizes are only told back.
+    save_data_sizes: BTreeMap<(u8, [u8; 16]), [u64; 2]>,
     /// Whether 3D VR mode is enabled (`BeginVrMode3d` / `EndVrMode3d` / `IsVrModeEnabled3d`).
     pub vr_mode_enabled_3d: bool,
     /// Power and VR mode flags (`vr_mode_enabled`, `auto_sleep_disabled`).
@@ -450,6 +453,7 @@ impl AppletState {
             lcd_backlight_off_enabled: false,
             home_button_short_pressed_blocked: false,
             request_exit_to_library_applet_at_execute_next_program_enabled: false,
+            save_data_sizes: BTreeMap::new(),
             vr_mode_enabled_3d: false,
             power_flags: AppletPowerFlags {
                 vr_mode_enabled: false,
@@ -1317,7 +1321,7 @@ pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 26,
         name: "GetSaveDataSize",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 27,
@@ -3155,6 +3159,14 @@ impl ServiceHandler for DisplayController {
     }
 }
 
+/// Saves whose size an application may set: far more than the users and save types there are.
+const MAX_SAVE_DATA_SIZES: usize = 64;
+
+/// The save an `IApplicationFunctions` size command names: its type and user.
+fn save_data_target(raw: &[u8]) -> Option<(u8, [u8; 16])> {
+    Some((*raw.first()?, *raw.get(8..)?.first_chunk()?))
+}
+
 /// Horizon OS `am::IApplicationFunctions` sub-interface.
 #[derive(Debug)]
 pub struct ApplicationFunctions {
@@ -3256,17 +3268,39 @@ impl ApplicationFunctions {
                 IpcResponse::ok_raw(version)
             }
             25 => {
-                if req.raw_in.len() < 40 {
+                let (Some(save), Some(normal), Some(journal)) = (
+                    save_data_target(req.raw_in),
+                    read_u64_le(req.raw_in, 24),
+                    read_u64_le(req.raw_in, 32),
+                ) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if guard.save_data_sizes.len() >= MAX_SAVE_DATA_SIZES
+                    && !guard.save_data_sizes.contains_key(&save)
+                {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
                 }
+                guard.save_data_sizes.insert(save, [normal, journal]);
+                // Bytes missing on the storage: none.
                 IpcResponse::ok_raw(0_u64.to_le_bytes().to_vec())
             }
             26 => {
-                if req.raw_in.len() < 24 {
+                let Some(save) = save_data_target(req.raw_in) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let sizes = guard.save_data_sizes.get(&save).copied();
+                drop(guard);
+                if sizes.is_none() {
+                    // The size the save was made with is not known here.
+                    ctx.record_stub_ok(self.interface_name(), 26);
                 }
-                ctx.record_stub_ok(self.interface_name(), 26);
-                IpcResponse::ok_raw(vec![0u8; 16])
+                IpcResponse::ok_raw(sizes.unwrap_or([0; 2]).map(u64::to_le_bytes).concat())
             }
             27 => {
                 if req.raw_in.len() < 24 {
@@ -8555,6 +8589,67 @@ mod tests {
                 ResultCode::SUCCESS
             );
         }
+    }
+
+    #[test]
+    fn the_size_given_to_a_save_reads_back_for_that_save_only() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller, _state, mut router, mut mem, proxy) = setup_applet_csg_test();
+        let mut ask = |session, cmd, raw: &[u8]| {
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw);
+            send_cmif(&mut router, &mut kernel, caller, session, &mut mem, &req)
+        };
+        let opened = ask(proxy, 20, &[]);
+        let functions = resolve_move_session(&kernel, opened.move_handles[0]);
+        let mut ask = |cmd, raw: &[u8]| {
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw);
+            let answer = send_cmif(&mut router, &mut kernel, caller, functions, &mut mem, &req);
+            (answer.result, answer.raw_out)
+        };
+        let save = |kind: u8, user: u8| {
+            let mut raw = vec![0_u8; 8];
+            raw[0] = kind;
+            raw.extend_from_slice(&[user; 16]);
+            raw
+        };
+        let sizes = |raw: &[u8]| -> [u64; 2] {
+            [0, 8].map(|at| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap()))
+        };
+
+        let extend = [
+            save(1, 7),
+            vec![0, 0, 0x10, 0, 0, 0, 0, 0],
+            vec![0, 0x20, 0, 0, 0, 0, 0, 1],
+        ];
+        let (result, missing) = ask(25, &extend.concat());
+        assert_eq!((result, &missing[..8]), (ResultCode::SUCCESS, &[0; 8][..]));
+        let (result, read) = ask(26, &save(1, 7));
+        assert_eq!(result, ResultCode::SUCCESS);
+        assert_eq!(sizes(&read), [0x10_0000, 0x0100_0000_0000_2000]);
+        // Another user's save and another type of save keep their own.
+        for other in [save(1, 8), save(3, 7)] {
+            let (result, read) = ask(26, &other);
+            assert_eq!((result, sizes(&read)), (ResultCode::SUCCESS, [0, 0]));
+        }
+        assert_eq!(
+            ask(25, &extend.concat()[..16]).0,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(ask(26, &[1; 4]).0, ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+
+        // A guest naming saves without end is stopped, and may still change the ones it has.
+        let named: Vec<_> = (10..100)
+            .map(|user| ask(25, &[save(1, user), vec![0; 16]].concat()).0)
+            .collect();
+        let kept = MAX_SAVE_DATA_SIZES - 1;
+        assert!(named[..kept].iter().all(|rc| *rc == ResultCode::SUCCESS));
+        assert!(
+            named[kept..]
+                .iter()
+                .all(|rc| *rc == ResultCode::KERNEL_OUT_OF_RESOURCE)
+        );
+        assert_eq!(ask(25, &extend.concat()).0, ResultCode::SUCCESS);
     }
 
     #[test]

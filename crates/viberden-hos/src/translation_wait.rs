@@ -181,6 +181,17 @@ mod tests {
     const LONG: Duration = Duration::from_secs(20);
 
     #[test]
+    fn a_wait_for_a_peer_in_parts_counts_once() {
+        let ms = Duration::from_millis;
+        let mut stats = WakeWaitStats::default();
+        stats.add_peer(ms(1), ms(1), ms(3));
+        stats.add_peer(ms(2), ms(3), ms(3));
+        stats.add_peer(ms(2), ms(2), ms(3));
+        assert_eq!((stats.peer_waits, stats.peer_limit_hits), (2, 1));
+        assert_eq!((stats.peer_waited, stats.peer_longest), (ms(5), ms(3)));
+    }
+
+    #[test]
     fn a_wait_ends_with_the_translation_with_quiet_or_at_the_limit() {
         let watch = TranslationWatch::default();
         let forever = WakeWait {

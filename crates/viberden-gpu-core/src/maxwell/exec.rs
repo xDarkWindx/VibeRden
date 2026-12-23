@@ -728,6 +728,10 @@ pub struct SubmitStats {
     /// Acquires passed because their value was there once, although a later release replaced it
     /// before the parked channel looked again.
     pub acquires_met_late: u64,
+    /// Reports of counters that are not implemented. The guest reads zero.
+    pub uncounted_reports: u64,
+    /// Which counters those were, one bit for each number in `REPORT_SEMAPHORE_QUERY`.
+    pub uncounted_report_kinds: u32,
     /// Wall time spent fetching/decoding GPFIFO pushbuffer entries (ns).
     pub fetch_ns: u64,
     /// Wall time spent in `Maxwell3dEngine::call_method_with_bus` (including MME macros) (ns).
@@ -791,6 +795,10 @@ impl SubmitStats {
         self.acquires_met_late = self
             .acquires_met_late
             .saturating_add(other.acquires_met_late);
+        self.uncounted_reports = self
+            .uncounted_reports
+            .saturating_add(other.uncounted_reports);
+        self.uncounted_report_kinds |= other.uncounted_report_kinds;
         self.fetch_ns = self.fetch_ns.saturating_add(other.fetch_ns);
         self.m3d_front_ns = self.m3d_front_ns.saturating_add(other.m3d_front_ns);
         self.m3d_op_ns = self.m3d_op_ns.saturating_add(other.m3d_op_ns);
@@ -798,6 +806,12 @@ impl SubmitStats {
         self.dma_i2m_ns = self.dma_i2m_ns.saturating_add(other.dma_i2m_ns);
         self.m2d_ns = self.m2d_ns.saturating_add(other.m2d_ns);
         self.mcomp_ns = self.mcomp_ns.saturating_add(other.mcomp_ns);
+    }
+
+    const fn count_uncounted_report(&mut self, kind: u8) {
+        self.uncounted_reports = self.uncounted_reports.saturating_add(1);
+        // The number has 5 bits.
+        self.uncounted_report_kinds |= 1_u32.wrapping_shl(kind as u32);
     }
 
     #[inline]
@@ -3265,11 +3279,10 @@ impl MaxwellBackExecutor {
                     }
                     // Nothing increments this counter. The guest still gets a report with its
                     // timestamp, so it does not wait forever for one.
-                    Maxwell3dCounter::Other(kind) => self
-                        .release_semaphore(bus, addr, 0, ByteLen::new(u64::from(byte_len)))
-                        .and(Err(GpuExecError::UnsupportedOp {
-                            op: unimplemented_counter_label(kind),
-                        })),
+                    Maxwell3dCounter::Other(kind) => {
+                        stats.count_uncounted_report(kind);
+                        self.release_semaphore(bus, addr, 0, ByteLen::new(u64::from(byte_len)))
+                    }
                 };
                 let res = count_or_skip(done, sink_3d, &mut stats.semaphore_releases);
                 if let Some(t) = t_3o {
@@ -4960,7 +4973,8 @@ fn evaluate_semaphore_acquire(
 }
 
 /// Names a counter that is not implemented by its number in `REPORT_SEMAPHORE_QUERY`.
-const fn unimplemented_counter_label(kind: u8) -> &'static str {
+#[must_use]
+pub const fn unimplemented_counter_label(kind: u8) -> &'static str {
     match kind {
         1 => "maxwell3d_report_vertices_generated",
         3 => "maxwell3d_report_primitives_generated",
@@ -7785,12 +7799,10 @@ mod tests {
         let mut exec = MaxwellChannelExecutor::with_defaults(reporting).unwrap();
         exec.set_acquire_waiters(waiters.clone());
         let entry = [make_gpfifo_entry(PB, pb.len())];
-        assert_eq!(
-            exec.submit_gpfifo(WorkSeq::new(1), &entry, &mut bus),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_report_streaming_primitives_needed"
-            })
-        );
+        let stats = exec
+            .submit_gpfifo(WorkSeq::new(1), &entry, &mut bus)
+            .unwrap();
+        assert_eq!(stats.uncounted_report_kinds, 1 << 13);
         assert!(waiters.wait(waiting, GpuVAddr::new(SEM), 0, acquire));
     }
 

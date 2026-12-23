@@ -1923,7 +1923,6 @@ mod tests {
         struct CountingSink {
             selected: Option<ChannelHandle>,
             samples: u64,
-            skipped: Vec<&'static str>,
         }
 
         impl Maxwell3dDrawSink for CountingSink {
@@ -1944,13 +1943,6 @@ mod tests {
                     self.samples += u64::from(cmd.vertex_count);
                 }
                 Ok(())
-            }
-
-            fn skip_failed(&mut self, err: &GpuExecError) -> bool {
-                if let GpuExecError::UnsupportedOp { op } = err {
-                    self.skipped.push(op);
-                }
-                true
             }
 
             fn select_zpass_counter(
@@ -2020,7 +2012,7 @@ mod tests {
         bus.write_words(u64::from(REPORTS), &[0xFFFF_FFFF; 7 * 4]);
         bus.write_words(0x0010_0000, &w);
         let mut sink = CountingSink::default();
-        MaxwellChannelExecutor::with_defaults(test_channel())
+        let stats = MaxwellChannelExecutor::with_defaults(test_channel())
             .unwrap()
             .submit_gpfifo_with_3d_sink(
                 WorkSeq::new(1),
@@ -2041,7 +2033,11 @@ mod tests {
         assert_eq!(words(4), [0, 0, 1_000_000, 0]);
         // A counter that nobody implements reports zero and says so.
         assert_eq!(words(5), [0, 0, 1_000_000, 0]);
-        assert_eq!(sink.skipped, ["maxwell3d_report_vertex_shader_invocations"]);
+        assert_eq!(stats.semaphore_releases, 7);
+        assert_eq!(
+            (stats.uncounted_reports, stats.uncounted_report_kinds),
+            (1, 1 << 5)
+        );
         assert_eq!(words(6), [0x5555_5555, untouched, untouched, untouched]);
     }
 

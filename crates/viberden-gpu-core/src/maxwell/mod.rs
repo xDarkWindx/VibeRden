@@ -78,8 +78,9 @@ pub use exec::{
     MaxwellFrontExecutor, ParkedAcquire, SignedBlitRect, SignedPitchedCopy, SubmitStats,
     block_linear_byte_offset, block_linear_byte_offset_turing,
     block_linear_byte_offset_with_gob_swap, execute_blit2d_rect, execute_pitched_copy_signed,
-    swizzle_subrect, swizzle_subrect_turing, swizzle_subrect_with_gob_swap, unswizzle_subrect,
-    unswizzle_subrect_turing, unswizzle_subrect_with_gob_swap,
+    swizzle_subrect, swizzle_subrect_turing, swizzle_subrect_with_gob_swap,
+    unimplemented_counter_label, unswizzle_subrect, unswizzle_subrect_turing,
+    unswizzle_subrect_with_gob_swap,
 };
 pub use exec_3d::{
     FailClosed3dSink, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,

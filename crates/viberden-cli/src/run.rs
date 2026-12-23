@@ -4295,6 +4295,10 @@ struct CliGpuExecDiagnostics {
     vic_errors: u64,
     /// Channels held by a semaphore acquire, with the time each one started to wait.
     parked_channels: BTreeMap<i32, (ParkedAcquire, Instant)>,
+    /// Reports of counters that are not implemented, which the guest read as zero.
+    uncounted_reports: u64,
+    /// Which counters those were, one bit for each (`SubmitStats::uncounted_report_kinds`).
+    uncounted_report_kinds: u32,
     exec_errors: BTreeMap<String, u64>,
     /// Distinct `exec_errors` details in first-seen order (the first one is usually the cause).
     exec_error_order: Vec<String>,
@@ -4311,6 +4315,20 @@ struct CliGpuExecDiagnostics {
     /// Cumulative `VkMaxwell3dSink` and Vulkan worker timing breakdown.
     vk3d_perf: viberden_gpu_vk::Vk3dPerfSnapshot,
     compute_perf: viberden_gpu_vk::ComputePerfSnapshot,
+}
+
+/// Names the counters of `SubmitStats::uncounted_report_kinds`, one after the other.
+fn uncounted_report_names(kinds: u32) -> String {
+    let mut names = Vec::new();
+    for kind in 0..32_u8 {
+        if kinds.wrapping_shr(u32::from(kind)) & 1 != 0 {
+            let name = viberden_gpu_core::maxwell::unimplemented_counter_label(kind);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names.join(",")
 }
 
 /// Host `--romfs-dir` backing-file I/O and LRU cache diagnostics (`#160 D-W15-2`, `#161 [D1]`).
@@ -4466,6 +4484,17 @@ impl CliGpuExecDiagnostics {
         self.compute_dispatches = self
             .compute_dispatches
             .saturating_add(stats.compute_dispatches);
+        self.uncounted_reports = self
+            .uncounted_reports
+            .saturating_add(stats.uncounted_reports);
+        let new_kinds = stats.uncounted_report_kinds & !self.uncounted_report_kinds;
+        if new_kinds != 0 {
+            self.uncounted_report_kinds |= new_kinds;
+            self.write_live_line(&format!(
+                "[Warn][gpu_exec][live] the guest reads zero from counters that are not implemented: {}",
+                uncounted_report_names(new_kinds)
+            ));
+        }
     }
 
     /// Records the acquire that holds `channel_fd`, or that nothing holds it any more.
@@ -4563,6 +4592,19 @@ impl CliGpuExecDiagnostics {
         self.live_session_log = LiveSessionLogWeak(session_log.map(Arc::downgrade));
     }
 
+    fn write_live_line(&self, line: &str) {
+        if let Some(log_arc) = self
+            .live_session_log
+            .0
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            && let Ok(mut writer) = log_arc.lock()
+            && let Err(err) = writer.write_config_line(line).and_then(|()| writer.flush())
+        {
+            writer.record_deferred_error(err);
+        }
+    }
+
     fn record_err(&mut self, label: String) {
         let kind = gpu_exec_error_kind(&label);
         if let Some(count) = self
@@ -4573,22 +4615,10 @@ impl CliGpuExecDiagnostics {
             *count = count.saturating_add(1);
         } else if self.exec_errors.len() < MAX_GPU_EXEC_ERROR_KINDS {
             let first_rank = self.exec_error_order.len().saturating_add(1);
-            if let Some(log_arc) = self
-                .live_session_log
-                .0
-                .as_ref()
-                .and_then(std::sync::Weak::upgrade)
-                && let Ok(mut writer) = log_arc.lock()
-            {
-                let sanitized = label.replace(['\r', '\n'], " ");
-                let line = format!("[Error][gpu_exec][live] first={first_rank} {sanitized}");
-                if let Err(err) = writer
-                    .write_config_line(&line)
-                    .and_then(|()| writer.flush())
-                {
-                    writer.record_deferred_error(err);
-                }
-            }
+            let sanitized = label.replace(['\r', '\n'], " ");
+            self.write_live_line(&format!(
+                "[Error][gpu_exec][live] first={first_rank} {sanitized}"
+            ));
             let _ = self.exec_error_first_of_kind.insert(kind, label.clone());
             self.exec_error_order.push(label.clone());
             let _ = self.exec_errors.insert(label, 1);
@@ -15160,6 +15190,14 @@ fn append_text_gpu_exec_diag(
                     diag.shaders_ignoring_shading_rate
                 );
             }
+            if diag.uncounted_reports > 0 {
+                let _ = writeln!(
+                    out,
+                    "uncounted_reports: count={} counters={}",
+                    diag.uncounted_reports,
+                    uncounted_report_names(diag.uncounted_report_kinds)
+                );
+            }
             if diag.failed_shader_dump_errors > 0
                 && let Some(ref last) = diag.last_failed_shader_dump_error
             {
@@ -15380,6 +15418,14 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
             out,
             ",\"shaders_ignoring_shading_rate\":{}",
             diag.shaders_ignoring_shading_rate
+        );
+    }
+    if diag.uncounted_reports > 0 {
+        let _ = write!(
+            out,
+            ",\"uncounted_reports\":{{\"count\":{},\"counters\":\"{}\"}}",
+            diag.uncounted_reports,
+            uncounted_report_names(diag.uncounted_report_kinds)
         );
     }
     if diag.failed_shader_dump_errors > 0
@@ -17593,6 +17639,13 @@ fn finish_run_session_artifacts(
         // would print a running total and a false "suppressed" count across distinct kinds.
         for (order, (detail, count)) in summary.gpu_exec_diag.exec_errors_in_order().enumerate() {
             writer.record_error_total("gpu_exec", order.saturating_add(1), detail, count)?;
+        }
+        if summary.gpu_exec_diag.uncounted_reports > 0 {
+            writer.write_config_line(&format!(
+                "[Warn][gpu_exec] uncounted_reports={} counters={}",
+                summary.gpu_exec_diag.uncounted_reports,
+                uncounted_report_names(summary.gpu_exec_diag.uncounted_report_kinds)
+            ))?;
         }
         writer.record_critical_error_count(
             "shader_dump",
@@ -21350,6 +21403,8 @@ mod tests {
             dma_clears: 4,
             i2m_uploads: 6,
             compute_dispatches: 2,
+            uncounted_reports: 9,
+            uncounted_report_kinds: 1 << 5,
             ..Default::default()
         });
         gpu_diag.pipelines_evicted = 4;
@@ -21401,7 +21456,7 @@ mod tests {
         assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
         assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4,\"cheats_loaded\":0,\"cheat_files_unmatched\":0}"));
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"unmapped_ssbo_bindings\":0,\"oob_vertex_index_draws\":0,\"volatile_promotions\":0,\"epoch_fast_hits\":0,\"epoch_fallback_hits\":0,\"texture_verify_mismatches\":0,\"resident_rt_hits\":0,\"resident_rt_misses\":0,\"resident_rt_landings\":0,\"resident_rt_as_tex_hits\":0,\"resident_rt_feedback_copies\":0,\"resident_2d_blits\":0,\"rt_verify_mismatches\":0,\"rt_verify_skipped\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"shaders_ignoring_shading_rate\":191,\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"unmapped_ssbo_bindings\":0,\"oob_vertex_index_draws\":0,\"volatile_promotions\":0,\"epoch_fast_hits\":0,\"epoch_fallback_hits\":0,\"texture_verify_mismatches\":0,\"resident_rt_hits\":0,\"resident_rt_misses\":0,\"resident_rt_landings\":0,\"resident_rt_as_tex_hits\":0,\"resident_rt_feedback_copies\":0,\"resident_2d_blits\":0,\"rt_verify_mismatches\":0,\"rt_verify_skipped\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"shaders_ignoring_shading_rate\":191,\"uncounted_reports\":{\"count\":9,\"counters\":\"maxwell3d_report_vertex_shader_invocations\"},\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
         assert!(json_diag.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
@@ -21419,6 +21474,9 @@ mod tests {
         ));
         assert!(text_diag.contains("last_pipeline_cache_save_error: disk full\n"));
         assert!(text_diag.contains("shaders_ignoring_shading_rate: 191\n"));
+        assert!(text_diag.contains(
+            "uncounted_reports: count=9 counters=maxwell3d_report_vertex_shader_invocations\n"
+        ));
         assert!(
             text_diag.contains("last_shader_watchdog: pass=lower elapsed_ms=250 ir_nodes=9000\n")
         );
@@ -35858,6 +35916,30 @@ mod tests {
             "live_text={live_text}"
         );
 
+        // A counter that is not implemented is named once, and is not an error.
+        for uncounted_report_kinds in [1 << 5, 1 << 5, (1 << 5) | (1 << 3)] {
+            diag.record_ok(viberden_gpu_core::maxwell::SubmitStats {
+                uncounted_reports: 2,
+                uncounted_report_kinds,
+                ..Default::default()
+            });
+        }
+        let live_text = fs::read_to_string(&log_path).unwrap();
+        let named: Vec<&str> = live_text
+            .lines()
+            .filter_map(|line| line.split_once("[Warn][gpu_exec][live] "))
+            .filter_map(|(_, text)| text.rsplit(' ').next())
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "maxwell3d_report_vertex_shader_invocations",
+                "maxwell3d_report_primitives_generated"
+            ],
+            "live_text={live_text}"
+        );
+        assert_eq!(diag.exec_errors.len(), 2);
+
         // End-of-session summary must still emit full totals alongside live lines.
         let report = RunReport {
             stop_reason: StopReason::QuitRequested,
@@ -35891,6 +35973,12 @@ mod tests {
         );
         assert!(
             final_text.contains("[Error][gpu_exec] first=2 count=2 ampere_unsupported_op"),
+            "final_text={final_text}"
+        );
+        assert!(
+            final_text.contains(
+                "[Warn][gpu_exec] uncounted_reports=6 counters=maxwell3d_report_primitives_generated,maxwell3d_report_vertex_shader_invocations"
+            ),
             "final_text={final_text}"
         );
 

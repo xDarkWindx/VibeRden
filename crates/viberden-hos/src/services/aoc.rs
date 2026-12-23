@@ -6,7 +6,7 @@
 //! - `ListAddOnContent` (cmd 3): rejects out-of-range offsets (`offset > count`) with
 //!   [`AOC_APPLICATION_RECORD_NOT_FOUND`] and missing Buffer B with
 //!   [`ResultCode::HIPC_INVALID_MESSAGE`]; otherwise returns `0`.
-//! - `GetAddOnContentBaseId` (cmd 5): computes `(program_id & !0xFFF) + 0x1000` from
+//! - `GetAddOnContentBaseId` (cmd 5): computes `(program_id & !0x1FFF) + 0x1000` from
 //!   `ctx.program_id()`.
 //! - `PrepareAddOnContent` (cmd 7): validates input size and returns `ResultCode::SUCCESS`.
 //! - `GetAddOnContentListChangedEvent` (cmd 8) and
@@ -123,10 +123,11 @@ pub const AOC_PURCHASE_EVENT_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
-/// Computes the canonical Horizon OS AOC base title ID `(program_id & !0xFFF) + 0x1000`.
+/// Computes the canonical Horizon OS AOC base title ID `(program_id & !0x1FFF) + 0x1000`: an update
+/// has the id of its program and `0x800`, and add-on content starts at the next `0x1000`.
 #[must_use]
 pub const fn aoc_base_title_id(program_id: u64) -> u64 {
-    (program_id & !0xFFF).wrapping_add(0x1000)
+    (program_id & !0x1FFF).wrapping_add(0x1000)
 }
 
 /// Horizon OS `aoc:u` (`aoc::IAddOnContentManager`) service handler.
@@ -417,7 +418,7 @@ mod tests {
         );
         assert_eq!(r_short.result, ResultCode::CMIF_INVALID_IN_RAW_SIZE);
 
-        // 3. GetAddOnContentBaseId (cmd 5) -> (program_id & !0xFFF) + 0x1000.
+        // 3. GetAddOnContentBaseId (cmd 5) -> (program_id & !0x1FFF) + 0x1000.
         let r_base = send_cmif(
             &mut router,
             &mut kernel,
@@ -429,12 +430,12 @@ mod tests {
         assert_eq!(r_base.result, ResultCode::SUCCESS);
         assert_eq!(
             u64::from_le_bytes(r_base.raw_out[..8].try_into().expect("u64")),
-            0x0100_0000_0000_2000
+            0x0100_0000_0000_1000
         );
-        assert_eq!(
-            aoc_base_title_id(0x0400_A3A0_1EE4_C000),
-            0x0400_A3A0_1EE4_D000
-        );
+        // A program and its update share the add-on content.
+        for program_id in [0x0400_A3A0_1EE4_C000, 0x0400_A3A0_1EE4_C800] {
+            assert_eq!(aoc_base_title_id(program_id), 0x0400_A3A0_1EE4_D000);
+        }
 
         // 4. PrepareAddOnContent (cmd 7) validates raw_in and succeeds.
         assert_eq!(

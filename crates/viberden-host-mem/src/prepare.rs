@@ -9,7 +9,7 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -20,6 +20,8 @@ use crate::host_info::ram_bytes;
 pub(crate) const MIN_PREPARED_LEN: u64 = 2 << 20;
 /// Bytes touched at a time, between two looks at whether to go on.
 const STEP: u64 = 2 << 20;
+/// Mappings that may wait for the thread. The guest touches those beyond it itself.
+const MAX_QUEUED: usize = 256;
 
 /// What the preparation came to in a session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -33,6 +35,9 @@ pub struct PreparedMemory {
     pub micros: u64,
 }
 
+/// All of it is read and written relaxed. The numbers are for the log, which may miss what the thread
+/// is doing at that moment, and one that sees `stop` late touches one more [`STEP`] of memory that is
+/// still there: the thread holds the arena, and `drop` waits for it.
 #[derive(Debug, Default)]
 struct Progress {
     ready: AtomicU64,
@@ -44,7 +49,7 @@ struct Progress {
 /// The thread that prepares memory. It ends with this value.
 #[derive(Debug)]
 pub(crate) struct MemoryPreparer {
-    ranges: Option<Sender<(u64, u64)>>,
+    ranges: Option<SyncSender<(u64, u64)>>,
     progress: Arc<Progress>,
     worker: Option<JoinHandle<()>>,
 }
@@ -59,7 +64,7 @@ impl MemoryPreparer {
         arena: Arc<FastmemArena>,
         ram: impl Fn() -> (u64, u64) + Send + 'static,
     ) -> io::Result<Self> {
-        let (sender, receiver) = channel();
+        let (sender, receiver) = sync_channel(MAX_QUEUED);
         let progress = Arc::new(Progress::default());
         let shared = Arc::clone(&progress);
         let worker = thread::Builder::new()
@@ -76,9 +81,9 @@ impl MemoryPreparer {
     pub(crate) fn push(&self, va: u64, len: u64) {
         if len >= MIN_PREPARED_LEN
             && let Some(ranges) = &self.ranges
+            && ranges.try_send((va, len)).is_err()
         {
-            // The thread is there until `drop`.
-            let _ = ranges.send((va, len));
+            self.progress.left.fetch_add(len, Ordering::Relaxed);
         }
     }
 
@@ -176,6 +181,26 @@ mod tests {
         let done = preparer.finish();
         assert_eq!((done.ready, done.left), (8 * MIB, 4 * MIB));
         assert_eq!(arena.resident_pages(4 * MIB, 8 * MIB), Some(2048));
+    }
+
+    #[test]
+    fn the_guest_does_not_wait_for_a_thread_that_is_behind() {
+        let (_memory, arena) = arena();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        // The thread stands still in its first look at the memory of the PC.
+        let ram = move || {
+            let _ = wait.recv();
+            (100, 25)
+        };
+        let preparer = MemoryPreparer::with_ram(arena, ram).unwrap();
+        let mappings = MAX_QUEUED as u64 + 10;
+        for _ in 0..mappings {
+            preparer.push(0, MIN_PREPARED_LEN);
+        }
+        let turned_away = preparer.progress().left / MIN_PREPARED_LEN;
+        assert!((9..=10).contains(&turned_away));
+        drop(go);
+        assert_eq!(preparer.finish().left, mappings * MIN_PREPARED_LEN);
     }
 
     #[test]

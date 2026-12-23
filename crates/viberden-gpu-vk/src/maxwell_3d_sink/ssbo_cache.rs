@@ -607,6 +607,7 @@ impl SsboContentCache {
         };
         let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut demote_indices: Vec<usize> = Vec::new();
+        let mut unchecked: Vec<usize> = Vec::new();
         let mut tmp = [0u8; 4096];
         let mut need_rebuild_regions = false;
         if let Some(entry) = self.entries.get_mut(&entry_base) {
@@ -619,12 +620,12 @@ impl SsboContentCache {
                         continue;
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
-                    if self.dirty_ssbos.overlaps_va(va, hot.len as u64) {
-                        continue;
-                    }
-                    if let Some(ds) = dirty_surfaces
-                        && ds.overlaps(&[(hot.page.get().wrapping_shl(12), 0x1000)])
+                    if self.dirty_ssbos.overlaps_va(va, hot.len as u64)
+                        || dirty_surfaces.is_some_and(|ds| {
+                            ds.overlaps(&[(hot.page.get().wrapping_shl(12), 0x1000)])
+                        })
                     {
+                        unchecked.push(idx);
                         continue;
                     }
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
@@ -663,12 +664,12 @@ impl SsboContentCache {
                         continue;
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
-                    if self.dirty_ssbos.overlaps_va(va, hot.len as u64) {
-                        continue;
-                    }
-                    if let Some(ds) = dirty_surfaces
-                        && ds.overlaps(&[(hot.page.get().wrapping_shl(12), 0x1000)])
+                    if self.dirty_ssbos.overlaps_va(va, hot.len as u64)
+                        || dirty_surfaces.is_some_and(|ds| {
+                            ds.overlaps(&[(hot.page.get().wrapping_shl(12), 0x1000)])
+                        })
                     {
+                        unchecked.push(idx);
                         continue;
                     }
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
@@ -705,6 +706,13 @@ impl SsboContentCache {
                             demote_indices.push(idx);
                         }
                     }
+                }
+            }
+            // Memory is behind the GPU in these pages. The stamps above already count their CPU
+            // writes as seen, so take that back: the first draw after the landing looks again.
+            for &idx in &unchecked {
+                if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
+                    stamp.1 = ContentEpoch::ZERO;
                 }
             }
             if !demote_indices.is_empty() {
@@ -756,6 +764,13 @@ impl SsboContentCache {
                     bus,
                     &mut entry.hot_region_epochs,
                 );
+            }
+            if !unchecked.is_empty() {
+                for (_, epoch) in &mut entry.hot_region_epochs {
+                    *epoch = u64::MAX;
+                }
+                entry.hot_global_write_epoch = u64::MAX;
+                entry.hot_non_inline_write_epoch = u64::MAX;
             }
         }
         if need_rebuild_regions {
@@ -3174,6 +3189,40 @@ mod hot_page_tests {
         window.cache.on_inline_cbuf_writes(&[(page_9, &[0xB2])]);
         window.draw();
         assert_eq!(window.on_gpu[9 * PAGE], 0xB2);
+    }
+
+    /// A hot page is not compared while the GPU holds newer bytes of it. Once they landed, the CPU
+    /// writes from before must reach the next draw of the same submit.
+    #[test]
+    fn a_hot_page_skipped_while_the_gpu_owned_it_is_compared_after_the_landing() {
+        let mut window = Window::new(false);
+        for step in 1..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+            window.submit(&[(3, step)]);
+        }
+        assert_eq!(window.hot_pages(), 1);
+
+        let (page, other) = (PAGE as u64, 77);
+        let at = VA + 3 * page;
+        window.cache.dirty_ssbos.insert_dirty_spans(
+            at,
+            other,
+            1,
+            &[(0, page)],
+            &[(at, page)],
+            &[(at, at, page)],
+        );
+        window.bus.cpu_write(3, 0xC1);
+        window.cache.on_submit_boundary();
+        for _ in 0..2 {
+            window
+                .cache
+                .refresh_hot_pages_if_needed(VA, None, &mut window.bus);
+        }
+        assert!(window.cache.take_pending_updates().is_empty());
+
+        let _ = window.cache.dirty_ssbos.take_all();
+        window.draw();
+        assert_eq!(window.on_gpu[3 * PAGE], 0xC1);
     }
 
     /// Nothing reports CPU writes to a page that could not be armed again, so it has to stay hot.

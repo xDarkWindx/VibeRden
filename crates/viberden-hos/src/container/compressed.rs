@@ -37,6 +37,7 @@ enum Codec {
 struct Block {
     virt_offset: u64,
     phys_offset: u64,
+    /// Stored bytes of a compressed block, zero for the others.
     phys_size: u64,
     codec: Codec,
 }
@@ -66,8 +67,13 @@ fn table_entry(entry: &[u8]) -> Result<Block, ContainerError> {
         3 => Codec::Lz4,
         _ => return Err(ContainerError::InvalidField("compressed block type")),
     };
-    let phys_size = u64::try_from(i32::from_le_bytes(read_array::<4>(entry, 20)?))
-        .map_err(|_| ContainerError::InvalidField("compressed block negative size"))?;
+    // A plain run longer than 2 GiB overflows this field, and the console does not look at it there.
+    let phys_size = if codec == Codec::Lz4 {
+        u64::try_from(i32::from_le_bytes(read_array::<4>(entry, 20)?))
+            .map_err(|_| ContainerError::InvalidField("compressed block negative size"))?
+    } else {
+        0
+    };
     Ok(Block {
         virt_offset: read_non_negative_i64(entry, 0, "compressed block negative offset")?,
         phys_offset: read_non_negative_i64(entry, 8, "compressed block negative offset")?,
@@ -381,6 +387,24 @@ mod tests {
             open(&outside).err(),
             Some(ContainerError::OutOfBounds { .. })
         ));
+        // The size of a stored block means something for a compressed one only: a run copied as it is
+        // can pass 2 GiB, and its field then reads as negative.
+        for (index, compressed) in [(0, false), (1, false), (2, true)] {
+            let mut negative = fixture();
+            let at = entry(&negative, index, 20);
+            negative.stored[at..at + 4].copy_from_slice(&i32::MIN.to_le_bytes());
+            let opened = open(&negative);
+            if compressed {
+                assert_eq!(
+                    opened.err(),
+                    Some(ContainerError::InvalidField(
+                        "compressed block negative size"
+                    ))
+                );
+            } else {
+                assert_eq!(opened.unwrap().read_at(0, &mut [0; 0x10]), Ok(()));
+            }
+        }
         // A damaged block fails its own read only.
         let mut damaged = fixture();
         damaged.stored[0x40 + 5] = 0;

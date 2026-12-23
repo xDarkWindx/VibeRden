@@ -2334,7 +2334,8 @@ impl ServiceHandler for CommonStateGetter {
 
 /// Horizon OS `am::ILockAccessor` sub-interface.
 ///
-/// The owned `KEvent` is signaled while unlocked (free) and cleared while locked.
+/// The owned `KEvent` is signaled when it is created and by `Unlock`. Nothing here clears it: the
+/// guest looks at it right after `TryLock`, and gives up on a lock it just took if it is cleared.
 #[derive(Debug)]
 pub struct LockAccessor {
     service: &'static str,
@@ -2357,7 +2358,7 @@ impl LockAccessor {
         if let Some(existing) = self.event_handle {
             return Ok(existing);
         }
-        let h = ctx.create_owned_event(!self.locked)?;
+        let h = ctx.create_owned_event(true)?;
         self.event_handle = Some(h);
         Ok(h)
     }
@@ -2386,13 +2387,7 @@ impl ServiceHandler for LockAccessor {
                     Ok(h) => h,
                     Err(rc) => return IpcResponse::err(rc),
                 };
-                let acquired = if self.locked {
-                    false
-                } else {
-                    self.locked = true;
-                    let _ = ctx.clear_event(ev);
-                    true
-                };
+                let acquired = !std::mem::replace(&mut self.locked, true);
                 let out_objects = if return_handle != 0 {
                     vec![OutObject::CopyHandle(ev)]
                 } else {
@@ -5960,7 +5955,7 @@ mod tests {
             Some(true)
         );
 
-        // TryLock(return_handle=1) acquires lock, returns true + handle, and clears event.
+        // TryLock(return_handle=1) acquires lock, returns true + handle, and keeps the event signaled.
         let tl1 = send_cmif(
             &mut router,
             &mut kernel,
@@ -5974,7 +5969,7 @@ mod tests {
         assert_eq!(tl1.copy_handles.len(), 1);
         assert_eq!(
             kernel.objects().get(ev_obj).unwrap().is_signaled(),
-            Some(false)
+            Some(true)
         );
         assert_eq!(
             send_cmif(

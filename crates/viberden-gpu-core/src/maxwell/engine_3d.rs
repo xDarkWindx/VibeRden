@@ -1217,6 +1217,58 @@ impl Maxwell3dMsaaMode {
     }
 }
 
+/// A rectangle of registers that count pixels, on the grid of samples of a multisampled target.
+///
+/// Such a target is stored with one texel per sample, and its registers hold that larger size, but
+/// the viewport, the scissor and the clip rectangle still count pixels.
+pub(crate) trait OnSampleGrid: Sized {
+    /// The same area counted in samples of `mode`.
+    #[must_use]
+    fn on_sample_grid(self, mode: Maxwell3dMsaaMode) -> Self;
+}
+
+fn in_samples(pixels: u16, scale: u32) -> u16 {
+    u16::try_from(u32::from(pixels).saturating_mul(scale)).unwrap_or(u16::MAX)
+}
+
+impl OnSampleGrid for Maxwell3dScissor {
+    fn on_sample_grid(self, mode: Maxwell3dMsaaMode) -> Self {
+        let (across, down) = mode.scale_xy();
+        Self {
+            enabled: self.enabled,
+            min_x: in_samples(self.min_x, across),
+            max_x: in_samples(self.max_x, across),
+            min_y: in_samples(self.min_y, down),
+            max_y: in_samples(self.max_y, down),
+        }
+    }
+}
+
+impl OnSampleGrid for Maxwell3dSurfaceClip {
+    fn on_sample_grid(self, mode: Maxwell3dMsaaMode) -> Self {
+        let (across, down) = mode.scale_xy();
+        Self {
+            x: in_samples(self.x, across),
+            width: in_samples(self.width, across),
+            y: in_samples(self.y, down),
+            height: in_samples(self.height, down),
+        }
+    }
+}
+
+impl OnSampleGrid for Maxwell3dViewport {
+    fn on_sample_grid(self, mode: Maxwell3dMsaaMode) -> Self {
+        let (across, down) = mode.scale_xy();
+        Self {
+            x: in_samples(self.x, across),
+            width: in_samples(self.width, across),
+            y: in_samples(self.y, down),
+            height: in_samples(self.height, down),
+            ..self
+        }
+    }
+}
+
 /// Decoded Maxwell 3D MSAA sample and alpha-coverage state (`0x054D`, `0x054F`, `0x0574`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dMsaaState {
@@ -1502,6 +1554,8 @@ pub struct Maxwell3dDrawState {
     pub user_clip_op: u8,
     /// Raw `ANTI_ALIAS_SAMPLES_MODE` (`0x0574`) register word decoded into [`Maxwell3dMsaaMode`].
     pub anti_alias_samples_mode_raw: u32,
+    /// `ANTI_ALIAS_ALPHA_CONTROL.alpha_to_coverage` (`0x054F` bit 0).
+    pub alpha_to_coverage: bool,
     /// `true` when captured from Ampere 3D (`0xC797`), selecting 64-bit per-stage shader VAs and
     /// Switch 2 Ampere SASS/shader translation (`false` for Switch 1 Maxwell `0xB197`).
     pub is_ampere_shader: bool,
@@ -5220,6 +5274,10 @@ impl Maxwell3dEngine {
             self.regs
                 .read(maxwell3d_reg::CLEAR_COLOR_BASE.wrapping_add(3)),
         ];
+        // A reserved mode stops the draws; a clear of the whole target does not depend on it.
+        let msaa =
+            Maxwell3dMsaaMode::from_raw(self.regs.read(maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE))
+                .unwrap_or(Maxwell3dMsaaMode::Ms1x1);
         out.push_clear_surface(
             pos,
             channel,
@@ -5235,9 +5293,9 @@ impl Maxwell3dEngine {
             Box::new(Maxwell3dClearTargets {
                 rt,
                 zeta,
-                scissor,
+                scissor: scissor.map(|rect| rect.on_sample_grid(msaa)),
                 window_origin: self.decode_window_origin(),
-                surface_clip: self.decode_surface_clip(),
+                surface_clip: self.decode_surface_clip().on_sample_grid(msaa),
                 framebuffer_srgb: self.regs.read(maxwell3d_reg::FRAMEBUFFER_SRGB) != 0,
             }),
             bound,
@@ -5993,6 +6051,7 @@ impl Maxwell3dEngine {
             user_clip_enable: self.user_clip_enable(),
             user_clip_op: pack_user_clip_op_mask(self.user_clip_op()),
             anti_alias_samples_mode_raw: self.regs.read(maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE),
+            alpha_to_coverage: (self.regs.read(maxwell3d_reg::ANTI_ALIAS_ALPHA_CONTROL) & 1) != 0,
             logic_op: Maxwell3dLogicOpState {
                 enable: self.regs.read(maxwell3d_reg::LOGIC_OP_ENABLE) != 0,
                 op: self.regs.read(maxwell3d_reg::LOGIC_OP_FUNC),

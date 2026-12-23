@@ -220,6 +220,10 @@ pub struct RasterizerState {
     pub depth_clamp_enable: bool,
     /// Optional `WINDOW_ORIGIN::LowerLeft` `FragCoord.y` inversion height (IEEE-754 `f32` bits).
     pub lower_left_frag_coord_height_bits: Option<u32>,
+    /// Samples of a pixel across and down (`TranslateConfig::sample_grid`).
+    pub sample_grid: [u8; 2],
+    /// `TranslateConfig::alpha_to_coverage`.
+    pub alpha_to_coverage: bool,
     /// Whether `WINDOW_ORIGIN.mode == LowerLeft` (`SR_Y_DIRECTION` = `-1.0` across graphics stages).
     pub y_negate: bool,
     /// Whether hardware early fragment tests are mandated (`MANDATED_EARLY_Z`, `0x0210`).
@@ -2329,6 +2333,8 @@ mod tests {
                 logic_op: None,
                 depth_clamp_enable: false,
                 lower_left_frag_coord_height_bits: None,
+                sample_grid: [1, 1],
+                alpha_to_coverage: false,
                 y_negate: false,
                 mandated_early_z: false,
                 vs_unnormalized_tex_mask: 0,

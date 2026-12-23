@@ -477,6 +477,7 @@ fn sample_draw_snapshot(rt: Maxwell3dRenderTarget) -> Maxwell3dDrawSnapshot {
         user_clip_enable: 0,
         user_clip_op: 0,
         msaa_mode: viberden_gpu_core::Maxwell3dMsaaMode::Ms1x1,
+        alpha_to_coverage: false,
         is_ampere_shader: false,
         native_root_tables: None,
         transform_feedback: None,

@@ -1351,11 +1351,6 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let ext_si_formats = self
             .storage_image_extended_formats_supported
             .load(Ordering::Acquire);
-        if cmd.msaa_mode != viberden_gpu_core::Maxwell3dMsaaMode::Ms1x1 {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_sink_msaa_draw",
-            });
-        }
         if on_gpu {
             if !has_opt_stages
                 && !has_xfb

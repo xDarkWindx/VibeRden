@@ -17,7 +17,7 @@ use super::{
     Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip,
     Maxwell3dTransformFeedback, Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport,
     Maxwell3dWindowOrigin, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS,
-    NativeRootTables, validate_indirect_draw_range,
+    NativeRootTables, engine_3d::OnSampleGrid as _, validate_indirect_draw_range,
 };
 
 /// Value of a report of the 3D engine.
@@ -377,8 +377,11 @@ pub struct Maxwell3dDrawSnapshot {
     pub user_clip_enable: u8,
     /// Packed 8-plane `USER_CLIP_OP` (`0x0650`) non-clip/cull mask (bit `i` set iff nibble `i != 0`).
     pub user_clip_op: u8,
-    /// Decoded MSAA sample mode (`ANTI_ALIAS_SAMPLES_MODE`, `0x0574`).
+    /// Decoded MSAA sample mode (`ANTI_ALIAS_SAMPLES_MODE`, `0x0574`). The rectangles, the viewport
+    /// transform and the point size of this snapshot already count its samples, not pixels.
     pub msaa_mode: Maxwell3dMsaaMode,
+    /// `ANTI_ALIAS_ALPHA_CONTROL.alpha_to_coverage` (`0x054F` bit 0).
+    pub alpha_to_coverage: bool,
     /// `true` for Switch 2 / Ampere 3D (`0xC797`) draws (`false` for Switch 1 Maxwell `0xB197`).
     pub is_ampere_shader: bool,
     /// Mesh pipeline registers: `Some` when [`Self::vertex_program`] (and [`Self::tes_program`]) hold
@@ -623,18 +626,21 @@ fn build_draw_snapshot_common(
             )
         };
     let rt0 = state.render_target_slots.first().copied().flatten();
+    let (across, down) = msaa_mode.scale_xy();
+    let across = f32::from(u8::try_from(across).unwrap_or(1));
+    let down = f32::from(u8::try_from(down).unwrap_or(1));
     let viewport = Maxwell3dViewportSnapshot {
         scale: [
-            f32::from_bits(state.viewport_scale_bits[0]),
-            f32::from_bits(state.viewport_scale_bits[1]),
+            f32::from_bits(state.viewport_scale_bits[0]) * across,
+            f32::from_bits(state.viewport_scale_bits[1]) * down,
             f32::from_bits(state.viewport_scale_bits[2]),
         ],
         translate: [
-            f32::from_bits(state.viewport_translate_bits[0]),
-            f32::from_bits(state.viewport_translate_bits[1]),
+            f32::from_bits(state.viewport_translate_bits[0]) * across,
+            f32::from_bits(state.viewport_translate_bits[1]) * down,
             f32::from_bits(state.viewport_translate_bits[2]),
         ],
-        clip: state.viewport,
+        clip: state.viewport.on_sample_grid(msaa_mode),
     };
 
     Ok(Maxwell3dDrawSnapshot {
@@ -645,7 +651,7 @@ fn build_draw_snapshot_common(
         viewport_swizzle_raw: state.viewport_swizzle_raw,
         viewport_scale_offset_enable: state.viewport_scale_offset_enable,
         depth_mode_minus_one_to_one: state.depth_mode_minus_one_to_one,
-        scissor: state.scissor,
+        scissor: state.scissor.on_sample_grid(msaa_mode),
         // Without a bound depth buffer the tests always pass and nothing is written.
         depth_state: if state.zeta.is_some() {
             state.depth_state
@@ -688,9 +694,9 @@ fn build_draw_snapshot_common(
         bindless_texture_cb_slot: state.bindless_texture_cb_slot,
         sampler_binding: state.sampler_binding,
         window_origin: state.window_origin,
-        surface_clip: state.surface_clip,
+        surface_clip: state.surface_clip.on_sample_grid(msaa_mode),
         framebuffer_srgb: state.framebuffer_srgb,
-        point_size_bits: state.point_size_bits,
+        point_size_bits: (f32::from_bits(state.point_size_bits) * across).to_bits(),
         point_size_program_enable: state.point_size_program_enable,
         point_sprite_enable: state.point_sprite_enable,
         point_sprite_origin_top: state.point_sprite_origin_top,
@@ -704,6 +710,7 @@ fn build_draw_snapshot_common(
         user_clip_enable: state.user_clip_enable,
         user_clip_op: state.user_clip_op,
         msaa_mode,
+        alpha_to_coverage: state.alpha_to_coverage,
         is_ampere_shader: state.is_ampere_shader,
         mesh: state.mesh,
         native_root_tables: state.native_root_tables.take(),

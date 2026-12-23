@@ -32,10 +32,10 @@ use crate::backend::spirv::ops::{
     EXEC_MODE_VERTEX_ORDER_CCW, EXEC_MODE_VERTEX_ORDER_CW, EXEC_MODE_XFB, GLSL_UMIN,
     OP_ACCESS_CHAIN, OP_BITCAST, OP_COMPOSITE_CONSTRUCT, OP_CONSTANT, OP_CONSTANT_COMPOSITE,
     OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_EMIT_VERTEX, OP_END_PRIMITIVE,
-    OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB,
-    OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI,
-    OP_SELECT, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT,
-    OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE,
+    OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FMUL,
+    OP_FSUB, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL,
+    OP_PHI, OP_SELECT, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION,
+    OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE,
     OP_VECTOR_EXTRACT_DYNAMIC, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM,
     STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
@@ -1956,15 +1956,26 @@ fn emit_load_attr_inst(b: &mut SpirvBuilder<'_>, attr: AttrId) -> Result<u32, Sh
         push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, one_id, res_id]);
         return Ok(inv_id);
     }
+    let mut coord = res_id;
     if attr == AttrId::Position(1)
         && let Some(height_bits) = b.config.lower_left_frag_coord_height_bits
     {
         let height_id = b.const_f32(height_bits);
-        let inv_id = b.alloc_id();
-        push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, height_id, res_id]);
-        return Ok(inv_id);
+        coord = b.alloc_id();
+        push_op(&mut b.body, OP_FSUB, &[b.ty_f32, coord, height_id, res_id]);
     }
-    Ok(res_id)
+    let samples = match attr {
+        AttrId::Position(0) => b.config.sample_grid[0],
+        AttrId::Position(1) => b.config.sample_grid[1],
+        _ => 1,
+    };
+    if b.stage == ShaderStage::Fragment && samples > 1 {
+        let part = b.const_f32(f32::from(samples).recip().to_bits());
+        let pixel = b.alloc_id();
+        push_op(&mut b.body, OP_FMUL, &[b.ty_f32, pixel, coord, part]);
+        coord = pixel;
+    }
+    Ok(coord)
 }
 
 fn emit_load_attr_vertex_inst(

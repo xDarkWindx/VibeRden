@@ -10,7 +10,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 42;
+pub const TRANSLATOR_REVISION: u32 = 43;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -939,6 +939,13 @@ pub struct TranslateConfig {
     /// When `Some(height_bits)` on a Fragment shader, `AttrId::Position(1)` emits
     /// `height - gl_FragCoord.y` (converting Vulkan `OriginUpperLeft` to Maxwell `OriginLowerLeft`).
     pub lower_left_frag_coord_height_bits: Option<u32>,
+    /// Samples of a pixel across and down when a multisampled target is drawn as its grid of
+    /// samples. A Fragment shader then runs once per sample, and `Position(0)` and `Position(1)`
+    /// are divided by it, so the shader still sees pixels. Default `[1, 1]`.
+    pub sample_grid: [u8; 2],
+    /// `ANTI_ALIAS_ALPHA_CONTROL.alpha_to_coverage`: of the samples of a pixel, keep the part that
+    /// the alpha of color 0 says. Only with a `sample_grid`.
+    pub alpha_to_coverage: bool,
     /// Clip-space `gl_Position` swizzle applied in the Vertex epilogue (`VIEWPORT_TRANSFORM.swizzle`).
     pub viewport_swizzle: ViewportSwizzle,
     /// When `true` on a Vertex shader, remaps OpenGL `[-w, w]` clip Z to Vulkan `[0, w]` via `(z + w) * 0.5`.
@@ -1015,6 +1022,8 @@ impl Default for TranslateConfig {
             quantize_frag_depth_unorm24: false,
             alpha_test: None,
             lower_left_frag_coord_height_bits: None,
+            sample_grid: [1, 1],
+            alpha_to_coverage: false,
             viewport_swizzle: ViewportSwizzle::IDENTITY,
             convert_depth_mode_minus_one_to_one: false,
             mandated_early_z: false,
@@ -1249,7 +1258,8 @@ impl ShaderCacheKey {
                     )
                     .wrapping_add(u64::from(config.mandated_early_z) << 4)
                     .wrapping_add(u64::from(config.demote_to_helper_invocation) << 5)
-                    .wrapping_add(u64::from(config.dual_source_blend) << 6);
+                    .wrapping_add(u64::from(config.dual_source_blend) << 6)
+                    .wrapping_add(u64::from(config.sample_grid != [1, 1]) << 7);
                 if frag_flags != 0 {
                     hasher.write_u64(frag_flags);
                 }
@@ -1261,6 +1271,11 @@ impl ShaderCacheKey {
                 }
                 if let Some(height_bits) = config.lower_left_frag_coord_height_bits {
                     hasher.write_u64(u64::from(height_bits));
+                }
+                if config.sample_grid != [1, 1] {
+                    let [across, down] = config.sample_grid;
+                    let covered = u8::from(config.alpha_to_coverage);
+                    hasher.write_u64(u64::from(u32::from_le_bytes([across, down, covered, 0])));
                 }
             }
             ShaderStage::Vertex => {

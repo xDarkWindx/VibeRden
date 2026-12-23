@@ -9,16 +9,17 @@ use crate::backend::spirv::ops::{
     IMAGE_OPERAND_CONST_OFFSET, IMAGE_OPERAND_CONST_OFFSETS, IMAGE_OPERAND_GRAD, IMAGE_OPERAND_LOD,
     IMAGE_OPERAND_OFFSET, IMAGE_OPERAND_SAMPLE, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND,
     OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
-    OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE, OP_DEMOTE_TO_HELPER_INVOCATION, OP_EXT_INST,
-    OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FORD_EQUAL, OP_FORD_GREATER_THAN,
-    OP_FORD_GREATER_THAN_EQUAL, OP_FORD_LESS_THAN, OP_FORD_LESS_THAN_EQUAL, OP_FORD_NOT_EQUAL,
-    OP_IADD, OP_IEQUAL, OP_IMAGE, OP_IMAGE_DREF_GATHER, OP_IMAGE_FETCH, OP_IMAGE_GATHER,
-    OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_LOD, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
-    OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
-    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IS_HELPER_INVOCATION_EXT,
-    OP_ISUB, OP_KILL, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOOP_MERGE, OP_RETURN,
-    OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_SWITCH, OP_UGREATER_THAN,
-    OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_UNREACHABLE, push_op,
+    OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE,
+    OP_DEMOTE_TO_HELPER_INVOCATION, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE,
+    OP_FORD_EQUAL, OP_FORD_GREATER_THAN, OP_FORD_GREATER_THAN_EQUAL, OP_FORD_LESS_THAN,
+    OP_FORD_LESS_THAN_EQUAL, OP_FORD_NOT_EQUAL, OP_IADD, OP_IEQUAL, OP_IMAGE, OP_IMAGE_DREF_GATHER,
+    OP_IMAGE_FETCH, OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_LOD,
+    OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+    OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+    OP_IMUL, OP_IS_HELPER_INVOCATION_EXT, OP_ISUB, OP_KILL, OP_LABEL, OP_LOAD, OP_LOGICAL_AND,
+    OP_LOGICAL_NOT, OP_LOOP_MERGE, OP_RETURN, OP_SELECT, OP_SELECTION_MERGE,
+    OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_SWITCH, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL,
+    OP_ULESS_THAN, OP_UNREACHABLE, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeKey};
 use crate::contract::{AlphaTestFunc, ColorOutputType, ShaderError, ShaderStage};
@@ -199,6 +200,91 @@ fn emit_vertex_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<(), ShaderErr
     Ok(())
 }
 
+/// Discards the samples of a pixel that the alpha of color 0 leaves out: of `n` samples, sample `i`
+/// stays while alpha is at least `(i + 0.5) / n`, so the part that stays rounds to alpha.
+fn emit_alpha_to_coverage(b: &mut SpirvBuilder<'_>) -> Result<(), ShaderError> {
+    let [across, down] = b.config.sample_grid;
+    if !b.config.alpha_to_coverage
+        || (across <= 1 && down <= 1)
+        || b.config.color_output_types[0] != ColorOutputType::Float
+    {
+        return Ok(());
+    }
+    let Some(&color0_var) = b.io_vars.get(&VarKey::OutputColor(0)) else {
+        return Ok(());
+    };
+    let coord_var = b.declare_io_var(VarKey::InputPosition)?;
+    let coord = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, coord, coord_var]);
+    let place = |b: &mut SpirvBuilder<'_>, axis: u32, count: u8| {
+        // Every sample grid is a power of two across and down.
+        let last = b.const_u32(u32::from(count).saturating_sub(1));
+        let [value, whole, rest] = [b.alloc_id(), b.alloc_id(), b.alloc_id()];
+        push_op(
+            &mut b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[b.ty_f32, value, coord, axis],
+        );
+        push_op(&mut b.body, OP_CONVERT_F_TO_U, &[b.ty_u32, whole, value]);
+        push_op(&mut b.body, OP_BITWISE_AND, &[b.ty_u32, rest, whole, last]);
+        rest
+    };
+    let column = place(b, 0, across);
+    let row = place(b, 1, down);
+    let across_id = b.const_u32(u32::from(across));
+    let [before, index, index_f32, scaled, least] = [
+        b.alloc_id(),
+        b.alloc_id(),
+        b.alloc_id(),
+        b.alloc_id(),
+        b.alloc_id(),
+    ];
+    push_op(&mut b.body, OP_IMUL, &[b.ty_u32, before, row, across_id]);
+    push_op(&mut b.body, OP_IADD, &[b.ty_u32, index, before, column]);
+    push_op(
+        &mut b.body,
+        OP_CONVERT_U_TO_F,
+        &[b.ty_f32, index_f32, index],
+    );
+    let part = (f32::from(across) * f32::from(down)).recip();
+    let part_id = b.const_f32(part.to_bits());
+    let half_id = b.const_f32((part * 0.5).to_bits());
+    push_op(
+        &mut b.body,
+        OP_FMUL,
+        &[b.ty_f32, scaled, index_f32, part_id],
+    );
+    push_op(&mut b.body, OP_FADD, &[b.ty_f32, least, scaled, half_id]);
+    let [color, alpha, kept] = [b.alloc_id(), b.alloc_id(), b.alloc_id()];
+    push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, color, color0_var]);
+    push_op(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[b.ty_f32, alpha, color, 3],
+    );
+    push_op(
+        &mut b.body,
+        OP_FORD_GREATER_THAN_EQUAL,
+        &[b.ty_bool, kept, alpha, least],
+    );
+    emit_kill_unless(b, kept);
+    Ok(())
+}
+
+fn emit_kill_unless(b: &mut SpirvBuilder<'_>, pass: u32) {
+    let keep_lbl = b.alloc_id();
+    let kill_lbl = b.alloc_id();
+    push_op(&mut b.body, OP_SELECTION_MERGE, &[keep_lbl, 0]);
+    push_op(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[pass, keep_lbl, kill_lbl],
+    );
+    push_op(&mut b.body, OP_LABEL, &[kill_lbl]);
+    push_op(&mut b.body, OP_KILL, &[]);
+    push_op(&mut b.body, OP_LABEL, &[keep_lbl]);
+}
+
 fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
     if b.stage == ShaderStage::Vertex {
         emit_vertex_return_epilogue(b)?;
@@ -207,6 +293,7 @@ fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
     if b.stage != ShaderStage::Fragment {
         return Ok(false);
     }
+    emit_alpha_to_coverage(b)?;
     let Some(at) = b
         .config
         .alpha_test
@@ -259,8 +346,6 @@ fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
     let not_nan = b.alloc_id();
     let pass = b.alloc_id();
     let ref_id = b.const_f32(at.ref_bits);
-    let keep_lbl = b.alloc_id();
-    let kill_lbl = b.alloc_id();
     push_op(
         &mut b.body,
         OP_LOAD,
@@ -300,15 +385,7 @@ fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
         OP_LOGICAL_AND,
         &[b.ty_bool, pass, not_nan, ord_pass],
     );
-    push_op(&mut b.body, OP_SELECTION_MERGE, &[keep_lbl, 0]);
-    push_op(
-        &mut b.body,
-        OP_BRANCH_CONDITIONAL,
-        &[pass, keep_lbl, kill_lbl],
-    );
-    push_op(&mut b.body, OP_LABEL, &[kill_lbl]);
-    push_op(&mut b.body, OP_KILL, &[]);
-    push_op(&mut b.body, OP_LABEL, &[keep_lbl]);
+    emit_kill_unless(b, pass);
     Ok(false)
 }
 

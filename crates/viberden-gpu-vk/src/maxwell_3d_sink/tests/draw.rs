@@ -2654,9 +2654,9 @@ fn w26a1_d3_msaa_mode_and_patches_topology_guards() {
     assert_eq!(merged_rw.writebacks[0].sub_offset, 0);
 }
 
+/// A target of 4x4 pixels with 2x2 samples each is 8x8 texels in guest memory, one per sample.
 #[test]
-fn rtx_w26e_pushbuffer_msaa_fail_closed_preserves_guest_ram() {
-    let (w, h) = (4u32, 4u32);
+fn rtx_a_multisampled_target_is_drawn_on_its_grid_of_samples() {
     let (rt_va, vb_va, prog_va, cmd_va) = (
         0x0010_0000u32,
         0x0014_0000u32,
@@ -2664,7 +2664,7 @@ fn rtx_w26e_pushbuffer_msaa_fail_closed_preserves_guest_ram() {
         0x0020_0000u64,
     );
     let mut bus = SparseBus::default();
-    bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+    bus.map_zero(u64::from(rt_va), 8 * 8 * 4);
     let verts: Vec<u8> = [
         -1.0f32, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0,
     ]
@@ -2676,25 +2676,25 @@ fn rtx_w26e_pushbuffer_msaa_fail_closed_preserves_guest_ram() {
         MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
         &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
     );
+    // Red and green are the position in the target, in pixels over 4. Alpha is one half.
+    let read_position =
+        |reg: u64, at: u64| (0xE000u64 << 48) | (at << 28) | (7u64 << 16) | (255u64 << 8) | reg;
+    let quarter = |reg: u64| (0x5C68u64 << 48) | (4u64 << 20) | (7u64 << 16) | (reg << 8) | reg;
     let fs = build_shader_stream(
         MaxwellHeader::synthetic_fragment(&[], 0xF, false),
         &[
-            enc_mov32i(0, 0),
-            enc_mov32i(1, 1.0_f32.to_bits()),
+            enc_mov32i(4, 0.25_f32.to_bits()),
+            read_position(0, 0x70),
+            quarter(0),
+            read_position(1, 0x74),
+            quarter(1),
             enc_mov32i(2, 0),
-            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_mov32i(3, 0.5_f32.to_bits()),
             enc_exit(),
         ],
     );
     bus.write_bytes(u64::from(prog_va), &vs);
     bus.write_bytes(u64::from(prog_va + 0x1000), &fs);
-
-    let mut pb = build_user_clip_test_pb([rt_va, vb_va, prog_va], (w, h), 0, 0, true);
-    // Set ANTI_ALIAS_SAMPLES_MODE = 2 (Ms2x2 = 4x MSAA) right after CLEAR_SURFACE (blue) and before DRAW_BEGIN.
-    let insert_at = pb.len() - 6;
-    let mut msaa_pb = pb.split_off(insert_at);
-    push_one(&mut pb, maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE, 2);
-    pb.append(&mut msaa_pb);
 
     let mut exec = MaxwellChannelExecutor::new(
         ChannelHandle::from_raw_parts(1, 31).unwrap(),
@@ -2705,42 +2705,72 @@ fn rtx_w26e_pushbuffer_msaa_fail_closed_preserves_guest_ram() {
         validation: true,
         ..VkMaxwell3dSinkConfig::default()
     });
-    bus.write_words(cmd_va, &pb);
-    assert_eq!(
+    let mut run = |bus: &mut SparseBus, seq: u64, pb: &[u32]| {
+        bus.write_words(cmd_va, pb);
         exec.submit_gpfifo_with_3d_sink(
-            WorkSeq::new(1),
+            WorkSeq::new(seq),
             &[make_gpfifo_entry(cmd_va, pb.len())],
-            &mut bus,
+            bus,
             &mut sink,
         )
-        .unwrap_err(),
-        GpuExecError::UnsupportedOp {
-            op: "maxwell3d_sink_msaa_draw",
-        }
-    );
-    // Prior blue CLEAR_SURFACE in guest RAM must remain 100% untouched.
-    assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
+    };
+    let texels = |bus: &SparseBus| -> Vec<[u8; 4]> {
+        bus.read_bytes(u64::from(rt_va), 8 * 8 * 4)
+            .chunks_exact(4)
+            .map(|texel| texel.try_into().unwrap())
+            .collect()
+    };
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    // Middle of sample `i` along an axis: 0.25, 0.75, 1.25... pixels of 4.
+    let place = |i: usize| u8::try_from((i * 2 + 1) * 255 / 16).unwrap();
 
-    // Reserved ANTI_ALIAS_SAMPLES_MODE = 7 fails closed in gpu-core before reaching the sink.
-    let mut pb_res = Vec::new();
-    push_one(&mut pb_res, maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE, 7);
-    push_one(&mut pb_res, maxwell3d_reg::DRAW_BEGIN, 4);
-    push_one(&mut pb_res, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
-    push_one(&mut pb_res, maxwell3d_reg::DRAW_END, 0);
-    bus.write_words(cmd_va, &pb_res);
+    // The viewport and the scissor count pixels: columns 1 and 2 of 4 are samples 2 to 5 of 8.
+    let mut pb = build_user_clip_test_pb([rt_va, vb_va, prog_va], (8, 8), 0, 0, true);
+    let mut draw = pb.split_off(pb.len() - 6);
+    push_one(&mut pb, maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE, 2);
+    push_inc(&mut pb, maxwell3d_reg::VIEWPORT_BASE, &[4 << 16, 4 << 16]);
+    push_inc(
+        &mut pb,
+        maxwell3d_reg::SCISSOR_BASE,
+        &[1, (3 << 16) | 1, 4 << 16],
+    );
+    pb.append(&mut draw);
+    run(&mut bus, 1, &pb).unwrap();
+    for (i, texel) in texels(&bus).into_iter().enumerate() {
+        let (x, y) = (i % 8, i / 8);
+        if !(2..6).contains(&x) {
+            assert_eq!(texel, BLUE, "({x}, {y})");
+            continue;
+        }
+        assert!(texel[0].abs_diff(place(x)) <= 1, "({x}, {y}): {texel:?}");
+        assert!(texel[1].abs_diff(place(y)) <= 1, "({x}, {y}): {texel:?}");
+    }
+
+    // Alpha to coverage: half alpha keeps two of the four samples, here the upper two.
+    let mut pb = build_user_clip_test_pb([rt_va, vb_va, prog_va], (8, 8), 0, 0, true);
+    let mut draw = pb.split_off(pb.len() - 6);
+    push_inc(&mut pb, maxwell3d_reg::VIEWPORT_BASE, &[4 << 16, 4 << 16]);
+    push_one(&mut pb, maxwell3d_reg::ANTI_ALIAS_ALPHA_CONTROL, 1);
+    pb.append(&mut draw);
+    run(&mut bus, 2, &pb).unwrap();
+    for (i, texel) in texels(&bus).into_iter().enumerate() {
+        assert_eq!(texel != BLUE, i / 8 % 2 == 0, "({}, {})", i % 8, i / 8);
+    }
+
+    // A reserved mode is refused before it draws.
+    let before = texels(&bus);
+    let mut pb = Vec::new();
+    push_one(&mut pb, maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE, 7);
+    push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+    push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+    push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
     assert_eq!(
-        exec.submit_gpfifo_with_3d_sink(
-            WorkSeq::new(2),
-            &[make_gpfifo_entry(cmd_va, pb_res.len())],
-            &mut bus,
-            &mut sink,
-        )
-        .unwrap_err(),
+        run(&mut bus, 3, &pb).unwrap_err(),
         GpuExecError::UnsupportedOp {
             op: "maxwell3d_msaa_mode_reserved",
         }
     );
-    assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
+    assert_eq!(texels(&bus), before);
     assert_eq!(sink.finish().unwrap().error_count, 0);
 }
 

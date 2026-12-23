@@ -1002,6 +1002,7 @@ pub(super) fn resolve_draw_rasterizer_and_bias(
     };
     let viewport_swizzle =
         viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
+    let (across, down) = cmd.msaa_mode.scale_xy();
     Ok((
         RasterizerState {
             fixed_point_size_bits,
@@ -1015,6 +1016,11 @@ pub(super) fn resolve_draw_rasterizer_and_bias(
             primitive_restart_mode,
             logic_op,
             lower_left_frag_coord_height_bits,
+            sample_grid: [
+                u8::try_from(across).unwrap_or(1),
+                u8::try_from(down).unwrap_or(1),
+            ],
+            alpha_to_coverage: cmd.alpha_to_coverage && cmd.msaa_mode.sample_count() > 1,
             y_negate: cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft,
             mandated_early_z: cmd.mandated_early_z,
             user_clip_enable: cmd.user_clip_enable,

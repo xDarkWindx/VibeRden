@@ -18,10 +18,10 @@ use std::error::Error;
 use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
@@ -77,16 +77,33 @@ pub const fn bridge_cxx_compiler() -> &'static str {
     env!("VIBERDEN_DYNARMIC_CXX_COMPILER")
 }
 
-/// Returns the absolute path to the built `viberden_dynarmic_base` shared library (`1.2.1b`).
+/// Returns the path to the `viberden_dynarmic_base` shared library (`1.2.1b`).
 #[must_use]
 pub fn base_library_path() -> &'static Path {
-    Path::new(env!("VIBERDEN_DYNARMIC_BASE_LIB"))
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| installed_or_built(Path::new(env!("VIBERDEN_DYNARMIC_BASE_LIB"))))
 }
 
-/// Returns the absolute path to the built `viberden_dynarmic_fast` shared library (`docs/architecture.md` §6.2).
+/// Returns the path to the `viberden_dynarmic_fast` shared library (`docs/architecture.md` §6.2).
 #[must_use]
 pub fn fast_library_path() -> &'static Path {
-    Path::new(env!("VIBERDEN_DYNARMIC_FAST_LIB"))
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| installed_or_built(Path::new(env!("VIBERDEN_DYNARMIC_FAST_LIB"))))
+}
+
+fn installed_or_built(built: &Path) -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    beside_or_built(exe.as_deref().and_then(Path::parent), built)
+}
+
+/// Prefers the copy beside the executable: a release folder may be moved, and it outlives the
+/// build tree that `built` points into.
+fn beside_or_built(exe_dir: Option<&Path>, built: &Path) -> PathBuf {
+    exe_dir
+        .zip(built.file_name())
+        .map(|(dir, name)| dir.join(name))
+        .filter(|beside| beside.is_file())
+        .unwrap_or_else(|| built.to_path_buf())
 }
 
 #[cfg(test)]
@@ -662,6 +679,20 @@ mod tests {
         VIBERDEN_HALT_SVC, VIBERDEN_HALT_TICKS_EXHAUSTED, VIBERDEN_STATUS_INTERNAL_ERROR,
         VIBERDEN_STATUS_INVALID_ARGUMENT,
     };
+
+    #[test]
+    fn a_library_beside_the_executable_wins_over_the_build_tree() {
+        let dir = std::env::temp_dir().join(format!("vr-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let built = Path::new("gone").join("cpu.dll");
+
+        assert_eq!(beside_or_built(None, &built), built);
+        assert_eq!(beside_or_built(Some(&dir), &built), built);
+        std::fs::write(dir.join("cpu.dll"), b"x").unwrap();
+        assert_eq!(beside_or_built(Some(&dir), &built), dir.join("cpu.dll"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[derive(Clone, Copy)]
     enum MockExecOp {

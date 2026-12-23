@@ -9536,7 +9536,12 @@ fn create_dynarmic_core_opt_fastmem<E: CpuEnv>(
     };
     let image = process_image_registry()
         .load_from_path(image_kind, lib_path)
-        .map_err(|err| format!("failed to load {image_kind} image: {err}"))?;
+        .map_err(|err| {
+            format!(
+                "failed to load {image_kind} image from {}: {err}",
+                lib_path.display()
+            )
+        })?;
     let monitor = ExclusiveMonitor::new(image.clone(), 1)
         .map_err(|err| format!("failed to create Dynarmic exclusive monitor: {err}"))?;
     // A callback per `LDXR`/`STXR` takes four locks and a page-table walk; lock-heavy engines spend
@@ -9646,7 +9651,12 @@ fn create_dynarmic_multicore_set<E: CpuEnv>(
     };
     let image = process_image_registry()
         .load_from_path(image_kind, lib_path)
-        .map_err(|err| format!("failed to load {image_kind} image: {err}"))?;
+        .map_err(|err| {
+            format!(
+                "failed to load {image_kind} image from {}: {err}",
+                lib_path.display()
+            )
+        })?;
     let proc_count = u32::from(core_count.max(1));
     let monitor = ExclusiveMonitor::new(image.clone(), proc_count)
         .map_err(|err| format!("failed to create Dynarmic multicore exclusive monitor: {err}"))?;
@@ -9748,7 +9758,12 @@ fn create_dynarmic_a32_core<E: CpuEnv>(
     };
     let image = process_image_registry()
         .load_from_path(image_kind, lib_path)
-        .map_err(|err| format!("failed to load {image_kind} image: {err}"))?;
+        .map_err(|err| {
+            format!(
+                "failed to load {image_kind} image from {}: {err}",
+                lib_path.display()
+            )
+        })?;
     let monitor = ExclusiveMonitor::new(image.clone(), 1)
         .map_err(|err| format!("failed to create Dynarmic exclusive monitor: {err}"))?;
     let fast_mode = mode == CoreExecutionMode::Fast;

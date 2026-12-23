@@ -13,8 +13,8 @@ use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
 use viberden_session::{DisplayConfig, ResolutionScale};
 use viberden_shader::{
-    DeviceCaps as ShaderDeviceCaps, ShaderBytecodeDigest, ShaderCacheKey, ShaderStage, TexTarget,
-    TranslateResult, XfbConfig,
+    AttributeWords, DeviceCaps as ShaderDeviceCaps, ShaderBytecodeDigest, ShaderCacheKey,
+    ShaderStage, TexTarget, TranslateResult, XfbConfig,
 };
 use viberden_types::{ChannelHandle, ContentEpoch, PageIndex};
 
@@ -460,6 +460,8 @@ pub(super) struct OptionalDrawStages {
     pub(super) tcs: Option<TranslatedStage>,
     pub(super) tes: Option<TranslatedStage>,
     pub(super) gs: Option<TranslatedStage>,
+    /// What `gs` copies when it is a pass-through geometry program.
+    pub(super) passthrough: AttributeWords,
 }
 
 /// Guest bind group of the program in the geometry slot of the pipeline. A mesh program there is

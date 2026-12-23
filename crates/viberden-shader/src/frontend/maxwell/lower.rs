@@ -13,6 +13,7 @@ use crate::frontend::maxwell::decode::{
     FLOW_TEST_T, MaxwellOpcode, MaxwellPredicate, decode_instruction,
 };
 use crate::frontend::maxwell::jump_table::split_jump_tables;
+use crate::frontend::maxwell::passthrough::Passthrough;
 use crate::frontend::maxwell::reg_origin::{CbufWord, EntryOrigins, OriginExpr, RegOrigin};
 use crate::header::MaxwellHeader;
 use crate::ir::pack_handle_pair;
@@ -157,6 +158,7 @@ pub(super) struct LowerCtx<'a> {
     pub(super) origin_missing: bool,
     /// No later pass will know more about register origins than this one does.
     pub(super) origins_final: bool,
+    pub(super) passthrough: Option<Passthrough>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -196,6 +198,7 @@ impl<'a> LowerCtx<'a> {
             probing_origins: false,
             origin_missing: false,
             origins_final: true,
+            passthrough: None,
         }
     }
 
@@ -237,6 +240,7 @@ impl<'a> LowerCtx<'a> {
             probing_origins: false,
             origin_missing: false,
             origins_final: false,
+            passthrough: None,
         }
     }
 
@@ -562,6 +566,7 @@ impl<'a> LowerCtx<'a> {
                 },
             );
         }
+        self.init_viewport_mask();
         self.emit(None, Inst::Branch(target_block));
     }
 
@@ -1584,6 +1589,8 @@ pub fn lower_maxwell(
     ctx.program.tess_eval = tess_eval_info;
     ctx.program.compute_local_size = config.compute_local_size;
     ctx.program.y_negate = config.y_negate;
+    ctx.open_passthrough(config.geometry_passthrough);
+    ctx.init_viewport_mask();
 
     // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.
     // For forward BRAs in ascending offset order, `word.offset < end && end <= target_off`
@@ -1685,6 +1692,7 @@ pub fn lower_maxwell(
             ctx.program.emit(bid, None, Inst::Return);
         }
     }
+    ctx.copy_vertices_on_exits()?;
 
     let bindless_trace_visits = ctx.bindless_trace_visits();
     Ok(MaxwellLowerOutput {

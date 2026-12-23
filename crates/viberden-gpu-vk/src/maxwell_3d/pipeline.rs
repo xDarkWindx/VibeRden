@@ -655,6 +655,7 @@ pub(crate) fn stage_translate_config_with_xfb(
     }
     if stage == ShaderStage::Geometry {
         cfg.geometry_input_topology = topology.to_geometry_input_topology();
+        cfg.geometry_passthrough = rast.geometry_passthrough;
     }
     if stage == last_geo_stage {
         cfg.fixed_state_point_size = rast.fixed_point_size_bits;

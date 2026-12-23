@@ -277,6 +277,13 @@ impl MaxwellHeader {
         })
     }
 
+    /// `common0[24]`: the hardware copies the vertices of the primitive to the output of this
+    /// Geometry shader.
+    #[must_use]
+    pub fn geometry_passthrough(&self) -> bool {
+        self.stage == ShaderStage::Geometry && self.raw[3] & 1 != 0
+    }
+
     /// Returns the 4-bit enabled RGBA component mask for pixel shader render target `rt` (`0..8`).
     #[must_use]
     pub fn ps_render_target_mask(&self, rt: u8) -> u8 {

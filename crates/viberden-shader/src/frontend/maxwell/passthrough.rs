@@ -1,0 +1,227 @@
+//! Pass-through geometry programs, written out as ordinary ones.
+//!
+//! The header of such a program tells the hardware to copy the vertices of the primitive to the
+//! output; the code only says which viewports receive it. The host extension that does the same
+//! exists on one vendor alone, so every exit of the program copies the vertices itself.
+
+use super::lower::LowerCtx;
+use super::lower_io::attr_from_byte_offset;
+use crate::contract::{AttributeWords, GeometryOutputTopology, ShaderError};
+use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrType, LocalId, ValueId};
+
+/// Byte offset of the mask of the viewports that receive the primitive.
+pub(super) const VIEWPORT_MASK_OFFSET: u32 = 0x3A0;
+
+/// Viewports of the hardware, one bit each in the mask.
+const VIEWPORTS: u32 = 16;
+
+/// What a pass-through program does on its exits.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Passthrough {
+    attrs: AttributeWords,
+    /// The mask the program stored last.
+    mask: LocalId,
+    /// Every viewport that some mask of the program names. `None` until it stores one: the
+    /// primitive then goes to the first viewport.
+    viewports: Option<u32>,
+}
+
+impl LowerCtx<'_> {
+    /// Notes what a pass-through program copies. Any other program is left alone.
+    pub(super) fn open_passthrough(&mut self, attrs: AttributeWords) {
+        if self.header.geometry_passthrough() {
+            self.passthrough = Some(Passthrough {
+                attrs,
+                mask: self.program.new_local(IrType::U32),
+                viewports: None,
+            });
+        }
+    }
+
+    /// Until the program stores a mask, the primitive goes to the first viewport.
+    pub(super) fn init_viewport_mask(&mut self) {
+        if let Some(Passthrough { mask, .. }) = self.passthrough {
+            let value = self.const_u32(1);
+            self.emit(None, Inst::StoreLocal { local: mask, value });
+        }
+    }
+
+    /// `AST a[0x3A0]`: `value` names the viewports that receive the primitive.
+    pub(super) fn store_viewport_mask(
+        &mut self,
+        value: ValueId,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let Some(mut passthrough) = self.passthrough else {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "viewport mask outside a pass-through geometry program",
+            });
+        };
+        let value = self.resolve_u32_under_guard(value, guard);
+        // A host geometry shader declares how many vertices it writes at most, so the viewports
+        // have to be known here.
+        let Some(&Inst::ConstU32(mask)) = self.program.get_inst(value).map(|node| &node.inst)
+        else {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "viewport mask that is not a constant",
+            });
+        };
+        passthrough.viewports = Some(passthrough.viewports.unwrap_or(0) | mask);
+        self.passthrough = Some(passthrough);
+        let local = passthrough.mask;
+        let value = match guard {
+            None => value,
+            Some(cond) => {
+                let old = self.emit(Some(IrType::U32), Inst::LoadLocal(local));
+                self.emit(
+                    Some(IrType::U32),
+                    Inst::Select {
+                        cond,
+                        if_true: value,
+                        if_false: old,
+                        ty: IrType::U32,
+                    },
+                )
+            }
+        };
+        self.emit(None, Inst::StoreLocal { local, value });
+        Ok(())
+    }
+
+    /// Copies the primitive on every exit of a pass-through program, once for each viewport of
+    /// the mask.
+    pub(super) fn copy_vertices_on_exits(&mut self) -> Result<(), ShaderError> {
+        let Some(Passthrough {
+            attrs,
+            mask,
+            viewports,
+        }) = self.passthrough
+        else {
+            return Ok(());
+        };
+        let Some(info) = self.program.geometry.as_mut() else {
+            return Ok(());
+        };
+        let vertices = match info.output_topology {
+            GeometryOutputTopology::Points => 1,
+            GeometryOutputTopology::LineStrip => 2,
+            GeometryOutputTopology::TriangleStrip => 3,
+        };
+        let copies = viewports.map_or(1, |all| (all & 0xFFFF).count_ones());
+        info.max_output_vertices = copies.max(1).saturating_mul(vertices);
+        let attrs = attrs
+            .byte_offsets()
+            .map(|byte| attr_from_byte_offset(byte, 0))
+            .collect::<Result<Vec<_>, _>>()?;
+        if attrs
+            .iter()
+            .any(|attr| matches!(attr, AttrId::Layer | AttrId::ViewportIndex))
+        {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "pass-through geometry program that copies the layer or the viewport",
+            });
+        }
+
+        let exits: Vec<BlockId> = self
+            .program
+            .blocks
+            .iter_mut()
+            .filter(|block| {
+                matches!(
+                    block.insts.last().map(|node| &node.inst),
+                    Some(Inst::Return)
+                )
+            })
+            .map(|block| {
+                block.insts.pop();
+                block.id
+            })
+            .collect();
+        for exit in exits {
+            self.set_cur_block(exit);
+            match viewports {
+                None => self.copy_vertices(&attrs, vertices, None),
+                // No primitive comes out, but the next stage still needs the outputs declared.
+                Some(all) if all & 0xFFFF == 0 => self.copy_vertex(&attrs, 0),
+                Some(all) => {
+                    for viewport in (0..VIEWPORTS).filter(|n| (all >> n) & 1 != 0) {
+                        // A primitive goes to the first viewport anyway, and naming it needs a
+                        // device that has several.
+                        let index = (all & 0xFFFF != 1).then_some(viewport);
+                        self.copy_vertices_if_named(&attrs, vertices, mask, viewport, index);
+                    }
+                }
+            }
+            self.emit(None, Inst::Return);
+        }
+        Ok(())
+    }
+
+    fn copy_vertices_if_named(
+        &mut self,
+        attrs: &[AttrId],
+        vertices: u32,
+        mask: LocalId,
+        viewport: u32,
+        index: Option<u32>,
+    ) {
+        let named = self.emit(Some(IrType::U32), Inst::LoadLocal(mask));
+        let bit = self.const_u32(1 << (viewport & 31));
+        let zero = self.const_u32(0);
+        let own = self.emit(Some(IrType::U32), Inst::BitAnd(named, bit));
+        let cond = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ne,
+                signed: false,
+                lhs: own,
+                rhs: zero,
+            },
+        );
+        let copy = self.new_block();
+        let merge = self.new_block();
+        self.emit(
+            None,
+            Inst::CondBranch {
+                cond,
+                true_block: copy,
+                false_block: merge,
+                merge_block: merge,
+            },
+        );
+        self.set_cur_block(copy);
+        self.copy_vertices(attrs, vertices, index);
+        self.emit(None, Inst::Branch(merge));
+        self.set_cur_block(merge);
+    }
+
+    fn copy_vertex(&mut self, attrs: &[AttrId], vertex: u32) {
+        let vertex = self.const_u32(vertex);
+        for &attr in attrs {
+            let value = self.emit(Some(IrType::F32), Inst::LoadAttrVertex { attr, vertex });
+            self.emit(None, Inst::StoreAttr { attr, value });
+        }
+    }
+
+    fn copy_vertices(&mut self, attrs: &[AttrId], vertices: u32, viewport: Option<u32>) {
+        for vertex in 0..vertices {
+            self.copy_vertex(attrs, vertex);
+            if let Some(viewport) = viewport {
+                let value = self.const_u32(viewport);
+                self.emit(
+                    None,
+                    Inst::StoreAttr {
+                        attr: AttrId::ViewportIndex,
+                        value,
+                    },
+                );
+            }
+            self.emit(None, Inst::EmitVertex);
+        }
+        self.emit(None, Inst::EndPrimitive);
+    }
+}

@@ -19,8 +19,8 @@ pub use backend::spirv::{
     validate_spirv_structure,
 };
 pub use contract::{
-    AlphaTestConfig, AlphaTestFunc, BINDING_PLAN_VERSION, BindingClass, BindingPlan,
-    BindingPlanEntry, COMBINED_IMAGE_SAMPLER_BINDING_BASE, ColorOutputType,
+    AlphaTestConfig, AlphaTestFunc, AttributeWords, BINDING_PLAN_VERSION, BindingClass,
+    BindingPlan, BindingPlanEntry, COMBINED_IMAGE_SAMPLER_BINDING_BASE, ColorOutputType,
     DRAW_INSTANCE_OFFSET_PUSH_CONSTANT, DeviceCaps, GRAPHICS_PUSH_CONSTANTS, GeometryInputTopology,
     GeometryOutputTopology, MAX_COLOR_OUTPUT_TARGETS, MAX_MAXWELL_UBOS_PER_STAGE,
     MAX_PUSH_CONSTANT_BYTES, MAX_SSBO_BIND_RANGE, MAX_SSBOS_PER_STAGE,

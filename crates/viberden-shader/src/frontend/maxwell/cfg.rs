@@ -1177,6 +1177,7 @@ fn emit_structured_maxwell_cfg(
     ctx.program.geometry = geometry_info;
     ctx.probing_origins = matches!(pass, Pass::Probe);
     ctx.origins_final = matches!(pass, Pass::WithOrigins(_));
+    ctx.open_passthrough(config.geometry_passthrough);
 
     let entry_block = ctx.cur_block();
     let body_start = ctx.reserve_block_id();
@@ -1199,6 +1200,7 @@ fn emit_structured_maxwell_cfg(
         routes: [None; 2],
     };
     let _ = emitter.emit_stmts(&mut ctx, ast, None, None)?;
+    ctx.copy_vertices_on_exits().map_err(|err| (err, false))?;
 
     ctx.set_cur_block(entry_block);
     ctx.init_cfg_entry_locals(None, body_start);
@@ -1252,6 +1254,7 @@ fn lower_cfg_blocks(
     ctx.program.geometry = geometry_info;
     ctx.probing_origins = matches!(pass, Pass::Probe);
     ctx.origins_final = matches!(pass, Pass::WithOrigins(_));
+    ctx.open_passthrough(config.geometry_passthrough);
     let entry_block = ctx.cur_block();
     let pc_local = ctx.new_local(IrType::U32);
 
@@ -1360,6 +1363,7 @@ fn lower_cfg_blocks(
     ctx.push_block(loop_merge);
     ctx.set_cur_block(loop_merge);
     ctx.emit(None, Inst::Return);
+    ctx.copy_vertices_on_exits().map_err(|err| (err, false))?;
 
     // Populate entry_block (blocks[0]) last so only touched registers/predicates are initialized.
     ctx.set_cur_block(entry_block);

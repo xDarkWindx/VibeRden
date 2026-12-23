@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use viberden_policy::{PolicyId, PolicySet};
 
-use crate::ir::{ResourceInfo, WatchdogReport};
+use crate::ir::{AttrId, ResourceInfo, WatchdogReport};
 
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
@@ -744,6 +744,54 @@ impl GeometryOutputTopology {
     }
 }
 
+/// Words of the vertex attribute space. Bit `n` is the word at byte `4 * n`, the layout of
+/// `POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AttributeWords(pub [u32; 8]);
+
+impl AttributeWords {
+    /// The words of `attrs`, without those of a tessellation patch or of a pixel.
+    #[must_use]
+    pub fn of(attrs: &[AttrId]) -> Self {
+        let mut words = Self::default();
+        for attr in attrs {
+            let word = match *attr {
+                AttrId::Layer => 25,
+                AttrId::ViewportIndex => 26,
+                AttrId::PointSize => 27,
+                AttrId::Position(c) => 28 + (usize::from(c) & 3),
+                AttrId::Generic(slot, c) => {
+                    32 + (usize::from(slot) & 31) * 4 + (usize::from(c) & 3)
+                }
+                AttrId::ClipDistance(plane) => 176 + (usize::from(plane) & 7),
+                _ => continue,
+            };
+            if let Some(bits) = words.0.get_mut(word / 32) {
+                *bits |= 1 << (word % 32);
+            }
+        }
+        words
+    }
+
+    /// The words that are not in `other`.
+    #[must_use]
+    pub fn without(mut self, other: Self) -> Self {
+        for (bits, other) in self.0.iter_mut().zip(other.0) {
+            *bits &= !other;
+        }
+        self
+    }
+
+    /// Byte offsets of the words, in order.
+    pub fn byte_offsets(self) -> impl Iterator<Item = u32> {
+        (0u32..).step_by(128).zip(self.0).flat_map(|(base, bits)| {
+            (0..32u32)
+                .filter(move |bit| (bits >> bit) & 1 != 0)
+                .map(move |bit| base.saturating_add(bit.saturating_mul(4)))
+        })
+    }
+}
+
 /// Tessellation evaluation domain (`OpExecutionMode Triangles`/`Quads`/`Isolines`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TessellationDomain {
@@ -961,6 +1009,9 @@ pub struct TranslateConfig {
     pub unnormalized_tex_mask: u128,
     /// Geometry shader input primitive topology (`InputPoints`/`InputLines`/`Triangles`/adjacency).
     pub geometry_input_topology: GeometryInputTopology,
+    /// What a pass-through Geometry shader copies from each vertex: what the stage before it
+    /// writes, without the words that the guest skips.
+    pub geometry_passthrough: AttributeWords,
     /// Bitmask of enabled user clip planes (`0..8`, Maxwell `USER_CLIP_ENABLE`, `#295 [D1]`).
     /// When `0` (default), Vertex writes to `ClipDistance[0..8]` are discarded without emitting
     /// `OpCapability ClipDistance`. When non-zero, requires `DeviceCaps::supports_shader_clip_distance`,
@@ -1032,6 +1083,7 @@ impl Default for TranslateConfig {
             mandated_early_z: false,
             unnormalized_tex_mask: 0,
             geometry_input_topology: GeometryInputTopology::Triangles,
+            geometry_passthrough: AttributeWords::default(),
             user_clip_enable: 0,
             tessellation: TessellationConfig::default(),
             compute_local_size: [1, 1, 1],
@@ -1321,6 +1373,13 @@ impl ShaderCacheKey {
             ShaderStage::Geometry => {
                 hasher.write_u64(u64::from(config.geometry_input_topology.as_u8()).wrapping_add(1));
                 hash_clip_position(&mut hasher, config);
+                if config.geometry_passthrough != AttributeWords::default() {
+                    const PASSTHROUGH_TAG: u64 = 0x5644_5054_4753_0001;
+                    hasher.write_u64(PASSTHROUGH_TAG);
+                    for bits in config.geometry_passthrough.0 {
+                        hasher.write_u64(u64::from(bits));
+                    }
+                }
             }
             ShaderStage::Compute => {
                 if config.compute_local_size == [1, 1, 1] {
@@ -1538,6 +1597,36 @@ pub struct TranslateResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attribute_words_follow_the_byte_layout_of_the_guest() {
+        let words = AttributeWords::of(&[
+            AttrId::Layer,
+            AttrId::ViewportIndex,
+            AttrId::PointSize,
+            AttrId::Position(0),
+            AttrId::Position(3),
+            AttrId::Generic(0, 0),
+            AttrId::Generic(31, 3),
+            AttrId::ClipDistance(7),
+            AttrId::ColorTarget(0, 0),
+        ]);
+        assert_eq!(
+            words.byte_offsets().collect::<Vec<_>>(),
+            [0x64, 0x68, 0x6C, 0x70, 0x7C, 0x80, 0x27C, 0x2DC]
+        );
+        assert_eq!(
+            words
+                .without(AttributeWords::of(&[
+                    AttrId::Layer,
+                    AttrId::Generic(31, 3),
+                    AttrId::Position(1)
+                ]))
+                .byte_offsets()
+                .collect::<Vec<_>>(),
+            [0x68, 0x6C, 0x70, 0x7C, 0x80, 0x2DC]
+        );
+    }
 
     #[test]
     fn cache_key_changes_when_any_input_changes() {

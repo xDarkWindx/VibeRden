@@ -3035,6 +3035,122 @@ fn the_last_stage_before_the_rasterizer_converts_the_depth_range() {
     }
 }
 
+/// A pass-through geometry program with `body`, which copies the position and generic 0.
+fn passthrough_geometry(
+    body: &[u64],
+) -> Result<viberden_shader::TranslateResult, viberden_shader::ShaderError> {
+    use viberden_shader::AttributeWords;
+    let mut header = MaxwellHeader::synthetic_geometry(
+        viberden_shader::GeometryOutputTopology::TriangleStrip,
+        1,
+        1,
+        0,
+    );
+    header[3] |= 1;
+    let written: Vec<AttrId> = (0..4)
+        .map(AttrId::Position)
+        .chain((0..4).map(|c| AttrId::Generic(0, c)))
+        .chain((0..4).map(|c| AttrId::Generic(1, c)))
+        .collect();
+    let skipped: Vec<AttrId> = (0..4).map(|c| AttrId::Generic(1, c)).collect();
+    let mut cfg = TranslateConfig {
+        geometry_passthrough: AttributeWords::of(&written).without(AttributeWords::of(&skipped)),
+        ..TranslateConfig::default()
+    };
+    cfg.device_caps.supports_geometry_shader = true;
+    cfg.device_caps.supports_multi_viewport = true;
+    translate_maxwell_to_spirv(&build_stream(header, body), &cfg)
+}
+
+/// `OpExecutionMode %main OutputVertices n`.
+fn output_vertices(spirv: &[u32]) -> Option<u32> {
+    let mut idx = 5usize;
+    while let Some(&word) = spirv.get(idx) {
+        if word == (4 << 16 | 16) && spirv.get(idx + 2) == Some(&26) {
+            return spirv.get(idx + 3).copied();
+        }
+        idx = idx.saturating_add(((word >> 16) as usize).max(1));
+    }
+    None
+}
+
+#[test]
+fn a_pass_through_geometry_program_copies_its_vertices_on_exit() {
+    const EMIT_VERTEX: u16 = 218;
+    const END_PRIMITIVE: u16 = 219;
+    let res = passthrough_geometry(&[enc_exit()]).unwrap();
+    assert_spirv_val_ok("passthrough_plain", &res.spirv);
+    assert_eq!(count_spirv_op(&res.spirv, EMIT_VERTEX), 3);
+    assert_eq!(count_spirv_op(&res.spirv, END_PRIMITIVE), 1);
+    // The header says 1 here: it counts what the code itself emits.
+    assert_eq!(output_vertices(&res.spirv), Some(3));
+    let copied: Vec<AttrId> = (0..4)
+        .map(AttrId::Position)
+        .chain((0..4).map(|c| AttrId::Generic(0, c)))
+        .collect();
+    assert_eq!(res.resources.output_attrs, copied);
+    assert_eq!(res.resources.input_attrs, copied);
+}
+
+#[test]
+fn a_viewport_mask_says_where_a_pass_through_primitive_goes() {
+    const EMIT_VERTEX: u16 = 218;
+    let store = |reg: u64| (0xEFF0u64 << 48) | (0x3A0 << 20) | PRED_PT | (255 << 8) | reg;
+    let on_p0 = |word: u64| word & !(7 << 16);
+
+    // Every program stores 0 or 1: one copy, only while the mask is not 0, and no other viewport.
+    for (label, body) in [
+        (
+            "passthrough_mask_one",
+            vec![enc_mov32i(1, 1), store(1), enc_exit()],
+        ),
+        (
+            "passthrough_mask_guarded",
+            vec![on_p0(enc_mov32i(1, 1)), on_p0(store(1)), enc_exit()],
+        ),
+    ] {
+        let res = passthrough_geometry(&body).unwrap();
+        assert_spirv_val_ok(label, &res.spirv);
+        assert_eq!(count_spirv_op(&res.spirv, EMIT_VERTEX), 3, "{label}");
+        assert_eq!(output_vertices(&res.spirv), Some(3), "{label}");
+        assert!(!res.resources.output_attrs.contains(&AttrId::ViewportIndex));
+    }
+
+    // Both exits copy, each under the mask it leaves with.
+    let res = passthrough_geometry(&[
+        enc_mov32i(1, 1),
+        store(1),
+        on_p0(enc_exit()),
+        store(255),
+        enc_exit(),
+    ])
+    .unwrap();
+    assert_spirv_val_ok("passthrough_two_exits", &res.spirv);
+    assert_eq!(count_spirv_op(&res.spirv, EMIT_VERTEX), 6);
+    assert_eq!(output_vertices(&res.spirv), Some(3));
+
+    // No viewport at all: nothing comes out, and the next stage still finds the outputs declared.
+    let res = passthrough_geometry(&[store(255), enc_exit()]).unwrap();
+    assert_spirv_val_ok("passthrough_mask_zero", &res.spirv);
+    assert_eq!(count_spirv_op(&res.spirv, EMIT_VERTEX), 0);
+    assert!(res.resources.output_attrs.contains(&AttrId::Generic(0, 3)));
+
+    // Two viewports: the primitive goes to both.
+    let res = passthrough_geometry(&[enc_mov32i(1, 0b101), store(1), enc_exit()]).unwrap();
+    assert_spirv_val_ok("passthrough_two_viewports", &res.spirv);
+    assert_eq!(count_spirv_op(&res.spirv, EMIT_VERTEX), 6);
+    assert_eq!(output_vertices(&res.spirv), Some(6));
+    assert!(res.resources.output_attrs.contains(&AttrId::ViewportIndex));
+
+    // A mask that is only known when the program runs is refused, not guessed.
+    let load = (0xEFD8u64 << 48) | (0x80 << 20) | PRED_PT | (255 << 8) | (255 << 39) | 1;
+    assert!(matches!(
+        passthrough_geometry(&[load, store(1), enc_exit()]),
+        Err(viberden_shader::ShaderError::UnsupportedFeature { detail, .. })
+            if detail.contains("viewport mask")
+    ));
+}
+
 #[test]
 fn spirv_val_validates_w19_fragment_omap_depth_and_sample_mask() {
     let cfg = TranslateConfig::default();

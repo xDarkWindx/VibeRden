@@ -143,6 +143,9 @@ pub mod maxwell3d_reg {
     pub const ZETA_SIZE_BASE: u16 = 0x048A;
     /// `SAMPLER_BINDING` (`0x1234 / 4`: `0 = Independently`, `1 = ViaHeaderBinding`).
     pub const SAMPLER_BINDING: u16 = 0x048D;
+    /// `POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK[0..8]`: a bit for each word of the attribute space that a
+    /// pass-through geometry program does not copy.
+    pub const POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK_BASE: u16 = 0x0490;
     /// `DEPTH_TEST_ENABLE` (`0x12CC / 4`).
     pub const DEPTH_TEST_ENABLE: u16 = 0x04B3;
     /// `BLEND_PER_TARGET_ENABLED` (`0x12E4 / 4`).
@@ -1469,6 +1472,8 @@ pub struct Maxwell3dDrawState {
     pub viewport_translate_bits: [u32; 3],
     /// Primary viewport swizzle register (`VIEWPORT_TRANSFORM[0].swizzle`, `0x0286`, default `0x6420`).
     pub viewport_swizzle_raw: u32,
+    /// Words that a pass-through geometry program does not copy.
+    pub attribute_skip_mask: [u32; 8],
     /// Whether `VIEWPORT_SCALE_OFFSET_ENABLED` (`0x064B`, default `true`) is enabled.
     pub viewport_scale_offset_enable: bool,
     /// Whether `DEPTH_MODE` (`0x035F`) is `MinusOneToOne` (`0`) instead of `ZeroToOne` (`1`).
@@ -6067,6 +6072,12 @@ impl Maxwell3dEngine {
             viewport_scale_bits,
             viewport_translate_bits,
             viewport_swizzle_raw,
+            attribute_skip_mask: std::array::from_fn(|i| {
+                let word = u16::try_from(i).unwrap_or(0);
+                self.regs.read(
+                    maxwell3d_reg::POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK_BASE.wrapping_add(word),
+                )
+            }),
             viewport_scale_offset_enable,
             depth_mode_minus_one_to_one,
             scissor,
@@ -9769,6 +9780,7 @@ mod tests {
             return Err("expected DrawArrays for point defaults".into());
         };
         assert_eq!(state.point_size_bits, 1.0_f32.to_bits());
+        assert_eq!(state.attribute_skip_mask, [0; 8]);
         assert!(!state.point_size_program_enable);
         assert!(!state.point_sprite_enable);
         assert!(!state.point_sprite_origin_top);
@@ -9787,6 +9799,14 @@ mod tests {
         )?;
         write_reg(&mut eng, maxwell3d_reg::POINT_SPRITE_ENABLE, 1, &mut ops)?;
         write_reg(&mut eng, maxwell3d_reg::POINT_SPRITE, 1 << 2, &mut ops)?;
+        for word in 0..8 {
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK_BASE + word,
+                0x100 + u32::from(word),
+                &mut ops,
+            )?;
+        }
         ops.clear();
         write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
         let [
@@ -9799,6 +9819,10 @@ mod tests {
             return Err("expected DrawArrays for point state".into());
         };
         assert_eq!(state.point_size_bits, 8.0_f32.to_bits());
+        assert_eq!(
+            state.attribute_skip_mask,
+            [0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107]
+        );
         assert!(state.point_size_program_enable);
         assert!(state.point_sprite_enable);
         assert!(state.point_sprite_origin_top);

@@ -18,6 +18,7 @@ mod lower_stage2;
 mod lower_surface;
 mod lower_tex;
 mod lower_warp;
+mod passthrough;
 mod reg_origin;
 
 pub use bundle::{DecodedWord, decode_bundles, pack_bundles};

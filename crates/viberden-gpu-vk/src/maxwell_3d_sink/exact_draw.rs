@@ -1225,6 +1225,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 topology,
                 xfb_config.as_ref(),
                 mesh_state.as_ref(),
+                &vs_tr.resources.output_attrs,
                 bus,
             )?)
         } else {
@@ -1679,6 +1680,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             compute_sampled_buffer_tex_masks(&textures_2d, first_stage(cmd));
         rasterizer_state.tex_sample_grid =
             common_sample_grid(textures_2d.iter().map(|t| t.sample_grid))?.unwrap_or_default();
+        rasterizer_state.geometry_passthrough = opt_stages
+            .as_ref()
+            .map(|stages| stages.passthrough)
+            .unwrap_or_default();
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
         rasterizer_state.vs_uint_tex_mask = vs_unsigned_tex;

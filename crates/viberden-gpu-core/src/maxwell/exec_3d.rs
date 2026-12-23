@@ -273,6 +273,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub viewport: Maxwell3dViewportSnapshot,
     /// Primary viewport swizzle register (`VIEWPORT_TRANSFORM[0].swizzle`, `0x0286`, default `0x6420`).
     pub viewport_swizzle_raw: u32,
+    /// Words that a pass-through geometry program does not copy.
+    pub attribute_skip_mask: [u32; 8],
     /// Whether `VIEWPORT_SCALE_OFFSET_ENABLED` (`0x064B`, default `true`) is enabled.
     pub viewport_scale_offset_enable: bool,
     /// Whether `DEPTH_MODE` (`0x035F`) is `MinusOneToOne` (`0`) instead of `ZeroToOne` (`1`).
@@ -651,6 +653,7 @@ fn build_draw_snapshot_common(
         zeta: state.zeta,
         viewport,
         viewport_swizzle_raw: state.viewport_swizzle_raw,
+        attribute_skip_mask: state.attribute_skip_mask,
         viewport_scale_offset_enable: state.viewport_scale_offset_enable,
         depth_mode_minus_one_to_one: state.depth_mode_minus_one_to_one,
         scissor: state.scissor.on_sample_grid(msaa_mode),

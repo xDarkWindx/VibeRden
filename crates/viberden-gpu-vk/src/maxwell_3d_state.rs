@@ -309,6 +309,8 @@ pub struct RasterizerState {
     pub fs_sampled_buffer_tex_mask: u128,
     /// Bitmask of enabled user clip planes (`0..8`, Maxwell `USER_CLIP_ENABLE`, `#292 [B3]`).
     pub user_clip_enable: u8,
+    /// `TranslateConfig::geometry_passthrough`.
+    pub geometry_passthrough: viberden_shader::AttributeWords,
     /// Tessellation patch control points (`PATCH_VERTICES`, `1..=32` when tessellation is active).
     pub patch_control_points: u32,
     /// Guest shader ISA (`Maxwell` on Switch 1, `Ampere` on Switch 2).
@@ -2412,6 +2414,7 @@ mod tests {
                 gs_sampled_buffer_tex_mask: 0,
                 fs_sampled_buffer_tex_mask: 0,
                 user_clip_enable: 0,
+                geometry_passthrough: viberden_shader::AttributeWords::default(),
                 patch_control_points: 0,
                 shader_isa: ShaderIsa::Maxwell,
             }

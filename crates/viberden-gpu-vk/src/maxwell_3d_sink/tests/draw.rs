@@ -35,6 +35,7 @@ use super::super::state::{
 use super::super::surface_io::{read_rt_pixels_from_bus, rt_pixel_width_and_format};
 use super::super::textures::{common_sample_grid, fetch_maxwell_textures_2d};
 use super::super::tic::check_surface_limit;
+use super::super::translate::passthrough_words;
 use super::super::worker::{
     OwnedSharedSsboGroup, WorkerDrawKind, WorkerHandle, map_worker_shared_ssbos, worker_tess_stages,
 };
@@ -2405,6 +2406,130 @@ fn mrt_precondition_rejects_dim_mismatch_and_aliasing() {
         })
         .collect();
     assert!(validate_draw_preconditions(&cmd, &bus).is_ok());
+}
+
+#[test]
+fn rtx_a_pass_through_geometry_program_draws_what_the_vertex_program_wrote() {
+    let (rt_va, prog_va, vb_va) = (0x0010_0000u64, 0x0030_0000u64, 0x0040_0000u64);
+    let mut bus = SparseBus::default();
+    let mut exec = MaxwellChannelExecutor::new(
+        ChannelHandle::from_raw_parts(1, 13).unwrap(),
+        GpuExecLimits::default(),
+    )
+    .unwrap();
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        validation: true,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    bus.map_zero(rt_va, 4 * 4 * 4);
+    let vs = build_shader_stream(
+        MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[(0, 0xF)]),
+        &[
+            enc_ald(0, 0x80, 3),
+            enc_ast(0, 0x70, 3),
+            enc_mov32i(4, 0.0f32.to_bits()),
+            enc_mov32i(5, 1.0f32.to_bits()),
+            enc_mov32i(6, 0.0f32.to_bits()),
+            enc_mov32i(7, 1.0f32.to_bits()),
+            enc_ast(4, 0x80, 3),
+            enc_exit(),
+        ],
+    );
+    let fs = build_shader_stream(
+        MaxwellHeader::synthetic_fragment(
+            &[(0, [viberden_shader::PixelImap::ScreenLinear; 4])],
+            0xF,
+            false,
+        ),
+        &[
+            enc_ipa(0, 0x20),
+            enc_ipa(1, 0x21),
+            enc_ipa(2, 0x22),
+            enc_ipa(3, 0x23),
+            enc_exit(),
+        ],
+    );
+    // The program names the viewports that receive the triangle: none, then the first.
+    let geometry = |mask: u32| {
+        let mut header = MaxwellHeader::synthetic_geometry(
+            viberden_shader::GeometryOutputTopology::TriangleStrip,
+            1,
+            1,
+            0,
+        );
+        header[3] |= 1;
+        build_shader_stream(
+            header,
+            &[enc_mov32i(1, mask), enc_ast(1, 0x3A0, 0), enc_exit()],
+        )
+    };
+    bus.write_bytes(prog_va, &vs);
+    bus.write_bytes(prog_va + 0x400, &fs);
+    bus.write_bytes(prog_va + 0x800, &geometry(0));
+    bus.write_bytes(prog_va + 0xC00, &geometry(1));
+    let verts: Vec<u8> = [
+        -1.0f32, -1.0, 0.5, 1.0, //
+        3.0, -1.0, 0.5, 1.0, //
+        -1.0, 3.0, 0.5, 1.0, //
+    ]
+    .iter()
+    .flat_map(|v| v.to_le_bytes())
+    .collect();
+    bus.write_bytes(vb_va, &verts);
+
+    for (seq, gs_off, pixel) in [(1, 0x800, [0u8; 4]), (2, 0xC00, [0, 255, 0, 255])] {
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, rt_va, 4 * 4, 4, 0xD5, 1 << 12);
+        push_bind_viewport(&mut pb, 4, 4);
+        push_programs_and_vb(&mut pb, prog_va, 0, 0x400, vb_va, verts.len(), 16);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x40, &[1, gs_off]);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(0x0050_0000, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(seq),
+            &[make_gpfifo_entry(0x0050_0000, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        for px in bus.read_bytes(rt_va, 4 * 4 * 4).as_chunks::<4>().0 {
+            assert_eq!(px, &pixel, "program at {gs_off:#x}");
+        }
+    }
+    assert_eq!(sink.finish().unwrap().error_count, 0);
+}
+
+#[test]
+fn only_a_pass_through_program_copies_and_it_leaves_out_the_skipped_words() {
+    use viberden_shader::{AttrId, AttributeWords, GeometryOutputTopology};
+    let written = [AttrId::Position(0), AttrId::Generic(0, 0)];
+    let mut header =
+        MaxwellHeader::synthetic_geometry(GeometryOutputTopology::TriangleStrip, 3, 1, 0);
+    let mut skipped = [0; 8];
+    let copied = |header: [u8; 80], skipped| {
+        passthrough_words(
+            &build_shader_stream(header, &[enc_exit()]),
+            &written,
+            skipped,
+        )
+    };
+    assert_eq!(copied(header, skipped), AttributeWords::default());
+    header[3] |= 1;
+    assert_eq!(copied(header, skipped), AttributeWords::of(&written));
+    skipped[1] = 1; // generic 0, component 0
+    assert_eq!(
+        copied(header, skipped),
+        AttributeWords::of(&[AttrId::Position(0)])
+    );
 }
 
 #[test]

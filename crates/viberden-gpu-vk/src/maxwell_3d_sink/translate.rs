@@ -7,9 +7,9 @@ use viberden_gpu_core::maxwell::{
     GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot, Maxwell3dWindowOriginMode,
 };
 use viberden_shader::{
-    DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest,
-    ShaderCacheKey, ShaderIsa, ShaderStage, TranslateConfig, TranslateResult, XfbConfig,
-    translate_to_spirv,
+    AttrId, AttributeWords, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader,
+    ShaderBytecodeDigest, ShaderCacheKey, ShaderIsa, ShaderStage, TranslateConfig, TranslateResult,
+    XfbConfig, translate_to_spirv,
 };
 
 use super::cbufs::stage_const_buffers;
@@ -401,6 +401,7 @@ impl VkMaxwell3dSink {
         topology: Maxwell3dTopology,
         xfb_config: Option<&Arc<XfbConfig>>,
         mesh: Option<&MeshDrawState>,
+        vertex_outputs: &[AttrId],
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<OptionalDrawStages, GpuExecError> {
         let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
@@ -422,6 +423,7 @@ impl VkMaxwell3dSink {
         let mut fetch_one = |prog: viberden_gpu_core::Maxwell3dShaderProgramSnapshot,
                              stage: ShaderStage,
                              bg_stage: usize,
+                             written: &[AttrId],
                              err_op: &'static str|
          -> Result<Option<TranslatedStage>, GpuExecError> {
             if !prog.enabled {
@@ -448,6 +450,7 @@ impl VkMaxwell3dSink {
                 }
                 None => (stage, bc, dig),
             };
+            let passthrough = passthrough_words(&bc, written, cmd.attribute_skip_mask);
             let is_last_geo = stage == last_geo;
             let (_, tr, bc_out, _) =
                 self.translate_stage_with_device_caps_sync(&bc, dig, ctx, err_op, |base| {
@@ -456,6 +459,7 @@ impl VkMaxwell3dSink {
                     c.linked_tsc = linked_tsc;
                     if stage == ShaderStage::Geometry {
                         c.geometry_input_topology = topology.to_geometry_input_topology();
+                        c.geometry_passthrough = passthrough;
                     }
                     if is_last_geo {
                         c.viewport_swizzle = viberden_shader::ViewportSwizzle::from_maxwell_raw(
@@ -476,20 +480,30 @@ impl VkMaxwell3dSink {
             cmd.tcs_program,
             ShaderStage::TessControl,
             BIND_GROUP_STAGE_TESS_CONTROL,
+            &[],
             "maxwell3d_tcs_translate_failed",
         )?;
         let tes = fetch_one(
             cmd.tes_program,
             ShaderStage::TessEval,
             BIND_GROUP_STAGE_TESS_EVAL,
+            &[],
             "maxwell3d_tes_translate_failed",
         )?;
+        let written = tes.as_ref().map_or(vertex_outputs, |(_, tr)| {
+            tr.resources.output_attrs.as_slice()
+        });
         let gs = fetch_one(
             cmd.gs_program,
             ShaderStage::Geometry,
             BIND_GROUP_STAGE_GEOMETRY,
+            written,
             "maxwell3d_gs_translate_failed",
         )?;
+        let passthrough = gs
+            .as_ref()
+            .map(|(bc, _)| passthrough_words(bc, written, cmd.attribute_skip_mask))
+            .unwrap_or_default();
         // Task and mesh are the first and last stages of a mesh pipeline, so the mesh program goes
         // where a geometry program would.
         let out = if mesh.is_some() {
@@ -497,9 +511,15 @@ impl VkMaxwell3dSink {
                 tcs,
                 tes: None,
                 gs: tes,
+                passthrough: AttributeWords::default(),
             }
         } else {
-            OptionalDrawStages { tcs, tes, gs }
+            OptionalDrawStages {
+                tcs,
+                tes,
+                gs,
+                passthrough,
+            }
         };
         if out.has_ssbos() && !self.device_caps_synced {
             let target_key = ActiveSessionKey::from_slice(
@@ -512,6 +532,20 @@ impl VkMaxwell3dSink {
             self.sync_device_caps(&target_key)?;
         }
         Ok(out)
+    }
+}
+
+/// What the geometry program `bytecode` copies from a stage that writes `written`: nothing, unless
+/// its header says so.
+pub(super) fn passthrough_words(
+    bytecode: &[u8],
+    written: &[AttrId],
+    skipped: [u32; 8],
+) -> AttributeWords {
+    if MaxwellHeader::parse(bytecode).is_ok_and(|header| header.geometry_passthrough()) {
+        AttributeWords::of(written).without(AttributeWords(skipped))
+    } else {
+        AttributeWords::default()
     }
 }
 

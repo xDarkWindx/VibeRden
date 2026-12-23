@@ -366,6 +366,7 @@ fn sample_draw_snapshot(rt: Maxwell3dRenderTarget) -> Maxwell3dDrawSnapshot {
             },
         },
         viewport_swizzle_raw: 0x6420,
+        attribute_skip_mask: [0; 8],
         viewport_scale_offset_enable: true,
         depth_mode_minus_one_to_one: false,
         scissor: CoreScissor {

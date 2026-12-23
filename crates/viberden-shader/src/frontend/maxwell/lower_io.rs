@@ -5,10 +5,14 @@
 use crate::contract::{ShaderError, ShaderStage};
 use crate::frontend::maxwell::decode::{FLOW_TEST_T, MaxwellOpcode};
 use crate::frontend::maxwell::lower::{LowerCtx, REG_RZ, check_flow_test, reg_field};
+use crate::frontend::maxwell::passthrough::VIEWPORT_MASK_OFFSET;
 use crate::header::PixelImap;
 use crate::ir::{AttrId, Inst, IrType, SysVal, ValueId};
 
-fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, ShaderError> {
+pub(super) fn attr_from_byte_offset(
+    byte_offset: u32,
+    insn_offset: u32,
+) -> Result<AttrId, ShaderError> {
     if !byte_offset.is_multiple_of(4) {
         return Err(ShaderError::UnsupportedFeature {
             offset: insn_offset,
@@ -1037,6 +1041,10 @@ impl LowerCtx<'_> {
         let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
         let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
         let src = reg_field(raw, 0);
+        if base_off == VIEWPORT_MASK_OFFSET && elems == 1 && !patch {
+            let mask = self.read_u32(src);
+            return self.store_viewport_mask(mask, guard, off);
+        }
         let tcs_vertex = if self.header.stage == ShaderStage::TessControl && !patch {
             Some(if usize::from(vertex_reg) == REG_RZ {
                 self.const_u32(0)

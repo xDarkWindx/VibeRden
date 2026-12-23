@@ -125,6 +125,12 @@ pub fn lower_ampere(
     code: &[u8],
     config: &TranslateConfig,
 ) -> Result<AmpereLowerOutput, ShaderError> {
+    if header.geometry_passthrough() {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "Ampere pass-through geometry program",
+        });
+    }
     let (raw_code, jump_entries) = jump_table::split_jump_tables(code);
     let insns = decode_instructions(raw_code)?;
     let indirect_branches = jump_table::indirect_branches(&insns, &jump_entries)?;

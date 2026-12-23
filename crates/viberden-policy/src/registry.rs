@@ -880,6 +880,61 @@ const GUEST_MEMORY_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::ImageAlias`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageAliasMode {
+    /// What was drawn goes back to guest memory and from there to the new image (`land`).
+    #[default]
+    Land,
+    /// The new image takes the bytes on the GPU, and guest memory stays as old as it was (`gpu`).
+    Gpu,
+}
+
+impl ImageAliasMode {
+    /// Every declared `image_alias` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Land, Self::Gpu];
+
+    /// Canonical lowercase mode token matching `PolicyId::ImageAlias`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Land => "land",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    /// Parses an `image_alias` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for ImageAliasMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const IMAGE_ALIAS_EXACT: PolicyModeSpec = PolicyModeSpec::exact(ImageAliasMode::Land.as_str());
+const IMAGE_ALIAS_SPEC: PolicySpec = PolicySpec {
+    name: "image_alias",
+    modes: &[
+        IMAGE_ALIAS_EXACT,
+        PolicyModeSpec::relaxed(
+            ImageAliasMode::Gpu.as_str(),
+            "moves the bytes between images that share guest memory with compute shaders instead of through guest memory",
+            None,
+            false,
+        ),
+    ],
+    default_mode: ImageAliasMode::Land.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 /// Typed modes declared for `PolicyId::FastmemFaultSite` (`docs/architecture.md` §6.3 item 4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FastmemFaultSiteMode {
@@ -1367,6 +1422,8 @@ define_policy_ids! {
     StorageSpeed => (storage_speed, STORAGE_SPEED_SPEC, STORAGE_SPEED_EXACT),
     /// When the host backs the memory of the guest with pages (`ahead | on_touch`).
     GuestMemory => (guest_memory, GUEST_MEMORY_SPEC, GUEST_MEMORY_EXACT),
+    /// How an image gets what a game drew to another one in the same memory (`land | gpu`).
+    ImageAlias => (image_alias, IMAGE_ALIAS_SPEC, IMAGE_ALIAS_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -1619,6 +1676,12 @@ impl PolicySet {
     #[must_use]
     pub fn guest_memory_mode(&self) -> GuestMemoryMode {
         GuestMemoryMode::from_mode_name(self.mode_name(PolicyId::GuestMemory)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`ImageAliasMode`] selected for `PolicyId::ImageAlias`.
+    #[must_use]
+    pub fn image_alias_mode(&self) -> ImageAliasMode {
+        ImageAliasMode::from_mode_name(self.mode_name(PolicyId::ImageAlias)).unwrap_or_default()
     }
 
     /// Returns the typed [`FastmemFaultSiteMode`] selected for `PolicyId::FastmemFaultSite`.

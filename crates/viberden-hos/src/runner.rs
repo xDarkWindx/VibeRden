@@ -117,6 +117,15 @@ pub enum PendingSvcWriteback {
     /// `svcArbitrateLock` / `svcWaitProcessWideKeyAtomic`: writes **only** `W0 = wait_result`,
     /// preserving `X1` intact (`#47 [B3]`, `#51 [D63]`).
     ResultOnly,
+    /// `svcGetThreadContext3`: the registers of `target` go to `out_context` and the result to `W0`
+    /// when the caller goes on, because `target` can still be on its way out of its core during the
+    /// call.
+    ThreadContext {
+        /// The paused thread.
+        target: KernelObjectHandle,
+        /// Where the caller wants the registers.
+        out_context: GuestVAddr,
+    },
 }
 
 /// Progress snapshot passed to [`GuestMachine::run_until_stop_with_observer`] at each quantum.
@@ -1053,6 +1062,17 @@ where
                 }
                 need_load_ctx = true;
             }
+            PendingSvcWriteback::ThreadContext {
+                target,
+                out_context,
+            } => {
+                let rc = self.write_live_thread_context_a64(target, out_context)?;
+                if let Some(ts) = self.threads.get_mut(&next_handle) {
+                    let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
+                    ts.pending_writeback = PendingSvcWriteback::None;
+                }
+                need_load_ctx = true;
+            }
         }
 
         if need_load_ctx {
@@ -1263,10 +1283,11 @@ where
                 target,
                 out_context,
             } => {
-                let rc = self.write_live_thread_context_a64(target, out_context)?;
-                let _ = ctx.set_gpr(0, u64::from(rc.raw()));
                 if let Some(ts) = self.threads.get_mut(&caller) {
-                    let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
+                    ts.pending_writeback = PendingSvcWriteback::ThreadContext {
+                        target,
+                        out_context,
+                    };
                 }
             }
             SvcOutcome::Continue => {}
@@ -1292,15 +1313,14 @@ where
             self.core.set_context(&ctx)?;
         } else {
             self.active_thread = None;
-            let writeback = match current_state {
-                Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,
-                Some(ThreadState::WaitingMutex | ThreadState::WaitingCondVar) => {
-                    PendingSvcWriteback::ResultOnly
-                }
-                _ => PendingSvcWriteback::None,
-            };
             if let Some(ts) = self.threads.get_mut(&caller) {
-                ts.pending_writeback = writeback;
+                ts.pending_writeback = match current_state {
+                    Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,
+                    Some(ThreadState::WaitingMutex | ThreadState::WaitingCondVar) => {
+                        PendingSvcWriteback::ResultOnly
+                    }
+                    _ => ts.pending_writeback,
+                };
             }
         }
 
@@ -1312,6 +1332,9 @@ where
         target: KernelObjectHandle,
         out_context: GuestVAddr,
     ) -> Result<ResultCode, RunnerError> {
+        if !self.kernel.scheduler().is_paused(target) {
+            return Ok(ResultCode::KERNEL_INVALID_STATE);
+        }
         let live_ctx = if self.active_thread == Some(target) {
             self.core.context()?
         } else {
@@ -1434,7 +1457,7 @@ pub fn build_live_a64_thread_context(
         && t.state == ThreadState::Runnable
     {
         match pending {
-            PendingSvcWriteback::None => {}
+            PendingSvcWriteback::None | PendingSvcWriteback::ThreadContext { .. } => {}
             PendingSvcWriteback::WaitSync => {
                 let _ = live_ctx.set_gpr(0, u64::from(t.wait_result.raw()));
                 let _ = live_ctx.set_gpr(1, u64::from(t.wait_index.unwrap_or(u32::MAX)));
@@ -1530,6 +1553,7 @@ mod tests {
     const OP_NEXT_ARGS: u32 = 0xDEAD_0007; // once [COUNTER_VA] != 0: X0, X1 = X20, X21 = X22, X23
     const COUNTER_VA: u64 = 0x4000_0004;
     const SPIN_LOCK_VA: u64 = 0x4000_0000;
+    const CONTEXT_VA: u64 = 0x4000_1000;
 
     const fn op_svc(imm: u16) -> u32 {
         0xD400_0001 | ((imm as u32) << 5)
@@ -3915,7 +3939,6 @@ mod tests {
 
     #[test]
     fn a_pause_returns_once_the_thread_left_its_core_and_its_registers_can_be_read() {
-        const CONTEXT_VA: u64 = 0x4000_1000;
         let (mut m, main_h, _) = two_thread_machine(
             &[
                 op_svc(0x09), // StartThread
@@ -3944,6 +3967,87 @@ mod tests {
         let counted = env.read_ram_u32(GuestVAddr::new(COUNTER_VA));
         assert_ne!(counted, 0);
         assert_eq!(env.read_ram_u32(GuestVAddr::new(CONTEXT_VA + 80)), counted);
+    }
+
+    /// Runs `m` on one host thread and on parallel cores until `main` breaks, and returns the first
+    /// argument of the break and the X10 that is in the context at `CONTEXT_VA` for each.
+    fn break_reasons_and_read_x10(
+        machine: impl Fn() -> (TestMachine, KernelObjectHandle),
+    ) -> [(u32, u32); 2] {
+        let result = |report: RunReport, env: &MockRunnerEnv| {
+            let StopReason::GuestBreak(event) = report.stop_reason else {
+                panic!("{:?}", report.stop_reason);
+            };
+            (
+                event.reason,
+                env.read_ram_u32(GuestVAddr::new(CONTEXT_VA + 80)),
+            )
+        };
+        let (mut one, _) = machine();
+        let report = one.run_until_stop(200_000).unwrap();
+        let on_one_thread = result(report, &one.env);
+        let (many, main_h) = machine();
+        let env = many.env.on_another_core();
+        [
+            on_one_thread,
+            result(run_on_parallel_cores(many, main_h), &env),
+        ]
+    }
+
+    #[test]
+    fn the_registers_of_a_paused_thread_are_read_after_it_let_go_of_its_core() {
+        let results = break_reasons_and_read_x10(|| {
+            let (mut m, main_h, holder) = two_thread_machine(
+                &[op_svc(0x33), op_svc(0x26)], // GetThreadContext3, Break
+                &[
+                    OP_FAULT_IF_COUNTING, // takes 20 ms
+                    OP_ADD_X10_1,
+                    op_svc(0x36), // SynchronizePreemptionState
+                    OP_B_SELF,
+                ],
+                1,
+                1_000,
+            );
+            m.env.map_ram(GuestVAddr::new(COUNTER_VA), &[0; 4]);
+            m.env.map_ram(GuestVAddr::new(CONTEXT_VA), &[0; 0x320]);
+            let handle = u32::try_from(m.thread_state(main_h).unwrap().ctx.x[0]).unwrap();
+            for request in [
+                SvcRequest::StartThread { handle },
+                SvcRequest::SetThreadActivity {
+                    handle,
+                    activity: 1,
+                },
+            ] {
+                let response = m.kernel_mut().dispatch_svc(main_h, request, None);
+                assert_eq!(response.result, ResultCode::SUCCESS);
+            }
+            m.kernel_mut().scheduler_mut().end_settled_stop_waits();
+            assert!(m.kernel_mut().pin_thread(1, holder));
+            set_gprs(&mut m, main_h, &[(0, CONTEXT_VA), (1, u64::from(handle))]);
+            (m, main_h)
+        });
+        assert_eq!(results, [(ResultCode::SUCCESS.raw(), 1); 2]);
+    }
+
+    #[test]
+    fn the_registers_of_a_thread_that_was_resumed_meanwhile_are_not_read() {
+        let results = break_reasons_and_read_x10(|| {
+            let (mut m, main_h, child) = two_thread_machine(
+                &[op_svc(0x26)], // Break
+                &[OP_B_SELF],
+                1,
+                1_000,
+            );
+            m.env.map_ram(GuestVAddr::new(CONTEXT_VA), &[0; 0x320]);
+            set_gprs(&mut m, child, &[(10, 7)]);
+            m.threads.get_mut(&main_h).unwrap().pending_writeback =
+                PendingSvcWriteback::ThreadContext {
+                    target: child,
+                    out_context: GuestVAddr::new(CONTEXT_VA),
+                };
+            (m, main_h)
+        });
+        assert_eq!(results, [(ResultCode::KERNEL_INVALID_STATE.raw(), 0); 2]);
     }
 
     #[test]
@@ -4277,6 +4381,7 @@ mod tests {
                 .unwrap(),
             None
         );
+        m.switch_and_apply_writeback(main_h).unwrap();
         assert_eq!(m.core.context().unwrap().gpr(0).unwrap(), 0);
 
         let mut raw = [0_u8; 0x320];

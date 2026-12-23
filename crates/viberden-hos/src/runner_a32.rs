@@ -685,7 +685,18 @@ where
             .pending_writeback;
 
         let mut need_load_ctx = switching;
-        if pending != PendingSvcWriteback::None {
+        if let PendingSvcWriteback::ThreadContext {
+            target,
+            out_context,
+        } = pending
+        {
+            let rc = self.write_live_thread_context_a32(target, out_context)?;
+            if let Some(ts) = self.threads.get_mut(&next_handle) {
+                ts.ctx.r[0] = rc.raw();
+                ts.pending_writeback = PendingSvcWriteback::None;
+            }
+            need_load_ctx = true;
+        } else if pending != PendingSvcWriteback::None {
             let (wait_result, wait_index) = self
                 .kernel
                 .objects()
@@ -897,10 +908,11 @@ where
                 target,
                 out_context,
             } => {
-                let rc = self.write_live_thread_context_a32(target, out_context)?;
-                ctx.r[0] = rc.raw();
                 if let Some(ts) = self.threads.get_mut(&caller) {
-                    ts.ctx.r[0] = rc.raw();
+                    ts.pending_writeback = PendingSvcWriteback::ThreadContext {
+                        target,
+                        out_context,
+                    };
                 }
             }
             SvcOutcome::Continue => {}
@@ -926,15 +938,14 @@ where
             self.core.set_context(&ctx)?;
         } else {
             self.active_thread = None;
-            let writeback = match current_state {
-                Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,
-                Some(ThreadState::WaitingMutex | ThreadState::WaitingCondVar) => {
-                    PendingSvcWriteback::ResultOnly
-                }
-                _ => PendingSvcWriteback::None,
-            };
             if let Some(ts) = self.threads.get_mut(&caller) {
-                ts.pending_writeback = writeback;
+                ts.pending_writeback = match current_state {
+                    Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,
+                    Some(ThreadState::WaitingMutex | ThreadState::WaitingCondVar) => {
+                        PendingSvcWriteback::ResultOnly
+                    }
+                    _ => ts.pending_writeback,
+                };
             }
         }
 
@@ -946,6 +957,9 @@ where
         target: KernelObjectHandle,
         out_context: GuestVAddr,
     ) -> Result<ResultCode, RunnerError> {
+        if !self.kernel.scheduler().is_paused(target) {
+            return Ok(ResultCode::KERNEL_INVALID_STATE);
+        }
         let mut live_ctx = if self.active_thread == Some(target) {
             self.core.context()?
         } else {
@@ -2397,6 +2411,89 @@ mod tests {
         assert_eq!(m.env.budgets, [1_000_000, CORE_LOAN_TICKS, 999_999]);
         assert_eq!(m.active_thread, Some(sender));
         assert_eq!(m.threads[&waiter].remaining_quantum, 999_999);
+    }
+
+    #[test]
+    fn a32_registers_are_read_once_the_paused_thread_let_go_of_its_core() {
+        const OUT: u64 = 0x0060_0000;
+        let (mut m, main_h) = make_machine(vec![], RunnerConfig::default());
+        let entry = GuestVAddr::new(CODE_BASE.get() + 0x400);
+        let stack_top = GuestVAddr::new(STACK_TOP.get() - 0x4000);
+        let tls_va = GuestVAddr::new(m.threads[&main_h].tls_va.get() + 0x200);
+        let create = m.kernel.dispatch_svc(
+            main_h,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry,
+                arg: 0,
+                stack_top,
+                tls_addr: tls_va,
+                priority: 44,
+                ideal_core: 1,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(guest_handle) = create.payload else {
+            panic!("thread create");
+        };
+        let handle = guest_handle.raw();
+        let target = m
+            .kernel
+            .handle_table()
+            .resolve_without_pseudo(handle)
+            .unwrap();
+        m.threads.insert(
+            target,
+            ThreadExecStateA32 {
+                ctx: build_initial_cpu_context_a32(entry, 0, stack_top, tls_va),
+                tls_va,
+                pending_writeback: PendingSvcWriteback::None,
+                remaining_quantum: 2,
+            },
+        );
+        let pause = SvcRequest::SetThreadActivity {
+            handle,
+            activity: 1,
+        };
+        for request in [SvcRequest::StartThread { handle }, pause] {
+            let response = m.kernel.dispatch_svc(main_h, request, None);
+            assert_eq!(response.result, ResultCode::SUCCESS);
+        }
+        m.kernel.scheduler_mut().end_settled_stop_waits();
+        assert!(m.kernel.pin_thread(1, target));
+        for at in OUT..OUT + 0x320 {
+            m.env.ram.insert(at, 0);
+        }
+
+        // Asks twice: the thread changes R5 and lets go of its core, and then somebody resumes it.
+        for (r5, result) in [
+            (0x55, ResultCode::SUCCESS),
+            (0x66, ResultCode::KERNEL_INVALID_STATE),
+        ] {
+            m.core.ctx = m.threads[&main_h].ctx;
+            m.core.ctx.r[0] = trunc_u32(OUT);
+            m.core.ctx.r[1] = handle;
+            assert_eq!(
+                m.dispatch_halt(HaltReason::Svc { imm: 0x33 }, main_h)
+                    .unwrap(),
+                None
+            );
+            m.threads.get_mut(&target).unwrap().ctx.r[5] = r5;
+            let next = if r5 == 0x55 {
+                (target, SvcRequest::SynchronizePreemptionState)
+            } else {
+                let resume = SvcRequest::SetThreadActivity {
+                    handle,
+                    activity: 0,
+                };
+                (main_h, resume)
+            };
+            let response = m.kernel.dispatch_svc(next.0, next.1, None);
+            assert_eq!(response.result, ResultCode::SUCCESS);
+            m.switch_and_apply_writeback(main_h).unwrap();
+            assert_eq!(m.core.ctx.r[0], result.raw());
+            assert_eq!(m.env.ram[&(OUT + 5 * 8)], 0x55);
+        }
     }
 
     #[test]

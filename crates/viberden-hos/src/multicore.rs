@@ -204,9 +204,6 @@ struct SharedMultiCoreState<P, I, H> {
     in_flight_thread: Vec<Option<KernelObjectHandle>>,
     active_running_cores: usize,
     pending_icache: Vec<PendingCoreIcache>,
-    /// Threads that asked for the registers of the paused thread they wait for, each with the
-    /// address that gets them.
-    context_reads: BTreeMap<KernelObjectHandle, GuestVAddr>,
     faulting_thread: Option<KernelObjectHandle>,
     snapshot_request: bool,
     stop_reason: Option<StopReason>,
@@ -243,6 +240,9 @@ where
         target: KernelObjectHandle,
         out_context: GuestVAddr,
     ) -> ResultCode {
+        if !self.kernel.scheduler().is_paused(target) {
+            return ResultCode::KERNEL_INVALID_STATE;
+        }
         let Some(ts) = self.threads.get(&target) else {
             return ResultCode::KERNEL_INVALID_HANDLE;
         };
@@ -605,7 +605,6 @@ where
                 in_flight_thread: vec![None; n],
                 active_running_cores: 0,
                 pending_icache,
-                context_reads: BTreeMap::new(),
                 faulting_thread: None,
                 snapshot_request: false,
                 stop_reason: None,
@@ -981,13 +980,6 @@ fn run_core_worker<C, E, P, I, H>(
                         continue;
                     }
                     st.kernel.scheduler_mut().end_stop_wait(next_handle);
-                    if let Some(out_context) = st.context_reads.remove(&next_handle) {
-                        let rc = st.write_thread_context(target, out_context);
-                        if let Some(ts) = st.threads.get_mut(&next_handle) {
-                            let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
-                        }
-                        loaded_thread = None;
-                    }
                 }
 
                 // Apply any deferred SVC wakeup writeback and load context into core if needed.
@@ -1029,6 +1021,17 @@ fn run_core_worker<C, E, P, I, H>(
                             .map_or(ResultCode::SUCCESS, |t| t.wait_result);
                         if let Some(ts) = st.threads.get_mut(&next_handle) {
                             let _ = ts.ctx.set_gpr(0, u64::from(wait_result.raw()));
+                            ts.pending_writeback = PendingSvcWriteback::None;
+                        }
+                        need_load_ctx = true;
+                    }
+                    PendingSvcWriteback::ThreadContext {
+                        target,
+                        out_context,
+                    } => {
+                        let rc = st.write_thread_context(target, out_context);
+                        if let Some(ts) = st.threads.get_mut(&next_handle) {
+                            let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
                             ts.pending_writeback = PendingSvcWriteback::None;
                         }
                         need_load_ctx = true;
@@ -1273,8 +1276,16 @@ fn run_core_worker<C, E, P, I, H>(
                             st.tls_allocator.release_slot(exec.tls_va);
                         }
                     }
-                    SvcOutcome::GetThreadContext3 { out_context, .. } => {
-                        st.context_reads.insert(run_handle, out_context);
+                    SvcOutcome::GetThreadContext3 {
+                        target,
+                        out_context,
+                    } => {
+                        if let Some(ts) = st.threads.get_mut(&run_handle) {
+                            ts.pending_writeback = PendingSvcWriteback::ThreadContext {
+                                target,
+                                out_context,
+                            };
+                        }
                     }
                     SvcOutcome::Continue => {}
                 }
@@ -1306,15 +1317,14 @@ fn run_core_worker<C, E, P, I, H>(
                     if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
                         *slot = None;
                     }
-                    let writeback = match current_state {
-                        Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,
-                        Some(ThreadState::WaitingMutex | ThreadState::WaitingCondVar) => {
-                            PendingSvcWriteback::ResultOnly
-                        }
-                        _ => PendingSvcWriteback::None,
-                    };
                     if let Some(ts) = st.threads.get_mut(&run_handle) {
-                        ts.pending_writeback = writeback;
+                        ts.pending_writeback = match current_state {
+                            Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,
+                            Some(ThreadState::WaitingMutex | ThreadState::WaitingCondVar) => {
+                                PendingSvcWriteback::ResultOnly
+                            }
+                            _ => ts.pending_writeback,
+                        };
                     }
                     sched_cv.notify_all();
                 }

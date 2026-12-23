@@ -13542,6 +13542,17 @@ where
                 }
                 need_load_ctx = true;
             }
+            PendingSvcWriteback::ThreadContext {
+                target,
+                out_context,
+            } => {
+                let rc = self.write_verified_thread_context(target, out_context)?;
+                if let Some(ts) = self.threads.get_mut(&next_handle) {
+                    let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
+                    ts.pending_writeback = PendingSvcWriteback::None;
+                }
+                need_load_ctx = true;
+            }
         }
 
         if need_load_ctx {
@@ -13669,15 +13680,14 @@ where
                 .map_err(|err| format!("cand_core.set_context failed: {err}"))?;
         } else {
             self.active_thread = None;
-            let writeback = match current_state {
-                Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,
-                Some(ThreadState::WaitingMutex | ThreadState::WaitingCondVar) => {
-                    PendingSvcWriteback::ResultOnly
-                }
-                _ => PendingSvcWriteback::None,
-            };
             if let Some(ts) = self.threads.get_mut(&caller) {
-                ts.pending_writeback = writeback;
+                ts.pending_writeback = match current_state {
+                    Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,
+                    Some(ThreadState::WaitingMutex | ThreadState::WaitingCondVar) => {
+                        PendingSvcWriteback::ResultOnly
+                    }
+                    _ => ts.pending_writeback,
+                };
             }
         }
         Ok(())
@@ -13792,10 +13802,11 @@ where
                 target,
                 out_context,
             } => {
-                let rc = self.write_verified_thread_context(target, out_context)?;
-                let _ = ctx.set_gpr(0, u64::from(rc.raw()));
                 if let Some(ts) = self.threads.get_mut(&caller) {
-                    let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
+                    ts.pending_writeback = PendingSvcWriteback::ThreadContext {
+                        target,
+                        out_context,
+                    };
                 }
             }
             SvcOutcome::Continue => {}
@@ -13810,6 +13821,9 @@ where
         target: KernelObjectHandle,
         out_context: GuestVAddr,
     ) -> Result<ResultCode, String> {
+        if !self.kernel.scheduler().is_paused(target) {
+            return Ok(ResultCode::KERNEL_INVALID_STATE);
+        }
         let live_ctx = if self.active_thread == Some(target) {
             self.ref_core
                 .context()
@@ -34595,6 +34609,10 @@ mod tests {
 
     #[test]
     fn verify_write_verified_thread_context_mirrors_0x320_bytes_and_returns_success() {
+        use viberden_hos::kernel_objects::ThreadActivity;
+        use viberden_hos::scheduler::ThreadCreateParams;
+        use viberden_hos::svc::{SvcPayload, SvcRequest};
+
         let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
             text_insns: &[0xD503_201F, 0xD65F_03C0],
             rodata: &[],
@@ -34613,6 +34631,48 @@ mod tests {
                 build_verify_session_with_dirty_hid(&host_a, &host_b, &nro_bytes);
             let target = *session.threads.keys().next().unwrap();
             let tls_va = session.threads.get(&target).unwrap().tls_va;
+            let mut before = [0_u8; 0x320];
+            session.hle_a.read_bytes(tls_va, &mut before).unwrap();
+            let rc = session
+                .write_verified_thread_context(target, tls_va)
+                .unwrap();
+            assert_eq!(rc, super::ResultCode::KERNEL_INVALID_STATE, "it still runs");
+            let mut after = [0_u8; 0x320];
+            session.hle_a.read_bytes(tls_va, &mut after).unwrap();
+            assert_eq!(after, before);
+
+            let guest_handle = session.kernel.insert_ipc_handle(target).unwrap();
+            let pauser = session.kernel.dispatch_svc(
+                target,
+                SvcRequest::CreateThread(ThreadCreateParams {
+                    entry: session.threads[&target].ctx.pc,
+                    arg: 0,
+                    stack_top: GuestVAddr::new(session.threads[&target].ctx.sp),
+                    tls_addr: tls_va,
+                    priority: 44,
+                    ideal_core: 0,
+                    affinity_mask: 0,
+                }),
+                None,
+            );
+            let SvcPayload::Handle(pauser) = pauser.payload else {
+                panic!("expected thread handle");
+            };
+            let pauser = session
+                .kernel
+                .handle_table()
+                .resolve_without_pseudo(pauser.raw())
+                .unwrap();
+            let answer = session.kernel.dispatch_svc(
+                pauser,
+                SvcRequest::SetThreadActivity {
+                    handle: guest_handle.raw(),
+                    activity: ThreadActivity::Paused as u32,
+                },
+                None,
+            );
+            assert_eq!(answer.result, super::ResultCode::SUCCESS);
+
             let expected = super::build_live_a64_thread_context(
                 &session.kernel,
                 target,

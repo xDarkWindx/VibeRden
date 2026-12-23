@@ -657,6 +657,7 @@ pub fn write_svc_outputs<R: SvcRegFile>(spec: &SvcAbiSpec, regs: &mut R, values:
 /// - `WaitSync`: writes `r[0] = wait_result` and `r[1] = wait_index.unwrap_or(u32::MAX)`.
 /// - `ResultOnly`: writes only `r[0] = wait_result`, preserving `r[1]` intact.
 /// - `None`: no-op.
+/// - `ThreadContext`: no-op, only the runner has the registers of the other thread.
 pub fn apply_pending_writeback_a32(
     ctx: &mut CpuContextA32,
     wb: PendingSvcWriteback,
@@ -664,7 +665,7 @@ pub fn apply_pending_writeback_a32(
     wait_index: Option<u32>,
 ) {
     match wb {
-        PendingSvcWriteback::None => {}
+        PendingSvcWriteback::None | PendingSvcWriteback::ThreadContext { .. } => {}
         PendingSvcWriteback::WaitSync => {
             ctx.r[0] = wait_result.raw();
             ctx.r[1] = wait_index.unwrap_or(u32::MAX);

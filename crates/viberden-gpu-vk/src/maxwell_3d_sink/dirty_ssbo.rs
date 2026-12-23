@@ -157,6 +157,9 @@ fn merge_disjoint_dirty_spans(dst: &mut Vec<(u64, u64)>, add: &[(u64, u64)]) {
     dst.truncate(w.saturating_add(1));
 }
 
+/// Guest pages are tracked in this size.
+const REPORT_PAGE_BYTES: u64 = 0x1000;
+
 const MAX_PENDING_SSBO_OVERLAYS: usize = 16_384;
 const MAX_COALESCED_SSBO_OVERLAY_BYTES: usize = 65_536;
 
@@ -785,6 +788,73 @@ impl DirtySsboIndex {
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1);
         (spans_clone, exact_clone, next_gen)
+    }
+
+    /// Whether bytes on the page at `pa` belong to a record other than `content_id`.
+    pub(super) fn page_has_other_record(&self, content_id: u64, pa: u64) -> bool {
+        let page = [(pa, REPORT_PAGE_BYTES)];
+        if !self.overlaps_record_pages(&page) {
+            return false;
+        }
+        let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .iter()
+            .any(|r| r.content_id != content_id && ranges_overlap(&r.phys_ranges, &page))
+    }
+
+    /// Registers the bytes of a report on the page `(virtual, physical)`. Returns `true` when the page had no
+    /// record, so the caller must mark it as written by the GPU.
+    pub(super) fn insert_report(
+        &self,
+        content_id: u64,
+        (page, frame): (u64, u64),
+        span: (u64, u64),
+        write_seq: u64,
+    ) -> bool {
+        self.drop_overlays_under(content_id, span);
+        if self.add_exact_dirty_span(content_id, span).is_some() {
+            return false;
+        }
+        // The end of a landing frees the page from its producer, which must not undo this report.
+        self.in_flight
+            .wait_for_other_threads(&[(frame, REPORT_PAGE_BYTES)], false);
+        let _ = self.insert_dirty_spans(
+            page,
+            content_id,
+            write_seq,
+            &[(0, REPORT_PAGE_BYTES)],
+            &[span],
+            &[(0, frame, REPORT_PAGE_BYTES)],
+        );
+        true
+    }
+
+    /// Forgets what the CPU wrote under `span`, because the GPU writes there after it.
+    fn drop_overlays_under(&self, content_id: u64, (start, end): (u64, u64)) {
+        if !self.has_pending_overlays.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(rec) = guard.iter_mut().find(|r| r.content_id == content_id) else {
+            return;
+        };
+        let mut kept = Vec::with_capacity(rec.pending_overlays.len());
+        for (off, mut bytes) in std::mem::take(&mut rec.pending_overlays) {
+            let overlay_end = off.saturating_add(bytes.len() as u64);
+            if overlay_end <= start || off >= end {
+                kept.push((off, bytes));
+                continue;
+            }
+            if overlay_end > end {
+                let from = usize::try_from(end.saturating_sub(off)).unwrap_or(usize::MAX);
+                kept.push((end, bytes.get(from..).unwrap_or(&[]).to_vec()));
+            }
+            if off < start {
+                bytes.truncate(usize::try_from(start.saturating_sub(off)).unwrap_or(0));
+                kept.push((off, bytes));
+            }
+        }
+        rec.pending_overlays = kept;
     }
 
     /// Snapshots exact byte-granular GPU-dirty VA intervals `(start, end)` for read-only caches

@@ -15,7 +15,7 @@ use viberden_shader::{
     DeviceCaps as ShaderDeviceCaps, ShaderBytecodeDigest, ShaderCacheKey, ShaderStage, TexTarget,
     TranslateResult, XfbConfig,
 };
-use viberden_types::{ContentEpoch, PageIndex};
+use viberden_types::{ChannelHandle, ContentEpoch, PageIndex};
 
 use super::bindless_heap::{BindlessHeapFetch, heap_texture_uploads};
 use super::dirty_ssbo::{DirtySsboIndex, ssbo_producer_id};
@@ -38,8 +38,9 @@ use crate::maxwell_3d::{
     ResidentComputeReq, ResidentComputeUbo, ResidentDrawOutput, ResidentDrawRequest,
     ResidentGraphicsStorageImageReq, ResidentRtAttachmentReq, ResidentSsboUpdate,
     ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, ResidentTexBinding,
-    ResidentZetaAttachmentReq, SsboReadback, Vk3dPerfAtomics, XfbBufferTarget,
-    load_pipeline_cache_from_disk, save_pipeline_cache_to_disk,
+    ResidentZetaAttachmentReq, SsboReadback, Vk3dPerfAtomics, XfbBufferTarget, ZPassLedger,
+    ZPassReportTarget, is_report_page_id, load_pipeline_cache_from_disk,
+    save_pipeline_cache_to_disk,
 };
 use crate::maxwell_3d_state::{
     BlendState, DepthBiasParams, DepthState, Maxwell3dSampleCount, Maxwell3dTextureUpload,
@@ -644,6 +645,15 @@ type WorkerDrawReply = Result<
     VkBackendError,
 >;
 
+/// What the stream does to the counters of samples that pass the depth test.
+pub(super) enum ZPassMsg {
+    Select(Option<ChannelHandle>),
+    Clear(ChannelHandle),
+    Report(ChannelHandle, ZPassReportTarget),
+    /// Value after every draw sent before.
+    Read(ChannelHandle, SyncSender<Result<u64, VkBackendError>>),
+}
+
 pub(super) enum WorkerMsg {
     QueryDeviceCaps {
         target: ActiveSessionKey,
@@ -712,6 +722,7 @@ pub(super) enum WorkerMsg {
     /// Guest 3D engine synchronization barrier (`WAIT_FOR_IDLE` / `FRAGMENT_BARRIER` /
     /// `TILED_CACHE_BARRIER`) — closes any active render pass so subsequent draws see writes.
     GraphicsBarrier,
+    ZPass(ZPassMsg),
     FlushPendingBatch {
         reply: SyncSender<Result<(), VkBackendError>>,
     },
@@ -958,6 +969,8 @@ pub(super) struct WorkerState {
     #[cfg(test)]
     pub(super) allow_d24_unorm_s8: bool,
     pub(super) session: Option<Maxwell3dVkSession>,
+    /// Counters while there is no session to draw with.
+    pub(super) zpass_without_session: ZPassLedger,
     pub(super) depth_reconfigures: Arc<AtomicU64>,
     pub(super) d24_emulated_via_d32_count: Arc<AtomicU64>,
     pub(super) d24_emulated_via_d32: Arc<AtomicBool>,
@@ -1134,7 +1147,8 @@ impl WorkerState {
             session_needs_recreate_for_samples(s.sample_count(), target.sample_count)
         }) {
             self.save_pipeline_cache_if_configured();
-            if let Some(old) = self.session.take() {
+            if let Some(mut old) = self.session.take() {
+                self.zpass_without_session = old.take_zpass_ledger()?;
                 let _ = old.finish()?;
             }
             self.mirror_epoch.fetch_add(1, Ordering::Release);
@@ -1235,6 +1249,7 @@ impl WorkerState {
             );
             self.device_local_bytes
                 .store(session.device_local_bytes(), Ordering::Release);
+            session.restore_zpass_ledger(std::mem::take(&mut self.zpass_without_session));
             self.session = Some(session);
             self.sync_swapchain_stats();
         }
@@ -2111,12 +2126,60 @@ impl WorkerState {
         &mut self,
         content_ids: Option<&[u64]>,
     ) -> Result<Vec<SsboReadback>, VkBackendError> {
-        let res = match self.session.as_mut() {
-            Some(s) => s.readback_dirty_resident_ssbos(content_ids),
-            None => Ok(Vec::new()),
-        };
+        let (reports, ssbos): (Vec<u64>, Vec<u64>) = content_ids
+            .unwrap_or(&[])
+            .iter()
+            .partition(|&&id| is_report_page_id(id));
+        let mut out = Vec::new();
+        if content_ids.is_none() || !ssbos.is_empty() {
+            let ids = content_ids.map(|_| ssbos.as_slice());
+            if let Some(session) = self.session.as_mut() {
+                out = session.readback_dirty_resident_ssbos(ids)?;
+            }
+        }
+        if content_ids.is_none() || !reports.is_empty() {
+            let ids = content_ids.map(|_| reports.as_slice());
+            out.extend(match self.session.as_mut() {
+                Some(session) => session.take_zpass_report_pages(ids)?,
+                None => self.zpass_without_session.take_pages(ids),
+            });
+        }
         self.sync_resident_batch_flushes();
-        res
+        Ok(out)
+    }
+
+    fn handle_zpass(&mut self, msg: ZPassMsg) {
+        let Some(session) = self.session.as_mut() else {
+            let ledger = &mut self.zpass_without_session;
+            match msg {
+                ZPassMsg::Select(counter) => ledger.select(counter),
+                ZPassMsg::Clear(counter) => ledger.clear(counter),
+                ZPassMsg::Report(counter, target) => ledger.report(counter, target),
+                ZPassMsg::Read(counter, reply) => {
+                    let _ = reply.send(Ok(ledger.total(counter)));
+                }
+            }
+            ledger.settle_without_draws();
+            return;
+        };
+        let done = match msg {
+            ZPassMsg::Select(counter) => {
+                session.select_zpass_counter(counter);
+                Ok(())
+            }
+            ZPassMsg::Clear(counter) => session.clear_zpass_counter(counter),
+            ZPassMsg::Report(counter, target) => session.report_zpass_counter(counter, target),
+            ZPassMsg::Read(counter, reply) => {
+                let _ = reply.send(session.read_zpass_counter(counter));
+                Ok(())
+            }
+        };
+        if let Err(err) = done {
+            self.async_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(|| err.to_string());
+        }
     }
 
     fn handle_evict_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> u64 {
@@ -2491,6 +2554,7 @@ impl WorkerState {
                     }
                 }
             }
+            WorkerMsg::ZPass(msg) => self.handle_zpass(msg),
             WorkerMsg::GraphicsBarrier => {
                 if let Some(session) = self.session.as_mut()
                     && let Err(err) = session.record_graphics_barrier()

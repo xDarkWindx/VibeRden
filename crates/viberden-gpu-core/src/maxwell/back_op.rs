@@ -12,9 +12,9 @@ use crate::pipeline::GpuVAddrRange;
 use super::exec::evaluate_acquire_word;
 use super::{
     DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError, I2mUploadOp,
-    Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDrawState,
-    Maxwell3dVertexStream, NUM_RENDER_TARGETS, NativeRootTables, SemaphoreAcquireOp,
-    TuringMmeProgramSnapshot,
+    Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dCounter,
+    Maxwell3dDrawState, Maxwell3dReport, Maxwell3dVertexStream, Maxwell3dZPassCounterOp,
+    NUM_RENDER_TARGETS, NativeRootTables, SemaphoreAcquireOp, TuringMmeProgramSnapshot,
 };
 
 /// Monotonic draw-state generation tuple captured by `GPUFront` for a 3D draw.
@@ -227,6 +227,24 @@ pub enum BackOp {
         /// Report size in bytes (`4` or `16`).
         byte_len: u8,
     },
+    /// Change of the counter of samples that pass the depth test.
+    ZPassCounter {
+        /// Channel the counter belongs to.
+        channel: ChannelHandle,
+        /// What changes.
+        op: Maxwell3dZPassCounterOp,
+    },
+    /// Maxwell 3D report of a counter (`operation == 0 | 2` with non-zero `addr`).
+    CounterReport {
+        /// Channel the counter belongs to.
+        channel: ChannelHandle,
+        /// Counter to report.
+        counter: Maxwell3dCounter,
+        /// Destination GPU virtual address.
+        addr: GpuVAddr,
+        /// Report size in bytes (`4` or `16`).
+        byte_len: u8,
+    },
     /// Maxwell 3D semaphore report acquire check (`operation == 1`, fail-closed if unmet).
     SemaphoreReportAcquire {
         /// Source GPU virtual address.
@@ -298,7 +316,13 @@ pub(crate) enum Front3dOp {
     Syncpoint {
         id: u16,
     },
+    ZPassCounter {
+        channel: ChannelHandle,
+        op: Maxwell3dZPassCounterOp,
+    },
     SemaphoreReport {
+        channel: ChannelHandle,
+        report: Maxwell3dReport,
         addr: GpuVAddr,
         payload: u32,
         byte_len: u8,

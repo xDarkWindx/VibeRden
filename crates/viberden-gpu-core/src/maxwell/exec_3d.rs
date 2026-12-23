@@ -3,7 +3,7 @@
 //! Bridges [`super::Maxwell3dEngine`] and [`super::MaxwellChannelExecutor`] without introducing
 //! any unsafe code or graphics API dependencies.
 
-use viberden_types::{ByteLen, GpuVAddr};
+use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
 use crate::pipeline::GpuVAddrRange;
 
@@ -19,6 +19,27 @@ use super::{
     Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS, NativeRootTables,
     validate_indirect_draw_range,
 };
+
+/// Report of the counter of samples that pass the depth test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Maxwell3dZPassReport {
+    /// Channel the counter belongs to.
+    pub channel: ChannelHandle,
+    /// Destination GPU virtual address.
+    pub addr: GpuVAddr,
+    /// Report size in bytes (`4` or `16`).
+    pub byte_len: u8,
+}
+
+/// Bytes of a counter report, of which the first `byte_len` (`4` or `16`) are written: the value,
+/// followed by the GPU timestamp in the long form.
+#[must_use]
+pub fn counter_report_bytes(value: u64, timestamp_ns: u64) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&value.to_le_bytes());
+    bytes[8..].copy_from_slice(&timestamp_ns.to_le_bytes());
+    bytes
+}
 
 /// Pure Layer 1 sink receiving decoded Maxwell 3D (`0xB197`) clear and draw snapshots from
 /// [`super::MaxwellChannelExecutor`].
@@ -67,6 +88,33 @@ pub trait Maxwell3dDrawSink {
     /// end any active render pass and publish attachment writes to subsequent shader reads.
     fn barrier(&mut self, _method: u16) -> Result<(), GpuExecError> {
         Ok(())
+    }
+
+    /// Chooses the counter that the samples of the next draws passing the depth test are added to;
+    /// `None` when the guest turned the counter off.
+    fn select_zpass_counter(
+        &mut self,
+        _counter: Option<ChannelHandle>,
+    ) -> Result<(), GpuExecError> {
+        Ok(())
+    }
+
+    /// Zeroes a counter of samples that pass the depth test.
+    fn clear_zpass_counter(&mut self, _counter: ChannelHandle) -> Result<(), GpuExecError> {
+        Ok(())
+    }
+
+    /// Writes a counter to guest memory, in the order of the stream: the value covers every draw
+    /// before the report and none after it. The bytes may land later, as long as every reader of
+    /// `bus` finds them.
+    fn report_zpass_counter(
+        &mut self,
+        _report: &Maxwell3dZPassReport,
+        _bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_zpass_report_sink",
+        })
     }
 
     /// Notifies the 3D sink that tracked inline `CONST_BUFFER_DATA` writes modified the exact
@@ -692,7 +740,8 @@ mod tests {
 
     use super::{
         FailClosed3dSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
-        Maxwell3dDrawSnapshot, execute_const_buffer_update,
+        Maxwell3dDrawSnapshot, Maxwell3dZPassReport, counter_report_bytes,
+        execute_const_buffer_update,
     };
     use crate::{
         maxwell::{
@@ -1861,6 +1910,135 @@ mod tests {
             (4, 5, 6)
         );
         assert_ne!(b2, b3);
+    }
+
+    #[test]
+    fn counter_reports_cover_the_counted_draws_before_them() {
+        /// Every vertex counts as one sample.
+        #[derive(Default)]
+        struct CountingSink {
+            selected: Option<ChannelHandle>,
+            samples: u64,
+            skipped: Vec<&'static str>,
+        }
+
+        impl Maxwell3dDrawSink for CountingSink {
+            fn clear(
+                &mut self,
+                _cmd: &Maxwell3dClearSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+
+            fn draw(
+                &mut self,
+                cmd: &Maxwell3dDrawSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                if self.selected == Some(test_channel()) {
+                    self.samples += u64::from(cmd.vertex_count);
+                }
+                Ok(())
+            }
+
+            fn skip_failed(&mut self, err: &GpuExecError) -> bool {
+                if let GpuExecError::UnsupportedOp { op } = err {
+                    self.skipped.push(op);
+                }
+                true
+            }
+
+            fn select_zpass_counter(
+                &mut self,
+                counter: Option<ChannelHandle>,
+            ) -> Result<(), GpuExecError> {
+                self.selected = counter;
+                Ok(())
+            }
+
+            fn clear_zpass_counter(&mut self, counter: ChannelHandle) -> Result<(), GpuExecError> {
+                assert_eq!(counter, test_channel());
+                self.samples = 0;
+                Ok(())
+            }
+
+            fn report_zpass_counter(
+                &mut self,
+                report: &Maxwell3dZPassReport,
+                bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                assert_eq!(report.channel, test_channel());
+                let bytes = counter_report_bytes(self.samples, bus.timestamp_ns());
+                bus.write_gpu(report.addr, &bytes[..usize::from(report.byte_len)])
+            }
+        }
+
+        const REPORTS: u32 = 0x0020_0000;
+        const LONG: u32 = 2;
+        const SHORT: u32 = 2 | (1 << 28);
+        const ZPASS: u32 = 2 << 23;
+        const ZPASS64: u32 = 21 << 23;
+        const SHADER_INVOCATIONS: u32 = 5 << 23;
+        let report = |w: &mut Vec<u32>, slot: u32, query: u32| {
+            let base = maxwell3d_reg::REPORT_SEMAPHORE_BASE;
+            push_one(w, 0, base, 0);
+            push_one(w, 0, base + 1, REPORTS + slot * 16);
+            push_one(w, 0, base + 2, 0x5555_5555);
+            push_one(w, 0, maxwell3d_reg::REPORT_SEMAPHORE_QUERY, query);
+        };
+        let draw = |w: &mut Vec<u32>, vertices: u32| {
+            push_one(w, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(w, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, vertices);
+            push_one(w, 0, maxwell3d_reg::DRAW_END, 0);
+        };
+
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+        draw(&mut w, 100);
+        push_one(&mut w, 0, maxwell3d_reg::ZPASS_PIXEL_COUNT_ENABLE, 1);
+        draw(&mut w, 3);
+        report(&mut w, 0, LONG | ZPASS64);
+        draw(&mut w, 6);
+        report(&mut w, 1, SHORT | ZPASS);
+        push_one(&mut w, 0, maxwell3d_reg::ZPASS_PIXEL_COUNT_ENABLE, 0);
+        draw(&mut w, 200);
+        report(&mut w, 2, LONG | ZPASS64);
+        // Only the value that names this counter clears it.
+        push_one(&mut w, 0, maxwell3d_reg::CLEAR_REPORT_VALUE, 2);
+        report(&mut w, 3, LONG | ZPASS64);
+        push_one(&mut w, 0, maxwell3d_reg::CLEAR_REPORT_VALUE, 1);
+        report(&mut w, 4, LONG | ZPASS64);
+        report(&mut w, 5, LONG | SHADER_INVOCATIONS);
+        report(&mut w, 6, SHORT);
+
+        let mut bus = SparseBus::default();
+        bus.write_words(u64::from(REPORTS), &[0xFFFF_FFFF; 7 * 4]);
+        bus.write_words(0x0010_0000, &w);
+        let mut sink = CountingSink::default();
+        MaxwellChannelExecutor::with_defaults(test_channel())
+            .unwrap()
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(0x0010_0000, w.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+
+        let words = |slot: u32| {
+            [0, 4, 8, 12].map(|word| bus.read_u32(u64::from(REPORTS + slot * 16 + word)))
+        };
+        let untouched = 0xFFFF_FFFF;
+        assert_eq!(words(0), [3, 0, 1_000_000, 0]);
+        assert_eq!(words(1), [9, untouched, untouched, untouched]);
+        assert_eq!(words(2), [9, 0, 1_000_000, 0]);
+        assert_eq!(words(3), [9, 0, 1_000_000, 0]);
+        assert_eq!(words(4), [0, 0, 1_000_000, 0]);
+        // A counter that nobody implements reports zero and says so.
+        assert_eq!(words(5), [0, 0, 1_000_000, 0]);
+        assert_eq!(sink.skipped, ["maxwell3d_report_vertex_shader_invocations"]);
+        assert_eq!(words(6), [0x5555_5555, untouched, untouched, untouched]);
     }
 
     #[test]

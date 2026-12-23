@@ -32,6 +32,7 @@ mod textures;
 mod tic;
 mod translate;
 mod worker;
+mod zpass_reports;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,7 +62,7 @@ use crate::fermi_2d_sink::{
 use crate::maxwell_3d::{
     DirtySurfaceRanges, Maxwell3dClearColor, Maxwell3dScissor, Maxwell3dVertexLayout,
     ResidentComputeReq, ResidentRtAttachmentReq, ResidentSurfaceSnapshot, ResidentTexBinding,
-    Vk3dPerfAtomics, Vk3dPerfSnapshot,
+    Vk3dPerfAtomics, Vk3dPerfSnapshot, ZPassLedger, is_report_page_id,
 };
 use crate::maxwell_3d_pool::ShaderBuildCounters;
 use crate::maxwell_3d_state::{BlendState, Maxwell3dSampleCount};
@@ -134,6 +135,7 @@ use worker::{
     MAX_RECYCLED_PREAMBLE_ARCS, OptionalDrawStages, PendingAsyncMsgs, PreambleArcPool,
     WorkerHandle, WorkerMsg, WorkerResidentDrawReq, WorkerSsboSlice, WorkerState,
 };
+use zpass_reports::ZPassReports;
 
 /// Bytecode of a stage and its translation.
 type TranslatedStage = (Arc<[u8]>, Arc<TranslateResult>);
@@ -380,6 +382,7 @@ pub struct VkMaxwell3dSink {
     resident_write_seq: u64,
     cached_bindless_heap: Option<CachedBindlessHeapState>,
     cached_land_handle: VkMaxwell3dLandHandle,
+    zpass_reports: ZPassReports,
 }
 
 impl fmt::Debug for VkMaxwell3dSink {
@@ -631,6 +634,7 @@ impl VkMaxwell3dSink {
             resident_write_seq: 0,
             cached_bindless_heap: None,
             cached_land_handle,
+            zpass_reports: ZPassReports::default(),
         };
         if has_window_present {
             // Spawn the worker immediately so CPU-fallback presents and screenshots work even
@@ -864,9 +868,16 @@ impl VkMaxwell3dSink {
                     wb_bytes = wb_bytes.saturating_add(data.len() as u64);
                 }
                 let spans = merge_pending_overlays(gpu_spans, &rec.pending_overlays);
+                if is_report_page_id(rec.content_id) {
+                    for (offset, bytes) in &spans {
+                        let va = rec.entry_base.saturating_add(*offset as u64);
+                        bus.write_gpu(GpuVAddr::new(va), bytes)?;
+                    }
+                    continue;
+                }
                 self.ssbo_content_cache
                     .apply_gpu_writeback_spans(rec.entry_base, &spans, bus)?;
-            } else {
+            } else if !is_report_page_id(rec.content_id) {
                 self.ssbo_content_cache
                     .clear_entry_gpu_dirty(rec.entry_base);
             }
@@ -1332,6 +1343,7 @@ impl VkMaxwell3dSink {
     fn ensure_worker(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
         if self.worker.is_none() {
             self.texture_cache.on_worker_reset();
+            self.zpass_reports.on_worker_reset();
             let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(4096);
             let cfg = self.config.clone();
             #[cfg(test)]
@@ -1389,6 +1401,7 @@ impl VkMaxwell3dSink {
                         #[cfg(test)]
                         allow_d24_unorm_s8,
                         session: None,
+                        zpass_without_session: ZPassLedger::default(),
                         depth_reconfigures: worker_depth_reconfigures,
                         d24_emulated_via_d32_count: worker_d24_emulated_count,
                         d24_emulated_via_d32: worker_d24_emulated,

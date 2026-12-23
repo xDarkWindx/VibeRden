@@ -32,8 +32,8 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
-    PixelFormat, PresentLayer, PresentTransform, SurfaceBacking, SurfaceMemoryLayout, SurfaceRect,
-    VrTraceCodec, VrTraceLimits, VrTraceMetadata, encode_trace,
+    Maxwell3dZPassReport, PixelFormat, PresentLayer, PresentTransform, SurfaceBacking,
+    SurfaceMemoryLayout, SurfaceRect, VrTraceCodec, VrTraceLimits, VrTraceMetadata, encode_trace,
 };
 use viberden_gpu_vk::{
     VkFermi2dSink, VkFermi2dSinkConfig, VkKeplerComputeSink, VkKeplerComputeSinkConfig,
@@ -425,7 +425,7 @@ impl DynamicGpuProducerLander {
                     for (producer_id, entry_base, phys_segments, spans) in landed_ssbos.entries {
                         commit_ssbo_landing_to_host(&host, producer_id, &phys_segments, &spans)
                             .map_err(|err| fail("ssbo commit", &err))?;
-                        cb_handle.record_landed_ssbo_sync(entry_base, spans);
+                        cb_handle.record_landed_ssbo_sync(producer_id, entry_base, spans);
                     }
                 }
                 Ok(LandOutcome::Landed)
@@ -2258,7 +2258,7 @@ fn land_phys_ranges_with_guards(
             for guard in guards {
                 commit_ssbo_landing_to_host(guard.host(), producer_id, &phys_segments, &spans)?;
             }
-            handle.record_landed_ssbo_sync(entry_base, spans);
+            handle.record_landed_ssbo_sync(producer_id, entry_base, spans);
         }
     }
     Ok(())
@@ -2334,14 +2334,14 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     } else {
                         handle.readback_overlapping_dirty_ssbos_exact(&phys_ranges)?
                     };
-                    for (_producer_id, entry_base, _phys_segments, spans) in landed_ssbos.entries {
+                    for (producer_id, entry_base, _phys_segments, spans) in landed_ssbos.entries {
                         for (off, data) in &spans {
                             if !data.is_empty() {
                                 let va = GpuVAddr::new(entry_base.saturating_add(*off as u64));
                                 self.write_gpu(va, data)?;
                             }
                         }
-                        handle.record_landed_ssbo_sync(entry_base, spans);
+                        handle.record_landed_ssbo_sync(producer_id, entry_base, spans);
                     }
                 }
             } else {
@@ -4806,6 +4806,31 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
             .barrier(method)
+    }
+
+    fn select_zpass_counter(&mut self, counter: Option<ChannelHandle>) -> Result<(), GpuExecError> {
+        self.sink
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
+            .select_zpass_counter(counter)
+    }
+
+    fn clear_zpass_counter(&mut self, counter: ChannelHandle) -> Result<(), GpuExecError> {
+        self.sink
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
+            .clear_zpass_counter(counter)
+    }
+
+    fn report_zpass_counter(
+        &mut self,
+        report: &Maxwell3dZPassReport,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.sink
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
+            .report_zpass_counter(report, bus)
     }
 
     fn notify_inline_cbuf_writes(&mut self, writes: &[(u64, &[u8])]) {

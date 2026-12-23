@@ -27,6 +27,7 @@ mod textures;
 mod vertex;
 mod viewport;
 mod xfb;
+mod zpass_counter;
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -123,6 +124,8 @@ pub use vertex::{
 use viewport::scale_session_extent;
 pub use viewport::{Maxwell3dScissor, Maxwell3dViewport};
 pub(crate) use xfb::XfbBufferTarget;
+use zpass_counter::ZPassCounters;
+pub(crate) use zpass_counter::{ZPassLedger, ZPassReportTarget, is_report_page_id, report_page_id};
 
 /// Content id of an SSBO and the `(offset, bytes)` spans the GPU changed.
 pub(crate) type SsboReadback = (u64, Vec<(usize, Vec<u8>)>);
@@ -415,6 +418,7 @@ pub struct Maxwell3dVkSession {
     local_pipe_hits: u64,
     local_pipe_evicted_seen: u64,
     fence_seq: GpuFenceSeq,
+    zpass: ZPassCounters,
     depth_reconfigure_count: u64,
     d24_emulated_via_d32_count: u64,
     d24_early_z_unquantized_fallback_count: u64,
@@ -624,6 +628,7 @@ impl Maxwell3dVkSession {
             local_pipe_hits: 0,
             local_pipe_evicted_seen: 0,
             fence_seq: GpuFenceSeq::ZERO,
+            zpass: ZPassCounters::default(),
             depth_reconfigure_count: 0,
             d24_emulated_via_d32_count,
             d24_early_z_unquantized_fallback_count: 0,
@@ -881,6 +886,7 @@ impl Maxwell3dVkSession {
         self.last_local_pipeline = None;
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
+        self.zpass.destroy(dev);
         if self.reusable_desc_pool != vk::DescriptorPool::null() {
             let desc_pool =
                 std::mem::replace(&mut self.reusable_desc_pool, vk::DescriptorPool::null());

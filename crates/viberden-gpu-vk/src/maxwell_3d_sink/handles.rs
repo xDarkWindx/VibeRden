@@ -16,7 +16,7 @@ use super::surface_io::{pack_dirty_storage_image_layers, pack_dirty_surface_for_
 use super::vk_err_to_exec_err;
 use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
 use crate::VkBackendError;
-use crate::maxwell_3d::Vk3dPerfAtomics;
+use crate::maxwell_3d::{Vk3dPerfAtomics, is_report_page_id};
 use crate::maxwell_3d_pool::{ShaderBuildCounters, ShaderBuildSnapshot};
 use crate::resident_surfaces::{
     DirtySurfaceIndex, ResidentSurfacePackingMeta, normalize_phys_ranges,
@@ -431,7 +431,9 @@ impl VkMaxwell3dLandHandle {
         for rec in &matched {
             // Record read history for both CPU host reads (`hl`) and GPU bus reads (`bl`) so
             // `readback_eager=history` prefetches DMA copies ahead of recurring per-frame lands.
-            self.dirty_ssbos.record_read_history(rec.entry_base);
+            if !is_report_page_id(rec.content_id) {
+                self.dirty_ssbos.record_read_history(rec.entry_base);
+            }
             let gpu_spans = diffs
                 .iter()
                 .find(|(cid, _)| *cid == rec.content_id)
@@ -451,8 +453,16 @@ impl VkMaxwell3dLandHandle {
     }
 
     /// Records a bus-landed dirty SSBO so `SsboContentCache` mirrors its host copy & RO stamps.
-    pub fn record_landed_ssbo_sync(&self, entry_base: u64, spans: Vec<(usize, Vec<u8>)>) {
-        self.dirty_ssbos.push_host_sync(entry_base, spans);
+    pub fn record_landed_ssbo_sync(
+        &self,
+        producer_id: u64,
+        entry_base: u64,
+        spans: Vec<(usize, Vec<u8>)>,
+    ) {
+        // A page of reports has no storage buffer of its own, only maybe one at the same address.
+        if !is_report_page_id(producer_id & 0xFFFF_FFFF) {
+            self.dirty_ssbos.push_host_sync(entry_base, spans);
+        }
     }
 
     /// Returns `true` if any dirty resident surface overlaps `phys_ranges` (fast bbox pre-check).

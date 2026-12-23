@@ -3,6 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
+use viberden_gpu_core::Maxwell3dZPassReport;
 use viberden_gpu_core::maxwell::{
     BlockLinearRuns, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
     Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
@@ -13,7 +14,7 @@ use viberden_policy::GpuResidencyMode;
 use viberden_shader::{
     MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest, ShaderStage, XfbConfig, XfbVarying,
 };
-use viberden_types::{ByteLen, GpuVAddr};
+use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
 use super::VkMaxwell3dSink;
 use super::bindless_heap::fetch_bindless_heap;
@@ -52,7 +53,7 @@ use super::textures::{
 };
 use super::worker::{
     ActiveSessionKey, CachedDrawPreamblePayload, LastDrawPreambleCache, OptionalDrawStages,
-    ResidentDrawInputs, WorkerDrawReq, WorkerMsg, compute_stream_attr_ends,
+    ResidentDrawInputs, WorkerDrawReq, WorkerMsg, ZPassMsg, compute_stream_attr_ends,
 };
 use crate::cache_budget::CacheBudget;
 use crate::maxwell_3d::{
@@ -526,6 +527,22 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.send_async_worker_msg(WorkerMsg::GraphicsBarrier)?;
         }
         Ok(())
+    }
+
+    fn select_zpass_counter(&mut self, counter: Option<ChannelHandle>) -> Result<(), GpuExecError> {
+        self.send_zpass_selection(counter)
+    }
+
+    fn clear_zpass_counter(&mut self, counter: ChannelHandle) -> Result<(), GpuExecError> {
+        self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter)))
+    }
+
+    fn report_zpass_counter(
+        &mut self,
+        report: &Maxwell3dZPassReport,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.write_zpass_report(report, bus)
     }
 
     fn notify_inline_cbuf_writes(&mut self, writes: &[(u64, &[u8])]) {

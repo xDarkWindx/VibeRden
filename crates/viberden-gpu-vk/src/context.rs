@@ -468,6 +468,7 @@ impl LogicalDeviceFeatureFlags {
     const SAMPLER_FILTER_MINMAX: u64 = 0x8000_0000;
     const TRANSFORM_FEEDBACK: u64 = 1 << 32;
     const SUBGROUP_SIZE_CONTROL: u64 = 1 << 33;
+    const OCCLUSION_QUERY_PRECISE: u64 = 1 << 37;
     const ALL: Self = Self(u64::MAX);
 
     const fn contains(self, bit: u64) -> bool {
@@ -531,6 +532,12 @@ fn select_enabled_10_features(
     {
         enabled_bits |= LogicalDeviceFeatureFlags::DEPTH_CLAMP;
         en10 = en10.depth_clamp(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::OCCLUSION_QUERY_PRECISE)
+        && supported_10.occlusion_query_precise == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::OCCLUSION_QUERY_PRECISE;
+        en10 = en10.occlusion_query_precise(true);
     }
     if allow_features.contains(LogicalDeviceFeatureFlags::FRAGMENT_STORES_AND_ATOMICS)
         && supported_10.fragment_stores_and_atomics == vk::TRUE
@@ -911,6 +918,8 @@ fn init_logical_device(
         .shader_draw_parameters(opt.shader_draw_parameters);
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
+        // Every Vulkan 1.2 device has it.
+        .host_query_reset(true)
         .shader_float16(opt.shader_float16)
         .shader_buffer_int64_atomics(opt.shader_buffer_i64_atomics)
         .sampler_mirror_clamp_to_edge(opt.sampler_mirror_clamp_to_edge)
@@ -1522,6 +1531,13 @@ impl VkHeadlessContext {
     pub const fn depth_clamp_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::DEPTH_CLAMP)
+    }
+
+    /// Returns whether Vulkan 1.0 `occlusionQueryPrecise` was enabled on the logical device.
+    #[must_use]
+    pub const fn occlusion_query_precise_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::OCCLUSION_QUERY_PRECISE)
     }
 
     /// Returns whether `VK_EXT_robustness2::robustBufferAccess2` was enabled on the logical device.
@@ -2381,7 +2397,8 @@ mod tests {
         // Each bit independently gated by both `allow` and `supported`.
         let all_sup_10 = all_sup
             .fragment_stores_and_atomics(true)
-            .vertex_pipeline_stores_and_atomics(true);
+            .vertex_pipeline_stores_and_atomics(true)
+            .occlusion_query_precise(true);
         for bit in [
             F::INDEPENDENT_BLEND,
             F::LARGE_POINTS,
@@ -2392,6 +2409,7 @@ mod tests {
             F::DEPTH_CLAMP,
             F::FRAGMENT_STORES_AND_ATOMICS,
             F::VERTEX_PIPELINE_STORES_AND_ATOMICS,
+            F::OCCLUSION_QUERY_PRECISE,
         ] {
             let (only, _) = select_enabled_10_features(F(bit), &all_sup_10);
             assert_eq!(only, F(bit));

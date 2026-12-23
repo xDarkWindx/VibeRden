@@ -529,7 +529,9 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             BackOp::SyncpointIncrement { id } => {
                 self.record_syncpoint_increment(*id);
             }
-            BackOp::Barrier3d { .. } | BackOp::SemaphoreReportAcquire { .. } => {}
+            BackOp::Barrier3d { .. }
+            | BackOp::SemaphoreReportAcquire { .. }
+            | BackOp::ZPassCounter { .. } => {}
             BackOp::SemaphoreRelease {
                 addr,
                 payload,
@@ -562,6 +564,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
                 self.last_unknown_write_origin = UnknownWriteOrigin::Draw3d;
             }
             BackOp::ClearSurface(_)
+            | BackOp::CounterReport { .. }
             | BackOp::I2mUpload { .. }
             | BackOp::DmaCopy { .. }
             | BackOp::DmaClear { .. } => {

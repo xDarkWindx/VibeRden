@@ -222,6 +222,10 @@ pub mod maxwell3d_reg {
     pub const RENDER_ENABLE_MODE: u16 = 0x0556;
     /// `RENDER_ENABLE_OVERRIDE` (`0x1944 / 4`: `0` = use the mode, `1` = always, `2` = never).
     pub const RENDER_ENABLE_OVERRIDE: u16 = 0x0651;
+    /// `ZPASS_PIXEL_COUNT_ENABLE` (`0x1514 / 4`): whether draws add to the depth-test counter.
+    pub const ZPASS_PIXEL_COUNT_ENABLE: u16 = 0x0545;
+    /// `CLEAR_REPORT_VALUE` (`0x1530 / 4`): zeroes the counter it names.
+    pub const CLEAR_REPORT_VALUE: u16 = 0x054C;
     /// `FRAMEBUFFER_SRGB` (`0x15B8 / 4`, power-on default `1`).
     pub const FRAMEBUFFER_SRGB: u16 = 0x056E;
     /// `DEPTH_BIAS` (`0x15BC / 4`, IEEE-754 `f32`, 2x Vulkan constant depth bias factor).
@@ -1510,6 +1514,50 @@ pub struct Maxwell3dDrawState {
     pub transform_feedback: Option<Box<Maxwell3dTransformFeedback>>,
 }
 
+/// `CLEAR_REPORT_VALUE` naming the counter of samples that pass the depth test.
+const CLEAR_REPORT_ZPASS_PIXEL_COUNT: u32 = 1;
+
+/// Change of the counter of samples that pass the depth test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maxwell3dZPassCounterOp {
+    /// Whether the next draws add their samples.
+    Enable(bool),
+    /// Back to zero.
+    Clear,
+}
+
+/// What a `REPORT_SEMAPHORE_QUERY` report contains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maxwell3dReport {
+    /// The payload of the semaphore.
+    Payload,
+    /// The value of a counter.
+    Counter(Maxwell3dCounter),
+}
+
+/// Counters a report can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maxwell3dCounter {
+    /// Samples that passed the depth test since the counter was cleared.
+    ZPassPixelCount,
+    /// A counter that is not implemented, by its hardware number.
+    Other(u8),
+}
+
+impl Maxwell3dReport {
+    /// Decodes bits `23..=27` of `REPORT_SEMAPHORE_QUERY`.
+    #[must_use]
+    pub const fn from_query(query: u32) -> Self {
+        let [kind, _, _, _] = (query.wrapping_shr(23) & 0x1F).to_le_bytes();
+        match kind {
+            0 => Self::Payload,
+            // The 32-bit and the 64-bit forms of the same counter.
+            2 | 21 => Self::Counter(Maxwell3dCounter::ZPassPixelCount),
+            other => Self::Counter(Maxwell3dCounter::Other(other)),
+        }
+    }
+}
+
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Maxwell3dOpKind {
@@ -1558,8 +1606,12 @@ pub enum Maxwell3dOpKind {
         /// Captured draw state snapshot.
         state: Box<Maxwell3dDrawState>,
     },
+    /// Change of the counter of samples that pass the depth test.
+    ZPassCounter(Maxwell3dZPassCounterOp),
     /// Maxwell 3D semaphore / query report (`REPORT_SEMAPHORE_QUERY`).
     SemaphoreReport {
+        /// What the report contains.
+        report: Maxwell3dReport,
         /// Target 40-bit GPU virtual address.
         addr: GpuVAddr,
         /// Semaphore payload word.
@@ -1662,6 +1714,7 @@ impl Maxwell3dOp {
                 Ok(Some(decision))
             }
             Maxwell3dOpKind::SemaphoreReport { .. }
+            | Maxwell3dOpKind::ZPassCounter(_)
             | Maxwell3dOpKind::Syncpoint { .. }
             | Maxwell3dOpKind::Barrier { .. }
             | Maxwell3dOpKind::InlineUpload(_)
@@ -1749,10 +1802,17 @@ trait Op3dOut {
         clean_l2: bool,
         condition: u8,
     );
+    fn push_zpass_counter(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        op: Maxwell3dZPassCounterOp,
+    );
     fn push_semaphore_report(
         &mut self,
         pos: WritePos,
         channel: ChannelHandle,
+        report: Maxwell3dReport,
         addr: GpuVAddr,
         payload: u32,
         byte_len: ByteLen,
@@ -1883,10 +1943,28 @@ impl Op3dOut for Vec<Maxwell3dOp> {
         });
     }
 
+    fn push_zpass_counter(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        op: Maxwell3dZPassCounterOp,
+    ) {
+        self.push(Maxwell3dOp {
+            pos,
+            channel,
+            reads: Vec::new(),
+            bound_attachments: Vec::new(),
+            actually_written_attachments: Vec::new(),
+            guest_memory_writes: Vec::new(),
+            kind: Maxwell3dOpKind::ZPassCounter(op),
+        });
+    }
+
     fn push_semaphore_report(
         &mut self,
         pos: WritePos,
         channel: ChannelHandle,
+        report: Maxwell3dReport,
         addr: GpuVAddr,
         payload: u32,
         byte_len: ByteLen,
@@ -1902,6 +1980,7 @@ impl Op3dOut for Vec<Maxwell3dOp> {
             actually_written_attachments: Vec::new(),
             guest_memory_writes: writes,
             kind: Maxwell3dOpKind::SemaphoreReport {
+                report,
                 addr,
                 payload,
                 byte_len,
@@ -2102,10 +2181,20 @@ impl Op3dOut for Vec<Front3dOp> {
         self.push(Front3dOp::Syncpoint { id });
     }
 
+    fn push_zpass_counter(
+        &mut self,
+        _pos: WritePos,
+        channel: ChannelHandle,
+        op: Maxwell3dZPassCounterOp,
+    ) {
+        self.push(Front3dOp::ZPassCounter { channel, op });
+    }
+
     fn push_semaphore_report(
         &mut self,
         _pos: WritePos,
-        _channel: ChannelHandle,
+        channel: ChannelHandle,
+        report: Maxwell3dReport,
         addr: GpuVAddr,
         payload: u32,
         byte_len: ByteLen,
@@ -2115,6 +2204,8 @@ impl Op3dOut for Vec<Front3dOp> {
     ) {
         let len_u8 = u8::try_from(byte_len.get()).unwrap_or(16);
         self.push(Front3dOp::SemaphoreReport {
+            channel,
+            report,
             addr,
             payload,
             byte_len: len_u8,
@@ -2260,6 +2351,10 @@ impl Op3dOut for Vec<Front3dOp> {
 
 /// Pure Maxwell 3D (`0xB197`) and Ampere 3D (`0xC797`) engine owning its shadow register bank,
 /// MME/MME64 state, native root tables, and inline upload state.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one independent latch of the engine"
+)]
 #[derive(Debug, Clone)]
 pub struct Maxwell3dEngine {
     regs: RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
@@ -4909,6 +5004,16 @@ impl Maxwell3dEngine {
                 let topology = resolved.wrapping_shr(28) & 0x7;
                 out.push_draw_arrays(self, pos, channel, first, count, topology)?;
             }
+            maxwell3d_reg::ZPASS_PIXEL_COUNT_ENABLE => {
+                let enabled = resolved & 1 != 0;
+                out.push_zpass_counter(pos, channel, Maxwell3dZPassCounterOp::Enable(enabled));
+            }
+            maxwell3d_reg::CLEAR_REPORT_VALUE => {
+                // The other counters are not implemented and always report zero.
+                if resolved == CLEAR_REPORT_ZPASS_PIXEL_COUNT {
+                    out.push_zpass_counter(pos, channel, Maxwell3dZPassCounterOp::Clear);
+                }
+            }
             maxwell3d_reg::REPORT_SEMAPHORE_QUERY => {
                 self.decode_semaphore_report(pos, channel, resolved, out)?;
             }
@@ -5266,8 +5371,9 @@ impl Maxwell3dEngine {
                 _ => (Vec::new(), Vec::new()),
             }
         };
+        let report = Maxwell3dReport::from_query(query);
         out.push_semaphore_report(
-            pos, channel, addr, payload, byte_len, operation, reads, writes,
+            pos, channel, report, addr, payload, byte_len, operation, reads, writes,
         );
         Ok(())
     }
@@ -6694,6 +6800,8 @@ const fn build_special_3d_method_mask() -> [u64; SPECIAL_3D_METHOD_MASK_WORDS] {
     mark(&mut mask, maxwell3d_reg::DRAW_END);
     mark(&mut mask, maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST);
     mark(&mut mask, maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT);
+    mark(&mut mask, maxwell3d_reg::ZPASS_PIXEL_COUNT_ENABLE);
+    mark(&mut mask, maxwell3d_reg::CLEAR_REPORT_VALUE);
     mark(&mut mask, maxwell3d_reg::REPORT_SEMAPHORE_QUERY);
     mark(&mut mask, maxwell3d_reg::SYNC_INFO);
     mark(&mut mask, maxwell3d_reg::WAIT_FOR_IDLE);

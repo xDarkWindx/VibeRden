@@ -3707,6 +3707,10 @@ impl VkMaxwell3dSink {
 
         if let Some(v_req) = verify_req {
             let (v_tx, v_rx) = mpsc::sync_channel(1);
+            // The guest drew once, so the second draw does not count. The next one selects again.
+            if self.selected_zpass_counter().is_some() {
+                self.send_zpass_selection(None)?;
+            }
             if self
                 .ensure_worker_flushed()?
                 .send(WorkerMsg::Draw {

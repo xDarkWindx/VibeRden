@@ -2038,6 +2038,7 @@ impl Maxwell3dVkSession {
                         );
                     }
                 }
+                self.count_zpass_of_next_draw(&dev, cb)?;
                 if let Some(ref xfb) = transient.xfb {
                     let tfb = tfb_dev
                         .as_ref()

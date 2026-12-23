@@ -3,15 +3,17 @@
 use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{
-    BlockLinearRuns, GpuMemoryBus, GpuMemoryReader, Maxwell3dClearSnapshot,
+    BlockLinearRuns, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, Maxwell3dClearSnapshot,
     Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool, Maxwell3dDrawSink, Maxwell3dRenderTarget,
     Maxwell3dScissor as CoreScissor, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
     Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
+    MaxwellChannelExecutor, maxwell3d_reg,
 };
 use viberden_gpu_core::pipeline::GpuVAddrRange;
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, TicDescriptor};
+use viberden_policy::GpuResidencyMode;
 use viberden_shader::{MaxwellHeader, ShaderStage, TexTarget, texture_2d_descriptor_binding};
-use viberden_types::{ByteLen, GpuVAddr};
+use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::super::ranges::PhysRangeCache;
 use super::super::textures::{
@@ -20,9 +22,10 @@ use super::super::textures::{
 use super::super::worker::{ActiveSessionKey, WorkerMsg, should_publish_resident_snapshot};
 use super::super::{BIND_GROUP_STAGE_FRAGMENT, VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use super::draw::setup_texs_depth_blend_bus;
+use super::fixed_function::build_user_clip_test_pb;
 use super::{
-    ResidentTestBus, build_shader_stream, enc_ald, enc_ast, enc_exit, enc_mov32i,
-    make_tic_a8b8g8r8, make_tsc, sample_draw_snapshot,
+    ResidentTestBus, build_shader_stream, enc_ald, enc_ast, enc_exit, enc_mov32i, encode_f32s,
+    make_gpfifo_entry, make_tic_a8b8g8r8, make_tsc, push_inc, push_one, sample_draw_snapshot,
 };
 use crate::maxwell_3d::{ResidentTexBinding, ResidentTexSource};
 use crate::maxwell_3d_state::{Maxwell3dSamplerConfig, f32_to_z24};
@@ -3084,4 +3087,156 @@ fn resident_steady_state_draws_and_clears_keep_mirror_epoch_warm() {
     let report = sink.finish().unwrap();
     assert_eq!(report.error_count, 0, "{:?}", report.messages);
     assert_eq!(report.warning_count, 0, "{:?}", report.messages);
+}
+
+/// Draws over a 4x4 target with the depth-test counter on and off, and four reports in between.
+fn push_counted_draws(pb: &mut Vec<u32>, reports_va: u32) {
+    let draw = |pb: &mut Vec<u32>, w: u32, h: u32| {
+        push_inc(pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+        push_one(pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(pb, maxwell3d_reg::DRAW_END, 0);
+    };
+    let report = |pb: &mut Vec<u32>, slot: u32| {
+        push_inc(
+            pb,
+            maxwell3d_reg::REPORT_SEMAPHORE_BASE,
+            &[0, reports_va.saturating_add(slot << 4), 0, 2 | (21 << 23)],
+        );
+    };
+    push_one(pb, maxwell3d_reg::CLEAR_REPORT_VALUE, 1);
+    push_one(pb, maxwell3d_reg::ZPASS_PIXEL_COUNT_ENABLE, 1);
+    report(pb, 0);
+    draw(pb, 4, 4);
+    draw(pb, 2, 1);
+    report(pb, 1);
+    push_one(pb, maxwell3d_reg::ZPASS_PIXEL_COUNT_ENABLE, 0);
+    draw(pb, 4, 4);
+    push_one(pb, maxwell3d_reg::ZPASS_PIXEL_COUNT_ENABLE, 1);
+    draw(pb, 1, 3);
+    report(pb, 2);
+    push_one(pb, maxwell3d_reg::CLEAR_REPORT_VALUE, 1);
+    draw(pb, 1, 1);
+    report(pb, 3);
+}
+
+#[test]
+fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
+    const REPORTS: u32 = 0x0030_0FC0;
+    let (rt_va, vb_va, prog_va, cmd_va) = (
+        0x0010_0000u32,
+        0x0014_0000u32,
+        0x0018_0000u32,
+        0x0020_0000u64,
+    );
+    let vs = build_shader_stream(
+        MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+        &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+    );
+    let fs = build_shader_stream(
+        MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+        &[
+            enc_mov32i(0, 0),
+            enc_mov32i(1, 1.0_f32.to_bits()),
+            enc_mov32i(2, 0),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let setup = build_user_clip_test_pb([rt_va, vb_va, prog_va], (4, 4), 0, 0, true);
+    let mut counted = Vec::new();
+    push_counted_draws(&mut counted, REPORTS);
+
+    for mode in [
+        GpuResidencyMode::Exact,
+        GpuResidencyMode::Verify,
+        GpuResidencyMode::Resident,
+    ] {
+        let mut bus = ResidentTestBus::new(0xE_0000_0000);
+        bus.inner.map_zero(u64::from(rt_va), 0x1000);
+        bus.inner.map_zero(u64::from(vb_va), 0x1000);
+        bus.inner.map_zero(u64::from(prog_va), 0x3000);
+        bus.inner.map_zero(cmd_va, 0x2000);
+        bus.inner.map_zero(0x0030_0000, 0x1000);
+        bus.inner.write_bytes(
+            u64::from(vb_va),
+            &encode_f32s(&[
+                -1.0, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0,
+            ]),
+        );
+        bus.inner.write_bytes(u64::from(prog_va), &vs);
+        bus.inner.write_bytes(u64::from(prog_va + 0x1000), &fs);
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: mode,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 32).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut submit = |bus: &mut ResidentTestBus, sink: &mut VkMaxwell3dSink, pb: &[u32]| {
+            bus.inner.write_words(cmd_va, pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                bus,
+                sink,
+            )
+            .unwrap();
+        };
+        let reports = |bus: &ResidentTestBus| {
+            [0u64, 1, 2, 3].map(|slot| {
+                let at = u64::from(REPORTS) + slot * 16;
+                let word = |off| bus.inner.mem[&(at + off)];
+                (
+                    u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7].map(word)),
+                    u64::from_le_bytes([8, 9, 10, 11, 12, 13, 14, 15].map(word)),
+                )
+            })
+        };
+        let want = [0, 18, 21, 1].map(|samples| (samples, 1_000_000));
+        submit(&mut bus, &mut sink, &setup);
+        submit(&mut bus, &mut sink, &counted);
+        if mode == GpuResidencyMode::Resident {
+            assert_eq!(reports(&bus), [(0, 0); 4], "nobody read them yet");
+            assert_eq!(sink.land_handle().dirty_ssbo_count(), 1);
+            sink.flush_dirty_ssbos(&mut bus).unwrap();
+            assert_eq!(sink.land_handle().dirty_ssbo_count(), 0);
+        }
+        assert_eq!(reports(&bus), want, "{mode:?}");
+
+        // Someone else reads the page while the draws are still being recorded.
+        bus.inner.write_bytes(u64::from(REPORTS), &[0xAA; 64]);
+        submit(&mut bus, &mut sink, &counted);
+        if mode == GpuResidencyMode::Resident {
+            let mut phys = Vec::new();
+            bus.resolve_gpu_physical_ranges(
+                GpuVAddr::new(u64::from(REPORTS)),
+                ByteLen::new(16),
+                &mut phys,
+            )
+            .unwrap();
+            let handle = sink.land_handle();
+            assert!(handle.overlaps_dirty_ssbo_exact_phys_ranges(&phys));
+            let landed = handle
+                .readback_overlapping_dirty_ssbos_exact(&phys)
+                .unwrap();
+            assert_eq!(landed.entries.len(), 1);
+            for (_, page_va, _, spans) in &landed.entries {
+                for (offset, bytes) in spans {
+                    bus.inner.write_bytes(page_va + *offset as u64, bytes);
+                }
+            }
+        }
+        assert_eq!(reports(&bus), want, "{mode:?}, second time");
+        assert_eq!(sink.rt_verify_mismatches(), 0);
+        let report = sink.finish().unwrap();
+        assert_eq!(
+            (report.error_count, report.warning_count),
+            (0, 0),
+            "{report:?}"
+        );
+    }
 }

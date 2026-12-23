@@ -28,10 +28,11 @@ use super::{
     AcquireCheck, AcquireWaiters, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DmaClearOp,
     DmaCopyOp, DmaOperandLayout, DmaRemapPayload, DrawStateGens, FailClosed3dSink, Fermi2dEngine,
     Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, InlineCbufBatch,
-    KeplerComputeSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dDrawSink,
-    Maxwell3dDrawState, Maxwell3dEngine, MaxwellComputeEngine, MaxwellFrontError, MaxwellOp,
-    MaxwellOpKind, MmeLimits, NativeQmdScheduler, NativeRootTables, Puller, PullerLimits,
-    SemaphoreAcquireOp, SemaphoreAction, SyncpointAction, TuringMmeProgramSnapshot,
+    KeplerComputeSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dCounter,
+    Maxwell3dDrawSink, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dReport,
+    Maxwell3dZPassCounterOp, Maxwell3dZPassReport, MaxwellComputeEngine, MaxwellFrontError,
+    MaxwellOp, MaxwellOpKind, MmeLimits, NativeQmdScheduler, NativeRootTables, Puller,
+    PullerLimits, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction, TuringMmeProgramSnapshot,
     TuringMmeSharedContext,
     back_op::Front3dOp,
     block_linear_footprint_bytes,
@@ -2464,7 +2465,13 @@ impl MaxwellFrontExecutor {
                     self.last_op_tag = "3d_syncpoint";
                     let _ = sink.push_op(BackOp::SyncpointIncrement { id: u32::from(id) })?;
                 }
+                Front3dOp::ZPassCounter { channel, op } => {
+                    self.last_op_tag = "3d_zpass_counter";
+                    let _ = sink.push_op(BackOp::ZPassCounter { channel, op })?;
+                }
                 Front3dOp::SemaphoreReport {
+                    channel,
+                    report,
                     addr,
                     payload,
                     byte_len,
@@ -2472,16 +2479,24 @@ impl MaxwellFrontExecutor {
                 } => {
                     self.last_op_tag = "3d_semaphore_report";
                     match operation {
+                        // Tegra/Ampere 3D null-address semaphore reports act as pipeline flush
+                        // barriers without writing guest memory (`Vibeden` `query_cache.h:481`).
+                        0 | 2 if addr.get() == 0 => {}
                         0 | 2 => {
-                            // Tegra/Ampere 3D null-address semaphore reports act as pipeline flush
-                            // barriers without writing guest memory (`Vibeden` `query_cache.h:481`).
-                            if addr.get() != 0 {
-                                let _ = sink.push_op(BackOp::SemaphoreReportRelease {
+                            let op = match report {
+                                Maxwell3dReport::Payload => BackOp::SemaphoreReportRelease {
                                     addr,
                                     payload,
                                     byte_len,
-                                })?;
-                            }
+                                },
+                                Maxwell3dReport::Counter(counter) => BackOp::CounterReport {
+                                    channel,
+                                    counter,
+                                    addr,
+                                    byte_len,
+                                },
+                            };
+                            let _ = sink.push_op(op)?;
                         }
                         1 => {
                             let _ =
@@ -2781,6 +2796,8 @@ pub struct MaxwellBackExecutor {
     fermi_2d: Fermi2dEngine,
     maxwell_compute: MaxwellComputeEngine,
     cached_draw_snap: Option<CachedDrawSnap>,
+    /// Counter the draws of this channel add to, while the guest has it on.
+    zpass_counter: Option<ChannelHandle>,
     waiters: AcquireWaiters,
     last_op_tag: &'static str,
     timing_enabled: bool,
@@ -2819,6 +2836,7 @@ impl MaxwellBackExecutor {
             fermi_2d: Fermi2dEngine::new(),
             maxwell_compute,
             cached_draw_snap: None,
+            zpass_counter: None,
             waiters: AcquireWaiters::default(),
             last_op_tag: "init",
             timing_enabled: true,
@@ -2909,6 +2927,7 @@ impl MaxwellBackExecutor {
         self.maxwell_compute.set_shared_turing_context(turing_ctx);
         self.maxwell_compute.set_shared_qmd_scheduler(qmd_sched);
         self.cached_draw_snap = None;
+        self.zpass_counter = None;
     }
 
     fn recycle_draw_state_box(&mut self, state: Box<Maxwell3dDrawState>) {
@@ -2996,7 +3015,15 @@ impl MaxwellBackExecutor {
                         }
                         self.recycle_draw_state_box(base.state);
                         let done = if let Some(ref cached) = self.cached_draw_snap {
-                            sink_3d.draw_with_state_epoch(&cached.snap, base.state_epoch, bus)
+                            sink_3d
+                                .select_zpass_counter(self.zpass_counter)
+                                .and_then(|()| {
+                                    sink_3d.draw_with_state_epoch(
+                                        &cached.snap,
+                                        base.state_epoch,
+                                        bus,
+                                    )
+                                })
                         } else {
                             Ok(())
                         };
@@ -3110,7 +3137,9 @@ impl MaxwellBackExecutor {
                     }
                 }
                 let state_epoch = delta.state_epoch;
-                let done = sink_3d.draw_with_state_epoch(snap, state_epoch, bus);
+                let done = sink_3d
+                    .select_zpass_counter(self.zpass_counter)
+                    .and_then(|()| sink_3d.draw_with_state_epoch(snap, state_epoch, bus));
                 self.recycle_draw_delta_box(delta);
                 stats.draw_deltas = stats.draw_deltas.saturating_add(1);
                 let res = count_or_skip(done, sink_3d, &mut stats.draws_3d);
@@ -3190,6 +3219,50 @@ impl MaxwellBackExecutor {
                 res?;
                 stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
                 Ok(())
+            }
+
+            BackOp::ZPassCounter { channel, op } => {
+                self.last_op_tag = "3d_zpass_counter";
+                match op {
+                    Maxwell3dZPassCounterOp::Enable(enabled) => {
+                        self.zpass_counter = enabled.then_some(channel);
+                        Ok(())
+                    }
+                    Maxwell3dZPassCounterOp::Clear => sink_3d.clear_zpass_counter(channel),
+                }
+            }
+
+            BackOp::CounterReport {
+                channel,
+                counter,
+                addr,
+                byte_len,
+            } => {
+                self.last_op_tag = "3d_counter_report";
+                let t_3o = self.timing_enabled.then(std::time::Instant::now);
+                let done = match counter {
+                    Maxwell3dCounter::ZPassPixelCount => {
+                        let report = Maxwell3dZPassReport {
+                            channel,
+                            addr,
+                            byte_len,
+                        };
+                        sink_3d.report_zpass_counter(&report, bus)
+                    }
+                    Maxwell3dCounter::Other(kind) => report_unimplemented_counter(
+                        bus, addr, byte_len,
+                    )
+                    .and(Err(GpuExecError::UnsupportedOp {
+                        op: unimplemented_counter_label(kind),
+                    })),
+                };
+                let res = count_or_skip(done, sink_3d, &mut stats.semaphore_releases);
+                if let Some(t) = t_3o {
+                    stats.m3d_op_ns = stats
+                        .m3d_op_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+                res
             }
 
             BackOp::SemaphoreReportAcquire { addr, payload } => {
@@ -4849,6 +4922,38 @@ fn evaluate_semaphore_acquire(
     bus.read_gpu(addr, &mut raw)?;
     let word = u32::from_le_bytes(raw);
     Ok(evaluate_acquire_word(word, payload, op))
+}
+
+/// Reports a counter that nothing increments: the guest still gets a report with its timestamp, so
+/// it does not wait forever for one.
+fn report_unimplemented_counter(
+    bus: &mut dyn GpuMemoryBus,
+    addr: GpuVAddr,
+    byte_len: u8,
+) -> Result<(), GpuExecError> {
+    write_semaphore_release(bus, addr, 0, ByteLen::new(u64::from(byte_len)))
+}
+
+/// Names a counter that is not implemented by its number in `REPORT_SEMAPHORE_QUERY`.
+const fn unimplemented_counter_label(kind: u8) -> &'static str {
+    match kind {
+        1 => "maxwell3d_report_vertices_generated",
+        3 => "maxwell3d_report_primitives_generated",
+        4 => "maxwell3d_report_alpha_beta_clocks",
+        5 => "maxwell3d_report_vertex_shader_invocations",
+        6 | 30 => "maxwell3d_report_streaming_primitives_not_written",
+        7 => "maxwell3d_report_geometry_shader_invocations",
+        9 => "maxwell3d_report_geometry_shader_primitives",
+        10 | 12 | 14 | 16 => "maxwell3d_report_zcull_stats",
+        11 => "maxwell3d_report_streaming_primitives_succeeded",
+        13 => "maxwell3d_report_streaming_primitives_needed",
+        15 | 17 => "maxwell3d_report_clipper",
+        18 => "maxwell3d_report_vtg_primitives_out",
+        19 => "maxwell3d_report_pixel_shader_invocations",
+        26 => "maxwell3d_report_streaming_byte_count",
+        27 | 29 | 31 => "maxwell3d_report_tessellation",
+        _ => "maxwell3d_report_unknown_counter",
+    }
 }
 
 fn write_semaphore_release(

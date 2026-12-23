@@ -1,0 +1,615 @@
+//! Counters of samples that pass the depth test, measured with Vulkan occlusion queries.
+//!
+//! The guest reads a counter that grows with every draw, while a Vulkan query measures one stretch
+//! of draws inside a render pass. [`ZPassLedger`] keeps the stretches, clears and reports in the
+//! order of the stream and adds them up once the GPU finished them.
+
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use ash::vk;
+use viberden_gpu_core::counter_report_bytes;
+use viberden_types::{ChannelHandle, GpuFenceSeq};
+
+use super::perf::Vk3dPerfAtomics;
+use super::ssbos::NULL_SSBO_CONTENT_ID;
+use super::{Maxwell3dVkSession, Res, SsboReadback, finished_err};
+use crate::VkBackendError as E;
+use crate::cmd_ops::wait_timeline_semaphore_raw;
+use crate::context::VkHeadlessContext;
+use crate::context_probe::vk_err;
+use crate::resident_surfaces::FxHashMap;
+use crate::resources::dev_handles;
+
+const QUERIES_PER_POOL: u32 = 4096;
+const PAGE_BYTES: usize = 0x1000;
+const PAGE_MASK_WORDS: usize = PAGE_BYTES / 64;
+
+/// First id of the guest pages that hold reports. They share the index of bytes the GPU wrote with
+/// the storage buffers, whose ids count up from 1.
+const FIRST_REPORT_PAGE_ID: u64 = 0x8000_0000;
+
+/// Id of the `index`-th guest page that holds reports.
+pub(crate) const fn report_page_id(index: u32) -> u64 {
+    FIRST_REPORT_PAGE_ID | (index as u64 & (FIRST_REPORT_PAGE_ID - 1))
+}
+
+/// Whether an id of the index of bytes the GPU wrote is a page of reports.
+pub(crate) const fn is_report_page_id(id: u64) -> bool {
+    id >= FIRST_REPORT_PAGE_ID && id != NULL_SSBO_CONTENT_ID
+}
+
+/// Occlusion query of one stretch of draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QuerySlot {
+    pool: vk::QueryPool,
+    index: u32,
+}
+
+/// Where a report goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ZPassReportTarget {
+    /// Page of the report, from [`report_page_id`].
+    pub(crate) page: u64,
+    /// Offset in the page. The report ends within it.
+    pub(crate) offset: u16,
+    /// `4` or `16`.
+    pub(crate) byte_len: u8,
+    pub(crate) timestamp_ns: u64,
+}
+
+/// Query of a draw that is submitted alone, and how precise it is.
+pub(super) type LoneDrawQuery = (QuerySlot, vk::QueryControlFlags);
+
+#[derive(Debug, Clone, Copy)]
+enum CounterEvent {
+    Samples(ChannelHandle, QuerySlot),
+    Clear(ChannelHandle),
+    Report(ChannelHandle, ZPassReportTarget),
+}
+
+/// Report bytes of one guest page that did not reach guest memory yet.
+struct ReportPage {
+    bytes: Box<[u8; PAGE_BYTES]>,
+    written: [u64; PAGE_MASK_WORDS],
+    /// Reports whose value is not known yet.
+    waiting: u32,
+}
+
+impl ReportPage {
+    fn new() -> Self {
+        Self {
+            bytes: Box::new([0; PAGE_BYTES]),
+            written: [0; PAGE_MASK_WORDS],
+            waiting: 0,
+        }
+    }
+
+    fn write(&mut self, offset: usize, report: &[u8]) {
+        let end = offset.saturating_add(report.len());
+        let Some(dst) = self.bytes.get_mut(offset..end) else {
+            return;
+        };
+        dst.copy_from_slice(report);
+        for byte in offset..end {
+            if let Some(word) = self.written.get_mut(byte / 64) {
+                *word |= 1 << (byte % 64);
+            }
+        }
+    }
+
+    fn is_written(&self, byte: usize) -> bool {
+        self.written
+            .get(byte / 64)
+            .is_some_and(|word| word >> (byte % 64) & 1 != 0)
+    }
+
+    /// Takes the written bytes as `(offset, bytes)` runs.
+    fn take_written(&mut self) -> Vec<(usize, Vec<u8>)> {
+        let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (byte, &value) in self.bytes.iter().enumerate() {
+            if !self.is_written(byte) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((start, run)) if start.saturating_add(run.len()) == byte => run.push(value),
+                _ => runs.push((byte, vec![value])),
+            }
+        }
+        self.written = [0; PAGE_MASK_WORDS];
+        runs
+    }
+}
+
+/// Counters, and what happened to them that the GPU did not finish yet, in the order of the stream.
+#[derive(Default)]
+pub(crate) struct ZPassLedger {
+    /// Counter the next draws add to.
+    selected: Option<ChannelHandle>,
+    /// Events of the command buffer being recorded.
+    recording: Vec<CounterEvent>,
+    /// Events of the submitted command buffers, oldest first.
+    submitted: VecDeque<(u64, Vec<CounterEvent>)>,
+    totals: FxHashMap<ChannelHandle, u64>,
+    pages: FxHashMap<u64, ReportPage>,
+}
+
+impl ZPassLedger {
+    pub(crate) fn select(&mut self, counter: Option<ChannelHandle>) {
+        self.selected = counter;
+    }
+
+    pub(crate) fn clear(&mut self, counter: ChannelHandle) {
+        self.recording.push(CounterEvent::Clear(counter));
+    }
+
+    pub(crate) fn report(&mut self, counter: ChannelHandle, target: ZPassReportTarget) {
+        let page = self
+            .pages
+            .entry(target.page)
+            .or_insert_with(ReportPage::new);
+        page.waiting = page.waiting.saturating_add(1);
+        self.recording.push(CounterEvent::Report(counter, target));
+    }
+
+    fn samples(&mut self, counter: ChannelHandle, query: QuerySlot) {
+        self.recording.push(CounterEvent::Samples(counter, query));
+    }
+
+    /// Ties the events recorded so far to the submission that finishes them.
+    pub(crate) fn seal(&mut self, fence: u64) {
+        if !self.recording.is_empty() {
+            let events = std::mem::take(&mut self.recording);
+            self.submitted.push_back((fence, events));
+        }
+    }
+
+    /// Adds up everything finished at `completed`. `read` returns the samples of a finished query.
+    pub(crate) fn settle(&mut self, completed: u64, mut read: impl FnMut(QuerySlot) -> u64) {
+        while self
+            .submitted
+            .front()
+            .is_some_and(|&(fence, _)| fence <= completed)
+        {
+            let Some((_, events)) = self.submitted.pop_front() else {
+                break;
+            };
+            for event in events {
+                match event {
+                    CounterEvent::Samples(counter, query) => {
+                        let total = self.totals.entry(counter).or_insert(0);
+                        *total = total.wrapping_add(read(query));
+                    }
+                    CounterEvent::Clear(counter) => {
+                        self.totals.insert(counter, 0);
+                    }
+                    CounterEvent::Report(counter, target) => {
+                        let value = self.totals.get(&counter).copied().unwrap_or(0);
+                        let report = counter_report_bytes(value, target.timestamp_ns);
+                        if let Some(page) = self.pages.get_mut(&target.page) {
+                            page.waiting = page.waiting.saturating_sub(1);
+                            let bytes = report
+                                .get(..usize::from(target.byte_len))
+                                .unwrap_or(&report);
+                            page.write(usize::from(target.offset), bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds up everything recorded, when nothing was drawn since the last time.
+    pub(crate) fn settle_without_draws(&mut self) {
+        self.seal(0);
+        self.settle(0, |_| 0);
+    }
+
+    pub(crate) fn total(&self, counter: ChannelHandle) -> u64 {
+        self.totals.get(&counter).copied().unwrap_or(0)
+    }
+
+    /// Whether a report of these pages (all of them without `ids`) waits for the GPU.
+    fn waits_for(&self, ids: Option<&[u64]>) -> bool {
+        match ids {
+            Some(ids) => ids
+                .iter()
+                .any(|id| self.pages.get(id).is_some_and(|page| page.waiting > 0)),
+            None => self.pages.values().any(|page| page.waiting > 0),
+        }
+    }
+
+    fn records_report_of(&self, ids: Option<&[u64]>) -> bool {
+        self.recording.iter().any(|event| {
+            matches!(event, CounterEvent::Report(_, target)
+                if ids.is_none_or(|ids| ids.contains(&target.page)))
+        })
+    }
+
+    /// Takes the known report bytes of these pages (all of them without `ids`).
+    pub(crate) fn take_pages(&mut self, ids: Option<&[u64]>) -> Vec<SsboReadback> {
+        let mut out = Vec::new();
+        self.pages.retain(|&id, page| {
+            if ids.is_some_and(|ids| !ids.contains(&id)) {
+                return true;
+            }
+            let runs = page.take_written();
+            if !runs.is_empty() {
+                out.push((id, runs));
+            }
+            page.waiting > 0
+        });
+        out
+    }
+}
+
+/// The ledger of a session with the Vulkan queries that measure its stretches.
+#[derive(Default)]
+pub(super) struct ZPassCounters {
+    pub(super) ledger: ZPassLedger,
+    /// Query open in the active render pass.
+    open: Option<(ChannelHandle, QuerySlot)>,
+    pools: Vec<vk::QueryPool>,
+    /// Queries that were reset and nobody uses.
+    free: Vec<QuerySlot>,
+}
+
+impl ZPassCounters {
+    fn take_query(&mut self, dev: &ash::Device) -> Res<QuerySlot> {
+        if self.free.is_empty() {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::OCCLUSION)
+                .query_count(QUERIES_PER_POOL);
+            // SAFETY: `dev` is live and `info` describes a valid occlusion query pool.
+            let pool = unsafe { dev.create_query_pool(&info, None) }
+                .map_err(|e| vk_err("vkCreateQueryPool", e))?;
+            self.pools.push(pool);
+            // SAFETY: `hostQueryReset` is enabled and no command buffer uses the new pool.
+            unsafe { dev.reset_query_pool(pool, 0, QUERIES_PER_POOL) };
+            // The last one is taken first, so draws use consecutive queries.
+            self.free.extend(
+                (0..QUERIES_PER_POOL)
+                    .rev()
+                    .map(|index| QuerySlot { pool, index }),
+            );
+        }
+        self.free
+            .pop()
+            .ok_or(E::RecorderStateViolation("zpass_query_pool_empty"))
+    }
+
+    /// Closes the open query, if any. `cb` must be in the render pass the query was opened in.
+    pub(super) fn end_query(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
+        if let Some((_, slot)) = self.open.take() {
+            // SAFETY: the query was opened in this command buffer and in the active render pass.
+            unsafe { dev.cmd_end_query(cb, slot.pool, slot.index) };
+        }
+    }
+
+    pub(super) fn settle(&mut self, dev: &ash::Device, completed: u64) {
+        let free = &mut self.free;
+        self.ledger.settle(completed, |slot| {
+            let mut samples = [0u64; 1];
+            // SAFETY: the submission that used the query finished and `samples` holds one value. A
+            // query whose draw was never recorded has no result and counts nothing.
+            let read = unsafe {
+                dev.get_query_pool_results(
+                    slot.pool,
+                    slot.index,
+                    &mut samples,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            };
+            // SAFETY: `hostQueryReset` is enabled and the GPU no longer uses the query.
+            unsafe { dev.reset_query_pool(slot.pool, slot.index, 1) };
+            free.push(slot);
+            if read.is_ok() { samples[0] } else { 0 }
+        });
+    }
+
+    /// Destroys the queries. The device must be idle.
+    pub(super) fn destroy(&mut self, dev: &ash::Device) {
+        self.free.clear();
+        for pool in self.pools.drain(..) {
+            // SAFETY: the caller waited for the device.
+            unsafe { dev.destroy_query_pool(pool, None) };
+        }
+    }
+}
+
+/// Records one draw inside its own query, for the paths that submit every draw alone.
+pub(super) fn record_counted<T>(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    query: Option<LoneDrawQuery>,
+    draw: impl FnOnce() -> T,
+) -> T {
+    if let Some((slot, flags)) = query {
+        // SAFETY: `cb` is inside a render pass, and the query was reset and is not in use.
+        unsafe { dev.cmd_begin_query(cb, slot.pool, slot.index, flags) };
+    }
+    let out = draw();
+    if let Some((slot, _)) = query {
+        // SAFETY: the query was opened above, in the same render pass.
+        unsafe { dev.cmd_end_query(cb, slot.pool, slot.index) };
+    }
+    out
+}
+
+impl Maxwell3dVkSession {
+    /// Without `occlusionQueryPrecise` a query only tells whether any sample passed, which is all
+    /// that conditional rendering asks.
+    fn zpass_query_flags(&self) -> vk::QueryControlFlags {
+        if self
+            .context
+            .as_ref()
+            .is_some_and(VkHeadlessContext::occlusion_query_precise_enabled)
+        {
+            vk::QueryControlFlags::PRECISE
+        } else {
+            vk::QueryControlFlags::empty()
+        }
+    }
+
+    /// Counts the samples of the next draw of the active render pass, or stops counting.
+    pub(super) fn count_zpass_of_next_draw(
+        &mut self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+    ) -> Res<()> {
+        let selected = self.zpass.ledger.selected;
+        if self.zpass.open.map(|(counter, _)| counter) == selected {
+            return Ok(());
+        }
+        self.zpass.end_query(dev, cb);
+        if let Some(counter) = selected {
+            let slot = self.zpass.take_query(dev)?;
+            let flags = self.zpass_query_flags();
+            // SAFETY: `cb` is inside a render pass, and the query was reset and is not in use.
+            unsafe { dev.cmd_begin_query(cb, slot.pool, slot.index, flags) };
+            self.zpass.open = Some((counter, slot));
+            self.zpass.ledger.samples(counter, slot);
+        }
+        Ok(())
+    }
+
+    /// Query for a draw that is recorded and submitted alone.
+    pub(super) fn zpass_query_of_lone_draw(&mut self) -> Res<Option<LoneDrawQuery>> {
+        let Some(counter) = self.zpass.ledger.selected else {
+            return Ok(None);
+        };
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let slot = self.zpass.take_query(dev)?;
+        self.zpass.ledger.samples(counter, slot);
+        Ok(Some((slot, self.zpass_query_flags())))
+    }
+
+    /// Ends the stretch being measured, so the next event comes after its draws.
+    fn end_zpass_stretch(&mut self) -> Res<()> {
+        if self.zpass.open.is_some() {
+            let cb = self
+                .pending_cb
+                .ok_or(E::RecorderStateViolation("zpass_query_without_batch"))?;
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            self.zpass.end_query(dev, cb);
+        }
+        Ok(())
+    }
+
+    /// Without a command buffer being recorded, the events depend only on submitted work.
+    fn seal_zpass_without_batch(&mut self) {
+        if self.pending_cb.is_none() {
+            self.zpass.ledger.seal(self.fence_seq.get());
+        }
+    }
+
+    pub(super) fn seal_zpass_of_submission(&mut self, cb: vk::CommandBuffer, fence: GpuFenceSeq) {
+        // The events belong to the batch, which may still be recording when another one goes out.
+        if self.pending_cb.is_none_or(|batch| batch == cb) {
+            self.zpass.ledger.seal(fence.get());
+        }
+    }
+
+    pub(crate) fn select_zpass_counter(&mut self, counter: Option<ChannelHandle>) {
+        self.zpass.ledger.select(counter);
+    }
+
+    pub(crate) fn clear_zpass_counter(&mut self, counter: ChannelHandle) -> Res<()> {
+        self.end_zpass_stretch()?;
+        self.zpass.ledger.clear(counter);
+        self.seal_zpass_without_batch();
+        Ok(())
+    }
+
+    pub(crate) fn report_zpass_counter(
+        &mut self,
+        counter: ChannelHandle,
+        target: ZPassReportTarget,
+    ) -> Res<()> {
+        self.end_zpass_stretch()?;
+        self.zpass.ledger.report(counter, target);
+        self.seal_zpass_without_batch();
+        Ok(())
+    }
+
+    /// Value of a counter after every draw recorded so far.
+    pub(crate) fn read_zpass_counter(&mut self, counter: ChannelHandle) -> Res<u64> {
+        self.settle_zpass_counters()?;
+        Ok(self.zpass.ledger.total(counter))
+    }
+
+    fn settle_zpass_counters(&mut self) -> Res<()> {
+        self.submit_pending_batch_async()?;
+        self.seal_zpass_without_batch();
+        while let Some(&(fence, _)) = self.zpass.ledger.submitted.front() {
+            self.wait_and_settle_zpass(fence)?;
+        }
+        Ok(())
+    }
+
+    fn wait_and_settle_zpass(&mut self, fence: u64) -> Res<()> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (h, dev) = dev_handles(ctx)?;
+        // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+        let completed = unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
+            .map_err(|e| vk_err("vkGetSemaphoreCounterValue", e))?;
+        if completed < fence {
+            let t0 = Instant::now();
+            wait_timeline_semaphore_raw(dev, h.timeline_semaphore, GpuFenceSeq::new(fence))
+                .map_err(|e| vk_err("vkWaitSemaphores", e))?;
+            Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+        }
+        self.zpass.settle(dev, completed.max(fence));
+        Ok(())
+    }
+
+    /// Takes the report bytes of these pages (all of them without `ids`), waiting for the draws they
+    /// count.
+    pub(crate) fn take_zpass_report_pages(
+        &mut self,
+        ids: Option<&[u64]>,
+    ) -> Res<Vec<SsboReadback>> {
+        if self.zpass.ledger.waits_for(ids) {
+            if self.zpass.ledger.records_report_of(ids) {
+                self.submit_pending_batch_async()?;
+                self.seal_zpass_without_batch();
+            }
+            while self.zpass.ledger.waits_for(ids) {
+                let Some(&(fence, _)) = self.zpass.ledger.submitted.front() else {
+                    return Err(E::RecorderStateViolation("zpass_report_never_submitted"));
+                };
+                self.wait_and_settle_zpass(fence)?;
+            }
+        }
+        Ok(self.zpass.ledger.take_pages(ids))
+    }
+
+    /// Takes the counters and the reports that did not land, for the session that replaces this one.
+    pub(crate) fn take_zpass_ledger(&mut self) -> Res<ZPassLedger> {
+        self.settle_zpass_counters()?;
+        Ok(std::mem::take(&mut self.zpass.ledger))
+    }
+
+    pub(crate) fn restore_zpass_ledger(&mut self, ledger: ZPassLedger) {
+        self.zpass.ledger = ledger;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk;
+    use viberden_gpu_core::counter_report_bytes;
+    use viberden_types::ChannelHandle;
+
+    use super::{QuerySlot, ZPassLedger, ZPassReportTarget, is_report_page_id, report_page_id};
+    use crate::maxwell_3d::NULL_SSBO_CONTENT_ID;
+
+    fn counter(index: u32) -> ChannelHandle {
+        ChannelHandle::from_raw_parts(index, 1).unwrap()
+    }
+
+    /// A query whose draws let `samples` samples through.
+    fn query(samples: u32) -> QuerySlot {
+        QuerySlot {
+            pool: vk::QueryPool::null(),
+            index: samples,
+        }
+    }
+
+    fn target(page: u32, offset: u16, byte_len: u8) -> ZPassReportTarget {
+        ZPassReportTarget {
+            page: report_page_id(page),
+            offset,
+            byte_len,
+            timestamp_ns: u64::from(offset),
+        }
+    }
+
+    fn settle(ledger: &mut ZPassLedger, completed: u64) {
+        ledger.settle(completed, |slot| u64::from(slot.index));
+    }
+
+    fn report(value: u64, offset: u16) -> Vec<u8> {
+        counter_report_bytes(value, u64::from(offset)).to_vec()
+    }
+
+    #[test]
+    fn reports_cover_what_came_before_them_and_wait_for_the_gpu() {
+        let mut ledger = ZPassLedger::default();
+        let (a, b) = (counter(1), counter(2));
+        ledger.samples(a, query(10));
+        ledger.report(a, target(0, 0, 16));
+        ledger.samples(b, query(7));
+        ledger.samples(a, query(5));
+        ledger.report(a, target(0, 16, 16));
+        ledger.report(b, target(1, 0x40, 4));
+        ledger.seal(1);
+        ledger.clear(a);
+        ledger.samples(a, query(3));
+        ledger.report(a, target(0, 64, 16));
+        assert!(ledger.records_report_of(Some(&[report_page_id(0)])));
+        assert!(!ledger.records_report_of(Some(&[report_page_id(1)])));
+        ledger.seal(2);
+
+        assert!(ledger.waits_for(None));
+        settle(&mut ledger, 0);
+        assert!(ledger.take_pages(None).is_empty(), "nothing finished");
+
+        settle(&mut ledger, 1);
+        assert_eq!((ledger.total(a), ledger.total(b)), (15, 7));
+        assert!(!ledger.waits_for(Some(&[report_page_id(1)])));
+        assert!(ledger.waits_for(Some(&[report_page_id(0)])));
+        // The page of `b` is known already, and taking it leaves the other one.
+        assert_eq!(
+            ledger.take_pages(Some(&[report_page_id(1)])),
+            [(report_page_id(1), vec![(0x40, vec![7, 0, 0, 0])])]
+        );
+        let first_two = [report(10, 0), report(15, 16)].concat();
+        assert_eq!(
+            ledger.take_pages(None),
+            [(report_page_id(0), vec![(0, first_two)])]
+        );
+
+        settle(&mut ledger, 2);
+        assert!(!ledger.waits_for(None));
+        assert_eq!(
+            ledger.take_pages(None),
+            [(report_page_id(0), vec![(64, report(3, 64))])],
+            "bytes that landed are not returned again"
+        );
+        assert!(ledger.pages.is_empty());
+    }
+
+    #[test]
+    fn the_last_report_wins_and_a_counter_keeps_growing_without_draws() {
+        let mut ledger = ZPassLedger::default();
+        let a = counter(1);
+        ledger.samples(a, query(4));
+        ledger.report(a, target(0, 0xFF0, 16));
+        ledger.samples(a, query(1));
+        ledger.report(a, target(0, 0xFF0, 16));
+        ledger.seal(9);
+        settle(&mut ledger, 9);
+        ledger.report(a, target(0, 0, 16));
+        ledger.settle_without_draws();
+        assert_eq!(
+            ledger.take_pages(None),
+            [(
+                report_page_id(0),
+                vec![(0, report(5, 0)), (0xFF0, report(5, 0xFF0))]
+            )]
+        );
+    }
+
+    #[test]
+    fn report_pages_have_ids_no_storage_buffer_has() {
+        assert!(is_report_page_id(report_page_id(0)));
+        assert!(is_report_page_id(report_page_id(0xFFFF)));
+        assert_ne!(report_page_id(0), report_page_id(1));
+        assert!(!is_report_page_id(1));
+        assert!(!is_report_page_id(0x7FFF_FFFF));
+        assert!(!is_report_page_id(NULL_SSBO_CONTENT_ID));
+    }
+}

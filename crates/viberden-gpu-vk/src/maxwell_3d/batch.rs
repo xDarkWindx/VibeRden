@@ -140,6 +140,7 @@ impl Maxwell3dVkSession {
     pub(super) fn end_active_render_pass(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         self.active_pass_fast = None;
         if self.active_render_pass.take().is_some() {
+            self.zpass.end_query(dev, cb);
             // SAFETY: `cb` is recording with an open dynamic rendering pass started by `cmd_begin_rendering`.
             unsafe { dev.cmd_end_rendering(cb) };
             if self.use_general_resident_layout {
@@ -347,6 +348,7 @@ impl Maxwell3dVkSession {
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(completed);
         }
+        self.zpass.settle(dev, completed);
         self.recycle_stale_eager_readbacks(completed);
         Ok(())
     }
@@ -908,6 +910,7 @@ impl Maxwell3dVkSession {
         unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
         self.fence_seq = next_fence;
+        self.seal_zpass_of_submission(cb, next_fence);
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
         Ok(next_fence)
     }
@@ -942,6 +945,7 @@ impl Maxwell3dVkSession {
         unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
         self.fence_seq = next_fence;
+        self.seal_zpass_of_submission(cb, next_fence);
         let res = wait_timeline_semaphore_raw(&dev, timeline_semaphore, next_fence)
             .map_err(|e| vk_err("vkWaitSemaphores", e));
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);

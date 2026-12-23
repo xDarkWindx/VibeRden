@@ -39,6 +39,7 @@ use super::viewport::{effective_vk_viewport_for_depth_clamp, resolve_draw_viewpo
 use super::xfb::{
     TransientXfbCapture, allocate_transient_xfb, cmd_begin_xfb, cmd_end_xfb, cmd_xfb_host_barrier,
 };
+use super::zpass_counter::{LoneDrawQuery, record_counted};
 use super::{
     COLOR_LAYERS, Maxwell3dDrawDesc, Maxwell3dResourceReadbacks, Maxwell3dSharedSsboGroup,
     Maxwell3dVkSession, Res, finished_err,
@@ -79,6 +80,8 @@ pub(super) struct DrawTransient {
     pub(super) retired_samplers: Vec<vk::Sampler>,
     pub(super) desc_pool: vk::DescriptorPool,
     pub(super) extra_desc_pools: Vec<vk::DescriptorPool>,
+    /// Query that counts the samples of a draw submitted alone.
+    zpass_query: Option<LoneDrawQuery>,
 }
 
 impl DrawTransient {
@@ -106,6 +109,7 @@ impl DrawTransient {
             retired_samplers: Vec::new(),
             desc_pool: vk::DescriptorPool::null(),
             extra_desc_pools: Vec::new(),
+            zpass_query: None,
         }
     }
 
@@ -247,7 +251,9 @@ fn record_draw_invocation(
     kind: DrawKind<'_>,
     transient: &DrawTransient,
 ) -> Res<()> {
-    record_draw_invocation_cached(dev, cb, pipe, kind, transient, None)
+    record_counted(dev, cb, transient.zpass_query, || {
+        record_draw_invocation_cached(dev, cb, pipe, kind, transient, None)
+    })
 }
 
 pub(super) fn record_draw_invocation_cached(
@@ -980,6 +986,7 @@ impl Maxwell3dVkSession {
         )?;
 
         let cb = self.begin_command_buffer()?;
+        transient.zpass_query = self.zpass_query_of_lone_draw()?;
         {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (h, dev) = dev_handles(ctx)?;
@@ -1482,6 +1489,11 @@ impl Maxwell3dVkSession {
         }
 
         let cb = self.begin_command_buffer()?;
+        transient.zpass_query = if pipe.is_some() {
+            self.zpass_query_of_lone_draw()?
+        } else {
+            None
+        };
         let final_depth_layout = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (h, dev) = dev_handles(ctx)?;

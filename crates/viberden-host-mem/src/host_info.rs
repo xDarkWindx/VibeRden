@@ -19,6 +19,8 @@ pub struct HostSystemInfo {
     pub ram_total_bytes: u64,
     /// Currently available physical RAM in bytes (`0` if unavailable).
     pub ram_avail_bytes: u64,
+    /// Scheduling priority of this process (`"unknown"` if unavailable).
+    pub process_priority: &'static str,
 }
 
 /// Decodes a UTF-16LE `REG_SZ` buffer bounded strictly by `byte_len` bytes and the first NUL.
@@ -143,6 +145,7 @@ pub fn probe_host_system_info() -> HostSystemInfo {
         logical_cores,
         ram_total_bytes,
         ram_avail_bytes,
+        process_priority: process_priority_name(process_priority_class()),
     }
 }
 
@@ -316,6 +319,95 @@ impl Drop for HighResTimerGuard {
             // SAFETY: Matches the prior successful `timeBeginPeriod(1)` call in `acquire`.
             let _ = unsafe { timeEndPeriod(1) };
             self.active = false;
+        }
+    }
+}
+
+const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x8000;
+
+fn process_priority_name(class: u32) -> &'static str {
+    match class {
+        0x40 => "idle",
+        0x4000 => "below_normal",
+        NORMAL_PRIORITY_CLASS => "normal",
+        ABOVE_NORMAL_PRIORITY_CLASS => "above_normal",
+        0x80 => "high",
+        0x100 => "realtime",
+        _ => "unknown",
+    }
+}
+
+/// The Win32 priority class of this process, `0` if the host does not tell.
+fn process_priority_class() -> u32 {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetPriorityClass(process: *mut c_void) -> u32;
+        }
+        // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle for this process.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: `process` is a valid handle; the call takes nothing else.
+        unsafe { GetPriorityClass(process) }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Returns whether the host took the new class.
+fn set_process_priority_class(class: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
+        }
+        // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle for this process.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: `process` is a valid handle; the call refuses a class that does not exist.
+        unsafe { SetPriorityClass(process, class) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = class;
+        false
+    }
+}
+
+/// RAII guard that runs a session one step above ordinary programs.
+///
+/// The guest hands work from one core to another all the time. At the priority of every other
+/// program, each hand-over waits for the turn of whatever keeps the host busy, and a game that
+/// starts in 9 s takes minutes. A priority that the user chose stays as it is.
+#[derive(Debug)]
+pub struct SessionPriorityGuard {
+    raised: bool,
+}
+
+impl SessionPriorityGuard {
+    /// Raises the process from normal priority for the lifetime of the returned guard.
+    #[must_use]
+    pub fn acquire() -> Self {
+        Self {
+            raised: process_priority_class() == NORMAL_PRIORITY_CLASS
+                && set_process_priority_class(ABOVE_NORMAL_PRIORITY_CLASS),
+        }
+    }
+}
+
+impl Drop for SessionPriorityGuard {
+    fn drop(&mut self) {
+        if self.raised {
+            let _ = set_process_priority_class(NORMAL_PRIORITY_CLASS);
         }
     }
 }
@@ -531,6 +623,32 @@ pub fn pin_current_thread_to_mask(mask: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_session_runs_above_ordinary_programs_unless_the_user_chose_a_priority() {
+        struct PutBack(u32);
+        impl Drop for PutBack {
+            fn drop(&mut self) {
+                let _ = set_process_priority_class(self.0);
+            }
+        }
+        let _put_back = PutBack(process_priority_class());
+        let priority = || probe_host_system_info().process_priority;
+        assert!(set_process_priority_class(NORMAL_PRIORITY_CLASS));
+        let session = SessionPriorityGuard::acquire();
+        assert_eq!(priority(), "above_normal");
+        drop(session);
+        assert_eq!(priority(), "normal");
+
+        for (class, name) in [(0x4000, "below_normal"), (0x80, "high")] {
+            assert!(set_process_priority_class(class));
+            let session = SessionPriorityGuard::acquire();
+            assert_eq!(priority(), name);
+            drop(session);
+            assert_eq!(priority(), name);
+        }
+    }
 
     #[test]
     fn pure_host_info_parsers_and_formatters() {

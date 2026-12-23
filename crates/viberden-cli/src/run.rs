@@ -15576,6 +15576,7 @@ pub(crate) fn run_nro_with_dram_override(
 ) -> Result<RunCommandOutput, String> {
     validate_headless_run_options(args)?;
     let _high_res_timer = viberden_host_mem::HighResTimerGuard::acquire();
+    let _priority = viberden_host_mem::SessionPriorityGuard::acquire();
     let resolved = resolve_run_config(args, env_policy)?;
     let effective_dram = dram_override.unwrap_or_else(|| resolve_dram_bytes(resolved.dram_layout));
 
@@ -17704,12 +17705,13 @@ fn sanitize_host_log_field(raw: &str) -> String {
 
 fn format_host_system_log_line(info: &viberden_host_mem::HostSystemInfo) -> String {
     format!(
-        "[Host] os=\"{}\" cpu=\"{}\" cores={} ram_total_mib={} ram_avail_mib={}",
+        "[Host] os=\"{}\" cpu=\"{}\" cores={} ram_total_mib={} ram_avail_mib={} process_priority={}",
         sanitize_host_log_field(&info.os_name),
         sanitize_host_log_field(&info.cpu_name),
         info.logical_cores,
         info.ram_total_bytes >> 20,
         info.ram_avail_bytes >> 20,
+        info.process_priority,
     )
 }
 
@@ -34291,10 +34293,11 @@ mod tests {
             logical_cores: 32,
             ram_total_bytes: 64 * 1024 * 1024 * 1024,
             ram_avail_bytes: 40 * 1024 * 1024 * 1024,
+            process_priority: "above_normal",
         };
         assert_eq!(
             super::format_host_system_log_line(&sys),
-            "[Host] os=\"Windows 10.0.26100 (x86_64)\" cpu=\"AMD 'Ryzen' 9 9950X  \" cores=32 ram_total_mib=65536 ram_avail_mib=40960"
+            "[Host] os=\"Windows 10.0.26100 (x86_64)\" cpu=\"AMD 'Ryzen' 9 9950X  \" cores=32 ram_total_mib=65536 ram_avail_mib=40960 process_priority=above_normal"
         );
 
         let gpu = viberden_gpu_vk::VkAdapterSummary {

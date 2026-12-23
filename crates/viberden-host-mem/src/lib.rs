@@ -34,8 +34,9 @@ pub use fastmem::{
     HostPageTransition, arena_release_failures, live_arena_count,
 };
 pub use host_info::{
-    HighResTimerGuard, HostSystemInfo, PhysicalCoreTopology, pin_current_thread_to_mask,
-    probe_host_system_info, probe_physical_core_topology, select_physical_core_masks,
+    HighResTimerGuard, HostSystemInfo, PhysicalCoreTopology, SessionPriorityGuard,
+    pin_current_thread_to_mask, probe_host_system_info, probe_physical_core_topology,
+    select_physical_core_masks,
 };
 pub use host_memory::{HostMemory, HostMemoryAccessGuard};
 pub use os_vm::{

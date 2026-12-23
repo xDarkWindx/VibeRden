@@ -2886,6 +2886,10 @@ mod hot_page_tests {
         can_arm: bool,
         /// Bytes that the GPU wrote and memory does not have yet.
         not_landed: Vec<(usize, u8)>,
+        /// How often the GPU and the host mappings changed.
+        remaps: (u64, u64),
+        /// Whether the pages of the windows are still the same ones after that.
+        same_pages: bool,
     }
 
     impl TrackedBus {
@@ -2968,10 +2972,18 @@ mod hot_page_tests {
             self.epochs[pages].iter().copied().max()
         }
         fn gmmu_mapping_generation(&self) -> Option<u64> {
-            Some(1)
+            Some(self.remaps.0)
         }
         fn host_mapping_epoch(&self) -> Option<u64> {
-            Some(1)
+            Some(self.remaps.1)
+        }
+        fn validate_gpu_page_mapping(
+            &self,
+            _gpu_va: GpuVAddr,
+            _len: ByteLen,
+            _stamps: &[(PageIndex, ContentEpoch)],
+        ) -> bool {
+            self.same_pages
         }
         fn resolve_gpu_physical_ranges(
             &self,
@@ -3053,6 +3065,8 @@ mod hot_page_tests {
                     inline_writes: 0,
                     can_arm: true,
                     not_landed: Vec::new(),
+                    remaps: (1, 1),
+                    same_pages: false,
                 },
                 cache: SsboContentCache {
                     hot_page_cooldown_enabled: true,
@@ -3206,6 +3220,49 @@ mod hot_page_tests {
                 .get_or_probe_for_access(VA, 4, 16, false, None, None, &mut window.bus)
                 .unwrap();
             assert_eq!(seen[8..12], [0xAB; 4]);
+        }
+    }
+
+    /// The buffer of a window stands for memory only up to its end, only if it is the one the GPU
+    /// wrote, and only while the same pages are mapped there.
+    #[test]
+    fn a_dirty_window_feeds_a_draw_only_where_it_stands_for_memory() {
+        let whole = (PAGES * PAGE) as u64;
+        for vertices in [true, false] {
+            let bind = |window: &mut Window, len| {
+                let Window { bus, cache, .. } = window;
+                if vertices {
+                    cache.try_bind_dirty_ssbo_as_vb(VA + 16, len, bus)
+                } else {
+                    cache.try_get_dirty_resident_ubo_slice(VA + 16, len, None, bus)
+                }
+            };
+            let mut window = dirty_window_with_cpu_writes();
+            let bound = Some((window.cache.entries[&VA].content_id, 16));
+            assert_eq!(bind(&mut window, 0), None);
+            assert_eq!(bind(&mut window, whole - 16), bound);
+            assert_eq!(bind(&mut window, whole - 12), None);
+
+            for remaps in [(2, 1), (1, 2)] {
+                let mut window = dirty_window_with_cpu_writes();
+                let bound = Some((window.cache.entries[&VA].content_id, 16));
+                window.bus.remaps = remaps;
+                assert_eq!(bind(&mut window, 16), None, "{remaps:?}, other pages");
+                window.bus.same_pages = true;
+                assert_eq!(bind(&mut window, 16), bound, "{remaps:?}, same pages");
+
+                window.bus.remaps.0 += 1;
+                window.bus.ram.resize((PAGES + 1) * PAGE, 0);
+                assert_eq!(
+                    bind(&mut window, 16),
+                    None,
+                    "memory goes on past the window"
+                );
+            }
+
+            let mut window = Window::new(false);
+            window.mark_written_by(77, 0);
+            assert_eq!(bind(&mut window, 16), None, "written by another buffer");
         }
     }
 

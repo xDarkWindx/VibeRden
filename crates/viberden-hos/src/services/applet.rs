@@ -26,7 +26,9 @@ use crate::ipc::{
 };
 use crate::result::ResultCode;
 use crate::services::acc::DEFAULT_USER_ID;
+use crate::services::controller_applet;
 use crate::services::graphics_supervisor::GraphicsSupervisor;
+use crate::services::hid::HidSharedState;
 use crate::services::nvdrv::NvDrvState;
 use crate::services::set::LANG_EN_US;
 use crate::services::stubs::ApmState;
@@ -380,6 +382,8 @@ pub struct AppletState {
     /// Whether RTC screen-sharing audio is enabled
     /// (`ISelfController::SetRtcScreenSharingAudioEnabled`).
     pub rtc_screen_sharing_audio_enabled: bool,
+    /// Controllers of the session, which the controller screen connects.
+    pub(super) hid_state: Option<Arc<HidSharedState>>,
 }
 
 impl Default for AppletState {
@@ -499,6 +503,7 @@ impl AppletState {
             graphics_scale_changed_notification_enabled: false,
             cpu_overclock_enabled: false,
             rtc_screen_sharing_audio_enabled: false,
+            hid_state: None,
         }
     }
 
@@ -3946,13 +3951,6 @@ fn default_offline_applet_output(applet_id: AppletId) -> Vec<u8> {
             out.extend_from_slice(&DEFAULT_USER_ID);
             out
         }
-        AppletId::Controller => {
-            // ControllerSupportResultInfo (0xC bytes): player_count = 1, selected_id = 0, result = Success (0).
-            let mut out = Vec::with_capacity(0xC);
-            out.push(1);
-            out.resize(0xC, 0);
-            out
-        }
         AppletId::Web | AppletId::OfflineWeb => {
             // WebCommonReturnValue (0x1010 bytes): exit_reason = 0, empty last_url.
             vec![0u8; 0x1010]
@@ -4026,14 +4024,32 @@ impl LibraryAppletAccessor {
         (cfg, work_buf)
     }
 
+    fn show_controller_screen(&self, ctx: &mut IpcContext<'_>) -> Vec<u8> {
+        let hid = self
+            .state
+            .as_ref()
+            .and_then(|state| state.lock().ok()?.hid_state.clone());
+        let before = hid.as_ref().map(|hid| hid.generation());
+        let storages = self.in_data.iter().map(Vec::as_slice);
+        let output = controller_applet::run(storages, hid.as_deref());
+        if let Some(hid) = hid.filter(|hid| Some(hid.generation()) != before) {
+            for event in hid.style_update_events() {
+                let _ = ctx.signal_event(event);
+            }
+        }
+        output
+    }
+
     fn complete_offline(&mut self, ctx: &mut IpcContext<'_>) {
         self.is_completed = true;
         if self.out_data.is_empty() {
-            let output = if self.applet_id.normalized() == AppletId::SoftwareKeyboard {
-                let (cfg, work_buf) = self.swkbd_config_and_work();
-                build_swkbd_normal_output(cfg, work_buf)
-            } else {
-                default_offline_applet_output(self.applet_id)
+            let output = match self.applet_id.normalized() {
+                AppletId::SoftwareKeyboard => {
+                    let (cfg, work_buf) = self.swkbd_config_and_work();
+                    build_swkbd_normal_output(cfg, work_buf)
+                }
+                AppletId::Controller => self.show_controller_screen(ctx),
+                _ => default_offline_applet_output(self.applet_id),
             };
             self.out_data.push_back(output);
         }
@@ -8775,9 +8791,122 @@ mod tests {
         out
     }
 
+    /// Creates a storage that holds `bytes` with the `ILibraryAppletCreator` session `lac`.
+    fn create_populated_storage(
+        router: &mut IpcRouter,
+        kernel: &mut KernelState,
+        mem: &mut MockGuestMem,
+        (caller, lac): (KernelObjectHandle, KernelObjectHandle),
+        bytes: &[u8],
+    ) -> u32 {
+        use crate::services::test_harness::{BUF_A0_VA, resolve_move_session};
+
+        let st_resp = send_cmif(
+            router,
+            kernel,
+            caller,
+            lac,
+            mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                10,
+                &i64::try_from(bytes.len()).expect("len").to_le_bytes(),
+            ),
+        );
+        let st_gh = st_resp.move_handles[0];
+        let st_sess = resolve_move_session(kernel, st_gh);
+        let acc_resp = send_cmif(
+            router,
+            kernel,
+            caller,
+            st_sess,
+            mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let acc_sess = resolve_move_session(kernel, acc_resp.move_handles[0]);
+        mem.write_raw(BUF_A0_VA, bytes);
+        let desc_a = [crate::ipc::wire::BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: bytes.len() as u64,
+            flags: 0,
+        }];
+        assert_eq!(
+            send_cmif(
+                router,
+                kernel,
+                caller,
+                acc_sess,
+                mem,
+                &build_cmif_req(false, &[], &[], &desc_a, &[], &[], 10, &0_i64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        st_gh
+    }
+
+    #[test]
+    fn the_controller_screen_connects_what_the_game_asks_for_and_tells_it() {
+        use crate::services::hid::HidNpadStyle;
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let set = crate::services::ServiceSet::new();
+        set.register_into(router.registry_mut()).expect("services");
+        let mut mem = MockGuestMem::new();
+        let (_, hid) = open_direct_session(&mut kernel, &mut router, "hid");
+        let (_, applet) = open_direct_session(&mut kernel, &mut router, "appletOE");
+
+        let mut call = |kernel: &mut KernelState, session, frame: [u8; IPC_BUFFER_SIZE]| {
+            let resp = send_cmif(&mut router, kernel, caller, session, &mut mem, &frame);
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            resp
+        };
+        let plain = |cmd, raw: &[u8]| build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw);
+        let event_req = build_cmif_req(true, &[], &[], &[], &[], &[], 106, &[0; 16]);
+        let event = call(&mut kernel, hid, event_req).copy_handles[0];
+        let event = resolve_move_session(&kernel, event);
+        let own = [PSEUDO_HANDLE_CURRENT_PROCESS];
+        let proxy_req = build_cmif_req(true, &own, &[], &[], &[], &[], 0, &[0; 8]);
+        let proxy = call(&mut kernel, applet, proxy_req).move_handles[0];
+        let proxy = resolve_move_session(&kernel, proxy);
+        let lac = call(&mut kernel, proxy, plain(11, &[])).move_handles[0];
+        let lac = resolve_move_session(&kernel, lac);
+        let mut create = (AppletId::Controller as u32).to_le_bytes().to_vec();
+        create.extend_from_slice(&[0; 4]);
+        let screen = call(&mut kernel, lac, plain(0, &create)).move_handles[0];
+        let screen = resolve_move_session(&kernel, screen);
+
+        let mut private = [0; 0x14];
+        private[0xC] = 0x04; // JoyDual
+        let mut players = [0; 0x430];
+        (players[0], players[1]) = (1, 1);
+        for bytes in [&[0; 0x20][..], &private, &players] {
+            let to = (caller, lac);
+            let storage = create_populated_storage(&mut router, &mut kernel, &mut mem, to, bytes);
+            let push = build_cmif_req_with_move(&[storage], 100, &[]);
+            let resp = send_cmif(&mut router, &mut kernel, caller, screen, &mut mem, &push);
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+        }
+        let signaled = |kernel: &KernelState| matches!(kernel.objects().get(event), Ok(KObject::Event(ev)) if ev.signaled);
+        assert!(!signaled(&kernel));
+        let start = plain(10, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, screen, &mut mem, &start);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        let player = set.hid_state().publication_config().players[0];
+        assert_eq!(player.style, HidNpadStyle::JoyDual);
+        assert!(signaled(&kernel));
+    }
+
     #[test]
     fn error_applet_records_code_and_swkbd_respects_config() {
-        use crate::services::test_harness::{BUF_A0_VA, BUF_B0_VA, resolve_move_session};
+        use crate::services::test_harness::{BUF_B0_VA, resolve_move_session};
 
         let (mut kernel, caller, state, mut router, mut mem, proxy) = setup_applet_csg_test();
         let lac_resp = send_cmif(
@@ -8789,60 +8918,6 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &[]),
         );
         let lac = resolve_move_session(&kernel, lac_resp.move_handles[0]);
-
-        let create_populated_storage = |router: &mut IpcRouter,
-                                        kernel: &mut KernelState,
-                                        mem: &mut MockGuestMem,
-                                        bytes: &[u8]|
-         -> u32 {
-            let st_resp = send_cmif(
-                router,
-                kernel,
-                caller,
-                lac,
-                mem,
-                &build_cmif_req(
-                    false,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    10,
-                    &i64::try_from(bytes.len()).expect("len").to_le_bytes(),
-                ),
-            );
-            let st_gh = st_resp.move_handles[0];
-            let st_sess = resolve_move_session(kernel, st_gh);
-            let acc_resp = send_cmif(
-                router,
-                kernel,
-                caller,
-                st_sess,
-                mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            );
-            let acc_sess = resolve_move_session(kernel, acc_resp.move_handles[0]);
-            mem.write_raw(BUF_A0_VA, bytes);
-            let desc_a = [crate::ipc::wire::BufferDescriptorABW {
-                address: BUF_A0_VA,
-                size: bytes.len() as u64,
-                flags: 0,
-            }];
-            assert_eq!(
-                send_cmif(
-                    router,
-                    kernel,
-                    caller,
-                    acc_sess,
-                    mem,
-                    &build_cmif_req(false, &[], &[], &desc_a, &[], &[], 10, &0_i64.to_le_bytes()),
-                )
-                .result,
-                ResultCode::SUCCESS
-            );
-            st_gh
-        };
 
         // Error Applet (0x1000) with ShowError (mode 0, 32-bit error_code = 0x0011_2233).
         let mut err_create = Vec::new();
@@ -8859,7 +8934,8 @@ mod tests {
         let err_acc = resolve_move_session(&kernel, err_acc_resp.move_handles[0]);
         let mut err_arg = [0u8; 0x14];
         err_arg[16..20].copy_from_slice(&0x0011_2233_u32.to_le_bytes());
-        let err_st_gh = create_populated_storage(&mut router, &mut kernel, &mut mem, &err_arg);
+        let err_st_gh =
+            create_populated_storage(&mut router, &mut kernel, &mut mem, (caller, lac), &err_arg);
         let push_err = send_cmif(
             &mut router,
             &mut kernel,
@@ -8888,18 +8964,26 @@ mod tests {
         );
         let sw_acc = resolve_move_session(&kernel, sw_acc_resp.move_handles[0]);
 
-        let common_gh = create_populated_storage(&mut router, &mut kernel, &mut mem, &[0u8; 0x20]);
+        let common_gh = create_populated_storage(
+            &mut router,
+            &mut kernel,
+            &mut mem,
+            (caller, lac),
+            &[0u8; 0x20],
+        );
         let mut cfg = vec![0u8; 0x3D4];
         cfg[0x3AC..0x3B0].copy_from_slice(&4_u32.to_le_bytes()); // max_text_length
         cfg[0x3B0..0x3B4].copy_from_slice(&6_u32.to_le_bytes()); // min_text_length
         cfg[0x3BD] = 1; // use_utf8
         cfg[0x3C0..0x3C4].copy_from_slice(&0_u32.to_le_bytes()); // initial_string_offset
         cfg[0x3C4..0x3C8].copy_from_slice(&2_u32.to_le_bytes()); // initial_string_length
-        let cfg_gh = create_populated_storage(&mut router, &mut kernel, &mut mem, &cfg);
+        let cfg_gh =
+            create_populated_storage(&mut router, &mut kernel, &mut mem, (caller, lac), &cfg);
         let mut work = Vec::new();
         work.extend_from_slice(&u16::from(b'H').to_le_bytes());
         work.extend_from_slice(&u16::from(b'i').to_le_bytes());
-        let work_gh = create_populated_storage(&mut router, &mut kernel, &mut mem, &work);
+        let work_gh =
+            create_populated_storage(&mut router, &mut kernel, &mut mem, (caller, lac), &work);
 
         for gh in [common_gh, cfg_gh, work_gh] {
             assert_eq!(

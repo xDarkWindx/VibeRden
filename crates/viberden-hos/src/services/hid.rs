@@ -2068,6 +2068,8 @@ struct HidNpadConfigInner {
     analog_stick_use_center_clamp: bool,
     capture_button_assignment: u64,
     native_input_memories: Vec<NativeInputMemoryRegistration>,
+    /// Events of the open sessions that tell a controller changed.
+    style_update_events: Vec<KernelObjectHandle>,
 }
 
 impl Default for HidNpadConfigInner {
@@ -2092,6 +2094,7 @@ impl Default for HidNpadConfigInner {
             analog_stick_use_center_clamp: false,
             capture_button_assignment: 0,
             native_input_memories: Vec::new(),
+            style_update_events: Vec::new(),
         }
     }
 }
@@ -2141,6 +2144,13 @@ impl HidSharedState {
         self.npad_pressed.swap(0, Ordering::Relaxed)
     }
 
+    /// Events to signal when a controller changed outside of a `hid` session.
+    pub(super) fn style_update_events(&self) -> Vec<KernelObjectHandle> {
+        self.inner
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.style_update_events.clone())
+    }
+
     /// Lock-free read of the committed Npad configuration generation (`Ordering::Acquire`).
     #[must_use]
     pub fn generation(&self) -> u64 {
@@ -2173,6 +2183,72 @@ impl HidSharedState {
             self.bump_generation();
         }
         true
+    }
+
+    /// Keeps up to `max` players whose controller is `usable`, disconnects the others, and connects
+    /// players with the controller `offer` names until there are `min`. Returns who is connected.
+    pub(super) fn connect_players(
+        &self,
+        usable: impl Fn(HidNpadStyle) -> bool,
+        offer: impl Fn(usize) -> Option<HidNpadStyle>,
+        min: usize,
+        max: usize,
+    ) -> Vec<usize> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let inner = &mut *guard;
+        let slots = || {
+            inner
+                .player_styles
+                .iter()
+                .zip(&inner.player_connected)
+                .zip(&inner.player_disconnected)
+                .map(|((&style, &connected), &disconnected)| {
+                    (connected && !disconnected).then_some(style)
+                })
+        };
+        let before: Vec<Option<HidNpadStyle>> = slots().collect();
+        let mut free = max;
+        let mut after: Vec<Option<HidNpadStyle>> = before
+            .iter()
+            .map(|&style| {
+                let kept = style.filter(|&style| free > 0 && usable(style));
+                free = free.saturating_sub(usize::from(kept.is_some()));
+                kept
+            })
+            .collect();
+        for index in 0..after.len() {
+            if after.iter().flatten().count() >= min {
+                break;
+            }
+            if let Some(slot) = after.get_mut(index)
+                && slot.is_none()
+            {
+                *slot = offer(index);
+            }
+        }
+        for (index, &style) in after.iter().enumerate() {
+            if let Some(connected) = inner.player_connected.get_mut(index) {
+                *connected = style.is_some();
+            }
+            if let Some(style) = style {
+                if let Some(slot) = inner.player_styles.get_mut(index) {
+                    *slot = style;
+                }
+                if let Some(slot) = inner.player_disconnected.get_mut(index) {
+                    *slot = false;
+                }
+            }
+        }
+        if after != before {
+            self.bump_generation();
+        }
+        after
+            .iter()
+            .enumerate()
+            .filter_map(|(index, style)| style.map(|_| index))
+            .collect()
     }
 
     /// Snapshots the current [`HidNpadPublicationConfig`] consistently under the config lock.
@@ -2374,6 +2450,9 @@ impl HidServer {
             match ctx.create_owned_event(false) {
                 Ok(h) => {
                     self.npad_style_update_event = Some(h);
+                    if let Ok(mut guard) = self.shared.inner.lock() {
+                        guard.style_update_events.push(h);
+                    }
                     h
                 }
                 Err(rc) => return IpcResponse::err(rc),
@@ -3804,6 +3883,9 @@ impl ServiceHandler for HidServer {
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
         if let Some(obj_h) = self.npad_style_update_event.take() {
+            if let Ok(mut guard) = self.shared.inner.lock() {
+                guard.style_update_events.retain(|&event| event != obj_h);
+            }
             let _ = ctx.release_service_ref(obj_h);
         }
         if let Some(obj_h) = self.sixaxis_lifo_shm.take() {

@@ -13,6 +13,7 @@ pub mod bsd;
 pub mod bt;
 pub mod btm;
 pub mod caps;
+mod controller_applet;
 pub mod csrng;
 pub mod fatal;
 pub mod firmware_gaps;
@@ -437,6 +438,8 @@ impl ServiceSet {
         applet
             .preselected_user_channel
             .push(account.encode_preselected_user());
+        let hid_state = Arc::new(HidSharedState::new());
+        applet.hid_state = Some(Arc::clone(&hid_state));
         let applet_state = Arc::new(Mutex::new(applet));
         Self {
             clock: SessionClock::new(),
@@ -450,7 +453,7 @@ impl ServiceSet {
             account_state: Arc::new(Mutex::new(account)),
             csrng_state: Arc::new(Mutex::new(CsrngState::new())),
             bsd_state: Arc::new(Mutex::new(BsdState::new())),
-            hid_state: Arc::new(HidSharedState::new()),
+            hid_state,
             lm_state: Arc::new(Mutex::new(LmState::new())),
             nifm_state: Arc::new(Mutex::new(NifmState::new())),
             friend_state: Arc::new(Mutex::new(FriendState::new())),

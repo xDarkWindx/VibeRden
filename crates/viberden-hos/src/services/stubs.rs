@@ -542,6 +542,10 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
+        name: "irs",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "ldn:m",
         status: ServiceSupportStatus::Implemented,
     },

@@ -8834,6 +8834,18 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .zero_physical(stpl_paddr, stpl_len, KernelZeroKind::FreshAllocationZero)
         .map_err(|err| format!("zero_physical(stpl:u) failed: {err}"))?;
 
+    let irs_image = viberden_hos::services::irs::encode_irs_shared_memory();
+    let irs_len = ByteLen::new(
+        u64::try_from(irs_image.len())
+            .map_err(|_| String::from("irs shared memory size overflow"))?,
+    );
+    let irs_paddr = publisher
+        .alloc_physical(irs_len)
+        .ok_or_else(|| String::from("out of physical DRAM allocating irs shared memory"))?;
+    publisher
+        .write_physical(irs_paddr, &irs_image, WriterId::HleService(0))
+        .map_err(|err| format!("failed to initialize irs shared memory: {err}"))?;
+
     let _ = kernel
         .register_named_port("sm:", SM_MAX_SESSIONS)
         .map_err(|rc| format!("failed to register named port `sm:`: {rc}"))?;
@@ -8864,6 +8876,11 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .lock()
         .map_err(|_| String::from("stpl:u state lock poisoned"))?
         .set_guest_hid_paddr(stpl_paddr);
+    service_set
+        .irs_state()
+        .lock()
+        .map_err(|_| String::from("irs state lock poisoned"))?
+        .set_shared_memory_paddr(irs_paddr);
     let save_backend: Option<Arc<dyn SaveDataBackend>> = match resources.save_dir {
         Some(dir) => {
             let backend = HostSaveDataBackend::new(dir, kernel.program_id().get())

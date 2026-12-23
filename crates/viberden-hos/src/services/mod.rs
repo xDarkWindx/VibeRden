@@ -20,6 +20,7 @@ pub mod fsp_srv;
 pub mod graphics_supervisor;
 pub mod hid;
 pub mod hwopus;
+pub mod irs;
 pub mod ldn;
 pub mod lm;
 pub mod mii;
@@ -388,6 +389,7 @@ pub struct ServiceSet {
     pctl_state: Arc<Mutex<PctlState>>,
     pl_state: Arc<Mutex<PlState>>,
     stpl_state: Arc<Mutex<StplState>>,
+    irs_state: Arc<Mutex<irs::IrsState>>,
     ro_state: Arc<Mutex<RoState>>,
     psm_state: Arc<Mutex<PsmState>>,
     mm_state: Arc<Mutex<MmState>>,
@@ -455,6 +457,7 @@ impl ServiceSet {
             pctl_state: Arc::new(Mutex::new(PctlState::new())),
             pl_state: Arc::new(Mutex::new(PlState::new())),
             stpl_state: Arc::new(Mutex::new(StplState::new())),
+            irs_state: Arc::new(Mutex::new(irs::IrsState::default())),
             ro_state: Arc::new(Mutex::new(RoState::new())),
             psm_state: Arc::new(Mutex::new(PsmState::new())),
             mm_state: Arc::new(Mutex::new(MmState::new())),
@@ -585,6 +588,12 @@ impl ServiceSet {
     #[must_use]
     pub fn pl_state(&self) -> Arc<Mutex<PlState>> {
         Arc::clone(&self.pl_state)
+    }
+
+    /// Returns the shared `irs` state (where its shared memory is).
+    #[must_use]
+    pub fn irs_state(&self) -> Arc<Mutex<irs::IrsState>> {
+        Arc::clone(&self.irs_state)
     }
 
     /// Returns the shared `stpl:u` state (guest HID memory provisioning).
@@ -938,6 +947,11 @@ impl ServiceSet {
             Box::new(PsmServer::with_state(Arc::clone(&psm_state)))
         })?;
         registry.register("psm:manu", || Box::new(PsmManuService::new()))?;
+
+        let irs_state = Arc::clone(&self.irs_state);
+        registry.register("irs", move || {
+            Box::new(irs::IrsService::with_state(Arc::clone(&irs_state)))
+        })?;
 
         let mm_state = Arc::clone(&self.mm_state);
         registry.register("mm:u", move || {
@@ -1572,7 +1586,7 @@ mod tests {
             "spl:mig", "spl:ssl", "ngc:u", "ngct:u", "mii:u", "mii:e", "miiimg", "nfp:user",
             "nfp:sys", "nfp:dbg", "nfc:user", "nfc:sys", "nfc:am", "bcat:u", "bcat:a", "bcat:m",
             "bcat:s", "caps:u", "caps:su", "caps:sc", "caps:a", "caps:c", "caps:dc", "caps:ss",
-            "ldn:u", "ldn:s", "ldn:m", "olsc:u", "olsc:s", "hwopus", "bt", "btm:u",
+            "ldn:u", "ldn:s", "ldn:m", "olsc:u", "olsc:s", "hwopus", "bt", "btm:u", "irs",
         ];
         let extra_commercial_services = [
             "acc:u0", "acc:u1", "aud:u", "audctl", "auddmg:u", "audout:u", "audren:u", "audsmx:u",
@@ -1757,6 +1771,7 @@ mod tests {
         ("psm::IPsmServer", ptm::PSM_SERVER_COMMANDS),
         ("psm::IPsmSession", ptm::PSM_SESSION_COMMANDS),
         ("psm:manu::IPsmServer", ptm::PSM_MANU_COMMANDS),
+        ("irs::IIrSensorServer", irs::IRS_COMMANDS),
         ("mm:u", mm::MM_USER_COMMANDS),
         ("fatal::IService", fatal::FATAL_COMMANDS),
         ("fatal::IPrivateService", fatal::FATAL_PRIVATE_COMMANDS),

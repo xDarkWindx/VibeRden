@@ -1369,6 +1369,27 @@ const MII_IMAGE_DATABASE_CMDS: &[CommandCatalogEntry] = &[
 
 const MII_STATIC_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "GetDatabaseService")];
 
+const IRS_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(302, "ActivateIrsensor"),
+    cmd!(303, "DeactivateIrsensor"),
+    cmd!(304, "GetIrsensorSharedMemoryHandle"),
+    cmd!(305, "StopImageProcessor"),
+    cmd!(306, "RunMomentProcessor"),
+    cmd!(307, "RunClusteringProcessor"),
+    cmd!(308, "RunImageTransferProcessor"),
+    cmd!(309, "GetImageTransferProcessorState"),
+    cmd!(310, "RunTeraPluginProcessor"),
+    cmd!(311, "GetNpadIrCameraHandle"),
+    cmd!(312, "RunPointingProcessor"),
+    cmd!(313, "SuspendImageProcessor"),
+    cmd!(314, "CheckFirmwareVersion"),
+    cmd!(315, "SetFunctionLevel"),
+    cmd!(316, "RunImageTransferExProcessor"),
+    cmd!(317, "RunIrLedProcessor"),
+    cmd!(318, "StopImageProcessorAsync"),
+    cmd!(319, "ActivateIrsensorWithFunctionLevel"),
+];
+
 const MM_USER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(0, "InitializeOld"),
     cmd!(1, "FinalizeOld"),
@@ -2113,6 +2134,11 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
         tipc_interface: None,
     },
     ServiceCatalogEntry {
+        name: "irs",
+        root_interface: "irs::IIrSensorServer",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "ldn:m",
         root_interface: "nn::ldn::detail::IMonitorServiceCreator",
         tipc_interface: None,
@@ -2630,6 +2656,10 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
         interface: "hid::IHidServer",
         commands: HID_SERVER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "irs::IIrSensorServer",
+        commands: IRS_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "mm:u",

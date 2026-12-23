@@ -314,6 +314,8 @@ pub struct AccountState {
     pub timestamp: u64,
     /// Whether `InitializeApplicationInfo*` has already been called for this session.
     pub app_info_initialized: bool,
+    /// Whether `StoreOpenContext` kept the open user for the next launch.
+    pub open_context_stored: bool,
 }
 
 impl Default for AccountState {
@@ -339,6 +341,7 @@ impl AccountState {
             username,
             timestamp: 1_700_000_000,
             app_info_initialized: false,
+            open_context_stored: false,
         }
     }
 
@@ -476,6 +479,20 @@ impl AccountService {
         write_out_buffer_response(req, &array, USER_ID_SIZE, Vec::new())
     }
 
+    /// `ListOpenContextStoredUsers`: the users a previous launch left open. Listing one that nobody
+    /// stored makes the application load a context that does not exist.
+    fn handle_list_stored_users(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Ok(guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let array = if guard.open_context_stored {
+            guard.encode_user_id_array()
+        } else {
+            [0u8; USER_ID_ARRAY_SIZE]
+        };
+        write_out_buffer_response(req, &array, USER_ID_SIZE, Vec::new())
+    }
+
     fn handle_initialize_application_info(&self) -> IpcResponse {
         let Ok(mut guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -602,8 +619,10 @@ impl ServiceHandler for AccountService {
                 }
             }
             110 => Self::handle_store_save_data_thumbnail(req),
-            2 | 3 | 60 | 140 => self.handle_list_users(req),
-            131 | 141 if !self.is_u1 => self.handle_list_users(req),
+            2 | 3 | 140 => self.handle_list_users(req),
+            141 if !self.is_u1 => self.handle_list_users(req),
+            60 => self.handle_list_stored_users(req),
+            131 if !self.is_u1 => self.handle_list_stored_users(req),
             150 if !self.is_u1 => IpcResponse::ok_raw(vec![0_u8]),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
@@ -716,7 +735,14 @@ impl ServiceHandler for ManagerForApplication {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 | 160 => IpcResponse::ok(),
+            0 => IpcResponse::ok(),
+            160 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.open_context_stored = true;
+                IpcResponse::ok()
+            }
             1 => match self.account_id() {
                 Ok(id) => IpcResponse::ok_raw(id.to_le_bytes().to_vec()),
                 Err(rc) => IpcResponse::err(rc),
@@ -1351,25 +1377,51 @@ mod tests {
             0
         );
 
-        // 60 / 131: ListOpenContextStoredUsers.
+        // 60 / 131: ListOpenContextStoredUsers is empty until StoreOpenContext (160) of the
+        // application manager keeps the open user.
         let b_users = [BufferDescriptorABW {
             address: TEST_BUF_VA,
             size: USER_ID_ARRAY_SIZE as u64,
             flags: 0,
         }];
-        for cmd in [60_u32, 131] {
-            assert_eq!(
-                send_cmif(
+        for stored in [false, true] {
+            if stored {
+                let manager = send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    acc_u0,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], 101, &[]),
+                );
+                let manager = resolve_move_session(&kernel, manager.move_handles[0]);
+                let store = send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    manager,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], 160, &[]),
+                );
+                assert_eq!(store.result, ResultCode::SUCCESS);
+            }
+            let mut expected = [0_u8; USER_ID_ARRAY_SIZE];
+            if stored {
+                expected[..DEFAULT_USER_ID.len()].copy_from_slice(&DEFAULT_USER_ID);
+            }
+            for cmd in [60_u32, 131] {
+                mem.write_raw(TEST_BUF_VA, &[0xAA; USER_ID_ARRAY_SIZE]);
+                let listed = send_cmif(
                     &mut router,
                     &mut kernel,
                     caller,
                     acc_u0,
                     &mut mem,
                     &build_cmif_req(false, &[], &[], &[], &b_users, &[], cmd, &[]),
-                )
-                .result,
-                ResultCode::SUCCESS
-            );
+                );
+                assert_eq!(listed.result, ResultCode::SUCCESS);
+                assert_eq!(mem.read_raw(TEST_BUF_VA, USER_ID_ARRAY_SIZE), expected);
+            }
         }
 
         // 110: StoreSaveDataThumbnail on acc:u0 and acc:u1 (16-byte uid + SAVE_DATA_THUMBNAIL_SIZE).

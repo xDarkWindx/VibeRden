@@ -29,7 +29,7 @@ use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, Thr
 use crate::ipc::{IpcBridge, IpcDiagStats, ServiceGapReport, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::{PageTableError, ZeroedPhysicalReceipt};
-use crate::peer_pace::DEFAULT_PEER_SLACK;
+use crate::peer_pace::{DEFAULT_PEER_LIMIT, DEFAULT_PEER_SLACK};
 use crate::preemption::CoreTurns;
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
@@ -165,6 +165,8 @@ pub struct RunnerConfig {
     pub wake_wait: WakeWait,
     /// How far a thread may get ahead of one of the same priority whose core translates code.
     pub peer_slack: Duration,
+    /// How long it waits for that one before it goes on anyway.
+    pub peer_limit: Duration,
 }
 
 impl RunnerConfig {
@@ -213,6 +215,7 @@ impl Default for RunnerConfig {
             max_run_overshoot_guard: 0,
             wake_wait: WakeWait::default(),
             peer_slack: DEFAULT_PEER_SLACK,
+            peer_limit: DEFAULT_PEER_LIMIT,
         }
     }
 }
@@ -3987,7 +3990,7 @@ mod tests {
 
     /// Runs a thread that has 100 ms of code to translate beside one that has 40 ms of work before
     /// it needs the result of the first one.
-    fn run_beside_translation(child_priority: u8) -> RunReport {
+    fn run_beside_translation(child_priority: u8, limit_ms: u64) -> RunReport {
         let mut child_ops = vec![OP_WORK; 40];
         child_ops.extend([OP_FAULT_UNLESS_RAISED, op_svc(0x07)]); // .., ExitProcess
         let (mut m, main_h, child) = two_thread_machine(
@@ -4002,6 +4005,7 @@ mod tests {
             quiet: zero,
             limit: zero,
         };
+        m.config.peer_limit = std::time::Duration::from_millis(limit_ms);
         let thread = m.kernel_mut().objects_mut().get_mut(child).unwrap();
         thread.as_thread_mut().unwrap().priority = child_priority;
         run_on_parallel_cores(m, main_h)
@@ -4009,7 +4013,7 @@ mod tests {
 
     #[test]
     fn a_thread_does_not_overtake_one_of_its_priority_that_has_code_to_translate() {
-        let report = run_beside_translation(44);
+        let report = run_beside_translation(44, 20_000);
         assert_eq!(report.stop_reason, StopReason::ProcessExited);
         assert!(report.wake_waits.peer_waits > 0);
         assert!(report.wake_waits.peer_waited >= std::time::Duration::from_millis(50));
@@ -4017,8 +4021,15 @@ mod tests {
 
     #[test]
     fn a_thread_of_another_priority_does_not_wait_for_translation() {
-        let report = run_beside_translation(20);
+        let report = run_beside_translation(20, 20_000);
         assert_eq!(report.wake_waits.peer_waits, 0);
+    }
+
+    #[test]
+    fn a_thread_goes_on_when_its_peer_translates_for_too_long() {
+        let waits = run_beside_translation(44, 10).wake_waits;
+        assert!(waits.peer_limit_hits > 0);
+        assert_eq!(waits.peer_longest, std::time::Duration::from_millis(10));
     }
 
     /// A thread on core 1 pauses `main` while it holds a spin lock, and then wants the lock.

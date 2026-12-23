@@ -905,8 +905,9 @@ where
     };
     // A wait that took longer than it was meant to is no reason for the peers to wait in turn.
     let waited = start.elapsed().min(lead);
-    st.peer_pace.add_wait(thread, waited);
-    st.wake_waits.add_peer(waited);
+    let total = st.peer_pace.add_wait(thread, waited, Instant::now());
+    let limit = st.config.peer_limit;
+    st.wake_waits.add_peer(waited, total, limit);
     st
 }
 
@@ -1087,9 +1088,11 @@ fn run_core_worker<C, E, P, I, H>(
                 let switching = loaded_thread != Some(next_handle);
                 let priority = st.thread_priority(next_handle);
                 let lead = st.peer_lead(core_idx, next_handle, priority);
-                if lead > st.config.peer_slack {
+                let waited = st.peer_pace.waiting(next_handle);
+                let left = st.config.peer_limit.saturating_sub(waited);
+                if lead > st.config.peer_slack && !left.is_zero() {
                     st.peer_pace.begin_wait(core_idx);
-                    st = wait_for_peers(st, shared, sched_cv, next_handle, lead);
+                    st = wait_for_peers(st, shared, sched_cv, next_handle, lead.min(left));
                     continue;
                 }
                 let pending_wb = if let Some(ts) = st.threads.get(&next_handle) {

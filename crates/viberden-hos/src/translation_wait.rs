@@ -43,6 +43,10 @@ pub struct WakeWaitStats {
     pub peer_waits: u64,
     /// Time spent in those.
     pub peer_waited: Duration,
+    /// The longest of them.
+    pub peer_longest: Duration,
+    /// Those that ended at [`crate::runner::RunnerConfig::peer_limit`].
+    pub peer_limit_hits: u64,
 }
 
 impl WakeWaitStats {
@@ -54,9 +58,16 @@ impl WakeWaitStats {
         self.waited = self.waited.saturating_add(waited);
     }
 
-    pub(crate) fn add_peer(&mut self, waited: Duration) {
-        self.peer_waits = self.peer_waits.saturating_add(1);
+    /// `waited` is a part of a wait that has taken `total` by now.
+    pub(crate) fn add_peer(&mut self, waited: Duration, total: Duration, limit: Duration) {
+        if total == waited {
+            self.peer_waits = self.peer_waits.saturating_add(1);
+        }
+        if total >= limit {
+            self.peer_limit_hits = self.peer_limit_hits.saturating_add(1);
+        }
         self.peer_waited = self.peer_waited.saturating_add(waited);
+        self.peer_longest = self.peer_longest.max(total);
     }
 }
 

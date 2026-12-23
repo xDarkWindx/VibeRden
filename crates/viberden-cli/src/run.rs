@@ -10010,12 +10010,15 @@ const MAX_IMAGE_LANDINGS_IN_LOG: usize = 16;
 fn format_wake_waits_line(stats: &WakeWaitStats) -> Option<String> {
     (stats.waits > 0 || stats.peer_waits > 0).then(|| {
         format!(
-            "wake_waits: waits={} limit_hits={} waited_ms={} peer_waits={} peer_waited_ms={}",
+            "wake_waits: waits={} limit_hits={} waited_ms={} peer_waits={} peer_waited_ms={} \
+             peer_longest_us={} peer_limit_hits={}",
             stats.waits,
             stats.limit_hits,
             stats.waited.as_millis(),
             stats.peer_waits,
-            stats.peer_waited.as_millis()
+            stats.peer_waited.as_millis(),
+            stats.peer_longest.as_micros(),
+            stats.peer_limit_hits
         )
     })
 }

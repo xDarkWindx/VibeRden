@@ -17,6 +17,10 @@ use viberden_types::{CpuInterruptHandle, InterruptMask, KernelObjectHandle};
 /// costs more than the order is worth: a call to the kernel already takes tens of microseconds.
 pub const DEFAULT_PEER_SLACK: Duration = Duration::from_micros(100);
 
+/// How long a thread waits for its peers before it goes on anyway. The translation of a peer ends,
+/// but nothing says when, and the thread may hold what others need.
+pub const DEFAULT_PEER_LIMIT: Duration = Duration::from_millis(250);
+
 /// Translation after which a core calls the peers of its thread out of the guest to compare: they
 /// would go on for milliseconds otherwise.
 pub(crate) const CALL_EVERY: Duration = Duration::from_micros(250);
@@ -69,7 +73,10 @@ struct Account {
     still: Duration,
     /// Time the thread was out of the guest for any other reason.
     away: Duration,
+    /// From when on the thread is away.
     left_guest: Option<Instant>,
+    /// Time the thread has waited for its peers since it was last in the guest.
+    waiting: Duration,
 }
 
 /// What two threads owe each other, as of their accounts when it was last worked out.
@@ -160,6 +167,9 @@ impl PeerPace {
         translated: Duration,
     ) {
         self.set_in_guest(core, priority);
+        if let Some(account) = self.accounts.get_mut(&thread) {
+            account.waiting = Duration::ZERO;
+        }
         if let Some(running) = self.cores.get_mut(core) {
             *running = Some(Running {
                 thread,
@@ -189,10 +199,27 @@ impl PeerPace {
         }
     }
 
-    /// The thread stood still for a peer.
-    pub(crate) fn add_wait(&mut self, thread: KernelObjectHandle, waited: Duration) {
+    /// Time `thread` has waited for its peers since it was last in the guest.
+    pub(crate) fn waiting(&self, thread: KernelObjectHandle) -> Duration {
+        self.accounts
+            .get(&thread)
+            .map_or(Duration::ZERO, |account| account.waiting)
+    }
+
+    /// The thread stood still for a peer until `now`. What comes before it is back in the guest
+    /// counts as time away.
+    /// Returns what [`Self::waiting`] is now.
+    pub(crate) fn add_wait(
+        &mut self,
+        thread: KernelObjectHandle,
+        waited: Duration,
+        now: Instant,
+    ) -> Duration {
         let account = self.accounts.entry(thread).or_default();
         account.still = account.still.saturating_add(waited);
+        account.waiting = account.waiting.saturating_add(waited);
+        account.left_guest = Some(now);
+        account.waiting
     }
 
     pub(crate) fn remove(&mut self, thread: KernelObjectHandle) {
@@ -324,7 +351,7 @@ mod tests {
             bench.translated[0] += ms(2);
             bench.leave(0);
             assert_eq!(bench.lead(0, own, 46), ms(8));
-            bench.pace.add_wait(own, ms(6));
+            bench.pace.add_wait(own, ms(6), bench.now);
             assert_eq!(bench.lead(0, own, 46), ms(2));
             // Neither the one that lost more time nor a thread of another priority waits.
             bench.enter(0, own, 46);
@@ -377,6 +404,25 @@ mod tests {
             bench.leave(1);
             assert_eq!(bench.lead(1, peer, 46), ms(0));
         }
+    }
+
+    #[test]
+    fn a_wait_goes_on_until_the_thread_is_back_in_the_guest() {
+        let (own, peer) = (thread(1), thread(2));
+        let mut bench = Bench::new();
+        bench.enter(1, peer, 46);
+        assert_eq!(bench.lead(0, own, 46), ms(0));
+        bench.translated[1] += ms(30);
+        for waited in [4, 8] {
+            assert_eq!(bench.lead(0, own, 46), ms(34 - waited));
+            bench.pace.add_wait(own, ms(4), bench.now);
+            assert_eq!(bench.pace.waiting(own), ms(waited));
+        }
+        // Another thread had the core before this one could go on.
+        bench.now += ms(10);
+        assert_eq!(bench.lead(0, own, 46), ms(12));
+        bench.enter(0, own, 46);
+        assert_eq!(bench.pace.waiting(own), ms(0));
     }
 
     #[test]

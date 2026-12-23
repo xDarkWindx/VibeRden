@@ -446,6 +446,7 @@ impl Maxwell3dVkSession {
             return Err(E::RecorderStateViolation("zero_max_compiled_pipelines"));
         }
         let device_limits = Maxwell3dDeviceLimits::from_context(&context)?;
+        device_limits.require_guest_cbufs()?;
         let (render_w, render_h) = scale_session_extent(
             config.width,
             config.height,

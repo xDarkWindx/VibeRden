@@ -9,6 +9,9 @@ use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resources::dev_handles;
 use crate::{VkBackendError as E, VkHeadlessContext};
 
+/// Largest constant buffer a guest can bind.
+const MAX_GUEST_CBUF_BYTES: u32 = 0x1_0000;
+
 /// Physical-device Vulkan limits enforced fail-closed before calling into Vulkan.
 #[expect(
     clippy::struct_excessive_bools,
@@ -148,6 +151,17 @@ impl Maxwell3dDeviceLimits {
     pub const FEAT_IMAGE_CUBE_ARRAY: u8 = 0x40;
     pub const FEAT_SHADER_IMAGE_GATHER_EXTENDED: u8 = 0x80;
     pub const FEAT_ALL_EXTRA: u8 = 0xFF;
+
+    /// Fails on a device that cannot bind a whole guest constant buffer, whose size the guest picks
+    /// up to 64 KiB. Vulkan 1.3 promises 16 KiB only, but no desktop driver offers less than 64.
+    pub(crate) const fn require_guest_cbufs(&self) -> Res<()> {
+        if self.max_uniform_buffer_range < MAX_GUEST_CBUF_BYTES {
+            return Err(E::UnsupportedDeviceFeature(
+                "max_uniform_buffer_range_below_64_kib",
+            ));
+        }
+        Ok(())
+    }
 
     /// Returns `true` when the device supports `sample_count` for color attachments (and both
     /// depth and stencil attachments when `with_depth_stencil` is `true`).

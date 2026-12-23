@@ -180,6 +180,14 @@ fn b1_b2_b3_guest_vuid_bounds_validators() {
 }
 
 #[test]
+fn a_device_that_cannot_bind_a_whole_guest_constant_buffer_is_refused() {
+    let mut limits = test_device_limits();
+    assert_eq!(limits.require_guest_cbufs(), Ok(()));
+    limits.max_uniform_buffer_range -= 1;
+    assert!(limits.require_guest_cbufs().is_err());
+}
+
+#[test]
 fn b2_per_stage_cbuf_merge_and_validation() {
     let vs_cbufs = [CbufBinding {
         binding: 0,

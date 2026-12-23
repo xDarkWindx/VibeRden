@@ -25,6 +25,7 @@ use super::pipeline::{
 use super::requests::{
     DrawKind, FusedDrawOutput, FusedDrawRequest, HeapDrawInput, ResidentDrawRequest,
 };
+use super::surface_pool::PooledSurfaceImage;
 use super::target_io::{
     decode_f32_le_to_u24_le, encode_u24_le_to_f32_le, ensure_staging_buffer,
     validate_depth_upload_bytes,
@@ -76,6 +77,8 @@ pub(super) struct DrawTransient {
     pub(super) feedback_images: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
     pub(super) pooled_feedback_images: Vec<PooledFeedbackImage>,
     pub(super) retired_surfaces: Vec<ResidentSurfaceEntry>,
+    /// Images that the pool has no room for.
+    pub(super) dropped_images: Vec<PooledSurfaceImage>,
     pub(super) retained_pipelines: Vec<Arc<Maxwell3dVkPipeline>>,
     pub(super) retired_samplers: Vec<vk::Sampler>,
     pub(super) desc_pool: vk::DescriptorPool,
@@ -105,6 +108,7 @@ impl DrawTransient {
             feedback_images: Vec::new(),
             pooled_feedback_images: Vec::new(),
             retired_surfaces: Vec::new(),
+            dropped_images: Vec::new(),
             retained_pipelines: Vec::new(),
             retired_samplers: Vec::new(),
             desc_pool: vk::DescriptorPool::null(),
@@ -135,6 +139,7 @@ impl DrawTransient {
         self.pooled_feedback_images
             .append(&mut other.pooled_feedback_images);
         self.retired_surfaces.append(&mut other.retired_surfaces);
+        self.dropped_images.append(&mut other.dropped_images);
         self.retained_pipelines
             .append(&mut other.retained_pipelines);
         self.retired_samplers.append(&mut other.retired_samplers);
@@ -179,6 +184,9 @@ impl DrawTransient {
             for fb in self.pooled_feedback_images.drain(..) {
                 fb.destroy(dev);
             }
+            for image in self.dropped_images.drain(..) {
+                image.destroy(dev);
+            }
             for surf in self.retired_surfaces.drain(..) {
                 surf.destroy(dev);
             }
@@ -205,6 +213,7 @@ impl DrawTransient {
             self.transient_textures.clear();
             self.pooled_feedback_images.clear();
             self.retired_surfaces.clear();
+            self.dropped_images.clear();
             self.feedback_images.clear();
         }
         for staging in self.tex_stagings.drain(..) {

@@ -1750,16 +1750,14 @@ impl Maxwell3dVkSession {
         reclaim_transient_pools(
             &mut self.feedback_image_pool,
             &mut self.depth_to_r32_pool,
-            &mut self.resident_surface_pool,
-            &mut self.resident_surface_pool_bytes,
+            &mut self.surface_image_pool,
             &mut self.compute_state,
             &mut prev,
         );
         reclaim_transient_pools(
             &mut self.feedback_image_pool,
             &mut self.depth_to_r32_pool,
-            &mut self.resident_surface_pool,
-            &mut self.resident_surface_pool_bytes,
+            &mut self.surface_image_pool,
             &mut self.compute_state,
             &mut transient,
         );

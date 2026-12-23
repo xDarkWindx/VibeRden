@@ -23,6 +23,7 @@ mod requests;
 mod resident_draw;
 mod ssbos;
 mod surface_images;
+mod surface_pool;
 mod surfaces;
 mod target_io;
 mod targets;
@@ -109,6 +110,7 @@ pub(crate) use requests::{
 use resident_draw::{ActivePassFastKey, ActiveRenderPassKey, ResidentDrawScratch};
 use ssbos::ResidentSsboBuffers;
 pub(crate) use ssbos::{NULL_SSBO_CONTENT_ID, diff_and_update_shadow};
+use surface_pool::SurfaceImagePool;
 pub(crate) use target_io::decode_f32_le_to_u24_le;
 use target_io::record_depth_fallback_if_emulated;
 #[cfg(test)]
@@ -117,7 +119,7 @@ pub(crate) use target_io::{
 };
 use targets::{
     CachedFeedbackImage, CachedMipChainImage, MaxwellColorTarget, PooledFeedbackImage,
-    PooledResidentSurface, validate_rt_blend_support, verify_color_target_format_supported,
+    validate_rt_blend_support, verify_color_target_format_supported,
 };
 pub(crate) use textures::validate_texture_view_geometry;
 use textures::{ResidentTextureEntry, SamplerCacheEntry};
@@ -402,8 +404,7 @@ pub struct Maxwell3dVkSession {
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
     free_batch_slots: Vec<FreeBatchSlot>,
     feedback_image_pool: Vec<PooledFeedbackImage>,
-    resident_surface_pool: Vec<PooledResidentSurface>,
-    resident_surface_pool_bytes: usize,
+    surface_image_pool: SurfaceImagePool,
     feedback_copy_cache: FxHashMap<FeedbackCopyKey, CachedFeedbackImage>,
     mip_chain_cache: FxHashMap<MipChainCacheKey, CachedMipChainImage>,
     feedback_copy_seq: u64,
@@ -626,8 +627,7 @@ impl Maxwell3dVkSession {
             in_flight_batches: std::collections::VecDeque::new(),
             free_batch_slots: Vec::new(),
             feedback_image_pool: Vec::new(),
-            resident_surface_pool: Vec::new(),
-            resident_surface_pool_bytes: 0,
+            surface_image_pool: SurfaceImagePool::default(),
             feedback_copy_cache: FxHashMap::default(),
             mip_chain_cache: FxHashMap::default(),
             feedback_copy_seq: 0,
@@ -977,10 +977,7 @@ impl Maxwell3dVkSession {
         for fb in std::mem::take(&mut self.feedback_image_pool) {
             fb.destroy(dev);
         }
-        for pooled in std::mem::take(&mut self.resident_surface_pool) {
-            pooled.destroy(dev);
-        }
-        self.resident_surface_pool_bytes = 0;
+        self.surface_image_pool.destroy(dev);
         for buf in std::mem::take(&mut self.depth_to_r32_pool) {
             buf.destroy(ctx);
         }

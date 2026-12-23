@@ -9,6 +9,7 @@ use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use super::compute::ResidentComputeState;
 use super::formats::map_rt_format_to_vk;
 use super::fused_draw::DrawTransient;
+use super::surface_pool::SurfaceImagePool;
 use super::target_io::record_depth_fallback_if_emulated;
 use super::viewport::scale_session_extent;
 use super::{COLOR_RANGE, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, finished_err};
@@ -17,7 +18,7 @@ use crate::maxwell_3d_state::{
     BlendFactor, BlendState, Maxwell3dSampleCount, MaxwellDepthFormat, MaxwellDepthTarget,
     target_view_type, verify_msaa_image_format_sample_count,
 };
-use crate::resident_surfaces::{FxHashMap, ResidentSurfacePackingMeta, ResidentSurfaceViewKey};
+use crate::resident_surfaces::{FxHashMap, ResidentSurfaceViewKey};
 use crate::resources::{
     VkBufferEntry, create_2d_array_image_mutable_with_formats, create_2d_image_and_mem, dev_handles,
 };
@@ -375,86 +376,22 @@ impl PooledFeedbackImage {
     }
 }
 
-/// Recycled resident Color RT or ZETA `VkImage` + `VkDeviceMemory` + warm `VkImageView`s kept
-/// across aliased surface replacement so per-frame transient pool aliasing skips `vkCreateImage` /
-/// `vkAllocateMemory`.
-pub(super) struct PooledResidentSurface {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) array_layers: u32,
-    pub(super) base_format: vk::Format,
-    pub(super) sample_count: Maxwell3dSampleCount,
-    pub(super) supports_storage: bool,
-    pub(super) is_depth_stencil: bool,
-    pub(super) footprint_bytes: usize,
-    pub(super) image: vk::Image,
-    pub(super) memory: vk::DeviceMemory,
-    pub(super) views: FxHashMap<ResidentSurfaceViewKey, vk::ImageView>,
-}
-
-impl PooledResidentSurface {
-    pub(super) fn destroy(mut self, dev: &ash::Device) {
-        for (_, view) in self.views.drain() {
-            if view != vk::ImageView::null() {
-                // SAFETY: GPU work referencing `view` has completed.
-                unsafe { dev.destroy_image_view(view, None) };
-            }
-        }
-        if self.image != vk::Image::null() {
-            // SAFETY: GPU work referencing `self.image` has completed.
-            unsafe { dev.destroy_image(self.image, None) };
-        }
-        if self.memory != vk::DeviceMemory::null() {
-            // SAFETY: `self.memory` is no longer bound to any live image.
-            unsafe { dev.free_memory(self.memory, None) };
-        }
-    }
-}
-
 pub(super) fn reclaim_transient_pools(
     feedback_image_pool: &mut Vec<PooledFeedbackImage>,
     depth_to_r32_pool: &mut Vec<VkBufferEntry>,
-    resident_surface_pool: &mut Vec<PooledResidentSurface>,
-    resident_surface_pool_bytes: &mut usize,
+    surface_image_pool: &mut SurfaceImagePool,
     compute_state: &mut ResidentComputeState,
     transient: &mut DrawTransient,
 ) {
     const MAX_POOLED_FEEDBACK_IMAGES: usize = 64;
     const MAX_POOLED_DEPTH_R32_BUFS: usize = 8;
-    const MAX_POOLED_SURFACES: usize = 16;
-    const MAX_POOLED_SURFACE_BYTES: usize = 128 * 1024 * 1024;
     const MAX_COMPUTE_BUF_POOL: usize = 512;
     const MAX_COMPUTE_IMG_POOL: usize = 256;
-    let mut keep_surfs = Vec::new();
-    for surf in transient.retired_surfaces.drain(..) {
-        let poolable = !surf.key.is_3d
-            && surf.key.depth <= 1
-            && !matches!(surf.packing_meta, ResidentSurfacePackingMeta::Layers { .. });
-        if poolable
-            && resident_surface_pool.len() < MAX_POOLED_SURFACES
-            && resident_surface_pool_bytes.saturating_add(surf.footprint_bytes)
-                <= MAX_POOLED_SURFACE_BYTES
-        {
-            *resident_surface_pool_bytes =
-                resident_surface_pool_bytes.saturating_add(surf.footprint_bytes);
-            resident_surface_pool.push(PooledResidentSurface {
-                width: surf.key.width,
-                height: surf.key.height,
-                array_layers: surf.key.array_layers.max(1),
-                base_format: surf.base_format,
-                sample_count: surf.key.sample_count,
-                supports_storage: surf.supports_storage,
-                is_depth_stencil: surf.key.is_depth_stencil,
-                footprint_bytes: surf.footprint_bytes,
-                image: surf.image,
-                memory: surf.memory,
-                views: surf.views,
-            });
-        } else {
-            keep_surfs.push(surf);
-        }
-    }
-    transient.retired_surfaces = keep_surfs;
+    let retired = std::mem::take(&mut transient.retired_surfaces);
+    transient.retired_surfaces = retired
+        .into_iter()
+        .filter_map(|surface| surface_image_pool.put(surface, &mut transient.dropped_images))
+        .collect();
     while let Some(fb) = transient.pooled_feedback_images.pop() {
         if feedback_image_pool.len() < MAX_POOLED_FEEDBACK_IMAGES {
             feedback_image_pool.push(fb);

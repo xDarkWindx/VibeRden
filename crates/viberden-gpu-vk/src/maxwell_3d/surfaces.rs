@@ -25,6 +25,7 @@ use super::requests::{
     ResidentClearZetaReq, ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot,
 };
 use super::surface_images::{cube_flag, surface_bytes};
+use super::surface_pool::SurfaceImageShape;
 use super::target_io::{
     decode_f32_le_to_u24_le, encode_u24_le_to_f32_le, record_depth_fallback_if_emulated,
 };
@@ -216,21 +217,19 @@ impl Maxwell3dVkSession {
         }
         let (footprint_bytes, layers) = (surface_bytes(key), key.array_layers.max(1));
         let supports_storage = self.surface_supports_storage(vk_format)?;
-        let pooled = self.resident_surface_pool.iter().position(|p| {
-            !p.is_depth_stencil
-                && !key.is_3d
-                && p.width == key.width
-                && p.height == key.height
-                && p.array_layers == layers
-                && p.base_format == vk_format
-                && p.sample_count == key.sample_count
-                && p.supports_storage == supports_storage
-        });
-        let (image, memory, views) = if let Some(pos) = pooled {
-            let pooled = self.resident_surface_pool.swap_remove(pos);
-            self.resident_surface_pool_bytes = self
-                .resident_surface_pool_bytes
-                .saturating_sub(pooled.footprint_bytes);
+        let shape = SurfaceImageShape {
+            width: key.width,
+            height: key.height,
+            array_layers: layers,
+            base_format: vk_format,
+            sample_count: key.sample_count,
+            supports_storage,
+            is_depth_stencil: false,
+        };
+        let pooled = (!key.is_3d)
+            .then(|| self.surface_image_pool.take(&shape))
+            .flatten();
+        let (image, memory, views) = if let Some(pooled) = pooled {
             (pooled.image, pooled.memory, pooled.views)
         } else {
             let (image, memory) = self.create_color_surface_image(key, vk_format)?;
@@ -420,19 +419,16 @@ impl Maxwell3dVkSession {
             &mut self.depth_fallback_logs,
         );
         let (footprint_bytes, layers) = (surface_bytes(key), key.array_layers.max(1));
-        let (image, memory, views) = if let Some(pos) =
-            self.resident_surface_pool.iter().position(|p| {
-                p.is_depth_stencil
-                    && p.width == key.width
-                    && p.height == key.height
-                    && p.array_layers == layers
-                    && p.base_format == vk_format
-                    && p.sample_count == key.sample_count
-            }) {
-            let pooled = self.resident_surface_pool.swap_remove(pos);
-            self.resident_surface_pool_bytes = self
-                .resident_surface_pool_bytes
-                .saturating_sub(pooled.footprint_bytes);
+        let shape = SurfaceImageShape {
+            width: key.width,
+            height: key.height,
+            array_layers: layers,
+            base_format: vk_format,
+            sample_count: key.sample_count,
+            supports_storage: false,
+            is_depth_stencil: true,
+        };
+        let (image, memory, views) = if let Some(pooled) = self.surface_image_pool.take(&shape) {
             (pooled.image, pooled.memory, pooled.views)
         } else {
             let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT

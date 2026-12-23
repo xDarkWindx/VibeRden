@@ -937,6 +937,14 @@ pub struct CbufBinding {
     pub max_byte_offset: u32,
 }
 
+impl CbufBinding {
+    /// Whether the shader can read any byte of the buffer, so that a draw has to bind all of it.
+    #[must_use]
+    pub const fn reads_whole_buffer(&self) -> bool {
+        self.max_byte_offset >= DYNAMIC_CBUF_MAX_BYTE_OFFSET
+    }
+}
+
 /// Descriptor set of the bindless texture heap (Vibeden `Info::BINDLESS_HEAP_SET`).
 pub const BINDLESS_HEAP_SET: u32 = 1;
 /// Heap binding holding the sampler array (one per TSC index).
@@ -1257,9 +1265,10 @@ pub struct BindlessMeta {
     pub dynamic_pointer_tables: u32,
 }
 
-/// Maximum byte offset reserved for dynamically indexed constant buffers (`16 KiB`, matching
-/// Vulkan 1.3 minimum `maxUniformBufferRange`).
-pub const DYNAMIC_CBUF_MAX_BYTE_OFFSET: u32 = 0x3FF0;
+/// Offset of the last vector of the largest constant buffer the hardware binds (64 KiB). A shader
+/// that computes an offset into a buffer declares all of it, because the size the guest bound is
+/// only known at the draw.
+pub const DYNAMIC_CBUF_MAX_BYTE_OFFSET: u32 = 0xFFF0;
 
 /// Summary of all shader I/O and descriptor resources used by an [`IrProgram`].
 #[expect(

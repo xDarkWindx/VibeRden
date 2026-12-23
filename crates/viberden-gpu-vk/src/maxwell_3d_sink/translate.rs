@@ -212,6 +212,7 @@ impl VkMaxwell3dSink {
 
     pub(super) fn apply_device_caps(&mut self, caps: ShaderDeviceCaps) {
         self.translate_config.device_caps = caps;
+        self.cbuf_read_cache.zero_past_range = caps.supports_robust_buffer_access2;
         self.device_caps_synced = true;
         self.draw_shaders_cache.clear();
         self.last_draw_preamble = None;

@@ -245,8 +245,12 @@ fn rtx_w17_delta_dynamic_ldc_bounds_and_oob_zero() {
     let val_3ff0 = 0xAAAA_3FF0u32;
     let val_straddle = 0xBBBB_3FFCu32;
     let val_page4 = 0xCCCC_4000u32;
+    let val_7234 = 0xDDDD_7234u32;
+    let val_fffc = 0xEEEE_FFFCu32;
 
-    bus.map_zero(cb_va, 0x5000);
+    bus.map_zero(cb_va, 0x1_0000);
+    bus.write_words(cb_va.saturating_add(0x7234), &[val_7234]);
+    bus.write_words(cb_va.saturating_add(0xFFFC), &[val_fffc]);
     bus.write_words(cb_va.saturating_add(0x0010), &[val_low]);
     bus.write_words(cb_va.saturating_add(0x3FF0), &[val_3ff0]);
     bus.write_words(cb_va.saturating_add(0x3FFC), &[val_straddle]);
@@ -284,7 +288,7 @@ fn rtx_w17_delta_dynamic_ldc_bounds_and_oob_zero() {
         cb_va,
         rt_sentinel: 0x1122_3344,
     };
-    // Case 1: bound.size = 0x5000, dynamic LDC.B32 at 0x4000 -> succeeds (reads bound.size.min(65536)).
+    // Case 1: bound.size = 0x5000, dynamic LDC.B32 at 0x4000 -> the word past 16 KiB.
     let c1_fs = [
         enc_mov32i(4, 0x4000),
         enc_ldc_reg(0, 4, 0, 0, 4),
@@ -293,9 +297,9 @@ fn rtx_w17_delta_dynamic_ldc_bounds_and_oob_zero() {
         enc_mov32i(3, 1),
         enc_exit(),
     ];
-    assert!(h.run_case(1, &c1_fs, 0x5000).is_ok());
+    assert_eq!(h.run_case(1, &c1_fs, 0x5000).unwrap(), [val_page4, 0, 0, 1]);
 
-    // Case 2: bound.size = 0x5000, dynamic LDC.B64 at 0x3FFC -> succeeds.
+    // Case 2: bound.size = 0x5000, dynamic LDC.B64 at 0x3FFC -> both sides of the 16 KiB line.
     let c2_fs = [
         enc_mov32i(4, 0x3FFC),
         enc_ldc_reg(0, 4, 0, 0, 5),
@@ -303,9 +307,12 @@ fn rtx_w17_delta_dynamic_ldc_bounds_and_oob_zero() {
         enc_mov32i(3, 1),
         enc_exit(),
     ];
-    assert!(h.run_case(2, &c2_fs, 0x5000).is_ok());
+    assert_eq!(
+        h.run_case(2, &c2_fs, 0x5000).unwrap(),
+        [val_straddle, val_page4, 0, 1]
+    );
 
-    // Case 3: bound.size = 0x5000, static c[0][0x10] + dynamic LDC.B32 -> succeeds.
+    // Case 3: bound.size = 0x5000, static c[0][0x10] + dynamic LDC.B32.
     let c3_fs = [
         enc_ldc_reg(0, 255, 0, 0x0010, 4),
         enc_mov32i(4, 0x3FF0),
@@ -314,7 +321,10 @@ fn rtx_w17_delta_dynamic_ldc_bounds_and_oob_zero() {
         enc_mov32i(3, 1),
         enc_exit(),
     ];
-    assert!(h.run_case(3, &c3_fs, 0x5000).is_ok());
+    assert_eq!(
+        h.run_case(3, &c3_fs, 0x5000).unwrap(),
+        [val_low, val_3ff0, 0, 1]
+    );
 
     // Case 4: bound.size = 0x4000, dynamic LDC.B32 at 0x3FF0 (hit) and 0x4000 (OOB -> 0).
     let c4_fs = [
@@ -357,8 +367,31 @@ fn rtx_w17_delta_dynamic_ldc_bounds_and_oob_zero() {
         [val_3ff0, val_page4, 0, val_page4]
     );
 
-    // Case 7: bound.size = 0x5000, static c[0][0x4000] + dynamic LDC.B32 -> succeeds.
-    assert!(h.run_case(7, &c6_fs, 0x5000).is_ok());
+    // Case 7: bound.size = 0x5000, static c[0][0x4000] + dynamic LDC.B32.
+    assert_eq!(
+        h.run_case(7, &c6_fs, 0x5000).unwrap(),
+        [val_3ff0, val_page4, 0, val_page4]
+    );
+
+    // Case 8: the largest buffer. Ocarina keeps 144-byte materials in one and draws its leaves with
+    // the ones past 28 KiB. The last word reads back, and one step further gives zero.
+    let c8_fs = [
+        enc_mov32i(4, 0x7234),
+        enc_ldc_reg(0, 4, 0, 0, 4),
+        enc_mov32i(5, 0xFFFC),
+        enc_ldc_reg(1, 5, 0, 0, 4),
+        enc_mov32i(6, 0x1_0000),
+        enc_ldc_reg(2, 6, 0, 0, 4),
+        enc_mov32i(3, 1),
+        enc_exit(),
+    ];
+    assert_eq!(
+        h.run_case(8, &c8_fs, 0x1_0000).unwrap(),
+        [val_7234, val_fffc, 0, 1]
+    );
+
+    // Case 9: same shader, but the guest bound less: what it did not bind reads as zero.
+    assert_eq!(h.run_case(9, &c8_fs, 0x7300).unwrap(), [val_7234, 0, 0, 1]);
 
     let report = h.sink.finish().unwrap();
     assert_eq!(report.error_count, 0);

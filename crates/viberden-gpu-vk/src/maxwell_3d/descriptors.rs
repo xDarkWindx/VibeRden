@@ -112,7 +112,25 @@ pub(crate) struct CbufBindingSpec {
     pub(crate) slot: u32,
     pub(crate) descriptor_binding: u32,
     pub(crate) stage_flags: vk::ShaderStageFlags,
+    /// Bytes that the shader declares.
     pub(crate) min_bytes: u64,
+    /// The shader reads at computed offsets. The descriptor covers the bytes that the draw brought,
+    /// not all that is declared: past its range the host reads zero, as the hardware does past the
+    /// size the guest bound.
+    pub(crate) whole_buffer: bool,
+}
+
+impl CbufBindingSpec {
+    /// Bytes to bind when the draw brought `data_len`.
+    fn bound_bytes(&self, data_len: usize) -> u64 {
+        if self.whole_buffer {
+            u64::try_from(data_len)
+                .unwrap_or(u64::MAX)
+                .clamp(16, self.min_bytes)
+        } else {
+            self.min_bytes
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +202,7 @@ pub(super) fn merge_cbuf_bindings_stages(
                 descriptor_binding: c.descriptor_binding,
                 stage_flags,
                 min_bytes: cbuf_min_bytes(c.max_byte_offset),
+                whole_buffer: c.reads_whole_buffer(),
             };
             if merged.insert(c.descriptor_binding, spec).is_some() {
                 return Err(E::RecorderStateViolation(
@@ -1460,7 +1479,7 @@ pub(super) fn prepare_descriptors(
             resident_ssbos.resident_ubo_binding(spec.stage, spec.slot)
         {
             let (upload_u64, _) =
-                validate_cbuf_upload_range(len, spec.min_bytes, max_uniform_buffer_range)?;
+                validate_cbuf_upload_range(len, spec.bound_bytes(len), max_uniform_buffer_range)?;
             let req_end = buf_offset
                 .checked_add(upload_u64)
                 .ok_or(E::RecorderStateViolation("ubo_range_overflow"))?;
@@ -1489,8 +1508,11 @@ pub(super) fn prepare_descriptors(
         let (data, cbuf_id) =
             lookup_cbuf_compact(&provided_cbufs, cbufs, cbuf_ids, spec.stage, spec.slot)
                 .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
-        let (upload_u64, upload_usize) =
-            validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
+        let (upload_u64, upload_usize) = validate_cbuf_upload_range(
+            data.len(),
+            spec.bound_bytes(data.len()),
+            max_uniform_buffer_range,
+        )?;
         let (buf, offset) = alloc_or_keep_cbuf(data, cbuf_id, upload_u64, upload_usize, transient)?;
         Ok((buf, offset, upload_u64))
     };

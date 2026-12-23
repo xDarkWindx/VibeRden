@@ -301,6 +301,8 @@ fn phys_span_meta(phys_start: Option<u64>, read_usize: usize) -> (u64, u8, Optio
 }
 
 const CBUF_DIRECT_SLOTS: usize = 256;
+/// Largest `robustUniformBufferAccessSizeAlignment` that Vulkan allows.
+const UBO_RANGE_ROUNDING: u64 = 256;
 const CBUF_DIRECT_MASK: usize = CBUF_DIRECT_SLOTS - 1;
 
 #[derive(Clone, Copy)]
@@ -331,6 +333,8 @@ fn cbuf_direct_index(va: u64, read_usize: usize) -> usize {
 }
 
 pub(crate) struct CbufReadCache {
+    /// Reads past the range of a uniform descriptor give zero (`robustBufferAccess2`).
+    pub(super) zero_past_range: bool,
     pub(super) slab: Vec<CbufCacheEntry>,
     pub(super) key_to_slot: FxHashMap<(u64, usize, usize), usize>,
     pub(super) direct_cache: Box<[CbufDirectSlot]>,
@@ -360,6 +364,7 @@ pub(crate) struct CbufReadCache {
 impl Default for CbufReadCache {
     fn default() -> Self {
         Self {
+            zero_past_range: false,
             slab: Vec::new(),
             key_to_slot: FxHashMap::default(),
             direct_cache: vec![CbufDirectSlot::default(); CBUF_DIRECT_SLOTS].into_boxed_slice(),
@@ -1383,6 +1388,22 @@ impl CbufReadCache {
         };
         (arc, id)
     }
+    /// Bytes to bind for a buffer that the shader reads at computed offsets, of which it declares
+    /// `declared` bytes and the guest bound `size`.
+    ///
+    /// Past `size` the hardware reads zero. The host does too past the range of the descriptor, but
+    /// it may round that range up by [`UBO_RANGE_ROUNDING`], so the rest of the last step is filled
+    /// with zeros. A host that promises nothing gets zeros up to `declared`.
+    fn whole_cbuf_len(&self, size: u64, declared: u64) -> u64 {
+        if self.zero_past_range {
+            size.max(1)
+                .next_multiple_of(UBO_RANGE_ROUNDING)
+                .min(declared)
+        } else {
+            declared
+        }
+    }
+
     fn zero_cbuf_data(&mut self, len_usize: usize) -> (CbufData, u64) {
         if len_usize <= INLINE_CBUF_CAP
             && let Ok(len) = u16::try_from(len_usize)
@@ -1448,27 +1469,30 @@ pub(super) fn fetch_compute_cbufs_cached_into(
             .ok()
             .and_then(|idx| qmd_cbufs.get(idx))
             .filter(|cb| cb.valid && cb.address.get() != 0 && cb.size > 0);
+        let is_dynamic = 1u32
+            .checked_shl(slot)
+            .is_some_and(|bit| (dynamic_mask & bit) != 0);
         let Some(cb) = bound else {
             if let Some(c) = zero_cbuf_counter.as_deref_mut() {
                 *c = c.saturating_add(1);
             }
-            let clamped_len = usize::try_from(min_aligned)
-                .unwrap_or(max_cb)
-                .clamp(16, max_cb);
+            let len = if is_dynamic {
+                cbuf_cache.whole_cbuf_len(0, u64::from(min_aligned))
+            } else {
+                u64::from(min_aligned)
+            };
+            let clamped_len = usize::try_from(len).unwrap_or(max_cb).clamp(16, max_cb);
             let (data, _) = cbuf_cache.zero_cbuf_data(clamped_len);
             out.push((ShaderStage::Compute, slot, data));
             return Ok(());
         };
-        let is_dynamic = 1u32
-            .checked_shl(slot)
-            .is_some_and(|bit| (dynamic_mask & bit) != 0);
         let requested = if is_dynamic {
             u64::from(cb.size).min(65536)
         } else {
             u64::from(min_aligned).min(u64::from(cb.size))
         };
         let buf_len = if is_dynamic {
-            requested.max(u64::from(min_aligned))
+            cbuf_cache.whole_cbuf_len(requested, u64::from(min_aligned))
         } else {
             u64::from(min_aligned)
         };
@@ -1570,13 +1594,20 @@ fn fetch_stage_cbufs_cached(
             .saturating_add(1)
             .saturating_mul(16)
             .max(16);
+        let is_dynamic = 1u32
+            .checked_shl(cbuf.binding)
+            .is_some_and(|bit| (dynamic_cbuf_mask & bit) != 0);
         if NativeRootTables::is_bank(cbuf.binding) {
-            let min_usize =
-                usize::try_from(min_bytes).map_err(|_| GpuExecError::LimitExceeded {
-                    field: "max_surface_bytes",
-                    actual: usize::MAX,
-                    limit: DEFAULT_MAX_SURFACE_BYTES,
-                })?;
+            let bytes = if is_dynamic {
+                cbuf_cache.whole_cbuf_len(NativeRootTables::SIZE_BYTES as u64, min_bytes)
+            } else {
+                min_bytes
+            };
+            let min_usize = usize::try_from(bytes).map_err(|_| GpuExecError::LimitExceeded {
+                field: "max_surface_bytes",
+                actual: usize::MAX,
+                limit: DEFAULT_MAX_SURFACE_BYTES,
+            })?;
             let len = min_usize.max(NativeRootTables::SIZE_BYTES);
             let words_opt = native_root_tables.and_then(|rt| rt.data(cbuf.binding));
             if let Some(words) = words_opt
@@ -1649,24 +1680,25 @@ fn fetch_stage_cbufs_cached(
             if let Some(c) = zero_cbuf_counter {
                 c.fetch_add(1, Ordering::Relaxed);
             }
-            let len_usize =
-                usize::try_from(min_bytes).map_err(|_| GpuExecError::LimitExceeded {
-                    field: "max_surface_bytes",
-                    actual: usize::MAX,
-                    limit: DEFAULT_MAX_SURFACE_BYTES,
-                })?;
+            let len = if is_dynamic {
+                cbuf_cache.whole_cbuf_len(0, min_bytes)
+            } else {
+                min_bytes
+            };
+            let len_usize = usize::try_from(len).map_err(|_| GpuExecError::LimitExceeded {
+                field: "max_surface_bytes",
+                actual: usize::MAX,
+                limit: DEFAULT_MAX_SURFACE_BYTES,
+            })?;
             check_surface_limit(len_usize)?;
             let (data, cid) = cbuf_cache.zero_cbuf_data(len_usize);
             out.push((stage, cbuf.binding, data));
             out_ids.push(cid);
             continue;
         };
-        let is_dynamic = 1u32
-            .checked_shl(cbuf.binding)
-            .is_some_and(|bit| (dynamic_cbuf_mask & bit) != 0);
         let (read_bytes, buf_bytes) = if is_dynamic {
             let read_len = u64::from(bound.size).min(65536);
-            (read_len, read_len.max(min_bytes))
+            (read_len, cbuf_cache.whole_cbuf_len(read_len, min_bytes))
         } else {
             (min_bytes.min(u64::from(bound.size)), min_bytes)
         };
@@ -2069,6 +2101,35 @@ mod inline_coherence_tests {
         fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
             Some((1, 1))
         }
+    }
+
+    /// Uploading all that the shader declares would move 64 KiB per buffer and draw.
+    #[test]
+    fn a_whole_cbuf_takes_the_size_that_the_guest_bound() {
+        let declared = 0x1_0000;
+        let mut cache = CbufReadCache {
+            zero_past_range: true,
+            ..CbufReadCache::default()
+        };
+        for (size, bytes) in [
+            (0, 0x100),
+            (0x10, 0x100),
+            (0x100, 0x100),
+            (0x7210, 0x7300),
+            (0x1_0000, 0x1_0000),
+        ] {
+            assert_eq!(
+                cache.whole_cbuf_len(size, declared),
+                bytes,
+                "size {size:#x}"
+            );
+        }
+        // A smaller declaration is never exceeded.
+        assert_eq!(cache.whole_cbuf_len(0x10, 0x40), 0x40);
+
+        // Without the promise of the host, zeros fill the rest of the block.
+        cache.zero_past_range = false;
+        assert_eq!(cache.whole_cbuf_len(0x7210, declared), declared);
     }
 
     #[test]

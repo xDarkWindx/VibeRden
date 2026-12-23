@@ -4589,7 +4589,7 @@ mod tests {
     fn emit_spirv_dynamic_ldc_guards_oob_with_uless_than_and_zero_select() {
         let mut prog = IrProgram::new(ShaderStage::Fragment);
         let b0 = prog.new_block();
-        let dyn_off = prog.emit(b0, Some(IrType::U32), Inst::ConstU32(0x4000));
+        let dyn_off = prog.emit(b0, Some(IrType::U32), Inst::ConstU32(0x1_0000));
         let loaded = prog.emit(
             b0,
             Some(IrType::U32),
@@ -4610,7 +4610,7 @@ mod tests {
         let _ = prog.emit(b0, None, Inst::Return);
         collect_resources(&mut prog, &mut IrPassBudget::new(256)).unwrap();
         let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
-        // Extract constants (ID -> u32 value) and verify OP_ULESS_THAN compares against vec4_count (1024)
+        // Extract constants (ID -> u32 value) and verify OP_ULESS_THAN compares against vec4_count (4096)
         // and OP_SELECT uses that boolean to select loaded value vs 0.
         let mut consts: BTreeMap<u32, u32> = BTreeMap::new();
         let mut uless_res: Option<(u32, u32)> = None;
@@ -4634,7 +4634,7 @@ mod tests {
             i = i.saturating_add(wc.max(1));
         }
         let (_, rhs_id) = uless_res.expect("expected OP_ULESS_THAN for dynamic LDC OOB check");
-        assert_eq!(consts.get(&rhs_id), Some(&1024));
+        assert_eq!(consts.get(&rhs_id), Some(&4096));
         assert!(select_zero_ok, "expected OP_SELECT returning 0 when OOB");
     }
 

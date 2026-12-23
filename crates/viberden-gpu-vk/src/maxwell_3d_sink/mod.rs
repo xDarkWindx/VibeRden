@@ -227,6 +227,8 @@ pub struct VkMaxwell3dSink {
     synced_compute_limits: Arc<Mutex<Option<crate::kepler_compute_sink::ComputeDeviceLimits>>>,
     cached_compute_limits: Option<crate::kepler_compute_sink::ComputeDeviceLimits>,
     worker: Option<WorkerHandle>,
+    /// Set by `shutdown_worker`, which no work may follow.
+    shut_down: bool,
     pipelines_evicted: Arc<AtomicU64>,
     pipeline_cache_loaded: Arc<AtomicU64>,
     pipeline_cache_rebuilt: Arc<AtomicU64>,
@@ -489,6 +491,7 @@ impl VkMaxwell3dSink {
             synced_compute_limits: Arc::new(Mutex::new(None)),
             cached_compute_limits: None,
             worker: None,
+            shut_down: false,
             pipelines_evicted: Arc::new(AtomicU64::new(0)),
             pipeline_cache_loaded: Arc::new(AtomicU64::new(0)),
             pipeline_cache_rebuilt: Arc::new(AtomicU64::new(0)),
@@ -1026,7 +1029,11 @@ impl VkMaxwell3dSink {
 
     /// Shuts down the dedicated Vulkan worker thread cleanly, flushing any persisted
     /// `VkPipelineCache` to disk so teardown counters are immediately observable.
+    ///
+    /// The worker takes everything the GPU wrote and did not land yet with it, sample counters
+    /// included, so the sink refuses work from here on instead of starting another one.
     pub fn shutdown_worker(&mut self) {
+        self.shut_down = true;
         *self
             .worker_tx_shared
             .lock()
@@ -1358,6 +1365,10 @@ impl VkMaxwell3dSink {
 
     fn ensure_worker(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
         if self.worker.is_none() {
+            if self.shut_down {
+                self.last_vk_error = Some(String::from("vk_worker_shut_down"));
+                return Err(GpuExecError::InvalidSurface("vk_worker_shut_down"));
+            }
             self.texture_cache.on_worker_reset();
             self.zpass_reports.on_worker_reset();
             let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(4096);

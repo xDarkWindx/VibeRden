@@ -2964,6 +2964,19 @@ fn rtx_w27f_sink_disk_pipeline_cache_cold_save_warm_reload_and_corrupt_rebuild()
     assert!(cache_path.is_file());
     live_sink.shutdown_worker();
     assert_eq!(live_sink.pipeline_cache_saved(), 2);
+    // What only the worker held is gone, so another submit may not go on without it.
+    let after_shutdown = live_exec.submit_gpfifo_with_3d_sink(
+        WorkSeq::new(2),
+        &[make_gpfifo_entry(cmd_va, pb.len())],
+        &mut bus,
+        &mut live_sink,
+    );
+    assert!(after_shutdown.is_err());
+    assert_eq!(
+        live_sink.last_vk_error(),
+        Some("vk_worker_shut_down"),
+        "no second worker"
+    );
 
     // 2. Warm run: valid disk cache loaded -> draws green (0 VL) and re-saves on drop.
     let mut exec2 = MaxwellChannelExecutor::new(

@@ -72,7 +72,7 @@ pub(crate) struct GameEntry {
     pub(crate) artwork: GameArtwork,
     /// Optional auto-associated title update package (`...800`) sharing the base Title ID.
     pub(crate) update_path: Option<PathBuf>,
-    /// Optional auto-associated DLC package (`...001+`) sharing the base Title ID.
+    /// Optional auto-associated DLC package of the base Title ID.
     pub(crate) dlc_path: Option<PathBuf>,
     /// Platform the program's `main.npdm` asks for, when it could be read cheaply.
     pub(crate) platform: Option<Platform>,
@@ -91,7 +91,8 @@ struct CompanionPackages {
 
 impl CompanionPackages {
     fn record(&mut self, tid: u64, stem: &str, path: PathBuf) {
-        let base_tid = format_title_id(tid & !0xFFF);
+        // An update is the base plus 0x800; add-on content counts from the base plus 0x1000.
+        let base_tid = format_title_id(tid & !0x1FFF);
         if (tid & 0xFFF) == 0x800 {
             let ver = extract_version_from_name(stem).unwrap_or(0);
             let replace = match self.updates.get(&base_tid) {
@@ -115,10 +116,14 @@ impl CompanionPackages {
     }
 }
 
-/// Scans `dirs` (up to 2 levels deep) for `.nro`, `ExeFS`, and base `.nsp`/`.xci` titles.
+/// How far below a game folder titles are looked for: a folder per console, one per game and one for
+/// its updates or add-on content fit with room to spare.
+const MAX_SCAN_DEPTH: usize = 4;
+
+/// Scans `dirs` ([`MAX_SCAN_DEPTH`]) for `.nro`, `ExeFS`, and base `.nsp`/`.xci` titles.
 ///
-/// Updates (`...800`) and DLCs (`...001+`) are associated with their matching base title by
-/// base Title ID (`tid & !0xFFF`) instead of duplicating base entries.
+/// Updates and DLCs are associated with their matching base title by base Title ID instead of
+/// duplicating base entries. Folders too deep to be read are reported.
 #[must_use]
 pub(crate) fn scan_game_dirs(
     dirs: &[String],
@@ -135,6 +140,7 @@ pub(crate) fn scan_game_dirs(
     }
     let mut seen = BTreeSet::new();
     let mut companions = CompanionPackages::default();
+    let mut too_deep = 0usize;
 
     for raw in dirs {
         let root = Path::new(raw);
@@ -147,7 +153,13 @@ pub(crate) fn scan_game_dirs(
             &mut entries,
             &mut companions,
             &mut diagnostics,
+            &mut too_deep,
         );
+    }
+    if too_deep > 0 {
+        diagnostics.push(format!(
+            "{too_deep} folder(s) more than {MAX_SCAN_DEPTH} levels below a game folder were not read"
+        ));
     }
 
     for entry in &mut entries {
@@ -167,7 +179,7 @@ pub(crate) fn scan_game_dirs(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the recursion carries both sources of metadata and its four accumulators"
+    reason = "the recursion carries both sources of metadata and its five accumulators"
 )]
 fn scan_dir_recursive(
     dir: &Path,
@@ -178,8 +190,8 @@ fn scan_dir_recursive(
     out: &mut Vec<GameEntry>,
     companions: &mut CompanionPackages,
     diagnostics: &mut Vec<String>,
+    too_deep: &mut usize,
 ) {
-    const MAX_SCAN_DEPTH: usize = 2;
     if is_exefs_dir(dir) {
         if seen.insert(dir.to_path_buf()) {
             out.push(build_exefs_entry(dir, meta_root));
@@ -228,7 +240,9 @@ fn scan_dir_recursive(
                     out.push(entry);
                 }
             }
-        } else if path.is_dir() && depth < MAX_SCAN_DEPTH {
+        } else if path.is_dir() && depth >= MAX_SCAN_DEPTH {
+            *too_deep = too_deep.saturating_add(1);
+        } else if path.is_dir() {
             scan_dir_recursive(
                 &path,
                 depth.saturating_add(1),
@@ -238,6 +252,7 @@ fn scan_dir_recursive(
                 out,
                 companions,
                 diagnostics,
+                too_deep,
             );
         }
     }
@@ -343,7 +358,7 @@ fn build_package_entry(
     if let Some(tid) = tid_u64
         && !is_base_title_id(tid)
     {
-        // Associate updates (...800) and DLCs (...001+) with their base game by base Title ID.
+        // Associate updates and DLCs with their base game by base Title ID.
         companions.record(tid, stem, path.to_path_buf());
         return None;
     }
@@ -534,7 +549,12 @@ mod tests {
         fs::write(tmp.join("Zelda [0100ABCDEF000000][v0].nsp"), b"NSP").unwrap();
         fs::write(tmp.join("Zelda [0100ABCDEF000800][v65536].nsp"), b"UPD1").unwrap();
         fs::write(tmp.join("Zelda [0100ABCDEF000800][v131072].nsp"), b"UPD2").unwrap();
-        fs::write(tmp.join("Zelda [0100ABCDEF000001][v0].nsp"), b"DLC1").unwrap();
+        let dlc_dir = tmp.join("Switch 2/Zelda/dlc");
+        fs::create_dir_all(dlc_dir.join("deeper/too deep")).unwrap();
+        let dlc = dlc_dir.join("Zelda [0100ABCDEF001001][v0].nsp");
+        fs::write(&dlc, b"DLC1").unwrap();
+        fs::write(dlc_dir.join("deeper/last.nro"), b"NRO0").unwrap();
+        fs::write(dlc_dir.join("deeper/too deep/lost.nro"), b"NRO0").unwrap();
         fs::write(tmp.join("Mario [0100123456780000][v0].xci"), b"XCI").unwrap();
 
         // What the package scan left: used for the file it describes, not for one that changed.
@@ -564,7 +584,7 @@ mod tests {
         let (packages, _) = PackageCache::load(cache.clone());
 
         let missing = tmp.join("missing_dir");
-        let (games, diags) = scan_game_dirs(
+        let (mut games, diags) = scan_game_dirs(
             &[
                 tmp.to_string_lossy().into_owned(),
                 missing.to_string_lossy().into_owned(),
@@ -572,7 +592,8 @@ mod tests {
             missing.to_str(),
             &packages,
         );
-        assert_eq!(games.len(), 4);
+        assert_eq!(games.len(), 5);
+        assert_eq!(games.remove(1).title, "last");
         assert_eq!(games[0].title, "demo");
         assert_eq!(games[0].kind, GameKind::Nro);
         assert_eq!(games[1].title, "Mario Real");
@@ -597,15 +618,13 @@ mod tests {
             games[3].update_path.as_deref(),
             Some(tmp.join("Zelda [0100ABCDEF000800][v131072].nsp").as_path())
         );
-        assert_eq!(
-            games[3].dlc_path.as_deref(),
-            Some(tmp.join("Zelda [0100ABCDEF000001][v0].nsp").as_path())
-        );
+        assert_eq!(games[3].dlc_path.as_deref(), Some(dlc.as_path()));
         assert_eq!(
             diags.len(),
-            2,
-            "missing game folder and metadata folder: {diags:?}"
+            3,
+            "missing game folder, metadata folder and a folder too deep: {diags:?}"
         );
+        assert!(diags[2].starts_with("1 folder(s)"), "{diags:?}");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -293,6 +293,28 @@ struct AutomatedRun {
     last_sample: Option<(std::time::Instant, u64)>,
 }
 
+impl AutomatedRun {
+    /// Frames per second since the last printed line, once a second has passed and a new frame is
+    /// out. Counting frames over time is what keeps it true when a game shows them in pairs, where
+    /// the last interval alone reads hundreds. The first line has nothing to count from: `0`.
+    fn sample(&mut self, now: std::time::Instant, frame: u64) -> Option<f64> {
+        let fps = match self.last_sample {
+            None => 0.0,
+            Some((at, last)) => {
+                let secs = now.saturating_duration_since(at).as_secs_f64();
+                if secs < 1.0 || frame == last {
+                    return None;
+                }
+                #[expect(clippy::cast_precision_loss, reason = "a frame count is exact in f64")]
+                let frames = frame.saturating_sub(last) as f64;
+                frames / secs
+            }
+        };
+        self.last_sample = Some((now, frame));
+        Some(fps)
+    }
+}
+
 impl std::fmt::Debug for VibeRdenApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VibeRdenApp")
@@ -426,21 +448,17 @@ impl VibeRdenApp {
         if let Some(run) = &mut self.automated_run
             && self.runner.is_running()
             && telemetry.frame_num > 0
-            && run.last_sample.is_none_or(|(at, frame)| {
-                at.elapsed().as_secs() >= 1 && frame != telemetry.frame_num
-            })
+            && let Some(fps) = run.sample(std::time::Instant::now(), telemetry.frame_num)
         {
             use std::io::Write as _;
             let _ = writeln!(
                 std::io::stdout().lock(),
-                "[GUI] frame={} fps={:.1} frametime_ms={:.3} size={}x{}",
+                "[GUI] frame={} fps={fps:.1} frametime_ms={:.3} size={}x{}",
                 telemetry.frame_num,
-                telemetry.fps,
                 telemetry.frametime_ms,
                 telemetry.width,
                 telemetry.height
             );
-            run.last_sample = Some((std::time::Instant::now(), telemetry.frame_num));
         }
     }
 
@@ -1605,6 +1623,21 @@ fn f32_to_u16_clamped(val: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_logged_rate_counts_frames_over_time() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut run = AutomatedRun::default();
+        assert_eq!(run.sample(at(0), 10), Some(0.0));
+        assert_eq!(run.sample(at(999), 40), None);
+        assert_eq!(run.sample(at(1000), 40), Some(30.0));
+        // Two frames shown a moment apart after a long wait are still two frames in two seconds.
+        assert_eq!(run.sample(at(3000), 42), Some(1.0));
+        // No new frame, no line; the wait counts in the next one.
+        assert_eq!(run.sample(at(5000), 42), None);
+        assert_eq!(run.sample(at(7000), 44), Some(0.5));
+    }
 
     #[test]
     fn f32_to_u16_clamped_handles_edge_cases_and_rounding() {

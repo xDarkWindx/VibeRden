@@ -244,6 +244,23 @@ impl DrawTransient {
     }
 }
 
+/// Checks the workgroups of a mesh draw against what one draw may start on the device. Workgroups
+/// find their primitives by their number, so a draw cannot be split.
+pub(super) fn check_mesh_groups(
+    pipe: &Maxwell3dVkPipeline,
+    kind: DrawKind<'_>,
+    max_groups: u32,
+) -> Res<()> {
+    let too_many =
+        matches!(kind, DrawKind::Arrays { vertex_count, .. } if vertex_count > max_groups);
+    if pipe.is_mesh && too_many {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_mesh_draw_exceeds_device_groups",
+        ));
+    }
+    Ok(())
+}
+
 fn record_draw_invocation(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
@@ -272,7 +289,7 @@ pub(super) fn record_draw_invocation_cached(
             return Err(E::RecorderStateViolation("mesh_draw_with_index_buffer"));
         };
         // SAFETY: `VK_EXT_mesh_shader` is enabled, the mesh pipeline, viewport, scissor and
-        // descriptors are bound inside rendering, and the sink checked the group count.
+        // descriptors are bound inside rendering, and `check_mesh_groups` accepted the group count.
         unsafe { mesh_dev.cmd_draw_mesh_tasks(cb, vertex_count, 1, 1) };
         return Ok(());
     }
@@ -1491,10 +1508,11 @@ impl Maxwell3dVkSession {
             emulated_d24,
             req.desc.rasterizer_state.depth_clamp_enable,
         );
-        if let Some(p) = pipe.as_deref()
-            && p.uses_bindless_heap()
-        {
-            self.sync_bindless_heap(req.heap.as_ref())?;
+        if let Some(p) = pipe.as_deref() {
+            check_mesh_groups(p, req.kind, self.device_limits.max_mesh_draw_groups)?;
+            if p.uses_bindless_heap() {
+                self.sync_bindless_heap(req.heap.as_ref())?;
+            }
         }
         let desc_set =
             self.prepare_fused_descriptors(req, pipe.as_deref(), prepared_ib, transient)?;

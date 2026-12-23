@@ -11,12 +11,14 @@ use super::super::descriptors::{
     validate_cbuf_upload_range, validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps,
     validate_ssbo_feature_gates, validate_storage_image_feature_gates,
 };
+use super::super::fused_draw::check_mesh_groups;
 use super::super::limits::{DepthFormatSupport, Maxwell3dDeviceLimits};
 use super::super::pipeline::{
-    AsyncPipelineCompileMode, compute_pipeline_key, select_last_geo_output_attrs,
-    validate_depth_bounds, validate_fixed_point_size, validate_fs_clip_distance_inputs,
-    validate_vs_inputs_against_layout,
+    AsyncPipelineCompileMode, Maxwell3dVkPipeline, compute_pipeline_key,
+    select_last_geo_output_attrs, validate_depth_bounds, validate_fixed_point_size,
+    validate_fs_clip_distance_inputs, validate_vs_inputs_against_layout,
 };
+use super::super::requests::DrawKind;
 use super::super::vertex::{
     Maxwell3dIndexType, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
     Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, slice_indexed_draw_buffer,
@@ -185,6 +187,35 @@ fn a_device_that_cannot_bind_a_whole_guest_constant_buffer_is_refused() {
     assert_eq!(limits.require_guest_cbufs(), Ok(()));
     limits.max_uniform_buffer_range -= 1;
     assert!(limits.require_guest_cbufs().is_err());
+}
+
+#[test]
+fn a_mesh_draw_with_more_workgroups_than_the_device_starts_is_refused() {
+    let mut pipe = Maxwell3dVkPipeline {
+        pipeline: vk::Pipeline::null(),
+        is_mesh: true,
+        pipeline_layout: vk::PipelineLayout::null(),
+        descriptor_set_layout: vk::DescriptorSetLayout::null(),
+        heap_set_layout: vk::DescriptorSetLayout::null(),
+        cbuf_bindings: Vec::new(),
+        use_dynamic_ubos: false,
+        ssbo_bindings: Vec::new(),
+        tex2d_bindings: Vec::new(),
+        storage_image_bindings: Vec::new(),
+        reads_instance_id: false,
+    };
+    let draw = |vertex_count| DrawKind::Arrays {
+        vertex_count,
+        instance_count: 1,
+        first_vertex: 0,
+        first_instance: 0,
+        instance_id_offset: 0,
+    };
+    assert_eq!(check_mesh_groups(&pipe, draw(64), 64), Ok(()));
+    assert!(check_mesh_groups(&pipe, draw(65), 64).is_err());
+    // The count of any other draw is one of vertices.
+    pipe.is_mesh = false;
+    assert_eq!(check_mesh_groups(&pipe, draw(65), 64), Ok(()));
 }
 
 #[test]

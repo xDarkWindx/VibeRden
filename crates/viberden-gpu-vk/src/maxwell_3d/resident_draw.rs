@@ -23,7 +23,9 @@ use super::descriptors::{
     cmd_ssbo_write_barrier_if_needed, ensure_upload_ring, prepare_descriptors,
     record_storage_images_readback, record_storage_images_upload,
 };
-use super::fused_draw::{DrawTransient, FusedTexUpload, record_draw_invocation_cached};
+use super::fused_draw::{
+    DrawTransient, FusedTexUpload, check_mesh_groups, record_draw_invocation_cached,
+};
 use super::perf::Vk3dPerfAtomics;
 use super::pipeline::{cmd_set_depth_bias_with_repr, validate_depth_bias_params};
 use super::requests::{ResidentDrawOutput, ResidentDrawRequest, ResidentTexSource};
@@ -881,10 +883,11 @@ impl Maxwell3dVkSession {
         };
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_pipe_ns, t_pipe);
 
-        if let Some(ref p) = pipe
-            && p.uses_bindless_heap()
-        {
-            self.sync_bindless_heap(req.heap.as_ref())?;
+        if let Some(ref p) = pipe {
+            check_mesh_groups(p, req.kind, self.device_limits.max_mesh_draw_groups)?;
+            if p.uses_bindless_heap() {
+                self.sync_bindless_heap(req.heap.as_ref())?;
+            }
         }
         let rsi_handles = &mut scratch.rsi_handles;
         let rsi_upload_bufs = &mut scratch.rsi_upload_bufs;

@@ -486,7 +486,7 @@ impl<'a> SampledTexture<'a> {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         if !self.can_be_put_together() {
-            return Ok(false);
+            return Ok(ctx.goes_through_memory("levels_or_layers"));
         }
         // Cheap way out for the many textures that no surface has to do with.
         if self.first_level == 0
@@ -497,19 +497,19 @@ impl<'a> SampledTexture<'a> {
             && let Some(&(first_phys, _)) = ranges.first()
             && !first_map.contains_key(&first_phys)
         {
-            return Ok(false);
+            return Ok(ctx.goes_through_memory("no_level_drawn"));
         }
         let Some(layout) = self.chain_layout() else {
-            return Ok(false);
+            return Ok(ctx.goes_through_memory("chain_layout"));
         };
         let mut chain = Chain::default();
         for (layer, index) in self.slices() {
             let Some((level, range)) = self.slice(&layout, layer, index) else {
-                return Ok(false);
+                return Ok(ctx.goes_through_memory("chain_layout"));
             };
             chain.ranges.push(range);
             let Some(found) = self.find_slice(&level, range, ctx, bus)? else {
-                return Ok(false);
+                return Ok(ctx.goes_through_memory("level_not_found"));
             };
             if !found.surface.dirty_on_gpu {
                 ctx.any_clean_resident_hit = true;
@@ -518,7 +518,7 @@ impl<'a> SampledTexture<'a> {
                 return Ok(self.bind_surface(found, (level.width, level.height), ctx));
             }
             if !chain.add(found, layer, self.level_in_view(index), &level) {
-                return Ok(false);
+                return Ok(ctx.goes_through_memory("levels_differ"));
             }
         }
         Ok(self.bind_chain(chain, ctx))
@@ -537,22 +537,22 @@ impl<'a> SampledTexture<'a> {
             || !self.can_be_put_together()
             || self.tic.msaa_mode != MsaaMode::Msaa1x1
         {
-            return Ok(false);
+            return Ok(ctx.goes_through_memory("levels_or_layers"));
         }
         let Some(layout) = self.chain_layout() else {
-            return Ok(false);
+            return Ok(ctx.goes_through_memory("chain_layout"));
         };
         let mut chain = Chain::default();
         let mut missing = Vec::new();
         for (layer, index) in self.slices() {
             let Some((level, range)) = self.slice(&layout, layer, index) else {
-                return Ok(false);
+                return Ok(ctx.goes_through_memory("chain_layout"));
             };
             chain.ranges.push(range);
             if let Some(found) = self.find_slice(&level, range, ctx, bus)? {
                 chain.any_drawn |= found.surface.dirty_on_gpu;
                 if !chain.add(found, layer, self.level_in_view(index), &level) {
-                    return Ok(false);
+                    return Ok(ctx.goes_through_memory("levels_differ"));
                 }
             } else {
                 missing.push((layer, index, range));
@@ -561,14 +561,14 @@ impl<'a> SampledTexture<'a> {
         // Without a level that only the GPU has, the texture is one like any other. Texels decoded
         // from memory have no stencil.
         let Some(base) = chain.base.filter(|_| chain.any_drawn) else {
-            return Ok(false);
+            return Ok(ctx.goes_through_memory("no_level_drawn"));
         };
         if tic_is_stencil_sampling(self.tic) {
-            return Ok(false);
+            return Ok(ctx.goes_through_memory("stencil"));
         }
         for (layer, index, range) in missing {
             let Some(level) = layout.level(index) else {
-                return Ok(false);
+                return Ok(ctx.goes_through_memory("chain_layout"));
             };
             let phys_ranges = ctx
                 .phys_range_cache
@@ -585,7 +585,7 @@ impl<'a> SampledTexture<'a> {
                     .count_texture_landing(&tic, ctx, &phys_ranges);
             }
             if compute_tic_cache_footprint(&tic) != Some(level.footprint) {
-                return Ok(false);
+                return Ok(ctx.goes_through_memory("level_header"));
             }
             // No header has these last words, so the key is that of no texture.
             let [w0, w1, w2, w3, ..] = header;
@@ -604,10 +604,10 @@ impl<'a> SampledTexture<'a> {
                 || u64::try_from(decoded.pixels.len()).ok()
                     != texels.checked_mul(u64::from(texel_bytes))
             {
-                return Ok(false);
+                return Ok(ctx.goes_through_memory("level_texels"));
             }
             let Some(pixels) = texels_beside(base, decoded.vk_format, decoded.pixels) else {
-                return Ok(false);
+                return Ok(ctx.goes_through_memory("level_format"));
             };
             chain.guest.push(GuestLevel {
                 layer,
@@ -618,7 +618,7 @@ impl<'a> SampledTexture<'a> {
                 pixels,
             });
         }
-        Ok(self.bind_chain(chain, ctx))
+        Ok(self.bind_chain(chain, ctx) || ctx.goes_through_memory("level_views"))
     }
 
     fn slices(&self) -> impl Iterator<Item = (u32, u8)> + use<> {
@@ -929,17 +929,20 @@ pub(super) fn try_resolve_resident_tex_binding(
     ctx: &mut ResidentTexLookupCtx<'_>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(bool, Option<PhysRangeList>), GpuExecError> {
-    ctx.not_converted = "levels_or_layers";
+    ctx.through_memory = "no_surfaces";
     if ctx.snapshots.is_empty() {
         return Ok((false, None));
     }
     // The heap declares every texture as float, and a stencil reads as an integer.
+    ctx.through_memory = "heap";
     if speculative_heap && tic_is_stencil_sampling(tic) {
         return Ok((false, None));
     }
+    ctx.through_memory = "target";
     let Some(texture) = SampledTexture::new(tic, stage, slot, target, sampler) else {
         return Ok((false, None));
     };
+    ctx.through_memory = "levels_or_layers";
     if texture.is_chain() && !texture.is_3d() {
         if texture.bind_drawn_chain(ctx, bus)? {
             return Ok((true, None));
@@ -952,8 +955,9 @@ pub(super) fn try_resolve_resident_tex_binding(
     if !texture.has_one_level() {
         return Ok((false, None));
     }
+    ctx.through_memory = "unmapped";
     let (bound, phys_ranges) = texture.bind_whole(ctx, bus)?;
-    ctx.not_converted = match &phys_ranges {
+    ctx.through_memory = match &phys_ranges {
         _ if bound => return Ok((true, phys_ranges)),
         _ if speculative_heap => "heap",
         None => "footprint",

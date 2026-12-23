@@ -558,7 +558,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
         skipped_stale_resident: false,
         any_clean_resident_hit: false,
         converts_with_gob_swap: None,
-        not_converted: "",
+        through_memory: "",
         out_heap_candidates: Vec::new(),
         out_heap_mip_candidates: Vec::new(),
     };
@@ -624,7 +624,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
         skipped_stale_resident: false,
         any_clean_resident_hit: false,
         converts_with_gob_swap: None,
-        not_converted: "",
+        through_memory: "",
         out_heap_candidates: Vec::new(),
         out_heap_mip_candidates: Vec::new(),
     };
@@ -941,7 +941,7 @@ fn probe_b1_texture_2d_no_mipmap_sees_updated_rt_after_clear() {
             skipped_stale_resident: false,
             any_clean_resident_hit: false,
             converts_with_gob_swap: None,
-            not_converted: "",
+            through_memory: "",
             out_heap_candidates: Vec::new(),
             out_heap_mip_candidates: Vec::new(),
         };
@@ -1402,7 +1402,7 @@ fn probe_b4_mip_view_res_min_mip_level_1_returns_mip1_not_mip0() {
         skipped_stale_resident: false,
         any_clean_resident_hit: false,
         converts_with_gob_swap: None,
-        not_converted: "",
+        through_memory: "",
         out_heap_candidates: Vec::new(),
         out_heap_mip_candidates: Vec::new(),
     };

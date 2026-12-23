@@ -677,7 +677,7 @@ impl VkMaxwell3dSink {
                     converts_with_gob_swap: self
                         .image_alias_on_gpu
                         .then_some(self.config.turing_gob_swap),
-                    not_converted: "",
+                    through_memory: "",
                     out_heap_candidates: Vec::new(),
                     out_heap_mip_candidates: Vec::new(),
                 },

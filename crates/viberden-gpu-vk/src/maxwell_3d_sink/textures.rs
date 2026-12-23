@@ -89,10 +89,18 @@ pub(super) struct ResidentTexLookupCtx<'a> {
     /// Reads what a surface holds under another layout or format without guest memory
     /// (`image_alias=gpu`): whether the console swaps the halves of GOBs like Turing does.
     pub(super) converts_with_gob_swap: Option<bool>,
-    /// Why the last texture that was looked up could not be converted, for the log.
-    pub(super) not_converted: &'static str,
+    /// Why no surface stands for the last texture that was looked up, for the log.
+    pub(super) through_memory: &'static str,
     pub(super) out_heap_candidates: Vec<CachedHeapCandidateSlot>,
     pub(super) out_heap_mip_candidates: Vec<CachedHeapMipChainCandidate>,
+}
+
+impl ResidentTexLookupCtx<'_> {
+    /// `false`: no surface stands for the texture, because of `why`.
+    pub(super) const fn goes_through_memory(&mut self, why: &'static str) -> bool {
+        self.through_memory = why;
+        false
+    }
 }
 
 /// Snapshots listed by `indices`, or every snapshot when no index applies.

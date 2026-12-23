@@ -620,7 +620,7 @@ impl VkMaxwell3dLandHandle {
             tic,
             lookup.snapshots,
             phys_ranges,
-            lookup.not_converted,
+            lookup.through_memory,
         );
     }
 

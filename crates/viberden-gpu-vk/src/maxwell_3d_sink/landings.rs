@@ -21,7 +21,8 @@ const MAX_SURFACES: usize = 3;
 pub(crate) struct ImageLandings(Mutex<BTreeMap<String, u64>>);
 
 impl ImageLandings {
-    /// A texture that no resident surface could stand for, nor be converted to because of `why`.
+    /// A texture that no resident surface could stand for, not even in parts or converted, because
+    /// of `why`.
     pub(super) fn record_texture(
         &self,
         tic: &TicDescriptor,

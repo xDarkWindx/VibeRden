@@ -77,6 +77,8 @@ pub enum BsdErrno {
     Inval = 22,
     /// Too many open files (`24`).
     Mfile = 24,
+    /// Value out of range (`33`).
+    Dom = 33,
     /// Network is down (`50`).
     NetDown = 50,
     /// Protocol option not available (`92`).
@@ -1106,6 +1108,12 @@ fn store_timeo(slot: &mut ([u8; 16], usize), optval: &[u8]) -> Result<(), BsdErr
     if let (Some(src), Some(dst)) = (optval.get(..copy_len), buf.get_mut(..copy_len)) {
         dst.copy_from_slice(src);
     }
+    if copy_len == buf.len()
+        && let ([sec, usec], _) = buf.as_chunks::<8>()
+        && (i64::from_le_bytes(*sec) < 0 || !(0..1_000_000).contains(&i64::from_le_bytes(*usec)))
+    {
+        return Err(BsdErrno::Dom);
+    }
     *slot = (buf, copy_len);
     Ok(())
 }
@@ -2033,6 +2041,16 @@ mod tests {
                 (0, BsdErrno::Success as u32)
             );
             assert_eq!(call(&mut bsd_u, 17, &hdr, &[], &[8]).out_buffers_b[0], tv);
+            for (sec, usec, ret) in [
+                (0_i64, 1_000_000_i64, (-1, BsdErrno::Dom as u32)),
+                (0, -1, (-1, BsdErrno::Dom as u32)),
+                (-1, 0, (-1, BsdErrno::Dom as u32)),
+                (0, 999_999, (0, BsdErrno::Success as u32)),
+            ] {
+                let val = [sec.to_le_bytes(), usec.to_le_bytes()].concat();
+                let resp = call(&mut bsd_u, 21, &hdr, &[&val], &[]);
+                assert_eq!(parse_ret_errno(&resp.raw_out), ret, "{sec} s {usec} us");
+            }
             assert_eq!(
                 parse_ret_errno(&call(&mut bsd_u, 21, &hdr, &[&[0_u8; 4]], &[]).raw_out),
                 (-1, BsdErrno::Inval as u32)

@@ -487,6 +487,10 @@ pub(crate) fn is_forbidden_tracked_path(path: &str) -> Option<&'static str> {
         ".nsz",
         ".xcz",
         ".nca",
+        ".nup",
+        ".tik",
+        ".cert",
+        ".bfttf",
         ".nro",
         ".nso",
         ".keys",
@@ -508,6 +512,12 @@ pub(crate) fn is_forbidden_tracked_path(path: &str) -> Option<&'static str> {
 
     if FORBIDDEN_FILENAMES.contains(&filename) {
         return Some("forbidden key file");
+    }
+    if lower.starts_with("sysdata/") || lower.contains("/sysdata/") {
+        return Some("console firmware folder");
+    }
+    if filename.contains("firmware") && filename.ends_with(".zip") {
+        return Some("console firmware package");
     }
     if filename.contains(".log.") {
         return Some("rotated runtime log file");
@@ -1451,6 +1461,11 @@ layer = "unsafe-island"
         assert!(is_forbidden_tracked_path("eden.log.old").is_some());
         assert!(is_forbidden_tracked_path("keys/PROD.KEYS").is_some());
         assert!(is_forbidden_tracked_path("game.nsp").is_some());
+        assert!(is_forbidden_tracked_path("fonts/FontStandard.bfttf").is_some());
+        assert!(is_forbidden_tracked_path("roms/Firmware.22.1.0.zip").is_some());
+        assert!(is_forbidden_tracked_path("user/sysdata/readme.txt").is_some());
+        assert!(is_forbidden_tracked_path("crates/viberden-cli/src/firmware.rs").is_none());
+        assert!(is_forbidden_tracked_path("crates/x/assets/fonts/TextComplete.ttf").is_none());
         assert!(is_forbidden_tracked_path("logs/sessão.txt").is_some());
         assert!(is_forbidden_tracked_path("logs\\sessão.txt").is_some());
         assert!(is_forbidden_tracked_path("sub/logs/session.txt").is_some());

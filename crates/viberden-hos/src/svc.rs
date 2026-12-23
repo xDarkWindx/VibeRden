@@ -1206,6 +1206,11 @@ impl KernelState {
                 .lend_core_during_request(&mut self.objects, caller)
     }
 
+    /// Keeps `thread` on `core` until it calls `svcSynchronizePreemptionState`.
+    pub(crate) fn pin_thread(&mut self, core: u8, thread: KernelObjectHandle) -> bool {
+        self.scheduler.pin_thread(&mut self.objects, core, thread)
+    }
+
     /// Gives a lent core back to the thread that priority order puts there.
     pub(crate) fn end_core_loan(&mut self) {
         self.scheduler.reschedule(&mut self.objects);
@@ -2737,7 +2742,10 @@ impl KernelState {
             SvcRequest::GetResourceLimitCurrentValue { handle, resource } => {
                 self.handle_get_resource_limit_current_value(handle, resource)
             }
-            SvcRequest::SynchronizePreemptionState => SvcResponse::ok(SvcPayload::None),
+            SvcRequest::SynchronizePreemptionState => {
+                self.scheduler.unpin_thread(&mut self.objects, caller);
+                SvcResponse::ok(SvcPayload::None)
+            }
             SvcRequest::GetProcessId { handle } => match self.handle_table.resolve(handle) {
                 Ok(ResolvedHandle::CurrentProcess | ResolvedHandle::CurrentThread) => {
                     SvcResponse::ok(SvcPayload::U64(self.process_id))

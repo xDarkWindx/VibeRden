@@ -28,6 +28,7 @@ use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, Thr
 use crate::ipc::{IpcBridge, IpcDiagStats, ServiceGapReport, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::{PageTableError, ZeroedPhysicalReceipt};
+use crate::preemption::CoreTurns;
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
 use crate::scheduler::CORE_LOAN_TICKS;
@@ -419,6 +420,7 @@ where
     yielded_turn: bool,
     /// Thread that borrows its core while the owner's IPC request is served.
     core_borrower: Option<KernelObjectHandle>,
+    core_turns: CoreTurns,
     tls_allocator: TlsSlotAllocator,
     time_shmem_paddr: Option<GuestPAddr>,
     diagnostics: Option<Arc<GuestDiagnostics>>,
@@ -495,6 +497,7 @@ where
             next_core_cursor: 0,
             yielded_turn: false,
             core_borrower: None,
+            core_turns: CoreTurns::default(),
             tls_allocator,
             time_shmem_paddr: None,
             diagnostics: None,
@@ -708,6 +711,9 @@ where
                 return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
             }
 
+            self.core_turns
+                .pin_interrupted(&mut self.kernel, self.env.hle_memory());
+
             // Step 2: Deterministic round-robin core selection, idle timer jump, or exit/deadlock.
             let Some((selected_core, next_handle)) = self.select_next_running_thread() else {
                 let blocked_threads = self.count_blocked_threads();
@@ -894,6 +900,7 @@ where
             self.drain_icache()?;
 
             // Step 6: Mandatory dispatch of already-produced `HaltReason` BEFORE post-check.
+            let by_system_call = matches!(halt, HaltReason::Svc { .. });
             if let Some(stop_reason) = self.dispatch_halt(halt, next_handle)? {
                 return Ok(self.build_report(stop_reason, total_steps));
             }
@@ -901,6 +908,10 @@ where
             if self.core_borrower == Some(next_handle) {
                 self.core_borrower = None;
                 self.kernel.end_core_loan();
+            }
+            if by_system_call {
+                self.core_turns
+                    .after_system_call(&self.kernel, selected_core);
             }
             self.update_core_cursor(selected_core, next_handle);
 
@@ -1473,6 +1484,7 @@ fn write_le_u32(buf: &mut [u8], offset: usize, val: u32) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
 
     use viberden_hw_spec::{DramLayout, PlatformFacts};
     use viberden_memory_model::{
@@ -1493,6 +1505,7 @@ mod tests {
     use crate::ipc::{IpcBridge, ServiceGapReport, SessionStopRequest};
     use crate::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
     use crate::memory_types::{AddressSpaceKind, RegionBounds};
+    use crate::multicore::{MultiCoreCpuEnv, MultiCoreGuestMachine, SharedGuestClock};
     use crate::page_table::{
         DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_39, PageTableConfig, ZeroedPhysicalReceipt,
     };
@@ -1508,6 +1521,11 @@ mod tests {
     const OP_B_BACK1: u32 = 0x17FF_FFFF; // B -4 (loop to previous instruction)
     const OP_ADD_X10_1: u32 = 0x9100_054A; // ADD X10, X10, #1
     const OP_FAULT: u32 = 0xDEAD_0001; // Synthetic memory fault trigger in test core
+    // The SDK's user-space spin lock in three synthetic instructions:
+    const OP_LOCK: u32 = 0xDEAD_0002; // disable_count = 1, lock = 1
+    const OP_UNLOCK_ON_INTERRUPT: u32 = 0xDEAD_0003; // spins until interrupt_flag, then lock = 0, count = 0
+    const OP_SPIN_WHILE_LOCKED: u32 = 0xDEAD_0004;
+    const SPIN_LOCK_VA: u64 = 0x4000_0000;
 
     const fn op_svc(imm: u16) -> u32 {
         0xD400_0001 | ((imm as u32) << 5)
@@ -1519,7 +1537,7 @@ mod tests {
 
     struct MockRunnerEnv {
         code: BTreeMap<u64, u32>,
-        ram: BTreeMap<u64, u8>,
+        ram: Arc<Mutex<BTreeMap<u64, u8>>>,
         ticks_remaining: u64,
         ticks_executed: u64,
         cntpct: u64,
@@ -1531,7 +1549,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 code: BTreeMap::new(),
-                ram: BTreeMap::new(),
+                ram: Arc::default(),
                 ticks_remaining: 0,
                 ticks_executed: 0,
                 cntpct: 0,
@@ -1548,18 +1566,17 @@ mod tests {
         }
 
         fn map_ram(&mut self, base: GuestVAddr, bytes: &[u8]) {
+            let mut ram = self.ram.lock().unwrap();
             for (i, &b) in bytes.iter().enumerate() {
-                self.ram.insert(base.get().saturating_add(i as u64), b);
+                ram.insert(base.get().saturating_add(i as u64), b);
             }
         }
 
         fn read_ram_u32(&self, addr: GuestVAddr) -> u32 {
             let mut buf = [0_u8; 4];
+            let ram = self.ram.lock().unwrap();
             for (i, slot) in buf.iter_mut().enumerate() {
-                *slot = *self
-                    .ram
-                    .get(&addr.get().saturating_add(i as u64))
-                    .unwrap_or(&0);
+                *slot = *ram.get(&addr.get().saturating_add(i as u64)).unwrap_or(&0);
             }
             u32::from_le_bytes(buf)
         }
@@ -1571,9 +1588,10 @@ mod tests {
             if addr.checked_add(total).is_none() {
                 return Err(GuestAccessError::AddressOverflow { addr, len: total });
             }
+            let ram = self.ram.lock().unwrap();
             for (i, slot) in dst.iter_mut().enumerate() {
                 let a = addr.get().saturating_add(i as u64);
-                let Some(&b) = self.ram.get(&a) else {
+                let Some(&b) = ram.get(&a) else {
                     return Err(GuestAccessError::Unmapped {
                         addr: GuestVAddr::new(a),
                         len: ByteLen::new(1),
@@ -1594,8 +1612,9 @@ mod tests {
             if addr.checked_add(total).is_none() {
                 return Err(GuestAccessError::AddressOverflow { addr, len: total });
             }
+            let mut ram = self.ram.lock().unwrap();
             for (i, &b) in src.iter().enumerate() {
-                self.ram.insert(addr.get().saturating_add(i as u64), b);
+                ram.insert(addr.get().saturating_add(i as u64), b);
             }
             Ok(())
         }
@@ -1741,6 +1760,32 @@ mod tests {
         }
     }
 
+    impl MockRunnerEnv {
+        /// The same code and memory, seen from another core.
+        fn on_another_core(&self) -> Self {
+            Self {
+                code: self.code.clone(),
+                ram: Arc::clone(&self.ram),
+                ..Self::new()
+            }
+        }
+    }
+
+    impl MultiCoreCpuEnv for MockRunnerEnv {
+        fn set_ticks_remaining(&mut self, ticks: u64) {
+            GuestRunnerEnv::set_ticks_remaining(self, ticks);
+        }
+        fn ticks_executed(&self) -> u64 {
+            self.ticks_executed
+        }
+        fn set_cntpct_el0(&mut self, cntpct: u64) {
+            self.cntpct = cntpct;
+        }
+        fn drain_icache_invalidation(&mut self) -> IcacheDrain {
+            std::mem::take(&mut self.pending_icache)
+        }
+    }
+
     impl GuestRunnerEnv for MockRunnerEnv {
         fn hle_memory(&mut self) -> &mut dyn GuestMemoryAccess {
             self
@@ -1839,6 +1884,33 @@ mod tests {
                 OP_ADD_X10_1 => {
                     self.ctx.x[10] = self.ctx.x[10].saturating_add(1);
                     self.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
+                    env.add_ticks(1);
+                    HaltReason::StepComplete
+                }
+                OP_LOCK | OP_UNLOCK_ON_INTERRUPT | OP_SPIN_WHILE_LOCKED => {
+                    let tls = self.ctx.tpidrro_el0;
+                    let lock = GuestVAddr::new(SPIN_LOCK_VA);
+                    let locked = env.read_ram_u32(lock) != 0;
+                    // `disable_count` in the low half, `interrupt_flag` in the high half.
+                    let counts = GuestVAddr::new(tls.saturating_add(0x100));
+                    let state = env.read_ram_u32(counts);
+                    let done = match word {
+                        OP_LOCK => {
+                            env.map_ram(counts, &1_u16.to_le_bytes());
+                            env.map_ram(lock, &1_u32.to_le_bytes());
+                            true
+                        }
+                        OP_UNLOCK_ON_INTERRUPT if state >> 16 != 0 => {
+                            env.map_ram(lock, &0_u32.to_le_bytes());
+                            env.map_ram(counts, &0_u16.to_le_bytes());
+                            true
+                        }
+                        OP_UNLOCK_ON_INTERRUPT => false,
+                        _ => !locked,
+                    };
+                    if done {
+                        self.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
+                    }
                     env.add_ticks(1);
                     HaltReason::StepComplete
                 }
@@ -3630,6 +3702,115 @@ mod tests {
         assert_eq!(report.svc_histogram.get(&0x09).copied(), Some(1));
         assert_eq!(report.svc_histogram.get(&0x0A).copied(), Some(1));
         assert_eq!(report.svc_histogram.get(&0x07).copied(), Some(1));
+    }
+
+    /// `main` holds a spin lock when a thread of higher priority, which wants the lock too, wakes up
+    /// on its core.
+    fn spin_lock_machine(quantum_ticks: u64) -> (TestMachine, KernelObjectHandle) {
+        let main_entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let child_entry = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(
+            main_entry,
+            &[
+                op_svc(0x09), // StartThread
+                OP_LOCK,
+                OP_UNLOCK_ON_INTERRUPT,
+                op_svc(0x36), // SynchronizePreemptionState
+                OP_B_SELF,
+            ],
+        );
+        env.load_code(
+            child_entry,
+            &[op_svc(0x0B), OP_SPIN_WHILE_LOCKED, op_svc(0x07)], // SleepThread, ExitProcess
+        );
+        let config = RunnerConfig {
+            quantum_ticks,
+            max_run_overshoot_guard: 0,
+            ..RunnerConfig::default()
+        };
+        let (mut m, main_h) = build_machine(main_entry, env, config);
+        let main_tls = m.thread_state(main_h).unwrap().tls_va;
+        let child_tls = GuestVAddr::new(main_tls.get().saturating_add(0x200));
+        m.env.map_ram(main_tls, &[0; 0x400]);
+        m.env.map_ram(GuestVAddr::new(SPIN_LOCK_VA), &[0; 4]);
+        let created = m.kernel_mut().dispatch_svc(
+            main_h,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: child_entry,
+                arg: 0,
+                stack_top: GuestVAddr::new(0x1000_0000),
+                tls_addr: child_tls,
+                priority: 20,
+                ideal_core: 0,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(child_gh) = created.payload else {
+            panic!("child creation failed");
+        };
+        let child = m
+            .kernel()
+            .handle_table()
+            .resolve_without_pseudo(child_gh.raw())
+            .unwrap();
+        let mut child_ctx = CpuContext {
+            pc: child_entry,
+            sp: 0x1000_0000,
+            tpidrro_el0: child_tls.get(),
+            ..CpuContext::default()
+        };
+        let _ = child_ctx.set_gpr(0, 2_000_000); // ns
+        m.register_thread(child, child_ctx, child_tls);
+        let mut main_ctx = m.thread_state(main_h).unwrap().ctx.clone();
+        let _ = main_ctx.set_gpr(0, u64::from(child_gh.raw()));
+        m.register_thread(main_h, main_ctx, main_tls);
+        (m, main_h)
+    }
+
+    #[test]
+    fn a_thread_that_holds_a_spin_lock_keeps_its_core_until_it_lets_go() {
+        let (mut m, main_h) = spin_lock_machine(1_000);
+        let report = m.run_until_stop(200_000).unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(report.svc_histogram.get(&0x36).copied(), Some(1));
+        let tls = m.thread_state(main_h).unwrap().tls_va.get();
+        assert_eq!(m.env.read_ram_u32(GuestVAddr::new(tls + 0x100)), 0);
+    }
+
+    #[test]
+    fn a_thread_that_holds_a_spin_lock_keeps_its_core_on_parallel_cores_too() {
+        let (m, main_h) = spin_lock_machine(1_000);
+        let state = m.thread_state(main_h).unwrap();
+        let (main_ctx, main_tls) = (state.ctx.clone(), state.tls_va);
+        let threads: Vec<_> = m.threads.iter().map(|(&h, t)| (h, t.clone())).collect();
+        let clock = Arc::new(SharedGuestClock::new(PlatformFacts::SWITCH1.cntfrq_hz, 0));
+        let cores = (0..m.kernel().scheduler().core_count())
+            .map(|_| (MiniA64Core::new(), m.env.on_another_core()))
+            .collect();
+        let mut multi = MultiCoreGuestMachine::new(
+            cores,
+            clock,
+            m.env.on_another_core(),
+            MockPublisher::new(),
+            m.kernel,
+            MockIpc::default(),
+            main_h,
+            main_ctx,
+            main_tls,
+            m.config,
+        )
+        .unwrap();
+        for (handle, thread) in threads {
+            multi.add_thread(handle, thread);
+        }
+        let start = std::time::Instant::now();
+        let report = multi
+            .run_until_stop_with_observer(None, |_| start.elapsed().as_secs() >= 10, || Ok(()))
+            .unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(report.svc_histogram.get(&0x36).copied(), Some(1));
     }
 
     #[test]

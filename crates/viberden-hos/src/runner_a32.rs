@@ -18,6 +18,7 @@ use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, Thr
 use crate::ipc::{IpcBridge, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::ZeroedPhysicalReceipt;
+use crate::preemption::CoreTurns;
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
 use crate::runner::{
@@ -155,6 +156,7 @@ where
     yielded_turn: bool,
     /// Thread that borrows its core while the owner's IPC request is served.
     core_borrower: Option<KernelObjectHandle>,
+    core_turns: CoreTurns,
     time_shmem_paddr: Option<GuestPAddr>,
     diagnostics: Option<Arc<GuestDiagnostics>>,
     cheats: Option<CheatEngine>,
@@ -227,6 +229,7 @@ where
             next_core_cursor: 0,
             yielded_turn: false,
             core_borrower: None,
+            core_turns: CoreTurns::default(),
             time_shmem_paddr: None,
             diagnostics: None,
             cheats: None,
@@ -373,6 +376,9 @@ where
             {
                 return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
             }
+
+            self.core_turns
+                .pin_interrupted(&mut self.kernel, self.env.hle_memory());
 
             let Some((selected_core, thread_handle)) = self.select_next_running_thread() else {
                 let blocked = self.count_blocked_threads();
@@ -560,6 +566,7 @@ where
 
             self.drain_icache()?;
 
+            let by_system_call = matches!(halt, HaltReason::Svc { .. });
             if let Some(stop) = self.dispatch_halt(halt, thread_handle)? {
                 return Ok(self.build_report(stop, total_steps));
             }
@@ -567,6 +574,10 @@ where
             if self.core_borrower == Some(thread_handle) {
                 self.core_borrower = None;
                 self.kernel.end_core_loan();
+            }
+            if by_system_call {
+                self.core_turns
+                    .after_system_call(&self.kernel, selected_core);
             }
             self.update_core_cursor(selected_core, thread_handle);
 

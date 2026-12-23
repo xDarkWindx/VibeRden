@@ -74,6 +74,8 @@ pub struct KernelScheduler {
     condvar_waiters: Vec<KernelObjectHandle>,
     address_arbiter_waiters: Vec<KernelObjectHandle>,
     paused_threads: BTreeSet<KernelObjectHandle>,
+    /// Per core, the thread that keeps it whatever the priorities say ([`Self::pin_thread`]).
+    pinned: Vec<Option<KernelObjectHandle>>,
     next_thread_id: u64,
 }
 
@@ -92,6 +94,7 @@ impl KernelScheduler {
             condvar_waiters: Vec::new(),
             address_arbiter_waiters: Vec::new(),
             paused_threads: BTreeSet::new(),
+            pinned: vec![None; usize::from(core_count)],
             next_thread_id: 1,
         }
     }
@@ -204,7 +207,71 @@ impl KernelScheduler {
         self.paused_threads.contains(&handle)
     }
 
+    /// Keeps `handle` on `core` until [`Self::unpin_thread`]: no other thread gets the core, not even
+    /// while `handle` waits, and no other core gets `handle`.
+    ///
+    /// Returns `false` if the core already has a pinned thread or `handle` cannot run.
+    pub(crate) fn pin_thread(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        core: u8,
+        handle: KernelObjectHandle,
+    ) -> bool {
+        let can_run = get_thread(objects, handle)
+            .is_ok_and(|t| matches!(t.state, ThreadState::Running | ThreadState::Runnable))
+            && !self.paused_threads.contains(&handle);
+        let Some(slot) = self
+            .pinned
+            .get_mut(usize::from(core))
+            .filter(|slot| slot.is_none() && can_run)
+        else {
+            return false;
+        };
+        *slot = Some(handle);
+        self.detach_from_running_and_ready(handle);
+        if let Some(other) = self.running_thread(core) {
+            if let Ok(t) = get_thread_mut(objects, other) {
+                t.state = ThreadState::Runnable;
+                t.current_core = None;
+            }
+            self.ready_queue.push_front(other);
+        }
+        self.assign_running(objects, core, handle);
+        self.reschedule(objects);
+        true
+    }
+
+    /// Ends [`Self::pin_thread`]: `handle` competes for a core by priority again.
+    pub(crate) fn unpin_thread(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) {
+        let Some(slot) = self.pinned.iter_mut().find(|slot| **slot == Some(handle)) else {
+            return;
+        };
+        *slot = None;
+        // Its core mask may have changed meanwhile.
+        if let Ok(t) = get_thread_mut(objects, handle)
+            && let Some(core) = t.current_core
+            && t.affinity_mask & (1u64 << core) == 0
+        {
+            t.state = ThreadState::Runnable;
+            t.current_core = None;
+            self.detach_from_running_and_ready(handle);
+            self.ready_queue.push_back(handle);
+        }
+        self.reschedule(objects);
+    }
+
+    fn is_pinned(&self, handle: KernelObjectHandle) -> bool {
+        self.pinned.contains(&Some(handle))
+    }
+
     /// Pauses `handle`, detaching it from any running core or ready queue until resumed.
+    ///
+    /// A pinned thread stops at once too. The console lets it go on until it unpins itself and makes
+    /// the caller wait for that.
     pub fn pause_thread(
         &mut self,
         objects: &mut KernelObjectStore,
@@ -217,6 +284,7 @@ impl KernelScheduler {
         if !self.paused_threads.insert(handle) {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
+        self.forget_pin(handle);
         if matches!(state, ThreadState::Running | ThreadState::Runnable) {
             self.detach_from_running_and_ready(handle);
             let thread = get_thread_mut(objects, handle)?;
@@ -606,6 +674,7 @@ impl KernelScheduler {
 
         if let Some(core) = cur_core
             && (new_mask & (1u64 << core)) == 0
+            && !self.is_pinned(target)
         {
             self.detach_from_running_and_ready(target);
             if let Ok(t) = get_thread_mut(objects, target) {
@@ -1130,11 +1199,14 @@ impl KernelScheduler {
         core: u8,
         ideal_only: bool,
     ) -> Option<usize> {
+        if let Some(pinned) = self.pinned.get(usize::from(core)).copied().flatten() {
+            return self.ready_queue.iter().position(|&h| h == pinned);
+        }
         let core_bit = 1u64 << core;
         let has_paused = !self.paused_threads.is_empty();
         let mut best: Option<(usize, u8, bool)> = None;
         for (pos, &handle) in self.ready_queue.iter().enumerate() {
-            if has_paused && self.paused_threads.contains(&handle) {
+            if (has_paused && self.paused_threads.contains(&handle)) || self.is_pinned(handle) {
                 continue;
             }
             let Ok(thread) = get_thread(objects, handle) else {
@@ -1214,6 +1286,15 @@ impl KernelScheduler {
         self.condvar_waiters.retain(|&h| h != handle);
         self.address_arbiter_waiters.retain(|&h| h != handle);
         let _ = self.paused_threads.remove(&handle);
+        self.forget_pin(handle);
+    }
+
+    fn forget_pin(&mut self, handle: KernelObjectHandle) {
+        for slot in &mut self.pinned {
+            if *slot == Some(handle) {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -2350,6 +2431,61 @@ mod tests {
         assert_eq!(sched.running_thread(2), Some(high));
         assert_eq!(sched.running_thread(1), Some(low));
         assert_eq!(sched.running_thread(0), Some(very_low));
+    }
+
+    #[test]
+    fn pinned_thread_and_its_core_belong_to_each_other() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let start = |sched: &mut KernelScheduler, objects: &mut _, priority, mask: u64| {
+            let ideal_core = mask.trailing_zeros().cast_signed();
+            let t = sched
+                .create_thread(objects, make_params(priority, ideal_core, mask))
+                .unwrap();
+            sched.start_thread(objects, t).unwrap();
+            t
+        };
+        let holder = start(&mut sched, &mut objects, 50, 0b11);
+        assert_eq!(sched.running_thread(0), Some(holder));
+
+        // The better thread took core 0 and the holder already moved to core 1: it gets core 0 back.
+        let better = start(&mut sched, &mut objects, 20, 0b01);
+        assert_eq!(sched.running_thread(1), Some(holder));
+        assert!(sched.pin_thread(&mut objects, 0, holder));
+        assert_eq!(sched.running_thread(0), Some(holder));
+        assert_eq!(sched.running_thread(1), None);
+        assert_eq!(
+            super::get_thread(&objects, better).unwrap().state,
+            ThreadState::Runnable
+        );
+        assert!(!sched.pin_thread(&mut objects, 0, better), "one per core");
+
+        // Nobody gets the core while the pinned thread waits, and it comes back to that core only.
+        sched.sleep_thread_until(&mut objects, holder, 100).unwrap();
+        assert_eq!(sched.running_thread(0), None);
+        sched.advance_tick(&mut objects, 100);
+        assert_eq!(sched.running_thread(0), Some(holder));
+
+        // A new core mask counts once the thread is no longer pinned.
+        sched
+            .set_thread_core_mask(&mut objects, holder, 2, 0b100)
+            .unwrap();
+        assert_eq!(sched.running_thread(0), Some(holder));
+        sched.unpin_thread(&mut objects, holder);
+        assert_eq!(sched.running_thread(0), Some(better));
+        assert_eq!(sched.running_thread(2), Some(holder));
+
+        // A thread that ends or is paused leaves no pin behind.
+        assert!(sched.pin_thread(&mut objects, 2, holder));
+        sched.pause_thread(&mut objects, holder).unwrap();
+        assert!(!sched.pin_thread(&mut objects, 2, holder), "paused");
+        let next = start(&mut sched, &mut objects, 60, 0b100);
+        assert_eq!(sched.running_thread(2), Some(next));
+        assert!(sched.pin_thread(&mut objects, 2, next));
+        sched.exit_thread(&mut objects, next).unwrap();
+        sched.resume_thread(&mut objects, holder).unwrap();
+        assert_eq!(sched.running_thread(2), Some(holder));
     }
 
     #[test]

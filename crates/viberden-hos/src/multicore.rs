@@ -31,6 +31,7 @@ use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, Thr
 use crate::ipc::{IpcBridge, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::ZeroedPhysicalReceipt;
+use crate::preemption::pin_if_asked;
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
 use crate::runner::{
@@ -593,6 +594,12 @@ where
         })
     }
 
+    /// Adds a thread that a test created without a guest `svcCreateThread`.
+    #[cfg(test)]
+    pub(crate) fn add_thread(&mut self, handle: KernelObjectHandle, state: ThreadExecState) {
+        self.shared.threads.insert(handle, state);
+    }
+
     /// Attaches the session's cheats, polled on guest time from the run loop.
     pub fn set_cheats(&mut self, cheats: CheatEngine) {
         self.shared.cheats = Some(cheats);
@@ -854,7 +861,19 @@ fn run_core_worker<C, E, P, I, H>(
                     return;
                 }
 
-                let scheduled = st.kernel.scheduler().running_thread(core_id);
+                let mut scheduled = st.kernel.scheduler().running_thread(core_id);
+                if let Some(prev) = loaded_thread
+                    && scheduled != Some(prev)
+                {
+                    let before = st.snapshot_running_cores();
+                    let state = &mut *st;
+                    if pin_if_asked(&mut state.kernel, &mut state.hle_mem, core_id, prev) {
+                        core_is_lent = false;
+                        scheduled = Some(prev);
+                        st.notify_changed_cores(&before, Some(core_idx), interrupts);
+                        sched_cv.notify_all();
+                    }
+                }
 
                 // Checkpoint or unload previously loaded thread if preempted, migrated, or requested.
                 if let Some(prev) = loaded_thread {

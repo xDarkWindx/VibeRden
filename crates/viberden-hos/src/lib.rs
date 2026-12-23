@@ -15,6 +15,7 @@ pub mod loader;
 pub mod memory_types;
 pub mod multicore;
 pub mod page_table;
+mod preemption;
 pub mod published_table;
 pub mod result;
 pub mod runner;

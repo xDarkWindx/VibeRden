@@ -1095,7 +1095,7 @@ fn dispatch_misc_abi<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
             Ok(SvcOutcome::Continue)
         }
         SvcId::SynchronizePreemptionState => {
-            let _ = kernel.dispatch_svc(caller, SvcRequest::SynchronizePreemptionState, None);
+            crate::preemption::synchronize(kernel, hle_mem, caller);
             Ok(SvcOutcome::Continue)
         }
         _ => Ok(SvcOutcome::Continue),

@@ -1176,6 +1176,7 @@ fn emit_structured_maxwell_cfg(
     ctx.program.fp32_denorm_flush = hw_fp32_ftz;
     ctx.program.geometry = geometry_info;
     ctx.probing_origins = matches!(pass, Pass::Probe);
+    ctx.origins_final = matches!(pass, Pass::WithOrigins(_));
 
     let entry_block = ctx.cur_block();
     let body_start = ctx.reserve_block_id();
@@ -1250,6 +1251,7 @@ fn lower_cfg_blocks(
     ctx.program.fp32_denorm_flush = hw_fp32_ftz;
     ctx.program.geometry = geometry_info;
     ctx.probing_origins = matches!(pass, Pass::Probe);
+    ctx.origins_final = matches!(pass, Pass::WithOrigins(_));
     let entry_block = ctx.cur_block();
     let pc_local = ctx.new_local(IrType::U32);
 

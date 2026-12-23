@@ -1002,17 +1002,18 @@ impl LowerCtx<'_> {
             }
         };
         let mut base_reg = reg_field(raw, 8);
-        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
+        let (cbuf_binding, cbuf_byte_offset, heap_handle) = if is_bindless {
             let handle = self.read_u32(base_reg);
             base_reg = base_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
-            (Some(binding), byte_off)
+            let (binding, byte_off, heap) = self.resolve_tex_handle(handle, guard, offset)?;
+            (Some(binding), byte_off, heap)
         } else {
             (
                 None,
                 u32::try_from((raw >> 36) & 0x1FFF)
                     .unwrap_or(0)
                     .saturating_mul(4),
+                None,
             )
         };
         let deriv_reg = reg_field(raw, 20);
@@ -1021,7 +1022,7 @@ impl LowerCtx<'_> {
             let grad = Inst::SampleTex2dGrad {
                 cbuf_binding,
                 cbuf_byte_offset,
-                heap_handle: None,
+                heap_handle,
                 coord_u: self.read_f32(base_reg),
                 coord_v: self.read_f32(base_reg.saturating_add(1)),
                 ddx_x: self.read_f32(deriv_reg),
@@ -1047,7 +1048,7 @@ impl LowerCtx<'_> {
             Inst::SampleTexGrad {
                 cbuf_binding,
                 cbuf_byte_offset,
-                heap_handle: None,
+                heap_handle,
                 target,
                 coords,
                 ddx,
@@ -1087,16 +1088,17 @@ impl LowerCtx<'_> {
             });
         }
         let meta_reg = reg_field(raw, 20);
-        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
+        let (cbuf_binding, cbuf_byte_offset, heap_handle) = if is_bindless {
             let handle = self.read_u32(meta_reg);
-            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
-            (Some(binding), byte_off)
+            let (binding, byte_off, heap) = self.resolve_tex_handle(handle, guard, offset)?;
+            (Some(binding), byte_off, heap)
         } else {
             (
                 None,
                 u32::try_from((raw >> 36) & 0x1FFF)
                     .unwrap_or(0)
                     .saturating_mul(4),
+                None,
             )
         };
         let coord_reg = reg_field(raw, 8);
@@ -1138,7 +1140,7 @@ impl LowerCtx<'_> {
             Inst::QueryTexLod {
                 cbuf_binding,
                 cbuf_byte_offset,
-                heap_handle: None,
+                heap_handle,
                 target,
                 coords,
             },
@@ -1193,17 +1195,18 @@ impl LowerCtx<'_> {
             });
         }
         let mut src_reg = reg_field(raw, 8);
-        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
+        let (cbuf_binding, cbuf_byte_offset, heap_handle) = if is_bindless {
             let handle = self.read_u32(src_reg);
             src_reg = src_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
-            (Some(binding), byte_off)
+            let (binding, byte_off, heap) = self.resolve_tex_handle(handle, guard, offset)?;
+            (Some(binding), byte_off, heap)
         } else {
             (
                 None,
                 u32::try_from((raw >> 36) & 0x1FFF)
                     .unwrap_or(0)
                     .saturating_mul(4),
+                None,
             )
         };
         let lod = self.read_u32(src_reg);
@@ -1219,7 +1222,7 @@ impl LowerCtx<'_> {
                     Inst::QueryTex2dSize {
                         cbuf_binding,
                         cbuf_byte_offset,
-                        heap_handle: None,
+                        heap_handle,
                         lod,
                         component: comp,
                     },
@@ -1229,7 +1232,7 @@ impl LowerCtx<'_> {
                     Inst::QueryTex2dLevels {
                         cbuf_binding,
                         cbuf_byte_offset,
-                        heap_handle: None,
+                        heap_handle,
                     },
                 ),
             };
@@ -1269,17 +1272,18 @@ impl LowerCtx<'_> {
             });
         }
         let mut meta_reg = reg_field(raw, 20);
-        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
+        let (cbuf_binding, cbuf_byte_offset, heap_handle) = if is_bindless {
             let handle = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
-            (Some(binding), byte_off)
+            let (binding, byte_off, heap) = self.resolve_tex_handle(handle, guard, offset)?;
+            (Some(binding), byte_off, heap)
         } else {
             (
                 None,
                 u32::try_from((raw >> 36) & 0x1FFF)
                     .unwrap_or(0)
                     .saturating_mul(4),
+                None,
             )
         };
         // Fast path for plain 2D implicit non-shadow non-offset TEX (preserves existing IR shape).
@@ -1297,7 +1301,7 @@ impl LowerCtx<'_> {
                 Inst::SampleTex2d {
                     cbuf_binding,
                     cbuf_byte_offset,
-                    heap_handle: None,
+                    heap_handle,
                     coord_u,
                     coord_v,
                 },
@@ -1340,7 +1344,7 @@ impl LowerCtx<'_> {
             Inst::SampleTex {
                 cbuf_binding,
                 cbuf_byte_offset,
-                heap_handle: None,
+                heap_handle,
                 target,
                 coords,
                 lod,
@@ -1401,17 +1405,18 @@ impl LowerCtx<'_> {
             base_target
         };
         let mut meta_reg = reg_field(raw, 20);
-        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
+        let (cbuf_binding, cbuf_byte_offset, heap_handle) = if is_bindless {
             let handle = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
-            (Some(binding), byte_off)
+            let (binding, byte_off, heap) = self.resolve_tex_handle(handle, guard, offset)?;
+            (Some(binding), byte_off, heap)
         } else {
             (
                 None,
                 u32::try_from((raw >> 36) & 0x1FFF)
                     .unwrap_or(0)
                     .saturating_mul(4),
+                None,
             )
         };
         let lod = if has_lod {
@@ -1431,7 +1436,7 @@ impl LowerCtx<'_> {
                 Inst::FetchTex2d {
                     cbuf_binding,
                     cbuf_byte_offset,
-                    heap_handle: None,
+                    heap_handle,
                     coord_x,
                     coord_y,
                     lod,
@@ -1458,7 +1463,7 @@ impl LowerCtx<'_> {
             Inst::FetchTex {
                 cbuf_binding,
                 cbuf_byte_offset,
-                heap_handle: None,
+                heap_handle,
                 target,
                 coords,
                 lod,
@@ -1501,17 +1506,18 @@ impl LowerCtx<'_> {
             });
         }
         let mut meta_reg = reg_field(raw, 20);
-        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
+        let (cbuf_binding, cbuf_byte_offset, heap_handle) = if is_bindless {
             let handle = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
-            (Some(binding), byte_off)
+            let (binding, byte_off, heap) = self.resolve_tex_handle(handle, guard, offset)?;
+            (Some(binding), byte_off, heap)
         } else {
             (
                 None,
                 u32::try_from((raw >> 36) & 0x1FFF)
                     .unwrap_or(0)
                     .saturating_mul(4),
+                None,
             )
         };
         if offset_type == 2 {
@@ -1554,7 +1560,7 @@ impl LowerCtx<'_> {
             let inst = Inst::GatherTexPtp {
                 cbuf_binding,
                 cbuf_byte_offset,
-                heap_handle: None,
+                heap_handle,
                 target,
                 coords,
                 component,
@@ -1589,7 +1595,7 @@ impl LowerCtx<'_> {
             Inst::GatherTex {
                 cbuf_binding,
                 cbuf_byte_offset,
-                heap_handle: None,
+                heap_handle,
                 target,
                 coords,
                 component,

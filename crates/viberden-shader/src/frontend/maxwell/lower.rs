@@ -155,6 +155,8 @@ pub(super) struct LowerCtx<'a> {
     pub(super) probing_origins: bool,
     /// A pointer or handle had no origin visible from its own block.
     pub(super) origin_missing: bool,
+    /// No later pass will know more about register origins than this one does.
+    pub(super) origins_final: bool,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -193,6 +195,7 @@ impl<'a> LowerCtx<'a> {
             entry_origins: EntryOrigins::new(),
             probing_origins: false,
             origin_missing: false,
+            origins_final: true,
         }
     }
 
@@ -233,6 +236,7 @@ impl<'a> LowerCtx<'a> {
             entry_origins: EntryOrigins::new(),
             probing_origins: false,
             origin_missing: false,
+            origins_final: false,
         }
     }
 
@@ -334,6 +338,25 @@ impl<'a> LowerCtx<'a> {
             return Ok((0, 0));
         }
         res
+    }
+
+    /// Where a texture instruction running under `guard` finds its handle: the constant buffer and
+    /// location of [`Self::resolve_handle_cbuf`], or the handle itself, to index the bindless heap
+    /// with, when the shader computes it at run time.
+    pub(super) fn resolve_tex_handle(
+        &mut self,
+        handle: ValueId,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(u32, u32, Option<ValueId>), ShaderError> {
+        match self.resolve_handle_cbuf(handle, guard, offset) {
+            Err(ShaderError::UnsupportedFeature { .. })
+                if self.origins_final && self.device_caps.supports_bindless_texture_heap =>
+            {
+                Ok((0, 0, Some(handle)))
+            }
+            located => located.map(|(binding, byte_offset)| (binding, byte_offset, None)),
+        }
     }
 
     fn describe_origin(&self, value: ValueId, guard: Option<ValueId>) -> OriginExpr {

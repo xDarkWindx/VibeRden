@@ -3472,6 +3472,61 @@ fn spirv_val_validates_w22b_ssbo_ldg64_stg64_subword_and_predicated_atom() {
     assert_spirv_val_ok("w22b_ssbo_ldg64_stg64_subword_pred_atom", &res.spirv);
 }
 
+/// A material table keeps texture indices the shader reads at run time: such a handle indexes the
+/// bindless heap. A handle that is one constant buffer word is still bound by its location, also when
+/// another block loads it.
+#[test]
+fn a_texture_handle_computed_at_run_time_reads_through_the_bindless_heap() {
+    let mut heap = TranslateConfig::default();
+    heap.device_caps.supports_bindless_texture_heap = true;
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    // TEX.B R0, [R2], handle R4, 2D, RGBA
+    let tex_b = (0xDE80u64 << 48)
+        | (7u64 << 51)
+        | (0xFu64 << 31)
+        | (2u64 << 28)
+        | (4u64 << 20)
+        | PRED_PT
+        | (2u64 << 8);
+    let lop32i_and = |imm: u64| (0x0400u64 << 48) | (imm << 20) | PRED_PT | (4u64 << 8) | 4;
+    let bra = |rel: u64| (0xE240u64 << 48) | (rel << 20) | PRED_PT | 0x0F;
+
+    let table = build_stream(
+        fs_hdr,
+        &[
+            enc_ldc_b32(4, 2, 0x20),
+            lop32i_and(0x7FFF),
+            tex_b,
+            enc_exit(),
+        ],
+    );
+    let res = translate_maxwell_to_spirv(&table, &heap).unwrap();
+    assert_eq!(res.resources.textures_2d, []);
+    assert_eq!(
+        res.resources.bindless_heap_bindings,
+        1 << viberden_shader::TexTarget::Color2D.heap_binding().unwrap()
+    );
+    assert_spirv_val_ok("run_time_handle_heap", &res.spirv);
+    assert!(translate_maxwell_to_spirv(&table, &TranslateConfig::default()).is_err());
+
+    // 0x08 LDC, 0x10 BRA 0x28, 0x18 (not reached), 0x28 TEX.B
+    let known = build_stream(
+        fs_hdr,
+        &[
+            enc_ldc_b32(4, 2, 0x20),
+            bra(0x10),
+            enc_exit(),
+            tex_b,
+            enc_exit(),
+        ],
+    );
+    let res = translate_maxwell_to_spirv(&known, &heap).unwrap();
+    assert_eq!(res.resources.bindless_heap_bindings, 0);
+    assert_eq!(res.resources.textures_2d.len(), 1);
+    assert_eq!(res.resources.textures_2d[0].cbuf_binding, Some(2));
+    assert_eq!(res.resources.textures_2d[0].cbuf_byte_offset, 0x20);
+}
+
 /// An access and the pointer it uses can run under one predicate. The registers keep what they held
 /// before when it is false, but then the access does not run either, so the pointer is known.
 #[test]

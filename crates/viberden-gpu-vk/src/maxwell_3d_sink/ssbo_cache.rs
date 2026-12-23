@@ -3073,6 +3073,10 @@ mod hot_page_tests {
             // While the GPU owns part of the window only its own buffer is complete.
             assert!(self.gpu_dirty || seen[..] == self.bus.ram, "host copy");
             self.in_flight = Some(seen);
+            self.apply_updates();
+        }
+
+        fn apply_updates(&mut self) {
             for update in self.cache.take_pending_updates() {
                 match update {
                     ResidentSsboUpdate::Upload { bytes, .. } => self.on_gpu = bytes.to_vec(),
@@ -3112,9 +3116,9 @@ mod hot_page_tests {
         read(&mut window);
     }
 
-    /// The GPU wrote page 0, and the CPU then wrote bytes of the same page through a method.
-    #[test]
-    fn the_host_copy_of_a_dirty_window_takes_the_cpu_writes_over_it() {
+    /// The GPU wrote page 0, and the CPU then wrote bytes 8 to 12 of it through a method, and page
+    /// 5 directly.
+    fn dirty_window_with_cpu_writes() -> Window {
         let mut window = Window::new(false);
         let content_id = window.cache.entries[&VA].content_id;
         let _ = window.cache.mark_entry_gpu_dirty(VA, content_id);
@@ -3135,12 +3139,46 @@ mod hot_page_tests {
         );
         window.bus.cpu_write(5, 0x77);
         window.cache.on_submit_boundary();
+        window
+    }
+
+    #[test]
+    fn the_host_copy_of_a_dirty_window_takes_the_cpu_writes_over_it() {
+        let mut window = dirty_window_with_cpu_writes();
         let (seen, _) = window
             .cache
             .get_or_probe_for_access(VA, 4, 16, false, None, None, &mut window.bus)
             .unwrap();
         assert_eq!(seen[8..12], [0xAB; 4]);
         assert_eq!(seen[5 * PAGE], 0x77);
+    }
+
+    /// Vertices and constants come straight from the buffer of the window, so it needs the CPU
+    /// writes first, and the host copy must not lose them.
+    #[test]
+    fn a_dirty_window_that_feeds_vertices_or_constants_takes_the_cpu_writes_over_it() {
+        let (inside, across) = (PAGE as u64 - 16, 6 * PAGE as u64);
+        for (len, vertices) in [(inside, true), (across, true), (inside, false)] {
+            let mut window = dirty_window_with_cpu_writes();
+            let content_id = window.cache.entries[&VA].content_id;
+            let Window { bus, cache, .. } = &mut window;
+            let bound = if vertices {
+                cache.try_bind_dirty_ssbo_as_vb(VA + 16, len, None, bus)
+            } else {
+                cache.try_get_dirty_resident_ubo_slice(VA + 16, len, None, bus)
+            };
+            assert_eq!(bound, Some((content_id, 16)), "len={len}");
+            window.apply_updates();
+            assert_eq!(window.on_gpu[8..12], [0xAB; 4]);
+            // Vertices that lie in what the GPU wrote do not need the other pages.
+            assert_eq!(window.on_gpu[5 * PAGE] == 0x77, !vertices || len == across);
+
+            let (seen, _) = window
+                .cache
+                .get_or_probe_for_access(VA, 4, 16, false, None, None, &mut window.bus)
+                .unwrap();
+            assert_eq!(seen[8..12], [0xAB; 4]);
+        }
     }
 
     /// A page the CPU rewrites before every submit turns hot, and a second one later. The submit

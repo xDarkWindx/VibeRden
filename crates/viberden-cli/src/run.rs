@@ -4279,6 +4279,8 @@ struct CliGpuExecDiagnostics {
     first_2d_cpu_fallback: Option<String>,
     /// Drawn images that had to go through guest memory to be sampled, the most frequent first.
     image_landings: Vec<(String, u64)>,
+    /// Buffer textures: bindings served by a kept buffer, uploads, bytes uploaded.
+    texel_buffers: (u64, u64, u64),
     /// Optional weak sink to flush each distinct GPU execution error immediately on first occurrence.
     live_session_log: LiveSessionLogWeak,
     /// Cumulative wall-time breakdown of GPU submission, compute, 2D blits, and presentation.
@@ -4376,6 +4378,7 @@ impl CliGpuExecDiagnostics {
         self.rt_verify_mismatches = sink_3d.rt_verify_mismatches();
         self.rt_verify_skipped = sink_3d.rt_verify_skipped();
         self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
+        self.texel_buffers = sink_3d.texel_buffer_counts();
         self.vk3d_perf = sink_3d.perf_snapshot();
         self.compute_perf = sink_compute.perf_snapshot();
     }
@@ -17946,6 +17949,12 @@ fn finish_run_session_artifacts(
         }
         for (kind, count) in &summary.gpu_exec_diag.image_landings {
             writer.write_config_line(&format!("[Stop] image_landings: count={count} {kind}"))?;
+        }
+        let (reused, uploads, bytes) = summary.gpu_exec_diag.texel_buffers;
+        if uploads != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] texel_buffers: reused={reused} uploads={uploads} uploaded_bytes={bytes}"
+            ))?;
         }
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Perf,

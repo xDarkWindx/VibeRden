@@ -328,10 +328,14 @@ impl Maxwell3dVkSession {
         content_ids: &[u64],
         retired: &mut Vec<ResidentTextureImage>,
     ) {
-        if content_ids.is_empty() || self.resident_textures.is_empty() {
+        if content_ids.is_empty() {
             return;
         }
         let id_set: HashSet<u64> = content_ids.iter().copied().collect();
+        self.texel_buffers.forget(
+            |content_id| id_set.contains(&content_id),
+            &mut self.pending_transient.compute_texel_buffers,
+        );
         let keys: Vec<ResidentTextureKey> = self
             .resident_textures
             .iter()

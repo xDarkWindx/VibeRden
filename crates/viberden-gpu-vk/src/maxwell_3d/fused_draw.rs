@@ -31,6 +31,7 @@ use super::target_io::{
     validate_depth_upload_bytes,
 };
 use super::targets::{PooledFeedbackImage, TransientGraphicsStorageImage};
+use super::texel_buffers::TexelBufferUse;
 use super::vertex::{
     Maxwell3dIndexType, Maxwell3dVertexInputRate, find_vertex_buffer_bytes,
     slice_indexed_draw_buffer, stream_max_attr_end, validate_indexed_vertex_bounds_with_restart,
@@ -1818,15 +1819,18 @@ impl Maxwell3dVkSession {
             if upload.is_texel_buffer {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let metadata_only = upload.data.is_empty() && upload.mip_regions.is_empty();
-                let tb = crate::kepler_compute_sink::TransientTexelBuffer::create_uniform(
+                let buffer_view = self.texel_buffers.view(
                     ctx,
-                    slot,
-                    upload.vk_format,
-                    upload.data,
-                    metadata_only.then_some(upload.width),
+                    &TexelBufferUse {
+                        binding: slot,
+                        format: upload.vk_format,
+                        texels: upload.data,
+                        only_width: metadata_only.then_some(upload.width),
+                        content_id,
+                    },
+                    &self.perf.texel_buffers,
+                    &mut transient.compute_texel_buffers,
                 )?;
-                let buffer_view = tb.view;
-                transient.compute_texel_buffers.push(tb);
                 if let Some(keys) = transient_bound_keys.as_deref_mut() {
                     keys.push(map_key);
                 }

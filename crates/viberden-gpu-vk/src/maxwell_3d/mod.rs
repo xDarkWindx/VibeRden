@@ -27,6 +27,7 @@ mod surface_pool;
 mod surfaces;
 mod target_io;
 mod targets;
+mod texel_buffers;
 mod textures;
 mod vertex;
 mod viewport;
@@ -121,6 +122,7 @@ use targets::{
     CachedFeedbackImage, CachedMipChainImage, MaxwellColorTarget, PooledFeedbackImage,
     validate_rt_blend_support, verify_color_target_format_supported,
 };
+use texel_buffers::ResidentTexelBuffers;
 pub(crate) use textures::validate_texture_view_geometry;
 use textures::{ResidentTextureEntry, SamplerCacheEntry};
 pub(crate) use vertex::stream_max_attr_end;
@@ -366,6 +368,7 @@ pub struct Maxwell3dVkSession {
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
     resident_texture_evict_gen: u64,
+    texel_buffers: ResidentTexelBuffers,
     resident_surfaces: ResidentSurfaceTable,
     format_blend_cache: FxHashMap<vk::Format, bool>,
     format_features: FxHashMap<vk::Format, vk::FormatFeatureFlags>,
@@ -589,6 +592,7 @@ impl Maxwell3dVkSession {
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
             resident_texture_evict_gen: 0,
+            texel_buffers: ResidentTexelBuffers::default(),
             resident_surfaces: ResidentSurfaceTable::from_device_local(device_local_bytes),
             format_blend_cache,
             format_features: FxHashMap::default(),
@@ -967,6 +971,7 @@ impl Maxwell3dVkSession {
         }
         self.gpu_profiler.destroy(dev);
         self.resident_ssbos.destroy(ctx);
+        self.texel_buffers.destroy(ctx);
         self.compute_state.destroy(ctx, dev);
         for (_, cached) in std::mem::take(&mut self.feedback_copy_cache) {
             cached.fb.destroy(dev);

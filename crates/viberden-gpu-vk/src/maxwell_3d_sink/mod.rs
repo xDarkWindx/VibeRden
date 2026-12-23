@@ -1102,6 +1102,13 @@ impl VkMaxwell3dSink {
         self.perf.unmapped_ssbos.load(Ordering::Relaxed)
     }
 
+    /// Buffer textures of draws and dispatches: `(bindings served by a kept buffer, uploads, bytes
+    /// uploaded)`.
+    #[must_use]
+    pub fn texel_buffer_counts(&self) -> (u64, u64, u64) {
+        self.perf.texel_buffers.get()
+    }
+
     /// Cumulative zero-filled fallback constant buffer bindings in 3D draws.
     #[must_use]
     pub fn zero_cbuf_bindings(&self) -> u64 {

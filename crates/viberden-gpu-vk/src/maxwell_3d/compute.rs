@@ -23,6 +23,7 @@ use super::requests::{
     ResidentComputeOutput, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
 };
 use super::targets::reclaim_transient_pools;
+use super::texel_buffers::TexelBufferUse;
 use super::{Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::{
@@ -193,8 +194,7 @@ impl Maxwell3dVkSession {
         let mut inline_texel_bufs: Vec<crate::kepler_compute_sink::TransientTexelBuffer> =
             Vec::new();
         let mut inline_sampled_imgs: Vec<TransientImage> = Vec::new();
-        let mut inline_uniform_texel_bufs: Vec<crate::kepler_compute_sink::TransientTexelBuffer> =
-            Vec::new();
+        let mut uniform_texel_views: Vec<(u32, vk::BufferView)> = Vec::new();
         let mut resident_sampled_samplers: Vec<Option<vk::Sampler>> =
             Vec::with_capacity(req.sampled_textures.len());
         for tex in &req.sampled_textures {
@@ -738,14 +738,19 @@ impl Maxwell3dVkSession {
             }
             for (tex_idx, tex) in req.sampled_textures.iter().enumerate() {
                 if tex.is_texel_buffer {
-                    let tb = crate::kepler_compute_sink::TransientTexelBuffer::create_uniform(
+                    let view = self.texel_buffers.view(
                         ctx,
-                        tex.binding,
-                        tex.vk_format,
-                        &tex.pixels,
-                        tex.metadata_only.then_some(tex.width),
+                        &TexelBufferUse {
+                            binding: tex.binding,
+                            format: tex.vk_format,
+                            texels: &tex.pixels,
+                            only_width: tex.metadata_only.then_some(tex.width),
+                            content_id: tex.content_id,
+                        },
+                        &self.perf.texel_buffers,
+                        &mut self.pending_transient.compute_texel_buffers,
                     )?;
-                    inline_uniform_texel_bufs.push(tb);
+                    uniform_texel_views.push((tex.binding, view));
                     continue;
                 }
                 if tex.resident_assemble.is_some()
@@ -850,7 +855,7 @@ impl Maxwell3dVkSession {
                 (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, total_sampled),
                 (
                     vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
-                    inline_uniform_texel_bufs.len(),
+                    uniform_texel_views.len(),
                 ),
             ] {
                 if count > 0 {
@@ -916,9 +921,6 @@ impl Maxwell3dVkSession {
                         img.destroy(ctx);
                     }
                     for tb in inline_texel_bufs {
-                        tb.destroy(ctx);
-                    }
-                    for tb in inline_uniform_texel_bufs {
                         tb.destroy(ctx);
                     }
                     for img in inline_sampled_imgs {
@@ -1090,13 +1092,13 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
-            for tb in &inline_uniform_texel_bufs {
+            for (binding, view) in &uniform_texel_views {
                 writes.push(
                     vk::WriteDescriptorSet::default()
                         .dst_set(set)
-                        .dst_binding(tb.binding)
+                        .dst_binding(*binding)
                         .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
-                        .texel_buffer_view(std::slice::from_ref(&tb.view)),
+                        .texel_buffer_view(std::slice::from_ref(view)),
                 );
             }
             // SAFETY: `set` and all descriptor info slices live across `vkUpdateDescriptorSets`.
@@ -1703,9 +1705,6 @@ impl Maxwell3dVkSession {
                 .compute_texel_buffers
                 .extend(inline_texel_bufs);
             self.pending_transient
-                .compute_texel_buffers
-                .extend(inline_uniform_texel_bufs);
-            self.pending_transient
                 .compute_transient_images
                 .extend(inline_sampled_imgs);
             if desc_pool != vk::DescriptorPool::null() {
@@ -1848,9 +1847,6 @@ impl Maxwell3dVkSession {
                 }
             }
             for tb in inline_texel_bufs {
-                tb.destroy(ctx);
-            }
-            for tb in inline_uniform_texel_bufs {
                 tb.destroy(ctx);
             }
             for mut img in inline_storage_imgs.into_iter().chain(inline_sampled_imgs) {

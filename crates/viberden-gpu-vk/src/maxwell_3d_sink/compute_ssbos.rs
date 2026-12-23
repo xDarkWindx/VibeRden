@@ -1,0 +1,356 @@
+//! Storage buffers of a compute dispatch, resolved to the cached windows that hold them.
+
+use viberden_gpu_core::GpuVAddrRange;
+use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
+use viberden_shader::{ShaderStage, SsboBinding};
+use viberden_types::{ByteLen, GpuVAddr};
+
+use super::ssbo_cache::SsboContentCache;
+use super::ssbos::{
+    SsboWritebackEntry, StageSsboAcc, cut_at_declared_size, mapped_or_null, ssbo_guest_address,
+};
+use crate::kepler_compute_sink::{
+    FetchedComputeSsbos, coalesce_overlapping_compute_ssbos_resident,
+};
+use crate::maxwell_3d::Vk3dPerfAtomics;
+use crate::resident_surfaces::DirtySurfaceIndex;
+
+const SIZE_OVERFLOW: GpuExecError = GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow");
+
+/// Passes beyond one for each buffer. The guest maps memory while the dispatch is prepared, and
+/// that too replaces windows; the limit only keeps a defect from becoming an endless loop.
+const SPARE_PASSES: usize = 8;
+
+/// A window that the dispatch writes: `(binding, window base, content id, offset, written bytes)`.
+pub(super) type WrittenWindow = (u32, u64, u64, usize, usize);
+
+/// What a dispatch says about its storage buffers.
+pub(super) struct DispatchSsbos<'a, C> {
+    pub(super) bindings: &'a [SsboBinding],
+    pub(super) cbufs: &'a [(ShaderStage, u32, C)],
+    pub(super) cta_thread_dim: [u32; 3],
+    pub(super) cta_raster_dim: [u32; 3],
+    pub(super) align: u32,
+}
+
+/// Where the storage buffers of a dispatch are looked up.
+pub(super) struct SsboLookup<'a> {
+    pub(super) cache: &'a mut SsboContentCache,
+    pub(super) dirty_surfaces: &'a DirtySurfaceIndex,
+    pub(super) perf: &'a Vk3dPerfAtomics,
+    pub(super) last_err: &'a mut Option<String>,
+}
+
+impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
+    /// Resolves every buffer to the window that holds it and merges those that overlap. Returns
+    /// them with the number of bytes they cover, and lists the written windows in `written`.
+    ///
+    /// Resolving a buffer may replace the window of an earlier one, so it starts over until no
+    /// buffer it names was replaced.
+    pub(super) fn resolve(
+        &self,
+        lookup: &mut SsboLookup<'_>,
+        bus: &mut dyn GpuMemoryBus,
+        mut acc: StageSsboAcc,
+        written: &mut Vec<WrittenWindow>,
+    ) -> Result<(FetchedComputeSsbos, u64), GpuExecError> {
+        for _ in 0..self.bindings.len().saturating_add(SPARE_PASSES) {
+            acc.clear();
+            written.clear();
+            self.look_up(lookup, bus, &mut acc, written)?;
+            let bytes = acc.probed_bytes;
+            let fetched = coalesce_overlapping_compute_ssbos_resident(
+                std::mem::take(&mut acc),
+                bus,
+                Some(&mut *lookup.cache),
+                u64::from(self.align),
+                Some(lookup.dirty_surfaces),
+                Some(lookup.perf),
+                Some(&mut *lookup.last_err),
+            )?;
+            let named = fetched.ssbos.iter().map(|(_, bytes, _)| bytes.content_id);
+            let groups = fetched.shared_groups.iter().filter_map(|g| g.resident);
+            if !lookup
+                .cache
+                .any_retired(named.chain(groups.map(|window| window.content_id)))
+            {
+                return Ok((fetched, bytes));
+            }
+        }
+        Err(GpuExecError::InvalidSurface(
+            "compute_ssbo_windows_unsettled",
+        ))
+    }
+
+    fn look_up(
+        &self,
+        lookup: &mut SsboLookup<'_>,
+        bus: &mut dyn GpuMemoryBus,
+        acc: &mut StageSsboAcc,
+        written: &mut Vec<WrittenWindow>,
+    ) -> Result<(), GpuExecError> {
+        let align_mask = u64::from(self.align).saturating_sub(1);
+        for ssbo in self.bindings {
+            let cbuf_bytes = self
+                .cbufs
+                .iter()
+                .find(|(st, slot, _)| *st == ShaderStage::Compute && *slot == ssbo.cbuf_binding)
+                .map(|(_, _, data)| data.as_ref())
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
+            let guest_va = ssbo_guest_address(ssbo, cbuf_bytes, bus)?;
+            if guest_va == 0 {
+                acc.push_null(ShaderStage::Compute, ssbo);
+                continue;
+            }
+            let aligned_base = guest_va & !align_mask;
+            let sub_offset = guest_va & align_mask;
+            let min_bytes = u64::from(ssbo.min_byte_range)
+                .checked_add(sub_offset)
+                .ok_or(SIZE_OVERFLOW)?
+                .max(4);
+            let min_aligned = (min_bytes.saturating_add(3)) & !3;
+            let probed = lookup.cache.get_or_probe_for_access(
+                aligned_base,
+                min_bytes,
+                u64::from(self.align),
+                ssbo.writable,
+                Some(lookup.dirty_surfaces),
+                Some(lookup.perf),
+                bus,
+            );
+            let Some((mut bytes, cap_hit)) =
+                mapped_or_null(probed, ssbo, aligned_base, bus, Some(lookup.perf))?
+            else {
+                acc.push_null(ShaderStage::Compute, ssbo);
+                continue;
+            };
+            let cut = cut_at_declared_size(ssbo, cbuf_bytes, sub_offset, min_aligned, &mut bytes);
+            acc.any_cap_hit |= cap_hit && !cut;
+            let phys_len = u64::try_from(bytes.len()).map_err(|_| SIZE_OVERFLOW)?;
+            acc.probed_bytes = acc.probed_bytes.saturating_add(phys_len);
+            let phys_range =
+                GpuVAddrRange::new(GpuVAddr::new(aligned_base), ByteLen::new(phys_len))
+                    .map_err(|_| SIZE_OVERFLOW)?;
+            acc.ranges.push((phys_range, ssbo.writable));
+            acc.min_ends
+                .push(aligned_base.saturating_add(min_aligned.min(phys_len)));
+            if ssbo.writable {
+                let sub_usize = usize::try_from(sub_offset).map_err(|_| SIZE_OVERFLOW)?;
+                let logical_avail = phys_len.saturating_sub(sub_offset);
+                let proven_len = ssbo
+                    .write_extent
+                    .resolve_bytes(self.cta_thread_dim, Some(self.cta_raster_dim))
+                    .map_or(logical_avail, |reach| reach.min(logical_avail));
+                acc.dirty_spans
+                    .push((guest_va, guest_va.saturating_add(proven_len)));
+                let upload_logical = if bytes.content_id == 0 {
+                    bytes.get(sub_usize..).ok_or(SIZE_OVERFLOW)?.to_vec()
+                } else {
+                    let window = (
+                        ssbo.binding,
+                        aligned_base.saturating_sub(bytes.offset as u64),
+                        bytes.content_id,
+                        sub_usize,
+                        usize::try_from(proven_len).map_err(|_| SIZE_OVERFLOW)?,
+                    );
+                    if let Some(slot) = written.iter_mut().find(|w| w.0 == ssbo.binding) {
+                        *slot = window;
+                    } else {
+                        written.push(window);
+                    }
+                    Vec::new()
+                };
+                acc.writebacks.push(SsboWritebackEntry {
+                    binding: ssbo.binding,
+                    guest_va: GpuVAddr::new(guest_va),
+                    sub_offset: sub_usize,
+                    upload_logical,
+                });
+            } else {
+                acc.dirty_spans.push((0, 0));
+            }
+            acc.slices.push((ShaderStage::Compute, ssbo.binding, bytes));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test offsets are small constants"
+)]
+mod tests {
+    use viberden_gpu_core::maxwell::GpuMemoryReader;
+    use viberden_shader::ir::SsboWriteExtent;
+    use viberden_types::{ContentEpoch, PageIndex};
+
+    use super::*;
+    use crate::maxwell_3d::ResidentSsboUpdate;
+
+    const MIB: u64 = 1 << 20;
+    const VA: u64 = 0x1_0000_0000;
+
+    /// Memory mapped one to one up to `mapped`. The guest maps the rest right after a read.
+    struct GrowingBus {
+        mapped: u64,
+        grows_to: Vec<u64>,
+        generation: u64,
+    }
+
+    impl GpuMemoryReader for GrowingBus {
+        fn read_gpu(&mut self, _gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            dst.fill(0);
+            if let Some(mapped) = self.grows_to.pop() {
+                self.mapped = mapped;
+                self.generation += 1;
+            }
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for GrowingBus {
+        fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn timestamp_ns(&self) -> u64 {
+            0
+        }
+        fn global_write_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn armed_invalidation_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn gmmu_mapping_generation(&self) -> Option<u64> {
+            Some(self.generation)
+        }
+        fn host_mapping_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn resolve_gpu_physical_ranges(
+            &self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+            out: &mut Vec<(u64, u64)>,
+        ) -> Result<(), GpuExecError> {
+            let start = gpu_va.get();
+            if start < VA || start + len.get() > VA + self.mapped {
+                return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+            }
+            out.push((start, len.get()));
+            Ok(())
+        }
+        fn arm_ro_gpu_range(
+            &mut self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+        ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+            let pages = gpu_va.get() >> 12..=(gpu_va.get() + len.get() - 1) >> 12;
+            Ok(Some(
+                pages
+                    .map(|p| (PageIndex::new(p), ContentEpoch::new(1)))
+                    .collect(),
+            ))
+        }
+    }
+
+    fn binding(index: u32, writable: bool) -> SsboBinding {
+        SsboBinding {
+            binding: index,
+            cbuf_binding: 0,
+            cbuf_byte_offset: index * 8,
+            writable,
+            min_byte_range: 4,
+            write_extent: SsboWriteExtent::default(),
+            array: None,
+            size_follows: false,
+        }
+    }
+
+    /// Resolves buffers at the given offsets and returns which content each binding ends up with.
+    fn resolve(
+        cache: &mut SsboContentCache,
+        bus: &mut GrowingBus,
+        buffers: &[(u64, bool)],
+    ) -> Result<Vec<(u32, u64)>, GpuExecError> {
+        let cbuf: Vec<u8> = buffers
+            .iter()
+            .flat_map(|(off, _)| (VA + off).to_le_bytes())
+            .collect();
+        let bindings: Vec<_> = (0..).zip(buffers).map(|(i, b)| binding(i, b.1)).collect();
+        let dispatch = DispatchSsbos {
+            bindings: &bindings,
+            cbufs: &[(ShaderStage::Compute, 0, cbuf)],
+            cta_thread_dim: [1; 3],
+            cta_raster_dim: [1; 3],
+            align: 16,
+        };
+        let mut lookup = SsboLookup {
+            cache,
+            dirty_surfaces: &DirtySurfaceIndex::default(),
+            perf: &Vk3dPerfAtomics::default(),
+            last_err: &mut None,
+        };
+        let (fetched, _) =
+            dispatch.resolve(&mut lookup, bus, StageSsboAcc::default(), &mut Vec::new())?;
+        let mut contents: Vec<_> = fetched
+            .ssbos
+            .iter()
+            .map(|(binding, bytes, _)| (*binding, bytes.content_id))
+            .collect();
+        for group in &fetched.shared_groups {
+            let content = group.resident.map_or(0, |window| window.content_id);
+            contents.extend(group.members.iter().map(|m| (m.1, content)));
+        }
+        contents.sort_unstable();
+        Ok(contents)
+    }
+
+    #[test]
+    fn a_dispatch_names_no_buffer_that_was_replaced_while_it_was_prepared() {
+        for writable in [false, true] {
+            let mut cache = SsboContentCache::default();
+            let mut bus = GrowingBus {
+                mapped: 2 * MIB,
+                grows_to: vec![3 * MIB],
+                generation: 1,
+            };
+            let named = resolve(&mut cache, &mut bus, &[(0, writable), (MIB, false)]).unwrap();
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(
+                named,
+                [(0, cache.next_content_id), (1, cache.next_content_id)]
+            );
+            // The buffer it replaced lives until the next command, which cannot name it any more.
+            let evicts = |updates: Vec<ResidentSsboUpdate>| {
+                updates
+                    .iter()
+                    .filter(|u| matches!(u, ResidentSsboUpdate::Evict { .. }))
+                    .count()
+            };
+            assert_eq!(evicts(cache.take_pending_updates()), 0);
+            assert_eq!(evicts(cache.take_pending_updates()), 1);
+        }
+    }
+
+    #[test]
+    fn a_dispatch_whose_memory_never_stops_changing_is_given_up() {
+        let mut cache = SsboContentCache::default();
+        let mut bus = GrowingBus {
+            mapped: 2 * MIB,
+            grows_to: (3..99).rev().map(|mib| mib * MIB).collect(),
+            generation: 1,
+        };
+        let named = resolve(&mut cache, &mut bus, &[(0, false), (MIB, false)]);
+        assert_eq!(
+            named,
+            Err(GpuExecError::InvalidSurface(
+                "compute_ssbo_windows_unsettled"
+            ))
+        );
+    }
+}

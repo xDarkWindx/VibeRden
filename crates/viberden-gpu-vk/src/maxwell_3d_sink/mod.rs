@@ -12,6 +12,7 @@ mod blit;
 mod cbufs;
 mod clear;
 mod compute;
+mod compute_ssbos;
 mod descriptor_cache;
 mod dirty_ssbo;
 mod draw;
@@ -363,7 +364,7 @@ pub struct VkMaxwell3dSink {
     scratch_raw_watched_desc_words: Vec<(GpuVAddr, [u32; 8])>,
     scratch_compute_tex_phys: Vec<(u64, u64)>,
     scratch_compute_static_pr: Vec<(u64, u64)>,
-    scratch_compute_rw_meta: Vec<(u32, u64, u64, usize, usize)>,
+    scratch_compute_rw_meta: Vec<compute_ssbos::WrittenWindow>,
     scratch_compute_dirty_rw_targets: Vec<(u64, u64, u64, u64)>,
     scratch_compute_newly_dirty_ssbos: Vec<DirtySurfaceRanges>,
     scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,

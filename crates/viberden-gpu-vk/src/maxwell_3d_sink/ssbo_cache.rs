@@ -180,50 +180,11 @@ pub(crate) struct SsboContentCache {
     pub(super) hot_pages_bloom: Box<[u64; SSBO_HOT_BLOOM_WORDS]>,
     pub(super) any_hot_pages: bool,
     pub(super) hot_inline_hit_gen: u64,
-    /// Buffers replaced by a joined window. The command being prepared may already name them, so
-    /// they are released with the updates of the next one.
-    pub(super) joined_away: Vec<u64>,
-    /// Counts joins for [`JoinWatch`].
-    pub(super) joins: u64,
-    pub(crate) joining: Joining,
-}
-
-/// Whether a cache miss may replace overlapping windows with one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Joining {
-    Allowed,
-    /// A caller holds resolved bindings that it cannot resolve again.
-    Held,
-}
-
-/// Tells a caller that resolves several bindings when a join replaced buffers it already named.
-/// A write through one of those buffers would be lost, so every binding is resolved again.
-pub(super) struct JoinWatch {
-    seen: u64,
-    restarts_left: usize,
-}
-
-impl JoinWatch {
-    pub(super) fn new(cache: &SsboContentCache, max_restarts: usize) -> Self {
-        Self {
-            seen: cache.joins,
-            restarts_left: max_restarts,
-        }
-    }
-
-    /// Whether a join happened since the last call. Each one merges windows, so they run out;
-    /// the limit only keeps a defect from becoming an endless loop.
-    pub(super) fn joined(&mut self, cache: &SsboContentCache) -> Result<bool, GpuExecError> {
-        if cache.joins == self.seen {
-            return Ok(false);
-        }
-        self.restarts_left = self
-            .restarts_left
-            .checked_sub(1)
-            .ok_or(GpuExecError::InvalidSurface("compute_ssbo_join_unsettled"))?;
-        self.seen = cache.joins;
-        Ok(true)
-    }
+    /// Buffers of the windows that left the cache. The command being prepared may already name
+    /// them, so they are released with the updates of the next one.
+    pub(super) retired: Vec<u64>,
+    /// [`Self::seq`] when the command being prepared began.
+    pub(super) command_seq: u64,
 }
 
 /// Window that replaces every cached window it overlaps.
@@ -374,9 +335,8 @@ impl Default for SsboContentCache {
             hot_pages_bloom: Box::new([0; SSBO_HOT_BLOOM_WORDS]),
             any_hot_pages: false,
             hot_inline_hit_gen: 0,
-            joined_away: Vec::new(),
-            joins: 0,
-            joining: Joining::Allowed,
+            retired: Vec::new(),
+            command_seq: 0,
         }
     }
 }
@@ -798,13 +758,33 @@ impl SsboContentCache {
     }
 
     pub(crate) fn take_pending_updates(&mut self) -> Vec<ResidentSsboUpdate> {
+        self.command_seq = self.seq;
         let updates = std::mem::take(&mut self.pending_updates);
         self.pending_updates.extend(
-            self.joined_away
+            self.retired
                 .drain(..)
                 .map(|content_id| ResidentSsboUpdate::Evict { content_id }),
         );
         updates
+    }
+
+    /// Whether the command being prepared names, in `named`, a buffer whose window was replaced
+    /// after it was resolved. A write through that buffer would be lost.
+    pub(super) fn any_retired(&self, mut named: impl Iterator<Item = u64>) -> bool {
+        !self.retired.is_empty() && named.any(|id| self.retired.contains(&id))
+    }
+
+    /// Takes the window at `base` out of the cache. Returns whether it had hot pages.
+    fn retire(&mut self, base: u64) -> bool {
+        let Some(old) = self.entries.remove(&base) else {
+            return false;
+        };
+        self.invalidate_mru_base(base);
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(u64::try_from(old.byte_len).unwrap_or(u64::MAX));
+        self.retired.push(old.content_id);
+        !old.hot_pages.is_empty()
     }
 
     /// Plans one window over `[base, base + len)` and every cached window that overlaps it.
@@ -820,9 +800,6 @@ impl SsboContentCache {
         dirty_surfaces: Option<&DirtySurfaceIndex>,
         bus: &dyn GpuMemoryBus,
     ) -> Option<JoinedWindow> {
-        if self.joining == Joining::Held {
-            return None;
-        }
         let align = min_offset_align.max(16);
         let mut start = base;
         let mut end = base.checked_add(len)?;
@@ -876,21 +853,15 @@ impl SsboContentCache {
 
     /// Drops the windows that a joined one replaced. One the GPU still owns is kept: its bytes are
     /// not in the joined copy.
-    fn drop_joined_members(&mut self, joined: &JoinedWindow) {
+    /// Returns whether any of them had hot pages.
+    fn drop_joined_members(&mut self, joined: &JoinedWindow) -> bool {
+        let mut had_hot = false;
         for member in &joined.members {
-            if self.entries.get(member).is_none_or(|e| e.gpu_dirty) {
-                continue;
-            }
-            if let Some(old) = self.entries.remove(member) {
-                self.invalidate_mru_base(*member);
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(u64::try_from(old.byte_len).unwrap_or(u64::MAX));
-                self.joined_away.push(old.content_id);
+            if self.entries.get(member).is_some_and(|e| !e.gpu_dirty) {
+                had_hot |= self.retire(*member);
             }
         }
-        self.joins = self.joins.wrapping_add(1);
-        self.rebuild_hot_pages_bloom();
+        had_hot
     }
 
     pub(crate) fn mark_entry_gpu_dirty(&mut self, entry_base: u64, content_id: u64) -> Option<u64> {
@@ -2220,18 +2191,8 @@ impl SsboContentCache {
         let (Some(write_epoch), Some(gmmu_mapping_gen), Some(page_stamps)) =
             (pre_epoch, pre_gen, stamps)
         else {
-            if let Some(prev) = self.entries.remove(&probe_base) {
-                self.invalidate_mru_base(probe_base);
-                let had_hot = !prev.hot_pages.is_empty();
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(u64::try_from(prev.byte_len).unwrap_or(u64::MAX));
-                self.pending_updates.push(ResidentSsboUpdate::Evict {
-                    content_id: prev.content_id,
-                });
-                if had_hot {
-                    self.rebuild_hot_pages_bloom();
-                }
+            if self.retire(probe_base) {
+                self.rebuild_hot_pages_bloom();
             }
             let buf = if let Some(b) = fallback_bytes {
                 b
@@ -2253,27 +2214,17 @@ impl SsboContentCache {
         self.sync_landed_ssbos(bus);
         let byte_len = kept.len();
         let bytes: Arc<Vec<u8>> = Arc::new(kept);
-        if let Some(joined) = &joined {
-            self.drop_joined_members(joined);
-        }
-        let mut removed_any_hot = false;
-        if let Some(prev) = self.entries.remove(&probe_base) {
-            self.invalidate_mru_base(probe_base);
-            removed_any_hot |= !prev.hot_pages.is_empty();
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(u64::try_from(prev.byte_len).unwrap_or(u64::MAX));
-            self.pending_updates.push(ResidentSsboUpdate::Evict {
-                content_id: prev.content_id,
-            });
-        }
+        let mut removed_any_hot = joined
+            .as_ref()
+            .is_some_and(|joined| self.drop_joined_members(joined));
+        removed_any_hot |= self.retire(probe_base);
         for victim in collect_lru(
             self.budget,
             self.total_bytes,
             len_u64,
             self.entries
                 .iter()
-                .filter(|(_, e)| !e.gpu_dirty)
+                .filter(|(_, e)| !e.gpu_dirty && e.last_used <= self.command_seq)
                 .map(|(k, e)| {
                     (
                         *k,
@@ -2282,16 +2233,7 @@ impl SsboContentCache {
                     )
                 }),
         ) {
-            if let Some(removed) = self.entries.remove(&victim) {
-                self.invalidate_mru_base(victim);
-                removed_any_hot |= !removed.hot_pages.is_empty();
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(u64::MAX));
-                self.pending_updates.push(ResidentSsboUpdate::Evict {
-                    content_id: removed.content_id,
-                });
-            }
+            removed_any_hot |= self.retire(victim);
         }
         if removed_any_hot {
             self.rebuild_hot_pages_bloom();
@@ -2745,7 +2687,6 @@ mod joined_window_tests {
         let _ = bind(&mut cache, &mut bus, 0, 16, false);
         let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, false);
         assert_eq!(windows(&cache), [(0, 16 * MIB), (12 * MIB, 16 * MIB)]);
-        assert_eq!(cache.joins, 0);
     }
 
     #[test]
@@ -2755,7 +2696,6 @@ mod joined_window_tests {
         let _ = bind(&mut cache, &mut bus, 0, 16, true);
         let _ = bind(&mut cache, &mut bus, 16 * MIB, 16, true);
         assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.joins, 0);
     }
 
     #[test]
@@ -2767,7 +2707,6 @@ mod joined_window_tests {
         assert_eq!(cache.entries.len(), 2);
         let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
         assert_eq!(windows(&cache), [(0, 40 * MIB)]);
-        assert_eq!(cache.joins, 1);
     }
 
     #[test]
@@ -2799,24 +2738,17 @@ mod joined_window_tests {
         cache.mark_entry_gpu_dirty(VA + 12 * MIB, owned.content_id);
         let _ = bind(&mut cache, &mut bus, 0, 16, true);
         assert_eq!(windows(&cache), [(0, 28 * MIB), (12 * MIB, 16 * MIB)]);
-        assert_eq!(cache.joined_away, [] as [u64; 0]);
+        assert_eq!(cache.retired, [] as [u64; 0]);
     }
 
     #[test]
-    fn no_join_across_a_hole_or_while_bindings_are_held() {
+    fn no_join_across_a_hole() {
         let mut bus = FlatBus::new(40);
-        let mut cache = SsboContentCache::default();
-        let _ = bind(&mut cache, &mut bus, 0, 16, true);
-        cache.joining = Joining::Held;
-        let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
-        assert_eq!(cache.entries.len(), 2);
-
         let mut cache = SsboContentCache::default();
         let _ = bind(&mut cache, &mut bus, 0, 16, true);
         bus.split_at = Some(VA + 8 * MIB);
         let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
         assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.joins, 0);
     }
 
     #[test]
@@ -2847,17 +2779,17 @@ mod joined_window_tests {
     }
 
     #[test]
-    fn a_join_asks_for_the_bindings_again_once() {
-        let mut bus = FlatBus::new(60);
+    fn a_window_makes_room_by_dropping_only_what_the_command_does_not_name() {
+        let mut bus = FlatBus::new(80);
         let mut cache = SsboContentCache::default();
-        let mut watch = JoinWatch::new(&cache, 1);
-        let _ = bind(&mut cache, &mut bus, 0, 16, true);
-        assert!(!watch.joined(&cache).unwrap());
-        let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
-        assert!(watch.joined(&cache).unwrap());
-        assert!(!watch.joined(&cache).unwrap());
-        let _ = bind(&mut cache, &mut bus, 24 * MIB, 16, true);
-        assert!(watch.joined(&cache).is_err());
+        let (old, _) = bind(&mut cache, &mut bus, 0, 16, false);
+        let _ = cache.take_pending_updates();
+        (cache.budget.expected, cache.budget.minimum) = (0, 0);
+        let (named, _) = bind(&mut cache, &mut bus, 20 * MIB, 16, false);
+        let _ = bind(&mut cache, &mut bus, 40 * MIB, 16, false);
+        assert_eq!(cache.retired, [old.content_id]);
+        assert!(cache.any_retired([named.content_id, old.content_id].into_iter()));
+        assert!(!cache.any_retired([named.content_id].into_iter()));
     }
 }
 

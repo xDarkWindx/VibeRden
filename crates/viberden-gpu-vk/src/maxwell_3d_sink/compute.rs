@@ -13,12 +13,9 @@ use viberden_types::{ByteLen, GpuVAddr};
 
 use super::VkMaxwell3dSink;
 use super::cbufs::fetch_compute_cbufs_cached_into;
+use super::compute_ssbos::{DispatchSsbos, SsboLookup};
 use super::dirty_ssbo::{ssbo_producer_id, subtract_dirty_spans};
-use super::ssbo_cache::{JoinWatch, Joining};
-use super::ssbos::{
-    SsboWritebackEntry, cut_at_declared_size, find_overlapping_writable_alias_pair_with_scratch,
-    mapped_or_null, ssbo_guest_address,
-};
+use super::ssbos::find_overlapping_writable_alias_pair_with_scratch;
 use super::textures::candidate_snapshots;
 use super::tic::{
     TicDecodedData, compute_tic_cache_footprint, tic_is_stencil_sampling,
@@ -52,8 +49,7 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         use crate::kepler_compute_sink::{
-            ComputeTexTraits, coalesce_overlapping_compute_ssbos_resident, compute_tex_traits,
-            fetch_compute_storage_images_with_resident,
+            ComputeTexTraits, compute_tex_traits, fetch_compute_storage_images_with_resident,
             trim_greedy_compute_ssbos_against_non_ssbos, write_compute_readbacks_to_bus,
         };
         if matches!(
@@ -150,147 +146,30 @@ impl VkMaxwell3dSink {
 
         // 1. Fetch SSBOs via the 3D sink's unified SsboContentCache (caching both RO and RW SSBOs!).
         let t_ssbo = timers_enabled.then(Instant::now);
-        let mut ssbo_acc = std::mem::take(&mut self.scratch_compute_ssbo_acc);
-        ssbo_acc.clear();
-        let align = self
-            .translate_config
-            .device_caps
-            .effective_ssbo_offset_align();
-        let align_mask = u64::from(align).saturating_sub(1);
+        let ssbo_acc = std::mem::take(&mut self.scratch_compute_ssbo_acc);
         let mut resident_rw_meta = std::mem::take(&mut self.scratch_compute_rw_meta);
-        resident_rw_meta.clear();
-        let mut join_watch = JoinWatch::new(&self.ssbo_content_cache, tr.resources.ssbos.len());
-        let mut next_ssbo = 0usize;
-        while let Some(ssbo) = tr.resources.ssbos.get(next_ssbo) {
-            next_ssbo = next_ssbo.saturating_add(1);
-            let cbuf_bytes = cbufs
-                .iter()
-                .find(|(st, slot, _)| *st == ShaderStage::Compute && *slot == ssbo.cbuf_binding)
-                .map(|(_, _, data)| data.as_ref())
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
-            let guest_va = ssbo_guest_address(ssbo, cbuf_bytes, bus)?;
-            if guest_va == 0 {
-                ssbo_acc.push_null(ShaderStage::Compute, ssbo);
-                continue;
-            }
-            let aligned_base = guest_va & !align_mask;
-            let sub_offset = guest_va & align_mask;
-            let min_bytes = u64::from(ssbo.min_byte_range)
-                .checked_add(sub_offset)
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
-                .max(4);
-            let min_aligned = (min_bytes.saturating_add(3)) & !3;
-            let probed = self.ssbo_content_cache.get_or_probe_for_access(
-                aligned_base,
-                min_bytes,
-                u64::from(align),
-                ssbo.writable,
-                Some(&self.dirty_surfaces),
-                Some(&self.perf),
-                bus,
-            );
-            let Some((mut bytes, cap_hit)) =
-                mapped_or_null(probed, ssbo, aligned_base, bus, Some(&self.perf))?
-            else {
-                ssbo_acc.push_null(ShaderStage::Compute, ssbo);
-                continue;
-            };
-            if join_watch.joined(&self.ssbo_content_cache)? {
-                ssbo_acc.clear();
-                resident_rw_meta.clear();
-                next_ssbo = 0;
-                continue;
-            }
-            let cut = cut_at_declared_size(ssbo, cbuf_bytes, sub_offset, min_aligned, &mut bytes);
-            ssbo_acc.any_cap_hit |= cap_hit && !cut;
-            let phys_len = u64::try_from(bytes.len())
-                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-            ssbo_acc.probed_bytes = ssbo_acc.probed_bytes.saturating_add(phys_len);
-            let phys_range = viberden_gpu_core::GpuVAddrRange::new(
-                GpuVAddr::new(aligned_base),
-                ByteLen::new(phys_len),
-            )
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-            ssbo_acc.ranges.push((phys_range, ssbo.writable));
-            ssbo_acc
-                .min_ends
-                .push(aligned_base.saturating_add(min_aligned.min(phys_len)));
-            if ssbo.writable {
-                let sub_usize = usize::try_from(sub_offset)
-                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-                let logical_avail = phys_len.saturating_sub(sub_offset);
-                let cta_dim = [
-                    u32::from(snapshot.qmd.cta_thread_dim[0]),
-                    u32::from(snapshot.qmd.cta_thread_dim[1]),
-                    u32::from(snapshot.qmd.cta_thread_dim[2]),
-                ];
-                let proven_len = ssbo
-                    .write_extent
-                    .resolve_bytes(cta_dim, Some(snapshot.qmd.cta_raster_dim))
-                    .map_or(logical_avail, |reach| reach.min(logical_avail));
-                let dirty_len_usize = usize::try_from(proven_len)
-                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-                ssbo_acc
-                    .dirty_spans
-                    .push((guest_va, guest_va.saturating_add(proven_len)));
-                if bytes.content_id != 0 {
-                    let entry_base = aligned_base.saturating_sub(bytes.offset as u64);
-                    if let Some(slot) = resident_rw_meta.iter_mut().find(|m| m.0 == ssbo.binding) {
-                        *slot = (
-                            ssbo.binding,
-                            entry_base,
-                            bytes.content_id,
-                            sub_usize,
-                            dirty_len_usize,
-                        );
-                    } else {
-                        resident_rw_meta.push((
-                            ssbo.binding,
-                            entry_base,
-                            bytes.content_id,
-                            sub_usize,
-                            dirty_len_usize,
-                        ));
-                    }
-                    ssbo_acc.writebacks.push(SsboWritebackEntry {
-                        binding: ssbo.binding,
-                        guest_va: GpuVAddr::new(guest_va),
-                        sub_offset: sub_usize,
-                        upload_logical: Vec::new(),
-                    });
-                } else {
-                    let upload_logical = bytes
-                        .get(sub_usize..)
-                        .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
-                        .to_vec();
-                    ssbo_acc.writebacks.push(SsboWritebackEntry {
-                        binding: ssbo.binding,
-                        guest_va: GpuVAddr::new(guest_va),
-                        sub_offset: sub_usize,
-                        upload_logical,
-                    });
-                }
-            } else {
-                ssbo_acc.dirty_spans.push((0, 0));
-            }
-            ssbo_acc
-                .slices
-                .push((ShaderStage::Compute, ssbo.binding, bytes));
+        let resolved = DispatchSsbos {
+            bindings: &tr.resources.ssbos,
+            cbufs: &cbufs,
+            cta_thread_dim: snapshot.qmd.cta_thread_dim.map(u32::from),
+            cta_raster_dim: snapshot.qmd.cta_raster_dim,
+            align: self
+                .translate_config
+                .device_caps
+                .effective_ssbo_offset_align(),
         }
-        let probed_bytes = ssbo_acc.probed_bytes;
-        // The dispatch's bindings are settled: a join from here on would replace their buffers.
-        self.ssbo_content_cache.joining = Joining::Held;
-        let coalesced = coalesce_overlapping_compute_ssbos_resident(
-            ssbo_acc,
+        .resolve(
+            &mut SsboLookup {
+                cache: &mut self.ssbo_content_cache,
+                dirty_surfaces: &self.dirty_surfaces,
+                perf: &self.perf,
+                last_err: compute_sink.last_vk_error_mut(),
+            },
             bus,
-            Some(&mut self.ssbo_content_cache),
-            u64::from(align),
-            Some(&self.dirty_surfaces),
-            Some(&self.perf),
-            Some(compute_sink.last_vk_error_mut()),
+            ssbo_acc,
+            &mut resident_rw_meta,
         );
-        self.ssbo_content_cache.joining = Joining::Allowed;
-        let mut fetched_ssbos = match coalesced {
+        let (mut fetched_ssbos, probed_bytes) = match resolved {
             Ok(v) => v,
             Err(err) => {
                 if matches!(

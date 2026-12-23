@@ -652,6 +652,9 @@ mod tests {
 
     #[test]
     fn pure_host_info_parsers_and_formatters() {
+        assert_eq!(process_priority_name(0x40), "idle");
+        assert_eq!(process_priority_name(0x100), "realtime");
+        assert_eq!(process_priority_name(0), "unknown");
         assert_eq!(
             format_windows_os_version(10, 0, 26100, "x86_64"),
             "Windows 10.0.26100 (x86_64)"

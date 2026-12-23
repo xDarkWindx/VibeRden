@@ -3,8 +3,8 @@
 use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{
-    GpuMemoryBus, GpuMemoryReader, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding,
-    Maxwell3dDescriptorPool, Maxwell3dDrawSink, Maxwell3dRenderTarget,
+    BlockLinearRuns, GpuMemoryBus, GpuMemoryReader, Maxwell3dClearSnapshot,
+    Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool, Maxwell3dDrawSink, Maxwell3dRenderTarget,
     Maxwell3dScissor as CoreScissor, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
     Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
 };
@@ -124,6 +124,168 @@ fn resident_clear_and_multi_draw_reuse_matches_exact_with_single_landing() {
         .unwrap();
     assert_eq!(res_pixels, exact_pixels);
     assert_eq!(res_sink.finish().unwrap().error_count, 0);
+}
+
+/// Draws a full screen triangle and clears a corner in every slice of a volume, each slice as a
+/// target of its own, and returns the memory of the volume and how many surfaces stayed on the GPU.
+fn paint_volume_slices(
+    mode: viberden_policy::GpuResidencyMode,
+    (width, height): (u16, u16),
+) -> (Vec<u8>, u64) {
+    const BLOCK_DEPTH_LOG2: u8 = 2;
+    const SLICES: u16 = 1 << BLOCK_DEPTH_LOG2;
+    let volume_va = 0x0040_0000u64;
+    let runs = BlockLinearRuns::new(
+        u32::from(width) << 2,
+        u32::from(height),
+        1,
+        0,
+        BLOCK_DEPTH_LOG2,
+    )
+    .unwrap();
+    let volume_bytes =
+        usize::try_from(runs.total().get().saturating_mul(u64::from(SLICES))).unwrap();
+
+    let mut bus = ResidentTestBus::new(0x1_0000_0000);
+    // The memory ends with the volume, before what whole blocks would take from any slice but the
+    // first.
+    bus.inner.write_bytes(volume_va, &vec![0xEE; volume_bytes]);
+    let color = [0.25f32, 0.5, 0.75, 1.0].map(f32::to_bits);
+    let vs = build_shader_stream(
+        MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+        &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+    );
+    let [r, g, b, a] = color;
+    let fs = build_shader_stream(
+        MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+        &[
+            enc_mov32i(0, r),
+            enc_mov32i(1, g),
+            enc_mov32i(2, b),
+            enc_mov32i(3, a),
+            enc_exit(),
+        ],
+    );
+    bus.inner.write_bytes(0x9000, &vs);
+    bus.inner.write_bytes(0xA000, &fs);
+    let corners = [
+        -1.0f32, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0,
+    ];
+    let vertices: Vec<u8> = corners.iter().flat_map(|v| v.to_le_bytes()).collect();
+    bus.inner.write_bytes(0x0020_0000, &vertices);
+
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        validation: true,
+        residency_mode: mode,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    let mut kept = 0;
+    for slice in 0..SLICES {
+        let address = GpuVAddr::new(volume_va.saturating_add(u64::from(slice) << 9));
+        let rt = Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: true,
+            slot: 0,
+            address,
+            width: u32::from(width),
+            height: u32::from(height),
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::BlockLinear {
+                block_height_log2: 0,
+                block_depth_log2: BLOCK_DEPTH_LOG2,
+            },
+            range: GpuVAddrRange::new(address, runs.extent()).unwrap(),
+        };
+        let mut draw = sample_draw_snapshot(rt);
+        let (half_w, half_h) = (f32::from(width) / 2.0, f32::from(height) / 2.0);
+        draw.viewport.scale = [half_w, half_h, 1.0];
+        draw.viewport.translate = [half_w, half_h, 0.0];
+        draw.viewport.clip.width = width;
+        draw.viewport.clip.height = height;
+        draw.framebuffer_srgb = false;
+        let vertices_va = GpuVAddr::new(0x0020_0000);
+        draw.vertex_streams = vec![Maxwell3dVertexStream {
+            index: 0,
+            gpu_va: vertices_va,
+            limit: GpuVAddr::new(0x0020_002F),
+            stride: 16,
+            instanced: false,
+            divisor: 0,
+            range: GpuVAddrRange::new(vertices_va, ByteLen::new(48)).unwrap(),
+        }];
+        draw.vertex_attribs = vec![Maxwell3dVertexAttrib {
+            location: 0,
+            stream: 0,
+            offset: 0,
+            format: 7,
+            size: 0x01,
+            bgra: false,
+            constant: false,
+        }];
+        sink.draw(&draw, &mut bus).unwrap();
+
+        let level = (f32::from(slice) + 1.0) / 8.0;
+        let clear = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt),
+            zeta: None,
+            clear_color: [level; 4],
+            clear_color_bits: [level.to_bits(); 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: Some(CoreScissor {
+                enabled: true,
+                min_x: 0,
+                max_x: 8,
+                min_y: 0,
+                max_y: 4,
+            }),
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        sink.clear(&clear, &mut bus).unwrap();
+        kept = kept.max(sink.land_handle().dirty_surface_count());
+    }
+    sink.land_handle()
+        .land_all_dirty_surfaces(&mut bus)
+        .unwrap();
+    let mut volume = vec![0u8; volume_bytes];
+    bus.read_gpu(GpuVAddr::new(volume_va), &mut volume).unwrap();
+    assert_eq!(sink.finish().unwrap().error_count, 0);
+    (volume, kept)
+}
+
+#[test]
+fn slices_of_a_volume_are_painted_without_touching_each_other() {
+    use viberden_policy::GpuResidencyMode::{Exact, Resident};
+
+    // 2 pieces a slice stay on the GPU; 128 pieces go through memory.
+    for (size, kept_slices) in [((16, 16), 4), ((256, 64), 0)] {
+        let (exact, _) = paint_volume_slices(Exact, size);
+        let (resident, kept) = paint_volume_slices(Resident, size);
+        assert_eq!(kept, kept_slices, "{size:?}");
+        assert!(exact == resident, "{size:?}");
+
+        let pixels = exact.as_chunks::<4>().0;
+        assert!(!pixels.contains(&[0xEE; 4]), "{size:?}: a pixel was left");
+        // The runs of the slices take turns, and the corner of each has a level of its own.
+        for (slice, run) in (0u8..4).zip(exact.as_chunks::<512>().0) {
+            let level = (f32::from(slice) + 1.0) / 8.0 * 255.0;
+            assert!(
+                (f32::from(run[0]) - level).abs() <= 1.0,
+                "{size:?}: slice {slice}"
+            );
+        }
+    }
 }
 
 #[test]

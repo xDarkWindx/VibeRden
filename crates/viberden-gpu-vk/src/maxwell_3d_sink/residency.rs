@@ -5,8 +5,8 @@ use std::sync::{Arc, mpsc};
 
 use ash::vk;
 use viberden_gpu_core::maxwell::{
-    Fermi2dSurface, Fermi2dSurfaceLayout, GpuExecError, GpuMemoryBus, Maxwell3dRenderTarget,
-    Maxwell3dSurfaceLayout, block_linear_footprint_bytes,
+    BlockLinearRuns, Fermi2dSurface, Fermi2dSurfaceLayout, GpuExecError, GpuMemoryBus,
+    Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
@@ -20,6 +20,7 @@ use super::worker::{
     WorkerMsg, empty_bytes_arc,
 };
 use crate::cache_budget::CacheBudget;
+use crate::fermi_2d_sink::map_fermi2d_format_to_vk;
 use crate::maxwell_3d::{
     ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, Vk3dPerfAtomics, map_rt_format_to_vk,
 };
@@ -338,6 +339,68 @@ impl VkMaxwell3dSink {
     }
 }
 
+/// Most pieces of guest memory that a surface kept on the GPU may be made of.
+///
+/// Every lookup compares the pieces of every surface, and one slice of a large volume has thousands
+/// of them. The operations that draw to such a slice go through guest memory instead
+/// ([`is_scattered_slice`]).
+const MAX_RESIDENT_RUNS: u64 = 64;
+
+/// Whether a surface of one slice is in too many pieces to be kept on the GPU.
+pub(super) fn is_scattered_slice(
+    row_bytes: u32,
+    height: u32,
+    layout: Maxwell3dSurfaceLayout,
+) -> bool {
+    match layout {
+        Maxwell3dSurfaceLayout::Linear => false,
+        Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => BlockLinearRuns::new(row_bytes, height, 1, block_height_log2, block_depth_log2)
+            .is_ok_and(|runs| runs.count() > MAX_RESIDENT_RUNS),
+    }
+}
+
+/// The callers send scattered slices another way, so this only keeps one from getting through.
+fn check_resident_runs(runs: BlockLinearRuns) -> Result<(), GpuExecError> {
+    if runs.count() > MAX_RESIDENT_RUNS {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "resident_scattered_slice",
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn is_scattered_rt(rt: &Maxwell3dRenderTarget) -> bool {
+    rt_pixel_width_and_format(rt).is_ok_and(|(width, format)| {
+        let row_bytes = width.saturating_mul(format.bytes_per_pixel());
+        is_scattered_slice(row_bytes, rt.height, rt.layout)
+    })
+}
+
+pub(super) fn is_scattered_zeta(zeta: &viberden_gpu_core::Maxwell3dZetaTarget) -> bool {
+    validate_zeta_surface(zeta)
+        .is_ok_and(|(_, row_bytes, _)| is_scattered_slice(row_bytes, zeta.height, zeta.layout))
+}
+
+pub(super) fn is_scattered_fermi2d(surf: &Fermi2dSurface) -> bool {
+    let Fermi2dSurfaceLayout::BlockLinear {
+        block_height_log2,
+        block_depth_log2,
+    } = surf.layout
+    else {
+        return false;
+    };
+    let layout = Maxwell3dSurfaceLayout::BlockLinear {
+        block_height_log2,
+        block_depth_log2,
+    };
+    map_fermi2d_format_to_vk(surf.format).is_ok_and(|(_, bpp)| {
+        is_scattered_slice(surf.width.saturating_mul(bpp), surf.height, layout)
+    })
+}
+
 pub(super) fn build_rt_resident_key(
     rt: &Maxwell3dRenderTarget,
     format: MaxwellRtFormat,
@@ -349,23 +412,25 @@ pub(super) fn build_rt_resident_key(
     let row_bytes = pixel_width
         .checked_mul(bpp)
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
-    let footprint = match rt.layout {
-        Maxwell3dSurfaceLayout::Linear => u64::from(rt.width)
-            .checked_mul(u64::from(rt.height))
-            .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?,
+    let (phys_ranges, footprint) = match rt.layout {
+        Maxwell3dSurfaceLayout::Linear => {
+            let footprint = u64::from(rt.width)
+                .checked_mul(u64::from(rt.height))
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+            let phys_ranges = phys_cache.resolve(rt.address, ByteLen::new(footprint), bus)?;
+            (phys_ranges, footprint)
+        }
         Maxwell3dSurfaceLayout::BlockLinear {
             block_height_log2,
             block_depth_log2,
-        } => block_linear_footprint_bytes(
-            row_bytes,
-            rt.height,
-            1,
-            block_height_log2,
-            block_depth_log2,
-        )?
-        .get(),
+        } => {
+            let runs =
+                BlockLinearRuns::new(row_bytes, rt.height, 1, block_height_log2, block_depth_log2)?;
+            check_resident_runs(runs)?;
+            let phys_ranges = phys_cache.resolve_runs(rt.address, runs, bus)?;
+            (phys_ranges, runs.extent().get())
+        }
     };
-    let phys_ranges = phys_cache.resolve(rt.address, ByteLen::new(footprint), bus)?;
     let vk_format = map_rt_format_to_vk(format);
     Ok((
         ResidentSurfaceKey {
@@ -394,22 +459,29 @@ pub(super) fn build_zeta_resident_key(
 ) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
     let (zfmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
     let bpp = zfmt.bytes_per_pixel();
-    let footprint = match zeta.layout {
-        Maxwell3dSurfaceLayout::Linear => u64::try_from(total_usize)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?,
+    let (phys_ranges, footprint) = match zeta.layout {
+        Maxwell3dSurfaceLayout::Linear => {
+            let footprint = u64::try_from(total_usize)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
+            let phys_ranges = phys_cache.resolve(zeta.address, ByteLen::new(footprint), bus)?;
+            (phys_ranges, footprint)
+        }
         Maxwell3dSurfaceLayout::BlockLinear {
             block_height_log2,
             block_depth_log2,
-        } => block_linear_footprint_bytes(
-            row_bytes,
-            zeta.height,
-            1,
-            block_height_log2,
-            block_depth_log2,
-        )?
-        .get(),
+        } => {
+            let runs = BlockLinearRuns::new(
+                row_bytes,
+                zeta.height,
+                1,
+                block_height_log2,
+                block_depth_log2,
+            )?;
+            check_resident_runs(runs)?;
+            let phys_ranges = phys_cache.resolve_runs(zeta.address, runs, bus)?;
+            (phys_ranges, runs.extent().get())
+        }
     };
-    let phys_ranges = phys_cache.resolve(zeta.address, ByteLen::new(footprint), bus)?;
     Ok((
         ResidentSurfaceKey {
             phys_ranges,
@@ -440,23 +512,30 @@ pub(super) fn build_fermi2d_resident_key(
         .width
         .checked_mul(bpp)
         .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
-    let footprint = match surf.layout {
-        Fermi2dSurfaceLayout::Linear { pitch } => u64::from(pitch)
-            .checked_mul(u64::from(surf.height))
-            .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow"))?,
+    let (phys_ranges, footprint) = match surf.layout {
+        Fermi2dSurfaceLayout::Linear { pitch } => {
+            let footprint = u64::from(pitch)
+                .checked_mul(u64::from(surf.height))
+                .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
+            let phys_ranges = phys_cache.resolve(surf.address, ByteLen::new(footprint), bus)?;
+            (phys_ranges, footprint)
+        }
         Fermi2dSurfaceLayout::BlockLinear {
             block_height_log2,
             block_depth_log2,
-        } => block_linear_footprint_bytes(
-            row_bytes,
-            surf.height,
-            1,
-            block_height_log2,
-            block_depth_log2,
-        )?
-        .get(),
+        } => {
+            let runs = BlockLinearRuns::new(
+                row_bytes,
+                surf.height,
+                1,
+                block_height_log2,
+                block_depth_log2,
+            )?;
+            check_resident_runs(runs)?;
+            let phys_ranges = phys_cache.resolve_runs(surf.address, runs, bus)?;
+            (phys_ranges, runs.extent().get())
+        }
     };
-    let phys_ranges = phys_cache.resolve(surf.address, ByteLen::new(footprint), bus)?;
     Ok((
         ResidentSurfaceKey {
             phys_ranges,

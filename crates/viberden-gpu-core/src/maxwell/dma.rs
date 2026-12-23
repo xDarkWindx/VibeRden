@@ -60,6 +60,108 @@ pub fn block_linear_footprint_bytes(
     Ok(ByteLen::new(total))
 }
 
+/// Where the bytes of a block-linear surface are.
+///
+/// A block holds its slices one after the other, so a lone slice of a volume is a run in each
+/// block, with the other slices in between. Its runs together are laid out like a surface whose
+/// blocks are one slice deep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockLinearRuns {
+    run_bytes: u64,
+    stride: u64,
+    count: u64,
+}
+
+impl BlockLinearRuns {
+    /// Runs of a surface of `depth` slices. Fails like [`block_linear_footprint_bytes`].
+    pub fn new(
+        width_bytes: u32,
+        height: u32,
+        depth: u32,
+        block_height_log2: u8,
+        block_depth_log2: u8,
+    ) -> Result<Self, MaxwellFrontError> {
+        let footprint = block_linear_footprint_bytes(
+            width_bytes,
+            height,
+            depth,
+            block_height_log2,
+            block_depth_log2,
+        )?
+        .get();
+        if depth > 1 || block_depth_log2 == 0 {
+            return Ok(Self {
+                run_bytes: footprint,
+                stride: footprint,
+                count: 1,
+            });
+        }
+        let run_bytes = GOB_BYTES.wrapping_shl(u32::from(block_height_log2));
+        let stride = run_bytes.wrapping_shl(u32::from(block_depth_log2));
+        Ok(Self {
+            run_bytes,
+            stride,
+            count: footprint.checked_div(stride).unwrap_or(1),
+        })
+    }
+
+    /// Bytes of the surface, without the ones in between.
+    #[must_use]
+    pub const fn total(self) -> ByteLen {
+        ByteLen::new(self.run_bytes.saturating_mul(self.count))
+    }
+
+    /// Bytes from the start of the surface to its end.
+    #[must_use]
+    pub const fn extent(self) -> ByteLen {
+        let before_last = self.stride.saturating_mul(self.count.saturating_sub(1));
+        ByteLen::new(before_last.saturating_add(self.run_bytes))
+    }
+
+    #[must_use]
+    pub const fn count(self) -> u64 {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn is_contiguous(self) -> bool {
+        self.count == 1
+    }
+
+    /// Offset from the start of the surface and length of each run.
+    pub fn iter(self) -> impl Iterator<Item = (u64, u64)> {
+        (0..self.count).map(move |i| (i.saturating_mul(self.stride), self.run_bytes))
+    }
+
+    /// Takes the ranges of the surface out of `ranges`, the `(start, length)` parts that back
+    /// [`Self::extent`] in order.
+    #[must_use]
+    pub fn carve(self, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (run_start, run_len) in self.iter() {
+            let run_end = run_start.saturating_add(run_len);
+            let mut part_start = 0u64;
+            for &(base, len) in ranges {
+                let part_end = part_start.saturating_add(len);
+                let from = run_start.max(part_start);
+                let to = run_end.min(part_end);
+                if from < to {
+                    let start = base.saturating_add(from.saturating_sub(part_start));
+                    let len = to.saturating_sub(from);
+                    match out.last_mut() {
+                        Some((last, last_len)) if last.saturating_add(*last_len) == start => {
+                            *last_len = last_len.saturating_add(len);
+                        }
+                        _ => out.push((start, len)),
+                    }
+                }
+                part_start = part_end;
+            }
+        }
+        out
+    }
+}
+
 /// Computes `(src_bpp, dst_bpp)` in bytes per element for a [`DmaRemapControl`], failing closed
 /// if any component size or count is zero.
 pub fn remap_bytes_per_element(remap: DmaRemapControl) -> Result<(u64, u64), MaxwellFrontError> {
@@ -1054,6 +1156,9 @@ fn scaled_block_width_bytes(width_elements: u32, bpp: u64) -> Result<u32, Maxwel
 
 #[cfg(test)]
 mod tests {
+    use crate::maxwell::{
+        BlockLinearRuns, BlockLinearSubrect, BlockLinearSurfaceDesc, swizzle_subrect_with_gob_swap,
+    };
     use viberden_hw_spec::maxwell::{
         DmaBlockSize, DmaRemapControl, DmaRemapSwizzle, MaxwellEngineClass, dma_reg, i2m_reg,
     };
@@ -1127,6 +1232,89 @@ mod tests {
             block_linear_footprint_bytes(u32::MAX, u32::MAX, u32::MAX, 5, 5),
             Err(MaxwellFrontError::InvalidDmaConfig(_))
         ));
+    }
+
+    #[test]
+    fn a_lone_slice_of_a_volume_leaves_the_other_slices_out() {
+        // 3 GOBs wide, 2 blocks of 2 GOBs high, blocks of 4 slices: 6 runs of 1 KiB, 4 KiB apart.
+        let runs = BlockLinearRuns::new(192, 32, 1, 1, 2).expect("runs");
+        let found: Vec<_> = runs.iter().collect();
+        let expected: Vec<_> = (0..6).map(|i| (i * 4096, 1024)).collect();
+        assert_eq!(found, expected);
+        assert_eq!(runs.total(), ByteLen::new(6 * 1024));
+        assert_eq!(runs.extent(), ByteLen::new(5 * 4096 + 1024));
+        assert!(!runs.is_contiguous());
+
+        // The runs together are the surface with blocks one slice deep.
+        let (width, height) = (192u32, 32u32);
+        let linear: Vec<u8> = (0..width * height).map(|i| (i % 251) as u8).collect();
+        let swizzle = |block_depth_log2: u8, len: ByteLen| {
+            let mut out = vec![0u8; usize::try_from(len.get()).expect("len")];
+            let rect = BlockLinearSubrect {
+                surface: BlockLinearSurfaceDesc {
+                    width_bytes: width,
+                    height,
+                    depth: 1,
+                    block_height_log2: 1,
+                    block_depth_log2,
+                },
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: width,
+                num_lines: height,
+                pitch_linear: width,
+                reverse_linear_rows: false,
+            };
+            swizzle_subrect_with_gob_swap(&mut out, &linear, rect, false).expect("swizzle");
+            out
+        };
+        let whole_blocks = block_linear_footprint_bytes(192, 32, 1, 1, 2).expect("footprint");
+        let spread = swizzle(2, whole_blocks);
+        let joined: Vec<u8> = found
+            .iter()
+            .flat_map(|&(at, len)| {
+                let at = usize::try_from(at).expect("run start");
+                spread[at..]
+                    .iter()
+                    .take(usize::try_from(len).expect("run length"))
+            })
+            .copied()
+            .collect();
+        assert_eq!(joined, swizzle(0, runs.total()));
+    }
+
+    #[test]
+    fn a_surface_with_no_other_slices_is_one_run() {
+        for (depth, block_depth_log2) in [(1, 0), (4, 2), (3, 0)] {
+            let runs = BlockLinearRuns::new(192, 32, depth, 1, block_depth_log2).expect("runs");
+            let footprint = block_linear_footprint_bytes(192, 32, depth, 1, block_depth_log2);
+            assert!(runs.is_contiguous());
+            assert_eq!(Ok(runs.extent()), footprint);
+            assert_eq!(Ok(runs.total()), footprint);
+        }
+        assert!(BlockLinearRuns::new(192, 32, 0, 1, 0).is_err());
+        assert!(BlockLinearRuns::new(192, 32, 1, 1, 6).is_err());
+    }
+
+    #[test]
+    fn slice_runs_are_carved_from_physical_ranges_in_order() {
+        // 2 runs of 512 bytes, 2048 bytes apart.
+        let runs = BlockLinearRuns::new(128, 8, 1, 0, 2).expect("runs");
+        assert_eq!(
+            runs.carve(&[(0x1000, 0xA00)]),
+            [(0x1000, 0x200), (0x1800, 0x200)]
+        );
+        // The first run crosses from one range to another; the second is in a later one.
+        assert_eq!(
+            runs.carve(&[(0x9000, 0x100), (0x5000, 0x300), (0x7000, 0x600)]),
+            [(0x9000, 0x100), (0x5000, 0x100), (0x7400, 0x200)]
+        );
+        // Neighbours in memory become one range.
+        assert_eq!(
+            runs.carve(&[(0x5000, 0x200), (0x3000, 0x600), (0x5200, 0x200)]),
+            [(0x5000, 0x400)]
+        );
     }
 
     #[test]

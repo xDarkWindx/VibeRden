@@ -144,14 +144,14 @@ pub fn fermi2d_surface_footprint_bytes(surf: &Fermi2dSurface) -> Result<u64, Gpu
         Fermi2dSurfaceLayout::BlockLinear {
             block_height_log2,
             block_depth_log2,
-        } => viberden_gpu_core::maxwell::block_linear_footprint_bytes(
+        } => viberden_gpu_core::maxwell::BlockLinearRuns::new(
             row_bytes,
             surf.height,
             1,
             block_height_log2,
             block_depth_log2,
         )
-        .map(viberden_types::ByteLen::get)
+        .map(|runs| runs.extent().get())
         .map_err(|_| GpuExecError::InvalidSurface("fermi2d_size_overflow")),
     }
 }

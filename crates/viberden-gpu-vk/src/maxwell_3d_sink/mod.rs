@@ -776,7 +776,9 @@ impl VkMaxwell3dSink {
         ) else {
             return false;
         };
-        validate_fermi2d_format_class_pair(src_fmt, dst_fmt).is_ok()
+        !residency::is_scattered_fermi2d(&op.src)
+            && !residency::is_scattered_fermi2d(&op.dst)
+            && validate_fermi2d_format_class_pair(src_fmt, dst_fmt).is_ok()
             && compute_fermi2d_blit_regions(op).is_ok()
     }
 
@@ -1121,6 +1123,10 @@ impl VkMaxwell3dSink {
         self.ssbo_alias_rejects
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input of the draw"
+    )]
     fn fetch_draw_ssbos_recorded<C: AsRef<[u8]>>(
         &mut self,
         vs_ssbos: &[SsboBinding],
@@ -1128,6 +1134,7 @@ impl VkMaxwell3dSink {
         opt_stages: Option<&OptionalDrawStages>,
         cbufs: &[(ShaderStage, u32, C)],
         native_root_tables: Option<&NativeRootTables>,
+        use_cache: bool,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<FetchedDrawSsbos, GpuExecError> {
         if vs_ssbos.is_empty()
@@ -1156,7 +1163,7 @@ impl VkMaxwell3dSink {
             &mut self.ssbo_probed_bytes,
             &mut self.ssbo_alias_rejects,
             Some(&mut self.last_vk_error),
-            Some(&mut self.ssbo_content_cache),
+            use_cache.then_some(&mut self.ssbo_content_cache),
             Some(&self.dirty_surfaces),
             Some(&self.perf),
             acc,

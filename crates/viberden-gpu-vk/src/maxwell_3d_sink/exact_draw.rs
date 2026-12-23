@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
 use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
-    Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
+    BlockLinearRuns, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
+    Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
     Maxwell3dWindowOriginMode,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
@@ -25,6 +25,7 @@ use super::clear::{
 use super::draw::LastDrawShadersCache;
 use super::geometry::{fetch_draw_vertex_buffers, resolve_worker_draw_kind};
 use super::ranges::{PhysRangeCache, effective_mapping_epochs, gpu_ranges_alias};
+use super::residency::{is_scattered_rt, is_scattered_zeta};
 use super::shader_code::{empty_ampere_fragment_shader, empty_fragment_shader};
 use super::ssbo_cache::record_ssbo_bind_range_cap_hit;
 use super::ssbos::trim_greedy_draw_ssbos_against_non_ssbos;
@@ -105,7 +106,25 @@ fn rt_zeta_alias_checked_by_phys(
 ) -> Result<bool, GpuExecError> {
     let mut rt_phys: Vec<Arc<[(u64, u64)]>> = Vec::with_capacity(rts.len());
     for rt in rts.iter().flatten() {
-        let phys = phys_cache.resolve(rt.range.gpu_va(), rt.range.len(), bus)?;
+        let phys = match rt.layout {
+            Maxwell3dSurfaceLayout::BlockLinear {
+                block_height_log2,
+                block_depth_log2: block_depth_log2 @ 1..,
+            } if rt.depth <= 1 => {
+                // The slices of a volume take turns in memory without sharing any.
+                let (width, format) = rt_pixel_width_and_format(rt)?;
+                let row_bytes = width.saturating_mul(format.bytes_per_pixel());
+                let runs = BlockLinearRuns::new(
+                    row_bytes,
+                    rt.height,
+                    1,
+                    block_height_log2,
+                    block_depth_log2,
+                )?;
+                phys_cache.resolve_runs(rt.address, runs, bus)?
+            }
+            _ => phys_cache.resolve(rt.range.gpu_va(), rt.range.len(), bus)?,
+        };
         if phys.is_empty() {
             return Ok(false);
         }
@@ -490,7 +509,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             }
         }
         if self.config.residency_mode != GpuResidencyMode::Exact {
-            return self.resident_clear(&cmd, bus);
+            let scattered = (clear_color_mask(&cmd) != 0
+                && cmd.rt.as_ref().is_some_and(is_scattered_rt))
+                || ((cmd.clear_z || cmd.clear_s)
+                    && cmd.zeta.as_ref().is_some_and(is_scattered_zeta));
+            if !scattered {
+                return self.resident_clear(&cmd, bus);
+            }
+            self.land_handle().land_all_dirty_surfaces(bus)?;
         }
         self.exact_clear(&cmd, bus)
     }
@@ -760,6 +786,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         None,
                         &cbufs,
                         cmd.native_root_tables.as_deref(),
+                        true,
                         bus,
                     ) {
                         Ok(s) => s,
@@ -1216,8 +1243,18 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             });
         let fixed_point_size_bits = resolve_fixed_point_size_bits(topology, cmd, last_geo_outputs);
 
+        let uses_zeta = depth_state.test_enable
+            || depth_state.write_enable
+            || depth_state.bounds_test_enable
+            || ctx.stencil_state.enable;
+        let scattered = ctx.rts.iter().flatten().any(is_scattered_rt)
+            || (uses_zeta && cmd.zeta.as_ref().is_some_and(is_scattered_zeta));
+        let on_gpu = self.config.residency_mode != GpuResidencyMode::Exact && !scattered;
+        if scattered && self.config.residency_mode != GpuResidencyMode::Exact {
+            self.land_handle().land_all_dirty_surfaces(bus)?;
+        }
         let t_cbuf = self.perf.start_timer();
-        let allow_res_ubos = self.config.residency_mode == GpuResidencyMode::Resident;
+        let allow_res_ubos = on_gpu && self.config.residency_mode == GpuResidencyMode::Resident;
         if allow_res_ubos {
             self.ssbo_content_cache.sync_landed_ssbos(bus);
         }
@@ -1251,6 +1288,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             opt_stages.as_ref(),
             &cbufs,
             cmd.native_root_tables.as_deref(),
+            !scattered,
             bus,
         )?;
         record_ssbo_bind_range_cap_hit(
@@ -1266,7 +1304,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 op: "maxwell3d_sink_msaa_draw",
             });
         }
-        if self.config.residency_mode != GpuResidencyMode::Exact {
+        if on_gpu {
             if !has_opt_stages
                 && !has_xfb
                 && state_epoch != 0

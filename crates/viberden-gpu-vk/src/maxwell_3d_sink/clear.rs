@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
 use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dRenderTarget,
-    Maxwell3dSurfaceLayout, block_linear_footprint_bytes,
+    BlockLinearRuns, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dRenderTarget,
+    Maxwell3dSurfaceLayout,
 };
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, RenderTargetNumericClass};
 use viberden_policy::GpuResidencyMode;
@@ -836,14 +836,9 @@ pub(super) fn slice_rt_for_clear_layer(
         Maxwell3dSurfaceLayout::BlockLinear {
             block_height_log2,
             block_depth_log2,
-        } => block_linear_footprint_bytes(
-            row_bytes,
-            rt.height,
-            1,
-            block_height_log2,
-            block_depth_log2,
-        )?
-        .get(),
+        } => BlockLinearRuns::new(row_bytes, rt.height, 1, block_height_log2, block_depth_log2)?
+            .extent()
+            .get(),
     };
     let stride = if rt.layer_stride > 0 {
         u64::from(rt.layer_stride)
@@ -882,13 +877,14 @@ pub(super) fn slice_zeta_for_clear_layer(
         Maxwell3dSurfaceLayout::BlockLinear {
             block_height_log2,
             block_depth_log2,
-        } => block_linear_footprint_bytes(
+        } => BlockLinearRuns::new(
             row_bytes,
             zeta.height,
             1,
             block_height_log2,
             block_depth_log2,
         )?
+        .extent()
         .get(),
     };
     let stride = if zeta.layer_stride > 0 {

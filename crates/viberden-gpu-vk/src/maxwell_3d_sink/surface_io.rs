@@ -1,10 +1,10 @@
 //! Render target and depth surfaces read from and written to guest memory.
 
 use viberden_gpu_core::maxwell::{
-    BlockLinearSubrect, BlockLinearSurfaceDesc, Fermi2dSurfaceLayout, GpuExecError, GpuMemoryBus,
-    Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
-    Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, block_linear_footprint_bytes,
-    swizzle_subrect_with_gob_swap, unswizzle_subrect_with_gob_swap,
+    BlockLinearRuns, BlockLinearSubrect, BlockLinearSurfaceDesc, Fermi2dSurfaceLayout,
+    GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceClip,
+    Maxwell3dSurfaceLayout, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode,
+    block_linear_footprint_bytes, swizzle_subrect_with_gob_swap, unswizzle_subrect_with_gob_swap,
 };
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat};
 use viberden_types::{ByteLen, GpuVAddr};
@@ -65,6 +65,24 @@ pub fn write_rt_readback_with_swizzled(
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     write_rt_readback_with_swizzled_mut(rt, native_pixels, pre_read_swizzled.as_mut(), bus)
+}
+
+/// Writes the parts of `bytes`, which starts at `address`, that belong to the surface.
+fn write_runs(
+    bus: &mut dyn GpuMemoryBus,
+    address: GpuVAddr,
+    runs: BlockLinearRuns,
+    bytes: &[u8],
+) -> Result<(), GpuExecError> {
+    const OUT_OF_RANGE: GpuExecError = GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow");
+    for (offset, len) in runs.iter() {
+        let start = usize::try_from(offset).map_err(|_| OUT_OF_RANGE)?;
+        let end = usize::try_from(offset.saturating_add(len)).map_err(|_| OUT_OF_RANGE)?;
+        let run = bytes.get(start..end).ok_or(OUT_OF_RANGE)?;
+        let va = address.get().checked_add(offset).ok_or(OUT_OF_RANGE)?;
+        bus.write_gpu(GpuVAddr::new(va), run)?;
+    }
+    Ok(())
 }
 
 fn write_rt_readback_with_swizzled_mut(
@@ -151,14 +169,14 @@ pub(super) fn write_rt_readback_slice_gob_swap(
             } else {
                 1
             };
-            let footprint = block_linear_footprint_bytes(
+            let runs = BlockLinearRuns::new(
                 row_bytes,
                 rt.height,
                 bl_depth,
                 block_height_log2,
                 block_depth_log2,
             )?;
-            let foot_usize = usize::try_from(footprint.get())
+            let foot_usize = usize::try_from(runs.extent().get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
             check_surface_limit(foot_usize)?;
             let mut fallback_swizzled = Vec::new();
@@ -187,7 +205,7 @@ pub(super) fn write_rt_readback_slice_gob_swap(
                 reverse_linear_rows: false,
             };
             swizzle_subrect_with_gob_swap(swizzled, native_pixels, rect, turing_gob_swap)?;
-            bus.write_gpu(rt.address, swizzled)
+            write_runs(bus, rt.address, runs, swizzled)
         }
     }
 }
@@ -295,14 +313,14 @@ fn read_rt_pixels_with_swizzled_slice(
             } else {
                 1
             };
-            let footprint = block_linear_footprint_bytes(
+            let runs = BlockLinearRuns::new(
                 row_bytes,
                 rt.height,
                 bl_depth,
                 block_height_log2,
                 block_depth_log2,
             )?;
-            let foot_usize = usize::try_from(footprint.get())
+            let foot_usize = usize::try_from(runs.extent().get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
             check_surface_limit(foot_usize)?;
             let mut tiled = match scratch.as_deref_mut() {
@@ -416,14 +434,14 @@ fn read_zeta_raw_with_swizzled_slice(
             } else {
                 1
             };
-            let footprint = block_linear_footprint_bytes(
+            let runs = BlockLinearRuns::new(
                 row_bytes,
                 zeta.height,
                 bl_depth,
                 block_height_log2,
                 block_depth_log2,
             )?;
-            let foot_usize = usize::try_from(footprint.get())
+            let foot_usize = usize::try_from(runs.extent().get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
             check_surface_limit(foot_usize)?;
             let mut tiled = match scratch.as_deref_mut() {
@@ -498,14 +516,14 @@ pub(super) fn write_zeta_raw_slice_gob_swap(
             } else {
                 1
             };
-            let footprint = block_linear_footprint_bytes(
+            let runs = BlockLinearRuns::new(
                 row_bytes,
                 zeta.height,
                 bl_depth,
                 block_height_log2,
                 block_depth_log2,
             )?;
-            let foot_usize = usize::try_from(footprint.get())
+            let foot_usize = usize::try_from(runs.extent().get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
             check_surface_limit(foot_usize)?;
             let mut fallback_swizzled = Vec::new();
@@ -534,7 +552,7 @@ pub(super) fn write_zeta_raw_slice_gob_swap(
                 reverse_linear_rows: false,
             };
             swizzle_subrect_with_gob_swap(swizzled, bytes, rect, turing_gob_swap)?;
-            bus.write_gpu(zeta.address, swizzled)
+            write_runs(bus, zeta.address, runs, swizzled)
         }
     }
 }
@@ -939,6 +957,10 @@ pub(super) fn pack_zeta_depth_stencil(
     Ok(())
 }
 
+/// Block depth of the bytes that [`pack_dirty_surface_for_guest`] returns. They go to the physical
+/// ranges of a single slice, which leave out the other slices of a block ([`BlockLinearRuns`]).
+const PACKED_BLOCK_DEPTH_LOG2: u8 = 0;
+
 #[expect(
     clippy::too_many_lines,
     reason = "packs Color RT, Depth/Stencil ZETA, and Fermi2d surfaces back to guest layout"
@@ -984,14 +1006,14 @@ pub(super) fn pack_dirty_surface_for_guest(
                 }
                 Maxwell3dSurfaceLayout::BlockLinear {
                     block_height_log2,
-                    block_depth_log2,
+                    block_depth_log2: _,
                 } => {
                     let footprint = block_linear_footprint_bytes(
                         row_bytes,
                         rt.height,
                         1,
                         block_height_log2,
-                        block_depth_log2,
+                        PACKED_BLOCK_DEPTH_LOG2,
                     )?;
                     let foot_usize = usize::try_from(footprint.get())
                         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
@@ -1002,7 +1024,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                             height: rt.height,
                             depth: 1,
                             block_height_log2,
-                            block_depth_log2,
+                            block_depth_log2: PACKED_BLOCK_DEPTH_LOG2,
                         },
                         origin_x_bytes: 0,
                         origin_y: 0,
@@ -1035,14 +1057,14 @@ pub(super) fn pack_dirty_surface_for_guest(
                 Maxwell3dSurfaceLayout::Linear => Ok(raw_zeta),
                 Maxwell3dSurfaceLayout::BlockLinear {
                     block_height_log2,
-                    block_depth_log2,
+                    block_depth_log2: _,
                 } => {
                     let footprint = block_linear_footprint_bytes(
                         row_bytes,
                         zeta.height,
                         1,
                         block_height_log2,
-                        block_depth_log2,
+                        PACKED_BLOCK_DEPTH_LOG2,
                     )?;
                     let foot_usize = usize::try_from(footprint.get()).map_err(|_| {
                         GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow")
@@ -1054,7 +1076,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                             height: zeta.height,
                             depth: 1,
                             block_height_log2,
-                            block_depth_log2,
+                            block_depth_log2: PACKED_BLOCK_DEPTH_LOG2,
                         },
                         origin_x_bytes: 0,
                         origin_y: 0,
@@ -1108,14 +1130,14 @@ pub(super) fn pack_dirty_surface_for_guest(
                 }
                 Fermi2dSurfaceLayout::BlockLinear {
                     block_height_log2,
-                    block_depth_log2,
+                    block_depth_log2: _,
                 } => {
                     let footprint = block_linear_footprint_bytes(
                         row_bytes,
                         surface.height,
                         1,
                         block_height_log2,
-                        block_depth_log2,
+                        PACKED_BLOCK_DEPTH_LOG2,
                     )?;
                     let foot_usize = usize::try_from(footprint.get())
                         .map_err(|_| GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
@@ -1126,7 +1148,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                             height: surface.height,
                             depth: 1,
                             block_height_log2,
-                            block_depth_log2,
+                            block_depth_log2: PACKED_BLOCK_DEPTH_LOG2,
                         },
                         origin_x_bytes: 0,
                         origin_y: 0,

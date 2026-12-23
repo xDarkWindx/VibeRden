@@ -17,15 +17,15 @@ use crate::pipeline::{
 };
 
 use super::{
-    BackDrawBase, BackDrawDelta, BackDrawKind, DrawStateGens, EngineMethodDispatch,
-    GpuMemoryReader, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
-    LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS,
-    MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError,
-    MaxwellI2mState, MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank,
-    RootTableBankUpdate, ShadowRamControl, TuringMmeInterpreter, TuringMmeProgramSnapshot,
-    TuringMmeSharedContext,
+    BackDrawBase, BackDrawDelta, BackDrawKind, BlockLinearRuns, DrawStateGens,
+    EngineMethodDispatch, GpuMemoryReader, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM,
+    LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+    LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT,
+    MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError, MaxwellI2mState,
+    MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, RootTableBankUpdate,
+    ShadowRamControl, TuringMmeInterpreter, TuringMmeProgramSnapshot, TuringMmeSharedContext,
     back_op::Front3dOp,
-    block_linear_footprint_bytes, combine_gpu_va_40, depth_format_bpp,
+    combine_gpu_va_40, depth_format_bpp,
     exec_3d::build_clear_snapshot,
     make_gpu_range,
     mme_turing::TURING_MME_DRAM_WORDS,
@@ -6609,13 +6609,16 @@ fn decode_surface_footprint(
         .ok_or(MaxwellFrontError::InvalidEngineConfig(
             "surface row byte width overflow",
         ))?;
-    let footprint = block_linear_footprint_bytes(
+    // After the last run of a lone slice of a volume come other slices, or nothing: they are no part
+    // of it, and can be past the end of the mapping.
+    let footprint = BlockLinearRuns::new(
         width_bytes,
         height,
         depth,
         block_height_log2,
         block_depth_log2,
-    )?;
+    )?
+    .extent();
     Ok((
         Maxwell3dSurfaceLayout::BlockLinear {
             block_height_log2,
@@ -7561,6 +7564,29 @@ mod tests {
         )?;
         assert_eq!(ops.len(), before + 1);
         assert_eq!(low_u16(0xABCD_1234), 0x1234);
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_on_one_slice_of_a_volume_ends_with_its_last_run()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Ocarina (0400486024DEC000) renders 8 slices of a 16x8x8 volume at once, each as a target
+        // of its own with the tile mode of the volume. They are 512 bytes apart, and the memory ends
+        // with the volume.
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        setup_rt0(&mut eng, 0x0001_0000, 16, 8, &mut ops)?;
+        for (tile_mode, expected_bytes) in [(0x000, 512), (0x300, 512), (0x310, 1024)] {
+            ops.clear();
+            write_reg(&mut eng, maxwell3d_reg::RT_BASE + 5, tile_mode, &mut ops)?;
+            write_reg(&mut eng, maxwell3d_reg::CLEAR_SURFACE, 0x3C, &mut ops)?;
+            let written = &ops[0].actually_written_attachments;
+            assert_eq!(
+                written[0].len(),
+                ByteLen::new(expected_bytes),
+                "{tile_mode:#x}"
+            );
+        }
         Ok(())
     }
 

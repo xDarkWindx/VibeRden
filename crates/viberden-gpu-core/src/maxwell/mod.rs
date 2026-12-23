@@ -36,8 +36,8 @@ pub use back_op::{
     InlineCbufBatch, RootTableBankUpdate,
 };
 pub use dma::{
-    DmaClearOp, DmaCopyKind, DmaCopyOp, DmaInterruptType, DmaOperandLayout, DmaQueryReport,
-    DmaRemapPayload, I2mLayout, I2mUploadOp, MaxwellDmaState, MaxwellI2mState,
+    BlockLinearRuns, DmaClearOp, DmaCopyKind, DmaCopyOp, DmaInterruptType, DmaOperandLayout,
+    DmaQueryReport, DmaRemapPayload, I2mLayout, I2mUploadOp, MaxwellDmaState, MaxwellI2mState,
     block_linear_footprint_bytes,
 };
 pub use engine_2d::{

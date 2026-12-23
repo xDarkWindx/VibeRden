@@ -992,6 +992,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
             None,
             &make_cbuf(a, b),
             None,
+            true,
             &mut bus,
         );
         assert_eq!(
@@ -1016,6 +1017,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
             None,
             &make_cbuf(0x1_0000, 0x1_0000),
             None,
+            true,
             &mut bus,
         )
         .unwrap();
@@ -1032,6 +1034,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
             None,
             &make_cbuf(0x1_0000, 0x1_0004),
             None,
+            true,
             &mut bus,
         )
         .unwrap();
@@ -1048,6 +1051,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
             None,
             &make_cbuf(0x1_0000, 0x5_0000),
             None,
+            true,
             &mut bus,
         )
         .unwrap();
@@ -1065,6 +1069,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
             None,
             &make_cbuf(0x1_0000, 0x2_0000),
             None,
+            true,
             &mut bus,
         )
         .unwrap();

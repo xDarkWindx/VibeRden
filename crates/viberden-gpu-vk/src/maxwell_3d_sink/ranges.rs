@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
+use viberden_gpu_core::maxwell::{BlockLinearRuns, GpuExecError, GpuMemoryBus};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
 
 use crate::maxwell_3d::Vk3dPerfAtomics;
@@ -91,6 +91,20 @@ impl PhysRangeCache {
             entries: FxHashMap::default(),
             perf: Some(perf),
         }
+    }
+
+    /// Physical ranges of a block-linear surface, without the other slices of its volume.
+    pub(super) fn resolve_runs(
+        &mut self,
+        gpu_va: GpuVAddr,
+        runs: BlockLinearRuns,
+        bus: &dyn GpuMemoryBus,
+    ) -> Result<Arc<[(u64, u64)]>, GpuExecError> {
+        let extent = self.resolve(gpu_va, runs.extent(), bus)?;
+        if runs.is_contiguous() {
+            return Ok(extent);
+        }
+        Ok(Arc::from(runs.carve(&extent)))
     }
 
     pub(super) fn resolve(

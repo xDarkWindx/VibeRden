@@ -22,6 +22,8 @@ const fn mii_err(desc: u32) -> ResultCode {
 
 /// Horizon OS `mii` result code: invalid argument (`module = 126, desc = 1`).
 pub const MII_INVALID_ARGUMENT: ResultCode = mii_err(1);
+/// Horizon OS `mii` result code: the buffer cannot hold the list (`module = 126, desc = 2`).
+pub const MII_INVALID_ARGUMENT_SIZE: ResultCode = mii_err(2);
 /// Horizon OS `mii` result code: not found (`module = 126, desc = 4`).
 pub const MII_NOT_FOUND: ResultCode = mii_err(4);
 /// Horizon OS `mii` result code: database full (`module = 126, desc = 5`).
@@ -43,6 +45,12 @@ pub const STORE_DATA_SIZE: usize = 0x44;
 pub const STORE_DATA_ELEMENT_SIZE: usize = 0x48;
 /// Exact ABI byte size of `Ver3StoreData` (`0x60`).
 pub const VER3_STORE_DATA_SIZE: usize = 0x60;
+/// `SourceFlag` bits: the Miis of the database and the built-in ones.
+const SOURCE_FLAG_DATABASE: u32 = 1 << 0;
+const SOURCE_FLAG_DEFAULT: u32 = 1 << 1;
+/// `Source` of a listed Mii.
+const SOURCE_DATABASE: u32 = 0;
+const SOURCE_DEFAULT: u32 = 1;
 /// Number of built-in default Miis (`0..=5`).
 pub const DEFAULT_MII_COUNT: usize = 6;
 /// Maximum entries in the in-memory Mii database.
@@ -352,16 +360,12 @@ impl Default for MiiState {
 }
 
 impl MiiState {
-    /// Creates a new deterministic [`MiiState`] pre-populated with `DEFAULT_MII_COUNT` default Miis.
+    /// Creates a new [`MiiState`] with an empty database, as on a console where no Mii was made.
+    /// The built-in Miis are not part of it: they are listed under their own source.
     #[must_use]
-    pub fn new() -> Self {
-        let mut entries = Vec::with_capacity(DEFAULT_MII_COUNT);
-        for idx in 0..DEFAULT_MII_COUNT {
-            let idx_u32 = u32::try_from(idx).unwrap_or(0);
-            entries.push(MiiRecord::from_char_info(build_default_char_info(idx_u32)));
-        }
+    pub const fn new() -> Self {
         Self {
-            entries,
+            entries: Vec::new(),
             update_counter: 0,
             random_seq: 1,
             interface_version: 1,
@@ -391,6 +395,25 @@ impl MiiState {
     #[must_use]
     pub const fn interface_version(&self) -> u32 {
         self.interface_version
+    }
+
+    /// Lists the Miis of the sources in `source_flag`, the built-in ones last, with their source.
+    fn list(&self, source_flag: u32) -> Vec<(MiiRecord, u32)> {
+        let mut out = Vec::new();
+        if (source_flag & SOURCE_FLAG_DATABASE) != 0 {
+            out.extend(
+                self.entries
+                    .iter()
+                    .map(|rec| (rec.clone(), SOURCE_DATABASE)),
+            );
+        }
+        if (source_flag & SOURCE_FLAG_DEFAULT) != 0 {
+            out.extend((0_u32..).take(DEFAULT_MII_COUNT).map(|index| {
+                let char_info = build_default_char_info(index);
+                (MiiRecord::from_char_info(char_info), SOURCE_DEFAULT)
+            }));
+        }
+        out
     }
 
     fn next_random_char_info(&mut self, age: u32, gender: u32, race: u32) -> [u8; CHAR_INFO_SIZE] {
@@ -544,10 +567,6 @@ impl MiiDatabaseService {
         }
     }
 
-    const fn source_includes_database(source_flag: u32) -> bool {
-        (source_flag & 0x3) != 0
-    }
-
     fn handle_is_updated(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
         if req.raw_in.len() < 4 {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -567,11 +586,7 @@ impl MiiDatabaseService {
         let Ok(guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
-        let count = if Self::source_includes_database(source_flag) {
-            u32::try_from(guard.entries.len()).unwrap_or(u32::MAX)
-        } else {
-            0
-        };
+        let count = u32::try_from(guard.list(source_flag).len()).unwrap_or(u32::MAX);
         IpcResponse::ok_raw(count.to_le_bytes().to_vec())
     }
 
@@ -590,15 +605,15 @@ impl MiiDatabaseService {
         let Ok(guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
-        let available = if Self::source_includes_database(source_flag) {
-            guard.entries.len()
-        } else {
-            0
-        };
-        let count = available.min(max_elems);
+        let listed = guard.list(source_flag);
+        drop(guard);
+        let count = listed.len();
+        if count > max_elems {
+            return IpcResponse::err(MII_INVALID_ARGUMENT_SIZE);
+        }
         let buf_len = count.saturating_mul(elem_size);
         let mut out_buf = vec![0_u8; buf_len];
-        for (i, rec) in guard.entries.iter().take(count).enumerate() {
+        for (i, (rec, source)) in listed.iter().enumerate() {
             let off = i.saturating_mul(elem_size);
             if is_store {
                 copy_slice_into(&mut out_buf, off, &rec.store_data);
@@ -606,7 +621,7 @@ impl MiiDatabaseService {
                     copy_slice_into(
                         &mut out_buf,
                         off.saturating_add(STORE_DATA_SIZE),
-                        &0_u32.to_le_bytes(),
+                        &source.to_le_bytes(),
                     );
                 }
             } else {
@@ -615,7 +630,7 @@ impl MiiDatabaseService {
                     copy_slice_into(
                         &mut out_buf,
                         off.saturating_add(CHAR_INFO_SIZE),
-                        &0_u32.to_le_bytes(),
+                        &source.to_le_bytes(),
                     );
                 }
             }
@@ -1044,37 +1059,61 @@ mod tests {
         assert_eq!(db_resp.result, ResultCode::SUCCESS);
         let db_sess = resolve_move_session(&kernel, *db_resp.move_handles.first().unwrap());
 
-        let cnt = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            db_sess,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &1_u32.to_le_bytes()),
-        );
-        assert_eq!(cnt.result, ResultCode::SUCCESS);
+        // One Mii made by the user, besides the six built in.
+        let made = MiiRecord::from_char_info([0x55; CHAR_INFO_SIZE]);
+        state.lock().unwrap().entries.push(made);
+        let mut ask = |cmd: u32, source: u32, room: usize| {
+            let b0 = [BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: u64::try_from(room).unwrap(),
+                flags: 0,
+            }];
+            let answer = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                db_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &b0, &[], cmd, &source.to_le_bytes()),
+            );
+            let count = answer.raw_out.get(..4).map(|b| b.try_into().unwrap());
+            (
+                answer.result,
+                count.map(u32::from_le_bytes),
+                mem.read_raw(BUF_B0_VA, room),
+            )
+        };
+        for (source, count) in [(0, 0), (1, 1), (2, 6), (3, 7)] {
+            let (result, counted, _) = ask(2, source, 0);
+            assert_eq!((result, counted), (ResultCode::SUCCESS, Some(count)));
+            // Every form of the list has that many, each with the source it came from.
+            for (cmd, size, source_at) in [
+                (3, CHAR_INFO_ELEMENT_SIZE, Some(CHAR_INFO_SIZE)),
+                (4, CHAR_INFO_SIZE, None),
+                (8, STORE_DATA_ELEMENT_SIZE, Some(STORE_DATA_SIZE)),
+                (9, STORE_DATA_SIZE, None),
+            ] {
+                let (result, listed, bytes) = ask(cmd, source, size * 7);
+                assert_eq!((result, listed), (ResultCode::SUCCESS, Some(count)));
+                let Some(at) = source_at else { continue };
+                let sources: Vec<u8> = bytes.chunks(size).map(|mii| mii[at]).collect();
+                let expected: &[u8] = match source {
+                    1 => &[0],
+                    2 => &[1; 6],
+                    3 => &[0, 1, 1, 1, 1, 1, 1],
+                    _ => &[],
+                };
+                assert_eq!(&sources[..expected.len()], expected);
+            }
+        }
+        let (_, _, listed) = ask(3, 2, CHAR_INFO_ELEMENT_SIZE * 6);
+        for (index, mii) in (0_u32..).zip(listed.chunks(CHAR_INFO_ELEMENT_SIZE)) {
+            assert_eq!(mii[..CHAR_INFO_SIZE], build_default_char_info(index));
+        }
         assert_eq!(
-            u32::from_le_bytes(cnt.raw_out.get(..4).unwrap().try_into().unwrap()),
-            u32::try_from(DEFAULT_MII_COUNT).unwrap()
-        );
-
-        let b0 = [BufferDescriptorABW {
-            address: BUF_B0_VA,
-            size: u64::try_from(CHAR_INFO_SIZE.saturating_mul(10)).unwrap(),
-            flags: 0,
-        }];
-        let get1 = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            db_sess,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &b0, &[], 4, &1_u32.to_le_bytes()),
-        );
-        assert_eq!(get1.result, ResultCode::SUCCESS);
-        assert_eq!(
-            u32::from_le_bytes(get1.raw_out.get(..4).unwrap().try_into().unwrap()),
-            u32::try_from(DEFAULT_MII_COUNT).unwrap()
+            ask(4, 2, CHAR_INFO_SIZE * 5).0,
+            MII_INVALID_ARGUMENT_SIZE,
+            "five places for six Miis"
         );
 
         let def = send_cmif(
@@ -1187,10 +1226,7 @@ mod tests {
             ),
         );
         assert_eq!(app.result, ResultCode::SUCCESS);
-        assert_eq!(
-            state.lock().unwrap().len(),
-            DEFAULT_MII_COUNT.saturating_add(1)
-        );
+        assert_eq!(state.lock().unwrap().len(), 1);
 
         // IsUpdated(1) -> true then false.
         let upd1 = send_cmif(

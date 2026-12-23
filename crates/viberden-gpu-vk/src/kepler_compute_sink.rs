@@ -479,6 +479,43 @@ pub(crate) fn validate_storage_image_format_compat_with_caps(
     }
 }
 
+/// The format in which a shader sees a storage image that holds `vk_format`, and the bytes of a
+/// texel.
+///
+/// Raw accesses (`SULD.D`, `SUST.D` and atomics) move the bits of a texel, whatever they stand for,
+/// so they work on every format of their size.
+pub(crate) fn storage_image_view_format(
+    shader_fmt: StorageImageFormat,
+    vk_format: vk::Format,
+    extended_formats_supported: bool,
+) -> Result<(vk::Format, u32), GpuExecError> {
+    let linear = storage_image_linear_vk_format(vk_format);
+    let raw = match shader_fmt {
+        StorageImageFormat::R8ui => Some(vk::Format::R8_UINT),
+        StorageImageFormat::R8i => Some(vk::Format::R8_SINT),
+        StorageImageFormat::R16ui => Some(vk::Format::R16_UINT),
+        StorageImageFormat::R16i => Some(vk::Format::R16_SINT),
+        StorageImageFormat::R32ui => Some(vk::Format::R32_UINT),
+        StorageImageFormat::R32i => Some(vk::Format::R32_SINT),
+        StorageImageFormat::Rg32ui => Some(vk::Format::R32G32_UINT),
+        StorageImageFormat::Rgba32ui => Some(vk::Format::R32G32B32A32_UINT),
+        StorageImageFormat::Unknown
+        | StorageImageFormat::R32f
+        | StorageImageFormat::Rgba16f
+        | StorageImageFormat::Rgba32f
+        | StorageImageFormat::Rgba8 => None,
+    };
+    let view = raw
+        .filter(|&raw| storage_image_format_bpp(raw) == storage_image_format_bpp(linear))
+        .unwrap_or(linear);
+    let bpp = validate_storage_image_format_compat_with_caps(
+        shader_fmt,
+        view,
+        extended_formats_supported,
+    )?;
+    Ok((view, bpp))
+}
+
 #[cfg(test)]
 pub(crate) fn validate_storage_image_format_compat(
     shader_fmt: StorageImageFormat,
@@ -1217,23 +1254,33 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
             }
             let vk_format =
                 crate::maxwell_3d::map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb)
-                    .map_err(|_| GpuExecError::UnsupportedOp {
-                        op: "kepler_compute_storage_image_format",
+                    .map_err(|reason| {
+                        if let Some(slot) = last_err.as_deref_mut() {
+                            *slot = Some(format!(
+                                "{reason:?}: Buffer1D shader_fmt={:?} tic_format=0x{:02x} components={:?} srgb={} binding={}",
+                                img.format,
+                                tic.format.raw(),
+                                tic.component_types,
+                                tic.srgb,
+                                img.binding,
+                            ));
+                        }
+                        GpuExecError::UnsupportedOp {
+                            op: "kepler_compute_storage_image_format",
+                        }
                     })?;
-            let storage_vk_format = storage_image_linear_vk_format(vk_format);
-            let bpp = match validate_storage_image_format_compat_with_caps(
+            let (storage_vk_format, bpp) = match storage_image_view_format(
                 img.format,
-                storage_vk_format,
+                vk_format,
                 extended_formats_supported,
             ) {
                 Ok(b) => b,
                 Err(err) => {
                     if let Some(slot) = last_err.as_deref_mut() {
                         *slot = Some(format!(
-                            "{err:?}: Buffer1D shader_fmt={:?} vk_format={:?} (linear={:?}) tic_format=0x{:02x} binding={} extended_formats_supported={}",
+                            "{err:?}: Buffer1D shader_fmt={:?} vk_format={:?} tic_format=0x{:02x} binding={} extended_formats_supported={}",
                             img.format,
                             vk_format,
-                            storage_vk_format,
                             tic.format.raw(),
                             img.binding,
                             extended_formats_supported,
@@ -1338,12 +1385,8 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
         ) && let Some(matcher) = resident_matcher.as_deref_mut()
             && let Ok(meta) = decode_tic_metadata_with_format(&slice_tic)
             && validate_storage_image_tic_view(img.dim, &tic, &meta).is_ok()
-            && let storage_vk_format = storage_image_linear_vk_format(meta.vk_format)
-            && let Ok(bpp) = validate_storage_image_format_compat_with_caps(
-                img.format,
-                storage_vk_format,
-                extended_formats_supported,
-            )
+            && let Ok((storage_vk_format, bpp)) =
+                storage_image_view_format(img.format, meta.vk_format, extended_formats_supported)
             && let Ok(layout) = resolve_storage_image_slice_layout(img.dim, &tic, &meta, bpp)
             && layout.depth >= 1
             && layout.array_layers >= 1
@@ -1468,20 +1511,18 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
             }
             return Err(err);
         }
-        let storage_vk_format = storage_image_linear_vk_format(decoded.vk_format);
-        let bpp = match validate_storage_image_format_compat_with_caps(
+        let (storage_vk_format, bpp) = match storage_image_view_format(
             img.format,
-            storage_vk_format,
+            decoded.vk_format,
             extended_formats_supported,
         ) {
             Ok(b) => b,
             Err(err) => {
                 if let Some(slot) = last_err.as_deref_mut() {
                     *slot = Some(format!(
-                        "{err:?}: shader_fmt={:?} vk_format={:?} (linear={:?}) tic_format=0x{:02x} binding={} extended_formats_supported={}",
+                        "{err:?}: shader_fmt={:?} vk_format={:?} tic_format=0x{:02x} binding={} extended_formats_supported={}",
                         img.format,
                         decoded.vk_format,
-                        storage_vk_format,
                         tic.format.raw(),
                         img.binding,
                         extended_formats_supported,
@@ -7154,6 +7195,37 @@ mod tests {
             alive: Arc::new(AtomicBool::new(false)),
         });
         assert!(dead_sink.finish().is_err());
+    }
+
+    #[test]
+    fn a_raw_access_sees_any_image_of_its_size() {
+        use StorageImageFormat::{R32f, R32ui, Rg32ui, Rgba8, Unknown};
+        use vk::Format;
+        for (shader, image, view) in [
+            (
+                Rg32ui,
+                Format::R16G16B16A16_SINT,
+                Ok((Format::R32G32_UINT, 8)),
+            ),
+            (R32ui, Format::R8G8B8A8_SRGB, Ok((Format::R32_UINT, 4))),
+            (
+                Unknown,
+                Format::R8G8B8A8_SRGB,
+                Ok((Format::R8G8B8A8_UNORM, 4)),
+            ),
+            (
+                Rgba8,
+                Format::B8G8R8A8_UNORM,
+                Ok((Format::B8G8R8A8_UNORM, 4)),
+            ),
+            // Another size, a format the shader converts to, and depth stay out.
+            (Rg32ui, Format::R32_UINT, Err(())),
+            (R32f, Format::R32_UINT, Err(())),
+            (R32ui, Format::D32_SFLOAT, Err(())),
+        ] {
+            let got = storage_image_view_format(shader, image, true).map_err(|_| ());
+            assert_eq!(got, view, "{shader:?} on {image:?}");
+        }
     }
 
     #[test]

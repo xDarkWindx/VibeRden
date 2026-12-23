@@ -20,9 +20,8 @@ use super::tic::{
 use super::worker::{OptionalDrawStages, WorkerStorageImage};
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
 use crate::kepler_compute_sink::{
-    StorageImageWriteback, resolve_storage_image_slice_layout, storage_image_linear_vk_format,
-    validate_storage_image_format_compat_with_caps, validate_storage_image_tic_view,
-    write_storage_image_readback_to_bus_with_gob_swap,
+    StorageImageWriteback, resolve_storage_image_slice_layout, storage_image_view_format,
+    validate_storage_image_tic_view, write_storage_image_readback_to_bus_with_gob_swap,
 };
 use crate::maxwell_3d::{ResidentGraphicsStorageImageReq, ResidentSurfaceSnapshot};
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
@@ -175,20 +174,18 @@ fn fetch_stage_graphics_storage_images_diag(
             }
         };
         validate_storage_image_tic_view(img.dim, &tic, &decoded)?;
-        let storage_vk_format = storage_image_linear_vk_format(decoded.vk_format);
-        let bpp = match validate_storage_image_format_compat_with_caps(
+        let (storage_vk_format, bpp) = match storage_image_view_format(
             img.format,
-            storage_vk_format,
+            decoded.vk_format,
             extended_formats_supported,
         ) {
             Ok(b) => b,
             Err(err) => {
                 if let Some(slot) = last_err.as_deref_mut() {
                     *slot = Some(format!(
-                        "{err:?}: stage={stage:?} shader_fmt={:?} vk_format={:?} (linear={:?}) tic_format=0x{:02x} binding={} extended_formats_supported={}",
+                        "{err:?}: stage={stage:?} shader_fmt={:?} vk_format={:?} tic_format=0x{:02x} binding={} extended_formats_supported={}",
                         img.format,
                         decoded.vk_format,
-                        storage_vk_format,
                         tic.format.raw(),
                         img.binding,
                         extended_formats_supported,
@@ -410,12 +407,8 @@ pub(super) fn fetch_stage_graphics_storage_images_resident(
             && tic.res_min_mip_level == 0
             && let Ok(meta) = decode_tic_metadata_with_format(&slice_tic)
             && validate_storage_image_tic_view(img.dim, &tic, &meta).is_ok()
-            && let storage_vk_format = storage_image_linear_vk_format(meta.vk_format)
-            && let Ok(bpp) = validate_storage_image_format_compat_with_caps(
-                img.format,
-                storage_vk_format,
-                extended_formats_supported,
-            )
+            && let Ok((storage_vk_format, bpp)) =
+                storage_image_view_format(img.format, meta.vk_format, extended_formats_supported)
             && let Ok(layout) = resolve_storage_image_slice_layout(img.dim, &tic, &meta, bpp)
             && layout.depth == 1
             && layout.array_layers >= 1

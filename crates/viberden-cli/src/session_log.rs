@@ -489,16 +489,35 @@ const SESSION_LOG_PREFIX: &[u8] = b"VibeRden ";
 /// Maximum bytes inspected when checking whether an in-progress session log already has `[Exit]`.
 const MAX_SESSION_LOG_INSPECT_BYTES: u64 = 4 * 1024 * 1024;
 
+/// What a log file was at some moment: its length and when it was last written.
+type LogState = Option<(u64, Option<std::time::SystemTime>)>;
+
 /// Identity of a pre-existing `--log-file`, captured before a run to tell an old log from this one.
-pub(crate) struct PriorLog(Option<(u64, Option<std::time::SystemTime>)>);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PriorLog {
+    before_run: LogState,
+    /// The programs of a collection run one after the other and share the file.
+    before_program: LogState,
+}
 
 impl PriorLog {
+    fn state(path: &Path) -> LogState {
+        fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok()))
+    }
+
     pub(crate) fn capture(path: &Path) -> Self {
-        Self(
-            fs::metadata(path)
-                .ok()
-                .map(|meta| (meta.len(), meta.modified().ok())),
-        )
+        let state = Self::state(path);
+        Self {
+            before_run: state,
+            before_program: state,
+        }
+    }
+
+    /// Another program of the same run is about to start.
+    pub(crate) fn start_program(&mut self, path: &Path) {
+        self.before_program = Self::state(path);
     }
 }
 
@@ -539,9 +558,9 @@ pub(crate) fn record_run_failure(
         )
     };
     let reason = sanitize_detail(err_msg);
-    let current = PriorLog::capture(path);
-    let opened_by_this_run = current.0.is_some() && current.0 != prior.0;
-    if current.0.is_some() {
+    let current = PriorLog::state(path);
+    let opened_by_this_run = current != prior.before_run;
+    if current.is_some() {
         let prefix = read_session_log_prefix(path).map_err(io_err)?;
         if !is_session_log(&prefix) {
             return Err(format!(
@@ -555,13 +574,20 @@ pub(crate) fn record_run_failure(
             file.take(MAX_SESSION_LOG_INSPECT_BYTES)
                 .read_to_end(&mut bounded)
                 .map_err(io_err)?;
-            if String::from_utf8_lossy(&bounded).contains("[Exit] status=") {
+            // An exit from before this program is that of another one.
+            let is_from_before = current == prior.before_program;
+            if !is_from_before && String::from_utf8_lossy(&bounded).contains("[Exit] status=") {
                 return Ok(());
             }
+            let stop = if is_from_before {
+                "failed_to_start"
+            } else {
+                "run_error"
+            };
             let mut file = OpenOptions::new().append(true).open(path).map_err(io_err)?;
             return writeln!(
                 file,
-                "[Stop] reason=run_error detail=\"{reason}\"\n[Exit] status=unclean"
+                "[Stop] reason={stop} detail=\"{reason}\"\n[Exit] status=unclean"
             )
             .map_err(io_err);
         }
@@ -1111,6 +1137,14 @@ mod tests {
         // Already finished by this run: nothing is duplicated.
         record_run_failure(&cut, &prior, build, "again").unwrap();
         assert_eq!(fs::read_to_string(&cut).unwrap(), text);
+
+        // The next program of the run did not get as far as its own log.
+        let mut prior = PriorLog::capture(&dir.0.join("no.log"));
+        prior.start_program(&cut);
+        record_run_failure(&cut, &prior, build, "no program 1").unwrap();
+        let both = fs::read_to_string(&cut).unwrap();
+        let next = "[Stop] reason=failed_to_start detail=\"no program 1\"\n[Exit] status=unclean\n";
+        assert_eq!(both, format!("{text}{next}"));
 
         // 4. A file that is not a session log is never touched.
         let rom = dir.0.join("game.nsp");

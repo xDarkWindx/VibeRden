@@ -78,9 +78,14 @@ pub(crate) fn run_cli_with_config(
                 }
             }
             let log_file = run_args.log.log_file.as_deref();
-            let prior = log_file.map(session_log::PriorLog::capture);
+            let mut prior = log_file.map(session_log::PriorLog::capture);
             let res = run::run_programs(
-                |program| run::run_nro(&run_args, effective_policy.clone(), program),
+                |program| {
+                    if let (Some(path), Some(prior)) = (log_file, &mut prior) {
+                        prior.start_program(path);
+                    }
+                    run::run_nro(&run_args, effective_policy.clone(), program)
+                },
                 |report| {
                     let _ = out.write_all(report.as_bytes());
                 },

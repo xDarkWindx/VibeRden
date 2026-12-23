@@ -6,12 +6,12 @@
 //! goes on once it saw the value, whatever the word holds afterwards, so each release of the GPU is
 //! compared with the waits when it lands, and the wait it meets stays met.
 //!
-//! The front stage registers and takes the waits; the back stage only marks them as met. A wait is
-//! registered before the front publishes any later operation, so the back sees it before it runs a
-//! release that the front had not taken into account when it read the word. Values that the guest
-//! CPU writes are not seen here: the retries of the parked channel read them from memory.
+//! The front stage registers and takes the waits; the back stage only marks them as met. The front
+//! registers a wait before it reads the word, and the back writes the word before it looks for
+//! waits, so a release is either in the word the front reads or finds the wait. Values that the
+//! guest CPU writes are not seen here: the retries of the parked channel read them from memory.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use viberden_types::{ChannelHandle, GpuVAddr};
@@ -70,9 +70,22 @@ impl AcquireWaiters {
         self.shared.len.store(waits.len(), Ordering::Release);
     }
 
-    /// Records that `channel` found its acquire unmet. Returns `true` when a release met it since
-    /// the channel first waited for it, which ends the wait.
+    /// Records that `channel` is about to read the word of its acquire. Returns `true` when a
+    /// release met it since the channel first waited for it, which ends the wait.
     pub(super) fn wait(
+        &self,
+        channel: ChannelHandle,
+        addr: GpuVAddr,
+        payload: u32,
+        op: SemaphoreAcquireOp,
+    ) -> bool {
+        let met = self.register(channel, addr, payload, op);
+        // Pairs with the fence in `landed`: the wait is visible before the word is read.
+        fence(Ordering::SeqCst);
+        met
+    }
+
+    fn register(
         &self,
         channel: ChannelHandle,
         addr: GpuVAddr,
@@ -122,8 +135,8 @@ impl AcquireWaiters {
 
     /// Marks the waits that `word`, just released at `addr`, meets.
     pub(super) fn landed(&self, addr: GpuVAddr, word: u32) {
-        // The front registers a wait before it sends the operations that follow it, and that send
-        // orders this load after the store.
+        // Pairs with the fence in `wait`: the word is visible before this looks for waits.
+        fence(Ordering::SeqCst);
         if self.shared.len.load(Ordering::Acquire) == 0 {
             return;
         }

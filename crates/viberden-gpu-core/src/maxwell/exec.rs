@@ -25,8 +25,8 @@ use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
 
 use super::{
-    AcquireCheck, AcquireWaiters, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DmaClearOp,
-    DmaCopyOp, DmaOperandLayout, DmaRemapPayload, DrawStateGens, FailClosed3dSink, Fermi2dEngine,
+    AcquireWaiters, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DmaClearOp, DmaCopyOp,
+    DmaOperandLayout, DmaRemapPayload, DrawStateGens, FailClosed3dSink, Fermi2dEngine,
     Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, InlineCbufBatch,
     KeplerComputeSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dCounter,
     Maxwell3dDrawSink, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dReport,
@@ -1838,23 +1838,38 @@ impl MaxwellFrontExecutor {
         self.waiters = waiters;
     }
 
-    /// Decides an acquire by the word just read, or by a release that met it while the channel was
-    /// parked and that a later one has overwritten since.
-    fn acquire_passes(
+    /// Decides an acquire by the word that is there now, or by a release that met it since the
+    /// channel first waited for it and that a later one has overwritten.
+    ///
+    /// Returns the word that leaves it unmet, or `None` if it passes.
+    fn unmet_acquire(
         &self,
-        check: AcquireCheck,
+        sink: &mut dyn BackOpSink,
         addr: GpuVAddr,
         payload: u32,
         op: SemaphoreAcquireOp,
         stats: &mut SubmitStats,
-    ) -> bool {
-        if check.met {
+    ) -> Result<Option<u32>, GpuExecError> {
+        let met_late = std::cell::Cell::new(false);
+        let watch = || {
+            if !met_late.get() {
+                met_late.set(self.waiters.wait(self.channel, addr, payload, op));
+            }
+        };
+        let check = sink.check_acquire(addr, payload, op, &watch);
+        if !matches!(check, Ok(check) if !check.met) {
             self.waiters.forget(self.channel);
-            return true;
+            return check.map(|_| None);
         }
-        let met = self.waiters.wait(self.channel, addr, payload, op);
-        stats.acquires_met_late = stats.acquires_met_late.saturating_add(u64::from(met));
-        met
+        // A release may have met it while the word was being read.
+        watch();
+        stats.acquires_met_late = stats
+            .acquires_met_late
+            .saturating_add(u64::from(met_late.get()));
+        Ok(check
+            .ok()
+            .map(|check| check.word)
+            .filter(|_| !met_late.get()))
     }
 
     /// Enables or disables per-op `Instant::now()` timing collection on this front executor.
@@ -2040,8 +2055,9 @@ impl MaxwellFrontExecutor {
                             pending_cbuf.flush(sink)?;
                             stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
                             self.last_op_tag = "puller_semaphore_acquire";
-                            let check = sink.check_acquire(*addr, *payload, *compare)?;
-                            if !self.acquire_passes(check, *addr, *payload, *compare, stats) {
+                            if let Some(word) =
+                                self.unmet_acquire(sink, *addr, *payload, *compare, stats)?
+                            {
                                 if let Some(tb) = t_batch {
                                     let post_sub = sink.sync_back_ns();
                                     let batch_ns =
@@ -2051,7 +2067,7 @@ impl MaxwellFrontExecutor {
                                     );
                                 }
                                 work.ops.push_front(op);
-                                work.word = check.word;
+                                work.word = word;
                                 stats.acquire_suspensions =
                                     stats.acquire_suspensions.saturating_add(1);
                                 self.parked = Some(work);
@@ -2350,12 +2366,10 @@ impl MaxwellFrontExecutor {
                                                 stats.semaphore_acquires =
                                                     stats.semaphore_acquires.saturating_add(1);
                                                 self.last_op_tag = "puller_semaphore_acquire";
-                                                let check =
-                                                    sink.check_acquire(*addr, *payload, *compare)?;
-                                                if !self.acquire_passes(
-                                                    check, *addr, *payload, *compare, stats,
-                                                ) {
-                                                    unmet_word = check.word;
+                                                if let Some(word) = self.unmet_acquire(
+                                                    sink, *addr, *payload, *compare, stats,
+                                                )? {
+                                                    unmet_word = word;
                                                     return Ok(StreamControl::ParkSemaphore(op));
                                                 }
                                                 return Ok(StreamControl::Continue);
@@ -2657,7 +2671,7 @@ impl MaxwellFrontExecutor {
                 SemaphoreAction::Acquire { addr, payload, op } => {
                     self.last_op_tag = "puller_semaphore_acquire";
                     stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
-                    if sink.check_acquire(addr, payload, op)?.met {
+                    if sink.check_acquire(addr, payload, op, &|| {})?.met {
                         Ok(())
                     } else {
                         Err(GpuExecError::UnsupportedOp {
@@ -3561,7 +3575,12 @@ impl BackOpSink for DirectBackOpSink<'_, '_> {
     }
 
     #[inline]
-    fn read_acquire_u32(&mut self, gpu_va: GpuVAddr) -> Result<u32, GpuExecError> {
+    fn read_acquire_u32(
+        &mut self,
+        gpu_va: GpuVAddr,
+        watch: &dyn Fn(),
+    ) -> Result<u32, GpuExecError> {
+        watch();
         let mut raw = [0_u8; 4];
         self.bus.read_gpu(gpu_va, &mut raw)?;
         Ok(u32::from_le_bytes(raw))
@@ -7714,6 +7733,119 @@ mod tests {
         let mut reopened = channel(1);
         run(&mut reopened, &[(0xC3, acquire)]);
         assert!(reopened.is_parked());
+    }
+
+    #[test]
+    fn the_report_of_a_counter_that_nothing_counts_ends_a_wait_for_it() {
+        const PB: u64 = 0x1000;
+        const SEM: u64 = 0x2000;
+        let mut bus = MockGpuBus::new(0);
+        bus.map_region(PB, 0x1000);
+        bus.map_region(SEM, 0x1000);
+        let waiters = crate::maxwell::AcquireWaiters::default();
+        let (waiting, reporting) = (
+            ChannelHandle::from_raw_parts(1, 1).unwrap(),
+            ChannelHandle::from_raw_parts(2, 1).unwrap(),
+        );
+        let acquire = crate::maxwell::SemaphoreAcquireOp::Equal;
+        assert!(!waiters.wait(waiting, GpuVAddr::new(SEM), 0, acquire));
+
+        let mut pb = Vec::new();
+        push_one(
+            &mut pb,
+            0,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::Maxwell3d as u32,
+        );
+        let report = maxwell3d_reg::REPORT_SEMAPHORE_BASE;
+        push_one(&mut pb, 0, report + 1, 0x2000);
+        // Primitives a streaming stage needed, as a report of 16 bytes.
+        push_one(
+            &mut pb,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_QUERY,
+            2 | (13 << 23),
+        );
+        bus.write_words(PB, &pb);
+        let mut exec = MaxwellChannelExecutor::with_defaults(reporting).unwrap();
+        exec.set_acquire_waiters(waiters.clone());
+        let entry = [make_gpfifo_entry(PB, pb.len())];
+        assert_eq!(
+            exec.submit_gpfifo(WorkSeq::new(1), &entry, &mut bus),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_report_streaming_primitives_needed"
+            })
+        );
+        assert!(waiters.wait(waiting, GpuVAddr::new(SEM), 0, acquire));
+    }
+
+    /// Memory where another channel releases the awaited value and the next one right after the
+    /// semaphore was read.
+    struct OvertakingBus {
+        ram: MockGpuBus,
+        waiters: crate::maxwell::AcquireWaiters,
+        semaphore: GpuVAddr,
+        releases: Vec<u32>,
+    }
+
+    impl GpuMemoryReader for OvertakingBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            self.ram.read_gpu(gpu_va, dst)?;
+            if gpu_va == self.semaphore {
+                for value in std::mem::take(&mut self.releases) {
+                    self.ram.write_gpu(gpu_va, &value.to_le_bytes())?;
+                    self.waiters.landed(gpu_va, value);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for OvertakingBus {
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            self.ram.write_gpu(gpu_va, src)
+        }
+        fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+            self.ram.increment_syncpoint(id)
+        }
+        fn timestamp_ns(&self) -> u64 {
+            self.ram.timestamp_ns()
+        }
+    }
+
+    #[test]
+    fn an_acquire_sees_the_value_that_came_and_went_while_it_read_the_word() {
+        const PB: u64 = 0x1000;
+        const SEM: u64 = 0x2000;
+        let mut ram = MockGpuBus::new(0);
+        ram.map_region(PB, 0x1000);
+        ram.map_region(SEM, 0x1000);
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_HIGH, 0);
+        push_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_LOW, 0x2000);
+        push_one(&mut pb, 0, puller_method::SEMAPHORE_SEQUENCE, 0xC3);
+        push_one(&mut pb, 0, puller_method::SEMAPHORE_TRIGGER, 1);
+        ram.write_words(PB, &pb);
+        let waiters = crate::maxwell::AcquireWaiters::default();
+        let mut bus = OvertakingBus {
+            ram,
+            waiters: waiters.clone(),
+            semaphore: GpuVAddr::new(SEM),
+            releases: vec![0xC3, 0xC4],
+        };
+        let handle = ChannelHandle::from_raw_parts(1, 1).unwrap();
+        let mut exec = MaxwellChannelExecutor::with_defaults(handle).unwrap();
+        exec.set_acquire_waiters(waiters.clone());
+        let entry = [make_gpfifo_entry(PB, pb.len())];
+        let stats = exec
+            .submit_gpfifo(WorkSeq::new(1), &entry, &mut bus)
+            .unwrap();
+        assert!(!exec.is_parked());
+        assert_eq!(stats.acquires_met_late, 1);
+        // The wait is over: the same acquire parks until the value comes again.
+        exec.submit_gpfifo(WorkSeq::new(2), &entry, &mut bus)
+            .unwrap();
+        assert!(exec.is_parked());
     }
 
     #[test]

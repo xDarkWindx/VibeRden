@@ -718,13 +718,18 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         self.bridge.read_gpu_coherent(gpu_va, dst, target)
     }
 
-    fn read_acquire_u32(&mut self, gpu_va: GpuVAddr) -> Result<u32, GpuExecError> {
+    fn read_acquire_u32(
+        &mut self,
+        gpu_va: GpuVAddr,
+        watch: &dyn Fn(),
+    ) -> Result<u32, GpuExecError> {
         self.flush_pending()?;
         let target = *self.seq;
         if target > 0 {
             self.diag.acquire_waits = self.diag.acquire_waits.saturating_add(1);
             self.wait_until(target)?;
         }
+        watch();
         let mut raw = [0_u8; 4];
         self.bridge.read_gpu_coherent(gpu_va, &mut raw, target)?;
         Ok(u32::from_le_bytes(raw))
@@ -735,6 +740,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         gpu_va: GpuVAddr,
         payload: u32,
         op: SemaphoreAcquireOp,
+        watch: &dyn Fn(),
     ) -> Result<AcquireCheck, GpuExecError> {
         // Fast path 1: Host1x syncpoint shim `Gequal`. Syncpoints are strictly monotonically
         // non-decreasing, so `global_published + local_submit_increments` is a sound lower bound
@@ -747,7 +753,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                     return Ok(check);
                 }
             }
-            let word = self.read_acquire_u32(gpu_va)?;
+            let word = self.read_acquire_u32(gpu_va, watch)?;
             return Ok(AcquireCheck::of(word, payload, op));
         }
 
@@ -791,6 +797,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                         && target_va < rel_addr.saturating_add(16)
                 });
             if !pending_touches_addr {
+                watch();
                 let mut raw = [0_u8; 4];
                 self.bridge.read_gpu_coherent(gpu_va, &mut raw, consumed)?;
                 return Ok(AcquireCheck::of(u32::from_le_bytes(raw), payload, op));
@@ -798,7 +805,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         }
 
         self.record_acquire_wait_reason(op, consumed);
-        let word = self.read_acquire_u32(gpu_va)?;
+        let word = self.read_acquire_u32(gpu_va, watch)?;
         Ok(AcquireCheck::of(word, payload, op))
     }
 }
@@ -2554,7 +2561,11 @@ mod tests {
             fn read_macro(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 self.read_pushbuffer(gpu_va, dst, 0)
             }
-            fn read_acquire_u32(&mut self, gpu_va: GpuVAddr) -> Result<u32, GpuExecError> {
+            fn read_acquire_u32(
+                &mut self,
+                gpu_va: GpuVAddr,
+                _watch: &dyn Fn(),
+            ) -> Result<u32, GpuExecError> {
                 Ok(self.ram.lock().unwrap().read_u32_va(gpu_va.get()))
             }
         }
@@ -2807,7 +2818,7 @@ mod tests {
             let _ = sink.push_op(BackOp::SyncpointIncrement { id: 0 }).unwrap();
             let _ = sink.push_op(BackOp::SyncpointIncrement { id: 0 }).unwrap();
             assert!(
-                sink.check_acquire(shim, 7, SemaphoreAcquireOp::Gequal)
+                sink.check_acquire(shim, 7, SemaphoreAcquireOp::Gequal, &|| {})
                     .unwrap()
                     .met
             );
@@ -2830,7 +2841,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(
-                sink.check_acquire(sem_a, 8654, SemaphoreAcquireOp::Gequal)
+                sink.check_acquire(sem_a, 8654, SemaphoreAcquireOp::Gequal, &|| {})
                     .unwrap()
                     .met
             );
@@ -2839,7 +2850,7 @@ mod tests {
             // Fast path 3: Clean unconsumed prefix (`consumed == 0 >= last_unknown_mem_write_seq == 0`)
             // and `sem_b` is untouched by pending releases -> reads 4599 >= 4585 with 0 waits.
             assert!(
-                sink.check_acquire(sem_b, 4585, SemaphoreAcquireOp::Gequal)
+                sink.check_acquire(sem_b, 4585, SemaphoreAcquireOp::Gequal, &|| {})
                     .unwrap()
                     .met
             );
@@ -2853,7 +2864,7 @@ mod tests {
             let _ = sink.push_op(BackOp::InlineCbufBatch(cbuf)).unwrap();
             assert!(
                 !sink
-                    .check_acquire(sem_a, 8654, SemaphoreAcquireOp::Gequal)
+                    .check_acquire(sem_a, 8654, SemaphoreAcquireOp::Gequal, &|| {})
                     .unwrap()
                     .met
             );
@@ -2871,11 +2882,11 @@ mod tests {
                     .unwrap();
             }
             let newest = GpuVAddr::new(sem_b.get() + 0x800);
-            let check = sink.check_acquire(newest, 1, SemaphoreAcquireOp::Gequal);
+            let check = sink.check_acquire(newest, 1, SemaphoreAcquireOp::Gequal, &|| {});
             assert!(check.unwrap().met);
             assert_eq!(sink.diag().acquire_waits, 1);
             let _ = sink
-                .check_acquire(sem_b, 1, SemaphoreAcquireOp::Equal)
+                .check_acquire(sem_b, 1, SemaphoreAcquireOp::Equal, &|| {})
                 .unwrap();
             assert_eq!(sink.diag().acquire_waits, 2);
 
@@ -2883,6 +2894,75 @@ mod tests {
         };
         assert_eq!(diag.acquire_waits, 2);
         assert_eq!(bridge.wait_calls, 2);
+    }
+
+    /// Consumes everything it is sent, except what `behind` keeps back until somebody waits for it.
+    /// Each read of the semaphore is overtaken by a release of the awaited value and the next one.
+    struct OvertakingBridge {
+        behind: u64,
+        sent: u64,
+        waiters: crate::maxwell::AcquireWaiters,
+        waited: Vec<u64>,
+    }
+
+    impl FrontReadBridge for OvertakingBridge {
+        fn send_batch(&mut self, _ops: Vec<BackOp>, end_seq: u64) -> Result<(), GpuExecError> {
+            self.sent = end_seq;
+            Ok(())
+        }
+        fn back_consumed_seq(&self) -> u64 {
+            self.sent.saturating_sub(self.behind)
+        }
+        fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+            self.behind = 0;
+            self.waited.push(target_seq);
+            Ok(())
+        }
+        fn read_gpu_coherent(
+            &mut self,
+            gpu_va: GpuVAddr,
+            dst: &mut [u8],
+            _waited_seq: u64,
+        ) -> Result<(), GpuExecError> {
+            dst.copy_from_slice(&1_u32.to_le_bytes());
+            self.waiters.landed(gpu_va, 2);
+            self.waiters.landed(gpu_va, 3);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_queued_acquire_watches_for_releases_before_it_reads_the_word() {
+        use crate::maxwell::SemaphoreAcquireOp::Equal;
+        let semaphore = GpuVAddr::new(0x5523_8000);
+        let channel = ChannelHandle::from_raw_parts(1, 1).unwrap();
+        for (behind, waited) in [(0, vec![]), (1, vec![1])] {
+            let waiters = crate::maxwell::AcquireWaiters::default();
+            let mut bridge = OvertakingBridge {
+                behind,
+                sent: 0,
+                waiters: waiters.clone(),
+                waited: Vec::new(),
+            };
+            let mut pools = FrontRecyclePools::new();
+            let mut seq = 0_u64;
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 1, false);
+            // A release of its own to the same word: the channel must not wait before that ran.
+            sink.push_op(BackOp::SemaphoreRelease {
+                addr: semaphore,
+                payload: 1,
+                byte_len: 4,
+            })
+            .unwrap();
+            let watch = || {
+                let _ = waiters.wait(channel, semaphore, 2, Equal);
+            };
+            let check = sink.check_acquire(semaphore, 2, Equal, &watch).unwrap();
+            assert_eq!((check.met, check.word), (false, 1));
+            sink.finish().unwrap();
+            assert!(waiters.wait(channel, semaphore, 2, Equal), "{behind}");
+            assert_eq!(bridge.waited, waited);
+        }
     }
 
     #[test]
@@ -3189,14 +3269,24 @@ mod tests {
                     .unwrap();
             }
             assert!(
-                sink.check_acquire(sem_va, 77, crate::maxwell::SemaphoreAcquireOp::Gequal)
-                    .unwrap()
-                    .met
+                sink.check_acquire(
+                    sem_va,
+                    77,
+                    crate::maxwell::SemaphoreAcquireOp::Gequal,
+                    &|| {}
+                )
+                .unwrap()
+                .met
             );
             assert!(
-                sink.check_acquire(sem_va, 70, crate::maxwell::SemaphoreAcquireOp::Gequal)
-                    .unwrap()
-                    .met
+                sink.check_acquire(
+                    sem_va,
+                    70,
+                    crate::maxwell::SemaphoreAcquireOp::Gequal,
+                    &|| {}
+                )
+                .unwrap()
+                .met
             );
             assert_eq!(sink.diag().acquire_waits, 0);
             // Exactly 1 initial 4-op primer batch; the next 21 ops coalesce without micro-batching
@@ -3219,9 +3309,14 @@ mod tests {
                 })
                 .unwrap();
             assert!(
-                sink.check_acquire(sem_va, 0x1234, crate::maxwell::SemaphoreAcquireOp::Equal)
-                    .unwrap()
-                    .met
+                sink.check_acquire(
+                    sem_va,
+                    0x1234,
+                    crate::maxwell::SemaphoreAcquireOp::Equal,
+                    &|| {}
+                )
+                .unwrap()
+                .met
             );
             sink.finish().unwrap()
         };

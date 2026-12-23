@@ -401,7 +401,12 @@ pub trait BackOpSink {
     /// Reads a 32-bit little-endian semaphore word for a Puller `SemaphoreAction::Acquire`.
     /// Queued sinks flush all pending ops and wait for `GPUBack` to reach [`Self::current_seq`]
     /// (plus dirty landing) before reading.
-    fn read_acquire_u32(&mut self, gpu_va: GpuVAddr) -> Result<u32, GpuExecError>;
+    ///
+    /// `watch` is called between that wait and the read. Another channel may release the awaited
+    /// value and the next one at any moment, so whoever acquires starts to watch for releases before
+    /// it looks at the word, but only once the earlier releases of its own channel are over.
+    fn read_acquire_u32(&mut self, gpu_va: GpuVAddr, watch: &dyn Fn())
+    -> Result<u32, GpuExecError>;
 
     /// Evaluates a Puller `SemaphoreAction::Acquire` against `(gpu_va, payload, op)` in stream
     /// order.
@@ -409,14 +414,16 @@ pub trait BackOpSink {
     /// Queued sinks may bypass flushing/waiting on `GPUBack` only when stream order proves the
     /// condition already holds (e.g. monotonic syncpoint shim `Gequal`, same-channel pending
     /// `Release -> Acquire Gequal` with no intervening unknown write, or a clean unconsumed prefix);
-    /// otherwise they fall back to [`Self::read_acquire_u32`].
+    /// otherwise they fall back to [`Self::read_acquire_u32`]. `watch` is called before any read of
+    /// the word, as there.
     fn check_acquire(
         &mut self,
         gpu_va: GpuVAddr,
         payload: u32,
         op: SemaphoreAcquireOp,
+        watch: &dyn Fn(),
     ) -> Result<AcquireCheck, GpuExecError> {
-        let word = self.read_acquire_u32(gpu_va)?;
+        let word = self.read_acquire_u32(gpu_va, watch)?;
         Ok(AcquireCheck::of(word, payload, op))
     }
 

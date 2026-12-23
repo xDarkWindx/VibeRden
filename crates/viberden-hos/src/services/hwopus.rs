@@ -33,6 +33,12 @@ pub const HWOPUS_INVALID_CHANNEL_COUNT: ResultCode = hwopus_err(1002);
 /// Horizon OS `hwopus` result code: corrupted/invalid Opus packet (`module = 111, desc = 1005`).
 pub const HWOPUS_INVALID_DATA: ResultCode = hwopus_err(1005);
 
+/// Horizon OS `hwopus` result code: every decoder is in use (`module = 111, desc = 385`).
+pub const HWOPUS_OUT_OF_DECODERS: ResultCode = hwopus_err(385);
+
+/// Decoders that can be open at once on the console, single and multi-stream together.
+const MAX_OPEN_DECODERS: usize = 24;
+
 /// Maximum RFC 6716 Opus packet duration in 48 kHz frames (`120 ms`).
 const OPUS_MAX_PACKET_FRAMES_48KHZ: usize = 5_760;
 
@@ -117,6 +123,8 @@ pub struct HwOpusState {
     pub peak_abs_sample: Arc<AtomicU32>,
     /// Optional real Opus decoder backend (e.g., `FFmpeg` `ff_opus_decoder`).
     backend: Option<Arc<dyn HwOpusBackend>>,
+    /// Shared with every open decoder, so the references besides this one count them.
+    decoder_slots: Arc<()>,
 }
 
 impl HwOpusState {
@@ -124,6 +132,12 @@ impl HwOpusState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Takes a decoder until the returned slot is dropped. Returns `None` when all are in use.
+    fn take_decoder_slot(&self) -> Option<Arc<()>> {
+        let open = Arc::strong_count(&self.decoder_slots).saturating_sub(1);
+        (open < MAX_OPEN_DECODERS).then(|| Arc::clone(&self.decoder_slots))
     }
 
     /// Attaches a real Opus decoding backend for all subsequently opened decoders.
@@ -400,6 +414,9 @@ impl HardwareOpusDecoderManager {
         let Ok(guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
+        let Some(slot) = guard.take_decoder_slot() else {
+            return IpcResponse::err(HWOPUS_OUT_OF_DECODERS);
+        };
         let backend = guard.backend.clone();
         let packets_decoded = Arc::clone(&guard.packets_decoded);
         let real_frames_decoded = Arc::clone(&guard.real_frames_decoded);
@@ -433,7 +450,8 @@ impl HardwareOpusDecoderManager {
                     decode_errors,
                     peak_abs_sample,
                     decoder,
-                ),
+                )
+                .holding(slot),
             ))],
             always_move_handles: false,
         }
@@ -484,6 +502,9 @@ impl HardwareOpusDecoderManager {
         let Ok(guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
+        let Some(slot) = guard.take_decoder_slot() else {
+            return IpcResponse::err(HWOPUS_OUT_OF_DECODERS);
+        };
         let backend = guard.backend.clone();
         let packets_decoded = Arc::clone(&guard.packets_decoded);
         let real_frames_decoded = Arc::clone(&guard.real_frames_decoded);
@@ -523,7 +544,8 @@ impl HardwareOpusDecoderManager {
                     decode_errors,
                     peak_abs_sample,
                     decoder,
-                ),
+                )
+                .holding(slot),
             ))],
             always_move_handles: false,
         }
@@ -637,6 +659,8 @@ pub struct HardwareOpusDecoder {
     peak_abs_sample: Arc<AtomicU32>,
     decoder: Option<Box<dyn HwOpusDecoderInstance>>,
     pcm_scratch: Vec<i16>,
+    /// Keeps one of the console's decoders taken while the session is open.
+    slot: Option<Arc<()>>,
 }
 
 impl HardwareOpusDecoder {
@@ -686,7 +710,13 @@ impl HardwareOpusDecoder {
             peak_abs_sample,
             decoder,
             pcm_scratch: Vec::new(),
+            slot: None,
         }
+    }
+
+    fn holding(mut self, slot: Arc<()>) -> Self {
+        self.slot = Some(slot);
+        self
     }
 
     /// Parses an RFC 6716 Opus packet TOC header and returns total decoded samples at `sample_rate`.
@@ -914,8 +944,8 @@ mod tests {
     use viberden_hw_spec::PlatformFacts;
 
     use super::*;
-    use crate::ipc::IpcRouter;
     use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorX};
+    use crate::ipc::{IpcBridge, IpcRouter};
     use crate::services::test_harness::{
         BUF_A0_VA, BUF_B0_VA, BUF_X0_VA, MockGuestMem, build_cmif_req, make_kernel,
         open_direct_session, resolve_move_session, send_cmif,
@@ -1064,6 +1094,33 @@ mod tests {
                 .load(Ordering::Relaxed),
             u64::from(OPUS_DEFAULT_FRAME_SAMPLES_48KHZ)
         );
+    }
+
+    #[test]
+    fn the_console_has_24_decoders_and_a_closed_one_can_be_opened_again() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("hwopus", || Box::new(HardwareOpusDecoderManager::new()))
+            .unwrap();
+        let (_gh, mgr) = open_direct_session(&mut kernel, &mut router, "hwopus");
+        let mut mem = MockGuestMem::new();
+        let params = [48_000_u32.to_le_bytes(), 2_u32.to_le_bytes()].concat();
+        let request = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &params);
+        let mut open = Vec::new();
+        for _ in 0..24 {
+            let resp = send_cmif(&mut router, &mut kernel, caller, mgr, &mut mem, &request);
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            open.push(resp.move_handles[0]);
+        }
+        let refused = send_cmif(&mut router, &mut kernel, caller, mgr, &mut mem, &request);
+        assert_eq!(refused.result, HWOPUS_OUT_OF_DECODERS);
+        assert_eq!(refused.result.raw(), 0x3026F);
+        let closed = resolve_move_session(&kernel, open[0]);
+        router.reclaim_session(&mut kernel, closed);
+        let again = send_cmif(&mut router, &mut kernel, caller, mgr, &mut mem, &request);
+        assert_eq!(again.result, ResultCode::SUCCESS);
     }
 
     #[test]

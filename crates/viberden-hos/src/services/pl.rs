@@ -21,6 +21,7 @@ use crate::ipc::{
 use crate::kernel_objects::KSharedMemory;
 use crate::memory_types::MemoryPermission;
 use crate::result::ResultCode;
+use crate::services::firmware_gaps::FirmwareGaps;
 
 /// Horizon OS shared font backing memory size (`0x0110_0000` = 17 MiB).
 pub const PL_SHARED_MEMORY_SIZE: usize = 0x0110_0000;
@@ -225,6 +226,8 @@ pub struct PlState {
     shared_memory_paddr: Option<GuestPAddr>,
     load_requests: [u64; PL_SHARED_FONT_COUNT],
     unprovisioned_rejects: u64,
+    /// Told when a title takes the fonts, if one of them is not the console's.
+    stand_in: Option<Arc<FirmwareGaps>>,
 }
 
 impl Default for PlState {
@@ -243,7 +246,13 @@ impl PlState {
             shared_memory_paddr: None,
             load_requests: [0; PL_SHARED_FONT_COUNT],
             unprovisioned_rejects: 0,
+            stand_in: None,
         }
+    }
+
+    /// Declares that some font is not the console's: `gaps` is told when a title takes the fonts.
+    pub fn set_stand_in(&mut self, gaps: Arc<FirmwareGaps>) {
+        self.stand_in = Some(gaps);
     }
 
     /// Configures the guest physical address backing the shared font `KSharedMemory` object.
@@ -431,6 +440,9 @@ impl SharedFontManager {
                     guard.record_unprovisioned_reject();
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
+                if let Some(gaps) = &guard.stand_in {
+                    gaps.record(FirmwareGaps::FONTS);
+                }
                 paddr
             };
             let shm = KSharedMemory {

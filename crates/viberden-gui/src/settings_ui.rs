@@ -906,7 +906,7 @@ fn render_filesystem_section(
             );
             render_dir_picker_row(
                 ui,
-                "Shared Fonts / Firmware (--shared-font-dir):",
+                "Firmware (.nca) e fontes do console (--shared-font-dir):",
                 &mut runtime.shared_font_dir,
                 &user_dirs.shared_font_dir(),
                 user_dirs.root(),

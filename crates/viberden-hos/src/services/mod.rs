@@ -15,6 +15,7 @@ pub mod btm;
 pub mod caps;
 pub mod csrng;
 pub mod fatal;
+pub mod firmware_gaps;
 pub mod friend;
 pub mod fsp_srv;
 pub mod graphics_supervisor;

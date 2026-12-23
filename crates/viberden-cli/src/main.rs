@@ -5,6 +5,7 @@
 
 mod args;
 mod control_server;
+mod firmware;
 mod frame_stream;
 mod gamepad;
 mod host_clock;

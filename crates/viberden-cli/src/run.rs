@@ -5,6 +5,7 @@
 //! `viberden-hw-spec`, `viberden-policy`) with Layer 2 (`viberden-host-mem`, optional
 //! `viberden-cpu-dynarmic`) while keeping `#![forbid(unsafe_code)]` in the CLI binary.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -74,6 +75,7 @@ use viberden_hos::runner::{
 };
 use viberden_hos::runner_a32::{GuestMachineA32, build_initial_cpu_context_a32};
 use viberden_hos::scheduler::ThreadCreateParams;
+use viberden_hos::services::firmware_gaps::FirmwareGaps;
 use viberden_hos::services::fsp_srv::SaveDataBackend;
 use viberden_hos::services::hid::HID_SHARED_MEMORY_SIZE;
 use viberden_hos::services::nvdrv::{
@@ -8456,6 +8458,8 @@ impl viberden_hos::services::AudioPcmSink for HostAudioPcmSink {
 struct BootHostResources<'a> {
     save_dir: Option<&'a Path>,
     shared_font_dir: Option<&'a Path>,
+    firmware: Option<&'a crate::firmware::Firmware>,
+    firmware_gaps: Option<&'a Arc<FirmwareGaps>>,
     locale: Option<&'a viberden_session::SystemLocaleConfig>,
     controller: viberden_session::ControllerStyle,
     audio_sink: Option<&'a Arc<dyn viberden_hos::services::AudioPcmSink>>,
@@ -8503,6 +8507,20 @@ struct RunSessionMeta {
     dram_bytes: u64,
     update_title_id: Option<u64>,
     mod_report: Option<crate::mods::ModLoadReport>,
+    firmware: Option<Arc<crate::firmware::Firmware>>,
+}
+
+impl RunSessionMeta {
+    /// Where the shared fonts come from, for the log.
+    fn font_source(&self, args: &RunArgs) -> &'static str {
+        let has_fonts =
+            |firmware: &Arc<crate::firmware::Firmware>| firmware.fonts.iter().any(Option::is_some);
+        match &self.firmware {
+            Some(firmware) if has_fonts(firmware) => "firmware",
+            None if args.log.shared_font_dir.is_some() => "host",
+            _ => "builtin",
+        }
+    }
 }
 
 impl Default for RunSessionMeta {
@@ -8511,6 +8529,7 @@ impl Default for RunSessionMeta {
             dram_bytes: DEFAULT_CLI_DRAM_BYTES,
             update_title_id: None,
             mod_report: None,
+            firmware: None,
         }
     }
 }
@@ -8603,8 +8622,13 @@ fn resolve_save_dir(save_dir: Option<&Path>, sd_dir: Option<&Path>) -> Option<Pa
     viberden_session::resolve_effective_save_dir(save_dir, sd_dir)
 }
 
-const fn pl_shared_font_label(has_host_dir: bool) -> &'static str {
-    if has_host_dir { "host" } else { "builtin" }
+/// The keys of the target, or the ones the player set up for the games.
+fn run_keys_path(args: &RunArgs) -> Option<&Path> {
+    let of_target = match &args.target {
+        RunTarget::Nsp { keys_path, .. } | RunTarget::Xci { keys_path, .. } => keys_path.as_deref(),
+        RunTarget::Nro(_) | RunTarget::Exefs { .. } | RunTarget::Nup(_) => None,
+    };
+    of_target.or(args.log.system_keys.as_deref())
 }
 
 const BFTTF_ENCRYPTED_MAGIC: u32 = 0x36F8_1A1E;
@@ -8669,7 +8693,8 @@ fn read_host_shared_font(path: &Path) -> Result<Vec<u8>, String> {
 
 fn load_shared_font_image(
     shared_font_dir: Option<&Path>,
-) -> Result<(Vec<u8>, Option<[FontRegion; PL_SHARED_FONT_COUNT]>), String> {
+    firmware: Option<&crate::firmware::Firmware>,
+) -> Result<(Vec<u8>, Option<[FontRegion; PL_SHARED_FONT_COUNT]>, bool), String> {
     if let Some(dir) = shared_font_dir
         && !dir.is_dir()
     {
@@ -8681,14 +8706,17 @@ fn load_shared_font_image(
     let mut image = Vec::new();
     let mut regions = [FontRegion { offset: 8, size: 0 }; PL_SHARED_FONT_COUNT];
     let mut loaded_count = 0_usize;
+    let mut has_stand_in = false;
     // Slots served by the same built-in font share one copy.
     let mut builtin_text_region = None;
     for (idx, filename) in PL_SHARED_FONT_FILENAMES.iter().enumerate() {
         let host_font = shared_font_dir
             .map(|dir| dir.join(filename))
             .filter(|path| path.exists())
-            .map(|path| read_host_shared_font(&path))
-            .transpose()?;
+            .map(|path| read_host_shared_font(&path).map(Cow::Owned))
+            .transpose()?
+            .or_else(|| firmware?.fonts.get(idx)?.as_deref().map(Cow::Borrowed));
+        has_stand_in |= host_font.is_none();
         let is_builtin_text = host_font.is_none() && idx != PL_EXTENSION_FONT_INDEX;
         if is_builtin_text && let Some(region) = builtin_text_region {
             if let Some(slot) = regions.get_mut(idx) {
@@ -8726,13 +8754,14 @@ fn load_shared_font_image(
     }
     if let Some(dir) = shared_font_dir
         && loaded_count == 0
+        && firmware.is_none()
     {
         return Err(format!(
-            "`--shared-font-dir` `{}` contains none of the recognized Switch .bfttf font files",
+            "`--shared-font-dir` `{}` contains neither Switch `.bfttf` fonts nor `.nca` firmware files",
             dir.display()
         ));
     }
-    Ok((image, Some(regions)))
+    Ok((image, Some(regions), has_stand_in))
 }
 
 struct BootServicesInit {
@@ -8773,7 +8802,8 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .zero_physical(time_paddr, time_len, KernelZeroKind::FreshAllocationZero)
         .map_err(|err| format!("zero_physical(time) failed: {err}"))?;
 
-    let (pl_bytes, pl_custom_regions) = load_shared_font_image(resources.shared_font_dir)?;
+    let (pl_bytes, pl_custom_regions, has_stand_in_font) =
+        load_shared_font_image(resources.shared_font_dir, resources.firmware)?;
     let pl_len = ByteLen::new(
         u64::try_from(PL_SHARED_MEMORY_SIZE)
             .map_err(|_| String::from("pl:u shared memory size overflow"))?,
@@ -8835,6 +8865,9 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
                 .set_regions(regions)
                 .map_err(|rc| format!("failed to configure pl:u shared font regions: {rc}"))?;
         }
+        if has_stand_in_font && let Some(gaps) = resources.firmware_gaps {
+            pl_guard.set_stand_in(Arc::clone(gaps));
+        }
     }
     service_set
         .stpl_state()
@@ -8854,7 +8887,16 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         }
         None => None,
     };
-    if romfs_storage.is_some() || save_backend.is_some() {
+    let archives = resources
+        .firmware
+        .map(|firmware| Arc::clone(&firmware.archives))
+        .unwrap_or_default();
+    let firmware_gaps = resources.firmware_gaps.cloned().unwrap_or_default();
+    if romfs_storage.is_some()
+        || save_backend.is_some()
+        || !archives.is_empty()
+        || resources.firmware_gaps.is_some()
+    {
         let _ = registry.unregister("fsp-srv");
         let dir_tracker = service_set.dir_tracker();
         let save_data_fs = Arc::new(Mutex::new(BTreeMap::new()));
@@ -8865,7 +8907,8 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
                     Arc::clone(&dir_tracker),
                     Arc::clone(&save_data_fs),
                     clock_fsp.clone(),
-                );
+                )
+                .with_system_archives(Arc::clone(&archives), Arc::clone(&firmware_gaps));
                 if let Some(storage) = &romfs_storage {
                     proxy = proxy.with_romfs_storage(Arc::clone(storage));
                 }
@@ -15735,6 +15778,7 @@ pub(crate) fn run_nro_with_dram_override(
                     dram_bytes: effective_dram,
                     update_title_id: None,
                     mod_report,
+                    firmware: None,
                 },
             )
         }
@@ -15771,7 +15815,7 @@ fn is_xci_container_file(path: &Path) -> bool {
     }
 }
 
-fn open_container_romfs_storage(
+pub(crate) fn open_container_romfs_storage(
     container_path: &Path,
     region: &viberden_hos::container::NcaRomFsRegion,
     nca_offset: u64,
@@ -15998,6 +16042,7 @@ fn apply_update_and_dlc_overlays(
             dram_bytes: input.dram_bytes,
             update_title_id,
             mod_report,
+            firmware: None,
         },
     })
 }
@@ -16141,6 +16186,7 @@ fn run_nup_target(
             dram_bytes,
             update_title_id,
             mod_report,
+            firmware: None,
         },
     )
 }
@@ -17913,7 +17959,10 @@ fn open_run_session_log(
         build_info.is_benchmark_clean(),
         ctx.vk_validation,
     )?;
-    writer.write_pl_shared_font(pl_shared_font_label(args.log.shared_font_dir.is_some()))?;
+    writer.write_pl_shared_font(ctx.meta.font_source(args))?;
+    if let Some(firmware) = &ctx.meta.firmware {
+        writer.write_config_line(&format!("[Log] firmware: {firmware:?}"))?;
+    }
     writer.write_config_line(&format_display_config_log(
         &args.log.display,
         resolved.policies.present_filter_mode(),
@@ -18097,6 +18146,8 @@ struct GuestBackendExecParams<'a> {
     guest_arch: GuestArch,
     sd_display: &'a str,
     dram_bytes: u64,
+    firmware: Option<&'a crate::firmware::Firmware>,
+    firmware_gaps: &'a Arc<FirmwareGaps>,
     audio_sink: Option<&'a Arc<dyn viberden_hos::services::AudioPcmSink>>,
     cheats: Option<&'a Arc<viberden_hos::CheatProgram>>,
     clock: &'a viberden_hos::services::time::SessionClock,
@@ -18127,6 +18178,8 @@ fn execute_run_guest_backend_a32(
         guest_arch: _,
         sd_display,
         dram_bytes,
+        firmware,
+        firmware_gaps,
         audio_sink,
         cheats,
         clock,
@@ -18136,6 +18189,8 @@ fn execute_run_guest_backend_a32(
     let resources = BootHostResources {
         save_dir: effective_save_dir.as_deref(),
         shared_font_dir: args.log.shared_font_dir.as_deref(),
+        firmware,
+        firmware_gaps: Some(firmware_gaps),
         locale: Some(&args.log.locale),
         controller: args.log.controller,
         audio_sink,
@@ -18310,6 +18365,8 @@ fn execute_run_guest_backend(
         guest_arch: _,
         sd_display,
         dram_bytes,
+        firmware,
+        firmware_gaps,
         audio_sink,
         cheats,
         clock,
@@ -18319,6 +18376,8 @@ fn execute_run_guest_backend(
     let resources = BootHostResources {
         save_dir: effective_save_dir.as_deref(),
         shared_font_dir: args.log.shared_font_dir.as_deref(),
+        firmware,
+        firmware_gaps: Some(firmware_gaps),
         locale: Some(&args.log.locale),
         controller: args.log.controller,
         audio_sink,
@@ -18650,9 +18709,12 @@ fn run_guest_image_with_meta(
     host_romfs: Option<&HostDirRomFsStorage>,
     sd_fs: Box<dyn VirtualSdFs>,
     sd_display: &str,
-    meta: RunSessionMeta,
+    mut meta: RunSessionMeta,
 ) -> Result<RunCommandOutput, String> {
     let run_started = Instant::now();
+    if let Some(dir) = args.log.shared_font_dir.as_deref() {
+        meta.firmware = crate::firmware::open(dir, run_keys_path(args))?.map(Arc::new);
+    }
     // Resolve and validate `--stats` / `--stats-window` / `VIBERDEN_STATS` BEFORE booting guest.
     let selection = resolve_log_selection(
         args.log.stats.as_deref(),
@@ -18747,6 +18809,7 @@ fn run_guest_image_with_meta(
             }
         };
     let control_ref = control_ctx.as_ref().map(|c| (&c.live, &c.quit));
+    let firmware_gaps = Arc::new(FirmwareGaps::default());
     let live_input =
         match LiveInputHub::open_with_filter(&args.log, resolved.policies.present_filter_mode()) {
             Ok(hub) => hub.map(|mut h| {
@@ -18808,6 +18871,8 @@ fn run_guest_image_with_meta(
             guest_arch,
             sd_display,
             dram_bytes: meta.dram_bytes,
+            firmware: meta.firmware.as_deref(),
+            firmware_gaps: &firmware_gaps,
             audio_sink: audio_sink.as_ref(),
             cheats: meta.mod_report.as_ref().map(|r| &r.cheats),
             clock: &clock,
@@ -18833,6 +18898,16 @@ fn run_guest_image_with_meta(
         },
         sd_fs,
     );
+
+    if firmware_gaps.recorded() != 0
+        && let Some(log) = session_log.as_ref()
+        && let Ok(mut writer) = log.lock()
+    {
+        writer.write_config_line(&format!(
+            "[Log] firmware_missing: {}",
+            firmware_gaps.names().join(",")
+        ))?;
+    }
 
     // A control request (e.g. RenderDoc) can invalidate an otherwise clean run.
     // Read after shutdown so even the last accepted request is accounted for.
@@ -19002,7 +19077,7 @@ fn format_final_run_output(
     )>,
     meta: RunSessionMeta,
 ) -> String {
-    let pl_font_source = pl_shared_font_label(args.log.shared_font_dir.is_some());
+    let pl_font_source = meta.font_source(args);
     let mut text = if args.json {
         format_run_report_json(
             resolved,
@@ -31983,21 +32058,43 @@ mod tests {
         assert!(super::encode_bfttf_slot(&bad_enc_bfttf).is_err());
 
         let tmp = RunTempDir::new("w23c_pl_bounds");
-        assert!(super::load_shared_font_image(Some(&tmp.0.join("missing"))).is_err());
+        assert!(super::load_shared_font_image(Some(&tmp.0.join("missing")), None).is_err());
         let empty_dir = tmp.0.join("empty_fonts");
         fs::create_dir_all(&empty_dir).unwrap();
-        assert!(super::load_shared_font_image(Some(&empty_dir)).is_err());
+        assert!(super::load_shared_font_image(Some(&empty_dir), None).is_err());
 
         // 4 KiB slot alignment between font 0 and font 1 (`%` vs `/` and `+`).
         let align_dir = tmp.0.join("align_fonts");
         fs::create_dir_all(&align_dir).unwrap();
         fs::write(align_dir.join("FontStandard.bfttf"), b"HOSTFONT_W23C!!!").unwrap();
-        let (_, align_regions) = super::load_shared_font_image(Some(&align_dir)).unwrap();
+        let (_, align_regions, _) = super::load_shared_font_image(Some(&align_dir), None).unwrap();
         let align_regions = align_regions.unwrap();
         assert_eq!(align_regions[0].offset, 8);
         assert_eq!(align_regions[1].offset, 0x1008);
 
         // Exact PL_SHARED_MEMORY_SIZE boundary succeeds; 1 byte over fails closed.
+        let mut firmware = crate::firmware::Firmware::default();
+        firmware.fonts[0] = Some(b"FIRMWARE FONT 0 ".to_vec());
+        firmware.fonts[4] = Some(b"FIRMWARE FONT 4 ".to_vec());
+        let (image, regions, has_stand_in) =
+            super::load_shared_font_image(Some(&align_dir), Some(&firmware)).unwrap();
+        assert!(has_stand_in);
+        let font = |slot: usize| {
+            let region = regions.unwrap()[slot];
+            let start = usize::try_from(region.offset).unwrap();
+            &image[start..start + usize::try_from(region.size).unwrap()]
+        };
+        assert_ne!(font(0), b"FIRMWARE FONT 0 ", "a font file goes first");
+        assert_eq!(font(4), b"FIRMWARE FONT 4 ");
+        assert_eq!(font(5), super::BUILTIN_EXTENSION_FONT);
+        firmware.fonts =
+            [const { Some(Vec::new()) }; 6].map(|_: Option<Vec<u8>>| Some(vec![1; 16]));
+        let (_, _, has_stand_in) = super::load_shared_font_image(None, Some(&firmware)).unwrap();
+        assert!(!has_stand_in);
+        // A folder with only a firmware is enough, and its files may still be closed.
+        let closed = crate::firmware::Firmware::default();
+        assert!(super::load_shared_font_image(Some(&empty_dir), Some(&closed)).is_ok());
+
         let exact_dir = tmp.0.join("exact_fonts");
         fs::create_dir_all(&exact_dir).unwrap();
         let tail_bytes = (super::BUILTIN_TEXT_FONT.len() + 8).next_multiple_of(0x1000)
@@ -32010,13 +32107,13 @@ mod tests {
             vec![0x55_u8; exact_payload],
         )
         .unwrap();
-        assert!(super::load_shared_font_image(Some(&exact_dir)).is_ok());
+        assert!(super::load_shared_font_image(Some(&exact_dir), None).is_ok());
         fs::write(
             exact_dir.join("FontStandard.bfttf"),
             vec![0x55_u8; exact_payload + 1],
         )
         .unwrap();
-        assert!(super::load_shared_font_image(Some(&exact_dir)).is_err());
+        assert!(super::load_shared_font_image(Some(&exact_dir), None).is_err());
 
         // Pre-read metadata guard rejects single files larger than PL_SHARED_MEMORY_SIZE before
         // allocating host RAM, while an exact PL_SHARED_MEMORY_SIZE file passes the pre-read check
@@ -32025,12 +32122,12 @@ mod tests {
         let huge_file = fs::File::create(&huge_path).unwrap();
         huge_file.set_len(PL_SHARED_MEMORY_SIZE as u64).unwrap();
         drop(huge_file);
-        let err_at_cap = super::load_shared_font_image(Some(&exact_dir)).unwrap_err();
+        let err_at_cap = super::load_shared_font_image(Some(&exact_dir), None).unwrap_err();
         assert!(err_at_cap.contains("exceed PL_SHARED_MEMORY_SIZE"));
         let huge_file = fs::File::create(&huge_path).unwrap();
         huge_file.set_len(PL_SHARED_MEMORY_SIZE as u64 + 1).unwrap();
         drop(huge_file);
-        let err_over_cap = super::load_shared_font_image(Some(&exact_dir)).unwrap_err();
+        let err_over_cap = super::load_shared_font_image(Some(&exact_dir), None).unwrap_err();
         assert!(err_over_cap.contains("is larger than PL_SHARED_MEMORY_SIZE"));
     }
 

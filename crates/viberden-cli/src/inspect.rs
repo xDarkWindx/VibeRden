@@ -1785,8 +1785,23 @@ pub(crate) mod tests {
         romfs_payload: &[u8],
         header_key: [u8; 32],
     ) -> Vec<u8> {
+        let nca = build_synthetic_nocrypto_data_nca(
+            viberden_hos::container::NcaContentType::PublicData,
+            0x0100_0000_0000_009A,
+            romfs_payload,
+            header_key,
+        );
+        build_synthetic_pfs0(&[("dlc.nca", &nca)])
+    }
+
+    pub(crate) fn build_synthetic_nocrypto_data_nca(
+        content_type: viberden_hos::container::NcaContentType,
+        title_id: u64,
+        romfs_payload: &[u8],
+        header_key: [u8; 32],
+    ) -> Vec<u8> {
         use viberden_hos::container::crypto::NintendoAes128Xts;
-        use viberden_hos::container::nca::{NCA_HEADER_SIZE, NCA_MEDIA_UNIT_SIZE, NcaContentType};
+        use viberden_hos::container::nca::{NCA_HEADER_SIZE, NCA_MEDIA_UNIT_SIZE};
 
         let romfs_start_mu: u32 = u32::try_from(NCA_HEADER_SIZE / 0x200).unwrap();
         let romfs_mu = u32::try_from(romfs_payload.len().div_ceil(0x200).max(1)).unwrap();
@@ -1795,9 +1810,9 @@ pub(crate) mod tests {
 
         let mut hdr = vec![0u8; NCA_HEADER_SIZE];
         hdr[0x200..0x204].copy_from_slice(b"NCA3");
-        hdr[0x205] = NcaContentType::PublicData as u8;
+        hdr[0x205] = content_type as u8;
         hdr[0x208..0x210].copy_from_slice(&nca_size.to_le_bytes());
-        hdr[0x210..0x218].copy_from_slice(&0x0100_0000_0000_009A_u64.to_le_bytes());
+        hdr[0x210..0x218].copy_from_slice(&title_id.to_le_bytes());
         hdr[0x240..0x244].copy_from_slice(&romfs_start_mu.to_le_bytes());
         hdr[0x244..0x248].copy_from_slice(&romfs_end_mu.to_le_bytes());
         hdr[0x400..0x402].copy_from_slice(&2_u16.to_le_bytes());
@@ -1817,7 +1832,7 @@ pub(crate) mod tests {
         nca[..NCA_HEADER_SIZE].copy_from_slice(&hdr);
         let romfs_off = usize::try_from(u64::from(romfs_start_mu) * NCA_MEDIA_UNIT_SIZE).unwrap();
         nca[romfs_off..romfs_off + romfs_payload.len()].copy_from_slice(romfs_payload);
-        build_synthetic_pfs0(&[("dlc.nca", &nca)])
+        nca
     }
 
     #[test]

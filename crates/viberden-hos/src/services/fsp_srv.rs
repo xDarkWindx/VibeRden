@@ -19,6 +19,7 @@ use crate::ipc::{
     ServiceCmdMeta, ServiceCmdStatus, ServiceHandler, StorageReadSource, StorageWriteTarget,
 };
 use crate::result::ResultCode;
+use crate::services::firmware_gaps::FirmwareGaps;
 use crate::services::romfs::{MemoryStorage, RomFsEntry, VirtualStorage, build_romfs_image};
 use crate::services::sd_fs::{
     DEFAULT_MAX_OPEN_DIRS, FS_MAX_PATH_LEN, MemorySdFs, NormalizedSdPath, SdDirEntry, SdEntryType,
@@ -535,6 +536,8 @@ pub struct FileSystemProxy {
     save_data_backend: Option<Arc<dyn SaveDataBackend>>,
     clock: SessionClock,
     romfs_storage: Option<Arc<dyn VirtualStorage>>,
+    system_archives: Arc<BTreeMap<u64, Arc<dyn VirtualStorage>>>,
+    firmware_gaps: Arc<FirmwareGaps>,
     global_access_log_mode: u32,
     auto_save_data_creation_disabled: bool,
 }
@@ -576,7 +579,7 @@ impl FileSystemProxy {
     /// Creates a new `fsp-srv::IFileSystemProxy` sharing `dir_tracker`, ephemeral `save_data_fs`,
     /// and the session's [`SessionClock`].
     #[must_use]
-    pub const fn with_shared(
+    pub fn with_shared(
         dir_tracker: Arc<OpenDirTracker>,
         save_data_fs: SaveDataMap,
         clock: SessionClock,
@@ -588,6 +591,8 @@ impl FileSystemProxy {
             save_data_backend: None,
             clock,
             romfs_storage: None,
+            system_archives: Arc::default(),
+            firmware_gaps: Arc::default(),
             global_access_log_mode: 0,
             auto_save_data_creation_disabled: false,
         }
@@ -606,6 +611,39 @@ impl FileSystemProxy {
     pub fn with_romfs_storage(mut self, storage: Arc<dyn VirtualStorage>) -> Self {
         self.romfs_storage = Some(storage);
         self
+    }
+
+    /// Serves the archives of the player's firmware, by id, in place of the built-in ones
+    /// (`OpenDataStorageByDataId`, cmd `202`). `gaps` is told of the ones it does not have.
+    #[must_use]
+    pub fn with_system_archives(
+        mut self,
+        archives: Arc<BTreeMap<u64, Arc<dyn VirtualStorage>>>,
+        gaps: Arc<FirmwareGaps>,
+    ) -> Self {
+        self.system_archives = archives;
+        self.firmware_gaps = gaps;
+        self
+    }
+
+    /// The archive `id` of the system: the player's, or else the built-in one.
+    fn system_archive(&self, id: u64) -> Option<Arc<dyn VirtualStorage>> {
+        if let Some(storage) = self.system_archives.get(&id) {
+            return Some(Arc::clone(storage));
+        }
+        match id {
+            SYSTEM_DATA_ID_MII_MODEL => self.firmware_gaps.record(FirmwareGaps::MII),
+            SYSTEM_DATA_ID_NG_WORD_1 | SYSTEM_DATA_ID_NG_WORD_2 => {
+                self.firmware_gaps.record(FirmwareGaps::WORDS);
+            }
+            // The emulator tells the version itself.
+            SYSTEM_DATA_ID_SYSTEM_VERSION => {}
+            SYSTEM_DATA_ID_FIRST..=SYSTEM_DATA_ID_LAST => {
+                self.firmware_gaps.record(FirmwareGaps::OTHER);
+            }
+            _ => {}
+        }
+        synthesize_builtin_system_data_archive(id)
     }
 
     /// Returns the caller PID registered via `SetCurrentProcess`, if set.
@@ -825,8 +863,8 @@ impl FileSystemProxy {
                         return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
                     };
                     Arc::clone(storage)
-                } else if let Some(sys_storage) = synthesize_builtin_system_data_archive(title_id) {
-                    sys_storage
+                } else if let Some(storage) = self.system_archive(title_id) {
+                    storage
                 } else {
                     return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
                 };
@@ -866,6 +904,9 @@ impl FileSystemProxy {
     }
 }
 
+/// The ids of the system's data archives.
+const SYSTEM_DATA_ID_FIRST: u64 = 0x0100_0000_0000_0800;
+const SYSTEM_DATA_ID_LAST: u64 = 0x0100_0000_0000_08FF;
 const SYSTEM_DATA_ID_MII_MODEL: u64 = 0x0100_0000_0000_0802;
 const SYSTEM_DATA_ID_NG_WORD_1: u64 = 0x0100_0000_0000_0806;
 const SYSTEM_DATA_ID_SYSTEM_VERSION: u64 = 0x0100_0000_0000_0809;

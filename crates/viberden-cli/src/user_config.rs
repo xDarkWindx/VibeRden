@@ -25,6 +25,8 @@ pub(crate) struct PersistedUserConfig {
     pub(crate) runtime: Option<RuntimeSettings>,
     /// Managed `<user_root>/sdmc` directory when it already exists on disk.
     pub(crate) default_sd_dir: Option<PathBuf>,
+    /// `<root>/sysdata`, when the player put something in it.
+    pub(crate) default_system_dir: Option<PathBuf>,
     /// Canonical or legacy config file paths actually loaded from disk.
     pub(crate) loaded_files: Vec<PathBuf>,
     /// Non-silent diagnostics for existing config files that failed to read or parse.
@@ -141,6 +143,10 @@ pub(crate) fn load_persisted_config_from_dirs(
     let sdmc = user_dirs.sdmc_dir();
     if sdmc.is_dir() {
         out.default_sd_dir = Some(sdmc);
+    }
+    let system = user_dirs.shared_font_dir();
+    if fs::read_dir(&system).is_ok_and(|mut files| files.next().is_some()) {
+        out.default_system_dir = Some(system);
     }
 
     out
@@ -259,6 +265,11 @@ pub(crate) fn apply_persisted_config_to_run(
     if let Some(ref rt) = persisted.runtime {
         apply_runtime_settings_to_run(args, &env_policy, rt);
     }
+    if args.log.shared_font_dir.is_none() {
+        args.log
+            .shared_font_dir
+            .clone_from(&persisted.default_system_dir);
+    }
 
     env_policy
 }
@@ -294,6 +305,7 @@ fn apply_gui_settings_to_run(
     if let Some(ref keys) = gui.prod_keys_path
         && !keys.trim().is_empty()
     {
+        args.log.system_keys = Some(PathBuf::from(keys.trim()));
         match &mut args.target {
             RunTarget::Nsp { keys_path, .. } | RunTarget::Xci { keys_path, .. }
                 if keys_path.is_none() =>
@@ -807,5 +819,43 @@ mod tests {
         let _ =
             apply_persisted_config_to_run(&mut default_run, Ok(None), &default_cfg, false).unwrap();
         assert_eq!(default_run.log.config_notes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_firmware_folder_is_the_chosen_one_or_the_default_when_it_has_files() {
+        let root = std::env::temp_dir().join(format!("viberden-sysdata-{}", std::process::id()));
+        let dirs = UserDataDirs::resolve(&UserDataEnv {
+            viberden_user_dir: Some(root.as_os_str()),
+            ..UserDataEnv::default()
+        });
+        let folder = dirs.shared_font_dir();
+        fs::create_dir_all(&folder).unwrap();
+        let load = || load_persisted_config_from_dirs(&dirs, None);
+        assert_eq!(load().default_system_dir, None);
+        fs::write(folder.join("a.nca"), b"x").unwrap();
+        let mut cfg = load();
+        fs::remove_dir_all(&root).unwrap();
+
+        let run = |args: &[&str], cfg: &PersistedUserConfig| {
+            let mut run = parse_run(args);
+            let _ = apply_persisted_config_to_run(&mut run, Ok(None), cfg, false).unwrap();
+            (run.log.shared_font_dir, run.log.system_keys)
+        };
+        cfg.gui = Some(GuiSettings {
+            prod_keys_path: Some(String::from(" own.keys ")),
+            ..GuiSettings::default()
+        });
+        let keys = Some(PathBuf::from("own.keys"));
+        assert_eq!(run(&["run", "a.nro"], &cfg), (Some(folder), keys.clone()));
+        cfg.runtime = Some(RuntimeSettings {
+            shared_font_dir: Some(String::from("saved")),
+            ..RuntimeSettings::default()
+        });
+        assert_eq!(
+            run(&["run", "a.nro"], &cfg),
+            (Some(PathBuf::from("saved")), keys)
+        );
+        let given = run(&["run", "a.nro", "--shared-font-dir", "given"], &cfg);
+        assert_eq!(given.0, Some(PathBuf::from("given")));
     }
 }

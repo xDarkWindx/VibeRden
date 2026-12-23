@@ -185,6 +185,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) record_trace: Option<RecordArgs>,
     pub(crate) save_dir: Option<PathBuf>,
     pub(crate) shared_font_dir: Option<PathBuf>,
+    /// The player's `prod.keys`, for the firmware when the target has none of its own.
+    pub(crate) system_keys: Option<PathBuf>,
     pub(crate) update: Option<PathBuf>,
     pub(crate) dlc: Option<PathBuf>,
     pub(crate) mod_dir: Option<PathBuf>,

@@ -537,10 +537,10 @@ impl<'a> SampledTexture<'a> {
         scratch: &mut DrawScratchBuffers,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
-        if !self.is_chain()
-            || !self.can_be_put_together()
-            || self.tic.msaa_mode != MsaaMode::Msaa1x1
-        {
+        if !self.is_chain() {
+            return Ok(false);
+        }
+        if !self.can_be_put_together() || self.tic.msaa_mode != MsaaMode::Msaa1x1 {
             return Ok(ctx.goes_through_memory("levels_or_layers"));
         }
         let Some(layout) = self.chain_layout() else {
@@ -781,15 +781,18 @@ impl<'a> SampledTexture<'a> {
         true
     }
 
-    /// Binds a texture that one surface holds, with every layer of it. Gives the memory of the
-    /// texture when there is none and it was looked up in full.
+    /// Whether the header names nothing but the level that [`Self::bind_whole`] looks up.
+    const fn is_all_of_the_header(&self) -> bool {
+        self.layers > 1 || (self.tic.max_mip_level == 0 && self.tic.res_max_mip_level == 0)
+    }
+
+    /// Binds a texture of one level that a surface holds, with every layer of it. Gives the memory
+    /// of the level when there is none.
     fn bind_whole(
         &self,
         ctx: &mut ResidentTexLookupCtx<'_>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(bool, Option<PhysRangeList>), GpuExecError> {
-        let is_whole_footprint =
-            self.layers > 1 || (self.tic.max_mip_level == 0 && self.tic.res_max_mip_level == 0);
         let mut first_level = *self.tic;
         if self.layers == 1 {
             first_level.max_mip_level = 0;
@@ -823,7 +826,7 @@ impl<'a> SampledTexture<'a> {
                 return Ok((true, None));
             }
         }
-        Ok((false, is_whole_footprint.then_some(phys_ranges)))
+        Ok((false, Some(phys_ranges)))
     }
 
     /// The surface that the bytes of the texture, at `phys_ranges`, would be. `None` when a texel
@@ -1038,7 +1041,10 @@ pub(super) fn try_resolve_resident_tex_binding(
             Err(why) => why,
         },
     };
-    Ok((false, phys_ranges))
+    Ok((
+        false,
+        phys_ranges.filter(|_| texture.is_all_of_the_header()),
+    ))
 }
 
 /// Binds the texture of `tic` from the surfaces that hold some of its levels, and the rest of it

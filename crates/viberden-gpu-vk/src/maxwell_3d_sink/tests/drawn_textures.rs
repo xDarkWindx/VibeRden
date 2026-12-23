@@ -729,6 +729,9 @@ fn a_texture_reads_a_surface_of_another_layout_or_format_without_guest_memory() 
     stencil[0] = 0x0E | (4 << 7) | (2 << 10) | (2 << 13) | (2 << 16) | (0o2222 << 19);
     let mut rows = make_tic_a8b8g8r8(TEXTURE + 0x400, 60, 30, false, 256, 1);
     rows[0] = header_of(0, (1, 1), 0, 0x0F, FLOATS)[0];
+    // A texture of several levels, of which the shader gets the first.
+    let mut first_of_many = header_of(TEXTURE, (100, 60), 1, 0x29, UNORMS);
+    first_of_many[3] |= 3 << 28;
     let headers = [
         (
             "other blocks",
@@ -749,6 +752,7 @@ fn a_texture_reads_a_surface_of_another_layout_or_format_without_guest_memory() 
         ("Z16", header_of(TEXTURE, (128, 30), 0, 0x3A, UNORMS)),
         ("stencil", stencil),
         ("rows", rows),
+        ("first of many", first_of_many),
     ];
     for (name, header) in headers {
         let shown = ["image_alias=land", "image_alias=gpu"].map(|policy| {

@@ -1,5 +1,6 @@
 //! Direct Ampere `SM_86`/`SM_87` 128-bit SASS frontend (decoder, structured CFG builder, and SSA IR lowering).
 
+mod barriers;
 mod cfg;
 pub mod decode;
 pub mod jump_table;

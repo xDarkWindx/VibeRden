@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::contract::{ShaderError, ShaderStage, TranslateConfig};
+use crate::frontend::ampere::barriers::LiveBarriers;
 use crate::frontend::ampere::decode::{AmpereGuard, AmpereInsn, AmpereOpKind, classify};
 use crate::frontend::ampere::jump_table::IndirectBranch;
 use crate::frontend::ampere::lower::{
@@ -14,7 +15,7 @@ use crate::frontend::ampere::lower::{
 };
 use crate::frontend::ampere::structurize::{emit_structured_program, try_structurize_cfg};
 use crate::header::MaxwellHeader;
-use crate::ir::{BlockId, CmpOp, Inst, IrPassBudget, IrType, LocalId};
+use crate::ir::{BlockId, CmpOp, Inst, IrPassBudget, IrType, LocalId, ValueId};
 
 const MAX_CFG_BLOCKS: usize = 4096;
 const MAX_CALL_DEPTH: usize = 16;
@@ -55,6 +56,13 @@ pub(super) struct CfgBlock {
     pub(super) term: CfgTerm,
     indirect: Vec<(u32, u32)>,
     pub(super) control_insns: u32,
+}
+
+impl CfgBlock {
+    /// The blocks that the jump table of a [`CfgTerm::Indirect`] leads to, each named by itself.
+    pub(super) fn indirect_routes(&self) -> Vec<(u32, u32)> {
+        self.indirect.iter().map(|&(_, pc)| (pc, pc)).collect()
+    }
 }
 
 /// Returns `true` when `insns` requires the general structured CFG lowering path rather than the
@@ -179,7 +187,8 @@ fn collect_leaders(
     leaders
 }
 
-/// Builds the CFG block graph from `insns` by walking reachable `(pc, barriers, call_stack)` states.
+/// Builds the CFG block graph from `insns` by walking reachable `(pc, barriers, call_stack)` states,
+/// with only the barriers that some path still waits on.
 #[expect(
     clippy::too_many_lines,
     reason = "single worklist walking all Ampere ITS control-flow opcodes"
@@ -192,16 +201,18 @@ fn build_cfg(
     budget: &mut IrPassBudget,
 ) -> Result<Vec<CfgBlock>, ShaderError> {
     let leaders = collect_leaders(insns, indirect_branches);
+    let live_barriers = LiveBarriers::find(insns, indirect_branches, budget)?;
     let mut state_to_pc: BTreeMap<StateKey, u32> = BTreeMap::new();
     let mut worklist: VecDeque<(u32, StateKey)> = VecDeque::new();
     let mut blocks: Vec<Option<CfgBlock>> = Vec::new();
 
-    let alloc_state = |key: StateKey,
+    let alloc_state = |mut key: StateKey,
                        state_to_pc: &mut BTreeMap<StateKey, u32>,
                        worklist: &mut VecDeque<(u32, StateKey)>,
                        blocks: &mut Vec<Option<CfgBlock>>,
                        offset: u32|
      -> Result<u32, ShaderError> {
+        live_barriers.retain(key.0, &mut key.1);
         if let Some(&pc) = state_to_pc.get(&key) {
             return Ok(pc);
         }
@@ -1063,10 +1074,45 @@ fn emit_cfg_program(
     Ok((out, summaries, origin_missing, found_ssbos))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "handles all structured CFG block terminators including BRX indirect dispatch"
-)]
+/// Flushes `block` and finds the block that its jump table leads to, or `none` when the table has
+/// no entry for the value.
+pub(super) fn emit_indirect_target(
+    ctx: &mut AmpereLowerCtx<'_>,
+    block: &CfgBlock,
+    none: u32,
+) -> ValueId {
+    let value = match block.term {
+        CfgTerm::Indirect { reg, uniform: true } => ctx.read_ur(reg),
+        CfgTerm::Indirect { reg, .. } => ctx.read_u32(reg),
+        _ => ctx.const_u32(none),
+    };
+    ctx.flush_dirty_locals();
+    let mut next_pc = ctx.const_u32(none);
+    for &(entry, target_pc) in &block.indirect {
+        let entry_val = ctx.const_u32(entry);
+        let pc_val = ctx.const_u32(target_pc);
+        let cond = ctx.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Eq,
+                signed: false,
+                lhs: value,
+                rhs: entry_val,
+            },
+        );
+        next_pc = ctx.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond,
+                if_true: pc_val,
+                if_false: next_pc,
+                ty: IrType::U32,
+            },
+        );
+    }
+    next_pc
+}
+
 fn emit_cfg_terminator(
     ctx: &mut AmpereLowerCtx<'_>,
     block: &CfgBlock,
@@ -1215,36 +1261,8 @@ fn emit_cfg_terminator(
             ctx.cur_block = join_blk;
             ctx.emit(None, Inst::Branch(switch_merge));
         }
-        CfgTerm::Indirect { reg, uniform } => {
-            let value = if uniform {
-                ctx.read_ur(reg)
-            } else {
-                ctx.read_u32(reg)
-            };
-            ctx.flush_dirty_locals();
-            let mut next_pc = ctx.const_u32(u32::MAX);
-            for &(entry, target_pc) in &block.indirect {
-                let entry_val = ctx.const_u32(entry);
-                let pc_val = ctx.const_u32(target_pc);
-                let cond = ctx.emit(
-                    Some(IrType::U1),
-                    Inst::CmpU32 {
-                        op: CmpOp::Eq,
-                        signed: false,
-                        lhs: value,
-                        rhs: entry_val,
-                    },
-                );
-                next_pc = ctx.emit(
-                    Some(IrType::U32),
-                    Inst::Select {
-                        cond,
-                        if_true: pc_val,
-                        if_false: next_pc,
-                        ty: IrType::U32,
-                    },
-                );
-            }
+        CfgTerm::Indirect { .. } => {
+            let next_pc = emit_indirect_target(ctx, block, u32::MAX);
             ctx.emit(
                 None,
                 Inst::StoreLocal {

@@ -5,11 +5,13 @@
 //! instead of a PC-dispatch `while { switch (pc) }` state machine.
 
 use crate::contract::{ShaderError, TranslateConfig};
-use crate::frontend::ampere::cfg::{BlockOriginSnapshot, CfgBlock, CfgTerm};
+use crate::frontend::ampere::cfg::{BlockOriginSnapshot, CfgBlock, CfgTerm, emit_indirect_target};
 use crate::frontend::ampere::lower::{AmpereLowerCtx, AmpereLowerOutput, BlockOriginSummary};
-use crate::frontend::structurize::{CfgShapeTerm, StructuredNode, try_structurize};
+use crate::frontend::structurize::{
+    CfgShapeTerm, NO_ROUTE, RouteVar, StructuredNode, try_structurize,
+};
 use crate::header::MaxwellHeader;
-use crate::ir::{BlockId, Inst};
+use crate::ir::{BlockId, CmpOp, Inst, IrType, LocalId, ValueId};
 
 /// Attempts to reconstruct a strictly-nested structured AST from Ampere `cfg_blocks`.
 pub(super) fn try_structurize_cfg(cfg_blocks: &[CfgBlock]) -> Option<Vec<StructuredNode>> {
@@ -24,10 +26,10 @@ pub(super) fn try_structurize_cfg(cfg_blocks: &[CfgBlock]) -> Option<Vec<Structu
             CfgTerm::Kill => CfgShapeTerm::Kill,
             CfgTerm::CondExit { fall_pc, .. } => CfgShapeTerm::CondExit { fall_pc },
             CfgTerm::CondKill { fall_pc, .. } => CfgShapeTerm::CondKill { fall_pc },
-            CfgTerm::Indirect { .. } => CfgShapeTerm::Indirect,
+            CfgTerm::Indirect { .. } => CfgShapeTerm::Indirect(blk.indirect_routes()),
         })
         .collect();
-    try_structurize(&terms)
+    try_structurize(terms)
 }
 
 struct EmitState<'a> {
@@ -35,9 +37,20 @@ struct EmitState<'a> {
     entry_origins: &'a [BlockOriginSnapshot],
     summaries: Vec<Option<BlockOriginSummary>>,
     decoded_count: u32,
+    /// The variable of each [`RouteVar`], once something uses it.
+    routes: [Option<LocalId>; 2],
 }
 
 impl EmitState<'_> {
+    fn route_local(&mut self, ctx: &mut AmpereLowerCtx<'_>, var: RouteVar) -> LocalId {
+        let [exit, entry] = &mut self.routes;
+        let slot = match var {
+            RouteVar::Exit => exit,
+            RouteVar::Entry => entry,
+        };
+        *slot.get_or_insert_with(|| ctx.program.new_local(IrType::U32))
+    }
+
     fn lower_cfg_block_body(
         &mut self,
         ctx: &mut AmpereLowerCtx<'_>,
@@ -58,6 +71,81 @@ impl EmitState<'_> {
             *slot = Some(summary);
         }
         Ok(())
+    }
+
+    /// Emits both arms of a condition and continues in their merge block. Returns
+    /// `(fell_through, broke_loop)`.
+    fn emit_if(
+        &mut self,
+        ctx: &mut AmpereLowerCtx<'_>,
+        cond: ValueId,
+        then_body: &[StructuredNode],
+        else_body: &[StructuredNode],
+        loop_targets: Option<(BlockId, BlockId)>,
+    ) -> Result<(bool, bool), ShaderError> {
+        let mut broke_loop = false;
+        if then_body.is_empty() && else_body.is_empty() {
+            return Ok((true, false));
+        }
+        let merge_blk = ctx.program.reserve_block_id();
+        if else_body.is_empty() {
+            let then_blk = ctx.program.new_block();
+            ctx.emit(
+                None,
+                Inst::CondBranch {
+                    cond,
+                    true_block: then_blk,
+                    false_block: merge_blk,
+                    merge_block: merge_blk,
+                },
+            );
+            ctx.cur_block = then_blk;
+            let (_, t_brk) = self.emit_stmts(ctx, then_body, Some(merge_blk), loop_targets)?;
+            broke_loop |= t_brk;
+            ctx.program.push_block(merge_blk);
+            ctx.cur_block = merge_blk;
+        } else if then_body.is_empty() {
+            let else_blk = ctx.program.new_block();
+            ctx.emit(
+                None,
+                Inst::CondBranch {
+                    cond,
+                    true_block: merge_blk,
+                    false_block: else_blk,
+                    merge_block: merge_blk,
+                },
+            );
+            ctx.cur_block = else_blk;
+            let (_, e_brk) = self.emit_stmts(ctx, else_body, Some(merge_blk), loop_targets)?;
+            broke_loop |= e_brk;
+            ctx.program.push_block(merge_blk);
+            ctx.cur_block = merge_blk;
+        } else {
+            let then_blk = ctx.program.new_block();
+            let else_blk = ctx.program.reserve_block_id();
+            ctx.emit(
+                None,
+                Inst::CondBranch {
+                    cond,
+                    true_block: then_blk,
+                    false_block: else_blk,
+                    merge_block: merge_blk,
+                },
+            );
+            ctx.cur_block = then_blk;
+            let (t_ft, t_brk) = self.emit_stmts(ctx, then_body, Some(merge_blk), loop_targets)?;
+            ctx.program.push_block(else_blk);
+            ctx.cur_block = else_blk;
+            let (e_ft, e_brk) = self.emit_stmts(ctx, else_body, Some(merge_blk), loop_targets)?;
+            broke_loop |= t_brk || e_brk;
+            ctx.program.push_block(merge_blk);
+            ctx.cur_block = merge_blk;
+            if !t_ft && !e_ft {
+                ctx.emit(None, Inst::Unreachable);
+                return Ok((false, broke_loop));
+            }
+        }
+        Ok((true, broke_loop))
     }
 
     /// Emits `stmts` starting in `ctx.cur_block`. Returns `(fell_through, broke_loop)`.
@@ -185,71 +273,53 @@ impl EmitState<'_> {
                     let cond = ctx.eval_combined_pred(guard, second);
                     ctx.flush_dirty_locals();
 
-                    if then_body.is_empty() && else_body.is_empty() {
+                    let (fell, broke) =
+                        self.emit_if(ctx, cond, then_body, else_body, loop_targets)?;
+                    broke_loop |= broke;
+                    fell_through = fell;
+                }
+                StructuredNode::IfRoute {
+                    var,
+                    route,
+                    then_body,
+                    else_body,
+                } => {
+                    let local = self.route_local(ctx, *var);
+                    let lhs = ctx.emit(Some(IrType::U32), Inst::LoadLocal(local));
+                    let rhs = ctx.const_u32(*route);
+                    let cond = ctx.emit(
+                        Some(IrType::U1),
+                        Inst::CmpU32 {
+                            op: CmpOp::Eq,
+                            signed: false,
+                            lhs,
+                            rhs,
+                        },
+                    );
+                    let (fell, broke) =
+                        self.emit_if(ctx, cond, then_body, else_body, loop_targets)?;
+                    broke_loop |= broke;
+                    fell_through = fell;
+                }
+                StructuredNode::SetRoute(var, route) => {
+                    let local = self.route_local(ctx, *var);
+                    let value = ctx.const_u32(*route);
+                    ctx.emit(None, Inst::StoreLocal { local, value });
+                }
+                StructuredNode::IndirectBlock(pc) => {
+                    let Some(block) = self.cfg_blocks.get(*pc) else {
+                        ctx.emit(None, Inst::Unreachable);
+                        fell_through = false;
                         continue;
-                    }
-                    let merge_blk = ctx.program.reserve_block_id();
-                    if else_body.is_empty() {
-                        let then_blk = ctx.program.new_block();
-                        ctx.emit(
-                            None,
-                            Inst::CondBranch {
-                                cond,
-                                true_block: then_blk,
-                                false_block: merge_blk,
-                                merge_block: merge_blk,
-                            },
-                        );
-                        ctx.cur_block = then_blk;
-                        let (_, t_brk) =
-                            self.emit_stmts(ctx, then_body, Some(merge_blk), loop_targets)?;
-                        broke_loop |= t_brk;
-                        ctx.program.push_block(merge_blk);
-                        ctx.cur_block = merge_blk;
-                    } else if then_body.is_empty() {
-                        let else_blk = ctx.program.new_block();
-                        ctx.emit(
-                            None,
-                            Inst::CondBranch {
-                                cond,
-                                true_block: merge_blk,
-                                false_block: else_blk,
-                                merge_block: merge_blk,
-                            },
-                        );
-                        ctx.cur_block = else_blk;
-                        let (_, e_brk) =
-                            self.emit_stmts(ctx, else_body, Some(merge_blk), loop_targets)?;
-                        broke_loop |= e_brk;
-                        ctx.program.push_block(merge_blk);
-                        ctx.cur_block = merge_blk;
-                    } else {
-                        let then_blk = ctx.program.new_block();
-                        let else_blk = ctx.program.reserve_block_id();
-                        ctx.emit(
-                            None,
-                            Inst::CondBranch {
-                                cond,
-                                true_block: then_blk,
-                                false_block: else_blk,
-                                merge_block: merge_blk,
-                            },
-                        );
-                        ctx.cur_block = then_blk;
-                        let (t_ft, t_brk) =
-                            self.emit_stmts(ctx, then_body, Some(merge_blk), loop_targets)?;
-                        ctx.program.push_block(else_blk);
-                        ctx.cur_block = else_blk;
-                        let (e_ft, e_brk) =
-                            self.emit_stmts(ctx, else_body, Some(merge_blk), loop_targets)?;
-                        broke_loop |= t_brk || e_brk;
-                        ctx.program.push_block(merge_blk);
-                        ctx.cur_block = merge_blk;
-                        if !t_ft && !e_ft {
-                            ctx.emit(None, Inst::Unreachable);
-                            fell_through = false;
-                        }
-                    }
+                    };
+                    self.lower_cfg_block_body(ctx, *pc)?;
+                    let value = emit_indirect_target(ctx, block, NO_ROUTE);
+                    let local = self.route_local(ctx, RouteVar::Exit);
+                    ctx.emit(None, Inst::StoreLocal { local, value });
+                }
+                StructuredNode::Leave => {
+                    ctx.emit(None, Inst::Return);
+                    fell_through = false;
                 }
                 StructuredNode::Loop { body } => {
                     let loop_header = ctx.program.reserve_block_id();
@@ -334,6 +404,7 @@ pub(super) fn emit_structured_program(
         entry_origins,
         summaries: (0..cfg_blocks.len()).map(|_| None).collect(),
         decoded_count: 0,
+        routes: [None; 2],
     };
     let _ = state.emit_stmts(&mut ctx, ast, None, None)?;
 

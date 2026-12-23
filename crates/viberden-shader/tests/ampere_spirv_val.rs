@@ -2501,6 +2501,50 @@ fn ampere_shfl_splits_the_immediate_mask_into_segment_and_clamp() {
 }
 
 #[test]
+fn threads_that_leave_a_region_early_vote_with_the_others() {
+    const fn enc_break(barrier: u8, pred: u8) -> [u32; 4] {
+        [w0(0x942, pred, false, barrier & 0xF, 0), 0, 7 << 23, 0]
+    }
+    // VOTE.ANY R4, PT, P0
+    let vote = [pt_w0(0x806, 4, 0), 0, (1 << 8) | (7 << 17), 0];
+    let insns = [
+        enc_ald(0, 0x80, 1),
+        enc_isetp_imm(0, 0, 5, 1, false),
+        // 2: BSSY B0 -> 11
+        enc_bssy(0, 8 * 16),
+        // 3: BSSY B1 -> 8
+        enc_bssy(1, 4 * 16),
+        // 4: threads that fail go straight to where all of them meet
+        enc_break(1, 0),
+        enc_bra(4 * 16, 0, false),
+        enc_mov32i(2, 7),
+        // 7: the others leave B1 first
+        enc_bsync(1),
+        enc_mov32i(3, 9),
+        enc_nop(),
+        // 10: everybody
+        enc_bsync(0),
+        vote,
+        enc_ast(4, 0x80, 1),
+        enc_exit(),
+    ];
+    let bytes = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[(0, 0x1)]);
+    let header = MaxwellHeader::parse(&bytes).expect("header");
+    let program = viberden_shader::frontend::ampere::lower_ampere(
+        &header,
+        &pack_instructions(&insns),
+        &TranslateConfig::default(),
+    )
+    .expect("lower")
+    .program;
+    let votes = ir_insts(&program)
+        .iter()
+        .filter(|i| matches!(i, Inst::SubgroupBallot { .. }))
+        .count();
+    assert_eq!(votes, 1, "each copy of the vote counts only some threads");
+}
+
+#[test]
 fn ampere_uvote_writes_the_ballot_to_a_uniform_register() {
     // UVOTE.ANY UPT, UR4, UPT, then the uniform register is stored.
     let uvote = [0x0004_7886, 0, 0x038E_0100, 0];

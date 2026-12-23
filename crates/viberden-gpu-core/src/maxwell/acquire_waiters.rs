@@ -1,0 +1,189 @@
+//! Semaphore values that parked channels wait for, so that a release which meets one is never missed.
+//!
+//! A channel parked at an acquire looks at its semaphore again only now and then. Another channel
+//! can write the awaited value and the next one between two looks (a frame counter that goes from
+//! `N` to `N + 1`), and an acquire that compares for equality would then wait forever. The hardware
+//! goes on once it saw the value, whatever the word holds afterwards, so each release of the GPU is
+//! compared with the waits when it lands, and the wait it meets stays met.
+//!
+//! The front stage registers and takes the waits; the back stage only marks them as met. A wait is
+//! registered before the front publishes any later operation, so the back sees it before it runs a
+//! release that the front had not taken into account when it read the word. Values that the guest
+//! CPU writes are not seen here: the retries of the parked channel read them from memory.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use viberden_types::{ChannelHandle, GpuVAddr};
+
+use super::SemaphoreAcquireOp;
+use super::exec::evaluate_acquire_word;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Condition {
+    space: u64,
+    addr: GpuVAddr,
+    payload: u32,
+    op: SemaphoreAcquireOp,
+}
+
+#[derive(Debug)]
+struct Wait {
+    channel: ChannelHandle,
+    on: Condition,
+    met: bool,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    /// Length of `waits`, so that a release takes no lock while nothing waits.
+    len: AtomicUsize,
+    waits: Mutex<Vec<Wait>>,
+}
+
+/// Waits of every channel of a session, seen from one GPU address space.
+#[derive(Debug, Clone, Default)]
+pub struct AcquireWaiters {
+    shared: Arc<Shared>,
+    space: u64,
+}
+
+impl AcquireWaiters {
+    /// Returns the same waits seen from address space `space`. Addresses of one space never match
+    /// those of another.
+    #[must_use]
+    pub fn in_space(&self, space: u64) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            space,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Wait>> {
+        self.shared
+            .waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn publish_len(&self, waits: &[Wait]) {
+        self.shared.len.store(waits.len(), Ordering::Release);
+    }
+
+    /// Records that `channel` found its acquire unmet. Returns `true` when a release met it since
+    /// the channel first waited for it, which ends the wait.
+    pub(super) fn wait(
+        &self,
+        channel: ChannelHandle,
+        addr: GpuVAddr,
+        payload: u32,
+        op: SemaphoreAcquireOp,
+    ) -> bool {
+        let on = Condition {
+            space: self.space,
+            addr,
+            payload,
+            op,
+        };
+        let mut waits = self.lock();
+        let Some(index) = waits.iter().position(|wait| wait.channel == channel) else {
+            waits.push(Wait {
+                channel,
+                on,
+                met: false,
+            });
+            self.publish_len(&waits);
+            return false;
+        };
+        match waits.get_mut(index) {
+            Some(wait) if wait.on != on => {
+                wait.on = on;
+                wait.met = false;
+                false
+            }
+            Some(wait) if wait.met => {
+                let _ = waits.swap_remove(index);
+                self.publish_len(&waits);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends the wait of `channel`, if it has one.
+    pub(super) fn forget(&self, channel: ChannelHandle) {
+        if self.shared.len.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut waits = self.lock();
+        waits.retain(|wait| wait.channel != channel);
+        self.publish_len(&waits);
+    }
+
+    /// Marks the waits that `word`, just released at `addr`, meets.
+    pub(super) fn landed(&self, addr: GpuVAddr, word: u32) {
+        // The front registers a wait before it sends the operations that follow it, and that send
+        // orders this load after the store.
+        if self.shared.len.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        for wait in self.lock().iter_mut() {
+            if wait.on.space == self.space && wait.on.addr == addr {
+                wait.met |= evaluate_acquire_word(word, wait.on.payload, wait.on.op);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AcquireWaiters, SemaphoreAcquireOp};
+    use viberden_types::{ChannelHandle, GpuVAddr};
+
+    const ADDR: GpuVAddr = GpuVAddr::new(0x18_1B8D_1000);
+    const EQUAL: SemaphoreAcquireOp = SemaphoreAcquireOp::Equal;
+
+    fn channel(index: u32) -> ChannelHandle {
+        ChannelHandle::from_raw_parts(index, 1).unwrap()
+    }
+
+    #[test]
+    fn a_counter_that_passes_the_awaited_value_still_meets_every_wait_once() {
+        let waiters = AcquireWaiters::default();
+        assert!(!waiters.wait(channel(1), ADDR, 0xC3, EQUAL));
+        assert!(!waiters.wait(channel(2), ADDR, 0xC3, EQUAL));
+        assert!(!waiters.wait(channel(3), ADDR, 0xC5, EQUAL));
+        waiters.landed(ADDR, 0xC2);
+        assert!(!waiters.wait(channel(1), ADDR, 0xC3, EQUAL));
+        waiters.landed(ADDR, 0xC3);
+        waiters.landed(ADDR, 0xC4);
+        assert!(waiters.wait(channel(1), ADDR, 0xC3, EQUAL));
+        assert!(waiters.wait(channel(2), ADDR, 0xC3, EQUAL));
+        assert!(!waiters.wait(channel(3), ADDR, 0xC5, EQUAL));
+        // The wait that ended is gone: the same value awaited again needs another release.
+        assert!(!waiters.wait(channel(1), ADDR, 0xC3, EQUAL));
+    }
+
+    #[test]
+    fn a_release_meets_only_waits_of_its_address_and_space() {
+        let session = AcquireWaiters::default();
+        let (here, there) = (session.in_space(1), session.in_space(2));
+        assert!(!here.wait(channel(1), ADDR, 7, EQUAL));
+        there.landed(ADDR, 7);
+        here.landed(GpuVAddr::new(ADDR.get() + 4), 7);
+        assert!(!here.wait(channel(1), ADDR, 7, EQUAL));
+        here.landed(ADDR, 7);
+        assert!(here.wait(channel(1), ADDR, 7, EQUAL));
+    }
+
+    #[test]
+    fn another_acquire_or_a_forgotten_channel_starts_unmet() {
+        let waiters = AcquireWaiters::default();
+        assert!(!waiters.wait(channel(1), ADDR, 7, EQUAL));
+        waiters.landed(ADDR, 7);
+        assert!(!waiters.wait(channel(1), ADDR, 8, EQUAL));
+        waiters.landed(ADDR, 8);
+        waiters.forget(channel(1));
+        assert!(!waiters.wait(channel(1), ADDR, 8, EQUAL));
+    }
+}

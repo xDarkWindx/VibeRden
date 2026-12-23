@@ -1468,10 +1468,20 @@ impl GpuInvalidationLog {
 /// can execute GPU pushbuffers outside `KernelLock` and `Mutex<NvDrvState>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnedNvGpuAsView {
+    address_space: u64,
     mappings: Option<Arc<[(u64, ResolvedGpuMapping)]>>,
     mapping_generation: u64,
     invalidation_log: GpuInvalidationLog,
     syncpoint_shim_va: Option<u64>,
+}
+
+/// Identifies an address space by its shared group, or by its descriptor when it shares with none.
+fn view_address_space(as_fd: Option<i32>, shared_group: u64) -> u64 {
+    if shared_group != 0 {
+        // Groups are numbered apart from descriptors.
+        return shared_group | (1 << 63);
+    }
+    as_fd.and_then(|fd| u64::try_from(fd).ok()).unwrap_or(0)
 }
 
 impl OwnedNvGpuAsView {
@@ -1495,6 +1505,7 @@ impl OwnedNvGpuAsView {
     #[must_use]
     pub const fn unbound() -> Self {
         Self {
+            address_space: 0,
             mappings: None,
             mapping_generation: 0,
             invalidation_log: GpuInvalidationLog {
@@ -1511,6 +1522,12 @@ impl OwnedNvGpuAsView {
         self.syncpoint_shim_va
     }
 
+    /// Returns an identifier of the GPU address space, equal for the descriptors that share one.
+    #[must_use]
+    pub const fn address_space(&self) -> u64 {
+        self.address_space
+    }
+
     /// Builds an [`OwnedNvGpuAsView`] from explicit `(gpu_va, guest_va, size)` mappings and an
     /// optional syncpoint shim GPU VA page.
     #[must_use]
@@ -1524,6 +1541,7 @@ impl OwnedNvGpuAsView {
             .map(|(gpu_va, guest_va, size)| (gpu_va, ResolvedGpuMapping { guest_va, size }))
             .collect();
         Self {
+            address_space: 0,
             mappings: Some(resolved.into()),
             mapping_generation: 1,
             invalidation_log: GpuInvalidationLog::default(),
@@ -6150,6 +6168,7 @@ impl NvDrvState {
         let global_gen = self.mapping_generation.load(Ordering::Acquire);
         let as_gen = as_gpu.mapping_generation();
         let group = as_gpu.shared_group;
+        let address_space = view_address_space(bound_as_fd, group);
         let mut syncpoint_shim_va = as_gpu.syncpoint_shim_va;
         let mut has_shared_peer = false;
         if group != 0 {
@@ -6173,6 +6192,7 @@ impl NvDrvState {
             && cshim == syncpoint_shim_va
         {
             return OwnedNvGpuAsView {
+                address_space,
                 mappings: Some(Arc::clone(arc)),
                 mapping_generation: eff_gen,
                 invalidation_log: self.invalidation_log,
@@ -6215,6 +6235,7 @@ impl NvDrvState {
             *guard = Some((global_gen, as_gen, syncpoint_shim_va, Arc::clone(&arc)));
         }
         OwnedNvGpuAsView {
+            address_space,
             mappings: Some(arc),
             mapping_generation: eff_gen,
             invalidation_log: self.invalidation_log,

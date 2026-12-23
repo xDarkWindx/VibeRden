@@ -13,7 +13,7 @@ use viberden_hw_spec::maxwell::{MaxwellEngineClass, ampere_compute_reg, i2m_reg}
 use viberden_types::GpuVAddr;
 
 use super::{
-    EngineMethodDispatch, GpuExecError, GpuExecLimits, GpuMemoryBus, I2mUploadOp,
+    AcquireWaiters, EngineMethodDispatch, GpuExecError, GpuExecLimits, GpuMemoryBus, I2mUploadOp,
     MAX_GPU_VA_40_EXCLUSIVE, MaxwellFrontError, MaxwellI2mState, MmeEmittedMethod, MmeRegisterFile,
     RegisterBank, TURING_MME_MACRO_COUNT, TuringMmeInterpreter, TuringMmeProgramSnapshot,
     TuringMmeSharedContext, engine_3d::DEFAULT_MAX_INLINE_UPLOAD_BYTES,
@@ -977,6 +977,7 @@ pub struct MaxwellComputeEngine {
     turing_version: Arc<AtomicU64>,
     turing_snapshot_cache: Option<(u64, Arc<TuringMmeProgramSnapshot>)>,
     qmd_scheduler: Arc<Mutex<NativeQmdScheduler>>,
+    waiters: AcquireWaiters,
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
     macro_emitted_scratch: Vec<MmeEmittedMethod>,
@@ -1010,6 +1011,7 @@ impl MaxwellComputeEngine {
             turing_version,
             turing_snapshot_cache: None,
             qmd_scheduler: Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            waiters: AcquireWaiters::default(),
             pending_macro: None,
             macro_params: Vec::new(),
             macro_emitted_scratch: Vec::new(),
@@ -1048,6 +1050,11 @@ impl MaxwellComputeEngine {
     /// same address space/TSG share QMD v3.0 state.
     pub fn set_shared_qmd_scheduler(&mut self, sched: Arc<Mutex<NativeQmdScheduler>>) {
         self.qmd_scheduler = sched;
+    }
+
+    /// Attaches the waits that the semaphore releases of a QMD may meet.
+    pub(super) fn set_acquire_waiters(&mut self, waiters: AcquireWaiters) {
+        self.waiters = waiters;
     }
 
     /// Returns a cloned handle to the QMD v3.0 scheduler.
@@ -1580,16 +1587,20 @@ impl MaxwellComputeEngine {
             },
             |(bus_ref, _, _), dest_addr, payload, is_add| {
                 let va = GpuVAddr::new(dest_addr);
-                if is_add {
+                let word = if is_add {
                     let mut cur_bytes = [0_u8; 4];
                     if bus_ref.read_gpu(va, &mut cur_bytes).is_err() {
                         return false;
                     }
-                    let next = u32::from_le_bytes(cur_bytes).wrapping_add(payload);
-                    bus_ref.write_gpu(va, &next.to_le_bytes()).is_ok()
+                    u32::from_le_bytes(cur_bytes).wrapping_add(payload)
                 } else {
-                    bus_ref.write_gpu(va, &payload.to_le_bytes()).is_ok()
+                    payload
+                };
+                if bus_ref.write_gpu(va, &word.to_le_bytes()).is_err() {
+                    return false;
                 }
+                self.waiters.landed(va, word);
+                true
             },
             |(bus_ref, sink_ref, fatal_err), desc_addr, qmd_words| {
                 let built = self
@@ -2452,6 +2463,22 @@ mod tests {
 
         let mut engine = KeplerComputeEngine::new();
         let mut sink = CaptureComputeSink::default();
+        // Channels that wait for a stored and for an added value.
+        let waiters = crate::maxwell::AcquireWaiters::default();
+        engine.set_acquire_waiters(waiters.clone());
+        let awaited = [(1, sem0_va, 0xAA01), (2, sem2_va, 15)].map(|(index, va, payload)| {
+            let channel = viberden_types::ChannelHandle::from_raw_parts(index, 1).unwrap();
+            (channel, GpuVAddr::new(va), payload)
+        });
+        let wait = |(channel, va, payload)| {
+            waiters.wait(
+                channel,
+                va,
+                payload,
+                crate::maxwell::SemaphoreAcquireOp::Equal,
+            )
+        };
+        assert_eq!(awaited.map(wait), [false; 2]);
 
         assert!(
             !engine
@@ -2507,6 +2534,7 @@ mod tests {
         assert_eq!(read_u32(&mut bus, sem1_va), 0xBB02);
         assert_eq!(read_u32(&mut bus, sem2_va), 15);
         assert_eq!(read_u32(&mut bus, sem_chain_va), 0xCC03);
+        assert_eq!(awaited.map(wait), [true; 2]);
     }
 
     #[test]

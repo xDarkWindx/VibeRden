@@ -312,6 +312,26 @@ pub(crate) enum Front3dOp {
     DrawDelta(Box<BackDrawDelta>),
 }
 
+/// Outcome of a semaphore acquire: whether its condition holds, and the word that decided it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcquireCheck {
+    /// The awaited condition holds.
+    pub met: bool,
+    /// Semaphore word the condition was checked against.
+    pub word: u32,
+}
+
+impl AcquireCheck {
+    /// Checks `word` against the acquire of `payload` with `op`.
+    #[must_use]
+    pub const fn of(word: u32, payload: u32, op: SemaphoreAcquireOp) -> Self {
+        Self {
+            met: evaluate_acquire_word(word, payload, op),
+            word,
+        }
+    }
+}
+
 /// Sink connecting [`MaxwellFrontExecutor`](super::MaxwellFrontExecutor) to
 /// [`MaxwellBackExecutor`](super::MaxwellBackExecutor) — either directly in synchronous `exact`
 /// mode or across a bounded batch channel in 3-stage `GPUFront ∥ GPUBack` mode.
@@ -371,9 +391,9 @@ pub trait BackOpSink {
         gpu_va: GpuVAddr,
         payload: u32,
         op: SemaphoreAcquireOp,
-    ) -> Result<bool, GpuExecError> {
+    ) -> Result<AcquireCheck, GpuExecError> {
         let word = self.read_acquire_u32(gpu_va)?;
-        Ok(evaluate_acquire_word(word, payload, op))
+        Ok(AcquireCheck::of(word, payload, op))
     }
 
     /// Cumulative wall-clock nanoseconds spent synchronously inside `GPUBack` on the calling

@@ -23,12 +23,12 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::{
-    BackOp, BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT, Fermi2dBlitSink,
-    FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader,
-    KeplerComputeDispatchSnapshot, KeplerComputeSink, Maxwell2dBlitOp, Maxwell3dClearSnapshot,
-    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, MaxwellBackExecutor, MaxwellChannelExecutor,
-    MaxwellFrontExecutor, NativeQmdScheduler, QueuedBackOpSink, QueuedFrontDiag, SubmitStats,
-    TuringMmeSharedContext,
+    AcquireWaiters, BackOp, BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT,
+    Fermi2dBlitSink, FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits, GpuMemoryBus,
+    GpuMemoryReader, KeplerComputeDispatchSnapshot, KeplerComputeSink, Maxwell2dBlitOp,
+    Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot, MaxwellBackExecutor,
+    MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler, ParkedAcquire,
+    QueuedBackOpSink, QueuedFrontDiag, SubmitStats, TuringMmeSharedContext,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
@@ -4017,6 +4017,8 @@ struct CliPerfTiming {
     front_acquire_wait_compute: u64,
     front_acquire_wait_other: u64,
     front_acquire_wait_equal: u64,
+    /// Acquires passed after their value was already replaced (`SubmitStats::acquires_met_late`).
+    acquires_met_late: u64,
     front_land_requests: u64,
 }
 
@@ -4100,7 +4102,7 @@ impl CliPerfTiming {
         if self.front_batches > 0 {
             let _ = write!(
                 line,
-                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={} acqw={}(p={}/d={}/c={}/o={}/eq={}) fland={})",
+                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={} acqw={}(p={}/d={}/c={}/o={}/eq={}) acql={} fland={})",
                 Millis(self.front_ns),
                 Millis(self.front_wait_ns),
                 self.front_batches,
@@ -4112,6 +4114,7 @@ impl CliPerfTiming {
                 self.front_acquire_wait_compute,
                 self.front_acquire_wait_other,
                 self.front_acquire_wait_equal,
+                self.acquires_met_late,
                 self.front_land_requests,
             );
         }
@@ -4289,6 +4292,8 @@ struct CliGpuExecDiagnostics {
     vic_submits: u64,
     /// Monotonic count of failed VIC submits (`NvDrvState::vic_errors`).
     vic_errors: u64,
+    /// Channels held by a semaphore acquire, with the time each one started to wait.
+    parked_channels: BTreeMap<i32, (ParkedAcquire, Instant)>,
     exec_errors: BTreeMap<String, u64>,
     /// Distinct `exec_errors` details in first-seen order (the first one is usually the cause).
     exec_error_order: Vec<String>,
@@ -4408,6 +4413,10 @@ impl CliGpuExecDiagnostics {
             .perf_timing
             .semaphore_acquires
             .saturating_add(stats.semaphore_acquires);
+        self.perf_timing.acquires_met_late = self
+            .perf_timing
+            .acquires_met_late
+            .saturating_add(stats.acquires_met_late);
         self.perf_timing.macro_reads = self
             .perf_timing
             .macro_reads
@@ -4455,6 +4464,36 @@ impl CliGpuExecDiagnostics {
         self.compute_dispatches = self
             .compute_dispatches
             .saturating_add(stats.compute_dispatches);
+    }
+
+    /// Records the acquire that holds `channel_fd`, or that nothing holds it any more.
+    fn record_parked(&mut self, channel_fd: i32, on: Option<ParkedAcquire>, now: Instant) {
+        let Some(on) = on else {
+            let _ = self.parked_channels.remove(&channel_fd);
+            return;
+        };
+        let (held, since) = self.parked_channels.entry(channel_fd).or_insert((on, now));
+        if (held.addr, held.payload, held.op) != (on.addr, on.payload, on.op) {
+            *since = now;
+        }
+        *held = on;
+    }
+
+    /// Formats what every parked channel waits for, for the report of a stall.
+    fn parked_channel_lines(&self, now: Instant) -> Vec<String> {
+        self.parked_channels
+            .iter()
+            .map(|(fd, (on, since))| {
+                format!(
+                    "[Guest][gpu_wait] fd={fd} semaphore=0x{:x} op={:?} want=0x{:x} has=0x{:x} waiting_ms={}",
+                    on.addr.get(),
+                    on.op,
+                    on.payload,
+                    on.word,
+                    now.duration_since(*since).as_millis()
+                )
+            })
+            .collect()
     }
 
     fn record_front_diag(
@@ -4936,6 +4975,7 @@ struct CliMaxwellGpuBackend {
     executors: BTreeMap<i32, Box<MaxwellChannelExecutor>>,
     channel_tsgs: BTreeMap<i32, u32>,
     tsg_shared: BTreeMap<u32, SharedTsgContexts>,
+    waiters: AcquireWaiters,
     sink_3d: VkMaxwell3dSink,
     sink_compute: VkKeplerComputeSink,
     sink_2d: VkFermi2dSink,
@@ -5222,6 +5262,7 @@ impl CliMaxwellGpuBackend {
             executors: BTreeMap::new(),
             channel_tsgs: BTreeMap::new(),
             tsg_shared: BTreeMap::new(),
+            waiters: AcquireWaiters::default(),
             sink_3d,
             sink_compute,
             sink_2d,
@@ -5286,7 +5327,9 @@ impl CliMaxwellGpuBackend {
         &mut self,
         channel_fd: i32,
         channel_handle: ChannelHandle,
+        address_space: u64,
     ) -> Result<Box<MaxwellChannelExecutor>, NvResult> {
+        let waiters = self.waiters.in_space(address_space);
         let (turing_ctx, qmd_sched) = if let Some(&tsg_id) = self.channel_tsgs.get(&channel_fd) {
             let (ctx, sched) = self.tsg_shared.entry(tsg_id).or_insert_with(|| {
                 (
@@ -5309,6 +5352,7 @@ impl CliMaxwellGpuBackend {
         )
         .map(|mut exec| {
             exec.set_timing_enabled(self.perf_timing_enabled);
+            exec.set_acquire_waiters(waiters);
             Box::new(exec)
         })
         .map_err(|_| NvResult::InvalidState)
@@ -5432,6 +5476,9 @@ impl CliMaxwellGpuBackend {
             )
         };
         self.bus_scratch = bus.inner.scratch.into_inner();
+        if let Ok(mut d) = self.diag.lock() {
+            d.record_parked(channel_fd, executor.parked_acquire(), Instant::now());
+        }
         let gpfifo_ns = u64::try_from(t_gpfifo.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let t_af = timing_enabled.then(Instant::now);
         let flush_res = self.sink_3d.flush_pending_async_msgs();
@@ -5519,7 +5566,9 @@ impl CliMaxwellGpuBackend {
             let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
                 return NvResult::BadValue;
             };
-            let Ok(executor) = self.create_channel_executor(channel_fd, channel_handle) else {
+            let Ok(executor) =
+                self.create_channel_executor(channel_fd, channel_handle, as_space.address_space())
+            else {
                 return NvResult::InvalidState;
             };
             let _ = self.executors.insert(channel_fd, executor);
@@ -5594,7 +5643,9 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
                 return NvResult::BadValue;
             };
-            let Ok(executor) = self.create_channel_executor(channel_fd, channel_handle) else {
+            let Ok(executor) =
+                self.create_channel_executor(channel_fd, channel_handle, as_space.address_space())
+            else {
                 return NvResult::InvalidState;
             };
             let _ = self.executors.insert(channel_fd, executor);
@@ -5663,6 +5714,9 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
     }
 
     fn on_channel_close(&mut self, channel_fd: i32) {
+        if let Ok(mut d) = self.diag.lock() {
+            d.record_parked(channel_fd, None, Instant::now());
+        }
         let _ = self.executors.remove(&channel_fd);
         let _ = self.channel_tsgs.remove(&channel_fd);
     }
@@ -6115,6 +6169,7 @@ struct BackSubmitEnd {
     num_entries: u32,
     fence_delta: u32,
     parked: bool,
+    parked_on: Option<ParkedAcquire>,
     front_error: Option<FrontSubmitFailure>,
     front_stats: SubmitStats,
     front_diag: QueuedFrontDiag,
@@ -6125,6 +6180,7 @@ struct BackSubmitEnd {
 
 struct BackResumeChannelEnd {
     channel_fd: i32,
+    parked_on: Option<ParkedAcquire>,
     front_completed: Result<usize, (GpuExecError, &'static str)>,
     front_stats: SubmitStats,
     front_diag: QueuedFrontDiag,
@@ -6137,6 +6193,7 @@ enum BackStageMsg {
         channel_fd: i32,
         turing_ctx: Arc<Mutex<TuringMmeSharedContext>>,
         qmd_sched: Arc<Mutex<NativeQmdScheduler>>,
+        waiters: AcquireWaiters,
     },
     OpBatch {
         channel_fd: i32,
@@ -6550,6 +6607,7 @@ impl AsyncGpuPipelineBackend {
                             channel_fd,
                             turing_ctx,
                             qmd_sched,
+                            waiters,
                         } => {
                             if let Ok(mut exec) = MaxwellBackExecutor::with_shared_contexts(
                                 GpuExecLimits::default(),
@@ -6558,6 +6616,7 @@ impl AsyncGpuPipelineBackend {
                                 true,
                             ) {
                                 exec.set_timing_enabled(inner.perf_timing_enabled);
+                                exec.set_acquire_waiters(waiters);
                                 let _ = back_executors.insert(channel_fd, Box::new(exec));
                             }
                         }
@@ -6765,6 +6824,9 @@ impl AsyncGpuPipelineBackend {
                             let _ = reply.send(val);
                         }
                         BackStageMsg::SubmitEnd(end) => {
+                            if let Ok(mut d) = inner.diag.lock() {
+                                d.record_parked(end.channel_fd, end.parked_on, Instant::now());
+                            }
                             let t_af = inner.perf_timing_enabled.then(Instant::now);
                             let flush_res = inner.sink_3d.flush_pending_async_msgs();
                             let async_flush_ns = t_af.map_or(0, |t0| {
@@ -6880,6 +6942,9 @@ impl AsyncGpuPipelineBackend {
                             back_notify.bump_and_notify();
                         }
                         BackStageMsg::ResumeChannelEnd(end) => {
+                            if let Ok(mut d) = inner.diag.lock() {
+                                d.record_parked(end.channel_fd, end.parked_on, Instant::now());
+                            }
                             let t_af = inner.perf_timing_enabled.then(Instant::now);
                             let flush_res = inner.sink_3d.flush_pending_async_msgs();
                             let async_flush_ns = t_af.map_or(0, |t0| {
@@ -7017,6 +7082,9 @@ impl AsyncGpuPipelineBackend {
                             back_notify.bump_and_notify();
                         }
                         BackStageMsg::CloseChannel { channel_fd, reply } => {
+                            if let Ok(mut d) = inner.diag.lock() {
+                                d.record_parked(channel_fd, None, Instant::now());
+                            }
                             let _ = back_executors.remove(&channel_fd);
                             let _ = reply.send(());
                         }
@@ -7059,6 +7127,7 @@ impl AsyncGpuPipelineBackend {
                 let mut channel_qmd_sched: BTreeMap<i32, Arc<Mutex<NativeQmdScheduler>>> =
                     BTreeMap::new();
                 let mut tsg_shared: BTreeMap<u32, SharedTsgContexts> = BTreeMap::new();
+                let waiters = AcquireWaiters::default();
                 let mut pools = FrontRecyclePools::new();
                 let mut seq = 0_u64;
                 let mut next_work_seq = 0_u64;
@@ -7140,6 +7209,7 @@ impl AsyncGpuPipelineBackend {
                                 let _ = back_tx_guard.back_tx.send(BackStageMsg::ResumeChannelEnd(
                                     Box::new(BackResumeChannelEnd {
                                         channel_fd: *fd,
+                                        parked_on: front_exec.parked_acquire(),
                                         front_completed,
                                         front_stats,
                                         front_diag,
@@ -7163,6 +7233,7 @@ impl AsyncGpuPipelineBackend {
                                 let _ = back_tx_guard.back_tx.send(BackStageMsg::ResumeChannelEnd(
                                     Box::new(BackResumeChannelEnd {
                                         channel_fd: *fd,
+                                        parked_on: None,
                                         front_completed: Err((
                                             GpuExecError::InvalidSurface(
                                                 "open_front_producer_view_failed",
@@ -7266,12 +7337,15 @@ impl AsyncGpuPipelineBackend {
                                 ) {
                                     Ok(mut exec) => {
                                         exec.set_timing_enabled(perf_timing_enabled);
+                                        let waiters = waiters.in_space(job.as_view.address_space());
+                                        exec.set_acquire_waiters(waiters.clone());
                                         if back_tx_guard
                                             .back_tx
                                             .send(BackStageMsg::EnsureChannel {
                                                 channel_fd: job.channel_fd,
                                                 turing_ctx,
                                                 qmd_sched: Arc::clone(&qmd_sched),
+                                                waiters,
                                             })
                                             .is_ok()
                                         {
@@ -7297,6 +7371,7 @@ impl AsyncGpuPipelineBackend {
                                     num_entries: job.num_entries,
                                     fence_delta: job.fence_delta,
                                     parked: false,
+                                    parked_on: None,
                                     front_error: Some(FrontSubmitFailure::Setup(nv_err)),
                                     front_stats: SubmitStats::default(),
                                     front_diag: QueuedFrontDiag::default(),
@@ -7327,6 +7402,7 @@ impl AsyncGpuPipelineBackend {
                                         num_entries: job.num_entries,
                                         fence_delta: job.fence_delta,
                                         parked: false,
+                                        parked_on: None,
                                         front_error: Some(FrontSubmitFailure::Setup(
                                             NvResult::InvalidState,
                                         )),
@@ -7406,6 +7482,7 @@ impl AsyncGpuPipelineBackend {
                                         num_entries: job.num_entries,
                                         fence_delta: job.fence_delta,
                                         parked,
+                                        parked_on: front_exec.parked_acquire(),
                                         front_error,
                                         front_stats,
                                         front_diag,
@@ -7420,6 +7497,7 @@ impl AsyncGpuPipelineBackend {
                                         num_entries: job.num_entries,
                                         fence_delta: job.fence_delta,
                                         parked: false,
+                                        parked_on: None,
                                         front_error: Some(FrontSubmitFailure::Setup(
                                             NvResult::InvalidState,
                                         )),
@@ -12206,8 +12284,12 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .total_queued_frames_atomic();
-        let mut watch =
-            GuestWatch::new(&vi_queued_frames, opts.session_log.as_ref(), Instant::now());
+        let mut watch = GuestWatch::new(
+            &vi_queued_frames,
+            &gpu_diag,
+            opts.session_log.as_ref(),
+            Instant::now(),
+        );
         machine.set_diagnostics(Arc::clone(&watch.diagnostics));
         let mut periodic = opts
             .session_log
@@ -12441,8 +12523,12 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .total_queued_frames_atomic();
-        let mut watch =
-            GuestWatch::new(&vi_queued_frames, opts.session_log.as_ref(), Instant::now());
+        let mut watch = GuestWatch::new(
+            &vi_queued_frames,
+            &gpu_diag,
+            opts.session_log.as_ref(),
+            Instant::now(),
+        );
         machine.set_diagnostics(Arc::clone(&watch.diagnostics));
         let mut periodic = opts
             .session_log
@@ -12709,7 +12795,12 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .total_queued_frames_atomic();
-    let mut watch = GuestWatch::new(&vi_queued_frames, opts.session_log.as_ref(), Instant::now());
+    let mut watch = GuestWatch::new(
+        &vi_queued_frames,
+        &gpu_diag,
+        opts.session_log.as_ref(),
+        Instant::now(),
+    );
     machine.set_diagnostics(Arc::clone(&watch.diagnostics));
     let mut periodic = opts
         .session_log
@@ -16037,6 +16128,7 @@ const GUEST_WATCH_QUANTA: u32 = 1024;
 struct GuestWatch {
     diagnostics: Arc<viberden_hos::GuestDiagnostics>,
     vi_queued_frames: Arc<std::sync::atomic::AtomicU64>,
+    gpu_diag: Arc<Mutex<CliGpuExecDiagnostics>>,
     log: Option<Arc<Mutex<SessionLogWriter>>>,
     quanta: u32,
     frames: u64,
@@ -16047,12 +16139,14 @@ struct GuestWatch {
 impl GuestWatch {
     fn new(
         vi_queued_frames: &Arc<std::sync::atomic::AtomicU64>,
+        gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
         log: Option<&Arc<Mutex<SessionLogWriter>>>,
         now: Instant,
     ) -> Self {
         Self {
             diagnostics: Arc::new(viberden_hos::GuestDiagnostics::default()),
             vi_queued_frames: Arc::clone(vi_queued_frames),
+            gpu_diag: Arc::clone(gpu_diag),
             log: log.cloned(),
             quanta: 0,
             frames: 0,
@@ -16088,11 +16182,15 @@ impl GuestWatch {
         let Some(snapshot) = self.diagnostics.take() else {
             return;
         };
+        let mut lines = snapshot.log_lines(trigger);
+        // The GPU lock is taken and dropped before the log lock, as everywhere else.
+        if let Ok(diag) = self.gpu_diag.lock() {
+            lines.extend(diag.parked_channel_lines(Instant::now()));
+        }
         if let Some(log) = &self.log
             && let Ok(mut writer) = log.lock()
         {
-            let written = snapshot
-                .log_lines(trigger)
+            let written = lines
                 .iter()
                 .try_for_each(|line| writer.write_config_line(line))
                 .and_then(|()| writer.flush());
@@ -24777,6 +24875,38 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 1, 2]
         );
+    }
+
+    #[test]
+    fn a_stall_report_names_the_semaphore_each_channel_waits_for() {
+        use viberden_gpu_core::maxwell::{ParkedAcquire, SemaphoreAcquireOp};
+        let start = std::time::Instant::now();
+        let after = |ms| start + std::time::Duration::from_millis(ms);
+        let on = |payload, word| {
+            Some(ParkedAcquire {
+                addr: viberden_types::GpuVAddr::new(0x18_1507_5004),
+                payload,
+                op: SemaphoreAcquireOp::Equal,
+                word,
+            })
+        };
+        let mut diag = super::CliGpuExecDiagnostics::new(false);
+        diag.record_parked(11, on(1, 0), start);
+        // The same acquire retried keeps its start; the word it finds is the last one.
+        diag.record_parked(11, on(1, 3), after(500));
+        assert_eq!(
+            diag.parked_channel_lines(after(1500)),
+            [
+                "[Guest][gpu_wait] fd=11 semaphore=0x1815075004 op=Equal want=0x1 has=0x3 waiting_ms=1500"
+            ]
+        );
+        // Another acquire starts a new wait, and a channel that runs leaves the report.
+        diag.record_parked(11, on(2, 3), after(2000));
+        assert!(
+            diag.parked_channel_lines(after(2100))[0].ends_with("want=0x2 has=0x3 waiting_ms=100")
+        );
+        diag.record_parked(11, None, after(2200));
+        assert_eq!(diag.parked_channel_lines(after(2300)), [""; 0]);
     }
 
     #[test]
@@ -36387,6 +36517,50 @@ mod tests {
                 .min_val;
             assert_eq!(after_second, 1);
             assert!(!notify.has_in_flight());
+
+            // Channel 1 waits for 2; channel 2 releases 2 and 3 before channel 1 looks again. The
+            // awaited value was there, so the channel goes on although the word is 3 by then.
+            pb1[2 * 2 + 1] = 2;
+            assert_eq!(
+                client.submit_words(ch1_fd, pb1_va, gpu_pb1, &pb1),
+                NvResult::Success.as_u32()
+            );
+            viberden_hos::services::nvdrv::drain_gpu_backend(&client.booted.nvdrv_state);
+            pb2[2 * 2 + 1] = 2;
+            push_maxwell_one(&mut pb2, 0, puller_method::SEMAPHORE_SEQUENCE, 3);
+            push_maxwell_one(
+                &mut pb2,
+                0,
+                puller_method::SEMAPHORE_TRIGGER,
+                (1_u32 << 24) | 2,
+            );
+            assert_eq!(
+                client.submit_words(ch2_fd, pb2_va, gpu_pb2, &pb2),
+                NvResult::Success.as_u32()
+            );
+            viberden_hos::services::nvdrv::drain_gpu_backend(&client.booted.nvdrv_state);
+            viberden_hos::services::nvdrv::resume_parked_gpu_channels(&client.booted.nvdrv_state)
+                .unwrap();
+            viberden_hos::services::nvdrv::drain_gpu_backend(&client.booted.nvdrv_state);
+            let mut word = [0_u8; 4];
+            client
+                .hle
+                .read_bytes(GuestVAddr::new(sem_va), &mut word)
+                .unwrap();
+            assert_eq!(u32::from_le_bytes(word), 3);
+            let after_passed_value = client
+                .booted
+                .nvdrv_state
+                .lock()
+                .unwrap()
+                .syncpoints()
+                .slot(post_sp)
+                .unwrap()
+                .min_val;
+            assert_eq!(
+                after_passed_value, 2,
+                "the awaited value must not be missed"
+            );
 
             let d = diag.lock().unwrap();
             assert!(d.exec_errors.is_empty(), "{:?}", d.exec_errors);

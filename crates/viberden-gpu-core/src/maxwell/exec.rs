@@ -25,13 +25,14 @@ use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
 
 use super::{
-    BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DmaClearOp, DmaCopyOp, DmaOperandLayout,
-    DmaRemapPayload, DrawStateGens, FailClosed3dSink, Fermi2dEngine, Fermi2dFilter, Fermi2dSurface,
-    Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, InlineCbufBatch, KeplerComputeSink,
-    MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dDrawSink, Maxwell3dDrawState,
-    Maxwell3dEngine, MaxwellComputeEngine, MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits,
-    NativeQmdScheduler, NativeRootTables, Puller, PullerLimits, SemaphoreAcquireOp,
-    SemaphoreAction, SyncpointAction, TuringMmeProgramSnapshot, TuringMmeSharedContext,
+    AcquireCheck, AcquireWaiters, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DmaClearOp,
+    DmaCopyOp, DmaOperandLayout, DmaRemapPayload, DrawStateGens, FailClosed3dSink, Fermi2dEngine,
+    Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, InlineCbufBatch,
+    KeplerComputeSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dDrawSink,
+    Maxwell3dDrawState, Maxwell3dEngine, MaxwellComputeEngine, MaxwellFrontError, MaxwellOp,
+    MaxwellOpKind, MmeLimits, NativeQmdScheduler, NativeRootTables, Puller, PullerLimits,
+    SemaphoreAcquireOp, SemaphoreAction, SyncpointAction, TuringMmeProgramSnapshot,
+    TuringMmeSharedContext,
     back_op::Front3dOp,
     block_linear_footprint_bytes,
     engine_2d::sample_coord_fixed_2x,
@@ -723,6 +724,9 @@ pub struct SubmitStats {
     pub compute_dispatches: u64,
     /// Times the channel stopped at a semaphore acquire whose value was not there yet.
     pub acquire_suspensions: u64,
+    /// Acquires passed because their value was there once, although a later release replaced it
+    /// before the parked channel looked again.
+    pub acquires_met_late: u64,
     /// Wall time spent fetching/decoding GPFIFO pushbuffer entries (ns).
     pub fetch_ns: u64,
     /// Wall time spent in `Maxwell3dEngine::call_method_with_bus` (including MME macros) (ns).
@@ -783,6 +787,9 @@ impl SubmitStats {
         self.acquire_suspensions = self
             .acquire_suspensions
             .saturating_add(other.acquire_suspensions);
+        self.acquires_met_late = self
+            .acquires_met_late
+            .saturating_add(other.acquires_met_late);
         self.fetch_ns = self.fetch_ns.saturating_add(other.fetch_ns);
         self.m3d_front_ns = self.m3d_front_ns.saturating_add(other.m3d_front_ns);
         self.m3d_op_ns = self.m3d_op_ns.saturating_add(other.m3d_op_ns);
@@ -1017,6 +1024,21 @@ struct ParkedWork {
     ops: VecDeque<MaxwellOp>,
     /// Entries not fetched yet, with the end of each submit.
     queue: VecDeque<QueuedWork>,
+    /// Semaphore word that left the acquire unmet when it was last checked.
+    word: u32,
+}
+
+/// Semaphore acquire that holds a channel, so a stall can say what it waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParkedAcquire {
+    /// GPU address of the semaphore.
+    pub addr: GpuVAddr,
+    /// Awaited value.
+    pub payload: u32,
+    /// How the word is compared with the awaited value.
+    pub op: SemaphoreAcquireOp,
+    /// Word found at the last check.
+    pub word: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1740,6 +1762,7 @@ pub struct MaxwellFrontExecutor {
     /// Set while the channel waits for a semaphore that the CPU or another channel has not
     /// released yet; the hardware puller stalls there, so later work queues behind it.
     parked: Option<ParkedWork>,
+    waiters: AcquireWaiters,
     ops_3d_scratch: Vec<Front3dOp>,
     decoded_scratch: Vec<MaxwellOp>,
     single_op_scratch: Vec<MaxwellOp>,
@@ -1750,6 +1773,13 @@ pub struct MaxwellFrontExecutor {
     pending_cbuf_scratch: PendingCbufWrite,
     /// Gates per-op `Instant::now()` profiling timers (`false` when `--stats perf` is off).
     timing_enabled: bool,
+}
+
+impl Drop for MaxwellFrontExecutor {
+    fn drop(&mut self) {
+        // The waits outlive the channel, and its handle may be used again.
+        self.waiters.forget(self.channel);
+    }
 }
 
 impl MaxwellFrontExecutor {
@@ -1788,6 +1818,7 @@ impl MaxwellFrontExecutor {
             last_sync_seq: 0,
             last_op_tag: "init",
             parked: None,
+            waiters: AcquireWaiters::default(),
             ops_3d_scratch: Vec::new(),
             decoded_scratch: Vec::new(),
             single_op_scratch: Vec::new(),
@@ -1798,6 +1829,31 @@ impl MaxwellFrontExecutor {
             pending_cbuf_scratch: PendingCbufWrite::default(),
             timing_enabled: true,
         })
+    }
+
+    /// Attaches the waits shared by the channels of the session, seen from this channel's address
+    /// space.
+    pub fn set_acquire_waiters(&mut self, waiters: AcquireWaiters) {
+        self.waiters = waiters;
+    }
+
+    /// Decides an acquire by the word just read, or by a release that met it while the channel was
+    /// parked and that a later one has overwritten since.
+    fn acquire_passes(
+        &self,
+        check: AcquireCheck,
+        addr: GpuVAddr,
+        payload: u32,
+        op: SemaphoreAcquireOp,
+        stats: &mut SubmitStats,
+    ) -> bool {
+        if check.met {
+            self.waiters.forget(self.channel);
+            return true;
+        }
+        let met = self.waiters.wait(self.channel, addr, payload, op);
+        stats.acquires_met_late = stats.acquires_met_late.saturating_add(u64::from(met));
+        met
     }
 
     /// Enables or disables per-op `Instant::now()` timing collection on this front executor.
@@ -1821,6 +1877,23 @@ impl MaxwellFrontExecutor {
     #[must_use]
     pub const fn is_parked(&self) -> bool {
         self.parked.is_some()
+    }
+
+    /// Returns the acquire this channel is parked on.
+    #[must_use]
+    pub fn parked_acquire(&self) -> Option<ParkedAcquire> {
+        let parked = self.parked.as_ref()?;
+        match parked.ops.front()?.kind {
+            MaxwellOpKind::Semaphore(SemaphoreAction::Acquire { addr, payload, op }) => {
+                Some(ParkedAcquire {
+                    addr,
+                    payload,
+                    op,
+                    word: parked.word,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Returns a cloned handle to the TSG-shared MME64 program store context.
@@ -1861,6 +1934,7 @@ impl MaxwellFrontExecutor {
         self.native_ampere_seen = false;
         self.last_sync_seq = 0;
         self.parked = None;
+        self.waiters.forget(self.channel);
         self.pending_cbuf_scratch.clear();
         Ok(())
     }
@@ -1887,7 +1961,11 @@ impl MaxwellFrontExecutor {
         queue.extend(queued);
         let mut ops = std::mem::take(&mut self.work_ops_scratch);
         ops.clear();
-        let work = ParkedWork { ops, queue };
+        let work = ParkedWork {
+            ops,
+            queue,
+            word: 0,
+        };
         self.run(work, sink, &mut stats)?;
         Ok(stats)
     }
@@ -1961,7 +2039,8 @@ impl MaxwellFrontExecutor {
                             pending_cbuf.flush(sink)?;
                             stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
                             self.last_op_tag = "puller_semaphore_acquire";
-                            if !sink.check_acquire(*addr, *payload, *compare)? {
+                            let check = sink.check_acquire(*addr, *payload, *compare)?;
+                            if !self.acquire_passes(check, *addr, *payload, *compare, stats) {
                                 if let Some(tb) = t_batch {
                                     let post_sub = sink.sync_back_ns();
                                     let batch_ns =
@@ -1971,6 +2050,7 @@ impl MaxwellFrontExecutor {
                                     );
                                 }
                                 work.ops.push_front(op);
+                                work.word = check.word;
                                 stats.acquire_suspensions =
                                     stats.acquire_suspensions.saturating_add(1);
                                 self.parked = Some(work);
@@ -2033,6 +2113,7 @@ impl MaxwellFrontExecutor {
                             let pre_sub = sink.sync_back_ns();
                             decoded.clear();
                             let channel = self.channel;
+                            let mut unmet_word = 0;
                             let stream_res = puller.stream_words(
                                 channel,
                                 work_seq,
@@ -2268,7 +2349,12 @@ impl MaxwellFrontExecutor {
                                                 stats.semaphore_acquires =
                                                     stats.semaphore_acquires.saturating_add(1);
                                                 self.last_op_tag = "puller_semaphore_acquire";
-                                                if !sink.check_acquire(*addr, *payload, *compare)? {
+                                                let check =
+                                                    sink.check_acquire(*addr, *payload, *compare)?;
+                                                if !self.acquire_passes(
+                                                    check, *addr, *payload, *compare, stats,
+                                                ) {
+                                                    unmet_word = check.word;
                                                     return Ok(StreamControl::ParkSemaphore(op));
                                                 }
                                                 return Ok(StreamControl::Continue);
@@ -2298,6 +2384,7 @@ impl MaxwellFrontExecutor {
                                         );
                                     }
                                     work.ops.push_back(unmet_op);
+                                    work.word = unmet_word;
                                     work.ops.extend(decoded.drain(..));
                                     stats.acquire_suspensions =
                                         stats.acquire_suspensions.saturating_add(1);
@@ -2555,7 +2642,7 @@ impl MaxwellFrontExecutor {
                 SemaphoreAction::Acquire { addr, payload, op } => {
                     self.last_op_tag = "puller_semaphore_acquire";
                     stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
-                    if sink.check_acquire(addr, payload, op)? {
+                    if sink.check_acquire(addr, payload, op)?.met {
                         Ok(())
                     } else {
                         Err(GpuExecError::UnsupportedOp {
@@ -2694,6 +2781,7 @@ pub struct MaxwellBackExecutor {
     fermi_2d: Fermi2dEngine,
     maxwell_compute: MaxwellComputeEngine,
     cached_draw_snap: Option<CachedDrawSnap>,
+    waiters: AcquireWaiters,
     last_op_tag: &'static str,
     timing_enabled: bool,
     queued_mode: bool,
@@ -2731,6 +2819,7 @@ impl MaxwellBackExecutor {
             fermi_2d: Fermi2dEngine::new(),
             maxwell_compute,
             cached_draw_snap: None,
+            waiters: AcquireWaiters::default(),
             last_op_tag: "init",
             timing_enabled: true,
             queued_mode,
@@ -2738,6 +2827,25 @@ impl MaxwellBackExecutor {
             free_draw_deltas: Vec::new(),
             free_cbuf_batches: Vec::new(),
         })
+    }
+
+    /// Attaches the waits that the releases of this channel may meet.
+    pub fn set_acquire_waiters(&mut self, waiters: AcquireWaiters) {
+        self.maxwell_compute.set_acquire_waiters(waiters.clone());
+        self.waiters = waiters;
+    }
+
+    /// Writes a semaphore release and meets the acquires that wait for its value.
+    fn release_semaphore(
+        &self,
+        bus: &mut dyn GpuMemoryBus,
+        addr: GpuVAddr,
+        payload: u32,
+        byte_len: ByteLen,
+    ) -> Result<(), GpuExecError> {
+        write_semaphore_release(bus, addr, payload, byte_len)?;
+        self.waiters.landed(addr, payload);
+        Ok(())
     }
 
     /// Enables or disables per-op `Instant::now()` timing collection on this back executor.
@@ -3054,7 +3162,7 @@ impl MaxwellBackExecutor {
                 self.last_op_tag = "puller_semaphore_release";
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res =
-                    write_semaphore_release(bus, addr, payload, ByteLen::new(u64::from(byte_len)));
+                    self.release_semaphore(bus, addr, payload, ByteLen::new(u64::from(byte_len)));
                 if let Some(t0) = t {
                     stats.dma_i2m_ns = stats
                         .dma_i2m_ns
@@ -3073,7 +3181,7 @@ impl MaxwellBackExecutor {
                 self.last_op_tag = "3d_semaphore_report";
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 let res =
-                    write_semaphore_release(bus, addr, payload, ByteLen::new(u64::from(byte_len)));
+                    self.release_semaphore(bus, addr, payload, ByteLen::new(u64::from(byte_len)));
                 if let Some(t) = t_3o {
                     stats.m3d_op_ns = stats
                         .m3d_op_ns
@@ -3165,8 +3273,7 @@ impl MaxwellBackExecutor {
             BackOp::DmaQueryReport(report) => {
                 self.last_op_tag = "dma_query_report";
                 let t = self.timing_enabled.then(std::time::Instant::now);
-                let res =
-                    write_semaphore_release(bus, report.addr, report.payload, report.byte_len);
+                let res = self.release_semaphore(bus, report.addr, report.payload, report.byte_len);
                 if let Some(t0) = t {
                     stats.dma_i2m_ns = stats
                         .dma_i2m_ns
@@ -3433,6 +3540,13 @@ impl MaxwellChannelExecutor {
         })
     }
 
+    /// Attaches the waits shared by the channels of the session, seen from this channel's address
+    /// space.
+    pub fn set_acquire_waiters(&mut self, waiters: AcquireWaiters) {
+        self.back.set_acquire_waiters(waiters.clone());
+        self.front.set_acquire_waiters(waiters);
+    }
+
     /// Enables or disables per-op `Instant::now()` timing collection on this executor.
     pub fn set_timing_enabled(&mut self, enabled: bool) {
         self.front.set_timing_enabled(enabled);
@@ -3587,6 +3701,12 @@ impl MaxwellChannelExecutor {
     #[must_use]
     pub const fn is_parked(&self) -> bool {
         self.front.is_parked()
+    }
+
+    /// Returns the acquire this channel is parked on.
+    #[must_use]
+    pub fn parked_acquire(&self) -> Option<ParkedAcquire> {
+        self.front.parked_acquire()
     }
 
     /// Retries the work a parked channel holds. Returns the statistics of what ran and the
@@ -7439,6 +7559,68 @@ mod tests {
     }
 
     #[test]
+    fn a_parked_channel_goes_on_after_the_counter_it_waits_for_moved_past_the_value() {
+        const PB: u64 = 0x1000;
+        const SEM: u64 = 0x2000;
+        let mut bus = MockGpuBus::new(0);
+        bus.map_region(PB, 0x1000);
+        bus.map_region(SEM, 0x1000);
+        let session = crate::maxwell::AcquireWaiters::default();
+        let channel = |index| {
+            let handle = ChannelHandle::from_raw_parts(index, 1).unwrap();
+            let mut exec = MaxwellChannelExecutor::with_defaults(handle).unwrap();
+            exec.set_acquire_waiters(session.in_space(7));
+            exec
+        };
+        let mut run = |exec: &mut MaxwellChannelExecutor, triggers: &[(u32, u32)]| {
+            let mut pb = Vec::new();
+            push_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_HIGH, 0);
+            push_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_LOW, 0x2000);
+            for &(payload, trigger) in triggers {
+                push_one(&mut pb, 0, puller_method::SEMAPHORE_SEQUENCE, payload);
+                push_one(&mut pb, 0, puller_method::SEMAPHORE_TRIGGER, trigger);
+            }
+            bus.write_words(PB, &pb);
+            let entry = [make_gpfifo_entry(PB, pb.len())];
+            exec.submit_gpfifo(WorkSeq::new(1), &entry, &mut bus)
+                .unwrap();
+            exec.resume(&mut bus).unwrap().1
+        };
+        let (acquire, release) = (1, 2);
+
+        // Both consumers wait for 0xC3 when the producer releases it and the next value at once.
+        let mut consumers = vec![channel(1), channel(2)];
+        for consumer in &mut consumers {
+            run(consumer, &[(0xC3, acquire)]);
+            assert!(consumer.is_parked());
+        }
+        let mut producer = channel(3);
+        run(&mut producer, &[(0xC3, release), (0xC4, release)]);
+        for consumer in &mut consumers {
+            assert_eq!(
+                run(consumer, &[]),
+                2,
+                "the parked submit and this empty one"
+            );
+        }
+
+        // A value that was released before the channel waited for it does not count.
+        run(&mut consumers[0], &[(0xC3, acquire)]);
+        assert!(consumers[0].is_parked());
+        // Another value meanwhile does not either.
+        run(&mut producer, &[(0xC5, release)]);
+        run(&mut consumers[0], &[]);
+        assert!(consumers[0].is_parked());
+
+        // A closed channel leaves nothing behind for the next one with its handle.
+        run(&mut producer, &[(0xC3, release), (0xC4, release)]);
+        consumers[0] = channel(4);
+        let mut reopened = channel(1);
+        run(&mut reopened, &[(0xC3, acquire)]);
+        assert!(reopened.is_parked());
+    }
+
+    #[test]
     fn puller_semaphore_acquire_equal_gequal_and_mask_against_guest_memory() {
         let mut bus = MockGpuBus::new(0);
         let pb_va = 0x1000u64;
@@ -7489,11 +7671,18 @@ mod tests {
                 "acquire {payload:#x} op {trigger_op}"
             );
             assert!(exec.is_parked());
+            let found = u32::from_le_bytes(bus.read_vec(sem_va, 4).try_into().unwrap());
+            let named = |exec: &MaxwellChannelExecutor| {
+                let on = exec.parked_acquire().unwrap();
+                (on.addr.get(), on.payload, on.word)
+            };
+            assert_eq!(named(exec), (sem_va, payload, found));
             assert_eq!(exec.resume(bus).unwrap().1, 0, "still unmet");
-            assert!(exec.is_parked());
+            assert_eq!(named(exec), (sem_va, payload, found));
             bus.write_words(sem_va, &[satisfy]);
             assert_eq!(exec.resume(bus).unwrap().1, 1);
             assert!(!exec.is_parked());
+            assert_eq!(exec.parked_acquire(), None);
         };
 
         // Equal: 5 passes against 5; 6 waits for 6.

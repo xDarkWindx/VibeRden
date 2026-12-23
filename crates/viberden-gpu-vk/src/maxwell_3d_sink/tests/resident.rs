@@ -2092,6 +2092,107 @@ fn resident_batching_combines_multiple_ops_into_single_submit() {
     assert_eq!(sink.finish().unwrap().error_count, 0);
 }
 
+/// Zelda Echoes of Wisdom draws its last pass in `R11G11B10_FLOAT` and has the 2D engine write it
+/// to the sRGB screen buffer; the bits were copied unconverted and the picture was noise.
+#[test]
+fn resident_blit_2d_between_formats_of_one_size_converts_like_the_exact_path() {
+    use viberden_gpu_core::maxwell::{
+        Fermi2dFilter, Fermi2dOperation, Fermi2dOrigin, Fermi2dRect, Fermi2dSurface,
+        Fermi2dSurfaceLayout, Maxwell2dBlitOp,
+    };
+    let (w, h) = (16u32, 16u32);
+    let bytes = (w * h * 4) as usize;
+    let (src_va, dst_va) = (0x0044_0000u64, 0x0045_0000u64);
+    let mut bus = ResidentTestBus::new(0xB_0000_0000);
+    for va in [src_va, dst_va] {
+        bus.inner.map_zero(va, bytes);
+    }
+    let clear = Maxwell3dClearSnapshot {
+        rt_index: 0,
+        layer: 0,
+        rt: Some(Maxwell3dRenderTarget {
+            layer_stride: 0,
+            is_volume: false,
+            slot: 0,
+            address: GpuVAddr::new(src_va),
+            width: w * 4,
+            height: h,
+            depth: 1,
+            format: 0xE0,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(src_va), ByteLen::new(bytes as u64)).unwrap(),
+        }),
+        zeta: None,
+        clear_color: [0.5, 0.25, 0.125, 1.0],
+        clear_color_bits: [0; 4],
+        clear_depth: 1.0,
+        clear_stencil: 0,
+        clear_r: true,
+        clear_g: true,
+        clear_b: true,
+        clear_a: true,
+        clear_z: false,
+        clear_s: false,
+        scissor: None,
+        window_origin: Maxwell3dWindowOrigin::default(),
+        surface_clip: Maxwell3dSurfaceClip::default(),
+        framebuffer_srgb: false,
+    };
+    let surface = |va: u64, format: u32| Fermi2dSurface {
+        address: GpuVAddr::new(va),
+        width: w,
+        height: h,
+        depth: 1,
+        layer: 0,
+        format,
+        layout: Fermi2dSurfaceLayout::Linear { pitch: w * 4 },
+    };
+    #[expect(
+        clippy::default_trait_access,
+        reason = "WritePos is internal to viberden-memory-model"
+    )]
+    let pos = Default::default();
+    let rect = Fermi2dRect {
+        x0: 0,
+        y0: 0,
+        x1: w,
+        y1: h,
+    };
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        validation: true,
+        residency_mode: viberden_policy::GpuResidencyMode::Resident,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    sink.clear(&clear, &mut bus).unwrap();
+    let blit = Maxwell2dBlitOp {
+        pos,
+        channel: viberden_types::ChannelHandle::from_raw_parts(1, 1).unwrap(),
+        reads: Vec::new(),
+        guest_memory_writes: Vec::new(),
+        operation: Fermi2dOperation::SrcCopy,
+        filter: Fermi2dFilter::Point,
+        origin: Fermi2dOrigin::Center,
+        src: surface(src_va, 0xE0),
+        dst: surface(dst_va, 0xD6),
+        src_rect: rect,
+        dst_rect: rect,
+        clip_rect: None,
+        src_x0: 0,
+        src_y0: 0,
+        du_dx: 1 << 32,
+        dv_dy: 1 << 32,
+    };
+    assert!(sink.try_resident_blit_2d(&blit, &mut bus).unwrap());
+    sink.land_handle()
+        .land_all_dirty_surfaces(&mut bus)
+        .unwrap();
+    let mut texel = [0u8; 4];
+    bus.read_gpu(GpuVAddr::new(dst_va), &mut texel).unwrap();
+    // Linear 0.5, 0.25 and 0.125 encoded as sRGB.
+    assert_eq!(texel, [188, 137, 99, 255]);
+    assert_eq!(sink.finish().unwrap().error_count, 0);
+}
+
 #[test]
 fn resident_blit_2d_srgb_unorm_alias_copy_stays_on_gpu_with_exact_bytes() {
     use viberden_gpu_core::maxwell::{

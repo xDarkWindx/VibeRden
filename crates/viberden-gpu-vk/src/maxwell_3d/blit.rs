@@ -58,6 +58,7 @@ impl Maxwell3dVkSession {
         let mismatch = src_resident.is_some_and(|f| f != req.src_vk_format)
             || dst_resident.is_some_and(|f| f != req.dst_vk_format);
         let raw_copy = mismatch
+            && req.same_guest_format
             && resident_blit_is_raw_alias_copy(
                 &req.src_offsets,
                 &req.dst_offsets,
@@ -94,7 +95,8 @@ impl Maxwell3dVkSession {
         let is_depth_to_r32_direct_copy =
             is_depth_to_color && forward_1to1 && dst_format == vk::Format::R32_SFLOAT;
         let is_depth_to_color_blit = is_depth_to_color && !is_depth_to_r32_direct_copy;
-        let raw_same_bpp_copy = !is_depth_copy
+        let raw_same_bpp_copy = req.same_guest_format
+            && !is_depth_copy
             && !is_depth_to_color
             && !self_overlap
             && forward_1to1

@@ -63,6 +63,9 @@ impl VkMaxwell3dSink {
             bus,
         )?;
 
+        // Two formats of one texel size still make the engine convert, e.g. a linear
+        // `R11G11B10_FLOAT` picture written to an sRGB screen buffer.
+        let same_guest_format = src_vk_format == dst_vk_format;
         let target = ActiveSessionKey::single(
             dst_key.width.max(1),
             dst_key.height.max(1),
@@ -128,7 +131,7 @@ impl VkMaxwell3dSink {
         // copied via Fermi2D `A8B8G8R8`) entirely on GPU without landing to RAM.
         if !is_verify_blit
             && forward_1to1
-            && src_vk_format == dst_vk_format
+            && same_guest_format
             && !src_is_depth_copy
             && !ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges)
             && !snapshots.iter().any(|s| s.key == src_key)
@@ -166,11 +169,12 @@ impl VkMaxwell3dSink {
         // A 1:1 copy between sRGB/UNORM aliases stays resident as a raw image copy.
         let format_mismatch = (src_resident.is_some_and(|f| f != src_vk_format)
             || dst_resident.is_some_and(|f| f != dst_vk_format))
-            && !crate::maxwell_3d::resident_blit_is_raw_alias_copy(
-                &src_offsets,
-                &dst_offsets,
-                [(src_vk_format, src_resident), (dst_vk_format, dst_resident)],
-            );
+            && !(same_guest_format
+                && crate::maxwell_3d::resident_blit_is_raw_alias_copy(
+                    &src_offsets,
+                    &dst_offsets,
+                    [(src_vk_format, src_resident), (dst_vk_format, dst_resident)],
+                ));
         if distinct_overlap || format_mismatch {
             let mut overlap_phys = Vec::with_capacity(
                 src_key
@@ -364,6 +368,7 @@ impl VkMaxwell3dSink {
             src_page_stamps,
             dst_key,
             dst_vk_format,
+            same_guest_format,
             initial_dst,
             dst_packing_meta,
             dst_region_write_epoch,

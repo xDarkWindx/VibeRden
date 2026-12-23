@@ -187,6 +187,8 @@ pub(crate) struct ResidentBlit2dReq<'a> {
     pub(crate) src_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     pub(crate) dst_key: ResidentSurfaceKey,
     pub(crate) dst_vk_format: vk::Format,
+    /// The guest gave both surfaces one format, so a 1:1 copy moves the bytes unchanged.
+    pub(crate) same_guest_format: bool,
     pub(crate) initial_dst: Option<&'a [u8]>,
     pub(crate) dst_packing_meta: ResidentSurfacePackingMeta,
     pub(crate) dst_region_write_epoch: Option<u64>,

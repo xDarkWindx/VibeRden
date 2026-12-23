@@ -24,6 +24,12 @@
 *.nca
 *.nro
 *.nso
+*.nup
+*.tik
+*.cert
+*.bfttf
+*[Ff]irmware*.zip
+sysdata/
 *.keys
 prod.keys
 title.keys

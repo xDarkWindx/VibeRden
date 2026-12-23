@@ -4597,14 +4597,16 @@ impl CliGpuExecDiagnostics {
 }
 
 /// Error label without what changes between occurrences of the same problem: the GPU address and
-/// length, the offset of the instruction in its shader and the raw instruction word.
+/// length, the offset of the instruction in its shader, the raw instruction word, and the frame and
+/// counters of a wait.
 fn gpu_exec_error_kind(label: &str) -> String {
     const RAW_WORD_CHARS: usize = "0x0123456789abcdef".len();
     let mut kind = String::with_capacity(label.len());
     let mut after_offset = false;
     for word in label.split_inclusive(' ') {
-        let varies = word.starts_with("va=")
-            || word.starts_with("len=")
+        let varies = ["va=", "len=", "frame=", "threshold=", "reached="]
+            .iter()
+            .any(|name| word.starts_with(name))
             || (word.starts_with("0x")
                 && (after_offset || word.trim_end().len() >= RAW_WORD_CHARS));
         kind.push_str(if varies { "* " } else { word });
@@ -17183,7 +17185,7 @@ fn execute_vi_present_job(
     // Snapshot `gpu_diag` and drop its lock BEFORE waiting on GPU or reading guest memory.
     if direct_present.is_some() || stream_frames || trace_cb.is_some() {
         for (sp_id, threshold) in info.fences.into_iter().flatten() {
-            let (result, _) = viberden_hos::services::nvdrv::wait_syncpoint_blocking(
+            let (result, reached) = viberden_hos::services::nvdrv::wait_syncpoint_blocking(
                 nvdrv_cb,
                 sp_id,
                 threshold,
@@ -17193,7 +17195,11 @@ fn execute_vi_present_job(
             if result != viberden_hos::services::nvdrv::NvResult::Success
                 && let Ok(mut diag) = diag_cb.lock()
             {
-                diag.record_err(format!("present_fence_not_reached: {result:?}"));
+                diag.record_err(format!(
+                    "present_fence_not_reached: {result:?} frame={} syncpoint={sp_id} \
+                     threshold={threshold} reached={reached}",
+                    info.frame_number
+                ));
             }
         }
         if info.fences.iter().all(Option::is_none) {
@@ -25249,6 +25255,24 @@ mod tests {
             ]
         );
         assert_eq!(unmapped.exec_errors_overflow, 0);
+
+        // Frames that were shown too early are one kind per syncpoint.
+        let mut presents = super::CliGpuExecDiagnostics::new(false);
+        for (frame, syncpoint) in [(7, 1), (8, 1), (9, 2)] {
+            presents.record_err(format!(
+                "present_fence_not_reached: Timeout frame={frame} syncpoint={syncpoint} \
+                 threshold={} reached={}",
+                frame * 4,
+                frame * 4 - 1
+            ));
+        }
+        assert_eq!(
+            presents
+                .exec_errors_in_order()
+                .map(|(_, count)| count)
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
 
         // The same missing feature in two shaders is one kind; two unknown opcodes are two.
         let mut shaders = super::CliGpuExecDiagnostics::new(false);

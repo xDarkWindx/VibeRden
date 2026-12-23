@@ -24,6 +24,7 @@ pub mod irs;
 pub mod ldn;
 pub mod lm;
 pub mod mii;
+mod mii_tables;
 pub mod mm;
 pub mod nfp;
 pub mod ngc;

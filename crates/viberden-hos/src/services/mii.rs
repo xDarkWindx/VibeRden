@@ -13,6 +13,7 @@ use crate::ipc::{
     ServiceHandler,
 };
 use crate::result::ResultCode;
+use crate::services::mii_tables as tables;
 
 const ERROR_MODULE_MII: u32 = 126;
 
@@ -419,51 +420,204 @@ impl MiiState {
     fn next_random_char_info(&mut self, age: u32, gender: u32, race: u32) -> [u8; CHAR_INFO_SIZE] {
         let seq = self.random_seq;
         self.random_seq = self.random_seq.wrapping_add(1);
-        let mut out = [0_u8; CHAR_INFO_SIZE];
-        copy_slice_into(&mut out, 0, &seq.to_le_bytes());
-        copy_slice_into(&mut out, 8, &age.to_le_bytes());
-        copy_slice_into(&mut out, 12, &race.to_le_bytes());
-        copy_slice_into(&mut out, 0x10, &[b'M', 0, b'i', 0, b'i', 0]);
-        if let Some(g) = out.get_mut(0x28) {
-            *g = u8::try_from(gender & 0x1).unwrap_or(0);
-        }
-        if let Some(h) = out.get_mut(0x29) {
-            *h = 64;
-        }
-        if let Some(b) = out.get_mut(0x2A) {
-            *b = 64;
-        }
-        out
+        // One draw apart, or the sequences of two Miis would be the same one shifted.
+        let seed = Draw(seq).next();
+        build_random_char_info(&mut Draw(seed), age, gender, race)
     }
 }
 
-fn build_default_char_info(index: u32) -> [u8; CHAR_INFO_SIZE] {
+/// Repeatable `SplitMix64` draws, so that a session makes the same Miis when it is replayed.
+struct Draw(u64);
+
+impl Draw {
+    const fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A number from 0 to `count - 1`, or 0 when there is nothing to choose from.
+    fn below(&mut self, count: u8) -> u8 {
+        self.next()
+            .checked_rem(u64::from(count))
+            .and_then(|value| u8::try_from(value).ok())
+            .unwrap_or(0)
+    }
+
+    fn one_of(&mut self, values: &[u8]) -> u8 {
+        let index = self.below(u8::try_from(values.len()).unwrap_or(u8::MAX));
+        values.get(usize::from(index)).copied().unwrap_or(0)
+    }
+
+    /// Random (version 4) UUID. The console refuses a Mii whose `create_id` is anything else.
+    fn create_id(&mut self) -> [u8; 16] {
+        let mut id = ((u128::from(self.next()) << 64) | u128::from(self.next())).to_le_bytes();
+        if let Some(version) = id.get_mut(6) {
+            *version = 0x40 | (*version & 0x0F);
+        }
+        if let Some(variant) = id.get_mut(8) {
+            *variant = 0x80 | (*variant & 0x3F);
+        }
+        id
+    }
+}
+
+/// `CharInfo` of a Mii with the console's default nickname. `looks` goes from `font_region` (0x26)
+/// to `mole_y` (0x56).
+fn char_info(create_id: [u8; 16], looks: [u8; 49]) -> [u8; CHAR_INFO_SIZE] {
     let mut out = [0_u8; CHAR_INFO_SIZE];
-    copy_slice_into(&mut out, 0, &(index.wrapping_add(1)).to_le_bytes());
-    copy_slice_into(&mut out, 4, &0x4D69_6930_u32.to_le_bytes());
-    let name: &[u16] = &[
-        u16::from(b'D'),
-        u16::from(b'e'),
-        u16::from(b'f'),
-        u16::from(b'a'),
-        u16::from(b'u'),
-        u16::from(b'l'),
-        u16::from(b't'),
-    ];
-    for (i, ch) in name.iter().enumerate() {
-        let off = 0x10_usize.saturating_add(i.saturating_mul(2));
-        copy_slice_into(&mut out, off, &ch.to_le_bytes());
+    copy_slice_into(&mut out, 0, &create_id);
+    for (i, unit) in "no name".encode_utf16().enumerate() {
+        let at = 0x10_usize.saturating_add(i.saturating_mul(2));
+        copy_slice_into(&mut out, at, &unit.to_le_bytes());
     }
-    if let Some(g) = out.get_mut(0x28) {
-        *g = u8::try_from(index & 1).unwrap_or(0);
-    }
-    if let Some(h) = out.get_mut(0x29) {
-        *h = 64;
-    }
-    if let Some(b) = out.get_mut(0x2A) {
-        *b = 64;
-    }
+    copy_slice_into(&mut out, 0x26, &looks);
     out
+}
+
+/// Built-in Mii `index`. Its `create_id` is always the same one, so a game that keeps it finds the
+/// Mii again.
+fn build_default_char_info(index: u32) -> [u8; CHAR_INFO_SIZE] {
+    let looks = usize::try_from(index)
+        .ok()
+        .and_then(|index| tables::BUILT_IN.get(index))
+        .copied()
+        .unwrap_or([0; 49]);
+    let create_id = Draw(0x4D69_6900_0000_0000 | u64::from(index)).create_id();
+    char_info(create_id, looks)
+}
+
+/// Mii of `CoreData::BuildRandom` (`Vibeden/src/core/hle/service/mii/types/core_data.cpp`): what is
+/// drawn, from which table, and the fixed sizes and places. `age` and `race` 3, and `gender` 2,
+/// mean any.
+fn build_random_char_info(
+    draw: &mut Draw,
+    age: u32,
+    gender: u32,
+    race: u32,
+) -> [u8; CHAR_INFO_SIZE] {
+    const FEMALE: u8 = 1;
+    const YOUNG: u8 = 0;
+    const ASIAN: u8 = 2;
+    let given = |value: u32, any: u32| u8::try_from(value).ok().filter(|_| value < any);
+    let mut mostly_middle = |low, middle, high| match draw.below(10) {
+        8.. => high,
+        4.. => middle,
+        _ => low,
+    };
+    let age = given(age, 3).unwrap_or_else(|| mostly_middle(YOUNG, 1, 2));
+    let race = given(race, 3).unwrap_or_else(|| mostly_middle(ASIAN, 1, 0));
+    let gender = given(gender, 2).unwrap_or_else(|| draw.below(2));
+    let female = gender == FEMALE;
+    let group = [gender.wrapping_mul(9), age.wrapping_mul(3), race]
+        .into_iter()
+        .fold(0_u8, u8::wrapping_add);
+    let row = |table: &[&'static [u8]], index: u8| -> &'static [u8] {
+        table.get(usize::from(index)).copied().unwrap_or(&[])
+    };
+    let at_rest = |table: &[u8], kind: u8| table.get(usize::from(kind)).copied().unwrap_or(0);
+
+    let lower = if female && age == YOUNG {
+        draw.below(3)
+    } else {
+        0
+    };
+    let y = |place: u8| place.saturating_add(lower);
+    let hair_color = draw.one_of(row(
+        &tables::HAIR_COLOR,
+        race.wrapping_mul(3).wrapping_add(age),
+    ));
+    let eye = draw.one_of(row(&tables::EYE, group));
+    let eyebrow = draw.one_of(row(&tables::EYEBROW, group));
+    // The turn is stored against the type's own turn at rest, so every type looks as straight.
+    let eye_turn = if female { 3 } else { 4 };
+    let eye_model = if female { 4 } else { 2 };
+    let eye_rotate = at_rest(&tables::EYE_ROTATE, eye)
+        .saturating_add(eye_turn)
+        .saturating_sub(at_rest(&tables::EYE_ROTATE, eye_model));
+    let eyebrow_model = if race == ASIAN { 6 } else { 0 };
+    let eyebrow_rotate = at_rest(&tables::EYEBROW_ROTATE, eyebrow)
+        .saturating_add(6)
+        .saturating_sub(at_rest(&tables::EYEBROW_ROTATE, eyebrow_model));
+    let has_hair_on_face = !female && age != YOUNG && draw.below(10) < 2;
+    let which = if has_hair_on_face { draw.below(4) } else { 0 };
+    let mut face_hair = |bit: u8| {
+        if which & bit == 0 {
+            0
+        } else {
+            draw.below(5).saturating_add(1)
+        }
+    };
+    let beard = face_hair(1);
+    let mustache = face_hair(2);
+    let worn = draw.below(100);
+    let glasses = row(&tables::GLASSES, age)
+        .iter()
+        .position(|below| worn < *below)
+        .and_then(|kind| u8::try_from(kind).ok())
+        .unwrap_or(0);
+
+    let looks = [
+        0,              // font_region
+        draw.below(12), // favorite_color
+        gender,
+        64, // height
+        64, // build
+        0,  // type
+        0,  // region_move
+        draw.one_of(row(&tables::FACELINE, group)),
+        draw.one_of(row(
+            &tables::FACELINE_COLOR,
+            gender.wrapping_mul(3).wrapping_add(race),
+        )),
+        draw.one_of(row(&tables::FACELINE_WRINKLE, group)),
+        draw.one_of(row(&tables::FACELINE_MAKEUP, group)),
+        draw.one_of(row(&tables::HAIR, group)),
+        hair_color,
+        draw.below(2), // hair_flip
+        eye,
+        draw.one_of(row(&tables::EYE_COLOR, race)),
+        4, // eye_scale
+        3, // eye_aspect
+        eye_rotate,
+        2, // eye_x
+        y(12),
+        eyebrow,
+        hair_color,
+        4, // eyebrow_scale
+        3, // eyebrow_aspect
+        eyebrow_rotate,
+        2, // eyebrow_x
+        y(if race == ASIAN { 9 } else { 10 }),
+        draw.one_of(row(&tables::NOSE, group)),
+        if female { 3 } else { 4 }, // nose_scale
+        y(9),
+        draw.one_of(row(&tables::MOUTH, group)),
+        if female {
+            draw.one_of(&tables::MOUTH_COLOR)
+        } else {
+            tables::MOUTH_COLOR[0]
+        },
+        4, // mouth_scale
+        3, // mouth_aspect
+        y(13),
+        hair_color, // beard_color
+        beard,
+        mustache,
+        4, // mustache_scale
+        y(10),
+        glasses,
+        8, // glass_color
+        4, // glass_scale
+        y(10),
+        0,  // mole_type
+        4,  // mole_scale
+        2,  // mole_x
+        20, // mole_y
+    ];
+    char_info(draw.create_id(), looks)
 }
 
 /// Horizon OS `mii:u` / `mii:e` root static service (`nn::mii::detail::IStaticService`).
@@ -1023,6 +1177,54 @@ mod tests {
         BUF_B0_VA, MockGuestMem, build_cmif_req, make_kernel, open_direct_session,
         resolve_move_session, send_cmif,
     };
+
+    /// A game refuses the whole Mii when one field is out of its range or the id is not a random one.
+    #[test]
+    fn built_in_and_random_miis_are_complete_and_valid() {
+        // Largest value of each field from `font_region` to `mole_y` (`CharInfo::Verify`).
+        let limits: [u8; 49] = [
+            3, 11, 1, 127, 127, 1, 3, 11, 9, 11, 11, 131, 99, 1, 59, 99, 7, 6, 7, 12, 18, 23, 99,
+            8, 6, 11, 12, 18, 17, 8, 18, 35, 99, 8, 6, 18, 99, 5, 5, 8, 16, 19, 99, 7, 20, 1, 8,
+            16, 30,
+        ];
+        let mut ids = std::collections::BTreeSet::new();
+        let mut check = |mii: [u8; CHAR_INFO_SIZE]| {
+            assert_eq!((mii[6] >> 4, mii[8] >> 6), (4, 2), "random UUID");
+            assert!(ids.insert(mii[..16].to_vec()), "each has its own id");
+            assert_eq!(mii[16..32], *b"n\0o\0 \0n\0a\0m\0e\0\0\0");
+            for (at, (value, limit)) in mii[0x26..].iter().zip(limits).enumerate() {
+                assert!(*value <= limit, "field {at}: {value} > {limit}");
+            }
+            assert!(mii[0x41] >= 3, "eyebrow_y starts at 3");
+            // Sizes no Mii of the console has at zero, and the drawn parts.
+            assert!(
+                [0x36, 0x3D, 0x43, 0x47, 0x4D, 0x51, 0x54]
+                    .iter()
+                    .all(|at| mii[*at] > 0)
+            );
+        };
+        for index in 0..6 {
+            check(build_default_char_info(index));
+        }
+        let mut state = MiiState::new();
+        let mut hair = std::collections::BTreeSet::new();
+        for (age, gender, race) in (0..48).map(|i| (i % 4, i / 4 % 3, i / 12)) {
+            for _ in 0..40 {
+                let mii = state.next_random_char_info(age, gender, race);
+                check(mii);
+                hair.insert(mii[0x31]);
+                if gender < 2 {
+                    assert_eq!(u32::from(mii[0x28]), gender);
+                }
+                let shaved = mii[0x4B] == 0 && mii[0x4C] == 0;
+                assert!(shaved || (mii[0x28] == 0 && age != 0), "only grown men");
+            }
+        }
+        assert!(hair.len() > 50, "drawn from the tables: {}", hair.len());
+        // The same session makes the same Miis again.
+        let again = |mut state: MiiState| state.next_random_char_info(3, 2, 3);
+        assert_eq!(again(MiiState::new()), again(MiiState::new()));
+    }
 
     #[test]
     fn mii_user_database_query_and_build_roundtrip() {

@@ -475,20 +475,15 @@ impl Maxwell3dVertexLayout {
             {
                 return Err(E::RecorderStateViolation("duplicate_vertex_attr_location"));
             }
-            let stream = self
-                .streams
-                .iter()
-                .find(|s| s.binding == attr.binding)
-                .ok_or(E::RecorderStateViolation("vertex_attr_missing_stream"))?;
-            let end = attr
-                .offset
+            if !self.streams.iter().any(|s| s.binding == attr.binding) {
+                return Err(E::RecorderStateViolation("vertex_attr_missing_stream"));
+            }
+            // An attribute may end past the stride, zero included: the hardware fetches it at
+            // `stride * vertex + offset` and the vertices just overlap. The draw's bounds checks
+            // look at where the last vertex ends.
+            attr.offset
                 .checked_add(attr.format.byte_size())
                 .ok_or(E::RecorderStateViolation("vertex_attr_offset_overflow"))?;
-            // Vulkan 1.3 and Tegra Maxwell explicitly allow `stride == 0` for constant/repeating
-            // vertex streams; bounds checks still enforce `vb.len() >= attr.offset + size`.
-            if stream.stride != 0 && end > stream.stride {
-                return Err(E::RecorderStateViolation("vertex_attr_exceeds_stride"));
-            }
         }
         Ok(())
     }

@@ -48,19 +48,24 @@ fn pure_validators_reject_invalid_format_topology_layout_and_policy_resolution()
         ))
     );
 
-    let bad_layout = Maxwell3dVertexLayout::single_stream(
-        8,
-        vec![Maxwell3dVertexAttribute {
-            location: 0,
-            binding: 0,
-            format: Maxwell3dVertexFormat::Float4,
-            offset: 0,
-        }],
-    );
+    let ends_at = |stride: u32, offset: u32| {
+        Maxwell3dVertexLayout::single_stream(
+            stride,
+            vec![Maxwell3dVertexAttribute {
+                location: 0,
+                binding: 0,
+                format: Maxwell3dVertexFormat::Float4,
+                offset,
+            }],
+        )
+    };
+    // Vertices that overlap are the guest's choice; an offset that cannot be added is not.
+    assert_eq!(ends_at(8, 0).validate(), Ok(()));
+    assert_eq!(ends_at(0, 0).validate(), Ok(()));
     assert_eq!(
-        bad_layout.validate(),
+        ends_at(8, u32::MAX).validate(),
         Err(VkBackendError::RecorderStateViolation(
-            "vertex_attr_exceeds_stride"
+            "vertex_attr_offset_overflow"
         ))
     );
 

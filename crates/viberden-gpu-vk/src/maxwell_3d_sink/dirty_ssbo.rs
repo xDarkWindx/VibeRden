@@ -1092,7 +1092,25 @@ impl DirtySsboIndex {
         true
     }
 
-    pub(super) fn retain_non_overlapping_pages(&self, pages: &mut Vec<PageIndex>) {
+    /// Whether the buffer `content_id` holds bytes of this range that memory does not have yet.
+    pub(super) fn owns_va(&self, content_id: u64, va: u64, len: u64) -> bool {
+        if !self.overlaps_va(va, len) {
+            return false;
+        }
+        let end = va.saturating_add(len);
+        let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .iter()
+            .filter(|r| r.content_id == content_id)
+            .any(|r| {
+                r.dirty_spans.iter().any(|&(s, e)| {
+                    va < r.entry_base.saturating_add(e) && r.entry_base.saturating_add(s) < end
+                })
+            })
+    }
+
+    /// Keeps the pages whose newest bytes are not in the buffer `content_id`.
+    pub(super) fn retain_pages_not_owned_by(&self, content_id: u64, pages: &mut Vec<PageIndex>) {
         if pages.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -1114,6 +1132,9 @@ impl DirtySsboIndex {
                 return true;
             }
             !guard.iter().any(|r| {
+                if r.content_id != content_id {
+                    return false;
+                }
                 let idx = r
                     .phys_ranges
                     .partition_point(|&(rs, rl)| rs.saturating_add(rl) <= s);

@@ -476,12 +476,7 @@ impl SsboContentCache {
         clippy::too_many_lines,
         reason = "tracks, rearms and refreshes hot pages in one walk"
     )]
-    fn refresh_hot_pages_if_needed(
-        &mut self,
-        entry_base: u64,
-        dirty_surfaces: Option<&DirtySurfaceIndex>,
-        bus: &mut dyn GpuMemoryBus,
-    ) {
+    fn refresh_hot_pages_if_needed(&mut self, entry_base: u64, bus: &mut dyn GpuMemoryBus) {
         let cur_submit_seq = self.submit_seq;
         let cur_global = bus.global_write_epoch();
         let cur_non_inline = bus.non_inline_write_epoch();
@@ -620,11 +615,7 @@ impl SsboContentCache {
                         continue;
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
-                    if self.dirty_ssbos.overlaps_va(va, hot.len as u64)
-                        || dirty_surfaces.is_some_and(|ds| {
-                            ds.overlaps(&[(hot.page.get().wrapping_shl(12), 0x1000)])
-                        })
-                    {
+                    if self.dirty_ssbos.owns_va(content_id, va, hot.len as u64) {
                         unchecked.push(idx);
                         continue;
                     }
@@ -664,11 +655,7 @@ impl SsboContentCache {
                         continue;
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
-                    if self.dirty_ssbos.overlaps_va(va, hot.len as u64)
-                        || dirty_surfaces.is_some_and(|ds| {
-                            ds.overlaps(&[(hot.page.get().wrapping_shl(12), 0x1000)])
-                        })
-                    {
+                    if self.dirty_ssbos.owns_va(content_id, va, hot.len as u64) {
                         unchecked.push(idx);
                         continue;
                     }
@@ -708,8 +695,9 @@ impl SsboContentCache {
                     }
                 }
             }
-            // Memory is behind the GPU in these pages. The stamps above already count their CPU
-            // writes as seen, so take that back: the first draw after the landing looks again.
+            // The buffer of this window has newer bytes than memory in these pages. The stamps above
+            // already count their CPU writes as seen, so take that back: the first draw after the
+            // landing looks again.
             for &idx in &unchecked {
                 if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
                     stamp.1 = ContentEpoch::ZERO;
@@ -924,7 +912,6 @@ impl SsboContentCache {
     fn refresh_gpu_dirty_clean_pages(
         &mut self,
         entry_base: u64,
-        dirty_surfaces: Option<&DirtySurfaceIndex>,
         bus: &mut dyn GpuMemoryBus,
     ) -> bool {
         let cur_armed = bus.armed_invalidation_epoch();
@@ -935,14 +922,14 @@ impl SsboContentCache {
             if entry.armed_invalidation_epoch.is_some()
                 && cur_armed == entry.armed_invalidation_epoch
             {
-                self.refresh_hot_pages_if_needed(entry_base, dirty_surfaces, bus);
+                self.refresh_hot_pages_if_needed(entry_base, bus);
                 return true;
             }
             if !entry.region_epochs.is_empty() && entry.region_epochs.is_valid(bus) {
                 if cur_armed.is_some() && !entry.page_stamps.is_empty() {
                     entry.armed_invalidation_epoch = cur_armed;
                 }
-                self.refresh_hot_pages_if_needed(entry_base, dirty_surfaces, bus);
+                self.refresh_hot_pages_if_needed(entry_base, bus);
                 return true;
             }
             if entry.page_stamps.is_empty() {
@@ -990,8 +977,9 @@ impl SsboContentCache {
             self.scratch_dirty_pages = dirty_pages;
             return false;
         }
-        // Filter out ANY physical page owned by a live GPU-dirty SSBO or resident surface BEFORE
-        // touching `arm_ro_gpu_range` or `bus.read_gpu` so we NEVER trigger a synchronous landing!
+        // The newest bytes of a page this window wrote are in its own buffer, so memory must not
+        // replace them. A page that something else wrote (another window, a surface, a report) has
+        // them there and nowhere else: `bus.read_gpu` lands them.
         if !dirty_pages.is_empty() {
             if let Some(entry) = self.entries.get(&entry_base)
                 && !entry.hot_pages.is_empty()
@@ -999,12 +987,7 @@ impl SsboContentCache {
                 dirty_pages.retain(|p| !entry.is_hot_page(*p));
             }
             self.dirty_ssbos
-                .retain_non_overlapping_pages(&mut dirty_pages);
-            if !dirty_pages.is_empty()
-                && let Some(ds) = dirty_surfaces
-            {
-                ds.retain_non_overlapping_pages(&mut dirty_pages);
-            }
+                .retain_pages_not_owned_by(cid, &mut dirty_pages);
         }
         if dirty_pages.is_empty() {
             if let Some(entry) = self.entries.get_mut(&entry_base) {
@@ -1014,7 +997,7 @@ impl SsboContentCache {
                 }
             }
             self.scratch_dirty_pages = dirty_pages;
-            self.refresh_hot_pages_if_needed(entry_base, dirty_surfaces, bus);
+            self.refresh_hot_pages_if_needed(entry_base, bus);
             return true;
         }
 
@@ -1124,7 +1107,7 @@ impl SsboContentCache {
                 }
             }
             self.scratch_spans = spans;
-            self.refresh_hot_pages_if_needed(entry_base, dirty_surfaces, bus);
+            self.refresh_hot_pages_if_needed(entry_base, bus);
             return true;
         }
         let mut new_stamps = std::mem::take(&mut self.scratch_new_stamps);
@@ -1221,7 +1204,7 @@ impl SsboContentCache {
         self.scratch_spans = spans;
         self.scratch_new_stamps = new_stamps;
         if ok {
-            self.refresh_hot_pages_if_needed(entry_base, dirty_surfaces, bus);
+            self.refresh_hot_pages_if_needed(entry_base, bus);
         }
         ok
     }
@@ -1234,7 +1217,6 @@ impl SsboContentCache {
         &mut self,
         gpu_va: u64,
         len: u64,
-        dirty_surfaces: Option<&DirtySurfaceIndex>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<(u64, u64)> {
         if gpu_va == 0 || len == 0 {
@@ -1281,7 +1263,7 @@ impl SsboContentCache {
                 return Some((cid, rel_off));
             }
         }
-        if !self.refresh_gpu_dirty_clean_pages(entry_base, dirty_surfaces, bus) {
+        if !self.refresh_gpu_dirty_clean_pages(entry_base, bus) {
             return None;
         }
         let cid = {
@@ -1530,7 +1512,7 @@ impl SsboContentCache {
         if !same_gmmu || !same_host {
             return None;
         }
-        if !self.refresh_gpu_dirty_clean_pages(entry_base, dirty_surfaces, bus) {
+        if !self.refresh_gpu_dirty_clean_pages(entry_base, bus) {
             return None;
         }
         let cid = {
@@ -1639,7 +1621,7 @@ impl SsboContentCache {
                 // (O(1) fast path when clean) and flush pending CPU overlays before binding.
                 let cid = entry.content_id;
                 entry.last_used = seq;
-                let _ = self.refresh_gpu_dirty_clean_pages(entry_base, dirty_surfaces, bus);
+                let _ = self.refresh_gpu_dirty_clean_pages(entry_base, bus);
                 self.hits = self.hits.saturating_add(1);
                 if let Some(p) = perf {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
@@ -1685,7 +1667,7 @@ impl SsboContentCache {
                 let out_cap = entry.cap_hit;
                 if need_hot {
                     drop(out_sb);
-                    self.refresh_hot_pages_if_needed(entry_base, dirty_surfaces, bus);
+                    self.refresh_hot_pages_if_needed(entry_base, bus);
                     if let Some(e) = self.entries.get(&entry_base) {
                         out_sb = e.to_ssbo_bytes(rel_off, avail_len);
                     } else {
@@ -1729,7 +1711,7 @@ impl SsboContentCache {
                 let out_cap = entry.cap_hit;
                 if need_hot {
                     drop(out_sb);
-                    self.refresh_hot_pages_if_needed(entry_base, dirty_surfaces, bus);
+                    self.refresh_hot_pages_if_needed(entry_base, bus);
                     if let Some(e) = self.entries.get(&entry_base) {
                         out_sb = e.to_ssbo_bytes(rel_off, avail_len);
                     } else {
@@ -1803,7 +1785,7 @@ impl SsboContentCache {
                         self.scratch_dirty_pages = dirty_pages;
                         if need_hot {
                             drop(out_sb);
-                            self.refresh_hot_pages_if_needed(entry_base, dirty_surfaces, bus);
+                            self.refresh_hot_pages_if_needed(entry_base, bus);
                             if let Some(e) = self.entries.get(&entry_base) {
                                 out_sb = e.to_ssbo_bytes(rel_off, avail_len);
                             } else {
@@ -2049,11 +2031,7 @@ impl SsboContentCache {
                                     self.scratch_dirty_pages = dirty_pages;
                                     if need_hot {
                                         drop(out_sb);
-                                        self.refresh_hot_pages_if_needed(
-                                            entry_base,
-                                            dirty_surfaces,
-                                            bus,
-                                        );
+                                        self.refresh_hot_pages_if_needed(entry_base, bus);
                                         if let Some(e) = self.entries.get(&entry_base) {
                                             out_sb = e.to_ssbo_bytes(rel_off, avail_len);
                                         } else {
@@ -2543,7 +2521,7 @@ mod ssbo_fastpath_tests {
         let gen_before = cache.hot_inline_hit_gen;
         cache.on_inline_cbuf_writes(&[(0x2100, &[0xAA; 16])]);
         assert_eq!(cache.hot_inline_hit_gen, gen_before);
-        cache.refresh_hot_pages_if_needed(base, None, &mut bus);
+        cache.refresh_hot_pages_if_needed(base, &mut bus);
         assert!(cache.take_pending_updates().is_empty());
         assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), 0);
         assert_eq!(
@@ -2562,7 +2540,7 @@ mod ssbo_fastpath_tests {
         bus.region_ep_0 = 3;
         cache.on_inline_cbuf_writes(&[(0x40, &[0xEF; 16])]);
         assert_ne!(cache.hot_inline_hit_gen, gen_before);
-        cache.refresh_hot_pages_if_needed(base, None, &mut bus);
+        cache.refresh_hot_pages_if_needed(base, &mut bus);
         assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), 1);
         assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 0);
         assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 1);
@@ -2573,7 +2551,7 @@ mod ssbo_fastpath_tests {
         // Next GPFIFO submit with unchanged hot page: zero-copy bytes_equal_physical skips BOTH
         // `read_gpu` AND `read_physical_bytes`!
         cache.on_submit_boundary();
-        cache.refresh_hot_pages_if_needed(base, None, &mut bus);
+        cache.refresh_hot_pages_if_needed(base, &mut bus);
         assert_eq!(bus.read_gpu_calls.load(Ordering::Relaxed), 0);
         assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 2);
         assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
@@ -2898,9 +2876,17 @@ mod hot_page_tests {
         writes_seen: u64,
         inline_writes: u64,
         can_arm: bool,
+        /// First bytes of pages that the GPU wrote and memory does not have yet.
+        not_landed: Vec<(usize, u8)>,
     }
 
     impl TrackedBus {
+        fn gpu_write(&mut self, page: usize, value: u8) {
+            self.not_landed.push((page, value));
+            self.writes_seen += 1;
+            self.epochs[page] = self.writes_seen;
+        }
+
         fn cpu_write(&mut self, page: usize, value: u8) {
             self.ram[page * PAGE] = value;
             if std::mem::take(&mut self.armed[page]) {
@@ -2924,7 +2910,15 @@ mod hot_page_tests {
     impl GpuMemoryReader for TrackedBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let off = usize::try_from(gpu_va.get() - VA).unwrap();
-            dst.copy_from_slice(&self.ram[off..off + dst.len()]);
+            let read = off..off + dst.len();
+            for (page, value) in std::mem::take(&mut self.not_landed) {
+                if read.contains(&(page * PAGE)) {
+                    self.ram[page * PAGE] = value;
+                } else {
+                    self.not_landed.push((page, value));
+                }
+            }
+            dst.copy_from_slice(&self.ram[read]);
             Ok(())
         }
     }
@@ -3038,6 +3032,7 @@ mod hot_page_tests {
                     writes_seen: 1,
                     inline_writes: 0,
                     can_arm: true,
+                    not_landed: Vec::new(),
                 },
                 cache: SsboContentCache {
                     hot_page_cooldown_enabled: true,
@@ -3089,6 +3084,19 @@ mod hot_page_tests {
                     ResidentSsboUpdate::Evict { .. } => {}
                 }
             }
+        }
+
+        /// The buffer `content_id` holds newer bytes of `page` than memory.
+        fn mark_written_by(&self, content_id: u64, page: usize) {
+            let (at, len) = ((page * PAGE) as u64, PAGE as u64);
+            self.cache.dirty_ssbos.insert_dirty_spans(
+                VA + at,
+                content_id,
+                1,
+                &[(0, len)],
+                &[(0, len)],
+                &[(0, VA + at, len)],
+            );
         }
 
         fn hot_pages(&self) -> usize {
@@ -3163,7 +3171,7 @@ mod hot_page_tests {
             let content_id = window.cache.entries[&VA].content_id;
             let Window { bus, cache, .. } = &mut window;
             let bound = if vertices {
-                cache.try_bind_dirty_ssbo_as_vb(VA + 16, len, None, bus)
+                cache.try_bind_dirty_ssbo_as_vb(VA + 16, len, bus)
             } else {
                 cache.try_get_dirty_resident_ubo_slice(VA + 16, len, None, bus)
             };
@@ -3239,28 +3247,49 @@ mod hot_page_tests {
         }
         assert_eq!(window.hot_pages(), 1);
 
-        let (page, other) = (PAGE as u64, 77);
-        let at = VA + 3 * page;
-        window.cache.dirty_ssbos.insert_dirty_spans(
-            at,
-            other,
-            1,
-            &[(0, page)],
-            &[(at, page)],
-            &[(at, at, page)],
-        );
+        window.mark_written_by(window.cache.entries[&VA].content_id, 3);
         window.bus.cpu_write(3, 0xC1);
         window.cache.on_submit_boundary();
         for _ in 0..2 {
             window
                 .cache
-                .refresh_hot_pages_if_needed(VA, None, &mut window.bus);
+                .refresh_hot_pages_if_needed(VA, &mut window.bus);
         }
         assert!(window.cache.take_pending_updates().is_empty());
 
         let _ = window.cache.dirty_ssbos.take_all();
         window.draw();
         assert_eq!(window.on_gpu[3 * PAGE], 0xC1);
+    }
+
+    /// The buffer of this window has none of the bytes that another window or a report left pending
+    /// on one of its pages, so they have to land before the draw.
+    #[test]
+    fn a_page_that_something_else_wrote_lands_before_the_window_is_used() {
+        let writers = [77, crate::maxwell_3d::report_page_id(0)];
+        for (writer, gpu_dirty) in writers.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+            let mut window = Window::new(gpu_dirty);
+            for step in 1..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+                window.submit(&[(3, step)]);
+            }
+            assert_eq!(window.hot_pages(), 1);
+            if gpu_dirty {
+                window.mark_written_by(window.cache.entries[&VA].content_id, 0);
+            }
+            // One page is hot and the other one is not.
+            for (page, value) in [(3, 0xD1), (5, 0xD2)] {
+                window.mark_written_by(writer, page);
+                window.bus.gpu_write(page, value);
+                window.submit(&[]);
+                assert_eq!(
+                    window.on_gpu[page * PAGE],
+                    value,
+                    "page {page} written by {writer:#x}, window written too: {gpu_dirty}"
+                );
+                let landed = [((VA + (page * PAGE) as u64), PAGE as u64)];
+                let _ = window.cache.dirty_ssbos.take_overlapping_phys(&landed);
+            }
+        }
     }
 
     /// Nothing reports CPU writes to a page that could not be armed again, so it has to stay hot.

@@ -19,7 +19,7 @@ use crate::maxwell_3d::{
     MaxIndexScan, Maxwell3dIndexType, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
     ResidentSsboUpdate, stream_max_attr_end,
 };
-use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
+use crate::resident_surfaces::FxHashMap;
 
 /// Draw kind, resident index buffer, maximum index and end of the vertex range.
 type ResolvedDrawKind = (WorkerDrawKind, Option<(u64, u64, u64)>, MaxIndexScan, u64);
@@ -1407,7 +1407,6 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
     has_dirty_ssbos: bool,
     geom_cache: &mut GeomBufferCache,
     ssbo_cache: &mut SsboContentCache,
-    dirty_surfaces: Option<&DirtySurfaceIndex>,
     allow_resident: bool,
     bus: &mut dyn GpuMemoryBus,
     vertex_buffers: &mut Vec<(u32, Vec<u8>)>,
@@ -1476,7 +1475,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                 && geom_cache.dirty_ssbos.overlaps_va(stream_va, len);
             if may_overlap_dirty
                 && let Some((cid, rel_off)) =
-                    ssbo_cache.try_bind_dirty_ssbo_as_vb(stream_va, len, dirty_surfaces, bus)
+                    ssbo_cache.try_bind_dirty_ssbo_as_vb(stream_va, len, bus)
             {
                 resident_vbs.push((stream_layout.binding, cid, rel_off, len));
                 continue;

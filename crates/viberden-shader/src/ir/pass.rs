@@ -412,6 +412,7 @@ fn finalize_collected_resources(
             min_byte_range,
             write_extent,
             array: None,
+            size_follows: false,
         });
         slot = slot.saturating_add(1);
     }
@@ -426,6 +427,7 @@ fn finalize_collected_resources(
                 min_byte_range: array.min_byte_range,
                 write_extent: SsboWriteExtent::default(),
                 array: Some(array.array),
+                size_follows: false,
             });
             // Each element takes one of the descriptors a stage can have.
             slot = slot.saturating_add(1);

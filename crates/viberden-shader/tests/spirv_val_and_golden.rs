@@ -3206,6 +3206,7 @@ fn spirv_val_validates_w22b_amberlith_stencil_red_and_global_mem_atomics() {
     assert_eq!(res.resources.ssbos.len(), 1);
     assert_eq!(res.resources.ssbos[0].cbuf_binding, 0);
     assert_eq!(res.resources.ssbos[0].cbuf_byte_offset, 0x10);
+    assert!(!res.resources.ssbos[0].size_follows);
     assert!(res.resources.ssbos[0].writable);
     assert_eq!(
         res.resources.ssbos[0].binding,
@@ -3595,6 +3596,7 @@ fn a_pointer_loaded_under_the_predicate_of_the_access_is_resolved() {
     let whole = translate(&[p0(mov(6, 0x110)), p0(mov(7, 0x114)), p0(ldg)]).unwrap();
     assert_eq!(whole.resources.ssbos.len(), 1);
     assert_eq!(whole.resources.ssbos[0].cbuf_byte_offset, 0x110);
+    assert!(whole.resources.ssbos[0].size_follows);
     assert_spirv_val_ok("predicated_pointer_whole", &whole.spirv);
 
     let indexed = translate(&[p0(iscadd_cc(0x310)), p0(iadd_x(0x310)), p0(stg)]).unwrap();

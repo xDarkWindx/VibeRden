@@ -29,3 +29,4 @@ pub use decode::{
 };
 pub use jump_table::{JumpTable, attach_jump_tables};
 pub use lower::{MaxwellLowerOutput, lower_maxwell};
+pub(crate) use reg_origin::mark_sized_buffers;

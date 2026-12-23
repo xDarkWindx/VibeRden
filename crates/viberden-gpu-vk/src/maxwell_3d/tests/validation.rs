@@ -1021,6 +1021,7 @@ fn w22b_device_limits_ssbo_caps_merge_and_pipeline_key() {
         min_byte_range: 16,
         write_extent: viberden_shader::SsboWriteExtent::default(),
         array: None,
+        size_follows: false,
     };
     let fs_s = SsboBinding {
         binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
@@ -1030,6 +1031,7 @@ fn w22b_device_limits_ssbo_caps_merge_and_pipeline_key() {
         min_byte_range: 8,
         write_extent: viberden_shader::SsboWriteExtent::default(),
         array: None,
+        size_follows: false,
     };
     let merged = merge_ssbo_bindings(&[
         (ShaderStage::Vertex, &[vs_s]),

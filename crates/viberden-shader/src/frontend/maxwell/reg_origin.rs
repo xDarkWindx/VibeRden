@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::frontend::maxwell::lower::{preds_provably_equal, preds_provably_opposite};
-use crate::ir::{CmpOp, Inst, IrProgram, LocalId, ValueId};
+use crate::ir::{CmpOp, Inst, IrProgram, LocalId, SsboBinding, ValueId};
 
 const MAX_EXPR_DEPTH: usize = 12;
 
@@ -52,6 +52,17 @@ const NVN_DESCRIPTORS: std::ops::Range<u32> = 0x110..0x610;
 pub(super) struct CbufWord {
     pub(super) binding: u32,
     pub(super) byte_offset: u32,
+}
+
+/// Marks the buffers whose address comes from a descriptor that also holds their size.
+pub(crate) fn mark_sized_buffers(ssbos: &mut [SsboBinding]) {
+    for ssbo in ssbos {
+        let word = CbufWord {
+            binding: ssbo.cbuf_binding,
+            byte_offset: ssbo.cbuf_byte_offset,
+        };
+        ssbo.size_follows = word.is_nvn_descriptor();
+    }
 }
 
 impl CbufWord {
@@ -309,7 +320,7 @@ pub(super) fn solve(blocks: &[BlockFlow]) -> Vec<EntryOrigins> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeMap, BlockFlow, CbufWord, OriginExpr, RegOrigin, solve};
+    use super::{BTreeMap, BlockFlow, CbufWord, OriginExpr, RegOrigin, mark_sized_buffers, solve};
 
     const LO: CbufWord = CbufWord {
         binding: 0,
@@ -358,6 +369,29 @@ mod tests {
             assert_eq!(entry[at].get(&3), None, "block {at}");
         }
         assert_eq!(entry[3].get(&5), Some(&RegOrigin::Based(LO)));
+    }
+
+    #[test]
+    fn only_a_descriptor_of_the_driver_holds_a_size() {
+        use crate::ir::{SsboBinding, SsboWriteExtent};
+        let sized = |cbuf_binding, cbuf_byte_offset| {
+            let mut ssbo = [SsboBinding {
+                binding: 0,
+                cbuf_binding,
+                cbuf_byte_offset,
+                writable: false,
+                min_byte_range: 4,
+                write_extent: SsboWriteExtent::default(),
+                array: None,
+                size_follows: false,
+            }];
+            mark_sized_buffers(&mut ssbo);
+            ssbo[0].size_follows
+        };
+        assert!(sized(0, 0x310));
+        assert!(!sized(0, 0x318));
+        assert!(!sized(0, 0x100));
+        assert!(!sized(2, 0x310));
     }
 
     #[test]

@@ -109,6 +109,7 @@ fn switch2_native_root_tables_cbuf_ssbo_texture_tic42_and_storage_image() {
             writable: false,
             write_extent: viberden_shader::SsboWriteExtent::default(),
             array: None,
+            size_follows: false,
         }],
         &[] as &[(ShaderStage, u32, Vec<u8>)],
         Some(&rt),

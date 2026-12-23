@@ -462,6 +462,7 @@ fn w22b_probe_and_fetch_stage_ssbos_sub_align_and_unmapped_fail_closed() {
         min_byte_range: 8,
         write_extent: viberden_shader::SsboWriteExtent::default(),
         array: None,
+        size_follows: false,
     };
     let mut acc = StageSsboAcc::default();
     let cbufs_both = vec![
@@ -560,6 +561,7 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
         min_byte_range: 8,
         write_extent: viberden_shader::SsboWriteExtent::default(),
         array: None,
+        size_follows: false,
     };
     // [B1] DeviceCaps propagation: effective_align = 32 -> guest_va 0x10010 aligns to 0x10000
     // (sub_offset = 16) and supports_buffer_f32_atomic_add = true propagates to translate_config.
@@ -712,6 +714,7 @@ fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
         writable: false,
         write_extent: viberden_shader::SsboWriteExtent::default(),
         array: None,
+        size_follows: false,
     }];
     let mut acc = StageSsboAcc::default();
     fetch_stage_ssbos(
@@ -748,6 +751,54 @@ fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
         sink.ssbo_cap_logs(),
         &[String::from(SSBO_BIND_RANGE_CAP_LOG)]
     );
+}
+
+#[test]
+fn a_buffer_ends_at_the_size_the_guest_declared() {
+    const VA: u64 = 0x4_0000;
+    let mut bus = SparseBus::default();
+    bus.map_zero(VA, 0x1000);
+    let mut bound = |size_follows: bool, start: u64, size: u64| {
+        let ssbo = viberden_shader::SsboBinding {
+            binding: 160,
+            cbuf_binding: 0,
+            cbuf_byte_offset: 0x10,
+            min_byte_range: 16,
+            writable: true,
+            write_extent: viberden_shader::SsboWriteExtent::default(),
+            array: None,
+            size_follows,
+        };
+        let mut cbuf = vec![0u8; 0x10];
+        cbuf.extend_from_slice(&start.to_le_bytes());
+        cbuf.extend_from_slice(&size.to_le_bytes());
+        let mut acc = StageSsboAcc::default();
+        fetch_stage_ssbos(
+            ShaderStage::Fragment,
+            &[ssbo],
+            &[(ShaderStage::Fragment, 0u32, cbuf)],
+            16,
+            &mut bus,
+            &mut acc,
+        )
+        .unwrap();
+        assert_eq!(acc.slices[0].2.len() as u64, acc.ranges[0].0.len().get());
+        assert_eq!(
+            acc.writebacks[0].upload_logical.len() as u64,
+            acc.ranges[0].0.len().get() - start % 16
+        );
+        acc.ranges[0].0.len().get()
+    };
+    assert_eq!(bound(true, VA, 0x101), 0x104);
+    // The bytes before the buffer, down to where the device can bind it, are not part of its size.
+    assert_eq!(bound(true, VA + 12, 0x100), 0x10C);
+    // The shader is known to read 16 bytes.
+    assert_eq!(bound(true, VA, 4), 16);
+    // Not a size: nothing, more than is mapped, or something else.
+    for size in [0, 0x2000, 1 << 32 | 0x100] {
+        assert_eq!(bound(true, VA, size), 0x1000, "{size:#x}");
+    }
+    assert_eq!(bound(false, VA, 0x100), 0x1000);
 }
 
 #[test]
@@ -850,6 +901,7 @@ fn w22p1_delta1_ssbo_overlapping_writable_alias_and_diff_writeback() {
                 min_byte_range: 4,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
                 array: None,
+                size_follows: false,
             },
             SsboBinding {
                 binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1),
@@ -859,6 +911,7 @@ fn w22p1_delta1_ssbo_overlapping_writable_alias_and_diff_writeback() {
                 min_byte_range: 4,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
                 array: None,
+                size_follows: false,
             },
         ]
     };
@@ -1007,6 +1060,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
                 min_byte_range: 4,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
                 array: None,
+                size_follows: false,
             },
             SsboBinding {
                 binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1),
@@ -1016,6 +1070,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
                 min_byte_range: 4,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
                 array: None,
+                size_follows: false,
             },
         ]
     };
@@ -1714,6 +1769,7 @@ fn table_entry_ssbo_address_is_read_through_the_table() {
         min_byte_range: 4,
         write_extent: viberden_shader::SsboWriteExtent::default(),
         array: None,
+        size_follows: false,
     };
     let entry = |holder| at(viberden_shader::ir::pack_table_entry(holder, 0x18).unwrap());
 

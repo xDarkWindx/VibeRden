@@ -7442,6 +7442,7 @@ mod tests {
             min_byte_range: 16,
             write_extent: viberden_shader::SsboWriteExtent::default(),
             array: None,
+            size_follows: false,
         });
         assert_eq!(
             validate_compute_shader_resources(&resources, &caps, &limits),
@@ -8628,6 +8629,7 @@ mod tests {
                 min_byte_range: 16,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
                 array: None,
+                size_follows: false,
             },
             viberden_shader::SsboBinding {
                 binding: 1313,
@@ -8637,6 +8639,7 @@ mod tests {
                 min_byte_range: 16,
                 write_extent: viberden_shader::SsboWriteExtent::default(),
                 array: None,
+                size_follows: false,
             },
         ];
         let mut acc = StageSsboAcc::default();

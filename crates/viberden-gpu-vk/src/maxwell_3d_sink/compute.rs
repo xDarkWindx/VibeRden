@@ -16,8 +16,8 @@ use super::cbufs::fetch_compute_cbufs_cached_into;
 use super::dirty_ssbo::{ssbo_producer_id, subtract_dirty_spans};
 use super::ssbo_cache::{JoinWatch, Joining};
 use super::ssbos::{
-    SsboWritebackEntry, find_overlapping_writable_alias_pair_with_scratch, mapped_or_null,
-    ssbo_guest_address,
+    SsboWritebackEntry, cut_at_declared_size, find_overlapping_writable_alias_pair_with_scratch,
+    mapped_or_null, ssbo_guest_address,
 };
 use super::textures::candidate_snapshots;
 use super::tic::{
@@ -189,7 +189,7 @@ impl VkMaxwell3dSink {
                 Some(&self.perf),
                 bus,
             );
-            let Some((bytes, cap_hit)) =
+            let Some((mut bytes, cap_hit)) =
                 mapped_or_null(probed, ssbo, aligned_base, bus, Some(&self.perf))?
             else {
                 ssbo_acc.push_null(ShaderStage::Compute, ssbo);
@@ -201,7 +201,8 @@ impl VkMaxwell3dSink {
                 next_ssbo = 0;
                 continue;
             }
-            ssbo_acc.any_cap_hit |= cap_hit;
+            let cut = cut_at_declared_size(ssbo, cbuf_bytes, sub_offset, min_aligned, &mut bytes);
+            ssbo_acc.any_cap_hit |= cap_hit && !cut;
             let phys_len = u64::try_from(bytes.len())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
             ssbo_acc.probed_bytes = ssbo_acc.probed_bytes.saturating_add(phys_len);

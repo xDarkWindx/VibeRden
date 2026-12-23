@@ -612,6 +612,38 @@ pub(super) fn ssbo_guest_address(
     }
 }
 
+/// Ends `bytes`, which start `sub_offset` before the buffer and run as far as memory is mapped, at
+/// the size the guest declared for the buffer. Returns whether that shortened them.
+///
+/// What follows a buffer in a heap belongs to something else: bound with it, it joins this buffer to
+/// its neighbours and counts as written when the shader writes. The size never goes below
+/// `min_len`, the bytes the shader is known to reach.
+pub(super) fn cut_at_declared_size(
+    ssbo: &SsboBinding,
+    cbuf: &[u8],
+    sub_offset: u64,
+    min_len: u64,
+    bytes: &mut SsboBytes,
+) -> bool {
+    let size = usize::try_from(ssbo.cbuf_byte_offset)
+        .ok()
+        .filter(|_| ssbo.size_follows)
+        .and_then(|address| cbuf.get(address.checked_add(8)?..address.checked_add(16)?))
+        .and_then(|word| Some(u64::from_le_bytes(word.try_into().ok()?)))
+        // Zero, or bits past the first word: something else is stored there.
+        .filter(|&size| size != 0 && u32::try_from(size).is_ok());
+    let Some(size) = size else {
+        return false;
+    };
+    let end = sub_offset.saturating_add(size).saturating_add(3) & !3;
+    let Ok(len) = usize::try_from(end.max(min_len)) else {
+        return false;
+    };
+    let shorter = len < bytes.len();
+    bytes.truncate(len);
+    shorter
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "fetches per-stage SSBOs with optional root tables, RO content cache, dirty-surface guard, and perf atomics"
@@ -631,6 +663,7 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
     let align_u64 = u64::from(effective_align.max(16));
     let align_mask = align_u64.saturating_sub(1);
     for ssbo in ssbos {
+        let mut sizes: &[u8] = &[];
         let guest_va = if NativeRootTables::is_bank(ssbo.cbuf_binding) {
             if let Some(words) = native_root_tables.and_then(|rt| rt.data(ssbo.cbuf_binding)) {
                 let mut rt_bytes = [0u8; NativeRootTables::SIZE_BYTES];
@@ -653,6 +686,7 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
                 .find(|(st, slot, _)| *st == stage && *slot == ssbo.cbuf_binding)
                 .map(|(_, _, data)| data.as_ref())
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
+            sizes = cbuf_bytes;
             ssbo_guest_address(ssbo, cbuf_bytes, bus)?
         };
         if guest_va == 0 {
@@ -690,11 +724,13 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
                 .map(|(bytes, cap_hit)| (SsboBytes::from(bytes), cap_hit))
             }
         };
-        let Some((bytes, cap_hit)) = mapped_or_null(probed, ssbo, aligned_base, bus, perf)? else {
+        let Some((mut bytes, cap_hit)) = mapped_or_null(probed, ssbo, aligned_base, bus, perf)?
+        else {
             acc.push_null(stage, ssbo);
             continue;
         };
-        acc.any_cap_hit |= cap_hit;
+        let cut = cut_at_declared_size(ssbo, sizes, sub_offset, min_aligned, &mut bytes);
+        acc.any_cap_hit |= cap_hit && !cut;
         let phys_len = u64::try_from(bytes.len())
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
         acc.probed_bytes = acc.probed_bytes.saturating_add(phys_len);

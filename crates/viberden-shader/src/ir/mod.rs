@@ -418,6 +418,8 @@ pub struct SsboBinding {
     /// The shader may never use the element, so its pointer can be anything: past the end of the
     /// constant buffer or not an address at all.
     pub array: Option<PointerArray>,
+    /// The guest's driver writes the size of the buffer in the word after its address.
+    pub size_follows: bool,
 }
 
 /// Pure SSA IR instruction (Ampere superset).

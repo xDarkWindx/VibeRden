@@ -17,7 +17,8 @@ use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
 use super::textures::{ResidentTexLookupCtx, candidate_snapshots, tex_sample_grid};
 use super::tic::{
     BlockLinearMipLayout, compute_block_linear_mip_layout_stack, compute_tic_cache_footprint,
-    tic_format_info, tic_host_swizzle, tic_is_stencil_sampling, vk_formats_alias_compatible,
+    sampled_levels, tic_format_info, tic_host_swizzle, tic_is_stencil_sampling,
+    vk_formats_alias_compatible,
 };
 use crate::maxwell_3d::{
     GuestLevel, MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
@@ -291,13 +292,7 @@ impl<'a> SampledTexture<'a> {
             (TexTarget::Color3D, T::Texture3D) => (vk::ImageViewType::TYPE_3D, 1),
             _ => return None,
         };
-        let last_level = if tic.texture_type == T::Texture2DNoMipmap {
-            0
-        } else if tic.res_max_mip_level >= tic.res_min_mip_level {
-            tic.res_max_mip_level.min(tic.max_mip_level)
-        } else {
-            tic.max_mip_level
-        };
+        let last_level = u8::try_from(sampled_levels(tic).1).ok()?;
         Some(Self {
             tic,
             stage,

@@ -27,9 +27,9 @@ use super::super::textures::{
 use super::super::tic::{
     DecodedTexture2d, MAX_CACHEABLE_TEXTURE_BYTES, adjust_tile_size, build_sampler_from_tsc,
     ceil_div_u32, check_surface_limit, compute_block_linear_mip_layout,
-    compute_tic_cache_footprint, decode_astc_2d_mip_chain, map_tsc_compare_op,
-    map_tsc_max_anisotropy, read_from_snapshot, read_tic_texture_data,
-    read_tic_texture_data_with_gob_swap_diag, tic_host_swizzle,
+    compute_tic_cache_footprint, decode_astc_2d_mip_chain, decode_tic_metadata_only,
+    map_tsc_compare_op, map_tsc_max_anisotropy, read_from_snapshot, read_tic_texture_data,
+    read_tic_texture_data_with_gob_swap_diag, sampled_levels, tic_host_swizzle,
 };
 use super::super::worker::session_needs_recreate_for_samples;
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
@@ -856,17 +856,7 @@ fn w22c_delta1_b1_b2_tsc_reduction_mirror_once_border_and_tic_geometry() {
             "maxwell3d_tex_cube_invalid_geometry"
         ))
     );
-    // 2) 1x1 texture with mip_levels == 2 -> maxwell3d_tex_mip_levels_exceed_extent
-    let mut bad_mips = make_tic_a8b8g8r8(tex_va, 1, 1, true, 0, 1);
-    bad_mips[3] |= 1 << 28; // max_mip_level = 1
-    bad_mips[7] = 1 << 4; // res_max_mip_level = 1
-    assert_eq!(
-        read_tic_texture_data(&TicDescriptor::decode(bad_mips).unwrap(), &mut empty_bus).err(),
-        Some(GpuExecError::InvalidSurface(
-            "maxwell3d_tex_mip_levels_exceed_extent"
-        ))
-    );
-    // 3) BC1 (DXT1) on 1D texture fails closed pre-read (#280).
+    // 2) BC1 (DXT1) on 1D texture fails closed pre-read (#280).
     let mut bc_1d = [0u32; 8];
     bc_1d[0] = 0x24 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16); // Dxt1 Unorm
     bc_1d[1] = u32::try_from(tex_va).unwrap();
@@ -2488,5 +2478,45 @@ fn packed_16_bit_textures_read_each_guest_channel_from_its_own_bits() {
         let mixed = tic_host_swizzle(&TicDescriptor::decode(words).unwrap());
         assert_eq!(bit(mixed[0]), guest[2]);
         assert_eq!(mixed[3], S::ONE);
+    }
+}
+
+#[test]
+fn a_texture_ends_at_the_level_of_one_texel_whatever_its_header_names() {
+    let va = 0x5_0000_u64;
+    // (width, height, depth, type, first level, last level) -> levels that are read.
+    for ((width, height, depth, kind, first, last), levels) in [
+        ((1, 1, 1, 1, 0, 1), (0, 0)),
+        ((8, 8, 1, 1, 0, 9), (0, 3)),
+        ((8, 8, 1, 1, 0, 2), (0, 2)),
+        ((8, 8, 1, 1, 2, 9), (2, 3)),
+        // The first one stays where it is, and has one texel too.
+        ((8, 8, 1, 1, 6, 9), (6, 6)),
+        ((2, 16, 1, 1, 0, 9), (0, 4)),
+        // Height and layers are not sizes that shrink here, and depth is one there.
+        ((8, 64, 1, 0, 0, 9), (0, 3)),
+        ((4, 4, 32, 5, 0, 9), (0, 2)),
+        ((4, 4, 32, 2, 0, 9), (0, 5)),
+        // No levels below the first one.
+        ((8, 8, 1, 7, 0, 9), (0, 0)),
+    ] {
+        let mut words = make_tic_a8b8g8r8(va, width, height, true, 0, kind);
+        words[3] |= 9 << 28;
+        words[5] |= (depth - 1) << 16;
+        words[7] = first | (last << 4);
+        let tic = TicDescriptor::decode(words).unwrap();
+        assert_eq!(sampled_levels(&tic), levels, "{tic:?}");
+        if kind == 1 {
+            let mut bus = SparseBus::default();
+            bus.map_zero(va, 0x4000);
+            let decoded = read_tic_texture_data(&tic, &mut bus).unwrap();
+            let count = levels.1 - levels.0 + 1;
+            assert_eq!(decoded.mip_levels, count, "{tic:?}");
+            assert_eq!(
+                decode_tic_metadata_only(&tic).unwrap().mip_levels,
+                count,
+                "{tic:?}"
+            );
+        }
     }
 }

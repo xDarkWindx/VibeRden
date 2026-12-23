@@ -1171,6 +1171,30 @@ pub(crate) fn read_tic_texture_data_with_gob_swap_diag(
     res
 }
 
+/// First and last level that a sampler reads.
+///
+/// A header may name more levels than the size has. The hardware picks the level from the size, so
+/// it stops at the one of a single texel, and an image of the host cannot have the others.
+pub(super) fn sampled_levels(tic: &TicDescriptor) -> (u32, u32) {
+    if tic.texture_type == TextureType::Texture2DNoMipmap {
+        return (0, 0);
+    }
+    let first = tic.res_min_mip_level.min(tic.max_mip_level);
+    let named = if tic.res_max_mip_level >= tic.res_min_mip_level {
+        tic.res_max_mip_level.min(tic.max_mip_level)
+    } else {
+        tic.max_mip_level
+    };
+    let (height, depth) = match tic.texture_type {
+        TextureType::Texture1D | TextureType::Texture1DArray => (1, 1),
+        TextureType::Texture3D => (tic.height, tic.depth),
+        _ => (tic.height, 1),
+    };
+    let of_one_texel = tic.width.max(height).max(depth).max(1).ilog2();
+    let first = u32::from(first);
+    (first, u32::from(named).min(of_one_texel).max(first))
+}
+
 /// Builds a metadata-only [`TicDecodedData`] directly from the 32-byte TIC header without reading
 /// or unswizzling any guest texel memory. Used for `Texture2dBinding::query_only` (`TXQ` size/level
 /// queries) so they never trigger guest RAM reads or false writable-alias conflicts.
@@ -1195,15 +1219,7 @@ pub(crate) fn decode_tic_metadata_only(
         if is_texel_buffer || tic.texture_type == TextureType::Texture2DNoMipmap {
             (0u32, 0u32)
         } else {
-            let max_valid_mip = tic.max_mip_level;
-            let min_m = u32::from(tic.res_min_mip_level.min(max_valid_mip));
-            let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
-                u32::from(tic.res_max_mip_level.min(max_valid_mip))
-            } else {
-                u32::from(max_valid_mip)
-            }
-            .max(min_m);
-            (min_m, max_m)
+            sampled_levels(tic)
         };
     let mip_levels = max_mip.saturating_sub(min_mip).saturating_add(1);
     let view_w = (tic.width >> min_mip).max(1);
@@ -1342,15 +1358,8 @@ pub(super) fn read_tic_texture_data_with_reader_ex(
         if is_texel_buffer || tic.texture_type == TextureType::Texture2DNoMipmap {
             (0u32, 0u32, 1u32)
         } else {
-            let max_valid_mip = tic.max_mip_level;
-            let min_m = u32::from(tic.res_min_mip_level.min(max_valid_mip));
-            let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
-                u32::from(tic.res_max_mip_level.min(max_valid_mip))
-            } else {
-                u32::from(max_valid_mip)
-            }
-            .max(min_m);
-            let total = u32::from(max_valid_mip).saturating_add(1);
+            let (min_m, max_m) = sampled_levels(tic);
+            let total = u32::from(tic.max_mip_level).saturating_add(1);
             (min_m, max_m, total)
         };
     let mip_levels = max_mip.saturating_sub(min_mip).saturating_add(1);
@@ -1583,12 +1592,7 @@ pub(super) fn compute_tic_cache_footprint(tic: &TicDescriptor) -> Option<u64> {
         if tic.res_min_mip_level > tic.max_mip_level {
             return None;
         }
-        let min_m = u32::from(tic.res_min_mip_level);
-        let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
-            u32::from(tic.res_max_mip_level.min(tic.max_mip_level))
-        } else {
-            u32::from(tic.max_mip_level)
-        };
+        let (min_m, max_m) = sampled_levels(tic);
         let total = u32::from(tic.max_mip_level).saturating_add(1);
         (min_m, max_m, total)
     };

@@ -30,7 +30,8 @@ use super::tic::{
     DESCRIPTOR_BYTES, DecodedTexture2d, TicDecodedData, build_sampler_from_tsc,
     compute_block_linear_mip_layout_stack, compute_tic_cache_footprint, map_tic_texture_type,
     read_from_snapshot, read_tic_texture_data_with_gob_swap, read_tic_texture_data_with_reader_ex,
-    retarget_decoded_texture, tic_format_info, tic_host_swizzle, tic_is_stencil_sampling,
+    retarget_decoded_texture, sampled_levels, tic_format_info, tic_host_swizzle,
+    tic_is_stencil_sampling,
 };
 
 use super::worker::{ActiveSessionKey, WorkerMsg, empty_bytes_arc};
@@ -83,13 +84,7 @@ pub(super) fn try_build_heap_mip_chain_candidate(
     {
         return None;
     }
-    let eff_max_mip = if tic.texture_type == TextureType::Texture2DNoMipmap {
-        0
-    } else if tic.res_max_mip_level >= tic.res_min_mip_level {
-        tic.res_max_mip_level.min(tic.max_mip_level)
-    } else {
-        tic.max_mip_level
-    };
+    let eff_max_mip = u8::try_from(sampled_levels(tic).1).ok()?;
     if tic.res_min_mip_level > eff_max_mip || eff_max_mip > tic.max_mip_level || eff_max_mip > 12 {
         return None;
     }

@@ -984,6 +984,28 @@ pub(crate) fn parse_rustc_host_triple(verbose_stdout: &str) -> Result<String, St
     ))
 }
 
+/// Reads the value a build script gave to `name` with `cargo:rustc-env`, from the JSON messages of
+/// the cargo run that built the program.
+pub(crate) fn build_script_env(cargo_messages: &str, name: &str) -> Option<String> {
+    let key = format!("[\"{name}\",\"");
+    let raw = cargo_messages
+        .lines()
+        .filter(|line| line.contains("\"reason\":\"build-script-executed\""))
+        .find_map(|line| line.split_once(&key).map(|(_, rest)| rest))?;
+    let mut value = String::new();
+    let mut chars = raw.chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(value),
+            '\\' => match chars.next()? {
+                escaped @ ('"' | '\\' | '/') => value.push(escaped),
+                _ => return None,
+            },
+            other => value.push(other),
+        }
+    }
+}
+
 fn is_rustc_two_token_skip_flag(arg: &str) -> bool {
     matches!(
         arg,
@@ -1173,8 +1195,8 @@ pub(crate) fn self_test_target_dir(
 mod tests {
     use super::{
         CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, MutantOutcomes,
-        ReplayStageSummary, TestSummary, check_mutants_outcomes, check_tracked_paths_nul,
-        find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
+        ReplayStageSummary, TestSummary, build_script_env, check_mutants_outcomes,
+        check_tracked_paths_nul, find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
         format_replay_stage_failure, has_tracked_or_workspace_changes, is_forbidden_tracked_path,
         parse_args, parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
         parse_workspace_members, plan_windows_non_pure_cross_check, select_mutants_diff_args,
@@ -1183,6 +1205,24 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn build_script_env_reads_the_path_the_build_script_reported() {
+        let log = concat!(
+            r#"{"reason":"compiler-artifact","env":[["LIB","C:\\wrong.dll"]]}"#,
+            "\n",
+            r#"{"reason":"build-script-executed","env":[["OTHER","1"],["LIB","C:\\out\\a \"b\".dll"]]}"#,
+        );
+        assert_eq!(
+            build_script_env(log, "LIB").as_deref(),
+            Some(r#"C:\out\a "b".dll"#)
+        );
+        assert_eq!(build_script_env(log, "MISSING"), None);
+        let cut = r#"{"reason":"build-script-executed","env":[["LIB","C:\\out"#;
+        assert_eq!(build_script_env(cut, "LIB"), None);
+        let odd = r#"{"reason":"build-script-executed","env":[["LIB","a\u0041"]]}"#;
+        assert_eq!(build_script_env(odd, "LIB"), None);
     }
 
     #[test]

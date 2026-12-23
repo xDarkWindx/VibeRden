@@ -226,6 +226,16 @@ fn verify_standalone_and_clean_release(ws: &Path, out_root: &Path) -> Res<()> {
             && h_ctrl_rel.ends_with(" binary_confirmed=true benchmark_clean=true"),
         "controlled clean release header: {h_ctrl_rel}"
     );
+    let beside: Vec<_> = fs::read_dir(out_root.join("ctrl_rel"))
+        .map_err(|e| format!("cannot list the controlled output: {e}"))?
+        .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+        .collect();
+    for library in ["viberden_dynarmic_base", "viberden_dynarmic_fast"] {
+        assert!(
+            beside.iter().any(|name| name.contains(library)),
+            "{library} must be published beside the CLI: {beside:?}"
+        );
+    }
 
     // 4. Alternation controlled -> standalone without manual clean stays unconfirmed.
     let standalone_after = build_standalone(ws, true, &[])?;

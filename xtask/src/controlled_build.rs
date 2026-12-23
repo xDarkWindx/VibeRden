@@ -21,7 +21,7 @@ use viberden_build_info::{
 };
 
 use crate::rules::{
-    BuildCliOptions, EXTERNAL_WRAPPER_ENV_VARS, binary_filename_for_target,
+    BuildCliOptions, EXTERNAL_WRAPPER_ENV_VARS, binary_filename_for_target, build_script_env,
     check_external_wrapper_env, encode_observed_rustc_argv, format_wrapper_receipt_line,
     is_target_binary_rustc_invocation, parse_rustc_host_triple, resolve_path_against,
     validate_direct_rustc_program, validate_wrapper_receipt,
@@ -29,6 +29,10 @@ use crate::rules::{
 
 const CLI_PKG_NAME: &str = "viberden-cli";
 const CLI_CRATE_NAME: &str = "viberden_cli";
+
+/// Variables with which `viberden-cpu-dynarmic` tells the CLI where its shared libraries are.
+const RUNTIME_LIBRARY_ENVS: [&str; 2] =
+    ["VIBERDEN_DYNARMIC_BASE_LIB", "VIBERDEN_DYNARMIC_FAST_LIB"];
 
 const ENV_WRAPPER_MODE: &str = "VIBERDEN_XTASK_WRAPPER_MODE";
 const ENV_CTRL_RECEIPT: &str = "VIBERDEN_XTASK_CTRL_RECEIPT";
@@ -349,11 +353,12 @@ fn spawn_controlled_cargo(
     wrapper_exe: &Path,
     opts: &BuildCliOptions,
     cfg: &WrapperConfig,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let mut cmd = ProcessCommand::new(cargo);
     cmd.args([
         "rustc",
         "--locked",
+        "--message-format=json-render-diagnostics",
         "-p",
         CLI_PKG_NAME,
         "--bin",
@@ -391,6 +396,22 @@ fn spawn_controlled_cargo(
             "controlled `{cargo} rustc` failed ({}):\n{stderr}",
             output.status
         ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Copies the shared libraries the CLI opens at run time beside it, so the output directory works
+/// after the build tree is gone.
+fn publish_runtime_libraries(cargo_messages: &str, out_dir: &Path) -> Result<(), String> {
+    for name in RUNTIME_LIBRARY_ENVS {
+        let built = build_script_env(cargo_messages, name)
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("the controlled build did not report `{name}`"))?;
+        let file_name = built
+            .file_name()
+            .ok_or_else(|| format!("`{name}` is not a file path: {}", built.display()))?;
+        fs::copy(&built, out_dir.join(file_name))
+            .map_err(|e| format!("failed to copy {}: {e}", built.display()))?;
     }
     Ok(())
 }
@@ -467,7 +488,8 @@ pub(crate) fn build_controlled_cli(
         rustc_version,
     };
 
-    spawn_controlled_cargo(cargo, &root, &ctrl_target_dir, &wrapper_exe, opts, &cfg)?;
+    let cargo_messages =
+        spawn_controlled_cargo(cargo, &root, &ctrl_target_dir, &wrapper_exe, opts, &cfg)?;
 
     let receipt_text = fs::read_to_string(&receipt_path).unwrap_or_default();
     validate_wrapper_receipt(&receipt_text, &nonce, CLI_PKG_NAME, CLI_CRATE_NAME)?;
@@ -491,5 +513,6 @@ pub(crate) fn build_controlled_cli(
             dst_bin.display()
         )
     })?;
+    publish_runtime_libraries(&cargo_messages, &out_dir)?;
     Ok(dst_bin)
 }

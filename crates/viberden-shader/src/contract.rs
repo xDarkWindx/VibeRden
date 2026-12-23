@@ -10,7 +10,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 44;
+pub const TRANSLATOR_REVISION: u32 = 45;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -1150,6 +1150,17 @@ impl ShaderBytecodeDigest {
     }
 }
 
+/// What the last stage before the rasterizer does to its position and clip distances.
+fn hash_clip_position(hasher: &mut Hasher256, config: &TranslateConfig) {
+    if !config.viewport_swizzle.is_identity() || config.convert_depth_mode_minus_one_to_one {
+        hasher.write_u64(config.viewport_swizzle.packed());
+        hasher.write_u64(u64::from(config.convert_depth_mode_minus_one_to_one));
+    }
+    if config.user_clip_enable != 0 {
+        hasher.write_u64(u64::from(config.user_clip_enable));
+    }
+}
+
 impl ShaderCacheKey {
     fn hash_base_from_digest(
         digest: ShaderBytecodeDigest,
@@ -1290,15 +1301,7 @@ impl ShaderCacheKey {
                     }
                     None => hasher.write_u64(0),
                 }
-                if !config.viewport_swizzle.is_identity()
-                    || config.convert_depth_mode_minus_one_to_one
-                {
-                    hasher.write_u64(config.viewport_swizzle.packed());
-                    hasher.write_u64(u64::from(config.convert_depth_mode_minus_one_to_one));
-                }
-                if config.user_clip_enable != 0 {
-                    hasher.write_u64(u64::from(config.user_clip_enable));
-                }
+                hash_clip_position(&mut hasher, config);
                 if config
                     .vertex_input_types
                     .iter()
@@ -1313,9 +1316,11 @@ impl ShaderCacheKey {
             }
             ShaderStage::TessControl | ShaderStage::TessEval => {
                 hasher.write_u64(config.tessellation.packed().wrapping_add(1));
+                hash_clip_position(&mut hasher, config);
             }
             ShaderStage::Geometry => {
                 hasher.write_u64(u64::from(config.geometry_input_topology.as_u8()).wrapping_add(1));
+                hash_clip_position(&mut hasher, config);
             }
             ShaderStage::Compute => {
                 if config.compute_local_size == [1, 1, 1] {

@@ -173,7 +173,9 @@ pub(super) fn swizzled_clip_position(
     Ok(comps)
 }
 
-fn emit_vertex_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<(), ShaderError> {
+/// Gives the position the viewport swizzle and the depth range of the host. Runs once for each vertex
+/// that leaves the last stage before the rasterizer: on return, or on every emit of a Geometry shader.
+pub(super) fn emit_clip_position_epilogue(b: &mut SpirvBuilder<'_>) -> Result<(), ShaderError> {
     let Some(&pos_var) = b.io_vars.get(&VarKey::OutputPosition) else {
         return Ok(());
     };
@@ -286,8 +288,8 @@ fn emit_kill_unless(b: &mut SpirvBuilder<'_>, pass: u32) {
 }
 
 fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
-    if b.stage == ShaderStage::Vertex {
-        emit_vertex_return_epilogue(b)?;
+    if matches!(b.stage, ShaderStage::Vertex | ShaderStage::TessEval) {
+        emit_clip_position_epilogue(b)?;
         return Ok(false);
     }
     if b.stage != ShaderStage::Fragment {

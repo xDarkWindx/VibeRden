@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use crate::backend::spirv::emit_alu::{emit_alu_inst, emit_hmma_168_helper, lookup_val};
 use crate::backend::spirv::emit_io::{
-    emit_frag_depth_unorm24_prologue, emit_load_cbuf_dynamic, emit_store_attr_inst,
-    emit_store_attr_vertex_inst, emit_sysval_inst, emit_terminator_inst, emit_tex_inst,
-    input_var_key, ir_writes_frag_depth, output_var_key,
+    emit_clip_position_epilogue, emit_frag_depth_unorm24_prologue, emit_load_cbuf_dynamic,
+    emit_store_attr_inst, emit_store_attr_vertex_inst, emit_sysval_inst, emit_terminator_inst,
+    emit_tex_inst, input_var_key, ir_writes_frag_depth, output_var_key,
 };
 use crate::backend::spirv::emit_mem::SsboArrayVar;
 use crate::backend::spirv::emit_mem::{MemEmitOutcome, emit_mem_inst};
@@ -2293,6 +2293,7 @@ fn emit_block_inst(
             Ok(None)
         }
         &Inst::EmitVertex => {
+            emit_clip_position_epilogue(b)?;
             push_op(&mut b.body, OP_EMIT_VERTEX, &[]);
             Ok(None)
         }

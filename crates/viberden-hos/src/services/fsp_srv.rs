@@ -4059,6 +4059,7 @@ mod tests {
         );
         let read_resp = crate::services::test_harness::decode_cmif_resp(&mem.tls);
         assert_eq!(read_resp.result, ResultCode::SUCCESS);
+        assert_eq!(kernel.pending_reply_tick(), None);
         assert_eq!(mem.total_written, u64::try_from(total_len).unwrap());
         assert_eq!(
             max_chunk_seen.load(Ordering::Relaxed),
@@ -4089,6 +4090,23 @@ mod tests {
             diag.max_out_buffer_b_bytes,
             u64::try_from(total_len).unwrap()
         );
+
+        // A storage of 65 MiB/s takes two seconds for each read, and does one at a time.
+        router.set_storage_speed(std::num::NonZeroU64::new(65 << 20));
+        let second = u64::from(kernel.platform().cntfrq_hz);
+        for (now, reply) in [
+            (second, 3 * second),
+            (2 * second, 5 * second),
+            (9 * second, 11 * second),
+        ] {
+            let _ = kernel.set_system_tick(now);
+            mem.tls.copy_from_slice(&read_req);
+            assert_eq!(
+                router.execute_sync_request(&mut kernel, caller, tls_va, storage_sess, &mut mem),
+                ResultCode::SUCCESS
+            );
+            assert_eq!(kernel.pending_reply_tick(), Some(reply), "{now}");
+        }
     }
 
     #[test]

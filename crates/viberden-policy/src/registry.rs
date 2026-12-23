@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
+use std::num::NonZeroU64;
 
 use crate::experiments::{ACTIVE_EXPERIMENTS, RETIRED_KEY_NAMES};
 use crate::spec::{
@@ -765,6 +766,66 @@ const READBACK_EAGER_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::StorageSpeed`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StorageSpeedMode {
+    /// Reads take as long as the PC takes (`host`).
+    #[default]
+    Host,
+    /// Reads take at least as long as from a game card (`card`), for games that only fit in memory
+    /// because their files arrive slowly.
+    Card,
+}
+
+impl StorageSpeedMode {
+    /// Every declared `storage_speed` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Host, Self::Card];
+
+    /// Canonical lowercase mode token matching `PolicyId::StorageSpeed`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Card => "card",
+        }
+    }
+
+    /// Parses a `storage_speed` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+
+    /// Bytes the storage delivers per second, or `None` without a limit.
+    #[must_use]
+    pub const fn bytes_per_sec(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Host => None,
+            Self::Card => NonZeroU64::new(50_000_000),
+        }
+    }
+}
+
+impl fmt::Display for StorageSpeedMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const STORAGE_SPEED_EXACT: PolicyModeSpec = PolicyModeSpec::exact(StorageSpeedMode::Host.as_str());
+const STORAGE_SPEED_SPEC: PolicySpec = PolicySpec {
+    name: "storage_speed",
+    modes: &[
+        STORAGE_SPEED_EXACT,
+        PolicyModeSpec::alternative(StorageSpeedMode::Card.as_str(), false),
+    ],
+    default_mode: StorageSpeedMode::Host.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 /// Typed modes declared for `PolicyId::FastmemFaultSite` (`docs/architecture.md` §6.3 item 4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FastmemFaultSiteMode {
@@ -1248,6 +1309,8 @@ define_policy_ids! {
     FeedbackBarrier => (feedback_barrier, FEEDBACK_BARRIER_SPEC, FEEDBACK_BARRIER_EXACT),
     /// ASTC texture decoding execution target (`cpu | gpu`, §8.1).
     AstcDecode => (astc_decode, ASTC_DECODE_SPEC, ASTC_DECODE_EXACT),
+    /// Pace of the storage the games read from (`host | card`).
+    StorageSpeed => (storage_speed, STORAGE_SPEED_SPEC, STORAGE_SPEED_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -1488,6 +1551,12 @@ impl PolicySet {
     pub fn readback_eager_mode(&self) -> ReadbackEagerMode {
         ReadbackEagerMode::from_mode_name(self.mode_name(PolicyId::ReadbackEager))
             .unwrap_or_default()
+    }
+
+    /// Returns the typed [`StorageSpeedMode`] selected for `PolicyId::StorageSpeed`.
+    #[must_use]
+    pub fn storage_speed_mode(&self) -> StorageSpeedMode {
+        StorageSpeedMode::from_mode_name(self.mode_name(PolicyId::StorageSpeed)).unwrap_or_default()
     }
 
     /// Returns the typed [`FastmemFaultSiteMode`] selected for `PolicyId::FastmemFaultSite`.

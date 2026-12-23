@@ -12,6 +12,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1556,6 +1557,9 @@ pub struct IpcRouter {
     ipc_buffer_allocs: u64,
     ipc_diag: IpcDiagStats,
     pending_stop_request: Option<SessionStopRequest>,
+    storage_bytes_per_sec: Option<NonZeroU64>,
+    /// Guest tick when the storage finishes the reads already asked for.
+    storage_free_tick: u64,
 }
 
 impl fmt::Debug for IpcRouter {
@@ -1608,6 +1612,8 @@ impl IpcRouter {
             ipc_buffer_allocs: 0,
             ipc_diag: IpcDiagStats::default(),
             pending_stop_request: None,
+            storage_bytes_per_sec: None,
+            storage_free_tick: 0,
         })
     }
 
@@ -1630,6 +1636,27 @@ impl IpcRouter {
         let nvdrv = set.nvdrv_state();
         self.nvdrv_syncpoint_notify = nvdrv.lock().ok().map(|g| g.syncpoint_notify());
         self.nvdrv_state = Some(nvdrv);
+    }
+
+    /// Makes reads take at least as long as from a storage of this speed; `None` removes the limit.
+    pub const fn set_storage_speed(&mut self, bytes_per_sec: Option<NonZeroU64>) {
+        self.storage_bytes_per_sec = bytes_per_sec;
+    }
+
+    /// Holds the reply to a read back until the storage would have delivered it. There is one
+    /// storage, so a read starts when the one before it ends.
+    fn pace_storage_read(&mut self, kernel: &mut KernelState, bytes: u64) {
+        let Some(speed) = self.storage_bytes_per_sec else {
+            return;
+        };
+        let ticks = u128::from(kernel.platform().cntfrq_hz)
+            .saturating_mul(u128::from(bytes))
+            .div_ceil(u128::from(speed.get()));
+        self.storage_free_tick = self
+            .storage_free_tick
+            .max(kernel.system_tick())
+            .saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX));
+        kernel.delay_reply_until(self.storage_free_tick);
     }
 
     /// Attaches a Layer 2 [`AudioPcmSink`] to the session's shared [`AudioState`].
@@ -2268,9 +2295,18 @@ impl IpcRouter {
         // we still roll back any created kernel handles/domain objects, and return
         // `ResultCode::KERNEL_INVALID_ADDRESS` without writing `tls_out`.
         if let Some(read) = &writeback.pending_storage_read {
+            let read_before = self.ipc_diag.storage_stream_read_bytes;
             match self.execute_pending_storage_read(read, hle_mem, writeback.max_reply_bytes) {
-                Ok(Some(reencoded)) => tls_out = reencoded,
-                Ok(None) => {}
+                Ok(reencoded) => {
+                    let bytes = self
+                        .ipc_diag
+                        .storage_stream_read_bytes
+                        .saturating_sub(read_before);
+                    self.pace_storage_read(kernel, bytes);
+                    if let Some(reencoded) = reencoded {
+                        tls_out = reencoded;
+                    }
+                }
                 Err(rc) => {
                     self.rollback_writeback(
                         kernel,

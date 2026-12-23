@@ -8462,6 +8462,7 @@ struct BootHostResources<'a> {
     cheats: Option<&'a Arc<viberden_hos::CheatProgram>>,
     /// None keeps the fixed clock of the tests.
     clock: Option<&'a viberden_hos::services::time::SessionClock>,
+    storage_speed: viberden_policy::StorageSpeedMode,
 }
 
 const fn controller_style_to_hid_npad_style(
@@ -8885,6 +8886,7 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     if let Some(sink) = resources.audio_sink {
         ipc.set_audio_pcm_sink(Arc::clone(sink));
     }
+    ipc.set_storage_speed(resources.storage_speed.bytes_per_sec());
     ipc.set_hid_shared_memory_paddr(Some(hid_paddr));
     ipc.set_time_shared_memory_paddr(Some(time_paddr));
 
@@ -14626,7 +14628,8 @@ pub(crate) fn resolve_run_config(
             | PolicyId::FastmemFaultSite
             | PolicyId::PageRewatch
             | PolicyId::FeedbackBarrier
-            | PolicyId::AstcDecode => true,
+            | PolicyId::AstcDecode
+            | PolicyId::StorageSpeed => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             PolicyId::CpuAccuracy => {
                 matches!(selected, "exact" | "fast")
@@ -18104,6 +18107,7 @@ fn execute_run_guest_backend_a32(
         audio_sink,
         cheats,
         clock: Some(clock),
+        storage_speed: resolved.policies.storage_speed_mode(),
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -18286,6 +18290,7 @@ fn execute_run_guest_backend(
         audio_sink,
         cheats,
         clock: Some(clock),
+        storage_speed: resolved.policies.storage_speed_mode(),
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {

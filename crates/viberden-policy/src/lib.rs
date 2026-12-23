@@ -28,7 +28,7 @@ pub use registry::{
     ENV_POLICY_VAR, FastmemFaultSiteMode, FeedbackBarrierMode, GpuResidencyMode, MemoryLayoutMode,
     PageRewatchMode, PolicyId, PolicyResolution, PolicySelection, PolicySet, PresentFilterMode,
     PresentFilterSpec, ProducerCpuWriteMode, ReadTrapMode, ReadbackEagerMode,
-    RequirementResolutionAction, decide_requirement_action, read_env_policy,
+    RequirementResolutionAction, StorageSpeedMode, decide_requirement_action, read_env_policy,
 };
 pub use spec::{
     ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,

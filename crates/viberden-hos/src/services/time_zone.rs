@@ -83,7 +83,7 @@ pub fn rule_version() -> &'static [u8] {
 /// The `Tz::Rule` of a compiled zone file (`TZif`), or `None` when the file is damaged.
 #[must_use]
 pub fn rule_from_file(file: &[u8]) -> Option<Vec<u8>> {
-    Zone::parse(file).map(|zone| zone.encode())
+    Zone::parse(file)?.encode()
 }
 
 /// The `Tz::Rule` of a location, or `None` when the system does not list it.
@@ -220,7 +220,8 @@ impl Zone {
             })
     }
 
-    fn encode(&self) -> Vec<u8> {
+    /// `None` when the names of the zone do not fit in a rule.
+    fn encode(&self) -> Option<Vec<u8>> {
         let mut rule = vec![0; TIME_ZONE_RULE_SIZE];
         let mut chars: Vec<u8> = Vec::new();
         for (i, t) in self.types.iter().take(MAX_TYPES).enumerate() {
@@ -245,11 +246,14 @@ impl Zone {
             let typ = u8::try_from(typ).unwrap_or(0);
             put(&mut rule, RULE_TIME_TYPES.saturating_add(i), &[typ]);
         }
+        if chars.len() > MAX_CHARS {
+            return None;
+        }
         put(&mut rule, 0, &le_count(self.times.len().min(MAX_TIMES)));
         put(&mut rule, 4, &le_count(self.types.len().min(MAX_TYPES)));
         put(&mut rule, 8, &le_count(chars.len()));
         put(&mut rule, RULE_CHARS, &chars);
-        rule
+        Some(rule)
     }
 }
 
@@ -613,6 +617,23 @@ mod tests {
             .expect(zone);
         let name = String::from_utf8(until_nul(&at.name).to_vec()).expect("ascii");
         (at.ut_offset, at.is_dst, name)
+    }
+
+    #[test]
+    fn names_that_do_not_fit_in_a_rule_give_none() {
+        let zone = |names: u8| Zone {
+            types: (0..names)
+                .map(|n| LocalType {
+                    ut_offset: 0,
+                    is_dst: false,
+                    name: format!("Z{n:03}").into_bytes(),
+                })
+                .collect(),
+            ..Zone::default()
+        };
+        // Four letters and the end of each name.
+        assert!(zone(10).encode().is_some());
+        assert_eq!(zone(11).encode(), None);
     }
 
     #[test]

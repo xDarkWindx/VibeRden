@@ -803,13 +803,8 @@ impl DirtySsboIndex {
     }
 
     pub(super) fn has_record(&self, content_id: u64) -> bool {
-        self.count.load(Ordering::Acquire) > 0
-            && self
-                .records
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .any(|r| r.content_id == content_id)
+        let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.iter().any(|r| r.content_id == content_id)
     }
 
     /// Registers the bytes of a report on the page `(virtual, physical)`. Returns `true` when the page had no

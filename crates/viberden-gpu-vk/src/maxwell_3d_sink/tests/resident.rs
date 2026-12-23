@@ -3245,6 +3245,17 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
             }
         }
         assert_eq!(reports(&bus), want, "{mode:?}, second time");
+
+        // No count waits on the page any more, so a release has nothing to wait for.
+        let mut release = Vec::new();
+        push_inc(
+            &mut release,
+            maxwell3d_reg::REPORT_SEMAPHORE_BASE,
+            &[0, REPORTS + 0x60, 0x78, 2],
+        );
+        submit(&mut bus, &mut sink, &release);
+        assert_eq!(reports(&bus)[6].0, 0x78, "{mode:?}, release alone");
+        assert_eq!(sink.land_handle().dirty_ssbo_count(), 0);
         assert_eq!(sink.rt_verify_mismatches(), 0);
         let report = sink.finish().unwrap();
         assert_eq!(

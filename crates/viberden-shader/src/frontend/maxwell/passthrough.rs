@@ -4,6 +4,8 @@
 //! output; the code only says which viewports receive it. The host extension that does the same
 //! exists on one vendor alone, so every exit of the program copies the vertices itself.
 
+use std::collections::BTreeSet;
+
 use super::lower::LowerCtx;
 use super::lower_io::attr_from_byte_offset;
 use crate::contract::{AttributeWords, GeometryOutputTopology, ShaderError};
@@ -16,7 +18,7 @@ pub(super) const VIEWPORT_MASK_OFFSET: u32 = 0x3A0;
 const VIEWPORTS: u32 = 16;
 
 /// What a pass-through program does on its exits.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Passthrough {
     attrs: AttributeWords,
     /// The mask the program stored last.
@@ -24,6 +26,35 @@ pub(super) struct Passthrough {
     /// Every viewport that some mask of the program names. `None` until it stores one: the
     /// primitive then goes to the first viewport.
     viewports: Option<u32>,
+    /// Blocks that store a mask whenever they run.
+    stores: BTreeSet<BlockId>,
+}
+
+/// Where the program may go on after its block ends with `last`.
+fn next_blocks(last: &Inst) -> Vec<BlockId> {
+    match last {
+        Inst::Branch(next) => vec![*next],
+        Inst::CondBranch {
+            true_block,
+            false_block,
+            ..
+        } => vec![*true_block, *false_block],
+        Inst::LoopCondBranch {
+            body_block,
+            merge_block,
+            ..
+        } => vec![*body_block, *merge_block],
+        Inst::Switch {
+            default_block,
+            targets,
+            ..
+        } => targets
+            .iter()
+            .map(|&(_, block)| block)
+            .chain([*default_block])
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 impl LowerCtx<'_> {
@@ -34,13 +65,14 @@ impl LowerCtx<'_> {
                 attrs,
                 mask: self.program.new_local(IrType::U32),
                 viewports: None,
+                stores: BTreeSet::new(),
             });
         }
     }
 
     /// Until the program stores a mask, the primitive goes to the first viewport.
     pub(super) fn init_viewport_mask(&mut self) {
-        if let Some(Passthrough { mask, .. }) = self.passthrough {
+        if let Some(&Passthrough { mask, .. }) = self.passthrough.as_ref() {
             let value = self.const_u32(1);
             self.emit(None, Inst::StoreLocal { local: mask, value });
         }
@@ -53,12 +85,6 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        let Some(mut passthrough) = self.passthrough else {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "viewport mask outside a pass-through geometry program",
-            });
-        };
         let value = self.resolve_u32_under_guard(value, guard);
         // A host geometry shader declares how many vertices it writes at most, so the viewports
         // have to be known here.
@@ -69,8 +95,17 @@ impl LowerCtx<'_> {
                 detail: "viewport mask that is not a constant",
             });
         };
+        let block = self.cur_block();
+        let Some(passthrough) = self.passthrough.as_mut() else {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "viewport mask outside a pass-through geometry program",
+            });
+        };
         passthrough.viewports = Some(passthrough.viewports.unwrap_or(0) | mask);
-        self.passthrough = Some(passthrough);
+        if guard.is_none() {
+            passthrough.stores.insert(block);
+        }
         let local = passthrough.mask;
         let value = match guard {
             None => value,
@@ -91,17 +126,45 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
+    fn last_inst(&self, block: BlockId) -> Option<&Inst> {
+        let block = self.program.blocks.iter().find(|other| other.id == block)?;
+        block.insts.last().map(|node| &node.inst)
+    }
+
+    /// Whether the program that starts at `start` may end before any of `stores` has run.
+    fn may_end_before(&self, stores: &BTreeSet<BlockId>, start: BlockId) -> bool {
+        let mut seen = stores.clone();
+        let mut left = vec![start];
+        while let Some(block) = left.pop() {
+            if !seen.insert(block) {
+                continue;
+            }
+            match self.last_inst(block) {
+                Some(Inst::Return) => return true,
+                Some(last) => left.extend(next_blocks(last)),
+                None => {}
+            }
+        }
+        false
+    }
+
     /// Copies the primitive on every exit of a pass-through program, once for each viewport of
-    /// the mask.
-    pub(super) fn copy_vertices_on_exits(&mut self) -> Result<(), ShaderError> {
+    /// the mask. The code of the program starts at `start`.
+    pub(super) fn copy_vertices_on_exits(&mut self, start: BlockId) -> Result<(), ShaderError> {
         let Some(Passthrough {
             attrs,
             mask,
-            viewports,
-        }) = self.passthrough
+            mut viewports,
+            stores,
+        }) = self.passthrough.take()
         else {
             return Ok(());
         };
+        if let Some(viewports) = &mut viewports
+            && self.may_end_before(&stores, start)
+        {
+            *viewports |= 1;
+        }
         let Some(info) = self.program.geometry.as_mut() else {
             return Ok(());
         };
@@ -110,6 +173,12 @@ impl LowerCtx<'_> {
             GeometryOutputTopology::LineStrip => 2,
             GeometryOutputTopology::TriangleStrip => 3,
         };
+        if info.input_topology.vertex_count() != vertices {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "pass-through geometry program for another kind of primitive",
+            });
+        }
         let copies = viewports.map_or(1, |all| (all & 0xFFFF).count_ones());
         info.max_output_vertices = copies.max(1).saturating_mul(vertices);
         let attrs = attrs

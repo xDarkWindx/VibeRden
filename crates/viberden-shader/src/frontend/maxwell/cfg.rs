@@ -1200,7 +1200,8 @@ fn emit_structured_maxwell_cfg(
         routes: [None; 2],
     };
     let _ = emitter.emit_stmts(&mut ctx, ast, None, None)?;
-    ctx.copy_vertices_on_exits().map_err(|err| (err, false))?;
+    ctx.copy_vertices_on_exits(body_start)
+        .map_err(|err| (err, false))?;
 
     ctx.set_cur_block(entry_block);
     ctx.init_cfg_entry_locals(None, body_start);
@@ -1363,7 +1364,8 @@ fn lower_cfg_blocks(
     ctx.push_block(loop_merge);
     ctx.set_cur_block(loop_merge);
     ctx.emit(None, Inst::Return);
-    ctx.copy_vertices_on_exits().map_err(|err| (err, false))?;
+    ctx.copy_vertices_on_exits(loop_header)
+        .map_err(|err| (err, false))?;
 
     // Populate entry_block (blocks[0]) last so only touched registers/predicates are initialized.
     ctx.set_cur_block(entry_block);

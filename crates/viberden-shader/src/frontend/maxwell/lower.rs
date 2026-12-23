@@ -1590,6 +1590,7 @@ pub fn lower_maxwell(
     ctx.program.compute_local_size = config.compute_local_size;
     ctx.program.y_negate = config.y_negate;
     ctx.open_passthrough(config.geometry_passthrough);
+    let start = ctx.cur_block();
     ctx.init_viewport_mask();
 
     // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.
@@ -1692,7 +1693,7 @@ pub fn lower_maxwell(
             ctx.program.emit(bid, None, Inst::Return);
         }
     }
-    ctx.copy_vertices_on_exits()?;
+    ctx.copy_vertices_on_exits(start)?;
 
     let bindless_trace_visits = ctx.bindless_trace_visits();
     Ok(MaxwellLowerOutput {

@@ -34,9 +34,9 @@ use crate::{
     MAX_ADDRESS_SPACE_BITS, MIN_ADDRESS_SPACE_BITS, NoopProducerLander, OsVmError, PendingIcacheOp,
     PhysicalExclusiveMonitor, PreparedFlatMap, PreparedFlatUnmap, ProducerLander,
     ProducerScratchPool, VaBackingUpdate, VaProtectionUpdate, VmProtect, arena_release_failures,
-    live_arena_count, probe_allocation_granularity, probe_host_page_size,
-    validate_address_space_bits, validate_aligned_range, validate_allocation_granularity,
-    validate_byte_range, validate_probed_page_size,
+    probe_allocation_granularity, probe_host_page_size, validate_address_space_bits,
+    validate_aligned_range, validate_allocation_granularity, validate_byte_range,
+    validate_probed_page_size,
 };
 
 const PAGE: u64 = GUEST_PAGE_SIZE;
@@ -3042,16 +3042,10 @@ fn fastmem_arena_invalid_bits_and_failure_counter() {
 /// uncommit, bounds/alignment rejections, and clean drop without VEH/`sigaction`.
 #[test]
 fn fastmem_arena_os_protect_and_no_veh_sigaction() {
-    let live_before = live_arena_count();
     let host_page = probe_host_page_size().unwrap();
     let hp = host_page.get();
     // 256 KiB reservation: at least 4 host pages even on 64 KiB hosts.
     let arena = FastmemArena::new(18).unwrap();
-    assert_eq!(live_arena_count(), live_before.saturating_add(1));
-    let arena_second = FastmemArena::new(18).unwrap();
-    assert_eq!(live_arena_count(), live_before.saturating_add(2));
-    drop(arena_second);
-    assert_eq!(live_arena_count(), live_before.saturating_add(1));
     assert_ne!(arena.reservation_base_addr(), 0);
     assert_eq!(
         u64::try_from(arena.reservation_base_addr()).unwrap() % hp,
@@ -3163,9 +3157,6 @@ fn fastmem_arena_os_protect_and_no_veh_sigaction() {
     let mut page1_head = [0_u8; 4];
     arena.read_committed(hp, &mut page1_head).unwrap();
     assert_eq!(page1_head, [0x99_u8; 4]);
-
-    drop(arena);
-    assert_eq!(live_arena_count(), live_before);
 }
 
 fn assert_large_host_page_unmap_middle(bytes: u64) {

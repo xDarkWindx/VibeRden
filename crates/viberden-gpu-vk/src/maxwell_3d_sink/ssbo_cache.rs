@@ -3110,12 +3110,12 @@ mod hot_page_tests {
         fn mark_written_by(&self, content_id: u64, page: usize) {
             let (at, len) = ((page * PAGE) as u64, PAGE as u64);
             self.cache.dirty_ssbos.insert_dirty_spans(
-                VA + at,
+                VA,
                 content_id,
                 1,
-                &[(0, len)],
-                &[(0, len)],
-                &[(0, VA + at, len)],
+                &[(at, at + len)],
+                &[(at, at + len)],
+                &[(at, VA + at, len)],
             );
         }
 
@@ -3294,7 +3294,9 @@ mod hot_page_tests {
             }
             assert_eq!(window.hot_pages(), 1);
             if gpu_dirty {
-                window.mark_written_by(window.cache.entries[&VA].content_id, 0);
+                for beside in [2, 4, 6] {
+                    window.mark_written_by(window.cache.entries[&VA].content_id, beside);
+                }
             }
             // One page is hot and the other one is not.
             for (page, value) in [(3, 0xD1), (5, 0xD2)] {
@@ -3309,6 +3311,25 @@ mod hot_page_tests {
                 let landed = [((VA + (page * PAGE) as u64), PAGE as u64)];
                 let _ = window.cache.dirty_ssbos.take_overlapping_phys(&landed);
             }
+        }
+    }
+
+    /// Memory is behind the buffer of a window in the pages it wrote, so they are not read back.
+    #[test]
+    fn a_dirty_window_keeps_the_pages_it_wrote_itself() {
+        let mut window = Window::new(true);
+        for step in 1..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+            window.submit(&[(3, step)]);
+        }
+        for page in [3, 5] {
+            window.mark_written_by(window.cache.entries[&VA].content_id, page);
+            window.bus.gpu_write(page * PAGE, 0xD3);
+            window.on_gpu[page * PAGE] = 0xD3;
+        }
+        window.submit(&[]);
+        for page in [3, 5] {
+            assert_eq!(window.on_gpu[page * PAGE], 0xD3, "page {page}");
+            assert!(window.bus.waits(page), "page {page} did not have to land");
         }
     }
 

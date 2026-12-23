@@ -228,6 +228,10 @@ pub fn fetch_maxwell_shader_bytecode(
 /// Fetches raw 128-bit Ampere `SM_86`/`SM_87` SASS instructions from `code_va` up to
 /// [`MAX_SHADER_CODE_BYTES`], stopping after an unconditional `EXIT` at or past all forward
 /// `BRA`/`BSSY`/`CALL` targets (or if the next instruction is unmapped after a valid `EXIT`).
+///
+/// The compiler puts a branch to itself after the last instruction. It ends the programs whose last
+/// block does not exit: the ones with subroutines after the main code and the ones that only have
+/// predicated exits.
 pub(crate) fn fetch_ampere_sass_instructions(
     code_va: GpuVAddr,
     bus: &mut dyn GpuMemoryBus,
@@ -244,6 +248,7 @@ pub(crate) fn fetch_ampere_sass_instructions(
     let mut insn_idx: usize = 0;
     let mut max_branch_target_idx: usize = 0;
     let mut saw_exit = false;
+    let mut saw_any_exit = false;
     let mut saw_brx = false;
     let mut reached_final_exit = false;
     let mut page_buf = [0u8; 4096];
@@ -305,12 +310,12 @@ pub(crate) fn fetch_ampere_sass_instructions(
                     AmpereOpKind::Bra | AmpereOpKind::Bssy | AmpereOpKind::Call => {
                         if let Some(target_idx) = insn.branch_target(insn_idx) {
                             if info.kind == AmpereOpKind::Bra
-                                && saw_brx
+                                && (saw_brx || insn_idx >= max_branch_target_idx)
                                 && target_idx == insn_idx
                                 && guard.is_always_true()
                                 && insn.second_pred().is_always_true()
                             {
-                                reached_final_exit = saw_exit;
+                                reached_final_exit = saw_any_exit;
                             } else if target_idx > insn_idx {
                                 max_branch_target_idx = max_branch_target_idx.max(target_idx);
                             }
@@ -320,9 +325,13 @@ pub(crate) fn fetch_ampere_sass_instructions(
                         saw_brx = true;
                     }
                     AmpereOpKind::Exit
-                        if guard.is_always_true() && insn.second_pred().is_always_true() =>
+                        if !(guard.is_always_true() && insn.second_pred().is_always_true()) =>
                     {
+                        saw_any_exit = true;
+                    }
+                    AmpereOpKind::Exit => {
                         saw_exit = true;
+                        saw_any_exit = true;
                         if insn_idx >= max_branch_target_idx && !saw_brx {
                             reached_final_exit = true;
                         }
@@ -344,7 +353,7 @@ pub(crate) fn fetch_ampere_sass_instructions(
         }
     }
 
-    if !saw_exit {
+    if !saw_exit && !reached_final_exit {
         return Err(GpuExecError::InvalidSurface(
             "maxwell3d_shader_missing_exit",
         ));

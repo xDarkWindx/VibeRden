@@ -31646,8 +31646,8 @@ mod tests {
         .unwrap();
 
         let mut raw_open = vec![0_u8; 0x48];
+        // The program's own save: no program named.
         raw_open[0] = 1;
-        raw_open[8..16].copy_from_slice(&0x0100_0000_0000_23C0_u64.to_le_bytes());
         raw_open[16..32].copy_from_slice(&[0x42; 16]);
 
         // Session 1: open fsp-srv -> OpenSaveDataFileSystem -> CreateFile -> WriteFile -> Commit.

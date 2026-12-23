@@ -1884,6 +1884,36 @@ impl Default for CliBusSpanTlbState {
     }
 }
 
+/// Says if `stamps` (sorted by page, each page once) names exactly the pages of `ranges`.
+///
+/// The ranges come in GPU address order, and the physical pages behind them in any order.
+fn stamps_match_pages(stamps: &[(PageIndex, ContentEpoch)], ranges: &[(u64, u64)]) -> bool {
+    let mut spans = Vec::with_capacity(ranges.len());
+    for &(start, len) in ranges {
+        let Some(last_offset) = len.checked_sub(1) else {
+            continue;
+        };
+        let Some(last_byte) = start.checked_add(last_offset) else {
+            return false;
+        };
+        spans.push((start >> GUEST_PAGE_SHIFT, last_byte >> GUEST_PAGE_SHIFT));
+    }
+    if !spans.is_sorted() {
+        spans.sort_unstable();
+    }
+    let mut left = stamps.iter();
+    let mut next_page = 0u64;
+    for (first, last) in spans {
+        for page in first.max(next_page)..=last {
+            if left.next().is_none_or(|&(stamp, _)| stamp.get() != page) {
+                return false;
+            }
+        }
+        next_page = next_page.max(last.saturating_add(1));
+    }
+    left.next().is_none()
+}
+
 struct CliBusScratch {
     phys_ranges: Vec<(u64, u64)>,
     phys_segs: Vec<GuestMappedSegment>,
@@ -2372,80 +2402,9 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             return stamps.is_empty()
                 && (!check_epochs || primary.host().validate_physical_page_epochs(stamps));
         }
-        let check_ranges = |raw_ranges: &[(u64, u64)]| -> bool {
-            let mut stamp_idx = 0usize;
-            let mut prev_last_page: Option<u64> = None;
-            let mut monotonic = true;
-            for &(start, run_len) in raw_ranges {
-                if run_len == 0 {
-                    continue;
-                }
-                let Some(end) = start.checked_add(run_len) else {
-                    return false;
-                };
-                let Some(last_byte) = end.checked_sub(1) else {
-                    continue;
-                };
-                let start_page = start >> GUEST_PAGE_SHIFT;
-                let last_page = last_byte >> GUEST_PAGE_SHIFT;
-                let first_new_page = if let Some(prev) = prev_last_page {
-                    if start_page < prev {
-                        monotonic = false;
-                        break;
-                    }
-                    if start_page == prev {
-                        start_page.saturating_add(1)
-                    } else {
-                        start_page
-                    }
-                } else {
-                    start_page
-                };
-                if first_new_page <= last_page {
-                    for page_idx in first_new_page..=last_page {
-                        let Some(&(stamp_page, _)) = stamps.get(stamp_idx) else {
-                            return false;
-                        };
-                        if stamp_page.get() != page_idx {
-                            return false;
-                        }
-                        stamp_idx = stamp_idx.saturating_add(1);
-                    }
-                    prev_last_page = Some(last_page);
-                }
-            }
-            if monotonic {
-                return stamp_idx == stamps.len()
-                    && (!check_epochs || primary.host().validate_physical_page_epochs(stamps));
-            }
-            let mut unique_pages = Vec::new();
-            for &(start, run_len) in raw_ranges {
-                if run_len == 0 {
-                    continue;
-                }
-                let Some(end) = start.checked_add(run_len) else {
-                    return false;
-                };
-                let Some(last_byte) = end.checked_sub(1) else {
-                    continue;
-                };
-                let start_page = start >> GUEST_PAGE_SHIFT;
-                let end_page = (last_byte >> GUEST_PAGE_SHIFT).saturating_add(1);
-                for page_idx in start_page..end_page {
-                    unique_pages.push(PageIndex::new(page_idx));
-                }
-            }
-            unique_pages.sort_unstable();
-            unique_pages.dedup();
-            if stamps.len() != unique_pages.len()
-                || !stamps
-                    .iter()
-                    .zip(unique_pages.iter())
-                    .all(|(&(stamp_page, _), &expected_page)| stamp_page == expected_page)
-            {
-                return false;
-            }
-            !check_epochs || primary.host().validate_physical_page_epochs(stamps)
+        let check_ranges = |ranges: &[(u64, u64)]| -> bool {
+            stamps_match_pages(stamps, ranges)
+                && (!check_epochs || primary.host().validate_physical_page_epochs(stamps))
         };
         if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
             let CliBusScratch {
@@ -35009,6 +34968,65 @@ mod tests {
             Ok(())
         );
         let _ = super::teardown_host_memory(&host);
+    }
+
+    #[test]
+    fn page_stamps_match_a_range_whose_physical_pages_are_out_of_order() {
+        use super::{ContentEpoch, PageIndex};
+
+        let stamps = |pages: &[u64]| -> Vec<(PageIndex, ContentEpoch)> {
+            let epoch = ContentEpoch::default();
+            pages.iter().map(|&p| (PageIndex::new(p), epoch)).collect()
+        };
+        let cases: [(&str, &[u64], &[(u64, u64)], bool); 9] = [
+            (
+                "in order",
+                &[1, 2, 5],
+                &[(0x1000, 0x2000), (0x5000, 0x1000)],
+                true,
+            ),
+            (
+                "out of order",
+                &[1, 2, 5],
+                &[(0x5000, 0x1000), (0x1000, 0x2000)],
+                true,
+            ),
+            (
+                "shared page",
+                &[1, 2],
+                &[(0x1800, 0x1000), (0x1000, 0x800)],
+                true,
+            ),
+            (
+                "one inside another",
+                &[1, 2, 3],
+                &[(0x1000, 0x3000), (0x2000, 4)],
+                true,
+            ),
+            (
+                "moved page",
+                &[1, 2, 6],
+                &[(0x5000, 0x1000), (0x1000, 0x2000)],
+                false,
+            ),
+            ("page too many", &[1, 2, 5], &[(0x1000, 0x2000)], false),
+            (
+                "page too few",
+                &[1, 2],
+                &[(0x5000, 0x1000), (0x1000, 0x2000)],
+                false,
+            ),
+            ("empty run", &[1], &[(0x9000, 0), (0x1000, 1)], true),
+            ("past the end", &[1], &[(u64::MAX, 2)], false),
+        ];
+        for (name, pages, ranges, expected) in cases {
+            assert_eq!(
+                super::stamps_match_pages(&stamps(pages), ranges),
+                expected,
+                "{name}"
+            );
+        }
+        assert!(super::stamps_match_pages(&[], &[]));
     }
 
     #[test]

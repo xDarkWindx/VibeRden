@@ -102,19 +102,7 @@ impl Maxwell3dVkSession {
         }
 
         // 1. Apply any pending SSBO uploads/patches/evictions before binding descriptors.
-        let ssbo_patch_copies = if req.ssbo_updates.is_empty() {
-            Vec::new()
-        } else {
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
-            self.resident_ssbos.apply_updates(
-                ctx,
-                ring,
-                host_flags,
-                &req.ssbo_updates,
-                &mut transient,
-            )?
-        };
+        self.upload_resident_ssbos(&req.ssbo_updates)?;
 
         // 2. Build descriptor layout bindings & look up or compile cached compute pipeline.
         let mut bindings: Vec<(u32, vk::DescriptorType)> = Vec::new();
@@ -1249,86 +1237,6 @@ impl Maxwell3dVkSession {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
 
-            // Record incremental SSBO patches before dispatch.
-            if !ssbo_patch_copies.is_empty() {
-                let mut patched_bufs: Vec<vk::Buffer> = Vec::with_capacity(ssbo_patch_copies.len());
-                for c in &ssbo_patch_copies {
-                    if !patched_bufs.contains(&c.dst_buf) {
-                        patched_bufs.push(c.dst_buf);
-                    }
-                }
-                let shader_stages = Stg::VERTEX_SHADER
-                    .bitor(Stg::FRAGMENT_SHADER)
-                    .bitor(Stg::COMPUTE_SHADER);
-                let pre_bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
-                    .iter()
-                    .map(|&buf| {
-                        vk::BufferMemoryBarrier::default()
-                            .src_access_mask(
-                                Acc::SHADER_READ
-                                    .bitor(Acc::SHADER_WRITE)
-                                    .bitor(Acc::UNIFORM_READ),
-                            )
-                            .dst_access_mask(Acc::TRANSFER_WRITE)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .buffer(buf)
-                            .offset(0)
-                            .size(vk::WHOLE_SIZE)
-                    })
-                    .collect();
-                // SAFETY: `cb` is recording outside any render pass and every `buf` is live.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cb,
-                        shader_stages,
-                        Stg::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &pre_bars,
-                        &[],
-                    );
-                }
-                for c in &ssbo_patch_copies {
-                    let region = [vk::BufferCopy {
-                        src_offset: c.src_off,
-                        dst_offset: c.dst_off,
-                        size: c.size,
-                    }];
-                    // SAFETY: `src_buf` and `dst_buf` are live and ranges are bounds-checked.
-                    unsafe { dev.cmd_copy_buffer(cb, c.src_buf, c.dst_buf, &region) };
-                }
-                let post_bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
-                    .iter()
-                    .map(|&buf| {
-                        vk::BufferMemoryBarrier::default()
-                            .src_access_mask(Acc::TRANSFER_WRITE)
-                            .dst_access_mask(
-                                Acc::SHADER_READ
-                                    .bitor(Acc::SHADER_WRITE)
-                                    .bitor(Acc::UNIFORM_READ)
-                                    .bitor(Acc::TRANSFER_READ),
-                            )
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .buffer(buf)
-                            .offset(0)
-                            .size(vk::WHOLE_SIZE)
-                    })
-                    .collect();
-                // SAFETY: `cb` is recording outside any render pass; publishes transfer writes.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cb,
-                        Stg::TRANSFER,
-                        shader_stages.bitor(Stg::TRANSFER),
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &post_bars,
-                        &[],
-                    );
-                }
-            }
             // Snapshot any unaligned or self-aliased resident-SSBO UBOs GPU-to-GPU before dispatch.
             if !ubo_gpu_copies.is_empty() {
                 for &(src_buf, src_off, dst_buf, size) in &ubo_gpu_copies {

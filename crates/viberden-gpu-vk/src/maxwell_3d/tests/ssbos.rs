@@ -1,10 +1,13 @@
 //! Storage buffers in shaders.
 
+use std::sync::Arc;
+
 use viberden_gpu_core::PixelFormat;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::PolicySet;
 use viberden_shader::{MaxwellHeader, ShaderStage};
 
+use super::super::requests::ResidentSsboUpdate;
 use super::super::vertex::{
     Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
     Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
@@ -12,8 +15,8 @@ use super::super::vertex::{
 use super::super::viewport::{Maxwell3dScissor, Maxwell3dViewport};
 use super::super::{Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession};
 use super::{
-    PRED_PT, build_stream, enc_exit, enc_mov32i, fullscreen_triangle_verts, pos_only_layout,
-    vs_passthrough_pos,
+    PRED_PT, build_stream, enc_exit, enc_mov32i, fullscreen_triangle_verts, new_async_session,
+    pos_only_layout, vs_passthrough_pos,
 };
 use crate::maxwell_3d_state::{BlendState, DepthState, RasterizerState, StencilState};
 use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
@@ -806,4 +809,69 @@ fn rtx_w26a1_shared_backing_ssbo_aliasing() {
     let _ = std::fs::remove_file(&cache_path);
 
     assert_eq!(session.finish().unwrap().error_count, 0);
+}
+
+fn upload_of(content_id: u64, bytes: Vec<u8>) -> ResidentSsboUpdate {
+    ResidentSsboUpdate::Upload {
+        content_id,
+        bytes: Arc::new(bytes),
+        host_cached: true,
+    }
+}
+
+/// Where the device buffer differs from the bytes the CPU side believes it holds.
+fn gpu_differences(
+    session: &mut Maxwell3dVkSession,
+    content_id: u64,
+    len: usize,
+) -> Vec<(usize, Vec<u8>)> {
+    session
+        .resident_ssbos
+        .mark_dirty_range(content_id, 0, len)
+        .unwrap();
+    let mut readbacks = session
+        .readback_dirty_resident_ssbos(Some(&[content_id]))
+        .unwrap();
+    assert_eq!(readbacks.len(), 1);
+    readbacks.remove(0).1
+}
+
+#[test]
+fn a_buffer_upload_goes_out_with_the_batch_whose_ring_holds_its_bytes() {
+    let mut session = new_async_session(4, 4);
+    session
+        .upload_resident_ssbos(&[upload_of(1, vec![0x5A; 4096])])
+        .unwrap();
+    // Preparing the rest of a draw may submit the batch, and its ring serves the uploads that come
+    // after the next one. A long copy keeps the device busy while that ring is written again.
+    session.submit_pending_batch_async().unwrap();
+    session.wait_all_in_flight_batches().unwrap();
+    session
+        .upload_resident_ssbos(&[upload_of(2, vec![0xEE; 64 << 20])])
+        .unwrap();
+    session
+        .upload_resident_ssbos(&[upload_of(3, vec![0xEE; 4096])])
+        .unwrap();
+    session.submit_pending_batch_async().unwrap();
+    session
+        .upload_resident_ssbos(&[upload_of(4, vec![0xEE; 4096])])
+        .unwrap();
+    assert_eq!(gpu_differences(&mut session, 1, 4096), Vec::new());
+    session.finish().unwrap();
+}
+
+#[test]
+fn the_last_of_several_writes_to_the_same_bytes_is_the_one_the_buffer_keeps() {
+    let mut session = new_async_session(4, 4);
+    session
+        .upload_resident_ssbos(&[
+            upload_of(1, vec![1; 64]),
+            ResidentSsboUpdate::Patch {
+                content_id: 1,
+                patches: vec![(0, vec![2; 0x34]), (0x30, vec![3; 0x10])],
+            },
+        ])
+        .unwrap();
+    assert_eq!(gpu_differences(&mut session, 1, 64), Vec::new());
+    session.finish().unwrap();
 }

@@ -11,8 +11,9 @@ use ash::vk::{
 use viberden_shader::{MAX_SSBO_BIND_RANGE, ShaderStage};
 use viberden_types::GpuFenceSeq;
 
+use super::barriers::graphics_shader_stages;
 use super::batch::MAX_EAGER_STAGING_POOL;
-use super::descriptors::alloc_transient_buffer;
+use super::descriptors::{alloc_transient_buffer, ensure_upload_ring};
 use super::fused_draw::DrawTransient;
 use super::perf::Vk3dPerfAtomics;
 use super::requests::ResidentSsboUpdate;
@@ -125,11 +126,31 @@ pub(super) enum EagerSkip<'a> {
 }
 
 pub(super) struct SsboPatchCopy {
-    pub(super) src_buf: vk::Buffer,
-    pub(super) src_off: u64,
-    pub(super) dst_buf: vk::Buffer,
-    pub(super) dst_off: u64,
-    pub(super) size: u64,
+    src_buf: vk::Buffer,
+    src_off: u64,
+    dst_buf: vk::Buffer,
+    dst_off: u64,
+    size: u64,
+}
+
+impl SsboPatchCopy {
+    const fn dst_end(&self) -> u64 {
+        self.dst_off.saturating_add(self.size)
+    }
+
+    fn writes_over(&self, other: &Self) -> bool {
+        self.dst_buf == other.dst_buf
+            && self.dst_off < other.dst_end()
+            && other.dst_off < self.dst_end()
+    }
+}
+
+/// Whether the copy at `next` writes bytes that a copy since `first` has already written.
+fn overwrites_unordered_copy(copies: &[SsboPatchCopy], first: usize, next: usize) -> bool {
+    let (Some(earlier), Some(copy)) = (copies.get(first..next), copies.get(next)) else {
+        return false;
+    };
+    earlier.iter().any(|e| copy.writes_over(e))
 }
 
 /// Reserved `content_id` for shared zero-filled dummy buffers backing NULL guest SSBO pointers.
@@ -200,6 +221,8 @@ pub(super) struct PendingEagerSsboReadback {
 
 #[derive(Default)]
 pub(crate) struct ResidentSsboBuffers {
+    /// Copies of the upload being recorded, kept only to reuse the allocation.
+    copy_scratch: Vec<SsboPatchCopy>,
     /// This draw's slices that name cached content, by `(data address, len)`. The request owning
     /// those bytes outlives the draw; the map is set before the draw and cleared once its
     /// descriptors are prepared.
@@ -346,20 +369,11 @@ impl ResidentSsboBuffers {
         self.draw_resident_ubos.get(&(stage.as_u8(), slot)).copied()
     }
 
-    pub(super) fn apply_updates(
-        &mut self,
-        ctx: &VkHeadlessContext,
-        ring: &mut VkUploadStreamRing,
-        host_flags: Mpf,
-        updates: &[ResidentSsboUpdate],
-        transient: &mut DrawTransient,
-    ) -> Res<Vec<SsboPatchCopy>> {
-        let mut copies = Vec::new();
-        self.apply_updates_into(ctx, ring, host_flags, updates, transient, &mut copies)?;
-        Ok(copies)
-    }
-
-    pub(super) fn apply_updates_into(
+    /// Stages the bytes of `updates` in `ring` and lists the copies that move them.
+    ///
+    /// Only [`Maxwell3dVkSession::upload_resident_ssbos`] calls it: the copies have to be recorded
+    /// before anything can submit the batch that owns `ring`.
+    fn apply_updates_into(
         &mut self,
         ctx: &VkHeadlessContext,
         ring: &mut VkUploadStreamRing,
@@ -966,55 +980,109 @@ impl Maxwell3dVkSession {
         }
     }
 
-    pub(super) fn record_ssbo_patch_copies(
+    /// Stages updates of resident buffers and records their copies in the same step.
+    ///
+    /// The staged bytes live in the upload ring of the batch being recorded, and that ring starts
+    /// over once the batch completes. A submission between staging and recording would leave the
+    /// copies in a later batch, reading a ring that other uploads may already have overwritten.
+    pub(super) fn upload_resident_ssbos(&mut self, updates: &[ResidentSsboUpdate]) -> Res<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let cb = self.acquire_batched_command_buffer()?;
+        let mut copies = std::mem::take(&mut self.resident_ssbos.copy_scratch);
+        copies.clear();
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+        // The batch that records the copies also keeps their sources and the replaced buffers.
+        let applied = self.resident_ssbos.apply_updates_into(
+            ctx,
+            ring,
+            Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT),
+            updates,
+            &mut self.pending_transient,
+            &mut copies,
+        );
+        // Copies listed before a failure fill buffers that later draws already count as uploaded.
+        if !copies.is_empty() {
+            let (_, dev) = dev_handles(ctx)?;
+            let dev = dev.clone();
+            self.end_active_render_pass(&dev, cb);
+            Self::record_ssbo_patch_copies(
+                &dev,
+                cb,
+                &copies,
+                graphics_shader_stages(&self.device_limits),
+            );
+        }
+        copies.clear();
+        self.resident_ssbos.copy_scratch = copies;
+        applied
+    }
+
+    fn record_ssbo_patch_copies(
         dev: &ash::Device,
         cb: vk::CommandBuffer,
-        ssbo_patch_copies: &[SsboPatchCopy],
+        copies: &[SsboPatchCopy],
+        graphics_stages: Stg,
     ) {
-        if ssbo_patch_copies.is_empty() {
-            return;
-        }
-        let mut patched_bufs: Vec<vk::Buffer> = Vec::with_capacity(ssbo_patch_copies.len());
-        for c in ssbo_patch_copies {
+        let mut patched_bufs: Vec<vk::Buffer> = Vec::with_capacity(copies.len());
+        for c in copies {
             if !patched_bufs.contains(&c.dst_buf) {
                 patched_bufs.push(c.dst_buf);
             }
         }
-        let read_access = Acc::SHADER_READ
+        let user_stages = Stg::VERTEX_INPUT
+            .bitor(graphics_stages)
+            .bitor(Stg::COMPUTE_SHADER)
+            .bitor(Stg::TRANSFER);
+        let user_access = Acc::SHADER_READ
+            .bitor(Acc::SHADER_WRITE)
             .bitor(Acc::UNIFORM_READ)
             .bitor(Acc::VERTEX_ATTRIBUTE_READ)
             .bitor(Acc::INDEX_READ)
-            .bitor(Acc::TRANSFER_READ);
-        let pre_bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
-            .iter()
-            .map(|&buf| {
-                vk::BufferMemoryBarrier::default()
-                    .src_access_mask(read_access)
-                    .dst_access_mask(Acc::TRANSFER_WRITE)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .buffer(buf)
-                    .offset(0)
-                    .size(vk::WHOLE_SIZE)
-            })
-            .collect();
-        let shader_stages = Stg::VERTEX_INPUT
-            .bitor(Stg::VERTEX_SHADER)
-            .bitor(Stg::FRAGMENT_SHADER)
-            .bitor(Stg::TRANSFER);
-        // SAFETY: `cb` is recording outside any render pass and every `buf` is live.
-        unsafe {
-            dev.cmd_pipeline_barrier(
-                cb,
-                shader_stages,
-                Stg::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &pre_bars,
-                &[],
-            );
-        }
-        for c in ssbo_patch_copies {
+            .bitor(Acc::TRANSFER_READ)
+            .bitor(Acc::TRANSFER_WRITE);
+        let barrier = |src_stage, src_access, dst_stage, dst_access| {
+            let bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
+                .iter()
+                .map(|&buf| {
+                    vk::BufferMemoryBarrier::default()
+                        .src_access_mask(src_access)
+                        .dst_access_mask(dst_access)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(buf)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE)
+                })
+                .collect();
+            // SAFETY: `cb` is recording outside any render pass and every buffer is live.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    src_stage,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &bars,
+                    &[],
+                );
+            }
+        };
+        barrier(user_stages, user_access, Stg::TRANSFER, Acc::TRANSFER_WRITE);
+        let mut first_unordered = 0;
+        for (i, c) in copies.iter().enumerate() {
+            // One list may carry several writes of the guest to the same bytes; the last one wins.
+            if overwrites_unordered_copy(copies, first_unordered, i) {
+                barrier(
+                    Stg::TRANSFER,
+                    Acc::TRANSFER_WRITE,
+                    Stg::TRANSFER,
+                    Acc::TRANSFER_WRITE,
+                );
+                first_unordered = i;
+            }
             let region = [vk::BufferCopy {
                 src_offset: c.src_off,
                 dst_offset: c.dst_off,
@@ -1023,31 +1091,7 @@ impl Maxwell3dVkSession {
             // SAFETY: `src_buf` and `dst_buf` are live and ranges are bounds-checked.
             unsafe { dev.cmd_copy_buffer(cb, c.src_buf, c.dst_buf, &region) };
         }
-        let post_bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
-            .iter()
-            .map(|&buf| {
-                vk::BufferMemoryBarrier::default()
-                    .src_access_mask(Acc::TRANSFER_WRITE)
-                    .dst_access_mask(read_access)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .buffer(buf)
-                    .offset(0)
-                    .size(vk::WHOLE_SIZE)
-            })
-            .collect();
-        // SAFETY: `cb` is recording outside any render pass; publishes transfer writes to shaders.
-        unsafe {
-            dev.cmd_pipeline_barrier(
-                cb,
-                Stg::TRANSFER,
-                shader_stages,
-                vk::DependencyFlags::empty(),
-                &[],
-                &post_bars,
-                &[],
-            );
-        }
+        barrier(Stg::TRANSFER, Acc::TRANSFER_WRITE, user_stages, user_access);
     }
 
     #[expect(
@@ -1184,9 +1228,7 @@ impl Maxwell3dVkSession {
             unsafe {
                 dev.cmd_pipeline_barrier(
                     cb,
-                    Stg::COMPUTE_SHADER
-                        .bitor(Stg::VERTEX_SHADER)
-                        .bitor(Stg::FRAGMENT_SHADER),
+                    Stg::COMPUTE_SHADER.bitor(graphics_shader_stages(&self.device_limits)),
                     Stg::TRANSFER,
                     vk::DependencyFlags::empty(),
                     std::slice::from_ref(&pre_bar),
@@ -1308,5 +1350,40 @@ mod tests {
         assert_eq!(updated, spans);
         assert_eq!(shadow, live);
         assert_eq!(diff_against_shadow(&shadow, &live), Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod copy_order_tests {
+    use ash::vk::{self, Handle};
+
+    use super::{SsboPatchCopy, overwrites_unordered_copy};
+
+    fn copy(buf: u64, dst_off: u64, size: u64) -> SsboPatchCopy {
+        SsboPatchCopy {
+            src_buf: vk::Buffer::null(),
+            src_off: 0,
+            dst_buf: vk::Buffer::from_raw(buf),
+            dst_off,
+            size,
+        }
+    }
+
+    #[test]
+    fn only_copies_that_share_bytes_of_one_buffer_need_an_order() {
+        let copies = [
+            copy(1, 0x1000, 0x34),
+            copy(1, 0x1034, 0x10),
+            copy(2, 0x1000, 0x34),
+            copy(1, 0xFF0, 0x10),
+            copy(1, 0x1030, 0x1C),
+        ];
+        for next in 0..4 {
+            assert!(!overwrites_unordered_copy(&copies, 0, next), "{next}");
+        }
+        assert!(overwrites_unordered_copy(&copies, 0, 4));
+        assert!(overwrites_unordered_copy(&copies, 1, 4));
+        // A barrier before the third copy already orders the ones that came first.
+        assert!(!overwrites_unordered_copy(&copies, 2, 4));
     }
 }

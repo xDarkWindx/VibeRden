@@ -27,7 +27,6 @@ use super::fused_draw::{DrawTransient, FusedTexUpload, record_draw_invocation_ca
 use super::perf::Vk3dPerfAtomics;
 use super::pipeline::{cmd_set_depth_bias_with_repr, validate_depth_bias_params};
 use super::requests::{ResidentDrawOutput, ResidentDrawRequest, ResidentTexSource};
-use super::ssbos::SsboPatchCopy;
 use super::target_io::encode_u24_le_to_f32_le;
 use super::targets::{CachedFeedbackImage, PooledFeedbackImage, reclaim_transient_pools};
 use super::textures::MipChainCopy;
@@ -90,7 +89,6 @@ pub(super) struct ResidentDrawScratch {
     rsi_upload_bufs: Vec<(ImageHandle, vk::Buffer, u32, u32, u32, u32)>,
     resident_storage_views: Vec<(ShaderStage, u32, vk::ImageView)>,
     vbs: Vec<(u32, vk::Buffer, u64, u64)>,
-    ssbo_patch_copies: Vec<SsboPatchCopy>,
     tex_uploads: Vec<FusedTexUpload>,
     ubo_gpu_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64)>,
 }
@@ -108,7 +106,6 @@ impl ResidentDrawScratch {
         self.rsi_upload_bufs.clear();
         self.resident_storage_views.clear();
         self.vbs.clear();
-        self.ssbo_patch_copies.clear();
         self.tex_uploads.clear();
         self.ubo_gpu_copies.clear();
     }
@@ -123,10 +120,6 @@ pub(super) struct ActivePassFastKey {
 }
 
 impl Maxwell3dVkSession {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "coordinates transient/scratch reuse, SSBO/tex updates, and error rollback around resident draw"
-    )]
     pub(crate) fn execute_resident_draw(
         &mut self,
         req: &ResidentDrawRequest<'_>,
@@ -137,7 +130,6 @@ impl Maxwell3dVkSession {
             std::mem::replace(&mut self.draw_transient_scratch, DrawTransient::empty());
         let mut scratch = std::mem::take(&mut self.resident_draw_scratch);
         scratch.clear();
-        let mut ssbo_patch_copies = std::mem::take(&mut scratch.ssbo_patch_copies);
         let mut tex_uploads = std::mem::take(&mut scratch.tex_uploads);
         // Always apply main-thread cache evictions and resident SSBO/geom updates before any
         // fallible draw validation/pipeline step so Puller-side `TextureDecodeCache`,
@@ -151,27 +143,13 @@ impl Maxwell3dVkSession {
         }
         if !req.ssbo_updates.is_empty() {
             let t_ss_upd = self.perf.start_timer();
-            let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-            let apply_res = (|| -> Res<()> {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
-                self.resident_ssbos.apply_updates_into(
-                    ctx,
-                    ring,
-                    host_flags,
-                    req.ssbo_updates,
-                    &mut transient,
-                    &mut ssbo_patch_copies,
-                )
-            })();
+            let apply_res = self.upload_resident_ssbos(req.ssbo_updates);
             if let Err(e) = apply_res {
                 let _ = self.flush_pending_batch();
                 if let Some(ctx) = self.context.as_ref() {
                     transient.destroy_contents(ctx);
                 }
                 self.batch_retained_pipelines.clear();
-                ssbo_patch_copies.clear();
-                scratch.ssbo_patch_copies = ssbo_patch_copies;
                 scratch.tex_uploads = tex_uploads;
                 self.resident_draw_scratch = scratch;
                 self.draw_transient_scratch = transient;
@@ -179,7 +157,6 @@ impl Maxwell3dVkSession {
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ssbo_ns, t_ss_upd);
         }
-        let mut ssbo_patches_recorded = false;
         let mut tex_uploads_recorded = false;
         let res = (|| -> Res<ResidentDrawOutput> {
             let (vk_vp, vk_sc) = resolve_draw_viewport_and_scissor(
@@ -207,52 +184,18 @@ impl Maxwell3dVkSession {
                 force_flush,
                 &mut transient,
                 &mut scratch,
-                &ssbo_patch_copies,
-                &mut ssbo_patches_recorded,
                 &mut tex_uploads,
                 &mut tex_uploads_recorded,
             )
         })();
         if res.is_err() {
-            // Commit any already-applied resident SSBO/geom buffer uploads and first-time
-            // resident texture uploads before flushing so subsequent async draws referencing
-            // those content IDs never observe uninitialized or missing resident resources.
-            if !ssbo_patches_recorded && !ssbo_patch_copies.is_empty() {
-                let _ = (|| -> Res<()> {
-                    let cb = self.acquire_batched_command_buffer()?;
-                    let dev = {
-                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                        let (_, dev) = dev_handles(ctx)?;
-                        dev.clone()
-                    };
-                    self.end_active_render_pass(&dev, cb);
-                    Self::record_ssbo_patch_copies(&dev, cb, &ssbo_patch_copies);
-                    ssbo_patches_recorded = true;
-                    Ok(())
-                })();
-                ssbo_patch_copies.clear();
-            }
+            // Commit first-time resident texture uploads before flushing so subsequent async draws
+            // referencing those content IDs never observe missing resident resources.
             if !transient.pending_textures.is_empty() {
                 if !tex_uploads_recorded && !tex_uploads.is_empty() {
-                    let upload_ok = (|| -> Res<()> {
-                        let cb = self.acquire_batched_command_buffer()?;
-                        let dev = {
-                            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                            let (_, dev) = dev_handles(ctx)?;
-                            dev.clone()
-                        };
-                        self.end_active_render_pass(&dev, cb);
-                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                        Self::record_fused_tex_uploads(
-                            &mut self.astc_gpu,
-                            ctx,
-                            &dev,
-                            cb,
-                            &tex_uploads,
-                            &mut transient,
-                        )
-                    })()
-                    .is_ok();
+                    let upload_ok = self
+                        .record_draw_texture_uploads(&tex_uploads, &mut transient)
+                        .is_ok();
                     tex_uploads_recorded = upload_ok;
                 }
                 if tex_uploads_recorded {
@@ -285,15 +228,27 @@ impl Maxwell3dVkSession {
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_retain_ns, t_ret);
         }
-        ssbo_patch_copies.clear();
         tex_uploads.clear();
-        scratch.ssbo_patch_copies = ssbo_patch_copies;
         scratch.tex_uploads = tex_uploads;
         scratch.clear();
         self.resident_draw_scratch = scratch;
         self.draw_transient_scratch = transient;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_draw_ns, t_draw);
         res
+    }
+
+    fn record_draw_texture_uploads(
+        &mut self,
+        uploads: &[FusedTexUpload],
+        transient: &mut DrawTransient,
+    ) -> Res<()> {
+        let cb = self.acquire_batched_command_buffer()?;
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let dev = dev.clone();
+        self.end_active_render_pass(&dev, cb);
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        Self::record_fused_tex_uploads(&mut self.astc_gpu, ctx, &dev, cb, uploads, transient)
     }
 
     #[expect(
@@ -316,8 +271,6 @@ impl Maxwell3dVkSession {
         force_flush: bool,
         transient: &mut DrawTransient,
         scratch: &mut ResidentDrawScratch,
-        ssbo_patch_copies: &[SsboPatchCopy],
-        ssbo_patches_recorded: &mut bool,
         tex_uploads_out: &mut Vec<FusedTexUpload>,
         tex_uploads_recorded: &mut bool,
     ) -> Res<ResidentDrawOutput> {
@@ -331,7 +284,12 @@ impl Maxwell3dVkSession {
             true,
             tex_uploads_out,
         )?;
-        let tex_uploads = &*tex_uploads_out;
+        // Like buffer uploads, the texels live in the ring of this batch: binding the heap below may
+        // submit it, and the copies have to go with it.
+        if !tex_uploads_out.is_empty() {
+            self.record_draw_texture_uploads(tex_uploads_out, transient)?;
+            *tex_uploads_recorded = true;
+        }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_tex_ns, t_tex);
 
         // Protect all RTs, ZETA, and bound resident textures from LRU eviction during this draw (`[D3]`).
@@ -1127,13 +1085,11 @@ impl Maxwell3dVkSession {
                         entry.current_layout != target_layout
                     })
             });
-            let needs_outside_pass = !ssbo_patch_copies.is_empty()
-                || !ubo_gpu_copies.is_empty()
+            let needs_outside_pass = !ubo_gpu_copies.is_empty()
                 || rt_upload_bufs.iter().any(Option::is_some)
                 || zeta_upload_bufs.is_some()
                 || !rsi_upload_bufs.is_empty()
                 || !req.resident_storage_images.is_empty()
-                || !tex_uploads.is_empty()
                 || !feedback_copies.is_empty()
                 || !mip_chain_copies.is_empty()
                 || any_direct_tex_barrier
@@ -1142,11 +1098,6 @@ impl Maxwell3dVkSession {
                 self.end_active_render_pass(&dev, cb);
             }
 
-            // 0. Apply incremental GPU-timeline SSBO buffer patches before any draw reads them.
-            if !ssbo_patch_copies.is_empty() {
-                Self::record_ssbo_patch_copies(&dev, cb, ssbo_patch_copies);
-                *ssbo_patches_recorded = true;
-            }
             if !ubo_gpu_copies.is_empty() {
                 for &(src_buf, src_off, dst_buf, size) in ubo_gpu_copies {
                     let region = [vk::BufferCopy {
@@ -1333,20 +1284,6 @@ impl Maxwell3dVkSession {
                 );
                 entry.current_layout = Lay::GENERAL;
                 self.gfx_wrote_general_surface = true;
-            }
-
-            // 2. Upload normal textures.
-            if !tex_uploads.is_empty() {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                Self::record_fused_tex_uploads(
-                    &mut self.astc_gpu,
-                    ctx,
-                    &dev,
-                    cb,
-                    tex_uploads,
-                    transient,
-                )?;
-                *tex_uploads_recorded = true;
             }
 
             // 3. Feedback copies (GPU-to-GPU vkCmdCopyImage) and direct RT-as-texture transitions.

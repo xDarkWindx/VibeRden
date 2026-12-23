@@ -15791,10 +15791,30 @@ fn open_container_romfs_storage(
             container_path.display()
         )
     })?;
-    Ok(Arc::new(NspRomFsStorage {
+    let stored = Arc::new(NspRomFsStorage {
         size: region.size,
         reader: Mutex::new(reader),
-    }))
+    });
+    open_romfs_image(container_path, region, stored)
+}
+
+/// The image `stored` holds: itself, or what its compressed blocks decompress to.
+fn open_romfs_image(
+    container_path: &Path,
+    region: &viberden_hos::container::NcaRomFsRegion,
+    stored: Arc<dyn VirtualStorage>,
+) -> Result<Arc<dyn VirtualStorage>, String> {
+    let Some(info) = &region.compression else {
+        return Ok(stored);
+    };
+    let image =
+        viberden_hos::container::CompressedRomFsStorage::open(stored, info).map_err(|err| {
+            format!(
+                "failed to open compressed RomFS in `{}`: {err}",
+                container_path.display()
+            )
+        })?;
+    Ok(Arc::new(image))
 }
 
 fn extract_container_program_and_romfs(
@@ -15947,7 +15967,7 @@ fn apply_update_and_dlc_overlays(
                     )
                 })?;
                 romfs_layers.clear();
-                romfs_layers.push(Arc::new(patched));
+                romfs_layers.push(open_romfs_image(upd, &upd_region, Arc::new(patched))?);
             } else {
                 romfs_layers.push(open_container_romfs_storage(
                     upd,

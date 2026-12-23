@@ -621,6 +621,7 @@ mod tests {
                 section_size: 0,
                 data_offset_in_section: 0,
                 bktr: None,
+                compression: None,
             });
         assert_eq!(romfs_region.section_index, 1);
         assert_eq!(romfs_region.size, 192);

@@ -4,6 +4,7 @@
 //! dependencies and fail-closed validation on untrusted guest/container bytes.
 
 pub mod bktr;
+pub mod compressed;
 pub mod control;
 pub mod crypto;
 pub mod keys;
@@ -26,6 +27,7 @@ pub use bktr::{
     BktrRelocationEntry, MAX_BKTR_ENTRIES, MAX_BKTR_TABLE_BYTES, build_synthetic_bktr_aes_ctr_ex,
     build_synthetic_bktr_indirect,
 };
+pub use compressed::CompressedRomFsStorage;
 pub use control::{PackageControl, read_package_control};
 pub use crypto::{
     AES_BLOCK_SIZE, Aes128, CryptoError, NintendoAes128Xts, XTS_SECTOR_SIZE, aes_128_ctr_apply,
@@ -34,9 +36,9 @@ pub use crypto::{
 pub use keys::{KeyParseError, KeySet, MAX_KEY_GENERATIONS, generate_kek};
 pub use nca::{
     BKTR_MAGIC, ExefsExtracted, IVFC_MAGIC, MAX_EXEFS_SECTION_BYTES, NCA_HEADER_SIZE,
-    NCA_MEDIA_UNIT_SIZE, NCA3_MAGIC, NcaArchive, NcaBktrInfo, NcaContentType, NcaEncryptionType,
-    NcaFsHeaderInfo, NcaFsType, NcaHashType, NcaHeaderInfo, NcaRomFsRegion, NcaSectionCrypto,
-    NcaSectionEntry, NcaSectionReader, overlay_exefs,
+    NCA_MEDIA_UNIT_SIZE, NCA3_MAGIC, NcaArchive, NcaBktrInfo, NcaCompressionInfo, NcaContentType,
+    NcaEncryptionType, NcaFsHeaderInfo, NcaFsType, NcaHashType, NcaHeaderInfo, NcaRomFsRegion,
+    NcaSectionCrypto, NcaSectionEntry, NcaSectionReader, overlay_exefs,
 };
 pub use nsp::{
     ExtractedNspProgram, ExtractedRomFs, NspProgramExtractor, TicketInfo, parse_common_ticket,

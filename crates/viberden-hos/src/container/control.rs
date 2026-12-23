@@ -152,6 +152,9 @@ fn read_control_romfs<R: Read + Seek>(
     let region = nca
         .romfs_view()?
         .ok_or(ContainerError::InvalidField("control nca missing romfs"))?;
+    if region.compression.is_some() {
+        return Err(ContainerError::InvalidField("compressed control romfs"));
+    }
     let mut romfs = region.open_reader(nca.into_inner(), location.offset)?;
 
     let mut out = PackageControl::default();

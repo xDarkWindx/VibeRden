@@ -92,7 +92,7 @@ pub struct BktrAesCtrExTable {
     entries: Vec<BktrAesCtrExEntry>,
 }
 
-fn parse_bktr_header(header: &[u8; 16]) -> Result<usize, ContainerError> {
+pub(super) fn parse_bktr_header(header: &[u8; 16]) -> Result<usize, ContainerError> {
     let magic = read_array::<4>(header, 0)?;
     if magic != BKTR_MAGIC {
         return Err(ContainerError::InvalidMagic {
@@ -123,7 +123,7 @@ fn parse_bktr_header(header: &[u8; 16]) -> Result<usize, ContainerError> {
     Ok(entry_count)
 }
 
-fn query_node_and_entry_layout(
+pub(super) fn query_node_and_entry_layout(
     entry_size: usize,
     entry_count: usize,
 ) -> Result<(usize, usize, usize, usize), ContainerError> {
@@ -155,7 +155,7 @@ fn query_node_and_entry_layout(
     ))
 }
 
-fn read_non_negative_i64(
+pub(super) fn read_non_negative_i64(
     buf: &[u8],
     offset: usize,
     field: &'static str,
@@ -164,7 +164,7 @@ fn read_non_negative_i64(
     u64::try_from(raw).map_err(|_| ContainerError::InvalidField(field))
 }
 
-fn parse_leaf_node_header(
+pub(super) fn parse_leaf_node_header(
     node: &[u8],
     expected_index: usize,
     max_entries_per_node: usize,
@@ -973,6 +973,7 @@ mod tests {
                 aes_ctr_ex_size: aes_size,
                 aes_ctr_ex_header: aes_hdr,
             }),
+            compression: None,
         };
         (nca_stream, region)
     }
@@ -1122,6 +1123,7 @@ mod tests {
                 aes_ctr_ex_size: aes_table.len() as u64,
                 aes_ctr_ex_header: aes_hdr,
             }),
+            compression: None,
         };
 
         let storage = BktrPatchedRomFsStorage::open(base_section, Cursor::new(stream), 0, region)
@@ -1370,6 +1372,7 @@ mod tests {
                 aes_ctr_ex_size: aes_t.len() as u64,
                 aes_ctr_ex_header: aes_h,
             }),
+            compression: None,
         };
         assert!(matches!(
             BktrPatchedRomFsStorage::open(

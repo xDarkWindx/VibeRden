@@ -142,6 +142,17 @@ pub struct NcaBktrInfo {
     pub aes_ctr_ex_header: [u8; 16],
 }
 
+/// Parsed `NcaCompressionInfo` (`fs_hdr + 0x178`): where the data level keeps its block table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NcaCompressionInfo {
+    /// Byte offset of the block table in the data level of the section.
+    pub table_offset: u64,
+    /// Byte size of the block table.
+    pub table_size: u64,
+    /// 16-byte `BucketTree::Header` of the block table.
+    pub table_header: [u8; 16],
+}
+
 /// Decrypted section table entry (`0x240 + 0x10 * i`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NcaSectionEntry {
@@ -173,6 +184,8 @@ pub struct NcaFsHeaderInfo {
     /// Whether parts of the section were left out of the file (`NcaSparseInfo::generation != 0`):
     /// publishers drop from the base what the title's update replaces.
     pub is_sparse: bool,
+    /// Present when the data level holds the image compressed.
+    pub compression: Option<NcaCompressionInfo>,
 }
 
 /// Decrypted `NCA3` header summary.
@@ -258,6 +271,9 @@ pub struct NcaRomFsRegion {
     pub data_offset_in_section: u64,
     /// Present when this `RomFS` section is an `AesCtrEx` BKTR patch section.
     pub bktr: Option<NcaBktrInfo>,
+    /// Present when `size` bytes hold the image compressed: read it through
+    /// [`CompressedRomFsStorage`](crate::container::CompressedRomFsStorage).
+    pub compression: Option<NcaCompressionInfo>,
 }
 
 impl NcaRomFsRegion {
@@ -737,6 +753,7 @@ impl<R: Read + Seek> NcaArchive<R> {
                 section_size: section.size,
                 data_offset_in_section: fs_hdr.data_offset_in_section,
                 bktr: fs_hdr.bktr,
+                compression: fs_hdr.compression,
             }));
         }
 
@@ -965,6 +982,17 @@ fn parse_fs_header(fs_hdr: &[u8]) -> Result<NcaFsHeaderInfo, ContainerError> {
     let upper_iv_le = read_u64_le(fs_hdr, 0x140)?;
     let ctr_iv_upper8 = upper_iv_le.to_be_bytes();
     let is_sparse = read_u16_le(fs_hdr, 0x170)? != 0;
+    let table_offset = read_u64_le(fs_hdr, 0x178)?;
+    let table_size = read_u64_le(fs_hdr, 0x180)?;
+    let compression = if table_offset != 0 && table_size != 0 {
+        Some(NcaCompressionInfo {
+            table_offset,
+            table_size,
+            table_header: read_array::<16>(fs_hdr, 0x188)?,
+        })
+    } else {
+        None
+    };
 
     Ok(NcaFsHeaderInfo {
         version,
@@ -976,6 +1004,7 @@ fn parse_fs_header(fs_hdr: &[u8]) -> Result<NcaFsHeaderInfo, ContainerError> {
         ctr_iv_upper8,
         bktr,
         is_sparse,
+        compression,
     })
 }
 

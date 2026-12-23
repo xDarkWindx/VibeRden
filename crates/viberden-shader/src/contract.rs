@@ -10,7 +10,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 43;
+pub const TRANSLATOR_REVISION: u32 = 44;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -992,6 +992,9 @@ pub struct TranslateConfig {
     pub sint_tex_mask: u128,
     /// Bitmask of texture binding ranks (`0..128`) that are sampled buffer textures (`Dim = Buffer`).
     pub sampled_buffer_tex_mask: u128,
+    /// Samples of a pixel across and down in the multisampled textures the shader fetches from.
+    /// They are bound as the grid of their samples (see `sample_grid`). Default `[1, 1]`.
+    pub tex_sample_grid: [u8; 2],
     /// When `true`, `S2R SR_Y_DIRECTION (18)` returns `-1.0_f32` instead of `+1.0_f32`.
     /// Default `false`.
     pub y_negate: bool,
@@ -1039,6 +1042,7 @@ impl Default for TranslateConfig {
             uint_tex_mask: 0,
             sint_tex_mask: 0,
             sampled_buffer_tex_mask: 0,
+            tex_sample_grid: [1, 1],
             y_negate: false,
             isa: ShaderIsa::Maxwell,
             linked_tsc: false,
@@ -1376,6 +1380,12 @@ impl ShaderCacheKey {
             const PER_PRIMITIVE_TAG: u64 = 0x5644_5050_5249_0001;
             hasher.write_u64(PER_PRIMITIVE_TAG);
             hasher.write_u64(u64::from(config.per_primitive_generics));
+        }
+        if config.tex_sample_grid != [1, 1] {
+            const TEX_SAMPLES_TAG: u64 = 0x5644_544D_5331_0001;
+            let [across, down] = config.tex_sample_grid;
+            hasher.write_u64(TEX_SAMPLES_TAG);
+            hasher.write_u64(u64::from(u16::from_le_bytes([across, down])));
         }
         if config.linked_tsc {
             const LINKED_TSC_TAG: u64 = 0x5644_4C54_5343_0001;

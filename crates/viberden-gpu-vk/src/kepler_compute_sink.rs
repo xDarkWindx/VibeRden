@@ -49,16 +49,17 @@ use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos;
 use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos_diag;
 use crate::maxwell_3d_sink::{
     ShaderBytecodeCache, ShaderDumpTarget, SsboContentCache, SsboRangeOwner, SsboWritebackEntry,
-    StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit,
+    StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit, common_sample_grid,
     compute_block_linear_mip_layout_with_tile_width, decode_tic_metadata_only,
     decode_tic_metadata_with_format, fetch_stage_ssbos_with_cache,
     find_overlapping_writable_alias_pair, fnv1a64, for_each_changed_byte_span,
     format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag,
-    record_ssbo_alias_reject, retarget_decoded_texture, span_to_gpu_range, tic_format_info,
-    trim_overcap_ssbo_cluster_tails,
+    record_ssbo_alias_reject, retarget_decoded_texture, span_to_gpu_range, tex_sample_grid,
+    tic_format_info, trim_overcap_ssbo_cluster_tails,
 };
 use crate::maxwell_3d_state::{
-    Maxwell3dAddressMode, Maxwell3dMipCopyRegion, Maxwell3dSamplerConfig, tex_target_to_vk_types,
+    Maxwell3dAddressMode, Maxwell3dMipCopyRegion, Maxwell3dSamplerConfig, SampleGrid,
+    tex_target_to_vk_types,
 };
 use crate::resources::{VkBufferEntry, dev_handles, find_memory_type};
 use crate::shaders::validate_spirv_words;
@@ -977,6 +978,8 @@ pub(crate) struct ComputeSampledTextureReq {
     pub(crate) pixels: Arc<[u8]>,
     pub(crate) metadata_only: bool,
     pub(crate) normalized_coords: bool,
+    /// `DecodedTexture2d::sample_grid`.
+    pub(crate) sample_grid: Option<SampleGrid>,
     pub(crate) sampler: Maxwell3dSamplerConfig,
     /// When set, binds an existing resident VRAM surface directly instead of uploading `pixels`.
     pub(crate) resident_surface: Option<crate::resident_surfaces::ResidentSurfaceKey>,
@@ -1629,6 +1632,7 @@ fn make_null_compute_texture(
         pixels,
         metadata_only: false,
         normalized_coords: true,
+        sample_grid: None,
         sampler,
         resident_surface: None,
         resident_assemble: None,
@@ -1636,12 +1640,25 @@ fn make_null_compute_texture(
     }
 }
 
-pub(crate) fn compute_sampled_tex_type_masks(
+/// What the sampled textures of a dispatch change in the translation of its shader.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ComputeTexTraits {
+    uint_mask: u128,
+    sint_mask: u128,
+    unnormalized_mask: u128,
+    sampled_buffer_mask: u128,
+    sample_grid: SampleGrid,
+}
+
+pub(crate) fn compute_tex_traits(
     textures: &[ComputeSampledTextureReq],
-) -> (u128, u128, u128, u128) {
+) -> Result<ComputeTexTraits, GpuExecError> {
     let base_binding = viberden_shader::texture_2d_descriptor_binding(ShaderStage::Compute, 0);
-    let (mut uint_mask, mut sint_mask, mut unnorm_mask, mut sampled_buf_mask) =
-        (0u128, 0u128, 0u128, 0u128);
+    let mut traits = ComputeTexTraits {
+        sample_grid: common_sample_grid(textures.iter().map(|tex| tex.sample_grid))?
+            .unwrap_or_default(),
+        ..ComputeTexTraits::default()
+    };
     for tex in textures {
         let slot = tex.binding.saturating_sub(base_binding);
         if slot < 128 {
@@ -1649,19 +1666,19 @@ pub(crate) fn compute_sampled_tex_type_masks(
             if crate::maxwell_3d_sink::is_uint_vk_format(tex.vk_format)
                 || tex.aspect == vk::ImageAspectFlags::STENCIL
             {
-                uint_mask |= bit;
+                traits.uint_mask |= bit;
             } else if crate::maxwell_3d_sink::is_sint_vk_format(tex.vk_format) {
-                sint_mask |= bit;
+                traits.sint_mask |= bit;
             }
             if !tex.normalized_coords {
-                unnorm_mask |= bit;
+                traits.unnormalized_mask |= bit;
             }
             if tex.is_texel_buffer && tex.target == TexTarget::Color1D {
-                sampled_buf_mask |= bit;
+                traits.sampled_buffer_mask |= bit;
             }
         }
     }
-    (uint_mask, sint_mask, unnorm_mask, sampled_buf_mask)
+    Ok(traits)
 }
 
 #[cfg(test)]
@@ -1781,17 +1798,11 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
         snapshot.tex_sampler_pool.limit
     };
     for tex in bindings {
-        if matches!(tex.target, TexTarget::Color2DMs | TexTarget::ColorArray2DMs) {
-            if let Some(slot) = last_err.as_deref_mut() {
-                *slot = Some(format!(
-                    "kepler_compute_sampled_texture_target: MSAA target {:?} unsupported (binding={})",
-                    tex.target, tex.binding
-                ));
-            }
-            return Err(GpuExecError::UnsupportedOp {
-                op: "kepler_compute_sampled_texture_target",
-            });
-        }
+        let shader_target = tex.target;
+        let tex = &Texture2dBinding {
+            target: shader_target.on_sample_grid(),
+            ..*tex
+        };
         let cb_slot = tex.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
         let handle_word = read_handle(tex.cbuf_byte_offset, |offset| {
             read_u32_from_cbufs(cbufs, cb_slot, offset)
@@ -1877,6 +1888,16 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
             continue;
         }
+        let sample_grid = tex_sample_grid(&tic, shader_target);
+        if sample_grid.is_none()
+            && !tic.normalized_coords
+            && tic.msaa_mode != viberden_hw_spec::maxwell::MsaaMode::Msaa1x1
+        {
+            // Such coordinates count pixels, and the bound image has a texel per sample.
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_tic_msaa_unnormalized",
+            });
+        }
         if tex.query_only {
             // `TXQ` (`OpImageQuerySizeLod` / `OpImageQueryLevels`) only inspects image metadata:
             // skip guest texel reads and omit from writable-alias checks so `imageSize(dst)` on a
@@ -1915,6 +1936,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 pixels: Arc::from([]),
                 metadata_only: true,
                 normalized_coords: true,
+                sample_grid,
                 sampler,
                 resident_surface: None,
                 resident_assemble: None,
@@ -1955,8 +1977,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 | TextureType::Texture2DNoMipmap
                 | TextureType::Texture2DArray
                 | TextureType::Texture3D
-        ) && tic.msaa_mode == viberden_hw_spec::maxwell::MsaaMode::Msaa1x1
-            && eff_min_mip == eff_max_mip
+        ) && eff_min_mip == eff_max_mip
             && let Some(matcher) = resident_matcher.as_deref_mut()
         {
             let mut single_mip_tic = tic;
@@ -2078,6 +2099,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                         pixels: Arc::from([]),
                         metadata_only: false,
                         normalized_coords: tic.normalized_coords,
+                        sample_grid,
                         sampler,
                         resident_surface: Some(surface_key),
                         resident_assemble: None,
@@ -2097,7 +2119,6 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                     | TextureType::TextureCubemap
             )
             && tic.header_version == TicHeaderVersion::BlockLinear
-            && tic.msaa_mode == viberden_hw_spec::maxwell::MsaaMode::Msaa1x1
             && eff_min_mip == 0
             && eff_max_mip <= 12
             && (tex.target == TexTarget::ColorCube || eff_max_mip > 0)
@@ -2221,6 +2242,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                         pixels: Arc::from([]),
                         metadata_only: false,
                         normalized_coords: tic.normalized_coords,
+                        sample_grid,
                         sampler,
                         resident_surface: None,
                         resident_assemble: Some(ComputeMipAssembleReq {
@@ -2353,6 +2375,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             pixels: decoded.pixels,
             metadata_only: false,
             normalized_coords: tic.normalized_coords,
+            sample_grid,
             sampler,
             resident_surface: None,
             resident_assemble: None,
@@ -4721,10 +4744,7 @@ struct ComputeTranslateCacheKey {
     local_size: [u16; 3],
     shared_mem_bytes: u32,
     local_memory_size: u64,
-    uint_tex_mask: u128,
-    sint_tex_mask: u128,
-    unnormalized_tex_mask: u128,
-    sampled_buffer_tex_mask: u128,
+    tex: ComputeTexTraits,
 }
 
 fn pack_compute_caps_bits(caps: &ShaderDeviceCaps) -> u64 {
@@ -5089,10 +5109,7 @@ error={err_msg}
             Some(&final_arc),
             Some(code_hash),
             isa,
-            0,
-            0,
-            0,
-            0,
+            ComputeTexTraits::default(),
         )?;
         if let Some(t) = t_sh {
             self.perf.shader_ns = self
@@ -5113,10 +5130,7 @@ error={err_msg}
         code: &Arc<[u8]>,
         code_hash: u64,
         isa: ShaderIsa,
-        uint_tex_mask: u128,
-        sint_tex_mask: u128,
-        unnormalized_tex_mask: u128,
-        sampled_buffer_tex_mask: u128,
+        tex: ComputeTexTraits,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
         self.translate_compute_cached_with_arc_and_hash(
             qmd,
@@ -5124,10 +5138,7 @@ error={err_msg}
             Some(code),
             Some(code_hash),
             isa,
-            uint_tex_mask,
-            sint_tex_mask,
-            unnormalized_tex_mask,
-            sampled_buffer_tex_mask,
+            tex,
         )
     }
 
@@ -5214,34 +5225,21 @@ error={err_msg}
         code: &[u8],
         isa: ShaderIsa,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
-        self.translate_compute_cached_with_tex_masks(qmd, code, isa, 0, 0, 0, 0)
+        self.translate_compute_cached_with_tex_traits(qmd, code, isa, ComputeTexTraits::default())
     }
 
     #[expect(
         clippy::too_many_arguments,
         reason = "forwards typed, unnormalized, and buffer texture masks to cached translation"
     )]
-    fn translate_compute_cached_with_tex_masks(
+    fn translate_compute_cached_with_tex_traits(
         &mut self,
         qmd: &viberden_gpu_core::QmdDescriptor,
         code: &[u8],
         isa: ShaderIsa,
-        uint_tex_mask: u128,
-        sint_tex_mask: u128,
-        unnormalized_tex_mask: u128,
-        sampled_buffer_tex_mask: u128,
+        tex: ComputeTexTraits,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
-        self.translate_compute_cached_with_arc_and_hash(
-            qmd,
-            code,
-            None,
-            None,
-            isa,
-            uint_tex_mask,
-            sint_tex_mask,
-            unnormalized_tex_mask,
-            sampled_buffer_tex_mask,
-        )
+        self.translate_compute_cached_with_arc_and_hash(qmd, code, None, None, isa, tex)
     }
 
     #[expect(
@@ -5255,10 +5253,7 @@ error={err_msg}
         code_arc: Option<&Arc<[u8]>>,
         precomputed_hash: Option<u64>,
         isa: ShaderIsa,
-        uint_tex_mask: u128,
-        sint_tex_mask: u128,
-        unnormalized_tex_mask: u128,
-        sampled_buffer_tex_mask: u128,
+        tex: ComputeTexTraits,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
         let local_memory_size = u64::from(qmd.shader_local_memory_low_size)
             .saturating_add(u64::from(qmd.shader_local_memory_high_size));
@@ -5270,10 +5265,7 @@ error={err_msg}
             local_size: qmd.cta_thread_dim,
             shared_mem_bytes: qmd.shared_memory_size,
             local_memory_size,
-            uint_tex_mask,
-            sint_tex_mask,
-            unnormalized_tex_mask,
-            sampled_buffer_tex_mask,
+            tex,
         };
         self.translation_cache_seq = self.translation_cache_seq.saturating_add(1);
         let seq = self.translation_cache_seq;
@@ -5299,10 +5291,11 @@ error={err_msg}
         }
         let mut translate_config = build_compute_translate_config(&self.translate_config, qmd);
         translate_config.isa = isa;
-        translate_config.uint_tex_mask = uint_tex_mask;
-        translate_config.sint_tex_mask = sint_tex_mask;
-        translate_config.unnormalized_tex_mask = unnormalized_tex_mask;
-        translate_config.sampled_buffer_tex_mask = sampled_buffer_tex_mask;
+        translate_config.uint_tex_mask = tex.uint_mask;
+        translate_config.sint_tex_mask = tex.sint_mask;
+        translate_config.unnormalized_tex_mask = tex.unnormalized_mask;
+        translate_config.sampled_buffer_tex_mask = tex.sampled_buffer_mask;
+        translate_config.tex_sample_grid = tex.sample_grid.0;
         let translated = match isa {
             ShaderIsa::Maxwell => {
                 let header = synthesize_compute_header(qmd);
@@ -5623,10 +5616,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             Some(&final_arc),
             Some(code_hash),
             isa,
-            0,
-            0,
-            0,
-            0,
+            ComputeTexTraits::default(),
         )?;
         self.perf.shader_ns = self
             .perf
@@ -5727,24 +5717,11 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             .tex_ns
             .saturating_add(u64::try_from(t_tex.elapsed().as_nanos()).unwrap_or(u64::MAX));
         let t_alias = std::time::Instant::now();
-        let (uint_tex_mask, sint_tex_mask, unnormalized_tex_mask, sampled_buffer_tex_mask) =
-            compute_sampled_tex_type_masks(&sampled_textures);
-        let tr = if uint_tex_mask != 0
-            || sint_tex_mask != 0
-            || unnormalized_tex_mask != 0
-            || sampled_buffer_tex_mask != 0
-        {
-            self.translate_compute_cached_with_tex_masks(
-                &snapshot.qmd,
-                code,
-                isa,
-                uint_tex_mask,
-                sint_tex_mask,
-                unnormalized_tex_mask,
-                sampled_buffer_tex_mask,
-            )?
-        } else {
+        let tex = compute_tex_traits(&sampled_textures)?;
+        let tr = if tex == ComputeTexTraits::default() {
             tr
+        } else {
+            self.translate_compute_cached_with_tex_traits(&snapshot.qmd, code, isa, tex)?
         };
         if !fetched_ssbos.ranges.is_empty()
             && (!storage_img_ranges.is_empty() || !sampled_tex_ranges.is_empty())
@@ -7674,7 +7651,7 @@ mod tests {
     }
 
     #[test]
-    fn w24_delta1_b2_fetch_compute_textures_retargets_and_rejects_msaa() {
+    fn w24_delta1_b2_fetch_compute_textures_retargets_and_reads_samples() {
         let mut bus = SparseBus::default();
         let (header_va, sampler_va, tex_va) = (0x1_0000u64, 0x2_0000u64, 0x3_0000u64);
         bus.map_zero(tex_va, 64);
@@ -7711,23 +7688,34 @@ mod tests {
         let cb0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
         let limits = ComputeDeviceLimits::default();
 
-        // MSAA compute shader targets fail closed.
-        for bad_target in [TexTarget::Color2DMs, TexTarget::ColorArray2DMs] {
+        // A shader that names the sample it reads gets the grid of the samples.
+        let mut msaa_words = make_pitch_rgba8_tic(tex_va, 2, 1, 32);
+        msaa_words[7] |= 2 << 8; // Msaa2x2
+        let msaa_bytes: Vec<u8> = msaa_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bus.write_bytes(header_va, &msaa_bytes);
+        for (shader, bound) in [
+            (TexTarget::Color2DMs, TexTarget::Color2D),
+            (TexTarget::ColorArray2DMs, TexTarget::ColorArray2D),
+        ] {
             let tex = Texture2dBinding {
                 binding: 96,
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
-                target: bad_target,
+                target: shader,
                 query_only: false,
             };
+            let (reqs, _) =
+                fetch_compute_textures_2d(&[tex], &cb0, &snap, &limits, &mut bus).unwrap();
             assert_eq!(
-                fetch_compute_textures_2d(&[tex], &cb0, &snap, &limits, &mut bus).unwrap_err(),
-                GpuExecError::UnsupportedOp {
-                    op: "kepler_compute_sampled_texture_target"
-                },
-                "shader target {bad_target:?} must fail closed"
+                (reqs[0].target, reqs[0].width, reqs[0].height),
+                (bound, 4, 2)
+            );
+            assert_eq!(
+                compute_tex_traits(&reqs).unwrap().sample_grid,
+                SampleGrid([2, 2])
             );
         }
+        bus.write_bytes(header_va, &header_bytes);
 
         // Color2D TIC viewed as ColorArray2D retargets cleanly to 1-layer ColorArray2D.
         let arr_tex = Texture2dBinding {

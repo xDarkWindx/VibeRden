@@ -28,7 +28,7 @@ use super::{
     make_gpfifo_entry, make_tic_a8b8g8r8, make_tsc, push_inc, push_one, sample_draw_snapshot,
 };
 use crate::maxwell_3d::{ResidentTexBinding, ResidentTexSource};
-use crate::maxwell_3d_state::{Maxwell3dSamplerConfig, f32_to_z24};
+use crate::maxwell_3d_state::{Maxwell3dSamplerConfig, SampleGrid, f32_to_z24};
 
 #[test]
 fn resident_clear_and_multi_draw_reuse_matches_exact_with_single_landing() {
@@ -577,6 +577,34 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
     );
     assert_eq!(sink.resident_rt_as_tex_hits(), 1);
     assert_eq!(sink.resident_rt_feedback_copies(), 0);
+
+    // The same target seen as a texture of 2x2 samples per pixel: half the pixels each way.
+    let mut msaa_tic = tic_rt0;
+    msaa_tic[4] = (msaa_tic[4] & !0xFFFF) | (w / 2 - 1);
+    msaa_tic[5] = (msaa_tic[5] & !0xFFFF) | (h / 2 - 1);
+    msaa_tic[7] |= 2 << 8;
+    assert!(
+        try_resolve_resident_tex_binding(
+            &TicDescriptor::decode(msaa_tic).unwrap(),
+            ShaderStage::Fragment,
+            1,
+            TexTarget::Color2DMs,
+            Maxwell3dSamplerConfig::default(),
+            false,
+            &mut lookup_direct,
+            &mut bus,
+        )
+        .unwrap()
+        .0
+    );
+    let grids: Vec<_> = lookup_direct
+        .out_bindings
+        .iter()
+        .map(|(binding, _)| (binding.view_type, binding.sample_grid))
+        .collect();
+    let view = ash::vk::ImageViewType::TYPE_2D;
+    assert_eq!(grids, [(view, None), (view, Some(SampleGrid([2, 2])))]);
+    assert_eq!(sink.resident_rt_as_tex_hits(), 2);
 
     let rt0_write_ranges = vec![(rt0_va + 0x4_0000_0000, rt_bytes as u64)];
     let land_handle_fb = sink.land_handle();

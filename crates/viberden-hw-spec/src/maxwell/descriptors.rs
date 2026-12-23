@@ -471,6 +471,18 @@ pub enum MsaaMode {
 }
 
 impl MsaaMode {
+    /// Samples of a pixel across and down, which is also how they lie in memory.
+    #[must_use]
+    pub const fn sample_grid(self) -> [u8; 2] {
+        match self {
+            Self::Msaa1x1 => [1, 1],
+            Self::Msaa2x1 | Self::Msaa2x1D3d => [2, 1],
+            Self::Msaa2x2 | Self::Msaa2x2Vc4 | Self::Msaa2x2Vc12 => [2, 2],
+            Self::Msaa4x2 | Self::Msaa4x2D3d | Self::Msaa4x2Vc8 | Self::Msaa4x2Vc24 => [4, 2],
+            Self::Msaa4x4 => [4, 4],
+        }
+    }
+
     const fn try_from_u32(raw: u32) -> Result<Self, MaxwellSpecError> {
         match raw {
             0 => Ok(Self::Msaa1x1),
@@ -507,9 +519,10 @@ pub struct TicDescriptor {
     pub header_version: TicHeaderVersion,
     /// Texture dimensionality / type.
     pub texture_type: TextureType,
-    /// Width in texels (`1..=u32::MAX` for `OneDBuffer`, `1..=65536` otherwise).
+    /// Width in texels (`1..=u32::MAX` for `OneDBuffer`, `1..=262144` otherwise). Every sample of
+    /// a multisampled texture is a texel of its own (`MsaaMode::sample_grid`), as in memory.
     pub width: u32,
-    /// Height in texels (`1..=65536`).
+    /// Height in texels (`1..=262144`), counted as `width` is.
     pub height: u32,
     /// Depth or array layer count (`1..=16384`).
     pub depth: u32,
@@ -617,6 +630,10 @@ impl TicDescriptor {
                 .wrapping_add(bits_u32::<29, 3>(w2) << 8),
         );
 
+        // The header counts pixels.
+        let msaa_mode = MsaaMode::try_from_u32(bits_u32::<8, 4>(w7))?;
+        let [across, down] = msaa_mode.sample_grid();
+
         Ok(Self {
             format,
             component_types,
@@ -624,8 +641,10 @@ impl TicDescriptor {
             address,
             header_version,
             texture_type,
-            width,
-            height: bits_u32::<0, 16>(w5).wrapping_add(1),
+            width: width.saturating_mul(u32::from(across)),
+            height: bits_u32::<0, 16>(w5)
+                .wrapping_add(1)
+                .saturating_mul(u32::from(down)),
             depth: bits_u32::<16, 14>(w5).wrapping_add(1),
             base_layer,
             max_mip_level: u32_to_u8_masked(bits_u32::<28, 4>(w3)),
@@ -637,7 +656,7 @@ impl TicDescriptor {
             srgb: bits_u32::<22, 1>(w4) != 0,
             normalized_coords: bits_u32::<31, 1>(w5) != 0,
             is_sparse: bits_u32::<30, 1>(w5) != 0,
-            msaa_mode: MsaaMode::try_from_u32(bits_u32::<8, 4>(w7))?,
+            msaa_mode,
             min_lod_clamp_q4_8: u32_to_u16_masked(bits_u32::<12, 12>(w7)),
         })
     }
@@ -963,8 +982,9 @@ mod tests {
             address: GpuVAddr::new(0x0000_00AB_8000_1200),
             header_version: TicHeaderVersion::BlockLinear,
             texture_type: TextureType::Texture2DArray,
-            width: 1920,
-            height: 1080,
+            // 1920x1080 pixels of 4x2 samples.
+            width: 7680,
+            height: 2160,
             depth: 8,
             base_layer: 0x5AB,
             max_mip_level: 9,

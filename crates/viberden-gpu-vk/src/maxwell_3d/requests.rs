@@ -19,7 +19,7 @@ use super::{
     Maxwell3dSharedSsboGroup, MipChainSlice,
 };
 use crate::maxwell_3d_state::{
-    BlendState, Maxwell3dSamplerConfig, Maxwell3dTextureUpload, MaxwellDepthFormat,
+    BlendState, Maxwell3dSamplerConfig, Maxwell3dTextureUpload, MaxwellDepthFormat, SampleGrid,
 };
 use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfacePackingMeta};
 
@@ -125,6 +125,8 @@ pub(crate) struct ResidentTexBinding {
     pub(crate) source: ResidentTexSource,
     /// `TYPE_2D`, or `TYPE_2D_ARRAY` when the shader samples the surface as an array.
     pub(crate) view_type: vk::ImageViewType,
+    /// `DecodedTexture2d::sample_grid`.
+    pub(crate) sample_grid: Option<SampleGrid>,
 }
 
 /// Lightweight snapshot of a resident surface entry for sink-side RT-as-texture & hit checks.

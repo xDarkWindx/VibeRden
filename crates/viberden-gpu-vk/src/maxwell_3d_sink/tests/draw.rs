@@ -33,7 +33,7 @@ use super::super::state::{
     map_draw_blend_state, map_draw_scissor, map_maxwell_topology, map_maxwell_viewport,
 };
 use super::super::surface_io::{read_rt_pixels_from_bus, rt_pixel_width_and_format};
-use super::super::textures::fetch_maxwell_textures_2d;
+use super::super::textures::{common_sample_grid, fetch_maxwell_textures_2d};
 use super::super::tic::check_surface_limit;
 use super::super::worker::{
     OwnedSharedSsboGroup, WorkerDrawKind, WorkerHandle, map_worker_shared_ssbos, worker_tess_stages,
@@ -48,7 +48,7 @@ use super::{
 };
 use crate::VkBackendError;
 use crate::maxwell_3d::{Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexFormat};
-use crate::maxwell_3d_state::ListRestart;
+use crate::maxwell_3d_state::{ListRestart, SampleGrid};
 
 #[test]
 fn lazy_worker_never_spawns_without_3d_ops_and_rejects_invalid_snapshots() {
@@ -959,7 +959,7 @@ fn edge_cases_cover_tic_rt_cbuf_clear_and_draw_boundaries() {
     assert_eq!(null_res[0].pixels.as_ref(), &[0u8, 0, 0, 0]);
 
     // Non-identity swizzle is now decoded into vk::ComponentSwizzle (Wave 22C);
-    // sparse TICs decode via zero-filled unmapped reads; MSAA != 1x1 still fails closed.
+    // sparse TICs decode via zero-filled unmapped reads.
     let mut swizzle_tic = make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1);
     swizzle_tic[0] = (swizzle_tic[0] & !(7 << 19)) | (3 << 19); // X=G
     bus.write_words(header_va, &swizzle_tic);
@@ -1005,28 +1005,68 @@ fn edge_cases_cover_tic_rt_cbuf_clear_and_draw_boundaries() {
         .is_ok()
     );
 
-    let mut msaa_tic = make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1);
+    // A multisampled texture is the grid of its samples, whether or not the shader names one.
+    let mut msaa_tic = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
     msaa_tic[7] |= 1 << 8; // Msaa2x1
     bus.write_words(header_va, &msaa_tic);
-    assert_eq!(
+    let mut read_msaa = |target, query_only, bus: &mut SparseBus| {
         fetch_maxwell_textures_2d(
             ShaderStage::Fragment,
             &[Texture2dBinding {
                 binding: b0,
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
-                target: TexTarget::Color2D,
-                query_only: false,
+                target,
+                query_only,
             }],
             &cbufs,
             0,
             false,
             header_pool,
             sampler_pool,
-            &mut bus,
-        ),
+            bus,
+        )
+        .map(|textures| {
+            let tex = &textures[0];
+            (tex.target, tex.width, tex.height, tex.sample_grid)
+        })
+    };
+    let two_across = Some(SampleGrid([2, 1]));
+    for query_only in [false, true] {
+        for (shader, bound, sample_grid) in [
+            (TexTarget::Color2D, TexTarget::Color2D, None),
+            (TexTarget::Color2DMs, TexTarget::Color2D, two_across),
+            (
+                TexTarget::ColorArray2DMs,
+                TexTarget::ColorArray2D,
+                two_across,
+            ),
+        ] {
+            assert_eq!(
+                read_msaa(shader, query_only, &mut bus),
+                Ok((bound, 8, 2, sample_grid))
+            );
+        }
+    }
+    // Sampler coordinates in pixels do not fit the grid; a fetch of a sample has none.
+    msaa_tic[5] &= !(1 << 31);
+    bus.write_words(header_va, &msaa_tic);
+    assert_eq!(
+        read_msaa(TexTarget::Color2D, false, &mut bus),
         Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_tic_msaa"
+            op: "maxwell3d_tic_msaa_unnormalized"
+        })
+    );
+    assert!(read_msaa(TexTarget::Color2DMs, false, &mut bus).is_ok());
+
+    // One draw is translated for one grid; textures read otherwise do not take part.
+    let four = Some(SampleGrid([2, 2]));
+    assert_eq!(common_sample_grid([None, None]), Ok(None));
+    assert_eq!(common_sample_grid([None, four, None, four]), Ok(four));
+    assert_eq!(
+        common_sample_grid([four, two_across]),
+        Err(GpuExecError::UnsupportedOp {
+            op: "tex_sample_grids_differ"
         })
     );
 

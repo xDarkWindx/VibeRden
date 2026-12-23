@@ -48,8 +48,8 @@ use super::texture_cache::{
     ArmedRegionEpochs, RegionEpochs, TextureDecodeCache, read_armed_region_epoch,
 };
 use super::textures::{
-    ResidentTexLookupCtx, StageWatchedEpochs, WatchedDescWord, compute_integer_tex_masks,
-    compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
+    ResidentTexLookupCtx, StageWatchedEpochs, WatchedDescWord, common_sample_grid,
+    compute_integer_tex_masks, compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
     fetch_maxwell_textures_2d_inner_diag, is_sint_vk_format, is_uint_vk_format,
     read_stage_tex_handles, resolve_tic_texture, tic_dirty_overlap_phys_ranges,
     try_resolve_resident_tex_binding, validate_desc_words,
@@ -72,7 +72,7 @@ use crate::maxwell_3d::{
 };
 use crate::maxwell_3d_state::{
     DepthState, Maxwell3dMipCopyRegion, Maxwell3dSampleCount, Maxwell3dSamplerConfig,
-    MaxwellDepthFormat,
+    MaxwellDepthFormat, SampleGrid,
 };
 use crate::resident_surfaces::{
     FxHashMap, ResidentSurfaceKey, ResidentSurfacePackingMeta, normalize_phys_ranges,
@@ -160,6 +160,7 @@ pub(super) struct LastDrawShadersCache {
 struct StageTexBank {
     textures: Option<Arc<[DecodedTexture2d]>>,
     unnorm_mask: u128,
+    sample_grid: Option<SampleGrid>,
     uint_mask: u128,
     sint_mask: u128,
     sampled_buffer_mask: u128,
@@ -245,6 +246,7 @@ pub(super) struct StageTexBankMemo {
     submit_seq: u64,
     normal_textures: Arc<[DecodedTexture2d]>,
     unnorm_mask: u128,
+    sample_grid: Option<SampleGrid>,
     uint_mask: u128,
     sint_mask: u128,
     sampled_buffer_mask: u128,
@@ -962,6 +964,7 @@ impl VkMaxwell3dSink {
                             *bank = StageTexBank {
                                 textures: Some(Arc::clone(&m.normal_textures)),
                                 unnorm_mask: m.unnorm_mask,
+                                sample_grid: m.sample_grid,
                                 uint_mask: m.uint_mask,
                                 sint_mask: m.sint_mask,
                                 sampled_buffer_mask: m.sampled_buffer_mask,
@@ -1202,6 +1205,8 @@ impl VkMaxwell3dSink {
                         } else {
                             (fs_u, fs_ui, fs_si, fs_sb)
                         };
+                    let sample_grid =
+                        common_sample_grid(stripped_norm.iter().map(|t| t.sample_grid))?;
                     let as_tex_hits = self
                         .resident_rt_as_tex_hits
                         .load(Ordering::Relaxed)
@@ -1398,6 +1403,7 @@ impl VkMaxwell3dSink {
                         submit_seq: self.submit_seq,
                         normal_textures: stripped_norm,
                         unnorm_mask,
+                        sample_grid,
                         uint_mask,
                         sint_mask,
                         sampled_buffer_mask,
@@ -2793,6 +2799,13 @@ impl VkMaxwell3dSink {
                 fs | fs_bank.sampled_buffer_mask,
             )
         };
+        rasterizer_state.tex_sample_grid = common_sample_grid(
+            [vs_bank.sample_grid, fs_bank.sample_grid]
+                .into_iter()
+                .chain(normal_textures.iter().map(|t| t.sample_grid))
+                .chain(resident_tex_with_norm.iter().map(|(b, _)| b.sample_grid)),
+        )?
+        .unwrap_or_default();
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
         rasterizer_state.vs_uint_tex_mask = vs_unsigned_tex;
@@ -3829,6 +3842,7 @@ impl VkMaxwell3dSink {
                     depth: 1,
                 }]),
                 normalized_coords: *normalized_coords,
+                sample_grid: rtex.sample_grid,
                 guest_range: None,
                 guest_ranges: Arc::from([]),
                 content_id: 0,

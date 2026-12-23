@@ -271,6 +271,8 @@ pub struct RasterizerState {
     pub lower_left_frag_coord_height_bits: Option<u32>,
     /// Samples of a pixel across and down (`TranslateConfig::sample_grid`).
     pub sample_grid: SampleGrid,
+    /// `TranslateConfig::tex_sample_grid`, the same for every stage of the draw.
+    pub tex_sample_grid: SampleGrid,
     /// `TranslateConfig::alpha_to_coverage`.
     pub alpha_to_coverage: bool,
     /// Whether `WINDOW_ORIGIN.mode == LowerLeft` (`SR_Y_DIRECTION` = `-1.0` across graphics stages).
@@ -2391,6 +2393,7 @@ mod tests {
                 depth_clamp_enable: false,
                 lower_left_frag_coord_height_bits: None,
                 sample_grid: super::SampleGrid([1, 1]),
+                tex_sample_grid: super::SampleGrid([1, 1]),
                 alpha_to_coverage: false,
                 y_negate: false,
                 mandated_early_z: false,

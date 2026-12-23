@@ -49,8 +49,8 @@ use super::surface_io::{
 };
 use super::texture_cache::ArmedRegionEpochs;
 use super::textures::{
-    compute_integer_tex_masks, compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
-    fetch_all_draw_textures_2d,
+    common_sample_grid, compute_integer_tex_masks, compute_sampled_buffer_tex_masks,
+    compute_unnormalized_tex_masks, fetch_all_draw_textures_2d,
 };
 use super::worker::{
     ActiveSessionKey, CachedDrawPreamblePayload, LastDrawPreambleCache, OptionalDrawStages,
@@ -1677,6 +1677,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             compute_integer_tex_masks(&textures_2d, first_stage(cmd));
         let (vs_sb, tcs_sb, tes_sb, gs_sb, fs_sb) =
             compute_sampled_buffer_tex_masks(&textures_2d, first_stage(cmd));
+        rasterizer_state.tex_sample_grid =
+            common_sample_grid(textures_2d.iter().map(|t| t.sample_grid))?.unwrap_or_default();
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
         rasterizer_state.vs_uint_tex_mask = vs_unsigned_tex;

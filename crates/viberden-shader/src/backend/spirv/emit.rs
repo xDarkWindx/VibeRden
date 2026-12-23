@@ -630,7 +630,8 @@ impl<'a> SpirvBuilder<'a> {
             sampled_ty,
             dim,
             arrayed: target.is_arrayed(),
-            ms: target.is_ms(),
+            // A multisampled texture is bound as the grid of its samples (`tex_sample_grid`).
+            ms: false,
         })
     }
 

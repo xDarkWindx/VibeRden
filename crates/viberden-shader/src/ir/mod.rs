@@ -1017,10 +1017,21 @@ impl TexTarget {
         )
     }
 
-    /// True when the SPIR-V `OpTypeImage` `MS` operand is `1`.
+    /// True when the shader names the sample it reads.
     #[must_use]
     pub const fn is_ms(self) -> bool {
         matches!(self, Self::Color2DMs | Self::ColorArray2DMs)
+    }
+
+    /// The target the host binds: a multisampled texture is the grid of its samples, one texel
+    /// each (`TranslateConfig::tex_sample_grid`).
+    #[must_use]
+    pub const fn on_sample_grid(self) -> Self {
+        match self {
+            Self::Color2DMs => Self::Color2D,
+            Self::ColorArray2DMs => Self::ColorArray2D,
+            other => other,
+        }
     }
 
     /// Number of spatial coordinate components (excluding array layer): `1`, `2`, or `3`.

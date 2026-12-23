@@ -349,6 +349,7 @@ pub(super) fn finalize_heap_decoded_tex(
         swizzle: decoded.swizzle,
         mip_regions: decoded.mip_regions,
         normalized_coords: tic.normalized_coords,
+        sample_grid: None,
         guest_range,
         guest_ranges: decoded.guest_ranges,
         content_id: decoded.content_id,
@@ -975,6 +976,7 @@ impl CachedHeapMipChainSlot {
                 swizzle: self.swizzle,
             },
             view_type: self.view_type,
+            sample_grid: None,
         }
     }
 }
@@ -2511,6 +2513,7 @@ impl CachedBindlessHeapState {
                                 copy_extent: r.copy_extent,
                             },
                             view_type: r.view_type,
+                            sample_grid: None,
                         });
                     }
                 }
@@ -2577,6 +2580,7 @@ impl CachedBindlessHeapState {
                     sampler: r.sampler,
                     source,
                     view_type: r.view_type,
+                    sample_grid: None,
                 }
             })
             .collect();

@@ -1281,6 +1281,7 @@ fn w22c_tic_mipmaps_bc1_array_cube_3d_swizzle_and_unnorm_mask() {
         content_id: 0,
         astc_gpu_block_dims: None,
         normalized_coords,
+        sample_grid: None,
     };
     let (vs_m, fs_m) = compute_unnormalized_tex_masks(
         &[

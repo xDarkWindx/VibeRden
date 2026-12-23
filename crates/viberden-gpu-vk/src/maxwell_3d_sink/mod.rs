@@ -120,7 +120,9 @@ pub use surface_io::{
 };
 use texture_cache::{DrawScratchBuffers, TextureDecodeCache};
 pub use textures::fetch_maxwell_textures_2d;
-pub(crate) use textures::{is_sint_vk_format, is_uint_vk_format};
+pub(crate) use textures::{
+    common_sample_grid, is_sint_vk_format, is_uint_vk_format, tex_sample_grid,
+};
 pub use tic::{DecodedTexture2d, MAX_ASTC_DECODED_SURFACE_BYTES};
 pub(crate) use tic::{
     TicDecodedData, build_sampler_from_tsc, check_surface_limit,

@@ -20,7 +20,7 @@ use super::tic::{
     read_descriptor_words,
 };
 use crate::maxwell_3d::MipChainSlice;
-use crate::maxwell_3d_state::Maxwell3dSamplerConfig;
+use crate::maxwell_3d_state::{Maxwell3dSamplerConfig, SampleGrid};
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey};
 
 /// A TIC slot with the region epoch, page stamp and descriptor words that keep it valid.
@@ -91,6 +91,7 @@ pub(super) struct CachedResidentTexFast {
     pub(super) aspect: vk::ImageAspectFlags,
     pub(super) swizzle: [vk::ComponentSwizzle; 4],
     pub(super) view_type: vk::ImageViewType,
+    pub(super) sample_grid: Option<SampleGrid>,
     pub(super) normalized_coords: bool,
     pub(super) guest_ranges: Arc<[viberden_gpu_core::GpuVAddrRange]>,
 }

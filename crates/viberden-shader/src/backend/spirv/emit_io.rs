@@ -7,17 +7,17 @@ use crate::backend::spirv::emit_alu::lookup_val;
 use crate::backend::spirv::ops::{
     DEC_NO_CONTRACTION, GLSL_FMAX, GLSL_FMIN, GLSL_ROUND_EVEN, GLSL_UMIN, IMAGE_OPERAND_BIAS,
     IMAGE_OPERAND_CONST_OFFSET, IMAGE_OPERAND_CONST_OFFSETS, IMAGE_OPERAND_GRAD, IMAGE_OPERAND_LOD,
-    IMAGE_OPERAND_OFFSET, IMAGE_OPERAND_SAMPLE, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND,
-    OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
-    OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE,
-    OP_DEMOTE_TO_HELPER_INVOCATION, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE,
-    OP_FORD_EQUAL, OP_FORD_GREATER_THAN, OP_FORD_GREATER_THAN_EQUAL, OP_FORD_LESS_THAN,
-    OP_FORD_LESS_THAN_EQUAL, OP_FORD_NOT_EQUAL, OP_IADD, OP_IEQUAL, OP_IMAGE, OP_IMAGE_DREF_GATHER,
-    OP_IMAGE_FETCH, OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_LOD,
-    OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
-    OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-    OP_IMUL, OP_IS_HELPER_INVOCATION_EXT, OP_ISUB, OP_KILL, OP_LABEL, OP_LOAD, OP_LOGICAL_AND,
-    OP_LOGICAL_NOT, OP_LOOP_MERGE, OP_RETURN, OP_SELECT, OP_SELECTION_MERGE,
+    IMAGE_OPERAND_OFFSET, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BRANCH,
+    OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_U,
+    OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE, OP_DEMOTE_TO_HELPER_INVOCATION, OP_EXT_INST,
+    OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FORD_EQUAL, OP_FORD_GREATER_THAN,
+    OP_FORD_GREATER_THAN_EQUAL, OP_FORD_LESS_THAN, OP_FORD_LESS_THAN_EQUAL, OP_FORD_NOT_EQUAL,
+    OP_IADD, OP_IEQUAL, OP_IMAGE, OP_IMAGE_DREF_GATHER, OP_IMAGE_FETCH, OP_IMAGE_GATHER,
+    OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_LOD, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
+    OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMUL,
+    OP_IS_HELPER_INVOCATION_EXT, OP_ISUB, OP_KILL, OP_LABEL, OP_LOAD, OP_LOGICAL_AND,
+    OP_LOGICAL_NOT, OP_LOOP_MERGE, OP_RETURN, OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL,
     OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_SWITCH, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL,
     OP_ULESS_THAN, OP_UNREACHABLE, push_op,
 };
@@ -944,7 +944,7 @@ fn emit_query_size_vec_from_img(
         b.ty_vec_u32(comps)
     };
     let size_id = b.alloc_id();
-    if target.is_ms() || is_buffer {
+    if is_buffer {
         push_op(&mut b.body, OP_IMAGE_QUERY_SIZE, &[res_ty, size_id, img_id]);
     } else {
         push_op(
@@ -1245,6 +1245,32 @@ fn emit_sample_tex_general(
     }
 }
 
+/// The texel of the sample grid that holds `sample` of `pixel`. The bits of the sample number go
+/// across and down in turns: 0 and 1 side by side, 2 and 3 under them, 4 to 7 to the right.
+fn emit_sample_texel(b: &mut SpirvBuilder, pixel: [u32; 2], sample: u32) -> [u32; 2] {
+    let grid = b.config.tex_sample_grid;
+    let mut texel = pixel;
+    for (axis, (slot, samples)) in (0_u32..).zip(texel.iter_mut().zip(grid)) {
+        let bits = u32::from(samples).trailing_zeros();
+        if bits == 0 {
+            continue;
+        }
+        let shift = b.const_u32(bits);
+        *slot = b.emit_u32_op(OP_SHIFT_LEFT_LOGICAL, *slot, shift);
+        for bit in 0..bits {
+            // Bit `2 * bit + axis` of the sample number becomes bit `bit` of the coordinate.
+            let from = b.const_u32(bit.saturating_mul(2).saturating_add(axis));
+            let one = b.const_u32(1);
+            let to = b.const_u32(bit);
+            let low = b.emit_u32_op(OP_SHIFT_RIGHT_LOGICAL, sample, from);
+            let low = b.emit_u32_op(OP_BITWISE_AND, low, one);
+            let part = b.emit_u32_op(OP_SHIFT_LEFT_LOGICAL, low, to);
+            *slot = b.emit_u32_op(OP_BITWISE_OR, *slot, part);
+        }
+    }
+    texel
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "generalized SPIR-V fetch emitter handles 1D/2D/Array/3D/2DMS coords, LOD, sample, and AOFFI"
@@ -1301,6 +1327,11 @@ fn emit_fetch_tex_general(
         }
         *slot = cid;
     }
+    if let Some(sample) = sample_index {
+        let sample = lookup_val(sample, val_map)?;
+        let [x, y, ..] = &mut ids;
+        [*x, *y] = emit_sample_texel(b, [*x, *y], sample);
+    }
     let coord_id = if total == 1 {
         ids[0]
     } else {
@@ -1319,20 +1350,6 @@ fn emit_fetch_tex_general(
             &mut b.body,
             OP_IMAGE_FETCH,
             &[fetch_vec_ty, raw_res_id, img_id, coord_id],
-        );
-    } else if let Some(samp_v) = sample_index {
-        let samp_id = lookup_val(samp_v, val_map)?;
-        push_op(
-            &mut b.body,
-            OP_IMAGE_FETCH,
-            &[
-                fetch_vec_ty,
-                raw_res_id,
-                img_id,
-                coord_id,
-                IMAGE_OPERAND_SAMPLE,
-                samp_id,
-            ],
         );
     } else {
         let lod_id = lookup_val(lod, val_map)?;
@@ -1839,7 +1856,13 @@ pub(super) fn emit_tex_query_or_grad(
                         OP_COMPOSITE_EXTRACT,
                         &[b.ty_u32, res_id, size_id, u32::from(component)],
                     );
-                    res_id
+                    match b.config.tex_sample_grid.get(usize::from(component)) {
+                        Some(&samples) if decl_target.is_ms() && samples > 1 => {
+                            let shift = b.const_u32(u32::from(samples).trailing_zeros());
+                            b.emit_u32_op(OP_SHIFT_RIGHT_LOGICAL, res_id, shift)
+                        }
+                        _ => res_id,
+                    }
                 }
             }
         }
@@ -2746,7 +2769,8 @@ mod tests {
     fn emit_io_fetch_ms_and_array_aoffi() {
         let mut budget = IrPassBudget::new(256);
         let cfg_norm = TranslateConfig::default();
-        // 4. FetchTex with Color2DMs emits OpTypeImage with ms=1, and FetchTex with AOFFI emits OpIAdd.
+        // 4. A multisampled image is bound as the grid of its samples (`ms = 0`), and FetchTex with
+        // AOFFI emits OpIAdd.
         let mut fetch_ms = IrProgram::new(ShaderStage::Fragment);
         let blk_fm = fetch_ms.new_block();
         let zero_u = fetch_ms.emit(blk_fm, Some(IrType::U32), Inst::ConstU32(0));
@@ -2769,19 +2793,16 @@ mod tests {
         collect_resources(&mut fetch_ms, &mut budget).unwrap();
         let spv_f = emit_spirv_with_config(&fetch_ms, &cfg_norm.device_caps, &cfg_norm).unwrap();
         assert!(has_opcode(&spv_f, OP_IADD));
-        let mut found_ms1 = false;
+        let mut sample_dims = Vec::new();
         let mut pos_f = 5usize;
         while pos_f < spv_f.len() {
             let wc = (spv_f[pos_f] >> 16) as usize;
-            if (spv_f[pos_f] & 0xFFFF) == u32::from(OP_TYPE_IMAGE)
-                && wc >= 7
-                && spv_f[pos_f + 6] == 1
-            {
-                found_ms1 = true;
+            if (spv_f[pos_f] & 0xFFFF) == u32::from(OP_TYPE_IMAGE) && wc >= 7 {
+                sample_dims.push(spv_f[pos_f + 6]);
             }
             pos_f += wc.max(1);
         }
-        assert!(found_ms1);
+        assert_eq!(sample_dims, [0]);
 
         // FetchTex on ColorArray2D with 3 offsets only adds AOFFI to the 2 spatial dims (OP_IADD count == 2).
         let mut fetch_arr = IrProgram::new(ShaderStage::Fragment);
@@ -2815,6 +2836,151 @@ mod tests {
             pos_fa += wc.max(1);
         }
         assert_eq!(iadd_cnt, 2);
+    }
+
+    /// The texel the shader fetches for `sample` of pixel (3, 5), folded from the emitted module.
+    fn fetched_texel(grid: [u8; 2], sample: u32) -> [u32; 2] {
+        use super::{BTreeMap, OP_COMPOSITE_CONSTRUCT, OP_IMAGE_FETCH, OP_SHIFT_LEFT_LOGICAL};
+        use super::{OP_BITWISE_AND, OP_BITWISE_OR, OP_SHIFT_RIGHT_LOGICAL};
+        const OP_CONSTANT: u32 = 43;
+        let mut budget = IrPassBudget::new(256);
+        let config = TranslateConfig {
+            tex_sample_grid: grid,
+            ..TranslateConfig::default()
+        };
+        let mut program = IrProgram::new(ShaderStage::Fragment);
+        let block = program.new_block();
+        let [x, y, sample, lod] = [3, 5, sample, 0]
+            .map(|value| program.emit(block, Some(IrType::U32), Inst::ConstU32(value)));
+        program.emit(
+            block,
+            Some(IrType::Vec4F32),
+            Inst::FetchTex {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                heap_handle: None,
+                target: TexTarget::Color2DMs,
+                coords: [Some(x), Some(y), None, None],
+                lod,
+                sample_index: Some(sample),
+                offset: [None; 3],
+            },
+        );
+        program.emit(block, None, Inst::Return);
+        collect_resources(&mut program, &mut budget).unwrap();
+        let words = emit_spirv_with_config(&program, &config.device_caps, &config).unwrap();
+        let mut values = BTreeMap::new();
+        let mut vectors = BTreeMap::new();
+        let mut at = 5;
+        while at < words.len() {
+            let len = (words[at] >> 16) as usize;
+            let op = words[at] & 0xFFFF;
+            let args = &words[at + 1..at + len];
+            if op == OP_CONSTANT {
+                values.insert(args[1], args[2]);
+            } else if op == u32::from(OP_COMPOSITE_CONSTRUCT) {
+                vectors.insert(args[1], args[2..].to_vec());
+            } else if op == u32::from(OP_IMAGE_FETCH) {
+                return [0, 1].map(|axis| values[&vectors[&args[3]][axis]]);
+            } else if let [_, id, a, b] = *args
+                && let (Some(&a), Some(&b)) = (values.get(&a), values.get(&b))
+            {
+                let folded = match u16::try_from(op).unwrap() {
+                    OP_SHIFT_LEFT_LOGICAL => a << b,
+                    OP_SHIFT_RIGHT_LOGICAL => a >> b,
+                    OP_BITWISE_AND => a & b,
+                    OP_BITWISE_OR => a | b,
+                    _ => panic!("unexpected op {op}"),
+                };
+                values.insert(id, folded);
+            }
+            at += len;
+        }
+        panic!("no fetch");
+    }
+
+    #[test]
+    fn size_of_a_multisampled_texture_is_in_pixels() {
+        let shifts = |grid| {
+            let mut budget = IrPassBudget::new(256);
+            let config = TranslateConfig {
+                tex_sample_grid: grid,
+                ..TranslateConfig::default()
+            };
+            let mut program = IrProgram::new(ShaderStage::Fragment);
+            let block = program.new_block();
+            let lod = program.emit(block, Some(IrType::U32), Inst::ConstU32(0));
+            program.emit(
+                block,
+                Some(IrType::Vec4F32),
+                Inst::FetchTex {
+                    cbuf_binding: None,
+                    cbuf_byte_offset: 0,
+                    heap_handle: None,
+                    target: TexTarget::Color2DMs,
+                    coords: [Some(lod), Some(lod), None, None],
+                    lod,
+                    sample_index: Some(lod),
+                    offset: [None; 3],
+                },
+            );
+            let fetch_only = program.clone();
+            for component in [0, 1] {
+                program.emit(
+                    block,
+                    Some(IrType::U32),
+                    Inst::QueryTex2dSize {
+                        cbuf_binding: None,
+                        cbuf_byte_offset: 0,
+                        heap_handle: None,
+                        lod,
+                        component,
+                    },
+                );
+            }
+            [fetch_only, program].map(|mut program| {
+                program.emit(block, None, Inst::Return);
+                collect_resources(&mut program, &mut budget).unwrap();
+                let words = emit_spirv_with_config(&program, &config.device_caps, &config).unwrap();
+                let op = u32::from(super::OP_SHIFT_RIGHT_LOGICAL);
+                let mut at = 5;
+                let mut count = 0;
+                while at < words.len() {
+                    count += usize::from(words[at] & 0xFFFF == op);
+                    at += (words[at] >> 16) as usize;
+                }
+                count
+            })
+        };
+        let [fetch, sized] = shifts([4, 2]);
+        assert_eq!(sized, fetch + 2);
+        let [fetch, sized] = shifts([2, 1]);
+        assert_eq!(sized, fetch + 1);
+        assert_eq!(shifts([1, 1]), [0, 0]);
+    }
+
+    #[test]
+    fn each_sample_is_read_from_its_place_in_the_pixel() {
+        // Mesa `nvc0_context.c`, the MS sample coordinate offsets of `NVC0_CB_AUX_MS_INFO`.
+        let places = [
+            [0, 0],
+            [1, 0],
+            [0, 1],
+            [1, 1],
+            [2, 0],
+            [3, 0],
+            [2, 1],
+            [3, 1],
+        ];
+        for grid @ [across, down] in [[1, 1], [2, 1], [2, 2], [4, 2]] {
+            for (sample, [right, below]) in (0..u32::from(across * down)).zip(places) {
+                assert_eq!(
+                    fetched_texel(grid, sample),
+                    [3 * u32::from(across) + right, 5 * u32::from(down) + below],
+                    "{grid:?} sample {sample}"
+                );
+            }
+        }
     }
 
     #[test]

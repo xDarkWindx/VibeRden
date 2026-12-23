@@ -38,7 +38,7 @@ use crate::maxwell_3d::{
     MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
     map_tic_format_to_vk, tic_format_aspect,
 };
-use crate::maxwell_3d_state::{MAX_TEXTURE_2D_SLOTS, Maxwell3dSamplerConfig};
+use crate::maxwell_3d_state::{MAX_TEXTURE_2D_SLOTS, Maxwell3dSamplerConfig, SampleGrid};
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceLayout, ranges_overlap};
 
 /// The resident surface behind a mip level and how to view it.
@@ -131,6 +131,8 @@ pub(super) fn try_resolve_resident_tex_binding(
     if ctx.snapshots.is_empty() {
         return Ok((false, None));
     }
+    let sample_grid = tex_sample_grid(tic, target);
+    let target = target.on_sample_grid();
     let view_type = match target {
         TexTarget::Color2D => vk::ImageViewType::TYPE_2D,
         TexTarget::ColorArray2D => vk::ImageViewType::TYPE_2D_ARRAY,
@@ -162,8 +164,7 @@ pub(super) fn try_resolve_resident_tex_binding(
             | TextureType::Texture2DArray
             | TextureType::TextureCubemap
             | TextureType::Texture3D
-    ) || tic.msaa_mode != MsaaMode::Msaa1x1
-        || (target == TexTarget::ColorCube && tic.texture_type != TextureType::TextureCubemap)
+    ) || (target == TexTarget::ColorCube && tic.texture_type != TextureType::TextureCubemap)
         || (is_3d != (tic.texture_type == TextureType::Texture3D))
     {
         return Ok((false, None));
@@ -432,6 +433,7 @@ pub(super) fn try_resolve_resident_tex_binding(
                         sampler,
                         source,
                         view_type,
+                        sample_grid,
                     },
                     tic.normalized_coords,
                 ));
@@ -514,6 +516,7 @@ pub(super) fn try_resolve_resident_tex_binding(
                         swizzle,
                     },
                     view_type,
+                    sample_grid,
                 },
                 tic.normalized_coords,
             ));
@@ -701,6 +704,7 @@ pub(super) fn try_resolve_resident_tex_binding(
                 sampler,
                 source,
                 view_type,
+                sample_grid,
             },
             tic.normalized_coords,
         ));
@@ -1452,6 +1456,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                     sampler,
                                     source,
                                     view_type: fr.view_type,
+                                    sample_grid: fr.sample_grid,
                                 },
                                 fr.normalized_coords,
                             ));
@@ -1645,6 +1650,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                             aspect: *aspect,
                                             swizzle: *swizzle,
                                             view_type: binding.view_type,
+                                            sample_grid: binding.sample_grid,
                                             normalized_coords: *normalized_coords,
                                             guest_ranges: Arc::from(
                                                 rctx.out_guest_ranges
@@ -1687,6 +1693,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                             aspect: *aspect,
                                             swizzle: *swizzle,
                                             view_type: binding.view_type,
+                                            sample_grid: binding.sample_grid,
                                             normalized_coords: *normalized_coords,
                                             guest_ranges: Arc::from(
                                                 rctx.out_guest_ranges
@@ -1725,6 +1732,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                         aspect: *aspect,
                                         swizzle: *swizzle,
                                         view_type: binding.view_type,
+                                        sample_grid: binding.sample_grid,
                                         normalized_coords: *normalized_coords,
                                         guest_ranges: Arc::from(
                                             rctx.out_guest_ranges
@@ -1800,6 +1808,8 @@ pub(super) fn resolve_tic_texture(
 ) -> Result<Option<DecodedTexture2d>, GpuExecError> {
     let mut resident_ctx = resident_ctx;
     let mut last_vk_error = last_vk_error;
+    let shader_target = target;
+    let target = target.on_sample_grid();
     if header_pool.address.get() == 0 || header_id > header_pool.limit {
         if let Some(c) = null_tex_counter {
             c.fetch_add(1, Ordering::Relaxed);
@@ -1860,6 +1870,13 @@ pub(super) fn resolve_tic_texture(
             stage, slot, target, sampler,
         )));
     }
+    let sample_grid = tex_sample_grid(&tic, shader_target);
+    if sample_grid.is_none() && !tic.normalized_coords && tic.msaa_mode != MsaaMode::Msaa1x1 {
+        // Such coordinates count pixels, and the bound image has a texel per sample.
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_tic_msaa_unnormalized",
+        });
+    }
     if query_only {
         let decoded = decode_tic_metadata_only(&tic)?;
         let Some(decoded) = retarget_decoded_texture(decoded, target) else {
@@ -1887,6 +1904,7 @@ pub(super) fn resolve_tic_texture(
             swizzle: decoded.swizzle,
             mip_regions: Arc::from([]),
             normalized_coords: tic.normalized_coords,
+            sample_grid,
             guest_range: None,
             guest_ranges: Arc::from([]),
             content_id: 0,
@@ -1900,7 +1918,7 @@ pub(super) fn resolve_tic_texture(
             &tic,
             stage,
             slot,
-            target,
+            shader_target,
             sampler,
             speculative_heap,
             res_ctx,
@@ -2040,6 +2058,7 @@ pub(super) fn resolve_tic_texture(
         swizzle: decoded.swizzle,
         mip_regions: decoded.mip_regions,
         normalized_coords: tic.normalized_coords,
+        sample_grid,
         guest_range,
         guest_ranges: decoded.guest_ranges,
         content_id: decoded.content_id,
@@ -2209,6 +2228,29 @@ pub(super) fn compute_integer_tex_masks(
         fs_unsigned_tex,
         fs_signed_tex,
     )
+}
+
+/// The grid of `tic` when the shader names the sample it reads (`shader_target`).
+pub(crate) fn tex_sample_grid(tic: &TicDescriptor, shader_target: TexTarget) -> Option<SampleGrid> {
+    shader_target
+        .is_ms()
+        .then(|| SampleGrid(tic.msaa_mode.sample_grid()))
+}
+
+/// The one grid the shaders of a draw or dispatch are translated for, `None` when no shader names
+/// a sample.
+pub(crate) fn common_sample_grid(
+    grids: impl IntoIterator<Item = Option<SampleGrid>>,
+) -> Result<Option<SampleGrid>, GpuExecError> {
+    let mut common = None;
+    for grid in grids.into_iter().flatten() {
+        if *common.get_or_insert(grid) != grid {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "tex_sample_grids_differ",
+            });
+        }
+    }
+    Ok(common)
 }
 
 pub(super) fn compute_unnormalized_tex_masks(

@@ -289,7 +289,6 @@ pub(super) const IMAGE_OPERAND_GRAD: u32 = 4;
 pub(super) const IMAGE_OPERAND_CONST_OFFSET: u32 = 8;
 pub(super) const IMAGE_OPERAND_OFFSET: u32 = 16;
 pub(super) const IMAGE_OPERAND_CONST_OFFSETS: u32 = 32;
-pub(super) const IMAGE_OPERAND_SAMPLE: u32 = 64;
 pub(super) const GLSL_ROUND_EVEN: u32 = 2;
 pub(super) const GLSL_TRUNC: u32 = 3;
 pub(super) const GLSL_FABS: u32 = 4;

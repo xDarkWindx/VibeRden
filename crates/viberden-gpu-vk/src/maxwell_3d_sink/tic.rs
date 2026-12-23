@@ -10,8 +10,8 @@ use viberden_gpu_core::maxwell::{
     unswizzle_subrect_with_gob_swap,
 };
 use viberden_hw_spec::maxwell::{
-    DepthCompareFunc, MaxwellFormatAspect, MaxwellFormatInfo, MsaaMode, SamplerReduction,
-    SwizzleSource, TextureFilter, TextureFormat, TextureMipmapFilter, TextureType, TicDescriptor,
+    DepthCompareFunc, MaxwellFormatAspect, MaxwellFormatInfo, SamplerReduction, SwizzleSource,
+    TextureFilter, TextureFormat, TextureMipmapFilter, TextureType, TicDescriptor,
     TicHeaderVersion, TscDescriptor, WrapMode,
 };
 use viberden_shader::{ShaderStage, TexTarget};
@@ -23,7 +23,7 @@ use crate::maxwell_3d::{
 };
 use crate::maxwell_3d_state::{
     CompareOp, Maxwell3dAddressMode, Maxwell3dBorderColor, Maxwell3dFilter, Maxwell3dMipCopyRegion,
-    Maxwell3dMipmapMode, Maxwell3dSamplerConfig,
+    Maxwell3dMipmapMode, Maxwell3dSamplerConfig, SampleGrid,
 };
 
 /// Maximum RGBA8 pre-decoded ASTC 2D surface budget (`128 MiB`, accommodating 4K RGBA8 = `64 MiB`
@@ -57,6 +57,8 @@ pub struct DecodedTexture2d {
     pub swizzle: [vk::ComponentSwizzle; 4],
     pub mip_regions: Arc<[Maxwell3dMipCopyRegion]>,
     pub normalized_coords: bool,
+    /// Samples of a pixel across and down, when the shader names the sample it reads.
+    pub sample_grid: Option<SampleGrid>,
     pub guest_range: Option<viberden_gpu_core::GpuVAddrRange>,
     pub guest_ranges: Arc<[viberden_gpu_core::GpuVAddrRange]>,
     pub content_id: u64,
@@ -1178,11 +1180,6 @@ pub(crate) fn decode_tic_metadata_only(
     let target = map_tic_texture_type(tic.texture_type);
     let is_texel_buffer = tic.texture_type == TextureType::Texture1DBuffer
         || tic.header_version == TicHeaderVersion::OneDBuffer;
-    if tic.msaa_mode != MsaaMode::Msaa1x1 {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_tic_msaa",
-        });
-    }
     let (depth, array_layers) = match target {
         TexTarget::Color1D | TexTarget::Color2D | TexTarget::Color2DMs => (1, 1),
         TexTarget::ColorArray1D | TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => {
@@ -1325,11 +1322,6 @@ pub(super) fn read_tic_texture_data_with_reader_ex(
     let target = map_tic_texture_type(tic.texture_type);
     let is_texel_buffer = tic.texture_type == TextureType::Texture1DBuffer
         || tic.header_version == TicHeaderVersion::OneDBuffer;
-    if tic.msaa_mode != MsaaMode::Msaa1x1 {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_tic_msaa",
-        });
-    }
     if tic.address.get() == 0 {
         return Err(GpuExecError::InvalidSurface("maxwell3d_tic_invalid_dims"));
     }
@@ -1655,6 +1647,7 @@ pub(super) fn make_null_decoded_texture_2d(
     target: TexTarget,
     sampler: Maxwell3dSamplerConfig,
 ) -> DecodedTexture2d {
+    let target = target.on_sample_grid();
     static NULL_PIXELS_1: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
     static NULL_PIXELS_6: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
     static NULL_MIP_REGIONS: std::sync::OnceLock<Arc<[Maxwell3dMipCopyRegion]>> =
@@ -1700,6 +1693,7 @@ pub(super) fn make_null_decoded_texture_2d(
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         mip_regions,
         normalized_coords: true,
+        sample_grid: None,
         guest_range: None,
         guest_ranges,
         content_id: 0,

@@ -52,7 +52,7 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         use crate::kepler_compute_sink::{
-            coalesce_overlapping_compute_ssbos_resident, compute_sampled_tex_type_masks,
+            ComputeTexTraits, coalesce_overlapping_compute_ssbos_resident, compute_tex_traits,
             fetch_compute_storage_images_with_resident,
             trim_greedy_compute_ssbos_against_non_ssbos, write_compute_readbacks_to_bus,
         };
@@ -866,29 +866,11 @@ impl VkMaxwell3dSink {
             (Vec::new(), Vec::new())
         };
         let t_alias = timers_enabled.then(Instant::now);
-        let (uint_tex_mask, sint_tex_mask, unnormalized_tex_mask, sampled_buffer_tex_mask) =
-            if sampled_textures.is_empty() {
-                (0, 0, 0, 0)
-            } else {
-                compute_sampled_tex_type_masks(&sampled_textures)
-            };
-        let tr = if uint_tex_mask != 0
-            || sint_tex_mask != 0
-            || unnormalized_tex_mask != 0
-            || sampled_buffer_tex_mask != 0
-        {
-            compute_sink.retranslate_for_resident(
-                &snapshot.qmd,
-                &code,
-                code_hash,
-                isa,
-                uint_tex_mask,
-                sint_tex_mask,
-                unnormalized_tex_mask,
-                sampled_buffer_tex_mask,
-            )?
-        } else {
+        let tex = compute_tex_traits(&sampled_textures)?;
+        let tr = if tex == ComputeTexTraits::default() {
             tr
+        } else {
+            compute_sink.retranslate_for_resident(&snapshot.qmd, &code, code_hash, isa, tex)?
         };
         let alias_pair = if storage_img_ranges.is_empty() && sampled_tex_ranges.is_empty() {
             find_overlapping_writable_alias_pair_with_scratch(

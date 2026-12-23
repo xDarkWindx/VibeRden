@@ -834,6 +834,13 @@ impl SaveDataBackend for HostSaveDataBackend {
         let host_fs = HostSdFs::new(&leaf_dir).map_err(|err| map_io_error(&err))?;
         Ok(Box::new(host_fs))
     }
+
+    /// An empty folder holds no save: opening one makes the folder before anything is written.
+    fn holds_save_data(&self, key: SaveDataKey) -> bool {
+        let (title_hex, leaf_hex) = format_save_data_subpath(key, self.fallback_program_id);
+        fs::read_dir(self.canonical_save_root.join(title_hex).join(leaf_hex))
+            .is_ok_and(|mut entries| entries.next().is_some())
+    }
 }
 
 #[cfg(test)]
@@ -1684,12 +1691,15 @@ mod tests {
         ];
         let backend = HostSaveDataBackend::new(&save_root, pid).unwrap();
         for (_, key, payload) in persistent_cases {
+            assert!(!backend.holds_save_data(key), "nothing made yet");
             let mut fs_i = backend.open_save_data(key).unwrap();
+            assert!(!backend.holds_save_data(key), "made, with nothing in it");
             fs_i.create_file(&data_path, 8).unwrap();
             let fid = fs_i.open_file(&data_path, rw).unwrap();
             fs_i.write_file(fid, 0, payload, false).unwrap();
             fs_i.commit().unwrap();
             fs_i.close_file(fid);
+            assert!(backend.holds_save_data(key));
         }
         // Deleting `/data.bin` in Cache(0) must NOT affect Device, BCAT, Cache(1), or System.
         let mut cache0_fs = backend.open_save_data(persistent_cases[2].1).unwrap();

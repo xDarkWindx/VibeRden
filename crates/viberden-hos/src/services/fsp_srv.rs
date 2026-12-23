@@ -47,6 +47,19 @@ pub type SaveDataMap = Arc<Mutex<BTreeMap<SaveDataKey, SaveDataFsHandle>>>;
 pub trait SaveDataBackend: Send + Sync {
     /// Opens or creates the [`VirtualSdFs`] backing `key`.
     fn open_save_data(&self, key: SaveDataKey) -> Result<Box<dyn VirtualSdFs>, ResultCode>;
+
+    /// Whether `key` already holds saved files.
+    fn holds_save_data(&self, key: SaveDataKey) -> bool;
+}
+
+/// Programs of one application differ in the last hexadecimal digit of their identifier.
+const PROGRAM_INDEX_MASK: u64 = 0xF;
+
+/// Whether `key` (normalized) names a save of another application than `program_id`'s.
+fn is_save_of_another_application(key: SaveDataKey, program_id: u64) -> bool {
+    let (_, [p0, p1, p2, p3, p4, p5, p6, p7, ..]) = key;
+    let owner = u64::from_le_bytes([p0, p1, p2, p3, p4, p5, p6, p7]);
+    (owner ^ program_id) & !PROGRAM_INDEX_MASK != 0
 }
 
 /// Horizon OS `SaveDataSpaceId::Temporary` (`3`, non-persistent across sessions).
@@ -596,6 +609,20 @@ impl FileSystemProxy {
         ResultCode::SUCCESS
     }
 
+    /// Whether opening `key` finds a save: the application's own is made on demand, another's (a
+    /// demo, the previous game of a series) has to be there already.
+    fn finds_save_data(&self, key: SaveDataKey, program_id: u64) -> bool {
+        !is_save_of_another_application(key, program_id)
+            || self
+                .save_data_fs
+                .lock()
+                .is_ok_and(|opened| opened.contains_key(&key))
+            || self
+                .save_data_backend
+                .as_ref()
+                .is_some_and(|backend| backend.holds_save_data(key))
+    }
+
     fn open_or_create_save_data(&self, key: SaveDataKey) -> Result<SaveDataFsHandle, ResultCode> {
         let Ok(mut map) = self.save_data_fs.lock() else {
             return Err(ResultCode::KERNEL_INVALID_STATE);
@@ -633,7 +660,11 @@ impl FileSystemProxy {
         let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        let key = normalize_save_data_key((space_id, attr), ctx.program_id().get());
+        let program_id = ctx.program_id().get();
+        let key = normalize_save_data_key((space_id, attr), program_id);
+        if !self.finds_save_data(key, program_id) {
+            return IpcResponse::err(ResultCode::FS_TARGET_NOT_FOUND);
+        }
         let fs = match self.open_or_create_save_data(key) {
             Ok(fs) => fs,
             Err(rc) => return IpcResponse::err(rc),
@@ -3259,6 +3290,56 @@ mod tests {
     }
 
     #[test]
+    fn another_applications_save_is_found_only_where_there_is_one() {
+        /// Holds one save, of the application it names.
+        struct OneSave(u64);
+        impl SaveDataBackend for OneSave {
+            fn open_save_data(&self, _: SaveDataKey) -> Result<Box<dyn VirtualSdFs>, ResultCode> {
+                Ok(Box::new(MemorySdFs::new()))
+            }
+            fn holds_save_data(&self, key: SaveDataKey) -> bool {
+                key.1[..8] == self.0.to_le_bytes()
+            }
+        }
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let own = kernel.program_id().get();
+        let (demo, held) = (own + 0x1000, own + 0x2000);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("fsp-srv", move || {
+                Box::new(FileSystemProxy::new().with_save_data_backend(Arc::new(OneSave(held))))
+            })
+            .expect("reg");
+        let (_, fsp) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mut mem = MockGuestMem::new();
+        let mut ask = |cmd, raw: &[u8]| {
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw);
+            send_cmif(&mut router, &mut kernel, caller, fsp, &mut mem, &req).result
+        };
+        let open = |program: u64| {
+            let mut raw = [0_u8; 0x48];
+            raw[0] = 1;
+            raw[8..16].copy_from_slice(&program.to_le_bytes());
+            raw[8 + 0x20] = 1;
+            raw
+        };
+        // Its own, named or not, and through another program of the same application.
+        for program in [0, own, own ^ 1] {
+            assert_eq!(ask(51, &open(program)), ResultCode::SUCCESS, "{program:x}");
+        }
+        assert_eq!(ask(51, &open(held)), ResultCode::SUCCESS);
+        assert_eq!(ask(51, &open(demo)), ResultCode::FS_TARGET_NOT_FOUND);
+        // CreateSaveDataFileSystem makes it, and it is found from then on.
+        let mut create = [0_u8; 0x90];
+        create[..0x40].copy_from_slice(&open(demo)[8..]);
+        create[0x40 + 0x24] = 1;
+        assert_eq!(ask(22, &create), ResultCode::SUCCESS);
+        assert_eq!(ask(51, &open(demo)), ResultCode::SUCCESS);
+    }
+
+    #[test]
     fn fsp_open_save_data_isolates_namespaces_records_gap_and_enforces_cap() {
         use crate::ipc::ServiceGapKind;
         use crate::services::ServiceSet;
@@ -3276,7 +3357,7 @@ mod tests {
         let make_key = |space_id: u8, tag: u8| {
             let mut raw = [0u8; 0x48];
             raw[0] = space_id;
-            raw[8] = tag;
+            raw[8 + 0x22] = tag;
             raw[0x47] = tag;
             raw
         };
@@ -3431,7 +3512,7 @@ mod tests {
 
         let mut save_key = [0u8; 0x48];
         save_key[0] = 1;
-        save_key[8] = 7;
+        save_key[8 + 0x22] = 7;
         let open_save_req = build_cmif_req(false, &[], &[], &[], &[], &[], 51, &save_key);
         let open_save_resp = send_cmif(
             &mut router,
@@ -4251,6 +4332,9 @@ mod tests {
                     fail_commit: Arc::clone(&self.fail_commit),
                 }))
             }
+            fn holds_save_data(&self, _key: SaveDataKey) -> bool {
+                false
+            }
         }
 
         let opens = Arc::new(AtomicUsize::new(0));
@@ -4284,7 +4368,7 @@ mod tests {
 
         let mut raw_open = vec![0_u8; 0x48];
         raw_open[0] = 1;
-        raw_open[8..16].copy_from_slice(&0x0100_ABCD_EF12_3456_u64.to_le_bytes());
+        raw_open[8..16].copy_from_slice(&kernel.program_id().get().to_le_bytes());
         let open_req = build_cmif_req(false, &[], &[], &[], &[], &[], 51, &raw_open);
         let open_resp = send_cmif(
             &mut router,
@@ -4414,6 +4498,9 @@ mod tests {
             ) -> Result<Box<dyn VirtualSdFs>, ResultCode> {
                 self.opens.fetch_add(1, Ordering::SeqCst);
                 Ok(Box::new(MemorySdFs::new()))
+            }
+            fn holds_save_data(&self, _key: SaveDataKey) -> bool {
+                false
             }
         }
 

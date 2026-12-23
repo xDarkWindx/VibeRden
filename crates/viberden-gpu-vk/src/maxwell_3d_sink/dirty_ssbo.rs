@@ -964,7 +964,7 @@ impl DirtySsboIndex {
             || self.in_flight.overlaps_other_thread(phys_ranges, false)
     }
 
-    fn overlaps_record_pages(&self, phys_ranges: &[(u64, u64)]) -> bool {
+    pub(super) fn overlaps_record_pages(&self, phys_ranges: &[(u64, u64)]) -> bool {
         if phys_ranges.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             return false;
         }

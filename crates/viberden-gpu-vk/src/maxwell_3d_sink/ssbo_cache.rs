@@ -695,9 +695,17 @@ impl SsboContentCache {
                     }
                 }
             }
-            // The buffer of this window has newer bytes than memory in these pages. The stamps above
-            // already count their CPU writes as seen, so take that back: the first draw after the
-            // landing looks again.
+            // The window ends inside this page and the GPU still owes bytes to the rest of it. More of
+            // them, now in the window too, would not move the epochs of a page that waits already.
+            for (idx, hot) in entry.hot_pages.iter().enumerate() {
+                let page = [(hot.page.get().wrapping_shl(12), 0x1000)];
+                if hot.len < 0x1000 && self.dirty_ssbos.overlaps_record_pages(&page) {
+                    unchecked.push(idx);
+                }
+            }
+            // The buffer of this window has newer bytes than memory in the other pages. The stamps
+            // above already count what was written there as seen, so take that back: the next draw
+            // looks again.
             for &idx in &unchecked {
                 if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
                     stamp.1 = ContentEpoch::ZERO;
@@ -2876,15 +2884,27 @@ mod hot_page_tests {
         writes_seen: u64,
         inline_writes: u64,
         can_arm: bool,
-        /// First bytes of pages that the GPU wrote and memory does not have yet.
+        /// Bytes that the GPU wrote and memory does not have yet.
         not_landed: Vec<(usize, u8)>,
     }
 
     impl TrackedBus {
-        fn gpu_write(&mut self, page: usize, value: u8) {
-            self.not_landed.push((page, value));
-            self.writes_seen += 1;
-            self.epochs[page] = self.writes_seen;
+        /// Only the first bytes that wait on a page move its epoch.
+        fn gpu_write(&mut self, at: usize, value: u8) {
+            if !self.waits(at / PAGE) {
+                self.writes_seen += 1;
+                self.epochs[at / PAGE] = self.writes_seen;
+            }
+            self.not_landed.push((at, value));
+        }
+
+        fn waits(&self, page: usize) -> bool {
+            self.not_landed.iter().any(|&(at, _)| at / PAGE == page)
+        }
+
+        fn changed(&self, page: PageIndex, epoch: ContentEpoch) -> bool {
+            let index = usize::try_from(page.get() - (VA >> 12)).unwrap();
+            self.epoch(page) != epoch || self.waits(index)
         }
 
         fn cpu_write(&mut self, page: usize, value: u8) {
@@ -2911,11 +2931,11 @@ mod hot_page_tests {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let off = usize::try_from(gpu_va.get() - VA).unwrap();
             let read = off..off + dst.len();
-            for (page, value) in std::mem::take(&mut self.not_landed) {
-                if read.contains(&(page * PAGE)) {
-                    self.ram[page * PAGE] = value;
+            for (at, value) in std::mem::take(&mut self.not_landed) {
+                if read.contains(&at) {
+                    self.ram[at] = value;
                 } else {
-                    self.not_landed.push((page, value));
+                    self.not_landed.push((at, value));
                 }
             }
             dst.copy_from_slice(&self.ram[read]);
@@ -2992,7 +3012,7 @@ mod hot_page_tests {
             out_dirty_pages.extend(
                 stamps
                     .iter()
-                    .filter(|&&(page, epoch)| self.epoch(page) != epoch)
+                    .filter(|&&(page, epoch)| self.changed(page, epoch))
                     .map(|&(page, _)| page),
             );
             true
@@ -3003,10 +3023,10 @@ mod hot_page_tests {
             out_dirty_indices: &mut Vec<usize>,
         ) -> bool {
             for (i, (page, epoch)) in stamps.iter_mut().enumerate() {
-                let now = self.epoch(*page);
-                if std::mem::replace(epoch, now) != now {
+                if self.changed(*page, *epoch) {
                     out_dirty_indices.push(i);
                 }
+                *epoch = self.epoch(*page);
             }
             true
         }
@@ -3279,7 +3299,7 @@ mod hot_page_tests {
             // One page is hot and the other one is not.
             for (page, value) in [(3, 0xD1), (5, 0xD2)] {
                 window.mark_written_by(writer, page);
-                window.bus.gpu_write(page, value);
+                window.bus.gpu_write(page * PAGE, value);
                 window.submit(&[]);
                 assert_eq!(
                     window.on_gpu[page * PAGE],
@@ -3290,6 +3310,39 @@ mod hot_page_tests {
                 let _ = window.cache.dirty_ssbos.take_overlapping_phys(&landed);
             }
         }
+    }
+
+    /// A window may begin in the middle of a page. Bytes that wait before its start stay pending, so
+    /// the next ones on that page come without a new epoch.
+    #[test]
+    fn a_page_the_window_covers_in_part_is_compared_while_bytes_wait_on_it() {
+        const START: usize = 0x20;
+        let base = VA + START as u64;
+        let mut window = Window::new(false);
+        window.cache = SsboContentCache {
+            hot_page_cooldown_enabled: true,
+            ..SsboContentCache::default()
+        };
+        let first_byte = |window: &mut Window| {
+            let (seen, _) = window
+                .cache
+                .get_or_probe_for_access(base, 4, 16, false, None, None, &mut window.bus)
+                .unwrap();
+            seen[0]
+        };
+        for step in 0..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+            window.bus.cpu_write(0, step);
+            window.cache.on_submit_boundary();
+            first_byte(&mut window);
+        }
+        assert_eq!(window.cache.entries[&base].hot_pages.len(), 1);
+
+        window.mark_written_by(crate::maxwell_3d::report_page_id(0), 0);
+        window.bus.gpu_write(0, 0xE0);
+        window.cache.on_submit_boundary();
+        assert_eq!(first_byte(&mut window), 0);
+        window.bus.gpu_write(START, 0xE1);
+        assert_eq!(first_byte(&mut window), 0xE1);
     }
 
     /// Nothing reports CPU writes to a page that could not be armed again, so it has to stay hot.

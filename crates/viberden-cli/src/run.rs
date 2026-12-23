@@ -4639,14 +4639,21 @@ fn format_gpu_exec_error_label(
             | "vk_compute_dispatch_failed"
             | "vk_compute_worker_disconnected"
             | "kepler_compute_invalid_tic_descriptor"),
-        )
-        | GpuExecError::UnsupportedOp {
+        ) => {
+            if let Some(detail) = vk_compute_error {
+                format!("{tag}: {detail}")
+            } else {
+                err.to_string()
+            }
+        }
+        GpuExecError::UnsupportedOp {
             op:
                 tag @ ("kepler_compute_unsupported_tic_view"
                 | "kepler_compute_storage_image_format"
                 | "kepler_compute_storage_image_extended_format"),
         } => {
-            if let Some(detail) = vk_compute_error {
+            // Draws that bind storage images fail with the same names.
+            if let Some(detail) = vk_compute_error.or(vk_3d_error) {
                 format!("{tag}: {detail}")
             } else {
                 err.to_string()
@@ -25366,6 +25373,18 @@ mod tests {
                 Some("stale_2d_detail"),
             ),
             "invalid Maxwell surface configuration: maxwell3d_vk_backend_error"
+        );
+        // A draw that binds a storage image fails with a compute name, and says why itself.
+        assert_eq!(
+            super::format_gpu_exec_error_label(
+                &GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_storage_image_format"
+                },
+                Some("shader_fmt=Rg32ui"),
+                None,
+                None,
+            ),
+            "kepler_compute_storage_image_format: shader_fmt=Rg32ui"
         );
         for compute_tag in [
             "vk_compute_init_failed",

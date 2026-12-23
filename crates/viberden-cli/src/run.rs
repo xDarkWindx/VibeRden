@@ -9968,14 +9968,16 @@ fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
     )
 }
 
-/// The waits of woken threads for the translation of their waker's code, when there were any.
+/// The waits of threads for the translation of the code of another one, when there were any.
 fn format_wake_waits_line(stats: &WakeWaitStats) -> Option<String> {
-    (stats.waits > 0).then(|| {
+    (stats.waits > 0 || stats.peer_waits > 0).then(|| {
         format!(
-            "wake_waits: waits={} limit_hits={} waited_ms={}",
+            "wake_waits: waits={} limit_hits={} waited_ms={} peer_waits={} peer_waited_ms={}",
             stats.waits,
             stats.limit_hits,
-            stats.waited.as_millis()
+            stats.waited.as_millis(),
+            stats.peer_waits,
+            stats.peer_waited.as_millis()
         )
     })
 }

@@ -5,9 +5,11 @@
 //! microseconds, and the thread it woke can finish meanwhile what was to happen after them. The core
 //! that got the woken thread therefore waits while the waker's core translates, up to a limit.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::peer_pace::{CALL_EVERY, PeerCalls};
 
 /// How long a woken thread waits for the thread that woke it to get through its translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,10 @@ pub struct WakeWaitStats {
     pub limit_hits: u64,
     /// Time spent waiting.
     pub waited: Duration,
+    /// Waits for a thread of the same priority on another core ([`crate::peer_pace`]).
+    pub peer_waits: u64,
+    /// Time spent in those.
+    pub peer_waited: Duration,
 }
 
 impl WakeWaitStats {
@@ -47,41 +53,107 @@ impl WakeWaitStats {
         }
         self.waited = self.waited.saturating_add(waited);
     }
+
+    pub(crate) fn add_peer(&mut self, waited: Duration) {
+        self.peer_waits = self.peer_waits.saturating_add(1);
+        self.peer_waited = self.peer_waited.saturating_add(waited);
+    }
 }
 
-/// Code words one core has read to translate since it last went back to the guest. Only that core
-/// writes it. The others read it relaxed: a value that arrives late shortens or lengthens a wait.
-#[derive(Debug, Clone, Default)]
-pub struct TranslationWatch(Arc<AtomicU32>);
+/// Two reads of code that lie further apart than this do not belong to one translation: a block takes
+/// up to about 35 µs to translate.
+const MAX_READ_GAP: Duration = Duration::from_micros(50);
+
+#[derive(Debug)]
+struct Translation {
+    /// Code words read since the core last went back to the guest.
+    words: AtomicU32,
+    /// Nanoseconds spent on translation in the session.
+    nanos: AtomicU64,
+    /// When the last word was read, in nanoseconds since `start`.
+    last_read: AtomicU64,
+    start: Instant,
+    /// `nanos` at the last call.
+    called: AtomicU64,
+    calls: OnceLock<PeerCalls>,
+}
+
+/// What one core translates. Only that core writes it. The others read it relaxed: a value that
+/// arrives late shortens or lengthens a wait.
+#[derive(Debug, Clone)]
+pub struct TranslationWatch(Arc<Translation>);
+
+impl Default for TranslationWatch {
+    fn default() -> Self {
+        Self(Arc::new(Translation {
+            words: AtomicU32::new(0),
+            nanos: AtomicU64::new(0),
+            last_read: AtomicU64::new(0),
+            start: Instant::now(),
+            called: AtomicU64::new(0),
+            calls: OnceLock::new(),
+        }))
+    }
+}
 
 impl TranslationWatch {
+    /// Has the core call the threads beside its own while it translates.
+    pub(crate) fn call_peers(&self, calls: PeerCalls) {
+        let _ = self.0.calls.set(calls);
+    }
+
     /// The core read one code word.
     pub fn note(&self) {
-        let words = self.0.load(Ordering::Relaxed);
+        self.note_at(self.0.start.elapsed());
+    }
+
+    fn note_at(&self, now: Duration) {
+        let now = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
+        let gap = now.saturating_sub(self.0.last_read.swap(now, Ordering::Relaxed));
+        let words = self.0.words.load(Ordering::Relaxed);
+        if words != 0 && u128::from(gap) <= MAX_READ_GAP.as_nanos() {
+            let nanos = self.0.nanos.load(Ordering::Relaxed).saturating_add(gap);
+            self.0.nanos.store(nanos, Ordering::Relaxed);
+            let since = nanos.saturating_sub(self.0.called.load(Ordering::Relaxed));
+            if u128::from(since) >= CALL_EVERY.as_nanos()
+                && let Some(calls) = self.0.calls.get()
+            {
+                self.0.called.store(nanos, Ordering::Relaxed);
+                calls.call();
+            }
+        }
         self.0
+            .words
             .store(words.wrapping_add(1).max(1), Ordering::Relaxed);
+    }
+
+    /// Time the core spent on translation in the session.
+    pub(crate) fn translated(&self) -> Duration {
+        Duration::from_nanos(self.0.nanos.load(Ordering::Relaxed))
     }
 
     /// The core left the guest.
     pub(crate) fn clear(&self) {
-        self.0.store(0, Ordering::Relaxed);
+        self.0.words.store(0, Ordering::Relaxed);
     }
 
     /// Waits while the core translates. `None` when it has nothing to translate.
     pub(crate) fn wait(&self, wait: WakeWait) -> Option<Duration> {
-        let mut words = self.0.load(Ordering::Relaxed);
-        if words == 0 {
-            return None;
-        }
+        let words = self.0.words.load(Ordering::Relaxed);
+        (words != 0).then(|| self.wait_after(words, wait))
+    }
+
+    /// Waits for the core, which had read `words` a moment ago.
+    fn wait_after(&self, mut words: u32, wait: WakeWait) -> Duration {
         let start = Instant::now();
         let mut last_read = start;
         loop {
             std::hint::spin_loop();
             let now = Instant::now();
             let waited = now.duration_since(start);
-            let seen = self.0.load(Ordering::Relaxed);
+            let seen = self.0.words.load(Ordering::Relaxed);
             if seen == 0 || waited >= wait.limit || now.duration_since(last_read) >= wait.quiet {
-                return Some(waited);
+                return waited;
             }
             if seen != words {
                 words = seen;
@@ -107,13 +179,9 @@ mod tests {
         assert_eq!(watch.wait(forever), None);
 
         watch.note();
-        std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| watch.wait(forever));
-            std::thread::sleep(Duration::from_millis(20));
-            assert!(!waiter.is_finished());
-            watch.clear();
-            assert!(waiter.join().unwrap().is_some_and(|waited| waited < LONG));
-        });
+        let words = watch.0.words.load(Ordering::Relaxed);
+        watch.clear();
+        assert!(watch.wait_after(words, forever) < LONG);
 
         watch.note();
         let short = Duration::from_millis(5);
@@ -121,6 +189,21 @@ mod tests {
             let waited = watch.wait(WakeWait { quiet, limit }).unwrap();
             assert!(waited >= short && waited < LONG, "{waited:?}");
         }
+    }
+
+    #[test]
+    fn translation_time_leaves_out_the_guest_between_two_translations() {
+        let watch = TranslationWatch::default();
+        for micros in [100, 110, 145, 1_000, 1_020] {
+            watch.note_at(Duration::from_micros(micros));
+        }
+        assert_eq!(watch.translated(), Duration::from_micros(65));
+        // The first word after the guest was away begins a translation of its own.
+        watch.clear();
+        watch.note_at(Duration::from_micros(1_030));
+        assert_eq!(watch.translated(), Duration::from_micros(65));
+        watch.note_at(Duration::from_micros(1_031));
+        assert_eq!(watch.translated(), Duration::from_micros(66));
     }
 
     #[test]

@@ -25,9 +25,9 @@ pub use log_selection::{
 };
 pub use registry::{
     AstcDecodeMode, CpuAccuracyMode, CpuThreadingMode, DepthD24EarlyZMode, DetachedSurfaceMode,
-    ENV_POLICY_VAR, FastmemFaultSiteMode, FeedbackBarrierMode, GpuResidencyMode, MemoryLayoutMode,
-    PageRewatchMode, PolicyId, PolicyResolution, PolicySelection, PolicySet, PresentFilterMode,
-    PresentFilterSpec, ProducerCpuWriteMode, ReadTrapMode, ReadbackEagerMode,
+    ENV_POLICY_VAR, FastmemFaultSiteMode, FeedbackBarrierMode, GpuResidencyMode, GuestMemoryMode,
+    MemoryLayoutMode, PageRewatchMode, PolicyId, PolicyResolution, PolicySelection, PolicySet,
+    PresentFilterMode, PresentFilterSpec, ProducerCpuWriteMode, ReadTrapMode, ReadbackEagerMode,
     RequirementResolutionAction, StorageSpeedMode, decide_requirement_action, read_env_policy,
 };
 pub use spec::{

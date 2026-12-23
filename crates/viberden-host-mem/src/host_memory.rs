@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use viberden_memory_model::{
     ArmRoPagesOutcome, CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite,
@@ -35,6 +35,7 @@ use crate::fastmem::{
     FastmemAccessCause, FastmemArena, HostPageProtectionTable, HostPageRangeTransition,
 };
 use crate::os_vm::VmProtect;
+use crate::prepare::MemoryPreparer;
 use crate::run_map::{RunMap, RunValue};
 use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
 
@@ -1189,6 +1190,7 @@ pub struct HostMemory<T, L> {
     fastmem_cb_unmapped: AtomicU64,
     fastmem_cb_protected: AtomicU64,
     fastmem_cb_marked: AtomicU64,
+    preparer: OnceLock<MemoryPreparer>,
     producer_cpu_write_overlay: AtomicBool,
     /// When `true` (single-host non-verify runs), skips enqueuing `CpuWriteLogBank` entries while
     /// preserving writer registration validation and all coherence/epoch updates.
@@ -1377,6 +1379,7 @@ impl<T, L> HostMemory<T, L> {
             fastmem_cb_unmapped: AtomicU64::new(0),
             fastmem_cb_protected: AtomicU64::new(0),
             fastmem_cb_marked: AtomicU64::new(0),
+            preparer: OnceLock::new(),
             producer_cpu_write_overlay: AtomicBool::new(false),
             write_log_discard: AtomicBool::new(false),
             fastmem_inline_exclusives: AtomicBool::new(false),
@@ -1878,6 +1881,11 @@ impl<T, L> HostMemory<T, L> {
             fastmem_cb_unmapped: self.fastmem_cb_unmapped.load(Ordering::Relaxed),
             fastmem_cb_protected: self.fastmem_cb_protected.load(Ordering::Relaxed),
             fastmem_cb_marked: self.fastmem_cb_marked.load(Ordering::Relaxed),
+            prepared: self
+                .preparer
+                .get()
+                .map(MemoryPreparer::progress)
+                .unwrap_or_default(),
         }
     }
 
@@ -2189,6 +2197,25 @@ impl<T, L> HostMemory<T, L> {
             }
         }
         commit_translator(&self.translator, prepared);
+        drop(state);
+        if let Some(preparer) = self.preparer.get() {
+            for update in va_updates.iter().filter(|update| update.mapping.is_some()) {
+                preparer.push(update.va_start.get(), update.len.get());
+            }
+        }
+        Ok(())
+    }
+
+    /// Has a thread give the memory mapped from now on its host pages before the guest touches it.
+    /// Without fastmem there is nothing to prepare: the guest does not touch host pages itself.
+    pub fn prepare_memory_ahead(&self) -> std::io::Result<()> {
+        if let Some(binding) = &self.fastmem
+            && binding.arena.shares_physical_backing()
+            && self.preparer.get().is_none()
+        {
+            let preparer = MemoryPreparer::new(Arc::clone(&binding.arena))?;
+            let _ = self.preparer.set(preparer);
+        }
         Ok(())
     }
 

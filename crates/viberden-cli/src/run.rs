@@ -113,7 +113,7 @@ use viberden_policy::{
     PolicySet, ProducerCpuWriteMode,
 };
 #[cfg(feature = "dynarmic")]
-use viberden_policy::{CpuThreadingMode, PageRewatchMode};
+use viberden_policy::{CpuThreadingMode, GuestMemoryMode, PageRewatchMode};
 use viberden_types::{
     ByteLen, ChannelHandle, ContentEpoch, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv,
     CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE, GpuFenceSeq,
@@ -13109,12 +13109,24 @@ where
     run_with_single_host_fastmem_bits(dram_bytes, rewatch, GUEST_ADDRESS_SPACE_BITS, f)
 }
 
+/// Has the memory of the session backed as `guest_memory` says.
+#[cfg(feature = "dynarmic")]
+fn prepare_guest_memory(host: &CliHostMemory, policies: &PolicySet) -> Result<(), String> {
+    match policies.guest_memory_mode() {
+        GuestMemoryMode::OnTouch => Ok(()),
+        GuestMemoryMode::Ahead => host
+            .prepare_memory_ahead()
+            .map_err(|err| format!("failed to start the thread that prepares guest memory: {err}")),
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct FastmemSessionDiag {
     splits: u64,
     cb_unmapped: u64,
     cb_protected: u64,
     cb_marked: u64,
+    prepared: viberden_host_mem::PreparedMemory,
 }
 
 impl FastmemSessionDiag {
@@ -13125,14 +13137,21 @@ impl FastmemSessionDiag {
             cb_unmapped: c.fastmem_cb_unmapped,
             cb_protected: c.fastmem_cb_protected,
             cb_marked: c.fastmem_cb_marked,
+            prepared: c.prepared,
         }
     }
 }
 
 fn format_fastmem_diag_summary_line(diag: &FastmemSessionDiag) -> String {
     format!(
-        "fastmem_diag: splits={} cb_unmapped={} cb_protected={} cb_marked={}\n",
-        diag.splits, diag.cb_unmapped, diag.cb_protected, diag.cb_marked
+        "fastmem_diag: splits={} cb_unmapped={} cb_protected={} cb_marked={} prepared_mib={} left_mib={} prepare_ms={}\n",
+        diag.splits,
+        diag.cb_unmapped,
+        diag.cb_protected,
+        diag.cb_marked,
+        diag.prepared.ready >> 20,
+        diag.prepared.left >> 20,
+        diag.prepared.micros / 1000
     )
 }
 
@@ -14753,7 +14772,8 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::PageRewatch
             | PolicyId::FeedbackBarrier
             | PolicyId::AstcDecode
-            | PolicyId::StorageSpeed => true,
+            | PolicyId::StorageSpeed
+            | PolicyId::GuestMemory => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             PolicyId::CpuAccuracy => {
                 matches!(selected, "exact" | "fast")
@@ -18315,6 +18335,7 @@ fn execute_run_guest_backend_a32(
                         .origin
                         == PolicyOrigin::Default;
                     run_with_single_host_fastmem_bits(dram_bytes, rewatch, 32, |host| {
+                        prepare_guest_memory(host, &resolved.policies)?;
                         let arena = host.fastmem_arena().cloned();
                         execute_single_cpu_a32_on_host_with_resources(
                             host,
@@ -18518,6 +18539,7 @@ fn execute_run_guest_backend(
                     let use_cycle_counting =
                         args.max_steps.is_some() || cpu_accuracy == CpuAccuracyMode::Exact;
                     run_with_multicore_host_fastmem(dram_bytes, rewatch, core_count, |host| {
+                        prepare_guest_memory(host, &resolved.policies)?;
                         let arena = host.fastmem_arena().cloned();
                         host.set_fastmem_inline_exclusives(
                             mode == CoreExecutionMode::Fast && arena.is_some(),
@@ -18563,6 +18585,7 @@ fn execute_run_guest_backend(
                     .map_err(|e| (e, 0))
                 } else {
                     run_with_single_host_fastmem(dram_bytes, rewatch, |host| {
+                        prepare_guest_memory(host, &resolved.policies)?;
                         let arena = host.fastmem_arena().cloned();
                         host.set_fastmem_inline_exclusives(
                             mode == CoreExecutionMode::Fast && arena.is_some(),
@@ -35255,11 +35278,16 @@ mod tests {
             cb_unmapped: 11,
             cb_protected: 7,
             cb_marked: 5,
+            prepared: viberden_host_mem::PreparedMemory {
+                ready: 3284 << 20,
+                left: 2 << 20,
+                micros: 451_900,
+            },
         };
         let line = super::format_fastmem_diag_summary_line(&diag);
         assert_eq!(
             line,
-            "fastmem_diag: splits=3 cb_unmapped=11 cb_protected=7 cb_marked=5\n"
+            "fastmem_diag: splits=3 cb_unmapped=11 cb_protected=7 cb_marked=5 prepared_mib=3284 left_mib=2 prepare_ms=451\n"
         );
     }
 

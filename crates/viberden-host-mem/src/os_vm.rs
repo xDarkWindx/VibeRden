@@ -358,3 +358,6 @@ pub(crate) use platform::PlaceholderOps;
 pub(crate) use platform::SharedMemorySection;
 #[cfg(test)]
 pub(crate) use platform::query_os_protect;
+#[cfg(all(test, windows))]
+pub(crate) use platform::resident_pages;
+pub(crate) use platform::touch_pages;

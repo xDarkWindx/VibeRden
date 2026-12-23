@@ -13,6 +13,7 @@ pub mod fastmem;
 pub mod host_info;
 pub mod host_memory;
 pub mod os_vm;
+mod prepare;
 pub(crate) mod run_map;
 pub mod scratch;
 
@@ -45,6 +46,7 @@ pub use os_vm::{
     validate_aligned_range, validate_allocation_granularity, validate_byte_range,
     validate_probed_page_size,
 };
+pub use prepare::PreparedMemory;
 pub use scratch::{ProducerScratchPool, ProducerScratchSlot};
 
 #[cfg(test)]

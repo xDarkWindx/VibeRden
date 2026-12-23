@@ -22,10 +22,12 @@ use viberden_types::{HostPageIndex, HostPageSize, PageIndex};
 use crate::coherence::GuestPagePerms;
 #[cfg(test)]
 use crate::os_vm::query_os_protect;
+#[cfg(all(test, windows))]
+use crate::os_vm::resident_pages;
 use crate::os_vm::{
     OsVmError, PlaceholderOps, SharedMemorySection, VmProtect, commit_virtual_range,
     probe_allocation_granularity, probe_host_page_size, protect_virtual_range,
-    release_virtual_range, reserve_virtual_range, to_usize, uncommit_virtual_range,
+    release_virtual_range, reserve_virtual_range, to_usize, touch_pages, uncommit_virtual_range,
     validate_address_space_bits, validate_aligned_range, validate_byte_range,
 };
 use crate::run_map::{Replaced, RunMap, RunValue};
@@ -722,6 +724,23 @@ impl FastmemArena {
             },
             &page_protects,
         )
+    }
+
+    /// Has the pages of `[va_offset, va_offset + len)` in place before the guest touches them.
+    /// `false` when some of them were not readable. `scratch` holds at least `len` bytes.
+    pub(crate) fn touch(&self, va_offset: u64, len: u64, scratch: &mut [u8]) -> bool {
+        if validate_byte_range(va_offset, len, self.arena_size).is_err() {
+            return false;
+        }
+        match (self.subrange_ptr(va_offset), to_usize(len)) {
+            (Ok(ptr), Ok(len)) => touch_pages(ptr, len, scratch),
+            _ => false,
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn resident_pages(&self, va_offset: u64, len: u64) -> Option<usize> {
+        resident_pages(self.subrange_ptr(va_offset).ok()?, to_usize(len).ok()?)
     }
 
     /// Maps a `view_granularity`-aligned physical DRAM subrange with explicit per-host-page

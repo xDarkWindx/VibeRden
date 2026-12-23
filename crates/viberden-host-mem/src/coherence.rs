@@ -14,6 +14,7 @@ use viberden_types::{
 };
 
 use crate::error::HostMemoryError;
+use crate::prepare::PreparedMemory;
 use crate::scratch::ProducerScratchPool;
 
 /// Session-scoped configuration for [`crate::HostMemory`].
@@ -105,6 +106,8 @@ pub struct HostMemoryCounters {
     pub fastmem_cb_protected: u64,
     /// Number of CPU fallback accesses to fastmem-mapped, access-permitting pages.
     pub fastmem_cb_marked: u64,
+    /// Guest memory given its host pages ahead of the first touch.
+    pub prepared: PreparedMemory,
 }
 
 /// Virtual-address range protection update synchronized with [`crate::FastmemArena`] (`D21`).

@@ -118,6 +118,15 @@ unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *const c_void;
     fn GetLastError() -> u32;
+    fn ReadProcessMemory(
+        h_process: *mut c_void,
+        lp_base_address: *const c_void,
+        lp_buffer: *mut c_void,
+        n_size: usize,
+        lp_number_of_bytes_read: *mut usize,
+    ) -> i32;
+    #[cfg(test)]
+    fn K32QueryWorkingSetEx(h_process: *mut c_void, pv: *mut c_void, cb: u32) -> i32;
 }
 
 type VirtualAlloc2Fn = unsafe extern "system" fn(
@@ -578,6 +587,46 @@ impl PlaceholderOps {
         // SAFETY: Caller guarantees `ptr` is the single coalesced placeholder base.
         unsafe { release_virtual_range(ptr, size) }
     }
+}
+
+/// Has the pages of `[ptr, ptr + len)` in place by reading them. `false` when some of them cannot be
+/// read, now or because the mapping changes meanwhile: the system checks each page and reports it.
+pub(crate) fn touch_pages(ptr: NonNull<u8>, len: usize, scratch: &mut [u8]) -> bool {
+    if scratch.len() < len {
+        return false;
+    }
+    // SAFETY: `scratch` holds `len` writable bytes. The source needs no guarantee: the call reads it
+    // through the kernel, which fails on pages that are not readable instead of raising a fault.
+    let ok = unsafe {
+        ReadProcessMemory(
+            current_process(),
+            ptr.as_ptr().cast_const().cast::<c_void>(),
+            scratch.as_mut_ptr().cast::<c_void>(),
+            len,
+            ptr::null_mut(),
+        )
+    };
+    ok != 0
+}
+
+/// Pages of `[ptr, ptr + len)` that this process can touch without a page fault.
+#[cfg(test)]
+pub(crate) fn resident_pages(ptr: NonNull<u8>, len: usize) -> Option<usize> {
+    let mut pages: Vec<[usize; 2]> = (0..len)
+        .step_by(4096)
+        .map(|offset| [ptr.addr().get().saturating_add(offset), 0])
+        .collect();
+    let bytes = u32::try_from(mem::size_of_val(pages.as_slice())).ok()?;
+    // SAFETY: `pages` is an array of `PSAPI_WORKING_SET_EX_INFORMATION` (address, attributes) of
+    // `bytes` bytes; the call looks the addresses up without reading them.
+    let ok = unsafe {
+        K32QueryWorkingSetEx(
+            current_process(),
+            pages.as_mut_ptr().cast::<c_void>(),
+            bytes,
+        )
+    };
+    (ok != 0).then(|| pages.iter().filter(|page| page[1] & 1 != 0).count())
 }
 
 #[cfg(test)]

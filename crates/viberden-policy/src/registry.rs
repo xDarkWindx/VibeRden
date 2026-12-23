@@ -826,6 +826,60 @@ const STORAGE_SPEED_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::GuestMemory`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GuestMemoryMode {
+    /// The memory is there before the guest uses it, as on the console: a thread of the emulator
+    /// touches it as soon as the guest gets it (`ahead`).
+    #[default]
+    Ahead,
+    /// The host gives a page its backing when the guest first touches it, which stops the guest for
+    /// a moment each time (`on_touch`). Saves memory of the PC, but threads that a game starts
+    /// together get out of step: Kirby's Dream Buffet then closes in every run (7 of 7, against
+    /// none of 20).
+    OnTouch,
+}
+
+impl GuestMemoryMode {
+    /// Every declared `guest_memory` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Ahead, Self::OnTouch];
+
+    /// Canonical lowercase mode token matching `PolicyId::GuestMemory`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ahead => "ahead",
+            Self::OnTouch => "on_touch",
+        }
+    }
+
+    /// Parses a `guest_memory` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for GuestMemoryMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const GUEST_MEMORY_EXACT: PolicyModeSpec = PolicyModeSpec::exact(GuestMemoryMode::Ahead.as_str());
+const GUEST_MEMORY_SPEC: PolicySpec = PolicySpec {
+    name: "guest_memory",
+    modes: &[
+        GUEST_MEMORY_EXACT,
+        PolicyModeSpec::alternative(GuestMemoryMode::OnTouch.as_str(), false),
+    ],
+    default_mode: GuestMemoryMode::Ahead.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 /// Typed modes declared for `PolicyId::FastmemFaultSite` (`docs/architecture.md` §6.3 item 4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FastmemFaultSiteMode {
@@ -1311,6 +1365,8 @@ define_policy_ids! {
     AstcDecode => (astc_decode, ASTC_DECODE_SPEC, ASTC_DECODE_EXACT),
     /// Pace of the storage the games read from (`host | card`).
     StorageSpeed => (storage_speed, STORAGE_SPEED_SPEC, STORAGE_SPEED_EXACT),
+    /// When the host backs the memory of the guest with pages (`ahead | on_touch`).
+    GuestMemory => (guest_memory, GUEST_MEMORY_SPEC, GUEST_MEMORY_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -1557,6 +1613,12 @@ impl PolicySet {
     #[must_use]
     pub fn storage_speed_mode(&self) -> StorageSpeedMode {
         StorageSpeedMode::from_mode_name(self.mode_name(PolicyId::StorageSpeed)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`GuestMemoryMode`] selected for `PolicyId::GuestMemory`.
+    #[must_use]
+    pub fn guest_memory_mode(&self) -> GuestMemoryMode {
+        GuestMemoryMode::from_mode_name(self.mode_name(PolicyId::GuestMemory)).unwrap_or_default()
     }
 
     /// Returns the typed [`FastmemFaultSiteMode`] selected for `PolicyId::FastmemFaultSite`.

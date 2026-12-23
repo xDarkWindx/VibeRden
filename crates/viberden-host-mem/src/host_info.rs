@@ -149,6 +149,18 @@ pub fn probe_host_system_info() -> HostSystemInfo {
     }
 }
 
+/// Memory of the PC and how much of it is free, in bytes; zeros when the system does not tell.
+#[cfg(windows)]
+pub(crate) fn ram_bytes() -> (u64, u64) {
+    win_probe_ram_bytes()
+}
+
+/// Memory of the PC and how much of it is free, in bytes; zeros when the system does not tell.
+#[cfg(not(windows))]
+pub(crate) fn ram_bytes() -> (u64, u64) {
+    std::fs::read_to_string("/proc/meminfo").map_or((0, 0), |raw| parse_proc_meminfo_bytes(&raw))
+}
+
 #[cfg(windows)]
 fn win_probe_ram_bytes() -> (u64, u64) {
     use std::mem;

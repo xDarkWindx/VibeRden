@@ -63,6 +63,8 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> c_int;
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
     fn ftruncate(fd: c_int, length: isize) -> c_int;
     fn close(fd: c_int) -> c_int;
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -71,6 +73,24 @@ unsafe extern "C" {
     fn shm_open(name: *const c_char, oflag: c_int, mode: u32) -> c_int;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn shm_unlink(name: *const c_char) -> c_int;
+}
+
+/// `MADV_POPULATE_READ` of Linux 5.14; older kernels refuse it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MADV_POPULATE_READ: c_int = 22;
+
+/// Has the pages of `[ptr, ptr + len)` in place. `false` when some of them cannot be read or the
+/// system does not offer it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn touch_pages(ptr: NonNull<u8>, len: usize, _scratch: &mut [u8]) -> bool {
+    // SAFETY: The advice changes no contents, and the kernel reports a range that is not mapped or
+    // not readable as an error.
+    unsafe { madvise(ptr.as_ptr().cast::<c_void>(), len, MADV_POPULATE_READ) == 0 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn touch_pages(_ptr: NonNull<u8>, _len: usize, _scratch: &mut [u8]) -> bool {
+    false
 }
 
 const fn unix_protect(protect: VmProtect) -> c_int {

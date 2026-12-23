@@ -111,10 +111,19 @@ pub struct ExtractedNspProgram {
 pub struct NspProgramExtractor;
 
 impl NspProgramExtractor {
-    /// Extracts the `Program` NCA's `ExeFS` and lazy `RomFS` descriptor from an `.nsp` stream.
+    /// Extracts the first program ([`Self::extract_program`] with index 0).
     pub fn extract<R: Read + Seek>(
         reader: R,
         keys: &KeySet,
+    ) -> Result<ExtractedNspProgram, ContainerError> {
+        Self::extract_program(reader, keys, 0)
+    }
+
+    /// Extracts the `ExeFS` and lazy `RomFS` descriptor of program `index` from an `.nsp` stream.
+    pub fn extract_program<R: Read + Seek>(
+        reader: R,
+        keys: &KeySet,
+        index: u8,
     ) -> Result<ExtractedNspProgram, ContainerError> {
         let mut pfs0 = Pfs0Archive::open(reader)?;
         let entries = pfs0.entries().to_vec();
@@ -131,7 +140,7 @@ impl NspProgramExtractor {
         }
 
         // 2. Locate the Program NCA by decrypting only the 0xC00-byte header of each `.nca`.
-        let mut found_program: Option<(u64, u64, u64, [u8; 16])> = None;
+        let mut programs = Vec::new();
         for entry in &entries {
             if !has_ascii_extension(&entry.name, ".nca") {
                 continue;
@@ -143,21 +152,14 @@ impl NspProgramExtractor {
             let mut raw_header = [0u8; NCA_HEADER_SIZE];
             pfs0.read_entry_range_exact(entry, 0, &mut raw_header)?;
             let hdr_info = NcaArchive::<R>::parse_header_only(&raw_header, keys)?;
-            if hdr_info.content_type == NcaContentType::Program
-                && is_started_before(hdr_info.title_id, found_program.map(|(id, ..)| id))
-            {
-                let nca_offset = pfs0.entry_stream_offset(entry)?;
-                found_program = Some((
-                    hdr_info.title_id,
-                    nca_offset,
-                    entry.size,
-                    hdr_info.rights_id,
-                ));
+            if hdr_info.content_type == NcaContentType::Program {
+                programs.push((hdr_info.title_id, (entry, hdr_info.rights_id)));
             }
         }
 
-        let (_, program_nca_offset, program_nca_size, rights_id) =
-            found_program.ok_or(ContainerError::MissingProgramNca)?;
+        let (entry, rights_id) =
+            pick_program(&programs, index).ok_or(ContainerError::MissingProgramNca)?;
+        let (program_nca_offset, program_nca_size) = (pfs0.entry_stream_offset(entry)?, entry.size);
         let ticket_titlekey = find_ticket_titlekey(&tickets, rights_id);
 
         let inner_reader = pfs0.into_inner();
@@ -252,10 +254,18 @@ impl NspProgramExtractor {
     }
 }
 
-/// Of the programs of one package, the console starts the one with the lowest ID: the others (the
-/// games of a collection) are index 1, 2... of the same title, in any order in the file.
-pub(crate) fn is_started_before(title_id: u64, found: Option<u64>) -> bool {
-    found.is_none_or(|found| title_id < found)
+/// Program `index` among the ones of a package, each with its ID. Programs of one title (the games
+/// of a collection) differ in the last digit of the ID and come in any order in the file. The only
+/// program of a package is index 0 whatever its ID.
+pub(crate) fn pick_program<T: Copy>(programs: &[(u64, T)], index: u8) -> Option<T> {
+    const INDEX_MASK: u64 = 0xF;
+    if let ([(_, only)], 0) = (programs, index) {
+        return Some(*only);
+    }
+    programs
+        .iter()
+        .find(|(id, _)| id & INDEX_MASK == u64::from(index))
+        .map(|&(_, program)| program)
 }
 
 pub(crate) fn nca_has_romfs_section(hdr_info: &NcaHeaderInfo) -> bool {
@@ -554,26 +564,46 @@ mod tests {
         }
 
         // The games of a collection are programs of the same title and may come first in the file.
-        let game = nca(
-            NcaContentType::Program,
-            0x0100_0000_0001_0001,
-            rights_id,
-            None,
-        );
+        let games = [0x0100_0000_0001_0001, 0x0100_0000_0001_0002]
+            .map(|id| nca(NcaContentType::Program, id, rights_id, None));
         let files: [(&str, &[u8]); 4] = [
-            ("game.nca", &game),
+            ("game_2.nca", &games[1]),
             ("program.nca", &program),
-            ("game_2.nca", &game),
+            ("game.nca", &games[0]),
             ("key.tik", &ticket),
         ];
-        let nsp = Cursor::new(build_synthetic_pfs0(&files));
-        let xci = Cursor::new(build_synthetic_xci(&files));
-        for started in [
-            NspProgramExtractor::extract(nsp, &keys).unwrap(),
-            XciProgramExtractor::extract(xci, &keys).unwrap(),
+        let nsp = build_synthetic_pfs0(&files);
+        let xci = build_synthetic_xci(&files);
+        for (index, id) in [
+            (0, Some(0x0100_0000_0001_0000)),
+            (1, Some(0x0100_0000_0001_0001)),
+            (2, Some(0x0100_0000_0001_0002)),
+            (3, None),
         ] {
-            assert_eq!(started.title_id, 0x0100_0000_0001_0000);
+            for program in [
+                NspProgramExtractor::extract_program(Cursor::new(&nsp), &keys, index),
+                XciProgramExtractor::extract_program(Cursor::new(&xci), &keys, index),
+            ] {
+                match program {
+                    Ok(program) => assert_eq!(Some(program.title_id), id),
+                    Err(err) => assert_eq!((err, id), (ContainerError::MissingProgramNca, None)),
+                }
+            }
         }
+        // The first program is the first one, not the lowest a package happens to hold: an update
+        // may bring only some of them.
+        let games_only = build_synthetic_pfs0(&[
+            ("game.nca", &games[0]),
+            ("game_2.nca", &games[1]),
+            ("key.tik", &ticket),
+        ]);
+        assert!(matches!(
+            NspProgramExtractor::extract(Cursor::new(games_only), &keys),
+            Err(ContainerError::MissingProgramNca)
+        ));
+        let one = build_synthetic_pfs0(&[("game.nca", &games[0]), ("key.tik", &ticket)]);
+        let one = NspProgramExtractor::extract(Cursor::new(one), &keys).unwrap();
+        assert_eq!(one.title_id, 0x0100_0000_0001_0001);
 
         let only_program = build_synthetic_pfs0(&[("program.nca", &program), ("key.tik", &ticket)]);
         assert!(matches!(

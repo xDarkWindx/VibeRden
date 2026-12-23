@@ -540,6 +540,7 @@ pub struct FileSystemProxy {
     firmware_gaps: Arc<FirmwareGaps>,
     global_access_log_mode: u32,
     auto_save_data_creation_disabled: bool,
+    program_index: u8,
 }
 
 impl fmt::Debug for FileSystemProxy {
@@ -595,7 +596,21 @@ impl FileSystemProxy {
             firmware_gaps: Arc::default(),
             global_access_log_mode: 0,
             auto_save_data_creation_disabled: false,
+            program_index: 0,
         }
+    }
+
+    /// Number of the running program inside its application.
+    #[must_use]
+    pub const fn with_program_index(mut self, index: u8) -> Self {
+        self.program_index = index;
+        self
+    }
+
+    /// ID the saves of the application are kept under: its first program's, whichever runs.
+    fn application_id(&self, ctx: &IpcContext<'_>) -> u64 {
+        let program = ctx.program_id().get();
+        program.saturating_sub(u64::from(self.program_index))
     }
 
     /// Attaches a persistent [`SaveDataBackend`] factory used by `OpenSaveDataFileSystem` (cmd `51`).
@@ -684,7 +699,7 @@ impl FileSystemProxy {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
         let mut attr = [0; 0x40];
-        attr[..8].copy_from_slice(&ctx.program_id().get().to_le_bytes());
+        attr[..8].copy_from_slice(&self.application_id(ctx).to_le_bytes());
         attr[0x20] = SAVE_DATA_TYPE_CACHE;
         attr[0x22..0x24].copy_from_slice(index);
         let Ok(mut opened) = self.save_data_fs.lock() else {
@@ -749,9 +764,9 @@ impl FileSystemProxy {
         let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        let program_id = ctx.program_id().get();
-        let key = normalize_save_data_key((space_id, attr), program_id);
-        if !self.finds_save_data(key, program_id) {
+        let application_id = self.application_id(ctx);
+        let key = normalize_save_data_key((space_id, attr), application_id);
+        if !self.finds_save_data(key, application_id) {
             return IpcResponse::err(ResultCode::FS_TARGET_NOT_FOUND);
         }
         let fs = match self.open_or_create_save_data(key) {
@@ -790,7 +805,7 @@ impl FileSystemProxy {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
                 let space_id = req.raw_in.get(0x40 + 0x24).copied().unwrap_or(1);
-                let key = normalize_save_data_key((space_id, attr), ctx.program_id().get());
+                let key = normalize_save_data_key((space_id, attr), self.application_id(ctx));
                 match self.open_or_create_save_data(key) {
                     Ok(_) => IpcResponse::ok(),
                     Err(rc) => IpcResponse::err(rc),
@@ -806,7 +821,7 @@ impl FileSystemProxy {
                 let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                let key = normalize_save_data_key((0, attr), ctx.program_id().get());
+                let key = normalize_save_data_key((0, attr), self.application_id(ctx));
                 match self.open_or_create_save_data(key) {
                     Ok(_) => IpcResponse::ok(),
                     Err(rc) => IpcResponse::err(rc),
@@ -824,7 +839,7 @@ impl FileSystemProxy {
                 let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                let key = normalize_save_data_key((space_id, attr), ctx.program_id().get());
+                let key = normalize_save_data_key((space_id, attr), self.application_id(ctx));
                 match self.open_or_create_save_data(key) {
                     Ok(_) => IpcResponse::ok(),
                     Err(rc) => IpcResponse::err(rc),
@@ -882,7 +897,7 @@ impl FileSystemProxy {
                 let Some(&program_index) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                if program_index != 0 {
+                if program_index != self.program_index {
                     return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
                 }
                 let Some(storage) = &self.romfs_storage else {
@@ -3444,6 +3459,56 @@ mod tests {
         create[0x40 + 0x24] = 1;
         assert_eq!(ask(22, &create), ResultCode::SUCCESS);
         assert_eq!(ask(51, &open(demo)), ResultCode::SUCCESS);
+    }
+
+    #[test]
+    fn the_programs_of_an_application_share_its_saves_and_name_their_own_data() {
+        #[derive(Default)]
+        struct Asked(Mutex<Vec<u64>>);
+        impl SaveDataBackend for Asked {
+            fn open_save_data(&self, key: SaveDataKey) -> Result<Box<dyn VirtualSdFs>, ResultCode> {
+                let id = u64::from_le_bytes(key.1[..8].try_into().unwrap());
+                self.0.lock().unwrap().push(id);
+                Ok(Box::new(MemorySdFs::new()))
+            }
+            fn holds_save_data(&self, _: SaveDataKey) -> bool {
+                false
+            }
+            fn delete_save_data(&self, _: SaveDataKey) -> Result<(), ResultCode> {
+                Ok(())
+            }
+        }
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let program = kernel.program_id().get();
+        let asked = Arc::new(Asked::default());
+        let backend = Arc::clone(&asked);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("fsp-srv", move || {
+                Box::new(
+                    FileSystemProxy::new()
+                        .with_program_index(3)
+                        .with_romfs_storage(Arc::new(MemoryStorage::new(vec![7; 16])))
+                        .with_save_data_backend(Arc::clone(&backend) as Arc<dyn SaveDataBackend>),
+                )
+            })
+            .expect("reg");
+        let (_, fsp) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mut mem = MockGuestMem::new();
+        let mut ask = |cmd, raw: &[u8]| {
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw);
+            send_cmif(&mut router, &mut kernel, caller, fsp, &mut mem, &req).result
+        };
+        let mut open = [0_u8; 0x48];
+        open[0] = 1;
+        open[8 + 0x20] = 1;
+        assert_eq!(ask(51, &open), ResultCode::SUCCESS);
+        assert_eq!(*asked.0.lock().unwrap(), [program - 3]);
+        // OpenDataStorageWithProgramIndex: only the data of the program that runs is there.
+        assert_eq!(ask(205, &[3]), ResultCode::SUCCESS);
+        assert_eq!(ask(205, &[0]), ResultCode::FS_PATH_NOT_FOUND);
     }
 
     #[test]

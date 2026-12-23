@@ -175,14 +175,23 @@ impl SessionLogWriter {
         log_path: Option<&Path>,
         csv_path: Option<&Path>,
     ) -> Result<Self, String> {
-        let log_file = match log_path {
-            Some(path) => Some(open_output_writer(path, "--log-file")?),
-            None => None,
-        };
-        let csv_file = match csv_path {
-            Some(path) => Some(open_output_writer(path, "--frametimes-csv")?),
-            None => None,
-        };
+        for (path, flag) in [(log_path, "--log-file"), (csv_path, "--frametimes-csv")] {
+            if let Some(path) = path {
+                empty_output_file(path, flag)?;
+            }
+        }
+        Self::append(selection, log_path, csv_path)
+    }
+
+    /// Same as [`Self::create`], keeping what the files hold already.
+    pub(crate) fn append(
+        selection: LogSelection,
+        log_path: Option<&Path>,
+        csv_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        let open = |path: Option<&Path>, flag| path.map(|path| append_output_writer(path, flag));
+        let log_file = open(log_path, "--log-file").transpose()?;
+        let csv_file = open(csv_path, "--frametimes-csv").transpose()?;
         Ok(Self {
             selection,
             log_file,
@@ -440,7 +449,8 @@ impl SessionLogWriter {
     }
 }
 
-fn open_output_writer(path: &Path, flag: &str) -> Result<BufWriter<File>, String> {
+/// Creates the file, or empties the one that is there.
+fn empty_output_file(path: &Path, flag: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -451,13 +461,26 @@ fn open_output_writer(path: &Path, flag: &str) -> Result<BufWriter<File>, String
             )
         })?;
     }
-    let create_err = |err| format!("failed to create `{flag}` `{}`: {err}", path.display());
-    drop(File::create(path).map_err(create_err)?);
+    drop(File::create(path).map_err(|err| create_error(path, flag, &err))?);
+    Ok(())
+}
+
+fn create_error(path: &Path, flag: &str, err: &io::Error) -> String {
+    format!("failed to create `{flag}` `{}`: {err}", path.display())
+}
+
+/// The file at `path`, empty.
+fn new_output_writer(path: &Path, flag: &str) -> Result<BufWriter<File>, String> {
+    empty_output_file(path, flag)?;
+    append_output_writer(path, flag)
+}
+
+fn append_output_writer(path: &Path, flag: &str) -> Result<BufWriter<File>, String> {
     // Append mode keeps `[Panic]` / `[Process]` lines added through another handle intact.
     let file = OpenOptions::new()
         .append(true)
         .open(path)
-        .map_err(create_err)?;
+        .map_err(|err| create_error(path, flag, &err))?;
     Ok(BufWriter::new(file))
 }
 
@@ -543,7 +566,7 @@ pub(crate) fn record_run_failure(
             .map_err(io_err);
         }
     }
-    let mut writer = open_output_writer(path, "--log-file")?;
+    let mut writer = new_output_writer(path, "--log-file")?;
     writeln!(
         writer,
         "{}\n[Stop] reason=failed_to_start detail=\"{reason}\"\n[Exit] status=unclean",
@@ -632,7 +655,7 @@ pub(crate) fn format_service_gaps_json(gaps: &ServiceGapReport) -> String {
 
 /// Writes structured `--service-gaps` JSON (causal gaps first) to `path`.
 pub(crate) fn write_service_gaps_json(path: &Path, gaps: &ServiceGapReport) -> Result<(), String> {
-    let mut writer = open_output_writer(path, "--service-gaps")?;
+    let mut writer = new_output_writer(path, "--service-gaps")?;
     let json = format_service_gaps_json(gaps);
     writer.write_all(json.as_bytes()).map_err(|err| {
         format!(
@@ -652,7 +675,7 @@ pub(crate) fn write_service_gaps_json(path: &Path, gaps: &ServiceGapReport) -> R
 mod tests {
     use std::env;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use viberden_hos::ipc::{ServiceGapKind, ServiceGapReport};
@@ -713,6 +736,23 @@ mod tests {
         assert!(
             resolve_log_selection(None, None, Err(LogSelectionError::InvalidEnvUnicode)).is_err()
         );
+    }
+
+    #[test]
+    fn a_program_that_follows_another_goes_on_in_its_log() {
+        let tmp = TempDir::new("append");
+        let path = tmp.0.join("run.log");
+        type Open =
+            fn(LogSelection, Option<&Path>, Option<&Path>) -> Result<SessionLogWriter, String>;
+        let write = |open: Open, line: &str| {
+            let mut writer = open(LogSelection::off(), Some(&path), None).unwrap();
+            writer.write_config_line(line).unwrap();
+            drop(writer);
+            fs::read_to_string(&path).unwrap()
+        };
+        assert_eq!(write(SessionLogWriter::create, "menu"), "menu\n");
+        assert_eq!(write(SessionLogWriter::append, "game"), "menu\ngame\n");
+        assert_eq!(write(SessionLogWriter::create, "again"), "again\n");
     }
 
     #[test]

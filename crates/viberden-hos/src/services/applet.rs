@@ -30,6 +30,7 @@ use crate::services::controller_applet;
 use crate::services::graphics_supervisor::GraphicsSupervisor;
 use crate::services::hid::HidSharedState;
 use crate::services::nvdrv::NvDrvState;
+use crate::services::program_switch::ProgramSwitch;
 use crate::services::set::LANG_EN_US;
 use crate::services::stubs::ApmState;
 use crate::services::vi::{DEFAULT_DISPLAY_ID, DisplayResolution, ViState};
@@ -320,8 +321,8 @@ pub struct AppletState {
     pub volume_fade_time_ns: i64,
     /// Desired application language code returned by `IApplicationFunctions::GetDesiredLanguage`.
     pub desired_language: u64,
-    /// Previous program index returned by `IApplicationFunctions::GetPreviousProgramIndex`.
-    pub previous_program_index: i32,
+    /// The program of the application that runs, and the one it asks for.
+    program: ProgramSwitch,
     /// LIFO user-channel storage stack (`UnpopToUserChannel` / `PopLaunchParameter` / `ClearUserChannel`).
     pub user_channel: Vec<Vec<u8>>,
     /// LIFO preselected-user launch parameter stack.
@@ -403,6 +404,12 @@ impl AppletState {
         )
     }
 
+    /// Starts with the launch parameters that `switch` brings.
+    pub(super) fn start_program(&mut self, switch: ProgramSwitch) {
+        self.user_channel.clone_from(&switch.start.user_channel);
+        self.program = switch;
+    }
+
     /// Creates a deterministic default [`AppletState`] sharing `vi_state` with `vi:*` services.
     #[must_use]
     pub fn with_vi_state(vi_state: Arc<Mutex<ViState>>) -> Self {
@@ -469,7 +476,7 @@ impl AppletState {
             transparent_volume_rate: MIN_ALLOWED_VOLUME,
             volume_fade_time_ns: 0,
             desired_language: LANG_EN_US,
-            previous_program_index: -1,
+            program: ProgramSwitch::default(),
             user_channel: Vec::new(),
             preselected_user_channel: Vec::new(),
             friend_invitation_channel: Vec::new(),
@@ -1421,6 +1428,11 @@ pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 111,
         name: "QueryApplicationPlayStatisticsByUid",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 120,
+        name: "ExecuteProgram",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -3230,6 +3242,37 @@ impl ApplicationFunctions {
         self.pop_storage_response(popped)
     }
 
+    /// Ends the session and has the next one run another program of the application, or this one
+    /// again. It finds the launch parameters of this one's user channel.
+    fn handle_execute_program(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        // `ProgramSpecifyKind`. Kind 1 names a program by its ID and needs a debug unit.
+        const NUMBERED: u32 = 0;
+        const RESTART: u32 = 2;
+        let (Some(kind), Some(value)) = (read_u32_le(req.raw_in, 0), read_u64_le(req.raw_in, 8))
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let index = match kind {
+            NUMBERED => u8::try_from(value).ok(),
+            RESTART => Some(guard.program.start.index),
+            _ => None,
+        };
+        let Some(index) = index else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+        let user_channel = std::mem::take(&mut guard.user_channel);
+        guard.program.request(index, user_channel);
+        ctx.request_stop(SessionStopRequest::ExecuteProgram { index });
+        IpcResponse::ok()
+    }
+
     fn handle_unpop_to_user_channel(
         &self,
         ctx: &IpcContext<'_>,
@@ -3481,6 +3524,7 @@ impl ServiceHandler for ApplicationFunctions {
                 guard.running_notified = true;
                 IpcResponse::ok_raw(vec![1])
             }
+            120 => self.handle_execute_program(ctx, req),
             121 => {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -3493,7 +3537,8 @@ impl ServiceHandler for ApplicationFunctions {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                IpcResponse::ok_raw(guard.previous_program_index.to_le_bytes().to_vec())
+                let previous = guard.program.start.previous.map_or(-1, i32::from);
+                IpcResponse::ok_raw(previous.to_le_bytes().to_vec())
             }
             130 => CommonStateGetter::get_or_create_event(&mut self.gpu_error_event, ctx),
             140 => CommonStateGetter::get_or_create_event(&mut self.friend_invitation_event, ctx),
@@ -4638,6 +4683,7 @@ mod tests {
     };
     use crate::ipc::{IpcBridge, IpcRouter};
     use crate::kernel_objects::KObject;
+    use crate::services::program_switch::ProgramStart;
     use crate::services::stubs::{ApmManager, ApmState};
     use crate::services::test_harness::{
         MockGuestMem, TLS_VA, build_cmif_req, make_kernel, open_direct_session, send_cmif,
@@ -8666,6 +8712,63 @@ mod tests {
                 .all(|rc| *rc == ResultCode::KERNEL_OUT_OF_RESOURCE)
         );
         assert_eq!(ask(25, &extend.concat()).0, ResultCode::SUCCESS);
+    }
+
+    #[test]
+    fn a_program_ends_with_the_one_to_follow_and_leaves_it_the_launch_parameters() {
+        use crate::services::test_harness::resolve_move_session;
+
+        for (kind, value, index) in [
+            (0_u32, 3_u64, Some(3)),
+            (2, 0, Some(1)),
+            (1, 3, None),
+            (0, 256, None),
+        ] {
+            let (mut kernel, caller, state, mut router, mut mem, proxy) = setup_applet_csg_test();
+            let switch = ProgramSwitch::new(ProgramStart {
+                index: 1,
+                previous: Some(0),
+                user_channel: vec![vec![1, 2]],
+            });
+            state.lock().unwrap().start_program(switch.clone());
+            let mut send = |session, cmd, raw: &[u8]| {
+                let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw);
+                send_cmif(&mut router, &mut kernel, caller, session, &mut mem, &req)
+            };
+            let functions = send(proxy, 20, &[]);
+            let functions = resolve_move_session(&kernel, functions.move_handles[0]);
+            let mut send = |cmd, raw: &[u8]| {
+                let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw);
+                send_cmif(&mut router, &mut kernel, caller, functions, &mut mem, &req)
+            };
+            assert_eq!(send(123, &[]).raw_out[..4], 0_i32.to_le_bytes());
+            state.lock().unwrap().user_channel.push(vec![9]);
+
+            let mut raw = [0; 16];
+            raw[..4].copy_from_slice(&kind.to_le_bytes());
+            raw[8..].copy_from_slice(&value.to_le_bytes());
+            let result = send(120, &raw).result;
+            let Some(index) = index else {
+                assert_eq!(result, ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                assert_eq!(router.take_stop_request(), None);
+                assert_eq!(switch.take_next(), None);
+                continue;
+            };
+            assert_eq!(result, ResultCode::SUCCESS);
+            assert_eq!(
+                router.take_stop_request(),
+                Some(SessionStopRequest::ExecuteProgram { index })
+            );
+            assert_eq!(
+                switch.take_next(),
+                Some(ProgramStart {
+                    index,
+                    previous: Some(1),
+                    user_channel: vec![vec![1, 2], vec![9]],
+                })
+            );
+            assert_eq!(switch.take_next(), None);
+        }
     }
 
     #[test]

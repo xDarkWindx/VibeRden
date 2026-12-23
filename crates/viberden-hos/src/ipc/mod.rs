@@ -524,6 +524,12 @@ pub enum SessionStopRequest {
     },
     /// Guest invoked `am::ISelfController::Exit`.
     AppletExit,
+    /// Guest invoked `am::IApplicationFunctions::ExecuteProgram`: the session ends and another
+    /// program of the same application takes its place.
+    ExecuteProgram {
+        /// Number of that program inside the application.
+        index: u8,
+    },
 }
 
 /// Deferred `audren:u::IAudioRenderer::RequestUpdate` DSP execution in IPC Step 3 (outside `KernelLock`).

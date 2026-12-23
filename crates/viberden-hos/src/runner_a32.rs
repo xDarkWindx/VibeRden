@@ -15,7 +15,7 @@ use viberden_types::{
 
 use crate::cheats::CheatEngine;
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
-use crate::ipc::{IpcBridge, SessionStopRequest};
+use crate::ipc::IpcBridge;
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::ZeroedPhysicalReceipt;
 use crate::preemption::CoreTurns;
@@ -869,18 +869,7 @@ where
                 return Ok(Some(StopReason::UnimplementedSvc { imm: raw_imm }));
             }
             SvcOutcome::SessionStopped(req) => {
-                return Ok(Some(match req {
-                    SessionStopRequest::Fatal {
-                        error_code,
-                        policy,
-                        pc,
-                    } => StopReason::GuestFatal {
-                        error_code,
-                        policy,
-                        pc,
-                    },
-                    SessionStopRequest::AppletExit => StopReason::AppletExit,
-                }));
+                return Ok(Some(req.into()));
             }
             SvcOutcome::ThreadCreated {
                 thread_handle,
@@ -1101,7 +1090,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::ipc::{IpcBridge, ServiceGapReport};
+    use crate::ipc::{IpcBridge, ServiceGapReport, SessionStopRequest};
     use crate::runner::HeadlessGpuCounters;
     use crate::svc::{KernelConfig, KernelState, SvcPayload, SvcRequest};
 

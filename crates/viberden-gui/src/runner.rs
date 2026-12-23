@@ -460,6 +460,11 @@ struct InputMailboxState {
     pending_audio: Option<[u8; VRAU_PACKET_SIZE]>,
     pending_live: Option<[u8; LIVE_CONTROL_PACKET_SIZE]>,
     closed: bool,
+    /// Counts the connections, for the writer of an earlier one to notice that it is over.
+    connection: u64,
+    /// The last settings published, which a new connection has not seen.
+    last_audio: Option<[u8; VRAU_PACKET_SIZE]>,
+    last_live: Option<[u8; LIVE_CONTROL_PACKET_SIZE]>,
 }
 
 /// Latest-state mailbox decoupling the GUI UI thread from blocking TCP socket writes (`VRIN` + `VRAU`).
@@ -490,6 +495,7 @@ impl InputMailbox {
             && !guard.closed
         {
             guard.pending_audio = Some(pkt);
+            guard.last_audio = Some(pkt);
             self.cv.notify_one();
         }
     }
@@ -499,6 +505,7 @@ impl InputMailbox {
             && !guard.closed
         {
             guard.pending_live = Some(pkt);
+            guard.last_live = Some(pkt);
             self.cv.notify_one();
         }
     }
@@ -511,6 +518,21 @@ impl InputMailbox {
             guard.pending_audio = None;
             self.cv.notify_all();
         }
+    }
+
+    /// Goes over to a new connection and returns its number. Each program of an application
+    /// connects anew; from the second one on it is told the settings as they are by now.
+    fn reconnect(&self) -> u64 {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0;
+        };
+        guard.connection = guard.connection.saturating_add(1);
+        if guard.connection > 1 {
+            guard.pending_audio = guard.last_audio;
+            guard.pending_live = guard.last_live;
+        }
+        self.cv.notify_all();
+        guard.connection
     }
 }
 
@@ -1422,6 +1444,7 @@ fn read_exact_resilient<R: Read>(reader: &mut R, buf: &mut [u8], stop: &AtomicBo
 }
 
 fn spawn_input_writer(mut stream: TcpStream, mailbox: Arc<InputMailbox>) {
+    let connection = mailbox.reconnect();
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     thread::spawn(move || {
@@ -1435,10 +1458,11 @@ fn spawn_input_writer(mut stream: TcpStream, mailbox: Arc<InputMailbox>) {
                         && s.pending_audio.is_none()
                         && s.pending_live.is_none()
                         && !s.closed
+                        && s.connection == connection
                 }) else {
                     return;
                 };
-                if guard.closed {
+                if guard.closed || guard.connection != connection {
                     return;
                 }
                 (
@@ -1450,19 +1474,16 @@ fn spawn_input_writer(mut stream: TcpStream, mailbox: Arc<InputMailbox>) {
             if let Some(pkt) = live_pkt
                 && stream.write_all(&pkt).is_err()
             {
-                mailbox.close();
                 return;
             }
             if let Some(pkt) = input_pkt
                 && stream.write_all(&pkt).is_err()
             {
-                mailbox.close();
                 return;
             }
             if let Some(pkt) = audio_pkt
                 && stream.write_all(&pkt).is_err()
             {
-                mailbox.close();
                 return;
             }
         }
@@ -1629,39 +1650,34 @@ fn spawn_frame_receiver(
 ) {
     thread::spawn(move || {
         let _ = listener.set_nonblocking(true);
-        let mut stream = loop {
-            if stop.load(Ordering::Acquire) {
-                input_mailbox.close();
-                return;
-            }
-            match listener.accept() {
-                Ok((s, _)) => break s,
+        // One connection for each program of the application, until the process ends.
+        while !stop.load(Ordering::Acquire) {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
+                    continue;
                 }
-                Err(_) => {
-                    input_mailbox.close();
-                    return;
-                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_nodelay(true);
+            // Short 1s poll timeout keeps stop responsive while `read_exact_resilient` tolerates
+            // arbitrarily long loading screens without dropping the connection.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            enlarge_tcp_recv_buffer(&stream);
+            if let Ok(write_half) = stream.try_clone() {
+                spawn_input_writer(write_half, Arc::clone(&input_mailbox));
             }
-        };
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_nodelay(true);
-        // Short 1s poll timeout keeps stop responsive while `read_exact_resilient` tolerates
-        // arbitrarily long loading screens without dropping the connection.
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        enlarge_tcp_recv_buffer(&stream);
-        if let Ok(write_half) = stream.try_clone() {
-            spawn_input_writer(write_half, Arc::clone(&input_mailbox));
+            receive_vrfr_stream(
+                &mut stream,
+                &latest_frame,
+                &recycle_pixels,
+                &telemetry,
+                &stop,
+                &egui_ctx,
+            );
         }
-        receive_vrfr_stream(
-            &mut stream,
-            &latest_frame,
-            &recycle_pixels,
-            &telemetry,
-            &stop,
-            &egui_ctx,
-        );
         input_mailbox.close();
     });
 }
@@ -3439,6 +3455,49 @@ mod tests {
         reader_stream.read_exact(&mut buf).unwrap();
         assert_eq!(ControllerInputState::decode_vrin(&buf), Some(state));
         mailbox.close();
+    }
+
+    #[test]
+    fn every_program_of_an_application_gets_a_connection_with_the_current_settings() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mailbox = InputMailbox::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_frame_receiver(
+            listener,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&mailbox),
+            Arc::clone(&stop),
+            egui::Context::default(),
+        );
+        let connect = || {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+        };
+        let audio = |fill| [fill; VRAU_PACKET_SIZE];
+
+        let mut first = connect();
+        mailbox.publish_audio(audio(1));
+        let mut got = audio(0);
+        first.read_exact(&mut got).unwrap();
+        assert_eq!(got, audio(1));
+        drop(first);
+
+        // The next one is told what the first one was told, and then what is new.
+        let mut second = connect();
+        second.read_exact(&mut got).unwrap();
+        assert_eq!(got, audio(1));
+        mailbox.publish_audio(audio(2));
+        second.read_exact(&mut got).unwrap();
+        assert_eq!(got, audio(2));
+
+        stop.store(true, Ordering::Release);
+        assert_eq!(second.read(&mut got).unwrap_or(0), 0);
     }
 
     #[test]

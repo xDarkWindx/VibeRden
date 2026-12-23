@@ -28,7 +28,7 @@ use viberden_types::{
 use crate::SvcId;
 use crate::cheats::CheatEngine;
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
-use crate::ipc::{IpcBridge, SessionStopRequest};
+use crate::ipc::IpcBridge;
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::ZeroedPhysicalReceipt;
 use crate::peer_pace::PeerPace;
@@ -1350,19 +1350,7 @@ fn run_core_worker<C, E, P, I, H>(
                         return;
                     }
                     SvcOutcome::SessionStopped(req) => {
-                        let reason = match req {
-                            SessionStopRequest::Fatal {
-                                error_code,
-                                policy,
-                                pc,
-                            } => StopReason::GuestFatal {
-                                error_code,
-                                policy,
-                                pc,
-                            },
-                            SessionStopRequest::AppletExit => StopReason::AppletExit,
-                        };
-                        st.set_stop(reason, interrupts);
+                        st.set_stop(req.into(), interrupts);
                         sched_cv.notify_all();
                         return;
                     }

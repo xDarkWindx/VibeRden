@@ -79,7 +79,13 @@ pub(crate) fn run_cli_with_config(
             }
             let log_file = run_args.log.log_file.as_deref();
             let prior = log_file.map(session_log::PriorLog::capture);
-            let res = run::run_nro(&run_args, effective_policy).map(|o| (o.text, o.exit_code));
+            let res = run::run_programs(
+                |program| run::run_nro(&run_args, effective_policy.clone(), program),
+                |report| {
+                    let _ = out.write_all(report.as_bytes());
+                },
+            )
+            .map(|o| (o.text, o.exit_code));
             if let (Err(msg), Some(path), Some(prior)) = (&res, log_file, &prior)
                 && let Err(log_err) =
                     session_log::record_run_failure(path, prior, &format_build_info_line(), msg)

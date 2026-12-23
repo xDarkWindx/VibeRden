@@ -47,7 +47,7 @@ use viberden_hos::homebrew::{
     exit_trampoline_bytes, plan_homebrew_boot,
 };
 #[cfg(any(test, feature = "dynarmic"))]
-use viberden_hos::ipc::{IpcBridge, SessionStopRequest};
+use viberden_hos::ipc::IpcBridge;
 use viberden_hos::ipc::{IpcRouter, ServiceGapKind, ServiceRegistry};
 use viberden_hos::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
 #[cfg(any(test, feature = "dynarmic"))]
@@ -86,6 +86,7 @@ use viberden_hos::services::pl::{
     FontRegion, PL_BFTTF_MAGIC, PL_SHARED_FONT_COUNT, PL_SHARED_FONT_FILENAMES,
     PL_SHARED_MEMORY_SIZE,
 };
+use viberden_hos::services::program_switch::{ProgramStart, ProgramSwitch};
 use viberden_hos::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use viberden_hos::services::time::TIME_SHARED_MEMORY_SIZE;
 use viberden_hos::services::{
@@ -8494,6 +8495,7 @@ struct BootHostResources<'a> {
     /// None keeps the fixed clock of the tests.
     clock: Option<&'a viberden_hos::services::time::SessionClock>,
     storage_speed: viberden_policy::StorageSpeedMode,
+    program: Option<&'a ProgramSwitch>,
 }
 
 const fn controller_style_to_hid_npad_style(
@@ -8535,6 +8537,7 @@ struct RunSessionMeta {
     update_title_id: Option<u64>,
     mod_report: Option<crate::mods::ModLoadReport>,
     firmware: Option<Arc<crate::firmware::Firmware>>,
+    program: ProgramSwitch,
 }
 
 impl RunSessionMeta {
@@ -8557,6 +8560,7 @@ impl Default for RunSessionMeta {
             update_title_id: None,
             mod_report: None,
             firmware: None,
+            program: ProgramSwitch::default(),
         }
     }
 }
@@ -8923,11 +8927,13 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         || save_backend.is_some()
         || !archives.is_empty()
         || resources.firmware_gaps.is_some()
+        || resources.program.is_some()
     {
         let _ = registry.unregister("fsp-srv");
         let dir_tracker = service_set.dir_tracker();
         let save_data_fs = Arc::new(Mutex::new(BTreeMap::new()));
         let clock_fsp = service_set.clock();
+        let program_index = resources.program.map_or(0, |program| program.start.index);
         registry
             .register("fsp-srv", move || {
                 let mut proxy = FileSystemProxy::with_shared(
@@ -8935,7 +8941,8 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
                     Arc::clone(&save_data_fs),
                     clock_fsp.clone(),
                 )
-                .with_system_archives(Arc::clone(&archives), Arc::clone(&firmware_gaps));
+                .with_system_archives(Arc::clone(&archives), Arc::clone(&firmware_gaps))
+                .with_program_index(program_index);
                 if let Some(storage) = &romfs_storage {
                     proxy = proxy.with_romfs_storage(Arc::clone(storage));
                 }
@@ -8974,6 +8981,9 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .write_physical(time_paddr, &time_shmem_image, WriterId::HleService(0))
         .map_err(|err| format!("failed to initialize time shared memory: {err}"))?;
 
+    if let Some(program) = resources.program {
+        service_set.set_program_switch(program);
+    }
     let vi_state = service_set.vi_state();
     let nvdrv_state = service_set.nvdrv_state();
     nvdrv_state
@@ -13906,18 +13916,7 @@ where
                 return Ok(Some(StopReason::UnimplementedSvc { imm: raw_imm }));
             }
             SvcOutcome::SessionStopped(req) => {
-                return Ok(Some(match req {
-                    SessionStopRequest::Fatal {
-                        error_code,
-                        policy,
-                        pc,
-                    } => StopReason::GuestFatal {
-                        error_code,
-                        policy,
-                        pc,
-                    },
-                    SessionStopRequest::AppletExit => StopReason::AppletExit,
-                }));
+                return Ok(Some(req.into()));
             }
             SvcOutcome::ThreadCreated {
                 thread_handle,
@@ -14548,6 +14547,25 @@ pub(crate) struct ResolvedRunConfig {
 pub(crate) struct RunCommandOutput {
     pub(crate) text: String,
     pub(crate) exit_code: ExitCode,
+    /// The program of the same application that this one asked to go on with.
+    pub(crate) next_program: Option<ProgramStart>,
+}
+
+/// Runs an application from its first program on, and the ones its programs ask for, one after
+/// another. `run` is one session; `ended` gets the report of every program but the last.
+pub(crate) fn run_programs(
+    mut run: impl FnMut(ProgramStart) -> Result<RunCommandOutput, String>,
+    mut ended: impl FnMut(&str),
+) -> Result<RunCommandOutput, String> {
+    let mut start = ProgramStart::default();
+    loop {
+        let output = run(start)?;
+        let Some(next) = output.next_program else {
+            return Ok(output);
+        };
+        ended(&output.text);
+        start = next;
+    }
 }
 
 const fn cpu_backend_to_policy_mode(cpu: CpuBackend) -> &'static str {
@@ -14573,9 +14591,10 @@ fn policy_mode_to_cpu_backend(mode: &str) -> Result<CpuBackend, String> {
 
 const fn stop_exit_marker(reason: StopReason) -> ExitMarker {
     match reason {
-        StopReason::ProcessExited | StopReason::AllThreadsExited | StopReason::AppletExit => {
-            ExitMarker::Clean
-        }
+        StopReason::ProcessExited
+        | StopReason::AllThreadsExited
+        | StopReason::AppletExit
+        | StopReason::NextProgram { .. } => ExitMarker::Clean,
         StopReason::QuitRequested => ExitMarker::QuitRequested,
         StopReason::StepLimitReached
         | StopReason::GuestBreak(_)
@@ -15093,6 +15112,7 @@ fn stop_reason_label(reason: StopReason) -> String {
             format_result_code_short(error_code)
         ),
         StopReason::AppletExit => String::from("applet_exit"),
+        StopReason::NextProgram { index } => format!("next_program(index={index})"),
     }
 }
 
@@ -15756,18 +15776,31 @@ const fn resolve_dram_bytes(dram_layout: DramLayout) -> u64 {
 
 /// Executes `viberden-cli run (<file.nro> | <file.nsp> [--keys <prod.keys>] | --exefs-dir <dir> [--romfs-dir <dir>]) ...`
 /// and returns the formatted text or `--json` report paired with its exit status.
+///
+/// `program` is the program of a package that holds several.
 pub(crate) fn run_nro(
     args: &RunArgs,
     env_policy: Result<Option<String>, PolicyProblem>,
+    program: ProgramStart,
 ) -> Result<RunCommandOutput, String> {
-    run_nro_with_dram_override(args, env_policy, None)
+    run_program_with_dram_override(args, env_policy, program, None)
+}
+
+#[cfg(test)]
+fn run_nro_with_dram_override(
+    args: &RunArgs,
+    env_policy: Result<Option<String>, PolicyProblem>,
+    dram_override: Option<u64>,
+) -> Result<RunCommandOutput, String> {
+    run_program_with_dram_override(args, env_policy, ProgramStart::default(), dram_override)
 }
 
 /// Same as [`run_nro`], with an optional explicit guest DRAM byte override (used by synthetic
 /// tests that run in parallel without committing 4 GiB per test).
-pub(crate) fn run_nro_with_dram_override(
+fn run_program_with_dram_override(
     args: &RunArgs,
     env_policy: Result<Option<String>, PolicyProblem>,
+    program: ProgramStart,
     dram_override: Option<u64>,
 ) -> Result<RunCommandOutput, String> {
     validate_headless_run_options(args)?;
@@ -15785,21 +15818,34 @@ pub(crate) fn run_nro_with_dram_override(
         None => (Box::new(MemorySdFs::new()), String::from("<memory>")),
     };
 
+    let program = ProgramSwitch::new(program);
+    if program.start.index != 0
+        && !matches!(&args.target, RunTarget::Nsp { .. } | RunTarget::Xci { .. })
+    {
+        return Err(format!(
+            "program {} was asked for, and only .nsp and .xci files with several programs are supported",
+            program.start.index
+        ));
+    }
     match &args.target {
         RunTarget::Nro(nro_path) => {
             let raw_nro = read_bounded_nro(nro_path)?;
-            run_guest_image(
+            run_guest_image_with_meta(
                 args,
                 &resolved,
                 &GuestImage::Nro(&raw_nro),
                 None,
                 sd_fs,
                 &sd_display,
-                effective_dram,
+                RunSessionMeta {
+                    dram_bytes: effective_dram,
+                    program,
+                    ..RunSessionMeta::default()
+                },
             )
         }
         RunTarget::Nsp { .. } | RunTarget::Xci { .. } => {
-            run_container_target(args, &resolved, sd_fs, &sd_display, dram_override)
+            run_container_target(args, &resolved, program, sd_fs, &sd_display, dram_override)
         }
         RunTarget::Nup(nup_path) => {
             run_nup_target(args, &resolved, nup_path, sd_fs, &sd_display, dram_override)
@@ -15854,9 +15900,9 @@ pub(crate) fn run_nro_with_dram_override(
                 &sd_display,
                 RunSessionMeta {
                     dram_bytes: effective_dram,
-                    update_title_id: None,
                     mod_report,
-                    firmware: None,
+                    program,
+                    ..RunSessionMeta::default()
                 },
             )
         }
@@ -15940,6 +15986,7 @@ fn extract_container_program_and_romfs(
     path: &Path,
     is_xci: bool,
     keys: &viberden_hos::container::KeySet,
+    program_index: u8,
 ) -> Result<
     (
         viberden_hos::container::ExtractedNspProgram,
@@ -15951,11 +15998,17 @@ fn extract_container_program_and_romfs(
     let file = File::open(path)
         .map_err(|err| format!("failed to open `{kind}` `{}`: {err}", path.display()))?;
     let extracted = if is_xci {
-        viberden_hos::container::XciProgramExtractor::extract(file, keys)
+        viberden_hos::container::XciProgramExtractor::extract_program(file, keys, program_index)
     } else {
-        viberden_hos::container::NspProgramExtractor::extract(file, keys)
+        viberden_hos::container::NspProgramExtractor::extract_program(file, keys, program_index)
     }
-    .map_err(|err| format!("failed to extract `{kind}` `{}`: {err}", path.display()))?;
+    .map_err(|err| match program_index {
+        0 => format!("failed to extract `{kind}` `{}`: {err}", path.display()),
+        index => format!(
+            "failed to extract program {index} of `{kind}` `{}`: {err}",
+            path.display()
+        ),
+    })?;
     let romfs_storage = match &extracted.romfs_region {
         Some(region) => Some(open_container_romfs_storage(
             path,
@@ -16015,12 +16068,40 @@ struct ContainerOverlayInput<'a> {
     mod_dir: Option<&'a Path>,
     disabled_mods: &'a [String],
     dram_bytes: u64,
+    program_index: u8,
 }
 
 struct ContainerOverlayOutput {
     exefs: viberden_hos::container::ExefsExtracted,
     romfs: Option<Arc<dyn VirtualStorage>>,
     meta: RunSessionMeta,
+}
+
+/// The program that the update brings for `program_index`. An update may leave out any program of a
+/// collection but the first.
+fn extract_update_program(
+    path: &Path,
+    keys: &viberden_hos::container::KeySet,
+    program_index: u8,
+) -> Result<Option<viberden_hos::container::ExtractedNspProgram>, String> {
+    use viberden_hos::container::{ContainerError, NspProgramExtractor, XciProgramExtractor};
+    let is_xci = is_xci_container_file(path);
+    let kind = if is_xci { ".xci" } else { ".nsp" };
+    let file = File::open(path)
+        .map_err(|err| format!("failed to open `{kind}` `{}`: {err}", path.display()))?;
+    let program = if is_xci {
+        XciProgramExtractor::extract_program(file, keys, program_index)
+    } else {
+        NspProgramExtractor::extract_program(file, keys, program_index)
+    };
+    match program {
+        Ok(program) => Ok(Some(program)),
+        Err(ContainerError::MissingProgramNca) if program_index != 0 => Ok(None),
+        Err(err) => Err(format!(
+            "failed to extract `{kind}` `{}`: {err}",
+            path.display()
+        )),
+    }
 }
 
 fn apply_update_and_dlc_overlays(
@@ -16034,18 +16115,9 @@ fn apply_update_and_dlc_overlays(
         romfs_layers.push(base);
     }
     let mut update_title_id = None;
-    if let Some(upd) = input.update_path {
-        let upd_is_xci = is_xci_container_file(upd);
-        let upd_kind = if upd_is_xci { ".xci" } else { ".nsp" };
-        let upd_file = File::open(upd)
-            .map_err(|err| format!("failed to open `{upd_kind}` `{}`: {err}", upd.display()))?;
-        let upd_prog = if upd_is_xci {
-            viberden_hos::container::XciProgramExtractor::extract(upd_file, keys)
-        } else {
-            viberden_hos::container::NspProgramExtractor::extract(upd_file, keys)
-        }
-        .map_err(|err| format!("failed to extract `{upd_kind}` `{}`: {err}", upd.display()))?;
-
+    if let Some(upd) = input.update_path
+        && let Some(upd_prog) = extract_update_program(upd, keys, input.program_index)?
+    {
         if !is_compatible_update_title_id(input.base_title_id, upd_prog.title_id) {
             return Err(format!(
                 "incompatible `--update` title_id 0x{:016X} for base title_id 0x{:016X}",
@@ -16120,7 +16192,7 @@ fn apply_update_and_dlc_overlays(
             dram_bytes: input.dram_bytes,
             update_title_id,
             mod_report,
-            firmware: None,
+            ..RunSessionMeta::default()
         },
     })
 }
@@ -16128,6 +16200,7 @@ fn apply_update_and_dlc_overlays(
 fn run_container_target(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
+    program: ProgramSwitch,
     sd_fs: Box<dyn VirtualSdFs>,
     sd_display: &str,
     dram_override: Option<u64>,
@@ -16152,7 +16225,7 @@ fn run_container_target(
     })?;
     let keys = load_keyset_from_path(keys_file)?;
     let (extracted, base_romfs) =
-        extract_container_program_and_romfs(container_path, is_xci, &keys)?;
+        extract_container_program_and_romfs(container_path, is_xci, &keys, program.start.index)?;
     let base_romfs_meta = extracted
         .romfs_region
         .map(|r| (extracted.program_nca_offset, r));
@@ -16166,6 +16239,7 @@ fn run_container_target(
             mod_dir: args.log.mod_dir.as_deref(),
             disabled_mods: &args.log.disabled_mods,
             dram_bytes: 0,
+            program_index: program.start.index,
         },
         extracted.exefs,
         base_romfs,
@@ -16175,6 +16249,7 @@ fn run_container_target(
     let (resolved, dram_bytes) =
         apply_program(args, resolved, &overlaid.exefs.npdm_bytes, dram_override)?;
     overlaid.meta.dram_bytes = dram_bytes;
+    overlaid.meta.program = program;
     run_guest_image_with_meta(
         args,
         &resolved,
@@ -16264,7 +16339,7 @@ fn run_nup_target(
             dram_bytes,
             update_title_id,
             mod_report,
-            firmware: None,
+            ..RunSessionMeta::default()
         },
     )
 }
@@ -18037,7 +18112,13 @@ fn open_run_session_log(
     if args.log.log_file.is_none() && args.log.frametimes_csv.is_none() {
         return Ok(None);
     }
-    let mut writer = SessionLogWriter::create(
+    // One log for the programs that follow one another.
+    let open = if ctx.meta.program.start.previous.is_some() {
+        SessionLogWriter::append
+    } else {
+        SessionLogWriter::create
+    };
+    let mut writer = open(
         selection,
         args.log.log_file.as_deref(),
         args.log.frametimes_csv.as_deref(),
@@ -18245,6 +18326,7 @@ struct GuestBackendExecParams<'a> {
     audio_sink: Option<&'a Arc<dyn viberden_hos::services::AudioPcmSink>>,
     cheats: Option<&'a Arc<viberden_hos::CheatProgram>>,
     clock: &'a viberden_hos::services::time::SessionClock,
+    program: &'a ProgramSwitch,
     runtime: SingleCpuRuntimeOptions<'a>,
 }
 
@@ -18277,6 +18359,7 @@ fn execute_run_guest_backend_a32(
         audio_sink,
         cheats,
         clock,
+        program,
         runtime,
     } = params;
     let effective_save_dir = resolve_save_dir(args.log.save_dir.as_deref(), args.sd_dir.as_deref());
@@ -18291,6 +18374,7 @@ fn execute_run_guest_backend_a32(
         cheats,
         clock: Some(clock),
         storage_speed: resolved.policies.storage_speed_mode(),
+        program: Some(program),
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -18465,6 +18549,7 @@ fn execute_run_guest_backend(
         audio_sink,
         cheats,
         clock,
+        program,
         runtime,
     } = params;
     let effective_save_dir = resolve_save_dir(args.log.save_dir.as_deref(), args.sd_dir.as_deref());
@@ -18479,6 +18564,7 @@ fn execute_run_guest_backend(
         cheats,
         clock: Some(clock),
         storage_speed: resolved.policies.storage_speed_mode(),
+        program: Some(program),
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -18772,6 +18858,7 @@ fn finish_and_publish_live_trace(
     crate::replay::publish_atomic_file(&rec.out_trace, &encoded)
 }
 
+#[cfg(test)]
 fn run_guest_image(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
@@ -18975,6 +19062,7 @@ fn run_guest_image_with_meta(
             audio_sink: audio_sink.as_ref(),
             cheats: meta.mod_report.as_ref().map(|r| &r.cheats),
             clock: &clock,
+            program: &meta.program,
             runtime: SingleCpuRuntimeOptions {
                 vk_validation,
                 gpu_adapter: args.log.gpu.clone(),
@@ -19113,6 +19201,10 @@ fn run_guest_image_with_meta(
     if let Some(ctrl_msg) = control_err {
         return Err(ctrl_msg);
     }
+    let next_program = match report.stop_reason {
+        StopReason::NextProgram { .. } => meta.program.take_next(),
+        _ => None,
+    };
     let exit_code = match stop_exit_marker(report.stop_reason) {
         ExitMarker::Clean | ExitMarker::QuitRequested => ExitCode::SUCCESS,
         ExitMarker::Unclean => ExitCode::FAILURE,
@@ -19133,7 +19225,11 @@ fn run_guest_image_with_meta(
         audio_summary,
         meta,
     );
-    Ok(RunCommandOutput { text, exit_code })
+    Ok(RunCommandOutput {
+        text,
+        exit_code,
+        next_program,
+    })
 }
 
 fn shutdown_control_and_log_error(
@@ -22204,6 +22300,45 @@ mod tests {
         {
             &[CpuBackend::Interp]
         }
+    }
+
+    #[test]
+    fn the_programs_of_an_application_run_one_after_another() {
+        use viberden_hos::services::program_switch::ProgramStart;
+
+        let start = |index, previous, parameter: &[u8]| ProgramStart {
+            index,
+            previous: Some(previous),
+            user_channel: vec![parameter.to_vec()],
+        };
+        let (mut started, mut ended) = (Vec::new(), Vec::new());
+        let mut asked = [Some(start(2, 0, b"game")), Some(start(0, 2, b"menu")), None].into_iter();
+        let last = super::run_programs(
+            |program| {
+                let text = format!("report {}", started.len());
+                started.push(program);
+                Ok(super::RunCommandOutput {
+                    text,
+                    exit_code: std::process::ExitCode::SUCCESS,
+                    next_program: asked.next().unwrap(),
+                })
+            },
+            |report| ended.push(report.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            started,
+            [
+                ProgramStart::default(),
+                start(2, 0, b"game"),
+                start(0, 2, b"menu")
+            ]
+        );
+        assert_eq!(ended, ["report 0", "report 1"]);
+        assert_eq!(last.text, "report 2");
+
+        let failed = super::run_programs(|_| Err(String::from("no file")), |_| {});
+        assert_eq!(failed.unwrap_err(), "no file");
     }
 
     fn run_nro_json_with_steps(
@@ -32612,13 +32747,14 @@ mod tests {
         assert!(super::is_xci_container_file(&xci_path));
         assert!(!super::is_xci_container_file(&upd_path));
         let (base_prog, base_store) =
-            super::extract_container_program_and_romfs(&xci_path, true, &keys).unwrap();
+            super::extract_container_program_and_romfs(&xci_path, true, &keys, 0).unwrap();
         let base_meta = base_prog
             .romfs_region
             .map(|r| (base_prog.program_nca_offset, r));
         let mut inp = super::ContainerOverlayInput {
             base_title_id: base_prog.title_id,
             base_container_path: &xci_path,
+            program_index: 0,
             base_romfs_meta: base_meta,
             update_path: Some(&upd_path),
             dlc_path: Some(&dlc_path),
@@ -32820,6 +32956,7 @@ mod tests {
             &super::ContainerOverlayInput {
                 base_title_id: 0x0100_0000_0000_24C0,
                 base_container_path: &plain_bin,
+                program_index: 0,
                 base_romfs_meta: None,
                 update_path: None,
                 dlc_path: None,
@@ -32842,6 +32979,7 @@ mod tests {
             &super::ContainerOverlayInput {
                 base_title_id: 0x0100_0000_0000_24C0,
                 base_container_path: &plain_bin,
+                program_index: 0,
                 base_romfs_meta: None,
                 update_path: None,
                 dlc_path: None,
@@ -33129,11 +33267,12 @@ mod tests {
         .unwrap();
         let keys = super::load_keyset_from_path(&keys_path).unwrap();
         let (base_prog, base_store) =
-            super::extract_container_program_and_romfs(&base_xci, true, &keys).unwrap();
+            super::extract_container_program_and_romfs(&base_xci, true, &keys, 0).unwrap();
         let err = super::apply_update_and_dlc_overlays(
             &super::ContainerOverlayInput {
                 base_title_id: base_prog.title_id,
                 base_container_path: &base_xci,
+                program_index: 0,
                 base_romfs_meta: None,
                 update_path: Some(&bad_upd_nsp),
                 dlc_path: None,
@@ -34566,6 +34705,7 @@ mod tests {
                 log: RunLogArgs::default(),
             },
             Ok(None),
+            super::ProgramStart::default(),
         )
         .unwrap();
         assert_eq!(out.exit_code, ExitCode::SUCCESS, "out={}", out.text);
@@ -34685,11 +34825,12 @@ mod tests {
         .unwrap();
         let keys = super::load_keyset_from_path(&keys_path).unwrap();
         let (base_prog, base_store) =
-            super::extract_container_program_and_romfs(&xci_path, true, &keys).unwrap();
+            super::extract_container_program_and_romfs(&xci_path, true, &keys, 0).unwrap();
         let overlaid = super::apply_update_and_dlc_overlays(
             &super::ContainerOverlayInput {
                 base_title_id: base_prog.title_id,
                 base_container_path: &xci_path,
+                program_index: 0,
                 base_romfs_meta: None,
                 update_path: None,
                 dlc_path: None,

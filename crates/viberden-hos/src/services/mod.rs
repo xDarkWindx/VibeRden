@@ -38,6 +38,7 @@ pub mod nvdrv;
 pub mod olsc;
 pub mod pctl;
 pub mod pl;
+pub mod program_switch;
 pub mod ptm;
 pub mod ro;
 pub mod romfs;
@@ -63,6 +64,8 @@ pub use acc::{
 pub use aoc::{
     AOC_APPLICATION_RECORD_NOT_FOUND, AOC_MANAGER_COMMANDS, AddOnContentManager, aoc_base_title_id,
 };
+use program_switch::ProgramSwitch;
+
 pub use applet::{
     AM_INVALID_OFFSET, AUDIO_CONTROLLER_COMMANDS, AllSystemAppletProxiesService,
     AppletNotificationFlags, AppletPerformanceMode, AppletState, AppletStorage,
@@ -518,6 +521,13 @@ impl ServiceSet {
     #[must_use]
     pub fn nvdrv_state(&self) -> Arc<Mutex<NvDrvState>> {
         Arc::clone(&self.nvdrv_state)
+    }
+
+    /// Runs the program that `switch` starts with, and leaves the one to follow it there.
+    pub fn set_program_switch(&self, switch: &ProgramSwitch) {
+        if let Ok(mut applet) = self.applet_state.lock() {
+            applet.start_program(switch.clone());
+        }
     }
 
     /// Returns a shared handle to the per-session [`AppletState`].

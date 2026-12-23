@@ -360,6 +360,29 @@ pub enum StopReason {
     },
     /// Guest invoked `am::ISelfController::Exit`.
     AppletExit,
+    /// Guest invoked `am::IApplicationFunctions::ExecuteProgram`.
+    NextProgram {
+        /// Number of the program to go on with inside the application.
+        index: u8,
+    },
+}
+
+impl From<SessionStopRequest> for StopReason {
+    fn from(req: SessionStopRequest) -> Self {
+        match req {
+            SessionStopRequest::Fatal {
+                error_code,
+                policy,
+                pc,
+            } => Self::GuestFatal {
+                error_code,
+                policy,
+                pc,
+            },
+            SessionStopRequest::AppletExit => Self::AppletExit,
+            SessionStopRequest::ExecuteProgram { index } => Self::NextProgram { index },
+        }
+    }
 }
 
 /// Headless GPU/display diagnostic counters snapshotted into [`RunReport`].
@@ -1243,18 +1266,7 @@ where
                 return Ok(Some(StopReason::UnimplementedSvc { imm: raw_imm }));
             }
             SvcOutcome::SessionStopped(req) => {
-                return Ok(Some(match req {
-                    SessionStopRequest::Fatal {
-                        error_code,
-                        policy,
-                        pc,
-                    } => StopReason::GuestFatal {
-                        error_code,
-                        policy,
-                        pc,
-                    },
-                    SessionStopRequest::AppletExit => StopReason::AppletExit,
-                }));
+                return Ok(Some(req.into()));
             }
             SvcOutcome::ThreadCreated {
                 thread_handle,

@@ -28,10 +28,10 @@ use crate::overlay_view::show_floating_overlay;
 use crate::package_scan::{PackageCache, PackageScan};
 use crate::playtime::{PlayTimes, play_key};
 use crate::runner::{
-    CliRunner, ControllerInputState, RunStatus, RuntimeSettings, legacy_exe_config_path,
-    load_runtime_settings_with_legacy_fallback, load_settings_with_legacy_fallback,
-    locate_cli_binary, resolve_host_user_dirs, runtime_settings_file_path,
-    save_runtime_settings_to, save_settings_to, settings_file_path,
+    CliRunner, ControllerInputState, FirmwareNotice, RunStatus, RuntimeSettings,
+    legacy_exe_config_path, load_runtime_settings_with_legacy_fallback,
+    load_settings_with_legacy_fallback, locate_cli_binary, resolve_host_user_dirs,
+    runtime_settings_file_path, save_runtime_settings_to, save_settings_to, settings_file_path,
 };
 use crate::settings_page::show_settings_page;
 use crate::settings_ui::{
@@ -270,6 +270,7 @@ pub(crate) struct VibeRdenApp {
     /// Whether a game was on the last frame.
     game_was_running: bool,
     status_banner: Option<String>,
+    firmware_notice: FirmwareNotice,
     diagnostics: Vec<String>,
     game_props: GamePropsWindow,
     /// Runtime settings the running title was launched with (per-game overlay applied), reused
@@ -406,6 +407,7 @@ impl VibeRdenApp {
             started_at: std::time::Instant::now(),
             game_was_running: false,
             status_banner: load_err.or(runtime_load_err).or(play_problem),
+            firmware_notice: FirmwareNotice::default(),
             diagnostics,
             game_props: GamePropsWindow::default(),
             active_runtime: None,
@@ -567,7 +569,8 @@ impl VibeRdenApp {
         }
     }
 
-    /// What the user should know: a failed action, or a game that ended with an error.
+    /// What the user should know: a failed action, a game that ended with an error, or one that
+    /// misses the console firmware.
     fn notice(&self) -> Option<String> {
         self.status_banner
             .clone()
@@ -579,14 +582,17 @@ impl VibeRdenApp {
                     "{title} terminou com erro (código {})",
                     exit_code.map_or_else(|| String::from("interrompido"), |c| c.to_string())
                 )),
+                RunStatus::Running { .. } => self.firmware_notice.text(),
                 _ => None,
             })
     }
 
     fn dismiss_notice(&mut self) {
-        self.status_banner = None;
+        let had_banner = self.status_banner.take().is_some();
         if matches!(self.runner.status, RunStatus::Finished { .. }) {
             self.runner.status = RunStatus::Idle;
+        } else if !had_banner {
+            self.firmware_notice.dismiss();
         }
     }
 
@@ -1273,6 +1279,7 @@ impl eframe::App for VibeRdenApp {
         }
         let telemetry = self.runner.telemetry();
         self.report_telemetry(&telemetry);
+        self.firmware_notice.track(telemetry.missing_firmware);
 
         let screen = ctx.screen_rect();
         let vw = f32_to_u16_clamped(screen.width());

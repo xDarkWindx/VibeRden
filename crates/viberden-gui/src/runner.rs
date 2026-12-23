@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
+use viberden_hos::services::firmware_gaps::FirmwareGaps;
 use viberden_policy::{GpuResidencyMode, read_env_policy};
 pub(crate) use viberden_session::RuntimeSettings;
 use viberden_session::{LIVE_CONTROL_PACKET_SIZE, LiveControl, UserDataDirs, UserDataEnv};
@@ -26,6 +27,7 @@ const VRFR_MAGIC: &[u8; 4] = b"VRFR";
 const VRTM_MAGIC: &[u8; 4] = b"VRTM";
 /// Shader compilation report.
 const VRSH_MAGIC: &[u8; 4] = b"VRSH";
+const VRFW_MAGIC: &[u8; 4] = b"VRFW";
 const VRRT_MAGIC: &[u8; 4] = b"VRRT";
 const VRFR_HEADER_SIZE: usize = 36;
 const TELEMETRY_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
@@ -316,6 +318,72 @@ impl ShaderActivity {
     }
 }
 
+/// What the game looked for in the console firmware and did not find.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MissingFirmware {
+    /// `FirmwareGaps` bits.
+    kinds: u32,
+    has_firmware: bool,
+}
+
+impl MissingFirmware {
+    /// Text for the notice bar, or nothing when the game missed nothing.
+    #[must_use]
+    fn notice(self) -> Option<String> {
+        let kinds: Vec<&str> = [
+            (FirmwareGaps::FONTS, "fontes"),
+            (FirmwareGaps::MII, "rostos de Mii"),
+            (FirmwareGaps::WORDS, "lista de palavras"),
+            (FirmwareGaps::OTHER, "outros dados do sistema"),
+        ]
+        .into_iter()
+        .filter_map(|(kind, name)| (self.kinds & kind != 0).then_some(name))
+        .collect();
+        if kinds.is_empty() {
+            return None;
+        }
+        let state = if self.has_firmware {
+            "a pasta de firmware configurada não tem"
+        } else {
+            "não há firmware configurado"
+        };
+        Some(format!(
+            "Este jogo usa dados do firmware do console ({}) e {state}: letras e rostos podem ficar \
+             diferentes ou faltar. Escolha a pasta em Configurações > Arquivos.",
+            kinds.join(", ")
+        ))
+    }
+}
+
+/// The notice about the firmware, until the user closes it.
+#[derive(Debug, Default)]
+pub(crate) struct FirmwareNotice {
+    missing: MissingFirmware,
+    read: MissingFirmware,
+}
+
+impl FirmwareNotice {
+    /// Takes what the running game misses. A new game has missed nothing yet, so its notice shows
+    /// even when the last game's was closed.
+    pub(crate) fn track(&mut self, missing: MissingFirmware) {
+        self.missing = missing;
+        if missing == MissingFirmware::default() {
+            self.read = missing;
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn text(&self) -> Option<String> {
+        (self.missing != self.read)
+            .then(|| self.missing.notice())
+            .flatten()
+    }
+
+    pub(crate) const fn dismiss(&mut self) {
+        self.read = self.missing;
+    }
+}
+
 /// Real-time telemetry snapshot populated from incoming `VRFR` / `VRTM` stream headers.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveTelemetry {
@@ -345,6 +413,8 @@ pub(crate) struct LiveTelemetry {
     pub(crate) perf_window: RollingPerfWindow,
     /// Shaders being compiled and compiled so far.
     pub(crate) shaders: ShaderActivity,
+    /// What the game missed of the console firmware.
+    pub(crate) missing_firmware: MissingFirmware,
     /// Memory and CPU of the emulator process, when Windows tells.
     pub(crate) usage: Option<ProcessUsage>,
 }
@@ -1455,6 +1525,13 @@ fn receive_vrfr_stream<R: Read>(
             egui_ctx.request_repaint();
             continue;
         }
+        if let Some(missing) = decode_vrfw_header(&hdr_buf) {
+            if let Ok(mut t) = telemetry.lock() {
+                t.missing_firmware = missing;
+            }
+            egui_ctx.request_repaint();
+            continue;
+        }
         if let Some((building, built)) = decode_vrsh_header(&hdr_buf) {
             if let Ok(mut t) = telemetry.lock() {
                 t.shaders.report(building, built, Instant::now());
@@ -1619,6 +1696,17 @@ fn decode_vrsh_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<(u32, u64)> {
         return None;
     }
     Some((read_le_u32(bytes, 4)?, read_le_u64(bytes, 8)?))
+}
+
+/// What the game missed of the firmware, from a zero-pixel `VRFW` packet.
+fn decode_vrfw_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<MissingFirmware> {
+    if bytes.get(0..4) != Some(VRFW_MAGIC.as_slice()) {
+        return None;
+    }
+    Some(MissingFirmware {
+        kinds: read_le_u32(bytes, 4)?,
+        has_firmware: read_le_u32(bytes, 8)? != 0,
+    })
 }
 
 fn decode_vrtm_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<(u32, u32, u64, u64, u32, u32)> {
@@ -3547,6 +3635,43 @@ mod tests {
         assert_eq!(shaders.notice().unwrap(), "Compilando: 1 shader");
         shaders.report(3, 0, Instant::now());
         assert_eq!(shaders.notice().unwrap(), "Compilando: 3 shaders");
+    }
+
+    #[test]
+    fn missing_firmware_is_told_in_words() {
+        let mut packet = [0u8; VRFR_HEADER_SIZE];
+        copy_bytes(&mut packet, 0, VRFW_MAGIC);
+        copy_bytes(&mut packet, 4, &3u32.to_le_bytes());
+        let notice = decode_vrfw_header(&packet).unwrap().notice().unwrap();
+        assert!(notice.contains("(fontes, rostos de Mii)"), "{notice}");
+        assert!(notice.contains("não há firmware"), "{notice}");
+        copy_bytes(&mut packet, 8, &1u32.to_le_bytes());
+        let notice = decode_vrfw_header(&packet).unwrap().notice().unwrap();
+        assert!(notice.contains("configurada não tem"), "{notice}");
+        assert_eq!(MissingFirmware::default().notice(), None);
+        copy_bytes(&mut packet, 0, VRSH_MAGIC);
+        assert_eq!(decode_vrfw_header(&packet), None);
+    }
+
+    #[test]
+    fn a_closed_firmware_notice_comes_back_for_something_new_and_for_the_next_game() {
+        let missing = |kinds| MissingFirmware {
+            kinds,
+            has_firmware: false,
+        };
+        let mut notice = FirmwareNotice::default();
+        assert_eq!(notice.text(), None);
+        notice.track(missing(FirmwareGaps::FONTS));
+        assert!(notice.text().is_some());
+        notice.dismiss();
+        assert_eq!(notice.text(), None);
+        notice.track(missing(FirmwareGaps::FONTS | FirmwareGaps::MII));
+        assert!(notice.text().is_some());
+        notice.dismiss();
+        notice.track(MissingFirmware::default());
+        assert_eq!(notice.text(), None);
+        notice.track(missing(FirmwareGaps::FONTS | FirmwareGaps::MII));
+        assert!(notice.text().is_some());
     }
 
     #[test]

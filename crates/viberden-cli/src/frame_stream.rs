@@ -12,6 +12,8 @@
 //! - Inbound `VRKB` (44 bytes):
 //!   `magic[4] = b"VRKB"`, `modifier: u64`, `keys: [u64; 4]`.
 //! - Outbound `VRSH` (36 bytes): `magic[4] = b"VRSH"`, `building: u32`, `built: u64`, zeros.
+//! - Outbound `VRFW` (36 bytes): `magic[4] = b"VRFW"`, `missing: u32` (`FirmwareGaps` bits),
+//!   `has_firmware: u32`, zeros.
 //! - Inbound `VRLC`: see [`viberden_session::LiveControl`].
 
 use std::io::{self, Read, Write};
@@ -50,6 +52,16 @@ pub(crate) fn encode_vrsh(builds: viberden_gpu_vk::ShaderBuildSnapshot) -> [u8; 
     out[0..4].copy_from_slice(&VRSH_MAGIC);
     out[4..8].copy_from_slice(&builds.building.to_le_bytes());
     out[8..16].copy_from_slice(&builds.built.to_le_bytes());
+    out
+}
+
+/// Encodes a `VRFW` packet: what the title missed of the firmware, and whether there is one.
+#[must_use]
+pub(crate) fn encode_vrfw(missing: u32, has_firmware: bool) -> [u8; VRFR_HEADER_SIZE] {
+    let mut out = [0u8; VRFR_HEADER_SIZE];
+    out[0..4].copy_from_slice(b"VRFW");
+    out[4..8].copy_from_slice(&missing.to_le_bytes());
+    out[8..12].copy_from_slice(&u32::from(has_firmware).to_le_bytes());
     out
 }
 
@@ -935,6 +947,12 @@ impl FrameStreamWriter {
         self.send_metadata(&encode_vrsh(builds))
     }
 
+    /// Sends a `VRFW` packet. Returns `true` when the socket accepted it.
+    pub(crate) fn send_firmware_gaps(&mut self, missing: u32, has_firmware: bool) -> bool {
+        !self.disconnect.is_disconnected()
+            && self.send_metadata(&encode_vrfw(missing, has_firmware))
+    }
+
     fn send_metadata(&mut self, bytes: &[u8; VRFR_HEADER_SIZE]) -> bool {
         match write_frame_nonblocking(
             &mut self.stream,
@@ -1340,6 +1358,13 @@ mod tests {
         });
         assert_eq!(&packet[..16], b"VRSH\x03\0\0\0\x02\0\0\0\x01\0\0\0");
         assert!(packet[16..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn firmware_gaps_packet_layout() {
+        let packet = encode_vrfw(5, true);
+        assert_eq!(&packet[..12], b"VRFW\x05\0\0\0\x01\0\0\0");
+        assert_eq!(encode_vrfw(5, false)[8..], [0; 28]);
     }
 
     #[test]

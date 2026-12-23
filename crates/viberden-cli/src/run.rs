@@ -11352,6 +11352,8 @@ struct LiveSession {
     control: viberden_session::LiveControl,
     shader_builds: Option<viberden_gpu_vk::ShaderBuildSnapshot>,
     next_shader_report: Option<Instant>,
+    /// What the title missed of the firmware, whether there is one, and what was already told.
+    firmware_gaps: Option<(Arc<FirmwareGaps>, bool, u32)>,
 }
 
 /// Keeps the status bar current without a packet per compiled pipeline.
@@ -11554,6 +11556,19 @@ impl LiveInputHub {
             && writer.send_shader_builds(builds)
         {
             self.live.shader_builds = Some(builds);
+        }
+    }
+
+    /// Tells the frontend when the title misses something new of the firmware.
+    fn report_firmware_gaps(&mut self) {
+        if let Some((gaps, has_firmware, told)) = self.live.firmware_gaps.as_mut()
+            && gaps.recorded() != *told
+            && let Some(writer) = self.telemetry_writer.as_mut()
+        {
+            let missing = gaps.recorded();
+            if writer.send_firmware_gaps(missing, *has_firmware) {
+                *told = missing;
+            }
         }
     }
 
@@ -11863,6 +11878,7 @@ impl LiveInputHub {
                 }
             }
             self.report_shader_builds(now);
+            self.report_firmware_gaps();
         }
         if let Some(poller) = self.xinput.as_ref()
             && self.device_poll.next_xinput.is_none_or(|due| now >= due)
@@ -18819,6 +18835,8 @@ fn run_guest_image_with_meta(
                 if let Some(log) = session_log.as_ref() {
                     h.attach_session_log(Arc::clone(log));
                 }
+                let has_firmware = meta.firmware.is_some();
+                h.live.firmware_gaps = Some((Arc::clone(&firmware_gaps), has_firmware, 0));
                 if let Some(ctrl) = control_ctx.as_ref() {
                     ctrl.live.hid_attached.store(true, Ordering::Release);
                     h.attach_control(Arc::clone(&ctrl.ctrl_state));

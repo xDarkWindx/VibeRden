@@ -8612,7 +8612,7 @@ const BFTTF_DECRYPTED_MAGIC: u32 = 0x7F9A_0218;
 const PL_FONT_SLOT_ALIGN: usize = 0x1000;
 /// Built-in fonts (licences in `assets/fonts/README.md`). Titles look up glyphs without checking
 /// for failure, so serving an empty font crashes them.
-const BUILTIN_TEXT_FONT: &[u8] = include_bytes!("../assets/fonts/OpenSans-Regular.ttf");
+const BUILTIN_TEXT_FONT: &[u8] = include_bytes!("../assets/fonts/TextComplete.ttf");
 const BUILTIN_EXTENSION_FONT: &[u8] = include_bytes!("../assets/fonts/SymbolsComplete.ttf");
 const PL_EXTENSION_FONT_INDEX: usize =
     viberden_hos::services::SharedFontType::NintendoExtended.index();
@@ -32042,6 +32042,22 @@ mod tests {
             .filter(|&code| font.glyph_index(code).is_none())
             .collect();
         assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    /// Zelda Echoes of Wisdom marks the square as its replacement glyph without checking for it.
+    #[test]
+    fn the_built_in_text_font_has_the_shapes_of_a_japanese_font() {
+        let font = ttf_parser::Face::parse(super::BUILTIN_TEXT_FONT, 0).unwrap();
+        let shapes = "□■△▲▽▼▷▶◁◀◇◆○●◎☆★←↑→↓\u{3000}".chars();
+        let missing: Vec<char> = shapes
+            .chain('！'..='～')
+            .chain(' '..='~')
+            .filter(|&code| font.glyph_index(code).is_none())
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+        let drawn = |code| font.glyph_bounding_box(font.glyph_index(code).unwrap());
+        assert!(drawn('□').is_some());
+        assert_eq!(font.glyph_index('Ａ'), font.glyph_index('A'));
     }
 
     #[test]

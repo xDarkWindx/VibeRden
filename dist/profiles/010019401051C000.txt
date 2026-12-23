@@ -1,0 +1,10 @@
+# Settings for one game. To change them, copy this file to config\profiles in the
+# VibeRden user folder and edit the copy: it takes the place of this one.
+title_id = 010019401051C000
+title_name = Mario Strikers: Battle League
+
+[policies]
+# The opening film reserves its picture buffers while it fills a read-ahead cache of
+# 20 MiB. Read faster than from a game card, the cache takes the memory that the last
+# buffers need, and the game closes.
+storage_speed = card

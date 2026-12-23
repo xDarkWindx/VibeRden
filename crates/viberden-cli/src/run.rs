@@ -14419,6 +14419,8 @@ pub(crate) struct ResolvedRunConfig {
     pub(crate) dram_layout: DramLayout,
     pub(crate) policies: PolicySet,
     pub(crate) present_path: &'static str,
+    /// Settings file of the game, already applied to `policies`.
+    pub(crate) title_profile: Option<PathBuf>,
 }
 
 /// Formatted CLI output paired with its process exit status (`[D-W3-1]`).
@@ -14587,6 +14589,35 @@ pub(crate) fn resolve_run_config(
         }
         cli_res.effective
     };
+    settle_policies(args, &mut policies)?;
+
+    #[cfg(not(feature = "dynarmic"))]
+    if matches!(
+        cpu,
+        CpuBackend::Dynarmic | CpuBackend::DynarmicFast | CpuBackend::VerifyBase
+    ) {
+        return Err(format!(
+            "`--cpu {}` requires building `viberden-cli` with the `dynarmic` feature enabled",
+            cpu.as_str()
+        ));
+    }
+
+    // `None` (auto) boots as Switch 1 until `apply_program` reads the program's NPDM.
+    let platform = args.platform.unwrap_or(Platform::Switch1);
+    let dram_layout = dram_layout_for_platform(platform, &policies)?;
+
+    Ok(ResolvedRunConfig {
+        cpu,
+        platform,
+        dram_layout,
+        policies,
+        present_path: present_path_label(&args.log),
+        title_profile: None,
+    })
+}
+
+/// Adapts the chosen policies to the run and refuses the modes it cannot honour.
+fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), String> {
     if args.log.record_trace.is_some() {
         // Live `.vrtrace` recording logs memory reads/writes in arrival order; asynchronous GPU
         // stages could read guest bytes ahead of execution (`docs/architecture.md §5.2`).
@@ -14655,29 +14686,7 @@ pub(crate) fn resolve_run_config(
             ));
         }
     }
-
-    #[cfg(not(feature = "dynarmic"))]
-    if matches!(
-        cpu,
-        CpuBackend::Dynarmic | CpuBackend::DynarmicFast | CpuBackend::VerifyBase
-    ) {
-        return Err(format!(
-            "`--cpu {}` requires building `viberden-cli` with the `dynarmic` feature enabled",
-            cpu.as_str()
-        ));
-    }
-
-    // `None` (auto) boots as Switch 1 until `apply_program_platform` reads the program's NPDM.
-    let platform = args.platform.unwrap_or(Platform::Switch1);
-    let dram_layout = dram_layout_for_platform(platform, &policies)?;
-
-    Ok(ResolvedRunConfig {
-        cpu,
-        platform,
-        dram_layout,
-        policies,
-        present_path: present_path_label(&args.log),
-    })
+    Ok(())
 }
 
 /// Guest DRAM layout for `platform` under the `memory_layout` policy.
@@ -14727,9 +14736,29 @@ fn platform_from_npdm(npdm_bytes: &[u8]) -> Result<Platform, String> {
     })
 }
 
-/// Applies `--platform auto` once the program is known: with no explicit platform the program's
-/// NPDM decides, and the DRAM size follows the new platform unless a test overrides it.
-fn apply_program_platform(
+/// Applies the settings file of `title` found in `dirs`, if there is one.
+fn apply_title_profile(
+    args: &RunArgs,
+    config: &mut ResolvedRunConfig,
+    title: TitleId,
+    dirs: &[PathBuf],
+) -> Result<(), String> {
+    let Some((path, profile)) = crate::title_profile::find(dirs, title)? else {
+        return Ok(());
+    };
+    if let Some(problem) = config.policies.apply_profile(&profile.policies).first() {
+        return Err(format!("`{}`: {problem}", path.display()));
+    }
+    settle_policies(args, &mut config.policies)
+        .map_err(|err| format!("`{}`: {err}", path.display()))?;
+    config.title_profile = Some(path);
+    Ok(())
+}
+
+/// Finishes the configuration once the program is known: its settings file fills in what the player
+/// did not choose, with no explicit platform its NPDM decides, and the DRAM size follows both unless
+/// a test overrides it.
+fn apply_program(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
     npdm_bytes: &[u8],
@@ -14737,12 +14766,15 @@ fn apply_program_platform(
 ) -> Result<(ResolvedRunConfig, u64), String> {
     let mut out = resolved.clone();
     if args.platform.is_none() {
-        let detected = platform_from_npdm(npdm_bytes)?;
-        if detected != out.platform {
-            out.platform = detected;
-            out.dram_layout = dram_layout_for_platform(detected, &out.policies)?;
-        }
+        out.platform = platform_from_npdm(npdm_bytes)?;
     }
+    if !args.no_config {
+        let npdm = viberden_hos::loader::NpdmMetadata::parse(npdm_bytes)
+            .map_err(|err| format!("failed to parse main.npdm: {err}"))?;
+        let title = TitleId::new(npdm.aci.title_id);
+        apply_title_profile(args, &mut out, title, &crate::title_profile::host_dirs())?;
+    }
+    out.dram_layout = dram_layout_for_platform(out.platform, &out.policies)?;
     let dram = dram_override.unwrap_or_else(|| resolve_dram_bytes(out.dram_layout));
     Ok((out, dram))
 }
@@ -15687,7 +15719,7 @@ pub(crate) fn run_nro_with_dram_override(
             };
             let romfs_storage = finalize_romfs_layers(romfs_layers)?;
             let (resolved, effective_dram) =
-                apply_program_platform(args, &resolved, &exefs.npdm_bytes, dram_override)?;
+                apply_program(args, &resolved, &exefs.npdm_bytes, dram_override)?;
             run_guest_image_with_meta(
                 args,
                 &resolved,
@@ -16018,7 +16050,7 @@ fn run_container_target(
     )?;
     let mut overlaid = overlaid;
     let (resolved, dram_bytes) =
-        apply_program_platform(args, resolved, &overlaid.exefs.npdm_bytes, dram_override)?;
+        apply_program(args, resolved, &overlaid.exefs.npdm_bytes, dram_override)?;
     overlaid.meta.dram_bytes = dram_bytes;
     run_guest_image_with_meta(
         args,
@@ -16086,8 +16118,7 @@ fn run_nup_target(
         None => None,
     };
     let romfs_storage = finalize_romfs_layers(romfs_layers)?;
-    let (resolved, dram_bytes) =
-        apply_program_platform(args, resolved, &exefs.npdm_bytes, dram_override)?;
+    let (resolved, dram_bytes) = apply_program(args, resolved, &exefs.npdm_bytes, dram_override)?;
     let update_title_id = (selection.exefs != selection.program
         || archive
             .packages
@@ -17914,6 +17945,9 @@ fn open_run_session_log(
     }
     if let Some(mod_rep) = ctx.meta.mod_report {
         writer.write_config_line(&format!("[Log] mods: {mod_rep}"))?;
+    }
+    if let Some(path) = &resolved.title_profile {
+        writer.write_config_line(&format!("[Log] title_profile=\"{}\"", path.display()))?;
     }
     writer.write_config_line(&format!("[Log] present_path={}", resolved.present_path))?;
     if args.log.frame_tcp.is_some() {
@@ -21296,6 +21330,7 @@ mod tests {
             dram_layout: DramLayout::Gb4,
             policies: PolicySet::default(),
             present_path: "headless-auto-recycle",
+            title_profile: None,
         };
         let div = super::VerifyDivergence {
             step_index: 4,
@@ -21336,6 +21371,7 @@ mod tests {
             dram_layout: DramLayout::Gb4,
             policies: PolicySet::default(),
             present_path: "headless-auto-recycle",
+            title_profile: None,
         };
 
         // `format_run_report_json`: multiple entries in every array/map verify comma placement.
@@ -21548,6 +21584,7 @@ mod tests {
             dram_layout: DramLayout::Gb4,
             policies: PolicySet::default(),
             present_path: "headless-auto-recycle",
+            title_profile: None,
         };
         let report = RunReport {
             stop_reason: StopReason::ProcessExited,
@@ -31479,6 +31516,52 @@ mod tests {
         assert!(err.contains("dropped"), "err={err}");
         assert!(!rec_args.out_trace.exists());
         teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn the_settings_of_a_title_give_way_to_the_choices_of_the_player() {
+        use viberden_policy::StorageSpeedMode;
+        use viberden_types::TitleId;
+
+        let args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("dummy.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: None,
+            max_frames: None,
+            platform: None,
+            platform_explicit: false,
+            no_config: false,
+            json: false,
+            log: crate::args::RunLogArgs::default(),
+        };
+        let title = TitleId::new(0x0100_0000_0000_4000);
+        let root = std::env::temp_dir().join(format!("viberden-title-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join(format!("{title}.txt"));
+        let dirs = [root.clone()];
+        let apply = |env: Option<&str>| {
+            let env = Ok(env.map(String::from));
+            let mut config = resolve_run_config(&args, env).unwrap();
+            super::apply_title_profile(&args, &mut config, title, &dirs).map(|()| config)
+        };
+        assert_eq!(apply(None).unwrap().title_profile, None);
+
+        let text = |policy: &str| format!("title_id = {title}\n[policies]\n{policy}\n");
+        std::fs::write(&file, text("storage_speed = card")).unwrap();
+        let config = apply(None).unwrap();
+        assert_eq!(config.policies.storage_speed_mode(), StorageSpeedMode::Card);
+        assert_eq!(config.title_profile.as_ref(), Some(&file));
+        let config = apply(Some("storage_speed=host")).unwrap();
+        assert_eq!(config.policies.storage_speed_mode(), StorageSpeedMode::Host);
+
+        for bad in ["storage_speed = tape", "frame_gen = on"] {
+            std::fs::write(&file, text(bad)).unwrap();
+            let err = apply(None).unwrap_err();
+            assert!(err.contains(&file.display().to_string()), "{err}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

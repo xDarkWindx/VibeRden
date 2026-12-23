@@ -137,6 +137,12 @@ impl UserDataDirs {
         self.config_dir().join("viberden-runtime.cfg")
     }
 
+    /// Settings files of single games written by the player (`<root>/config/profiles`).
+    #[must_use]
+    pub fn profile_dir(&self) -> PathBuf {
+        self.config_dir().join("profiles")
+    }
+
     /// Virtual NAND directory (`<root>/nand`).
     #[must_use]
     pub fn nand_dir(&self) -> PathBuf {
@@ -262,6 +268,10 @@ mod tests {
         );
         assert_eq!(dirs.mod_dir(), Path::new("D:\\CustomUser").join("load"));
         assert_eq!(dirs.logs_dir(), Path::new("D:\\CustomUser").join("logs"));
+        assert_eq!(
+            dirs.profile_dir(),
+            Path::new("D:\\CustomUser").join("config").join("profiles")
+        );
 
         // 2. Empty VIBERDEN_USER_DIR falls through to Portable when <exe_dir>/user exists.
         let portable = UserDataDirs::resolve(&UserDataEnv {

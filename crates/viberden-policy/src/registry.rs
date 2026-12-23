@@ -1863,6 +1863,21 @@ impl PolicySet {
         out
     }
 
+    /// Applies the settings of a game that became known after the environment and the command line
+    /// were read: they change only the policies still at their default.
+    pub fn apply_profile(&mut self, title_profile: &[(String, String)]) -> Vec<PolicyProblem> {
+        let chosen = self.selections.clone();
+        let mut problems = Vec::new();
+        self.apply_title_profile(title_profile, RETIRED_KEY_NAMES, &mut problems);
+        for &id in PolicyId::ALL {
+            if chosen.get(id).origin != PolicyOrigin::Default {
+                *self.selections.get_mut(id) = chosen.get(id).clone();
+            }
+        }
+        self.enforce_requirements(&mut problems);
+        problems
+    }
+
     fn apply_title_profile(
         &mut self,
         title_profile: &[(String, String)],
@@ -2287,6 +2302,7 @@ pub fn read_env_policy() -> Result<Option<String>, PolicyProblem> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
     use std::process::Command;
 
     use super::{
@@ -2300,6 +2316,34 @@ mod tests {
         ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,
         PolicySpec, ProblemSeverity, validate_registry,
     };
+
+    #[test]
+    fn a_profile_found_later_changes_only_what_nobody_chose() {
+        let profile = |mode: &str| {
+            [
+                (String::from("memory_layout"), String::from("6gb")),
+                (String::from("storage_speed"), String::from(mode)),
+            ]
+        };
+        let mut set = PolicySet::resolve(&[], Some("memory_layout=8gb")).effective;
+        assert_eq!(set.storage_speed_mode().bytes_per_sec(), None);
+        assert_eq!(set.apply_profile(&profile("card")), Vec::new());
+        assert_eq!(set.mode_name(PolicyId::MemoryLayout), "8gb");
+        assert_eq!(set.origin(PolicyId::MemoryLayout), PolicyOrigin::EnvOrCli);
+        assert_eq!(
+            set.origin(PolicyId::StorageSpeed),
+            PolicyOrigin::TitleProfile
+        );
+        let speed = set
+            .storage_speed_mode()
+            .bytes_per_sec()
+            .map(NonZeroU64::get);
+        assert_eq!(speed, Some(50_000_000));
+        assert_eq!(
+            PolicySet::default().apply_profile(&profile("tape")).len(),
+            1
+        );
+    }
 
     #[test]
     fn workspace_policy_registry_satisfies_all_invariants() {

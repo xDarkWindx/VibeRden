@@ -20,6 +20,7 @@ mod run;
 mod screenshot_png;
 mod session_log;
 mod shader_cmd;
+mod title_profile;
 mod user_config;
 
 use std::env;

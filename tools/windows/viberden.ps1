@@ -19,7 +19,7 @@
       build   run controlled `cargo xtask build-cli` (--release by default, or -DebugBuild) + `build-info`
       gui     build `viberden-cli` + `viberden-gui` (--release by default, or -DebugBuild; optional -Update) and launch GUI
       release build the GUI and the CLI and copy everything they need to run (programs, CPU libraries,
-              themes, license) to -ReleaseDir (default: VibeRden-release beside the repository); player data
+              themes, game profiles, license) to -ReleaseDir (default: VibeRden-release beside the repository); player data
               there is never touched
       play    launch GUI immediately if binaries match HEAD (skipping rebuild), else build & launch
       checkout fetch origin, choose branch/tag/hash (-Ref or interactive), build & launch GUI
@@ -910,8 +910,10 @@ function Invoke-Release {
     foreach ($file in $files) {
         Copy-Item -LiteralPath $file -Destination $Destination -Force
     }
-    Copy-Item -LiteralPath (Join-Path $RepoRoot 'dist\themes') -Destination $Destination -Recurse -Force
-    Write-Ok ("Published {0} files and the themes to {1}" -f $files.Count, $Destination)
+    foreach ($folder in 'themes', 'profiles') {
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "dist\$folder") -Destination $Destination -Recurse -Force
+    }
+    Write-Ok ("Published {0} files, the themes and the game profiles to {1}" -f $files.Count, $Destination)
 }
 
 function Invoke-Play {

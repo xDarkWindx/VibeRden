@@ -858,9 +858,9 @@ impl MaxwellTraceReplaySession {
                     .channels
                     .get_mut(channel)
                     .map_err(|_| E::ResourceError("unknown channel"))?;
-                let Some(at) = slot.executor.parked_acquire() else {
+                if !slot.executor.is_parked() {
                     continue;
-                };
+                }
                 let space = self
                     .spaces
                     .get(slot.local_space)
@@ -873,15 +873,12 @@ impl MaxwellTraceReplaySession {
                     syncpoints: &mut self.syncpoints,
                     gpu_time_ns: self.gpu_time_ns,
                 };
-                let (_stats, completed) = slot
+                let (stats, completed) = slot
                     .executor
                     .resume_with_3d_sink(&mut bus, sink_3d)
                     .map_err(|_| E::ResourceError("maxwell gpfifo replay resume failed"))?;
                 self.submits_ok = self.submits_ok.saturating_add(to_u64(completed));
-                moved |= slot
-                    .executor
-                    .parked_acquire()
-                    .is_none_or(|now| (now.addr, now.payload) != (at.addr, at.payload));
+                moved |= stats.semaphore_acquires > stats.acquire_suspensions;
             }
         }
         Ok(())
@@ -1483,18 +1480,19 @@ mod tests {
         const SIGNAL: u32 = 0x25;
         let space = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
         let consumer = ChannelHandle::from_raw_parts(1, 1).unwrap();
-        // Waits for the producer and releases the consumer, which comes before it in the replay.
+        // Waits for the producer and releases the consumer, which comes before it in the replay. Then
+        // it waits for the same value once more.
         let middle = ChannelHandle::from_raw_parts(2, 1).unwrap();
         let producer = ChannelHandle::from_raw_parts(3, 1).unwrap();
         let (consumer_pb, producer_pb, sem, src, dst) = (0x1000, 0x2000, 0x3000, 0x4000, 0x5000);
         let (middle_pb, middle_sem) = (0x2800, 0x3800);
-        let semaphore = |at: u64, trigger: u32| -> Vec<u8> {
+        let semaphore = |at: u64, trigger: u32, value: u32| -> Vec<u8> {
             [
                 test_method_hdr(0, u32::from(SEMAPHORE_ADDRESS_HIGH), 2, true),
                 0,
                 u32::try_from(at).unwrap(),
                 test_method_hdr(0, u32::from(SEMAPHORE_SEQUENCE), 1, true),
-                SIGNAL,
+                value,
                 test_method_hdr(0, u32::from(SEMAPHORE_TRIGGER), 1, true),
                 trigger,
             ]
@@ -1502,9 +1500,19 @@ mod tests {
             .flat_map(|w| w.to_le_bytes())
             .collect()
         };
-        let consumer_bytes = [semaphore(sem, 1), build_dma_copy_pushbuffer(src, dst, 64)].concat();
-        let middle_bytes = [semaphore(middle_sem, 1), semaphore(sem, 2)].concat();
-        let release = semaphore(middle_sem, 2);
+        let consumer_bytes = [
+            semaphore(sem, 1, SIGNAL),
+            build_dma_copy_pushbuffer(src, dst, 64),
+        ]
+        .concat();
+        let middle_bytes = [
+            semaphore(middle_sem, 1, SIGNAL),
+            semaphore(sem, 2, SIGNAL),
+            semaphore(middle_sem, 2, 0),
+            semaphore(middle_sem, 1, SIGNAL),
+        ]
+        .concat();
+        let release = semaphore(middle_sem, 2, SIGNAL);
         let pixels = [0x11_u8, 0x22, 0x33, 0xFF].repeat(16);
 
         let mut w = VrTraceWriter::new(test_meta(), VrTraceLimits::default()).unwrap();
@@ -1546,6 +1554,7 @@ mod tests {
             (1, consumer, consumer_pb, &consumer_bytes),
             (2, middle, middle_pb, &middle_bytes),
             (3, producer, producer_pb, &release),
+            (4, producer, producer_pb, &release),
         ] {
             w.push_record(R::GpuSubmit {
                 channel,
@@ -1597,7 +1606,7 @@ mod tests {
         };
 
         let out = replay(None, None).unwrap();
-        assert_eq!(out.submits_ok, 3);
+        assert_eq!(out.submits_ok, 4);
         assert_eq!(out.parked, []);
         assert_eq!(out.frames[2].pixel_hash, Xxh3Hash128::of(&pixels));
         assert_ne!(out.frames[1].pixel_hash, out.frames[2].pixel_hash);

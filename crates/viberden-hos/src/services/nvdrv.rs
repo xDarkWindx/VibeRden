@@ -6066,7 +6066,12 @@ impl NvDrvState {
             0
         };
 
-        if num_entries > 0 {
+        if num_entries == 0 {
+            self.gpfifo_empty_submits = self.gpfifo_empty_submits.saturating_add(1);
+        }
+
+        // Without commands the driver's increments still come after the work already queued.
+        if num_entries > 0 || self.gpu_backend_is_async {
             let Some(backend_arc) = self.gpu_backend.as_ref().map(Arc::clone) else {
                 // No GPU pushbuffer backend attached: fail closed rather than silently discarding
                 // entries and advancing the syncpoint.
@@ -6078,20 +6083,22 @@ impl NvDrvState {
                 return (NvResult::NotImplemented, None);
             };
 
-            let pending_entries =
-                match Self::prepare_gpfifo_entries(&buf, input, inline_input, kickoff, num_entries)
-                {
-                    Ok(entries) => entries,
-                    Err(err) => {
-                        self.gpfifo_submits_rejected =
-                            self.gpfifo_submits_rejected.saturating_add(1);
-                        self.gpfifo_entries_rejected = self
-                            .gpfifo_entries_rejected
-                            .saturating_add(u64::from(num_entries));
-                        store_fixed(output, &buf);
-                        return (err, None);
-                    }
-                };
+            let prepared = if num_entries == 0 {
+                Ok(PendingGpfifoEntries::Inline(Vec::new()))
+            } else {
+                Self::prepare_gpfifo_entries(&buf, input, inline_input, kickoff, num_entries)
+            };
+            let pending_entries = match prepared {
+                Ok(entries) => entries,
+                Err(err) => {
+                    self.gpfifo_submits_rejected = self.gpfifo_submits_rejected.saturating_add(1);
+                    self.gpfifo_entries_rejected = self
+                        .gpfifo_entries_rejected
+                        .saturating_add(u64::from(num_entries));
+                    store_fixed(output, &buf);
+                    return (err, None);
+                }
+            };
 
             let as_view = self.snapshot_as_view(bound_as_fd);
             store_fixed(output, &buf);
@@ -6116,8 +6123,6 @@ impl NvDrvState {
                 }),
             );
         }
-
-        self.gpfifo_empty_submits = self.gpfifo_empty_submits.saturating_add(1);
 
         if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
             gpu.submit_count = gpu.submit_count.saturating_add(1);
@@ -8625,6 +8630,15 @@ mod tests {
         assert_eq!(rc, NvResult::Success.as_u32());
         assert_eq!(get_u32_le(&out, 20), 4);
         assert_eq!(completed(&env), 0, "nothing has run");
+
+        // A submission without commands waits for its turn too.
+        let mut empty = [0u8; 24];
+        put_u32_le(&mut empty, 12, SUBMIT_FLAG_FENCE_INCREMENT);
+        let (rc, out) = env.ioctl1(fd, submit, &empty, 24);
+        assert_eq!(rc, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 20), 6);
+        assert_eq!(completed(&env), 0, "the work before it has not run");
+        assert_eq!(jobs.lock().expect("jobs").len(), 2);
 
         let job = jobs.lock().expect("jobs").remove(0);
         let mut by_commands = SyncpointTable::new();

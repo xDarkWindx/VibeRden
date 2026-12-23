@@ -3969,19 +3969,17 @@ mod tests {
         assert_eq!(env.read_ram_u32(GuestVAddr::new(CONTEXT_VA + 80)), counted);
     }
 
-    /// Runs `m` on one host thread and on parallel cores until `main` breaks, and returns the first
-    /// argument of the break and the X10 that is in the context at `CONTEXT_VA` for each.
-    fn break_reasons_and_read_x10(
+    /// Runs `m` on one host thread and on parallel cores until `main` breaks, and returns X0 and X1
+    /// of the break and the X10 that is in the context at `CONTEXT_VA` for each.
+    fn break_args_and_read_x10(
         machine: impl Fn() -> (TestMachine, KernelObjectHandle),
-    ) -> [(u32, u32); 2] {
+    ) -> [(u32, u64, u32); 2] {
         let result = |report: RunReport, env: &MockRunnerEnv| {
             let StopReason::GuestBreak(event) = report.stop_reason else {
                 panic!("{:?}", report.stop_reason);
             };
-            (
-                event.reason,
-                env.read_ram_u32(GuestVAddr::new(CONTEXT_VA + 80)),
-            )
+            let read_x10 = env.read_ram_u32(GuestVAddr::new(CONTEXT_VA + 80));
+            (event.reason, event.address, read_x10)
         };
         let (mut one, _) = machine();
         let report = one.run_until_stop(200_000).unwrap();
@@ -3996,7 +3994,7 @@ mod tests {
 
     #[test]
     fn the_registers_of_a_paused_thread_are_read_after_it_let_go_of_its_core() {
-        let results = break_reasons_and_read_x10(|| {
+        let results = break_args_and_read_x10(|| {
             let (mut m, main_h, holder) = two_thread_machine(
                 &[op_svc(0x33), op_svc(0x26)], // GetThreadContext3, Break
                 &[
@@ -4026,12 +4024,12 @@ mod tests {
             set_gprs(&mut m, main_h, &[(0, CONTEXT_VA), (1, u64::from(handle))]);
             (m, main_h)
         });
-        assert_eq!(results, [(ResultCode::SUCCESS.raw(), 1); 2]);
+        assert_eq!(results.map(|(x0, _, x10)| (x0, x10)), [(0, 1); 2]);
     }
 
     #[test]
     fn the_registers_of_a_thread_that_was_resumed_meanwhile_are_not_read() {
-        let results = break_reasons_and_read_x10(|| {
+        let results = break_args_and_read_x10(|| {
             let (mut m, main_h, child) = two_thread_machine(
                 &[op_svc(0x26)], // Break
                 &[OP_B_SELF],
@@ -4047,7 +4045,36 @@ mod tests {
                 };
             (m, main_h)
         });
-        assert_eq!(results, [(ResultCode::KERNEL_INVALID_STATE.raw(), 0); 2]);
+        let refused = ResultCode::KERNEL_INVALID_STATE.raw();
+        assert_eq!(results.map(|(x0, _, x10)| (x0, x10)), [(refused, 0); 2]);
+    }
+
+    /// `svcWaitSynchronization` also returns an index in X1, and a wait on a condition variable must
+    /// leave X1 alone.
+    #[test]
+    fn a_wait_that_ran_out_of_time_hands_its_result_to_the_thread() {
+        const TIMEOUT_NS: u64 = 1_000_000;
+        for (svc, x1) in [(0x18, u64::from(u32::MAX)), (0x1C, COUNTER_VA)] {
+            let results = break_args_and_read_x10(|| {
+                let (mut m, main_h, _) =
+                    two_thread_machine(&[op_svc(svc), op_svc(0x26)], &[OP_B_SELF], 1, 1_000);
+                let event = m.kernel_mut().create_event_object(false).unwrap();
+                let event = m.kernel_mut().insert_ipc_handle(event).unwrap();
+                m.env
+                    .map_ram(GuestVAddr::new(CONTEXT_VA), &event.raw().to_le_bytes());
+                m.env.map_ram(GuestVAddr::new(CONTEXT_VA + 80), &[0; 4]);
+                m.env.map_ram(GuestVAddr::new(COUNTER_VA), &[0; 4]);
+                let args = if svc == 0x18 {
+                    [(0, 7), (1, CONTEXT_VA), (2, 1), (3, TIMEOUT_NS)]
+                } else {
+                    [(0, SPIN_LOCK_VA), (1, COUNTER_VA), (2, 1), (3, TIMEOUT_NS)]
+                };
+                set_gprs(&mut m, main_h, &args);
+                (m, main_h)
+            });
+            let timed_out = ResultCode::KERNEL_TIMED_OUT.raw();
+            assert_eq!(results, [(timed_out, x1, 0); 2], "svc {svc:#x}");
+        }
     }
 
     #[test]

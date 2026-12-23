@@ -29,6 +29,8 @@
 *.cert
 *.bfttf
 *[Ff]irmware*.zip
+*[Ff]irmware*.7z
+*[Ff]irmware*.rar
 sysdata/
 *.keys
 prod.keys

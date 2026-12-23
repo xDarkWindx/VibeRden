@@ -516,7 +516,11 @@ pub(crate) fn is_forbidden_tracked_path(path: &str) -> Option<&'static str> {
     if lower.starts_with("sysdata/") || lower.contains("/sysdata/") {
         return Some("console firmware folder");
     }
-    if filename.contains("firmware") && filename.ends_with(".zip") {
+    if filename.contains("firmware")
+        && [".zip", ".7z", ".rar"]
+            .iter()
+            .any(|end| filename.ends_with(end))
+    {
         return Some("console firmware package");
     }
     if filename.contains(".log.") {
@@ -1463,6 +1467,7 @@ layer = "unsafe-island"
         assert!(is_forbidden_tracked_path("game.nsp").is_some());
         assert!(is_forbidden_tracked_path("fonts/FontStandard.bfttf").is_some());
         assert!(is_forbidden_tracked_path("roms/Firmware.22.1.0.zip").is_some());
+        assert!(is_forbidden_tracked_path("roms/Firmware.22.1.0.7z").is_some());
         assert!(is_forbidden_tracked_path("user/sysdata/readme.txt").is_some());
         assert!(is_forbidden_tracked_path("crates/viberden-cli/src/firmware.rs").is_none());
         assert!(is_forbidden_tracked_path("crates/x/assets/fonts/TextComplete.ttf").is_none());

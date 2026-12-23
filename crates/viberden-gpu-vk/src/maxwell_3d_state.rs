@@ -416,7 +416,8 @@ impl StencilState {
     }
 }
 
-/// Depth test, depth write, and depth bounds pipeline state (enters [`crate::Maxwell3dPipelineKey`]).
+/// Depth test, depth write, and depth bounds state. Everything but the two limits enters
+/// [`crate::Maxwell3dPipelineKey`]; the limits are set while recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DepthState {
     pub test_enable: bool,
@@ -441,17 +442,24 @@ impl Default for DepthState {
 }
 
 impl DepthState {
-    /// Canonicalizes depth state for pipeline cache hashing (normalizes bounds bits when disabled).
+    /// The part of the state a pipeline is built from: programs move the limits on every draw (the
+    /// reach of each light, for one), and they are dynamic state.
     #[must_use]
     pub(crate) const fn normalized_for_key(self) -> Self {
+        Self {
+            min_depth_bounds_bits: 0,
+            max_depth_bounds_bits: 0,
+            ..self
+        }
+    }
+
+    /// The limits to set before a draw, when it tests them.
+    #[must_use]
+    pub(crate) const fn dynamic_bounds(self) -> Option<[u32; 2]> {
         if self.bounds_test_enable {
-            self
+            Some([self.min_depth_bounds_bits, self.max_depth_bounds_bits])
         } else {
-            Self {
-                min_depth_bounds_bits: 0,
-                max_depth_bounds_bits: 0,
-                ..self
-            }
+            None
         }
     }
 }
@@ -2370,8 +2378,17 @@ mod tests {
             max_depth_bounds_bits: 0.75_f32.to_bits(),
             ..super::DepthState::default()
         };
-        assert_eq!(d_on.normalized_for_key(), d_on);
         assert_ne!(d_on.normalized_for_key(), d_off_b.normalized_for_key());
+        let d_moved = super::DepthState {
+            min_depth_bounds_bits: 0.5_f32.to_bits(),
+            ..d_on
+        };
+        assert_eq!(d_on.normalized_for_key(), d_moved.normalized_for_key());
+        assert_eq!(
+            d_moved.dynamic_bounds(),
+            Some([0.5_f32.to_bits(), 0.75_f32.to_bits()])
+        );
+        assert_eq!(d_off_a.dynamic_bounds(), None);
     }
 
     #[test]

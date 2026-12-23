@@ -20,7 +20,7 @@ use super::descriptors::{
 };
 use super::pipeline::{
     Maxwell3dTessellationStages, Maxwell3dVkPipeline, cmd_set_depth_bias_with_repr,
-    validate_depth_bias_params,
+    cmd_set_depth_bounds, validate_depth_bias_params,
 };
 use super::requests::{
     DrawKind, FusedDrawOutput, FusedDrawRequest, HeapDrawInput, ResidentDrawRequest,
@@ -1079,6 +1079,9 @@ impl Maxwell3dVkSession {
                 depth_bias,
                 force_unorm_depth_bias,
             );
+            if let Some(bounds) = desc.depth_state.dynamic_bounds() {
+                cmd_set_depth_bounds(dev, cb, bounds);
+            }
             if let Some(prep) = desc_set {
                 // SAFETY: `prep.set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
                 unsafe {
@@ -2504,6 +2507,9 @@ impl Maxwell3dVkSession {
         // SAFETY: `cb` is recording and pipeline enables `DynamicState::BLEND_CONSTANTS`.
         unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
         cmd_set_depth_bias_with_repr(depth_bias_ctrl, dev, cb, depth_bias, force_unorm_depth_bias);
+        if let Some(bounds) = req.desc.depth_state.dynamic_bounds() {
+            cmd_set_depth_bounds(dev, cb, bounds);
+        }
         if let Some(prep) = desc_set {
             // SAFETY: `prep.set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
             unsafe {

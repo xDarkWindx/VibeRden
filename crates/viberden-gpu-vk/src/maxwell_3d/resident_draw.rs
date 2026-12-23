@@ -27,7 +27,9 @@ use super::fused_draw::{
     DrawTransient, FusedTexUpload, check_mesh_groups, record_draw_invocation_cached,
 };
 use super::perf::Vk3dPerfAtomics;
-use super::pipeline::{cmd_set_depth_bias_with_repr, validate_depth_bias_params};
+use super::pipeline::{
+    cmd_set_depth_bias_with_repr, cmd_set_depth_bounds, validate_depth_bias_params,
+};
 use super::requests::{ResidentDrawOutput, ResidentDrawRequest, ResidentTexSource};
 use super::target_io::encode_u24_le_to_f32_le;
 use super::targets::{CachedFeedbackImage, PooledFeedbackImage, reclaim_transient_pools};
@@ -1920,6 +1922,12 @@ impl Maxwell3dVkSession {
                         force_unorm_depth_bias,
                     );
                     self.bound_depth_bias = Some(db_state);
+                }
+                if let Some(bounds) = req.desc.depth_state.dynamic_bounds()
+                    && self.bound_depth_bounds != Some(bounds)
+                {
+                    cmd_set_depth_bounds(&dev, cb, bounds);
+                    self.bound_depth_bounds = Some(bounds);
                 }
                 if let Some(prep) = desc_set {
                     if self.bound_heap_set.0 != p.pipeline_layout {

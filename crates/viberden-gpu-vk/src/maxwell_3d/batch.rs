@@ -123,6 +123,7 @@ impl Maxwell3dVkSession {
         self.bound_scissor = None;
         self.bound_blend_constants = None;
         self.bound_depth_bias = None;
+        self.bound_depth_bounds = None;
         self.bound_vbs = [None; 16];
         self.bound_ib = None;
         self.gfx_read_ssbo_as_geom = false;

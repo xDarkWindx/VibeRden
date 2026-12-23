@@ -468,6 +468,14 @@ pub(super) fn validate_depth_bias_params(
     Ok((constant, clamp, slope))
 }
 
+/// Sets the limits of the depth bounds test ([`DepthState::dynamic_bounds`]).
+pub(super) fn cmd_set_depth_bounds(dev: &ash::Device, cb: vk::CommandBuffer, bounds: [u32; 2]) {
+    let [min, max] = bounds.map(f32::from_bits);
+    // SAFETY: `cb` is recording, pipelines enable `DynamicState::DEPTH_BOUNDS`, and
+    // `validate_depth_bounds` kept both limits inside `0.0..=1.0` when the pipeline was looked up.
+    unsafe { dev.cmd_set_depth_bounds(cb, min, max) };
+}
+
 pub(super) fn cmd_set_depth_bias_with_repr(
     depth_bias_ctrl: Option<&ash::ext::depth_bias_control::Device>,
     dev: &ash::Device,
@@ -1827,8 +1835,6 @@ fn build_graphics_pipeline(
         .depth_write_enable(depth_state.write_enable)
         .depth_compare_op(depth_state.compare_op.to_vk())
         .depth_bounds_test_enable(depth_state.bounds_test_enable)
-        .min_depth_bounds(f32::from_bits(depth_state.min_depth_bounds_bits))
-        .max_depth_bounds(f32::from_bits(depth_state.max_depth_bounds_bits))
         .stencil_test_enable(stencil_state.enable)
         .front(stencil_state.front.to_vk())
         .back(stencil_state.back.to_vk());
@@ -1845,6 +1851,7 @@ fn build_graphics_pipeline(
         vk::DynamicState::SCISSOR,
         vk::DynamicState::BLEND_CONSTANTS,
         vk::DynamicState::DEPTH_BIAS,
+        vk::DynamicState::DEPTH_BOUNDS,
     ];
     let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
@@ -1986,6 +1993,8 @@ impl Maxwell3dVkSession {
         if blend_states.len() != target_formats.len() {
             return Err(E::RecorderStateViolation("mrt_blend_state_count_mismatch"));
         }
+        // The limits are not in the key, so a pipeline already built says nothing about them.
+        validate_depth_bounds(depth_state, &self.device_limits)?;
         let mut formats_arr = [MaxwellRtFormat::A8B8G8R8Unorm; MAX_COLOR_ATTACHMENTS];
         let mut norm_blends_arr = [BlendState::default(); MAX_COLOR_ATTACHMENTS];
         let fmt_len = target_formats.len();

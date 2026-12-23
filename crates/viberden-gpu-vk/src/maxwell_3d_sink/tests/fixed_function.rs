@@ -1255,8 +1255,10 @@ fn rtx_w18_rasterize_discard_and_depth_bounds() {
         GpuExecLimits::default(),
     )
     .unwrap();
+    let builds = std::sync::Arc::<crate::ShaderBuildCounters>::default();
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
         validation: true,
+        shader_builds: std::sync::Arc::clone(&builds),
         ..VkMaxwell3dSinkConfig::default()
     });
 
@@ -1339,6 +1341,28 @@ fn rtx_w18_rasterize_discard_and_depth_bounds() {
     push_one(&mut pb4, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
     push_one(&mut pb4, maxwell3d_reg::DRAW_END, 0);
     check_bounds_draw(submit(4, &pb4, &mut bus));
+
+    // 5) and 6) The limits belong to the draw, not to the pipeline: moving them changes what
+    // passes and builds nothing.
+    let built = builds.snapshot().built;
+    for (seq, lo, hi, want) in [
+        (5u64, 0.625_f32, 0.875_f32, [0, 0, 255, 255]),
+        (6, 0.4375, 0.5625, accepted),
+    ] {
+        let mut pb = Vec::new();
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::DEPTH_BOUNDS_BASE,
+            &[lo.to_bits(), hi.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        check_bounds_draw(submit(seq, &pb, &mut bus));
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), want, "{lo}..{hi}");
+    }
+    assert_eq!(builds.snapshot().built, built);
 
     let report = sink.finish().unwrap();
     assert_eq!(report.error_count, 0);

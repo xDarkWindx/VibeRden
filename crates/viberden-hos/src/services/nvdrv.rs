@@ -847,38 +847,31 @@ impl SyncpointTable {
         Some(slot.max_val)
     }
 
-    /// Advances the completed counter (`min_val`) of `id` by `delta` for reserved work that has
-    /// run.
+    /// Advances the completed counter (`min_val`) of `id` by `delta`, whoever made the increments,
+    /// and returns it.
+    ///
+    /// Host1x only knows this counter. The submitted threshold already covers what a submission
+    /// reserved; it only follows increments nobody declared, so that it is never behind.
     pub fn complete(&mut self, id: u32, delta: u32) -> Option<u32> {
         let idx = usize::try_from(id).ok()?;
         let slot = self.slots.get_mut(idx)?;
-        slot.min_val = slot.min_val.wrapping_add(delta);
-        let next = slot.min_val;
+        let next = slot.min_val.wrapping_add(delta);
+        slot.min_val = next;
+        if next.wrapping_sub(slot.max_val).cast_signed() > 0 {
+            slot.max_val = next;
+        }
         self.publish_min_val(idx, next);
         Some(next)
     }
 
-    /// Applies `delta` increments that ran without a reservation: both counters move, so work
-    /// still reserved on the syncpoint stays pending.
-    pub fn advance(&mut self, id: u32, delta: u32) -> Option<u32> {
-        let idx = usize::try_from(id).ok()?;
-        let slot = self.slots.get_mut(idx)?;
-        slot.max_val = slot.max_val.wrapping_add(delta);
-        slot.min_val = slot.min_val.wrapping_add(delta);
-        let next_min = slot.min_val;
-        let next_max = slot.max_val;
-        self.publish_min_val(idx, next_min);
-        Some(next_max)
-    }
-
-    /// Applies every increment recorded in `local` (a table a backend ran against) as unreserved
-    /// work.
-    pub fn advance_from(&mut self, local: &Self) {
+    /// Completes every increment that commands recorded in `local` (a table a backend ran
+    /// against).
+    pub fn complete_from(&mut self, local: &Self) {
         for (idx, slot) in local.slots.iter().enumerate() {
             if slot.max_val != 0
                 && let Ok(id) = u32::try_from(idx)
             {
-                let _ = self.advance(id, slot.max_val);
+                let _ = self.complete(id, slot.max_val);
             }
         }
     }
@@ -1810,8 +1803,12 @@ pub struct PendingGpuSubmit {
     pub channel_syncpoint: u32,
     /// Number of GPFIFO entries in this submit (for rejection accounting on failure).
     pub num_entries: u32,
-    /// Syncpoint increment delta to apply to `channel_syncpoint` upon `NvResult::Success`.
+    /// Increments the driver makes on `channel_syncpoint` after the commands
+    /// (`FENCE_INCREMENT`).
     pub fence_delta: u32,
+    /// Increments the commands make themselves, declared by the guest (`INCREMENT_VALUE`): they
+    /// raise the threshold handed out, and only the commands complete them.
+    pub in_band_increments: u32,
     /// Optional pre-submit syncpoint dependency (`SUBMIT_FLAG_FENCE_WAIT`) satisfied before enqueue.
     pub wait_fence: Option<(u32, u32)>,
     /// Deterministic guest GPU timestamp in nanoseconds captured in Step 2.
@@ -2395,6 +2392,7 @@ impl fmt::Debug for PendingGpuSubmit {
             .field("channel_syncpoint", &self.channel_syncpoint)
             .field("num_entries", &self.num_entries)
             .field("fence_delta", &self.fence_delta)
+            .field("in_band_increments", &self.in_band_increments)
             .field("gpu_time_ns", &self.gpu_time_ns)
             .field("ioctl_is_out", &self.ioctl_is_out)
             .field("is_domain", &self.is_domain)
@@ -2471,7 +2469,8 @@ impl PendingGpuSubmit {
         let Ok(mut state) = self.nvdrv_state.lock() else {
             return (NvResult::InvalidState, out_header);
         };
-        state.syncpoints.advance_from(&local_syncpoints);
+        let new_val = self.reserve_threshold(&mut state);
+        state.syncpoints.complete_from(&local_syncpoints);
         let mut owes = false;
         if let Some(OpenDevice::HostGpu(gpu)) = state.open_fds.get_mut(&self.channel_fd) {
             gpu.submit_count = gpu.submit_count.saturating_add(1);
@@ -2483,16 +2482,11 @@ impl PendingGpuSubmit {
                 owes = true;
             }
         }
-        let new_val = if owes {
-            state
+        if !owes {
+            let _ = state
                 .syncpoints
-                .reserve(self.channel_syncpoint, self.fence_delta)
-        } else {
-            state
-                .syncpoints
-                .advance(self.channel_syncpoint, self.fence_delta)
+                .complete(self.channel_syncpoint, self.fence_delta);
         }
-        .unwrap_or(0);
         let fence_id = i32::try_from(self.channel_syncpoint).unwrap_or(0);
         put_u32_le(&mut out_header, 12, 0);
         put_i32_le(&mut out_header, 16, fence_id);
@@ -2549,10 +2543,7 @@ impl PendingGpuSubmit {
                 gpu.submit_count = gpu.submit_count.saturating_add(1);
                 gpu.last_gpu_time_ns = self.gpu_time_ns;
             }
-            let val = state
-                .syncpoints
-                .reserve(self.channel_syncpoint, self.fence_delta)
-                .unwrap_or(0);
+            let val = self.reserve_threshold(&mut state);
             state.syncpoint_notify.begin_in_flight();
             (val, Arc::clone(&state.syncpoint_notify))
         };
@@ -2581,6 +2572,16 @@ impl PendingGpuSubmit {
         put_i32_le(&mut out_header, 16, fence_id);
         put_u32_le(&mut out_header, 20, new_val);
         (NvResult::Success, out_header)
+    }
+
+    /// Raises the submitted threshold by every increment this submission will cause, whoever makes
+    /// it, and returns it. Comes before any of them is applied.
+    fn reserve_threshold(&self, state: &mut NvDrvState) -> u32 {
+        let total = self.fence_delta.wrapping_add(self.in_band_increments);
+        state
+            .syncpoints
+            .reserve(self.channel_syncpoint, total)
+            .unwrap_or(0)
     }
 
     fn record_failure(&self, err: NvResult) -> (NvResult, [u8; 24]) {
@@ -2649,7 +2650,7 @@ pub fn resume_parked_gpu_channels(state_arc: &Arc<Mutex<NvDrvState>>) -> Result<
         }
     }
     let mut state = state_arc.lock().map_err(|_| NvResult::InvalidState)?;
-    state.syncpoints.advance_from(&local);
+    state.syncpoints.complete_from(&local);
     for (fd, outcome) in progress {
         let Some(OpenDevice::HostGpu(gpu)) = state.open_fds.get_mut(&fd) else {
             continue;
@@ -3057,7 +3058,7 @@ impl NvDrvState {
         local_syncpoints: &SyncpointTable,
         parked: bool,
     ) {
-        self.syncpoints.advance_from(local_syncpoints);
+        self.syncpoints.complete_from(local_syncpoints);
         if parked && let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&channel_fd) {
             gpu.owed_fences.push_back(fence_delta);
         } else {
@@ -3072,7 +3073,7 @@ impl NvDrvState {
         local_syncpoints: &SyncpointTable,
         outcome: Result<usize, NvResult>,
     ) {
-        self.syncpoints.advance_from(local_syncpoints);
+        self.syncpoints.complete_from(local_syncpoints);
         let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&channel_fd) else {
             return;
         };
@@ -6052,9 +6053,18 @@ impl NvDrvState {
             }
         }
 
-        let inc_base = if fence_increment { 2u32 } else { 0u32 };
-        let inc_extra = if increment_value { fence_val_in } else { 0u32 };
-        let delta = inc_base.wrapping_add(inc_extra);
+        // On the Switch 2 ABI the driver makes the increments of `INCREMENT_VALUE`; on Switch 1 the
+        // guest declares with it how many its own commands make.
+        let fence_delta = if fence_increment {
+            2
+        } else {
+            native_completion
+        };
+        let in_band_increments = if increment_value && native_completion == 0 {
+            fence_val_in
+        } else {
+            0
+        };
 
         if num_entries > 0 {
             let Some(backend_arc) = self.gpu_backend.as_ref().map(Arc::clone) else {
@@ -6092,7 +6102,8 @@ impl NvDrvState {
                     tsg_id,
                     channel_syncpoint: syncpoint_id,
                     num_entries,
-                    fence_delta: delta,
+                    fence_delta,
+                    in_band_increments,
                     wait_fence,
                     gpu_time_ns,
                     header_buf: buf,
@@ -6114,8 +6125,9 @@ impl NvDrvState {
 
         let new_val = self
             .syncpoints
-            .increment_sync(syncpoint_id, delta)
+            .reserve(syncpoint_id, fence_delta.wrapping_add(in_band_increments))
             .unwrap_or(0);
+        let _ = self.syncpoints.complete(syncpoint_id, fence_delta);
 
         let fence_id = i32::try_from(syncpoint_id).unwrap_or(0);
         put_u32_le(&mut buf, 12, 0);
@@ -6744,14 +6756,7 @@ impl NvDrvState {
             }
         }
         for &sp_id in cmdbuf_inc_syncpts {
-            let Some(slot) = self.syncpoints.slot(sp_id) else {
-                continue;
-            };
-            if slot.max_val.wrapping_sub(slot.min_val).cast_signed() > 0 {
-                let _ = self.syncpoints.complete(sp_id, 1);
-            } else {
-                let _ = self.syncpoints.advance(sp_id, 1);
-            }
+            let _ = self.syncpoints.complete(sp_id, 1);
         }
         for &(id, _) in syncpt_incrs {
             if let Some(slot) = self.syncpoints.slot(id) {
@@ -8554,18 +8559,86 @@ mod tests {
         let mut table = SyncpointTable::new();
         let id = table.allocate_syncpoint().unwrap();
         // A finished submit (+2), then a parked one whose fence is handed out at 4.
-        assert_eq!(table.advance(id, 2), Some(2));
+        assert_eq!(table.increment_sync(id, 2), Some(2));
         assert_eq!(table.reserve(id, 2), Some(4));
         assert_eq!(table.read_allocated(id), Some(2));
-        // An in-band increment that runs meanwhile moves both counters, keeping the debt.
+        // An increment the commands make moves the completed counter alone, as on Host1x.
         let mut local = SyncpointTable::new();
         let _ = local.increment_sync(id, 1);
-        table.advance_from(&local);
+        table.complete_from(&local);
         assert_eq!(table.read_allocated(id), Some(3));
-        assert_eq!(table.slot(id).unwrap().max_val, 5);
-        // The parked submit completes.
+        assert_eq!(table.slot(id).unwrap().max_val, 4);
+        // The parked submit completes; the undeclared increment leaves no threshold behind.
         assert_eq!(table.complete(id, 2), Some(5));
-        assert_eq!(table.read_allocated(id), Some(5));
+        assert_eq!(table.slot(id).unwrap().max_val, 5);
+    }
+
+    /// A GPU thread that has not run anything yet.
+    struct HeldBackend(Arc<Mutex<Vec<AsyncGpuSubmitJob>>>);
+
+    impl NvGpuChannelBackend for HeldBackend {
+        fn is_async(&self) -> bool {
+            true
+        }
+
+        fn enqueue_async_submit(&mut self, job: AsyncGpuSubmitJob) -> NvResult {
+            self.0.lock().expect("jobs").push(job);
+            NvResult::Success
+        }
+
+        fn submit_gpfifo(
+            &mut self,
+            _: i32,
+            _: &[u64],
+            _: &OwnedNvGpuAsView,
+            _: &mut SyncpointTable,
+            _: u64,
+        ) -> NvResult {
+            NvResult::NotImplemented
+        }
+    }
+
+    #[test]
+    fn only_the_commands_complete_the_increments_the_guest_declares() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (fd, _) = env.open("/dev/nvhost-gpu");
+        let (_, out) = env.ioctl1(fd, make_ioctl(b'H', 0x18, 32, true, true), &[0u8; 32], 32);
+        let sp = u32::try_from(get_i32_le(&out, 12)).expect("sp");
+        let jobs = Arc::new(Mutex::new(Vec::new()));
+        env.state
+            .lock()
+            .expect("lock")
+            .attach_gpu_backend(Box::new(HeldBackend(Arc::clone(&jobs))));
+        let completed = |env: &NvTestEnv| {
+            let st = env.state.lock().expect("lock");
+            st.syncpoints().read_allocated(sp).expect("allocated")
+        };
+
+        // One entry whose commands make the 4 increments declared; the driver adds none.
+        let mut hdr = [0u8; 24];
+        put_u32_le(&mut hdr, 8, 1);
+        put_u32_le(&mut hdr, 12, SUBMIT_FLAG_INCREMENT_VALUE);
+        put_u32_le(&mut hdr, 20, 4);
+        let submit = make_ioctl(b'H', 0x1B, 24, true, true);
+        let (rc, out) = env.ioctl2(fd, submit, &hdr, &[0u8; 8], 24);
+        assert_eq!(rc, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 20), 4);
+        assert_eq!(completed(&env), 0, "nothing has run");
+
+        let job = jobs.lock().expect("jobs").remove(0);
+        let mut by_commands = SyncpointTable::new();
+        for _ in 0..4 {
+            let _ = by_commands.increment_sync(sp, 1);
+        }
+        env.state.lock().expect("lock").record_async_submit_outcome(
+            job.channel_fd,
+            job.channel_syncpoint,
+            job.fence_delta,
+            &by_commands,
+            false,
+        );
+        assert_eq!(completed(&env), 4, "the threshold handed out, and no more");
     }
 
     #[test]
@@ -11724,7 +11797,14 @@ mod tests {
             assert!(format!("{st:?}").contains("gpu_backend_attached: true"));
         }
 
-        // 1. Ioctl2 non-empty SubmitGpfifo succeeds and applies FENCE_INCREMENT (+2 on top of backend's +1 = 3).
+        let counters = |env: &NvTestEnv| {
+            let st = env.state.lock().expect("lock");
+            let slot = st.syncpoints().slot(ch_sp).expect("slot");
+            (slot.min_val, slot.max_val)
+        };
+
+        // 1. Ioctl2 non-empty SubmitGpfifo succeeds and hands out FENCE_INCREMENT's threshold (2). The commands also
+        // increment once, undeclared: 3 completed.
         let submit_i2 = make_ioctl(b'H', 0x1B, 24, true, true);
         let mut hdr = [0u8; 24];
         put_u32_le(&mut hdr, 8, 2);
@@ -11736,13 +11816,15 @@ mod tests {
         assert_eq!(rc, NvResult::Success.as_u32());
         assert_eq!(get_u32_le(&out, 12), 0);
         assert_eq!(get_i32_le(&out, 16), i32::try_from(ch_sp).expect("sp"));
-        assert_eq!(get_u32_le(&out, 20), 3);
+        assert_eq!(get_u32_le(&out, 20), 2);
+        assert_eq!(counters(&env), (3, 3));
         assert_eq!(
             translated.lock().expect("lock").as_slice(),
             &[Some((GuestVAddr::new(0x5_0000_0000), 0x100))]
         );
 
-        // 2. Ioctl1 0x08 (trailing inline entries) succeeds with INCREMENT_VALUE (+4 on top of +1 = 5 -> 8).
+        // 2. Ioctl1 0x08 (trailing inline entries): INCREMENT_VALUE declares 4 increments. The
+        // commands made one, and nobody makes the others for them.
         let submit_trailing = make_ioctl(b'H', 0x08, 24, true, true);
         let mut trailing_buf = vec![0u8; 32];
         put_u32_le(&mut trailing_buf, 8, 1);
@@ -11751,16 +11833,18 @@ mod tests {
         put_u64_le(&mut trailing_buf, 24, entry0);
         let (trailing_rc, trailing_out) = env.ioctl1(gpu_fd, submit_trailing, &trailing_buf, 24);
         assert_eq!(trailing_rc, NvResult::Success.as_u32());
-        assert_eq!(get_u32_le(&trailing_out, 20), 8);
+        assert_eq!(get_u32_le(&trailing_out, 20), 7);
+        assert_eq!(counters(&env), (4, 7));
 
-        // 3. Ioctl1 0x1B (kickoff reading entries from guest VA) succeeds (+1 from backend -> 9).
+        // 3. Ioctl1 0x1B (kickoff reading entries from guest VA) succeeds, declaring nothing.
         let submit_kickoff = make_ioctl(b'H', 0x1B, 24, true, true);
         let mut kickoff_hdr = [0u8; 24];
         put_u64_le(&mut kickoff_hdr, 0, 0x8_0000_1000);
         put_u32_le(&mut kickoff_hdr, 8, 2);
         let (kickoff_rc, kickoff_out) = env.ioctl1(gpu_fd, submit_kickoff, &kickoff_hdr, 24);
         assert_eq!(kickoff_rc, NvResult::Success.as_u32());
-        assert_eq!(get_u32_le(&kickoff_out, 20), 9);
+        assert_eq!(get_u32_le(&kickoff_out, 20), 7);
+        assert_eq!(counters(&env), (5, 7));
 
         // Kickoff with null gpfifo_va fails closed without advancing syncpoint.
         let mut bad_kickoff = [0u8; 24];
@@ -11769,16 +11853,7 @@ mod tests {
         put_u32_le(&mut bad_kickoff, 12, SUBMIT_FLAG_FENCE_INCREMENT);
         let (rc_null, _) = env.ioctl1(gpu_fd, submit_kickoff, &bad_kickoff, 24);
         assert_eq!(rc_null, NvResult::InvalidAddress.as_u32());
-        assert_eq!(
-            env.state
-                .lock()
-                .expect("lock")
-                .syncpoints()
-                .slot(ch_sp)
-                .expect("slot")
-                .max_val,
-            9
-        );
+        assert_eq!(counters(&env), (5, 7));
 
         // Kickoff at exact MAX_GPFIFO_ENTRIES_PER_SUBMIT boundary passes the size cap (reaches
         // read_guest_bytes and fails with InvalidAddress for unmapped VA), while +1 fails with InvalidSize.
@@ -11828,7 +11903,8 @@ mod tests {
         assert_eq!(rc_err, NvResult::NotSupported.as_u32());
         {
             let mut st = env.state.lock().expect("lock");
-            assert_eq!(st.syncpoints().slot(ch_sp).expect("slot").max_val, 9);
+            let slot = st.syncpoints().slot(ch_sp).expect("slot");
+            assert_eq!((slot.min_val, slot.max_val), (5, 7));
             assert_eq!(st.gpfifo_submits_rejected(), 4);
             assert!(st.gpu_backend.is_some());
             st.detach_gpu_backend();
@@ -12060,7 +12136,7 @@ mod tests {
         let out_b = env.mem.read_raw(BUF_B0_VA, 24);
         assert_eq!(get_u32_le(&out_b, 12), 0);
         assert_eq!(get_i32_le(&out_b, 16), i32::try_from(ch_sp).expect("sp"));
-        assert_eq!(get_u32_le(&out_b, 20), 3);
+        assert_eq!(get_u32_le(&out_b, 20), 2);
 
         // 2. Ioctl1 0x1B (KickoffPb) failure in submit_gpfifo:
         //    Step 2 makes ZERO calls; Step 3 returns error and commits ZERO syncpoints!
@@ -12252,7 +12328,7 @@ mod tests {
         let out_c = env.mem.read_raw(BUF_C0_VA, 24);
         assert_eq!(get_u32_le(&out_c, 12), 0);
         assert_eq!(get_i32_le(&out_c, 16), i32::try_from(ch_sp).expect("sp"));
-        assert_eq!(get_u32_le(&out_c, 20), 6); // 3 + 1 (backend) + 2 (FENCE_INCREMENT)
+        assert_eq!(get_u32_le(&out_c, 20), 5); // 2 + 1 (undeclared, by the commands) + 2
     }
 
     fn encode_ch_cmd(mode: u32, offset: u32, value: u32) -> u32 {
@@ -14723,26 +14799,24 @@ mod tests {
         assert_eq!(state.syncpoints_mut().reserve(sp, 3), Some(3));
         assert_eq!(published.read(sp), Some(0));
 
-        // `complete` and `advance` advance `min_val` and publish immediately.
+        // `complete` advances `min_val` and publishes immediately.
         assert_eq!(state.syncpoints_mut().complete(sp, 2), Some(2));
         assert_eq!(published.read(sp), Some(2));
-        assert_eq!(state.syncpoints_mut().advance(sp, 4), Some(7));
-        assert_eq!(published.read(sp), Some(6));
 
-        // `advance_from` aggregates local increments into the published mirror.
+        // `complete_from` aggregates local increments into the published mirror.
         let mut local = SyncpointTable::new();
         assert_eq!(local.increment_sync(sp, 5), Some(5));
-        state.syncpoints_mut().advance_from(&local);
-        assert_eq!(published.read(sp), Some(11));
+        state.syncpoints_mut().complete_from(&local);
+        assert_eq!(published.read(sp), Some(7));
 
         // `increment_sync` publishes the synchronized value.
-        assert_eq!(state.syncpoints_mut().increment_sync(sp, 2), Some(14));
-        assert_eq!(published.read(sp), Some(14));
+        assert_eq!(state.syncpoints_mut().increment_sync(sp, 2), Some(9));
+        assert_eq!(published.read(sp), Some(9));
 
         // A cloned snapshot table is detached and must not overwrite live published values.
         let mut detached = state.syncpoints().clone();
-        assert_eq!(detached.increment_sync(sp, 99), Some(113));
-        assert_eq!(published.read(sp), Some(14));
+        assert_eq!(detached.increment_sync(sp, 99), Some(108));
+        assert_eq!(published.read(sp), Some(9));
 
         // Freeing resets the published value back to 0.
         state.syncpoints_mut().free_syncpoint(sp);

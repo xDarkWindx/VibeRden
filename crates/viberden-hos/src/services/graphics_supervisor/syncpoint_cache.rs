@@ -218,7 +218,7 @@ mod tests {
     fn requested_counters_are_written_acknowledged_and_then_followed() {
         let (mut cache, mut table, mut mem) = rig();
         let a = table.allocate_syncpoint().unwrap();
-        let _ = table.advance(a, 5);
+        let _ = table.increment_sync(a, 5);
         assert_eq!(cache.refresh(&table, &mut mem), None, "nothing requested");
 
         // Counter `a` and an unallocated one (70, group 1) are requested.
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(cache.refresh(&table, &mut mem), None, "already answered");
 
         // A published counter follows the syncpoint, across a 32-bit wrap.
-        let _ = table.advance(a, u32::MAX);
+        let _ = table.increment_sync(a, u32::MAX);
         assert_eq!(cache.refresh(&table, &mut mem), None);
         assert_eq!(value(&mem, u64::from(a)), (1 << 32) | 4);
         assert_eq!(

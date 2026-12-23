@@ -19040,7 +19040,10 @@ fn run_guest_image_with_meta(
                 if let Some(log) = session_log.as_ref() {
                     h.attach_session_log(Arc::clone(log));
                 }
-                let has_firmware = meta.firmware.is_some();
+                let has_firmware = meta
+                    .firmware
+                    .as_ref()
+                    .is_some_and(|firmware| firmware.is_usable());
                 h.live.firmware_gaps = Some((Arc::clone(&firmware_gaps), has_firmware, 0));
                 if let Some(ctrl) = control_ctx.as_ref() {
                     ctrl.live.hid_attached.store(true, Ordering::Release);

@@ -44,6 +44,13 @@ pub(crate) struct Firmware {
     pub(crate) summary: String,
 }
 
+impl Firmware {
+    /// Whether any file in the folder could be read.
+    pub(crate) fn is_usable(&self) -> bool {
+        !self.archives.is_empty() || self.fonts.iter().any(Option::is_some)
+    }
+}
+
 impl fmt::Debug for Firmware {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.summary)
@@ -222,9 +229,10 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("e.nca"), "{summary}");
+        assert!(firmware.is_usable());
 
         let closed = open(&dir, None).unwrap().unwrap();
-        assert!(closed.archives.is_empty());
+        assert!(!closed.is_usable());
         assert_eq!(closed.summary, "files=4 used=0 note=\"no prod.keys\"");
         fs::remove_dir_all(&dir).unwrap();
     }

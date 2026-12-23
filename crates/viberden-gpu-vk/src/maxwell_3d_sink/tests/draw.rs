@@ -2285,6 +2285,19 @@ fn mrt_precondition_rejects_dim_mismatch_and_aliasing() {
         Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"))
     );
 
+    // The draw knows which targets it uses once it has its programs: this one writes both.
+    let vs = build_shader_stream(
+        MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+        &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+    );
+    let fs = build_shader_stream(
+        MaxwellHeader::synthetic_fragment(&[], 0xFF, false),
+        &[enc_exit()],
+    );
+    bus.write_bytes(0x5_0000, &vs);
+    bus.write_bytes(0x5_1000, &fs);
+    cmd.vertex_program.gpu_va = GpuVAddr::new(0x5_0000);
+    cmd.fragment_program.gpu_va = GpuVAddr::new(0x5_1000);
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
     assert_eq!(
         sink.draw(&cmd, &mut bus),

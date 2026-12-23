@@ -72,6 +72,8 @@ pub(super) struct ValidatedDrawContext {
     pub(super) via_header_index: bool,
     pub(super) rasterizer_state: RasterizerState,
     pub(super) stencil_state: StencilState,
+    /// The depth buffer, when the draw tests or writes it.
+    zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,7 +90,9 @@ pub(super) fn validate_draw_preconditions(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &dyn GpuMemoryBus,
 ) -> Result<ValidatedDrawContext, GpuExecError> {
-    validate_draw_preconditions_into(cmd, bus, Vec::new(), Vec::new(), None)
+    let ctx = validate_draw_preconditions_into(cmd, Vec::new(), Vec::new())?;
+    check_draw_target_alias(&ctx.rts, ctx.zeta, None, bus)?;
+    Ok(ctx)
 }
 
 /// Rejects RTs and ZETA that share physical memory. Returns `false` without a verdict when `bus`
@@ -147,13 +151,10 @@ fn check_rt_zeta_backing_alias(
     Ok(())
 }
 
-#[expect(clippy::too_many_lines, reason = "one check per draw precondition")]
 fn validate_draw_preconditions_into(
     cmd: &Maxwell3dDrawSnapshot,
-    bus: &dyn GpuMemoryBus,
     mut rts: Vec<Option<Maxwell3dRenderTarget>>,
     mut formats: Vec<MaxwellRtFormat>,
-    mut alias_cache: Option<(&mut Vec<RtAliasValidKey>, &mut PhysRangeCache)>,
 ) -> Result<ValidatedDrawContext, GpuExecError> {
     rts.clear();
     formats.clear();
@@ -265,6 +266,29 @@ fn validate_draw_preconditions_into(
         None
     };
 
+    Ok(ValidatedDrawContext {
+        rts,
+        formats,
+        pixel_width,
+        height,
+        via_header_index,
+        rasterizer_state,
+        stencil_state,
+        zeta: zeta_checked,
+    })
+}
+
+/// Rejects a draw whose targets share memory.
+///
+/// Only for the targets the draw uses: a game often leaves the ones of another pass bound next to
+/// its own, over memory it has reused since, and hardware does not touch a target that the fragment
+/// program has no output for.
+fn check_draw_target_alias(
+    rts: &[Option<Maxwell3dRenderTarget>],
+    zeta_checked: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+    mut alias_cache: Option<(&mut Vec<RtAliasValidKey>, &mut PhysRangeCache)>,
+    bus: &dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
     // Check pairwise physical aliasing among active RTs and ZETA. When mapping epochs are
     // available, memoize validated `(rt_ranges, zeta_range)` tuples (8-entry LRU) and resolve
     // each unique range at most once through `PhysRangeCache` on a miss.
@@ -301,12 +325,12 @@ fn validate_draw_preconditions_into(
         if !cache_hit {
             let mut checked = false;
             if let Some((_, ref mut phys_cache)) = alias_cache {
-                checked = rt_zeta_alias_checked_by_phys(&rts, zeta_checked, phys_cache, bus)?;
+                checked = rt_zeta_alias_checked_by_phys(rts, zeta_checked, phys_cache, bus)?;
             }
             // A bus without physical ranges (e.g. trace replay) resolves to nothing, and nothing
             // never overlaps: compare its backing ranges instead of passing by default.
             if !checked {
-                check_rt_zeta_backing_alias(&rts, zeta_checked, bus)?;
+                check_rt_zeta_backing_alias(rts, zeta_checked, bus)?;
             }
             if let (Some((ref mut cache, _)), Some(key)) = (alias_cache, cache_key) {
                 cache.insert(0, key);
@@ -314,15 +338,7 @@ fn validate_draw_preconditions_into(
             }
         }
     }
-    Ok(ValidatedDrawContext {
-        rts,
-        formats,
-        pixel_width,
-        height,
-        via_header_index,
-        rasterizer_state,
-        stencil_state,
-    })
+    Ok(())
 }
 
 /// Derives offscreen render dimensions for a legal targetless 3D draw (no color RTs and no ZETA,
@@ -797,10 +813,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         }
         let mut ctx = validate_draw_preconditions_into(
             cmd,
-            bus,
             std::mem::take(&mut self.scratch_ctx_rts),
             std::mem::take(&mut self.scratch_ctx_formats),
-            Some((&mut self.rt_alias_valid_cache, &mut self.phys_range_cache)),
         )?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
@@ -1176,6 +1190,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 }
             }
         }
+        check_draw_target_alias(
+            &ctx.rts,
+            ctx.zeta,
+            Some((&mut self.rt_alias_valid_cache, &mut self.phys_range_cache)),
+            bus,
+        )?;
         let mut vertex_layout = std::mem::take(&mut self.scratch_vertex_layout);
         map_maxwell_vertex_layout_for_inputs_into(
             &cmd.vertex_streams,

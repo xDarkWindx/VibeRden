@@ -871,6 +871,23 @@ const SYSTEM_DATA_ID_NG_WORD_1: u64 = 0x0100_0000_0000_0806;
 const SYSTEM_DATA_ID_SYSTEM_VERSION: u64 = 0x0100_0000_0000_0809;
 const SYSTEM_DATA_ID_NG_WORD_2: u64 = 0x0100_0000_0000_0823;
 
+/// End of the tables of a Mii texture file: the header, the size and the alignment of 11 kinds, and
+/// 0x1C bytes for each of the 327 textures.
+const MII_TEXTURE_TABLES_END: usize = 0xC + 11 * 8 + 327 * 0x1C;
+/// End of the tables of a Mii shape file: the header, the size and the alignment of 12 kinds, 0x58
+/// bytes for each of the 857 shapes, and where each of the 132 hairs puts its parts (0x48 and 0x24).
+const MII_SHAPE_TABLES_END: usize = 0xC + 12 * 8 + 857 * 0x58 + 132 * (0x48 + 0x24);
+
+/// A Mii resource file in which every part exists and is empty, which games skip. They index the
+/// tables without looking at the size of the file, so a short one gives them whatever follows it.
+fn empty_mii_resource(magic: [u8; 4], tables_end: usize) -> Vec<u8> {
+    let mut file = Vec::with_capacity(tables_end);
+    file.extend_from_slice(&magic);
+    file.extend_from_slice(&1u32.to_le_bytes());
+    file.resize(tables_end, 0);
+    file
+}
+
 /// Synthesizes built-in Horizon OS system data archives (`MiiModel`, `NgWord1`, `SystemVersion`,
 /// `NgWord2`) as valid read-only `RomFS` level-3 [`VirtualStorage`] images
 /// (`Vibeden/src/core/file_sys/system_archive/`).
@@ -880,38 +897,32 @@ fn synthesize_builtin_system_data_archive(data_id: u64) -> Option<Arc<dyn Virtua
             static MII_MODEL: OnceLock<Option<Arc<dyn VirtualStorage>>> = OnceLock::new();
             MII_MODEL
                 .get_or_init(|| {
-                    const NFTR_STANDARD: [u8; 0x10] = [
-                        b'N', b'F', b'T', b'R', 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                        0x00, 0x00, 0x00, 0x00,
-                    ];
-                    const NFSR_STANDARD: [u8; 0x10] = [
-                        b'N', b'F', b'S', b'R', 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                        0x00, 0x00, 0x00, 0x00,
-                    ];
+                    let textures = empty_mii_resource(*b"NFTR", MII_TEXTURE_TABLES_END);
+                    let shapes = empty_mii_resource(*b"NFSR", MII_SHAPE_TABLES_END);
                     let entries = vec![
                         RomFsEntry {
                             path: String::from("NXTextureLowLinear.dat"),
-                            data: NFTR_STANDARD.to_vec(),
+                            data: textures.clone(),
                         },
                         RomFsEntry {
                             path: String::from("NXTextureLowSRGB.dat"),
-                            data: NFTR_STANDARD.to_vec(),
+                            data: textures.clone(),
                         },
                         RomFsEntry {
                             path: String::from("NXTextureMidLinear.dat"),
-                            data: NFTR_STANDARD.to_vec(),
+                            data: textures.clone(),
                         },
                         RomFsEntry {
                             path: String::from("NXTextureMidSRGB.dat"),
-                            data: NFTR_STANDARD.to_vec(),
+                            data: textures.clone(),
                         },
                         RomFsEntry {
                             path: String::from("ShapeHigh.dat"),
-                            data: NFSR_STANDARD.to_vec(),
+                            data: shapes.clone(),
                         },
                         RomFsEntry {
                             path: String::from("ShapeMid.dat"),
-                            data: NFSR_STANDARD.to_vec(),
+                            data: shapes.clone(),
                         },
                     ];
                     let image = build_romfs_image(&entries).ok()?;
@@ -5042,6 +5053,33 @@ mod tests {
             .result,
             ResultCode::SUCCESS
         );
+    }
+
+    /// New Super Mario Bros. U Deluxe read past the end of a file with only a header, took what it
+    /// found for a texture and used a buffer it had not created.
+    #[test]
+    fn the_mii_resource_files_hold_every_table_games_index() {
+        // Where the library of the games looks for the last nose texture and the last hair.
+        let last_texture = 0x2230 + 17 * 0x1C;
+        let last_hair = 0x14C24 + 131 * 0x24;
+        assert_eq!(MII_TEXTURE_TABLES_END, last_texture + 0x1C);
+        assert_eq!(MII_SHAPE_TABLES_END, last_hair + 0x24);
+
+        let archive = synthesize_builtin_system_data_archive(SYSTEM_DATA_ID_MII_MODEL).unwrap();
+        let mut image = vec![0; usize::try_from(archive.size()).unwrap()];
+        archive.read_at(0, &mut image).unwrap();
+        for (magic, files, size) in [
+            (b"NFTR\x01\0\0\0", 4, MII_TEXTURE_TABLES_END),
+            (b"NFSR\x01\0\0\0", 2, MII_SHAPE_TABLES_END),
+        ] {
+            let starts: Vec<usize> = (0..image.len())
+                .filter(|&at| image[at..].starts_with(magic))
+                .collect();
+            assert_eq!(starts.len(), files);
+            for at in starts {
+                assert!(image[at + 8..at + size].iter().all(|&byte| byte == 0));
+            }
+        }
     }
 
     #[test]

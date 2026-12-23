@@ -2,6 +2,7 @@
 //! texture that were drawn one by one.
 
 use std::ops::BitOr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use ash::vk;
@@ -9,15 +10,19 @@ use ash::vk::{BufferUsageFlags as BufUse, ImageLayout as Lay, MemoryPropertyFlag
 
 use super::barriers::{cmd_resident_surface_barrier, cmd_resident_surface_barrier_mip};
 use super::fused_draw::DrawTransient;
+use super::hand_over::{BytesRun, SourceImage};
 use super::requests::GuestLevel;
 use super::targets::{CachedMipChainImage, LevelContent, PooledFeedbackImage};
-use super::{Maxwell3dVkSession, MipChainSlice, Res, finished_err};
+use super::{ConvertedLevel, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::VkBackendError as E;
-use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey, ResidentSurfaceTable};
+use crate::resident_surfaces::{
+    FxHashMap, ResidentSurfaceKey, ResidentSurfaceTable, canonical_resident_color_format,
+};
 use crate::resources::{
     VkBufferEntry, compatible_formats_for, copy_format_for_view,
     create_2d_mip_array_image_mutable_with_flags, dev_handles,
 };
+use crate::surface_bytes::Conventions;
 
 /// What tells one image of copies from another in the pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,13 +66,14 @@ pub(super) struct MipChainCopy {
 
 enum MipChainCopySource {
     Surface(ResidentSurfaceKey),
+    Converted(ResidentSurfaceKey, Arc<ConvertedLevel>, BytesRun),
     Buffer(vk::Buffer),
 }
 
 impl MipChainCopy {
     pub(super) const fn surface(&self) -> Option<&ResidentSurfaceKey> {
         match &self.source {
-            MipChainCopySource::Surface(key) => Some(key),
+            MipChainCopySource::Surface(key) | MipChainCopySource::Converted(key, ..) => Some(key),
             MipChainCopySource::Buffer(_) => None,
         }
     }
@@ -149,17 +155,32 @@ impl Maxwell3dVkSession {
             .ok_or_else(finished_err)?;
         let mip_levels = req.mip_levels.max(1);
         let array_layers = req.array_layers.max(1);
-        let (first_image_id, format, aspect_all) = {
+        let (first_image_id, format, aspect_all, bytes_key) = {
             let entry = self
                 .resident_surfaces
                 .find(&first.surface, first.handle)
                 .and_then(|handle| self.resident_surfaces.get_by_handle(handle))
                 .ok_or_else(finished_err)?;
-            (
-                entry.image_id,
-                copy_format_for_view(entry.base_format, req.vk_format),
-                entry.aspects(),
-            )
+            if let Some(level) = &first.converted {
+                let key = &level.plan.target.key;
+                (
+                    entry.image_id,
+                    canonical_resident_color_format(req.vk_format),
+                    req.aspect,
+                    Some((
+                        Arc::clone(&key.phys_ranges),
+                        key.layout,
+                        key.zeta_guest_format,
+                    )),
+                )
+            } else {
+                (
+                    entry.image_id,
+                    copy_format_for_view(entry.base_format, req.vk_format),
+                    entry.aspects(),
+                    None,
+                )
+            }
         };
         self.feedback_copy_seq = self.feedback_copy_seq.saturating_add(1);
         let fb_seq = self.feedback_copy_seq;
@@ -171,6 +192,7 @@ impl Maxwell3dVkSession {
             array_layers,
             req.cube_compatible,
             format,
+            bytes_key,
         );
         if !self.mip_chain_cache.contains_key(&cache_key) {
             self.perf.wk_mc_misses.fetch_add(1, Ordering::Relaxed);
@@ -188,7 +210,7 @@ impl Maxwell3dVkSession {
                             })
                     })
                     .min_by_key(|(_, v)| v.last_used)
-                    .map(|(&k, _)| k)
+                    .map(|(k, _)| k.clone())
                     && let Some(evicted) = self.mip_chain_cache.remove(&victim_key)
                 {
                     self.perf.wk_mc_evicts.fetch_add(1, Ordering::Relaxed);
@@ -205,7 +227,7 @@ impl Maxwell3dVkSession {
                 sample_count: vk::SampleCountFlags::TYPE_1,
             })?;
             self.mip_chain_cache.insert(
-                cache_key,
+                cache_key.clone(),
                 CachedMipChainImage {
                     fb,
                     levels: FxHashMap::default(),
@@ -213,6 +235,11 @@ impl Maxwell3dVkSession {
                 },
             );
         }
+        let bytes_run = first
+            .converted
+            .as_ref()
+            .map(|level| self.bytes_run(level.plan.buffer_bytes, transient))
+            .transpose()?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
         let cached = self
@@ -240,8 +267,15 @@ impl Maxwell3dVkSession {
             if !cached.holds(slice.layer, slice.mip, content) {
                 self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
                 self.perf.wk_mc_copies.fetch_add(1, Ordering::Relaxed);
+                let surface = slice.surface.clone();
+                let source = match (&slice.converted, bytes_run) {
+                    (Some(level), Some(run)) => {
+                        MipChainCopySource::Converted(surface, Arc::clone(level), run)
+                    }
+                    _ => MipChainCopySource::Surface(surface),
+                };
                 copies.push(MipChainCopy {
-                    source: MipChainCopySource::Surface(slice.surface.clone()),
+                    source,
                     image,
                     aspect: aspect_all,
                     copied: aspect_all,
@@ -298,7 +332,7 @@ pub(super) fn record_mip_chain_copies(
 ) -> Res<()> {
     for copy in copies {
         let source = match &copy.source {
-            MipChainCopySource::Surface(key) => {
+            MipChainCopySource::Surface(key) | MipChainCopySource::Converted(key, ..) => {
                 let entry = surfaces.get_mut(key).ok_or_else(finished_err)?;
                 if entry.current_layout == Lay::GENERAL {
                     // Copies read from the general layout, and earlier writes were already waited
@@ -309,13 +343,17 @@ pub(super) fn record_mip_chain_copies(
                         dev,
                         cb,
                         entry.image,
-                        copy.aspect,
+                        entry.aspects(),
                         entry.current_layout,
                         Lay::TRANSFER_SRC_OPTIMAL,
                     );
                     entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
                 }
-                Ok((entry.image, entry.current_layout))
+                Ok(SourceImage {
+                    image: entry.image,
+                    layout: entry.current_layout,
+                    format: entry.base_format,
+                })
             }
             MipChainCopySource::Buffer(buffer) => Err(*buffer),
         };
@@ -344,7 +382,32 @@ pub(super) fn record_mip_chain_copies(
             depth: 1,
         };
         match source {
-            Ok((image, layout)) => {
+            Ok(source) if let MipChainCopySource::Converted(_, level, run) = &copy.source => {
+                run.record(
+                    dev,
+                    cb,
+                    &level.plan,
+                    None,
+                    &[source],
+                    Conventions {
+                        turing_gob_swap: level.turing_gob_swap,
+                        host_depth_is_24_bits: false,
+                    },
+                )?;
+                let region = [level.copy()?];
+                // SAFETY: the pass left the texels of the level in its buffer, and `copy.image`,
+                // which has this one level, is in `TRANSFER_DST_OPTIMAL`.
+                unsafe {
+                    dev.cmd_copy_buffer_to_image(
+                        cb,
+                        run.buffer,
+                        copy.image,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+            }
+            Ok(SourceImage { image, layout, .. }) => {
                 let region = [vk::ImageCopy::default()
                     .src_subresource(vk::ImageSubresourceLayers {
                         aspect_mask: copy.copied,

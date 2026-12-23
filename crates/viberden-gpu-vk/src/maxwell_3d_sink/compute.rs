@@ -150,6 +150,7 @@ fn drawn_texture(binding: ResidentTexBinding, ranges: Vec<GpuVAddrRange>) -> Opt
                     mip: 0,
                     width,
                     height,
+                    converted: None,
                 }]),
                 guest_levels: Arc::default(),
                 mip_levels: 1,
@@ -673,6 +674,9 @@ impl VkMaxwell3dSink {
                     feedback_copies: &self.resident_rt_feedback_copies,
                     skipped_stale_resident: false,
                     any_clean_resident_hit: false,
+                    converts_with_gob_swap: self
+                        .image_alias_on_gpu
+                        .then_some(self.config.turing_gob_swap),
                     out_heap_candidates: Vec::new(),
                     out_heap_mip_candidates: Vec::new(),
                 },

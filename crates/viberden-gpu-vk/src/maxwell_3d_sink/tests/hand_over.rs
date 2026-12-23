@@ -147,7 +147,7 @@ impl Surface {
 }
 
 /// Bytes that look random and are the same on every run.
-fn noise(seed: u64, len: usize) -> Vec<u8> {
+pub(super) fn noise(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed;
     let mut next = || {
         state = state
@@ -172,7 +172,20 @@ struct Outcome {
 }
 
 fn draw_all(alias: &str, turing_gob_swap: bool, surfaces: &[Surface]) -> Outcome {
-    let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    draw_all_on(
+        ResidentTestBus::new(0x6_0000_0000),
+        alias,
+        turing_gob_swap,
+        surfaces,
+    )
+}
+
+fn draw_all_on(
+    mut bus: ResidentTestBus,
+    alias: &str,
+    turing_gob_swap: bool,
+    surfaces: &[Surface],
+) -> Outcome {
     bus.inner.write_bytes(MEMORY, &noise(9, MEMORY_LEN));
     let policies = PolicySet::resolve(&[], Some(&format!("image_alias={alias}")));
     assert!(policies.problems.is_empty(), "{:?}", policies.problems);
@@ -317,4 +330,31 @@ fn bytes_that_the_guest_wrote_later_come_from_memory() {
         outcomes.push(bus.inner.read_bytes(MEMORY, MEMORY_LEN));
     }
     assert!(outcomes[0] == outcomes[1], "guest memory differs");
+}
+
+#[test]
+fn surfaces_in_pieces_of_memory_give_and_take_the_right_bytes() {
+    use MaxwellRtFormat as F;
+    let surfaces = [
+        color(0, (256, 128), Rows::Blocks(3), F::A8B8G8R8Unorm),
+        color(0x3000, (200, 100), Rows::Blocks(4), F::R16G16Uint),
+        depth(
+            0x5000,
+            (128, 64),
+            Rows::Blocks(2),
+            MaxwellZetaFormat::S8Z24Unorm,
+        ),
+        // Rows as they are in memory, which are together only in virtual memory.
+        color(0x2000, (256, 60), Rows::Pitch(1024), F::R32Uint),
+        color(0, (256, 128), Rows::Blocks(3), F::A8B8G8R8Unorm),
+    ];
+    let in_one_piece = draw_all("land", false, &surfaces);
+    for alias in ["land", "gpu"] {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.scatter(MEMORY, u64::try_from(MEMORY_LEN).unwrap(), 3);
+        let outcome = draw_all_on(bus, alias, false, &surfaces);
+        assert!(outcome.memory == in_one_piece.memory, "image_alias={alias}");
+        let hand_overs = if alias == "gpu" { 4 } else { 0 };
+        assert_eq!(outcome.hand_overs, hand_overs, "image_alias={alias}");
+    }
 }

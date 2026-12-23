@@ -63,7 +63,9 @@ use crate::maxwell_3d_state::{
     Maxwell3dSamplerConfig, MaxwellDepthFormat, MaxwellDepthTarget, RasterizerState,
     ResidentTextureImage, ResidentTextureKey, StencilState,
 };
-use crate::resident_surfaces::{FxHashMap, FxHashSet, ResidentSurfaceKey, ResidentSurfaceTable};
+use crate::resident_surfaces::{
+    FxHashMap, FxHashSet, ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfaceTable,
+};
 use crate::resources::{VkBufferEntry, VkUploadStreamRing, dev_handles};
 use crate::window_presenter::WindowSwapchainCore;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
@@ -82,7 +84,7 @@ pub use formats::{
 };
 use fused_draw::DrawTransient;
 use hand_over::SurfaceBytesPass;
-pub(crate) use hand_over::{HandOverReq, TargetFormat};
+pub(crate) use hand_over::{ConvertedLevel, HandOverReq, TargetFormat};
 pub use limits::Maxwell3dDeviceLimits;
 pub(crate) use perf::Vk3dPerfAtomics;
 pub use perf::Vk3dPerfSnapshot;
@@ -155,6 +157,9 @@ pub(crate) struct MipChainSlice {
     pub(crate) mip: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// How the level gets its texels when they are not those of `surface`. Such a level is the
+    /// whole texture.
+    pub(crate) converted: Option<Arc<ConvertedLevel>>,
 }
 
 /// Highest non-restart index of a draw: outer `None` is not scanned, inner `None` is no such index.
@@ -328,7 +333,18 @@ struct LocalPipelineCacheEntry {
 
 /// Source surface, width, height and format of a copy.
 type FeedbackCopyKey = (ImageHandle, u32, u32, vk::Format);
-type MipChainCacheKey = (u64, u32, u32, u32, u32, bool, vk::Format);
+type MipChainCacheKey = (
+    u64,
+    u32,
+    u32,
+    u32,
+    u32,
+    bool,
+    vk::Format,
+    Option<LevelBytesKey>,
+);
+/// Physical memory, layout and depth format of a converted level.
+type LevelBytesKey = (Arc<[(u64, u64)]>, ResidentSurfaceLayout, Option<u32>);
 
 #[expect(
     clippy::struct_excessive_bools,

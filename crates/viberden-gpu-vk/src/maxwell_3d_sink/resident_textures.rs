@@ -7,7 +7,7 @@ use ash::vk;
 use viberden_gpu_core::GpuVAddrRange;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_hw_spec::maxwell::{
-    MsaaMode, TextureFormat, TextureType, TicDescriptor, TicHeaderVersion,
+    MaxwellZetaFormat, MsaaMode, TextureFormat, TextureType, TicDescriptor, TicHeaderVersion,
 };
 use viberden_shader::{ShaderStage, TexTarget};
 use viberden_types::{ByteLen, GpuVAddr};
@@ -21,13 +21,15 @@ use super::tic::{
     vk_formats_alias_compatible,
 };
 use crate::maxwell_3d::{
-    GuestLevel, MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
-    decode_f32_le_to_u24_le, map_tic_format_to_vk, tic_format_aspect,
+    ConvertedLevel, GuestLevel, MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding,
+    ResidentTexSource, decode_f32_le_to_u24_le, map_tic_format_to_vk, tic_format_aspect,
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig, SampleGrid};
 use crate::resident_surfaces::{
-    ResidentSurfaceKey, ResidentSurfaceLayout, ranges_cover, ranges_overlap,
+    ResidentSurfaceKey, ResidentSurfaceLayout, canonical_resident_color_format, ranges_cover,
+    ranges_overlap,
 };
+use crate::surface_bytes::HandOver;
 
 /// Bytes of a row of texels in one GOB, the unit in which block-linear memory counts widths.
 const GOB_ROW_BYTES: u64 = 64;
@@ -730,6 +732,114 @@ impl<'a> SampledTexture<'a> {
         }
         Ok((false, is_whole_footprint.then_some(phys_ranges)))
     }
+
+    /// The surface that the bytes of the texture, at `phys_ranges`, would be. `None` when a texel
+    /// in guest memory is not one of an image.
+    fn as_surface(&self, phys_ranges: &PhysRangeList) -> Option<ResidentSurfaceKey> {
+        let tic = self.tic;
+        let texel = tic_format_info(tic.format)
+            .filter(|info| info.block_w == 1 && info.block_h == 1 && info.bytes_per_block > 0)?;
+        let is_depth = tic_format_aspect(tic.format) == vk::ImageAspectFlags::DEPTH;
+        let zeta_guest_format = if is_depth {
+            Some(depth_surface_format(tic.format)?.raw())
+        } else {
+            None
+        };
+        let one_level = !self.is_3d() && !self.is_chain() && self.has_one_level();
+        let flat = tic.msaa_mode == MsaaMode::Msaa1x1 && self.sample_grid.is_none();
+        if !one_level || !flat || tic.tile_width_in_gobs != 0 {
+            return None;
+        }
+        Some(ResidentSurfaceKey {
+            phys_ranges: Arc::clone(phys_ranges),
+            width: tic.width,
+            height: tic.height,
+            depth: 1,
+            is_3d: false,
+            array_layers: 1,
+            bpp_bytes: texel.bytes_per_block,
+            layout: TextureLevel::layout_of(tic)?,
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil: is_depth,
+            canonical_format: canonical_resident_color_format(self.vk_format),
+            zeta_guest_format,
+        })
+    }
+
+    /// Binds a texture whose bytes are in one surface that lays them out in another way or takes
+    /// them for something else, as a copy that the GPU converts.
+    fn bind_converted(
+        &self,
+        phys_ranges: &PhysRangeList,
+        ctx: &mut ResidentTexLookupCtx<'_>,
+    ) -> bool {
+        let Some(turing_gob_swap) = ctx.converts_with_gob_swap else {
+            return false;
+        };
+        let mut drawn = ctx
+            .snapshots
+            .iter()
+            .filter(|snap| snap.dirty_on_gpu && ranges_overlap(&snap.key.phys_ranges, phys_ranges));
+        let (Some(surface), None) = (drawn.next(), drawn.next()) else {
+            return false;
+        };
+        let Some(plan) = self
+            .as_surface(phys_ranges)
+            .and_then(|level| HandOver::plan(&level, &[&surface.key]))
+            .filter(|plan| plan.from_memory.is_empty())
+        else {
+            return false;
+        };
+        let Ok(range) = GpuVAddrRange::new(self.tic.address, ByteLen::new(plan.target.bytes.len))
+        else {
+            return false;
+        };
+        let reads_stencil = tic_is_stencil_sampling(self.tic);
+        // What the texture is when guest memory has it.
+        let (vk_format, aspect) = match (reads_stencil, plan.target.key.is_depth_stencil) {
+            (true, _) => (vk::Format::R8_UINT, vk::ImageAspectFlags::COLOR),
+            (false, true) => (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH),
+            (false, false) => (self.vk_format, vk::ImageAspectFlags::COLOR),
+        };
+        let slice = MipChainSlice {
+            surface: surface.key.clone(),
+            handle: surface.handle,
+            layer: 0,
+            mip: 0,
+            width: self.tic.width,
+            height: self.tic.height,
+            converted: Some(Arc::new(ConvertedLevel {
+                plan,
+                reads_stencil,
+                turing_gob_swap,
+            })),
+        };
+        let source = ResidentTexSource::MipChainAssemble {
+            mips: Arc::from([slice]),
+            guest_levels: Arc::default(),
+            mip_levels: 1,
+            array_layers: 1,
+            cube_compatible: false,
+            vk_format,
+            aspect,
+            swizzle: tic_host_swizzle(self.tic),
+        };
+        self.bind(source, [range], ctx);
+        true
+    }
+}
+
+/// The depth surface whose texels have the bits of the texture format `format`.
+const fn depth_surface_format(format: TextureFormat) -> Option<MaxwellZetaFormat> {
+    Some(match format.raw() {
+        0x2F => MaxwellZetaFormat::Z32Float,
+        0x3A => MaxwellZetaFormat::Z16Unorm,
+        0x0E | 0x29 => MaxwellZetaFormat::Z24UnormS8Uint,
+        0x0D | 0x2B => MaxwellZetaFormat::S8Z24Unorm,
+        0x2A => MaxwellZetaFormat::X8Z24Unorm,
+        0x05 | 0x30 => MaxwellZetaFormat::Z32FloatX24S8Uint,
+        _ => return None,
+    })
 }
 
 impl Chain {
@@ -748,6 +858,7 @@ impl Chain {
             mip,
             width: level.width,
             height: level.height,
+            converted: None,
         });
         true
     }
@@ -839,7 +950,15 @@ pub(super) fn try_resolve_resident_tex_binding(
     if !texture.has_one_level() {
         return Ok((false, None));
     }
-    texture.bind_whole(ctx, bus)
+    let (bound, phys_ranges) = texture.bind_whole(ctx, bus)?;
+    if !bound
+        && !speculative_heap
+        && let Some(phys_ranges) = &phys_ranges
+        && texture.bind_converted(phys_ranges, ctx)
+    {
+        return Ok((true, None));
+    }
+    Ok((bound, phys_ranges))
 }
 
 /// Binds the texture of `tic` from the surfaces that hold some of its levels, and the rest of it

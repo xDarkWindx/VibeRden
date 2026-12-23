@@ -86,6 +86,9 @@ pub(super) struct ResidentTexLookupCtx<'a> {
     pub(super) feedback_copies: &'a AtomicU64,
     pub(super) skipped_stale_resident: bool,
     pub(super) any_clean_resident_hit: bool,
+    /// Reads what a surface holds under another layout or format without guest memory
+    /// (`image_alias=gpu`): whether the console swaps the halves of GOBs like Turing does.
+    pub(super) converts_with_gob_swap: Option<bool>,
     pub(super) out_heap_candidates: Vec<CachedHeapCandidateSlot>,
     pub(super) out_heap_mip_candidates: Vec<CachedHeapMipChainCandidate>,
 }

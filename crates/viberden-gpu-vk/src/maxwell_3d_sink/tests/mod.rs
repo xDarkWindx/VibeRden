@@ -545,6 +545,9 @@ impl GpuMemoryBus for AliasingBus {
 struct ResidentTestBus {
     inner: SparseBus,
     phys_offset: u64,
+    /// Virtual pages whose physical page is not the one at `phys_offset`, from both sides.
+    moved_pages: std::collections::HashMap<u64, u64>,
+    pages_moved_from: std::collections::HashMap<u64, u64>,
     producer_ranges: std::collections::HashMap<u64, (Vec<(u64, u64)>, u64)>,
     mark_calls: u64,
     land_calls: u64,
@@ -559,12 +562,47 @@ impl ResidentTestBus {
         Self {
             inner: SparseBus::default(),
             phys_offset,
+            moved_pages: std::collections::HashMap::new(),
+            pages_moved_from: std::collections::HashMap::new(),
             producer_ranges: std::collections::HashMap::new(),
             mark_calls: 0,
             land_calls: 0,
             rejected_land_calls: 0,
             write_epoch: 1,
             page_epochs: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Puts the groups of `group` pages of these virtual addresses in physical memory from the last
+    /// one to the first one.
+    fn scatter(&mut self, va: u64, len: u64, group: u64) {
+        let (first, groups) = (va / 4096, len / 4096 / group);
+        for page in 0..groups * group {
+            let moved = (groups - 1 - page / group) * group + page % group;
+            let physical = self.phys_offset / 4096 + first + moved;
+            self.moved_pages.insert(first + page, physical);
+            self.pages_moved_from.insert(physical, first + page);
+        }
+    }
+
+    /// Calls `each` with the part of every page of these physical addresses: its virtual address
+    /// and its place among them.
+    fn for_each_page(
+        &self,
+        phys: u64,
+        len: usize,
+        mut each: impl FnMut(u64, std::ops::Range<usize>),
+    ) {
+        let mut done = 0;
+        while done < len {
+            let at = phys + done as u64;
+            let part = (4096 - usize::try_from(at % 4096).unwrap()).min(len - done);
+            let va = match self.pages_moved_from.get(&(at / 4096)) {
+                Some(page) => page * 4096 + at % 4096,
+                None => at.saturating_sub(self.phys_offset),
+            };
+            each(va, done..done + part);
+            done += part;
         }
     }
 
@@ -629,7 +667,19 @@ impl GpuMemoryBus for ResidentTestBus {
         if mapped as u64 != len.get() {
             return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
         }
-        out.push((gpu_va.get().saturating_add(self.phys_offset), len.get()));
+        let mut at = gpu_va.get();
+        while at < end {
+            let next = (at / 4096 + 1).saturating_mul(4096).min(end);
+            let physical = match self.moved_pages.get(&(at / 4096)) {
+                Some(page) => page * 4096 + at % 4096,
+                None => at.saturating_add(self.phys_offset),
+            };
+            match out.last_mut() {
+                Some((start, len)) if *start + *len == physical => *len += next - at,
+                _ => out.push((physical, next - at)),
+            }
+            at = next;
+        }
         Ok(())
     }
 
@@ -658,18 +708,15 @@ impl GpuMemoryBus for ResidentTestBus {
                 .iter()
                 .any(|&(start, len)| start < end && phys < start.saturating_add(len))
         });
-        let start = phys.saturating_sub(self.phys_offset);
-        let there = self
-            .inner
-            .mem
-            .range(start..end.saturating_sub(self.phys_offset));
-        if owed || there.clone().count() != dst.len() {
-            return false;
-        }
-        for (byte, (_, value)) in dst.iter_mut().zip(there) {
-            *byte = *value;
-        }
-        true
+        let mut there = 0;
+        self.for_each_page(phys, dst.len(), |va, part| {
+            let bytes = self.inner.mem.range(va..va + part.len() as u64);
+            for (byte, (_, value)) in dst[part].iter_mut().zip(bytes) {
+                *byte = *value;
+                there += 1;
+            }
+        });
+        !owed && there == dst.len()
     }
 
     fn land_gpu_image_producer_ranges(
@@ -684,8 +731,11 @@ impl GpuMemoryBus for ResidentTestBus {
         }
         self.land_calls = self.land_calls.saturating_add(1);
         for &(phys_addr, bytes) in writes {
-            let va = phys_addr.saturating_sub(self.phys_offset);
-            self.inner.write_bytes(va, bytes);
+            let mut parts = Vec::new();
+            self.for_each_page(phys_addr, bytes.len(), |va, part| parts.push((va, part)));
+            for (va, part) in parts {
+                self.inner.write_bytes(va, &bytes[part]);
+            }
         }
         let _ = self.producer_ranges.remove(&image_id);
         Ok(true)

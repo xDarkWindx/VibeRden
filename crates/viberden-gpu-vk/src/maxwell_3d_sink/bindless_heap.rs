@@ -2571,6 +2571,7 @@ mod tests {
             mip: 0,
             width: side,
             height: side,
+            converted: None,
         }
     }
 

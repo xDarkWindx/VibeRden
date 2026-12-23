@@ -9,7 +9,7 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_gpu_core::pipeline::GpuVAddrRange;
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, TicDescriptor};
-use viberden_policy::GpuResidencyMode;
+use viberden_policy::{GpuResidencyMode, PolicySet};
 use viberden_shader::{MaxwellHeader, PixelImap, TexTarget};
 use viberden_types::{ByteLen, GpuVAddr};
 
@@ -18,6 +18,7 @@ use super::super::target_layers::read_rt_layers;
 use super::super::tic::compute_block_linear_mip_layout_stack;
 use super::super::{BIND_GROUP_STAGE_FRAGMENT, VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use super::draw::setup_texs_depth_blend_bus;
+use super::hand_over::noise;
 use super::{
     ResidentTestBus, build_shader_stream, enc_ald, enc_ast, enc_exit, enc_ipa, enc_ldc_b32,
     enc_mov32i, enc_texs_rgba_2d, encode_f32s, make_tic_a8b8g8r8, make_tsc, sample_draw_snapshot,
@@ -66,6 +67,12 @@ struct Scene {
 
 impl Scene {
     fn new(residency_mode: GpuResidencyMode) -> Self {
+        Self::with_policy(residency_mode, "image_alias=land")
+    }
+
+    fn with_policy(residency_mode: GpuResidencyMode, policy: &str) -> Self {
+        let policies = PolicySet::resolve(&[], Some(policy));
+        assert!(policies.problems.is_empty(), "{:?}", policies.problems);
         let mut bus = ResidentTestBus::new(0x6_0000_0000);
         let (vertices, _) = setup_texs_depth_blend_bus(&mut bus.inner, SIDE, SIDE);
         let vertices = u64::try_from(vertices).unwrap();
@@ -103,7 +110,7 @@ impl Scene {
             bgra: false,
             constant: false,
         };
-        show.vertex_attribs = vec![attribute(0, 0, 0x01), attribute(1, 16, 0x12)];
+        show.vertex_attribs = vec![attribute(0, 0, 0x01), attribute(1, 16, 0x04)];
         let side = u16::try_from(SIDE).unwrap();
         show.viewport.clip.width = side;
         show.viewport.clip.height = side;
@@ -116,6 +123,7 @@ impl Scene {
             limit: 0,
         };
         let sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: policies.effective,
             validation: true,
             residency_mode,
             ..VkMaxwell3dSinkConfig::default()
@@ -182,6 +190,17 @@ impl Scene {
     /// The colour that level `level` of the texture of `header` has at a quarter of its width and
     /// height, and how many times the GPU's work was brought to guest memory for that.
     fn sample(&mut self, header: [u32; 8], level: u32) -> ([u8; 4], u64) {
+        let landings = self.draw_texture(header, level);
+        let mut texel = [0; 4];
+        self.bus
+            .read_gpu(GpuVAddr::new(TARGET), &mut texel)
+            .unwrap();
+        (texel, landings)
+    }
+
+    /// Draws the texture of `header`, brings the target to guest memory and gives how many times
+    /// that was done with the GPU's work before the draw.
+    fn draw_texture(&mut self, header: [u32; 8], level: u32) -> u64 {
         let bytes = |words: [u32; 8]| words.map(u32::to_le_bytes).concat();
         // The nearest texel of one level, whatever the size of the triangle.
         let mut sampler = make_tsc(2, 2, 1, 1);
@@ -197,11 +216,7 @@ impl Scene {
             .land_handle()
             .land_overlapping_phys_ranges(&target, &mut self.bus)
             .unwrap();
-        let mut texel = [0; 4];
-        self.bus
-            .read_gpu(GpuVAddr::new(TARGET), &mut texel)
-            .unwrap();
-        (texel, landings)
+        landings
     }
 
     /// Fills each layer of `surface` with one of `colors`, all in one draw whose vertex program
@@ -283,6 +298,33 @@ impl Scene {
             ],
         );
         self.bus.cpu_write(PROGRAMS + 0x800, &fragment);
+        self.show.fragment_program.gpu_va = GpuVAddr::new(PROGRAMS + 0x800);
+    }
+
+    /// Makes the program that shows a texture divide its first component, a byte, by 255.
+    fn show_byte(&mut self) {
+        const ALWAYS: u64 = 7 << 16;
+        const I2F_F32_U32: u64 = (0x5CB8 << 48) | (2 << 10) | (2 << 8) | ALWAYS;
+        const FMUL32I: u64 = (0x1E << 56) | ALWAYS;
+        let scale = u64::from((1.0_f32 / 255.0).to_bits());
+        let interpolated = [
+            PixelImap::Perspective,
+            PixelImap::Perspective,
+            PixelImap::Unused,
+            PixelImap::Unused,
+        ];
+        let fragment = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[(0, interpolated)], 0xF, false),
+            &[
+                enc_ipa(4, 0x20),
+                enc_ipa(5, 0x21),
+                enc_texs_rgba_2d(0, 2, 4, 5, 0),
+                I2F_F32_U32,
+                FMUL32I | (scale << 20),
+                enc_exit(),
+            ],
+        );
+        self.bus.inner.write_bytes(PROGRAMS + 0x800, &fragment);
         self.show.fragment_program.gpu_va = GpuVAddr::new(PROGRAMS + 0x800);
     }
 
@@ -654,4 +696,124 @@ fn the_exact_path_refuses_what_it_cannot_draw() {
             op: "maxwell3d_layered_target_without_residency"
         })
     );
+}
+
+/// The header of a texture of `size` in blocks of `1 << block_height_log2` rows of GOBs, whose
+/// components are all of type `component`.
+fn header_of(
+    at: u64,
+    (width, height): (u32, u32),
+    block_height_log2: u32,
+    format: u32,
+    component: u32,
+) -> [u32; 8] {
+    let mut header = make_tic_a8b8g8r8(at, width, height, true, block_height_log2, 1);
+    header[0] = format | (header[0] & (0xFFF << 19));
+    for i in 0..4 {
+        header[0] |= component << (7 + 3 * i);
+    }
+    header
+}
+
+#[test]
+fn a_texture_reads_a_surface_of_another_layout_or_format_without_guest_memory() {
+    const UNORMS: u32 = 2;
+    const FLOATS: u32 = 7;
+    // A color whose bytes are neither the least nor the most of any of the formats.
+    const MIDDLE: [f32; 4] = [64.0 / 255.0, 144.0 / 255.0, 128.0 / 255.0, 62.0 / 255.0];
+    // The texels of the surface are random, but for a few rows that the GPU painted.
+    let surface = block_surface(TEXTURE, 100, 60, 1);
+    let len = usize::try_from(surface.range.len().get()).unwrap();
+    // G24R8 whose red, the stencil, is the only component that the shader gets.
+    let mut stencil = header_of(TEXTURE, (100, 60), 1, 0x0E, UNORMS);
+    stencil[0] = 0x0E | (4 << 7) | (2 << 10) | (2 << 13) | (2 << 16) | (0o2222 << 19);
+    let mut rows = make_tic_a8b8g8r8(TEXTURE + 0x400, 60, 30, false, 256, 1);
+    rows[0] = header_of(0, (1, 1), 0, 0x0F, FLOATS)[0];
+    let headers = [
+        (
+            "other blocks",
+            header_of(TEXTURE, (100, 60), 0, 0x08, UNORMS),
+        ),
+        (
+            "a part",
+            header_of(TEXTURE + 0x1C00, (64, 16), 1, 0x08, UNORMS),
+        ),
+        ("wide texels", header_of(TEXTURE, (50, 60), 1, 0x03, UNORMS)),
+        (
+            "narrow texels",
+            header_of(TEXTURE, (201, 40), 2, 0x1D, UNORMS),
+        ),
+        ("Z24S8", header_of(TEXTURE, (100, 60), 1, 0x29, UNORMS)),
+        ("S8Z24", header_of(TEXTURE, (90, 50), 1, 0x2B, UNORMS)),
+        ("Z32", header_of(TEXTURE, (100, 60), 1, 0x2F, FLOATS)),
+        ("Z16", header_of(TEXTURE, (128, 30), 0, 0x3A, UNORMS)),
+        ("stencil", stencil),
+        ("rows", rows),
+    ];
+    for (name, header) in headers {
+        let shown = ["image_alias=land", "image_alias=gpu"].map(|policy| {
+            let mut scene = Scene::with_policy(GpuResidencyMode::Resident, policy);
+            if name == "stencil" {
+                scene.show_byte();
+            }
+            scene.bus.cpu_write(TEXTURE, &noise(5, len));
+            scene.paint(surface, 50, RED);
+            let mut shown = Vec::new();
+            // The second time it is the same texture, and by the third one the surface has changed.
+            for (color, first_row) in [(RED, 50), (RED, 50), (MIDDLE, 1)] {
+                if color != RED {
+                    scene.paint(surface, first_row, color);
+                }
+                let landings = scene.draw_texture(header, 0);
+                assert!(
+                    landings == 0 || policy == "image_alias=land",
+                    "{name}: {landings}"
+                );
+                shown.push(scene.bus.inner.read_bytes(TARGET, 0x400));
+            }
+            // The surface still owes its bytes to guest memory.
+            let range = (scene.bus.phys_offset + TEXTURE, surface.range.len().get());
+            scene
+                .sink
+                .land_handle()
+                .land_overlapping_phys_ranges(&[range], &mut scene.bus)
+                .unwrap();
+            shown.push(scene.bus.inner.read_bytes(TEXTURE, len));
+            scene.finish();
+            shown
+        });
+        let [through_memory, on_gpu] = shown;
+        assert_eq!(through_memory[0], through_memory[1], "{name}");
+        assert_ne!(through_memory[1], through_memory[2], "{name}");
+        for (step, (expected, got)) in through_memory.iter().zip(&on_gpu).enumerate() {
+            assert!(expected == got, "{name}, step {step}");
+        }
+    }
+}
+
+#[test]
+fn a_surface_read_as_two_depth_formats_gives_two_textures() {
+    let mut scene = Scene::with_policy(GpuResidencyMode::Resident, "image_alias=gpu");
+    let surface = block_surface(TEXTURE, 64, 64, 1);
+    scene.paint(surface, 0, [64.0 / 255.0, 0.0, 0.0, 128.0 / 255.0]);
+    // Both read the depth, which is in the last three bytes for the first and in the first three
+    // for the second.
+    let [high, low] =
+        [0x29, 0x2B].map(|format| scene.sample(header_of(TEXTURE, (64, 64), 1, format, 2), 0));
+    assert_eq!((high.0[1], low.0[0]), (128, 0));
+    assert_eq!((high.1, low.1), (0, 0));
+    scene.finish();
+}
+
+#[test]
+fn a_texture_that_goes_past_a_surface_shows_what_memory_has_there() {
+    let mut scene = Scene::with_policy(GpuResidencyMode::Resident, "image_alias=gpu");
+    scene
+        .bus
+        .cpu_write(TEXTURE + 0x1000, &bytes_of(GREEN).repeat(0xC00));
+    scene.paint(block_surface(TEXTURE, 64, 16, 1), 0, RED);
+    // The texel is in the first row after the surface.
+    let header = header_of(TEXTURE, (64, 64), 0, 0x08, 2);
+    assert_eq!(scene.sample(header, 0), (bytes_of(GREEN), 1));
+    scene.finish();
 }

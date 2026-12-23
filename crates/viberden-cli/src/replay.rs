@@ -701,7 +701,11 @@ fn replay_maxwell_doc(
         surface_kind: HeadlessSurfaceKind::ExtHeadlessSurface,
         is_software_renderer: false,
         validation_enabled: sink.validation_enabled(),
-        quirk_logs: Vec::new(),
+        quirk_logs: outcome
+            .parked
+            .iter()
+            .map(|(channel, at)| format!("channel {channel} ends the trace parked: {at:?}"))
+            .collect(),
         frames,
         validation_report: ValidationReport::default(),
     };

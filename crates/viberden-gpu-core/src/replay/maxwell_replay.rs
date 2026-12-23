@@ -17,8 +17,8 @@ use viberden_types::{
 use super::ram::{GuestSparseRam, MaterializationBudget, resolve_mapped_backing, to_u64};
 use super::{RecordFromConfig, ReplayLimits};
 use crate::maxwell::{
-    BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus, GpuMemoryReader,
-    Maxwell3dDrawSink, MaxwellChannelExecutor, unswizzle_subrect,
+    AcquireWaiters, BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus,
+    GpuMemoryReader, Maxwell3dDrawSink, MaxwellChannelExecutor, ParkedAcquire, unswizzle_subrect,
 };
 use crate::pipeline::PipelineError as E;
 use crate::synthetic::SYNTHETIC_ENGINE_CLASS;
@@ -471,7 +471,10 @@ pub struct MaxwellReplayFrame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaxwellReplayOutcome {
     pub frames: Vec<MaxwellReplayFrame>,
+    /// Submits that ran to their end.
     pub submits_ok: u64,
+    /// Channels left at a semaphore that nothing in the replayed part of the trace released.
+    pub parked: Vec<(ChannelHandle, ParkedAcquire)>,
     pub recorded_trace: Option<VrTraceDocument>,
 }
 
@@ -580,6 +583,11 @@ impl MaxwellSubRecorder {
         frame_ordinal: u64,
     ) -> Result<Self, E> {
         use VrTraceRecord as R;
+        if !sess.parked().is_empty() {
+            return Err(E::ResourceError(
+                "a channel waits at a semaphore where the recording starts",
+            ));
+        }
         let meta = VrTraceMetadata {
             producer_build: cfg.producer_build.clone(),
             ..orig_meta.clone()
@@ -729,6 +737,7 @@ pub struct MaxwellTraceReplaySession {
     frames: Vec<MaxwellReplayFrame>,
     submits_ok: u64,
     gpu_time_ns: u64,
+    acquire_waiters: AcquireWaiters,
 }
 
 impl MaxwellTraceReplaySession {
@@ -757,6 +766,7 @@ impl MaxwellTraceReplaySession {
             frames: Vec::new(),
             submits_ok: 0,
             gpu_time_ns: 0,
+            acquire_waiters: AcquireWaiters::default(),
         })
     }
 
@@ -822,10 +832,59 @@ impl MaxwellTraceReplaySession {
             None
         };
         Ok(MaxwellReplayOutcome {
+            parked: self.parked(),
             frames: self.frames,
             submits_ok: self.submits_ok,
             recorded_trace,
         })
+    }
+
+    fn parked(&self) -> Vec<(ChannelHandle, ParkedAcquire)> {
+        self.channel_order
+            .iter()
+            .filter_map(|&channel| {
+                let slot = self.channels.get(channel).ok()?;
+                Some((channel, slot.executor.parked_acquire()?))
+            })
+            .collect()
+    }
+
+    /// Goes on with the channels that wait at a semaphore, until none of them gets any further.
+    fn run_parked(&mut self, sink_3d: &mut dyn Maxwell3dDrawSink) -> Result<(), E> {
+        let mut moved = true;
+        while std::mem::take(&mut moved) {
+            for &channel in &self.channel_order {
+                let slot = self
+                    .channels
+                    .get_mut(channel)
+                    .map_err(|_| E::ResourceError("unknown channel"))?;
+                let Some(at) = slot.executor.parked_acquire() else {
+                    continue;
+                };
+                let space = self
+                    .spaces
+                    .get(slot.local_space)
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .ok_or(E::ResourceError("unknown address_space"))?;
+                let mut bus = ReplayGpuBus {
+                    space,
+                    ram: &mut self.ram,
+                    syncpoints: &mut self.syncpoints,
+                    gpu_time_ns: self.gpu_time_ns,
+                };
+                let (_stats, completed) = slot
+                    .executor
+                    .resume_with_3d_sink(&mut bus, sink_3d)
+                    .map_err(|_| E::ResourceError("maxwell gpfifo replay resume failed"))?;
+                self.submits_ok = self.submits_ok.saturating_add(to_u64(completed));
+                moved |= slot
+                    .executor
+                    .parked_acquire()
+                    .is_none_or(|now| (now.addr, now.payload) != (at.addr, at.payload));
+            }
+        }
+        Ok(())
     }
 
     fn local_space(&self, h: AddressSpaceHandle) -> Result<AddressSpaceHandle, E> {
@@ -913,8 +972,12 @@ impl MaxwellTraceReplaySession {
                 address_space,
             } => {
                 let local_space = self.local_space(*address_space)?;
-                let executor = MaxwellChannelExecutor::with_defaults(*channel)
+                let mut executor = MaxwellChannelExecutor::with_defaults(*channel)
                     .map_err(|_| E::ResourceError("failed to create MaxwellChannelExecutor"))?;
+                executor.set_acquire_waiters(
+                    self.acquire_waiters
+                        .in_space(u64::from(local_space.index())),
+                );
                 let local_ch = self
                     .channels
                     .insert(MaxwellChannelSlot {
@@ -956,7 +1019,10 @@ impl MaxwellTraceReplaySession {
                     self.syncpoints.insert(sp.id, sp.value);
                 }
             }
-            R::CpuWrite { paddr, bytes, .. } => self.ram.write(*paddr, bytes)?,
+            R::CpuWrite { paddr, bytes, .. } => {
+                self.ram.write(*paddr, bytes)?;
+                self.run_parked(sink_3d)?;
+            }
             R::GpuSubmit {
                 channel,
                 work_seq,
@@ -987,8 +1053,11 @@ impl MaxwellTraceReplaySession {
                     .executor
                     .submit_gpfifo_with_3d_sink(*work_seq, gpfifo_entries, &mut bus, sink_3d)
                     .map_err(|_| E::ResourceError("maxwell gpfifo replay submit failed"))?;
-                self.submits_ok = self.submits_ok.saturating_add(1);
+                if !slot.executor.is_parked() {
+                    self.submits_ok = self.submits_ok.saturating_add(1);
+                }
                 self.gpu_time_ns = self.gpu_time_ns.saturating_add(1_000_000);
+                self.run_parked(sink_3d)?;
             }
             R::Present {
                 frame_id, layers, ..
@@ -1221,7 +1290,8 @@ mod tests {
     use std::num::NonZeroU64;
 
     use viberden_types::{
-        ByteLen, ChannelHandle, FrameId, GpuVAddr, GuestPAddr, Platform, TitleId,
+        AddressSpaceHandle, ByteLen, ChannelHandle, FrameId, GpuVAddr, GuestPAddr, Platform,
+        TitleId, WorkSeq,
     };
 
     use super::{
@@ -1401,6 +1471,143 @@ mod tests {
             oob_lim,
             Err(PipelineError::FrameLimitExceedsTrace(3, 2))
         ));
+    }
+
+    #[test]
+    fn a_channel_that_waits_for_another_one_runs_after_its_release() {
+        use crate::vrtrace::{AddressSpaceKind, VrTraceRecord as R, VrTraceWriter, Xxh3Hash128};
+        use viberden_hw_spec::maxwell::puller_method::{
+            SEMAPHORE_ADDRESS_HIGH, SEMAPHORE_SEQUENCE, SEMAPHORE_TRIGGER,
+        };
+
+        const SIGNAL: u32 = 0x25;
+        let space = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
+        let consumer = ChannelHandle::from_raw_parts(1, 1).unwrap();
+        // Waits for the producer and releases the consumer, which comes before it in the replay.
+        let middle = ChannelHandle::from_raw_parts(2, 1).unwrap();
+        let producer = ChannelHandle::from_raw_parts(3, 1).unwrap();
+        let (consumer_pb, producer_pb, sem, src, dst) = (0x1000, 0x2000, 0x3000, 0x4000, 0x5000);
+        let (middle_pb, middle_sem) = (0x2800, 0x3800);
+        let semaphore = |at: u64, trigger: u32| -> Vec<u8> {
+            [
+                test_method_hdr(0, u32::from(SEMAPHORE_ADDRESS_HIGH), 2, true),
+                0,
+                u32::try_from(at).unwrap(),
+                test_method_hdr(0, u32::from(SEMAPHORE_SEQUENCE), 1, true),
+                SIGNAL,
+                test_method_hdr(0, u32::from(SEMAPHORE_TRIGGER), 1, true),
+                trigger,
+            ]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
+        };
+        let consumer_bytes = [semaphore(sem, 1), build_dma_copy_pushbuffer(src, dst, 64)].concat();
+        let middle_bytes = [semaphore(middle_sem, 1), semaphore(sem, 2)].concat();
+        let release = semaphore(middle_sem, 2);
+        let pixels = [0x11_u8, 0x22, 0x33, 0xFF].repeat(16);
+
+        let mut w = VrTraceWriter::new(test_meta(), VrTraceLimits::default()).unwrap();
+        w.push_record(R::AddressSpaceCreate {
+            space,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        w.push_record(R::GmmuMap {
+            space,
+            gpu_va: GpuVAddr::new(0x1000),
+            paddr: GuestPAddr::new(0x1000),
+            len: ByteLen::new(0x5000),
+        })
+        .unwrap();
+        for channel in [consumer, middle, producer] {
+            w.push_record(R::ChannelCreate {
+                channel,
+                address_space: space,
+            })
+            .unwrap();
+        }
+        w.push_record(R::SnapshotEnd).unwrap();
+        for (at, bytes) in [
+            (consumer_pb, &consumer_bytes),
+            (middle_pb, &middle_bytes),
+            (producer_pb, &release),
+            (src, &pixels),
+        ] {
+            w.push_record(R::CpuWrite {
+                paddr: GuestPAddr::new(at),
+                work_seq: WorkSeq::ZERO,
+                bytes: bytes.clone(),
+            })
+            .unwrap();
+        }
+        for (frame, channel, at, bytes) in [
+            (1, consumer, consumer_pb, &consumer_bytes),
+            (2, middle, middle_pb, &middle_bytes),
+            (3, producer, producer_pb, &release),
+        ] {
+            w.push_record(R::GpuSubmit {
+                channel,
+                work_seq: WorkSeq::new(frame),
+                gpfifo_entries: vec![test_gpfifo_entry(
+                    at,
+                    u32::try_from(bytes.len() / 4).unwrap(),
+                )],
+                inline_words: Vec::new(),
+            })
+            .unwrap();
+            w.push_record(R::Present {
+                frame_id: FrameId::new(frame),
+                layers: vec![PresentLayer {
+                    backing: SurfaceBacking::GuestPhysical {
+                        paddr: GuestPAddr::new(dst),
+                    },
+                    layout: SurfaceMemoryLayout::Linear { stride_bytes: 16 },
+                    width: 4,
+                    height: 4,
+                    format: PixelFormat::Rgba8Unorm,
+                    crop: SurfaceRect {
+                        x: 0,
+                        y: 0,
+                        width: 4,
+                        height: 4,
+                    },
+                    transform: PresentTransform::Identity,
+                }],
+                fences: Vec::new(),
+            })
+            .unwrap();
+        }
+        w.push_record(R::End).unwrap();
+        let doc = w.finish().unwrap();
+        let replay = |from: Option<u64>, frames: Option<u64>| {
+            let from = from.map(|frame| RecordFromConfig {
+                from_frame: NonZeroU64::new(frame).unwrap(),
+                producer_build: String::from("viberden-test"),
+            });
+            MaxwellTraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(
+                    &doc,
+                    &mut FailClosed3dSink,
+                    from.as_ref(),
+                    frames.and_then(NonZeroU64::new),
+                )
+        };
+
+        let out = replay(None, None).unwrap();
+        assert_eq!(out.submits_ok, 3);
+        assert_eq!(out.parked, []);
+        assert_eq!(out.frames[2].pixel_hash, Xxh3Hash128::of(&pixels));
+        assert_ne!(out.frames[1].pixel_hash, out.frames[2].pixel_hash);
+
+        // A trace cut before the release says which channel still waits and for what.
+        let cut = replay(None, Some(1)).unwrap();
+        assert_eq!(cut.submits_ok, 0);
+        assert_eq!(cut.parked.len(), 1);
+        assert_eq!(cut.parked[0].1.payload, SIGNAL);
+        assert!(replay(Some(2), None).is_err());
     }
 
     #[test]

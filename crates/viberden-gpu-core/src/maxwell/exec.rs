@@ -3790,6 +3790,21 @@ impl MaxwellChannelExecutor {
         self.resume_inner(bus, &mut sinks)
     }
 
+    /// [`Self::resume_with_all_sinks`] with no compute or 2D sink, as
+    /// [`Self::submit_gpfifo_with_3d_sink`].
+    pub fn resume_with_3d_sink(
+        &mut self,
+        bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn Maxwell3dDrawSink,
+    ) -> Result<(SubmitStats, usize), GpuExecError> {
+        let mut sinks = ChannelSinks {
+            sink_3d: sink,
+            compute_sink: None,
+            sink_2d: None,
+        };
+        self.resume_inner(bus, &mut sinks)
+    }
+
     /// Whether the channel is stopped at an unmet semaphore acquire.
     #[must_use]
     pub const fn is_parked(&self) -> bool {

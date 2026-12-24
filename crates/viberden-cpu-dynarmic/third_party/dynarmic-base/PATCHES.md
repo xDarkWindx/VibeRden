@@ -23,6 +23,7 @@
 | `a8f7de0` | Fix `SDIV32`/0, SM4 pointer load, `SQSHLU`, `FRINT`/`FRSQRTE` `IXC`, and `MRS CNTVCT`/`DAIF`. | `backend/x64/{emit_x64_data_processing.cpp, emit_x64_floating_point.cpp, emit_x64_sm4.cpp, emit_x64_vector.cpp, emit_x64_vector_floating_point.cpp}`, `frontend/A64/translate/impl/system.cpp` |
 | `2c26ff9` | Implement A64 `SQRSHL`/`UQRSHL`, `SQDMLAL`/`SQDMLSL`/`SQDMULL`, and scalar `SQRSHRN`/`UQRSHRN`. | `frontend/A64/decoder/a64.inc`, `frontend/A64/translate/impl/{impl.h, simd_scalar_shift_by_immediate.cpp, simd_scalar_three_same.cpp, simd_scalar_x_indexed_element.cpp, simd_three_different.cpp, simd_three_same.cpp, simd_vector_x_indexed_element.cpp}` |
 | `880dc11` | Allocate Win64 ABI 32-byte shadow space in SEH fastmem handler. | `backend/x64/exception_handler_windows.cpp` |
+| (`UserCallbacks::TranslationRaised`) | Tell when the core stops its guest to translate code (`TranslationNotice`), in A64 and A32. | `backend/x64/{a32_interface.cpp, a64_interface.cpp}`, `interface/{A32,A64}/config.h` |
 
 ### A32 Frontend & x64 Backend
 

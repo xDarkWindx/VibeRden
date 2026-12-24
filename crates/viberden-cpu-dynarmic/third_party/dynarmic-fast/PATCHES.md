@@ -24,3 +24,6 @@
 - Added `JitOpt::ByteCopy` (`bytecopy`, `TranslateByteCopyLoop`): a byte-by-byte copy loop, which the
   guest's `memmove` falls back to for unaligned moves, copies 16 bytes per turn while the result is the
   same. `LocationDescriptor` gained a `BlockKind` for the blocks that share the loop's PC.
+- Added `UserCallbacks::TranslationRaised` (A64 and A32) with the `TranslationNotice` guard: the core
+  tells when it stops its guest to translate code, or to wait for another core that does. The clock of
+  the guest stands still for as long.

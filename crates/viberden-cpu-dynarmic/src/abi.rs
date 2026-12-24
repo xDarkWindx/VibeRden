@@ -292,7 +292,7 @@ pub struct ViberdenDynarmicAbiInfo {
     pub backend_arch: u32,
     /// Must equal `80` (`size_of::<ViberdenCpuConfig>()`).
     pub config_struct_size: u32,
-    /// Must equal `240` (`size_of::<ViberdenDynarmicCallbacks>()`).
+    /// Must equal `248` (`size_of::<ViberdenDynarmicCallbacks>()`).
     pub callbacks_struct_size: u32,
     /// Must equal `808` (`size_of::<ViberdenCpuContext>()`).
     pub context_struct_size: u32,
@@ -565,8 +565,10 @@ pub type InstructionCacheOpFn = unsafe extern "C" fn(*mut c_void, u32, u64) -> u
 pub type AddTicksFn = unsafe extern "C" fn(*mut c_void, u64) -> u32;
 /// Callback function pointer type for `get_ticks_remaining` and `get_cntpct`.
 pub type QueryU64Fn = unsafe extern "C" fn(*mut c_void, *mut u64) -> u32;
+/// Callback function pointer type for `translation`.
+pub type TranslationFn = unsafe extern "C" fn(*mut c_void, u32) -> u32;
 
-/// 6. `ViberdenDynarmicCallbacks` (240 bytes, align 8; `8 + 29 * 8` bytes).
+/// 6. `ViberdenDynarmicCallbacks` (248 bytes, align 8; `8 + 30 * 8` bytes).
 ///
 /// Function pointers are wrapped in `Option` so null pointers across FFI can be rejected
 /// fail-closed by [`validate_callbacks`] while preserving the exact C ABI layout.
@@ -575,7 +577,7 @@ pub type QueryU64Fn = unsafe extern "C" fn(*mut c_void, *mut u64) -> u32;
 pub struct ViberdenDynarmicCallbacks {
     /// Must equal [`VIBERDEN_DYNARMIC_ABI_VERSION`].
     pub abi_version: u32,
-    /// Must equal `240`.
+    /// Must equal `248`.
     pub struct_size: u32,
     /// 8-bit data read callback.
     pub memory_read_8: Option<MemoryRead8Fn>,
@@ -635,6 +637,8 @@ pub struct ViberdenDynarmicCallbacks {
     pub get_ticks_remaining: Option<QueryU64Fn>,
     /// `CNTPCT_EL0` counter query callback.
     pub get_cntpct: Option<QueryU64Fn>,
+    /// Begin (`1`) and end (`0`) of the translation of guest code.
+    pub translation: Option<TranslationFn>,
 }
 
 // Compile-time layout assertions mirroring `include/viberden_dynarmic_v1.h`.
@@ -729,7 +733,7 @@ const _: () = {
     assert!(offset_of!(ViberdenCpuConfig, fastmem_fault_site_mode) == 75);
     assert!(offset_of!(ViberdenCpuConfig, config_flags) == 76);
 
-    assert!(size_of::<ViberdenDynarmicCallbacks>() == 240);
+    assert!(size_of::<ViberdenDynarmicCallbacks>() == 248);
     assert!(align_of::<ViberdenDynarmicCallbacks>() == 8);
     assert!(offset_of!(ViberdenDynarmicCallbacks, abi_version) == 0);
     assert!(offset_of!(ViberdenDynarmicCallbacks, struct_size) == 4);
@@ -762,6 +766,7 @@ const _: () = {
     assert!(offset_of!(ViberdenDynarmicCallbacks, add_ticks) == 216);
     assert!(offset_of!(ViberdenDynarmicCallbacks, get_ticks_remaining) == 224);
     assert!(offset_of!(ViberdenDynarmicCallbacks, get_cntpct) == 232);
+    assert!(offset_of!(ViberdenDynarmicCallbacks, translation) == 240);
 };
 
 // Exported C ABI v1 function pointer typedefs (18 symbols).
@@ -969,7 +974,7 @@ pub enum AbiValidationError {
         /// Static diagnostic reason.
         reason: &'static str,
     },
-    /// One of the 29 mandatory callbacks in `ViberdenDynarmicCallbacks` was null.
+    /// One of the 30 mandatory callbacks in `ViberdenDynarmicCallbacks` was null.
     NullCallback {
         /// Name of the missing callback field.
         name: &'static str,
@@ -1033,7 +1038,7 @@ pub fn validate_abi_info(
         ("ViberdenCpuConfig", 80_u32, info.config_struct_size),
         (
             "ViberdenDynarmicCallbacks",
-            240_u32,
+            248_u32,
             info.callbacks_struct_size,
         ),
         ("ViberdenCpuContext", 808_u32, info.context_struct_size),
@@ -1314,7 +1319,7 @@ fn validate_fastmem_config(config: &ViberdenCpuConfig) -> Result<(), AbiValidati
     Ok(())
 }
 
-/// Validates `ViberdenDynarmicCallbacks`, ensuring ABI version, struct size, and all 29
+/// Validates `ViberdenDynarmicCallbacks`, ensuring ABI version, struct size, and all 30
 /// mandatory function pointers are non-null.
 pub fn validate_callbacks(callbacks: &ViberdenDynarmicCallbacks) -> Result<(), AbiValidationError> {
     if callbacks.abi_version != VIBERDEN_DYNARMIC_ABI_VERSION {
@@ -1323,10 +1328,10 @@ pub fn validate_callbacks(callbacks: &ViberdenDynarmicCallbacks) -> Result<(), A
             actual: callbacks.abi_version,
         });
     }
-    if callbacks.struct_size != 240 {
+    if callbacks.struct_size != 248 {
         return Err(AbiValidationError::StructSizeMismatch {
             struct_name: "ViberdenDynarmicCallbacks",
-            expected: 240,
+            expected: 248,
             actual: callbacks.struct_size,
         });
     }
@@ -1403,6 +1408,7 @@ pub fn validate_callbacks(callbacks: &ViberdenDynarmicCallbacks) -> Result<(), A
             callbacks.get_ticks_remaining.is_some(),
         ),
         ("get_cntpct", callbacks.get_cntpct.is_some()),
+        ("translation", callbacks.translation.is_some()),
     ];
 
     for (name, present) in presence {
@@ -1427,7 +1433,7 @@ mod tests {
             image_kind: kind as u32,
             backend_arch: DynarmicBackendArch::X86_64 as u32,
             config_struct_size: 80,
-            callbacks_struct_size: 240,
+            callbacks_struct_size: 248,
             context_struct_size: 808,
             halt_info_struct_size: 48,
             memory_fault_out_struct_size: 32,
@@ -1616,6 +1622,9 @@ mod tests {
     unsafe extern "C" fn stub_ic(_: *mut c_void, _: u32, _: u64) -> u32 {
         VIBERDEN_CB_OK
     }
+    unsafe extern "C" fn stub_translation(_u: *mut c_void, _begins: u32) -> u32 {
+        VIBERDEN_CB_OK
+    }
     unsafe extern "C" fn stub_ticks(_: *mut c_void, _: u64) -> u32 {
         VIBERDEN_CB_OK
     }
@@ -1626,7 +1635,7 @@ mod tests {
     fn valid_callbacks() -> ViberdenDynarmicCallbacks {
         ViberdenDynarmicCallbacks {
             abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
-            struct_size: 240,
+            struct_size: 248,
             memory_read_8: Some(stub_r8),
             memory_read_16: Some(stub_r16),
             memory_read_32: Some(stub_r32),
@@ -1656,6 +1665,7 @@ mod tests {
             add_ticks: Some(stub_ticks),
             get_ticks_remaining: Some(stub_u64),
             get_cntpct: Some(stub_u64),
+            translation: Some(stub_translation),
         }
     }
 
@@ -1742,7 +1752,7 @@ mod tests {
             validate_abi_info(&bad, DynarmicImageKind::Base),
             Err(AbiValidationError::StructSizeMismatch {
                 struct_name: "ViberdenDynarmicCallbacks",
-                expected: 240,
+                expected: 248,
                 actual: 192,
             })
         );
@@ -2189,13 +2199,13 @@ mod tests {
             Err(AbiValidationError::AbiVersionMismatch { .. })
         ));
         let mut bad_sz = cb;
-        bad_sz.struct_size = 232;
+        bad_sz.struct_size = 240;
         assert!(matches!(
             validate_callbacks(&bad_sz),
             Err(AbiValidationError::StructSizeMismatch { .. })
         ));
 
-        let mutators: [CallbackMutator; 29] = [
+        let mutators: [CallbackMutator; 30] = [
             ("memory_read_8", |c| c.memory_read_8 = None),
             ("memory_read_16", |c| c.memory_read_16 = None),
             ("memory_read_32", |c| c.memory_read_32 = None),
@@ -2247,6 +2257,7 @@ mod tests {
             ("add_ticks", |c| c.add_ticks = None),
             ("get_ticks_remaining", |c| c.get_ticks_remaining = None),
             ("get_cntpct", |c| c.get_cntpct = None),
+            ("translation", |c| c.translation = None),
         ];
 
         for (expected_name, clear_fn) in mutators {

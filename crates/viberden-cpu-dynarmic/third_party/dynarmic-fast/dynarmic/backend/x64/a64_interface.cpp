@@ -837,6 +837,7 @@ private:
         }
         if (auto block = emitter.GetBasicBlock(descriptor))
             return block->entrypoint;
+        const TranslationNotice notice{*conf.callbacks};
 
         if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
             // Immediately evacuate cache
@@ -1255,6 +1256,7 @@ private:
             }
             return hit;
         }
+        const TranslationNotice notice{*conf.callbacks};
         std::unique_lock lock{shared->compile_mutex, std::try_to_lock};
         if (!lock.owns_lock()) {
             const s64 begin = SteadyNs();

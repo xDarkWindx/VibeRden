@@ -630,13 +630,18 @@ unsafe extern "C" fn cb_get_cntpct<E: CpuEnv>(user_data: *mut c_void, out_cntpct
     unsafe { run_query::<E, _, _>(user_data, out_cntpct, CpuEnv::cntpct_el0) }
 }
 
-/// Builds the complete 29-callback `ViberdenDynarmicCallbacks` table monomorphized directly to
+unsafe extern "C" fn cb_translation<E: CpuEnv>(user_data: *mut c_void, begins: u32) -> u32 {
+    // SAFETY: Caller upholds C ABI v1 pointer contracts.
+    unsafe { run_void::<E, _>(user_data, |e| e.translation(begins != 0)) }
+}
+
+/// Builds the complete 30-callback `ViberdenDynarmicCallbacks` table monomorphized directly to
 /// concrete environment `E: CpuEnv` with zero `dyn CpuEnv` dispatch (`R1`, `[D-1.0.3c]`).
 #[must_use]
 pub fn build_callbacks<E: CpuEnv>() -> ViberdenDynarmicCallbacks {
     ViberdenDynarmicCallbacks {
         abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
-        struct_size: 240,
+        struct_size: 248,
         memory_read_8: Some(cb_read_8::<E>),
         memory_read_16: Some(cb_read_16::<E>),
         memory_read_32: Some(cb_read_32::<E>),
@@ -666,6 +671,7 @@ pub fn build_callbacks<E: CpuEnv>() -> ViberdenDynarmicCallbacks {
         add_ticks: Some(cb_add_ticks::<E>),
         get_ticks_remaining: Some(cb_get_ticks_remaining::<E>),
         get_cntpct: Some(cb_get_cntpct::<E>),
+        translation: Some(cb_translation::<E>),
     }
 }
 
@@ -695,6 +701,7 @@ mod tests {
         read_only: bool,
         last_dc: Option<(DataCacheOp, GuestVAddr)>,
         last_ic: Option<(InstructionCacheOp, GuestVAddr)>,
+        translations: Vec<bool>,
     }
 
     impl TestEnv {
@@ -880,6 +887,10 @@ mod tests {
         fn cntfrq_el0(&self) -> u32 {
             19_200_000
         }
+        fn translation(&mut self, begins: bool) {
+            assert!(!self.panic_on_call, "simulated translation panic");
+            self.translations.push(begins);
+        }
         fn is_read_only_memory(&self, _: GuestVAddr) -> bool {
             assert!(!self.panic_on_call, "simulated is_ro panic");
             self.read_only
@@ -969,7 +980,12 @@ mod tests {
         let s6 = unsafe { (cb.get_ticks_remaining.unwrap())(ud, &raw mut ticks) };
         // SAFETY: Valid pointers.
         let s7 = unsafe { (cb.get_cntpct.unwrap())(ud, &raw mut cnt) };
-        assert_eq!([s1, s2, s3, s4, s5, s6, s7], [VIBERDEN_CB_OK; 7]);
+        // SAFETY: Valid pointers.
+        let s8 = unsafe { (cb.translation.unwrap())(ud, 1) };
+        // SAFETY: Valid pointers.
+        let s9 = unsafe { (cb.translation.unwrap())(ud, 0) };
+        assert_eq!([s1, s2, s3, s4, s5, s6, s7, s8, s9], [VIBERDEN_CB_OK; 9]);
+        assert_eq!(env.translations, [true, false]);
         assert_eq!((is_ro, ticks, cnt), (1, 42, 9001));
         assert_eq!(
             env.last_dc,
@@ -1194,9 +1210,11 @@ mod tests {
         let p4 = unsafe { (cb.get_ticks_remaining.unwrap())(ud, &raw mut out_ticks) };
         // SAFETY: Valid pointers.
         let p5 = unsafe { (cb.isb_raised.unwrap())(ud) };
+        // SAFETY: Valid pointers.
+        let p6 = unsafe { (cb.translation.unwrap())(ud, 1) };
         assert_eq!(
-            (p4, out_ticks, p5),
-            (VIBERDEN_CB_PANIC, 0, VIBERDEN_CB_PANIC)
+            (p4, out_ticks, p5, p6),
+            (VIBERDEN_CB_PANIC, 0, VIBERDEN_CB_PANIC, VIBERDEN_CB_PANIC)
         );
 
         // Null user_data and invalid cache-op enums fail closed with zeroed out-params.

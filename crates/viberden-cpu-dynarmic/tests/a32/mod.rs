@@ -33,6 +33,8 @@ struct FlatA32Env {
     cntpct: u64,
     isb_count: u64,
     exclusive_armed: Option<(u64, u64)>,
+    translations: u32,
+    is_translating: bool,
 }
 
 impl FlatA32Env {
@@ -45,6 +47,8 @@ impl FlatA32Env {
             cntpct: 0x0123_4567_89AB_CDEF,
             isb_count: 0,
             exclusive_armed: None,
+            translations: 0,
+            is_translating: false,
         }
     }
 
@@ -92,6 +96,12 @@ impl FlatA32Env {
 }
 
 impl CpuEnv for FlatA32Env {
+    fn translation(&mut self, begins: bool) {
+        assert_ne!(self.is_translating, begins);
+        self.is_translating = begins;
+        self.translations += u32::from(begins);
+    }
+
     fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
         let raw = addr.get();
         let base = u64::from(CODE_BASE);
@@ -385,6 +395,8 @@ fn run_lockstep(
             jit_env.data, interp_env.data,
             "RAM mismatch at step {step_idx}"
         );
+
+        assert!(jit_env.translations > 0 && !jit_env.is_translating);
 
         if h_jit != HaltReason::StepComplete {
             return (h_jit, c_jit, jit_env);

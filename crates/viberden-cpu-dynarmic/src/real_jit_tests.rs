@@ -110,6 +110,9 @@ struct TestJitEnv {
     write_u128_calls: u64,
     ic_ops: Vec<(InstructionCacheOp, GuestVAddr)>,
     cntpct_value: u64,
+    is_translating: bool,
+    translations: u32,
+    reads_without_notice: u32,
 }
 
 impl TestJitEnv {
@@ -128,6 +131,9 @@ impl TestJitEnv {
             write_u128_calls: 0,
             ic_ops: Vec::new(),
             cntpct_value: 0,
+            is_translating: false,
+            translations: 0,
+            reads_without_notice: 0,
         }
     }
 
@@ -242,7 +248,14 @@ impl TestJitEnv {
 }
 
 impl CpuEnv for TestJitEnv {
+    fn translation(&mut self, begins: bool) {
+        assert_ne!(self.is_translating, begins);
+        self.is_translating = begins;
+        self.translations += u32::from(begins);
+    }
+
     fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        self.reads_without_notice += u32::from(!self.is_translating);
         let b = self.read_checked(addr, 4, true)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
@@ -3669,6 +3682,44 @@ fn real_jit_fastmem_fault_by_cause_keeps_rw_raced_sites() {
     assert_eq!(u64::from_le_bytes(phys_bytes), val2);
 }
 
+fn load_fast_image() -> LoadedDynarmicImage {
+    // The process registry holds one kind of image, the base one in these tests.
+    static FAST_IMAGE: crate::ImageRegistry = crate::ImageRegistry::new();
+    FAST_IMAGE
+        .load_from_path(DynarmicImageKind::Fast, crate::fast_library_path())
+        .expect("viberden_dynarmic_fast must load and pass C ABI v1 handshake")
+}
+
+#[test]
+fn real_jit_tells_when_a_translation_begins_and_ends() {
+    for img in [load_real_base_image(), load_fast_image()] {
+        let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+        let cfg = base_config(&mon, 0);
+        let mut core =
+            DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+        let mut env = TestJitEnv::new(1_000);
+        env.map_page(0x1000, PagePerms::RWX);
+        // ADD X0, X0, #1; SVC #0
+        for at in [0x1000, 0x1100] {
+            env.write_insns(at, &[0x9100_0400, 0xD400_0001]);
+        }
+        for (at, translations) in [(0x1000, 1), (0x1000, 1), (0x1100, 2), (0x1000, 2)] {
+            let ctx = CpuContext {
+                pc: GuestVAddr::new(at),
+                ..CpuContext::default()
+            };
+            core.set_context(&ctx).unwrap();
+            assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0 });
+            let seen = (
+                env.translations,
+                env.is_translating,
+                env.reads_without_notice,
+            );
+            assert_eq!(seen, (translations, false, 0), "at {at:#x}");
+        }
+    }
+}
+
 /// Runs `ldrb w9, [x1], #step; subs x2, x2, #1; strb w9, [x8], #step; b.ne; svc #0` on the fast
 /// image. Returns the memory page and the context after it, and how many 16-byte stores it made.
 fn run_byte_copy(
@@ -3678,11 +3729,7 @@ fn run_byte_copy(
     count: u64,
     jit_off_mask: u64,
 ) -> (Vec<u8>, CpuContext, u64) {
-    // The process registry holds one kind of image, the base one in these tests.
-    static FAST_IMAGE: crate::ImageRegistry = crate::ImageRegistry::new();
-    let img = FAST_IMAGE
-        .load_from_path(DynarmicImageKind::Fast, crate::fast_library_path())
-        .expect("viberden_dynarmic_fast must load and pass C ABI v1 handshake");
+    let img = load_fast_image();
     let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
     let mut cfg = base_config(&mon, 0);
     cfg.cpu_jit_off_mask = jit_off_mask;

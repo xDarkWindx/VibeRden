@@ -131,8 +131,22 @@ struct UserCallbacks : public TranslateCallbacks {
     virtual void AddTicks(std::uint64_t ticks) = 0;
     // How many more ticks am I allowed to execute?
     virtual std::uint64_t GetTicksRemaining() = 0;
+    // The core stops its guest to translate code (begins), or is done with that.
+    virtual void TranslationRaised(bool /*begins*/) {}
     // How many ticks should this instruction take to execute?
     std::uint64_t GetTicksForCode(bool /*is_thumb*/, VAddr /*vaddr*/, std::uint32_t /*instruction*/) override { return 1; }
+};
+
+/// Tells the callbacks of a translation for as long as it lives.
+class TranslationNotice {
+public:
+    explicit TranslationNotice(UserCallbacks& callbacks_) : callbacks(callbacks_) { callbacks.TranslationRaised(true); }
+    ~TranslationNotice() { callbacks.TranslationRaised(false); }
+    TranslationNotice(const TranslationNotice&) = delete;
+    TranslationNotice& operator=(const TranslationNotice&) = delete;
+
+private:
+    UserCallbacks& callbacks;
 };
 
 struct UserConfig {

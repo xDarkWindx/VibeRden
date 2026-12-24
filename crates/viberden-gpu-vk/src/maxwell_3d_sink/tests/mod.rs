@@ -821,8 +821,9 @@ impl GpuMemoryBus for ResidentTestBus {
         Some((same + 1, first))
     }
 
-    fn region_write_epoch_for_gpu_range(&self, _gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {
-        Some(self.write_epoch)
+    fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+        let resolved = self.resolve_gpu_physical_ranges(gpu_va, len, &mut Vec::new());
+        resolved.ok().map(|()| self.write_epoch)
     }
 
     /// All memory is one region, so the sink has to ask for the pages after any write.

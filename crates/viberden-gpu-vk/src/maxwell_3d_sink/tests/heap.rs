@@ -189,6 +189,36 @@ fn a_pool_larger_than_the_heap_is_read_to_its_end() {
 }
 
 #[test]
+fn a_texture_that_lacks_memory_shows_what_it_gets_after_its_slot_changed() {
+    const PARTLY: u64 = 0x0060_0000;
+    let page_of = |color: [f32; 4]| bytes_of(color).repeat(0x400);
+    let mut sparse = make_tic_a8b8g8r8(PARTLY, 64, 32, false, 256, 1);
+    sparse[5] |= 1 << 30;
+    // Its slot is the only one that changes, or one of several.
+    for others in [0, 2] {
+        let mut heap = Heap::new(8);
+        heap.put(1, header(1));
+        assert_eq!(heap.show(1), color(1));
+        let second_page = PARTLY + 0x1000;
+        heap.scene.bus.inner.write_bytes(second_page, &page_of(RED));
+
+        heap.put(2, sparse);
+        for other in 0..others {
+            heap.put(3 + other, header(3 + other));
+        }
+        assert_eq!(heap.show(2), NOTHING);
+        assert_eq!(heap.show(1), color(1));
+        // Nothing that was mapped before changes.
+        heap.scene.bus.inner.write_bytes(PARTLY, &page_of(GREEN));
+        heap.scene.bus.mapping_gen += 1;
+        assert_eq!(heap.show(2), bytes_of(GREEN), "{others}");
+        heap.scene.bus.cpu_write(PARTLY, &page_of(BLUE));
+        assert_eq!(heap.show(2), bytes_of(BLUE), "{others}");
+        heap.finish();
+    }
+}
+
+#[test]
 fn a_draw_of_no_vertices_leaves_the_heap_as_the_next_draw_expects_it() {
     let mut heap = Heap::new(8);
     heap.put(1, header(1));

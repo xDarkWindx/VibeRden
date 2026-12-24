@@ -1935,16 +1935,19 @@ impl VkMaxwell3dSink {
                         for &(slot, _) in &patch.changed_tics {
                             cached.unwatch(slot);
                         }
+                        let mut all_trackable = true;
                         for tex in &patch_textures {
-                            if let Some(r) = tex.guest_range
-                                && let Some(ep) =
-                                    bus.region_write_epoch_for_gpu_range(r.gpu_va(), r.len())
-                            {
-                                let stamps = self
-                                    .texture_cache
-                                    .page_stamps_for_content_id(tex.content_id);
-                                cached.watch((tex.slot, r.gpu_va(), r.len(), ep, stamps), bus);
-                            }
+                            let Some(r) = tex.guest_range else { continue };
+                            let Some(ep) =
+                                bus.region_write_epoch_for_gpu_range(r.gpu_va(), r.len())
+                            else {
+                                all_trackable = false;
+                                continue;
+                            };
+                            let stamps = self
+                                .texture_cache
+                                .page_stamps_for_content_id(tex.content_id);
+                            cached.watch((tex.slot, r.gpu_va(), r.len(), ep, stamps), bus);
                         }
                         if let Some(tw) = patch.new_tic_words {
                             cached.tic_words = tw;
@@ -2043,6 +2046,10 @@ impl VkMaxwell3dSink {
                         self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
                         self.bindless_heap_textures
                             .fetch_add(cached.texture_count, Ordering::Relaxed);
+                        if !all_trackable {
+                            // Nothing would tell when a texture that lacks memory gets it.
+                            self.cached_bindless_heap = None;
+                        }
                         Vk3dPerfAtomics::add_ns_opt(&self.perf.bindless_heap_ns, t_heap);
                         Some(BindlessHeapFetch {
                             places: patch.places,

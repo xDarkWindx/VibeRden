@@ -5466,6 +5466,8 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             &mut self.ssbo_content_cache,
         );
         self.ssbo_probed_bytes = self.ssbo_probed_bytes.saturating_add(ssbo_acc.probed_bytes);
+        // This path uploads the bytes with every dispatch and keeps no buffer to update.
+        drop(self.ssbo_content_cache.take_pending_updates());
         ssbo_fetch_res?;
 
         let mut fetched_ssbos = record_ssbo_alias_reject(

@@ -196,6 +196,11 @@ fn a_draw_writes_where_the_pointers_of_a_table_lead() {
         sink.flush_dirty_ssbos(&mut bus).unwrap();
         let all = [0x10, 0x24, 0x400, 0x800, 0x1820];
         assert_eq!(cleared(&bus), clears(&all), "{mode:?}");
+        if mode == GpuResidencyMode::Exact {
+            // Its draws carry their bytes, and nobody else would ever take what waits here.
+            let waiting = sink.ssbo_content_cache.take_pending_updates();
+            assert!(waiting.is_empty());
+        }
         assert_clean(sink);
     }
 }

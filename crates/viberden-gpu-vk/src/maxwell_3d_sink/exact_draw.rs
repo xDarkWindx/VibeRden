@@ -1351,6 +1351,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             !scattered,
             bus,
         )?;
+        if self.config.residency_mode == GpuResidencyMode::Exact {
+            // Every draw of this mode carries its bytes, so no buffer of the worker waits for these.
+            drop(self.ssbo_content_cache.take_pending_updates());
+        }
         record_ssbo_bind_range_cap_hit(
             fetched_ssbos.any_cap_hit,
             &mut self.ssbo_bind_range_cap_hits,

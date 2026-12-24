@@ -994,14 +994,6 @@ fn prepare_ssbo_descriptors_into(
         let (data, len_u64) =
             validate_ssbo_upload_slice(ssbos, spec.stage, spec.descriptor_binding)?;
         if !spec.writable {
-            if let Some(buffer) = resident_ssbos.buffer_for(ctx, data, host_flags, transient)? {
-                let info = vk::DescriptorBufferInfo::default()
-                    .buffer(buffer)
-                    .offset(0)
-                    .range(len_u64);
-                push_ssbo!((spec.descriptor_binding, info));
-                continue;
-            }
             let (buf, offset) = alloc_transient_buffer(
                 ctx,
                 ring,
@@ -1032,8 +1024,6 @@ fn prepare_ssbo_descriptors_into(
             .push((spec.descriptor_binding, spec.writable, data.len(), sb));
         push_ssbo!((spec.descriptor_binding, info));
     }
-    // The addresses name this draw's request only; a later allocation may reuse them.
-    resident_ssbos.draw_contents.clear();
     resident_ssbos.draw_resident_bindings.clear();
     Ok(count)
 }
@@ -1581,9 +1571,6 @@ pub(super) fn prepare_descriptors(
     let mut ssbo_heap: Vec<(u32, vk::DescriptorBufferInfo)> = Vec::new();
     let ssbo_infos: &[(u32, vk::DescriptorBufferInfo)] =
         if pipe.ssbo_bindings.is_empty() && shared_ssbos.is_empty() {
-            if !resident_ssbos.draw_contents.is_empty() {
-                resident_ssbos.draw_contents.clear();
-            }
             if !resident_ssbos.draw_resident_bindings.is_empty() {
                 resident_ssbos.draw_resident_bindings.clear();
             }

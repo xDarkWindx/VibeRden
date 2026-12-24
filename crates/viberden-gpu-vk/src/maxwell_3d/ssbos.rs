@@ -18,7 +18,6 @@ use super::fused_draw::DrawTransient;
 use super::perf::Vk3dPerfAtomics;
 use super::requests::ResidentSsboUpdate;
 use super::{Maxwell3dVkSession, Res, SsboReadback, finished_err};
-use crate::cache_budget::{CacheBudget, collect_lru};
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context_probe::vk_err;
 use crate::resident_surfaces::FxHashMap;
@@ -218,10 +217,6 @@ pub(super) struct PendingEagerSsboReadback {
 pub(crate) struct ResidentSsboBuffers {
     /// Copies of the upload being recorded, kept only to reuse the allocation.
     copy_scratch: Vec<SsboPatchCopy>,
-    /// This draw's slices that name cached content, by `(data address, len)`. The request owning
-    /// those bytes outlives the draw; the map is set before the draw and cleared once its
-    /// descriptors are prepared.
-    pub(super) draw_contents: FxHashMap<(usize, usize), u64>,
     /// Direct `(stage, descriptor_binding) -> (content_id, offset, len)` bindings for resident SSBOs
     /// whose backing bytes already live in `self.buffers` (avoids cloning `Arc<Vec<u8>>`).
     pub(super) draw_resident_bindings: FxHashMap<(u8, u32), (u64, u64, usize)>,
@@ -301,19 +296,6 @@ impl ResidentSsboBuffer {
 }
 
 impl ResidentSsboBuffers {
-    pub(crate) fn note_draw_contents(
-        &mut self,
-        contents: impl IntoIterator<Item = (usize, usize, u64)>,
-    ) {
-        self.seq = self.seq.saturating_add(1);
-        self.draw_contents.clear();
-        self.draw_contents.extend(
-            contents
-                .into_iter()
-                .map(|(addr, len, id)| ((addr, len), id)),
-        );
-    }
-
     pub(crate) fn note_resident_bindings(
         &mut self,
         bindings: impl IntoIterator<Item = (ShaderStage, u32, u64, u64, usize)>,
@@ -765,98 +747,6 @@ impl ResidentSsboBuffers {
         Ok(out)
     }
 
-    /// The device buffer holding `data` when it names cached content, uploading it on first use.
-    /// Buffers collected to make room are destroyed with this draw's transient resources, after
-    /// the GPU work that may still read them.
-    pub(super) fn buffer_for(
-        &mut self,
-        ctx: &VkHeadlessContext,
-        data: &[u8],
-        host_flags: Mpf,
-        transient: &mut DrawTransient,
-    ) -> Res<Option<vk::Buffer>> {
-        let Some(&content_id) = self
-            .draw_contents
-            .get(&(data.as_ptr() as usize, data.len()))
-        else {
-            return Ok(None);
-        };
-        let len = u64::try_from(data.len())
-            .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
-        let seq = self.seq;
-        if let Some(buf) = self.buffers.get_mut(&content_id) {
-            if buf.entry.size_bytes >= len {
-                buf.last_used = seq;
-                return Ok(Some(buf.entry.buffer));
-            }
-            // Previous draw bound a shorter trimmed prefix of this same `content_id`; replace
-            // with the larger prefix and defer-destroy the smaller buffer safely.
-            if let Some(smaller) = self.buffers.remove(&content_id) {
-                self.total_bytes = self.total_bytes.saturating_sub(smaller.entry.size_bytes);
-                transient.owned_buffers.push(smaller.entry);
-            }
-        }
-        let alloc_len = if content_id == NULL_SSBO_CONTENT_ID {
-            len.max(4096)
-        } else {
-            len
-        };
-        let budget = CacheBudget::ssbos_from_device_local(ctx.handles().map_or(0, |h| {
-            crate::context::sum_device_local_vram_bytes(&h.memory_properties)
-        }));
-        for victim in collect_lru(
-            budget,
-            self.total_bytes,
-            alloc_len,
-            self.buffers
-                .iter()
-                .filter(|(id, b)| {
-                    **id != NULL_SSBO_CONTENT_ID
-                        && (**id & (1u64 << 62)) == 0
-                        && b.last_used != seq
-                        && b.dirty_min >= b.dirty_max
-                })
-                .map(|(k, b)| (*k, b.last_used, b.entry.size_bytes)),
-        ) {
-            if let Some(removed) = self.buffers.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.entry.size_bytes);
-                transient.owned_buffers.push(removed.entry);
-            }
-        }
-        let ssbo_usage = BufUse::STORAGE_BUFFER
-            .bitor(BufUse::TRANSFER_DST)
-            .bitor(BufUse::VERTEX_BUFFER)
-            .bitor(BufUse::INDEX_BUFFER);
-        let entry = VkBufferEntry::create(ctx, alloc_len, ssbo_usage, host_flags, false)?;
-        let write_res = if content_id == NULL_SSBO_CONTENT_ID {
-            let zeros = vec![0u8; usize::try_from(alloc_len).unwrap_or(4096)];
-            entry.write_host(ctx, &zeros)
-        } else {
-            entry.write_host(ctx, data)
-        };
-        if let Err(e) = write_res {
-            entry.destroy(ctx);
-            return Err(e);
-        }
-        let buffer = entry.buffer;
-        self.total_bytes = self.total_bytes.saturating_add(alloc_len);
-        self.buffers.insert(
-            content_id,
-            ResidentSsboBuffer {
-                entry,
-                shadow: None,
-                dirty_min: usize::MAX,
-                dirty_max: 0,
-                dirty_spans: Vec::new(),
-                write_gen: 0,
-                puller_write_seq: 0,
-                eager_history: false,
-                last_used: seq,
-            },
-        );
-        Ok(Some(buffer))
-    }
-
     pub(super) fn destroy(&mut self, ctx: &VkHeadlessContext) {
         if let Some(stg) = self.readback_staging.take() {
             stg.destroy(ctx);
@@ -871,7 +761,6 @@ impl ResidentSsboBuffers {
             buf.entry.destroy(ctx);
         }
         self.geom_buf_cache.clear();
-        self.draw_contents.clear();
         self.draw_resident_bindings.clear();
         self.total_bytes = 0;
     }

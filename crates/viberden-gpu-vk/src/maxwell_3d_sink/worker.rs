@@ -1425,12 +1425,6 @@ impl WorkerState {
             .iter()
             .map(|(stage, binding, bytes)| (*stage, *binding, &bytes[..]))
             .collect();
-        session.resident_ssbos.note_draw_contents(
-            req.ssbos
-                .iter()
-                .filter(|(_, _, bytes)| bytes.content_id != 0)
-                .map(|(_, _, bytes)| (bytes.as_ptr() as usize, bytes.len(), bytes.content_id)),
-        );
         let shared_ssbo_refs = map_worker_shared_ssbos(&req.shared_ssbo_groups);
         let si_refs = map_worker_storage_images(&req.storage_images);
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
@@ -1790,14 +1784,6 @@ impl WorkerState {
         let ssbo_refs: &[(ShaderStage, u32, &[u8])] = if req.ssbos.is_empty() {
             &[]
         } else {
-            session
-                .resident_ssbos
-                .note_draw_contents(req.ssbos.iter().filter_map(|(_, _, slice)| match slice {
-                    WorkerSsboSlice::Inline(bytes) if bytes.content_id != 0 => {
-                        Some((bytes.as_ptr() as usize, bytes.len(), bytes.content_id))
-                    }
-                    _ => None,
-                }));
             session
                 .resident_ssbos
                 .note_resident_bindings(req.ssbos.iter().filter_map(|(stage, binding, slice)| {

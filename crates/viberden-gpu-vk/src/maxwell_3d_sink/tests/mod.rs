@@ -636,21 +636,26 @@ impl ResidentTestBus {
         }
     }
 
+    /// The physical pages of these virtual addresses with the epoch of each, in order.
     fn page_stamps(
         &self,
         va: u64,
         len: u64,
     ) -> Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)> {
         let last = va.saturating_add(len.saturating_sub(1));
-        (va / 4096..=last / 4096)
+        let mut stamps: Vec<_> = (va / 4096..=last / 4096)
             .map(|page| {
+                let physical = page.saturating_add(self.phys_offset / 4096);
+                let page = self.moved_pages.get(&page).copied().unwrap_or(physical);
                 let epoch = self.page_epochs.get(&page).copied().unwrap_or(1);
                 (
                     viberden_types::PageIndex::new(page),
                     viberden_types::ContentEpoch::new(epoch),
                 )
             })
-            .collect()
+            .collect();
+        stamps.sort_unstable();
+        stamps
     }
 }
 
@@ -665,7 +670,9 @@ impl GpuMemoryReader for ResidentTestBus {
 
 impl GpuMemoryBus for ResidentTestBus {
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
-        self.inner.write_gpu(gpu_va, src)
+        self.inner.write_gpu(gpu_va, src)?;
+        self.note_change(gpu_va.get(), src.len() as u64);
+        Ok(())
     }
 
     fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
@@ -830,5 +837,17 @@ impl GpuMemoryBus for ResidentTestBus {
             let now = self.page_epochs.get(&page.get()).copied().unwrap_or(1);
             now == epoch.get()
         })
+    }
+
+    fn find_dirty_gpu_pages(
+        &self,
+        stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+        out_dirty: &mut Vec<viberden_types::PageIndex>,
+    ) -> bool {
+        let changed = stamps
+            .iter()
+            .filter(|&&stamp| !self.validate_gpu_page_epochs(&[stamp]));
+        out_dirty.extend(changed.map(|&(page, _)| page));
+        true
     }
 }

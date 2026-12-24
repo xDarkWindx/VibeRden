@@ -8,7 +8,7 @@ use viberden_gpu_core::maxwell::{
     Maxwell3dRenderTarget, Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceLayout,
 };
 use viberden_policy::{GpuResidencyMode, PolicySet};
-use viberden_shader::{MaxwellHeader, ShaderStage};
+use viberden_shader::{MaxwellHeader, ShaderStage, SsboWriteExtent};
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::super::compute_ssbos::tests::{GrowingBus, MIB, VA, binding};
@@ -16,7 +16,7 @@ use super::super::ssbo_cache::SsboContentCache;
 use super::super::ssbos::{
     FetchedDrawSsbos, SsboBytes, SsboRangeOwner, StageSsboAcc, WrittenSlice,
     coalesce_overlapping_va_ssbos, fetch_all_draw_ssbos_recorded_into,
-    trim_greedy_draw_ssbos_against_non_ssbos,
+    fetch_stage_ssbos_with_root_tables, trim_greedy_draw_ssbos_against_non_ssbos,
 };
 use super::super::written_ssbos::{WrittenRange, add_written_range};
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
@@ -379,6 +379,51 @@ fn fetch_two(cache: &mut SsboContentCache, bus: &mut GrowingBus) -> FetchedDrawS
         Vec::new(),
     )
     .unwrap()
+}
+
+#[test]
+fn what_each_invocation_writes_of_its_own_counts_as_the_whole_buffer() {
+    let reach_of = |write_extent| {
+        let mut buffer = binding(0, true);
+        buffer.write_extent = write_extent;
+        let mut bus = GrowingBus {
+            mapped: MIB,
+            grows_to: Vec::new(),
+            generation: 1,
+        };
+        let mut acc = StageSsboAcc::default();
+        fetch_stage_ssbos_with_root_tables(
+            ShaderStage::Mesh,
+            &[buffer],
+            &[(ShaderStage::Mesh, 0, VA.to_le_bytes().to_vec())],
+            None,
+            16,
+            &mut bus,
+            &mut acc,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        acc.dirty_spans[0].1 - acc.dirty_spans[0].0
+    };
+    let same = SsboWriteExtent {
+        bounded: true,
+        const_end: 64,
+        ..SsboWriteExtent::default()
+    };
+    assert_eq!(reach_of(same), 64);
+    let each_vertex = SsboWriteExtent {
+        local_stride: [16, 0, 0],
+        ..same
+    };
+    let each_group = SsboWriteExtent {
+        group_stride: [0, 0, 256],
+        ..same
+    };
+    for different in [each_vertex, each_group, SsboWriteExtent::default()] {
+        assert_eq!(reach_of(different), MIB);
+    }
 }
 
 #[test]

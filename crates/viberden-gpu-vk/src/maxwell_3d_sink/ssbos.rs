@@ -832,7 +832,7 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
             let available = phys_len.saturating_sub(sub_offset);
             let written = ssbo
                 .write_extent
-                .resolve_bytes([1; 3], Some([1; 3]))
+                .of_any_invocation()
                 .map_or(available, |reach| reach.min(available));
             acc.dirty_spans
                 .push((guest_va, guest_va.saturating_add(written)));

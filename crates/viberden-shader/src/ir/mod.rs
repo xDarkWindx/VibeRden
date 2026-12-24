@@ -351,6 +351,15 @@ impl SsboWriteExtent {
         Some(total)
     }
 
+    /// The bytes above the guest base pointer that every invocation of a draw stays within. `None`
+    /// when what the program writes depends on which invocation it is: a draw has no `block` or
+    /// `grid` to resolve that with.
+    #[must_use]
+    pub fn of_any_invocation(self) -> Option<u64> {
+        let same = self.local_stride == [0; 3] && self.group_stride == [0; 3];
+        (self.bounded && same).then_some(u64::from(self.const_end))
+    }
+
     /// Combines two write extents for the same SSBO by taking the component-wise maximum;
     /// if either side is unproven, the result is unproven.
     #[must_use]

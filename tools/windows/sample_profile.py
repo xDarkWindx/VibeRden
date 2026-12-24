@@ -41,6 +41,7 @@ KERNEL.ReadProcessMemory.argtypes = [W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_
 KERNEL.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, C.c_wchar_p, C.c_void_p]
 HELP.SymInitializeW.argtypes = [W.HANDLE, C.c_wchar_p, W.BOOL]
 HELP.SymFromAddr.argtypes = [W.HANDLE, C.c_uint64, C.c_void_p, C.c_void_p]
+HELP.SymGetLineFromAddr64.argtypes = [W.HANDLE, C.c_uint64, C.c_void_p, C.c_void_p]
 HELP.SymGetModuleBase64.argtypes = [W.HANDLE, C.c_uint64]
 HELP.SymGetModuleBase64.restype = C.c_uint64
 
@@ -55,6 +56,13 @@ class SymbolInfo(C.Structure):
         ("index", W.ULONG), ("size", W.ULONG), ("module_base", C.c_uint64), ("flags", W.ULONG),
         ("value", C.c_uint64), ("address", C.c_uint64), ("register", W.ULONG), ("scope", W.ULONG),
         ("tag", W.ULONG), ("name_length", W.ULONG), ("max_name", W.ULONG), ("name", C.c_char * 512),
+    ]
+
+
+class SourceLine(C.Structure):
+    _fields_ = [
+        ("size_of_struct", W.DWORD), ("key", C.c_void_p), ("number", W.DWORD),
+        ("file", C.c_char_p), ("address", C.c_uint64),
     ]
 
 
@@ -84,10 +92,10 @@ class Symbols:
         length = W.DWORD(1024)
         KERNEL.QueryFullProcessImageNameW(process, 0, image, C.byref(length))
         paths = [os.path.dirname(image.value)] + ([extra_path] if extra_path else [])
-        HELP.SymSetOptions(0x2 | 0x4)  # undecorated names, loaded on demand
+        HELP.SymSetOptions(0x2 | 0x4 | 0x10)  # undecorated names, loaded on demand, with lines
         if not HELP.SymInitializeW(process, ";".join(paths), True):
             raise C.WinError(C.get_last_error())
-        self.process, self.names = process, {}
+        self.process, self.names, self.lines = process, {}, {}
 
     def name(self, address):
         """Symbol at `address`, or None when it is outside every module."""
@@ -103,6 +111,18 @@ class Symbols:
             self.names[address] = name
         return self.names[address]
 
+    def line(self, address):
+        """Innermost source line at `address`, inlined code included, or its symbol."""
+        if address not in self.lines:
+            found = SourceLine(size_of_struct=C.sizeof(SourceLine))
+            offset = W.DWORD()
+            if HELP.SymGetLineFromAddr64(self.process, address, C.byref(offset), C.byref(found)):
+                path = found.file.decode("latin1").replace("\\", "/")
+                self.lines[address] = f"{'/'.join(path.split('/')[-3:])}:{found.number}"
+            else:
+                self.lines[address] = self.name(address)
+        return self.lines[address]
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -111,6 +131,7 @@ def main():
     parser.add_argument("--threads", type=int, default=1, help="how many of the busiest threads")
     parser.add_argument("--callers", type=int, default=0, help="callers to list for each symbol")
     parser.add_argument("--top", type=int, default=20, help="symbols to list for each thread")
+    parser.add_argument("--lines", action="store_true", help="count source lines, not symbols")
     parser.add_argument("--symbols", help="extra directory with PDB files")
     args = parser.parse_args()
 
@@ -149,7 +170,7 @@ def main():
             KERNEL.ResumeThread(handle)
             if not ok:
                 continue
-            here = symbols.name(rip.value) or "<jit code>"
+            here = (symbols.line if args.lines else symbols.name)(rip.value) or "<jit code>"
             hits[tid][here] += 1
             above = {symbols.name(stack[i]) for i in range(count.value // 8)} - {None, "<module>"}
             for name in above:

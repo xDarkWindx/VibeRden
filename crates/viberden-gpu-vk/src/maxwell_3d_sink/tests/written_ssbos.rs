@@ -149,6 +149,10 @@ fn what_draws_write_stays_on_the_gpu_until_somebody_reads_it() {
         bus.inner.write_bytes(COUNTERS_VA, &100u32.to_le_bytes());
         let cmd = counting_draw(&mut bus, &[COUNTERS_VA]);
         let mut sink = sink(mode);
+        let mut nothing = cmd.clone();
+        nothing.vertex_count = 0;
+        sink.draw(&nothing, &mut bus).unwrap();
+        assert_eq!(sink.land_handle().dirty_ssbo_count(), 0);
         for _ in 0..3 {
             sink.draw(&cmd, &mut bus).unwrap();
         }
@@ -341,7 +345,9 @@ fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
     let (id, first) = number(&sink);
     sink.draw(&cmd, &mut bus).unwrap();
     assert_eq!(number(&sink), (id, first), "one submission");
+    assert!(sink.eager_ssbo_written_in_submit);
     sink.flush_pending_async_msgs().unwrap();
+    assert!(!sink.eager_ssbo_written_in_submit);
     sink.draw(&cmd, &mut bus).unwrap();
     assert!(number(&sink).1 > first);
     assert_eq!(sink.dirty_ssbos.begin_early_land(id, first), None);

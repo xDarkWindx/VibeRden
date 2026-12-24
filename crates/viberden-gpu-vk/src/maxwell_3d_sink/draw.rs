@@ -3070,8 +3070,17 @@ impl VkMaxwell3dSink {
         for target in xfb_targets {
             target.add_written(&mut written);
         }
+        let zero_draw = cmd.instance_count == 0
+            || match &kind {
+                WorkerDrawKind::Arrays { vertex_count, .. } => *vertex_count == 0,
+                WorkerDrawKind::Indexed { index_count, .. } => *index_count == 0,
+            };
+        if zero_draw {
+            written.clear();
+        }
         let mut eager_readback_ids = Vec::new();
         self.register_written_ssbos(&written, &mut eager_readback_ids, bus)?;
+        self.eager_ssbo_written_in_submit |= !eager_readback_ids.is_empty();
         let written_ssbos: Vec<(u64, u64, u64)> = written
             .iter()
             .map(|r| (r.content_id, r.start, r.end))
@@ -3418,11 +3427,6 @@ impl VkMaxwell3dSink {
             self.check_async_error()?;
             return Ok(());
         }
-        let zero_draw = req.instance_count == 0
-            || match &req.kind {
-                WorkerDrawKind::Arrays { vertex_count, .. } => *vertex_count == 0,
-                WorkerDrawKind::Indexed { index_count, .. } => *index_count == 0,
-            };
         if can_try_async_draw
             && !zero_draw
             && !req.rasterizer_state.rasterizer_discard_enable

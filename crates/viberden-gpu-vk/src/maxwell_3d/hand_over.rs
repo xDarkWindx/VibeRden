@@ -287,30 +287,31 @@ impl BytesRun {
                     dev.cmd_copy_image_to_buffer(cb, source.image, source.layout, buffer, &[copy]);
                 }
             }
-            let Some(texels) = &part.texels else {
-                continue;
-            };
             let conventions = Conventions {
                 host_depth_is_24_bits: source.format == vk::Format::D24_UNORM_S8_UINT,
                 ..target
             };
-            for &piece in &part.pieces {
-                let at = plan.at(piece.physical);
-                let job = part.bytes.job_to_guest(texels, piece, at, conventions);
-                to_guest.push(job.ok_or(E::RecorderStateViolation("hand_over_job"))?);
+            for layer in &part.layers {
+                let Some(texels) = &layer.texels else {
+                    continue;
+                };
+                for &piece in &layer.pieces {
+                    let at = plan.at(piece.physical);
+                    let job = part.bytes.job_to_guest(texels, piece, at, conventions);
+                    to_guest.push(job.ok_or(E::RecorderStateViolation("hand_over_job"))?);
+                }
             }
         }
-        let guest_at = plan.target.guest_at;
-        let guest_at =
-            guest_at.ok_or(E::RecorderStateViolation("hand_over_target_has_no_place"))?;
-        let from_guest = match &plan.target.texels {
-            Some(texels) => {
+        let mut from_guest = Vec::with_capacity(plan.target.layers.len());
+        for layer in &plan.target.layers {
+            let no_place = E::RecorderStateViolation("hand_over_target_has_no_place");
+            let guest_at = layer.guest_at.ok_or(no_place)?;
+            if let Some(texels) = &layer.texels {
                 let job = plan.target.bytes.job_from_guest(texels, guest_at, target);
-                Some(job.ok_or(E::RecorderStateViolation("hand_over_job"))?)
+                from_guest.push(job.ok_or(E::RecorderStateViolation("hand_over_job"))?);
             }
-            None => None,
-        };
-        if !to_guest.is_empty() || from_guest.is_some() {
+        }
+        if !(to_guest.is_empty() && from_guest.is_empty()) {
             // SAFETY: `cb` is recording and the pipeline is live.
             unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
             // SAFETY: the set was made for the only set of this layout.
@@ -349,9 +350,12 @@ impl BytesRun {
             unsafe { dev.cmd_copy_buffer(cb, buffer, buffer, &gathered) };
             last = (last.0 | COPY_WRITE.0, last.1 | COPY_WRITE.1);
         }
-        if let Some(job) = &from_guest {
+        if !from_guest.is_empty() {
             cmd_buffer_step(dev, cb, last, SHADER_READ_WRITE);
-            self.dispatch(dev, cb, job);
+            // Each of them writes the texels of its own layer.
+            for job in &from_guest {
+                self.dispatch(dev, cb, job);
+            }
             last = (last.0 | SHADER_WRITE.0, last.1 | SHADER_WRITE.1);
         }
         cmd_buffer_step(dev, cb, last, COPY_READ);
@@ -371,40 +375,47 @@ impl BytesRun {
     }
 }
 
-/// Where an image has its texels in the buffer, for the copies between the two.
+/// Where an image has its texels in the buffer, for the copies between the two: for each layer the
+/// color, or the depth and then the stencil.
 fn copies_of(part: &Part) -> Vec<vk::BufferImageCopy> {
     let key = &part.key;
-    let copy = |offset, row_length, aspect| {
-        vk::BufferImageCopy::default()
-            .buffer_offset(offset)
-            .buffer_row_length(row_length)
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(aspect)
-                    .layer_count(1),
-            )
-            .image_extent(vk::Extent3D {
-                width: key.width,
-                height: key.height,
-                depth: 1,
-            })
-    };
-    let Some(texels) = part.texels else {
-        // The guest bytes are the texels only when they are together.
-        let at = part.guest_at.unwrap_or(0);
-        return vec![copy(at, 0, vk::ImageAspectFlags::COLOR)];
-    };
-    let (offset, row_length) = (texels.texels, texels.texels_row_len);
-    if !key.is_depth_stencil {
-        return vec![copy(offset, row_length, vk::ImageAspectFlags::COLOR)];
-    }
-    let mut copies = vec![copy(offset, row_length, vk::ImageAspectFlags::DEPTH)];
-    if part.bytes.has_stencil() {
-        copies.push(copy(
-            texels.stencil,
-            texels.stencil_row_len,
-            vk::ImageAspectFlags::STENCIL,
-        ));
+    let mut copies = Vec::with_capacity(part.layers.len());
+    for layer in &part.layers {
+        let copy = |offset, row_length, aspect| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .buffer_row_length(row_length)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(aspect)
+                        .base_array_layer(layer.index)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: key.width,
+                    height: key.height,
+                    depth: 1,
+                })
+        };
+        let Some(texels) = layer.texels else {
+            // The guest bytes are the texels only when they are together.
+            let at = layer.guest_at.unwrap_or(0);
+            copies.push(copy(at, 0, vk::ImageAspectFlags::COLOR));
+            continue;
+        };
+        let (offset, row_length) = (texels.texels, texels.texels_row_len);
+        if !key.is_depth_stencil {
+            copies.push(copy(offset, row_length, vk::ImageAspectFlags::COLOR));
+            continue;
+        }
+        copies.push(copy(offset, row_length, vk::ImageAspectFlags::DEPTH));
+        if part.bytes.has_stencil() {
+            copies.push(copy(
+                texels.stencil,
+                texels.stencil_row_len,
+                vk::ImageAspectFlags::STENCIL,
+            ));
+        }
     }
     copies
 }

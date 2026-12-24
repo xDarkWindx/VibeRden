@@ -78,6 +78,7 @@ fn drawn_snapshot(
 ) -> ResidentSurfaceSnapshot {
     let bytes = u64::from(key.width)
         .saturating_mul(u64::from(key.height))
+        .saturating_mul(u64::from(key.array_layers.max(1)))
         .saturating_mul(u64::from(key.bpp_bytes));
     ResidentSurfaceSnapshot {
         handle: None,

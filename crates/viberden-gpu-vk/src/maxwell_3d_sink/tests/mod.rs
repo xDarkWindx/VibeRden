@@ -10,6 +10,7 @@ mod drawn_textures;
 mod fixed_function;
 mod hand_over;
 mod heap;
+mod layer_hand_over;
 mod partly_mapped;
 mod pointer_tables;
 mod resident;

@@ -40,7 +40,7 @@ enum Words {
     Z16 = 6,
 }
 
-/// A surface whose bytes the shader can move: one image.
+/// One layer of a surface whose bytes the shader can move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SurfaceBytes {
     pub(crate) len: u64,
@@ -85,12 +85,14 @@ pub(crate) struct Conventions {
 }
 
 impl SurfaceBytes {
-    /// `None` when only the CPU can move the bytes of the surface.
+    /// Those of each layer of `key`, `None` when only the CPU can move the bytes of the surface.
     pub(crate) fn of(key: &ResidentSurfaceKey) -> Option<Self> {
-        let len = key
+        let whole = key
             .phys_ranges
             .iter()
             .try_fold(0_u64, |sum, &(_, len)| sum.checked_add(len))?;
+        let layers = u64::from(key.array_layers.max(1));
+        let len = whole.checked_div(layers)?;
         let words = if key.is_depth_stencil {
             match MaxwellZetaFormat::from_raw(key.zeta_guest_format?)? {
                 MaxwellZetaFormat::Z32Float => Words::Z32Float,
@@ -104,20 +106,19 @@ impl SurfaceBytes {
         } else {
             Words::Color
         };
-        let one_image = key.depth <= 1
-            && !key.is_3d
-            && key.array_layers <= 1
-            && key.sample_count == Maxwell3dSampleCount::S1;
+        let is_flat = key.depth <= 1 && !key.is_3d && key.sample_count == Maxwell3dSampleCount::S1;
         let row_bytes = key.width.checked_mul(key.bpp_bytes)?;
-        if !one_image
+        if !is_flat
+            || !whole.is_multiple_of(layers)
             || !key.bpp_bytes.is_power_of_two()
             || row_bytes == 0
             || key.height == 0
-            || len > MAX_BUFFER_BYTES
         {
             return None;
         }
         let (pitch, block_height_log2) = match key.layout {
+            // Nothing tells which bytes between two of its layers belong to the first.
+            ResidentSurfaceLayout::Linear { .. } if layers > 1 => return None,
             ResidentSurfaceLayout::Linear { pitch_bytes } => {
                 let before_last =
                     u64::from(pitch_bytes).checked_mul(u64::from(key.height.saturating_sub(1)))?;
@@ -303,32 +304,45 @@ impl SurfaceBytes {
     }
 }
 
-/// Bytes of a surface that are together in physical memory.
+/// Bytes of a layer that are together in physical memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Piece {
-    /// Of its first byte, from the start of the surface.
+    /// Of its first byte, from the start of the layer.
     pub(crate) offset: u64,
     pub(crate) physical: u64,
     pub(crate) len: u64,
 }
 
-/// The pieces of the surface in the order of its bytes. `None` when the shader, which moves words,
-/// cannot move them.
-fn pieces_of(key: &ResidentSurfaceKey) -> Option<Vec<Piece>> {
+/// The pieces of each layer of the surface, which has `layer_len` bytes in each and no others, in
+/// the order of its bytes. `None` when the shader, which moves words, cannot move them.
+fn pieces_of(key: &ResidentSurfaceKey, layer_len: u64) -> Option<Vec<Vec<Piece>>> {
+    let mut layers = Vec::new();
+    let mut pieces = Vec::new();
     let mut offset = 0_u64;
-    let mut pieces = Vec::with_capacity(key.phys_ranges.len());
-    for &(physical, len) in key.phys_ranges.iter() {
-        if !physical.is_multiple_of(4) || !len.is_multiple_of(4) {
-            return None;
+    let mut count = 0_usize;
+    for &(mut physical, mut left) in key.phys_ranges.iter() {
+        while left > 0 {
+            let len = left.min(layer_len.checked_sub(offset)?);
+            count = count.checked_add(1)?;
+            let is_words = physical.is_multiple_of(4) && len.is_multiple_of(4);
+            if !is_words || len == 0 || count > MAX_PIECES {
+                return None;
+            }
+            pieces.push(Piece {
+                offset,
+                physical,
+                len,
+            });
+            offset = offset.checked_add(len)?;
+            physical = physical.checked_add(len)?;
+            left = left.checked_sub(len)?;
+            if offset == layer_len {
+                layers.push(std::mem::take(&mut pieces));
+                offset = 0;
+            }
         }
-        pieces.push(Piece {
-            offset,
-            physical,
-            len,
-        });
-        offset = offset.checked_add(len)?;
     }
-    (pieces.len() <= MAX_PIECES).then_some(pieces)
+    Some(layers)
 }
 
 /// The parts of `ranges` that are not in `taken`, both of them sorted and without overlaps.
@@ -382,7 +396,15 @@ fn plain_surface(start: u64, row_bytes: u64, rows: u64) -> Option<ResidentSurfac
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Part {
     pub(crate) key: ResidentSurfaceKey,
+    /// Those of each layer.
     pub(crate) bytes: SurfaceBytes,
+    pub(crate) layers: Vec<Layer>,
+}
+
+/// One layer of a surface of a [`HandOver`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Layer {
+    pub(crate) index: u32,
     pub(crate) pieces: Vec<Piece>,
     /// Where its guest bytes are in the buffer, one after the other. `None` for a source in several
     /// pieces, whose bytes go to the place of each piece.
@@ -457,21 +479,25 @@ impl HandOver {
         };
         for key in sources {
             let mut source = Part::new(key)?;
-            if let &[only] = &*source.pieces {
-                source.guest_at = Some(plan.at(only.physical));
+            for layer in &mut source.layers {
+                if let &[only] = &*layer.pieces {
+                    layer.guest_at = Some(plan.at(only.physical));
+                }
+                plan.place(&source.bytes, layer);
             }
-            plan.place(&mut source);
             plan.sources.push(source);
         }
         let mut target = plan.target.clone();
-        target.guest_at = Some(if let &[only] = &*target.pieces {
-            plan.at(only.physical)
-        } else {
-            let at = plan.buffer_bytes.next_multiple_of(PART_ALIGN);
-            plan.buffer_bytes = at.saturating_add(target.bytes.len);
-            at
-        });
-        plan.place(&mut target);
+        for layer in &mut target.layers {
+            layer.guest_at = Some(if let &[only] = &*layer.pieces {
+                plan.at(only.physical)
+            } else {
+                let at = plan.buffer_bytes.next_multiple_of(PART_ALIGN);
+                plan.buffer_bytes = at.saturating_add(target.bytes.len);
+                at
+            });
+            plan.place(&target.bytes, layer);
+        }
         plan.target = target;
         if plan.buffer_bytes > MAX_BUFFER_BYTES {
             return Err("too_many_bytes");
@@ -479,18 +505,32 @@ impl HandOver {
         Ok(plan)
     }
 
-    /// Gives the texels of `part` a place in the buffer when its guest bytes cannot be them.
-    fn place(&mut self, part: &mut Part) {
+    /// The plan for a texture that only reads the sources, which keep their bytes.
+    pub(crate) fn only_reading(mut self) -> Self {
+        for source in &mut self.sources {
+            source.layers.retain(|layer| {
+                let is_read = |piece: &Piece| {
+                    ranges_overlap(&[(piece.physical, piece.len)], &self.target.key.phys_ranges)
+                };
+                layer.pieces.iter().any(is_read)
+            });
+        }
+        self.rest.clear();
+        self
+    }
+
+    /// Gives the texels of `layer` a place in the buffer when its guest `bytes` cannot be them.
+    fn place(&mut self, bytes: &SurfaceBytes, layer: &mut Layer) {
         // An image takes its texels from a multiple of their size.
-        let texel_bytes = u64::from(part.bytes.texel_bytes.max(4));
-        let as_they_are = part.bytes.is_plain()
-            && part
+        let texel_bytes = u64::from(bytes.texel_bytes.max(4));
+        let as_they_are = bytes.is_plain()
+            && layer
                 .guest_at
                 .is_some_and(|at| at.is_multiple_of(texel_bytes));
         if !as_they_are {
-            let texels = part.bytes.texels_at(self.buffer_bytes);
+            let texels = bytes.texels_at(self.buffer_bytes);
             self.buffer_bytes = texels.end;
-            part.texels = Some(texels);
+            layer.texels = Some(texels);
         }
     }
 
@@ -509,25 +549,35 @@ impl HandOver {
     /// The pieces of the new surface that have to be put together, as `(from, to, length)` in the
     /// buffer.
     pub(crate) fn gathered(&self) -> Vec<(u64, u64, u64)> {
-        let (Some(to), [_, _, ..]) = (self.target.guest_at, &*self.target.pieces) else {
-            return Vec::new();
-        };
-        let copy = |piece: &Piece| {
-            let to = to.saturating_add(piece.offset);
-            (self.at(piece.physical), to, piece.len)
-        };
-        self.target.pieces.iter().map(copy).collect()
+        let mut gathered = Vec::new();
+        for layer in &self.target.layers {
+            if let (Some(to), [_, _, ..]) = (layer.guest_at, &*layer.pieces) {
+                gathered.extend(layer.pieces.iter().map(|piece| {
+                    let to = to.saturating_add(piece.offset);
+                    (self.at(piece.physical), to, piece.len)
+                }));
+            }
+        }
+        gathered
     }
 }
 
 impl Part {
     fn new(key: &ResidentSurfaceKey) -> Result<Self, &'static str> {
+        let bytes = SurfaceBytes::of(key).ok_or("shape")?;
+        let layers = pieces_of(key, bytes.len).ok_or("pieces")?;
         Ok(Self {
             key: key.clone(),
-            bytes: SurfaceBytes::of(key).ok_or("shape")?,
-            pieces: pieces_of(key).ok_or("pieces")?,
-            guest_at: None,
-            texels: None,
+            bytes,
+            layers: (0..)
+                .zip(layers)
+                .map(|(index, pieces)| Layer {
+                    index,
+                    pieces,
+                    guest_at: None,
+                    texels: None,
+                })
+                .collect(),
         })
     }
 }
@@ -607,10 +657,14 @@ mod tests {
         assert_eq!(ranges(&plan.rest), [(0x1000, 0x800), (0x4000, 0x1000)]);
         assert_eq!(plan.at(0x1800), 0x800);
         // The texels of the tiled ones have their own places after the guest bytes.
-        let places: Vec<TexelsAt> = plan.sources.iter().map(|s| s.texels.unwrap()).collect();
+        let places: Vec<TexelsAt> = plan
+            .sources
+            .iter()
+            .map(|s| s.layers[0].texels.unwrap())
+            .collect();
         assert_eq!(places[0].texels, 0x4000);
         assert!(places[1].texels >= places[0].end);
-        assert_eq!(plan.target.texels, None);
+        assert_eq!(plan.target.layers[0].texels, None);
         assert_eq!(plan.buffer_bytes, places[1].end);
     }
 
@@ -636,7 +690,7 @@ mod tests {
             [0x1000, 0x5000, 0x9400].map(|at| plan.at(at)),
             [0, 0x800, 0x1400]
         );
-        let to = plan.target.guest_at.unwrap();
+        let to = plan.target.layers[0].guest_at.unwrap();
         assert_eq!(
             plan.gathered(),
             [
@@ -645,8 +699,8 @@ mod tests {
                 (0x800, to + 0x800, 0x800)
             ]
         );
-        assert_eq!(plan.sources[0].guest_at, None);
-        assert_eq!(plan.sources[0].pieces[1].offset, 0x800);
+        assert_eq!(plan.sources[0].layers[0].guest_at, None);
+        assert_eq!(plan.sources[0].layers[0].pieces[1].offset, 0x800);
         // A surface in one piece has nothing to put together.
         assert!(
             HandOver::plan(&tiled(0x9000, 64, 16), &[&old])
@@ -667,6 +721,64 @@ mod tests {
             };
             assert!(HandOver::plan(&all, &[&bad]).is_err());
         }
+    }
+
+    /// Layers of 0x1000 bytes in `ranges`.
+    fn layered(ranges: &[(u64, u64)]) -> ResidentSurfaceKey {
+        let len: u64 = ranges.iter().map(|&(_, len)| len).sum();
+        ResidentSurfaceKey {
+            phys_ranges: Arc::from(ranges),
+            array_layers: u32::try_from(len / 0x1000).unwrap(),
+            ..tiled(0, 64, 16)
+        }
+    }
+
+    #[test]
+    fn each_layer_has_pieces_of_its_own() {
+        // The second layer starts in the middle of the first piece of memory.
+        let all = layered(&[(0x9000, 0x1800), (0x4000, 0x1800)]);
+        let one = tiled(0x4000, 64, 16);
+        let piece = |offset, physical, len| Piece {
+            offset,
+            physical,
+            len,
+        };
+        let layers = [
+            vec![piece(0, 0x9000, 0x1000)],
+            vec![piece(0, 0xA000, 0x800), piece(0x800, 0x4000, 0x800)],
+            vec![piece(0, 0x4800, 0x1000)],
+        ];
+        let plan = HandOver::plan(&one, &[&all]).unwrap();
+        assert_eq!(plan.sources[0].bytes.len, 0x1000);
+        for (layer, (index, pieces)) in plan.sources[0].layers.iter().zip((0..).zip(&layers)) {
+            assert_eq!((layer.index, &layer.pieces), (index, pieces));
+        }
+        assert_eq!(ranges(&plan.rest), [(0x5000, 0x800), (0x9000, 0x1800)]);
+
+        // To read it, the first layer can stay where it is.
+        let plan = plan.only_reading();
+        let read = plan.sources[0].layers.iter().map(|layer| layer.index);
+        assert_eq!(read.collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(plan.rest, []);
+
+        // And the other way around: only the layer in two pieces has to be put together.
+        let plan = HandOver::plan(&all, &[&one]).unwrap();
+        let to = plan.target.layers[1].guest_at.unwrap();
+        assert_eq!(
+            plan.gathered(),
+            [
+                (plan.at(0xA000), to, 0x800),
+                (plan.at(0x4000), to + 0x800, 0x800)
+            ]
+        );
+        // Each has its own place in the buffer, after the bytes of the guest.
+        let texels = |layer: &Layer| layer.texels.map(|at| (at.texels, at.end));
+        let mut places: Vec<_> = plan.target.layers.iter().filter_map(texels).collect();
+        assert_eq!(places.len(), 3);
+        places.push((to, to + 0x1000));
+        places.sort_unstable();
+        assert!(places[0].0 >= 0x3000);
+        assert!(places.is_sorted_by(|a, b| a.1 <= b.0));
     }
 
     #[test]
@@ -713,6 +825,36 @@ mod tests {
             };
             assert_eq!(SurfaceBytes::of(&rows).is_some(), is_ok, "{len:#x}");
         }
+        // Layers of rows, and one whose bytes end early.
+        let rows = linear(0x1000, 256, 64);
+        assert!(SurfaceBytes::of(&rows).is_some());
+        let rows = ResidentSurfaceKey {
+            array_layers: 2,
+            height: 32,
+            ..rows
+        };
+        assert_eq!(SurfaceBytes::of(&rows), None);
+        // One dispatch for each piece.
+        for (pieces, is_ok) in [(256, true), (512, false)] {
+            let scattered = ResidentSurfaceKey {
+                phys_ranges: (0..pieces).map(|i| (i * 0x100, 0x80)).collect(),
+                ..linear(0, 128, u32::try_from(pieces).unwrap())
+            };
+            let result = HandOver::plan(&scattered, &[&linear(0, 128, 1)]);
+            assert_eq!(result.is_ok(), is_ok, "{pieces}: {result:?}");
+        }
+        assert!(SurfaceBytes::of(&layered(&[(0, 0x2000)])).is_some());
+        let short = ResidentSurfaceKey {
+            array_layers: 2,
+            ..layered(&[(0, 0x2001)])
+        };
+        assert_eq!(SurfaceBytes::of(&short), None);
+        // A level that lacks a page of its memory.
+        let partly = ResidentSurfaceKey {
+            phys_ranges: Arc::from([(0x2000, 0x3000)]),
+            ..tiled(0x1000, 64, 64)
+        };
+        assert_eq!(SurfaceBytes::of(&partly), None);
         // More than one buffer holds.
         let huge = |start| ResidentSurfaceKey {
             phys_ranges: Arc::from([(start, 65 << 20)]),

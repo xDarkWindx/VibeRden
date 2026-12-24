@@ -696,7 +696,7 @@ impl<'a> SampledTexture<'a> {
             return Err("several_surfaces");
         }
         let level = self.as_surface(phys_ranges).ok_or("texture_shape")?;
-        let plan = HandOver::plan(&level, &[&surface.key])?;
+        let plan = HandOver::plan(&level, &[&surface.key])?.only_reading();
         if !plan.from_memory.is_empty() {
             return Err("partly_in_memory");
         }

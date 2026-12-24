@@ -192,7 +192,7 @@ impl Scene {
     }
 
     /// Sets the whole of `surface` to `depth`.
-    fn paint_depth(&mut self, surface: Maxwell3dZetaTarget, depth: f32) {
+    pub(super) fn paint_depth(&mut self, surface: Maxwell3dZetaTarget, depth: f32) {
         let clear = Maxwell3dClearSnapshot {
             rt_index: 0,
             layer: 0,
@@ -249,7 +249,7 @@ impl Scene {
     }
 
     /// Fills each layer of `surface` with one of `colors`, all in one draw.
-    fn paint_layers(
+    pub(super) fn paint_layers(
         &mut self,
         surface: Maxwell3dRenderTarget,
         colors: &[[f32; 4]],
@@ -259,7 +259,7 @@ impl Scene {
     }
 
     /// A draw whose vertex program sends each instance, with one of `colors`, to a layer.
-    fn draw_of_layers(
+    pub(super) fn draw_of_layers(
         &mut self,
         surface: Maxwell3dRenderTarget,
         colors: &[[f32; 4]],
@@ -325,7 +325,7 @@ impl Scene {
     }
 
     /// Makes the program that shows a texture read it as `kind` at one place, `coordinates`.
-    fn show_at(&mut self, kind: u64, coordinates: &[u32]) {
+    pub(super) fn show_at(&mut self, kind: u64, coordinates: &[u32]) {
         // TEX, with the coordinates from register four on.
         const TEX: u64 = (0xC038 << 48) | (0xF << 31) | (0xFF << 20) | (0b111 << 16) | (4 << 8);
         let mut program: Vec<u64> = (4..)
@@ -402,7 +402,11 @@ impl Scene {
     }
 
     /// Asserts that guest memory gets every layer of `surface` in its colour.
-    fn assert_layers_land(&mut self, surface: Maxwell3dRenderTarget, colors: &[[f32; 4]]) {
+    pub(super) fn assert_layers_land(
+        &mut self,
+        surface: Maxwell3dRenderTarget,
+        colors: &[[f32; 4]],
+    ) {
         let pixels = self.land_layers(surface, colors.len());
         let texels = usize::try_from(surface.width * surface.height).unwrap();
         let expected: Vec<u8> = colors

@@ -1523,9 +1523,10 @@ impl Maxwell3dVkSession {
         );
         if let Some(p) = pipe.as_deref() {
             check_mesh_groups(p, req.kind, self.device_limits.max_mesh_draw_groups)?;
-            if p.uses_bindless_heap() {
-                self.sync_bindless_heap(req.heap.as_ref())?;
-            }
+        }
+        // The draws that follow count on the content, also when this one draws nothing.
+        if req.heap.is_some() || pipe.as_ref().is_some_and(|p| p.uses_bindless_heap()) {
+            self.sync_bindless_heap(req.heap.as_ref())?;
         }
         let desc_set =
             self.prepare_fused_descriptors(req, pipe.as_deref(), prepared_ib, transient)?;

@@ -815,9 +815,10 @@ impl Maxwell3dVkSession {
 
         if let Some(ref p) = pipe {
             check_mesh_groups(p, req.kind, self.device_limits.max_mesh_draw_groups)?;
-            if p.uses_bindless_heap() {
-                self.sync_bindless_heap(req.heap.as_ref())?;
-            }
+        }
+        // The draws that follow count on the content, also when this one draws nothing.
+        if req.heap.is_some() || pipe.as_ref().is_some_and(|p| p.uses_bindless_heap()) {
+            self.sync_bindless_heap(req.heap.as_ref())?;
         }
         let rsi_handles = &mut scratch.rsi_handles;
         let rsi_upload_bufs = &mut scratch.rsi_upload_bufs;

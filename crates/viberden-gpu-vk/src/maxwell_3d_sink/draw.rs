@@ -1511,6 +1511,9 @@ impl VkMaxwell3dSink {
             != 0
         {
             let t_heap = self.perf.start_timer();
+            if std::mem::replace(&mut self.heap_unsent, true) {
+                self.cached_bindless_heap = None;
+            }
             let outcome = match self.cached_bindless_heap.as_mut() {
                 Some(cached) => cached.check_cache(
                     cmd.tic_pool,
@@ -1533,7 +1536,7 @@ impl VkMaxwell3dSink {
                 // for cropped extents (`needs_crop_copy`), never for overlapping active RTs.
                 res_tex_ctx.active_write_ranges = &[];
             }
-            match outcome {
+            let fetch = match outcome {
                 HeapCacheOutcome::HitNone => {
                     self.perf.heap_hits.fetch_add(1, Ordering::Relaxed);
                     if let Some(ref cached) = self.cached_bindless_heap {
@@ -2528,10 +2531,13 @@ impl VkMaxwell3dSink {
                     Vk3dPerfAtomics::add_ns_opt(&self.perf.bindless_heap_ns, t_heap);
                     Some(fetch)
                 }
-            }
+            };
+            self.heap_unsent = fetch.is_some();
+            fetch
         } else {
             None
         };
+        let sends_heap = heap_fetch.is_some();
         let mut resident_tex_with_norm = res_tex_ctx.out_bindings;
         let resident_tex_ranges = res_tex_ctx.out_guest_ranges;
 
@@ -3453,6 +3459,7 @@ impl VkMaxwell3dSink {
                 req,
                 optimistic_sync: None,
             })?;
+            self.heap_unsent &= !sends_heap;
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
             for (cid, tgt, is_heap) in uploaded_draw_textures {
                 self.texture_cache.mark_uploaded(cid, tgt);
@@ -3571,6 +3578,7 @@ impl VkMaxwell3dSink {
                     }
                     return Err(err);
                 }
+                self.heap_unsent &= !sends_heap;
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
                 for (cid, tgt, is_heap) in uploaded_draw_textures {
                     self.texture_cache.mark_uploaded(cid, tgt);
@@ -3596,6 +3604,7 @@ impl VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
+        self.heap_unsent &= !sends_heap;
         let t_rdraw_w = self.perf.start_timer();
         let out = self.finish_worker_reply(reply_rx.recv());
         let out = match out {

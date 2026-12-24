@@ -391,6 +391,9 @@ pub struct VkMaxwell3dSink {
     scratch_tex_handles: Vec<(u32, u32)>,
     resident_write_seq: u64,
     cached_bindless_heap: Option<CachedBindlessHeapState>,
+    /// What `cached_bindless_heap` says of the card's heap is on the way to it. Still set when the
+    /// next draw comes, that draw never left.
+    heap_unsent: bool,
     cached_land_handle: VkMaxwell3dLandHandle,
     zpass_reports: ZPassReports,
 }
@@ -640,6 +643,7 @@ impl VkMaxwell3dSink {
             scratch_tex_handles: Vec::new(),
             resident_write_seq: 0,
             cached_bindless_heap: None,
+            heap_unsent: false,
             cached_land_handle,
             zpass_reports: ZPassReports::default(),
         };

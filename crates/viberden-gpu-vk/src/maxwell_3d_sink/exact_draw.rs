@@ -1581,6 +1581,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             | opt_heap_bindings)
             != 0
         {
+            // The heap gets the places of this fetch.
+            self.cached_bindless_heap = None;
             let fetch = fetch_bindless_heap(
                 cmd.tic_pool,
                 cmd.tsc_pool,

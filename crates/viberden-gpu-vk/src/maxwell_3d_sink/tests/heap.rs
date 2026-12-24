@@ -189,6 +189,38 @@ fn a_pool_larger_than_the_heap_is_read_to_its_end() {
 }
 
 #[test]
+fn a_draw_of_no_vertices_leaves_the_heap_as_the_next_draw_expects_it() {
+    let mut heap = Heap::new(8);
+    heap.put(1, header(1));
+    assert_eq!(heap.show(1), color(1));
+
+    heap.put(2, header(2));
+    let mut nothing = heap.scene.show.clone();
+    nothing.vertex_count = 0;
+    heap.scene.sink.draw(&nothing, &mut heap.scene.bus).unwrap();
+    assert_eq!(heap.show(2), color(2));
+    assert_eq!(heap.show(1), color(1));
+    assert_eq!(heap.full_walks(), 1);
+    heap.finish();
+}
+
+#[test]
+fn a_draw_that_fails_on_its_way_does_not_take_descriptors_with_it() {
+    let mut heap = Heap::new(8);
+    heap.put(1, header(1));
+    assert_eq!(heap.show(1), color(1));
+
+    heap.put(2, header(2));
+    // The target is in guest memory again, so the draw says first that it owes it.
+    heap.scene.bus.failing_mark = Some(heap.scene.bus.mark_calls + 1);
+    let failed = heap.scene.sink.draw(&heap.scene.show, &mut heap.scene.bus);
+    assert!(failed.is_err());
+    assert_eq!(heap.show(2), color(2));
+    assert_eq!(heap.show(1), color(1));
+    heap.finish();
+}
+
+#[test]
 fn a_surface_shows_through_every_slot_over_its_memory_for_as_long_as_it_holds_the_latest() {
     const DRAWN: u64 = TEXTURE + 0x8000;
     let mut heap = Heap::new(16);

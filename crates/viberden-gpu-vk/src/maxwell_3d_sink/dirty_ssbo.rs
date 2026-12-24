@@ -174,6 +174,27 @@ fn merge_disjoint_dirty_spans(dst: &mut Vec<(u64, u64)>, add: &[(u64, u64)]) {
     dst.truncate(w.saturating_add(1));
 }
 
+/// Takes the bytes from `start` to `end` out of `overlays`.
+fn cut_overlays(overlays: &mut Vec<(u64, Vec<u8>)>, (start, end): (u64, u64)) {
+    let mut kept = Vec::with_capacity(overlays.len());
+    for (off, mut bytes) in std::mem::take(overlays) {
+        let overlay_end = off.saturating_add(bytes.len() as u64);
+        if overlay_end <= start || off >= end {
+            kept.push((off, bytes));
+            continue;
+        }
+        if overlay_end > end {
+            let from = usize::try_from(end.saturating_sub(off)).unwrap_or(usize::MAX);
+            kept.push((end, bytes.get(from..).unwrap_or(&[]).to_vec()));
+        }
+        if off < start {
+            bytes.truncate(usize::try_from(start.saturating_sub(off)).unwrap_or(0));
+            kept.push((off, bytes));
+        }
+    }
+    *overlays = kept;
+}
+
 /// Guest pages are tracked in this size.
 const REPORT_PAGE_BYTES: u64 = 0x1000;
 
@@ -649,11 +670,13 @@ impl DirtySsboIndex {
                 clip_segments_to_spans(&rec.phys_segments, &rec.exact_dirty_spans);
             self.next_mutation_gen()
         };
-        Some(AddedSpans {
+        let added = AddedSpans {
             held: (rec.dirty_spans.clone(), rec.exact_dirty_spans.clone()),
             new_phys: clip_segments_to_spans(&rec.phys_segments, &new),
             index_gen,
-        })
+        };
+        self.drop_overlays_of_others(&mut guard, content_id, &added.new_phys);
+        Some(added)
     }
 
     /// Advances `rec.write_seq` to at least `write_seq` and returns `EarlyLandingActive(phys)`
@@ -764,8 +787,10 @@ impl DirtySsboIndex {
             let new_phys = clip_segments_to_spans(&segs, &new);
             rec.phys_segments = Arc::from(segs);
             rec.phys_ranges = Arc::from(ranges);
+            let held = (rec.dirty_spans.clone(), rec.exact_dirty_spans.clone());
+            self.drop_overlays_of_others(&mut guard, content_id, &new_phys);
             return AddedSpans {
-                held: (rec.dirty_spans.clone(), rec.exact_dirty_spans.clone()),
+                held,
                 new_phys,
                 index_gen: self.next_mutation_gen(),
             };
@@ -794,6 +819,7 @@ impl DirtySsboIndex {
             pending_overlays: Vec::new(),
         });
         self.count.store(guard.len() as u64, Ordering::Release);
+        self.drop_overlays_of_others(&mut guard, content_id, &new_phys);
         AddedSpans {
             held,
             new_phys,
@@ -860,23 +886,32 @@ impl DirtySsboIndex {
         let Some(rec) = guard.iter_mut().find(|r| r.content_id == content_id) else {
             return;
         };
-        let mut kept = Vec::with_capacity(rec.pending_overlays.len());
-        for (off, mut bytes) in std::mem::take(&mut rec.pending_overlays) {
-            let overlay_end = off.saturating_add(bytes.len() as u64);
-            if overlay_end <= start || off >= end {
-                kept.push((off, bytes));
-                continue;
-            }
-            if overlay_end > end {
-                let from = usize::try_from(end.saturating_sub(off)).unwrap_or(usize::MAX);
-                kept.push((end, bytes.get(from..).unwrap_or(&[]).to_vec()));
-            }
-            if off < start {
-                bytes.truncate(usize::try_from(start.saturating_sub(off)).unwrap_or(0));
-                kept.push((off, bytes));
+        cut_overlays(&mut rec.pending_overlays, (start, end));
+    }
+
+    /// Forgets what the CPU wrote at `written`, in memory, for the other buffers: `content_id` is
+    /// written there after it. Memory has those bytes too.
+    fn drop_overlays_of_others(
+        &self,
+        records: &mut [DirtySsboRecord],
+        content_id: u64,
+        written: &[(u64, u64)],
+    ) {
+        if !self.has_pending_overlays.load(Ordering::Acquire) {
+            return;
+        }
+        for record in records.iter_mut().filter(|r| r.content_id != content_id) {
+            for &(offset, address, len) in record.phys_segments.iter() {
+                for &(start, written) in written {
+                    let from = start.max(address);
+                    let to = (start.saturating_add(written)).min(address.saturating_add(len));
+                    if from < to {
+                        let place = |at: u64| offset.saturating_add(at.saturating_sub(address));
+                        cut_overlays(&mut record.pending_overlays, (place(from), place(to)));
+                    }
+                }
             }
         }
-        rec.pending_overlays = kept;
     }
 
     /// Snapshots exact byte-granular GPU-dirty VA intervals `(start, end)` for read-only caches
@@ -1609,6 +1644,36 @@ mod tests {
         idx.finish_early_land(48, 1, false);
         assert!(!idx.early_landing_active());
         assert!(idx.can_bypass_exact_read(&[(0x50_0D30, 4)]));
+    }
+
+    #[test]
+    fn a_later_write_of_the_gpu_takes_the_place_of_what_the_cpu_wrote() {
+        const FRAME: u64 = 0x50_0000;
+        let whole = (0, 0x1000);
+        for case in ["first write", "page of a known buffer", "known page"] {
+            let index = DirtySsboIndex::default();
+            let insert = |id: u64, bytes, frame| {
+                let segment = (0, frame, 0x1000);
+                index.insert_dirty_spans(id << 32, id, 1, &[whole], &[bytes], &[segment]);
+            };
+            insert(1, (0, 0x100), FRAME);
+            if case == "page of a known buffer" {
+                insert(2, (0, 4), 0x70_0000);
+            }
+            // At first only one buffer is on the page.
+            assert!(index.try_record_overlays(&[(FRAME + 0x7F0, &[0x11; 0x20])]));
+            if case == "known page" {
+                insert(2, (0x400, 0x410), FRAME);
+                index.add_exact_dirty_span(2, (0x800, 0x808)).unwrap();
+            } else {
+                let segment = (0x2000, FRAME, 0x1000);
+                let bytes = (0x2800, 0x2808);
+                let pages = (0x2000, 0x3000);
+                index.insert_dirty_spans(2 << 32, 2, 1, &[pages], &[bytes], &[segment]);
+            }
+            let left = vec![(0x808, vec![0x11; 8]), (0x7F0, vec![0x11; 0x10])];
+            assert_eq!(index.take_overlays_for(1), left, "{case}");
+        }
     }
 
     #[test]

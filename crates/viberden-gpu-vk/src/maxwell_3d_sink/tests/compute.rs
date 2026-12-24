@@ -262,6 +262,35 @@ fn buffer_of_texels(address: u64, texels: u32) -> [u32; 8] {
 }
 
 #[test]
+fn a_program_reads_as_integers_the_texels_that_it_writes_as_colors() {
+    // Both use the texel in register four, of the header that the fourth word names.
+    const TEXEL: u64 = (1 << 51) | (4 << 36) | (1 << 33) | PRED_PT | (4 << 8);
+    const STORE_TEXEL_R0: u64 = (0xEB20 << 48) | (0xF << 20) | TEXEL;
+    const LOAD_BITS_R5: u64 = (0xEB00 << 48) | (1 << 52) | (4 << 20) | TEXEL | 5;
+    let header = buffer_of_texels(TEXTURE, 64);
+    let mut computer = Computer::new();
+    computer.scene.bus.cpu_write(TEXTURE, &[7; 64 * 4]);
+    let mut before = [7; 4].to_vec();
+    for color in [RED, GREEN, BLUE] {
+        let registers = (0..).zip(color.map(f32::to_bits)).chain([(4, 2)]);
+        let mut code: Vec<_> = registers.map(|(r, value)| enc_mov32i(r, value)).collect();
+        code.extend([LOAD_BITS_R5, STORE_TEXEL_R0]);
+        code.push((0xEF95 << 48) | PRED_PT | (255 << 8) | 8); // ldc.b64 r8, c0[0]
+        code.push((0xEEDC << 48) | (1 << 45) | PRED_PT | (8 << 8) | 5); // stg.e.u32 r5, [r8]
+        code.push(enc_exit());
+        let dispatch = computer.program(&code, header);
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        sink.flush_dirty_ssbos(bus).unwrap();
+        assert_eq!(bus.inner.read_bytes(RESULT, 4), before);
+        before = bytes_of(color).to_vec();
+        assert_eq!(bus.inner.read_bytes(TEXTURE + 8, 4), before);
+    }
+    computer.finish();
+}
+
+#[test]
 fn the_texels_that_a_program_writes_to_a_buffer_stay_on_the_card_for_programs_and_draws() {
     const TEXELS: u32 = 64;
     const DRAWN: u64 = RESULT + 0x800;

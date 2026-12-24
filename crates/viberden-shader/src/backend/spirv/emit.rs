@@ -54,8 +54,7 @@ use crate::contract::{
 };
 use crate::header::PixelImap;
 use crate::ir::{
-    AttrId, BlockId, Inst, IrProgram, IrType, LocalId, StorageImageDim, StorageImageFormat,
-    StorageImageHandle, TexTarget, ValueId,
+    AttrId, BlockId, Inst, IrProgram, IrType, LocalId, StorageImageView, TexTarget, ValueId,
 };
 use crate::ir::{
     BINDLESS_HEAP_PLACES_BINDING, BINDLESS_HEAP_SAMPLER_BINDING, BINDLESS_HEAP_SAMPLER_COUNT,
@@ -176,8 +175,7 @@ pub(super) struct SpirvBuilder<'a> {
     pub(super) ssbo_arrays: Vec<SsboArrayVar>,
     /// SPIR-V result of each [`Inst::ElementOffset`], with the element it is for.
     pub(super) element_offsets: BTreeMap<u32, u32>,
-    pub(super) storage_image_vars:
-        BTreeMap<StorageImageHandle, (u32, u32, StorageImageDim, StorageImageFormat)>,
+    pub(super) storage_image_vars: BTreeMap<StorageImageView, (u32, u32)>,
     pub(super) local_mem_var: Option<(u32, u32)>,
     pub(super) shared_mem_var: Option<(u32, u32)>,
     pub(super) mesh_regions: Option<MeshRegions>,
@@ -2831,7 +2829,7 @@ fn declare_program_resources(
         b.declare_ssbo(ssbo, &program.resources.ssbos)?;
     }
     for img in &program.resources.storage_images {
-        b.declare_storage_image(*img)?;
+        b.declare_storage_image(*img, &program.resources.storage_images)?;
     }
     b.declare_local_mem(program.resources.local_mem_words);
     b.declare_shared_mem(program.resources.shared_mem_words);

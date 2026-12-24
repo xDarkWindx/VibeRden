@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::backend::spirv::emit::SpirvBuilder;
 use crate::backend::spirv::emit_alu::lookup_val;
 use crate::backend::spirv::ops::{
-    DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_DESCRIPTOR_SET, DEC_NON_READABLE,
+    DEC_ALIASED, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_DESCRIPTOR_SET, DEC_NON_READABLE,
     DEC_NON_WRITABLE, DEC_OFFSET, OP_ACCESS_CHAIN, OP_ARRAY_LENGTH, OP_ATOMIC_AND,
     OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_EXCHANGE, OP_ATOMIC_FADD_EXT, OP_ATOMIC_IADD,
     OP_ATOMIC_LOAD, OP_ATOMIC_OR, OP_ATOMIC_SMAX, OP_ATOMIC_SMIN, OP_ATOMIC_UMAX, OP_ATOMIC_UMIN,
@@ -25,13 +25,15 @@ use crate::backend::spirv::types::{SpvCapabilities, SpvTypeKey};
 use crate::contract::{ShaderError, ShaderStage, split_array_binding};
 use crate::ir::{
     AtomicOp, BarrierScope, Inst, PointerArray, PointerTable, SsboBinding, StorageImageBinding,
-    StorageImageDim, StorageImageFormat, ValueId, split_table_entry,
+    StorageImageDim, StorageImageFormat, StorageImageHandle, StorageImageView, ValueId,
+    split_table_entry,
 };
 
 impl SpirvBuilder<'_> {
     pub(super) fn declare_storage_image(
         &mut self,
         img: StorageImageBinding,
+        all: &[StorageImageBinding],
     ) -> Result<(), ShaderError> {
         if matches!(img.dim, StorageImageDim::Dim1D | StorageImageDim::Array1D) {
             self.capabilities.enable(SpvCapabilities::IMAGE_1D);
@@ -93,6 +95,11 @@ impl SpirvBuilder<'_> {
             OP_DECORATE,
             &[var_id, DEC_BINDING, img.binding],
         );
+        // Two views of one image show each other's writes.
+        let views = all.iter().filter(|other| other.handle == img.handle);
+        if views.count() > 1 {
+            push_op(&mut self.annotations, OP_DECORATE, &[var_id, DEC_ALIASED]);
+        }
         if !img.writable {
             push_op(
                 &mut self.annotations,
@@ -112,9 +119,32 @@ impl SpirvBuilder<'_> {
             OP_VARIABLE,
             &[ptr_ty, var_id, STORAGE_UNIFORM_CONSTANT],
         );
-        self.storage_image_vars
-            .insert(img.handle, (var_id, img_ty, img.dim, img.format));
+        let view = StorageImageView {
+            handle: img.handle,
+            dim: img.dim,
+            format: img.format,
+        };
+        self.storage_image_vars.insert(view, (var_id, img_ty));
         Ok(())
+    }
+
+    /// The variable of an image as an access sees it, and its type.
+    fn storage_image(
+        &self,
+        handle: StorageImageHandle,
+        dim: StorageImageDim,
+        format: StorageImageFormat,
+    ) -> Result<(u32, u32), ShaderError> {
+        let view = StorageImageView {
+            handle,
+            dim,
+            format,
+        };
+        let declared = self.storage_image_vars.get(&view).copied();
+        declared.ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "undeclared storage image binding (run collect_resources first)",
+        })
     }
 
     pub(super) fn ensure_ssbo_u32_types(&mut self) -> (u32, u32) {
@@ -1621,14 +1651,13 @@ fn emit_storage_image_inst(
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<MemEmitOutcome, ShaderError> {
     match *inst {
-        Inst::ImageRead { handle, coords, .. } => {
-            let &(var_id, img_ty, dim, format) =
-                b.storage_image_vars
-                    .get(&handle)
-                    .ok_or(ShaderError::InvalidSpirv {
-                        word_offset: 0,
-                        reason: "undeclared storage image binding (run collect_resources first)",
-                    })?;
+        Inst::ImageRead {
+            handle,
+            dim,
+            format,
+            coords,
+        } => {
+            let (var_id, img_ty) = b.storage_image(handle, dim, format)?;
             let img_val = b.alloc_id();
             push_op(&mut b.body, OP_LOAD, &[img_ty, img_val, var_id]);
             let coord_id = emit_storage_image_coords(b, dim, coords, val_map)?;
@@ -1660,17 +1689,12 @@ fn emit_storage_image_inst(
         }
         Inst::ImageWrite {
             handle,
+            dim,
+            format,
             coords,
             data,
-            ..
         } => {
-            let &(var_id, img_ty, dim, format) =
-                b.storage_image_vars
-                    .get(&handle)
-                    .ok_or(ShaderError::InvalidSpirv {
-                        word_offset: 0,
-                        reason: "undeclared storage image binding (run collect_resources first)",
-                    })?;
+            let (var_id, img_ty) = b.storage_image(handle, dim, format)?;
             let img_val = b.alloc_id();
             push_op(&mut b.body, OP_LOAD, &[img_ty, img_val, var_id]);
             let coord_id = emit_storage_image_coords(b, dim, coords, val_map)?;
@@ -1708,11 +1732,19 @@ fn emit_storage_image_inst(
         }
         Inst::ImageAtomicU32 {
             handle,
+            dim,
+            format,
             coords,
             op,
             value,
-            ..
-        } => emit_storage_image_atomic(b, cur_label, handle, coords, op, value, val_map),
+        } => {
+            let view = StorageImageView {
+                handle,
+                dim,
+                format,
+            };
+            emit_storage_image_atomic(b, cur_label, view, coords, op, value, val_map)
+        }
         _ => Ok(MemEmitOutcome::NotMem),
     }
 }
@@ -1720,19 +1752,14 @@ fn emit_storage_image_inst(
 fn emit_storage_image_atomic(
     b: &mut SpirvBuilder<'_>,
     cur_label: &mut u32,
-    handle: crate::ir::StorageImageHandle,
+    view: StorageImageView,
     coords: [ValueId; 3],
     op: AtomicOp,
     value: ValueId,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<MemEmitOutcome, ShaderError> {
-    let &(var_id, _, dim, format) =
-        b.storage_image_vars
-            .get(&handle)
-            .ok_or(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "undeclared storage image binding (run collect_resources first)",
-            })?;
+    let (var_id, _) = b.storage_image(view.handle, view.dim, view.format)?;
+    let StorageImageView { dim, format, .. } = view;
     let coord_id = emit_storage_image_coords(b, dim, coords, val_map)?;
     let elem_ty = if format.is_signed_int() {
         b.ty_i32()

@@ -238,6 +238,7 @@ pub(super) const DEC_BUILT_IN: u32 = 11;
 pub(super) const DEC_NO_PERSPECTIVE: u32 = 13;
 pub(super) const DEC_FLAT: u32 = 14;
 pub(super) const DEC_PATCH: u32 = 15;
+pub(super) const DEC_ALIASED: u32 = 20;
 pub(super) const DEC_NON_WRITABLE: u32 = 24;
 pub(super) const DEC_NON_READABLE: u32 = 25;
 pub(super) const DEC_LOCATION: u32 = 30;

@@ -219,7 +219,7 @@ fn captures_are_kept_together_and_only_in_buffers_that_hold_all_of_them() {
     }
     let mut sink = sink(GpuResidencyMode::Resident);
     let target = |slot, address, size| CaptureTarget::new(slot, GpuVAddr::new(address), size);
-    let mut kept = |sink: &mut VkMaxwell3dSink, bus: &mut ResidentTestBus, targets: &mut [_]| {
+    let kept = |sink: &mut VkMaxwell3dSink, bus: &mut ResidentTestBus, targets: &mut [_]| {
         sink.keep_captures(targets, bus);
         targets
             .iter()

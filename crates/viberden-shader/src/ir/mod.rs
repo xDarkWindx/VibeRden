@@ -280,6 +280,17 @@ impl StorageImageFormat {
     }
 }
 
+/// A storage image as one kind of access sees it.
+///
+/// The same descriptor may have more than one: Unreal Engine programs read the texels of a buffer
+/// as integers and write them in the format of the descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct StorageImageView {
+    pub(crate) handle: StorageImageHandle,
+    pub(crate) dim: StorageImageDim,
+    pub(crate) format: StorageImageFormat,
+}
+
 /// Resolved storage image binding summary (`DescriptorSet 0`, `STORAGE_IMAGE_BINDING_BASE..256`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StorageImageBinding {

@@ -629,7 +629,7 @@ mod tests {
 
         // Fail-closed: SULD.P unaligned dest (swizzle=0x7 => 3 bits => align=4, dest=R1),
         // cache mode > 1, SUST.P empty swizzle, SUST.D BA mode, SUATOM bad size, SUATOM non-IGN clamp,
-        // unresolved bindless handle, and conflicting (dim, format) on same handle.
+        // unresolved bindless handle.
         let suld_p_unaligned = (0xEB00u64 << 48)
             | (1u64 << 51)
             | (3u64 << 33)
@@ -658,7 +658,7 @@ mod tests {
             assert!(translate_maxwell_to_spirv(&build_fs(&[bad, enc_exit()]), &cfg).is_err());
         }
 
-        // Conflicting format on same bound handle (R32ui vs R8ui on slot 1).
+        // Two formats on the same bound handle (R32ui and R8ui on slot 1) are two views of it.
         let suld_r32 = (0xEB00u64 << 48)
             | (1u64 << 52)
             | (1u64 << 51)
@@ -668,9 +668,14 @@ mod tests {
             | PRED_PT;
         let suld_r8 =
             (0xEB00u64 << 48) | (1u64 << 52) | (1u64 << 51) | (1u64 << 36) | (3u64 << 33) | PRED_PT;
-        assert!(
-            translate_maxwell_to_spirv(&build_fs(&[suld_r32, suld_r8, enc_exit()]), &cfg).is_err()
-        );
+        let shows_both = |first, second| {
+            let stream = build_fs(&[first, second, enc_exit()]);
+            let translated = translate_maxwell_to_spirv(&stream, &cfg).unwrap();
+            let views = translated.resources.storage_images.len();
+            (views, has_decorate(&translated.spirv, 20))
+        };
+        assert_eq!(shows_both(suld_r32, suld_r8), (2, true));
+        assert_eq!(shows_both(suld_r32, suld_r32), (1, false));
     }
 
     #[test]

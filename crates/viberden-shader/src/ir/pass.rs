@@ -8,9 +8,8 @@ use crate::contract::{
 };
 use crate::ir::{
     AttrId, BlockId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, LocalId,
-    PointerArray, PointerTable, SsboBinding, SsboWriteExtent, StorageImageBinding, StorageImageDim,
-    StorageImageFormat, StorageImageHandle, SysVal, TexTarget, Texture2dBinding, ValueId,
-    split_table_entry,
+    PointerArray, PointerTable, SsboBinding, SsboWriteExtent, StorageImageBinding,
+    StorageImageView, SysVal, TexTarget, Texture2dBinding, ValueId, split_table_entry,
 };
 
 /// Bounded node-visit budget preventing runaway IR analysis passes (§8.3).
@@ -151,10 +150,7 @@ pub fn collect_resources(
     let mut heap_bindings = 0u8;
     // (cbuf_binding, cbuf_byte_offset) -> (writable, min_byte_range)
     let mut ssbo_map: BTreeMap<(u32, u32), (bool, u32)> = BTreeMap::new();
-    let mut storage_image_map: BTreeMap<
-        StorageImageHandle,
-        (StorageImageDim, StorageImageFormat, bool, bool),
-    > = BTreeMap::new();
+    let mut storage_image_map = StorageImageMap::new();
     let mut uses_local_mem = false;
     let mut max_local_word = 0u32;
     let mut uses_shared_mem = false;
@@ -258,13 +254,14 @@ pub fn collect_resources(
                         node.inst,
                         Inst::ImageWrite { .. } | Inst::ImageAtomicU32 { .. }
                     );
-                    record_storage_image_inst(
+                    let view = StorageImageView {
                         handle,
                         dim,
                         format,
-                        (is_read, is_write),
-                        &mut storage_image_map,
-                    )?;
+                    };
+                    let (reads, writes) = storage_image_map.entry(view).or_default();
+                    *reads |= is_read;
+                    *writes |= is_write;
                 }
                 Inst::LoadLocalMemU32 { word_index }
                 | Inst::StoreLocalMemU32 { word_index, .. } => {
@@ -305,27 +302,8 @@ pub fn collect_resources(
     )
 }
 
-fn record_storage_image_inst(
-    handle: StorageImageHandle,
-    dim: StorageImageDim,
-    format: StorageImageFormat,
-    (is_read, is_write): (bool, bool),
-    map: &mut BTreeMap<StorageImageHandle, (StorageImageDim, StorageImageFormat, bool, bool)>,
-) -> Result<(), ShaderError> {
-    if let Some((prev_dim, prev_fmt, r, w)) = map.get_mut(&handle) {
-        if *prev_dim != dim || *prev_fmt != format {
-            return Err(ShaderError::UnsupportedFeature {
-                offset: 0,
-                detail: "storage image handle used with conflicting dimensionality or format",
-            });
-        }
-        *r |= is_read;
-        *w |= is_write;
-    } else {
-        map.insert(handle, (dim, format, is_read, is_write));
-    }
-    Ok(())
-}
+/// Whether a program reads and writes each of its images.
+type StorageImageMap = BTreeMap<StorageImageView, (bool, bool)>;
 
 #[expect(
     clippy::too_many_arguments,
@@ -338,10 +316,7 @@ fn finalize_collected_resources(
     dynamic_cbuf_mask: u32,
     tex_keys: TexKeyMap,
     ssbo_map: BTreeMap<(u32, u32), (bool, u32)>,
-    storage_image_map: BTreeMap<
-        StorageImageHandle,
-        (StorageImageDim, StorageImageFormat, bool, bool),
-    >,
+    storage_image_map: StorageImageMap,
     local_mem: (bool, u32),
     shared_mem: (bool, u32),
     inputs: BTreeSet<AttrId>,
@@ -451,9 +426,7 @@ fn finalize_collected_resources(
     program.resources.uses_ssbo_writes = uses_ssbo_writes;
     let mut storage_images = Vec::with_capacity(storage_image_map.len());
     let mut uses_storage_image_writes = false;
-    for (idx, (handle, (dim, format, readable, writable))) in
-        storage_image_map.into_iter().enumerate()
-    {
+    for (idx, (view, (readable, writable))) in storage_image_map.into_iter().enumerate() {
         let slot = u32::try_from(idx).unwrap_or(u32::MAX);
         let binding = resolve_descriptor_binding(program.stage, BindingClass::StorageImage, slot)?;
         if writable {
@@ -461,9 +434,9 @@ fn finalize_collected_resources(
         }
         storage_images.push(StorageImageBinding {
             binding,
-            handle,
-            dim,
-            format,
+            handle: view.handle,
+            dim: view.dim,
+            format: view.format,
             readable,
             writable,
         });
@@ -1823,6 +1796,7 @@ mod tests {
     use super::*;
     use crate::contract::{ShaderStage, texture_2d_descriptor_binding};
     use crate::ir::IrType;
+    use crate::ir::{StorageImageDim, StorageImageFormat, StorageImageHandle};
 
     #[test]
     fn memoized_select_diamond_is_linear_and_skips_condition() {
@@ -2165,6 +2139,30 @@ mod tests {
             },
         );
 
+        // One image: written as it is and then read that way, and read as integers.
+        let handle = StorageImageHandle {
+            cbuf_binding: Some(0),
+            cbuf_byte_offset: 0x120,
+        };
+        let (dim, coords) = (StorageImageDim::Buffer1D, [zero_u; 3]);
+        let write = Inst::ImageWrite {
+            handle,
+            dim,
+            format: StorageImageFormat::Unknown,
+            coords,
+            data: [zero_u; 4],
+        };
+        let _ = prog.emit(blk, None, write);
+        for format in [StorageImageFormat::Unknown, StorageImageFormat::R32ui] {
+            let read = Inst::ImageRead {
+                handle,
+                dim,
+                format,
+                coords,
+            };
+            let _ = prog.emit(blk, Some(IrType::Vec4F32), read);
+        }
+
         // Handle 0:0x98 used by BOTH QueryTex2dSize AND SampleTex -> MUST NOT be query_only.
         let _ = prog.emit(
             blk,
@@ -2222,7 +2220,21 @@ mod tests {
         let mut budget = IrPassBudget::new(64);
         collect_resources(&mut prog, &mut budget).unwrap();
         assert_eq!(prog.resources.textures_2d.len(), 3);
-        assert_eq!(prog.resources.storage_images.len(), 1);
+        let images = &prog.resources.storage_images;
+        let views: Vec<_> = images
+            .iter()
+            .map(|i| (i.handle.cbuf_byte_offset, i.format, i.readable, i.writable))
+            .collect();
+        assert_eq!(
+            views,
+            [
+                (0xe8, StorageImageFormat::Rgba16f, false, true),
+                (0x120, StorageImageFormat::Unknown, true, true),
+                (0x120, StorageImageFormat::R32ui, true, false),
+            ]
+        );
+        let bindings: BTreeSet<_> = images.iter().map(|i| i.binding).collect();
+        assert_eq!(bindings.len(), 3);
 
         let by_off = |off: u32| {
             prog.resources

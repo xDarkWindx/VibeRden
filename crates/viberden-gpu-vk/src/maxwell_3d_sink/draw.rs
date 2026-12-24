@@ -31,6 +31,7 @@ use super::geometry::{
     GeomEpochSnapshot, fetch_draw_vertex_buffers_cached_into, resolve_worker_draw_kind_cached,
 };
 use super::hand_over::NextSurface;
+use super::heap_candidates::HeapCandidates;
 use super::ranges::effective_mapping_epochs;
 use super::residency::{TargetSurface, build_rt_resident_key, build_zeta_resident_key};
 use super::resident_textures::try_resolve_resident_tex_binding;
@@ -1990,76 +1991,17 @@ impl VkMaxwell3dSink {
                         );
                         patch_resident.extend(newly_bound_res);
                         if tic_pool_changed {
-                            for &cleared_slot in &cleared_tics {
-                                for existing in &mut cached.resident_candidates {
-                                    if existing.slot == cleared_slot {
-                                        existing.phys_ranges = Arc::from([]);
-                                    }
-                                }
-                                for existing in &mut cached.mip_chain_candidates {
-                                    if existing.slot == cleared_slot {
-                                        existing.first_slice_phys = None;
-                                    }
-                                }
+                            // Those of the new descriptors follow.
+                            for &(slot, _) in &patch.changed_tics {
+                                cached.resident_candidates.forget(slot);
+                                cached.mip_chain_candidates.forget(slot);
                             }
                         }
                         for cand in new_candidates {
-                            if let Some((idx, existing)) = cached
-                                .resident_candidates
-                                .iter_mut()
-                                .enumerate()
-                                .find(|(_, c)| c.slot == cand.slot)
-                            {
-                                *existing = cand;
-                                if let Some(&(first_phys, _)) = existing.phys_ranges.first() {
-                                    let list = cached
-                                        .candidates_by_first_phys
-                                        .entry(first_phys)
-                                        .or_default();
-                                    if !list.contains(&idx) {
-                                        list.push(idx);
-                                    }
-                                }
-                            } else {
-                                let idx = cached.resident_candidates.len();
-                                if let Some(&(first_phys, _)) = cand.phys_ranges.first() {
-                                    cached
-                                        .candidates_by_first_phys
-                                        .entry(first_phys)
-                                        .or_default()
-                                        .push(idx);
-                                }
-                                cached.resident_candidates.push(cand);
-                            }
+                            cached.resident_candidates.put(cand);
                         }
                         for cand in new_mip_candidates {
-                            if let Some((idx, existing)) = cached
-                                .mip_chain_candidates
-                                .iter_mut()
-                                .enumerate()
-                                .find(|(_, c)| c.slot == cand.slot)
-                            {
-                                *existing = cand;
-                                if let Some(first_phys) = existing.first_slice_phys {
-                                    let list = cached
-                                        .mip_candidates_by_first_phys
-                                        .entry(first_phys)
-                                        .or_default();
-                                    if !list.contains(&idx) {
-                                        list.push(idx);
-                                    }
-                                }
-                            } else {
-                                let idx = cached.mip_chain_candidates.len();
-                                if let Some(first_phys) = cand.first_slice_phys {
-                                    cached
-                                        .mip_candidates_by_first_phys
-                                        .entry(first_phys)
-                                        .or_default()
-                                        .push(idx);
-                                }
-                                cached.mip_chain_candidates.push(cand);
-                            }
+                            cached.mip_chain_candidates.put(cand);
                         }
                         for &(slot, _) in &patch.changed_tics {
                             cached.unwatch(slot);
@@ -2412,30 +2354,12 @@ impl VkMaxwell3dSink {
                                     }
                                 }
                             }
-                            let resident_candidates =
-                                std::mem::take(&mut res_tex_ctx.out_heap_candidates);
-                            let mut candidates_by_first_phys: FxHashMap<u64, Vec<usize>> =
-                                FxHashMap::default();
-                            for (idx, c) in resident_candidates.iter().enumerate() {
-                                if let Some(&(first_phys, _)) = c.phys_ranges.first() {
-                                    candidates_by_first_phys
-                                        .entry(first_phys)
-                                        .or_default()
-                                        .push(idx);
-                                }
-                            }
-                            let mip_chain_candidates =
-                                std::mem::take(&mut res_tex_ctx.out_heap_mip_candidates);
-                            let mut mip_candidates_by_first_phys: FxHashMap<u64, Vec<usize>> =
-                                FxHashMap::default();
-                            for (idx, c) in mip_chain_candidates.iter().enumerate() {
-                                if let Some(first_phys) = c.first_slice_phys {
-                                    mip_candidates_by_first_phys
-                                        .entry(first_phys)
-                                        .or_default()
-                                        .push(idx);
-                                }
-                            }
+                            let resident_candidates = HeapCandidates::new(std::mem::take(
+                                &mut res_tex_ctx.out_heap_candidates,
+                            ));
+                            let mip_chain_candidates = HeapCandidates::new(std::mem::take(
+                                &mut res_tex_ctx.out_heap_mip_candidates,
+                            ));
                             let mut watched_regions: Vec<(usize, u64, Vec<usize>)> = Vec::new();
                             let mut watched_region_map: FxHashMap<usize, usize> =
                                 FxHashMap::default();
@@ -2576,9 +2500,7 @@ impl VkMaxwell3dSink {
                                 crop_mip_phys_min: u64::MAX,
                                 crop_mip_phys_max: 0,
                                 resident_candidates,
-                                candidates_by_first_phys,
                                 mip_chain_candidates,
-                                mip_candidates_by_first_phys,
                                 tic_words: fetch.tic_words.clone(),
                                 tsc_words: fetch.tsc_words.clone(),
                                 texture_count: tex_count,

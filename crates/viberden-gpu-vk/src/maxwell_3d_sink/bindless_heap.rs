@@ -15,6 +15,7 @@ use viberden_types::{
     ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
 };
 
+use super::heap_candidates::{HeapCandidates, HeapTexture};
 use super::ranges::{
     PhysRangeCache, PhysRangeList, effective_mapping_epochs, page_stamps_overlap_phys,
     phys_len_ranges_overlap_end_ranges, region_idx_overlaps_phys, va_range_overlaps_any,
@@ -64,11 +65,39 @@ pub(super) struct CachedHeapCandidateSlot {
     pub(super) phys_ranges: PhysRangeList,
 }
 
+impl HeapTexture for CachedHeapCandidateSlot {
+    fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    fn first_phys(&self) -> Option<u64> {
+        self.phys_ranges.first().map(|&(first, _)| first)
+    }
+
+    fn forget_memory(&mut self) {
+        self.phys_ranges = Arc::from([]);
+    }
+}
+
 pub(super) struct CachedHeapMipChainCandidate {
     pub(super) slot: u32,
     first_slice_va: GpuVAddr,
     first_slice_footprint: u64,
     pub(super) first_slice_phys: Option<u64>,
+}
+
+impl HeapTexture for CachedHeapMipChainCandidate {
+    fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    fn first_phys(&self) -> Option<u64> {
+        self.first_slice_phys
+    }
+
+    fn forget_memory(&mut self) {
+        self.first_slice_phys = None;
+    }
 }
 
 pub(super) fn try_build_heap_mip_chain_candidate(
@@ -1121,11 +1150,9 @@ pub(super) struct CachedBindlessHeapState {
     /// Exclusive maximum physical byte address across `crop_mip_intervals` (`0` if empty).
     pub(super) crop_mip_phys_max: u64,
     /// All resident-eligible TIC slots from the last full heap walk, indexed by first physical range start.
-    pub(super) resident_candidates: Vec<CachedHeapCandidateSlot>,
-    pub(super) candidates_by_first_phys: FxHashMap<u64, Vec<usize>>,
+    pub(super) resident_candidates: HeapCandidates<CachedHeapCandidateSlot>,
     /// Uncompressed `BlockLinear` cubemap / multi-mip / 2DArray TIC candidates indexed by slice-0 physical start.
-    pub(super) mip_chain_candidates: Vec<CachedHeapMipChainCandidate>,
-    pub(super) mip_candidates_by_first_phys: FxHashMap<u64, Vec<usize>>,
+    pub(super) mip_chain_candidates: HeapCandidates<CachedHeapMipChainCandidate>,
     pub(super) tic_words: Vec<[u32; 8]>,
     pub(super) tsc_words: Vec<[u32; 8]>,
     pub(super) texture_count: u64,
@@ -2122,151 +2149,40 @@ impl CachedBindlessHeapState {
         }
         let mut any_cand_changed = false;
         if mapping_changed {
-            if incremental_inval {
-                let mut phys_scratch = Vec::new();
-                for cand in &mut self.resident_candidates {
-                    if cand.phys_ranges.is_empty() {
-                        continue;
-                    }
-                    if !va_range_overlaps_any(
-                        cand.tic.address.get(),
-                        cand.footprint,
-                        &inval_gpu_vas,
-                    ) && !phys_len_ranges_overlap_end_ranges(&cand.phys_ranges, &inval_phys)
-                    {
-                        continue;
-                    }
-                    phys_scratch.clear();
-                    let resolved = bus
-                        .resolve_gpu_physical_ranges(
-                            cand.tic.address,
-                            ByteLen::new(cand.footprint),
-                            &mut phys_scratch,
-                        )
-                        .is_ok();
-                    if resolved && !phys_scratch.is_empty() {
-                        join_phys_ranges(&mut phys_scratch);
-                        if cand.phys_ranges.as_ref() != phys_scratch.as_slice() {
-                            cand.phys_ranges = Arc::from(phys_scratch.as_slice());
-                            any_cand_changed = true;
-                        }
-                    } else {
-                        cand.phys_ranges = Arc::from([]);
-                        any_cand_changed = true;
-                    }
+            let mut phys_scratch = Vec::new();
+            let mut now_at = |va: GpuVAddr, len: u64| -> PhysRangeList {
+                phys_scratch.clear();
+                let resolved =
+                    bus.resolve_gpu_physical_ranges(va, ByteLen::new(len), &mut phys_scratch);
+                if resolved.is_err() {
+                    return Arc::from([]);
                 }
-                if any_cand_changed {
-                    self.candidates_by_first_phys.clear();
-                    for (idx, cand) in self.resident_candidates.iter().enumerate() {
-                        if let Some(&(first_phys, _)) = cand.phys_ranges.first() {
-                            self.candidates_by_first_phys
-                                .entry(first_phys)
-                                .or_default()
-                                .push(idx);
-                        }
-                    }
+                join_phys_ranges(&mut phys_scratch);
+                Arc::from(phys_scratch.as_slice())
+            };
+            let may_have_moved = |va: GpuVAddr, len: u64, phys: &[(u64, u64)]| {
+                !incremental_inval
+                    || va_range_overlaps_any(va.get(), len, &inval_gpu_vas)
+                    || phys_len_ranges_overlap_end_ranges(phys, &inval_phys)
+            };
+            let surfaces_moved = self.resident_candidates.update(|cand| {
+                let (va, len) = (cand.tic.address, cand.footprint);
+                if cand.phys_ranges.is_empty() || !may_have_moved(va, len, &cand.phys_ranges) {
+                    return false;
                 }
-                let mut any_mc_changed = false;
-                for cand in &mut self.mip_chain_candidates {
-                    if cand.first_slice_phys.is_none()
-                        && !va_range_overlaps_any(
-                            cand.first_slice_va.get(),
-                            cand.first_slice_footprint,
-                            &inval_gpu_vas,
-                        )
-                    {
-                        continue;
-                    }
-                    let phys_hit = cand.first_slice_phys.is_some_and(|p| {
-                        phys_len_ranges_overlap_end_ranges(
-                            &[(p, cand.first_slice_footprint)],
-                            &inval_phys,
-                        )
-                    });
-                    if !va_range_overlaps_any(
-                        cand.first_slice_va.get(),
-                        cand.first_slice_footprint,
-                        &inval_gpu_vas,
-                    ) && !phys_hit
-                    {
-                        continue;
-                    }
-                    phys_scratch.clear();
-                    let new_phys = bus
-                        .resolve_gpu_physical_ranges(
-                            cand.first_slice_va,
-                            ByteLen::new(cand.first_slice_footprint),
-                            &mut phys_scratch,
-                        )
-                        .ok()
-                        .and_then(|()| phys_scratch.first().map(|&(p, _)| p));
-                    if cand.first_slice_phys != new_phys {
-                        cand.first_slice_phys = new_phys;
-                        any_mc_changed = true;
-                        any_cand_changed = true;
-                    }
+                let before = std::mem::replace(&mut cand.phys_ranges, now_at(va, len));
+                before != cand.phys_ranges
+            });
+            let chains_moved = self.mip_chain_candidates.update(|cand| {
+                let (va, len) = (cand.first_slice_va, cand.first_slice_footprint);
+                let phys = cand.first_slice_phys.map(|first| (first, len));
+                if !may_have_moved(va, len, phys.as_slice()) {
+                    return false;
                 }
-                if any_mc_changed {
-                    self.mip_candidates_by_first_phys.clear();
-                    for (idx, cand) in self.mip_chain_candidates.iter().enumerate() {
-                        if let Some(first_phys) = cand.first_slice_phys {
-                            self.mip_candidates_by_first_phys
-                                .entry(first_phys)
-                                .or_default()
-                                .push(idx);
-                        }
-                    }
-                }
-            } else {
-                any_cand_changed = true;
-                let mut phys_scratch = Vec::new();
-                self.candidates_by_first_phys.clear();
-                for (idx, cand) in self.resident_candidates.iter_mut().enumerate() {
-                    if cand.phys_ranges.is_empty() {
-                        continue;
-                    }
-                    phys_scratch.clear();
-                    let resolved = bus
-                        .resolve_gpu_physical_ranges(
-                            cand.tic.address,
-                            ByteLen::new(cand.footprint),
-                            &mut phys_scratch,
-                        )
-                        .is_ok();
-                    if resolved && !phys_scratch.is_empty() {
-                        join_phys_ranges(&mut phys_scratch);
-                        if cand.phys_ranges.as_ref() != phys_scratch.as_slice() {
-                            cand.phys_ranges = Arc::from(phys_scratch.as_slice());
-                        }
-                        if let Some(&(first_phys, _)) = cand.phys_ranges.first() {
-                            self.candidates_by_first_phys
-                                .entry(first_phys)
-                                .or_default()
-                                .push(idx);
-                        }
-                    } else {
-                        cand.phys_ranges = Arc::from([]);
-                    }
-                }
-                self.mip_candidates_by_first_phys.clear();
-                for (idx, cand) in self.mip_chain_candidates.iter_mut().enumerate() {
-                    phys_scratch.clear();
-                    cand.first_slice_phys = bus
-                        .resolve_gpu_physical_ranges(
-                            cand.first_slice_va,
-                            ByteLen::new(cand.first_slice_footprint),
-                            &mut phys_scratch,
-                        )
-                        .ok()
-                        .and_then(|()| phys_scratch.first().map(|&(p, _)| p));
-                    if let Some(first_phys) = cand.first_slice_phys {
-                        self.mip_candidates_by_first_phys
-                            .entry(first_phys)
-                            .or_default()
-                            .push(idx);
-                    }
-                }
-            }
+                let first = now_at(va, len).first().map(|&(first, _)| first);
+                std::mem::replace(&mut cand.first_slice_phys, first) != first
+            });
+            any_cand_changed = !incremental_inval || surfaces_moved || chains_moved;
             self.gmmu_gen = cur_gmmu_val;
             self.host_epoch = cur_host;
         }
@@ -2292,13 +2208,7 @@ impl CachedBindlessHeapState {
                 let Some(&(first_phys, _)) = snap.key.phys_ranges.first() else {
                     continue;
                 };
-                let Some(indices) = self.candidates_by_first_phys.get(&first_phys) else {
-                    continue;
-                };
-                for &cand_idx in indices {
-                    let Some(cand) = self.resident_candidates.get(cand_idx) else {
-                        continue;
-                    };
+                for cand in self.resident_candidates.starting_at(first_phys) {
                     if has_slot_bit(&self.scratch_resolved_slot_bits, cand.slot) {
                         continue;
                     }
@@ -2385,18 +2295,12 @@ impl CachedBindlessHeapState {
                     }
                 }
             }
-            if evicted_ok && !self.mip_candidates_by_first_phys.is_empty() {
+            if evicted_ok {
                 for snap in snapshots {
                     let Some(&(first_phys, _)) = snap.key.phys_ranges.first() else {
                         continue;
                     };
-                    let Some(indices) = self.mip_candidates_by_first_phys.get(&first_phys) else {
-                        continue;
-                    };
-                    for &cand_idx in indices {
-                        let Some(cand) = self.mip_chain_candidates.get(cand_idx) else {
-                            continue;
-                        };
+                    for cand in self.mip_chain_candidates.starting_at(first_phys) {
                         if has_slot_bit(&self.scratch_resolved_slot_bits, cand.slot) {
                             continue;
                         }
@@ -2710,10 +2614,8 @@ mod tests {
             crop_mip_intervals: Vec::new(),
             crop_mip_phys_min: u64::MAX,
             crop_mip_phys_max: 0,
-            resident_candidates: Vec::new(),
-            candidates_by_first_phys: FxHashMap::default(),
-            mip_chain_candidates: Vec::new(),
-            mip_candidates_by_first_phys: FxHashMap::default(),
+            resident_candidates: HeapCandidates::default(),
+            mip_chain_candidates: HeapCandidates::default(),
             tic_words: Vec::new(),
             tsc_words: Vec::new(),
             texture_count: 0,

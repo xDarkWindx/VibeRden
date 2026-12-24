@@ -88,6 +88,8 @@ use viberden_gpu_core::maxwell::{
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_types::{ContentEpoch, ImageDomain, ImageHandle, PageIndex, SlotMap};
 
+use crate::held_surfaces::HeldSurfaces;
+
 use crate::VkBackendError as E;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
@@ -793,6 +795,8 @@ impl ResidentSurfaceEntry {
 /// generational [`SlotMap`] for O(1) handle-indexed hot-path access (`docs/architecture.md` §4.3).
 pub(crate) struct ResidentSurfaceTable {
     slots: SlotMap<ImageDomain, ResidentSurfaceEntry>,
+    /// Those that the bindless heap reads, which making room spares.
+    pub(crate) held: HeldSurfaces,
     key_to_handle: FxHashMap<ResidentSurfaceKey, ImageHandle>,
     total_bytes: usize,
     seq: u64,
@@ -826,6 +830,7 @@ impl ResidentSurfaceTable {
         let slots = SlotMap::new(NonZeroU32::new(slot_cap).unwrap_or(NonZeroU32::MIN));
         Self {
             slots,
+            held: HeldSurfaces::default(),
             key_to_handle: FxHashMap::default(),
             total_bytes: 0,
             seq: 0,
@@ -1072,7 +1077,7 @@ impl ResidentSurfaceTable {
                 .key_to_handle
                 .values()
                 .copied()
-                .filter(|h| !protected_handles.contains(h))
+                .filter(|h| !protected_handles.contains(h) && !self.held.is_held(*h))
                 .filter_map(|h| {
                     let e = self.slots.get(h).ok()?;
                     (!e.dirty_on_gpu).then_some((h, e.last_used_seq))

@@ -364,9 +364,6 @@ pub struct Maxwell3dVkSession {
     #[expect(dead_code, reason = "retained for sink session inspection parity")]
     residency_mode: GpuResidencyMode,
     use_general_resident_layout: bool,
-    /// Resident handles currently bound in the bindless heap, protected from LRU eviction even
-    /// when `HitNone` skips resending unchanged heap resident bindings.
-    heap_resident_handles: Vec<ImageHandle>,
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
     bound_textures: FxHashMap<(u8, u32), BoundTextureSlot>,
@@ -597,7 +594,6 @@ impl Maxwell3dVkSession {
             sample_count: config.sample_count,
             residency_mode: config.residency_mode,
             use_general_resident_layout: config.use_general_resident_layout,
-            heap_resident_handles: Vec::new(),
             vk_pipeline_cache,
             device_limits,
             bound_textures: FxHashMap::default(),

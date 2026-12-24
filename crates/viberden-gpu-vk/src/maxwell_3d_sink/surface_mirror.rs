@@ -250,7 +250,7 @@ impl SurfaceMirror {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use ash::vk;
 
     use super::*;
@@ -277,7 +277,12 @@ mod tests {
         }
     }
 
-    fn surface(image_id: u64, ranges: &[(u64, u64)], drawn: bool) -> ResidentSurfaceSnapshot {
+    /// A surface of ten bytes in `ranges`.
+    pub(in super::super) fn surface(
+        image_id: u64,
+        ranges: &[(u64, u64)],
+        drawn: bool,
+    ) -> ResidentSurfaceSnapshot {
         ResidentSurfaceSnapshot {
             handle: None,
             key: ResidentSurfaceKey {

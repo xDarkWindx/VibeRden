@@ -16,6 +16,7 @@ use viberden_types::{
 };
 
 use super::heap_candidates::{HeapCandidates, HeapTexture};
+use super::heap_surfaces::SeenSurfaces;
 use super::ranges::{
     PhysRangeCache, PhysRangeList, effective_mapping_epochs, page_stamps_overlap_phys,
     phys_len_ranges_overlap_end_ranges, region_idx_overlaps_phys, va_range_overlaps_any,
@@ -81,9 +82,13 @@ impl HeapTexture for CachedHeapCandidateSlot {
 
 pub(super) struct CachedHeapMipChainCandidate {
     pub(super) slot: u32,
+    address: GpuVAddr,
+    footprint: u64,
     first_slice_va: GpuVAddr,
     first_slice_footprint: u64,
     pub(super) first_slice_phys: Option<u64>,
+    /// Memory of all levels and layers. `None` when part of it is not mapped.
+    pub(super) phys_ranges: Option<PhysRangeList>,
 }
 
 impl HeapTexture for CachedHeapMipChainCandidate {
@@ -163,11 +168,19 @@ pub(super) fn try_build_heap_mip_chain_candidate(
         .resolve(first_slice_va, ByteLen::new(mip.footprint), bus)
         .ok()
         .and_then(|pr| pr.first().map(|&(p, _)| p));
+    let footprint = compute_tic_cache_footprint(tic)?;
+    let phys_ranges = phys_range_cache
+        .resolve(tic.address, ByteLen::new(footprint), bus)
+        .ok()
+        .filter(|ranges| !ranges.is_empty());
     Some(CachedHeapMipChainCandidate {
         slot,
+        address: tic.address,
+        footprint,
         first_slice_va,
         first_slice_footprint: mip.footprint,
         first_slice_phys,
+        phys_ranges,
     })
 }
 
@@ -978,6 +991,38 @@ pub(super) struct CachedHeapResidentSlot {
     pub(super) crop_dirty: bool,
 }
 
+impl CachedHeapResidentSlot {
+    /// `copy` reads it from a copy of the surface and not from the surface itself.
+    pub(super) fn to_binding(&self, copy: bool) -> ResidentTexBinding {
+        let source = if copy {
+            ResidentTexSource::FeedbackCopy {
+                handle: self.handle,
+                surface_key: self.surface_key.clone(),
+                vk_format: self.vk_format,
+                aspect: self.aspect,
+                swizzle: self.swizzle,
+                copy_extent: self.copy_extent,
+            }
+        } else {
+            ResidentTexSource::Direct {
+                handle: self.handle,
+                surface_key: self.surface_key.clone(),
+                vk_format: self.vk_format,
+                aspect: self.aspect,
+                swizzle: self.swizzle,
+            }
+        };
+        ResidentTexBinding {
+            stage: ShaderStage::Fragment,
+            slot: self.slot,
+            sampler: self.sampler,
+            source,
+            view_type: self.view_type,
+            sample_grid: None,
+        }
+    }
+}
+
 pub(super) struct CachedHeapMipChainSlot {
     pub(super) slot: u32,
     pub(super) mips: Arc<[MipChainSlice]>,
@@ -994,7 +1039,7 @@ pub(super) struct CachedHeapMipChainSlot {
 }
 
 impl CachedHeapMipChainSlot {
-    fn to_binding(&self) -> ResidentTexBinding {
+    pub(super) fn to_binding(&self) -> ResidentTexBinding {
         ResidentTexBinding {
             stage: ShaderStage::Fragment,
             slot: self.slot,
@@ -1082,8 +1127,12 @@ pub(super) struct CachedBindlessHeapState {
     pub(super) mirror_epoch: u64,
     pub(super) topology_epoch: u64,
     pub(super) land_epoch: u64,
-    pub(super) all_resident_dirty: bool,
-    pub(super) skipped_stale_resident: bool,
+    /// Guest memory also has the bytes of some surface under a texture, so a change of the mirror
+    /// that keeps the set of surfaces may change what the texture is read from.
+    pub(super) follows_mirror: bool,
+    pub(super) seen_surfaces: SeenSurfaces,
+    /// What `mark_crop_dirty_for_ranges` was last told, while nothing that it marked was cleared.
+    pub(super) last_drawn: Vec<(u64, u64)>,
     pub(super) tic_epoch: u64,
     pub(super) tic_region_epochs: ArmedRegionEpochs,
     pub(super) tic_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
@@ -1145,10 +1194,6 @@ pub(super) struct CachedBindlessHeapState {
     pub(super) dirty_mip_chain_slots: Vec<usize>,
     /// Sorted augmented interval table across all cropped resident slots and mip-chain slices.
     pub(super) crop_mip_intervals: Vec<CropMipInterval>,
-    /// Inclusive minimum physical byte address across `crop_mip_intervals` (`u64::MAX` if empty).
-    pub(super) crop_mip_phys_min: u64,
-    /// Exclusive maximum physical byte address across `crop_mip_intervals` (`0` if empty).
-    pub(super) crop_mip_phys_max: u64,
     /// All resident-eligible TIC slots from the last full heap walk, indexed by first physical range start.
     pub(super) resident_candidates: HeapCandidates<CachedHeapCandidateSlot>,
     /// Uncompressed `BlockLinear` cubemap / multi-mip / 2DArray TIC candidates indexed by slice-0 physical start.
@@ -1164,37 +1209,21 @@ pub(super) struct CachedBindlessHeapState {
     pub(super) scratch_pool_bytes: Vec<u8>,
 }
 
-#[expect(
-    clippy::option_option,
-    reason = "outer None is no match, inner None is a match that leaves the slot empty"
-)]
-fn match_candidate_against_snapshot(
+/// The slot of a texture that `surface` holds. Whether its bytes are current is not looked at.
+pub(super) fn match_candidate_against_surface(
     c: &CachedHeapCandidateSlot,
-    snap: &ResidentSurfaceSnapshot,
-    bus: &dyn GpuMemoryBus,
-) -> Option<Option<CachedHeapResidentSlot>> {
-    if !starts_with(&snap.key, &c.phys_ranges) {
+    surface: &ResidentSurfaceSnapshot,
+) -> Option<CachedHeapResidentSlot> {
+    if !starts_with(&surface.key, &c.phys_ranges) {
         return None;
     }
-    let view = TextureLevel::whole(&c.tic, c.vk_format)?.view_of(&snap.key, snap.base_format)?;
-    if !snap.dirty_on_gpu {
-        let foot: u64 = c.phys_ranges.iter().map(|&(_, l)| l).sum();
-        let clean_valid = !snap.page_stamps.is_empty()
-            && ((foot > 0
-                && snap.region_write_epoch.is_some()
-                && bus.region_write_epoch_for_gpu_range(c.tic.address, ByteLen::new(foot))
-                    == snap.region_write_epoch)
-                || bus.validate_gpu_page_epochs(&snap.page_stamps));
-        if !clean_valid {
-            // Matched candidate, but surface is stale in guest RAM.
-            return Some(None);
-        }
-    }
+    let view =
+        TextureLevel::whole(&c.tic, c.vk_format)?.view_of(&surface.key, surface.base_format)?;
     let copy_extent = view.copied.then_some((c.tic.width, c.tic.height));
-    Some(Some(CachedHeapResidentSlot {
+    Some(CachedHeapResidentSlot {
         slot: c.slot,
-        handle: snap.handle,
-        surface_key: snap.key.clone(),
+        handle: surface.handle,
+        surface_key: surface.key.clone(),
         vk_format: view.vk_format,
         aspect: view.aspect,
         swizzle: c.swizzle,
@@ -1202,15 +1231,47 @@ fn match_candidate_against_snapshot(
         sampler: Maxwell3dSamplerConfig::default(),
         copy_extent,
         crop_dirty: copy_extent.is_some(),
-    }))
+    })
+}
+
+/// Whether the bit of `slot` was not set yet.
+pub(super) fn mark_slot(bits: &mut [u64; HEAP_SLOT_BITSET_WORDS], slot: u32) -> bool {
+    let mask = 1u64 << (slot & 63);
+    bits.get_mut((slot >> 6) as usize).is_none_or(|word| {
+        let unmarked = *word & mask == 0;
+        *word |= mask;
+        unmarked
+    })
+}
+
+/// Calls `hit` with the intervals that share a byte with `(start, len)`.
+fn each_interval_over(
+    intervals: &[CropMipInterval],
+    (start, len): (u64, u64),
+    mut hit: impl FnMut(&CropMipInterval),
+) {
+    if len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    let before_end = intervals.partition_point(|interval| interval.start < end);
+    for interval in intervals.iter().take(before_end).rev() {
+        if interval.prefix_max_end <= start {
+            break;
+        }
+        if interval.end > start {
+            hit(interval);
+        }
+    }
 }
 
 /// Changed descriptors above this count rebuild the heap instead of patching it.
-const MAX_INCREMENTAL_HEAP_PATCH: usize = 2048;
+pub(super) const MAX_INCREMENTAL_HEAP_PATCH: usize = 2048;
 
 impl CachedBindlessHeapState {
     #[inline]
     pub(super) fn refresh_has_crop_slots(&mut self) {
+        self.last_drawn.clear();
         self.crop_slot_indices.clear();
         self.dirty_crop_slots.clear();
         self.dirty_mip_chain_slots.clear();
@@ -1262,11 +1323,6 @@ impl CachedBindlessHeapState {
             max_end = max_end.max(iv.end);
             iv.prefix_max_end = max_end;
         }
-        self.crop_mip_phys_min = self
-            .crop_mip_intervals
-            .first()
-            .map_or(u64::MAX, |iv| iv.start);
-        self.crop_mip_phys_max = max_end;
     }
 
     /// Follows the guest memory of a texture, in place of the one that its slot had.
@@ -1322,51 +1378,81 @@ impl CachedBindlessHeapState {
         }
     }
 
+    /// The GPU wrote `written`: the textures that are copies of it are old now.
     #[inline]
     pub(super) fn mark_crop_dirty_for_ranges(&mut self, written: &[(u64, u64)]) {
-        if written.is_empty() || self.crop_mip_intervals.is_empty() {
+        // One draw after another goes to the same targets.
+        if written.is_empty() || self.last_drawn == written {
             return;
         }
+        self.last_drawn.clear();
+        self.last_drawn.extend_from_slice(written);
         if self.dirty_crop_slots.len() == self.crop_slot_indices.len()
             && self.dirty_mip_chain_slots.len() == self.mip_chain_slots.len()
         {
             return;
         }
-        for &(ws, wl) in written {
-            if wl == 0 {
-                continue;
-            }
-            let we = ws.saturating_add(wl);
-            if we <= self.crop_mip_phys_min || ws >= self.crop_mip_phys_max {
-                continue;
-            }
-            let mut i = self.crop_mip_intervals.partition_point(|iv| iv.start < we);
-            while i > 0 {
-                i = i.saturating_sub(1);
-                let Some(iv) = self.crop_mip_intervals.get(i) else {
-                    break;
-                };
-                if iv.prefix_max_end <= ws {
-                    break;
-                }
-                if iv.end > ws {
-                    let idx = iv.vec_idx as usize;
-                    if iv.is_mip_chain {
-                        if let Some(mc) = self.mip_chain_slots.get_mut(idx)
-                            && !mc.dirty
-                        {
-                            mc.dirty = true;
-                            self.dirty_mip_chain_slots.push(idx);
-                        }
-                    } else if let Some(r) = self.resident_slots.get_mut(idx)
-                        && !r.crop_dirty
+        for &range in written {
+            each_interval_over(&self.crop_mip_intervals, range, |interval| {
+                let at = interval.vec_idx as usize;
+                if interval.is_mip_chain {
+                    if let Some(chain) = self.mip_chain_slots.get_mut(at)
+                        && !std::mem::replace(&mut chain.dirty, true)
                     {
-                        r.crop_dirty = true;
-                        self.dirty_crop_slots.push(idx);
+                        self.dirty_mip_chain_slots.push(at);
                     }
+                } else if let Some(slot) = self.resident_slots.get_mut(at)
+                    && !std::mem::replace(&mut slot.crop_dirty, true)
+                {
+                    self.dirty_crop_slots.push(at);
+                }
+            });
+        }
+    }
+
+    /// Whether any texture put together from surfaces reads `ranges`.
+    pub(super) fn is_under_a_chain(&self, ranges: &[(u64, u64)]) -> bool {
+        let mut under = false;
+        for &range in ranges {
+            each_interval_over(&self.crop_mip_intervals, range, |interval| {
+                under |= interval.is_mip_chain;
+            });
+        }
+        under
+    }
+
+    /// What every slot that is read from surfaces needs, with copies of those in
+    /// `active_write_ranges`.
+    fn all_bindings(&mut self, active_write_ranges: &[(u64, u64)]) -> Vec<ResidentTexBinding> {
+        self.last_drawn.clear();
+        self.dirty_crop_slots.clear();
+        let mut bindings = Vec::with_capacity(
+            self.resident_slots
+                .len()
+                .saturating_add(self.mip_chain_slots.len()),
+        );
+        for (at, slot) in self.resident_slots.iter_mut().enumerate() {
+            let drawing = ranges_overlap(&slot.surface_key.phys_ranges, active_write_ranges);
+            if slot.copy_extent.is_some() {
+                slot.crop_dirty = drawing;
+                if drawing {
+                    self.dirty_crop_slots.push(at);
                 }
             }
+            bindings.push(slot.to_binding(drawing || slot.copy_extent.is_some()));
         }
+        self.dirty_mip_chain_slots.clear();
+        for (at, chain) in self.mip_chain_slots.iter_mut().enumerate() {
+            chain.dirty = chain
+                .mips
+                .iter()
+                .any(|level| ranges_overlap(&level.surface.phys_ranges, active_write_ranges));
+            if chain.dirty {
+                self.dirty_mip_chain_slots.push(at);
+            }
+            bindings.push(chain.to_binding());
+        }
+        bindings
     }
 
     #[expect(
@@ -1425,17 +1511,6 @@ impl CachedBindlessHeapState {
         let mut new_tsc_words: Option<Vec<[u32; 8]>> = None;
         let mut new_tic_epoch: Option<u64> = None;
         let mut new_tsc_epoch: Option<u64> = None;
-        let mark_changed_tic = |bits: &mut [u64; HEAP_SLOT_BITSET_WORDS], slot: u32| -> bool {
-            let idx = (slot >> 6) as usize;
-            let mask = 1u64 << (slot & 63);
-            if let Some(word) = bits.get_mut(idx) {
-                let was_set = (*word & mask) != 0;
-                *word |= mask;
-                !was_set
-            } else {
-                true
-            }
-        };
         let clear_slot_bits_from_tics =
             |bits: &mut [u64; HEAP_SLOT_BITSET_WORDS], tics: &[(u32, [u32; 8])]| {
                 for &(slot, _) in tics {
@@ -1577,10 +1652,8 @@ impl CachedBindlessHeapState {
                                     }
                                     if old_w != new_w {
                                         if let Ok(slot) = u32::try_from(idx) {
-                                            let _ = mark_changed_tic(
-                                                &mut self.scratch_changed_tic_bits,
-                                                slot,
-                                            );
+                                            let _ =
+                                                mark_slot(&mut self.scratch_changed_tic_bits, slot);
                                             changed_tics.push((slot, new_w));
                                         }
                                         if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
@@ -1887,7 +1960,7 @@ impl CachedBindlessHeapState {
                                 .unwrap_or(&self.tic_words)
                                 .get(usize::try_from(slot).unwrap_or(usize::MAX))
                             {
-                                if mark_changed_tic(&mut self.scratch_changed_tic_bits, slot) {
+                                if mark_slot(&mut self.scratch_changed_tic_bits, slot) {
                                     changed_tics.push((slot, words));
                                 }
                                 if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
@@ -1931,7 +2004,7 @@ impl CachedBindlessHeapState {
                             .get(usize::try_from(*slot).unwrap_or(usize::MAX))
                         {
                             let s = *slot;
-                            if mark_changed_tic(&mut self.scratch_changed_tic_bits, s) {
+                            if mark_slot(&mut self.scratch_changed_tic_bits, s) {
                                 changed_tics.push((s, words));
                             }
                             if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
@@ -1975,7 +2048,7 @@ impl CachedBindlessHeapState {
                             .get(usize::try_from(*slot).unwrap_or(usize::MAX))
                         {
                             let s = *slot;
-                            if mark_changed_tic(&mut self.scratch_changed_tic_bits, s) {
+                            if mark_slot(&mut self.scratch_changed_tic_bits, s) {
                                 changed_tics.push((s, words));
                             }
                             if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
@@ -2048,7 +2121,7 @@ impl CachedBindlessHeapState {
                         .get(usize::try_from(*slot).unwrap_or(usize::MAX))
                     {
                         let s = *slot;
-                        if mark_changed_tic(&mut self.scratch_changed_tic_bits, s) {
+                        if mark_slot(&mut self.scratch_changed_tic_bits, s) {
                             changed_tics.push((s, words));
                         }
                         if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
@@ -2129,7 +2202,7 @@ impl CachedBindlessHeapState {
                 };
                 if is_now_mapped {
                     reprobed_unmapped = true;
-                    if mark_changed_tic(&mut self.scratch_changed_tic_bits, slot) {
+                    if mark_slot(&mut self.scratch_changed_tic_bits, slot) {
                         changed_tics.push((slot, words));
                         if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
                             clear_slot_bits_from_tics(
@@ -2174,328 +2247,51 @@ impl CachedBindlessHeapState {
                 before != cand.phys_ranges
             });
             let chains_moved = self.mip_chain_candidates.update(|cand| {
-                let (va, len) = (cand.first_slice_va, cand.first_slice_footprint);
-                let phys = cand.first_slice_phys.map(|first| (first, len));
-                if !may_have_moved(va, len, phys.as_slice()) {
+                let phys = cand.phys_ranges.as_deref().unwrap_or_default();
+                if !may_have_moved(cand.address, cand.footprint, phys) {
                     return false;
                 }
-                let first = now_at(va, len).first().map(|&(first, _)| first);
-                std::mem::replace(&mut cand.first_slice_phys, first) != first
+                let all = now_at(cand.address, cand.footprint);
+                let first = now_at(cand.first_slice_va, cand.first_slice_footprint);
+                cand.phys_ranges = (!all.is_empty()).then_some(all);
+                cand.first_slice_phys = first.first().map(|&(first, _)| first);
+                true
             });
             any_cand_changed = !incremental_inval || surfaces_moved || chains_moved;
             self.gmmu_gen = cur_gmmu_val;
             self.host_epoch = cur_host;
         }
-        let mut resident_slots_changed = false;
-        if any_cand_changed
+        let mut rematched = self.no_rematched_slots();
+        let surfaces_changed = any_cand_changed
             || self.topology_epoch != topology_epoch
             || self.land_epoch != land_epoch
-            || ((!self.all_resident_dirty || self.skipped_stale_resident)
-                && self.mirror_epoch != mirror_epoch)
-        {
-            resident_slots_changed = true;
-            // Static TIC/TSC entries and watched textures are unchanged; re-resolve ONLY the
-            // resident surface slots in O(resident_surfaces) instead of walking the full TIC pool.
-            let mut new_resident_slots: Vec<CachedHeapResidentSlot> =
-                Vec::with_capacity(self.resident_slots.len());
-            let has_slot_bit = |bits: &[u64; HEAP_SLOT_BITSET_WORDS], slot: u32| -> bool {
-                bits.get((slot >> 6) as usize)
-                    .is_some_and(|w| (*w & (1u64 << (slot & 63))) != 0)
-            };
-            let mut new_skipped_stale = false;
-            let mut new_all_resident_dirty = true;
-            for snap in snapshots {
-                let Some(&(first_phys, _)) = snap.key.phys_ranges.first() else {
-                    continue;
-                };
-                for cand in self.resident_candidates.starting_at(first_phys) {
-                    if has_slot_bit(&self.scratch_resolved_slot_bits, cand.slot) {
-                        continue;
-                    }
-                    match match_candidate_against_snapshot(cand, snap, bus) {
-                        Some(Some(res_slot)) => {
-                            if !snap.dirty_on_gpu {
-                                new_all_resident_dirty = false;
-                            }
-                            let _ = mark_changed_tic(
-                                &mut self.scratch_resolved_slot_bits,
-                                res_slot.slot,
-                            );
-                            new_resident_slots.push(res_slot);
-                        }
-                        Some(None) => {
-                            new_skipped_stale = true;
-                        }
-                        None => {}
-                    }
-                }
-            }
-            // Validate existing assembled cubemap / multi-mip slots and promote any newly-resident
-            // mip-chain / cubemap candidates incrementally via `changed_tics`.
-            let cur_tic_words = new_tic_words.as_ref().unwrap_or(&self.tic_words);
-            let mut evicted_ok = true;
-            let mut retained_mip_chains: Vec<CachedHeapMipChainSlot> =
-                Vec::with_capacity(self.mip_chain_slots.len());
-            if !self.mip_chain_slots.is_empty() {
-                let mut snap_by_first: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
-                for (s_idx, snap) in snapshots.iter().enumerate() {
-                    if let Some(&(fp, _)) = snap.key.phys_ranges.first() {
-                        snap_by_first.entry(fp).or_default().push(s_idx);
-                    }
-                }
-                for mc in std::mem::take(&mut self.mip_chain_slots) {
-                    let mut all_slices_ok =
-                        !has_slot_bit(&self.scratch_resolved_slot_bits, mc.slot);
-                    if all_slices_ok {
-                        for MipChainSlice {
-                            surface: slice_key, ..
-                        } in mc.mips.iter()
-                        {
-                            let Some(&(fp, _)) = slice_key.phys_ranges.first() else {
-                                all_slices_ok = false;
-                                break;
-                            };
-                            let found = snap_by_first.get(&fp).and_then(|idxs| {
-                                idxs.iter()
-                                    .filter_map(|&i| snapshots.get(i))
-                                    .find(|s| s.key == *slice_key)
-                            });
-                            let Some(snap) = found else {
-                                all_slices_ok = false;
-                                break;
-                            };
-                            if !snap.dirty_on_gpu {
-                                let clean_ok = !snap.page_stamps.is_empty()
-                                    && bus.validate_gpu_page_epochs(&snap.page_stamps);
-                                if !clean_ok {
-                                    new_skipped_stale = true;
-                                    all_slices_ok = false;
-                                    break;
-                                }
-                                new_all_resident_dirty = false;
-                            }
-                        }
-                    }
-                    if all_slices_ok {
-                        let _ = mark_changed_tic(&mut self.scratch_resolved_slot_bits, mc.slot);
-                        retained_mip_chains.push(mc);
-                    } else if mark_changed_tic(&mut self.scratch_changed_tic_bits, mc.slot) {
-                        if let Some(&words) =
-                            cur_tic_words.get(usize::try_from(mc.slot).unwrap_or(usize::MAX))
-                        {
-                            changed_tics.push((mc.slot, words));
-                            if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
-                                evicted_ok = false;
-                                break;
-                            }
-                        } else {
-                            evicted_ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if evicted_ok {
-                for snap in snapshots {
-                    let Some(&(first_phys, _)) = snap.key.phys_ranges.first() else {
-                        continue;
-                    };
-                    for cand in self.mip_chain_candidates.starting_at(first_phys) {
-                        if has_slot_bit(&self.scratch_resolved_slot_bits, cand.slot) {
-                            continue;
-                        }
-                        if mark_changed_tic(&mut self.scratch_changed_tic_bits, cand.slot) {
-                            if let Some(&words) =
-                                cur_tic_words.get(usize::try_from(cand.slot).unwrap_or(usize::MAX))
-                            {
-                                changed_tics.push((cand.slot, words));
-                                if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
-                                    evicted_ok = false;
-                                    break;
-                                }
-                            } else {
-                                evicted_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !evicted_ok {
-                        break;
-                    }
-                }
-            }
-            // Any previously-resident heap slot that is no longer resident (evicted or stale)
-            // is patched incrementally back to its static texture or null view instead of
-            // discarding and rebuilding the entire TIC/TSC heap.
-            if evicted_ok {
-                for old in &self.resident_slots {
-                    if !has_slot_bit(&self.scratch_resolved_slot_bits, old.slot)
-                        && mark_changed_tic(&mut self.scratch_changed_tic_bits, old.slot)
-                    {
-                        if let Some(&words) =
-                            cur_tic_words.get(usize::try_from(old.slot).unwrap_or(usize::MAX))
-                        {
-                            changed_tics.push((old.slot, words));
-                            if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
-                                evicted_ok = false;
-                                break;
-                            }
-                        } else {
-                            evicted_ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            for r in &new_resident_slots {
-                if let Some(word) = self
-                    .scratch_resolved_slot_bits
-                    .get_mut((r.slot >> 6) as usize)
-                {
-                    *word = 0;
-                }
-            }
-            for mc in &retained_mip_chains {
-                if let Some(word) = self
-                    .scratch_resolved_slot_bits
-                    .get_mut((mc.slot >> 6) as usize)
-                {
-                    *word = 0;
-                }
-            }
-            if !evicted_ok {
+            || (self.follows_mirror && self.mirror_epoch != mirror_epoch);
+        if surfaces_changed {
+            let matched = self.match_surfaces(
+                snapshots,
+                any_cand_changed,
+                new_tic_words.as_deref(),
+                &mut changed_tics,
+                bus,
+            );
+            let Ok(slots) = matched else {
                 clear_slot_bits_from_tics(&mut self.scratch_changed_tic_bits, &changed_tics);
                 return HeapCacheOutcome::Miss(if self.topology_epoch == topology_epoch {
                     HeapMissReason::MirrorClean
                 } else {
                     HeapMissReason::MirrorTopo
                 });
-            }
-            self.resident_slots = new_resident_slots;
-            self.mip_chain_slots = retained_mip_chains;
-            self.refresh_has_crop_slots();
+            };
+            rematched = slots;
             self.topology_epoch = topology_epoch;
             self.land_epoch = land_epoch;
             self.mirror_epoch = mirror_epoch;
-            self.all_resident_dirty = new_all_resident_dirty;
-            self.skipped_stale_resident = new_skipped_stale;
         }
-        if general_feedback
-            && !resident_slots_changed
-            && changed_tics.is_empty()
-            && changed_tscs.is_empty()
-        {
-            if self.dirty_crop_slots.is_empty() && self.dirty_mip_chain_slots.is_empty() {
-                return HeapCacheOutcome::HitNone;
-            }
-            // Only re-emit cropped or assembled mip-chain resident slots whose backing surface was
-            // written since their last sync and is NOT currently an active render target (deferring
-            // the copy until the pass writing that surface finishes).
-            let mut crop_bindings: Vec<ResidentTexBinding> = Vec::new();
-            let mut kept_dirty_crops = Vec::new();
-            for idx in self.dirty_crop_slots.drain(..) {
-                if let Some(r) = self.resident_slots.get_mut(idx) {
-                    if ranges_overlap(&r.surface_key.phys_ranges, active_write_ranges) {
-                        r.crop_dirty = true;
-                        kept_dirty_crops.push(idx);
-                    } else if r.crop_dirty {
-                        r.crop_dirty = false;
-                        crop_bindings.push(ResidentTexBinding {
-                            stage: ShaderStage::Fragment,
-                            slot: r.slot,
-                            sampler: r.sampler,
-                            source: ResidentTexSource::FeedbackCopy {
-                                handle: r.handle,
-                                surface_key: r.surface_key.clone(),
-                                vk_format: r.vk_format,
-                                aspect: r.aspect,
-                                swizzle: r.swizzle,
-                                copy_extent: r.copy_extent,
-                            },
-                            view_type: r.view_type,
-                            sample_grid: None,
-                        });
-                    }
-                }
-            }
-            self.dirty_crop_slots = kept_dirty_crops;
-            let mut kept_dirty_mcs = Vec::new();
-            for idx in self.dirty_mip_chain_slots.drain(..) {
-                if let Some(mc) = self.mip_chain_slots.get_mut(idx) {
-                    if mc
-                        .mips
-                        .iter()
-                        .any(|s| ranges_overlap(&s.surface.phys_ranges, active_write_ranges))
-                    {
-                        mc.dirty = true;
-                        kept_dirty_mcs.push(idx);
-                    } else if mc.dirty {
-                        mc.dirty = false;
-                        crop_bindings.push(mc.to_binding());
-                    }
-                }
-            }
-            self.dirty_mip_chain_slots = kept_dirty_mcs;
-            if crop_bindings.is_empty() {
-                return HeapCacheOutcome::HitNone;
-            }
-            return HeapCacheOutcome::HitResidentOnly(crop_bindings);
-        }
-        self.dirty_crop_slots.clear();
-        let mut bindings: Vec<ResidentTexBinding> = self
-            .resident_slots
-            .iter_mut()
-            .enumerate()
-            .map(|(idx, r)| {
-                let overlaps_active =
-                    ranges_overlap(&r.surface_key.phys_ranges, active_write_ranges);
-                if r.copy_extent.is_some() {
-                    r.crop_dirty = overlaps_active;
-                    if overlaps_active {
-                        self.dirty_crop_slots.push(idx);
-                    }
-                }
-                let is_feedback = !general_feedback && overlaps_active;
-                let source = if is_feedback || r.copy_extent.is_some() {
-                    ResidentTexSource::FeedbackCopy {
-                        handle: r.handle,
-                        surface_key: r.surface_key.clone(),
-                        vk_format: r.vk_format,
-                        aspect: r.aspect,
-                        swizzle: r.swizzle,
-                        copy_extent: r.copy_extent,
-                    }
-                } else {
-                    ResidentTexSource::Direct {
-                        handle: r.handle,
-                        surface_key: r.surface_key.clone(),
-                        vk_format: r.vk_format,
-                        aspect: r.aspect,
-                        swizzle: r.swizzle,
-                    }
-                };
-                ResidentTexBinding {
-                    stage: ShaderStage::Fragment,
-                    slot: r.slot,
-                    sampler: r.sampler,
-                    source,
-                    view_type: r.view_type,
-                    sample_grid: None,
-                }
-            })
-            .collect();
-        self.dirty_mip_chain_slots.clear();
-        for (idx, mc) in self.mip_chain_slots.iter_mut().enumerate() {
-            let overlaps_active = mc
-                .mips
-                .iter()
-                .any(|s| ranges_overlap(&s.surface.phys_ranges, active_write_ranges));
-            mc.dirty = overlaps_active;
-            if overlaps_active {
-                self.dirty_mip_chain_slots.push(idx);
-            }
-            bindings.push(mc.to_binding());
-        }
+        let bindings = if general_feedback {
+            self.owed_bindings(&rematched, active_write_ranges)
+        } else {
+            self.all_bindings(active_write_ranges)
+        };
         clear_slot_bits_from_tics(&mut self.scratch_changed_tic_bits, &changed_tics);
         if !changed_tics.is_empty() || !changed_tscs.is_empty() {
             return HeapCacheOutcome::IncrementalPatch(HeapIncrementalPatch {
@@ -2520,6 +2316,7 @@ impl CachedBindlessHeapState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::heap_surfaces::RematchedSlots;
     use super::*;
     use crate::maxwell_3d_state::Maxwell3dSampleCount;
     use crate::resident_surfaces::ResidentSurfaceLayout;
@@ -2578,8 +2375,9 @@ mod tests {
             mirror_epoch: 1,
             topology_epoch: 1,
             land_epoch: 1,
-            all_resident_dirty: true,
-            skipped_stale_resident: false,
+            follows_mirror: false,
+            seen_surfaces: SeenSurfaces::default(),
+            last_drawn: Vec::new(),
             tic_epoch: 1,
             tic_region_epochs: ArmedRegionEpochs::default(),
             tic_page_stamps: Arc::from([]),
@@ -2612,8 +2410,6 @@ mod tests {
             dirty_crop_slots: Vec::new(),
             dirty_mip_chain_slots: Vec::new(),
             crop_mip_intervals: Vec::new(),
-            crop_mip_phys_min: u64::MAX,
-            crop_mip_phys_max: 0,
             resident_candidates: HeapCandidates::default(),
             mip_chain_candidates: HeapCandidates::default(),
             tic_words: Vec::new(),
@@ -2759,8 +2555,6 @@ mod tests {
         };
         let mut heap = make_test_heap(vec![crop_slot, non_crop_slot], vec![mc_wide, mc_narrow]);
         assert_eq!(heap.crop_slot_indices, vec![0]);
-        assert_eq!(heap.crop_mip_phys_min, 0x10_0000);
-        assert_eq!(heap.crop_mip_phys_max, 0x50_0000);
 
         // Disjoint writes (before min, in gap, at exact end, after max, empty) mark nothing.
         heap.mark_crop_dirty_for_ranges(&[
@@ -2788,6 +2582,38 @@ mod tests {
         heap.mark_crop_dirty_for_ranges(&[(0x10_3000, 0x2000)]);
         assert_eq!(heap.dirty_crop_slots, vec![0]);
         assert!(heap.resident_slots.first().is_some_and(|r| r.crop_dirty));
+
+        // A pass draws into the surface of slot 1: its copy waits for the end of that pass.
+        let owed = |heap: &mut CachedBindlessHeapState, new: &RematchedSlots, drawn: &[_]| {
+            let bindings = heap.owed_bindings(new, drawn);
+            let mut slots: Vec<u32> = bindings.iter().map(|b| b.slot).collect();
+            slots.sort_unstable();
+            slots
+        };
+        let none = heap.no_rematched_slots();
+        assert_eq!(owed(&mut heap, &none, &[(0x10_0000, 1)]), [10]);
+        assert_eq!(owed(&mut heap, &none, &[(0x10_3FFF, 1)]), []);
+        assert_eq!(owed(&mut heap, &none, &[]), [1]);
+        assert_eq!(owed(&mut heap, &none, &[]), []);
+        // The next draw into it makes them old again, also when it is the same draw.
+        for _ in 0..2 {
+            heap.mark_crop_dirty_for_ranges(&[(0x10_3000, 0x2000), (0x35_0000, 1)]);
+            assert_eq!(owed(&mut heap, &none, &[(0x35_0000, 1)]), [1]);
+            assert_eq!(owed(&mut heap, &none, &[]), [10, 11]);
+        }
+
+        // Those that nothing showed yet do not wait, but the pass still changes what they copied.
+        heap.mark_crop_dirty_for_ranges(&[(0x10_3000, 0x2000)]);
+        let new = RematchedSlots {
+            first_surface: 0,
+            chains: vec![1],
+        };
+        let drawn = [(0x10_0000, 1), (0x35_0000, 1)];
+        assert_eq!(owed(&mut heap, &new, &drawn), [1, 2, 11]);
+        heap.mark_crop_dirty_for_ranges(&drawn[..1]);
+        heap.mark_crop_dirty_for_ranges(&[(0x35_8000, 1)]);
+        assert_eq!(owed(&mut heap, &none, &[]), [1, 10, 11]);
+        assert_eq!(owed(&mut heap, &none, &[]), []);
     }
 
     #[test]

@@ -17,7 +17,9 @@ use viberden_types::ImageHandle;
 use super::barriers::{
     cmd_resident_surface_barrier, cmd_resident_surface_barrier_layers, graphics_shader_stages,
 };
-use super::copy_images::{CopyImageShape, MipChainCopy, MipChainRequest, record_mip_chain_copies};
+use super::copy_images::{
+    CopyImageShape, MipChainCopy, MipChainRequest, is_in_heap, record_mip_chain_copies,
+};
 use super::descriptors::{
     VERTEX_INDEX_RING_ALIGN, alloc_transient_buffer, bind_bindless_heap,
     cmd_ssbo_write_barrier_if_needed, ensure_upload_ring, prepare_descriptors,
@@ -344,41 +346,9 @@ impl Maxwell3dVkSession {
                 protected_handles.push(h);
             }
         }
-        if let Some(ref heap_in) = req.heap
-            && (!heap_in.resident_bindings.is_empty() || !heap_in.resident_only)
-        {
-            self.heap_resident_handles.clear();
-            for rtex in &heap_in.resident_bindings {
-                match &rtex.source {
-                    ResidentTexSource::Direct {
-                        handle,
-                        surface_key,
-                        ..
-                    }
-                    | ResidentTexSource::FeedbackCopy {
-                        handle,
-                        surface_key,
-                        ..
-                    } => {
-                        if let Some(h) =
-                            (*handle).or_else(|| self.resident_surfaces.handle_for_key(surface_key))
-                        {
-                            self.heap_resident_handles.push(h);
-                        }
-                    }
-                    ResidentTexSource::MipChainAssemble { mips, .. } => {
-                        for slice in mips.iter() {
-                            if let Some(h) =
-                                self.resident_surfaces.find(&slice.surface, slice.handle)
-                            {
-                                self.heap_resident_handles.push(h);
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(heap) = &req.heap {
+            self.hold_heap_surfaces(heap);
         }
-        protected_handles.extend_from_slice(&self.heap_resident_handles);
 
         // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
         let rt_handles = &mut scratch.rt_handles;
@@ -619,7 +589,10 @@ impl Maxwell3dVkSession {
                             && let Some(victim_key) = self
                                 .feedback_copy_cache
                                 .iter()
-                                .filter(|(_, v)| v.last_used != fb_seq)
+                                .filter(|(_, v)| {
+                                    v.last_used != fb_seq
+                                        && !is_in_heap(self.bindless_heap.as_ref(), &v.fb)
+                                })
                                 .min_by_key(|(_, v)| v.last_used)
                                 .map(|(k, _)| *k)
                             && let Some(evicted) = self.feedback_copy_cache.remove(&victim_key)

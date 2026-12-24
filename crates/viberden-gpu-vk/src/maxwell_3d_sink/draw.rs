@@ -32,6 +32,7 @@ use super::geometry::{
 };
 use super::hand_over::NextSurface;
 use super::heap_candidates::HeapCandidates;
+use super::heap_surfaces::SeenSurfaces;
 use super::ranges::effective_mapping_epochs;
 use super::residency::{TargetSurface, build_rt_resident_key, build_zeta_resident_key};
 use super::resident_textures::try_resolve_resident_tex_binding;
@@ -2096,7 +2097,7 @@ impl VkMaxwell3dSink {
                             cached.armed_invalidation_epoch = None;
                         }
                         if res_tex_ctx.any_clean_resident_hit {
-                            cached.all_resident_dirty = false;
+                            cached.follows_mirror = true;
                         }
                         cached.unmapped_tic_slots.retain(|s| !slot_was_changed(*s));
                         if !patch_unmapped_slots.is_empty() {
@@ -2159,6 +2160,8 @@ impl VkMaxwell3dSink {
                 }
                 HeapCacheOutcome::Miss(reason) => {
                     res_tex_ctx.any_clean_resident_hit = false;
+                    // A surface that changes from here on has its textures looked at again.
+                    let seen_surfaces = SeenSurfaces::of(&snapshots, bus);
                     match reason {
                         HeapMissReason::MirrorTopo => {
                             self.perf.heap_misses_mirror.fetch_add(1, Ordering::Relaxed);
@@ -2451,8 +2454,10 @@ impl VkMaxwell3dSink {
                                 mirror_epoch: post_mirror_epoch,
                                 topology_epoch: post_topology_epoch,
                                 land_epoch: post_land_epoch,
-                                all_resident_dirty: !res_tex_ctx.any_clean_resident_hit,
-                                skipped_stale_resident: res_tex_ctx.skipped_stale_resident,
+                                follows_mirror: res_tex_ctx.any_clean_resident_hit
+                                    || res_tex_ctx.skipped_stale_resident,
+                                seen_surfaces,
+                                last_drawn: Vec::new(),
                                 tic_epoch,
                                 tic_region_epochs,
                                 tic_page_stamps,
@@ -2497,8 +2502,6 @@ impl VkMaxwell3dSink {
                                 dirty_crop_slots: Vec::new(),
                                 dirty_mip_chain_slots: Vec::new(),
                                 crop_mip_intervals: Vec::new(),
-                                crop_mip_phys_min: u64::MAX,
-                                crop_mip_phys_max: 0,
                                 resident_candidates,
                                 mip_chain_candidates,
                                 tic_words: fetch.tic_words.clone(),

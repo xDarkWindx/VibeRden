@@ -15,6 +15,7 @@ use super::requests::GuestLevel;
 use super::targets::{CachedMipChainImage, LevelContent, PooledFeedbackImage};
 use super::{ConvertedLevel, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::VkBackendError as E;
+use crate::bindless_heap::BindlessHeap;
 use crate::resident_surfaces::{
     FxHashMap, ResidentSurfaceKey, ResidentSurfaceTable, canonical_resident_color_format,
 };
@@ -69,6 +70,16 @@ enum MipChainCopySource {
     Surface(ResidentSurfaceKey),
     Converted(ResidentSurfaceKey, Arc<ConvertedLevel>, BytesRun),
     Buffer(vk::Buffer),
+}
+
+/// Whether a slot of the heap reads the copy, which has to stay as it is until another takes its
+/// place there.
+pub(super) fn is_in_heap(heap: Option<&BindlessHeap>, copy: &PooledFeedbackImage) -> bool {
+    heap.is_some_and(|heap| {
+        copy.views
+            .values()
+            .any(|&view| heap.any_slot_contains_view(view))
+    })
 }
 
 impl MipChainCopy {
@@ -202,14 +213,7 @@ impl Maxwell3dVkSession {
                 if let Some(victim_key) = self
                     .mip_chain_cache
                     .iter()
-                    .filter(|(_, v)| {
-                        v.last_used != fb_seq
-                            && !heap_ref.is_some_and(|h| {
-                                v.fb.views
-                                    .values()
-                                    .any(|&view| h.any_slot_contains_view(view))
-                            })
-                    })
+                    .filter(|(_, v)| v.last_used != fb_seq && !is_in_heap(heap_ref, &v.fb))
                     .min_by_key(|(_, v)| v.last_used)
                     .map(|(k, _)| k.clone())
                     && let Some(evicted) = self.mip_chain_cache.remove(&victim_key)

@@ -24,22 +24,27 @@ use super::{
     enc_mov32i, enc_texs_rgba_2d, encode_f32s, make_tic_a8b8g8r8, make_tsc, sample_draw_snapshot,
 };
 
-const TARGET: u64 = 0x0032_0000;
-const TEXTURE: u64 = 0x0040_0000;
+pub(super) const TARGET: u64 = 0x0032_0000;
+pub(super) const TEXTURE: u64 = 0x0040_0000;
 const HEADERS: u64 = 0x0023_0000;
 const SAMPLERS: u64 = 0x0024_0000;
-const CONSTANTS: u64 = 0x0022_0000;
+pub(super) const CONSTANTS: u64 = 0x0022_0000;
 const VERTICES: u64 = 0x0020_0000;
-const PROGRAMS: u64 = 0x0011_0000;
+pub(super) const PROGRAMS: u64 = 0x0011_0000;
 const COLORS: u64 = 0x0026_0000;
-const SIDE: u32 = 16;
+pub(super) const SIDE: u32 = 16;
 
-const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
-const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
-const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+pub(super) const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+pub(super) const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+pub(super) const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 /// A surface of `width` x `height` texels in blocks of `1 << block_height_log2` rows of GOBs.
-fn block_surface(at: u64, width: u32, height: u32, block_height_log2: u8) -> Maxwell3dRenderTarget {
+pub(super) fn block_surface(
+    at: u64,
+    width: u32,
+    height: u32,
+    block_height_log2: u8,
+) -> Maxwell3dRenderTarget {
     let len = block_linear_footprint_bytes(width * 4, height, 1, block_height_log2, 0).unwrap();
     Maxwell3dRenderTarget {
         layer_stride: 0,
@@ -59,14 +64,14 @@ fn block_surface(at: u64, width: u32, height: u32, block_height_log2: u8) -> Max
 }
 
 /// One renderer with a program that shows one texture at a time.
-struct Scene {
-    bus: ResidentTestBus,
-    sink: VkMaxwell3dSink,
-    show: Maxwell3dDrawSnapshot,
+pub(super) struct Scene {
+    pub(super) bus: ResidentTestBus,
+    pub(super) sink: VkMaxwell3dSink,
+    pub(super) show: Maxwell3dDrawSnapshot,
 }
 
 impl Scene {
-    fn new(residency_mode: GpuResidencyMode) -> Self {
+    pub(super) fn new(residency_mode: GpuResidencyMode) -> Self {
         Self::with_policy(residency_mode, "image_alias=land")
     }
 
@@ -132,7 +137,12 @@ impl Scene {
     }
 
     /// Paints the rows from `first_row` of `surface`.
-    fn paint(&mut self, surface: Maxwell3dRenderTarget, first_row: u32, clear_color: [f32; 4]) {
+    pub(super) fn paint(
+        &mut self,
+        surface: Maxwell3dRenderTarget,
+        first_row: u32,
+        clear_color: [f32; 4],
+    ) {
         let clear = Maxwell3dClearSnapshot {
             rt_index: 0,
             layer: 0,
@@ -374,7 +384,7 @@ impl Scene {
     }
 }
 
-const fn bytes_of(color: [f32; 4]) -> [u8; 4] {
+pub(super) const fn bytes_of(color: [f32; 4]) -> [u8; 4] {
     let mut bytes = [0; 4];
     let mut i = 0;
     while i < 4 {

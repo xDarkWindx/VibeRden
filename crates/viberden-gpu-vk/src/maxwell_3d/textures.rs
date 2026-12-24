@@ -14,7 +14,7 @@ use super::descriptors::{UNKEYED_ID_BIT, ensure_upload_ring};
 use super::fused_draw::{DrawTransient, FusedTexUpload};
 use super::limits::Maxwell3dDeviceLimits;
 use super::perf::Vk3dPerfAtomics;
-use super::requests::HeapDrawInput;
+use super::requests::{HeapDrawInput, ResidentTexSource};
 use super::{COLOR_LAYERS, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::bindless_heap::{BindlessHeap, HEAP_BIND_STAGE, HeapImageSlot};
@@ -851,6 +851,40 @@ impl Maxwell3dVkSession {
         self.bound_textures.retain(|&(stage, tic), _| {
             stage != HEAP_BIND_STAGE || keep.binary_search(&tic).is_ok()
         });
+    }
+
+    /// Keeps the surfaces that the slots of `input` are read from in the table, and no longer those
+    /// that the slots had before.
+    pub(super) fn hold_heap_surfaces(&mut self, input: &HeapDrawInput<'_>) {
+        if !input.resident_only {
+            self.resident_surfaces.held.release_all();
+        }
+        let guest_textures = input.textures.iter().map(|(tic, ..)| tic);
+        for &tic in input.cleared_tics.iter().chain(guest_textures) {
+            self.resident_surfaces.held.release(tic);
+        }
+        for binding in &input.resident_bindings {
+            let surfaces = match &binding.source {
+                ResidentTexSource::Direct {
+                    handle,
+                    surface_key,
+                    ..
+                }
+                | ResidentTexSource::FeedbackCopy {
+                    handle,
+                    surface_key,
+                    ..
+                } => (*handle)
+                    .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                    .into_iter()
+                    .collect(),
+                ResidentTexSource::MipChainAssemble { mips, .. } => mips
+                    .iter()
+                    .filter_map(|level| self.resident_surfaces.find(&level.surface, level.handle))
+                    .collect(),
+            };
+            self.resident_surfaces.held.hold(binding.slot, surfaces);
+        }
     }
 
     /// Brings the heap to `input` (or keeps its content when `None`) and returns the set to bind

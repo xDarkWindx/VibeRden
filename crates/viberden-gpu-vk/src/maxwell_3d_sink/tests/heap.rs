@@ -1,0 +1,204 @@
+//! Textures whose handle a program computes, read through the heap that holds the guest's pool.
+
+use std::sync::atomic::Ordering;
+
+use viberden_gpu_core::maxwell::{GpuMemoryReader, Maxwell3dDescriptorPool, Maxwell3dDrawSink};
+use viberden_policy::GpuResidencyMode;
+use viberden_shader::{MaxwellHeader, PixelImap};
+use viberden_types::GpuVAddr;
+
+use super::super::tic::compute_block_linear_mip_layout_stack;
+use super::drawn_textures::{
+    BLUE, CONSTANTS, GREEN, PROGRAMS, RED, SIDE, Scene, TARGET, TEXTURE, block_surface, bytes_of,
+};
+use super::{
+    PRED_PT, build_shader_stream, enc_exit, enc_ipa, enc_ldc_b32, make_tic_a8b8g8r8, make_tsc,
+};
+
+const POOL: u64 = 0x0100_0000;
+const TEXTURE_SAMPLERS: u64 = 0x0024_0000;
+
+/// A renderer whose program shows the texture in the slot of the pool that a constant names.
+struct Heap {
+    scene: Scene,
+}
+
+impl Heap {
+    fn new(slots: u32) -> Self {
+        // TEX.B R0, [R2], handle R4, 2D, RGBA
+        const TEX_B: u64 =
+            (0xDE80 << 48) | (7 << 51) | (0xF << 31) | (2 << 28) | (4 << 20) | PRED_PT | (2 << 8);
+        // R4 = R4 & 0xFFFFF
+        const HANDLE: u64 = (0x0400 << 48) | (0xF_FFFF << 20) | PRED_PT | (4 << 8) | 4;
+        let mut scene = Scene::new(GpuResidencyMode::Resident);
+        let interpolated = [
+            PixelImap::Perspective,
+            PixelImap::Perspective,
+            PixelImap::Unused,
+            PixelImap::Unused,
+        ];
+        let fragment = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[(0, interpolated)], 0xF, false),
+            &[
+                enc_ldc_b32(4, 0, 0),
+                HANDLE,
+                enc_ipa(2, 0x20),
+                enc_ipa(3, 0x21),
+                TEX_B,
+                enc_exit(),
+            ],
+        );
+        scene.bus.inner.write_bytes(PROGRAMS + 0x800, &fragment);
+        scene.show.fragment_program.gpu_va = GpuVAddr::new(PROGRAMS + 0x800);
+        scene.bus.inner.map_zero(POOL, slots as usize * 32);
+        scene.show.tic_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(POOL),
+            limit: slots - 1,
+        };
+        let mut heap = Self { scene };
+        heap.read_level(0);
+        heap
+    }
+
+    fn put(&mut self, slot: u32, header: [u32; 8]) {
+        let words = header.map(u32::to_le_bytes).concat();
+        self.scene
+            .bus
+            .cpu_write(POOL + u64::from(slot) * 32, &words);
+    }
+
+    /// Makes the program read level `level` of every texture.
+    fn read_level(&mut self, level: u32) {
+        let mut sampler = make_tsc(2, 2, 1, 1);
+        sampler[1] = (sampler[1] & !(3 << 6)) | (2 << 6);
+        sampler[2] = (level << 8) | (level << 20);
+        let bytes = sampler.map(u32::to_le_bytes).concat();
+        self.scene.bus.cpu_write(TEXTURE_SAMPLERS, &bytes);
+    }
+
+    /// What a program reads through slot `slot`.
+    fn show(&mut self, slot: u32) -> [u8; 4] {
+        self.scene.bus.cpu_write(CONSTANTS, &slot.to_le_bytes());
+        self.scene
+            .sink
+            .draw(&self.scene.show, &mut self.scene.bus)
+            .unwrap();
+        self.land(TARGET);
+        let mut texel = [0; 4];
+        self.scene
+            .bus
+            .read_gpu(GpuVAddr::new(TARGET), &mut texel)
+            .unwrap();
+        texel
+    }
+
+    /// Brings what the GPU drew at `at` to guest memory.
+    fn land(&mut self, at: u64) {
+        let bus = &mut self.scene.bus;
+        let surface = [(bus.phys_offset + at, u64::from(SIDE * SIDE * 4))];
+        self.scene
+            .sink
+            .land_handle()
+            .land_overlapping_phys_ranges(&surface, bus)
+            .unwrap();
+    }
+
+    /// How many times every descriptor was looked at.
+    fn full_walks(&self) -> u64 {
+        let perf = &self.scene.sink.perf;
+        [
+            &perf.heap_misses_tic,
+            &perf.heap_misses_mirror,
+            &perf.heap_misses_watch,
+            &perf.heap_misses_other,
+        ]
+        .iter()
+        .map(|count| count.load(Ordering::Relaxed))
+        .sum()
+    }
+
+    fn finish(self) {
+        let report = self.scene.sink.finish().unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.messages);
+        assert_eq!(report.warning_count, 0, "{:?}", report.messages);
+    }
+}
+
+#[test]
+fn a_surface_shows_through_every_slot_over_its_memory_for_as_long_as_it_holds_the_latest() {
+    const DRAWN: u64 = TEXTURE + 0x8000;
+    let mut heap = Heap::new(16);
+    let mut surfaces = Vec::new();
+    for number in 0..3_u32 {
+        let at = DRAWN + u64::from(number) * 0x1000;
+        surfaces.push(block_surface(at, SIDE, SIDE, 0));
+        let words = make_tic_a8b8g8r8(at, SIDE, SIDE, true, 0, 1);
+        heap.put(number, words);
+        heap.put(number + 8, words);
+        heap.scene.bus.cpu_write(at, &[0x11; 0x1000]);
+    }
+    let shown = |heap: &mut Heap| [0, 1, 2, 8, 9, 10].map(|slot| heap.show(slot));
+    let [guest, red, green, blue] = [[0x11; 4], bytes_of(RED), bytes_of(GREEN), bytes_of(BLUE)];
+    assert_eq!(shown(&mut heap), [guest; 6]);
+
+    // They come one by one, and are drawn into again.
+    heap.scene.paint(surfaces[1], 0, RED);
+    assert_eq!(shown(&mut heap), [guest, red, guest, guest, red, guest]);
+    heap.scene.paint(surfaces[2], 0, GREEN);
+    assert_eq!(shown(&mut heap), [guest, red, green, guest, red, green]);
+    heap.scene.paint(surfaces[1], 0, BLUE);
+    assert_eq!(shown(&mut heap), [guest, blue, green, guest, blue, green]);
+    // A descriptor that only now names one of them.
+    heap.put(0, make_tic_a8b8g8r8(DRAWN + 0x2000, SIDE, SIDE, true, 0, 1));
+    assert_eq!(shown(&mut heap), [green, blue, green, guest, blue, green]);
+
+    // Once it is in guest memory, the guest may write there.
+    heap.land(DRAWN + 0x1000);
+    assert_eq!(shown(&mut heap), [green, blue, green, guest, blue, green]);
+    heap.scene.bus.cpu_write(DRAWN + 0x1000, &[0x77; 0x1000]);
+    let written = [0x77; 4];
+    let after_write = [green, written, green, guest, written, green];
+    assert_eq!(shown(&mut heap), after_write);
+    heap.scene.paint(surfaces[1], 0, RED);
+    assert_eq!(shown(&mut heap), [green, red, green, guest, red, green]);
+    assert_eq!(heap.full_walks(), 1);
+    heap.finish();
+}
+
+#[test]
+fn a_texture_whose_levels_are_drawn_one_by_one_shows_each_of_them() {
+    const LEVELS: u32 = 3;
+    const DRAWN: u64 = TEXTURE + 0x8000;
+    let (layouts, _, _) =
+        compute_block_linear_mip_layout_stack(64, 64, 1, 1, 1, 4, 3, 0, 0, false, false, LEVELS)
+            .unwrap();
+    let level = |i: usize| {
+        let l = &layouts[i];
+        block_surface(DRAWN + l.offset, l.width, l.height, l.height_log2)
+    };
+    let mut words = make_tic_a8b8g8r8(DRAWN, 64, 64, true, 3, 1);
+    words[3] |= (LEVELS - 1) << 28;
+    words[7] = (LEVELS - 1) << 4;
+    let mut heap = Heap::new(16);
+    heap.scene.bus.cpu_write(DRAWN, &[0x11; 0x8000]);
+    heap.put(5, words);
+    let shown = |heap: &mut Heap| {
+        [0, 1, 2].map(|level| {
+            heap.read_level(level);
+            heap.show(5)
+        })
+    };
+    let [guest, red, green, blue] = [[0x11; 4], bytes_of(RED), bytes_of(GREEN), bytes_of(BLUE)];
+    assert_eq!(shown(&mut heap), [guest; 3]);
+    for (i, color) in [RED, GREEN, BLUE].into_iter().enumerate() {
+        heap.scene.paint(level(i), 0, color);
+        heap.show(5);
+    }
+    assert_eq!(shown(&mut heap), [red, green, blue]);
+    heap.scene.paint(level(0), 0, BLUE);
+    assert_eq!(shown(&mut heap), [blue, green, blue]);
+    heap.scene.paint(level(2), 0, RED);
+    assert_eq!(shown(&mut heap), [blue, green, red]);
+    assert_eq!(heap.full_walks(), 1);
+    heap.finish();
+}

@@ -1,0 +1,434 @@
+//! Which textures of the bindless heap are read from surfaces.
+//!
+//! A heap may name thousands of textures over as many surfaces, and a frame makes, drops or draws
+//! a few of those. Only the textures over their memory are looked at again.
+
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
+
+use viberden_gpu_core::maxwell::GpuMemoryBus;
+
+use super::bindless_heap::{
+    CachedBindlessHeapState, HEAP_SLOT_BITSET_WORDS, MAX_INCREMENTAL_HEAP_PATCH, mark_slot,
+    match_candidate_against_surface,
+};
+use crate::maxwell_3d::{ResidentSurfaceSnapshot, ResidentTexBinding};
+use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey, ranges_overlap};
+
+/// Stretches of memory, `(start, end)`, in ascending order that neither overlap nor touch.
+#[derive(Debug, Default)]
+struct Stretches(Vec<(u64, u64)>);
+
+impl Stretches {
+    /// From `(start, len)` ranges.
+    fn new<'a>(ranges: impl Iterator<Item = &'a (u64, u64)>) -> Self {
+        let mut all: Vec<(u64, u64)> = ranges
+            .filter(|&&(_, len)| len > 0)
+            .map(|&(start, len)| (start, start.saturating_add(len)))
+            .collect();
+        all.sort_unstable();
+        let mut stretches: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+        for (start, end) in all {
+            match stretches.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => stretches.push((start, end)),
+            }
+        }
+        Self(stretches)
+    }
+
+    /// `ranges` are `(start, len)`.
+    fn overlap(&self, ranges: &[(u64, u64)]) -> bool {
+        !self.0.is_empty()
+            && ranges.iter().any(|&(start, len)| {
+                let next = self.0.partition_point(|&(_, end)| end <= start);
+                self.0
+                    .get(next)
+                    .is_some_and(|&(other, _)| other < start.saturating_add(len))
+            })
+    }
+}
+
+struct Seen {
+    ranges: Arc<[(u64, u64)]>,
+    /// It holds bytes that guest memory lacks.
+    drawn: bool,
+    /// A texture may be read from it: guest memory did not change under it.
+    usable: bool,
+    round: u64,
+}
+
+/// The surfaces that the heap was last matched against, by image.
+#[derive(Default)]
+pub(super) struct SeenSurfaces {
+    by_image: FxHashMap<u64, Seen>,
+    round: u64,
+}
+
+impl SeenSurfaces {
+    pub(super) fn of(surfaces: &[ResidentSurfaceSnapshot], bus: &dyn GpuMemoryBus) -> Self {
+        let mut seen = Self::default();
+        seen.follow(surfaces, bus);
+        seen
+    }
+
+    /// Compares `surfaces` with those of the last time and keeps them for the next. Returns the
+    /// memory of the ones that came, left or changed state. The first time that is all of them.
+    fn follow(
+        &mut self,
+        surfaces: &[ResidentSurfaceSnapshot],
+        bus: &dyn GpuMemoryBus,
+    ) -> Stretches {
+        self.round = self.round.wrapping_add(1);
+        let round = self.round;
+        let mut changed: Vec<Arc<[(u64, u64)]>> = Vec::new();
+        for surface in surfaces {
+            let ranges = &surface.key.phys_ranges;
+            let drawn = surface.dirty_on_gpu;
+            let usable = drawn
+                || (!surface.page_stamps.is_empty()
+                    && bus.validate_gpu_page_epochs(&surface.page_stamps));
+            match self.by_image.entry(surface.image_id) {
+                Entry::Occupied(mut seen) => {
+                    let seen = seen.get_mut();
+                    if (seen.drawn, seen.usable) != (drawn, usable) {
+                        changed.push(Arc::clone(ranges));
+                    }
+                    (seen.drawn, seen.usable, seen.round) = (drawn, usable, round);
+                }
+                Entry::Vacant(place) => {
+                    changed.push(Arc::clone(ranges));
+                    place.insert(Seen {
+                        ranges: Arc::clone(ranges),
+                        drawn,
+                        usable,
+                        round,
+                    });
+                }
+            }
+        }
+        self.by_image.retain(|_, seen| {
+            if seen.round != round {
+                changed.push(Arc::clone(&seen.ranges));
+            }
+            seen.round == round
+        });
+        Stretches::new(changed.iter().flat_map(|ranges| ranges.iter()))
+    }
+
+    fn is_usable(&self, surface: &ResidentSurfaceSnapshot) -> bool {
+        self.by_image
+            .get(&surface.image_id)
+            .is_some_and(|seen| seen.usable)
+    }
+}
+
+/// The slots that `match_surfaces` found another surface for, or the same one changed.
+#[derive(Debug, Default)]
+pub(super) struct RematchedSlots {
+    /// `resident_slots` from this place on.
+    pub(super) first_surface: usize,
+    /// Places in `mip_chain_slots`, in ascending order.
+    pub(super) chains: Vec<usize>,
+}
+
+/// More descriptors have to be resolved again than a patch may hold.
+#[derive(Debug)]
+pub(super) struct TooManySlots;
+
+impl CachedBindlessHeapState {
+    /// Brings the slots that are read from surfaces to `surfaces`. `everything` looks at all of
+    /// them and not only at those over memory that changed hands.
+    ///
+    /// Slots that have to be resolved from their descriptor in `tic_words` go to `changed_tics`,
+    /// whose slots are the bits of `scratch_changed_tic_bits`.
+    pub(super) fn match_surfaces(
+        &mut self,
+        surfaces: &[ResidentSurfaceSnapshot],
+        everything: bool,
+        tic_words: Option<&[[u32; 8]]>,
+        changed_tics: &mut Vec<(u32, [u32; 8])>,
+        bus: &dyn GpuMemoryBus,
+    ) -> Result<RematchedSlots, TooManySlots> {
+        let changed = self.seen_surfaces.follow(surfaces, bus);
+        let touched = |ranges: &[(u64, u64)]| everything || changed.overlap(ranges);
+        let there: Vec<&ResidentSurfaceSnapshot> = surfaces
+            .iter()
+            .filter(|surface| touched(&surface.key.phys_ranges))
+            .collect();
+        let found = &mut *self.scratch_resolved_slot_bits;
+        found.fill(0);
+        let mut again: Vec<u32> = Vec::new();
+
+        // Textures that one surface holds.
+        let mut left: Vec<u32> = Vec::new();
+        self.resident_slots.retain(|slot| {
+            let stays = !touched(&slot.surface_key.phys_ranges);
+            if stays {
+                mark_slot(found, slot.slot);
+            } else {
+                left.push(slot.slot);
+            }
+            stays
+        });
+        let first_surface = self.resident_slots.len();
+        for surface in &there {
+            let Some(&(first, _)) = surface.key.phys_ranges.first() else {
+                continue;
+            };
+            if !self.seen_surfaces.is_usable(surface) {
+                continue;
+            }
+            for texture in self.resident_candidates.starting_at(first) {
+                if !has_slot(found, texture.slot)
+                    && let Some(slot) = match_candidate_against_surface(texture, surface)
+                {
+                    mark_slot(found, slot.slot);
+                    self.resident_slots.push(slot);
+                }
+            }
+        }
+
+        // Textures put together from several. One of those surfaces may be another image with the
+        // same key by now.
+        let usable: FxHashMap<&ResidentSurfaceKey, bool> = there
+            .iter()
+            .map(|surface| (&surface.key, self.seen_surfaces.is_usable(surface)))
+            .collect();
+        let mut chains = Vec::new();
+        let mut place = 0_usize;
+        self.mip_chain_slots.retain(|chain| {
+            let mut changed = false;
+            let whole = chain.mips.iter().all(|level| {
+                let key = &level.surface;
+                !touched(&key.phys_ranges) || {
+                    changed = true;
+                    usable.get(key).copied().unwrap_or(false)
+                }
+            });
+            let stays = whole && !has_slot(found, chain.slot);
+            if stays {
+                mark_slot(found, chain.slot);
+                if changed {
+                    chains.push(place);
+                }
+                place = place.saturating_add(1);
+            } else {
+                again.push(chain.slot);
+            }
+            stays
+        });
+
+        // Textures that wait for the surfaces of all their levels.
+        self.last_drawn.clear();
+        for surface in surfaces {
+            let Some(&(first, _)) = surface.key.phys_ranges.first() else {
+                continue;
+            };
+            for texture in self.mip_chain_candidates.starting_at(first) {
+                let over_change = texture
+                    .phys_ranges
+                    .as_deref()
+                    .is_none_or(|ranges| touched(ranges));
+                if over_change && !has_slot(found, texture.slot) {
+                    again.push(texture.slot);
+                }
+            }
+        }
+        // Without a surface they go back to guest memory or to nothing.
+        again.extend(left.into_iter().filter(|&slot| !has_slot(found, slot)));
+
+        let tic_words = tic_words.unwrap_or(&self.tic_words);
+        for slot in again {
+            if !mark_slot(&mut self.scratch_changed_tic_bits, slot) {
+                continue;
+            }
+            let words = usize::try_from(slot)
+                .ok()
+                .and_then(|slot| tic_words.get(slot))
+                .ok_or(TooManySlots)?;
+            changed_tics.push((slot, *words));
+            if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
+                return Err(TooManySlots);
+            }
+        }
+        self.refresh_has_crop_slots();
+        self.follows_mirror = surfaces
+            .iter()
+            .filter(|surface| !surface.dirty_on_gpu)
+            .any(|surface| self.is_under_a_texture(surface));
+        Ok(RematchedSlots {
+            first_surface,
+            chains,
+        })
+    }
+
+    /// Whether what becomes of `surface` may change what a slot is read from.
+    fn is_under_a_texture(&self, surface: &ResidentSurfaceSnapshot) -> bool {
+        let ranges = &surface.key.phys_ranges;
+        ranges.first().is_some_and(|&(first, _)| {
+            self.resident_candidates.starting_at(first).next().is_some()
+                || self
+                    .mip_chain_candidates
+                    .starting_at(first)
+                    .next()
+                    .is_some()
+        }) || self.is_under_a_chain(ranges)
+    }
+
+    /// What the slots of `new` and the copies that draws left behind need now. A copy of a surface
+    /// in `active_write_ranges` waits for the end of the pass that draws into it, unless it is new.
+    pub(super) fn owed_bindings(
+        &mut self,
+        new: &RematchedSlots,
+        active_write_ranges: &[(u64, u64)],
+    ) -> Vec<ResidentTexBinding> {
+        let mut bindings = Vec::new();
+        self.last_drawn.clear();
+        for at in std::mem::take(&mut self.dirty_crop_slots) {
+            let Some(slot) = self.resident_slots.get_mut(at) else {
+                continue;
+            };
+            let drawing = ranges_overlap(&slot.surface_key.phys_ranges, active_write_ranges);
+            if !drawing || at >= new.first_surface {
+                bindings.push(slot.to_binding(true));
+            }
+            slot.crop_dirty = drawing;
+            if drawing {
+                self.dirty_crop_slots.push(at);
+            }
+        }
+        let new_surfaces = self.resident_slots.get(new.first_surface..);
+        bindings.extend(
+            new_surfaces
+                .unwrap_or_default()
+                .iter()
+                .filter(|slot| slot.copy_extent.is_none())
+                .map(|slot| slot.to_binding(false)),
+        );
+        for &at in &new.chains {
+            if let Some(chain) = self.mip_chain_slots.get_mut(at)
+                && !std::mem::replace(&mut chain.dirty, true)
+            {
+                self.dirty_mip_chain_slots.push(at);
+            }
+        }
+        for at in std::mem::take(&mut self.dirty_mip_chain_slots) {
+            let Some(chain) = self.mip_chain_slots.get_mut(at) else {
+                continue;
+            };
+            let drawing = chain
+                .mips
+                .iter()
+                .any(|level| ranges_overlap(&level.surface.phys_ranges, active_write_ranges));
+            if !drawing || new.chains.binary_search(&at).is_ok() {
+                bindings.push(chain.to_binding());
+            }
+            chain.dirty = drawing;
+            if drawing {
+                self.dirty_mip_chain_slots.push(at);
+            }
+        }
+        bindings
+    }
+
+    /// Nothing but the copies that draws left behind.
+    pub(super) const fn no_rematched_slots(&self) -> RematchedSlots {
+        RematchedSlots {
+            first_surface: self.resident_slots.len(),
+            chains: Vec::new(),
+        }
+    }
+}
+
+fn has_slot(bits: &[u64; HEAP_SLOT_BITSET_WORDS], slot: u32) -> bool {
+    bits.get((slot >> 6) as usize)
+        .is_some_and(|word| (word >> (slot & 63)) & 1 != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryReader};
+    use viberden_types::{ContentEpoch, GpuVAddr, PageIndex};
+
+    use super::super::surface_mirror::tests::surface;
+    use super::*;
+
+    /// A guest that has written the pages in it.
+    struct Written(Vec<u64>);
+
+    impl GpuMemoryReader for Written {
+        fn read_gpu(&mut self, _at: GpuVAddr, _to: &mut [u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for Written {
+        fn write_gpu(&mut self, _at: GpuVAddr, _from: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn gpu_ticks(&self) -> u64 {
+            0
+        }
+        fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+            stamps.iter().all(|(page, _)| !self.0.contains(&page.get()))
+        }
+    }
+
+    #[test]
+    fn stretches_that_touch_are_one_and_hold_what_lies_across_them() {
+        let ranges = [(0x50, 0x10), (0x10, 0x10), (0x90, 0), (0x20, 8), (0x12, 4)];
+        let stretches = Stretches::new(ranges.iter());
+        assert_eq!(stretches.0, [(0x10, 0x28), (0x50, 0x60)]);
+        for (range, over) in [
+            ((0x00, 0x10), false),
+            ((0x00, 0x11), true),
+            ((0x27, 1), true),
+            ((0x28, 0x28), false),
+            ((0x28, 0x29), true),
+            ((0x00, 0x100), true),
+            ((0x5F, 1), true),
+            ((0x60, 9), false),
+        ] {
+            assert_eq!(stretches.overlap(&[range]), over, "{range:x?}");
+            assert_eq!(stretches.overlap(&[(0x30, 1), range]), over, "{range:x?}");
+        }
+        assert!(!Stretches::default().overlap(&[(0, u64::MAX)]));
+    }
+
+    #[test]
+    fn memory_changes_hands_where_a_surface_comes_leaves_or_changes_state() {
+        let clean = |image, at, page| ResidentSurfaceSnapshot {
+            page_stamps: Arc::from([(PageIndex::new(page), ContentEpoch::new(1))]),
+            ..surface(image, &[(at, 0x100)], false)
+        };
+        let drawn = |image, at| surface(image, &[(at, 0x100)], true);
+        let mut guest = Written(Vec::new());
+        let first = [clean(1, 0x1000, 1), drawn(2, 0x2000), clean(3, 0x3000, 3)];
+        let mut seen = SeenSurfaces::of(&first, &guest);
+        assert!(first.iter().all(|surface| seen.is_usable(surface)));
+        assert_eq!(seen.follow(&first, &guest).0, []);
+
+        // One leaves, one comes, and one is drawn into.
+        let second = [clean(1, 0x1000, 1), drawn(3, 0x3000), drawn(4, 0x4000)];
+        let changed = seen.follow(&second, &guest);
+        let of = |at: u64| (at, at + 0x100);
+        assert_eq!(changed.0, [of(0x2000), of(0x3000), of(0x4000)]);
+        assert_eq!(seen.follow(&second, &guest).0, []);
+
+        // The guest writes over all of them. Only what is in its memory anyway is lost.
+        guest.0 = vec![1, 3, 4];
+        assert_eq!(seen.follow(&second, &guest).0, [of(0x1000)]);
+        assert!(!seen.is_usable(&second[0]));
+        assert!(seen.is_usable(&second[1]));
+        assert_eq!(seen.follow(&second, &guest).0, []);
+        // Nothing says what a surface without stamps holds.
+        let unknown = [surface(5, &[(0x5000, 0x100)], false)];
+        seen.follow(&unknown, &guest);
+        assert!(!seen.is_usable(&unknown[0]));
+        assert!(!seen.is_usable(&second[1]));
+    }
+}

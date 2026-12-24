@@ -6,6 +6,7 @@ mod draw;
 mod drawn_textures;
 mod fixed_function;
 mod hand_over;
+mod heap;
 mod resident;
 mod shaders;
 mod state;
@@ -616,8 +617,13 @@ impl ResidentTestBus {
     /// Guest CPU write: unlike `inner.write_bytes`, it is visible to epoch-validated caches.
     fn cpu_write(&mut self, va: u64, bytes: &[u8]) {
         self.inner.write_bytes(va, bytes);
+        self.note_change(va, bytes.len() as u64);
+    }
+
+    /// Takes back what was said of the pages of these bytes.
+    fn note_change(&mut self, va: u64, len: u64) {
         self.write_epoch = self.write_epoch.saturating_add(1);
-        for (page, _) in self.page_stamps(va, bytes.len() as u64) {
+        for (page, _) in self.page_stamps(va, len) {
             self.page_epochs.insert(page.get(), self.write_epoch);
         }
     }
@@ -705,6 +711,14 @@ impl GpuMemoryBus for ResidentTestBus {
         }
         self.producer_ranges
             .insert(image_id, (phys_ranges.to_vec(), work_seq.get()));
+        let mut parts = Vec::new();
+        for &(phys, len) in phys_ranges {
+            let len = usize::try_from(len).unwrap();
+            self.for_each_page(phys, len, |va, part| parts.push((va, part.len() as u64)));
+        }
+        for (va, len) in parts {
+            self.note_change(va, len);
+        }
         Ok(())
     }
 
@@ -755,7 +769,7 @@ impl GpuMemoryBus for ResidentTestBus {
             let mut parts = Vec::new();
             self.for_each_page(phys_addr, bytes.len(), |va, part| parts.push((va, part)));
             for (va, part) in parts {
-                self.inner.write_bytes(va, &bytes[part]);
+                self.cpu_write(va, &bytes[part]);
             }
         }
         let _ = self.producer_ranges.remove(&image_id);
@@ -790,5 +804,15 @@ impl GpuMemoryBus for ResidentTestBus {
         stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
     ) -> bool {
         self.page_stamps(gpu_va.get(), len.get()) == stamps
+    }
+
+    fn validate_gpu_page_epochs(
+        &self,
+        stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+    ) -> bool {
+        stamps.iter().all(|&(page, epoch)| {
+            let now = self.page_epochs.get(&page.get()).copied().unwrap_or(1);
+            now == epoch.get()
+        })
     }
 }

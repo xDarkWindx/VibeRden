@@ -21,6 +21,7 @@ mod geometry;
 mod hand_over;
 mod handles;
 mod heap_candidates;
+mod heap_surfaces;
 mod landings;
 mod lands_in_flight;
 mod mesh_programs;

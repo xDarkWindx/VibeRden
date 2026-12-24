@@ -247,7 +247,7 @@ impl std::fmt::Display for HeadlessSurfaceKind {
     }
 }
 
-fn has_name(list: &[String], needle: &str) -> bool {
+pub(crate) fn has_name(list: &[String], needle: &str) -> bool {
     list.iter().any(|s| s == needle)
 }
 
@@ -337,7 +337,11 @@ pub(crate) struct InstanceAvail {
     pub(crate) val_layer: bool,
     pub(crate) debug: bool,
     pub(crate) headless: bool,
+    pub(crate) layer_settings: bool,
 }
+
+/// Lets an application set the options of the validation layer.
+pub(crate) const EXT_LAYER_SETTINGS: &str = "VK_EXT_layer_settings";
 
 /// Appends validation-layer instance extensions (such as `VK_EXT_validation_features`) only when
 /// `VK_LAYER_KHRONOS_validation` is present in `layers`.
@@ -363,6 +367,7 @@ pub(crate) fn verify_instance_reqs(
         val_layer: has_name(layers, VALIDATION_LAYER_NAME),
         debug: has_name(exts, "VK_EXT_debug_utils"),
         headless: has_name(exts, surface_kind.as_str()),
+        layer_settings: val && has_name(exts, EXT_LAYER_SETTINGS),
     };
     if val && !avail.val_layer {
         return Err(E::ValidationLayerUnavailable(VALIDATION_LAYER_NAME));
@@ -793,7 +798,16 @@ mod tests {
         let k_head = HeadlessSurfaceKind::ExtHeadlessSurface;
 
         let ok = verify_instance_reqs(&all_layers, &all_exts, &reqs_val, true, k_head).unwrap();
-        assert!(ok.val_layer && ok.debug && ok.headless);
+        assert!(ok.val_layer && ok.debug && ok.headless && !ok.layer_settings);
+        let with_settings: Vec<String> = all_exts
+            .iter()
+            .cloned()
+            .chain([s("VK_EXT_layer_settings")])
+            .collect();
+        for val in [true, false] {
+            let ok = verify_instance_reqs(&all_layers, &with_settings, &reqs_val, val, k_head);
+            assert_eq!(ok.unwrap().layer_settings, val);
+        }
         assert_eq!(
             verify_instance_reqs(&[], &all_exts, &reqs_val, true, k_head).err(),
             Some(VkBackendError::ValidationLayerUnavailable(
@@ -964,6 +978,7 @@ mod tests {
                 val_layer: false,
                 debug: false,
                 headless: false,
+                layer_settings: false,
             },
             &[],
         );
@@ -980,6 +995,7 @@ mod tests {
             val_layer: true,
             debug: true,
             headless: true,
+            layer_settings: false,
         };
         let exts = vec![
             s("VK_KHR_swapchain"),

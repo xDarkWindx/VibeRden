@@ -17,9 +17,10 @@ use crate::context_probe::EXT_WIN32_SURFACE;
 #[cfg(windows)]
 use crate::context_probe::select_external_win32_surface_kind;
 use crate::context_probe::{
-    EXT_GET_SURFACE_CAPS2, EXT_SURFACE_MAINTENANCE1, EXT_SWAPCHAIN_MAINTENANCE1, InstanceAvail,
-    ValidationSinkInner, append_unique_ext, build_device_facts, check_instance_api_version,
-    check_validation_report, cstr_str, debug_messenger_info, device_name_matches_filter,
+    EXT_GET_SURFACE_CAPS2, EXT_LAYER_SETTINGS, EXT_SURFACE_MAINTENANCE1,
+    EXT_SWAPCHAIN_MAINTENANCE1, InstanceAvail, ValidationSinkInner, append_unique_ext,
+    build_device_facts, check_instance_api_version, check_validation_report, cstr_str,
+    debug_messenger_info, device_name_matches_filter, has_name,
     has_surface_maintenance1_instance_exts, has_swapchain_maintenance1_device_ext,
     is_graphics_queue_family, merge_layer_extensions, normalize_device_name_filter,
     physical_device_rank, select_headless_surface_kind, select_physical_device,
@@ -302,11 +303,26 @@ fn create_instance_and_surface(
         .application_info(&app)
         .enabled_layer_names(&l_ptrs)
         .enabled_extension_names(&e_ptrs);
+    // By default the synchronization checks leave out what shaders read and write.
+    let on = vk::TRUE;
+    let shader_accesses = [vk::LayerSettingEXT {
+        value_count: 1,
+        p_values: (&raw const on).cast(),
+        ..vk::LayerSettingEXT::default()
+            .layer_name(c"VK_LAYER_KHRONOS_validation")
+            .setting_name(c"syncval_shader_accesses_heuristic")
+            .ty(vk::LayerSettingTypeEXT::BOOL32)
+    }];
+    let mut layer_settings = vk::LayerSettingsCreateInfoEXT::default().settings(&shader_accesses);
     if val {
         info = info.push_next(&mut dbg).push_next(&mut val_features);
+        if has_name(&reqs.instance_extensions, EXT_LAYER_SETTINGS) {
+            info = info.push_next(&mut layer_settings);
+        }
     }
-    // SAFETY: `entry` is loaded; `app`, `l_cs`, `e_cs`, `dbg`, `enabled_val_features`, and
-    // `val_features` stay alive across `vkCreateInstance`.
+    // SAFETY: `entry` is loaded; `app`, `l_cs`, `e_cs`, `dbg`, `enabled_val_features`,
+    // `val_features`, `on`, `shader_accesses` and `layer_settings` stay alive across
+    // `vkCreateInstance`.
     let instance =
         unsafe { entry.create_instance(&info, None) }.map_err(|e| vk_err("vkCreateInstance", e))?;
     let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
@@ -1478,6 +1494,9 @@ impl VkHeadlessContext {
             config.require_validation,
             surface_kind,
         )?;
+        if inst_avail.layer_settings {
+            append_unique_ext(&mut reqs.instance_extensions, EXT_LAYER_SETTINGS);
+        }
         let inst_maint1 = allow_maintenance1 && has_surface_maintenance1_instance_exts(&exts);
         if inst_maint1 {
             append_unique_ext(&mut reqs.instance_extensions, EXT_GET_SURFACE_CAPS2);

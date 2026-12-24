@@ -2434,8 +2434,9 @@ fn pass_through_geometry_draws(residency_mode: GpuResidencyMode, salt: u32) {
         ..VkMaxwell3dSinkConfig::default()
     });
     bus.inner.map_zero(rt_va, 4 * 4 * 4);
-    // A driver keeps what it compiled before, so each run has programs of its own: a red from the
-    // vertices and a blue from the pixels that differ as half floats and that 8 bits round to 0.
+    // A driver keeps what it compiled before, even what older versions of this code made it spoil. So
+    // each run has programs of its own, with a red and a blue that differ as half floats and that 8
+    // bits round to 0.
     let run = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -2463,7 +2464,7 @@ fn pass_through_geometry_draws(residency_mode: GpuResidencyMode, salt: u32) {
             false,
         ),
         &[
-            enc_ipa(0, 0x20),
+            enc_mov32i(0, red.to_bits()),
             enc_ipa(1, 0x21),
             enc_mov32i(2, blue.to_bits()),
             enc_ipa(3, 0x23),
@@ -2526,7 +2527,10 @@ fn pass_through_geometry_draws(residency_mode: GpuResidencyMode, salt: u32) {
             .land_all_dirty_surfaces(&mut bus)
             .unwrap();
         for px in bus.inner.read_bytes(rt_va, 4 * 4 * 4).as_chunks::<4>().0 {
-            assert_eq!(px, &pixel, "{residency_mode:?} program at {gs_off:#x}");
+            assert_eq!(
+                px, &pixel,
+                "{residency_mode:?} program at {gs_off:#x}, run {run}"
+            );
         }
     }
     assert_eq!(sink.finish().unwrap().error_count, 0);

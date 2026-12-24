@@ -1296,13 +1296,16 @@ impl SsboContentCache {
 
     /// Mirrors any bus-landed dirty SSBOs by clearing `gpu_dirty` so the next lookup refreshes
     /// any modified pages (both landed GPU writes and any subsequent bus/DMA writes) from guest RAM.
+    ///
+    /// Another thread may have brought a buffer back while a later write to it was registered. That
+    /// write is still only on the card.
     pub(crate) fn sync_landed_ssbos(&mut self, _bus: &mut dyn GpuMemoryBus) {
         if !self.dirty_ssbos.has_pending_syncs() {
             return;
         }
         for (entry_base, _spans) in self.dirty_ssbos.take_host_syncs() {
             if let Some(entry) = self.entries.get_mut(&entry_base) {
-                entry.gpu_dirty = false;
+                entry.gpu_dirty &= self.dirty_ssbos.has_record(entry.content_id);
                 entry.region_epochs = ArmedRegionEpochs::NONE;
                 entry.armed_invalidation_epoch = None;
                 entry.hot_checked_submit_seq = 0;

@@ -80,8 +80,6 @@ impl VkMaxwell3dSink {
         if ranges.is_empty() {
             return Ok(());
         }
-        // What came back until now did so before this write, and must not count as this one.
-        self.ssbo_content_cache.sync_landed_ssbos(bus);
         let copies_early = self.config.policies.readback_eager_mode() == ReadbackEagerMode::History;
         if copies_early && self.local_read_history_gen != self.dirty_ssbos.read_history_gen() {
             self.local_read_history_gen = self

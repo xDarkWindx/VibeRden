@@ -343,6 +343,11 @@ fn what_came_back_before_a_write_does_not_count_as_that_write() {
         .unwrap();
     sink.ssbo_content_cache.sync_landed_ssbos(&mut bus);
     assert_eq!(entry(&sink), (entry_base, content_id, true));
+    // The write itself comes back.
+    sink.dirty_ssbos.take_all();
+    sink.dirty_ssbos.push_host_sync(entry_base, Vec::new());
+    sink.ssbo_content_cache.sync_landed_ssbos(&mut bus);
+    assert_eq!(entry(&sink), (entry_base, content_id, false));
     assert_clean(sink);
 }
 

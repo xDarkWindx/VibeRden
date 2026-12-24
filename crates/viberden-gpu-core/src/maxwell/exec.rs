@@ -592,6 +592,9 @@ pub trait GpuMemoryBus: GpuMemoryReader {
 
     /// Advances `work_seq` on an already-marked GPU producer without bumping global/region write
     /// epochs when no page protection transitions occur (re-arms normally if concurrently landed).
+    ///
+    /// For bytes that are marked already. New ones need [`Self::mark_gpu_image_producer_ranges`],
+    /// even on a page of the same producer: whoever read them has to look again.
     fn advance_gpu_image_producer_work_seq(
         &mut self,
         image_id: u64,

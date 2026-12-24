@@ -139,7 +139,8 @@ impl VkMaxwell3dSink {
                 let copies = early_copies.as_deref_mut();
                 if let Some(write_seq) = self.number_registered_write(content_id, copies, bus)? {
                     if !phys.is_empty() {
-                        bus.advance_gpu_image_producer_work_seq(
+                        // Whoever read these bytes from their page must look again.
+                        bus.mark_gpu_image_producer_ranges(
                             ssbo_producer_id(content_id),
                             &phys,
                             write_seq,

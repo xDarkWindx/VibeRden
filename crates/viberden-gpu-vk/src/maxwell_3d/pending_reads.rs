@@ -20,6 +20,8 @@ pub(super) struct PendingReads {
     dispatch_reads_heap: bool,
     /// A copy reads a surface.
     pub(super) copied_surface: bool,
+    /// Buffers that a copy for the CPU reads.
+    copied_buffers: FxHashSet<u64>,
 }
 
 impl PendingReads {
@@ -39,6 +41,10 @@ impl PendingReads {
         self.dispatch_reads_heap |= reads_heap;
     }
 
+    pub(super) fn copy_buffer(&mut self, buffer: u64) {
+        self.copied_buffers.insert(buffer);
+    }
+
     /// The stages that may still read what a compute program writes. `graphics` are the ones in
     /// which draws read.
     pub(super) fn before_writes<'a>(
@@ -54,6 +60,9 @@ impl PendingReads {
             }
             if self.dispatch_buffers.contains(&buffer) {
                 stages |= Stg::COMPUTE_SHADER;
+            }
+            if self.copied_buffers.contains(&buffer) {
+                stages |= Stg::TRANSFER;
             }
         }
         for surface in surfaces {
@@ -86,6 +95,7 @@ impl PendingReads {
         }
         if stages.contains(Stg::TRANSFER) {
             self.copied_surface = false;
+            self.copied_buffers.clear();
         }
     }
 }
@@ -115,6 +125,8 @@ mod tests {
         assert_eq!(stages(&reads, 1, None), COMPUTE);
         assert_eq!(stages(&reads, 3, None), GRAPHICS);
         assert_eq!(stages(&reads, 2, Some(&other)), GRAPHICS);
+        reads.copy_buffer(4);
+        assert_eq!(stages(&reads, 4, None), Stg::TRANSFER);
         reads.copied_surface = true;
         reads.dispatch([], [], true);
         assert_eq!(stages(&reads, 3, None), GRAPHICS);
@@ -128,6 +140,7 @@ mod tests {
         assert_eq!(stages(&reads, 1, Some(&read)), left);
         reads.barrier(Stg::TRANSFER, Stg::ALL_COMMANDS);
         assert_eq!(stages(&reads, 3, Some(&read)), GRAPHICS);
+        assert_eq!(stages(&reads, 4, None), Stg::empty());
         reads.barrier(Stg::VERTEX_INPUT | GRAPHICS, COMPUTE);
         assert_eq!(stages(&reads, 3, Some(&read)), Stg::empty());
     }

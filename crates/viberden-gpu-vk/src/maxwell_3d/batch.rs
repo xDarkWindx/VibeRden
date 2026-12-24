@@ -657,6 +657,7 @@ impl Maxwell3dVkSession {
                 }
                 // SAFETY: `vk_buf` and `stg.buffer` are live and all copy ranges are bounds-checked.
                 unsafe { dev.cmd_copy_buffer(cb, vk_buf, stg.buffer, &regions) };
+                self.pending_reads.copy_buffer(cid);
                 staged_eager.push((cid, spans, total_bytes, write_gen, puller_write_seq, stg));
             }
             let post_bar = vk::MemoryBarrier::default()

@@ -12,12 +12,13 @@ use super::barriers::{cmd_resident_surface_barrier, cmd_resident_surface_barrier
 use super::fused_draw::DrawTransient;
 use super::hand_over::{BytesRun, SourceImage};
 use super::requests::GuestLevel;
-use super::targets::{CachedMipChainImage, LevelContent, PooledFeedbackImage};
+use super::targets::{CachedMipChainImage, CopiedSlices, LevelContent, PooledFeedbackImage};
 use super::{ConvertedLevel, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::bindless_heap::BindlessHeap;
 use crate::resident_surfaces::{
-    FxHashMap, ResidentSurfaceKey, ResidentSurfaceTable, canonical_resident_color_format,
+    FxHashMap, ResidentSurfaceKey, ResidentSurfaceTable, bounds_of_all,
+    canonical_resident_color_format,
 };
 use crate::resources::{
     VkBufferEntry, compatible_formats_for, copy_format_for_view,
@@ -39,7 +40,7 @@ pub(super) struct CopyImageShape {
 
 /// A texture to be put together.
 pub(super) struct MipChainRequest<'a> {
-    pub(super) slices: &'a [MipChainSlice],
+    pub(super) slices: &'a Arc<[MipChainSlice]>,
     pub(super) guest_levels: &'a [GuestLevel],
     pub(super) mip_levels: u32,
     pub(super) array_layers: u32,
@@ -236,12 +237,17 @@ impl Maxwell3dVkSession {
                 CachedMipChainImage {
                     fb,
                     levels: FxHashMap::default(),
+                    copied: None,
                     last_used: fb_seq,
                 },
             );
         }
-        let bytes_run = req
-            .slices
+        let written = self.resident_surfaces.written();
+        let has_all = (self.mip_chain_cache.get(&cache_key))
+            .is_some_and(|cached| cached.has_last_of(req.slices, written));
+        // Hundreds of slices, and most draws find none of them changed.
+        let slices: &[MipChainSlice] = if has_all { &[] } else { req.slices };
+        let bytes_run = slices
             .iter()
             .filter_map(|slice| slice.converted.as_ref())
             .map(|level| level.plan.buffer_bytes)
@@ -259,7 +265,7 @@ impl Maxwell3dVkSession {
             .fb
             .get_or_create_view(dev, (req.vk_format, req.aspect, req.swizzle, req.view_type))?;
         let image = cached.fb.image;
-        for slice in req.slices {
+        for slice in slices {
             let handle = self
                 .resident_surfaces
                 .find(&slice.surface, slice.handle)
@@ -268,7 +274,7 @@ impl Maxwell3dVkSession {
                 .resident_surfaces
                 .get_by_handle(handle)
                 .ok_or_else(finished_err)?;
-            let (image_id, producer_gen) = (entry.image_id, entry.producer_gen);
+            let (image_id, producer_gen) = (entry.image_id, entry.content.producer_gen());
             let content = match &slice.converted {
                 Some(level) => {
                     let key = &level.plan.target.key;
@@ -305,6 +311,17 @@ impl Maxwell3dVkSession {
                     width: slice.width,
                     height: slice.height,
                     old_layout: cached.replace_level(slice.layer, slice.mip, content),
+                });
+            }
+        }
+        let written = self.resident_surfaces.written();
+        match &mut cached.copied {
+            Some(copied) if has_all => copied.seen = written.now(),
+            copied => {
+                *copied = Some(CopiedSlices {
+                    slices: Arc::clone(req.slices),
+                    bounds: bounds_of_all(slices.iter().map(|slice| &slice.surface)),
+                    seen: written.now(),
                 });
             }
         }

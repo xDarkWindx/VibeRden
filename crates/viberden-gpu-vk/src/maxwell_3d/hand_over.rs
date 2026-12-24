@@ -485,14 +485,11 @@ impl Maxwell3dVkSession {
         let made = std::iter::once((&req.plan.target.key, req.image_id))
             .chain(req.plan.rest.iter().zip(req.rest.iter().map(|&(_, id)| id)));
         for (key, _) in made {
-            let entry = self
-                .resident_surfaces
-                .get_mut(key)
+            self.resident_surfaces
+                .handle_for_key(key)
+                .and_then(|handle| self.resident_surfaces.note_drawn(handle))
                 .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?;
-            entry.dirty_on_gpu = true;
-            entry.producer_gen = entry.producer_gen.saturating_add(1);
         }
-        self.resident_surfaces.mark_snapshot_changed();
 
         let can_defer = self.can_defer_current_op(false, false, vk::DescriptorPool::null());
         self.pending_ops = self.pending_ops.saturating_add(1);

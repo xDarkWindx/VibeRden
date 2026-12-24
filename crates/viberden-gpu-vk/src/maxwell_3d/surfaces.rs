@@ -21,8 +21,8 @@ use super::formats::clear_color_to_vk;
 use super::fused_draw::DrawTransient;
 use super::perf::Vk3dPerfAtomics;
 use super::requests::{
-    DirtySurfaceReadback, MarkCleanOutcome, ResidentClearColorReq, ResidentClearResult,
-    ResidentClearZetaReq, ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, SurfaceList,
+    DirtySurfaceReadback, ResidentClearColorReq, ResidentClearResult, ResidentClearZetaReq,
+    ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, SurfaceList,
 };
 use super::surface_images::{cube_flag, surface_bytes};
 use super::surface_pool::SurfaceImageShape;
@@ -36,8 +36,8 @@ use crate::maxwell_3d_state::{
     validate_clear_depth,
 };
 use crate::resident_surfaces::{
-    FxHashMap, IDENTITY_SWIZZLE, ResidentSurfaceEntry, ResidentSurfaceKey,
-    ResidentSurfacePackingMeta, ResidentSurfaceTable,
+    FxHashMap, IDENTITY_SWIZZLE, MarkCleanOutcome, ResidentSurfaceEntry, ResidentSurfaceKey,
+    ResidentSurfacePackingMeta, ResidentSurfaceTable, SurfaceContent,
 };
 use crate::resources::{VkBufferEntry, create_2d_mip_array_image_mutable_with_flags, dev_handles};
 
@@ -51,7 +51,7 @@ impl Maxwell3dVkSession {
                 image_id: e.image_id,
                 base_format: e.base_format,
                 supports_storage: e.supports_storage,
-                dirty_on_gpu: e.dirty_on_gpu,
+                dirty_on_gpu: e.content.is_drawn(),
                 region_write_epoch: e.region_write_epoch,
                 page_stamps: e.page_stamps.clone(),
                 footprint_bytes: e.footprint_bytes,
@@ -71,7 +71,7 @@ impl Maxwell3dVkSession {
     pub(crate) fn resident_producer_gen(&self, image_id: u64) -> Option<u64> {
         self.resident_surfaces
             .find_by_image_id(image_id)
-            .map(|e| e.producer_gen)
+            .map(|e| e.content.producer_gen())
     }
 
     pub(crate) fn mark_resident_surface_clean(
@@ -81,32 +81,12 @@ impl Maxwell3dVkSession {
         fresh_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
         fresh_region_write_epoch: Option<u64>,
     ) -> MarkCleanOutcome {
-        let mut changed = false;
-        let mut outcome = MarkCleanOutcome::NotFound;
-        if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
-            if entry.producer_gen == expected_producer_gen {
-                if entry.dirty_on_gpu {
-                    entry.dirty_on_gpu = false;
-                    changed = true;
-                }
-                if !fresh_page_stamps.is_empty() {
-                    if entry.page_stamps.as_ref() != fresh_page_stamps.as_ref()
-                        || entry.region_write_epoch != fresh_region_write_epoch
-                    {
-                        changed = true;
-                    }
-                    entry.page_stamps = fresh_page_stamps;
-                    entry.region_write_epoch = fresh_region_write_epoch;
-                }
-                outcome = MarkCleanOutcome::Cleaned;
-            } else if entry.dirty_on_gpu {
-                outcome = MarkCleanOutcome::StillDirtyMismatch;
-            }
-        }
-        if changed {
-            self.resident_surfaces.mark_snapshot_changed();
-        }
-        outcome
+        self.resident_surfaces.mark_clean(
+            image_id,
+            expected_producer_gen,
+            fresh_page_stamps,
+            fresh_region_write_epoch,
+        )
     }
 
     pub(crate) fn evict_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> u64 {
@@ -181,26 +161,10 @@ impl Maxwell3dVkSession {
         protected_handles: &[ImageHandle],
         pre_assigned_image_id: Option<u64>,
     ) -> Res<Option<ImageHandle>> {
-        let existing_h = handle
-            .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
-            .or_else(|| self.resident_surfaces.handle_for_key(key));
-        if let Some(h) = existing_h
-            && let Some(entry) = self.resident_surfaces.get_mut_by_handle(h)
-        {
-            entry.packing_meta = packing_meta;
-            let mut cleared = false;
-            if clear_coherence {
-                entry.producer_gen = entry.producer_gen.saturating_add(1);
-                if entry.region_write_epoch.is_some() || !entry.page_stamps.is_empty() {
-                    entry.region_write_epoch = None;
-                    entry.page_stamps = Arc::from([]);
-                    cleared = true;
-                }
-            }
-            self.resident_surfaces.touch_handle(h);
-            if cleared {
-                self.resident_surfaces.mark_snapshot_changed();
-            }
+        let existing_h = self.resident_surfaces.find(key, handle);
+        if let Some(h) = existing_h {
+            self.resident_surfaces
+                .use_again(h, packing_meta, clear_coherence);
             return Ok(Some(h));
         }
         let t_surf = Instant::now();
@@ -245,8 +209,7 @@ impl Maxwell3dVkSession {
             supports_storage,
             current_layout: Lay::UNDEFINED,
             views,
-            dirty_on_gpu: false,
-            producer_gen: 0,
+            content: SurfaceContent::default(),
             image_id,
             region_write_epoch: None,
             page_stamps: Arc::from([]),
@@ -273,26 +236,10 @@ impl Maxwell3dVkSession {
         clear_coherence: bool,
         protected_handles: &[ImageHandle],
     ) -> Res<Option<ImageHandle>> {
-        let existing_h = handle
-            .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
-            .or_else(|| self.resident_surfaces.handle_for_key(key));
-        if let Some(h) = existing_h
-            && let Some(entry) = self.resident_surfaces.get_mut_by_handle(h)
-        {
-            entry.packing_meta = packing_meta;
-            let mut cleared = false;
-            if clear_coherence {
-                entry.producer_gen = entry.producer_gen.saturating_add(1);
-                if entry.region_write_epoch.is_some() || !entry.page_stamps.is_empty() {
-                    entry.region_write_epoch = None;
-                    entry.page_stamps = Arc::from([]);
-                    cleared = true;
-                }
-            }
-            self.resident_surfaces.touch_handle(h);
-            if cleared {
-                self.resident_surfaces.mark_snapshot_changed();
-            }
+        let existing_h = self.resident_surfaces.find(key, handle);
+        if let Some(h) = existing_h {
+            self.resident_surfaces
+                .use_again(h, packing_meta, clear_coherence);
             return Ok(Some(h));
         }
         let t_surf = Instant::now();
@@ -315,8 +262,7 @@ impl Maxwell3dVkSession {
             supports_storage: true,
             current_layout: Lay::UNDEFINED,
             views: FxHashMap::default(),
-            dirty_on_gpu: false,
-            producer_gen: 0,
+            content: SurfaceContent::default(),
             image_id,
             region_write_epoch: None,
             page_stamps: Arc::from([]),
@@ -375,26 +321,10 @@ impl Maxwell3dVkSession {
         protected_handles: &[ImageHandle],
         pre_assigned_image_id: Option<u64>,
     ) -> Res<Option<ImageHandle>> {
-        let existing_h = handle
-            .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
-            .or_else(|| self.resident_surfaces.handle_for_key(key));
-        if let Some(h) = existing_h
-            && let Some(entry) = self.resident_surfaces.get_mut_by_handle(h)
-        {
-            entry.packing_meta = packing_meta;
-            let mut cleared = false;
-            if clear_coherence {
-                entry.producer_gen = entry.producer_gen.saturating_add(1);
-                if entry.region_write_epoch.is_some() || !entry.page_stamps.is_empty() {
-                    entry.region_write_epoch = None;
-                    entry.page_stamps = Arc::from([]);
-                    cleared = true;
-                }
-            }
-            self.resident_surfaces.touch_handle(h);
-            if cleared {
-                self.resident_surfaces.mark_snapshot_changed();
-            }
+        let existing_h = self.resident_surfaces.find(key, handle);
+        if let Some(h) = existing_h {
+            self.resident_surfaces
+                .use_again(h, packing_meta, clear_coherence);
             return Ok(Some(h));
         }
         let mut overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
@@ -460,8 +390,7 @@ impl Maxwell3dVkSession {
             supports_storage: false,
             current_layout: Lay::UNDEFINED,
             views,
-            dirty_on_gpu: false,
-            producer_gen: 0,
+            content: SurfaceContent::default(),
             image_id,
             region_write_epoch: None,
             page_stamps: Arc::from([]),
@@ -943,36 +872,20 @@ impl Maxwell3dVkSession {
             }
         }
 
-        let mut any_newly_dirty = false;
         let color_id = if let Some((ref key, _, _, _, _)) = color_info {
-            let entry = self
-                .resident_surfaces
-                .get_mut(key)
-                .ok_or_else(finished_err)?;
-            let newly_dirty = !entry.dirty_on_gpu;
-            entry.dirty_on_gpu = true;
-            entry.producer_gen = entry.producer_gen.saturating_add(1);
-            any_newly_dirty |= newly_dirty;
-            Some((entry.image_id, entry.producer_gen, newly_dirty))
+            let handle = self.resident_surfaces.handle_for_key(key);
+            let written = handle.and_then(|handle| self.resident_surfaces.note_drawn(handle));
+            Some(written.ok_or_else(finished_err)?)
         } else {
             None
         };
         let zeta_id = if let Some((ref key, _, _, _, _, _)) = zeta_info {
-            let entry = self
-                .resident_surfaces
-                .get_mut(key)
-                .ok_or_else(finished_err)?;
-            let newly_dirty = !entry.dirty_on_gpu;
-            entry.dirty_on_gpu = true;
-            entry.producer_gen = entry.producer_gen.saturating_add(1);
-            any_newly_dirty |= newly_dirty;
-            Some((entry.image_id, entry.producer_gen, newly_dirty))
+            let handle = self.resident_surfaces.handle_for_key(key);
+            let written = handle.and_then(|handle| self.resident_surfaces.note_drawn(handle));
+            Some(written.ok_or_else(finished_err)?)
         } else {
             None
         };
-        if any_newly_dirty {
-            self.resident_surfaces.mark_snapshot_changed();
-        }
         let dirty_count = self.resident_surfaces.dirty_count();
         Ok((color_id, zeta_id, dirty_count))
     }
@@ -1236,7 +1149,7 @@ impl Maxwell3dVkSession {
             let Some((image_id, producer_gen, packing_meta)) = self
                 .resident_surfaces
                 .get(&key)
-                .map(|e| (e.image_id, e.producer_gen, e.packing_meta.clone()))
+                .map(|e| (e.image_id, e.content.producer_gen(), e.packing_meta.clone()))
             else {
                 continue;
             };

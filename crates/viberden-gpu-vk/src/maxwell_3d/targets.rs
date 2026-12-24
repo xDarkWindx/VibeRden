@@ -1,6 +1,7 @@
 //! Render targets and transient images.
 
 use std::ops::BitOr;
+use std::sync::Arc;
 
 use ash::vk;
 use ash::vk::ImageLayout as Lay;
@@ -12,7 +13,10 @@ use super::fused_draw::DrawTransient;
 use super::surface_pool::SurfaceImagePool;
 use super::target_io::record_depth_fallback_if_emulated;
 use super::viewport::scale_session_extent;
-use super::{COLOR_RANGE, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, finished_err};
+use super::{
+    COLOR_RANGE, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, MipChainSlice, Res, finished_err,
+};
+use crate::by_address::RecentChanges;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::{
     BlendFactor, BlendState, Maxwell3dSampleCount, MaxwellDepthFormat, MaxwellDepthTarget,
@@ -312,10 +316,31 @@ pub(super) struct CachedMipChainImage {
     pub(super) fb: PooledFeedbackImage,
     /// By layer and level. A level that is not here was never written.
     pub(super) levels: FxHashMap<(u32, u32), LevelContent>,
+    pub(super) copied: Option<CopiedSlices>,
     pub(super) last_used: u64,
 }
 
+/// The slices that an image had the last content of at some time.
+pub(super) struct CopiedSlices {
+    pub(super) slices: Arc<[MipChainSlice]>,
+    /// The first byte of their surfaces and the one past the last.
+    pub(super) bounds: (u64, u64),
+    /// The writes to surfaces that were known by then.
+    pub(super) seen: u64,
+}
+
 impl CachedMipChainImage {
+    /// Whether nothing was written to a surface of `slices` since the image got all of them.
+    pub(super) fn has_last_of(
+        &self,
+        slices: &Arc<[MipChainSlice]>,
+        written: &RecentChanges,
+    ) -> bool {
+        self.copied.as_ref().is_some_and(|copied| {
+            Arc::ptr_eq(&copied.slices, slices) && !written.any_since(copied.seen, copied.bounds)
+        })
+    }
+
     pub(super) fn holds(&self, layer: u32, mip: u32, content: LevelContent) -> bool {
         self.levels.get(&(layer, mip)) == Some(&content)
     }

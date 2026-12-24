@@ -24,7 +24,7 @@ use super::requests::{
 };
 use super::targets::reclaim_transient_pools;
 use super::texel_buffers::TexelBufferUse;
-use super::{Maxwell3dVkSession, MipChainSlice, Res, finished_err};
+use super::{DirtySurfaceRanges, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::{
     Maxwell3dMipCopyRegion, Maxwell3dTextureUpload, ResidentImageViewKey, ResidentTextureImage,
@@ -73,6 +73,23 @@ impl ResidentComputeState {
 }
 
 impl Maxwell3dVkSession {
+    /// Notes that the GPU wrote to the writable ones of `images`. Gives those whose bytes guest
+    /// memory had until now.
+    fn note_written_images(
+        &mut self,
+        images: &[(u32, ResidentSurfaceKey, vk::ImageView, bool)],
+    ) -> Vec<DirtySurfaceRanges> {
+        let mut newly_drawn = Vec::new();
+        for (_, key, ..) in images.iter().filter(|(.., writable)| *writable) {
+            let written = (self.resident_surfaces.handle_for_key(key))
+                .and_then(|handle| self.resident_surfaces.note_drawn(handle));
+            if let Some((image_id, _, true)) = written {
+                newly_drawn.push((image_id, Arc::clone(&key.phys_ranges)));
+            }
+        }
+        newly_drawn
+    }
+
     /// Executes a Kepler/Ampere compute dispatch directly on the 3D Vulkan device and queue so
     /// resident Color RTs and cached SSBOs stay in VRAM without CPU landings or unswizzle copies.
     #[expect(
@@ -1682,22 +1699,7 @@ impl Maxwell3dVkSession {
                 self.resident_ssbos
                     .mark_dirty_range(content_id, dirty_start, dirty_len)?;
             }
-            let mut any_newly_dirty = false;
-            let mut newly_dirty_surfaces = Vec::new();
-            for (_, surface_key, _, writable) in &resident_storage_views {
-                if *writable && let Some(entry) = self.resident_surfaces.get_mut(surface_key) {
-                    let newly = !entry.dirty_on_gpu;
-                    entry.dirty_on_gpu = true;
-                    entry.producer_gen = entry.producer_gen.saturating_add(1);
-                    if newly {
-                        any_newly_dirty = true;
-                        newly_dirty_surfaces.push((entry.image_id, entry.key.phys_ranges.clone()));
-                    }
-                }
-            }
-            if any_newly_dirty {
-                self.resident_surfaces.mark_snapshot_changed();
-            }
+            let newly_dirty_surfaces = self.note_written_images(&resident_storage_views);
             for (_, b, _, _) in inline_ssbo_bufs {
                 self.pending_transient.compute_ssbo_bufs.push(b);
             }
@@ -1802,24 +1804,11 @@ impl Maxwell3dVkSession {
         });
 
         // Mark any writable resident storage images dirty on GPU.
-        let mut newly_dirty_surfaces = Vec::new();
-        if output_res.is_ok() {
-            let mut any_newly_dirty = false;
-            for (_, surface_key, _, writable) in &resident_storage_views {
-                if *writable && let Some(entry) = self.resident_surfaces.get_mut(surface_key) {
-                    let newly = !entry.dirty_on_gpu;
-                    entry.dirty_on_gpu = true;
-                    entry.producer_gen = entry.producer_gen.saturating_add(1);
-                    if newly {
-                        any_newly_dirty = true;
-                        newly_dirty_surfaces.push((entry.image_id, entry.key.phys_ranges.clone()));
-                    }
-                }
-            }
-            if any_newly_dirty {
-                self.resident_surfaces.mark_snapshot_changed();
-            }
-        }
+        let newly_dirty_surfaces = if output_res.is_ok() {
+            self.note_written_images(&resident_storage_views)
+        } else {
+            Vec::new()
+        };
         let output_res = output_res.map(|mut out| {
             out.newly_dirty_surfaces = newly_dirty_surfaces;
             out

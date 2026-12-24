@@ -126,7 +126,7 @@ mod tests {
     use viberden_types::GpuVAddr;
 
     use super::*;
-    use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfaceLayout};
+    use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfaceLayout, SurfaceContent};
 
     fn surface(side: u32, bytes: usize, image: u64) -> ResidentSurfaceEntry {
         ResidentSurfaceEntry {
@@ -151,8 +151,7 @@ mod tests {
             supports_storage: true,
             current_layout: vk::ImageLayout::UNDEFINED,
             views: FxHashMap::default(),
-            dirty_on_gpu: false,
-            producer_gen: 0,
+            content: SurfaceContent::default(),
             image_id: image,
             region_write_epoch: None,
             page_stamps: Arc::from([]),

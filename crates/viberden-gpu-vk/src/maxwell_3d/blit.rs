@@ -816,17 +816,11 @@ impl Maxwell3dVkSession {
             }
         }
 
-        let dst_entry = self
+        let (image_id, producer_gen, newly_dirty) = self
             .resident_surfaces
-            .get_mut(&req.dst_key)
+            .handle_for_key(&req.dst_key)
+            .and_then(|handle| self.resident_surfaces.note_drawn(handle))
             .ok_or_else(finished_err)?;
-        let newly_dirty = !dst_entry.dirty_on_gpu;
-        dst_entry.dirty_on_gpu = true;
-        dst_entry.producer_gen = dst_entry.producer_gen.saturating_add(1);
-        let (image_id, producer_gen) = (dst_entry.image_id, dst_entry.producer_gen);
-        if newly_dirty {
-            self.resident_surfaces.mark_snapshot_changed();
-        }
         let dirty_count = self.resident_surfaces.dirty_count();
         Ok(Some((image_id, producer_gen, newly_dirty, dirty_count)))
     }

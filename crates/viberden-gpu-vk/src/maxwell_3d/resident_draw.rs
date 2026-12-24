@@ -311,7 +311,13 @@ impl Maxwell3dVkSession {
         {
             protected_handles.push(h);
         }
-        for rtex in req.resident_textures {
+        // Only to make an image may others have to go, and a texture may be read from hundreds.
+        let surfaces = &self.resident_surfaces;
+        let is_missing = |handle, key| surfaces.find(key, handle).is_none();
+        let makes_images = (req.rts.iter().flatten()).any(|rt| is_missing(rt.handle, &rt.key))
+            || req.zeta.is_some_and(|z| is_missing(z.handle, &z.key))
+            || (req.resident_storage_images.iter()).any(|rsi| is_missing(rsi.handle, &rsi.key));
+        for rtex in req.resident_textures.iter().filter(|_| makes_images) {
             match &rtex.source {
                 ResidentTexSource::Direct {
                     handle,
@@ -568,7 +574,7 @@ impl Maxwell3dVkSession {
                             },
                             entry.aspects(),
                             entry.image_id,
-                            entry.producer_gen,
+                            entry.content.producer_gen(),
                         )
                     };
                     self.feedback_copy_seq = self.feedback_copy_seq.saturating_add(1);
@@ -1988,21 +1994,13 @@ impl Maxwell3dVkSession {
             self.pending_ops = 0;
             readbacks?
         };
-        let mut any_newly_dirty = false;
         let mut rt_ids = [(0u64, 0u64, false); MAX_COLOR_ATTACHMENTS];
         let mut rt_ids_len = 0u8;
         if !zero_draw && !req.desc.rasterizer_state.rasterizer_discard_enable {
             for &h in rt_handles.iter().flatten() {
-                let entry = self
-                    .resident_surfaces
-                    .get_mut_by_handle(h)
-                    .ok_or_else(finished_err)?;
-                let newly_dirty = !entry.dirty_on_gpu;
-                entry.dirty_on_gpu = true;
-                entry.producer_gen = entry.producer_gen.saturating_add(1);
-                any_newly_dirty |= newly_dirty;
+                let written = self.resident_surfaces.note_drawn(h);
                 if let Some(slot) = rt_ids.get_mut(usize::from(rt_ids_len)) {
-                    *slot = (entry.image_id, entry.producer_gen, newly_dirty);
+                    *slot = written.ok_or_else(finished_err)?;
                     rt_ids_len = rt_ids_len.saturating_add(1);
                 }
             }
@@ -2017,15 +2015,8 @@ impl Maxwell3dVkSession {
             && !req.desc.rasterizer_state.rasterizer_discard_enable
             && zeta_writes
         {
-            let entry = self
-                .resident_surfaces
-                .get_mut_by_handle(h)
-                .ok_or_else(finished_err)?;
-            let newly_dirty = !entry.dirty_on_gpu;
-            entry.dirty_on_gpu = true;
-            entry.producer_gen = entry.producer_gen.saturating_add(1);
-            any_newly_dirty |= newly_dirty;
-            Some((entry.image_id, entry.producer_gen, newly_dirty))
+            let written = self.resident_surfaces.note_drawn(h);
+            Some(written.ok_or_else(finished_err)?)
         } else {
             None
         };
@@ -2033,20 +2024,10 @@ impl Maxwell3dVkSession {
         if !zero_draw {
             for (rsi, &h) in req.resident_storage_images.iter().zip(rsi_handles.iter()) {
                 if rsi.writable {
-                    let entry = self
-                        .resident_surfaces
-                        .get_mut_by_handle(h)
-                        .ok_or_else(finished_err)?;
-                    let newly_dirty = !entry.dirty_on_gpu;
-                    entry.dirty_on_gpu = true;
-                    entry.producer_gen = entry.producer_gen.saturating_add(1);
-                    any_newly_dirty |= newly_dirty;
-                    storage_img_ids.push((entry.image_id, entry.producer_gen, newly_dirty));
+                    let written = self.resident_surfaces.note_drawn(h);
+                    storage_img_ids.push(written.ok_or_else(finished_err)?);
                 }
             }
-        }
-        if any_newly_dirty {
-            self.resident_surfaces.mark_snapshot_changed();
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_rec_ns, t_rec);
 

@@ -111,14 +111,15 @@ impl Maxwell3dVkSession {
             return Ok(None);
         };
         let key = entry.key.clone();
-        if !entry.dirty_on_gpu
+        if !entry.content.is_drawn()
             || key.is_depth_stencil
             || key.sample_count != Maxwell3dSampleCount::S1
         {
             return Ok(None);
         }
         let (image, old_layout) = (entry.image, entry.current_layout);
-        let (producer_gen, packing_meta) = (entry.producer_gen, entry.packing_meta.clone());
+        let (producer_gen, packing_meta) =
+            (entry.content.producer_gen(), entry.packing_meta.clone());
         let layers = key.array_layers.max(1);
         let extent = vk::Extent3D {
             width: key.width.max(1),

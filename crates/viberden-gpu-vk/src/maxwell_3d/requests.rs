@@ -238,13 +238,6 @@ pub(crate) struct ResidentBlit2dReq<'a> {
     pub(crate) pre_assigned_dst_image_id: Option<u64>,
 }
 
-/// Outcome of [`Maxwell3dVkSession::mark_resident_surface_clean`] after landing a dirty surface.
-pub(crate) enum MarkCleanOutcome {
-    Cleaned,
-    StillDirtyMismatch,
-    NotFound,
-}
-
 /// `(dst_image_id, dst_producer_gen, newly_dirty, dirty_surface_count)` returned by resident 2D blit.
 pub(crate) type ResidentBlit2dResult = (u64, u64, bool, u64);
 

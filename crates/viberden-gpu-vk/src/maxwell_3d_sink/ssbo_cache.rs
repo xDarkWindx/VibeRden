@@ -233,6 +233,8 @@ pub(super) struct SsboContentEntry {
     pub(super) content_id: u64,
     host_cached: bool,
     pub(super) gpu_dirty: bool,
+    /// No binding may find it anymore. It stays for what the GPU wrote to it.
+    set_aside: bool,
     write_epoch: u64,
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
@@ -903,6 +905,24 @@ impl SsboContentCache {
         !old.hot_pages.is_empty()
     }
 
+    /// Keeps bindings from finding the window at `base`, which covers one but is no use to it: its
+    /// memory is not mapped like before. Every binding it covers would get a new window, never find
+    /// that one either, and take it from the binding before. Returns whether the window had a copy
+    /// that the host can read.
+    fn set_aside(&mut self, base: u64) -> bool {
+        let Some(entry) = self.entries.get_mut(&base) else {
+            return false;
+        };
+        let host_cached = entry.host_cached;
+        if entry.gpu_dirty {
+            entry.set_aside = true;
+            self.invalidate_mru_base(base);
+        } else if self.retire(base) {
+            self.rebuild_hot_pages_bloom();
+        }
+        host_cached
+    }
+
     /// Plans one window over `[base, base + len)` and every cached window that overlaps it.
     ///
     /// Two buffers over the same guest bytes disagree as soon as a shader writes one of them, and
@@ -930,6 +950,7 @@ impl SsboContentCache {
                 let new_start = start.min(other);
                 let new_end = end.max(other_end);
                 if other_end <= start
+                    || entry.set_aside
                     || members.contains(&other)
                     || !base.abs_diff(other).is_multiple_of(align)
                     || new_end.saturating_sub(new_start) > SSBO_MAX_JOINED_BYTES
@@ -1360,6 +1381,9 @@ impl SsboContentCache {
                 entry.region_epochs = ArmedRegionEpochs::NONE;
                 entry.armed_invalidation_epoch = None;
                 entry.hot_checked_submit_seq = 0;
+                if entry.set_aside && !entry.gpu_dirty {
+                    self.set_aside(entry_base);
+                }
             }
         }
     }
@@ -1481,7 +1505,7 @@ impl SsboContentCache {
         let mut found: Option<(u64, u64, bool)> = None;
         for (&entry_base, entry) in self.entries.range(..=aligned_base).rev().take(16) {
             let rel_off = aligned_base.saturating_sub(entry_base);
-            if !rel_off.is_multiple_of(align) {
+            if entry.set_aside || !rel_off.is_multiple_of(align) {
                 continue;
             }
             let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
@@ -1634,8 +1658,8 @@ impl SsboContentCache {
         let seq = self.seq;
         let retain_host_bytes = self.retain_host_bytes;
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
-        if let Some(entry_base) =
-            self.find_covering_entry_base(aligned_base, min_aligned, min_offset_align)
+        let covering = self.find_covering_entry_base(aligned_base, min_aligned, min_offset_align);
+        if let Some(entry_base) = covering
             && let Some(entry) = self.entries.get_mut(&entry_base)
         {
             let rel_off = usize::try_from(aligned_base.saturating_sub(entry_base)).unwrap_or(0);
@@ -2188,6 +2212,9 @@ impl SsboContentCache {
         if let Some(p) = perf {
             p.ssbo_ro_misses.fetch_add(1, Ordering::Relaxed);
         }
+        // Who writes there has its writes read back from the next window too.
+        let need_host_cached =
+            covering.is_some_and(|base| self.set_aside(base)) || need_host_cached;
         // Align the cached window base downward (up to 4 MiB, bounded so at least half the 16 MiB
         // window remains past `aligned_base`) so dynamic ring/pool offsets in any order share one
         // backing `VkBuffer` and incremental 4 KiB page tracker instead of cloning 16 MiB windows.
@@ -2329,6 +2356,7 @@ impl SsboContentCache {
                 content_id,
                 host_cached: need_host_cached,
                 gpu_dirty: false,
+                set_aside: false,
                 write_epoch,
                 gmmu_mapping_gen,
                 host_mapping_epoch: pre_host_epoch,
@@ -2492,6 +2520,7 @@ mod ssbo_fastpath_tests {
             content_id: 7,
             host_cached: false,
             gpu_dirty: false,
+            set_aside: false,
             write_epoch: 1,
             gmmu_mapping_gen: 1,
             host_mapping_epoch: Some(1),
@@ -2592,6 +2621,7 @@ mod joined_window_tests {
     struct FlatBus {
         ram: Vec<u8>,
         split_at: Option<u64>,
+        mapping: u64,
     }
 
     impl FlatBus {
@@ -2599,7 +2629,14 @@ mod joined_window_tests {
             Self {
                 ram: vec![0; usize::try_from(mib * MIB).unwrap()],
                 split_at: None,
+                mapping: 1,
             }
+        }
+
+        /// The guest unmaps what is at `at`.
+        fn split(&mut self, at: u64) {
+            self.split_at = Some(at);
+            self.mapping += 1;
         }
     }
 
@@ -2628,7 +2665,7 @@ mod joined_window_tests {
             Some(1)
         }
         fn gmmu_mapping_generation(&self) -> Option<u64> {
-            Some(1)
+            Some(self.mapping)
         }
         fn host_mapping_epoch(&self) -> Option<u64> {
             Some(1)
@@ -2824,6 +2861,68 @@ mod joined_window_tests {
         bus.split_at = Some(VA + 8 * MIB);
         let _ = bind(&mut cache, &mut bus, 12 * MIB, 16, true);
         assert_eq!(cache.entries.len(), 2);
+    }
+
+    /// Binds two buffers around the hole twice, and gives the buffers of each time.
+    fn bind_around_a_hole(cache: &mut SsboContentCache, bus: &mut FlatBus) -> [[u64; 2]; 2] {
+        std::array::from_fn(|_| {
+            [5, 10].map(|at| bind(cache, bus, at * MIB, 16, false).0.content_id)
+        })
+    }
+
+    #[test]
+    fn a_window_that_lost_memory_does_not_hide_the_ones_after_it() {
+        for host_cached in [false, true] {
+            let mut bus = FlatBus::new(16);
+            let mut cache = SsboContentCache::default();
+            let _ = bind(&mut cache, &mut bus, 0, 16, host_cached);
+            assert_eq!(windows(&cache), [(0, 16 * MIB)]);
+            bus.split(VA + 8 * MIB);
+            let [first, second] = bind_around_a_hole(&mut cache, &mut bus);
+            assert_eq!(first, second);
+            assert_eq!(windows(&cache), [(4 * MIB, 4 * MIB), (8 * MIB, 8 * MIB)]);
+            assert_eq!(cache.entries[&(VA + 4 * MIB)].host_cached, host_cached);
+        }
+    }
+
+    #[test]
+    fn a_window_that_lost_memory_stays_until_its_writes_are_back() {
+        let mut bus = FlatBus::new(16);
+        let mut cache = SsboContentCache::default();
+        let (written, _) = bind(&mut cache, &mut bus, 0, 16, true);
+        cache.mark_entry_gpu_dirty(VA, written.content_id);
+        bus.split(VA + 8 * MIB);
+        let [first, second] = bind_around_a_hole(&mut cache, &mut bus);
+        assert_eq!(first, second);
+        assert_eq!(cache.entries.len(), 3);
+        assert!(!cache.any_retired([written.content_id].into_iter()));
+
+        cache.dirty_ssbos.push_host_sync(VA, Vec::new());
+        cache.sync_landed_ssbos(&mut bus);
+        assert_eq!(windows(&cache), [(4 * MIB, 4 * MIB), (8 * MIB, 8 * MIB)]);
+    }
+
+    #[test]
+    fn a_window_set_aside_is_in_nobodys_way() {
+        let mut bus = FlatBus::new(40);
+        let mut cache = SsboContentCache::default();
+        // As it needs that much, the window starts with the binding.
+        let needed = BindingReach::declared(8 * MIB, None);
+        let (written, _) = cache
+            .get_or_probe_for_access(VA + 5 * MIB, needed, 16, true, None, None, &mut bus)
+            .unwrap();
+        cache.mark_entry_gpu_dirty(VA + 5 * MIB, written.content_id);
+        bus.split(VA + 20 * MIB);
+
+        let (first, _) = bind(&mut cache, &mut bus, 6 * MIB, 16, true);
+        assert_eq!(windows(&cache)[0], (4 * MIB, 16 * MIB));
+        cache.mru_entries = SsboContentCache::default().mru_entries;
+        let (again, _) = bind(&mut cache, &mut bus, 6 * MIB, 16, true);
+        assert_eq!(first.content_id, again.content_id);
+
+        // It would take the window over the hole.
+        let _ = bind(&mut cache, &mut bus, 0, 16, true);
+        assert_eq!(windows(&cache)[0], (0, 20 * MIB));
     }
 
     #[test]

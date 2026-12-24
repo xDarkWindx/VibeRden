@@ -32,7 +32,8 @@ use crate::kepler_compute_sink::{
 };
 use crate::maxwell_3d_state::{BoundTextureSlot, Tex2dBindingSpec, tex_target_to_vk_types};
 use crate::resident_surfaces::FxHashMap;
-use crate::resources::{VkBufferEntry, VkUploadStreamRing, dev_handles};
+use crate::resources::{VkBufferEntry, dev_handles};
+use crate::upload_arena::UploadArena;
 use crate::{VkBackendError as E, VkHeadlessContext};
 
 const UNIFORM_KEEP_DIRECT_SLOTS: usize = 64;
@@ -893,7 +894,7 @@ fn prepare_ssbo_descriptors_into(
     shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
     min_ssbo_offset_align: u64,
     host_flags: Mpf,
-    ring: &mut VkUploadStreamRing,
+    arena: &mut UploadArena,
     transient: &mut DrawTransient,
     resident_ssbos: &mut ResidentSsboBuffers,
     stack: &mut [(u32, vk::DescriptorBufferInfo); 16],
@@ -922,7 +923,7 @@ fn prepare_ssbo_descriptors_into(
         } else {
             alloc_transient_buffer(
                 ctx,
-                ring,
+                arena,
                 group.bytes,
                 min_ssbo_offset_align,
                 BufUse::STORAGE_BUFFER,
@@ -972,7 +973,7 @@ fn prepare_ssbo_descriptors_into(
         {
             let (buf, offset) = alloc_transient_buffer(
                 ctx,
-                ring,
+                arena,
                 zeros,
                 min_ssbo_offset_align,
                 BufUse::STORAGE_BUFFER,
@@ -1004,7 +1005,7 @@ fn prepare_ssbo_descriptors_into(
         if !spec.writable {
             let (buf, offset) = alloc_transient_buffer(
                 ctx,
-                ring,
+                arena,
                 data,
                 min_ssbo_offset_align,
                 BufUse::STORAGE_BUFFER,
@@ -1036,32 +1037,19 @@ fn prepare_ssbo_descriptors_into(
     Ok(count)
 }
 
-const UPLOAD_RING_BYTES: u64 = 128 * 1024 * 1024;
-pub(super) const UBO_RING_ALIGN: u64 = 256;
-pub(super) const VERTEX_INDEX_RING_ALIGN: u64 = 16;
-
-pub(super) fn ensure_upload_ring<'a>(
-    ring_slot: &'a mut Option<VkUploadStreamRing>,
-    ctx: &VkHeadlessContext,
-) -> Res<&'a mut VkUploadStreamRing> {
-    if ring_slot.is_none() {
-        *ring_slot = Some(VkUploadStreamRing::new(ctx, UPLOAD_RING_BYTES)?);
-    }
-    ring_slot
-        .as_mut()
-        .ok_or(E::RecorderStateViolation("upload_ring_missing"))
-}
+pub(super) const UBO_UPLOAD_ALIGN: u64 = 256;
+pub(super) const GEOMETRY_UPLOAD_ALIGN: u64 = 16;
 
 pub(super) fn alloc_transient_buffer(
     ctx: &VkHeadlessContext,
-    ring: &mut VkUploadStreamRing,
+    arena: &mut UploadArena,
     bytes: &[u8],
     align: u64,
     fallback_usage: BufUse,
     host_flags: Mpf,
     transient: &mut DrawTransient,
 ) -> Res<(vk::Buffer, u64)> {
-    if let Some((buf, offset)) = ring.try_alloc(bytes, align, 1, 0) {
+    if let Some((buf, offset)) = arena.stage(ctx, bytes, align) {
         return Ok((buf, offset));
     }
     let len_u64 = u64::try_from(bytes.len())
@@ -1428,7 +1416,7 @@ pub(super) fn prepare_descriptors(
     max_uniform_buffer_range: u32,
     ubo_offset_align: u64,
     min_ssbo_offset_align: u64,
-    ring: &mut VkUploadStreamRing,
+    arena: &mut UploadArena,
     reusable_pool: vk::DescriptorPool,
     transient: &mut DrawTransient,
     resident_ssbos: &mut ResidentSsboBuffers,
@@ -1469,7 +1457,7 @@ pub(super) fn prepare_descriptors(
             .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
         let pair = alloc_transient_buffer(
             ctx,
-            ring,
+            arena,
             upload_slice,
             ubo_offset_align,
             BufUse::UNIFORM_BUFFER,
@@ -1592,7 +1580,7 @@ pub(super) fn prepare_descriptors(
                 shared_ssbos,
                 min_ssbo_offset_align,
                 host_flags,
-                ring,
+                arena,
                 transient,
                 resident_ssbos,
                 &mut ssbo_stack,
@@ -1961,7 +1949,7 @@ pub(super) fn upload_transient_vertex_buffers(
     layout: &Maxwell3dVertexLayout,
     vertex_buffers: &[(u32, &[u8])],
     host_flags: Mpf,
-    ring: &mut VkUploadStreamRing,
+    arena: &mut UploadArena,
     transient: &mut DrawTransient,
 ) -> Res<()> {
     if layout.attributes.is_empty() {
@@ -1973,9 +1961,9 @@ pub(super) fn upload_transient_vertex_buffers(
             .unwrap_or(&DUMMY_ZERO_VERTEX_INDEX_BYTES);
         let (buf, offset) = alloc_transient_buffer(
             ctx,
-            ring,
+            arena,
             bytes,
-            VERTEX_INDEX_RING_ALIGN,
+            GEOMETRY_UPLOAD_ALIGN,
             BufUse::VERTEX_BUFFER,
             host_flags,
             transient,

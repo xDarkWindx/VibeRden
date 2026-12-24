@@ -1,6 +1,6 @@
 //! Vulkan 1.3 GPU compute ASTC -> BC3 texture transcoder (Layer 2 `unsafe` island).
 //!
-//! Decodes linear deswizzled 16-byte ASTC blocks from the staging upload ring into a reusable
+//! Decodes linear deswizzled 16-byte ASTC blocks from the staging upload arena into a reusable
 //! `R8G8B8A8_UNORM` `image2DArray` scratch image (`astc_linear_decoder.comp`) and encodes each
 //! mip level into a reusable `DEVICE_LOCAL` BC3 scratch buffer (`bc_encoder.comp`), then copies
 //! directly into the target `BC3_UNORM_BLOCK` / `BC3_SRGB_BLOCK` resident texture.

@@ -14,8 +14,8 @@ use super::barriers::{cmd_resident_surface_barrier_layers, graphics_shader_stage
 use super::batch::{MAX_BATCHED_RESIDENT_OPS, SOFT_BATCHED_RESIDENT_OPS};
 use super::copy_images::{MipChainCopy, MipChainRequest, record_mip_chain_copies};
 use super::descriptors::{
-    MAX_POOLED_BUFFERS, MAX_POOLED_IMAGES, alloc_transient_buffer, ensure_upload_ring,
-    validate_shared_group_bounds, validate_shared_ssbo_group_bounds,
+    MAX_POOLED_BUFFERS, MAX_POOLED_IMAGES, alloc_transient_buffer, validate_shared_group_bounds,
+    validate_shared_ssbo_group_bounds,
 };
 use super::formats::is_bc_vk_format;
 use super::fused_draw::{DrawTransient, FusedTexUpload};
@@ -196,7 +196,7 @@ impl Maxwell3dVkSession {
             None
         };
 
-        // 3. Populate buffers (UBOs via upload_ring), resident VRAM storage images, and inline fallback images.
+        // 3. Populate buffers (UBOs via the upload arena), resident VRAM storage images, and inline fallback images.
         let mut ubo_descs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::with_capacity(req.ubos.len());
         let mut inline_ssbo_bufs: Vec<(u32, VkBufferEntry, usize, bool)> = Vec::new();
         let mut ssbo_descs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::new();
@@ -475,7 +475,7 @@ impl Maxwell3dVkSession {
                 for (binding, ubo) in &req.ubos {
                     match ubo {
                         ResidentComputeUbo::Inline(data) => {
-                            let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+                            let arena = &mut self.upload_arena;
                             let padded;
                             let src: &[u8] = if data.len() >= 16 {
                                 data.as_ref()
@@ -488,7 +488,7 @@ impl Maxwell3dVkSession {
                             let size = u64::try_from(src.len()).unwrap_or(16);
                             let (vk_buf, offset) = alloc_transient_buffer(
                                 ctx,
-                                ring,
+                                arena,
                                 src,
                                 min_ubo_align,
                                 vk::BufferUsageFlags::UNIFORM_BUFFER,

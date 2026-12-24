@@ -25,7 +25,8 @@ use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context_probe::vk_err;
 use crate::resident_surfaces::{ResidentSurfaceEntry, ResidentSurfaceKey};
-use crate::resources::{VkBufferEntry, VkUploadStreamRing, dev_handles};
+use crate::resources::{VkBufferEntry, dev_handles};
+use crate::upload_arena::UploadArena;
 
 pub(super) const SOFT_BATCHED_RESIDENT_OPS: u32 = 2048;
 pub(super) const MAX_BATCHED_RESIDENT_OPS: u32 = 4096;
@@ -35,7 +36,7 @@ pub(super) const MAX_EAGER_STAGING_POOL: usize = 8;
 pub(super) struct InFlightBatch {
     cb: vk::CommandBuffer,
     pub(super) desc_pool: vk::DescriptorPool,
-    pub(super) upload_ring: Option<VkUploadStreamRing>,
+    pub(super) upload_arena: UploadArena,
     pub(super) transient: DrawTransient,
     pub(super) fence: GpuFenceSeq,
 }
@@ -43,10 +44,10 @@ pub(super) struct InFlightBatch {
 pub(super) struct FreeBatchSlot {
     cb: vk::CommandBuffer,
     pub(super) desc_pool: vk::DescriptorPool,
-    pub(super) upload_ring: Option<VkUploadStreamRing>,
+    pub(super) upload_arena: UploadArena,
     pub(super) transient: DrawTransient,
 }
-const MIN_BATCH_RING_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
+const MIN_BATCH_UPLOAD_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) type PendingCoherenceCommit = (
     ResidentSurfaceKey,
@@ -324,9 +325,7 @@ impl Maxwell3dVkSession {
                     &mut batch.transient,
                 );
                 batch.transient.destroy_contents(ctx);
-                if let Some(ring) = batch.upload_ring.as_mut() {
-                    ring.reset_idle();
-                }
+                batch.upload_arena.reset(ctx);
                 if batch.desc_pool != vk::DescriptorPool::null() {
                     // SAFETY: `batch.fence` completed, so no GPU work references `batch.desc_pool`.
                     let _ = unsafe {
@@ -340,7 +339,7 @@ impl Maxwell3dVkSession {
                 self.free_batch_slots.push(FreeBatchSlot {
                     cb: batch.cb,
                     desc_pool: batch.desc_pool,
-                    upload_ring: batch.upload_ring,
+                    upload_arena: batch.upload_arena,
                     transient: batch.transient,
                 });
             }
@@ -430,9 +429,7 @@ impl Maxwell3dVkSession {
                 &mut batch.transient,
             );
             batch.transient.destroy_contents(ctx);
-            if let Some(ring) = batch.upload_ring.as_mut() {
-                ring.reset_idle();
-            }
+            batch.upload_arena.reset(ctx);
             if batch.desc_pool != vk::DescriptorPool::null() {
                 // SAFETY: `target_fence >= batch.fence` completed above.
                 let _ = unsafe {
@@ -446,7 +443,7 @@ impl Maxwell3dVkSession {
             self.free_batch_slots.push(FreeBatchSlot {
                 cb: batch.cb,
                 desc_pool: batch.desc_pool,
-                upload_ring: batch.upload_ring,
+                upload_arena: batch.upload_arena,
                 transient: batch.transient,
             });
         }
@@ -733,7 +730,7 @@ impl Maxwell3dVkSession {
         };
         let old_desc_pool =
             std::mem::replace(&mut self.reusable_desc_pool, vk::DescriptorPool::null());
-        let old_ring = self.upload_ring.take();
+        let old_arena = std::mem::take(&mut self.upload_arena);
         self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
         let old_transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
@@ -742,7 +739,7 @@ impl Maxwell3dVkSession {
         self.in_flight_batches.push_back(InFlightBatch {
             cb,
             desc_pool: old_desc_pool,
-            upload_ring: old_ring,
+            upload_arena: old_arena,
             transient: old_transient,
             fence: next_fence,
         });
@@ -752,7 +749,7 @@ impl Maxwell3dVkSession {
         if let Some(slot) = self.free_batch_slots.pop() {
             self.active_batch_cb = Some(slot.cb);
             self.reusable_desc_pool = slot.desc_pool;
-            self.upload_ring = slot.upload_ring;
+            self.upload_arena = slot.upload_arena;
             self.pending_transient = slot.transient;
         } else {
             let new_cb = self.alloc_primary_command_buffer()?;
@@ -761,7 +758,6 @@ impl Maxwell3dVkSession {
             let new_pool = create_reusable_descriptor_pool(dev)?;
             self.active_batch_cb = Some(new_cb);
             self.reusable_desc_pool = new_pool;
-            self.upload_ring = None;
         }
         Ok(Some(next_fence))
     }
@@ -805,11 +801,7 @@ impl Maxwell3dVkSession {
                 .fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if self
-            .upload_ring
-            .as_ref()
-            .is_some_and(|r| r.remaining_before_wrap() < MIN_BATCH_RING_HEADROOM_BYTES)
-        {
+        if !(self.upload_arena).has_room(MIN_BATCH_UPLOAD_HEADROOM_BYTES, 1) {
             self.perf
                 .vk_defer_reject_ring
                 .fetch_add(1, Ordering::Relaxed);

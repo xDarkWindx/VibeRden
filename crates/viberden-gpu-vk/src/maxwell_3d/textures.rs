@@ -10,7 +10,7 @@ use ash::vk;
 use ash::vk::{BufferUsageFlags as BufUse, ImageLayout as Lay, MemoryPropertyFlags as Mpf};
 use viberden_shader::ShaderStage;
 
-use super::descriptors::{UNKEYED_ID_BIT, ensure_upload_ring};
+use super::descriptors::UNKEYED_ID_BIT;
 use super::fused_draw::{DrawTransient, FusedTexUpload};
 use super::limits::Maxwell3dDeviceLimits;
 use super::perf::Vk3dPerfAtomics;
@@ -377,7 +377,7 @@ impl Maxwell3dVkSession {
     }
 
     /// Streams newly-decoded resident textures directly into `self.resident_textures` via the
-    /// upload ring and async batching without modifying `self.bound_textures`. Used to overlap
+    /// upload arena and async batching without modifying `self.bound_textures`. Used to overlap
     /// bindless heap ASTC decoding on the main thread with GPU uploads while keeping host RAM flat.
     #[expect(
         clippy::too_many_lines,
@@ -389,7 +389,7 @@ impl Maxwell3dVkSession {
         evict_content_ids: &[u64],
         clear_heap_bindings: bool,
     ) -> Res<()> {
-        const PRELOAD_RING_ALIGN: u64 = 256;
+        const PRELOAD_UPLOAD_ALIGN: u64 = 256;
         const PRELOAD_CHUNK_MAX_BYTES: u64 = 48 * 1024 * 1024;
         let t_tex = Instant::now();
         let mut transient = DrawTransient::empty();
@@ -428,13 +428,12 @@ impl Maxwell3dVkSession {
                 }
                 let data_len = u64::try_from(upload.data.len())
                     .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
-                let ring_low = !metadata_only
+                let arena_full = !metadata_only
                     && data_len <= 16 * 1024 * 1024
-                    && self.upload_ring.as_ref().is_some_and(|r| {
-                        r.remaining_before_wrap() < data_len.saturating_add(PRELOAD_RING_ALIGN)
-                    });
+                    && !self.upload_arena.has_room(data_len, PRELOAD_UPLOAD_ALIGN);
                 if !uploads.is_empty()
-                    && (chunk_bytes.saturating_add(data_len) > PRELOAD_CHUNK_MAX_BYTES || ring_low)
+                    && (chunk_bytes.saturating_add(data_len) > PRELOAD_CHUNK_MAX_BYTES
+                        || arena_full)
                 {
                     let cb = self.acquire_batched_command_buffer()?;
                     {
@@ -480,13 +479,13 @@ impl Maxwell3dVkSession {
                     if metadata_only {
                         (tex, None, None)
                     } else {
-                        let ring_alloc = if data_len <= 16 * 1024 * 1024 {
-                            let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
-                            ring.try_alloc(upload.data, PRELOAD_RING_ALIGN, 1, 0)
+                        let staged = if data_len <= 16 * 1024 * 1024 {
+                            self.upload_arena
+                                .stage(ctx, upload.data, PRELOAD_UPLOAD_ALIGN)
                         } else {
                             None
                         };
-                        if let Some((buf, off)) = ring_alloc {
+                        if let Some((buf, off)) = staged {
                             (tex, Some((buf, off)), None)
                         } else {
                             let buf = match VkBufferEntry::create(

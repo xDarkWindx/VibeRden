@@ -32,6 +32,7 @@ pub mod shaders;
 pub(crate) mod shared_list;
 pub(crate) mod surface_bytes;
 pub(crate) mod swapchain;
+pub(crate) mod upload_arena;
 #[cfg(windows)]
 pub(crate) mod win32_headless;
 pub mod window_presenter;

@@ -837,13 +837,13 @@ fn gpu_differences(
 }
 
 #[test]
-fn a_buffer_upload_goes_out_with_the_batch_whose_ring_holds_its_bytes() {
+fn a_buffer_upload_goes_out_with_the_batch_whose_arena_holds_its_bytes() {
     let mut session = new_async_session(4, 4);
     session
         .upload_resident_ssbos(&[upload_of(1, vec![0x5A; 4096])])
         .unwrap();
-    // Preparing the rest of a draw may submit the batch, and its ring serves the uploads that come
-    // after the next one. A long copy keeps the device busy while that ring is written again.
+    // Preparing the rest of a draw may submit the batch, and its arena serves the uploads that come
+    // after the next one. A long copy keeps the device busy while that arena is written again.
     session.submit_pending_batch_async().unwrap();
     session.wait_all_in_flight_batches().unwrap();
     session

@@ -68,7 +68,8 @@ use crate::maxwell_3d_state::{
 use crate::resident_surfaces::{
     FxHashMap, FxHashSet, ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfaceTable,
 };
-use crate::resources::{VkBufferEntry, VkUploadStreamRing, dev_handles};
+use crate::resources::{VkBufferEntry, dev_handles};
+use crate::upload_arena::UploadArena;
 use crate::window_presenter::WindowSwapchainCore;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
@@ -409,7 +410,7 @@ pub struct Maxwell3dVkSession {
     depth_readback_staging: Option<VkBufferEntry>,
     stencil_upload_staging: Option<VkBufferEntry>,
     stencil_readback_staging: Option<VkBufferEntry>,
-    upload_ring: Option<VkUploadStreamRing>,
+    upload_arena: UploadArena,
     reusable_desc_pool: vk::DescriptorPool,
     uniform_keep_cache: UniformKeepCache,
     desc_set_cache: DescSetCache,
@@ -629,7 +630,7 @@ impl Maxwell3dVkSession {
             depth_readback_staging: None,
             stencil_upload_staging: None,
             stencil_readback_staging: None,
-            upload_ring: None,
+            upload_arena: UploadArena::default(),
             reusable_desc_pool,
             uniform_keep_cache: UniformKeepCache::new(),
             desc_set_cache: DescSetCache::default(),
@@ -946,27 +947,21 @@ impl Maxwell3dVkSession {
             // SAFETY: Device is idle and all command buffers referencing `desc_pool` have completed.
             unsafe { dev.destroy_descriptor_pool(desc_pool, None) };
         }
-        if let Some(ring) = self.upload_ring.take() {
-            ring.destroy(ctx);
-        }
+        std::mem::take(&mut self.upload_arena).destroy(ctx);
         for batch in self.in_flight_batches.drain(..) {
             batch.transient.destroy(ctx);
             if batch.desc_pool != vk::DescriptorPool::null() {
                 // SAFETY: Device is idle.
                 unsafe { dev.destroy_descriptor_pool(batch.desc_pool, None) };
             }
-            if let Some(ring) = batch.upload_ring {
-                ring.destroy(ctx);
-            }
+            batch.upload_arena.destroy(ctx);
         }
         for slot in self.free_batch_slots.drain(..) {
             if slot.desc_pool != vk::DescriptorPool::null() {
                 // SAFETY: Device is idle.
                 unsafe { dev.destroy_descriptor_pool(slot.desc_pool, None) };
             }
-            if let Some(ring) = slot.upload_ring {
-                ring.destroy(ctx);
-            }
+            slot.upload_arena.destroy(ctx);
         }
         if self.vk_pipeline_cache != vk::PipelineCache::null() {
             let cache = std::mem::replace(&mut self.vk_pipeline_cache, vk::PipelineCache::null());

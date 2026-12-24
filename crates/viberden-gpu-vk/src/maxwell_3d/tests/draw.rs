@@ -2087,7 +2087,7 @@ fn fused_draw_failure_does_not_mark_unsubmitted_texture_as_cached() {
 }
 
 #[test]
-fn vertex_buffer_size_clamp_prevents_stale_upload_ring_reads() {
+fn vertex_buffer_size_clamp_prevents_stale_upload_reads() {
     let policies = PolicySet::resolve(&[], None).effective;
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation: true,
@@ -2151,14 +2151,14 @@ fn vertex_buffer_size_clamp_prevents_stale_upload_ring_reads() {
         rasterizer_state: RasterizerState::default(),
     };
 
-    // Draw 1: populates the upload ring with 3 green vertices on binding 1.
+    // Draw 1: populates the upload arena with 3 green vertices on binding 1.
     session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
     session.draw_arrays(&desc1, 3, 0).unwrap();
     let px1 = session.readback_color_raw().unwrap();
     assert_eq!(pixel_at(&px1, 4, 0, 0), [0, 255, 0, 255]);
     assert_eq!(pixel_at(&px1, 4, 3, 0), [0, 255, 0, 255]);
 
-    // Draw 2: reuses the reset upload ring with only 1 vertex on binding 1, but draws 3 vertices.
+    // Draw 2: reuses the reset upload arena with only 1 vertex on binding 1, but draws 3 vertices.
     // `cmd_bind_vertex_buffers2` size clamping must prevent vertices 1 & 2 from reading draw 1 bytes.
     let colors_1 = [0u8, 255, 0, 255];
     let vbs_draw2 = [(0, positions.as_slice()), (1, colors_1.as_slice())];
@@ -2175,7 +2175,7 @@ fn vertex_buffer_size_clamp_prevents_stale_upload_ring_reads() {
     assert_ne!(
         corner_right,
         [0, 255, 0, 255],
-        "OOB vertices must not read stale green bytes from draw 1 in upload ring"
+        "OOB vertices must not read stale green bytes from draw 1 in upload arena"
     );
     assert!(
         corner_right[1] < 180,

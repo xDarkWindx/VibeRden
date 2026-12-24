@@ -348,7 +348,7 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) storage_images: &'a [Maxwell3dStorageImageInput<'a>],
     pub(crate) resident_storage_images: &'a [ResidentGraphicsStorageImageReq],
     /// GPU-resident vertex buffer bindings `(binding, content_id, offset, size_bytes)` stored in
-    /// `self.resident_ssbos`, avoiding per-draw CPU reads and upload-ring copies.
+    /// `self.resident_ssbos`, avoiding per-draw CPU reads and upload copies.
     pub(crate) resident_vbs: &'a [(u32, u64, u64, u64)],
     /// GPU-resident index buffer binding `(content_id, offset_at_first_index, slice_bytes)` stored
     /// in `self.resident_ssbos`.

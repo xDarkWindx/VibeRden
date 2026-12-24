@@ -14,8 +14,8 @@ use viberden_shader::{DRAW_INSTANCE_OFFSET_PUSH_CONSTANT, ShaderStage};
 
 use super::barriers::make_readback_host_barrier;
 use super::descriptors::{
-    Maxwell3dStorageImageInput, PreparedSet0, VERTEX_INDEX_RING_ALIGN, alloc_transient_buffer,
-    bind_bindless_heap, cmd_ssbo_write_barrier_if_needed, ensure_upload_ring, prepare_descriptors,
+    GEOMETRY_UPLOAD_ALIGN, Maxwell3dStorageImageInput, PreparedSet0, alloc_transient_buffer,
+    bind_bindless_heap, cmd_ssbo_write_barrier_if_needed, prepare_descriptors,
     record_storage_images_readback, record_storage_images_upload, upload_transient_vertex_buffers,
 };
 use super::pipeline::{
@@ -992,7 +992,7 @@ impl Maxwell3dVkSession {
         force_unorm_depth_bias: bool,
         transient: &mut DrawTransient,
     ) -> Res<Maxwell3dResourceReadbacks> {
-        // This draw goes out alone. What it takes from the ring and the descriptor pool must not
+        // This draw goes out alone. What it takes from the arena and the descriptor pool must not
         // belong to a batch that is still open: sending that one recycles both.
         self.flush_pending_batch()?;
         let (width, height, color_targets): (u32, u32, Vec<(Lay, vk::Image, vk::ImageView)>) = {
@@ -1167,21 +1167,21 @@ impl Maxwell3dVkSession {
         let reusable_pool = self.reusable_desc_pool;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
-        let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+        let arena = &mut self.upload_arena;
         upload_transient_vertex_buffers(
             ctx,
             desc.vertex_layout,
             desc.vertex_buffers,
             host_flags,
-            ring,
+            arena,
             transient,
         )?;
         if let Some(ib_bytes) = prepared_ib {
             let (buf, offset) = alloc_transient_buffer(
                 ctx,
-                ring,
+                arena,
                 ib_bytes,
-                VERTEX_INDEX_RING_ALIGN,
+                GEOMETRY_UPLOAD_ALIGN,
                 BufUse::INDEX_BUFFER,
                 host_flags,
                 transient,
@@ -1202,7 +1202,7 @@ impl Maxwell3dVkSession {
             max_ubo_range,
             ubo_offset_align,
             min_ssbo_align,
-            ring,
+            arena,
             reusable_pool,
             transient,
             &mut self.resident_ssbos,
@@ -1626,8 +1626,8 @@ impl Maxwell3dVkSession {
     pub(super) fn reset_transient_draw_pools(&mut self) {
         self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
-        if let Some(ring) = self.upload_ring.as_mut() {
-            ring.reset_idle();
+        if let Some(ctx) = self.context.as_ref() {
+            self.upload_arena.reset(ctx);
         }
         if self.reusable_desc_pool != vk::DescriptorPool::null()
             && let Some(ctx) = self.context.as_ref()
@@ -1797,7 +1797,7 @@ impl Maxwell3dVkSession {
     ) -> Res<()> {
         const TEX_CHUNK_MAX_COUNT: usize = 128;
         const TEX_CHUNK_MAX_BYTES: u64 = 48 * 1024 * 1024;
-        const TEX_RING_ALIGN: u64 = 256;
+        const TEX_UPLOAD_ALIGN: u64 = 256;
 
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         uploads.clear();
@@ -1948,17 +1948,15 @@ impl Maxwell3dVkSession {
             let metadata_only = upload.data.is_empty() && upload.mip_regions.is_empty();
             let data_len = u64::try_from(upload.data.len())
                 .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
-            let ring_low = allow_chunked_flush
+            let arena_full = allow_chunked_flush
                 && !metadata_only
                 && data_len <= 16 * 1024 * 1024
-                && self.upload_ring.as_ref().is_some_and(|r| {
-                    r.remaining_before_wrap() < data_len.saturating_add(TEX_RING_ALIGN)
-                });
+                && !self.upload_arena.has_room(data_len, TEX_UPLOAD_ALIGN);
             if allow_chunked_flush
                 && !uploads.is_empty()
                 && (uploads.len() >= TEX_CHUNK_MAX_COUNT
                     || chunk_bytes.saturating_add(data_len) > TEX_CHUNK_MAX_BYTES
-                    || ring_low)
+                    || arena_full)
             {
                 let cb = self.acquire_batched_command_buffer()?;
                 {
@@ -2012,13 +2010,12 @@ impl Maxwell3dVkSession {
                 if metadata_only {
                     (tex, view, None, None)
                 } else {
-                    let ring_alloc = if allow_chunked_flush && data_len <= 16 * 1024 * 1024 {
-                        let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
-                        ring.try_alloc(upload.data, TEX_RING_ALIGN, 1, 0)
+                    let staged = if allow_chunked_flush && data_len <= 16 * 1024 * 1024 {
+                        self.upload_arena.stage(ctx, upload.data, TEX_UPLOAD_ALIGN)
                     } else {
                         None
                     };
-                    if let Some((buf, off)) = ring_alloc {
+                    if let Some((buf, off)) = staged {
                         (tex, view, Some((buf, off)), None)
                     } else {
                         let buf = match VkBufferEntry::create(
@@ -2191,21 +2188,21 @@ impl Maxwell3dVkSession {
         let reusable_pool = self.reusable_desc_pool;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
-        let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+        let arena = &mut self.upload_arena;
         upload_transient_vertex_buffers(
             ctx,
             req.desc.vertex_layout,
             req.desc.vertex_buffers,
             host_flags,
-            ring,
+            arena,
             transient,
         )?;
         if let Some(ib_bytes) = prepared_ib {
             let (buf, offset) = alloc_transient_buffer(
                 ctx,
-                ring,
+                arena,
                 ib_bytes,
-                VERTEX_INDEX_RING_ALIGN,
+                GEOMETRY_UPLOAD_ALIGN,
                 BufUse::INDEX_BUFFER,
                 host_flags,
                 transient,
@@ -2226,7 +2223,7 @@ impl Maxwell3dVkSession {
             max_ubo_range,
             ubo_offset_align,
             min_ssbo_align,
-            ring,
+            arena,
             reusable_pool,
             transient,
             &mut self.resident_ssbos,

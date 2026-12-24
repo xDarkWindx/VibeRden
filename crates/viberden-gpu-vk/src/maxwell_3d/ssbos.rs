@@ -13,7 +13,7 @@ use viberden_types::GpuFenceSeq;
 
 use super::barriers::{buffer_writers, graphics_shader_stages};
 use super::batch::MAX_EAGER_STAGING_POOL;
-use super::descriptors::{alloc_transient_buffer, ensure_upload_ring};
+use super::descriptors::alloc_transient_buffer;
 use super::fused_draw::DrawTransient;
 use super::perf::Vk3dPerfAtomics;
 use super::requests::ResidentSsboUpdate;
@@ -21,7 +21,8 @@ use super::{Maxwell3dVkSession, Res, SsboReadback, finished_err};
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context_probe::vk_err;
 use crate::resident_surfaces::FxHashMap;
-use crate::resources::{VkBufferEntry, VkUploadStreamRing, dev_handles};
+use crate::resources::{VkBufferEntry, dev_handles};
+use crate::upload_arena::UploadArena;
 use crate::{VkBackendError as E, VkHeadlessContext};
 
 /// An eager SSBO readback once its staging buffer exists.
@@ -349,14 +350,14 @@ impl ResidentSsboBuffers {
         self.draw_resident_ubos.get(&(stage.as_u8(), slot)).copied()
     }
 
-    /// Stages the bytes of `updates` in `ring` and lists the copies that move them.
+    /// Stages the bytes of `updates` in `arena` and lists the copies that move them.
     ///
     /// Only [`Maxwell3dVkSession::upload_resident_ssbos`] calls it: the copies have to be recorded
-    /// before anything can submit the batch that owns `ring`.
+    /// before anything can submit the batch that owns `arena`.
     fn apply_updates_into(
         &mut self,
         ctx: &VkHeadlessContext,
-        ring: &mut VkUploadStreamRing,
+        arena: &mut UploadArena,
         host_flags: Mpf,
         updates: &[ResidentSsboUpdate],
         transient: &mut DrawTransient,
@@ -410,7 +411,7 @@ impl ResidentSsboBuffers {
                         let dst_buf = entry.buffer;
                         let (src_buf, src_off) = match alloc_transient_buffer(
                             ctx,
-                            ring,
+                            arena,
                             bytes,
                             4,
                             BufUse::TRANSFER_SRC,
@@ -476,7 +477,7 @@ impl ResidentSsboBuffers {
                         }
                         let (src_buf, src_off) = alloc_transient_buffer(
                             ctx,
-                            ring,
+                            arena,
                             patch_bytes,
                             4,
                             BufUse::TRANSFER_SRC,
@@ -930,9 +931,9 @@ impl Maxwell3dVkSession {
 
     /// Stages updates of resident buffers and records their copies in the same step.
     ///
-    /// The staged bytes live in the upload ring of the batch being recorded, and that ring starts
+    /// The staged bytes live in the upload arena of the batch being recorded, and that starts
     /// over once the batch completes. A submission between staging and recording would leave the
-    /// copies in a later batch, reading a ring that other uploads may already have overwritten.
+    /// copies in a later batch, reading an arena that other uploads may already have overwritten.
     pub(super) fn upload_resident_ssbos(&mut self, updates: &[ResidentSsboUpdate]) -> Res<()> {
         if updates.is_empty() {
             return Ok(());
@@ -941,11 +942,11 @@ impl Maxwell3dVkSession {
         let mut copies = std::mem::take(&mut self.resident_ssbos.copy_scratch);
         copies.clear();
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+        let arena = &mut self.upload_arena;
         // The batch that records the copies also keeps their sources and the replaced buffers.
         let applied = self.resident_ssbos.apply_updates_into(
             ctx,
-            ring,
+            arena,
             Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT),
             updates,
             &mut self.pending_transient,

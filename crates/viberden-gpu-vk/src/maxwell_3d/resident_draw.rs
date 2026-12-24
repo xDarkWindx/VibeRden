@@ -22,9 +22,9 @@ use super::copy_images::{
     record_mip_chain_copies,
 };
 use super::descriptors::{
-    VERTEX_INDEX_RING_ALIGN, alloc_transient_buffer, bind_bindless_heap,
-    cmd_ssbo_write_barrier_if_needed, ensure_upload_ring, prepare_descriptors,
-    record_storage_images_readback, record_storage_images_upload,
+    GEOMETRY_UPLOAD_ALIGN, alloc_transient_buffer, bind_bindless_heap,
+    cmd_ssbo_write_barrier_if_needed, prepare_descriptors, record_storage_images_readback,
+    record_storage_images_upload,
 };
 use super::fused_draw::{
     DrawTransient, FusedTexUpload, check_mesh_groups, record_draw_invocation_cached,
@@ -291,7 +291,7 @@ impl Maxwell3dVkSession {
             true,
             tex_uploads_out,
         )?;
-        // Like buffer uploads, the texels live in the ring of this batch: binding the heap below may
+        // Like buffer uploads, the texels live in the arena of this batch: binding the heap below may
         // submit it, and the copies have to go with it.
         if !tex_uploads_out.is_empty() {
             self.record_draw_texture_uploads(tex_uploads_out, transient)?;
@@ -907,7 +907,7 @@ impl Maxwell3dVkSession {
             let reusable_pool = self.reusable_desc_pool;
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
-            let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+            let arena = &mut self.upload_arena;
             let t_vb = self.perf.start_timer();
             let mut vb_ib_bytes = 0u64;
             if !req.desc.vertex_layout.attributes.is_empty() {
@@ -931,9 +931,9 @@ impl Maxwell3dVkSession {
                     vb_ib_bytes = vb_ib_bytes.saturating_add(bytes.len() as u64);
                     let (buf, offset) = alloc_transient_buffer(
                         ctx,
-                        ring,
+                        arena,
                         bytes,
-                        VERTEX_INDEX_RING_ALIGN,
+                        GEOMETRY_UPLOAD_ALIGN,
                         BufUse::VERTEX_BUFFER,
                         host_flags,
                         transient,
@@ -956,9 +956,9 @@ impl Maxwell3dVkSession {
                 vb_ib_bytes = vb_ib_bytes.saturating_add(ib_bytes.len() as u64);
                 let (buf, offset) = alloc_transient_buffer(
                     ctx,
-                    ring,
+                    arena,
                     ib_bytes,
-                    VERTEX_INDEX_RING_ALIGN,
+                    GEOMETRY_UPLOAD_ALIGN,
                     BufUse::INDEX_BUFFER,
                     host_flags,
                     transient,
@@ -983,7 +983,7 @@ impl Maxwell3dVkSession {
                 max_ubo_range,
                 ubo_offset_align,
                 min_ssbo_align,
-                ring,
+                arena,
                 reusable_pool,
                 transient,
                 &mut self.resident_ssbos,

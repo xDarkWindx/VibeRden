@@ -4,7 +4,7 @@ use ash::vk;
 use viberden_shader::DeviceCaps as ShaderDeviceCaps;
 
 use super::Res;
-use super::descriptors::UBO_RING_ALIGN;
+use super::descriptors::UBO_UPLOAD_ALIGN;
 use crate::maxwell_3d_state::{ListRestart, Maxwell3dSampleCount};
 use crate::resources::dev_handles;
 use crate::{VkBackendError as E, VkHeadlessContext};
@@ -336,10 +336,10 @@ impl Maxwell3dDeviceLimits {
     #[must_use]
     pub const fn effective_ubo_offset_align(&self) -> u64 {
         let min_align = self.min_uniform_buffer_offset_alignment as u64;
-        if min_align > UBO_RING_ALIGN {
+        if min_align > UBO_UPLOAD_ALIGN {
             min_align.next_power_of_two()
         } else {
-            UBO_RING_ALIGN
+            UBO_UPLOAD_ALIGN
         }
     }
 

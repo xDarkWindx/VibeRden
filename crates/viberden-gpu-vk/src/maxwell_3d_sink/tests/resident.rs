@@ -561,6 +561,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
         through_memory: "",
         out_heap_candidates: Vec::new(),
         out_heap_mip_candidates: Vec::new(),
+        out_covered: Vec::new(),
     };
     assert!(
         try_resolve_resident_tex_binding(
@@ -627,6 +628,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
         through_memory: "",
         out_heap_candidates: Vec::new(),
         out_heap_mip_candidates: Vec::new(),
+        out_covered: Vec::new(),
     };
     assert!(
         try_resolve_resident_tex_binding(
@@ -944,6 +946,7 @@ fn probe_b1_texture_2d_no_mipmap_sees_updated_rt_after_clear() {
             through_memory: "",
             out_heap_candidates: Vec::new(),
             out_heap_mip_candidates: Vec::new(),
+            out_covered: Vec::new(),
         };
         let decoded = fetch_maxwell_textures_2d_inner(
             ShaderStage::Fragment,
@@ -1405,6 +1408,7 @@ fn probe_b4_mip_view_res_min_mip_level_1_returns_mip1_not_mip0() {
         through_memory: "",
         out_heap_candidates: Vec::new(),
         out_heap_mip_candidates: Vec::new(),
+        out_covered: Vec::new(),
     };
     assert!(
         !try_resolve_resident_tex_binding(

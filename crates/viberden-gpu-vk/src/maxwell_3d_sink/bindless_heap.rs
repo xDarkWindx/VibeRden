@@ -712,13 +712,9 @@ pub(super) fn fetch_bindless_heap(
                         bus,
                     ) {
                     if !overlap_phys.is_empty()
-                        && let Some(res_ctx) = resident_ctx.as_deref()
+                        && let Some(res_ctx) = resident_ctx.as_deref_mut()
                     {
-                        let is_mismatched_transient_alias = res_ctx
-                            .surfaces
-                            .drawn_on(&overlap_phys)
-                            .any(|s| s.key.phys_ranges.as_ref() != overlap_phys.as_slice());
-                        if is_mismatched_transient_alias {
+                        if res_ctx.is_covered(index, &decoded_tic, &overlap_phys) {
                             out.skipped = out.skipped.saturating_add(1);
                             continue;
                         }
@@ -1093,6 +1089,8 @@ pub(super) struct CachedBindlessHeapState {
     /// Exact TIC slots that returned `UnmappedGpuVa` when resolved; probed selectively on
     /// pure-map generation changes without disabling incremental invalidation for mapped slots.
     pub(super) unmapped_tic_slots: Vec<u32>,
+    /// Places that are empty because a surface is drawn over a part of their memory.
+    pub(super) covered: FxHashMap<u32, CoveredTexture>,
     /// Invalidation-only mapping generation (`effective_mapping_epochs`) compatible with
     /// `GpuMemoryBus::invalidated_ranges_since`.
     pub(super) gmmu_gen: u64,
@@ -1249,6 +1247,15 @@ fn each_interval_over(
 
 /// Changed descriptors above this count rebuild the heap instead of patching it.
 pub(super) const MAX_INCREMENTAL_HEAP_PATCH: usize = 2048;
+
+/// A texture that the heap leaves out while a surface is drawn over a part of its memory.
+#[derive(Debug, Clone)]
+pub(super) struct CoveredTexture {
+    pub(super) address: GpuVAddr,
+    pub(super) len: u64,
+    /// `(start, len)`. Empty when the mapping changed since.
+    pub(super) ranges: PhysRangeList,
+}
 
 impl CachedBindlessHeapState {
     #[inline]
@@ -2172,6 +2179,7 @@ impl CachedBindlessHeapState {
             self.raw_host_epoch = cur_raw_host;
         }
         let mut any_cand_changed = false;
+        let mut covered_moved = false;
         if mapping_changed {
             let mut phys_scratch = Vec::new();
             let mut now_at = |va: GpuVAddr, len: u64| -> PhysRangeList {
@@ -2209,11 +2217,18 @@ impl CachedBindlessHeapState {
                 true
             });
             any_cand_changed = !incremental_inval || surfaces_moved || chains_moved;
+            for texture in self.covered.values_mut() {
+                if may_have_moved(texture.address, texture.len, &texture.ranges) {
+                    texture.ranges = Arc::from([]);
+                    covered_moved = true;
+                }
+            }
             self.gmmu_gen = cur_gmmu_val;
             self.host_epoch = cur_host;
         }
         let mut rematched = self.no_rematched_slots();
         let surfaces_changed = any_cand_changed
+            || covered_moved
             || self.topology_epoch != topology_epoch
             || self.land_epoch != land_epoch
             || (self.follows_mirror && self.mirror_epoch != mirror_epoch);
@@ -2314,6 +2329,7 @@ mod tests {
             },
             via_header_index: false,
             unmapped_tic_slots: Vec::new(),
+            covered: FxHashMap::default(),
             gmmu_gen: 1,
             host_epoch: Some(1),
             raw_gmmu_gen: Some(1),

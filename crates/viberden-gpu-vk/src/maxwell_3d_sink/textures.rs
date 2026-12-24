@@ -16,7 +16,7 @@ use viberden_hw_spec::maxwell::{
 use viberden_shader::{ShaderStage, TexTarget, Texture2dBinding, texture_2d_descriptor_binding};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
-use super::bindless_heap::{CachedHeapCandidateSlot, CachedHeapMipChainCandidate};
+use super::bindless_heap::{CachedHeapCandidateSlot, CachedHeapMipChainCandidate, CoveredTexture};
 use super::cbufs::{read_cbuf_word, read_native_root_table_word, stage_const_buffers};
 use super::descriptor_cache::{
     CachedResidentTexFast, CachedResidentTexFastSource, CachedStaticTexFast, CachedTicSlot,
@@ -94,9 +94,33 @@ pub(super) struct ResidentTexLookupCtx<'a> {
     pub(super) through_memory: &'static str,
     pub(super) out_heap_candidates: Vec<CachedHeapCandidateSlot>,
     pub(super) out_heap_mip_candidates: Vec<CachedHeapMipChainCandidate>,
+    /// Places of the heap that stay empty while a surface is drawn over their memory.
+    pub(super) out_covered: Vec<(u32, CoveredTexture)>,
 }
 
 impl ResidentTexLookupCtx<'_> {
+    /// Whether place `slot` of the heap stays empty for now: `ranges`, the memory of `tic`, holds a
+    /// part of a drawn surface or of several. Most such descriptors are left from another use of the
+    /// memory, and to land live targets for them is work for nothing.
+    pub(super) fn is_covered(
+        &mut self,
+        slot: u32,
+        tic: &TicDescriptor,
+        ranges: &[(u64, u64)],
+    ) -> bool {
+        let covered = (self.surfaces.drawn_on(ranges))
+            .any(|surface| surface.key.phys_ranges.as_ref() != ranges);
+        if covered {
+            let texture = CoveredTexture {
+                address: tic.address,
+                len: compute_tic_cache_footprint(tic).unwrap_or(1),
+                ranges: ranges.into(),
+            };
+            self.out_covered.push((slot, texture));
+        }
+        covered
+    }
+
     /// `false`: no surface stands for the texture, because of `why`.
     pub(super) const fn goes_through_memory(&mut self, why: &'static str) -> bool {
         self.through_memory = why;
@@ -1356,20 +1380,10 @@ pub(super) fn resolve_tic_texture(
         if !overlap_phys.is_empty()
             && let Some(res_ctx) = resident_ctx.as_deref_mut()
         {
-            // During speculative bindless heap walks, a stale TIC pointing into a transient
-            // render-graph pool currently occupied by active dirty RTs with different physical
-            // extents (e.g. a sub-allocation or multi-RT overlap) is a dead alias; skip it
-            // instead of landing live render targets to CPU RAM.
-            if speculative_heap {
-                let is_mismatched_transient_alias = res_ctx
-                    .surfaces
-                    .drawn_on(&overlap_phys)
-                    .any(|s| s.key.phys_ranges.as_ref() != overlap_phys.as_slice());
-                if is_mismatched_transient_alias {
-                    return Err(GpuExecError::InvalidSurface(
-                        "bindless_heap_transient_alias",
-                    ));
-                }
+            if speculative_heap && res_ctx.is_covered(slot, &tic, &overlap_phys) {
+                return Err(GpuExecError::InvalidSurface(
+                    "bindless_heap_transient_alias",
+                ));
             }
             if !speculative_heap
                 && let Some(cache) = cache.as_deref_mut()

@@ -594,6 +594,7 @@ impl VkMaxwell3dSink {
             through_memory: "",
             out_heap_candidates: Vec::new(),
             out_heap_mip_candidates: Vec::new(),
+            out_covered: Vec::new(),
         };
         let t_tex = self.perf.start_timer();
         let root_tables = cmd.native_root_tables.as_deref();
@@ -1638,11 +1639,7 @@ impl VkMaxwell3dSink {
                                     bus,
                                 ) {
                                 if !overlap_phys.is_empty() {
-                                    let is_mismatched_transient_alias =
-                                        surfaces.drawn_on(&overlap_phys).any(|s| {
-                                            s.key.phys_ranges.as_ref() != overlap_phys.as_slice()
-                                        });
-                                    if is_mismatched_transient_alias {
+                                    if res_tex_ctx.is_covered(slot, &decoded_tic, &overlap_phys) {
                                         cleared_tics.push(slot);
                                         continue;
                                     }
@@ -1934,7 +1931,9 @@ impl VkMaxwell3dSink {
                         }
                         for &(slot, _) in &patch.changed_tics {
                             cached.unwatch(slot);
+                            cached.covered.remove(&slot);
                         }
+                        cached.covered.extend(res_tex_ctx.out_covered.drain(..));
                         let mut all_trackable = true;
                         for tex in &patch_textures {
                             let Some(r) = tex.guest_range else { continue };
@@ -2380,6 +2379,7 @@ impl VkMaxwell3dSink {
                                 sampler_pool: cmd.tsc_pool,
                                 via_header_index: ctx.via_header_index,
                                 unmapped_tic_slots: std::mem::take(&mut fetch.unmapped_tic_slots),
+                                covered: res_tex_ctx.out_covered.drain(..).collect(),
                                 gmmu_gen,
                                 host_epoch: pre_inval_host,
                                 raw_gmmu_gen: pre_raw_gmmu,

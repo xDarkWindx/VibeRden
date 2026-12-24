@@ -688,6 +688,7 @@ impl VkMaxwell3dSink {
                     through_memory: "",
                     out_heap_candidates: Vec::new(),
                     out_heap_mip_candidates: Vec::new(),
+                    out_covered: Vec::new(),
                 },
                 cache: &mut self.texture_cache,
                 scratch: &mut scratch_for_cp,

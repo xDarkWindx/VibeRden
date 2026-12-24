@@ -567,6 +567,10 @@ struct ResidentTestBus {
     write_epoch: u64,
     /// Counts new mappings as well, unlike the epochs of what stopped being mapped.
     mapping_gen: u64,
+    /// Counts mappings that went away or changed.
+    moved_mappings: u64,
+    /// The only virtual addresses whose mapping moved, for who asks which.
+    moved: Option<(u64, u64)>,
     /// Memory whose reads are counted.
     counted: std::ops::Range<u64>,
     counted_reads: u64,
@@ -590,6 +594,8 @@ impl ResidentTestBus {
             rejected_land_calls: 0,
             write_epoch: 1,
             mapping_gen: 1,
+            moved_mappings: 1,
+            moved: None,
             counted: 0..0,
             counted_reads: 0,
             arm_calls: 0,
@@ -814,7 +820,18 @@ impl GpuMemoryBus for ResidentTestBus {
     }
 
     fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
-        Some((1, 1))
+        Some((self.moved_mappings, 1))
+    }
+
+    fn invalidated_ranges_since(
+        &self,
+        _prev_gmmu_inval: u64,
+        _prev_host_inval: u64,
+        out_gpu_vas: &mut Vec<(u64, u64)>,
+        _out_phys: &mut Vec<(u64, u64)>,
+    ) -> bool {
+        out_gpu_vas.extend(self.moved);
+        self.moved.is_some()
     }
 
     fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {

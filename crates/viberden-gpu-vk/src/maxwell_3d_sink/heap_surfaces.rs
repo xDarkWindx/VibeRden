@@ -230,6 +230,12 @@ impl CachedBindlessHeapState {
                 }
             }
         }
+        // Textures that were left out for a surface over a part of them.
+        for (&slot, texture) in &self.covered {
+            if (texture.ranges.is_empty() || touched(&texture.ranges)) && !has_slot(found, slot) {
+                again.push(slot);
+            }
+        }
         // Without a surface they go back to guest memory or to nothing.
         again.extend(left.into_iter().filter(|&slot| !has_slot(found, slot)));
 

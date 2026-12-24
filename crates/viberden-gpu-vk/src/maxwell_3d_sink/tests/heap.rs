@@ -100,13 +100,17 @@ impl Heap {
         self.scene.bus.cpu_write(TEXTURE_SAMPLERS, &bytes);
     }
 
+    fn draw(&mut self) {
+        let Scene {
+            sink, show, bus, ..
+        } = &mut self.scene;
+        sink.draw(show, bus).unwrap();
+    }
+
     /// What a program reads through slot `slot`.
     fn show(&mut self, slot: u32) -> [u8; 4] {
         self.scene.bus.cpu_write(CONSTANTS, &slot.to_le_bytes());
-        self.scene
-            .sink
-            .draw(&self.scene.show, &mut self.scene.bus)
-            .unwrap();
+        self.draw();
         self.land(TARGET);
         let mut texel = [0; 4];
         self.scene
@@ -330,9 +334,44 @@ fn a_line_over_a_surface_shows_its_latest_first_row_without_a_trip_through_memor
         .paint(block_surface(DRAWN + 0x1000, SIDE, 16, 0), 0, RED);
     heap.put(2, make_tic_a8b8g8r8(DRAWN + 0x1000, SIDE, 1, true, 0, 0));
     assert_eq!(heap.show(1), bytes_of(GREEN));
+    assert_eq!(heap.show(2), NOTHING);
     assert_eq!(copies(&heap), 4);
+    // It has its texture once guest memory has the surface, and again when another one has all of it.
+    heap.land(DRAWN + 0x1000);
+    assert_eq!(heap.show(2), bytes_of(RED));
+    heap.scene.bus.cpu_write(DRAWN + 0x1000, &[0x55; 0x1000]);
+    assert_eq!(heap.show(2), [0x55; 4]);
+    heap.scene
+        .paint(block_surface(DRAWN + 0x1000, SIDE, 8, 0), 0, BLUE);
+    assert_eq!(heap.show(2), bytes_of(BLUE));
     assert_eq!(heap.full_walks(), 1);
     heap.finish();
+}
+
+#[test]
+fn a_slot_over_a_part_of_a_surface_shows_the_memory_that_comes_to_its_address() {
+    const DRAWN: u64 = TEXTURE + 0x8000;
+    let place = (DRAWN, DRAWN + 0x2000);
+    for moved in [None, Some(place)] {
+        let mut heap = Heap::of_kind(LINE, 4, "image_alias=gpu");
+        heap.put(1, make_tic_a8b8g8r8(DRAWN, SIDE, 1, true, 0, 0));
+        heap.scene.bus.cpu_write(DRAWN, &[0x55; 0x2000]);
+        heap.scene.paint(block_surface(DRAWN, SIDE, 16, 0), 0, RED);
+        assert_eq!(heap.show(1), NOTHING);
+        // Now nothing but the mapping is new for the next one.
+        heap.draw();
+        heap.draw();
+
+        heap.scene.bus.scatter(DRAWN, 0x2000, 1);
+        heap.scene.bus.mapping_gen += 1;
+        heap.scene.bus.moved_mappings += 1;
+        heap.scene.bus.moved = moved;
+        assert_eq!(heap.show(1), [0x55; 4], "{moved:x?}");
+        let known = heap.scene.sink.cached_bindless_heap.as_ref().unwrap();
+        assert!(known.covered.is_empty());
+        assert_eq!(heap.full_walks(), 1);
+        heap.finish();
+    }
 }
 
 #[test]

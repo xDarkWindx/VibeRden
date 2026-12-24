@@ -85,6 +85,14 @@ impl LeftOutPages {
         changed.retain(|page| drawn.binary_search(page).is_err());
     }
 
+    /// Adds `pages`, which are in order and out of date.
+    pub(super) fn add(&mut self, pages: &[PageIndex], runs: &PhysRuns) {
+        let mut all = [self.pages.as_slice(), pages].concat();
+        all.sort_unstable();
+        all.dedup();
+        self.set_pages(all, runs);
+    }
+
     /// `updated`, which are in order, are up to date again.
     pub(super) fn forget(&mut self, updated: &[PageIndex], runs: &PhysRuns) {
         if !self.is_empty() {
@@ -123,7 +131,7 @@ pub(super) fn bytes_of(page: PageIndex, runs: &PhysRuns) -> impl Iterator<Item =
         })
 }
 
-fn is_asked(page: PageIndex, asked: &Range<usize>, runs: &PhysRuns) -> bool {
+pub(super) fn is_asked(page: PageIndex, asked: &Range<usize>, runs: &PhysRuns) -> bool {
     bytes_of(page, runs).any(|span| span.start < asked.end && asked.start < span.end)
 }
 

@@ -34,6 +34,7 @@ use super::pipeline::{
 };
 use super::requests::{ResidentDrawOutput, ResidentDrawRequest, ResidentTexSource};
 use super::ssbos::is_shared_geometry;
+use super::surface_images::cube_flag;
 use super::target_io::encode_u24_le_to_f32_le;
 use super::targets::{CachedFeedbackImage, reclaim_transient_pools};
 use super::vertex::{DUMMY_ZERO_VERTEX_INDEX_BYTES, find_vertex_buffer_bytes};
@@ -571,7 +572,7 @@ impl Maxwell3dVkSession {
                                 height: h.min(entry.key.height).max(1),
                                 mip_levels: 1,
                                 array_layers: entry.key.array_layers.max(1),
-                                cube_compatible: false,
+                                cube_compatible: !cube_flag(&entry.key).is_empty(),
                                 format: copy_format_for_view(entry.base_format, *vk_format),
                                 sample_count: entry.key.sample_count.to_vk(),
                             },

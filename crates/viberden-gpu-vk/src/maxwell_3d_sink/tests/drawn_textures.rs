@@ -41,7 +41,17 @@ pub(super) const SIDE: u32 = 16;
 /// Kinds of texture in a TEX instruction.
 pub(super) const PLAIN: u64 = 0b010;
 pub(super) const ARRAY: u64 = 0b011;
+const CUBE: u64 = 0b110;
 const CUBE_ARRAY: u64 = 0b111;
+/// Directions along which a cube shows its faces, in the order of its layers.
+const SIDES: [[f32; 3]; 6] = [
+    [1.0, 0.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, -1.0],
+];
 
 pub(super) const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 pub(super) const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
@@ -238,13 +248,22 @@ impl Scene {
         landings
     }
 
-    /// Fills each layer of `surface` with one of `colors`, all in one draw whose vertex program
-    /// sends each instance to a layer.
+    /// Fills each layer of `surface` with one of `colors`, all in one draw.
     fn paint_layers(
         &mut self,
         surface: Maxwell3dRenderTarget,
         colors: &[[f32; 4]],
     ) -> Result<(), GpuExecError> {
+        let draw = self.draw_of_layers(surface, colors);
+        self.sink.draw(&draw, &mut self.bus).map(drop)
+    }
+
+    /// A draw whose vertex program sends each instance, with one of `colors`, to a layer.
+    fn draw_of_layers(
+        &mut self,
+        surface: Maxwell3dRenderTarget,
+        colors: &[[f32; 4]],
+    ) -> Maxwell3dDrawSnapshot {
         let vertex = build_shader_stream(
             MaxwellHeader::synthetic_vertex(&[(0, 0xF), (1, 0xF)], 0xF, &[(0, 0xF)]),
             &[
@@ -296,7 +315,7 @@ impl Scene {
         draw.instance_count = u32::try_from(colors.len()).unwrap();
         draw.viewport.scale = [8.0, 8.0, 1.0];
         draw.viewport.translate = [8.0, 8.0, 0.0];
-        self.sink.draw(&draw, &mut self.bus).map(drop)
+        draw
     }
 
     /// Makes the program that shows a texture read cube `cube` of an array, along `direction`.
@@ -371,15 +390,20 @@ impl Scene {
         self.bus.cpu_write(CONSTANTS + 4, &r.to_le_bytes());
     }
 
-    /// Asserts that guest memory gets every layer of `surface` in its colour.
-    fn assert_layers_land(&mut self, surface: Maxwell3dRenderTarget, colors: &[[f32; 4]]) {
+    /// The pixels that guest memory gets of the first `layers` layers of `surface`.
+    fn land_layers(&mut self, surface: Maxwell3dRenderTarget, layers: usize) -> Vec<u8> {
         let start = self.bus.phys_offset + surface.address.get();
         self.sink
             .land_handle()
             .land_overlapping_phys_ranges(&[(start, surface.range.len().get())], &mut self.bus)
             .unwrap();
-        let layers = u32::try_from(colors.len()).unwrap();
-        let pixels = read_rt_layers(&surface, layers, false, &mut self.bus).unwrap();
+        let layers = u32::try_from(layers).unwrap();
+        read_rt_layers(&surface, layers, false, &mut self.bus).unwrap()
+    }
+
+    /// Asserts that guest memory gets every layer of `surface` in its colour.
+    fn assert_layers_land(&mut self, surface: Maxwell3dRenderTarget, colors: &[[f32; 4]]) {
+        let pixels = self.land_layers(surface, colors.len());
         let texels = usize::try_from(surface.width * surface.height).unwrap();
         let expected: Vec<u8> = colors
             .iter()
@@ -523,14 +547,6 @@ fn a_depth_level_that_no_pass_drew_comes_from_memory() {
 fn an_array_of_cubes_shows_the_faces_that_were_drawn_one_by_one() {
     const CUBES: u32 = 2;
     const LEVELS: u32 = 2;
-    const DIRECTIONS: [[f32; 3]; 6] = [
-        [1.0, 0.0, 0.0],
-        [-1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, -1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [0.0, 0.0, -1.0],
-    ];
     let (layouts, _, layer_stride) =
         compute_block_linear_mip_layout_stack(16, 16, 1, 1, 1, 4, 1, 0, 0, false, false, LEVELS)
             .unwrap();
@@ -567,7 +583,7 @@ fn an_array_of_cubes_shows_the_faces_that_were_drawn_one_by_one() {
             }
         }
         for cube in 0..CUBES {
-            for (side, direction) in (0..).zip(DIRECTIONS) {
+            for (side, direction) in (0..).zip(SIDES) {
                 scene.show_cube(cube, direction);
                 for level in 0..LEVELS {
                     let ([shown, ..], landings) = scene.sample(header, level);
@@ -581,6 +597,44 @@ fn an_array_of_cubes_shows_the_faces_that_were_drawn_one_by_one() {
         }
         scene.finish();
     }
+}
+
+/// Six layers of one surface, the faces of a cube.
+fn faces() -> Maxwell3dRenderTarget {
+    let len = ByteLen::new(6 * 0x400);
+    Maxwell3dRenderTarget {
+        depth: 6,
+        layer_stride: 0x400,
+        range: GpuVAddrRange::new(GpuVAddr::new(TEXTURE), len).unwrap(),
+        ..block_surface(TEXTURE, SIDE, SIDE, 1)
+    }
+}
+
+#[test]
+fn a_cube_shows_the_layers_of_the_surface_that_it_is() {
+    let mut reds = [51, 102, 153, 204, 255, 10];
+    let colors = reds.map(|red: u8| [f32::from(red) / 255.0, 0.0, 0.0, 1.0]);
+    let header = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 1, 3);
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    scene.paint_layers(faces(), &colors).unwrap();
+    for (red, direction) in reds.into_iter().zip(SIDES) {
+        scene.show_at(CUBE, &direction.map(f32::to_bits));
+        let ([shown, ..], landings) = scene.sample(header, 0);
+        assert_eq!((shown, landings), (red, 0));
+    }
+
+    // The first face gets what the cube shows on the fourth side.
+    let mut draw = scene.draw_of_layers(faces(), &[BLUE]);
+    scene.show_at(CUBE, &SIDES[3].map(f32::to_bits));
+    draw.fragment_program = scene.show.fragment_program;
+    let landings = scene.bus.land_calls;
+    scene.sink.draw(&draw, &mut scene.bus).unwrap();
+    assert_eq!(scene.bus.land_calls, landings);
+    reds[0] = reds[3];
+    let pixels = scene.land_layers(faces(), reds.len());
+    let layers = pixels.chunks_exact(pixels.len() / reds.len());
+    assert!(layers.map(|layer| layer[0]).eq(reds));
+    scene.finish();
 }
 
 #[test]

@@ -1038,10 +1038,7 @@ pub(super) fn try_resolve_resident_tex_binding(
         if texture.bind_drawn_chain(ctx, bus)? {
             return Ok((true, None));
         }
-        // An array may be one surface with all of its layers.
-        if !texture.has_one_level() || texture.is_cube() {
-            return Ok((false, None));
-        }
+        // An array or a cube may be one surface with all of its layers.
     }
     if !texture.has_one_level() {
         return Ok((false, None));

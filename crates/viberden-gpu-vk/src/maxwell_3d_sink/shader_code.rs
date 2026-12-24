@@ -59,6 +59,13 @@ pub(super) fn forward_branch_target(word_offset: u32, raw: u64) -> Option<u32> {
 const SELF_BRANCH: u64 = 0xE240_0FFF_FF00_000F;
 const SELF_BRANCH_MASK: u64 = 0xFFFF_FFFF_FF70_FFFF;
 
+/// Whether the GPU still owes some of these bytes to guest memory, so that reading them waits.
+fn owes_part_of(va: u64, len: usize, bus: &dyn GpuMemoryBus) -> bool {
+    let len = u64::try_from(len).unwrap_or(u64::MAX);
+    bus.resolve_single_span_phys(GpuVAddr::new(va), ByteLen::new(len))
+        .is_some_and(|phys| bus.owes_physical_range(phys, len))
+}
+
 /// Fetches raw 32-byte Maxwell `SM_53` SASS bundles from `code_va` up to [`MAX_SHADER_CODE_BYTES`],
 /// stopping after an unconditional `EXIT` at or past all forward `BRA`/`PBK`/`SSY`/`PCNT`/`PRET`
 /// targets (or if the next bundle is unmapped after a valid `EXIT` was seen).
@@ -97,10 +104,14 @@ pub(crate) fn fetch_maxwell_sass_bundles(
             .checked_div(step_usize)
             .unwrap_or(0)
             .saturating_mul(step_usize);
-        let desired_len = aligned_chunk
+        let mut desired_len = aligned_chunk
             .max(step_usize)
             .min(max_rem)
             .min(page_buf.len());
+        // The program may end before bytes that the GPU has: only read what it needs up to there.
+        if owes_part_of(bundle_va, desired_len, bus) {
+            desired_len = step_usize;
+        }
         let read_len = if let Some(chunk_slice) = page_buf.get_mut(..desired_len)
             && bus.read_gpu(GpuVAddr::new(bundle_va), chunk_slice).is_ok()
         {

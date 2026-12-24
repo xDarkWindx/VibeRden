@@ -2,14 +2,78 @@
 
 use std::sync::atomic::Ordering;
 
-use viberden_gpu_core::maxwell::GpuExecError;
+use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, GpuMemoryReader};
 use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_shader::{MaxwellHeader, ShaderStage};
-use viberden_types::GpuVAddr;
+use viberden_types::{ByteLen, GpuVAddr};
 
 use super::super::shader_code::{MAX_SHADER_CODE_BYTES, fetch_maxwell_shader_bytecode};
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use super::{PRED_PT, SparseBus, build_shader_stream, enc_bra, enc_exit, enc_mov32i, enc_nop};
+
+/// Memory whose bytes from `owed` on are still in the GPU.
+struct OwingBus {
+    inner: SparseBus,
+    owed: u64,
+    reads: u32,
+    waits: u32,
+}
+
+impl GpuMemoryReader for OwingBus {
+    fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        self.reads += 1;
+        self.waits += u32::from(gpu_va.get() + dst.len() as u64 > self.owed);
+        self.inner.read_gpu(gpu_va, dst)
+    }
+}
+
+impl GpuMemoryBus for OwingBus {
+    fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+        self.inner.write_gpu(gpu_va, src)
+    }
+
+    fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+        self.inner.increment_syncpoint(id)
+    }
+
+    fn gpu_ticks(&self) -> u64 {
+        0
+    }
+
+    fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {
+        Some(gpu_va.get())
+    }
+
+    fn owes_physical_range(&self, phys: u64, len: u64) -> bool {
+        phys + len > self.owed
+    }
+}
+
+#[test]
+fn a_program_is_read_without_waiting_for_what_the_gpu_wrote_behind_it() {
+    let program = build_shader_stream(MaxwellHeader::synthetic_vertex(&[], 0xF, &[]), &{
+        let mut code = vec![enc_nop(); 60];
+        code.push(enc_exit());
+        code
+    });
+    let end = 0x4000 + program.len() as u64;
+    for (owed, waits) in [(0x5000, 0), (end, 0), (end - 8, 1)] {
+        let mut bus = OwingBus {
+            inner: SparseBus::default(),
+            owed,
+            reads: 0,
+            waits: 0,
+        };
+        bus.inner.map_zero(0x4000, 0x1000);
+        bus.inner.write_bytes(0x4000, &program);
+        let read =
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x4000), ShaderStage::Vertex, &mut bus);
+        assert_eq!(read.unwrap(), program);
+        assert_eq!(bus.waits, waits, "owed from {owed:#x}");
+        // The header and the rest of the page, when nothing is in the way.
+        assert!(owed != 0x5000 || bus.reads == 2, "{}", bus.reads);
+    }
+}
 
 #[test]
 fn shader_fetcher_handles_bra_unmapped_tail_and_fail_closed_cases() {

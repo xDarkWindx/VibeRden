@@ -1521,9 +1521,6 @@ impl CpuEnv for HostMultiCoreCpuEnv<'_> {
         self.translation.note();
         self.cpu.read_code(addr)
     }
-    fn translation(&mut self, begins: bool) {
-        self.translation.translation(begins);
-    }
     fn read_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
         self.cpu.read_u8(addr)
     }
@@ -10095,17 +10092,12 @@ fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
 /// Reasons to send a drawn image through guest memory that the log of a session names.
 const MAX_IMAGE_LANDINGS_IN_LOG: usize = 16;
 
-/// The time the cores translated guest code, and the waits of threads for the translation of the
-/// code of another one, when there were any.
+/// The waits of threads for the translation of the code of another one, when there were any.
 fn format_wake_waits_line(stats: &WakeWaitStats) -> Option<String> {
-    (*stats != WakeWaitStats::default()).then(|| {
+    (stats.waits > 0 || stats.peer_waits > 0).then(|| {
         format!(
-            "wake_waits: translated_ms={} clock_still_ms={} clock_longest_still_us={} waits={} \
-             limit_hits={} waited_ms={} peer_waits={} peer_waited_ms={} peer_longest_us={} \
-             peer_limit_hits={}",
-            stats.translated.as_millis(),
-            stats.clock_stood_still.as_millis(),
-            stats.clock_longest_still.as_micros(),
+            "wake_waits: waits={} limit_hits={} waited_ms={} peer_waits={} peer_waited_ms={} \
+             peer_longest_us={} peer_limit_hits={}",
             stats.waits,
             stats.limit_hits,
             stats.waited.as_millis(),

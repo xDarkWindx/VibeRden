@@ -28,7 +28,6 @@ use viberden_types::{
 use crate::SvcId;
 use crate::cheats::CheatEngine;
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
-use crate::guest_time::GuestTime;
 use crate::ipc::IpcBridge;
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::ZeroedPhysicalReceipt;
@@ -53,7 +52,6 @@ pub struct SharedGuestClock {
     real_time_speed_percent: Option<u16>,
     jump_offset_ticks: AtomicU64,
     last_tick: AtomicU64,
-    guest: GuestTime,
 }
 
 impl SharedGuestClock {
@@ -75,7 +73,6 @@ impl SharedGuestClock {
             real_time_speed_percent: normalized_speed,
             jump_offset_ticks: AtomicU64::new(initial_tick),
             last_tick: AtomicU64::new(initial_tick),
-            guest: GuestTime::default(),
         }
     }
 
@@ -101,26 +98,9 @@ impl SharedGuestClock {
         }
     }
 
-    /// Stops the clock while a core translates guest code (`begins`), and lets it go on after that.
-    pub(crate) fn translation(&self, begins: bool) {
-        let host = self.start.elapsed();
-        if begins {
-            self.guest.stop(host);
-        } else {
-            self.guest.go_on(host);
-        }
-    }
-
-    /// How far the time of the guest is behind that of the host.
-    #[cfg(test)]
-    pub(crate) fn behind(&self) -> Duration {
-        let host = self.start.elapsed();
-        host.saturating_sub(self.guest.at(host))
-    }
-
-    fn elapsed_ticks(&self) -> u64 {
-        let ns = self.guest.at(self.start.elapsed()).as_nanos();
-        let scaled = ns
+    fn elapsed_wall_ticks(&self) -> u64 {
+        let wall_ns = self.start.elapsed().as_nanos();
+        let scaled = wall_ns
             .saturating_mul(self.effective_ticks_per_sec())
             .checked_div(1_000_000_000)
             .unwrap_or(0);
@@ -131,7 +111,7 @@ impl SharedGuestClock {
     #[must_use]
     pub fn now_ticks(&self) -> u64 {
         let raw = self
-            .elapsed_ticks()
+            .elapsed_wall_ticks()
             .saturating_add(self.jump_offset_ticks.load(Ordering::Acquire));
         let prev = self.last_tick.fetch_max(raw, Ordering::AcqRel);
         prev.max(raw)
@@ -139,7 +119,7 @@ impl SharedGuestClock {
 
     /// Advances the clock to at least `target_tick` (used when all virtual cores are idle).
     pub fn jump_to(&self, target_tick: u64) -> u64 {
-        let wall = self.elapsed_ticks();
+        let wall = self.elapsed_wall_ticks();
         let cur_offset = self.jump_offset_ticks.load(Ordering::Acquire);
         let cur_raw = wall.saturating_add(cur_offset);
         if target_tick > cur_raw {
@@ -476,14 +456,7 @@ where
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
-            wake_waits: WakeWaitStats {
-                translated: self
-                    .translation
-                    .iter()
-                    .map(TranslationWatch::translated)
-                    .sum(),
-                ..self.wake_waits
-            },
+            wake_waits: self.wake_waits,
         }
     }
 }
@@ -740,8 +713,7 @@ where
                 .collect(),
         );
         for (core, watch) in self.shared.translation.iter().enumerate() {
-            let calls = self.shared.peer_pace.calls(core, &interrupts);
-            watch.attach(calls, Arc::clone(&self.clock));
+            watch.call_peers(self.shared.peer_pace.calls(core, &interrupts));
         }
         let shared = Mutex::new(self.shared);
         let sched_cv = Condvar::new();
@@ -801,7 +773,6 @@ where
                     break;
                 }
 
-                clock.guest.catch_up(clock.start.elapsed());
                 let now_tick = clock.now_ticks();
                 let before = st.snapshot_running_cores();
                 {
@@ -898,10 +869,6 @@ where
             // Caller checks write-log error after run returns, matching single-core behavior.
         }
         let reason = st.stop_reason.unwrap_or(StopReason::QuitRequested);
-        (
-            st.wake_waits.clock_stood_still,
-            st.wake_waits.clock_longest_still,
-        ) = clock.guest.stood_still();
         Ok(st.build_report(reason))
     }
 }
@@ -1780,19 +1747,5 @@ mod tests {
         let paced_50 = SharedGuestClock::new_paced(31_250_000, 0, Some(50));
         assert!(paced_50.is_real_time_paced());
         assert_eq!(paced_50.effective_ticks_per_sec(), 15_625_000);
-    }
-
-    #[test]
-    fn the_counter_of_the_guest_stands_still_during_translation() {
-        let clock = SharedGuestClock::new(19_200_000, 100);
-        let pause = || std::thread::sleep(Duration::from_millis(2));
-        clock.translation(true);
-        let stopped = clock.now_ticks();
-        pause();
-        assert_eq!(clock.now_ticks(), stopped);
-        clock.translation(false);
-        pause();
-        assert!(clock.now_ticks() > stopped);
-        assert!(clock.behind() >= Duration::from_millis(2));
     }
 }

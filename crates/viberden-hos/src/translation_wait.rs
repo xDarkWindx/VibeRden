@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::multicore::SharedGuestClock;
 use crate::peer_pace::{CALL_EVERY, PeerCalls};
 
 /// How long a woken thread waits for the thread that woke it to get through its translation.
@@ -48,12 +47,6 @@ pub struct WakeWaitStats {
     pub peer_longest: Duration,
     /// Those that ended at [`crate::runner::RunnerConfig::peer_limit`].
     pub peer_limit_hits: u64,
-    /// Time all cores spent on translation.
-    pub translated: Duration,
-    /// Time that the clock of the guest stood still for it.
-    pub clock_stood_still: Duration,
-    /// The longest of that in one piece.
-    pub clock_longest_still: Duration,
 }
 
 impl WakeWaitStats {
@@ -79,18 +72,22 @@ impl WakeWaitStats {
     }
 }
 
+/// Two reads of code that lie further apart than this do not belong to one translation: a block takes
+/// up to about 35 µs to translate.
+const MAX_READ_GAP: Duration = Duration::from_micros(50);
+
 #[derive(Debug)]
 struct Translation {
     /// Code words read since the core last went back to the guest.
     words: AtomicU32,
-    /// Nanoseconds spent on the translations of the session that are over.
+    /// Nanoseconds spent on translation in the session.
     nanos: AtomicU64,
-    /// When the present one began, in nanoseconds since `start`, or 0.
-    began: AtomicU64,
+    /// When the last word was read, in nanoseconds since `start`.
+    last_read: AtomicU64,
     start: Instant,
-    /// Time spent on translation at the last call.
+    /// `nanos` at the last call.
     called: AtomicU64,
-    machine: OnceLock<(PeerCalls, Arc<SharedGuestClock>)>,
+    calls: OnceLock<PeerCalls>,
 }
 
 /// What one core translates. Only that core writes it. The others read it relaxed: a value that
@@ -103,67 +100,48 @@ impl Default for TranslationWatch {
         Self(Arc::new(Translation {
             words: AtomicU32::new(0),
             nanos: AtomicU64::new(0),
-            began: AtomicU64::new(0),
+            last_read: AtomicU64::new(0),
             start: Instant::now(),
             called: AtomicU64::new(0),
-            machine: OnceLock::new(),
+            calls: OnceLock::new(),
         }))
     }
 }
 
 impl TranslationWatch {
-    /// Has the core call the threads beside its own while it translates, and stop `clock`.
-    pub(crate) fn attach(&self, calls: PeerCalls, clock: Arc<SharedGuestClock>) {
-        let _ = self.0.machine.set((calls, clock));
-    }
-
-    /// The core stops its guest to translate code (`begins`), or is done with that.
-    pub fn translation(&self, begins: bool) {
-        self.translation_at(begins, self.0.start.elapsed());
-        if let Some((_, clock)) = self.0.machine.get() {
-            clock.translation(begins);
-        }
-    }
-
-    fn translation_at(&self, begins: bool, now: Duration) {
-        if begins {
-            self.0.began.store(nanos(now).max(1), Ordering::Relaxed);
-        } else {
-            let translated = nanos(self.translated_at(now));
-            self.0.began.store(0, Ordering::Relaxed);
-            self.0.nanos.store(translated, Ordering::Relaxed);
-        }
+    /// Has the core call the threads beside its own while it translates.
+    pub(crate) fn call_peers(&self, calls: PeerCalls) {
+        let _ = self.0.calls.set(calls);
     }
 
     /// The core read one code word.
     pub fn note(&self) {
+        self.note_at(self.0.start.elapsed());
+    }
+
+    fn note_at(&self, now: Duration) {
+        let now = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
+        let gap = now.saturating_sub(self.0.last_read.swap(now, Ordering::Relaxed));
         let words = self.0.words.load(Ordering::Relaxed);
-        self.0
-            .words
-            .store(words.wrapping_add(1).max(1), Ordering::Relaxed);
-        if let Some((calls, _)) = self.0.machine.get() {
-            let translated = nanos(self.translated());
-            let since = translated.saturating_sub(self.0.called.load(Ordering::Relaxed));
-            if u128::from(since) >= CALL_EVERY.as_nanos() {
-                self.0.called.store(translated, Ordering::Relaxed);
+        if words != 0 && u128::from(gap) <= MAX_READ_GAP.as_nanos() {
+            let nanos = self.0.nanos.load(Ordering::Relaxed).saturating_add(gap);
+            self.0.nanos.store(nanos, Ordering::Relaxed);
+            let since = nanos.saturating_sub(self.0.called.load(Ordering::Relaxed));
+            if u128::from(since) >= CALL_EVERY.as_nanos()
+                && let Some(calls) = self.0.calls.get()
+            {
+                self.0.called.store(nanos, Ordering::Relaxed);
                 calls.call();
             }
         }
+        self.0
+            .words
+            .store(words.wrapping_add(1).max(1), Ordering::Relaxed);
     }
 
     /// Time the core spent on translation in the session.
     pub(crate) fn translated(&self) -> Duration {
-        self.translated_at(self.0.start.elapsed())
-    }
-
-    /// Whoever reads this while a translation ends may miss that one, but never counts it twice.
-    fn translated_at(&self, now: Duration) -> Duration {
-        let over = self.0.nanos.load(Ordering::Acquire);
-        let present = match self.0.began.load(Ordering::Relaxed) {
-            0 => 0,
-            began => nanos(now).saturating_sub(began),
-        };
-        Duration::from_nanos(over.saturating_add(present))
+        Duration::from_nanos(self.0.nanos.load(Ordering::Relaxed))
     }
 
     /// The core left the guest.
@@ -195,10 +173,6 @@ impl TranslationWatch {
             }
         }
     }
-}
-
-fn nanos(time: Duration) -> u64 {
-    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -244,15 +218,16 @@ mod tests {
     #[test]
     fn translation_time_leaves_out_the_guest_between_two_translations() {
         let watch = TranslationWatch::default();
-        let us = Duration::from_micros;
-        watch.translation_at(true, us(100));
-        assert_eq!(watch.translated_at(us(130)), us(30));
-        watch.translation_at(false, us(165));
-        assert_eq!(watch.translated_at(us(900)), us(65));
-        watch.translation_at(true, us(1_000));
-        assert_eq!(watch.translated_at(us(1_020)), us(85));
-        watch.translation_at(false, us(1_021));
-        assert_eq!(watch.translated_at(us(5_000)), us(86));
+        for micros in [100, 110, 145, 1_000, 1_020] {
+            watch.note_at(Duration::from_micros(micros));
+        }
+        assert_eq!(watch.translated(), Duration::from_micros(65));
+        // The first word after the guest was away begins a translation of its own.
+        watch.clear();
+        watch.note_at(Duration::from_micros(1_030));
+        assert_eq!(watch.translated(), Duration::from_micros(65));
+        watch.note_at(Duration::from_micros(1_031));
+        assert_eq!(watch.translated(), Duration::from_micros(66));
     }
 
     #[test]

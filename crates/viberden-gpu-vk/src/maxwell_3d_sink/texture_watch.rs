@@ -75,8 +75,13 @@ impl TextureWatch {
             return Ok(None);
         };
         let mut stamps = Vec::new();
-        for part in &parts {
-            match bus.arm_ro_gpu_range(GpuVAddr::new(part.va), ByteLen::new(part.len)) {
+        let follows = |a: &MappedPart, b: &MappedPart| a.va.saturating_add(a.len) == b.va;
+        for together in parts.chunk_by(follows) {
+            let start = together.first().map_or(0, |part| part.va);
+            let len = together
+                .iter()
+                .fold(0_u64, |sum, part| sum.saturating_add(part.len));
+            match bus.arm_ro_gpu_range(GpuVAddr::new(start), ByteLen::new(len)) {
                 Ok(Some(of_part)) => stamps.extend(of_part),
                 Ok(None) | Err(GpuExecError::UnmappedGpuVa { .. }) => return Ok(None),
                 Err(err) => return Err(err),
@@ -90,6 +95,11 @@ impl TextureWatch {
             host_epoch,
             parts: Some(parts),
         }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn parts(&self) -> &[MappedPart] {
+        self.parts.as_deref().unwrap_or(&[])
     }
 
     /// Whether [`Self::check`] can ever answer.

@@ -569,6 +569,7 @@ struct ResidentTestBus {
     /// Memory whose reads are counted.
     counted: std::ops::Range<u64>,
     counted_reads: u64,
+    arm_calls: u64,
     /// Pages written through `cpu_write`; every other page is still at epoch 1.
     page_epochs: std::collections::HashMap<u64, u64>,
 }
@@ -590,6 +591,7 @@ impl ResidentTestBus {
             mapping_gen: 1,
             counted: 0..0,
             counted_reads: 0,
+            arm_calls: 0,
             page_epochs: std::collections::HashMap::new(),
         }
     }
@@ -837,6 +839,7 @@ impl GpuMemoryBus for ResidentTestBus {
         len: ByteLen,
     ) -> Result<Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>, GpuExecError>
     {
+        self.arm_calls += 1;
         self.resolve_gpu_physical_ranges(gpu_va, len, &mut Vec::new())?;
         Ok(Some(self.page_stamps(gpu_va.get(), len.get())))
     }

@@ -59,6 +59,13 @@ fn a_texture_that_lacks_memory_is_watched_where_it_has_some() {
     bus.mapping_gen += 1;
     assert_eq!(check(&mut again, &bus), Watched::Unknown);
 
+    // Pages of physical memory that are apart are watched at once when their addresses are not.
+    let mut apart = bus_with(&[0, 2, 3]);
+    apart.moved_pages.insert((PARTLY + 3 * PAGE) / PAGE, 7);
+    assert_eq!(watch(&mut apart, true).unwrap().parts().len(), 3);
+    // The first try is for all of the texture.
+    assert_eq!(apart.arm_calls, 1 + 2);
+
     // With all of its memory it is like any other.
     let mut whole = watch(&mut bus, true).unwrap();
     assert_eq!(whole.pages().unwrap().len(), 4);

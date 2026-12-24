@@ -511,10 +511,13 @@ impl SsboContentCache {
             return;
         };
         let hot: Vec<PageIndex> = entry.hot_pages.iter().map(|hot| hot.page).collect();
-        let runs = &entry.phys_runs_by_pa;
         let mut drawn = surfaces.drawn_pages(&hot);
+        if drawn.is_empty() || !entry.find_phys_runs(entry_base, &mut self.scratch_phys_runs, bus) {
+            return;
+        }
+        let runs = &entry.phys_runs_by_pa;
         drawn.retain(|&page| !is_asked(page, asked, runs));
-        if drawn.is_empty() || runs.is_empty() {
+        if drawn.is_empty() {
             return;
         }
         entry.left_out.add(&drawn, runs);
@@ -3702,7 +3705,10 @@ mod hot_page_tests {
         for (gpu_dirty, draws) in [(false, 1), (false, 10), (true, 1), (true, 10)] {
             let mut scene = DrawnBeside::with_hot_pages(gpu_dirty);
             let last = scene.window.on_gpu[3 * PAGE];
+            scene.window.bus.same_pages = true;
             for step in 0x80..0x80 + draws {
+                // Something is mapped elsewhere.
+                scene.window.bus.remaps.0 += 1;
                 scene.draw_surface(step);
                 scene.window.bus.cpu_write(5, step);
                 scene.bind(0, BindingReach::exactly(3 * page));

@@ -3,6 +3,7 @@
 mod buffers;
 mod clear;
 mod compute;
+mod cpu_copies;
 mod draw;
 mod drawn_textures;
 mod fixed_function;

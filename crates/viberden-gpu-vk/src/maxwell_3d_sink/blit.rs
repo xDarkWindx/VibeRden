@@ -400,6 +400,7 @@ impl VkMaxwell3dSink {
         });
         let dst_already_dirty = dst_snap.is_some_and(|s| s.dirty_on_gpu);
         let src_already_present = src_snap.is_some();
+        self.mark_written_again([&req.dst_key], bus)?;
         if !is_verify && dst_already_dirty && src_already_present && superseded_image_ids.is_empty()
         {
             self.check_async_error()?;
@@ -566,9 +567,7 @@ impl VkMaxwell3dSink {
             }
             if dst_newly_dirty {
                 let work_seq = self.next_work_seq();
-                if let Err(err) =
-                    bus.mark_gpu_image_producer_ranges(dst_img_id, &dst_phys, work_seq)
-                {
+                if let Err(err) = self.mark_written(dst_img_id, &dst_phys, work_seq, bus) {
                     self.dirty_surfaces.cancel_pre_mark(pre_seq);
                     self.cached_mirror_epoch = 0;
                     return Err(err);
@@ -642,7 +641,7 @@ impl VkMaxwell3dSink {
         Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
         if newly_dirty {
             let work_seq = self.next_work_seq();
-            bus.mark_gpu_image_producer_ranges(dst_img_id, &dst_phys, work_seq)?;
+            self.mark_written(dst_img_id, &dst_phys, work_seq, bus)?;
         }
         for old_id in superseded_image_ids {
             if old_id != dst_img_id {

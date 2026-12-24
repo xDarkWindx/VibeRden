@@ -13,6 +13,7 @@ mod cbufs;
 mod clear;
 mod compute;
 mod compute_ssbos;
+mod cpu_copies;
 mod descriptor_cache;
 mod dirty_ssbo;
 mod draw;
@@ -58,7 +59,7 @@ use viberden_gpu_core::maxwell::{
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{
     AstcDecodeMode, FeedbackBarrierMode, GpuProfileConfig, GpuResidencyMode, ImageAliasMode,
-    PageRewatchMode, PolicySet,
+    PageRewatchMode, PolicySet, ReadbackEagerMode,
 };
 use viberden_session::{DisplayConfig, ResolutionScale, VSyncMode};
 use viberden_shader::{
@@ -84,6 +85,7 @@ use crate::{ValidationReport, VkBackendError};
 
 use bindless_heap::CachedBindlessHeapState;
 use cbufs::CbufReadCache;
+use cpu_copies::{CpuCopies, DrawnForCpu};
 use descriptor_cache::DescriptorPoolCache;
 pub(crate) use descriptor_cache::tic_raw_address_is_unmapped;
 use dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays};
@@ -93,7 +95,7 @@ pub(crate) use exact_draw::span_to_gpu_range;
 use geometry::GeomBufferCache;
 use handles::QueuedFrames;
 pub use handles::{
-    EarlySsboLandCallback, LandedSsbo, LandedSsbos, QueuedFrame, ResidentLandCommitFn,
+    CPU_READ, EarlySsboLandCallback, LandedSsbo, LandedSsbos, QueuedFrame, ResidentLandCommitFn,
     ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
 pub(crate) use landings::ImageLandings;
@@ -385,6 +387,8 @@ pub struct VkMaxwell3dSink {
     local_dirty_ssbo_gen: u64,
     local_eager_submit_ws: FxHashMap<u64, (u64, u64)>,
     local_read_history_bases: FxHashSet<u64>,
+    cpu_copies: Arc<CpuCopies>,
+    drawn_for_cpu: DrawnForCpu,
     local_read_history_gen: u64,
     descriptor_pool_cache: DescriptorPoolCache,
     submit_seq: u64,
@@ -474,6 +478,8 @@ impl VkMaxwell3dSink {
             Arc::new(Mutex::new(None));
         let has_early_ssbo_lander = Arc::new(AtomicBool::new(false));
         let resident_rt_landings = Arc::new(AtomicU64::new(0));
+        let copies_early = config.policies.readback_eager_mode() == ReadbackEagerMode::History;
+        let cpu_copies = Arc::new(CpuCopies::new(copies_early));
         let cached_land_handle = VkMaxwell3dLandHandle {
             worker_tx: Arc::clone(&worker_tx_shared),
             pending_async: Arc::clone(&pending_async),
@@ -484,6 +490,7 @@ impl VkMaxwell3dSink {
             resident_rt_landings: Arc::clone(&resident_rt_landings),
             turing_gob_swap,
             perf: Arc::clone(&perf),
+            cpu_copies: Arc::clone(&cpu_copies),
         };
         let mut sink = Self {
             rdc_capture: None,
@@ -637,6 +644,8 @@ impl VkMaxwell3dSink {
             local_dirty_ssbo_gen: 0,
             local_eager_submit_ws: FxHashMap::default(),
             local_read_history_bases: FxHashSet::default(),
+            cpu_copies,
+            drawn_for_cpu: DrawnForCpu::default(),
             local_read_history_gen: 0,
             descriptor_pool_cache: DescriptorPoolCache::default(),
             submit_seq: 0,
@@ -701,6 +710,7 @@ impl VkMaxwell3dSink {
             self.eager_ssbo_written_in_submit = false;
             self.send_async_worker_msg(WorkerMsg::EndSubmitEagerLand)?;
         }
+        self.ask_for_cpu_copies()?;
         self.flush_pending_async_msgs_only()
     }
 
@@ -824,6 +834,12 @@ impl VkMaxwell3dSink {
         self.perf.image_landings.most_frequent(count)
     }
 
+    /// Copies of images made for the CPU, and its reads that they answered.
+    #[must_use]
+    pub fn cpu_copy_counts(&self) -> (u64, u64) {
+        self.cpu_copies.counts()
+    }
+
     /// Returns a cloneable [`VkMaxwell3dLandHandle`] for on-demand landing of dirty resident surfaces.
     #[must_use]
     pub fn land_handle(&self) -> VkMaxwell3dLandHandle {
@@ -837,6 +853,7 @@ impl VkMaxwell3dSink {
             resident_rt_landings: Arc::clone(&self.resident_rt_landings),
             turing_gob_swap: self.config.turing_gob_swap,
             perf: Arc::clone(&self.perf),
+            cpu_copies: Arc::clone(&self.cpu_copies),
         }
     }
 
@@ -1444,6 +1461,7 @@ impl VkMaxwell3dSink {
             let worker_dirty_surfaces = Arc::clone(&self.dirty_surfaces);
             let worker_dirty_ssbos = Arc::clone(&self.dirty_ssbos);
             let worker_early_ssbo_lander = Arc::clone(&self.early_ssbo_lander);
+            let worker_cpu_copies = Arc::clone(&self.cpu_copies);
             let worker_has_early_ssbo_lander = Arc::clone(&self.has_early_ssbo_lander);
             let worker_swapchain_stats = Arc::clone(&self.swapchain_stats);
             let worker_queued_frames = Arc::clone(&self.queued_frames);
@@ -1497,6 +1515,7 @@ impl VkMaxwell3dSink {
                         dirty_surfaces: worker_dirty_surfaces,
                         dirty_ssbos: worker_dirty_ssbos,
                         early_ssbo_lander: worker_early_ssbo_lander,
+                        cpu_copies: worker_cpu_copies,
                         has_early_ssbo_lander: worker_has_early_ssbo_lander,
                         swapchain_stats: worker_swapchain_stats,
                         queued_frames: worker_queued_frames,

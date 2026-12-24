@@ -3438,6 +3438,20 @@ impl VkMaxwell3dSink {
             }
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_rt_ns, t_rt_prep);
+        self.mark_written_again(
+            rt_keys
+                .iter()
+                .flatten()
+                .map(|target| &target.surface.key)
+                .chain(zeta_key_info.iter().map(|(zeta, _)| &zeta.key))
+                .chain(
+                    req.resident_storage_images
+                        .iter()
+                        .filter(|image| image.writable)
+                        .map(|image| &image.key),
+                ),
+            bus,
+        )?;
         let can_try_async_draw = !is_verify
             && fetched_ssbos.writebacks.is_empty()
             && storage_img_writebacks.is_empty()
@@ -3544,9 +3558,7 @@ impl VkMaxwell3dSink {
                         .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
                     let work_seq = self.next_work_seq();
                     for (img_id, phys) in &newly_dirty_producers {
-                        if let Err(err) =
-                            bus.mark_gpu_image_producer_ranges(*img_id, phys, work_seq)
-                        {
+                        if let Err(err) = self.mark_written(*img_id, phys, work_seq, bus) {
                             self.dirty_surfaces.cancel_pre_mark(pre_seq);
                             self.cached_mirror_epoch = 0;
                             self.scratch_rt_keys = rt_keys;
@@ -3628,21 +3640,17 @@ impl VkMaxwell3dSink {
         for ((img_id, _, newly_dirty), target) in out.rt_ids().iter().zip(rt_keys.iter().flatten())
         {
             if *newly_dirty {
-                bus.mark_gpu_image_producer_ranges(
-                    *img_id,
-                    &target.surface.key.phys_ranges,
-                    work_seq,
-                )?;
+                self.mark_written(*img_id, &target.surface.key.phys_ranges, work_seq, bus)?;
             }
         }
         if let (Some((img_id, _, true)), Some((zeta, _))) = (out.zeta_id, zeta_key_info.as_ref()) {
-            bus.mark_gpu_image_producer_ranges(img_id, &zeta.key.phys_ranges, work_seq)?;
+            self.mark_written(img_id, &zeta.key.phys_ranges, work_seq, bus)?;
         }
         for ((img_id, _, newly_dirty), phys) in
             out.storage_img_ids.iter().zip(writable_rsi_phys.iter())
         {
             if *newly_dirty {
-                bus.mark_gpu_image_producer_ranges(*img_id, phys, work_seq)?;
+                self.mark_written(*img_id, phys, work_seq, bus)?;
             }
         }
 

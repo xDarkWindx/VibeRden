@@ -243,6 +243,14 @@ impl SurfaceMirror {
         }
     }
 
+    /// Whether `image_id` holds bytes that guest memory lacks.
+    pub(super) fn is_drawn(&self, image_id: u64) -> bool {
+        self.by_image
+            .get(&image_id)
+            .and_then(|&at| self.snapshots.get(at))
+            .is_some_and(|surface| surface.dirty_on_gpu)
+    }
+
     /// Whether any surface is on `ranges`, which start at `min` and end at `max`.
     pub(super) fn covers_any(&self, ranges: &[(u64, u64)], min: u64, max: u64) -> bool {
         min < self.bounds.1 && max > self.bounds.0 && self.covered.overlaps(ranges)

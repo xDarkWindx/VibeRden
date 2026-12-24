@@ -9,12 +9,12 @@ use std::time::Instant;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_hw_spec::maxwell::TicDescriptor;
 use viberden_session::DisplayConfig;
-use viberden_types::{ContentEpoch, PageIndex};
+use viberden_types::{ContentEpoch, PageIndex, WorkSeq};
 
+use super::cpu_copies::CpuCopies;
 use super::dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays, ssbo_producer_id};
 use super::lands_in_flight::InFlightLand;
-use super::surface_io::pack_dirty_surface_for_guest;
-use super::target_layers::pack_layers;
+use super::target_layers::PackedSurface;
 use super::textures::ResidentTexLookupCtx;
 use super::vk_err_to_exec_err;
 use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
@@ -239,7 +239,12 @@ pub struct VkMaxwell3dLandHandle {
     pub(super) resident_rt_landings: Arc<AtomicU64>,
     pub(super) turing_gob_swap: bool,
     pub(super) perf: Arc<Vk3dPerfAtomics>,
+    /// Copies of the images that the CPU reads, unless `readback_eager` is off.
+    pub(super) cpu_copies: Arc<CpuCopies>,
 }
+
+/// Names the CPU as the one that wants the memory of an image, to read it.
+pub const CPU_READ: &str = "cpu read";
 
 impl fmt::Debug for VkMaxwell3dLandHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -547,6 +552,32 @@ impl VkMaxwell3dLandHandle {
             .map_err(|_| VkBackendError::RecorderStateViolation("vk_worker_disconnected"))?
     }
 
+    /// Whether the CPU may find any image that the GPU owns in a copy.
+    #[must_use]
+    pub fn has_cpu_copies(&self) -> bool {
+        self.cpu_copies.any()
+    }
+
+    /// Reads bytes of an image that the GPU owns from a copy of what `written` left there. Neither
+    /// waits nor brings the image back.
+    #[must_use]
+    pub fn read_cpu_copy(
+        &self,
+        image_id: u64,
+        written: WorkSeq,
+        paddr: u64,
+        dst: &mut [u8],
+    ) -> bool {
+        self.cpu_copies.read(image_id, written, paddr, dst)
+    }
+
+    /// Waits for the copy of what `written` left in an image, if one is on its way, and tells
+    /// whether it is there.
+    #[must_use]
+    pub fn wait_for_cpu_copy(&self, image_id: u64, written: WorkSeq) -> bool {
+        self.cpu_copies.wait(image_id, written)
+    }
+
     /// Records a bus-initiated dirty-surface landing for perf diagnostics.
     pub fn record_bus_land_call(&self) {
         self.perf.land_bus_calls.fetch_add(1, Ordering::Relaxed);
@@ -706,54 +737,17 @@ impl VkMaxwell3dLandHandle {
             self.perf
                 .image_landings
                 .record_access(by, readbacks.iter().map(|rb| &rb.key), &ranges);
+            if by == CPU_READ {
+                for rb in &readbacks {
+                    self.cpu_copies.want(&rb.key);
+                }
+            }
         }
 
         let mut landed = 0u64;
         for rb in readbacks {
-            let mut single_buf = Vec::new();
-            let mut multi_bufs: Vec<Vec<u8>> = Vec::new();
-            let mut writes: Vec<(u64, &[u8])> = Vec::new();
-            if let Some((packed, layer_phys_ranges)) = pack_layers(&rb, self.turing_gob_swap)? {
-                multi_bufs = packed;
-                for (layer_bytes, phys_list) in multi_bufs.iter().zip(layer_phys_ranges.iter()) {
-                    let mut offset = 0usize;
-                    for &(phys_start, range_len) in phys_list {
-                        if offset >= layer_bytes.len() {
-                            break;
-                        }
-                        let take = usize::try_from(range_len)
-                            .unwrap_or(usize::MAX)
-                            .min(layer_bytes.len().saturating_sub(offset));
-                        if take > 0
-                            && let Some(end) = offset.checked_add(take)
-                            && let Some(slice) = layer_bytes.get(offset..end)
-                        {
-                            writes.push((phys_start, slice));
-                            offset = end;
-                        }
-                    }
-                }
-            } else {
-                single_buf = pack_dirty_surface_for_guest(&rb, self.turing_gob_swap)?;
-                writes.reserve(rb.key.phys_ranges.len());
-                let mut offset = 0usize;
-                for &(phys_start, range_len) in rb.key.phys_ranges.iter() {
-                    if offset >= single_buf.len() {
-                        break;
-                    }
-                    let take = usize::try_from(range_len)
-                        .unwrap_or(usize::MAX)
-                        .min(single_buf.len().saturating_sub(offset));
-                    if take > 0
-                        && let Some(end) = offset.checked_add(take)
-                        && let Some(slice) = single_buf.get(offset..end)
-                    {
-                        writes.push((phys_start, slice));
-                        offset = end;
-                    }
-                }
-            }
-            let _ = (&single_buf, &multi_bufs);
+            let packed = PackedSurface::new(&rb, self.turing_gob_swap)?;
+            let writes = packed.writes();
             let (gen_tx, gen_rx) = mpsc::sync_channel(1);
             let still_current = if tx
                 .send(WorkerMsg::CheckProducerGen {

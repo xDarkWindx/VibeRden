@@ -80,7 +80,7 @@ impl Scene {
         Self::with_policy(residency_mode, "image_alias=land")
     }
 
-    fn with_policy(residency_mode: GpuResidencyMode, policy: &str) -> Self {
+    pub(super) fn with_policy(residency_mode: GpuResidencyMode, policy: &str) -> Self {
         let policies = PolicySet::resolve(&[], Some(policy));
         assert!(policies.problems.is_empty(), "{:?}", policies.problems);
         let mut bus = ResidentTestBus::new(0x6_0000_0000);

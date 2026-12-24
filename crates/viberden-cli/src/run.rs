@@ -37,7 +37,7 @@ use viberden_gpu_core::{
     SurfaceMemoryLayout, SurfaceRect, VrTraceCodec, VrTraceLimits, VrTraceMetadata, encode_trace,
 };
 use viberden_gpu_vk::{
-    QueuedFrame, VkFermi2dSink, VkFermi2dSinkConfig, VkKeplerComputeSink,
+    CPU_READ, QueuedFrame, VkFermi2dSink, VkFermi2dSinkConfig, VkKeplerComputeSink,
     VkKeplerComputeSinkConfig, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle, VkMaxwell3dSink,
     VkMaxwell3dSinkConfig, VkMaxwell3dWindowPresentConfig,
 };
@@ -106,8 +106,8 @@ use viberden_host_mem::{
 };
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
-    CoherenceFaultKind, GuestAccessError, GuestMemoryAccess, KernelZeroKind, MappingEpochClock,
-    PageRewatchConfig, ReadTrapMode,
+    CoherenceFaultKind, DecisionReason, GuestAccessError, GuestMemoryAccess, KernelZeroKind,
+    MappingEpochClock, PageRewatchConfig, ProducerOwner, ReadTrapMode,
 };
 use viberden_policy::{
     CpuAccuracyMode, GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem,
@@ -421,7 +421,11 @@ impl DynamicGpuProducerLander {
                 let _access = cb_gate.access_results();
                 let surf_n = cb_handle
                     .land_overlapping_phys_ranges_with_rearm(
-                        "cpu access",
+                        if req.reason == DecisionReason::ActiveGpuProducer {
+                            CPU_READ
+                        } else {
+                            "cpu write"
+                        },
                         &page_range,
                         &mut |image_id, writes, still_current| {
                             commit_image_landing_to_host(&host, image_id, writes, still_current)
@@ -619,6 +623,31 @@ impl ProducerLander for DynamicGpuProducerLander {
             .map(|&(pa, len)| (pa.get(), len.get()))
             .collect();
         Ok(handle.try_bypass_cpu_read(&raw))
+    }
+
+    fn has_copies(&self) -> bool {
+        self.land_handle()
+            .is_some_and(|handle| handle.has_cpu_copies())
+    }
+
+    fn read_copy(
+        &self,
+        owner: ProducerOwner,
+        written: WorkSeq,
+        paddr: GuestPAddr,
+        dst: &mut [u8],
+    ) -> bool {
+        image_id_of_owner(owner)
+            .zip(self.land_handle())
+            .is_some_and(|(image_id, handle)| {
+                handle.read_cpu_copy(image_id, written, paddr.get(), dst)
+            })
+    }
+
+    fn wait_for_copy(&self, owner: ProducerOwner, written: WorkSeq) -> bool {
+        image_id_of_owner(owner)
+            .zip(self.land_handle())
+            .is_some_and(|(image_id, handle)| handle.wait_for_cpu_copy(image_id, written))
     }
 }
 
@@ -1779,6 +1808,16 @@ const fn map_gpu_exec_error(err: GpuExecError) -> NvResult {
         | GpuExecError::InvalidSurface(_)
         | GpuExecError::InvalidQmd { .. } => NvResult::BadValue,
     }
+}
+
+/// The image of a producer, the other way around of [`image_handle_from_id`]. The numbers of images
+/// stay below the first generation, so that one is not told apart from none.
+fn image_id_of_owner(owner: ProducerOwner) -> Option<u64> {
+    let ProducerOwner::Image(handle) = owner else {
+        return None;
+    };
+    let generation = u64::from(handle.generation());
+    (generation == 1).then(|| u64::from(handle.index()))
 }
 
 fn image_handle_from_id(image_id: u64) -> Option<ImageHandle> {
@@ -4309,6 +4348,8 @@ struct CliGpuExecDiagnostics {
     first_2d_cpu_fallback: Option<String>,
     /// Drawn images that had to go through guest memory to be sampled, the most frequent first.
     image_landings: Vec<(String, u64)>,
+    /// Copies of images made for the CPU, and its reads that they answered.
+    cpu_copies: (u64, u64),
     /// Buffer textures: bindings served by a kept buffer, uploads, bytes uploaded.
     texel_buffers: (u64, u64, u64),
     /// Optional weak sink to flush each distinct GPU execution error immediately on first occurrence.
@@ -4408,6 +4449,7 @@ impl CliGpuExecDiagnostics {
         self.rt_verify_mismatches = sink_3d.rt_verify_mismatches();
         self.rt_verify_skipped = sink_3d.rt_verify_skipped();
         self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
+        self.cpu_copies = sink_3d.cpu_copy_counts();
         self.texel_buffers = sink_3d.texel_buffer_counts();
         self.vk3d_perf = sink_3d.perf_snapshot();
         self.compute_perf = sink_compute.perf_snapshot();
@@ -18035,6 +18077,12 @@ fn finish_run_session_artifacts(
         if hand_overs != 0 {
             writer.write_config_line(&format!("[Stop] image_hand_overs: count={hand_overs}"))?;
         }
+        let (copies, reads) = summary.gpu_exec_diag.cpu_copies;
+        if copies != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] image_copies_for_cpu: copies={copies} reads={reads}"
+            ))?;
+        }
         let (reused, uploads, bytes) = summary.gpu_exec_diag.texel_buffers;
         if uploads != 0 {
             writer.write_config_line(&format!(
@@ -19879,6 +19927,24 @@ mod tests {
         let (bytes, layout) = build_synthetic_nro(&spec).unwrap();
         assert_eq!(layout.rodata_offset, 0x1000);
         bytes
+    }
+
+    #[test]
+    fn only_images_have_copies_for_the_cpu() {
+        use super::{ProducerOwner, image_handle_from_id, image_id_of_owner};
+
+        for image_id in [1, 77, u64::from(u32::MAX)] {
+            let handle = image_handle_from_id(image_id).unwrap();
+            assert_eq!(
+                image_id_of_owner(ProducerOwner::Image(handle)),
+                Some(image_id)
+            );
+        }
+        // Storage buffers go by numbers of images too, far from those.
+        let ssbo = image_handle_from_id((0x8000_0000 << 32) | 77).unwrap();
+        assert_eq!(image_id_of_owner(ProducerOwner::Image(ssbo)), None);
+        let buffer = viberden_types::BufferHandle::from_raw_parts(77, 1).unwrap();
+        assert_eq!(image_id_of_owner(ProducerOwner::Buffer(buffer)), None);
     }
 
     #[test]

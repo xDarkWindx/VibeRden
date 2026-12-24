@@ -211,6 +211,9 @@ impl VkMaxwell3dSink {
                 return Err(err);
             }
         };
+        for snap in &added {
+            self.note_written(snap.image_id, &snap.key.phys_ranges, work_seq);
+        }
         let (expected_surface_count, expected_dirty_count) =
             self.apply_optimistic_surface_updates(added, &removed, unknown_storage);
         let sent = self.send_async_worker_msg(WorkerMsg::HandOverAsync {

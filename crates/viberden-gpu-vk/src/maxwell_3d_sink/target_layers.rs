@@ -254,8 +254,47 @@ pub(super) fn read_zeta_layers(
     Ok((depth, stencil))
 }
 
+/// A surface as guest memory has it: the bytes of each layer and where they go.
+pub(super) struct PackedSurface<'a>(Vec<(Vec<u8>, &'a [(u64, u64)])>);
+
+impl<'a> PackedSurface<'a> {
+    pub(super) fn new(
+        readback: &'a DirtySurfaceReadback,
+        turing_gob_swap: bool,
+    ) -> Result<Self, GpuExecError> {
+        Ok(Self(match pack_layers(readback, turing_gob_swap)? {
+            Some((layers, places)) => layers
+                .into_iter()
+                .zip(places.iter().map(Vec::as_slice))
+                .collect(),
+            None => vec![(
+                pack_dirty_surface_for_guest(readback, turing_gob_swap)?,
+                readback.key.phys_ranges.as_ref(),
+            )],
+        }))
+    }
+
+    /// The bytes for each run of physical memory.
+    pub(super) fn writes(&self) -> Vec<(u64, &[u8])> {
+        let mut writes = Vec::new();
+        for (bytes, runs) in &self.0 {
+            let mut left = bytes.as_slice();
+            for &(start, len) in *runs {
+                let len = usize::try_from(len).unwrap_or(usize::MAX).min(left.len());
+                let (run, rest) = left.split_at_checked(len).unwrap_or((left, &[]));
+                if run.is_empty() {
+                    break;
+                }
+                writes.push((start, run));
+                left = rest;
+            }
+        }
+        writes
+    }
+}
+
 /// Bytes of each layer of a surface that went back to guest memory, and where they go.
-pub(super) fn pack_layers<'a>(
+fn pack_layers<'a>(
     readback: &'a DirtySurfaceReadback,
     turing_gob_swap: bool,
 ) -> Result<Option<PackedLayers<'a>>, GpuExecError> {

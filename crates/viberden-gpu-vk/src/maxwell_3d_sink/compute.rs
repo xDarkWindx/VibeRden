@@ -964,6 +964,13 @@ impl VkMaxwell3dSink {
         });
         let can_async =
             image_writebacks.is_empty() && !has_inline_wr_ssbo && all_simgs_already_dirty;
+        self.mark_written_again(
+            storage_images
+                .iter()
+                .filter(|img| img.writable)
+                .filter_map(|img| img.resident_surface.as_ref()),
+            bus,
+        )?;
         let mut uploaded_cp_textures: Vec<u64> = Vec::new();
         for t in &sampled_textures {
             if t.content_id != 0 && !t.is_texel_buffer && !t.pixels.is_empty() {
@@ -1054,7 +1061,7 @@ impl VkMaxwell3dSink {
         {
             for (img_id, phys) in &out.newly_dirty_surfaces {
                 let work_seq = self.next_work_seq();
-                bus.mark_gpu_image_producer_ranges(*img_id, phys, work_seq)?;
+                self.mark_written(*img_id, phys, work_seq, bus)?;
             }
         }
 

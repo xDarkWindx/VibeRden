@@ -19,8 +19,8 @@ const ARGUMENTS: u64 = 0x0051_0000;
 const RESULT: u64 = 0x0052_0000;
 
 /// A renderer with a compute program that tells the colour of a texture.
-struct Computer {
-    scene: Scene,
+pub(super) struct Computer {
+    pub(super) scene: Scene,
     dispatches: VkKeplerComputeSink,
     /// Reads of the counted memory for the programs that run beside the draws.
     reads: u64,
@@ -28,7 +28,10 @@ struct Computer {
 
 impl Computer {
     fn new() -> Self {
-        let mut scene = Scene::new(GpuResidencyMode::Resident);
+        Self::beside(Scene::new(GpuResidencyMode::Resident))
+    }
+
+    pub(super) fn beside(mut scene: Scene) -> Self {
         scene.bus.inner.map_zero(RESULT, 0x1000);
         let sampler = make_tsc(2, 2, 1, 1).map(u32::to_le_bytes).concat();
         scene.bus.cpu_write(SAMPLERS, &sampler);
@@ -40,6 +43,52 @@ impl Computer {
             }),
             reads: 0,
         }
+    }
+
+    /// A run of `program`, whose texture or image is the one of `header`.
+    fn program(&mut self, program: &[u64], header: [u32; 8]) -> KeplerComputeDispatchSnapshot {
+        let bus = &mut self.scene.bus;
+        bus.cpu_write(PROGRAM, &pack_bundles(program));
+        let mut arguments = [0; 32];
+        arguments[..8].copy_from_slice(&RESULT.to_le_bytes());
+        bus.cpu_write(ARGUMENTS, &arguments);
+        bus.cpu_write(HEADERS, &header.map(u32::to_le_bytes).concat());
+
+        let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd.constant_buffers[0].address = GpuVAddr::new(ARGUMENTS);
+        qmd.constant_buffers[0].size = 32;
+        qmd.constant_buffers[0].valid = true;
+        let pool = |at| viberden_gpu_core::ComputeDescriptorPool {
+            address: GpuVAddr::new(at),
+            limit: 0,
+        };
+        KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(PROGRAM),
+            qmd,
+            tex_header_pool: pool(HEADERS),
+            tex_sampler_pool: pool(SAMPLERS),
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+            is_ampere_shader: false,
+        }
+    }
+
+    /// Stores `color` at `coordinates` of the image of `header`, beside the draws.
+    pub(super) fn store(&mut self, header: [u32; 8], coordinates: &[u32; 2], color: [f32; 4]) {
+        const SUST_2D: u64 =
+            (0xEB20 << 48) | (1 << 51) | (4 << 36) | (3 << 33) | (0xF << 20) | PRED_PT | (4 << 8);
+        let registers = color.map(f32::to_bits).into_iter().chain(*coordinates);
+        let mut program: Vec<u64> = (0..)
+            .zip(registers)
+            .map(|(register, value)| enc_mov32i(register, value))
+            .collect();
+        program.extend([SUST_2D, enc_exit()]);
+        let dispatch = self.program(&program, header);
+        let Scene { sink, bus, .. } = &mut self.scene;
+        let done = sink.try_resident_compute_dispatch(&dispatch, &mut self.dispatches, bus);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
     }
 
     /// What a program reads at `coordinates` of the texture of `header`, seen as `kind`.
@@ -56,32 +105,8 @@ impl Computer {
         program.extend([TEX_LZ | (kind << 28), LDC_ADDRESS_R8]);
         program.extend((0..4).map(|component| STORE_AT_R8 | (component * 4) << 20 | component));
         program.push(enc_exit());
+        let dispatch = self.program(&program, header);
         let bus = &mut self.scene.bus;
-        bus.cpu_write(PROGRAM, &pack_bundles(&program));
-        let mut arguments = [0; 32];
-        arguments[..8].copy_from_slice(&RESULT.to_le_bytes());
-        bus.cpu_write(ARGUMENTS, &arguments);
-        bus.cpu_write(HEADERS, &header.map(u32::to_le_bytes).concat());
-
-        let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
-        qmd.constant_buffers[0].address = GpuVAddr::new(ARGUMENTS);
-        qmd.constant_buffers[0].size = 32;
-        qmd.constant_buffers[0].valid = true;
-        let pool = |at| viberden_gpu_core::ComputeDescriptorPool {
-            address: GpuVAddr::new(at),
-            limit: 0,
-        };
-        let dispatch = KeplerComputeDispatchSnapshot {
-            launch_desc_address: GpuVAddr::new(0x1000),
-            program_address: GpuVAddr::new(PROGRAM),
-            qmd,
-            tex_header_pool: pool(HEADERS),
-            tex_sampler_pool: pool(SAMPLERS),
-            local_memory_base: GpuVAddr::new(0),
-            local_memory_window: 0,
-            bindless_cb_slot: 0,
-            is_ampere_shader: false,
-        };
         let read = |bus: &mut ResidentTestBus| {
             let mut bytes = [0; 16];
             bus.read_gpu(GpuVAddr::new(RESULT), &mut bytes).unwrap();
@@ -100,7 +125,7 @@ impl Computer {
         exact
     }
 
-    fn finish(self) {
+    pub(super) fn finish(self) {
         let report = self.dispatches.finish().unwrap();
         assert_eq!((report.error_count, report.warning_count), (0, 0));
         self.scene.finish();

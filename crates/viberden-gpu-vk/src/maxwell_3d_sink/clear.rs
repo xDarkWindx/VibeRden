@@ -363,6 +363,13 @@ impl VkMaxwell3dSink {
         let zeta_already_dirty = zeta_req
             .as_ref()
             .is_none_or(|z| snapshots.iter().any(|s| s.key == z.key && s.dirty_on_gpu));
+        self.mark_written_again(
+            color_req
+                .iter()
+                .map(|color| &color.key)
+                .chain(zeta_req.iter().map(|zeta| &zeta.key)),
+            bus,
+        )?;
         if !force_flush && color_already_dirty && zeta_already_dirty {
             self.check_async_error()?;
             self.send_async_worker_msg(WorkerMsg::ResidentClearAsync {
@@ -542,7 +549,7 @@ impl VkMaxwell3dSink {
             }
             let work_seq = self.next_work_seq();
             for (img_id, phys) in &newly_dirty_producers {
-                if let Err(err) = bus.mark_gpu_image_producer_ranges(*img_id, phys, work_seq) {
+                if let Err(err) = self.mark_written(*img_id, phys, work_seq, bus) {
                     self.dirty_surfaces.cancel_pre_mark(pre_seq);
                     self.cached_mirror_epoch = 0;
                     return Err(err);
@@ -614,10 +621,10 @@ impl VkMaxwell3dSink {
 
         let work_seq = self.next_work_seq();
         if let (Some((img_id, _, true)), Some(phys)) = (color_id, color_phys) {
-            bus.mark_gpu_image_producer_ranges(img_id, &phys, work_seq)?;
+            self.mark_written(img_id, &phys, work_seq, bus)?;
         }
         if let (Some((img_id, _, true)), Some(phys)) = (zeta_id, zeta_phys) {
-            bus.mark_gpu_image_producer_ranges(img_id, &phys, work_seq)?;
+            self.mark_written(img_id, &phys, work_seq, bus)?;
         }
         for old_id in superseded_image_ids {
             if color_id.map(|(id, _, _)| id) != Some(old_id)

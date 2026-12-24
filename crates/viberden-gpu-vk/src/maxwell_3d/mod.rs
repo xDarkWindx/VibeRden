@@ -10,6 +10,7 @@ mod batch;
 mod blit;
 mod compute;
 mod copy_images;
+mod cpu_copies;
 mod descriptors;
 mod formats;
 mod fused_draw;
@@ -383,6 +384,7 @@ pub struct Maxwell3dVkSession {
     bindless_heap_flushes: u64,
     resident_textures: FxHashMap<ResidentTextureKey, ResidentTextureEntry>,
     pub(crate) resident_ssbos: ResidentSsboBuffers,
+    cpu_copies: cpu_copies::CpuCopiesInFlight,
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
     resident_texture_evict_gen: u64,
@@ -607,6 +609,7 @@ impl Maxwell3dVkSession {
             bindless_heap_flushes: 0,
             resident_textures: FxHashMap::default(),
             resident_ssbos: ResidentSsboBuffers::default(),
+            cpu_copies: cpu_copies::CpuCopiesInFlight::default(),
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
             resident_texture_evict_gen: 0,
@@ -992,6 +995,7 @@ impl Maxwell3dVkSession {
         }
         self.gpu_profiler.destroy(dev);
         self.resident_ssbos.destroy(ctx);
+        self.cpu_copies.destroy(ctx);
         self.texel_buffers.destroy(ctx);
         self.compute_state.destroy(ctx, dev);
         for (_, cached) in std::mem::take(&mut self.feedback_copy_cache) {

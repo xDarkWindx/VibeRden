@@ -16,9 +16,10 @@ use viberden_shader::{
     AttributeWords, DeviceCaps as ShaderDeviceCaps, ShaderBytecodeDigest, ShaderCacheKey,
     ShaderStage, TexTarget, TranslateResult, XfbConfig,
 };
-use viberden_types::{ChannelHandle, ContentEpoch, PageIndex};
+use viberden_types::{ChannelHandle, ContentEpoch, PageIndex, WorkSeq};
 
 use super::bindless_heap::{BindlessHeapFetch, heap_texture_uploads};
+use super::cpu_copies::CpuCopies;
 use super::dirty_ssbo::{DirtySsboIndex, ssbo_producer_id};
 use super::exact_draw::ValidatedDrawContext;
 use super::handles::{EarlySsboLandCallback, QueuedFrames};
@@ -811,6 +812,8 @@ pub(super) enum WorkerMsg {
     /// Signals end of a GPFIFO submit that wrote a history-predicted SSBO so the worker submits
     /// one eager DMA copy and arms asynchronous early landing on fence retirement.
     EndSubmitEagerLand,
+    /// Copies images, each as its last write left it, for the CPU.
+    CopyForCpu(Vec<(u64, WorkSeq)>),
     /// Executes a one-shot host initialization callback on the Vulkan worker thread (e.g. thread
     /// placement / affinity) when configured after eager worker startup.
     RunInitHook(Arc<dyn Fn() + Send + Sync>),
@@ -1031,6 +1034,7 @@ pub(super) struct WorkerState {
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
     pub(super) has_early_ssbo_lander: Arc<AtomicBool>,
+    pub(super) cpu_copies: Arc<CpuCopies>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     pub(super) queued_frames: Arc<QueuedFrames>,
     /// Who asked for a screenshot while a queued frame was still on its way to the screen.
@@ -1198,6 +1202,7 @@ impl WorkerState {
             session_needs_recreate_for_samples(s.sample_count(), target.sample_count)
         }) {
             self.save_pipeline_cache_if_configured();
+            self.cpu_copies.drop_copies();
             if let Some(mut old) = self.session.take() {
                 self.zpass_without_session = old.take_zpass_ledger()?;
                 let _ = old.finish()?;
@@ -2021,7 +2026,7 @@ impl WorkerState {
         }
     }
 
-    fn sync_resident_batch_flushes(&self) {
+    pub(super) fn sync_resident_batch_flushes(&self) {
         if let Some(ref s) = self.session {
             self.resident_batch_flushes
                 .store(s.resident_batch_flushes(), Ordering::Relaxed);
@@ -2173,6 +2178,7 @@ impl WorkerState {
         self.close_rdc_capture();
         self.save_pipeline_cache_if_configured();
         self.sync_swapchain_stats();
+        self.cpu_copies.drop_copies();
         let res = match self.session.take() {
             Some(session) => session.finish(),
             None => Ok(ValidationReport::default()),
@@ -2316,6 +2322,16 @@ impl WorkerState {
                 .is_some_and(Maxwell3dVkSession::has_pending_eager_readbacks)
     }
 
+    /// Whether the GPU is making copies that somebody waits for.
+    fn has_copies_coming(&self) -> bool {
+        self.has_unlanded_eager_ssbos() || self.has_cpu_copies_coming()
+    }
+
+    fn finish_copies(&mut self) {
+        self.drain_completed_eager_ssbos();
+        self.finish_cpu_copies();
+    }
+
     fn drain_completed_eager_ssbos(&mut self) {
         if !self.has_unlanded_eager_ssbos() {
             return;
@@ -2369,6 +2385,7 @@ impl WorkerState {
             self.sync_resident_batch_flushes();
         }
         self.drain_completed_eager_ssbos();
+        self.finish_cpu_copies();
         self.save_new_pipelines();
     }
 
@@ -2809,6 +2826,7 @@ impl WorkerState {
                 self.eager_land_armed = true;
                 self.drain_completed_eager_ssbos();
             }
+            WorkerMsg::CopyForCpu(images) => self.copy_for_cpu(&images),
             WorkerMsg::Batch(mut msgs) => {
                 let mut keep_running = true;
                 for m in msgs.drain(..) {
@@ -2820,6 +2838,7 @@ impl WorkerState {
                 if self.eager_land_armed {
                     self.drain_completed_eager_ssbos();
                 }
+                self.finish_cpu_copies();
                 flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
                 flush_recycled_compute_reqs(
                     &self.compute_req_pool,
@@ -2866,7 +2885,7 @@ impl WorkerState {
         if self.config.window_present.is_some() {
             const IDLE_REPAINT_POLL: Duration = Duration::from_millis(50);
             'win_loop: loop {
-                let eager_waiting = self.has_unlanded_eager_ssbos();
+                let eager_waiting = self.has_copies_coming();
                 let wait = if eager_waiting {
                     EAGER_RETIRE_POLL
                 } else {
@@ -2889,7 +2908,7 @@ impl WorkerState {
                     },
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if eager_waiting {
-                            self.drain_completed_eager_ssbos();
+                            self.finish_copies();
                         } else {
                             self.poll_idle_window_repaint();
                         }
@@ -2900,11 +2919,11 @@ impl WorkerState {
             }
         } else {
             'hl_loop: loop {
-                let mut msg = if self.has_unlanded_eager_ssbos() {
+                let mut msg = if self.has_copies_coming() {
                     match rx.recv_timeout(EAGER_RETIRE_POLL) {
                         Ok(m) => m,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            self.drain_completed_eager_ssbos();
+                            self.finish_copies();
                             continue 'hl_loop;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break 'hl_loop,
@@ -2933,6 +2952,7 @@ impl WorkerState {
         self.close_rdc_capture();
         self.save_pipeline_cache_if_configured();
         self.sync_swapchain_stats();
+        self.cpu_copies.drop_copies();
         if let Some(session) = self.session.take() {
             let _ = session.finish();
         }

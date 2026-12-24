@@ -3,11 +3,14 @@
 use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, GpuMemoryReader};
+use viberden_shader::frontend::ampere::pack_instructions;
 use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_shader::{MaxwellHeader, ShaderStage};
 use viberden_types::{ByteLen, GpuVAddr};
 
-use super::super::shader_code::{MAX_SHADER_CODE_BYTES, fetch_maxwell_shader_bytecode};
+use super::super::shader_code::{
+    MAX_SHADER_CODE_BYTES, fetch_ampere_sass_instructions, fetch_maxwell_shader_bytecode,
+};
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use super::{PRED_PT, SparseBus, build_shader_stream, enc_bra, enc_exit, enc_mov32i, enc_nop};
 
@@ -51,27 +54,36 @@ impl GpuMemoryBus for OwingBus {
 
 #[test]
 fn a_program_is_read_without_waiting_for_what_the_gpu_wrote_behind_it() {
-    let program = build_shader_stream(MaxwellHeader::synthetic_vertex(&[], 0xF, &[]), &{
-        let mut code = vec![enc_nop(); 60];
-        code.push(enc_exit());
-        code
-    });
-    let end = 0x4000 + program.len() as u64;
-    for (owed, waits) in [(0x5000, 0), (end, 0), (end - 8, 1)] {
-        let mut bus = OwingBus {
-            inner: SparseBus::default(),
-            owed,
-            reads: 0,
-            waits: 0,
-        };
-        bus.inner.map_zero(0x4000, 0x1000);
-        bus.inner.write_bytes(0x4000, &program);
-        let read =
-            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x4000), ShaderStage::Vertex, &mut bus);
-        assert_eq!(read.unwrap(), program);
-        assert_eq!(bus.waits, waits, "owed from {owed:#x}");
-        // The header and the rest of the page, when nothing is in the way.
-        assert!(owed != 0x5000 || bus.reads == 2, "{}", bus.reads);
+    const MOV: [u32; 4] = [0x0004_7802, 0, 0x0F00, 0x000F_CC00];
+    const EXIT: [u32; 4] = [0x0000_794D, 0, 0x0380_0000, 0x000F_EA00];
+    let mut code = vec![enc_nop(); 60];
+    code.push(enc_exit());
+    let header = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+    let maxwell = build_shader_stream(header, &code);
+    let ampere = pack_instructions(&[MOV, MOV, MOV, EXIT]);
+    for (program, is_ampere) in [(maxwell, false), (ampere, true)] {
+        let end = 0x4000 + program.len() as u64;
+        for (owed, waits) in [(0x5000, 0), (end, 0), (end - 8, 1)] {
+            let mut bus = OwingBus {
+                inner: SparseBus::default(),
+                owed,
+                reads: 0,
+                waits: 0,
+            };
+            bus.inner.map_zero(0x4000, 0x1000);
+            bus.inner.write_bytes(0x4000, &program);
+            let at = GpuVAddr::new(0x4000);
+            let read = if is_ampere {
+                fetch_ampere_sass_instructions(at, &mut bus)
+            } else {
+                fetch_maxwell_shader_bytecode(at, ShaderStage::Vertex, &mut bus)
+            };
+            assert_eq!(read.unwrap(), program);
+            assert_eq!(bus.waits, waits, "owed from {owed:#x}, {is_ampere}");
+            // The header of Maxwell and the rest of the page, when nothing is in the way.
+            let reads = 1 + u32::from(!is_ampere);
+            assert!(owed != 0x5000 || bus.reads == reads, "{}", bus.reads);
+        }
     }
 }
 

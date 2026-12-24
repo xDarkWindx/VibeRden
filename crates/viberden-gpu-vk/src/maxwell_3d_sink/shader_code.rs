@@ -277,10 +277,14 @@ pub(crate) fn fetch_ampere_sass_instructions(
         let page_rem = 4096usize.saturating_sub(usize::try_from(insn_va & 4095).unwrap_or(0));
         let aligned_chunk =
             (page_rem.min(max_rem) / AMPERE_INSN_BYTES).saturating_mul(AMPERE_INSN_BYTES);
-        let desired_len = aligned_chunk
+        let mut desired_len = aligned_chunk
             .max(AMPERE_INSN_BYTES)
             .min(max_rem)
             .min(page_buf.len());
+        // The program may end before bytes that the GPU has: only read what it needs up to there.
+        if owes_part_of(insn_va, desired_len, bus) {
+            desired_len = AMPERE_INSN_BYTES;
+        }
         let read_len = if let Some(chunk_slice) = page_buf.get_mut(..desired_len)
             && bus.read_gpu(GpuVAddr::new(insn_va), chunk_slice).is_ok()
         {

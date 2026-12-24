@@ -37,6 +37,7 @@ pub(super) const SIDE: u32 = 16;
 /// Kinds of texture in a TEX instruction.
 pub(super) const PLAIN: u64 = 0b010;
 pub(super) const ARRAY: u64 = 0b011;
+const CUBE_ARRAY: u64 = 0b111;
 
 pub(super) const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 pub(super) const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
@@ -296,21 +297,21 @@ impl Scene {
 
     /// Makes the program that shows a texture read cube `cube` of an array, along `direction`.
     fn show_cube(&mut self, cube: u32, direction: [f32; 3]) {
-        // TEX, with the cube in the first register and the direction in the next three.
-        const TEX_CUBE_ARRAY: u64 =
-            (0xC038 << 48) | (0xF << 31) | (0b111 << 28) | (0xFF << 20) | (0b111 << 16) | (4 << 8);
         let [x, y, z] = direction.map(f32::to_bits);
-        let fragment = build_shader_stream(
-            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
-            &[
-                enc_mov32i(4, cube),
-                enc_mov32i(5, x),
-                enc_mov32i(6, y),
-                enc_mov32i(7, z),
-                TEX_CUBE_ARRAY,
-                enc_exit(),
-            ],
-        );
+        self.show_at(CUBE_ARRAY, &[cube, x, y, z]);
+    }
+
+    /// Makes the program that shows a texture read it as `kind` at one place, `coordinates`.
+    fn show_at(&mut self, kind: u64, coordinates: &[u32]) {
+        // TEX, with the coordinates from register four on.
+        const TEX: u64 = (0xC038 << 48) | (0xF << 31) | (0xFF << 20) | (0b111 << 16) | (4 << 8);
+        let mut program: Vec<u64> = (4..)
+            .zip(coordinates)
+            .map(|(register, &coordinate)| enc_mov32i(register, coordinate))
+            .collect();
+        program.extend([TEX | (kind << 28), enc_exit()]);
+        let header = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        let fragment = build_shader_stream(header, &program);
         self.bus.cpu_write(PROGRAMS + 0x800, &fragment);
         self.show.fragment_program.gpu_va = GpuVAddr::new(PROGRAMS + 0x800);
     }
@@ -997,5 +998,53 @@ fn levels_beside_drawn_ones_come_from_a_surface_that_has_their_bytes_in_another_
 fn the_stencil_of_levels_that_no_pass_drew_comes_from_memory() {
     for format in [0x29, 0x0E] {
         show_partly_drawn_chain(format, false);
+    }
+}
+
+#[test]
+fn a_texture_that_programs_read_as_different_kinds_is_read_from_memory_once() {
+    const LAYER: u64 = 0x400;
+    let half = 0.5_f32.to_bits();
+    let layer = |number: u32| [number, half, half];
+    for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {
+        // As the texture says and as a program says, whichever comes first.
+        for array_first in [true, false] {
+            let mut scene = Scene::new(mode);
+            for (number, color) in (0..).zip([RED, GREEN]) {
+                let texels = bytes_of(color).repeat(LAYER as usize / 4);
+                scene.bus.cpu_write(TEXTURE + number * LAYER, &texels);
+            }
+            let mut array = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 1, 5);
+            array[5] |= 1 << 16;
+            scene.bus.counted = TEXTURE..TEXTURE + 2 * LAYER;
+            let mut reads = Vec::new();
+            for round in 0..4 {
+                if (round % 2 == 0) == array_first {
+                    scene.show_at(ARRAY, &layer(1));
+                    assert_eq!(
+                        scene.sample(array, 0).0,
+                        bytes_of(GREEN),
+                        "{mode:?} {round}"
+                    );
+                } else {
+                    scene.show_at(PLAIN, &[half, half]);
+                    assert_eq!(scene.sample(array, 0).0, bytes_of(RED), "{mode:?} {round}");
+                }
+                reads.push(scene.bus.counted_reads);
+            }
+            // The exact mode compares the bytes on every draw.
+            let kept = mode == GpuResidencyMode::Resident;
+            assert_eq!(reads == [reads[0]; 4], kept, "{mode:?} {reads:?}");
+
+            // A plain texture is an array of one.
+            let plain = make_tic_a8b8g8r8(TEXTURE + LAYER, SIDE, SIDE, true, 1, 1);
+            scene.show_at(PLAIN, &[half, half]);
+            assert_eq!(scene.sample(plain, 0).0, bytes_of(GREEN), "{mode:?}");
+            let before = scene.bus.counted_reads;
+            scene.show_at(ARRAY, &layer(0));
+            assert_eq!(scene.sample(plain, 0).0, bytes_of(GREEN), "{mode:?}");
+            assert_eq!(scene.bus.counted_reads == before, kept, "{mode:?}");
+            scene.finish();
+        }
     }
 }

@@ -22,6 +22,8 @@ const RESULT: u64 = 0x0052_0000;
 struct Computer {
     scene: Scene,
     dispatches: VkKeplerComputeSink,
+    /// Reads of the counted memory for the programs that run beside the draws.
+    reads: u64,
 }
 
 impl Computer {
@@ -36,6 +38,7 @@ impl Computer {
                 validation: true,
                 ..VkKeplerComputeSinkConfig::default()
             }),
+            reads: 0,
         }
     }
 
@@ -87,9 +90,11 @@ impl Computer {
         self.dispatches.dispatch(&dispatch, bus).unwrap();
         let exact = read(bus);
         bus.cpu_write(RESULT, &[0; 16]);
+        let before = bus.counted_reads;
         let sink = &mut self.scene.sink;
         let done = sink.try_resident_compute_dispatch(&dispatch, &mut self.dispatches, bus);
         assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        self.reads += bus.counted_reads - before;
         sink.flush_dirty_ssbos(bus).unwrap();
         assert_eq!(read(bus), exact, "the two ways of running a program agree");
         exact
@@ -116,9 +121,11 @@ fn a_compute_program_reads_the_layer_and_the_kind_that_it_names() {
     }
     let mut array = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 1, 5);
     array[5] |= 1 << 16;
+    computer.scene.bus.counted = TEXTURE..TEXTURE + 2 * LAYER;
     for _ in 0..2 {
         assert_eq!(computer.read(array, ARRAY, &[1, half, half]), GREEN);
         assert_eq!(computer.read(array, PLAIN, &[half, half]), RED);
+        assert_eq!(computer.reads, 1);
     }
     computer.finish();
 }

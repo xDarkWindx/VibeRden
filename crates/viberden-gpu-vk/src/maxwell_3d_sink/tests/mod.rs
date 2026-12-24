@@ -560,6 +560,9 @@ struct ResidentTestBus {
     land_calls: u64,
     rejected_land_calls: u64,
     write_epoch: u64,
+    /// Memory whose reads are counted.
+    counted: std::ops::Range<u64>,
+    counted_reads: u64,
     /// Pages written through `cpu_write`; every other page is still at epoch 1.
     page_epochs: std::collections::HashMap<u64, u64>,
 }
@@ -578,6 +581,8 @@ impl ResidentTestBus {
             land_calls: 0,
             rejected_land_calls: 0,
             write_epoch: 1,
+            counted: 0..0,
+            counted_reads: 0,
             page_epochs: std::collections::HashMap::new(),
         }
     }
@@ -649,6 +654,9 @@ impl ResidentTestBus {
 
 impl GpuMemoryReader for ResidentTestBus {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        if self.counted.contains(&gpu_va.get()) {
+            self.counted_reads += 1;
+        }
         self.inner.read_gpu(gpu_va, dst)
     }
 }

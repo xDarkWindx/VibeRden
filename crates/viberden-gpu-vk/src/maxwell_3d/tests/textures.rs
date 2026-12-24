@@ -329,6 +329,7 @@ fn w22c_validate_texture_upload_preconditions_and_caps() {
         height: 1,
         depth: 1,
         array_layers: 1,
+        view_layers: 1,
         mip_levels: 1,
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         mip_regions: reg,
@@ -381,6 +382,7 @@ fn w22c_validate_texture_upload_preconditions_and_caps() {
     let cube_arr = Maxwell3dTextureUpload {
         target: viberden_shader::TexTarget::ColorArrayCube,
         array_layers: 6,
+        view_layers: 6,
         mip_regions: base_up.mip_regions.clone(),
         ..base_up
     };
@@ -1169,6 +1171,7 @@ fn gpu_texture_content_id_hit_skips_reupload_and_miss_reuploads() {
         height: 2,
         depth: 1,
         array_layers: 1,
+        view_layers: 1,
         mip_levels: 1,
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         mip_regions: Arc::from([Maxwell3dMipCopyRegion {
@@ -1275,6 +1278,7 @@ fn evict_resident_textures_by_content_ids_evicts_currently_bound_slot() {
         height: 2,
         depth: 1,
         array_layers: 1,
+        view_layers: 1,
         mip_levels: 1,
         target: viberden_shader::TexTarget::Color2D,
         is_bc: false,

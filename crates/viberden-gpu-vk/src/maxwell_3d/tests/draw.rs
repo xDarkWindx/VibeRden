@@ -1439,6 +1439,7 @@ fn w25a_b1_geometry_stage_cbuf_texture_and_barrier() {
         height: 1,
         depth: 1,
         array_layers: 1,
+        view_layers: 1,
         mip_levels: 1,
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         mip_regions: Arc::from([crate::maxwell_3d_state::Maxwell3dMipCopyRegion {
@@ -1967,6 +1968,7 @@ fn fused_draw_failure_does_not_mark_unsubmitted_texture_as_cached() {
         height: 2,
         depth: 1,
         array_layers: 1,
+        view_layers: 1,
         mip_levels: 1,
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         mip_regions: Arc::from([Maxwell3dMipCopyRegion {
@@ -2210,6 +2212,7 @@ fn fused_draw_deduplicates_pending_textures_on_two_slots() {
         height: 2,
         depth: 1,
         array_layers: 1,
+        view_layers: 1,
         mip_levels: 1,
         target: viberden_shader::TexTarget::Color2D,
         is_bc: false,
@@ -2319,6 +2322,7 @@ fn fused_draw_content_id_zero_uses_transient_without_evicting_lru() {
         height: 2,
         depth: 1,
         array_layers: 1,
+        view_layers: 1,
         mip_levels: 1,
         target: viberden_shader::TexTarget::Color2D,
         is_bc: false,

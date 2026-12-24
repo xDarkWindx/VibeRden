@@ -1257,6 +1257,7 @@ fn w22c_tic_mipmaps_bc1_array_cube_3d_swizzle_and_unnorm_mask() {
         height: 1,
         depth: 1,
         array_layers: 1,
+        view_layers: 1,
         mip_levels: 1,
         target: TexTarget::Color2D,
         vk_format: vk::Format::R8G8B8A8_UNORM,
@@ -2353,20 +2354,20 @@ fn uploaded_texture_cache() -> (
         viberden_policy::GpuResidencyMode::Resident,
     );
     let tex = decode_resident(&mut cache, &mut bus, words);
-    cache.mark_uploaded(tex.0, tex.1);
-    assert!(cache.is_uploaded(tex.0, tex.1));
-    (cache, bus, words, tex.0)
+    cache.mark_uploaded(tex);
+    assert!(cache.is_uploaded(tex));
+    (cache, bus, words, tex)
 }
 
 fn decode_resident(
     cache: &mut super::super::texture_cache::TextureDecodeCache,
     bus: &mut SparseBus,
     words: [u32; 8],
-) -> (u64, TexTarget) {
+) -> u64 {
     let tic = TicDescriptor::decode(words).unwrap();
     let mut scratch = DrawScratchBuffers::default();
     let tex = cache.get_or_decode(&tic, words, bus, &mut scratch).unwrap();
-    (tex.content_id, tex.target)
+    tex.content_id
 }
 
 #[test]
@@ -2377,7 +2378,7 @@ fn a_worker_error_drops_the_images_the_cache_forgets() {
     cache.pin_content_id(first);
     cache.on_worker_error();
     assert_eq!(cache.take_evictions_for_draw(), vec![first]);
-    let (second, _) = decode_resident(&mut cache, &mut bus, words);
+    let second = decode_resident(&mut cache, &mut bus, words);
     assert_ne!(
         second, first,
         "the texture is uploaded again under a new id"
@@ -2387,7 +2388,7 @@ fn a_worker_error_drops_the_images_the_cache_forgets() {
     let (mut cache, mut bus, words, first) = uploaded_texture_cache();
     cache.on_worker_reset();
     assert_eq!(cache.take_evictions_for_draw(), []);
-    let (second, _) = decode_resident(&mut cache, &mut bus, words);
+    let second = decode_resident(&mut cache, &mut bus, words);
     assert_ne!(second, first, "the fresh worker needs its own upload");
 }
 
@@ -2396,7 +2397,7 @@ fn a_replaced_pinned_texture_leaves_after_the_draw_that_rebinds_it() {
     let (mut cache, mut bus, words, old) = uploaded_texture_cache();
     cache.pin_content_id(old);
     bus.write_bytes(0x0040_0000, &[9_u8; 64]);
-    let (new, _) = decode_resident(&mut cache, &mut bus, words);
+    let new = decode_resident(&mut cache, &mut bus, words);
     assert_ne!(new, old);
     assert_eq!(
         cache.take_evictions_for_draw(),

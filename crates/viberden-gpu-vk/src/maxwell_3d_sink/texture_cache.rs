@@ -5,7 +5,6 @@ use std::sync::Arc;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_hw_spec::maxwell::TicDescriptor;
 use viberden_policy::GpuResidencyMode;
-use viberden_shader::TexTarget;
 use viberden_types::{
     ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
     REGION_WRITE_EPOCH_SHIFT,
@@ -337,8 +336,7 @@ pub(super) struct TextureDecodeCacheEntry {
     decoded_bytes: usize,
     content_hash: (u64, u64),
     decoded: TicDecodedData,
-    uploaded_target: Option<TexTarget>,
-    ever_uploaded: bool,
+    uploaded: bool,
     write_epoch: Option<u64>,
     gmmu_mapping_gen: Option<u64>,
     host_mapping_epoch: Option<u64>,
@@ -577,7 +575,7 @@ impl TextureDecodeCache {
     /// evicts these images by itself, so a missed notice keeps the image in VRAM for good.
     fn release_uploaded(&mut self, gone: &TextureDecodeCacheEntry) {
         let content_id = gone.decoded.content_id;
-        if !gone.ever_uploaded || content_id == 0 {
+        if !gone.uploaded || content_id == 0 {
             return;
         }
         if self.pinned_content_ids.contains(&content_id) {
@@ -593,22 +591,22 @@ impl TextureDecodeCache {
         }
     }
 
-    pub(super) fn is_uploaded(&self, content_id: u64, uploaded_target: TexTarget) -> bool {
+    pub(super) fn is_uploaded(&self, content_id: u64) -> bool {
         if content_id == 0 {
             return false;
         }
         let Some(&key) = self.content_id_to_key.get(&content_id) else {
             return false;
         };
-        self.entries.get(&key).is_some_and(|e| {
-            e.decoded.content_id == content_id && e.uploaded_target == Some(uploaded_target)
-        })
+        self.entries
+            .get(&key)
+            .is_some_and(|e| e.decoded.content_id == content_id && e.uploaded)
     }
 
     /// Releases host-RAM decoded pixel bytes once the texture has been queued in-order to the
-    /// Vulkan worker for upload into `resident_textures`. Only active in `Resident` mode when
-    /// uploaded under its native decoded target, so `Verify`/`Exact`/retargets remain unaffected.
-    pub(super) fn mark_uploaded(&mut self, content_id: u64, uploaded_target: TexTarget) {
+    /// Vulkan worker for upload into `resident_textures`. Only active in `Resident` mode, so
+    /// `Verify`/`Exact` remain unaffected.
+    pub(super) fn mark_uploaded(&mut self, content_id: u64) {
         if self.residency_mode != GpuResidencyMode::Resident || content_id == 0 {
             return;
         }
@@ -619,12 +617,9 @@ impl TextureDecodeCache {
             && entry.decoded.content_id == content_id
             && !entry.decoded.is_texel_buffer
         {
-            entry.ever_uploaded = true;
-            if entry.decoded.target == uploaded_target {
-                entry.uploaded_target = Some(uploaded_target);
-                if !entry.decoded.pixels.is_empty() {
-                    entry.decoded.pixels = Arc::from([]);
-                }
+            entry.uploaded = true;
+            if !entry.decoded.pixels.is_empty() {
+                entry.decoded.pixels = Arc::from([]);
             }
         }
     }
@@ -646,7 +641,7 @@ impl TextureDecodeCache {
         self.clear_pinned_content_ids();
         let mut stale_keys = Vec::new();
         for (k, e) in &self.entries {
-            if e.uploaded_target.is_some() {
+            if e.uploaded {
                 stale_keys.push(*k);
             }
         }
@@ -794,8 +789,7 @@ impl TextureDecodeCache {
                 decoded_bytes: entry_bytes,
                 content_hash,
                 decoded: decoded.clone(),
-                uploaded_target: None,
-                ever_uploaded: false,
+                uploaded: false,
                 write_epoch,
                 gmmu_mapping_gen,
                 host_mapping_epoch,

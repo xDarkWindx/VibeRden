@@ -555,6 +555,7 @@ fn w22c_make_2d_upload(
         height,
         depth: 1,
         array_layers: 1,
+        view_layers: 1,
         mip_levels,
         swizzle,
         mip_regions: Arc::from(mip_regions),

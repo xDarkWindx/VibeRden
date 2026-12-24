@@ -166,11 +166,16 @@ impl Maxwell3dVkSession {
             upload.width,
             upload.height,
             upload.depth,
-            upload.array_layers,
+            upload.view_layers,
             upload.mip_levels,
             Some(limits),
         )
         .map_err(E::RecorderStateViolation)?;
+        if !(upload.view_layers..=limits.max_image_array_layers).contains(&upload.array_layers) {
+            return Err(E::RecorderStateViolation(
+                "maxwell3d_tex_layers_exceed_limit",
+            ));
+        }
         if upload.target.is_ms() {
             return Err(E::UnsupportedDeviceFeature("multisample_texture_upload"));
         }
@@ -625,7 +630,7 @@ impl Maxwell3dVkSession {
             vk_format: upload.vk_format,
             aspect: upload.aspect,
             mip_levels: upload.mip_levels,
-            array_layers: upload.array_layers,
+            array_layers: upload.view_layers,
             swizzle: upload.swizzle,
         };
         let sampler = self.get_or_create_sampler(
@@ -771,6 +776,7 @@ impl Maxwell3dVkSession {
                 height: 1,
                 depth: 1,
                 array_layers,
+                view_layers: array_layers,
                 mip_levels: 1,
                 swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
                 mip_regions: Arc::from([Maxwell3dMipCopyRegion {
@@ -1240,9 +1246,7 @@ impl Maxwell3dVkSession {
             array_layers: 1,
             sample_count: 1,
             format: u32::from_ne_bytes(vk_format.as_raw().to_ne_bytes()),
-            layout: crate::maxwell_3d_state::tex_target_to_layout_tag(
-                viberden_shader::TexTarget::Color2D,
-            ),
+            layout: crate::maxwell_3d_state::image_kind_tag(viberden_shader::TexTarget::Color2D),
             content_id,
         };
         let image = tex.image;

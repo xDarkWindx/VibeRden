@@ -34,9 +34,8 @@ use super::textures::{
 use super::tic::{
     DESCRIPTOR_BYTES, DecodedTexture2d, TicDecodedData, build_sampler_from_tsc,
     compute_block_linear_mip_layout_stack, compute_tic_cache_footprint, map_tic_texture_type,
-    read_from_snapshot, read_tic_texture_data_with_gob_swap, read_tic_texture_data_with_reader_ex,
-    retarget_decoded_texture, sampled_levels, tic_format_info, tic_host_swizzle,
-    tic_is_stencil_sampling,
+    read_from_snapshot, read_tic_texture_data_with_reader_ex, retarget_decoded_texture,
+    sampled_levels, tic_format_info, tic_host_swizzle, tic_is_stencil_sampling,
 };
 
 use super::worker::{ActiveSessionKey, WorkerMsg, empty_bytes_arc};
@@ -238,6 +237,7 @@ pub(super) fn heap_texture_uploads(
                         height: tex.height,
                         depth: tex.depth,
                         array_layers: tex.array_layers,
+                        view_layers: tex.view_layers,
                         mip_levels: tex.mip_levels,
                         swizzle: tex.swizzle,
                         mip_regions: tex.mip_regions.clone(),
@@ -368,17 +368,7 @@ pub(super) fn finalize_heap_decoded_tex(
     target: TexTarget,
     tic: &TicDescriptor,
     decoded: TicDecodedData,
-    turing_gob_swap: bool,
-    bus: &mut dyn GpuMemoryBus,
 ) -> Result<Option<DecodedTexture2d>, GpuExecError> {
-    let decoded =
-        if decoded.content_id != 0 && decoded.pixels.is_empty() && decoded.target != target {
-            let mut fresh = read_tic_texture_data_with_gob_swap(tic, turing_gob_swap, bus)?;
-            fresh.content_id = 0;
-            fresh
-        } else {
-            decoded
-        };
     let Some(decoded) = retarget_decoded_texture(decoded, target) else {
         return Ok(None);
     };
@@ -393,6 +383,7 @@ pub(super) fn finalize_heap_decoded_tex(
         height: decoded.height,
         depth: decoded.depth,
         array_layers: decoded.array_layers,
+        view_layers: decoded.view_layers,
         mip_levels: decoded.mip_levels,
         target: decoded.target,
         format: PixelFormat::Rgba8Unorm,
@@ -421,7 +412,6 @@ pub(super) fn flush_heap_decode_batch(
     batch_raw_bytes: &mut usize,
     turing_gob_swap: bool,
     cache: &mut TextureDecodeCache,
-    bus: &mut dyn GpuMemoryBus,
     mut on_tex: impl FnMut(u32, Result<Option<DecodedTexture2d>, GpuExecError>),
 ) {
     if batch.is_empty() {
@@ -512,8 +502,7 @@ pub(super) fn flush_heap_decode_batch(
         match dec_res {
             Ok(decoded) => {
                 let committed = cache.commit_batch_decode(item.pending, decoded);
-                let finalized =
-                    finalize_heap_decoded_tex(slot, target, &tic, committed, turing_gob_swap, bus);
+                let finalized = finalize_heap_decoded_tex(slot, target, &tic, committed);
                 on_tex(slot, finalized);
             }
             Err(err) => on_tex(slot, Err(err)),
@@ -582,10 +571,8 @@ pub(super) fn fetch_bindless_heap(
                     if preload_batch.len() >= PRELOAD_BATCH_COUNT
                         || *preload_bytes >= PRELOAD_BATCH_BYTES
                     {
-                        let uploaded: Vec<(u64, TexTarget)> = preload_batch
-                            .iter()
-                            .map(|t| (t.content_id, t.target))
-                            .collect();
+                        let uploaded: Vec<u64> =
+                            preload_batch.iter().map(|t| t.content_id).collect();
                         let evict_content_ids = cache
                             .as_deref_mut()
                             .map_or_else(Vec::new, TextureDecodeCache::take_pending_evictions);
@@ -601,8 +588,8 @@ pub(super) fn fetch_bindless_heap(
                             .is_ok()
                             && let Some(c) = cache.as_deref_mut()
                         {
-                            for (cid, tgt) in uploaded {
-                                c.mark_uploaded(cid, tgt);
+                            for cid in uploaded {
+                                c.mark_uploaded(cid);
                             }
                         }
                         *preload_bytes = 0;
@@ -772,14 +759,8 @@ pub(super) fn fetch_bindless_heap(
                 };
                 match prep_res {
                     Ok(BatchTexPrepare::Hit(decoded)) => {
-                        let finalized = finalize_heap_decoded_tex(
-                            index,
-                            target,
-                            &decoded_tic,
-                            decoded,
-                            turing_gob_swap,
-                            bus,
-                        );
+                        let finalized =
+                            finalize_heap_decoded_tex(index, target, &decoded_tic, decoded);
                         accept_heap_tex(
                             index,
                             finalized,
@@ -811,7 +792,6 @@ pub(super) fn fetch_bindless_heap(
                                     &mut decode_batch_raw_bytes,
                                     turing_gob_swap,
                                     c,
-                                    bus,
                                     |slot, res| finished.push((slot, res)),
                                 );
                             }
@@ -910,7 +890,6 @@ pub(super) fn fetch_bindless_heap(
                     &mut decode_batch_raw_bytes,
                     turing_gob_swap,
                     c,
-                    bus,
                     |slot, res| finished.push((slot, res)),
                 );
             }
@@ -929,10 +908,7 @@ pub(super) fn fetch_bindless_heap(
         if !preload_batch.is_empty()
             && let Some((tx, target_key)) = preload_target
         {
-            let uploaded: Vec<(u64, TexTarget)> = preload_batch
-                .iter()
-                .map(|t| (t.content_id, t.target))
-                .collect();
+            let uploaded: Vec<u64> = preload_batch.iter().map(|t| t.content_id).collect();
             let evict_content_ids = cache
                 .as_deref_mut()
                 .map_or_else(Vec::new, TextureDecodeCache::take_pending_evictions);
@@ -947,8 +923,8 @@ pub(super) fn fetch_bindless_heap(
                 .is_ok()
                 && let Some(c) = cache
             {
-                for (cid, tgt) in uploaded {
-                    c.mark_uploaded(cid, tgt);
+                for cid in uploaded {
+                    c.mark_uploaded(cid);
                 }
             }
         }

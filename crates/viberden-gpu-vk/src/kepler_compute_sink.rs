@@ -1003,7 +1003,10 @@ pub(crate) struct ComputeSampledTextureReq {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) depth: u32,
+    /// Layers of the image, all of which are in `pixels`.
     pub(crate) array_layers: u32,
+    /// How many of them the program reads, from the first on.
+    pub(crate) view_layers: u32,
     pub(crate) mip_levels: u32,
     pub(crate) swizzle: [vk::ComponentSwizzle; 4],
     pub(crate) mip_regions: Arc<[Maxwell3dMipCopyRegion]>,
@@ -1654,6 +1657,7 @@ fn make_null_compute_texture(
         height: 1,
         depth: 1,
         array_layers,
+        view_layers: array_layers,
         mip_levels: 1,
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         mip_regions: Arc::from([Maxwell3dMipCopyRegion {
@@ -1970,6 +1974,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 height: decoded.height,
                 depth: decoded.depth,
                 array_layers: decoded.array_layers,
+                view_layers: decoded.view_layers,
                 mip_levels: decoded.mip_levels,
                 swizzle: decoded.swizzle,
                 mip_regions: Arc::from([]),
@@ -2037,6 +2042,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                     1
                 },
                 array_layers,
+                view_layers: array_layers,
                 mip_levels,
                 swizzle: drawn.swizzle,
                 mip_regions: Arc::from([]),
@@ -2090,22 +2096,6 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             }
             return Err(err);
         }
-        // If the cache already dropped host pixels for the resident native target and this shader
-        // retargets the TIC to a different target/layer count, re-decode unkeyed pixels from guest.
-        let decoded =
-            if decoded.content_id != 0 && decoded.pixels.is_empty() && decoded.target != tex.target
-            {
-                let mut fresh = read_tic_texture_data_with_gob_swap_diag(
-                    &tic,
-                    snapshot.is_ampere_shader,
-                    bus,
-                    None,
-                )?;
-                fresh.content_id = 0;
-                fresh
-            } else {
-                decoded
-            };
         let Some(decoded) = retarget_decoded_texture(decoded, tex.target) else {
             // Incompatible TIC vs shader target: return null texture matching Vibeden & 3D sink.
             if let Some(c) = null_tex_counter.as_deref_mut() {
@@ -2161,6 +2151,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             height: decoded.height,
             depth: decoded.depth,
             array_layers: decoded.array_layers,
+            view_layers: decoded.view_layers,
             mip_levels: decoded.mip_levels,
             swizzle: decoded.swizzle,
             mip_regions: decoded.mip_regions,
@@ -2886,6 +2877,7 @@ pub(crate) struct PooledComputeImageKey {
     pub(crate) height: u32,
     pub(crate) depth: u32,
     pub(crate) array_layers: u32,
+    pub(crate) view_layers: u32,
     pub(crate) mip_levels: u32,
     pub(crate) usage: u32,
     pub(crate) swizzle: [i32; 4],
@@ -3142,6 +3134,8 @@ pub(crate) struct TransientImageDesc<'a> {
     pub(crate) height: u32,
     pub(crate) depth: u32,
     pub(crate) array_layers: u32,
+    /// How many of them the view has, from the first on.
+    pub(crate) view_layers: u32,
     pub(crate) mip_levels: u32,
     pub(crate) usage: vk::ImageUsageFlags,
     pub(crate) swizzle: [vk::ComponentSwizzle; 4],
@@ -3245,6 +3239,7 @@ pub(crate) fn create_transient_image_pooled(
         height,
         depth,
         array_layers,
+        view_layers: desc.view_layers,
         mip_levels,
         usage: desc.usage.as_raw(),
         swizzle: desc.swizzle.map(vk::ComponentSwizzle::as_raw),
@@ -3272,7 +3267,7 @@ pub(crate) fn create_transient_image_pooled(
                 base_mip_level: 0,
                 level_count: mip_levels,
                 base_array_layer: 0,
-                layer_count: array_layers,
+                layer_count: desc.view_layers,
             });
         // SAFETY: `dev` and `image` are valid handles.
         let view = match unsafe { dev.create_image_view(&view_info, None) } {
@@ -4253,6 +4248,7 @@ impl ComputeWorker {
                     height: img.height,
                     depth: img.depth,
                     array_layers: img.array_layers,
+                    view_layers: img.array_layers,
                     mip_levels: 1,
                     usage: STORAGE_IMG_USAGE,
                     swizzle: id_swiz,
@@ -4291,6 +4287,7 @@ impl ComputeWorker {
                     height: tex.height,
                     depth: tex.depth,
                     array_layers: tex.array_layers,
+                    view_layers: tex.view_layers,
                     mip_levels: tex.mip_levels,
                     usage: SAMPLED_IMG_USAGE,
                     swizzle: tex.swizzle,
@@ -6997,6 +6994,7 @@ pub(crate) mod tests {
             height: 2,
             depth: 1,
             array_layers: 1,
+            view_layers: 1,
             mip_levels: 1,
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
             mip_regions: Arc::from([]),
@@ -8814,6 +8812,7 @@ pub(crate) mod tests {
                     height: req.height,
                     depth: req.depth,
                     array_layers: req.array_layers,
+                    view_layers: req.array_layers,
                     mip_levels: 1,
                     usage: STORAGE_IMG_USAGE,
                     swizzle: id_swiz,

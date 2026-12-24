@@ -827,20 +827,21 @@ impl VkMaxwell3dSink {
                     }
                 };
                 let key_ok = base_key_ok && res_epochs_ok;
-                let uploaded_ok = if key_ok {
-                    if m.all_uploaded {
-                        true
-                    } else if m.normal_textures.iter().all(|t| {
-                        t.content_id == 0 || self.texture_cache.is_uploaded(t.content_id, t.target)
-                    }) {
-                        m.all_uploaded = true;
-                        true
+                let uploaded_ok =
+                    if key_ok {
+                        if m.all_uploaded {
+                            true
+                        } else if m.normal_textures.iter().all(|t| {
+                            t.content_id == 0 || self.texture_cache.is_uploaded(t.content_id)
+                        }) {
+                            m.all_uploaded = true;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
-                    }
-                } else {
-                    false
-                };
+                    };
                 let ssbo_clean = uploaded_ok
                     && (!has_dirty_ssbos
                         || m.clean_dirty_ssbo_gen == cur_dirty_ssbo_gen
@@ -1199,7 +1200,7 @@ impl VkMaxwell3dSink {
                     let all_uploaded = fetched_stage.iter().all(|t| {
                         t.content_id == 0
                             || t.is_texel_buffer
-                            || self.texture_cache.is_uploaded(t.content_id, t.target)
+                            || self.texture_cache.is_uploaded(t.content_id)
                     });
                     let stripped_norm: Arc<[DecodedTexture2d]> = fetched_stage
                         .iter()
@@ -1743,8 +1744,6 @@ impl VkMaxwell3dSink {
                                         target,
                                         &decoded_tic,
                                         decoded,
-                                        self.config.turing_gob_swap,
-                                        bus,
                                     );
                                     handle_patch_tex_result(
                                         slot,
@@ -1770,7 +1769,6 @@ impl VkMaxwell3dSink {
                                             &mut patch_decode_raw_bytes,
                                             self.config.turing_gob_swap,
                                             &mut self.texture_cache,
-                                            bus,
                                             |s, res| {
                                                 handle_patch_tex_result(
                                                     s,
@@ -1856,7 +1854,6 @@ impl VkMaxwell3dSink {
                             &mut patch_decode_raw_bytes,
                             self.config.turing_gob_swap,
                             &mut self.texture_cache,
-                            bus,
                             |s, res| {
                                 handle_patch_tex_result(
                                     s,
@@ -3187,16 +3184,16 @@ impl VkMaxwell3dSink {
                 .iter()
                 .filter(|r| r.writable)
                 .all(|r| lookup_snap(&self.mirror.by_key, &r.key).is_some_and(|s| s.dirty_on_gpu));
-        let mut uploaded_draw_textures: Vec<(u64, TexTarget, bool)> = Vec::new();
+        let mut uploaded_draw_textures: Vec<(u64, bool)> = Vec::new();
         for t in &normal_textures {
             if t.content_id != 0 && !t.is_texel_buffer && !t.pixels.is_empty() {
-                uploaded_draw_textures.push((t.content_id, t.target, false));
+                uploaded_draw_textures.push((t.content_id, false));
             }
         }
         if let Some(ref h) = heap_fetch {
             for t in &h.textures {
                 if t.content_id != 0 && !t.pixels.is_empty() {
-                    uploaded_draw_textures.push((t.content_id, t.target, true));
+                    uploaded_draw_textures.push((t.content_id, true));
                 }
             }
         }
@@ -3461,8 +3458,8 @@ impl VkMaxwell3dSink {
             })?;
             self.heap_unsent &= !sends_heap;
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
-            for (cid, tgt, is_heap) in uploaded_draw_textures {
-                self.texture_cache.mark_uploaded(cid, tgt);
+            for (cid, is_heap) in uploaded_draw_textures {
+                self.texture_cache.mark_uploaded(cid);
                 if is_heap {
                     self.texture_cache.pin_content_id(cid);
                 }
@@ -3580,8 +3577,8 @@ impl VkMaxwell3dSink {
                 }
                 self.heap_unsent &= !sends_heap;
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
-                for (cid, tgt, is_heap) in uploaded_draw_textures {
-                    self.texture_cache.mark_uploaded(cid, tgt);
+                for (cid, is_heap) in uploaded_draw_textures {
+                    self.texture_cache.mark_uploaded(cid);
                     if is_heap {
                         self.texture_cache.pin_content_id(cid);
                     }
@@ -3614,8 +3611,8 @@ impl VkMaxwell3dSink {
                 return Err(err);
             }
         };
-        for (cid, tgt, is_heap) in uploaded_draw_textures {
-            self.texture_cache.mark_uploaded(cid, tgt);
+        for (cid, is_heap) in uploaded_draw_textures {
+            self.texture_cache.mark_uploaded(cid);
             if is_heap {
                 self.texture_cache.pin_content_id(cid);
             }
@@ -3782,6 +3779,7 @@ impl VkMaxwell3dSink {
                 height: surface_key.height,
                 depth: 1,
                 array_layers: 1,
+                view_layers: 1,
                 mip_levels: 1,
                 target: TexTarget::Color2D,
                 format: PixelFormat::Rgba8Unorm,

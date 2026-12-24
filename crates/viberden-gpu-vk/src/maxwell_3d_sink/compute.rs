@@ -964,10 +964,10 @@ impl VkMaxwell3dSink {
         });
         let can_async =
             image_writebacks.is_empty() && !has_inline_wr_ssbo && all_simgs_already_dirty;
-        let mut uploaded_cp_textures: Vec<(u64, TexTarget)> = Vec::new();
+        let mut uploaded_cp_textures: Vec<u64> = Vec::new();
         for t in &sampled_textures {
             if t.content_id != 0 && !t.is_texel_buffer && !t.pixels.is_empty() {
-                uploaded_cp_textures.push((t.content_id, t.target));
+                uploaded_cp_textures.push(t.content_id);
             }
         }
         let evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
@@ -1011,8 +1011,8 @@ impl VkMaxwell3dSink {
             // Send the prepared message (carrying drained SSBO updates and texture evictions)
             // before surfacing any prior async worker error so Puller/Worker caches stay in sync.
             self.send_async_worker_msg(WorkerMsg::ResidentComputeAsync { target, req })?;
-            for (cid, tgt) in uploaded_cp_textures {
-                self.texture_cache.mark_uploaded(cid, tgt);
+            for cid in uploaded_cp_textures {
+                self.texture_cache.mark_uploaded(cid);
             }
             self.check_async_error()?;
             None
@@ -1030,8 +1030,8 @@ impl VkMaxwell3dSink {
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
             }
             let out = self.finish_worker_reply(reply_rx.recv())?;
-            for (cid, tgt) in uploaded_cp_textures {
-                self.texture_cache.mark_uploaded(cid, tgt);
+            for cid in uploaded_cp_textures {
+                self.texture_cache.mark_uploaded(cid);
             }
             Some(out)
         };

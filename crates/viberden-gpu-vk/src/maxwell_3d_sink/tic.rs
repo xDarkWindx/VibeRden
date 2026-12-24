@@ -46,7 +46,10 @@ pub struct DecodedTexture2d {
     pub width: u32,
     pub height: u32,
     pub depth: u32,
+    /// Layers of the image, all of which are in `pixels`.
     pub array_layers: u32,
+    /// How many of them the program reads, from the first on.
+    pub view_layers: u32,
     pub mip_levels: u32,
     pub target: TexTarget,
     pub format: PixelFormat,
@@ -647,7 +650,10 @@ pub(crate) struct TicDecodedData {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) depth: u32,
+    /// Layers of the image, all of which are in `pixels`.
     pub(crate) array_layers: u32,
+    /// How many of them the program reads, from the first on.
+    pub(crate) view_layers: u32,
     pub(crate) mip_levels: u32,
     pub(crate) swizzle: [vk::ComponentSwizzle; 4],
     pub(crate) mip_regions: Arc<[Maxwell3dMipCopyRegion]>,
@@ -1256,6 +1262,7 @@ pub(crate) fn decode_tic_metadata_only(
         height: view_h,
         depth: view_d,
         array_layers,
+        view_layers: array_layers,
         mip_levels,
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         mip_regions: Arc::from([]),
@@ -1532,6 +1539,7 @@ pub(super) fn read_tic_texture_data_with_reader_ex(
         height: view_h,
         depth: view_d,
         array_layers,
+        view_layers: array_layers,
         mip_levels,
         swizzle,
         mip_regions: Arc::from(mip_regions),
@@ -1687,6 +1695,7 @@ pub(super) fn make_null_decoded_texture_2d(
         height: 1,
         depth: 1,
         array_layers,
+        view_layers: array_layers,
         mip_levels: 1,
         target,
         format: PixelFormat::Rgba8Unorm,
@@ -1728,9 +1737,9 @@ pub(crate) fn retarget_decoded_texture(
         (ColorArrayCube, ColorCube) => 6,
         _ => return None,
     };
-    if kept_layers != decoded.array_layers {
-        keep_first_layers(&mut decoded, kept_layers)?;
-    }
+    let read = usize::try_from(kept_layers).ok()?;
+    decoded.guest_ranges = first_guest_ranges(&decoded.guest_ranges, read);
+    decoded.view_layers = kept_layers;
     decoded.target = target;
     Some(decoded)
 }
@@ -1743,39 +1752,6 @@ fn first_guest_ranges(
         Some(kept) if kept.len() < ranges.len() => Arc::from(kept),
         _ => Arc::clone(ranges),
     }
-}
-
-/// Drops every array layer past the first `kept` from each mip level.
-fn keep_first_layers(decoded: &mut TicDecodedData, kept: u32) -> Option<()> {
-    let layers = usize::try_from(decoded.array_layers).ok()?;
-    let kept_layers = usize::try_from(kept).ok()?;
-    if decoded.mip_regions.is_empty() && decoded.pixels.is_empty() {
-        decoded.array_layers = kept;
-        decoded.guest_ranges = first_guest_ranges(&decoded.guest_ranges, kept_layers);
-        return Some(());
-    }
-    let mut ends: Vec<usize> = decoded
-        .mip_regions
-        .iter()
-        .skip(1)
-        .map(|region| usize::try_from(region.buffer_offset).ok())
-        .collect::<Option<_>>()?;
-    ends.push(decoded.pixels.len());
-    let mut pixels = Vec::new();
-    let mut new_regions = decoded.mip_regions.to_vec();
-    for (region, end) in new_regions.iter_mut().zip(ends) {
-        let start = usize::try_from(region.buffer_offset).ok()?;
-        let level = decoded.pixels.get(start..end)?;
-        let kept_bytes = level.len().checked_div(layers)?.checked_mul(kept_layers)?;
-        region.buffer_offset = u64::try_from(pixels.len()).ok()?;
-        pixels.extend_from_slice(level.get(..kept_bytes)?);
-    }
-    decoded.mip_regions = Arc::from(new_regions);
-    decoded.pixels = Arc::from(pixels);
-    decoded.array_layers = kept;
-    decoded.guest_ranges = first_guest_ranges(&decoded.guest_ranges, kept_layers);
-    // The layer count is part of the resident key, so the content id stays valid.
-    Some(())
 }
 
 /// Returns `true` when `tic` is a depth-stencil TIC format whose swizzle selects only the stencil

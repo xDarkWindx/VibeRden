@@ -974,7 +974,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                             && tic.res_min_mip_level == 0
                             && decoded.content_id != 0
                             && let Some(c) = cache.as_deref()
-                            && c.is_uploaded(decoded.content_id, decoded.target)
+                            && c.is_uploaded(decoded.content_id)
                         {
                             if phys_ranges.is_none()
                                 && let Some(fp) = *footprint
@@ -1300,6 +1300,7 @@ pub(super) fn resolve_tic_texture(
             height: decoded.height,
             depth: decoded.depth,
             array_layers: decoded.array_layers,
+            view_layers: decoded.view_layers,
             mip_levels: decoded.mip_levels,
             target: decoded.target,
             format: PixelFormat::Rgba8Unorm,
@@ -1440,16 +1441,6 @@ pub(super) fn resolve_tic_texture(
             return Err(err);
         }
     };
-    // If the cache already dropped host pixels for the resident native target and this shader
-    // retargets the TIC to a different target/layer count, re-decode unkeyed pixels from guest.
-    let decoded =
-        if decoded.content_id != 0 && decoded.pixels.is_empty() && decoded.target != target {
-            let mut fresh = read_tic_texture_data_with_gob_swap(&tic, turing_gob_swap, bus)?;
-            fresh.content_id = 0;
-            fresh
-        } else {
-            decoded
-        };
     let Some(decoded) = retarget_decoded_texture(decoded, target) else {
         // The guest bound another kind of texture: the shader reads zero, as `Vibeden` does.
         if let Some(c) = null_tex_counter {
@@ -1470,6 +1461,7 @@ pub(super) fn resolve_tic_texture(
         height: decoded.height,
         depth: decoded.depth,
         array_layers: decoded.array_layers,
+        view_layers: decoded.view_layers,
         mip_levels: decoded.mip_levels,
         target: decoded.target,
         format: PixelFormat::Rgba8Unorm,

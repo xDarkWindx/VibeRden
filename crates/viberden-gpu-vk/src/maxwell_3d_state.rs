@@ -924,7 +924,10 @@ pub struct Maxwell3dTextureUpload<'a> {
     pub width: u32,
     pub height: u32,
     pub depth: u32,
+    /// Layers of the image, all of which are in `data`.
     pub array_layers: u32,
+    /// How many of them the program reads, from the first on.
+    pub view_layers: u32,
     pub mip_levels: u32,
     pub swizzle: [vk::ComponentSwizzle; 4],
     pub mip_regions: std::sync::Arc<[Maxwell3dMipCopyRegion]>,
@@ -1515,18 +1518,15 @@ pub(crate) fn cmd_image_barrier_range(
     }
 }
 
-pub(crate) const fn tex_target_to_layout_tag(target: viberden_shader::TexTarget) -> u8 {
+/// What an image is made as. A texture and an array of it are views of the same image.
+pub(crate) const fn image_kind_tag(target: viberden_shader::TexTarget) -> u8 {
     use viberden_shader::TexTarget;
     match target {
-        TexTarget::Color1D => 0,
-        TexTarget::ColorArray1D => 1,
-        TexTarget::Color2D => 2,
-        TexTarget::ColorArray2D => 3,
+        TexTarget::Color1D | TexTarget::ColorArray1D => 0,
+        TexTarget::Color2D | TexTarget::ColorArray2D => 2,
         TexTarget::Color3D => 4,
-        TexTarget::ColorCube => 5,
-        TexTarget::ColorArrayCube => 6,
-        TexTarget::Color2DMs => 7,
-        TexTarget::ColorArray2DMs => 8,
+        TexTarget::ColorCube | TexTarget::ColorArrayCube => 5,
+        TexTarget::Color2DMs | TexTarget::ColorArray2DMs => 7,
     }
 }
 
@@ -1607,7 +1607,7 @@ impl ResidentTextureKey {
             array_layers: upload.array_layers,
             sample_count,
             format: u32::from_ne_bytes(upload.vk_format.as_raw().to_ne_bytes()),
-            layout: tex_target_to_layout_tag(upload.target),
+            layout: image_kind_tag(upload.target),
             content_id,
         }
     }

@@ -324,6 +324,7 @@ impl Maxwell3dVkSession {
                     height: tex.height,
                     depth: tex.depth,
                     array_layers: tex.array_layers,
+                    view_layers: tex.view_layers,
                     mip_levels: tex.mip_levels,
                     vk_format: tex.vk_format,
                     is_bc: is_bc_vk_format(tex.vk_format),
@@ -351,7 +352,7 @@ impl Maxwell3dVkSession {
                     vk_format: tex.vk_format,
                     aspect: tex.aspect,
                     mip_levels: tex.mip_levels,
-                    array_layers: tex.array_layers,
+                    array_layers: tex.view_layers,
                     swizzle: tex.swizzle,
                 };
                 if self.resident_textures.contains_key(&res_key) {
@@ -719,6 +720,7 @@ impl Maxwell3dVkSession {
                             height: img.height,
                             depth: img.depth,
                             array_layers: img.array_layers,
+                            view_layers: img.array_layers,
                             mip_levels: 1,
                             usage: STORAGE_IMG_USAGE,
                             swizzle: id_swiz,
@@ -819,6 +821,7 @@ impl Maxwell3dVkSession {
                         height: tex.height,
                         depth: tex.depth,
                         array_layers: tex.array_layers,
+                        view_layers: tex.view_layers,
                         mip_levels: tex.mip_levels,
                         usage: SAMPLED_IMG_USAGE,
                         swizzle: tex.swizzle,

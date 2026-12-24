@@ -1855,7 +1855,7 @@ impl Maxwell3dVkSession {
                 vk_format: upload.vk_format,
                 aspect: upload.aspect,
                 mip_levels: upload.mip_levels,
-                array_layers: upload.array_layers,
+                array_layers: upload.view_layers,
                 swizzle: upload.swizzle,
             };
             let want_fast = BoundTexFastHit {

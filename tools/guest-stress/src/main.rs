@@ -177,6 +177,7 @@ static TESTS: &[Test] = &[
     memory::PAGES,
     memory::SERVICES,
     cold::COLD,
+    cold::FAREWELL,
     waits::EVERYTHING,
 ];
 
@@ -325,7 +326,7 @@ fn run(test: &Test, ms: u64) -> bool {
     let _ = line.write_str(core::str::from_utf8(&numbers.text[..numbers.len]).unwrap_or(""));
     if failures != 0 {
         let (what, a, b) = FIRST.get();
-        let _ = write!(line, " failures={failures} first=\"{what}\" {a:#x} {b:#x}");
+        let _ = write!(line, " failures={failures} first=[{what}] {a:#x} {b:#x}");
     }
     line.print();
     for slot in SLOTS.iter().take(test.threads) {
@@ -342,7 +343,7 @@ fn report_threads(count: usize) {
         let mut line = Line::new();
         let _ = write!(
             line,
-            "  thread {id} step {} detail {:#x} ops {}",
+            "stress   thread {id} step {} detail {:#x} ops {}",
             slot.step.load(Relaxed),
             slot.detail.load(Relaxed),
             slot.ops.load(Relaxed)

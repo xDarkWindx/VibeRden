@@ -7,8 +7,8 @@ use core::fmt::Write;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
-use crate::sync::Mutex;
-use crate::{Test, fail, running, svc};
+use crate::sync::{Mutex, Semaphore};
+use crate::{Test, fail, running, same_priority, svc};
 
 const COPIES: usize = 16384;
 const COPY_BYTES: usize = 256;
@@ -160,5 +160,93 @@ pub const COLD: Test = Test {
             WORST_US.load(Relaxed),
             OVERLAPS.load(Relaxed)
         );
+    },
+};
+
+const PAIRS: usize = 2;
+/// How long the owner takes to destroy the task that was called done.
+const DESTROY_US: u64 = 50;
+
+/// A task that its owner destroys as soon as the worker has called it done.
+struct Farewell {
+    ready: Semaphore,
+    done: Semaphore,
+    /// Number of the last task that was destroyed.
+    destroyed: AtomicU64,
+    late: AtomicU64,
+    rounds: AtomicU64,
+}
+
+static FAREWELLS: [Farewell; PAIRS] = [const {
+    Farewell {
+        ready: Semaphore::new(),
+        done: Semaphore::new(),
+        destroyed: AtomicU64::new(0),
+        late: AtomicU64::new(0),
+        rounds: AtomicU64::new(0),
+    }
+}; PAIRS];
+
+/// *Clubhouse Games*: a worker calls its task done and leaves through some instructions that never
+/// ran before, the last of which still use the task. The owner, awake by then, destroys it.
+///
+/// Another program of the PC may hold the worker up now and then, so only a part of the rounds that
+/// no chance explains is a failure.
+pub const FAREWELL: Test = Test {
+    name: "farewell",
+    threads: 2 * PAIRS,
+    priority: same_priority,
+    prepare: || {
+        for pair in &FAREWELLS {
+            pair.ready.reset(0);
+            pair.done.reset(0);
+            for v in [&pair.destroyed, &pair.late, &pair.rounds] {
+                v.store(0, Relaxed);
+            }
+        }
+    },
+    body: |me| {
+        let pair = &FAREWELLS[me.id / 2];
+        let mut task = 0;
+        if me.id % 2 == 0 {
+            while running() {
+                task += 1;
+                pair.ready.give();
+                pair.done.take(-1);
+                svc::spin_us(DESTROY_US);
+                pair.destroyed.store(task, SeqCst);
+                me.count();
+                svc::sleep(200_000);
+            }
+            // The worker goes home after one more.
+            pair.ready.give();
+            return;
+        }
+        let mut v = me.random();
+        loop {
+            pair.ready.take(-1);
+            if !running() {
+                pair.done.give();
+                break;
+            }
+            task += 1;
+            pair.done.give();
+            v = fresh_job(v);
+            if pair.destroyed.load(SeqCst) >= task {
+                pair.late.fetch_add(1, Relaxed);
+            }
+            pair.rounds.fetch_add(1, Relaxed);
+        }
+        black_box(v);
+    },
+    check: |line| {
+        let sum = |of: fn(&Farewell) -> &AtomicU64| -> u64 {
+            FAREWELLS.iter().map(|pair| of(pair).load(Relaxed)).sum()
+        };
+        let (late, rounds) = (sum(|pair| &pair.late), sum(|pair| &pair.rounds));
+        let _ = write!(line, " late={late}/{rounds}");
+        if late * 10 > rounds {
+            fail("the owner was done before the worker had left", late, rounds);
+        }
     },
 };

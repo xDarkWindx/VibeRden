@@ -13,7 +13,7 @@ use crate::rules::StressOptions;
 use crate::{ANDROID_TARGET, run_capture};
 
 /// All cores of the guest at once, as games are played.
-const POLICY: &str = "cpu_threading=multicore,cpu_accuracy=fast";
+const POLICY: &str = "cpu_threading=multicore,cpu_accuracy=fast,cpu_cold_code=interpret";
 /// A guest that froze ends its own run; this is for an emulator that did.
 const LIMIT: Duration = Duration::from_secs(240);
 
@@ -28,9 +28,18 @@ impl Drop for Stopped {
     }
 }
 
+/// Where Cargo builds, relative to the root unless it is absolute.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the task runner builds where Cargo was told to build"
+)]
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| "target".into(), PathBuf::from)
+}
+
 /// Runs the stress program in `cli` and returns how many of its tests passed.
 pub(crate) fn run_stress(root: &Path, cli: &Path, opts: &StressOptions) -> Result<u64, String> {
-    let dir = root.join("target").join("guest-stress");
+    let dir = root.join(target_dir()).join("guest-stress");
     fs::create_dir_all(&dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
     let program = build_guest(root, &dir)?;
     let user = dir.join("user");

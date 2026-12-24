@@ -207,7 +207,7 @@ pub struct GuestThreadSnapshot {
     pub state: ThreadState,
     /// Effective priority.
     pub priority: u8,
-    /// Preferred core.
+    /// Core it runs on or waits at.
     pub core: u8,
     /// What the thread is blocked on (empty when it can run).
     pub waiting_for: String,
@@ -273,7 +273,7 @@ impl GuestSnapshot {
                 name: thread_name(mem, thread, regs.is_a32),
                 state: thread.state,
                 priority: thread.priority,
-                core: thread.ideal_core,
+                core: thread.active_core.unwrap_or_else(|| thread.core_number()),
                 waiting_for: describe_wait(kernel, thread),
                 backtrace: walk_frames(mem, regs)
                     .into_iter()

@@ -19,9 +19,9 @@ use crate::handle_table::{
     GuestHandle, HandleTableError, INVALID_GUEST_HANDLE, KHandleTable, ResolvedHandle,
 };
 use crate::kernel_objects::{
-    KClientPort, KClientSession, KEvent, KObject, KResourceLimit, KSharedMemory, KThread,
-    KTransferMemory, KWritableEvent, KernelObjectStore, LimitableResource, ThreadActivity,
-    ThreadState, valid_core_mask,
+    IDEAL_CORE_DONT_CARE, KClientPort, KClientSession, KEvent, KObject, KResourceLimit,
+    KSharedMemory, KThread, KTransferMemory, KWritableEvent, KernelObjectStore, LimitableResource,
+    ThreadActivity, ThreadState, valid_core_mask,
 };
 use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState, PageInfo};
 use crate::page_table::{
@@ -834,8 +834,8 @@ pub enum SvcPayload {
     },
     /// `(ideal_core, affinity_mask)` returned by `svcGetThreadCoreMask`.
     CoreMask {
-        /// Ideal CPU core.
-        ideal_core: u32,
+        /// Ideal CPU core, or `IDEAL_CORE_DONT_CARE`.
+        ideal_core: i32,
         /// Core affinity bitmask.
         affinity_mask: u64,
     },
@@ -2310,7 +2310,7 @@ impl KernelState {
             }
             SvcRequest::GetThreadCoreMask { handle } => {
                 self.query_thread_field(caller, handle, |t| SvcPayload::CoreMask {
-                    ideal_core: u32::from(t.ideal_core),
+                    ideal_core: t.ideal_core.map_or(IDEAL_CORE_DONT_CARE, i32::from),
                     affinity_mask: t.affinity_mask,
                 })
             }

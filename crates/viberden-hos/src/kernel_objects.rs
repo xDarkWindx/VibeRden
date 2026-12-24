@@ -69,39 +69,24 @@ pub const fn valid_core_mask(core_count: u8) -> u64 {
     }
 }
 
-/// Validates `(ideal_core, affinity_mask)` against `core_count`, returning the concrete
-/// `(ideal_core, affinity_mask)` pair.
-///
-/// Supports [`IDEAL_CORE_DONT_CARE`] (`-1`) by selecting the lowest-numbered core present in
-/// `affinity_mask`.
+/// Checks that `ideal_core` is a core and that `affinity_mask` has it and only cores.
 pub fn validate_core_affinity(
     ideal_core: i32,
     affinity_mask: u64,
     core_count: u8,
-) -> Result<(u8, u64), ResultCode> {
+) -> Result<u8, ResultCode> {
     let allowed = valid_core_mask(core_count);
     if allowed == 0 || affinity_mask == 0 || (affinity_mask & !allowed) != 0 {
         return Err(ResultCode::KERNEL_INVALID_CORE_ID);
     }
-
-    if ideal_core == IDEAL_CORE_DONT_CARE {
-        let chosen = u8::try_from(affinity_mask.trailing_zeros())
-            .map_err(|_| ResultCode::KERNEL_INVALID_CORE_ID)?;
-        return Ok((chosen, affinity_mask));
-    }
-
-    if ideal_core < 0 {
-        return Err(ResultCode::KERNEL_INVALID_CORE_ID);
-    }
-
-    let core_u8 = u8::try_from(ideal_core).map_err(|_| ResultCode::KERNEL_INVALID_CORE_ID)?;
-    if core_u8 >= core_count {
-        return Err(ResultCode::KERNEL_INVALID_CORE_ID);
-    }
-    if (affinity_mask & (1u64 << core_u8)) == 0 {
+    let core = u8::try_from(ideal_core)
+        .ok()
+        .filter(|&core| core < core_count)
+        .ok_or(ResultCode::KERNEL_INVALID_CORE_ID)?;
+    if (affinity_mask & (1u64 << core)) == 0 {
         return Err(ResultCode::KERNEL_INVALID_COMBINATION);
     }
-    Ok((core_u8, affinity_mask))
+    Ok(core)
 }
 
 /// Horizon OS kernel thread object (`KThread`).
@@ -122,8 +107,8 @@ pub struct KThread {
     /// Effective scheduling priority (`0..=63`, lower = higher priority), including transitive
     /// priority inheritance from threads waiting on mutexes held by this thread.
     pub priority: u8,
-    /// Preferred CPU core (`0..core_count`).
-    pub ideal_core: u8,
+    /// Preferred CPU core (`0..core_count`); `None` when any will do ([`IDEAL_CORE_DONT_CARE`]).
+    pub ideal_core: Option<u8>,
     /// Core currently executing this thread when `state == ThreadState::Running`.
     pub current_core: Option<u8>,
     /// Core this thread was last given, kept while it waits for its next turn.
@@ -169,7 +154,8 @@ impl KThread {
     pub fn core_number(&self) -> u8 {
         self.current_core
             .or(self.last_core)
-            .unwrap_or(self.ideal_core)
+            .or(self.active_core)
+            .unwrap_or(0)
     }
 }
 
@@ -428,11 +414,7 @@ mod tests {
         assert_eq!(valid_core_mask(6), 0b11_1111);
         assert_eq!(valid_core_mask(64), u64::MAX);
 
-        assert_eq!(validate_core_affinity(2, 0b1111, 4), Ok((2, 0b1111)));
-        assert_eq!(
-            validate_core_affinity(IDEAL_CORE_DONT_CARE, 0b1010, 4),
-            Ok((1, 0b1010))
-        );
+        assert_eq!(validate_core_affinity(2, 0b1111, 4), Ok(2));
         assert_eq!(
             validate_core_affinity(4, 0b1111, 4),
             Err(ResultCode::KERNEL_INVALID_CORE_ID)

@@ -672,7 +672,7 @@ fn dispatch_thread_abi<R: SvcRegFile>(
                     ctx,
                     &[
                         u64::from(resp.result.raw()),
-                        u64::from(ideal_core),
+                        u64::from(ideal_core.cast_unsigned()),
                         affinity_mask,
                     ],
                 );

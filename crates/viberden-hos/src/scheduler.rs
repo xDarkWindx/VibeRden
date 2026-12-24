@@ -19,7 +19,8 @@ use crate::result::ResultCode;
 /// Most application cores a scheduler plays; the consoles have 4 and 6.
 const MAX_CORES: u8 = 16;
 
-/// Core reserved for system threads on both consoles.
+/// The core of the Switch that is mostly for the system. The Switch 2 has others for it, which are
+/// not among those of applications.
 const SYSTEM_CORE: u8 = 3;
 /// Time-sliced priority of application cores (`Vibeden` `global_scheduler_context.cpp`).
 const APPLICATION_CORE_PREEMPTION_PRIORITY: u8 = 59;
@@ -87,6 +88,8 @@ pub struct KernelScheduler {
     /// Per core, the thread that keeps it whatever the priorities say ([`Self::pin_thread`]).
     pinned: Vec<Option<KernelObjectHandle>>,
     next_thread_id: u64,
+    /// Core that the process prefers, the one of its first thread.
+    process_core: u8,
     /// Counts how often a thread lost its core ([`KThread::lost_core_at`]).
     turns: u64,
     /// Threads that [`Self::reschedule`] gives cores to, each with its facts at the same index of
@@ -113,6 +116,7 @@ impl KernelScheduler {
             stop_waits: BTreeMap::new(),
             pinned: vec![None; usize::from(core_count)],
             next_thread_id: 1,
+            process_core: 0,
             turns: 0,
             runnable: Vec::new(),
             candidates: Vec::new(),
@@ -153,27 +157,26 @@ impl KernelScheduler {
         params: ThreadCreateParams,
     ) -> Result<KernelObjectHandle, ResultCode> {
         let priority = validate_thread_priority(params.priority)?;
-        let resolved_ideal = if params.ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
-            0
+        let ideal_core = if params.ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
+            self.process_core
         } else {
-            params.ideal_core
+            u8::try_from(params.ideal_core).map_err(|_| ResultCode::KERNEL_INVALID_CORE_ID)?
         };
-        let (ideal_core, affinity_mask) = if params.affinity_mask == 0 {
-            let core_u8 =
-                u8::try_from(resolved_ideal).map_err(|_| ResultCode::KERNEL_INVALID_CORE_ID)?;
-            if core_u8 >= self.core_count {
-                return Err(ResultCode::KERNEL_INVALID_CORE_ID);
-            }
-            (core_u8, 1u64 << core_u8)
+        let affinity_mask = if params.affinity_mask == 0 && ideal_core < self.core_count {
+            1u64 << ideal_core
         } else {
-            validate_core_affinity(resolved_ideal, params.affinity_mask, self.core_count)?
+            params.affinity_mask
         };
+        validate_core_affinity(i32::from(ideal_core), affinity_mask, self.core_count)?;
 
         let thread_id = self.next_thread_id;
         self.next_thread_id = self
             .next_thread_id
             .checked_add(1)
             .ok_or(ResultCode::KERNEL_OUT_OF_RESOURCE)?;
+        if thread_id == 1 {
+            self.process_core = ideal_core;
+        }
 
         let thread = KThread {
             thread_id,
@@ -183,7 +186,7 @@ impl KernelScheduler {
             tls_addr: params.tls_addr,
             base_priority: priority,
             priority,
-            ideal_core,
+            ideal_core: Some(ideal_core),
             current_core: None,
             last_core: None,
             active_core: Some(ideal_core),
@@ -748,8 +751,11 @@ impl KernelScheduler {
             let thread = get_thread(objects, target)?;
             (thread.ideal_core, thread.current_core)
         };
-        let (new_ideal, new_mask) =
-            resolve_set_core_mask(ideal_core, affinity_mask, cur_ideal, self.core_count)?;
+        let (new_ideal, new_mask) = if ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
+            (Some(self.process_core), 1u64 << self.process_core)
+        } else {
+            resolve_set_core_mask(ideal_core, affinity_mask, cur_ideal, self.core_count)?
+        };
 
         let thread = get_thread_mut(objects, target)?;
         thread.ideal_core = new_ideal;
@@ -758,11 +764,7 @@ impl KernelScheduler {
             .active_core
             .is_some_and(|core| new_mask & (1u64 << core) == 0)
         {
-            thread.active_core = if ideal_core == IDEAL_CORE_DONT_CARE {
-                highest_core(new_mask)
-            } else {
-                Some(new_ideal)
-            };
+            thread.active_core = new_ideal.or_else(|| highest_core(new_mask));
         }
 
         if let Some(core) = cur_core
@@ -1609,36 +1611,31 @@ fn highest_core(mask: u64) -> Option<u8> {
         .and_then(|core| u8::try_from(core).ok())
 }
 
-/// `svcSetThreadCoreMask` argument rules (Mesosphere `svc_thread.cpp` + `KThread::SetCoreMask`):
-/// `UseProcessValue` replaces the mask with the process ideal core; otherwise the mask must sit in
-/// the process cores (`InvalidCoreId`) and be non-zero (`InvalidCombination`); `NoUpdate` keeps the
-/// current ideal core, or moves it to the mask's highest core when the mask excludes it.
+/// Argument rules of `svcSetThreadCoreMask` (Mesosphere `svc_thread.cpp` + `KThread::SetCoreMask`),
+/// except for the values of the process, which replace the mask. The mask must sit in the cores of
+/// the process (`InvalidCoreId`) and be non-zero (`InvalidCombination`). A preferred core, new or
+/// kept, must be in it. `None` is a thread without one.
 fn resolve_set_core_mask(
     ideal_core: i32,
     affinity_mask: u64,
-    current_ideal: u8,
+    current_ideal: Option<u8>,
     core_count: u8,
-) -> Result<(u8, u64), ResultCode> {
-    // The process ideal core is the main thread's default core (core 0 for applications).
-    const PROCESS_IDEAL_CORE: u8 = 0;
-    const PROCESS_CORE_MASK: u64 = 0b1; // bit for PROCESS_IDEAL_CORE (core 0)
-    if ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
-        return Ok((PROCESS_IDEAL_CORE, PROCESS_CORE_MASK));
-    }
+) -> Result<(Option<u8>, u64), ResultCode> {
     if affinity_mask & !valid_core_mask(core_count) != 0 {
         return Err(ResultCode::KERNEL_INVALID_CORE_ID);
     }
     if affinity_mask == 0 {
         return Err(ResultCode::KERNEL_INVALID_COMBINATION);
     }
-    if ideal_core == IDEAL_CORE_NO_UPDATE {
-        if affinity_mask & (1u64 << current_ideal) != 0 {
-            return Ok((current_ideal, affinity_mask));
+    let ideal_core = match ideal_core {
+        IDEAL_CORE_DONT_CARE => return Ok((None, affinity_mask)),
+        IDEAL_CORE_NO_UPDATE => {
+            i32::from(current_ideal.ok_or(ResultCode::KERNEL_INVALID_COMBINATION)?)
         }
-        let core = highest_core(affinity_mask).ok_or(ResultCode::KERNEL_INVALID_CORE_ID)?;
-        return Ok((core, affinity_mask));
-    }
-    validate_core_affinity(ideal_core, affinity_mask, core_count)
+        core => core,
+    };
+    let core = validate_core_affinity(ideal_core, affinity_mask, core_count)?;
+    Ok((Some(core), affinity_mask))
 }
 
 #[cfg(test)]
@@ -1647,37 +1644,29 @@ mod tests {
     #[test]
     fn set_core_mask_follows_mesosphere_rules() {
         use super::resolve_set_core_mask;
-        use crate::kernel_objects::{IDEAL_CORE_NO_UPDATE, IDEAL_CORE_USE_PROCESS_VALUE};
-        // UseProcessValue ignores the passed mask (Pokemon Let's Go passes 0).
         assert_eq!(
-            resolve_set_core_mask(IDEAL_CORE_USE_PROCESS_VALUE, 0, 2, 4),
-            Ok((0, 0b1))
-        );
-        assert_eq!(
-            resolve_set_core_mask(1, 0, 0, 4),
+            resolve_set_core_mask(1, 0, Some(0), 4),
             Err(ResultCode::KERNEL_INVALID_COMBINATION)
         );
         assert_eq!(
-            resolve_set_core_mask(1, 0b1_0000, 0, 4),
+            resolve_set_core_mask(1, 0b1_0000, Some(0), 4),
             Err(ResultCode::KERNEL_INVALID_CORE_ID)
         );
-        // NoUpdate keeps the ideal core when allowed (even when not the highest bit), else takes
-        // the mask's highest core.
+        let any = resolve_set_core_mask(IDEAL_CORE_DONT_CARE, 0b0110, Some(1), 4);
+        assert_eq!(any, Ok((None, 0b0110)));
+        // The preferred core stays, if there is one and the mask has it.
+        let keep = |current| resolve_set_core_mask(IDEAL_CORE_NO_UPDATE, 0b0110, current, 4);
+        assert_eq!(keep(Some(1)), Ok((Some(1), 0b0110)));
+        assert_eq!(keep(Some(2)), Ok((Some(2), 0b0110)));
+        for current in [Some(0), None] {
+            assert_eq!(keep(current), Err(ResultCode::KERNEL_INVALID_COMBINATION));
+        }
         assert_eq!(
-            resolve_set_core_mask(IDEAL_CORE_NO_UPDATE, 0b0110, 1, 4),
-            Ok((1, 0b0110))
+            resolve_set_core_mask(1, 0b0011, Some(0), 4),
+            Ok((Some(1), 0b0011))
         );
         assert_eq!(
-            resolve_set_core_mask(IDEAL_CORE_NO_UPDATE, 0b0110, 2, 4),
-            Ok((2, 0b0110))
-        );
-        assert_eq!(
-            resolve_set_core_mask(IDEAL_CORE_NO_UPDATE, 0b0110, 0, 4),
-            Ok((2, 0b0110))
-        );
-        assert_eq!(resolve_set_core_mask(1, 0b0011, 0, 4), Ok((1, 0b0011)));
-        assert_eq!(
-            resolve_set_core_mask(2, 0b0011, 0, 4),
+            resolve_set_core_mask(2, 0b0011, Some(0), 4),
             Err(ResultCode::KERNEL_INVALID_COMBINATION)
         );
     }
@@ -1686,8 +1675,8 @@ mod tests {
 
     use super::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
     use crate::kernel_objects::{
-        DEFAULT_MAX_KERNEL_OBJECTS, IDEAL_CORE_DONT_CARE, IDEAL_CORE_NO_UPDATE, KEvent, KObject,
-        KernelObjectStore, ThreadState,
+        DEFAULT_MAX_KERNEL_OBJECTS, IDEAL_CORE_DONT_CARE, IDEAL_CORE_NO_UPDATE,
+        IDEAL_CORE_USE_PROCESS_VALUE, KEvent, KObject, KernelObjectStore, ThreadState,
     };
     use crate::result::ResultCode;
 
@@ -1776,7 +1765,7 @@ mod tests {
                 .as_thread()
                 .unwrap()
                 .ideal_core,
-            4
+            Some(4)
         );
     }
 
@@ -2309,7 +2298,10 @@ mod tests {
                 make_params(32, super::IDEAL_CORE_USE_PROCESS_VALUE, 0),
             )
             .unwrap();
-        assert_eq!(objects.get(t).unwrap().as_thread().unwrap().ideal_core, 0);
+        assert_eq!(
+            objects.get(t).unwrap().as_thread().unwrap().ideal_core,
+            Some(0)
+        );
 
         // Process default core (0) is rejected when excluded from affinity_mask.
         assert_eq!(
@@ -2564,7 +2556,7 @@ mod tests {
             .create_thread(&mut objects, make_params(32, 2, 0))
             .unwrap();
         let t2_obj = objects.get(t2).unwrap().as_thread().unwrap();
-        assert_eq!(t2_obj.ideal_core, 2);
+        assert_eq!(t2_obj.ideal_core, Some(2));
         assert_eq!(t2_obj.affinity_mask, 1u64 << 2);
 
         let t_proc = sched
@@ -2574,8 +2566,8 @@ mod tests {
             )
             .unwrap();
         let t_proc_obj = objects.get(t_proc).unwrap().as_thread().unwrap();
-        assert_eq!(t_proc_obj.ideal_core, 0);
-        assert_eq!(t_proc_obj.affinity_mask, 1u64 << 0);
+        assert_eq!(t_proc_obj.ideal_core, Some(2), "that of the first thread");
+        assert_eq!(t_proc_obj.affinity_mask, 1u64 << 2);
 
         assert_eq!(
             sched.create_thread(
@@ -2794,6 +2786,21 @@ mod tests {
         sched.rotate_preemption_priorities(&mut objects);
         assert_eq!(sched.running_thread(0), Some(first));
 
+        // Who waits at the core goes first if it has waited longer.
+        for mask in [0b0010, 0b0011] {
+            sched
+                .set_thread_core_mask(&mut objects, elsewhere, 1, mask)
+                .unwrap();
+        }
+        let waits_here = sched
+            .create_thread(&mut objects, make_params(59, 0, 0b0001))
+            .unwrap();
+        sched.start_thread(&mut objects, waits_here).unwrap();
+        sched.rotate_preemption_priorities(&mut objects);
+        assert_eq!(sched.running_thread(0), Some(waits_here));
+        sched.exit_thread(&mut objects, waits_here).unwrap();
+        assert_eq!(sched.running_thread(0), Some(first));
+
         // A more urgent thread of another core does not wait for them, but no sooner than this.
         let urgent = sched
             .create_thread(&mut objects, make_params(44, 1, 0b0011))
@@ -2870,6 +2877,41 @@ mod tests {
         sched.advance_tick(&mut objects, 10);
         assert_eq!(sched.running_thread(1), Some(other));
         assert_eq!(sched.running_thread(2), Some(sleeper));
+    }
+
+    #[test]
+    fn the_values_of_the_process_are_those_of_its_first_thread() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let mut create = |sched: &mut KernelScheduler, core: i32, mask: u64| {
+            sched.create_thread(&mut objects, make_params(44, core, mask))
+        };
+        let main = create(&mut sched, 2, 0b0100).unwrap();
+        let other = create(&mut sched, IDEAL_CORE_USE_PROCESS_VALUE, 0).unwrap();
+        let elsewhere = create(&mut sched, 1, 0b0011).unwrap();
+        for no_core in [IDEAL_CORE_DONT_CARE, IDEAL_CORE_NO_UPDATE, 4] {
+            for mask in [0, 0b0011] {
+                assert_eq!(
+                    create(&mut sched, no_core, mask),
+                    Err(ResultCode::KERNEL_INVALID_CORE_ID)
+                );
+            }
+        }
+        // Pokemon Let's Go passes a mask of 0 with them.
+        sched
+            .set_thread_core_mask(&mut objects, elsewhere, IDEAL_CORE_USE_PROCESS_VALUE, 0)
+            .unwrap();
+        for handle in [main, other, elsewhere] {
+            let thread = objects.get(handle).unwrap().as_thread().unwrap();
+            let cores = (thread.ideal_core, thread.active_core, thread.affinity_mask);
+            assert_eq!(cores, (Some(2), Some(2), 0b0100));
+        }
+        sched
+            .set_thread_core_mask(&mut objects, main, IDEAL_CORE_DONT_CARE, 0b0110)
+            .unwrap();
+        let thread = objects.get(main).unwrap().as_thread().unwrap();
+        assert_eq!((thread.ideal_core, thread.active_core), (None, Some(2)));
     }
 
     #[test]

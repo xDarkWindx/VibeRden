@@ -185,6 +185,9 @@ pub(crate) struct SsboContentCache {
     /// Buffers of the windows that left the cache. The command being prepared may already name
     /// them, so they are released with the updates of the next one.
     pub(super) retired: Vec<u64>,
+    /// Buffers, and their sizes, of windows that left the cache with writes of the GPU that memory
+    /// does not have yet.
+    pub(super) owing: Vec<(u64, u64)>,
     /// [`Self::seq`] when the command being prepared began.
     pub(super) command_seq: u64,
 }
@@ -233,8 +236,6 @@ pub(super) struct SsboContentEntry {
     pub(super) content_id: u64,
     host_cached: bool,
     pub(super) gpu_dirty: bool,
-    /// No binding may find it anymore. It stays for what the GPU wrote to it.
-    set_aside: bool,
     write_epoch: u64,
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
@@ -403,6 +404,7 @@ impl Default for SsboContentCache {
             any_hot_pages: false,
             hot_inline_hit_gen: 0,
             retired: Vec::new(),
+            owing: Vec::new(),
             command_seq: 0,
         }
     }
@@ -875,6 +877,18 @@ impl SsboContentCache {
         }
     }
 
+    /// The writes to the buffer `content_id` came to memory. If its window left the cache before
+    /// that, the buffer goes now.
+    fn release_landed(&mut self, content_id: u64) {
+        if let Some(at) = self.owing.iter().position(|&(id, _)| id == content_id)
+            && !self.dirty_ssbos.has_record(content_id)
+        {
+            let (_, len) = self.owing.swap_remove(at);
+            self.total_bytes = self.total_bytes.saturating_sub(len);
+            self.retired.push(content_id);
+        }
+    }
+
     pub(crate) fn take_pending_updates(&mut self) -> Vec<ResidentSsboUpdate> {
         self.command_seq = self.seq;
         let updates = std::mem::take(&mut self.pending_updates);
@@ -889,19 +903,25 @@ impl SsboContentCache {
     /// Whether the command being prepared names, in `named`, a buffer whose window was replaced
     /// after it was resolved. A write through that buffer would be lost.
     pub(super) fn any_retired(&self, mut named: impl Iterator<Item = u64>) -> bool {
-        !self.retired.is_empty() && named.any(|id| self.retired.contains(&id))
+        let left =
+            |id| self.retired.contains(&id) || self.owing.iter().any(|&(owing, _)| owing == id);
+        !(self.retired.is_empty() && self.owing.is_empty()) && named.any(left)
     }
 
-    /// Takes the window at `base` out of the cache. Returns whether it had hot pages.
+    /// Takes the window at `base` out of the cache. Its buffer stays for as long as only the card has
+    /// what was written to it. Returns whether the window had hot pages.
     fn retire(&mut self, base: u64) -> bool {
         let Some(old) = self.entries.remove(&base) else {
             return false;
         };
         self.invalidate_mru_base(base);
-        self.total_bytes = self
-            .total_bytes
-            .saturating_sub(u64::try_from(old.byte_len).unwrap_or(u64::MAX));
-        self.retired.push(old.content_id);
+        let len = u64::try_from(old.byte_len).unwrap_or(u64::MAX);
+        if old.gpu_dirty {
+            self.owing.push((old.content_id, len));
+        } else {
+            self.total_bytes = self.total_bytes.saturating_sub(len);
+            self.retired.push(old.content_id);
+        }
         !old.hot_pages.is_empty()
     }
 
@@ -910,14 +930,8 @@ impl SsboContentCache {
     /// that one either, and take it from the binding before. Returns whether the window had a copy
     /// that the host can read.
     fn set_aside(&mut self, base: u64) -> bool {
-        let Some(entry) = self.entries.get_mut(&base) else {
-            return false;
-        };
-        let host_cached = entry.host_cached;
-        if entry.gpu_dirty {
-            entry.set_aside = true;
-            self.invalidate_mru_base(base);
-        } else if self.retire(base) {
+        let host_cached = self.entries.get(&base).is_some_and(|old| old.host_cached);
+        if self.retire(base) {
             self.rebuild_hot_pages_bloom();
         }
         host_cached
@@ -950,7 +964,6 @@ impl SsboContentCache {
                 let new_start = start.min(other);
                 let new_end = end.max(other_end);
                 if other_end <= start
-                    || entry.set_aside
                     || members.contains(&other)
                     || !base.abs_diff(other).is_multiple_of(align)
                     || new_end.saturating_sub(new_start) > SSBO_MAX_JOINED_BYTES
@@ -1010,12 +1023,18 @@ impl SsboContentCache {
         u64::try_from(entry.byte_len).ok()
     }
 
-    pub(crate) fn clear_entry_gpu_dirty(&mut self, entry_base: u64) {
-        if let Some(entry) = self.entries.get_mut(&entry_base) {
+    /// The window at `entry_base`, unless another one has taken its place.
+    fn window_of(&mut self, entry_base: u64, content_id: u64) -> Option<&mut SsboContentEntry> {
+        (self.entries.get_mut(&entry_base)).filter(|entry| entry.content_id == content_id)
+    }
+
+    pub(crate) fn clear_entry_gpu_dirty(&mut self, entry_base: u64, content_id: u64) {
+        if let Some(entry) = self.window_of(entry_base, content_id) {
             entry.gpu_dirty = false;
             entry.region_epochs = ArmedRegionEpochs::NONE;
             entry.armed_invalidation_epoch = None;
         }
+        self.release_landed(content_id);
     }
 
     /// Incrementally synchronizes any CPU-modified non-GPU-dirty pages of a partially GPU-dirty
@@ -1379,16 +1398,15 @@ impl SsboContentCache {
         if !self.dirty_ssbos.has_pending_syncs() {
             return;
         }
-        for (entry_base, _spans) in self.dirty_ssbos.take_host_syncs() {
-            if let Some(entry) = self.entries.get_mut(&entry_base) {
-                entry.gpu_dirty &= self.dirty_ssbos.has_record(entry.content_id);
+        for (entry_base, content_id) in self.dirty_ssbos.take_host_syncs() {
+            let owes = self.dirty_ssbos.has_record(content_id);
+            if let Some(entry) = self.window_of(entry_base, content_id) {
+                entry.gpu_dirty &= owes;
                 entry.region_epochs = ArmedRegionEpochs::NONE;
                 entry.armed_invalidation_epoch = None;
                 entry.hot_checked_submit_seq = 0;
-                if entry.set_aside && !entry.gpu_dirty {
-                    self.set_aside(entry_base);
-                }
             }
+            self.release_landed(content_id);
         }
     }
 
@@ -1396,11 +1414,17 @@ impl SsboContentCache {
     /// cache's host bytes in sync, and re-arms RO protection only on the modified 4 KiB pages.
     pub(crate) fn apply_gpu_writeback_spans(
         &mut self,
-        aligned_base: u64,
+        (aligned_base, content_id): (u64, u64),
         spans: &[(usize, Vec<u8>)],
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let Some(entry) = self.entries.get_mut(&aligned_base) else {
+        self.release_landed(content_id);
+        let Some(entry) = self.window_of(aligned_base, content_id) else {
+            // The window left the cache before its writes came back.
+            for (offset, bytes) in spans {
+                let va = aligned_base.saturating_add(*offset as u64);
+                bus.write_gpu(GpuVAddr::new(va), bytes)?;
+            }
             return Ok(());
         };
         entry.gpu_dirty = false;
@@ -1509,7 +1533,7 @@ impl SsboContentCache {
         let mut found: Option<(u64, u64, bool)> = None;
         for (&entry_base, entry) in self.entries.range(..=aligned_base).rev().take(16) {
             let rel_off = aligned_base.saturating_sub(entry_base);
-            if entry.set_aside || !rel_off.is_multiple_of(align) {
+            if !rel_off.is_multiple_of(align) {
                 continue;
             }
             let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
@@ -2360,7 +2384,6 @@ impl SsboContentCache {
                 content_id,
                 host_cached: need_host_cached,
                 gpu_dirty: false,
-                set_aside: false,
                 write_epoch,
                 gmmu_mapping_gen,
                 host_mapping_epoch: pre_host_epoch,
@@ -2524,7 +2547,6 @@ mod ssbo_fastpath_tests {
             content_id: 7,
             host_cached: false,
             gpu_dirty: false,
-            set_aside: false,
             write_epoch: 1,
             gmmu_mapping_gen: 1,
             host_mapping_epoch: Some(1),
@@ -2653,7 +2675,9 @@ mod joined_window_tests {
     }
 
     impl GpuMemoryBus for FlatBus {
-        fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            let off = usize::try_from(gpu_va.get() - VA).unwrap();
+            self.ram[off..off + src.len()].copy_from_slice(src);
             Ok(())
         }
         fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
@@ -2907,12 +2931,50 @@ mod joined_window_tests {
         bus.split(VA + 8 * MIB);
         let [first, second] = bind_around_a_hole(&mut cache, &mut bus);
         assert_eq!(first, second);
-        assert_eq!(cache.entries.len(), 3);
-        assert!(!cache.any_retired([written.content_id].into_iter()));
-
-        cache.dirty_ssbos.push_host_sync(VA, Vec::new());
-        cache.sync_landed_ssbos(&mut bus);
         assert_eq!(windows(&cache), [(4 * MIB, 4 * MIB), (8 * MIB, 8 * MIB)]);
+        // A command that names its buffer has to look again, but the buffer is still there.
+        assert!(cache.any_retired([written.content_id].into_iter()));
+        assert_eq!(cache.retired, [] as [u64; 0]);
+
+        cache.dirty_ssbos.push_host_sync(VA, written.content_id);
+        cache.sync_landed_ssbos(&mut bus);
+        assert_eq!(cache.retired, [written.content_id]);
+        assert_eq!(cache.total_bytes, 12 * MIB);
+    }
+
+    #[test]
+    fn a_window_in_the_place_of_one_that_lost_memory_leaves_its_writes_alone() {
+        const WRITTEN: usize = 10 << 20;
+        for has_new_bytes in [false, true] {
+            let mut bus = FlatBus::new(16);
+            let mut cache = SsboContentCache::default();
+            let (old, _) = bind(&mut cache, &mut bus, 0, 16, true);
+            cache.mark_entry_gpu_dirty(VA, old.content_id);
+            let at = (WRITTEN as u64, WRITTEN as u64 + 4);
+            let segment = (at.0, 0x7000_0000, 0x1000);
+            (cache.dirty_ssbos).insert_dirty_spans(VA, old.content_id, 1, &[at], &[at], &[segment]);
+            bus.split(VA + 8 * MIB);
+            let (new, _) = bind(&mut cache, &mut bus, 0x1000, 16, true);
+            assert_eq!(cache.entries[&VA].content_id, new.content_id);
+            assert_ne!(new.content_id, old.content_id);
+            assert_eq!(cache.retired, [] as [u64; 0]);
+
+            // The writes of the old one come back while the new one has its own.
+            cache.mark_entry_gpu_dirty(VA, new.content_id);
+            cache.dirty_ssbos.push_host_sync(VA, old.content_id);
+            cache.sync_landed_ssbos(&mut bus);
+            assert_eq!(cache.retired, [] as [u64; 0], "it still has writes");
+            cache.dirty_ssbos.take_all();
+            if has_new_bytes {
+                let bytes = [(WRITTEN, vec![7; 4])];
+                (cache.apply_gpu_writeback_spans((VA, old.content_id), &bytes, &mut bus)).unwrap();
+                assert_eq!(bus.ram[WRITTEN], 7);
+            } else {
+                cache.clear_entry_gpu_dirty(VA, old.content_id);
+            }
+            assert_eq!(cache.retired, [old.content_id]);
+            assert!(cache.entries[&VA].gpu_dirty);
+        }
     }
 
     #[test]
@@ -3741,6 +3803,22 @@ mod hot_page_tests {
         scene.window.bus.can_arm = true;
         assert!(scene.feed(3, false));
         assert_eq!(scene.landed(), (true, 7));
+    }
+
+    #[test]
+    fn a_binding_over_a_surface_that_could_not_come_back_reads_memory() {
+        let mut scene = DrawnBeside::new(true);
+        scene.draw_surface(7);
+        scene.bind(0, BindingReach::exactly(4));
+        let old = scene.window.cache.entries[&VA].content_id;
+        scene.window.bus.can_arm = false;
+        let DrawnBeside { window, surfaces } = &mut scene;
+        let Window { bus, cache, .. } = window;
+        let at = VA + 3 * PAGE as u64;
+        let four = BindingReach::exactly(4);
+        let bound = cache.get_or_probe_for_access(at, four, 16, false, Some(surfaces), None, bus);
+        assert_eq!(bound.unwrap().0[0], 7);
+        assert_eq!(cache.owing, [(old, (PAGES * PAGE) as u64)]);
     }
 
     /// A page the CPU rewrites before every submit turns hot, and a second one later. The submit

@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use viberden_types::PageIndex;
 
 use super::lands_in_flight::{InFlightLand, LandsInFlight};
-use crate::maxwell_3d::SsboReadback;
 use crate::resident_surfaces::{
     FxHashMap, FxHashSet, PhysBlockBitmap, normalize_phys_ranges, ranges_overlap,
 };
@@ -249,7 +248,8 @@ pub(super) struct DirtySsboIndex {
     records: Mutex<Vec<DirtySsboRecord>>,
     /// Records taken by a landing that has not written guest RAM yet.
     in_flight: Arc<LandsInFlight>,
-    pending_host_syncs: Mutex<Vec<SsboReadback>>,
+    /// Start and buffer of the windows whose writes came to memory.
+    pending_host_syncs: Mutex<Vec<(u64, u64)>>,
     read_history_leases: Mutex<FxHashMap<u64, ReadHistoryLease>>,
 }
 
@@ -718,7 +718,7 @@ impl DirtySsboIndex {
             }
         }
         if let Some(entry_base) = landed_base {
-            self.push_host_sync(entry_base, Vec::new());
+            self.push_host_sync(entry_base, content_id);
         }
     }
 
@@ -1297,16 +1297,16 @@ impl DirtySsboIndex {
             .store(any_early, Ordering::Release);
     }
 
-    pub(super) fn push_host_sync(&self, entry_base: u64, spans: Vec<(usize, Vec<u8>)>) {
+    pub(super) fn push_host_sync(&self, entry_base: u64, content_id: u64) {
         let mut guard = self
             .pending_host_syncs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.push((entry_base, spans));
+        guard.push((entry_base, content_id));
         self.has_pending_syncs.store(true, Ordering::Release);
     }
 
-    pub(super) fn take_host_syncs(&self) -> Vec<SsboReadback> {
+    pub(super) fn take_host_syncs(&self) -> Vec<(u64, u64)> {
         if !self.has_pending_syncs.load(Ordering::Acquire) {
             return Vec::new();
         }

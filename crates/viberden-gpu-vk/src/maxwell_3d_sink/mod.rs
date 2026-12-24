@@ -929,11 +929,14 @@ impl VkMaxwell3dSink {
                     }
                     continue;
                 }
-                self.ssbo_content_cache
-                    .apply_gpu_writeback_spans(rec.entry_base, &spans, bus)?;
+                self.ssbo_content_cache.apply_gpu_writeback_spans(
+                    (rec.entry_base, rec.content_id),
+                    &spans,
+                    bus,
+                )?;
             } else if !is_report_page_id(rec.content_id) {
                 self.ssbo_content_cache
-                    .clear_entry_gpu_dirty(rec.entry_base);
+                    .clear_entry_gpu_dirty(rec.entry_base, rec.content_id);
             }
         }
         let wb_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);

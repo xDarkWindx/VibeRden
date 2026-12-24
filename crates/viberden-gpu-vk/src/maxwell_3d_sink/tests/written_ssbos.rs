@@ -349,7 +349,7 @@ fn what_came_back_before_a_write_does_not_count_as_that_write() {
     };
     let (entry_base, content_id, _) = entry(&sink);
     // Another thread brings the buffer back while the next draw is prepared.
-    sink.dirty_ssbos.push_host_sync(entry_base, Vec::new());
+    sink.dirty_ssbos.push_host_sync(entry_base, content_id);
     let start = COUNTERS_VA - entry_base;
     let written = [WrittenRange {
         entry_base,
@@ -363,7 +363,7 @@ fn what_came_back_before_a_write_does_not_count_as_that_write() {
     assert_eq!(entry(&sink), (entry_base, content_id, true));
     // The write itself comes back.
     sink.dirty_ssbos.take_all();
-    sink.dirty_ssbos.push_host_sync(entry_base, Vec::new());
+    sink.dirty_ssbos.push_host_sync(entry_base, content_id);
     sink.ssbo_content_cache.sync_landed_ssbos(&mut bus);
     assert_eq!(entry(&sink), (entry_base, content_id, false));
     assert_clean(sink);

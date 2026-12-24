@@ -493,15 +493,11 @@ impl VkMaxwell3dLandHandle {
     }
 
     /// Records a bus-landed dirty SSBO so `SsboContentCache` mirrors its host copy & RO stamps.
-    pub fn record_landed_ssbo_sync(
-        &self,
-        producer_id: u64,
-        entry_base: u64,
-        spans: Vec<(usize, Vec<u8>)>,
-    ) {
+    pub fn record_landed_ssbo_sync(&self, producer_id: u64, entry_base: u64) {
+        let content_id = producer_id & 0xFFFF_FFFF;
         // A page of reports has no storage buffer of its own, only maybe one at the same address.
-        if !is_report_page_id(producer_id & 0xFFFF_FFFF) {
-            self.dirty_ssbos.push_host_sync(entry_base, spans);
+        if !is_report_page_id(content_id) {
+            self.dirty_ssbos.push_host_sync(entry_base, content_id);
         }
     }
 

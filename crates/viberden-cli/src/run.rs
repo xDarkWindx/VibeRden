@@ -445,7 +445,7 @@ impl DynamicGpuProducerLander {
                     for (producer_id, entry_base, phys_segments, spans) in landed_ssbos.entries {
                         commit_ssbo_landing_to_host(&host, producer_id, &phys_segments, &spans)
                             .map_err(|err| fail("ssbo commit", &err))?;
-                        cb_handle.record_landed_ssbo_sync(producer_id, entry_base, spans);
+                        cb_handle.record_landed_ssbo_sync(producer_id, entry_base);
                     }
                 }
                 Ok(LandOutcome::Landed)
@@ -2368,7 +2368,7 @@ fn land_phys_ranges_with_guards(
             for guard in guards {
                 commit_ssbo_landing_to_host(guard.host(), producer_id, &phys_segments, &spans)?;
             }
-            handle.record_landed_ssbo_sync(producer_id, entry_base, spans);
+            handle.record_landed_ssbo_sync(producer_id, entry_base);
         }
     }
     Ok(())
@@ -2451,7 +2451,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                                 self.write_gpu(va, data)?;
                             }
                         }
-                        handle.record_landed_ssbo_sync(producer_id, entry_base, spans);
+                        handle.record_landed_ssbo_sync(producer_id, entry_base);
                     }
                 }
             } else {

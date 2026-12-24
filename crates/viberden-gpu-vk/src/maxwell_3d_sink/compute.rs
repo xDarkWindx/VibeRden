@@ -1084,11 +1084,11 @@ impl VkMaxwell3dSink {
                 for (_, bytes) in &diff.spans {
                     wb_ssbo_bytes = wb_ssbo_bytes.saturating_add(bytes.len() as u64);
                 }
-                if let Some(&(_, aligned_base, _, _, _)) =
+                if let Some(&(_, aligned_base, content_id, _, _)) =
                     resident_rw_meta.iter().find(|m| m.0 == diff.binding)
                 {
                     self.ssbo_content_cache.apply_gpu_writeback_spans(
-                        aligned_base,
+                        (aligned_base, content_id),
                         &diff.spans,
                         bus,
                     )?;

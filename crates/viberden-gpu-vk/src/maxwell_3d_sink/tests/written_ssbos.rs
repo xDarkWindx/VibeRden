@@ -319,6 +319,34 @@ fn a_draw_after_a_landing_registers_what_it_writes_again() {
 }
 
 #[test]
+fn what_came_back_before_a_write_does_not_count_as_that_write() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x2000);
+    let cmd = counting_draw(&mut bus, &[COUNTERS_VA]);
+    let mut sink = sink(GpuResidencyMode::Resident);
+    sink.draw(&cmd, &mut bus).unwrap();
+    let entry = |sink: &VkMaxwell3dSink| {
+        let (&base, entry) = sink.ssbo_content_cache.entries.iter().next().unwrap();
+        (base, entry.content_id, entry.gpu_dirty)
+    };
+    let (entry_base, content_id, _) = entry(&sink);
+    // Another thread brings the buffer back while the next draw is prepared.
+    sink.dirty_ssbos.push_host_sync(entry_base, Vec::new());
+    let start = COUNTERS_VA - entry_base;
+    let written = [WrittenRange {
+        entry_base,
+        content_id,
+        start,
+        end: start + 4,
+    }];
+    sink.register_written_ssbos(&written, &mut Vec::new(), &mut bus)
+        .unwrap();
+    sink.ssbo_content_cache.sync_landed_ssbos(&mut bus);
+    assert_eq!(entry(&sink), (entry_base, content_id, true));
+    assert_clean(sink);
+}
+
+#[test]
 fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
     let policies = PolicySet::resolve(&[], Some("readback_eager=history"));
     assert!(policies.problems.is_empty(), "{:?}", policies.problems);

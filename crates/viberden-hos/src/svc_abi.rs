@@ -27,7 +27,7 @@ use crate::ipc::{
 use crate::kernel_objects::{KObject, MAX_THREAD_PRIORITY, ThreadState};
 use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState};
 use crate::page_table::ZeroedPhysicalReceipt;
-use crate::published_table::{MappingChangeBatch, VaMappingUpdate};
+use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
 use crate::scheduler::ThreadCreateParams;
 use crate::svc::{
@@ -383,9 +383,43 @@ const fn is_svc_supported_for_arch(spec: &SvcAbiSpec, arch: GuestArch) -> bool {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared generic A64/A32 SVC ABI dispatcher driven by SVC_ABI_TABLE"
+    reason = "shared generic A64/A32 SVC entry around the table-driven dispatcher"
 )]
 fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
+    imm: u16,
+    caller: KernelObjectHandle,
+    tls_va: GuestVAddr,
+    ctx: &mut R,
+    kernel: &mut KernelState,
+    hle_mem: &mut dyn GuestMemoryAccess,
+    host: &mut H,
+    ipc: &mut I,
+    tls_allocator: &mut TlsSlotAllocator,
+    halt_on_unimplemented_svc: bool,
+) -> Result<SvcOutcome, H::Error> {
+    let outcome = dispatch_svc_with_regs(
+        imm,
+        caller,
+        tls_va,
+        ctx,
+        kernel,
+        hle_mem,
+        host,
+        ipc,
+        tls_allocator,
+        halt_on_unimplemented_svc,
+    )?;
+    for (addr, len) in kernel.published_page_table_mut().take_code_changes() {
+        host.invalidate_icache_range(addr, len)?;
+    }
+    Ok(outcome)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared generic A64/A32 SVC ABI dispatcher driven by SVC_ABI_TABLE"
+)]
+fn dispatch_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
     imm: u16,
     caller: KernelObjectHandle,
     tls_va: GuestVAddr,
@@ -908,9 +942,6 @@ fn handle_send_sync_request<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
     for batch in kernel.take_pending_reclaim_batches() {
         host.publish_batch(&batch)?;
     }
-    for (addr, len) in kernel.take_pending_icache_invalidations() {
-        host.invalidate_icache_range(addr, len)?;
-    }
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
     kernel.apply_reply_delay(caller);
     Ok(ipc
@@ -960,9 +991,6 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
     };
     for batch in kernel.take_pending_reclaim_batches() {
         host.publish_batch(&batch)?;
-    }
-    for (addr, len) in kernel.take_pending_icache_invalidations() {
-        host.invalidate_icache_range(addr, len)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
     kernel.apply_reply_delay(caller);
@@ -1247,11 +1275,6 @@ fn handle_set_heap_size<R: SvcRegFile, H: SvcHostOps>(
 
     if let Some(batch) = resp.mapping_batch {
         host.publish_batch(&batch)?;
-        for update in &batch.va_updates {
-            if let VaMappingUpdate::Unmap { va_start, len } = *update {
-                host.invalidate_icache_range(va_start, len)?;
-            }
-        }
     }
 
     if let SvcPayload::U64(heap_base) = resp.payload {
@@ -1284,7 +1307,6 @@ fn handle_set_memory_permission<R: SvcRegFile, H: SvcHostOps>(
     );
     if let Some(batch) = resp.mapping_batch {
         host.publish_batch(&batch)?;
-        host.invalidate_icache_range(addr, size)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
@@ -1378,7 +1400,6 @@ fn handle_unmap_memory<R: SvcRegFile, H: SvcHostOps>(
     let resp = kernel.dispatch_svc(caller, SvcRequest::UnmapMemory { dst, src, size }, None);
     if let Some(batch) = resp.mapping_batch {
         host.publish_batch(&batch)?;
-        host.invalidate_icache_range(dst, size)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
@@ -1427,7 +1448,6 @@ fn handle_unmap_shared_memory<R: SvcRegFile, H: SvcHostOps>(
     );
     if let Some(batch) = resp.mapping_batch {
         host.publish_batch(&batch)?;
-        host.invalidate_icache_range(addr, size)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
@@ -1508,7 +1528,6 @@ fn handle_unmap_physical_memory<R: SvcRegFile, H: SvcHostOps>(
     let resp = kernel.dispatch_svc(caller, SvcRequest::UnmapPhysicalMemory { addr, size }, None);
     if let Some(batch) = resp.mapping_batch {
         host.publish_batch(&batch)?;
-        host.invalidate_icache_range(addr, size)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
@@ -1560,7 +1579,6 @@ fn handle_unmap_transfer_memory<R: SvcRegFile, H: SvcHostOps>(
     );
     if let Some(batch) = resp.mapping_batch {
         host.publish_batch(&batch)?;
-        host.invalidate_icache_range(addr, size)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
@@ -2409,10 +2427,7 @@ mod tests {
         .unwrap();
         assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
         assert_eq!(host.published_batches.len(), 2);
-        assert_eq!(
-            host.icache_invalidations.last().copied(),
-            Some((heap_base, ByteLen::new(GUEST_PAGE_SIZE)))
-        );
+        assert_eq!(host.icache_invalidations, [], "no code was there");
 
         // 0x03 SetMemoryAttribute (X0=addr, X1=size, W2=mask, W3=val)
         let mut ctx = CpuContext::default();
@@ -2480,10 +2495,7 @@ mod tests {
         .unwrap();
         assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
         assert_eq!(host.published_batches.len(), 5);
-        assert_eq!(
-            host.icache_invalidations.last().copied(),
-            Some((dst_page, ByteLen::new(GUEST_PAGE_SIZE)))
-        );
+        assert_eq!(host.icache_invalidations, [], "no code was there");
 
         // 0x06 QueryMemory (X0=out_info_ptr, X1=sentinel unused, X2=addr) -> W0=res, W1=page_info
         let out_ptr = GuestVAddr::new(0x5000_0000);
@@ -2594,10 +2606,7 @@ mod tests {
         .unwrap();
         assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
         assert_eq!(host.published_batches.len(), 7);
-        assert_eq!(
-            host.icache_invalidations.last().copied(),
-            Some((shm_va, ByteLen::new(GUEST_PAGE_SIZE)))
-        );
+        assert_eq!(host.icache_invalidations, [], "no code was there");
 
         // 0x15 CreateTransferMemory (X1=addr, X2=size, W3=perm) -> W0=res, W1=handle
         let mut ctx = CpuContext::default();
@@ -2668,10 +2677,7 @@ mod tests {
         assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
         assert_eq!(ctx.x[1], heap_base.get());
         assert_eq!(host.published_batches.len(), 10);
-        assert_eq!(
-            host.icache_invalidations.last().copied(),
-            Some((heap_base, ByteLen::new(HOS_REGION_ALIGNMENT)))
-        );
+        assert_eq!(host.icache_invalidations, [], "no code was there");
     }
 
     #[test]

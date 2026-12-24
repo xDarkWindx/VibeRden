@@ -3122,11 +3122,13 @@ mod tests {
         let entry = GuestVAddr::new(HOS_ASLR_START_39);
         let mut env = MockRunnerEnv::new();
         // Step 1: SetHeapSize(2 MiB) -> alloc_physical + zero_physical + publish_batch.
-        // Step 2: SetHeapSize(0) -> shrink -> publish_batch + invalidate_icache_range.
-        // Step 3: ExitProcess.
+        // Step 2: SetHeapSize(0) -> shrink -> publish_batch. The heap never held code.
+        // Step 3: SetHeapSize(2 MiB), and a module is loaded there.
+        // Step 4: ExitProcess -> invalidate_icache_range for the code of the module.
         env.load_code(
             entry,
             &[
+                op_svc(u16::from(SvcId::SetHeapSize.as_u8())),
                 op_svc(u16::from(SvcId::SetHeapSize.as_u8())),
                 op_svc(u16::from(SvcId::SetHeapSize.as_u8())),
                 op_svc(u16::from(SvcId::ExitProcess.as_u8())),
@@ -3151,15 +3153,39 @@ mod tests {
         assert_eq!(machine.publisher().batches.len(), 1);
         let heap_base = GuestVAddr::new(machine.thread_state(main_h).unwrap().ctx.x[1]);
 
-        // Shrink heap back to 0 -> triggers publish_batch AND core.invalidate_cache_range.
         machine.core.ctx.x[1] = 0;
-        let r2 = machine.run_until_stop(10).unwrap();
-        assert_eq!(r2.stop_reason, StopReason::ProcessExited);
+        let r2 = machine.run_until_stop(1).unwrap();
+        assert_eq!(r2.stop_reason, StopReason::StepLimitReached);
         assert_eq!(machine.publisher().batches.len(), 2);
-        assert_eq!(
-            machine.core().icache_ranges,
-            vec![(heap_base, ByteLen::new(HOS_REGION_ALIGNMENT))]
-        );
+
+        machine.core.ctx.x[1] = HOS_REGION_ALIGNMENT;
+        machine.run_until_stop(1).unwrap();
+        assert_eq!(machine.publisher().batches.len(), 3);
+        assert_eq!(machine.core().icache_ranges, []);
+
+        let page = ByteLen::new(0x1000);
+        let size = ByteLen::new(0x3000);
+        let module = machine
+            .kernel
+            .page_table()
+            .find_free_alias_code_range(size)
+            .unwrap();
+        machine
+            .kernel
+            .map_alias_code_nro(
+                module,
+                heap_base,
+                size,
+                GuestVAddr::new(0),
+                ByteLen::ZERO,
+                page,
+                page,
+                page,
+            )
+            .unwrap();
+        let r3 = machine.run_until_stop(10).unwrap();
+        assert_eq!(r3.stop_reason, StopReason::ProcessExited);
+        assert_eq!(machine.core().icache_ranges, vec![(module, page)]);
     }
 
     fn set_thread_ctx(

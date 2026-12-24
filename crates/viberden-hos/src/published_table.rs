@@ -83,6 +83,8 @@ pub struct VaTranslation {
 pub struct PublishedPageTable {
     runs: Vec<PublishedVaRun>,
     epoch: MappingEpoch,
+    /// Where executable memory came, went or changed since [`Self::take_code_changes`].
+    code_changes: Vec<(GuestVAddr, ByteLen)>,
 }
 
 impl PublishedPageTable {
@@ -92,6 +94,7 @@ impl PublishedPageTable {
         Self {
             runs: Vec::new(),
             epoch: initial_epoch,
+            code_changes: Vec::new(),
         }
     }
 
@@ -171,8 +174,18 @@ impl PublishedPageTable {
                     len,
                     paddr,
                     perms,
-                } => self.apply_map(va_start, len, paddr, perms),
-                VaMappingUpdate::Unmap { va_start, len } => self.apply_unmap(va_start, len),
+                } => {
+                    if perms.contains(MemoryPermission::EXECUTE) {
+                        self.code_changes.push((va_start, len));
+                    } else {
+                        self.note_code(va_start, len);
+                    }
+                    self.apply_map(va_start, len, paddr, perms);
+                }
+                VaMappingUpdate::Unmap { va_start, len } => {
+                    self.note_code(va_start, len);
+                    self.apply_unmap(va_start, len);
+                }
             }
         }
         self.epoch = batch.new_epoch;
@@ -240,6 +253,33 @@ impl PublishedPageTable {
         }
 
         Ok(self.epoch)
+    }
+
+    /// Takes the addresses whose translated code the cores must forget. Games give memory back
+    /// hundreds of times per second, and none of it ever held code.
+    #[must_use]
+    pub fn take_code_changes(&mut self) -> Vec<(GuestVAddr, ByteLen)> {
+        core::mem::take(&mut self.code_changes)
+    }
+
+    /// Remembers the executable parts of `[va_start, va_start + len)`, about to change.
+    fn note_code(&mut self, va_start: GuestVAddr, len: ByteLen) {
+        let start = va_start.get();
+        let end = start.saturating_add(len.get());
+        let first = self
+            .runs
+            .partition_point(|r| r.va_start.get().saturating_add(r.len.get()) <= start);
+        for run in self.runs.iter().skip(first) {
+            let from = run.va_start.get().max(start);
+            let to = run.va_start.get().saturating_add(run.len.get()).min(end);
+            if from >= to {
+                break;
+            }
+            if run.perms.contains(MemoryPermission::EXECUTE) {
+                self.code_changes
+                    .push((GuestVAddr::new(from), ByteLen::new(to.saturating_sub(from))));
+            }
+        }
     }
 
     fn apply_unmap(&mut self, va_start: GuestVAddr, len: ByteLen) {
@@ -388,6 +428,51 @@ mod tests {
             physical_stamps: Vec::new(),
             released_physical: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_addresses_that_held_or_get_code_are_code_changes() {
+        let map = |va, len, perms| VaMappingUpdate::Map {
+            va_start: GuestVAddr::new(va),
+            len: ByteLen::new(len),
+            paddr: GuestPAddr::new(va + 0x10_0000),
+            perms,
+        };
+        let unmap = |va, len| VaMappingUpdate::Unmap {
+            va_start: GuestVAddr::new(va),
+            len: ByteLen::new(len),
+        };
+        let data = MemoryPermission::READ_WRITE;
+        let code = MemoryPermission::READ_EXECUTE;
+        let mut table = PublishedPageTable::new(MappingEpoch::ZERO);
+        let mut epoch = 0;
+        let mut changes = |updates| {
+            epoch += 1;
+            table.apply_batch(&batch(epoch, updates)).unwrap();
+            table
+                .take_code_changes()
+                .into_iter()
+                .map(|(va, len)| (va.get(), len.get()))
+                .collect::<Vec<_>>()
+        };
+        // Data comes and goes.
+        assert_eq!(changes(vec![map(0x1000, 0x3000, data)]), []);
+        assert_eq!(changes(vec![unmap(0x2000, 0x1000)]), []);
+        // Code comes, on memory that was there and on new memory.
+        assert_eq!(changes(vec![map(0x3000, 0x3000, code)]), [(0x3000, 0x3000)]);
+        // Memory beside it changes.
+        assert_eq!(
+            changes(vec![unmap(0x1000, 0x2000), map(0x6000, 0x1000, data)]),
+            []
+        );
+        // It goes in parts: by its permission, then with the data on both sides.
+        assert_eq!(changes(vec![map(0x4000, 0x1000, data)]), [(0x4000, 0x1000)]);
+        assert_eq!(
+            changes(vec![unmap(0x2000, 0x3800)]),
+            [(0x3000, 0x1000), (0x5000, 0x800)]
+        );
+        assert_eq!(changes(vec![unmap(0x0, 0x8000)]), [(0x5800, 0x800)]);
+        assert_eq!(changes(vec![unmap(0x0, 0x8000)]), []);
     }
 
     #[test]

@@ -1318,8 +1318,8 @@ mod tests {
         assert_eq!(state.lock().expect("lock").nro_entries.len(), 1);
         assert_eq!(kernel.take_pending_reclaim_batches().len(), 1);
         assert_eq!(
-            kernel.take_pending_icache_invalidations(),
-            vec![(GuestVAddr::new(base_va), ByteLen::new(0x5000))]
+            kernel.published_page_table_mut().take_code_changes(),
+            vec![(GuestVAddr::new(base_va), ByteLen::new(0x1000))]
         );
 
         let (rx_info, _) = kernel.page_table().query_memory(GuestVAddr::new(base_va));
@@ -1353,8 +1353,8 @@ mod tests {
         assert_eq!(state.lock().expect("lock").nro_entries.len(), 0);
         assert_eq!(kernel.take_pending_reclaim_batches().len(), 1);
         assert_eq!(
-            kernel.take_pending_icache_invalidations(),
-            vec![(GuestVAddr::new(base_va), ByteLen::new(0x5000))]
+            kernel.published_page_table_mut().take_code_changes(),
+            vec![(GuestVAddr::new(base_va), ByteLen::new(0x1000))]
         );
         let (post_src, _) = kernel.page_table().query_memory(GuestVAddr::new(nro_va));
         assert_eq!(post_src.permission, MemoryPermission::READ_WRITE);

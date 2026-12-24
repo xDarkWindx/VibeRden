@@ -1026,7 +1026,6 @@ pub struct KernelState {
     resource_limit_handle: Option<KernelObjectHandle>,
     mapped_transfer_memories: BTreeMap<KernelObjectHandle, GuestVAddr>,
     pending_reclaim_batches: Vec<MappingChangeBatch>,
-    pending_icache_invalidations: Vec<(GuestVAddr, ByteLen)>,
     pending_reply_tick: Option<u64>,
 }
 
@@ -1071,7 +1070,6 @@ impl KernelState {
             resource_limit_handle: None,
             mapped_transfer_memories: BTreeMap::new(),
             pending_reclaim_batches: Vec::new(),
-            pending_icache_invalidations: Vec::new(),
             pending_reply_tick: None,
         })
     }
@@ -1440,12 +1438,6 @@ impl KernelState {
         core::mem::take(&mut self.pending_reclaim_batches)
     }
 
-    /// Drains any guest instruction-cache invalidation ranges produced by IPC/service code
-    /// mapping mutations (`ldr:ro` `LoadModule` / `UnloadModule`).
-    pub fn take_pending_icache_invalidations(&mut self) -> Vec<(GuestVAddr, ByteLen)> {
-        core::mem::take(&mut self.pending_icache_invalidations)
-    }
-
     /// Maps an `ldr:ro` NRO + optional BSS into `AliasCode`/`AliasCodeData`, updating both
     /// `KPageTable` and `PublishedPageTable` and queueing the resulting batch and icache
     /// invalidation for the SVC host.
@@ -1478,8 +1470,6 @@ impl KernelState {
             .apply_batch(&batch)
             .map_err(PageTableError::to_result_code)?;
         self.pending_reclaim_batches.push(batch);
-        let total = ByteLen::new(nro_size.get().saturating_add(bss_size.get()));
-        self.pending_icache_invalidations.push((dst, total));
         Ok(())
     }
 
@@ -1501,8 +1491,6 @@ impl KernelState {
             .apply_batch(&batch)
             .map_err(PageTableError::to_result_code)?;
         self.pending_reclaim_batches.push(batch);
-        let total = ByteLen::new(nro_size.get().saturating_add(bss_size.get()));
-        self.pending_icache_invalidations.push((dst, total));
         Ok(())
     }
 

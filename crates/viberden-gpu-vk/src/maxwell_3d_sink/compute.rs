@@ -926,7 +926,6 @@ impl VkMaxwell3dSink {
                 }
             }
         }
-        let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
         let any_resident_write = storage_images
             .iter()
             .any(|img| img.writable && img.resident_surface.is_some());
@@ -962,7 +961,6 @@ impl VkMaxwell3dSink {
                 uploaded_cp_textures.push(t.content_id);
             }
         }
-        let evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
         let t_wb_pre = (can_async && timers_enabled).then(Instant::now);
         self.register_written_ssbos(&dirty_rw_targets, &mut req.eager_readback_ids, bus)?;
         if !req.eager_readback_ids.is_empty() && can_async {
@@ -978,7 +976,6 @@ impl VkMaxwell3dSink {
         req.spirv_hash = tr.spirv_hash;
         req.grid = snapshot.qmd.cta_raster_dim;
         req.uses_bindless_heap = tr.resources.bindless_heap_bindings != 0;
-        req.ssbo_updates = ssbo_updates;
         req.shared_ssbos = fetched_ssbos.shared_groups;
         let writable_simg_phys: Vec<Arc<[(u64, u64)]>> =
             if any_resident_write && self.cached_bindless_heap.is_some() {
@@ -996,12 +993,12 @@ impl VkMaxwell3dSink {
             };
         req.storage_images = storage_images;
         req.sampled_textures = sampled_textures;
-        req.evict_texture_content_ids = evict_texture_content_ids;
 
         let t_wk = timers_enabled.then(Instant::now);
         let out_opt = if can_async {
             // Send the prepared message (carrying drained SSBO updates and texture evictions)
             // before surfacing any prior async worker error so Puller/Worker caches stay in sync.
+            self.load_dispatch_updates(&mut req);
             self.send_async_worker_msg(WorkerMsg::ResidentComputeAsync { target, req })?;
             for cid in uploaded_cp_textures {
                 self.texture_cache.mark_uploaded(cid);
@@ -1010,13 +1007,13 @@ impl VkMaxwell3dSink {
             None
         } else {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            let send_res = self
-                .ensure_worker_flushed()?
-                .send(WorkerMsg::ResidentCompute {
-                    target,
-                    req,
-                    reply: reply_tx,
-                });
+            self.ensure_worker_flushed()?;
+            self.load_dispatch_updates(&mut req);
+            let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentCompute {
+                target,
+                req,
+                reply: reply_tx,
+            });
             if send_res.is_err() {
                 self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -1117,5 +1114,12 @@ impl VkMaxwell3dSink {
         self.scratch_compute_rw_meta = resident_rw_meta;
         compute_sink.record_resident_dispatch_ok(probed_bytes);
         Ok(true)
+    }
+
+    /// Puts in `req` what changed in the caches that the worker follows. They tell it only once, so
+    /// nothing may fail between this and sending the message.
+    fn load_dispatch_updates(&mut self, req: &mut ResidentComputeReq) {
+        req.ssbo_updates = self.ssbo_content_cache.take_pending_updates();
+        req.evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
     }
 }

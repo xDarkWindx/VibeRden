@@ -3083,8 +3083,6 @@ impl VkMaxwell3dSink {
             };
             (stage, binding, slice)
         }));
-        let mut ssbo_updates = self.ssbo_content_cache.take_pending_updates();
-        ssbo_updates.extend(self.geom_buffer_cache.take_pending_updates());
         let writable_rsi_phys: Vec<Arc<[(u64, u64)]>> = if resident_storage_images.is_empty() {
             Vec::new()
         } else {
@@ -3117,7 +3115,6 @@ impl VkMaxwell3dSink {
                 }
             }
         }
-        let evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
         let recycled_req = if let Some(req) = self.local_draw_req_pool.pop() {
             Some(req)
         } else if let Ok(mut g) = self.draw_req_pool.lock() {
@@ -3136,7 +3133,7 @@ impl VkMaxwell3dSink {
             || rt_keys.iter().any(Option::is_some)
             || zeta_key_info.is_some()
             || !writable_rsi_phys.is_empty();
-        let req = if let Some(mut req) = recycled_req {
+        let mut req = if let Some(mut req) = recycled_req {
             req.target = target;
             req.heap = heap_fetch;
             req.cached_rt_zeta = cached_rt_zeta;
@@ -3148,7 +3145,6 @@ impl VkMaxwell3dSink {
             req.normal_tex_banks = [vs_bank.textures, fs_bank.textures];
             std::mem::swap(&mut req.normal_textures, &mut normal_textures);
             self.scratch_normal_textures = normal_textures;
-            req.evict_texture_content_ids = evict_texture_content_ids;
             match inputs {
                 ResidentDrawInputs::Cached {
                     payload,
@@ -3209,7 +3205,6 @@ impl VkMaxwell3dSink {
             self.scratch_resident_ubos = resident_ubos;
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
             self.scratch_worker_ssbos = worker_ssbos;
-            req.ssbo_updates = ssbo_updates;
             req.written_ssbos = written_ssbos;
             req.eager_readback_ids = eager_readback_ids;
             req.shared_ssbo_groups = std::mem::take(&mut fetched_ssbos.shared_groups);
@@ -3298,7 +3293,7 @@ impl VkMaxwell3dSink {
                 resident_textures,
                 normal_tex_banks: [vs_bank.textures, fs_bank.textures],
                 normal_textures,
-                evict_texture_content_ids,
+                evict_texture_content_ids: Vec::new(),
                 vs_bytecode,
                 tcs_bytecode,
                 tes_bytecode,
@@ -3318,7 +3313,7 @@ impl VkMaxwell3dSink {
                 cbuf_ids: std::mem::take(&mut self.scratch_cbuf_ids),
                 resident_ubos: std::mem::take(&mut self.scratch_resident_ubos),
                 ssbos: worker_ssbos,
-                ssbo_updates,
+                ssbo_updates: Vec::new(),
                 written_ssbos,
                 eager_readback_ids,
                 shared_ssbo_groups: std::mem::take(&mut fetched_ssbos.shared_groups),
@@ -3391,6 +3386,7 @@ impl VkMaxwell3dSink {
             let t_send = self.perf.start_timer();
             // Send `req` (carrying drained SSBO/geom updates and texture evictions) before
             // surfacing any prior async worker error so Puller/Worker resident caches never desync.
+            self.load_cache_updates(&mut req);
             self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync {
                 req,
                 optimistic_sync: None,
@@ -3503,6 +3499,7 @@ impl VkMaxwell3dSink {
                 self.scratch_rt_keys = rt_keys;
                 self.recycle_fetched_ssbos(fetched_ssbos);
                 let t_send = self.perf.start_timer();
+                self.load_cache_updates(&mut req);
                 if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync {
                     req,
                     optimistic_sync,
@@ -3530,7 +3527,9 @@ impl VkMaxwell3dSink {
             }
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::ResidentDraw {
+        self.ensure_worker_flushed()?;
+        self.load_cache_updates(&mut req);
+        let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentDraw {
             req,
             force_flush: is_verify,
             reply: reply_tx,
@@ -3660,6 +3659,15 @@ impl VkMaxwell3dSink {
         self.scratch_rt_keys = rt_keys;
         self.recycle_fetched_ssbos(fetched_ssbos);
         Ok(())
+    }
+
+    /// Puts in `req` what changed in the caches that the worker follows. They tell it only once, so
+    /// nothing may fail between this and sending the message.
+    fn load_cache_updates(&mut self, req: &mut WorkerResidentDrawReq) {
+        req.ssbo_updates = self.ssbo_content_cache.take_pending_updates();
+        req.ssbo_updates
+            .extend(self.geom_buffer_cache.take_pending_updates());
+        req.evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
     }
 
     fn synthesize_verify_resident_textures(

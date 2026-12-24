@@ -12,7 +12,7 @@ use viberden_types::{ByteLen, GpuVAddr};
 
 use super::pointer_tables::{TableMemories, TableMemory};
 use super::ranges::{gpu_ranges_alias, sorted_end_ranges_overlap};
-use super::ssbo_cache::SsboContentCache;
+use super::ssbo_cache::{BindingReach, SsboContentCache};
 use super::worker::{OptionalDrawStages, OwnedSharedSsboGroup};
 use super::written_ssbos::{WrittenRange, add_written_range};
 use crate::maxwell_3d::Vk3dPerfAtomics;
@@ -665,6 +665,12 @@ impl GuestBuffer {
         usize::try_from(end.max(min_len)).ok()
     }
 
+    /// What a binding that starts `sub_offset` before the buffer may use, `min_bytes` for sure.
+    pub(super) fn reach(self, sub_offset: u64, min_bytes: u64) -> BindingReach {
+        let end = self.declared_len(sub_offset, min_bytes);
+        BindingReach::declared(min_bytes, end.and_then(|end| u64::try_from(end).ok()))
+    }
+
     /// Ends `bytes`, which start `sub_offset` before the buffer and run as far as memory is mapped,
     /// at [`Self::declared_len`]. Returns whether that shortened them.
     pub(super) fn cut_at_declared_size(
@@ -792,7 +798,7 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
             Some(cache) if !ssbo.writable || acc.keep_writes_on_gpu => cache
                 .get_or_probe_for_access(
                     aligned_base,
-                    min_bytes,
+                    buffer.reach(sub_offset, min_bytes),
                     align_u64,
                     ssbo.writable,
                     dirty_surfaces,

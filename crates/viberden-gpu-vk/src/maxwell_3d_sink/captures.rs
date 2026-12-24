@@ -7,6 +7,7 @@ use viberden_gpu_core::maxwell::GpuMemoryBus;
 use viberden_types::GpuVAddr;
 
 use super::VkMaxwell3dSink;
+use super::ssbo_cache::BindingReach;
 use super::written_ssbos::{WrittenRange, add_written_range};
 use crate::maxwell_3d::XfbBufferTarget;
 
@@ -117,7 +118,7 @@ impl VkMaxwell3dSink {
             .ssbo_content_cache
             .get_or_probe_for_access(
                 start,
-                len,
+                BindingReach::exactly(len),
                 align,
                 true,
                 Some(&self.dirty_surfaces),

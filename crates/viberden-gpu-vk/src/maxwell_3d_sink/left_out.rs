@@ -1,0 +1,222 @@
+//! Pages of a cached buffer that a drawn surface owns now and that no binding asked for.
+//!
+//! A cached buffer spans much more guest memory than one binding, and games draw to surfaces in
+//! between. Bringing those pages up to date would bring each surface back from the card.
+
+use std::ops::Range;
+
+use viberden_types::{PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
+
+use crate::resident_surfaces::DirtySurfaceIndex;
+
+/// Memory of a cached buffer: `(physical address, length, offset in the buffer)` by address.
+pub(super) type PhysRuns = [(u64, u64, u64)];
+
+#[derive(Debug, Default)]
+pub(super) struct LeftOutPages {
+    /// In order.
+    pages: Vec<PageIndex>,
+    /// Their bytes in the buffer, in order.
+    spans: Vec<Range<usize>>,
+}
+
+impl LeftOutPages {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    pub(super) fn overlaps(&self, asked: &Range<usize>) -> bool {
+        let next = self.spans.partition_point(|span| span.end <= asked.start);
+        let next = self.spans.get(next);
+        next.is_some_and(|span| span.start < asked.end)
+    }
+
+    /// Adds to `changed`, which is in order, the pages left out before that somebody asks for now.
+    pub(super) fn bring_back(
+        &mut self,
+        changed: &mut Vec<PageIndex>,
+        asked: &Range<usize>,
+        runs: &PhysRuns,
+    ) {
+        if !self.overlaps(asked) {
+            return;
+        }
+        let known = changed.len();
+        changed.extend(
+            self.pages
+                .iter()
+                .filter(|page| is_asked(**page, asked, runs)),
+        );
+        if changed.len() > known {
+            changed.sort_unstable();
+            changed.dedup();
+        }
+    }
+
+    /// Takes the pages out of `changed` that belong to `surfaces` and that nobody asks for.
+    /// `changed`, which is in order, has every page of the regions `searched` that is out of date,
+    /// or every such page of the buffer when they are `None`.
+    ///
+    /// Pages left out before that remain in `changed` count as such until [`Self::forget`], since
+    /// bringing them up to date may fail.
+    pub(super) fn leave_out(
+        &mut self,
+        changed: &mut Vec<PageIndex>,
+        searched: Option<&[usize]>,
+        asked: &Range<usize>,
+        surfaces: Option<&DirtySurfaceIndex>,
+        runs: &PhysRuns,
+    ) {
+        let mut drawn = surfaces.map_or_else(Vec::new, |surfaces| surfaces.drawn_pages(changed));
+        drawn.retain(|&page| !is_asked(page, asked, runs));
+        if self.pages.is_empty() && drawn.is_empty() {
+            return;
+        }
+        let was_searched = |page: PageIndex| {
+            let region = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT);
+            searched.is_none_or(|searched| region.is_ok_and(|region| searched.contains(&region)))
+        };
+        let is_old = |page: &PageIndex| !was_searched(*page) || changed.binary_search(page).is_ok();
+        let mut pages: Vec<_> = self.pages.iter().copied().filter(is_old).collect();
+        pages.extend_from_slice(&drawn);
+        pages.sort_unstable();
+        pages.dedup();
+        self.set_pages(pages, runs);
+        changed.retain(|page| drawn.binary_search(page).is_err());
+    }
+
+    /// `updated`, which are in order, are up to date again.
+    pub(super) fn forget(&mut self, updated: &[PageIndex], runs: &PhysRuns) {
+        if !self.is_empty() {
+            let is_old = |page: &PageIndex| updated.binary_search(page).is_err();
+            let pages = self.pages.iter().copied().filter(is_old).collect();
+            self.set_pages(pages, runs);
+        }
+    }
+
+    fn set_pages(&mut self, pages: Vec<PageIndex>, runs: &PhysRuns) {
+        if pages == self.pages {
+            return;
+        }
+        self.spans = pages
+            .iter()
+            .flat_map(|&page| bytes_of(page, runs))
+            .collect();
+        join_spans(&mut self.spans);
+        self.pages = pages;
+    }
+}
+
+/// The bytes that the buffer has in `page`.
+pub(super) fn bytes_of(page: PageIndex, runs: &PhysRuns) -> impl Iterator<Item = Range<usize>> {
+    let start = page.get().wrapping_shl(12);
+    let end = start.saturating_add(0x1000);
+    let first = runs.partition_point(|&(address, len, _)| address.saturating_add(len) <= start);
+    let in_page = runs.get(first..).unwrap_or_default().iter();
+    in_page
+        .take_while(move |run| run.0 < end)
+        .filter_map(move |&(address, len, offset)| {
+            let place =
+                |at: u64| usize::try_from(offset.saturating_add(at.saturating_sub(address))).ok();
+            let span = place(address.max(start))?..place(address.saturating_add(len).min(end))?;
+            (!span.is_empty()).then_some(span)
+        })
+}
+
+fn is_asked(page: PageIndex, asked: &Range<usize>, runs: &PhysRuns) -> bool {
+    bytes_of(page, runs).any(|span| span.start < asked.end && asked.start < span.end)
+}
+
+fn join_spans(spans: &mut Vec<Range<usize>>) {
+    spans.sort_unstable_by_key(|span| span.start);
+    spans.dedup_by(|next, last| {
+        let joins = next.start <= last.end;
+        if joins {
+            last.end = last.end.max(next.end);
+        }
+        joins
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// Eight pages of memory, of which the buffer has the last four before the first four.
+    const RUNS: [(u64, u64, u64); 2] = [(0x10_0000, 0x4000, 0x4000), (0x10_4000, 0x4000, 0)];
+
+    fn pages(numbers: &[u64]) -> Vec<PageIndex> {
+        numbers.iter().map(|n| PageIndex::new(0x100 + n)).collect()
+    }
+
+    #[test]
+    fn pages_of_a_surface_stay_out_until_somebody_asks_for_them() {
+        let surfaces = DirtySurfaceIndex::default();
+        // The last byte of page one, and page two.
+        surfaces.pre_mark(1, Arc::from([(0x10_1FFF, 0x1001)]));
+        let mut left_out = LeftOutPages::default();
+        let mut changed = pages(&[0, 1, 2, 5]);
+        left_out.leave_out(&mut changed, None, &(0..0x2000), Some(&surfaces), &RUNS);
+        assert_eq!(changed, pages(&[0, 5]));
+        assert_eq!(left_out.spans, [0x5000..0x7000]);
+        assert!(!left_out.is_empty());
+        for (asked, overlaps) in [
+            (0..0x5000, false),
+            (0x4FFF..0x5001, true),
+            (0x6FFF..0x9000, true),
+            (0x7000..0x9000, false),
+        ] {
+            assert_eq!(left_out.overlaps(&asked), overlaps, "{asked:?}");
+        }
+
+        // Another region changed, and somebody asks for the second of them.
+        let asked = 0x6000..0x6010;
+        let mut changed = pages(&[7]);
+        left_out.bring_back(&mut changed, &asked, &RUNS);
+        assert_eq!(changed, pages(&[2, 7]));
+        left_out.leave_out(&mut changed, Some(&[9]), &asked, Some(&surfaces), &RUNS);
+        assert_eq!(changed, pages(&[2, 7]));
+        // Bringing it up to date may fail.
+        assert!(left_out.overlaps(&asked));
+        left_out.forget(&changed, &RUNS);
+        assert!(!left_out.overlaps(&asked));
+        assert_eq!(left_out.spans, [0x5000..0x6000]);
+
+        // The region of the first one was searched, and it is up to date.
+        left_out.leave_out(&mut Vec::new(), Some(&[0]), &(0..1), Some(&surfaces), &RUNS);
+        assert!(left_out.is_empty() && !left_out.overlaps(&(0..0x8000)));
+    }
+
+    #[test]
+    fn a_page_whose_surface_came_back_stays_out_until_it_is_up_to_date() {
+        let surfaces = DirtySurfaceIndex::default();
+        surfaces.pre_mark(1, Arc::from([(0x10_2000, 0x1000), (0x10_5000, 0x1000)]));
+        let mut left_out = LeftOutPages::default();
+        let mut changed = pages(&[2, 5]);
+        left_out.leave_out(&mut changed, None, &(0..0), Some(&surfaces), &RUNS);
+        assert_eq!(changed, []);
+        assert_eq!(left_out.spans, [0x1000..0x2000, 0x6000..0x7000]);
+
+        let mut changed = pages(&[2]);
+        left_out.leave_out(&mut changed, None, &(0..0), None, &RUNS);
+        assert_eq!(changed, pages(&[2]));
+        assert_eq!(left_out.spans, [0x6000..0x7000]);
+        left_out.forget(&changed, &RUNS);
+        assert!(left_out.is_empty());
+    }
+
+    #[test]
+    fn a_page_that_no_surface_has_is_never_left_out() {
+        let surfaces = DirtySurfaceIndex::default();
+        surfaces.pre_mark(1, Arc::from([(0x10_2000, 0x1000)]));
+        for surfaces in [None, Some(&surfaces)] {
+            let mut left_out = LeftOutPages::default();
+            let mut changed = pages(&[0, 1, 3, 7]);
+            left_out.leave_out(&mut changed, None, &(0..0), surfaces, &RUNS);
+            assert_eq!(changed, pages(&[0, 1, 3, 7]));
+            assert!(left_out.is_empty());
+        }
+    }
+}

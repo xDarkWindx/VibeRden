@@ -50,9 +50,9 @@ use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos;
 #[cfg(test)]
 use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos_diag;
 use crate::maxwell_3d_sink::{
-    ShaderBytecodeCache, ShaderDumpTarget, SsboContentCache, SsboRangeOwner, SsboWritebackEntry,
-    StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit, common_sample_grid,
-    compute_block_linear_mip_layout_with_tile_width, decode_tic_metadata_only,
+    BindingReach, ShaderBytecodeCache, ShaderDumpTarget, SsboContentCache, SsboRangeOwner,
+    SsboWritebackEntry, StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit,
+    common_sample_grid, compute_block_linear_mip_layout_with_tile_width, decode_tic_metadata_only,
     decode_tic_metadata_with_format, fetch_stage_ssbos_with_cache,
     find_overlapping_writable_alias_pair, fnv1a64, for_each_changed_byte_span,
     format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag,
@@ -2720,7 +2720,7 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
             let resident_sb = if let Some(cache) = content_cache.as_deref_mut() {
                 let (sb, _) = cache.get_or_probe_for_access(
                     start,
-                    span_len,
+                    BindingReach::exactly(span_len),
                     min_offset_align,
                     true,
                     dirty_surfaces,

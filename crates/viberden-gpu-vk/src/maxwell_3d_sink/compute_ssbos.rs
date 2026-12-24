@@ -6,7 +6,7 @@ use viberden_shader::{ShaderStage, SsboBinding};
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::pointer_tables::TableMemories;
-use super::ssbo_cache::SsboContentCache;
+use super::ssbo_cache::{BindingReach, SsboContentCache};
 use super::ssbos::{LocatedSsbo, SsboWritebackEntry, StageSsboAcc, locate_ssbo, mapped_or_null};
 use crate::kepler_compute_sink::{
     FetchedComputeSsbos, coalesce_overlapping_compute_ssbos_resident,
@@ -137,7 +137,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
             let min_aligned = (min_bytes.saturating_add(3)) & !3;
             let probed = lookup.cache.get_or_probe_for_access(
                 aligned_base,
-                min_bytes,
+                buffer.reach(sub_offset, min_bytes),
                 u64::from(self.align),
                 ssbo.writable,
                 Some(lookup.dirty_surfaces),
@@ -241,7 +241,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         let len = into.checked_add(texels.len).ok_or(SIZE_OVERFLOW)?;
         let probed = lookup.cache.get_or_probe_for_access(
             start,
-            len,
+            BindingReach::exactly(len),
             u64::from(self.align),
             texels.writable,
             Some(lookup.dirty_surfaces),

@@ -27,6 +27,7 @@ mod heap_places;
 mod heap_surfaces;
 mod landings;
 mod lands_in_flight;
+mod left_out;
 mod mesh_programs;
 mod pointer_tables;
 mod ranges;
@@ -112,7 +113,7 @@ pub(crate) use shader_code::fetch_maxwell_sass_bundles;
 pub use shader_code::{
     MAX_SHADER_CODE_BYTES, fetch_ampere_shader_bytecode, fetch_maxwell_shader_bytecode,
 };
-pub(crate) use ssbo_cache::SsboContentCache;
+pub(crate) use ssbo_cache::{BindingReach, SsboContentCache};
 use ssbos::{FetchedDrawSsbos, fetch_all_draw_ssbos_recorded_into};
 pub(crate) use ssbos::{
     SsboBytes, SsboRangeOwner, SsboWritebackEntry, StageSsboAcc, fetch_stage_ssbos_with_cache,

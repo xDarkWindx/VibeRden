@@ -685,6 +685,30 @@ impl DirtySurfaceIndex {
     }
 }
 
+impl DirtySurfaceIndex {
+    /// Those of `pages`, which are in order, that hold bytes of a drawn surface.
+    pub(crate) fn drawn_pages(&self, pages: &[PageIndex]) -> Vec<PageIndex> {
+        let (Some(first), Some(last)) = (pages.first(), pages.last()) else {
+            return Vec::new();
+        };
+        let bytes_of = |page: PageIndex| (page.get().wrapping_shl(12), 0x1000_u64);
+        let (start, end) = (bytes_of(*first).0, bytes_of(*last).0.saturating_add(0x1000));
+        if !self.overlaps(&[(start, end.saturating_sub(start))]) {
+            return Vec::new();
+        }
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_drawn = |page: &PageIndex| {
+            let (start, len) = bytes_of(*page);
+            let next = state
+                .merged
+                .partition_point(|&(at, len)| at.saturating_add(len) <= start);
+            let next = state.merged.get(next);
+            next.is_some_and(|&(at, _)| at < start.saturating_add(len))
+        };
+        pages.iter().copied().filter(is_drawn).collect()
+    }
+}
+
 /// The first byte of the surfaces of `keys` and the one past the last.
 pub(crate) fn bounds_of_all<'a>(keys: impl Iterator<Item = &'a ResidentSurfaceKey>) -> (u64, u64) {
     keys.map(|key| bounds_of(&key.phys_ranges))

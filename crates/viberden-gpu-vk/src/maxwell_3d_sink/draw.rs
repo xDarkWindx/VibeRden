@@ -2541,6 +2541,7 @@ impl VkMaxwell3dSink {
             vertex_end,
             geom_epochs,
             has_dirty_ssbos_geom,
+            Some(&self.dirty_surfaces),
             &mut self.geom_buffer_cache,
             &mut self.ssbo_content_cache,
             allow_resident_geom,

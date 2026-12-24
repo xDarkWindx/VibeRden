@@ -140,13 +140,12 @@ impl CachedBindlessHeapState {
     /// Brings the slots that are read from surfaces to `surfaces`. `everything` looks at all of
     /// them and not only at those over memory that changed hands.
     ///
-    /// Slots that have to be resolved from their descriptor in `tic_words` go to `changed_tics`,
-    /// whose slots are the bits of `scratch_changed_tic_bits`.
+    /// Slots that have to be resolved from their descriptor go to `changed_tics`, whose slots are
+    /// the bits of `scratch_changed_tic_bits`.
     pub(super) fn match_surfaces(
         &mut self,
         surfaces: &[ResidentSurfaceSnapshot],
         everything: bool,
-        tic_words: Option<&[[u32; 8]]>,
         changed_tics: &mut Vec<(u32, [u32; 8])>,
         bus: &dyn GpuMemoryBus,
     ) -> Result<RematchedSlots, TooManySlots> {
@@ -238,16 +237,11 @@ impl CachedBindlessHeapState {
         // Without a surface they go back to guest memory or to nothing.
         again.extend(left.into_iter().filter(|&slot| !has_slot(found, slot)));
 
-        let tic_words = tic_words.unwrap_or(&self.tic_words);
         for slot in again {
             if !mark_slot(&mut self.scratch_changed_tic_bits, slot) {
                 continue;
             }
-            let words = usize::try_from(slot)
-                .ok()
-                .and_then(|slot| tic_words.get(slot))
-                .ok_or(TooManySlots)?;
-            changed_tics.push((slot, *words));
+            changed_tics.push((slot, self.places.words(slot)));
             if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
                 return Err(TooManySlots);
             }

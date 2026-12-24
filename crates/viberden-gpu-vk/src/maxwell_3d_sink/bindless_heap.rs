@@ -16,6 +16,7 @@ use viberden_types::{
 };
 
 use super::heap_candidates::{HeapCandidates, HeapTexture};
+use super::heap_places::HeapPlaces;
 use super::heap_surfaces::SeenSurfaces;
 use super::ranges::{
     PhysRangeCache, PhysRangeList, effective_mapping_epochs, page_stamps_overlap_phys,
@@ -185,12 +186,19 @@ pub(super) fn try_build_heap_mip_chain_candidate(
 }
 
 /// Content of the bindless texture heap for one draw (Vibeden `SyncBindlessTextureHeap`): every
-/// populated TIC of the bound pool, by index, and every TSC. Slots left out read zero.
+/// distinct TIC of the bound pool, by its place in the heap, and every TSC. Places left out read
+/// zero.
 #[derive(Debug, Default)]
 pub(crate) struct BindlessHeapFetch {
-    /// Decoded textures; `slot` is the TIC index.
+    /// Slots of the pool, when the heap is walked in full.
+    pub(crate) pool_slots: usize,
+    /// `(slot of the pool, place)` of the slots whose texture is at another place now.
+    pub(crate) places: Vec<(u32, u32)>,
+    /// Which place each descriptor got, when the heap is walked in full.
+    pub(crate) heap_places: HeapPlaces,
+    /// Decoded textures; `slot` is the place.
     pub(crate) textures: Vec<DecodedTexture2d>,
-    /// Resident render targets sampled through the heap; `slot` is the TIC index.
+    /// Resident render targets sampled through the heap; `slot` is the place.
     pub(crate) resident: Vec<ResidentTexBinding>,
     /// Samplers by TSC index (the TIC index when samplers are linked).
     pub(crate) samplers: Vec<(u32, Maxwell3dSamplerConfig)>,
@@ -200,12 +208,12 @@ pub(crate) struct BindlessHeapFetch {
     pub(crate) tic_words: Vec<[u32; 8]>,
     /// Raw TSC words captured during the full heap walk for incremental diff patching.
     pub(crate) tsc_words: Vec<[u32; 8]>,
-    /// TIC indices cleared back to null during an incremental patch (`resident_only == true`).
+    /// Places cleared back to null during an incremental patch (`resident_only == true`).
     pub(crate) cleared_tics: Vec<u32>,
     /// When true, only `resident` / changed `textures` / `cleared_tics` / `samplers` are patched
     /// on the existing heap.
     pub(crate) resident_only: bool,
-    /// TIC slot indices whose backing GPU VA returned `UnmappedGpuVa` during this heap walk,
+    /// Places of textures whose backing GPU VA returned `UnmappedGpuVa` during this heap walk,
     /// tracked individually so pure-map updates probe only those slots instead of disabling
     /// incremental invalidation for all already-mapped watched textures.
     pub(crate) unmapped_tic_slots: Vec<u32>,
@@ -618,13 +626,16 @@ pub(super) fn fetch_bindless_heap(
         let count = header_pool
             .limit
             .saturating_add(1)
-            .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT);
-        let headers = read_descriptor_pool(header_pool, count, bus)?;
-        out.tic_words.clone_from(&headers);
-        for (index, words) in (0u32..).zip(headers) {
-            if TicDescriptor::is_null_header(&words) {
-                continue;
-            }
+            .min(viberden_shader::TEXTURE_POOL_SLOTS);
+        out.tic_words = read_descriptor_pool(header_pool, count, bus)?;
+        out.heap_places = HeapPlaces::new(&out.tic_words);
+        out.pool_slots = out.tic_words.len();
+        out.places = (0..)
+            .zip(out.heap_places.of_slots().iter().copied())
+            .collect();
+        out.skipped = out.heap_places.without_place;
+        let descriptors: Vec<(u32, [u32; 8])> = out.heap_places.taken().collect();
+        for (index, words) in descriptors {
             let Ok(decoded_tic) = TicDescriptor::decode(words) else {
                 out.skipped = out.skipped.saturating_add(1);
                 continue;
@@ -1069,6 +1080,8 @@ pub(super) enum HeapMissReason {
 }
 
 pub(super) struct HeapIncrementalPatch {
+    /// `(slot of the pool, place)` of the slots whose texture is at another place now.
+    pub(super) places: Vec<(u32, u32)>,
     pub(super) changed_tics: Vec<(u32, [u32; 8])>,
     pub(super) changed_tscs: Vec<(u32, [u32; 8])>,
     pub(super) new_tic_words: Option<Vec<[u32; 8]>>,
@@ -1198,7 +1211,10 @@ pub(super) struct CachedBindlessHeapState {
     pub(super) resident_candidates: HeapCandidates<CachedHeapCandidateSlot>,
     /// Uncompressed `BlockLinear` cubemap / multi-mip / 2DArray TIC candidates indexed by slice-0 physical start.
     pub(super) mip_chain_candidates: HeapCandidates<CachedHeapMipChainCandidate>,
+    /// The guest's texture pool, by slot.
     pub(super) tic_words: Vec<[u32; 8]>,
+    /// Where its descriptors are in the heap. All else here that says slot or TIC means a place.
+    pub(super) places: HeapPlaces,
     pub(super) tsc_words: Vec<[u32; 8]>,
     pub(super) texture_count: u64,
     pub(super) skipped: u64,
@@ -1507,6 +1523,7 @@ impl CachedBindlessHeapState {
         let cur_armed = bus.armed_invalidation_epoch();
         let mut changed_tics: Vec<(u32, [u32; 8])> = Vec::new();
         let mut changed_tscs: Vec<(u32, [u32; 8])> = Vec::new();
+        let mut moved_slots: Vec<(u32, u32)> = Vec::new();
         let mut new_tic_words: Option<Vec<[u32; 8]>> = None;
         let mut new_tsc_words: Option<Vec<[u32; 8]>> = None;
         let mut new_tic_epoch: Option<u64> = None;
@@ -1531,7 +1548,7 @@ impl CachedBindlessHeapState {
             let tic_count = header_pool
                 .limit
                 .saturating_add(1)
-                .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT);
+                .min(viberden_shader::TEXTURE_POOL_SLOTS);
             let tic_bytes = u64::from(tic_count).saturating_mul(32);
             let tic_mapping_changed = mapping_changed
                 && (!incremental_inval
@@ -1638,6 +1655,7 @@ impl CachedBindlessHeapState {
                                 let raw_slice =
                                     self.scratch_pool_bytes.get(..raw_len).unwrap_or(&[]);
                                 let mut can_patch = true;
+                                let mut pool_changes: Vec<(u32, [u32; 8])> = Vec::new();
                                 for (idx, (&old_w, chunk32)) in self
                                     .tic_words
                                     .iter()
@@ -1652,11 +1670,9 @@ impl CachedBindlessHeapState {
                                     }
                                     if old_w != new_w {
                                         if let Ok(slot) = u32::try_from(idx) {
-                                            let _ =
-                                                mark_slot(&mut self.scratch_changed_tic_bits, slot);
-                                            changed_tics.push((slot, new_w));
+                                            pool_changes.push((slot, new_w));
                                         }
-                                        if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
+                                        if pool_changes.len() > MAX_INCREMENTAL_HEAP_PATCH {
                                             can_patch = false;
                                             break;
                                         }
@@ -1669,7 +1685,7 @@ impl CachedBindlessHeapState {
                                     );
                                     return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                                 }
-                                if changed_tics.is_empty() {
+                                if pool_changes.is_empty() {
                                     // TIC words are unchanged across the epoch/mapping bump; re-arm
                                     // RO stamps in place (with backoff if unarmable) instead of
                                     // throwing away the whole bindless heap.
@@ -1705,6 +1721,17 @@ impl CachedBindlessHeapState {
                                 } else {
                                     new_tic_words = Some(decode_pool_words_from_bytes(raw_slice));
                                     new_tic_epoch = cur_tic;
+                                    let mut changed_places = Vec::new();
+                                    for (slot, words) in pool_changes {
+                                        let place =
+                                            self.places.put(slot, words, &mut changed_places);
+                                        moved_slots.push((slot, place));
+                                    }
+                                    for place in changed_places {
+                                        if mark_slot(&mut self.scratch_changed_tic_bits, place) {
+                                            changed_tics.push((place, self.places.words(place)));
+                                        }
+                                    }
                                 }
                             } else {
                                 return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
@@ -1955,29 +1982,18 @@ impl CachedBindlessHeapState {
                             bus.validate_gpu_page_epochs(page_stamps)
                         };
                         if !still_valid {
-                            if let Some(&words) = new_tic_words
-                                .as_ref()
-                                .unwrap_or(&self.tic_words)
-                                .get(usize::try_from(slot).unwrap_or(usize::MAX))
-                            {
-                                if mark_slot(&mut self.scratch_changed_tic_bits, slot) {
-                                    changed_tics.push((slot, words));
-                                }
-                                if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
-                                    clear_slot_bits_from_tics(
-                                        &mut self.scratch_changed_tic_bits,
-                                        &changed_tics,
-                                    );
-                                    return HeapCacheOutcome::Miss(HeapMissReason::Watch);
-                                }
-                                invalidated_watch_indices.push(w_idx);
-                            } else {
+                            let words = self.places.words(slot);
+                            if mark_slot(&mut self.scratch_changed_tic_bits, slot) {
+                                changed_tics.push((slot, words));
+                            }
+                            if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
                                 clear_slot_bits_from_tics(
                                     &mut self.scratch_changed_tic_bits,
                                     &changed_tics,
                                 );
                                 return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                             }
+                            invalidated_watch_indices.push(w_idx);
                         }
                     }
                 }
@@ -1998,11 +2014,8 @@ impl CachedBindlessHeapState {
                             if let Some(ep) = bus.region_write_epoch_for_gpu_range(*va, *len) {
                                 *expected_epoch = ep;
                             }
-                        } else if let Some(&words) = new_tic_words
-                            .as_ref()
-                            .unwrap_or(&self.tic_words)
-                            .get(usize::try_from(*slot).unwrap_or(usize::MAX))
-                        {
+                        } else {
+                            let words = self.places.words(*slot);
                             let s = *slot;
                             if mark_slot(&mut self.scratch_changed_tic_bits, s) {
                                 changed_tics.push((s, words));
@@ -2015,12 +2028,6 @@ impl CachedBindlessHeapState {
                                 return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                             }
                             *slot = u32::MAX;
-                        } else {
-                            clear_slot_bits_from_tics(
-                                &mut self.scratch_changed_tic_bits,
-                                &changed_tics,
-                            );
-                            return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                         }
                     }
                 }
@@ -2042,11 +2049,8 @@ impl CachedBindlessHeapState {
                             if let Some(ep) = cur_ep {
                                 *expected_epoch = ep;
                             }
-                        } else if let Some(&words) = new_tic_words
-                            .as_ref()
-                            .unwrap_or(&self.tic_words)
-                            .get(usize::try_from(*slot).unwrap_or(usize::MAX))
-                        {
+                        } else {
+                            let words = self.places.words(*slot);
                             let s = *slot;
                             if mark_slot(&mut self.scratch_changed_tic_bits, s) {
                                 changed_tics.push((s, words));
@@ -2059,12 +2063,6 @@ impl CachedBindlessHeapState {
                                 return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                             }
                             *slot = u32::MAX;
-                        } else {
-                            clear_slot_bits_from_tics(
-                                &mut self.scratch_changed_tic_bits,
-                                &changed_tics,
-                            );
-                            return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                         }
                     }
                     watch_idx = watch_idx.saturating_add(1);
@@ -2115,11 +2113,8 @@ impl CachedBindlessHeapState {
                             *dst = w_idx;
                         }
                         write_pos = write_pos.saturating_add(1);
-                    } else if let Some(&words) = new_tic_words
-                        .as_ref()
-                        .unwrap_or(&self.tic_words)
-                        .get(usize::try_from(*slot).unwrap_or(usize::MAX))
-                    {
+                    } else {
+                        let words = self.places.words(*slot);
                         let s = *slot;
                         if mark_slot(&mut self.scratch_changed_tic_bits, s) {
                             changed_tics.push((s, words));
@@ -2132,17 +2127,11 @@ impl CachedBindlessHeapState {
                             return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                         }
                         *slot = u32::MAX;
-                    } else {
-                        clear_slot_bits_from_tics(
-                            &mut self.scratch_changed_tic_bits,
-                            &changed_tics,
-                        );
-                        return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                     }
                 }
                 self.unarmed_watch_indices.truncate(write_pos);
             }
-            if changed_tics.is_empty() && changed_tscs.is_empty() {
+            if changed_tics.is_empty() && changed_tscs.is_empty() && new_tic_words.is_none() {
                 self.global_write_epoch = cur_global;
                 let all_now_armed = cur_armed.is_some()
                     && self.unarmed_watch_indices.is_empty()
@@ -2170,12 +2159,8 @@ impl CachedBindlessHeapState {
             // all already-mapped watched textures on O(1) armed / incremental invalidation paths.
             let mut keep_unmapped = Vec::with_capacity(self.unmapped_tic_slots.len());
             let mut phys_scratch = Vec::new();
-            let cur_tic_words = new_tic_words.as_deref().unwrap_or(&self.tic_words);
             for slot in self.unmapped_tic_slots.drain(..) {
-                let Some(&words) = cur_tic_words.get(usize::try_from(slot).unwrap_or(usize::MAX))
-                else {
-                    continue;
-                };
+                let words = self.places.words(slot);
                 if TicDescriptor::is_null_header(&words) {
                     continue;
                 }
@@ -2267,13 +2252,7 @@ impl CachedBindlessHeapState {
             || self.land_epoch != land_epoch
             || (self.follows_mirror && self.mirror_epoch != mirror_epoch);
         if surfaces_changed {
-            let matched = self.match_surfaces(
-                snapshots,
-                any_cand_changed,
-                new_tic_words.as_deref(),
-                &mut changed_tics,
-                bus,
-            );
+            let matched = self.match_surfaces(snapshots, any_cand_changed, &mut changed_tics, bus);
             let Ok(slots) = matched else {
                 clear_slot_bits_from_tics(&mut self.scratch_changed_tic_bits, &changed_tics);
                 return HeapCacheOutcome::Miss(if self.topology_epoch == topology_epoch {
@@ -2293,8 +2272,9 @@ impl CachedBindlessHeapState {
             self.all_bindings(active_write_ranges)
         };
         clear_slot_bits_from_tics(&mut self.scratch_changed_tic_bits, &changed_tics);
-        if !changed_tics.is_empty() || !changed_tscs.is_empty() {
+        if !changed_tics.is_empty() || !changed_tscs.is_empty() || new_tic_words.is_some() {
             return HeapCacheOutcome::IncrementalPatch(HeapIncrementalPatch {
+                places: moved_slots,
                 changed_tics,
                 changed_tscs,
                 new_tic_words,
@@ -2413,6 +2393,7 @@ mod tests {
             resident_candidates: HeapCandidates::default(),
             mip_chain_candidates: HeapCandidates::default(),
             tic_words: Vec::new(),
+            places: HeapPlaces::default(),
             tsc_words: Vec::new(),
             texture_count: 0,
             skipped: 0,
@@ -2900,6 +2881,7 @@ mod tests {
         heap.tsc_page_stamps = Arc::from([(PageIndex::new(2), ContentEpoch::new(1))]);
         heap.tsc_armed_epoch = Some(1);
         heap.tic_words = vec![[0u32; 8], slot1_words];
+        heap.places = HeapPlaces::new(&heap.tic_words);
         heap.unmapped_tic_slots = vec![1];
         heap.watched_ranges = vec![(
             0,
@@ -3084,6 +3066,7 @@ mod tests {
         };
         heap.armed_invalidation_epoch = None;
         heap.tic_words = vec![[0u32; 8]; 2];
+        heap.places = HeapPlaces::new(&heap.tic_words);
         heap.tic_checked_submit_seq = 1;
         heap.tic_checked_global = Some(1);
         heap.tic_arm_retry_submit = 65;

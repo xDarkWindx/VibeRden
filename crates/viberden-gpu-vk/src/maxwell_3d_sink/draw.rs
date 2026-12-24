@@ -1557,15 +1557,9 @@ impl VkMaxwell3dSink {
                     }
                     Vk3dPerfAtomics::add_ns_opt(&self.perf.bindless_heap_ns, t_heap);
                     Some(BindlessHeapFetch {
-                        textures: Vec::new(),
                         resident,
-                        samplers: Vec::new(),
-                        skipped: 0,
-                        tic_words: Vec::new(),
-                        tsc_words: Vec::new(),
-                        cleared_tics: Vec::new(),
                         resident_only: true,
-                        unmapped_tic_slots: Vec::new(),
+                        ..BindlessHeapFetch::default()
                     })
                 }
                 HeapCacheOutcome::IncrementalPatch(patch) => {
@@ -2028,7 +2022,7 @@ impl VkMaxwell3dSink {
                                 cmd.tic_pool
                                     .limit
                                     .saturating_add(1)
-                                    .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT),
+                                    .min(viberden_shader::TEXTURE_POOL_SLOTS),
                             )
                             .saturating_mul(32);
                             if let Some(ep) = patch.new_tic_epoch {
@@ -2117,15 +2111,13 @@ impl VkMaxwell3dSink {
                             .fetch_add(cached.texture_count, Ordering::Relaxed);
                         Vk3dPerfAtomics::add_ns_opt(&self.perf.bindless_heap_ns, t_heap);
                         Some(BindlessHeapFetch {
+                            places: patch.places,
                             textures: patch_textures,
                             resident: patch_resident,
                             samplers: patch_samplers,
-                            skipped: 0,
-                            tic_words: Vec::new(),
-                            tsc_words: Vec::new(),
                             cleared_tics,
                             resident_only: true,
-                            unmapped_tic_slots: patch_unmapped_slots,
+                            ..BindlessHeapFetch::default()
                         })
                     } else {
                         // Fall back to full bindless heap rebuild.
@@ -2185,7 +2177,7 @@ impl VkMaxwell3dSink {
                         cmd.tic_pool
                             .limit
                             .saturating_add(1)
-                            .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT),
+                            .min(viberden_shader::TEXTURE_POOL_SLOTS),
                     )
                     .saturating_mul(32);
                     let sampler_limit = if ctx.via_header_index {
@@ -2235,7 +2227,7 @@ impl VkMaxwell3dSink {
                     if let Some(ref tx) = heap_preload_tx {
                         self.pending_async.flush_with_tx(tx)?;
                     }
-                    let fetch = fetch_bindless_heap(
+                    let mut fetch = fetch_bindless_heap(
                         cmd.tic_pool,
                         cmd.tsc_pool,
                         ctx.via_header_index,
@@ -2446,7 +2438,7 @@ impl VkMaxwell3dSink {
                                 header_pool: cmd.tic_pool,
                                 sampler_pool: cmd.tsc_pool,
                                 via_header_index: ctx.via_header_index,
-                                unmapped_tic_slots: fetch.unmapped_tic_slots.clone(),
+                                unmapped_tic_slots: std::mem::take(&mut fetch.unmapped_tic_slots),
                                 gmmu_gen,
                                 host_epoch: pre_inval_host,
                                 raw_gmmu_gen: pre_raw_gmmu,
@@ -2504,8 +2496,9 @@ impl VkMaxwell3dSink {
                                 crop_mip_intervals: Vec::new(),
                                 resident_candidates,
                                 mip_chain_candidates,
-                                tic_words: fetch.tic_words.clone(),
-                                tsc_words: fetch.tsc_words.clone(),
+                                tic_words: std::mem::take(&mut fetch.tic_words),
+                                places: std::mem::take(&mut fetch.heap_places),
+                                tsc_words: std::mem::take(&mut fetch.tsc_words),
                                 texture_count: tex_count,
                                 skipped: fetch.skipped,
                                 scratch_changed_tic_bits: Box::new([0u64; HEAP_SLOT_BITSET_WORDS]),

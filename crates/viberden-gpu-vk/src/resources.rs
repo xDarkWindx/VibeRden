@@ -554,7 +554,7 @@ pub(crate) struct VkBufferEntry {
 }
 
 impl VkBufferEntry {
-    fn create_with_preferred(
+    pub(crate) fn create_with_preferred(
         ctx: &VkHeadlessContext,
         size_bytes: u64,
         usage: vk::BufferUsageFlags,

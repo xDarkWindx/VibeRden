@@ -1436,6 +1436,8 @@ impl WorkerState {
         let heap = req.heap.as_ref().map(|h| HeapDrawInput {
             textures: &heap_textures,
             resident_bindings: heap_resident,
+            pool_slots: h.pool_slots,
+            places: &h.places,
             cleared_tics: &h.cleared_tics,
             samplers: &h.samplers,
             resident_only: h.resident_only,
@@ -1854,6 +1856,8 @@ impl WorkerState {
         let heap = req.heap.as_ref().map(|h| HeapDrawInput {
             textures: &heap_textures,
             resident_bindings: heap_resident,
+            pool_slots: h.pool_slots,
+            places: &h.places,
             cleared_tics: &h.cleared_tics,
             samplers: &h.samplers,
             resident_only: h.resident_only,

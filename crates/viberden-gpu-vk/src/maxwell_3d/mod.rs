@@ -969,8 +969,8 @@ impl Maxwell3dVkSession {
             unsafe { dev.destroy_pipeline_cache(cache, None) };
         }
         self.bound_textures.clear();
-        if let Some(heap) = self.bindless_heap.take() {
-            heap.destroy(dev);
+        if let Some(mut heap) = self.bindless_heap.take() {
+            heap.destroy(ctx);
         }
         if let Some(astc_gpu) = self.astc_gpu.take() {
             astc_gpu.destroy(ctx);

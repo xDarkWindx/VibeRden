@@ -252,6 +252,10 @@ pub(crate) struct ResidentZetaAttachmentReq {
 
 /// Bindless heap content of one draw, built by the sink from the TIC/TSC pools.
 pub(crate) struct HeapDrawInput<'a> {
+    /// Slots of the guest's texture pool. Read when the heap is brought up from nothing.
+    pub(crate) pool_slots: usize,
+    /// `(slot, place)` of the pool slots whose texture is at another place of the heap now.
+    pub(crate) places: &'a [(u32, u32)],
     /// Decoded heap textures by TIC index.
     pub(crate) textures: &'a [(u32, Maxwell3dTextureUpload<'a>, u64)],
     /// Resident render targets sampled through the heap (`slot` is the TIC index).

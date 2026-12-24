@@ -40,9 +40,9 @@ use crate::backend::spirv::ops::{
     STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
 use crate::backend::spirv::ops::{
-    DEC_PER_PRIMITIVE_EXT, EXEC_MODE_OUTPUT_LINES_EXT, EXEC_MODE_OUTPUT_PRIMITIVES_EXT,
-    EXEC_MODE_OUTPUT_TRIANGLES_EXT, OP_BITWISE_AND, OP_SAMPLED_IMAGE, OP_SHIFT_RIGHT_LOGICAL,
-    STORAGE_PUSH_CONSTANT,
+    DEC_NON_WRITABLE, DEC_PER_PRIMITIVE_EXT, EXEC_MODE_OUTPUT_LINES_EXT,
+    EXEC_MODE_OUTPUT_PRIMITIVES_EXT, EXEC_MODE_OUTPUT_TRIANGLES_EXT, OP_ARRAY_LENGTH,
+    OP_BITWISE_AND, OP_ISUB, OP_SAMPLED_IMAGE, OP_SHIFT_RIGHT_LOGICAL, STORAGE_PUSH_CONSTANT,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3, SPIRV_VERSION_1_4};
@@ -58,8 +58,8 @@ use crate::ir::{
     StorageImageHandle, TexTarget, ValueId,
 };
 use crate::ir::{
-    BINDLESS_HEAP_SAMPLER_BINDING, BINDLESS_HEAP_SAMPLER_COUNT, BINDLESS_HEAP_SET,
-    BINDLESS_HEAP_TARGETS, BINDLESS_HEAP_TEXTURE_COUNT,
+    BINDLESS_HEAP_PLACES_BINDING, BINDLESS_HEAP_SAMPLER_BINDING, BINDLESS_HEAP_SAMPLER_COUNT,
+    BINDLESS_HEAP_SET, BINDLESS_HEAP_TARGETS, BINDLESS_HEAP_TEXTURE_COUNT,
 };
 use crate::mesh::MeshTopology;
 
@@ -161,6 +161,8 @@ pub(super) struct SpirvBuilder<'a> {
     /// Bindless heap image arrays by heap binding, and the heap sampler array.
     pub(super) heap_image_vars: BTreeMap<u32, u32>,
     pub(super) heap_sampler_var: Option<u32>,
+    /// The buffer of `BINDLESS_HEAP_PLACES_BINDING`.
+    heap_places_var: Option<u32>,
     /// `(handle id, target)` of the texture instruction being emitted when it reads through the
     /// bindless heap. Set by `emit_tex_inst` around one instruction; [`Self::lookup_tex_var`] then
     /// returns [`HEAP_TEX_PTR`] and [`Self::load_tex`] builds the value from the heap.
@@ -226,6 +228,7 @@ impl<'a> SpirvBuilder<'a> {
             tex2d_vars: BTreeMap::new(),
             heap_image_vars: BTreeMap::new(),
             heap_sampler_var: None,
+            heap_places_var: None,
             tex_heap: None,
             ssbo_blocks: BTreeMap::new(),
             ssbo_u32_types: None,
@@ -1586,6 +1589,19 @@ impl<'a> SpirvBuilder<'a> {
         });
         let sampler_var = self.declare_heap_var(sampler_arr, BINDLESS_HEAP_SAMPLER_BINDING);
         self.heap_sampler_var = Some(sampler_var);
+        let (ptr_block, _) = self.ensure_ssbo_u32_types();
+        let places_var = self.declare_ssbo_var(
+            ptr_block,
+            None,
+            BINDLESS_HEAP_SET,
+            BINDLESS_HEAP_PLACES_BINDING,
+        );
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[places_var, DEC_NON_WRITABLE],
+        );
+        self.heap_places_var = Some(places_var);
         for target in BINDLESS_HEAP_TARGETS {
             let Some(binding) = target.heap_binding() else {
                 continue;
@@ -1662,8 +1678,34 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
+    /// The place in the heap of the texture in `slot` of the guest's pool.
+    fn emit_heap_place(&mut self, slot: u32) -> Option<u32> {
+        let places_var = self.heap_places_var?;
+        let (_, ptr_word) = self.ensure_ssbo_u32_types();
+        let zero = self.const_u32(0);
+        let one = self.const_u32(1);
+        let len = self.alloc_id();
+        push_op(
+            &mut self.body,
+            OP_ARRAY_LENGTH,
+            &[self.ty_u32, len, places_var, 0],
+        );
+        let last = self.emit_u32_op(OP_ISUB, len, one);
+        let index = self.emit_umin(slot, last);
+        let ptr = self.alloc_id();
+        push_op(
+            &mut self.body,
+            OP_ACCESS_CHAIN,
+            &[ptr_word, ptr, places_var, zero, index],
+        );
+        let place = self.alloc_id();
+        push_op(&mut self.body, OP_LOAD, &[self.ty_u32, place, ptr]);
+        Some(place)
+    }
+
     /// Loads a texture value from a pointer returned by [`Self::lookup_tex_var`]: a plain load,
-    /// or for [`HEAP_TEX_PTR`] the heap element of the current handle (`tic = handle & 0xFFFFF`,
+    /// or for [`HEAP_TEX_PTR`] the heap element of the current handle (the place of slot
+    /// `handle & 0xFFFFF`,
     /// `tsc = handle >> 20`, or the TIC index when samplers are linked), as the hardware indexes
     /// its texture and sampler pools. `ty` selects a sampled image or an image.
     pub(super) fn load_tex(&mut self, ty: u32, id: u32, ptr: u32) -> Result<(), ShaderError> {
@@ -1687,9 +1729,8 @@ impl<'a> SpirvBuilder<'a> {
             .ok_or_else(missing)?;
         let tic_mask = self.const_u32(0x000F_FFFF);
         let tic_raw = self.emit_u32_op(OP_BITWISE_AND, handle, tic_mask);
-        let tic_last = self.const_u32(BINDLESS_HEAP_TEXTURE_COUNT - 1);
-        let tic = self.emit_umin(tic_raw, tic_last);
-        self.decorate_non_uniform(tic);
+        let place = self.emit_heap_place(tic_raw).ok_or_else(missing)?;
+        self.decorate_non_uniform(place);
         let img_ty = self.ty_image_for_rank(target, u32::MAX);
         let img_ptr_ty = self.intern_type(SpvTypeKey::Pointer {
             storage: STORAGE_UNIFORM_CONSTANT,
@@ -1699,7 +1740,7 @@ impl<'a> SpirvBuilder<'a> {
         push_op(
             &mut self.body,
             OP_ACCESS_CHAIN,
-            &[img_ptr_ty, img_ptr, image_var, tic],
+            &[img_ptr_ty, img_ptr, image_var, place],
         );
         self.decorate_non_uniform(img_ptr);
         let si_ty = self.ty_sampled_image_for_rank(target, u32::MAX);

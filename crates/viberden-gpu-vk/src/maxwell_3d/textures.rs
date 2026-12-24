@@ -837,7 +837,7 @@ impl Maxwell3dVkSession {
                 .map_err(|e| vk_err("vkCreateSampler", e))?;
         }
         self.bindless_heap = Some(BindlessHeap::create(
-            dev,
+            ctx,
             null_views,
             self.heap_null_sampler,
         )?);
@@ -901,6 +901,11 @@ impl Maxwell3dVkSession {
         let t0 = Instant::now();
         self.ensure_bindless_heap()?;
         if let Some(input) = input {
+            let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+            if !input.resident_only {
+                heap.empty_pool(input.pool_slots);
+            }
+            heap.set_places(input.places);
             if input.resident_only {
                 let mut updates = Vec::with_capacity(
                     input
@@ -944,7 +949,7 @@ impl Maxwell3dVkSession {
                 }
                 let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
                 let diff = heap.diff_patch(&updates, input.cleared_tics, &samplers);
-                if !diff.is_empty() {
+                if !diff.is_empty() || heap.active_owes_places() {
                     let active_idle = heap.active_is_idle();
                     if active_idle {
                         self.bindless_heap_writes = self
@@ -1026,7 +1031,7 @@ impl Maxwell3dVkSession {
                 }
                 let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
                 let diff = heap.diff(&images, &samplers);
-                if !diff.is_empty() {
+                if !diff.is_empty() || heap.active_owes_places() {
                     if !heap.active_is_idle() {
                         self.recycle_completed_in_flight_batches(false)?;
                         let mut idle_slot = self
@@ -1063,6 +1068,11 @@ impl Maxwell3dVkSession {
                     heap.apply(dev, &eff_diff, &images, &samplers);
                 }
                 self.heap_sampler_pins = samplers.iter().map(|&(_, s)| s).collect();
+            }
+            let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+            if heap.active_owes_places() {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                heap.write_active_places(ctx)?;
             }
         }
         let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;

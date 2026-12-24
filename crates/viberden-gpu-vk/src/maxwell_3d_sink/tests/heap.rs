@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
+use viberden_gpu_core::maxwell::Maxwell3dScissor as CoreScissor;
 use viberden_gpu_core::maxwell::{GpuMemoryReader, Maxwell3dDescriptorPool, Maxwell3dDrawSink};
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::{MaxwellHeader, PixelImap};
@@ -17,10 +18,22 @@ use super::{
 
 const POOL: u64 = 0x0100_0000;
 const TEXTURE_SAMPLERS: u64 = 0x0024_0000;
+const NOTHING: [u8; 4] = [0; 4];
 
 /// A renderer whose program shows the texture in the slot of the pool that a constant names.
 struct Heap {
     scene: Scene,
+}
+
+/// The colour of texture `number`.
+fn color(number: u32) -> [u8; 4] {
+    [0x40 + u8::try_from(number).unwrap(), 0x80, 0x20, 0xFF]
+}
+
+/// The descriptor of texture `number`.
+fn header(number: u32) -> [u32; 8] {
+    let at = TEXTURE + u64::from(number) * 0x1000;
+    make_tic_a8b8g8r8(at, SIDE, SIDE, false, SIDE * 4, 1)
 }
 
 impl Heap {
@@ -57,6 +70,11 @@ impl Heap {
         };
         let mut heap = Self { scene };
         heap.read_level(0);
+        for number in 0..8 {
+            let texels = color(number).repeat((SIDE * SIDE) as usize);
+            let at = TEXTURE + u64::from(number) * 0x1000;
+            heap.scene.bus.cpu_write(at, &texels);
+        }
         heap
     }
 
@@ -122,6 +140,52 @@ impl Heap {
         assert_eq!(report.error_count, 0, "{:?}", report.messages);
         assert_eq!(report.warning_count, 0, "{:?}", report.messages);
     }
+}
+
+#[test]
+fn a_ring_of_descriptors_is_looked_at_once_and_shows_what_each_slot_says() {
+    let mut heap = Heap::new(64);
+    // Five textures written over and over into the next slots, one of them anew each time.
+    for frame in 0..16 {
+        let first = frame * 4 % 64;
+        let new = 4 + frame / 4;
+        for (slot, texture) in (first..).zip([0, 1, 2, new]) {
+            heap.put(slot, header(texture));
+        }
+        for (slot, texture) in (first..).zip([0, 1, 2, new]) {
+            assert_eq!(
+                heap.show(slot),
+                color(texture),
+                "frame {frame}, slot {slot}"
+            );
+        }
+        // Those of the first frame are still there.
+        assert_eq!(heap.show(3), color(4), "frame {frame}");
+        let kept = heap.scene.sink.cached_bindless_heap.as_ref().unwrap();
+        let places = kept.places.taken().count();
+        assert_eq!(places, 4 + frame as usize / 4, "frame {frame}");
+    }
+    heap.put(3, [0; 8]);
+    assert_eq!(heap.show(3), NOTHING);
+    assert_eq!(heap.show(7), color(4));
+    assert_eq!(heap.full_walks(), 1);
+    heap.finish();
+}
+
+#[test]
+fn a_pool_larger_than_the_heap_is_read_to_its_end() {
+    let slots = 33_000;
+    let mut heap = Heap::new(slots);
+    heap.put(slots - 1, header(5));
+    heap.put(0, header(1));
+    assert_eq!(heap.show(slots - 1), color(5));
+    assert_eq!(heap.show(0), color(1));
+    assert_eq!(heap.show(slots), NOTHING);
+    assert_eq!(heap.show(0xF_FFFF), NOTHING);
+    // It moves to another place, which the end of the pool shows as well.
+    heap.put(slots - 1, header(6));
+    assert_eq!(heap.show(slots - 1), color(6));
+    heap.finish();
 }
 
 #[test]
@@ -201,4 +265,42 @@ fn a_texture_whose_levels_are_drawn_one_by_one_shows_each_of_them() {
     assert_eq!(shown(&mut heap), [blue, green, red]);
     assert_eq!(heap.full_walks(), 1);
     heap.finish();
+}
+
+#[test]
+fn a_slot_that_changes_leaves_the_draws_before_it_alone() {
+    // With and without the memory of what the heap holds.
+    for forget in [false, true] {
+        let mut heap = Heap::new(8);
+        for (slot, texture) in [(1, 1), (2, 2), (3, 1)] {
+            heap.put(slot, header(texture));
+        }
+        heap.scene.bus.cpu_write(CONSTANTS, &3_u32.to_le_bytes());
+        let side = u16::try_from(SIDE).unwrap();
+        // The second draw covers what the first one drew from row two on, in one pass.
+        for (first_row, texture) in [(0, 1), (2, 2)] {
+            heap.put(3, header(texture));
+            if forget {
+                heap.scene.sink.cached_bindless_heap = None;
+            }
+            let mut draw = heap.scene.show.clone();
+            draw.scissor = CoreScissor {
+                enabled: true,
+                min_x: 0,
+                max_x: side,
+                min_y: first_row,
+                max_y: side,
+            };
+            heap.scene.sink.draw(&draw, &mut heap.scene.bus).unwrap();
+        }
+        heap.land(TARGET);
+        let texel = |row: u32| {
+            let at = TARGET + u64::from(row * SIDE * 4);
+            heap.scene.bus.inner.read_bytes(at, 4)
+        };
+        assert_eq!(texel(0), color(1), "{forget}");
+        assert_eq!(texel(1), color(1), "{forget}");
+        assert_eq!(texel(2), color(2), "{forget}");
+        heap.finish();
+    }
 }

@@ -10,12 +10,12 @@ use viberden_shader::frontend::ampere::pack_instructions;
 use viberden_shader::ir::{CmpOp, Inst, IrProgram, PointerArray, ValueId, pack_table_entry};
 use viberden_shader::mesh::{MeshProgramState, attach_mesh_state};
 use viberden_shader::{
-    AtomicOp, DeviceCaps, GeometryOutputTopology, MAXWELL_HEADER_BYTES, MaxwellHeader, PixelImap,
-    ShaderCacheKey, ShaderError, ShaderIsa, ShaderStage, ShaderUnknownOpcodePolicy, TexTarget,
-    TranslateConfig, attach_ampere_jump_tables, cbuf_descriptor_binding,
-    discover_ampere_jump_tables, split_array_binding, ssbo_descriptor_binding,
-    translate_ampere_compute_to_spirv, translate_ampere_to_spirv, translate_to_spirv,
-    validate_spirv_structure,
+    AtomicOp, BINDLESS_HEAP_PLACES_BINDING, BINDLESS_HEAP_SET, DeviceCaps, GeometryOutputTopology,
+    MAXWELL_HEADER_BYTES, MaxwellHeader, PixelImap, ShaderCacheKey, ShaderError, ShaderIsa,
+    ShaderStage, ShaderUnknownOpcodePolicy, TexTarget, TranslateConfig, attach_ampere_jump_tables,
+    cbuf_descriptor_binding, discover_ampere_jump_tables, split_array_binding,
+    ssbo_descriptor_binding, translate_ampere_compute_to_spirv, translate_ampere_to_spirv,
+    translate_to_spirv, validate_spirv_structure,
 };
 
 #[expect(
@@ -649,6 +649,20 @@ fn heap_config() -> TranslateConfig {
     }
 }
 
+/// The operands of every instruction `op`, the result type and id included.
+fn operands(spirv: &[u32], op: u16) -> Vec<&[u32]> {
+    let mut found = Vec::new();
+    let mut at = 5;
+    while at < spirv.len() {
+        let len = (spirv[at] >> 16) as usize;
+        if spirv[at] & 0xFFFF == u32::from(op) {
+            found.push(&spirv[at + 1..at + len]);
+        }
+        at += len;
+    }
+    found
+}
+
 #[test]
 fn ampere_fragment_dynamic_cbuf_handle_reads_through_bindless_heap() {
     // FE fs_846d8b433d35323d @0xc7e0 with its real handle load `LDC R36, c[9][R39 + 0x300]`: the
@@ -680,6 +694,37 @@ fn ampere_fragment_dynamic_cbuf_handle_reads_through_bindless_heap() {
         1 << TexTarget::ColorCube.heap_binding().unwrap()
     );
     assert_spirv_val_passes("ampere_fragment_dynamic_cbuf_handle_heap", &res.spirv);
+
+    // The image comes from the place that the buffer gives for the slot, whose last word serves
+    // every slot past the end.
+    const DECORATE: u16 = 71;
+    const ACCESS_CHAIN: u16 = 65;
+    const LOAD: u16 = 61;
+    const ARRAY_LENGTH: u16 = 68;
+    const SUB: u16 = 130;
+    const EXT_INST: u16 = 12;
+    let variable = |binding: u32| {
+        let has = |what: &[u32]| operands(&res.spirv, DECORATE).contains(&what);
+        (0..res.spirv[3])
+            .find(|&id| has(&[id, 34, BINDLESS_HEAP_SET]) && has(&[id, 33, binding]))
+            .unwrap()
+    };
+    let result = |op: u16, id: u32| {
+        let of = |line: &&[u32]| line[1] == id;
+        operands(&res.spirv, op).into_iter().find(of).unwrap()
+    };
+    let chains = operands(&res.spirv, ACCESS_CHAIN);
+    let index_into = |variable: u32| {
+        let of = |line: &&&[u32]| line[2] == variable;
+        *chains.iter().find(of).unwrap().last().unwrap()
+    };
+    let images = variable(TexTarget::ColorCube.heap_binding().unwrap());
+    let places = variable(BINDLESS_HEAP_PLACES_BINDING);
+    let place = result(LOAD, index_into(images));
+    assert_eq!(result(ACCESS_CHAIN, place[2])[2], places);
+    let clamped = result(EXT_INST, index_into(places));
+    let last = result(SUB, clamped[5]);
+    assert_eq!(result(ARRAY_LENGTH, last[2])[2..], [places, 0]);
     assert!(
         translate_ampere_to_spirv(&stream, &TranslateConfig::default()).is_err(),
         "without the heap the untraceable handle must still fail closed"

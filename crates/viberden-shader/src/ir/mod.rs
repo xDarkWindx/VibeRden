@@ -981,8 +981,14 @@ impl CbufBinding {
 pub const BINDLESS_HEAP_SET: u32 = 1;
 /// Heap binding holding the sampler array (one per TSC index).
 pub const BINDLESS_HEAP_SAMPLER_BINDING: u32 = 0;
-/// Sampled images per heap binding (TIC indices `0..32768`, Vibeden `BINDLESS_TEXTURE_COUNT`).
+/// Sampled images per heap binding. One place holds a descriptor however many slots of the guest's
+/// pool repeat it.
 pub const BINDLESS_HEAP_TEXTURE_COUNT: u32 = 32768;
+/// Heap binding of the storage buffer with the place of each slot of the guest's pool, one `u32`
+/// for each. Its last word is the place of every slot past the end of the pool.
+pub const BINDLESS_HEAP_PLACES_BINDING: u32 = 8;
+/// Slots of the guest's pool that a handle can name.
+pub const TEXTURE_POOL_SLOTS: u32 = 1 << 20;
 /// Samplers in the heap (TSC indices `0..4096`, Vibeden `BINDLESS_SAMPLER_COUNT`).
 pub const BINDLESS_HEAP_SAMPLER_COUNT: u32 = 4096;
 /// Every target the heap holds, in binding order (`heap_binding` `1..=7`).

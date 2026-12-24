@@ -117,7 +117,7 @@ impl SpirvBuilder<'_> {
         Ok(())
     }
 
-    fn ensure_ssbo_u32_types(&mut self) -> (u32, u32) {
+    pub(super) fn ensure_ssbo_u32_types(&mut self) -> (u32, u32) {
         if let Some(pair) = self.ssbo_u32_types {
             return pair;
         }
@@ -220,7 +220,7 @@ impl SpirvBuilder<'_> {
                 .enable(SpvCapabilities::STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
         }
         let (ptr_block, _) = self.ensure_ssbo_u32_types();
-        let var_id = self.declare_ssbo_var(ptr_block, len, binding);
+        let var_id = self.declare_ssbo_var(ptr_block, len, 0, binding);
         if !ssbo.writable {
             push_op(
                 &mut self.annotations,
@@ -244,7 +244,13 @@ impl SpirvBuilder<'_> {
     }
 
     /// Declares a variable of the block behind `ptr_block`, or of `len` of them.
-    fn declare_ssbo_var(&mut self, ptr_block: u32, len: Option<u32>, binding: u32) -> u32 {
+    pub(super) fn declare_ssbo_var(
+        &mut self,
+        ptr_block: u32,
+        len: Option<u32>,
+        set: u32,
+        binding: u32,
+    ) -> u32 {
         let ptr_var = match len {
             None => ptr_block,
             Some(len) => {
@@ -261,7 +267,7 @@ impl SpirvBuilder<'_> {
         push_op(
             &mut self.annotations,
             OP_DECORATE,
-            &[var_id, DEC_DESCRIPTOR_SET, 0],
+            &[var_id, DEC_DESCRIPTOR_SET, set],
         );
         push_op(
             &mut self.annotations,
@@ -282,7 +288,7 @@ impl SpirvBuilder<'_> {
             return var_id;
         }
         let (ptr_block, _) = self.ensure_ssbo_f32_types();
-        let var_id = self.declare_ssbo_var(ptr_block, len, binding);
+        let var_id = self.declare_ssbo_var(ptr_block, len, 0, binding);
         self.ssbo_f32_vars.insert(binding, var_id);
         var_id
     }

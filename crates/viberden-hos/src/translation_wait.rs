@@ -58,9 +58,10 @@ impl WakeWaitStats {
         self.waited = self.waited.saturating_add(waited);
     }
 
-    /// `waited` is a part of a wait that has taken `total` by now.
+    /// `waited` is a part of a wait that has taken `total` by now. A wait counts from its first part
+    /// that took any time.
     pub(crate) fn add_peer(&mut self, waited: Duration, total: Duration, limit: Duration) {
-        if total == waited {
+        if total == waited && !waited.is_zero() {
             self.peer_waits = self.peer_waits.saturating_add(1);
         }
         if total >= limit {
@@ -184,6 +185,7 @@ mod tests {
     fn a_wait_for_a_peer_in_parts_counts_once() {
         let ms = Duration::from_millis;
         let mut stats = WakeWaitStats::default();
+        stats.add_peer(ms(0), ms(0), ms(3));
         stats.add_peer(ms(1), ms(1), ms(3));
         stats.add_peer(ms(2), ms(3), ms(3));
         stats.add_peer(ms(2), ms(2), ms(3));

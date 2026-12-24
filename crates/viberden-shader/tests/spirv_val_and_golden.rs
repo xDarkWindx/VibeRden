@@ -3165,6 +3165,18 @@ fn a_viewport_mask_says_where_a_pass_through_primitive_goes() {
             vec![on_p0(enc_exit()), store(255), enc_exit()],
             6,
         ),
+        (
+            "loop",
+            vec![
+                // Over the store, which has a control word before it.
+                enc_bra_rel(24, 0, false),
+                enc_mov32i(1, 0b10),
+                store(1),
+                enc_bra_rel(-40, 1, false),
+                enc_exit(),
+            ],
+            6,
+        ),
     ] {
         let body = [vec![enc_mov32i(1, 0b10)], body].concat();
         let res = passthrough_geometry(&body).unwrap();

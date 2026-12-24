@@ -907,6 +907,36 @@ impl Inst {
                 | Self::Unreachable
         )
     }
+
+    /// The blocks that may run right after a block that ends with this instruction.
+    pub(crate) fn next_blocks(&self) -> Vec<BlockId> {
+        match self {
+            Self::Branch(next)
+            | Self::LoopBranch {
+                body_block: next, ..
+            } => vec![*next],
+            Self::CondBranch {
+                true_block: first,
+                false_block: second,
+                ..
+            }
+            | Self::LoopCondBranch {
+                body_block: first,
+                merge_block: second,
+                ..
+            } => vec![*first, *second],
+            Self::Switch {
+                default_block,
+                targets,
+                ..
+            } => targets
+                .iter()
+                .map(|&(_, block)| block)
+                .chain([*default_block])
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// One SSA instruction node with its assigned [`ValueId`] and optional result [`IrType`].

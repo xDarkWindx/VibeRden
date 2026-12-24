@@ -1102,38 +1102,8 @@ impl LocalStoreIndex {
         };
         for (b_idx, block) in program.blocks.iter().enumerate() {
             if let Some(term) = block.insts.last() {
-                match term.inst {
-                    Inst::Branch(t) => add_edge(b_idx, t),
-                    Inst::CondBranch {
-                        true_block,
-                        false_block,
-                        ..
-                    } => {
-                        add_edge(b_idx, true_block);
-                        add_edge(b_idx, false_block);
-                    }
-                    Inst::LoopCondBranch {
-                        body_block,
-                        merge_block,
-                        ..
-                    } => {
-                        add_edge(b_idx, body_block);
-                        add_edge(b_idx, merge_block);
-                    }
-                    Inst::LoopBranch { body_block, .. } => {
-                        add_edge(b_idx, body_block);
-                    }
-                    Inst::Switch {
-                        default_block,
-                        ref targets,
-                        ..
-                    } => {
-                        add_edge(b_idx, default_block);
-                        for &(_, t) in targets {
-                            add_edge(b_idx, t);
-                        }
-                    }
-                    _ => {}
+                for next in term.inst.next_blocks() {
+                    add_edge(b_idx, next);
                 }
             }
         }

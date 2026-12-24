@@ -30,33 +30,6 @@ pub(super) struct Passthrough {
     stores: BTreeSet<BlockId>,
 }
 
-/// Where the program may go on after its block ends with `last`.
-fn next_blocks(last: &Inst) -> Vec<BlockId> {
-    match last {
-        Inst::Branch(next) => vec![*next],
-        Inst::CondBranch {
-            true_block,
-            false_block,
-            ..
-        } => vec![*true_block, *false_block],
-        Inst::LoopCondBranch {
-            body_block,
-            merge_block,
-            ..
-        } => vec![*body_block, *merge_block],
-        Inst::Switch {
-            default_block,
-            targets,
-            ..
-        } => targets
-            .iter()
-            .map(|&(_, block)| block)
-            .chain([*default_block])
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 impl LowerCtx<'_> {
     /// Notes what a pass-through program copies. Any other program is left alone.
     pub(super) fn open_passthrough(&mut self, attrs: AttributeWords) {
@@ -141,7 +114,7 @@ impl LowerCtx<'_> {
             }
             match self.last_inst(block) {
                 Some(Inst::Return) => return true,
-                Some(last) => left.extend(next_blocks(last)),
+                Some(last) => left.extend(last.next_blocks()),
                 None => {}
             }
         }

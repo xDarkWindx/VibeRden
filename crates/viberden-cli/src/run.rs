@@ -498,10 +498,12 @@ impl DynamicGpuProducerLander {
 
     fn flush_dirty_surfaces(&self, host: &CliHostMemory) -> Result<(), GpuExecError> {
         self.run_puller_drain();
-        if let Some(LandPath { handle, gate }) = self.land_path()
-            && handle.dirty_surface_count() > 0
-        {
+        if let Some(LandPath { handle, gate }) = self.land_path() {
+            // The commands that run now may be about to mark the first surface.
             let _access = gate.access_results();
+            if handle.dirty_surface_count() == 0 {
+                return Ok(());
+            }
             let _ = handle.land_all_dirty_surfaces_with_rearm(
                 &mut |image_id, writes, still_current| {
                     commit_image_landing_to_host(host, image_id, writes, still_current)
@@ -522,8 +524,15 @@ impl DynamicGpuProducerLander {
         let Some(LandPath { handle, gate }) = self.land_path() else {
             return Ok(());
         };
-        if len == 0 || handle.dirty_surface_count() == 0 {
+        if len == 0 {
             return Ok(());
+        }
+        {
+            // The commands that run now may be about to mark the first surface.
+            let _access = gate.access_results();
+            if handle.dirty_surface_count() == 0 {
+                return Ok(());
+            }
         }
         let Ok(len_u64) = u64::try_from(len) else {
             return self.flush_dirty_surfaces(host);

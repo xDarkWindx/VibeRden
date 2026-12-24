@@ -319,9 +319,6 @@ struct CodeEngine {
         , creator(jit_impl)
         , creator_conf(conf) {
         emitter.shared_code = shared_code.get();
-        if (shared) {
-            emitter.Reserve(SharedCode::expected_blocks);
-        }
     }
 
     std::unique_ptr<SharedCode> shared_code;  ///< null = one cache per core
@@ -352,8 +349,8 @@ const char* SharedCodeRefusal(const UserConfig& conf) {
     if (A64EmitX64::StateRefsMode() == 0) {
         return "it needs FRITCHII_JIT_STATE_REFS=1 (blocks must not hold per-core addresses)";
     }
-    if (conf.page_table == nullptr && !conf.fastmem_pointer) {
-        return "neither a page table nor a fastmem arena says which cores share an address space";
+    if (conf.page_table == nullptr) {
+        return "there is no page table";
     }
     if (conf.enable_cycle_counting) {
         return "cycle counting is on";
@@ -868,7 +865,7 @@ private:
                             .address_space_bits = conf.page_table_address_space_bits,
                             .code_ranges = &block_code_ranges,
                             .enable_superblock = !JitOptOff(JitOpt::Superblock),
-                            .enable_wide_byte_copy = !JitOptOff(JitOpt::ByteCopy)});
+                            .enable_wide_byte_copy = shared == nullptr && !JitOptOff(JitOpt::ByteCopy)});
             Optimization::Optimize(ir_block, conf, polyfill_options);
         } catch (const std::exception& error) {
             LOG_CRITICAL(Core_ARM, "JIT translate of {:#x} (core {}) threw: {}",
@@ -905,9 +902,7 @@ private:
 
     /// Compiles both halves with the block that picks one. A link to a missing block goes through the
     /// dispatcher, which only knows the PC: it would find the picking block again, forever. All three
-    /// cover the same guest code, so an invalidation also takes them together. With shared code
-    /// another core may run the picking block before its halves are there: it goes round through the
-    /// dispatcher until they are.
+    /// cover the same guest code, so an invalidation also takes them together.
     void CompileByteCopy(const A64::LocationDescriptor& picker) {
         for (const auto kind : {A64::BlockKind::ByteCopyNarrow, A64::BlockKind::ByteCopyWide}) {
             const auto half = picker.SetKind(kind);
@@ -944,7 +939,7 @@ private:
                                 .address_space_bits = conf.page_table_address_space_bits,
                                 .code_ranges = &block_code_ranges,
                             .enable_superblock = !JitOptOff(JitOpt::Superblock),
-                            .enable_wide_byte_copy = !JitOptOff(JitOpt::ByteCopy)});
+                            .enable_wide_byte_copy = shared == nullptr && !JitOptOff(JitOpt::ByteCopy)});
                 Optimization::Optimize(ir_block, conf, polyfill_options);
             } catch (const std::exception& error) {
                 LOG_CRITICAL(Core_ARM, "JIT translate of chained {:#x} (core {}) threw: {}",

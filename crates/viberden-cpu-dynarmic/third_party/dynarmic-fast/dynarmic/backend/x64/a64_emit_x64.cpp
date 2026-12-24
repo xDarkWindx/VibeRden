@@ -167,10 +167,12 @@ int A64EmitX64::StateRefsMode() {
 
 int A64EmitX64::SharedMode() {
     static const int mode = [] {
-        const int value = EnvSwitchDefault("EDEN_JIT_SHARED", "FRITCHII_JIT_SHARED", 1);
+        // One translator for all cores is one lock for all cores: a thread of the game would wait for
+        // the translation of another one.
+        const int value = EnvSwitchDefault("EDEN_JIT_SHARED", "FRITCHII_JIT_SHARED", 0);
         if (value < 0 || value > 2) {
-            LOG_WARNING(Core_ARM, "EDEN_JIT_SHARED={} is outside 0..2, using 1", value);
-            return 1;
+            LOG_WARNING(Core_ARM, "EDEN_JIT_SHARED={} is outside 0..2, using 0", value);
+            return 0;
         }
         if (value != 0) {
             LOG_INFO(Core_ARM, "EDEN_JIT_SHARED={}: one code cache for every guest core of a process{}", value,
@@ -719,14 +721,6 @@ A64EmitX64::~A64EmitX64() {
     if (state_refs == 2 && state_ref_blocks != 0) {
         LogStateRefs("at the end");
     }
-}
-
-void A64EmitX64::Reserve(size_t blocks) {
-    block_descriptors.reserve(blocks);
-    patch_information.reserve(blocks);
-    block_ranges.Reserve(blocks);
-    fastmem_patch_info.reserve(blocks * 4);
-    link_stubs.reserve(blocks);
 }
 
 A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool chained, const std::vector<std::pair<u64, u64>>* code_ranges) try {

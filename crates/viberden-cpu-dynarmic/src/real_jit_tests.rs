@@ -12,9 +12,11 @@ use viberden_types::cpu::{
     MemoryFaultKind,
 };
 
+#[cfg(windows)]
+use crate::abi::FastmemFaultSiteMode;
 use crate::abi::{
     CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD, CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS,
-    CONFIG_FLAG_HOOK_DATA_CACHE_OPS, CoreExecutionMode, DynarmicImageKind, FastmemFaultSiteMode,
+    CONFIG_FLAG_HOOK_DATA_CACHE_OPS, CoreExecutionMode, DynarmicImageKind,
     VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig,
 };
 use crate::{
@@ -2005,18 +2007,6 @@ struct FastmemJitTestEnv {
     write_u64_callbacks: Vec<(u64, u64)>,
 }
 
-impl FastmemJitTestEnv {
-    fn new(code_words: Vec<u32>) -> Self {
-        Self {
-            code_base: 0x1000,
-            code_words,
-            ticks_remaining: 100,
-            read_u64_callbacks: Vec::new(),
-            write_u64_callbacks: Vec::new(),
-        }
-    }
-}
-
 impl CpuEnv for FastmemJitTestEnv {
     fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
         let off = addr
@@ -3692,9 +3682,6 @@ fn real_jit_fastmem_fault_by_cause_keeps_rw_raced_sites() {
     assert_eq!(u64::from_le_bytes(phys_bytes), val2);
 }
 
-/// `cpu_jit_off_mask` of the last core made counts for all cores of the fast image.
-static JIT_SWITCHES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn load_fast_image() -> LoadedDynarmicImage {
     // The process registry holds one kind of image, the base one in these tests.
     static FAST_IMAGE: crate::ImageRegistry = crate::ImageRegistry::new();
@@ -3733,259 +3720,94 @@ fn real_jit_tells_when_a_translation_begins_and_ends() {
     }
 }
 
-/// A guest core that shares its code with the others of `arena`.
-fn sharing_core<E: CpuEnv>(
-    img: &LoadedDynarmicImage,
-    mon: &ExclusiveMonitor,
-    arena: &std::sync::Arc<viberden_host_mem::FastmemArena>,
-    processor_id: u32,
-) -> DynarmicA64<E> {
-    let cfg = ViberdenCpuConfig {
-        code_cache_size: 64 << 20,
-        processor_id,
-        enable_cycle_counting: 0,
-        check_halt_on_memory_access: 0,
-        // Otherwise the block goes when one of its accesses finds nothing.
-        fastmem_fault_site_mode: FastmemFaultSiteMode::Keep as u8,
-        ..base_config(mon, CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS)
-    };
-    let owner = crate::fastmem_arena_owner(std::sync::Arc::clone(arena)).unwrap();
-    let mode = CoreExecutionMode::Fast;
-    DynarmicA64::<E>::new_with_fastmem(img.clone(), mon, &cfg, mode, owner).unwrap()
-}
-
-/// Two guest cores of one process run the code that either of them translated.
-#[test]
-fn real_jit_cores_of_one_address_space_share_their_code() {
-    use viberden_host_mem::{
-        DeviceMemory, VmProtect, probe_allocation_granularity, probe_host_page_size,
-    };
-
-    let page = probe_allocation_granularity().unwrap();
-    let arenas = [(); 2].map(|()| {
-        let memory = ByteLen::new(page * 2);
-        let host_page = probe_host_page_size().unwrap();
-        let (memory, arena) = DeviceMemory::new_shared_with_fastmem(memory, host_page, 36).unwrap();
-        for core in 0..2 {
-            arena
-                .map_physical_range(page * (1 + core), page * core, page, VmProtect::ReadWrite)
-                .unwrap();
-        }
-        (memory, arena)
-    });
-    let img = load_fast_image();
-    let mon = ExclusiveMonitor::new(img.clone(), 2).unwrap();
-    let core_of = |arena: usize, number| {
-        sharing_core::<FastmemJitTestEnv>(&img, &mon, &arenas[arena].1, number)
-    };
-    let code = |add: u32| {
-        vec![
-            0xF940_0001,             // LDR X1, [X0]
-            0x9100_0021 | add << 10, // ADD X1, X1, #add
-            0xF900_0401,             // STR X1, [X0, #8]
-            0xC85F_7C06,             // LDXR X6, [X0]
-            0xC807_7C01,             // STXR W7, X1, [X0]
-            0xF940_00A4,             // LDR X4, [X5]   (nothing there: the callback of this core)
-            0xD53B_D068,             // MRS X8, TPIDRRO_EL0
-            0xD400_0001,             // SVC #0
-        ]
-    };
-    let run = |core: &mut DynarmicA64<FastmemJitTestEnv>, words: Vec<u32>, number: u64| {
-        let mut env = FastmemJitTestEnv::new(words);
-        let mut ctx = CpuContext {
-            pc: GuestVAddr::new(env.code_base),
-            ..CpuContext::default()
-        };
-        ctx.x[0] = page * (1 + number);
-        ctx.x[5] = page * (8 + number);
-        core.set_context(&ctx).unwrap();
-        core.set_tpidrro_el0(0x7000 + number).unwrap();
-        let halt = core.run(&mut env);
-        assert_eq!(
-            env.read_u64_callbacks.len(),
-            usize::from(halt == HaltReason::Svc { imm: 0 })
-        );
-        assert!(
-            env.read_u64_callbacks
-                .iter()
-                .all(|&at| at == page * (8 + number))
-        );
-        (halt, core.context().unwrap())
-    };
-    let mut cores = [core_of(0, 0), core_of(0, 1)];
-    for core in 0..2_u64 {
-        let value = (100 * (core + 1)).to_le_bytes();
-        arenas[0]
-            .1
-            .write_committed(page * (1 + core), &value)
-            .unwrap();
-    }
-
-    // The second core has no code of its own to translate.
-    for (number, words) in [(0, code(1)), (1, Vec::new())] {
-        let (halt, ctx) = run(&mut cores[number], words, number as u64);
-        assert_eq!(halt, HaltReason::Svc { imm: 0 }, "core {number}");
-        let value = 100 * (number as u64 + 1);
-        assert_eq!([ctx.x[1], ctx.x[6], ctx.x[7]], [value + 1, value, 0]);
-        assert_eq!(ctx.x[8], 0x7000 + number as u64);
-    }
-    // Every core is told when code changes.
-    for core in &mut cores {
-        core.invalidate_cache_range(GuestVAddr::new(0x1000), ByteLen::new(0x20))
-            .unwrap();
-    }
-    for (number, words, value) in [(1, code(7), 208), (0, code(7), 108), (1, Vec::new(), 215)] {
-        let (halt, ctx) = run(&mut cores[number], words, number as u64);
-        assert_eq!((halt, ctx.x[1]), (HaltReason::Svc { imm: 0 }, value));
-    }
-
-    // Another address space has its own code.
-    let (halt, _) = run(&mut core_of(1, 0), Vec::new(), 0);
-    assert_ne!(halt, HaltReason::Svc { imm: 0 });
-}
-
-/// `ldrb w9, [x1], #step; subs x2, x2, #1; strb w9, [x8], #step; b.ne; svc #0`
-fn byte_copy_loop(step: i64) -> [u32; 5] {
-    let imm9 = (u32::from_le_bytes(i32::try_from(step).unwrap().to_le_bytes()) & 0x1FF) << 12;
-    [
-        0x3840_0400 | imm9 | (1 << 5) | 9,
-        0xF100_0400 | (2 << 5) | 2,
-        0x3800_0400 | imm9 | (8 << 5) | 9,
-        0x54FF_FFA1,
-        0xD400_0001,
-    ]
-}
-
-/// Runs [`byte_copy_loop`] on the fast image, for `(step, source, destination, count)`. Returns the
-/// memory page and the context after each, and how many 16-byte stores it made.
-fn run_byte_copies(
-    cases: &[(i64, u64, u64, u64)],
-    pattern: &[u8],
+/// Runs `ldrb w9, [x1], #step; subs x2, x2, #1; strb w9, [x8], #step; b.ne; svc #0` on the fast
+/// image. Returns the memory page and the context after it, and how many 16-byte stores it made.
+fn run_byte_copy(
+    step: i64,
+    source: u64,
+    destination: u64,
+    count: u64,
     jit_off_mask: u64,
-) -> Vec<(Vec<u8>, CpuContext, u64)> {
+) -> (Vec<u8>, CpuContext, u64) {
     let img = load_fast_image();
     let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
     let mut cfg = base_config(&mon, 0);
     cfg.cpu_jit_off_mask = jit_off_mask;
     let mut core =
         DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
-    let data = 0x4000_u64;
-    let mut env = TestJitEnv::new(0);
-    env.map_page(0x1000, PagePerms::RWX);
-    env.map_page(data, PagePerms::RW);
-    env.write_insns(0x1000, &byte_copy_loop(1));
-    env.write_insns(0x1100, &byte_copy_loop(-1));
-    let run = |&(step, source, destination, count): &(i64, u64, u64, u64)| {
-        env.write_raw_bytes(data, pattern);
-        env.write_u128_calls = 0;
-        env.ticks_remaining = 1_000_000;
-        let mut ctx = CpuContext {
-            pc: GuestVAddr::new(if step > 0 { 0x1000 } else { 0x1100 }),
-            ..CpuContext::default()
-        };
-        ctx.x[1] = data.wrapping_add(source);
-        ctx.x[2] = count;
-        ctx.x[8] = data.wrapping_add(destination);
-        core.set_context(&ctx).unwrap();
-        assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0 });
-        let page = env.pages.get(&data).unwrap().data.to_vec();
-        (page, core.context().unwrap(), env.write_u128_calls)
-    };
-    cases.iter().map(run).collect()
-}
 
-#[test]
-fn real_jit_wide_byte_copy_matches_the_loop_as_written() {
-    const BYTE_COPY_OFF: u64 = 1 << 24;
-    let _alone = JIT_SWITCHES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (text_va, data) = (0x1000_u64, 0x4000_u64);
+    let mut env = TestJitEnv::new(1_000_000);
+    env.map_page(text_va, PagePerms::RWX);
+    env.map_page(data, PagePerms::RW);
     let pattern: Vec<u8> = (0..4096_u32)
         .map(|i| {
             i.wrapping_mul(167).to_le_bytes()[0] >> 3 | (i.wrapping_mul(167).to_le_bytes()[1] << 5)
         })
         .collect();
-    let mut cases = Vec::new();
+    env.write_raw_bytes(data, &pattern);
+    let imm9 = (u32::from_le_bytes(i32::try_from(step).unwrap().to_le_bytes()) & 0x1FF) << 12;
+    env.write_insns(
+        text_va,
+        &[
+            0x3840_0400 | imm9 | (1 << 5) | 9,
+            0xF100_0400 | (2 << 5) | 2,
+            0x3800_0400 | imm9 | (8 << 5) | 9,
+            0x54FF_FFA1,
+            0xD400_0001,
+        ],
+    );
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(text_va),
+        ..CpuContext::default()
+    };
+    ctx.x[1] = data.wrapping_add(source);
+    ctx.x[2] = count;
+    ctx.x[8] = data.wrapping_add(destination);
+    core.set_context(&ctx).unwrap();
+    let halt = core.run(&mut env);
+    assert_eq!(halt, HaltReason::Svc { imm: 0 });
+    let page = env.pages.get(&data).unwrap().data.to_vec();
+    (page, core.context().unwrap(), env.write_u128_calls)
+}
+
+#[test]
+fn real_jit_wide_byte_copy_matches_the_loop_as_written() {
+    const BYTE_COPY_OFF: u64 = 1 << 24;
+    let pattern: Vec<u8> = (0..4096_u32)
+        .map(|i| {
+            i.wrapping_mul(167).to_le_bytes()[0] >> 3 | (i.wrapping_mul(167).to_le_bytes()[1] << 5)
+        })
+        .collect();
     for step in [1_i64, -1] {
         // A store that a later load reads back must be seen by it, so the distance matters both ways.
         for distance in [-300_i64, -17, -16, -15, -2, -1, 0, 1, 2, 15, 16, 17, 300] {
             for count in [1_u64, 2, 15, 16, 17, 18, 31, 32, 33, 34, 100, 257] {
-                let destination = 1000_u64.checked_add_signed(distance).unwrap();
-                cases.push((step, 1000, destination, count));
+                let source = 1000_u64;
+                let destination = source.checked_add_signed(distance).unwrap();
+                let mut expected = pattern.clone();
+                for i in 0..i64::try_from(count).unwrap() {
+                    let at = |base: u64| {
+                        usize::try_from(base.checked_add_signed(i * step).unwrap()).unwrap()
+                    };
+                    expected[at(destination)] = expected[at(source)];
+                }
+                let case = format!("step {step}, distance {distance}, count {count}");
+                let (page, ctx, wide) = run_byte_copy(step, source, destination, count, 0);
+                assert!(page == expected, "{case}: wrong bytes");
+                let ahead = distance * step;
+                let safe = !(0..16).contains(&ahead);
+                let wide_expected = if safe { (count - 1) / 16 } else { 0 };
+                assert_eq!(wide, wide_expected, "{case}: 16-byte stores");
+                let (page, as_written, wide) =
+                    run_byte_copy(step, source, destination, count, BYTE_COPY_OFF);
+                assert!(
+                    page == expected,
+                    "{case}: wrong bytes with the optimization off"
+                );
+                assert_eq!(ctx, as_written, "{case}: registers or flags differ");
+                assert_eq!(wide, 0, "{case}: the switch did not turn it off");
             }
         }
     }
-    let wide = run_byte_copies(&cases, &pattern, 0);
-    let as_written = run_byte_copies(&cases, &pattern, BYTE_COPY_OFF);
-    for ((case, wide), as_written) in cases.iter().zip(wide).zip(as_written) {
-        let &(step, source, destination, count) = case;
-        let mut expected = pattern.clone();
-        for i in 0..i64::try_from(count).unwrap() {
-            let at = |base: u64| usize::try_from(base.checked_add_signed(i * step).unwrap());
-            expected[at(destination).unwrap()] = expected[at(source).unwrap()];
-        }
-        let ahead = (destination.cast_signed() - source.cast_signed()) * step;
-        let safe = !(0..16).contains(&ahead);
-        let stores = if safe { (count - 1) / 16 } else { 0 };
-        assert!(wide.0 == expected, "{case:?}: wrong bytes");
-        assert_eq!(wide.2, stores, "{case:?}: 16-byte stores");
-        assert!(as_written.0 == expected, "{case:?}: wrong bytes as written");
-        assert_eq!(wide.1, as_written.1, "{case:?}: registers or flags differ");
-        assert_eq!(as_written.2, 0, "{case:?}: the switch did not turn it off");
-    }
-}
-
-/// One core may reach a loop while the other one still translates it.
-#[test]
-fn real_jit_wide_byte_copy_works_in_code_that_cores_share() {
-    use viberden_host_mem::{DeviceMemory, probe_allocation_granularity, probe_host_page_size};
-    const LOOPS: u64 = 60;
-    const DATA: u64 = 0x4000;
-    let _alone = JIT_SWITCHES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let memory = ByteLen::new(probe_allocation_granularity().unwrap());
-    let host_page = probe_host_page_size().unwrap();
-    let (_memory, arena) = DeviceMemory::new_shared_with_fastmem(memory, host_page, 36).unwrap();
-    let img = load_fast_image();
-    let mon = ExclusiveMonitor::new(img.clone(), 2).unwrap();
-    let start = std::sync::Barrier::new(2);
-    let pattern: Vec<u8> = (0..4096_u32).map(|at| (at % 251) as u8).collect();
-    std::thread::scope(|threads| {
-        for number in 0..2 {
-            let (img, mon, arena, start, pattern) = (&img, &mon, &arena, &start, &pattern);
-            threads.spawn(move || {
-                let mut core = sharing_core::<TestJitEnv>(img, mon, arena, number);
-                let mut env = TestJitEnv::new(u64::MAX);
-                env.map_page(0x1000, PagePerms::RWX);
-                env.map_page(DATA, PagePerms::RW);
-                for number in 0..LOOPS {
-                    // CBZ X2, <the SVC after the loop>
-                    env.write_insns(0x1000 + number * 0x40, &[0xB400_00A2]);
-                    env.write_insns(0x1004 + number * 0x40, &byte_copy_loop(1));
-                }
-                for number in 0..LOOPS {
-                    let count = 17 + number;
-                    // Every other loop is entered from the code before it.
-                    let skipped = if number % 2 == 0 { 0 } else { 4 };
-                    let mut ctx = CpuContext {
-                        pc: GuestVAddr::new(0x1000 + number * 0x40 + skipped),
-                        ..CpuContext::default()
-                    };
-                    (ctx.x[1], ctx.x[2], ctx.x[8]) = (DATA + number, count, DATA + 2048);
-                    env.write_raw_bytes(DATA, pattern);
-                    let wide_before = env.write_u128_calls;
-                    core.set_context(&ctx).unwrap();
-                    start.wait();
-                    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0 });
-                    let copied = usize::try_from(count).unwrap();
-                    let from = usize::try_from(number).unwrap();
-                    let page = &env.pages[&DATA].data;
-                    assert_eq!(page[2048..2048 + copied], pattern[from..from + copied]);
-                    assert_eq!(env.write_u128_calls - wide_before, (count - 1) / 16);
-                }
-                assert_eq!(env.reads_without_notice, 0);
-            });
-        }
-    });
 }

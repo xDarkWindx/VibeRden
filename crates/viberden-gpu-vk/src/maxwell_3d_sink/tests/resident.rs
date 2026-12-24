@@ -544,8 +544,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
     let mut phys_cache = PhysRangeCache::default();
     let land_handle_direct = sink.land_handle();
     let mut lookup_direct = ResidentTexLookupCtx {
-        snapshots: &snapshots,
-        snapshot_first_phys: None,
+        surfaces: sink.mirror.surfaces(&snapshots),
         topology_epoch: 0,
         land_epoch: 0,
         active_write_ranges: &rt1_write_ranges,
@@ -610,8 +609,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
     let rt0_write_ranges = vec![(rt0_va + 0x4_0000_0000, rt_bytes as u64)];
     let land_handle_fb = sink.land_handle();
     let mut lookup_feedback = ResidentTexLookupCtx {
-        snapshots: &snapshots,
-        snapshot_first_phys: None,
+        surfaces: sink.mirror.surfaces(&snapshots),
         topology_epoch: 0,
         land_epoch: 0,
         active_write_ranges: &rt0_write_ranges,
@@ -927,8 +925,7 @@ fn probe_b1_texture_2d_no_mipmap_sees_updated_rt_after_clear() {
         let snaps = sink.query_resident_surfaces(&session_key).unwrap();
         let land_handle = sink.land_handle();
         let mut ctx = ResidentTexLookupCtx {
-            snapshots: &snaps,
-            snapshot_first_phys: None,
+            surfaces: sink.mirror.surfaces(&snaps),
             topology_epoch: 0,
             land_epoch: 0,
             active_write_ranges: &[],
@@ -964,7 +961,7 @@ fn probe_b1_texture_2d_no_mipmap_sees_updated_rt_after_clear() {
         .unwrap();
         assert!(decoded.is_empty(), "round {round}");
         assert_eq!(snaps.len(), 1);
-        assert!(snaps[0].dirty_on_gpu);
+        assert!(snaps.get(0).unwrap().dirty_on_gpu);
         assert!(matches!(
             &ctx.out_bindings[..],
             [(
@@ -973,7 +970,7 @@ fn probe_b1_texture_2d_no_mipmap_sees_updated_rt_after_clear() {
                     ..
                 },
                 _
-            )] if *surface_key == snaps[0].key
+            )] if *surface_key == snaps.get(0).unwrap().key
         ));
     }
     sink.land_handle()
@@ -1388,8 +1385,7 @@ fn probe_b4_mip_view_res_min_mip_level_1_returns_mip1_not_mip0() {
     let mut phys_cache = PhysRangeCache::default();
     let lh = sink.land_handle();
     let mut ctx = ResidentTexLookupCtx {
-        snapshots: &snaps,
-        snapshot_first_phys: None,
+        surfaces: sink.mirror.surfaces(&snaps),
         topology_epoch: 0,
         land_epoch: 0,
         active_write_ranges: &[],

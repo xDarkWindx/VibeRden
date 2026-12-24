@@ -22,7 +22,7 @@ use super::fused_draw::DrawTransient;
 use super::perf::Vk3dPerfAtomics;
 use super::requests::{
     DirtySurfaceReadback, MarkCleanOutcome, ResidentClearColorReq, ResidentClearResult,
-    ResidentClearZetaReq, ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot,
+    ResidentClearZetaReq, ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, SurfaceList,
 };
 use super::surface_images::{cube_flag, surface_bytes};
 use super::surface_pool::SurfaceImageShape;
@@ -42,7 +42,7 @@ use crate::resident_surfaces::{
 use crate::resources::{VkBufferEntry, create_2d_mip_array_image_mutable_with_flags, dev_handles};
 
 impl Maxwell3dVkSession {
-    pub(crate) fn resident_surface_snapshots(&self) -> Arc<[ResidentSurfaceSnapshot]> {
+    pub(crate) fn resident_surface_snapshots(&self) -> SurfaceList {
         self.resident_surfaces
             .values()
             .map(|e| ResidentSurfaceSnapshot {
@@ -57,8 +57,7 @@ impl Maxwell3dVkSession {
                 footprint_bytes: e.footprint_bytes,
                 last_used_seq: e.last_used_seq,
             })
-            .collect::<Vec<_>>()
-            .into()
+            .collect()
     }
 
     pub(crate) const fn resident_surfaces(&self) -> &ResidentSurfaceTable {

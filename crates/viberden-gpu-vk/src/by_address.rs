@@ -1,0 +1,388 @@
+//! Lookups of surfaces by the memory that they are on.
+//!
+//! A game may keep more than a thousand surfaces, one for each face and level of its reflection
+//! maps, and use the same memory for fifty others within one frame. What a change costs must not
+//! depend on how many there are.
+
+use std::collections::{BTreeMap, VecDeque};
+
+/// Ranges as `(start, len)`.
+type Ranges = [(u64, u64)];
+
+/// What is on each stretch of memory, without empty stretches and without two on one byte.
+#[derive(Debug)]
+pub(crate) struct ByAddress<T>(BTreeMap<u64, Stretch<T>>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stretch<T> {
+    end: u64,
+    /// In ascending order.
+    there: Vec<T>,
+}
+
+impl<T> Default for ByAddress<T> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<T: Copy + Ord> ByAddress<T> {
+    /// Puts `id`, which was not there, on `ranges`.
+    pub(crate) fn add(&mut self, id: T, ranges: &Ranges) {
+        for (start, end) in stretches(ranges) {
+            self.split_at(start);
+            self.split_at(end);
+            let mut uncovered = Vec::new();
+            let mut at = start;
+            for (&from, stretch) in self.0.range_mut(start..end) {
+                if at < from {
+                    uncovered.push((at, from));
+                }
+                if let Err(place) = stretch.there.binary_search(&id) {
+                    stretch.there.insert(place, id);
+                }
+                at = stretch.end;
+            }
+            if at < end {
+                uncovered.push((at, end));
+            }
+            for (from, end) in uncovered {
+                let there = vec![id];
+                self.0.insert(from, Stretch { end, there });
+            }
+            self.join_at(start);
+            self.join_at(end);
+        }
+    }
+
+    /// Takes `id`, which was on `ranges`, away.
+    pub(crate) fn remove(&mut self, id: T, ranges: &Ranges) {
+        for (start, end) in stretches(ranges) {
+            self.split_at(start);
+            self.split_at(end);
+            let mut left = Vec::new();
+            for (&from, stretch) in self.0.range_mut(start..end) {
+                if let Ok(place) = stretch.there.binary_search(&id) {
+                    stretch.there.remove(place);
+                }
+                if stretch.there.is_empty() {
+                    left.push(from);
+                }
+            }
+            for from in left {
+                self.0.remove(&from);
+            }
+            self.join_at(start);
+            self.join_at(end);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Those that have a byte of `ranges`, in ascending order.
+    pub(crate) fn on(&self, ranges: &Ranges) -> Vec<T> {
+        let mut found: Vec<T> = stretches(ranges)
+            .flat_map(|(start, end)| self.between(start, end))
+            .flat_map(|stretch| stretch.there.iter().copied())
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    pub(crate) fn any_on(&self, ranges: &Ranges) -> bool {
+        stretches(ranges).any(|(start, end)| self.between(start, end).next().is_some())
+    }
+
+    fn between(&self, start: u64, end: u64) -> impl Iterator<Item = &Stretch<T>> {
+        self.0
+            .range(..end)
+            .rev()
+            .map(|(_, stretch)| stretch)
+            .take_while(move |stretch| stretch.end > start)
+    }
+
+    /// The memory with anything on it, as few ranges as possible in ascending order.
+    pub(crate) fn covered(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let mut stretches = self.0.iter().peekable();
+        std::iter::from_fn(move || {
+            let (&start, stretch) = stretches.next()?;
+            let mut end = stretch.end;
+            while let Some((_, next)) = stretches.next_if(|&(&from, _)| from == end) {
+                end = next.end;
+            }
+            Some((start, end.saturating_sub(start)))
+        })
+    }
+
+    /// The first covered byte and the one past the last.
+    pub(crate) fn bounds(&self) -> (u64, u64) {
+        match (self.0.first_key_value(), self.0.last_key_value()) {
+            (Some((&start, _)), Some((_, last))) => (start, last.end),
+            _ => (u64::MAX, 0),
+        }
+    }
+
+    fn split_at(&mut self, at: u64) {
+        if let Some((_, stretch)) = self.0.range_mut(..at).next_back()
+            && stretch.end > at
+        {
+            let rest = stretch.clone();
+            stretch.end = at;
+            self.0.insert(at, rest);
+        }
+    }
+
+    /// Undoes a split that no longer tells two stretches apart.
+    fn join_at(&mut self, at: u64) {
+        let Some(after) = self.0.get(&at) else {
+            return;
+        };
+        let same = |before: &Stretch<T>| before.end == at && before.there == after.there;
+        let Some((&from, _)) = self
+            .0
+            .range(..at)
+            .next_back()
+            .filter(|(_, before)| same(before))
+        else {
+            return;
+        };
+        if let Some(after) = self.0.remove(&at)
+            && let Some(before) = self.0.get_mut(&from)
+        {
+            before.end = after.end;
+        }
+    }
+}
+
+fn stretches(ranges: &Ranges) -> impl Iterator<Item = (u64, u64)> + '_ {
+    ranges
+        .iter()
+        .filter(|&&(_, len)| len > 0)
+        .map(|&(start, len)| (start, start.saturating_add(len)))
+}
+
+/// The first byte of `ranges` and the one past the last.
+pub(crate) fn bounds_of(ranges: &Ranges) -> (u64, u64) {
+    stretches(ranges).fold((u64::MAX, 0), |(first, last), (start, end)| {
+        (first.min(start), last.max(end))
+    })
+}
+
+/// Changes that are remembered one by one.
+const MAX_CHANGES: usize = 256;
+/// More than the surfaces that one draw writes, which the next ones write again and again.
+const MAX_REPEATED: usize = 9;
+
+/// Where the last changes were, for what was derived from surfaces that did not change since.
+#[derive(Debug, Default)]
+pub(crate) struct RecentChanges {
+    count: u64,
+    /// The number of each change and its bounds. A later one on the same bounds takes its place.
+    last: VecDeque<(u64, (u64, u64))>,
+    /// The number of the last change whose place is no longer known.
+    forgotten: u64,
+}
+
+impl RecentChanges {
+    /// A number for [`Self::any_since`] that says that everything up to now is known.
+    pub(crate) const fn now(&self) -> u64 {
+        self.count
+    }
+
+    /// Something changed within `ranges`.
+    pub(crate) fn note(&mut self, ranges: &Ranges) {
+        self.count = self.count.wrapping_add(1);
+        let bounds = bounds_of(ranges);
+        let mut last = self.last.iter().rev().take(MAX_REPEATED);
+        if let Some(back) = last.position(|&(_, other)| other == bounds) {
+            let place = self.last.len().saturating_sub(back).saturating_sub(1);
+            self.last.remove(place);
+        } else if self.last.len() == MAX_CHANGES
+            && let Some((number, _)) = self.last.pop_front()
+        {
+            self.forgotten = number;
+        }
+        self.last.push_back((self.count, bounds));
+    }
+
+    /// Everything may have changed.
+    pub(crate) fn note_all(&mut self) {
+        self.count = self.count.wrapping_add(1);
+        self.forgotten = self.count;
+        self.last.clear();
+    }
+
+    /// Whether anything within `bounds` may have changed after [`Self::now`] was `then`.
+    pub(crate) fn any_since(&self, then: u64, bounds: (u64, u64)) -> bool {
+        self.forgotten > then
+            || self
+                .last
+                .iter()
+                .rev()
+                .take_while(|&&(number, _)| number > then)
+                .any(|&(_, (start, end))| start < bounds.1 && bounds.0 < end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers that look random and are the same on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % sides
+        }
+
+        fn ranges(&mut self) -> Vec<(u64, u64)> {
+            let first = self.roll(40);
+            let gap = 1 + self.roll(6);
+            let len = self.roll(12);
+            vec![(first, len), (first + len + gap, 1 + self.roll(5))]
+        }
+    }
+
+    #[test]
+    fn lookups_by_address_say_what_a_search_through_everything_says() {
+        let mut dice = Dice(7);
+        let mut index = ByAddress::default();
+        let mut there: Vec<(u32, Vec<(u64, u64)>)> = Vec::new();
+        for id in 0..600 {
+            if there.len() < 6 || dice.roll(2) == 0 {
+                let ranges = dice.ranges();
+                index.add(id, &ranges);
+                there.push((id, ranges));
+            } else {
+                let at = usize::try_from(dice.roll(there.len() as u64)).unwrap();
+                let (gone, ranges) = there.swap_remove(at);
+                index.remove(gone, &ranges);
+            }
+            let on = |byte: u64| -> Vec<u32> {
+                let has = |ranges: &[(u64, u64)]| {
+                    ranges
+                        .iter()
+                        .any(|&(start, len)| (start..start + len).contains(&byte))
+                };
+                let mut ids: Vec<u32> = there
+                    .iter()
+                    .filter(|(_, ranges)| has(ranges))
+                    .map(|&(id, _)| id)
+                    .collect();
+                ids.sort_unstable();
+                ids
+            };
+            let bytes: Vec<Vec<u32>> = (0..80).map(on).collect();
+            for (byte, ids) in (0..).zip(&bytes) {
+                assert_eq!(index.on(&[(byte, 1)]), *ids, "{byte}");
+                assert_eq!(index.any_on(&[(byte, 1)]), !ids.is_empty(), "{byte}");
+            }
+            let query = dice.ranges();
+            let mut wanted: Vec<u32> = query
+                .iter()
+                .flat_map(|&(start, len)| start..start + len)
+                .flat_map(|byte| bytes[usize::try_from(byte).unwrap()].clone())
+                .collect();
+            wanted.sort_unstable();
+            wanted.dedup();
+            assert_eq!(index.on(&query), wanted);
+
+            // As few stretches as those lists allow, and as few ranges as the bytes do.
+            let lists = bytes
+                .chunk_by(|a, b| a == b)
+                .filter(|run| !run[0].is_empty());
+            assert_eq!(index.0.len(), lists.count());
+            let used = |run: &&[Vec<u32>]| !run[0].is_empty();
+            let runs = bytes.chunk_by(|a, b| a.is_empty() == b.is_empty());
+            let covered: Vec<(u64, u64)> = index.covered().collect();
+            assert_eq!(covered.len(), runs.filter(used).count());
+            let used = bytes.iter().filter(|ids| !ids.is_empty()).count();
+            assert_eq!(
+                covered.iter().map(|range| range.1).sum::<u64>(),
+                used as u64
+            );
+            let ends = covered.first().zip(covered.last());
+            let bounds = ends.map_or((u64::MAX, 0), |(first, last)| (first.0, last.0 + last.1));
+            assert_eq!(index.bounds(), bounds);
+        }
+        index.clear();
+        assert_eq!(index.covered().next(), None);
+        assert_eq!(index.bounds(), (u64::MAX, 0));
+    }
+
+    #[test]
+    fn a_change_counts_for_the_memory_that_it_touches_and_from_then_on() {
+        let mut changes = RecentChanges::default();
+        assert!(!changes.any_since(changes.now(), (0, u64::MAX)));
+        changes.note(&[(10, 5), (30, 5)]);
+        let first = changes.now();
+        assert!(!changes.any_since(first, (0, 100)));
+        for (bounds, touched) in [
+            ((0, 10), false),
+            ((0, 11), true),
+            // Between the two ranges: the bounds are all that is kept.
+            ((20, 21), true),
+            ((34, 40), true),
+            ((35, 40), false),
+        ] {
+            assert_eq!(changes.any_since(0, bounds), touched, "{bounds:?}");
+        }
+        changes.note(&[(50, 5)]);
+        changes.note(&[(50, 5)]);
+        assert_eq!(changes.last.len(), 2);
+        assert!(changes.any_since(changes.now() - 1, (50, 51)));
+        assert!(!changes.any_since(first, (10, 11)));
+        assert!(changes.any_since(0, (10, 11)));
+    }
+
+    #[test]
+    fn what_changes_again_and_again_takes_one_place() {
+        let mut changes = RecentChanges::default();
+        changes.note(&[(5000, 1)]);
+        let then = changes.now();
+        for _ in 0..MAX_CHANGES {
+            for target in 0..MAX_REPEATED as u64 {
+                changes.note(&[(target * 10, 5)]);
+            }
+        }
+        assert_eq!(changes.last.len(), MAX_REPEATED + 1);
+        assert!(!changes.any_since(then, (5000, 5001)));
+        // The last round changed all of them, and nothing before it counts twice.
+        let round = changes.now() - MAX_REPEATED as u64;
+        for target in 0..MAX_REPEATED as u64 {
+            let bounds = (target * 10, target * 10 + 1);
+            assert!(changes.any_since(round + target, bounds));
+            assert!(!changes.any_since(round + target + 1, bounds));
+        }
+    }
+
+    #[test]
+    fn what_is_forgotten_may_have_changed_anything() {
+        let mut changes = RecentChanges::default();
+        changes.note(&[(1000, 1)]);
+        let then = changes.now();
+        for number in 0..MAX_CHANGES as u64 {
+            assert!(!changes.any_since(then, (5000, 5001)));
+            changes.note(&[(2000 + number * 2, 1)]);
+        }
+        assert!(
+            !changes.any_since(then, (5000, 5001)),
+            "only an older one left"
+        );
+        assert!(changes.any_since(then - 1, (5000, 5001)));
+        changes.note(&[(3000, 1)]);
+        assert!(changes.any_since(then, (5000, 5001)));
+        let then = changes.now();
+        changes.note_all();
+        assert!(changes.any_since(then, (5000, 5001)));
+        assert!(!changes.any_since(changes.now(), (5000, 5001)));
+    }
+}

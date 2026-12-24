@@ -1,6 +1,10 @@
 //! Textures that the GPU drew, sampled without a trip through guest memory.
 
-use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryReader, block_linear_footprint_bytes};
+use std::cell::RefCell;
+
+use viberden_gpu_core::maxwell::{
+    GpuExecError, GpuMemoryBus, GpuMemoryReader, block_linear_footprint_bytes,
+};
 use viberden_gpu_core::maxwell::{
     Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool,
     Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget,
@@ -591,6 +595,98 @@ fn a_texture_shows_the_rows_that_it_has_of_a_taller_surface() {
         assert_eq!(scene.sample(header, 0), (bytes_of(RED), 0), "{mode:?}");
         scene.finish();
     }
+}
+
+/// What the program shows of the texture that it showed before.
+fn show_again(scene: &mut Scene) -> [u8; 4] {
+    scene.sink.draw(&scene.show, &mut scene.bus).unwrap();
+    land(scene, TARGET);
+    let mut texel = [0; 4];
+    scene
+        .bus
+        .read_gpu(GpuVAddr::new(TARGET), &mut texel)
+        .unwrap();
+    texel
+}
+
+/// Brings the surface at `at` to guest memory, whose pages are watched from then on.
+fn land(scene: &mut Scene, at: u64) {
+    let surface = [(scene.bus.phys_offset + at, u64::from(SIDE * SIDE * 4))];
+    let offset = scene.bus.phys_offset;
+    let bus = RefCell::new(&mut scene.bus);
+    scene
+        .sink
+        .land_handle()
+        .land_overlapping_phys_ranges_with_rearm(
+            "",
+            &surface,
+            &mut |id, writes, still_current| {
+                let mut bus = bus.borrow_mut();
+                bus.land_gpu_image_producer_ranges(id, writes, still_current)
+            },
+            &mut |ranges| {
+                let bus = bus.borrow();
+                let pages = |&(start, len): &(u64, u64)| bus.page_stamps(start - offset, len);
+                let stamps = ranges.iter().flat_map(pages).collect();
+                (stamps, bus.global_write_epoch())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn draws_with_the_same_texture_follow_what_happens_to_its_surface() {
+    const ELSEWHERE: u64 = TEXTURE + 0x4000;
+    let surface = block_surface(TEXTURE, SIDE, SIDE, 0);
+    let header = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 0, 1);
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    scene.paint(surface, 0, RED);
+    assert_eq!(scene.sample(header, 0).0, bytes_of(RED));
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+    // Others come and go around it.
+    scene.paint(block_surface(ELSEWHERE, SIDE, SIDE, 0), 0, GREEN);
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+    scene.paint(surface, 0, BLUE);
+    assert_eq!(show_again(&mut scene), bytes_of(BLUE));
+
+    // The guest writes there, with and without a draw in between that finds it in memory.
+    for (byte, draws) in [(0x55, 0), (0x66, 1), (0x77, 2)] {
+        land(&mut scene, TEXTURE);
+        for _ in 0..draws {
+            assert_eq!(show_again(&mut scene), bytes_of(BLUE));
+        }
+        scene.bus.cpu_write(TEXTURE, &[byte; 0x1000]);
+        assert_eq!(show_again(&mut scene), [byte; 4], "after {draws} draws");
+        scene.paint(surface, 0, BLUE);
+        assert_eq!(show_again(&mut scene), bytes_of(BLUE));
+    }
+
+    // Another image over the same memory.
+    let mut twice_as_wide = block_surface(TEXTURE, SIDE * 2, SIDE, 0);
+    twice_as_wide.slot = 0;
+    scene.paint(twice_as_wide, 0, GREEN);
+    assert_eq!(show_again(&mut scene), bytes_of(GREEN));
+    scene.finish();
+}
+
+#[test]
+fn a_texture_that_a_draw_writes_to_is_copied_first() {
+    let surface = block_surface(TEXTURE, SIDE, SIDE, 0);
+    let header = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 0, 1);
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    scene.paint(surface, 0, RED);
+    assert_eq!(scene.sample(header, 0).0, bytes_of(RED));
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+    // The same texture and program, with the texture as the target.
+    let elsewhere = scene.show.clone();
+    scene.show.rt0 = Some(surface);
+    scene.show.render_targets = vec![Some(surface)];
+    for _ in 0..2 {
+        scene.sink.draw(&scene.show, &mut scene.bus).unwrap();
+    }
+    scene.show = elsewhere;
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+    scene.finish();
 }
 
 #[test]

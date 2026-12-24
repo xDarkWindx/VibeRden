@@ -21,7 +21,8 @@ use super::{
 use crate::maxwell_3d_state::{
     BlendState, Maxwell3dSamplerConfig, Maxwell3dTextureUpload, MaxwellDepthFormat, SampleGrid,
 };
-use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfacePackingMeta};
+use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfacePackingMeta, bounds_of_all};
+use crate::shared_list::SharedList;
 
 #[derive(Clone, Copy)]
 pub(crate) enum DrawKind<'a> {
@@ -130,6 +131,25 @@ pub(crate) enum ResidentTexSource {
     },
 }
 
+impl ResidentTexSource {
+    /// The surfaces that it is read from.
+    pub(crate) fn surfaces(&self) -> impl Iterator<Item = &ResidentSurfaceKey> {
+        let (one, slices) = match self {
+            Self::Direct { surface_key, .. } | Self::FeedbackCopy { surface_key, .. } => {
+                (Some(surface_key), &[][..])
+            }
+            Self::MipChainAssemble { mips, .. } => (None, mips.as_ref()),
+        };
+        one.into_iter()
+            .chain(slices.iter().map(|slice| &slice.surface))
+    }
+
+    /// The first byte of those surfaces and the one past the last.
+    pub(crate) fn bounds(&self) -> (u64, u64) {
+        bounds_of_all(self.surfaces())
+    }
+}
+
 /// Resident RT/ZETA bound as a texture slot in a draw (`Lote 3C-1`).
 #[derive(Debug, Clone)]
 pub(crate) struct ResidentTexBinding {
@@ -157,6 +177,8 @@ pub(crate) struct ResidentSurfaceSnapshot {
     pub(crate) footprint_bytes: usize,
     pub(crate) last_used_seq: u64,
 }
+
+pub(crate) type SurfaceList = SharedList<ResidentSurfaceSnapshot>;
 
 /// Color RT clear parameters for [`Maxwell3dVkSession::resident_clear_surface`].
 pub(crate) struct ResidentClearColorReq<'a> {

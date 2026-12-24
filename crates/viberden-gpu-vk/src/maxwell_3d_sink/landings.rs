@@ -7,8 +7,8 @@ use std::sync::{Mutex, PoisonError};
 use ash::vk;
 use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion};
 
-use crate::maxwell_3d::ResidentSurfaceSnapshot;
-use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfaceLayout, ranges_overlap};
+use super::surface_mirror::Surfaces;
+use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfaceLayout};
 
 /// Kinds of landing told apart; the ones past it count together.
 const MAX_KINDS: usize = 256;
@@ -26,13 +26,13 @@ impl ImageLandings {
     pub(super) fn record_texture(
         &self,
         tic: &TicDescriptor,
-        snapshots: &[ResidentSurfaceSnapshot],
+        surfaces: Surfaces<'_, '_>,
         phys_ranges: &[(u64, u64)],
         why: &'static str,
     ) {
         let mut kind = format!("texture ({why}) ");
         describe_texture(&mut kind, tic);
-        self.record(kind, dirty_under(snapshots, phys_ranges), phys_ranges);
+        self.record(kind, drawn_on(surfaces, phys_ranges), phys_ranges);
     }
 
     /// A surface that the GPU draws on where another one is, which could not hand its bytes over
@@ -40,14 +40,14 @@ impl ImageLandings {
     pub(super) fn record_target(
         &self,
         target: &ResidentSurfaceKey,
-        snapshots: &[ResidentSurfaceSnapshot],
+        surfaces: Surfaces<'_, '_>,
         why: &'static str,
     ) {
         let mut kind = format!("target ({why}) ");
         describe_surface(&mut kind, target, None);
         self.record(
             kind,
-            dirty_under(snapshots, &target.phys_ranges).filter(|(key, _)| *key != target),
+            drawn_on(surfaces, &target.phys_ranges).filter(|(key, _)| *key != target),
             &target.phys_ranges,
         );
     }
@@ -110,13 +110,12 @@ impl ImageLandings {
     }
 }
 
-fn dirty_under<'a>(
-    snapshots: &'a [ResidentSurfaceSnapshot],
+fn drawn_on<'a>(
+    surfaces: Surfaces<'a, '_>,
     phys_ranges: &[(u64, u64)],
-) -> impl Iterator<Item = (&'a ResidentSurfaceKey, Option<vk::Format>)> {
-    snapshots
-        .iter()
-        .filter(move |s| s.dirty_on_gpu && ranges_overlap(&s.key.phys_ranges, phys_ranges))
+) -> impl Iterator<Item = (&'a ResidentSurfaceKey, Option<vk::Format>)> + use<'a> {
+    surfaces
+        .drawn_on(phys_ranges)
         .map(|s| (&s.key, Some(s.base_format)))
 }
 

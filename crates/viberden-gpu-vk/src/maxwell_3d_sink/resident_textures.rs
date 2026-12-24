@@ -14,7 +14,7 @@ use viberden_types::{ByteLen, GpuVAddr};
 
 use super::ranges::PhysRangeList;
 use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
-use super::textures::{ResidentTexLookupCtx, candidate_snapshots, tex_sample_grid};
+use super::textures::{ResidentTexLookupCtx, tex_sample_grid};
 use super::tic::{
     BlockLinearMipLayout, compute_block_linear_mip_layout_stack, compute_tic_cache_footprint,
     sampled_levels, tic_format_info, tic_host_swizzle, tic_is_stencil_sampling,
@@ -393,11 +393,7 @@ impl<'a> SampledTexture<'a> {
         bus: &dyn GpuMemoryBus,
     ) -> Option<FoundLevel> {
         let &(first_phys, _) = phys_ranges.first()?;
-        let candidates = match ctx.snapshot_first_phys {
-            Some(first_map) => Some(first_map.get(&first_phys)?.as_slice()),
-            None => None,
-        };
-        for surface in candidate_snapshots(ctx.snapshots, candidates) {
+        for surface in ctx.surfaces.starting_at(first_phys) {
             if !starts_with(&surface.key, phys_ranges) {
                 continue;
             }
@@ -493,12 +489,11 @@ impl<'a> SampledTexture<'a> {
         }
         // Cheap way out for the many textures that no surface has to do with.
         if self.first_level == 0
-            && let Some(first_map) = ctx.snapshot_first_phys
             && let Ok(ranges) =
                 ctx.phys_range_cache
                     .resolve(self.tic.address, ByteLen::new(4096), bus)
             && let Some(&(first_phys, _)) = ranges.first()
-            && !first_map.contains_key(&first_phys)
+            && ctx.surfaces.starting_at(first_phys).next().is_none()
         {
             return Ok(ctx.goes_through_memory("no_level_drawn"));
         }
@@ -686,10 +681,7 @@ impl<'a> SampledTexture<'a> {
         ctx: &ResidentTexLookupCtx<'_>,
     ) -> Result<MipChainSlice, &'static str> {
         let turing_gob_swap = ctx.converts_with_gob_swap.ok_or("policy")?;
-        let mut drawn = ctx
-            .snapshots
-            .iter()
-            .filter(|snap| snap.dirty_on_gpu && ranges_overlap(&snap.key.phys_ranges, phys_ranges));
+        let mut drawn = ctx.surfaces.drawn_on(phys_ranges);
         let surface = drawn.next().ok_or("nothing_drawn")?;
         if drawn.next().is_some() {
             return Err("several_surfaces");
@@ -1005,7 +997,7 @@ pub(super) fn try_resolve_resident_tex_binding(
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(bool, Option<PhysRangeList>), GpuExecError> {
     ctx.through_memory = "no_surfaces";
-    if ctx.snapshots.is_empty() {
+    if ctx.surfaces.list().is_empty() {
         return Ok((false, None));
     }
     // The heap declares every texture as float, and a stencil reads as an integer.

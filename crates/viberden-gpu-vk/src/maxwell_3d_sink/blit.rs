@@ -97,12 +97,12 @@ impl VkMaxwell3dSink {
         //   R32_SFLOAT image` and `vkCmdBlitImage` into `dst`.
         let mut src_is_depth_copy = false;
         let mut dst_is_depth_copy = false;
+        let surfaces = self.mirror.surfaces(&snapshots);
         if !is_verify_blit
             && src_vk_format == vk::Format::R32_SFLOAT
             && !ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges)
-            && let Some(depth_snap) = snapshots.iter().find(|s| {
-                s.dirty_on_gpu
-                    && s.key.is_depth_stencil
+            && let Some(depth_snap) = surfaces.drawn_on(&src_key.phys_ranges).find(|s| {
+                s.key.is_depth_stencil
                     && s.key.bpp_bytes == 4
                     && s.key.zeta_guest_format == Some(0x0A)
                     && s.key.width == src_key.width
@@ -114,9 +114,9 @@ impl VkMaxwell3dSink {
             let can_keep_dst_depth = dst_full_overwrite
                 && forward_1to1
                 && dst_vk_format == vk::Format::R32_SFLOAT
-                && !snapshots
-                    .iter()
-                    .any(|s| s.key == dst_key && !s.key.is_depth_stencil);
+                && surfaces
+                    .get(&dst_key)
+                    .is_none_or(|s| s.key.is_depth_stencil);
             src_key = depth_snap.key.clone();
             src_vk_format = depth_snap.base_format;
             src_is_depth_copy = true;
@@ -135,10 +135,9 @@ impl VkMaxwell3dSink {
             && same_guest_format
             && !src_is_depth_copy
             && !ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges)
-            && !snapshots.iter().any(|s| s.key == src_key)
-            && let Some(src_alias) = snapshots.iter().find(|s| {
-                s.dirty_on_gpu
-                    && !s.key.is_depth_stencil
+            && surfaces.get(&src_key).is_none()
+            && let Some(src_alias) = surfaces.drawn_on(&src_key.phys_ranges).find(|s| {
+                !s.key.is_depth_stencil
                     && s.key.bpp_bytes == src_key.bpp_bytes
                     && s.key.width == src_key.width
                     && s.key.height == src_key.height
@@ -149,9 +148,9 @@ impl VkMaxwell3dSink {
             src_key = src_alias.key.clone();
             src_vk_format = src_alias.base_format;
             if dst_full_overwrite {
-                let dst_other_fmt = snapshots
-                    .iter()
-                    .any(|s| s.key == dst_key && s.base_format != src_alias.base_format);
+                let dst_other_fmt = surfaces
+                    .get(&dst_key)
+                    .is_some_and(|s| s.base_format != src_alias.base_format);
                 if !dst_other_fmt {
                     dst_key.canonical_format = src_alias.key.canonical_format;
                     dst_vk_format = src_alias.base_format;
@@ -160,12 +159,8 @@ impl VkMaxwell3dSink {
         }
         let distinct_overlap =
             src_key != dst_key && ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges);
-        let resident_format = |key: &ResidentSurfaceKey| {
-            snapshots
-                .iter()
-                .find(|s| &s.key == key)
-                .map(|s| s.base_format)
-        };
+        let resident_format =
+            |key: &ResidentSurfaceKey| surfaces.get(key).map(|surface| surface.base_format);
         let (src_resident, dst_resident) = (resident_format(&src_key), resident_format(&dst_key));
         // A 1:1 copy between sRGB/UNORM aliases stays resident as a raw image copy.
         let format_mismatch = (src_resident.is_some_and(|f| f != src_vk_format)
@@ -217,7 +212,7 @@ impl VkMaxwell3dSink {
             .pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?
             .superseded;
 
-        let src_snap = snapshots.iter().find(|s| s.key == src_key);
+        let src_snap = self.mirror.surfaces(&snapshots).get(&src_key);
         let src_hit = src_snap.is_some_and(|s| {
             s.dirty_on_gpu
                 || (!s.page_stamps.is_empty()
@@ -256,7 +251,7 @@ impl VkMaxwell3dSink {
             bus.region_write_epoch_for_gpu_range(op.src.address, ByteLen::new(src_footprint))
         };
 
-        let dst_snap = snapshots.iter().find(|s| s.key == dst_key);
+        let dst_snap = self.mirror.surfaces(&snapshots).get(&dst_key);
         let dst_hit = dst_snap.is_some_and(|s| {
             s.dirty_on_gpu
                 || (!s.page_stamps.is_empty()
@@ -422,7 +417,7 @@ impl VkMaxwell3dSink {
             && self.device_caps_synced
             && self.worker.is_some()
             && self.cached_mirror_epoch != 0
-            && Arc::ptr_eq(&snapshots, &self.mirror.snapshots)
+            && self.mirror.surfaces(&snapshots).are_current()
             && snapshots.len()
                 < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
         {
@@ -432,11 +427,7 @@ impl VkMaxwell3dSink {
             let mut pre_mark_ranges: Vec<(u64, u64)> = Vec::new();
             let mut added_unknown_storage = false;
 
-            let src_existing = self
-                .mirror
-                .by_key
-                .get(&req.src_key)
-                .and_then(|&idx| snapshots.get(idx));
+            let src_existing = self.mirror.surfaces(&snapshots).get(&req.src_key);
             let src_img_id = if let Some(s) = src_existing {
                 if req.initial_src.is_some()
                     || req.src_region_write_epoch.is_some()
@@ -455,15 +446,7 @@ impl VkMaxwell3dSink {
                 }
                 s.image_id
             } else {
-                for s in snapshots.iter() {
-                    if !s.dirty_on_gpu
-                        && s.key != req.src_key
-                        && ranges_overlap(&s.key.phys_ranges, &req.src_key.phys_ranges)
-                        && !removed_ids.contains(&s.image_id)
-                    {
-                        removed_ids.push(s.image_id);
-                    }
-                }
+                removed_ids.extend(self.mirror.surfaces(&snapshots).replaced_by(&req.src_key));
                 let new_id = self.alloc_image_id();
                 req.pre_assigned_src_image_id = Some(new_id);
                 let supports_storage = if src_is_depth_copy {
@@ -495,11 +478,7 @@ impl VkMaxwell3dSink {
                 new_id
             };
 
-            let dst_existing = self
-                .mirror
-                .by_key
-                .get(&req.dst_key)
-                .and_then(|&idx| snapshots.get(idx));
+            let dst_existing = self.mirror.surfaces(&snapshots).get(&req.dst_key);
             let (dst_img_id, mut dst_snap_next) = if let Some(s) = dst_existing {
                 let mut next = s.clone();
                 if req.initial_dst.is_some() {
@@ -512,15 +491,7 @@ impl VkMaxwell3dSink {
                 }
                 (s.image_id, next)
             } else {
-                for s in snapshots.iter() {
-                    if !s.dirty_on_gpu
-                        && s.key != req.dst_key
-                        && ranges_overlap(&s.key.phys_ranges, &req.dst_key.phys_ranges)
-                        && !removed_ids.contains(&s.image_id)
-                    {
-                        removed_ids.push(s.image_id);
-                    }
-                }
+                removed_ids.extend(self.mirror.surfaces(&snapshots).replaced_by(&req.dst_key));
                 let new_id = self.alloc_image_id();
                 req.pre_assigned_dst_image_id = Some(new_id);
                 let supports_storage = if dst_is_depth_copy {

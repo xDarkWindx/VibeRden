@@ -40,7 +40,7 @@ use super::tic::{
 
 use super::worker::{ActiveSessionKey, WorkerMsg, empty_bytes_arc};
 use crate::maxwell_3d::{
-    MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
+    MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, SurfaceList,
     map_tic_format_to_vk,
 };
 
@@ -723,11 +723,10 @@ pub(super) fn fetch_bindless_heap(
                     if !overlap_phys.is_empty()
                         && let Some(res_ctx) = resident_ctx.as_deref()
                     {
-                        let is_mismatched_transient_alias = res_ctx.snapshots.iter().any(|s| {
-                            s.dirty_on_gpu
-                                && ranges_overlap(&s.key.phys_ranges, &overlap_phys)
-                                && s.key.phys_ranges.as_ref() != overlap_phys.as_slice()
-                        });
+                        let is_mismatched_transient_alias = res_ctx
+                            .surfaces
+                            .drawn_on(&overlap_phys)
+                            .any(|s| s.key.phys_ranges.as_ref() != overlap_phys.as_slice());
                         if is_mismatched_transient_alias {
                             out.skipped = out.skipped.saturating_add(1);
                             continue;
@@ -1461,7 +1460,7 @@ impl CachedBindlessHeapState {
         mirror_epoch: u64,
         topology_epoch: u64,
         land_epoch: u64,
-        snapshots: &[ResidentSurfaceSnapshot],
+        snapshots: &SurfaceList,
         active_write_ranges: &[(u64, u64)],
         general_feedback: bool,
         submit_seq: u64,
@@ -2692,7 +2691,7 @@ mod tests {
             1,
             1,
             1,
-            &[],
+            &SurfaceList::default(),
             &[],
             true,
             0,
@@ -2711,7 +2710,7 @@ mod tests {
             1,
             1,
             1,
-            &[],
+            &SurfaceList::default(),
             &[],
             true,
             0,
@@ -2878,7 +2877,7 @@ mod tests {
             1,
             1,
             1,
-            &[],
+            &SurfaceList::default(),
             &[],
             true,
             0,
@@ -2899,7 +2898,7 @@ mod tests {
             1,
             1,
             1,
-            &[],
+            &SurfaceList::default(),
             &[],
             true,
             0,
@@ -2919,7 +2918,7 @@ mod tests {
             1,
             1,
             1,
-            &[],
+            &SurfaceList::default(),
             &[],
             true,
             0,
@@ -3057,7 +3056,7 @@ mod tests {
             1,
             1,
             1,
-            &[],
+            &SurfaceList::default(),
             &[],
             true,
             1,
@@ -3077,7 +3076,7 @@ mod tests {
             1,
             1,
             1,
-            &[],
+            &SurfaceList::default(),
             &[],
             true,
             2,
@@ -3096,7 +3095,7 @@ mod tests {
             1,
             1,
             1,
-            &[],
+            &SurfaceList::default(),
             &[],
             true,
             65,
@@ -3116,7 +3115,7 @@ mod tests {
             1,
             1,
             1,
-            &[],
+            &SurfaceList::default(),
             &[],
             true,
             66,

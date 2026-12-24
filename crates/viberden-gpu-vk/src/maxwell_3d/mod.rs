@@ -113,6 +113,7 @@ pub(crate) use requests::{
     ResidentDrawOutput, ResidentDrawRequest, ResidentGraphicsStorageImageReq,
     ResidentRtAttachmentReq, ResidentSsboUpdate, ResidentSurfaceReadbackBytes,
     ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, ResidentZetaAttachmentReq,
+    SurfaceList,
 };
 use resident_draw::{ActivePassFastKey, ActiveRenderPassKey, ResidentDrawScratch};
 use ssbos::ResidentSsboBuffers;

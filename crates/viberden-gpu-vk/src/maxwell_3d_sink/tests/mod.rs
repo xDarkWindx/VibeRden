@@ -798,6 +798,11 @@ impl GpuMemoryBus for ResidentTestBus {
         Some(self.write_epoch)
     }
 
+    /// All memory is one region, so the sink has to ask for the pages after any write.
+    fn physical_region_write_epoch(&self, _region: usize) -> Option<u64> {
+        Some(self.write_epoch)
+    }
+
     fn arm_ro_gpu_range(
         &mut self,
         gpu_va: GpuVAddr,

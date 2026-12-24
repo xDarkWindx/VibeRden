@@ -186,9 +186,6 @@ pub(super) struct StageTexBankMemo {
     via_header_index: bool,
     gmmu_gen: u64,
     host_epoch: Option<u64>,
-    mirror_epoch: u64,
-    topology_epoch: u64,
-    land_epoch: u64,
     all_resident_dirty: bool,
     /// Snapshot of `GpuMemoryBus::armed_invalidation_epoch` covering clean (`!dirty_on_gpu`)
     /// resident surfaces in `resident_bindings`, avoiding `PageLedger` locks across `mirror_epoch`
@@ -260,6 +257,10 @@ pub(super) struct StageTexBankMemo {
     sint_mask: u128,
     sampled_buffer_mask: u128,
     resident_bindings: Vec<(ResidentTexBinding, bool)>,
+    /// The first byte of the surfaces of each of `resident_bindings` and the one past the last.
+    resident_bounds: Box<[(u64, u64)]>,
+    /// Up to which change of the mirror those surfaces are known. `None`: not at all.
+    seen_changes: Option<u64>,
     resident_guest_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     as_tex_hits: u64,
     fb_copies: u64,
@@ -478,7 +479,7 @@ impl VkMaxwell3dSink {
                 self.config.turing_gob_swap,
                 ext_si_formats,
                 !is_verify_mode,
-                &snapshots,
+                self.mirror.surfaces(&snapshots),
                 &active_write_ranges,
                 &mut self.phys_range_cache,
                 bus,
@@ -497,7 +498,7 @@ impl VkMaxwell3dSink {
                         self.config.turing_gob_swap,
                         ext_si_formats,
                         !is_verify_mode,
-                        &snapshots,
+                        self.mirror.surfaces(&snapshots),
                         &active_write_ranges,
                         &mut self.phys_range_cache,
                         bus,
@@ -516,7 +517,7 @@ impl VkMaxwell3dSink {
                 self.config.turing_gob_swap,
                 ext_si_formats,
                 !is_verify_mode,
-                &snapshots,
+                self.mirror.surfaces(&snapshots),
                 &active_write_ranges,
                 &mut self.phys_range_cache,
                 bus,
@@ -557,15 +558,9 @@ impl VkMaxwell3dSink {
             .then(|| self.ensure_worker().ok().cloned())
             .flatten();
         let land_handle = &self.cached_land_handle;
-        let snapshot_first_phys =
-            if self.cached_mirror_epoch != 0 && Arc::ptr_eq(&snapshots, &self.mirror.snapshots) {
-                Some(&self.mirror.by_first_phys)
-            } else {
-                None
-            };
+        let surfaces = self.mirror.surfaces(&snapshots);
         let mut res_tex_ctx = ResidentTexLookupCtx {
-            snapshots: &snapshots,
-            snapshot_first_phys,
+            surfaces,
             topology_epoch: cur_topology_for_memo,
             land_epoch: cur_land_for_memo,
             active_write_ranges: &active_write_ranges,
@@ -614,8 +609,7 @@ impl VkMaxwell3dSink {
         } else {
             0
         };
-        let use_snap_map_tex =
-            self.cached_mirror_epoch != 0 && Arc::ptr_eq(&snapshots, &self.mirror.snapshots);
+        let use_snap_map_tex = self.cached_mirror_epoch != 0 && surfaces.are_current();
         for (bank, bank_memo, stage, bindings, shader_key_opt, stage_cbufs) in [
             (
                 &mut vs_bank,
@@ -674,161 +668,129 @@ impl VkMaxwell3dSink {
                     && m.gmmu_gen == gmmu_gen
                     && m.host_epoch == cur_host_for_memo
                     && m.tex_cache_eviction_gen == cur_evict_gen;
-                let res_epochs_ok = if !base_key_ok {
-                    false
-                } else if m.resident_bindings.is_empty() {
-                    if m.topology_epoch == cur_topology_for_memo {
-                        true
-                    } else if use_snap_map_tex
-                        && m.normal_tex_phys_valid
-                        && !self.mirror.covers_any(
-                            &m.normal_tex_phys_ranges,
-                            m.normal_tex_phys_min,
-                            m.normal_tex_phys_max,
-                        )
-                    {
-                        m.topology_epoch = cur_topology_for_memo;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    let feedback_ok = if m.fb_copies == 0 {
-                        active_write_ranges.is_empty()
-                            || m.resident_bindings.iter().all(|(rb, _)| match &rb.source {
-                                ResidentTexSource::Direct { surface_key, .. } => {
-                                    !ranges_overlap(&surface_key.phys_ranges, &active_write_ranges)
-                                }
-                                ResidentTexSource::MipChainAssemble { mips, .. } => {
-                                    mips.iter().all(|MipChainSlice { surface: k, .. }| {
-                                        !ranges_overlap(&k.phys_ranges, &active_write_ranges)
-                                    })
-                                }
-                                ResidentTexSource::FeedbackCopy { .. } => false,
-                            })
-                    } else {
-                        m.active_write_ranges == active_write_ranges
-                    };
-                    if !feedback_ok {
-                        false
-                    } else if m.topology_epoch == cur_topology_for_memo
-                        && m.land_epoch == cur_land_for_memo
-                        && (m.all_resident_dirty
-                            || (m.res_armed_epoch.is_some() && m.res_armed_epoch == cur_armed_tex)
-                            || (!m.res_region_epochs.is_empty()
-                                && m.res_region_epochs.is_valid(bus))
-                            || (cur_armed_tex.is_none()
-                                && m.mirror_epoch == cur_mirror_for_memo
-                                && m.global_write_epoch == cg))
-                    {
-                        if !m.all_resident_dirty && m.res_armed_epoch.is_some() {
-                            m.res_armed_epoch = cur_armed_tex;
-                        }
-                        true
-                    } else if use_snap_map_tex && m.normal_tex_phys_valid {
-                        let pre_res_armed = bus.armed_invalidation_epoch();
-                        let mut clean_res_stamps: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
-                        let mut all_dirty_now = true;
-                        let rbs_lookup_ok =
-                            m.resident_bindings
-                                .iter_mut()
-                                .all(|(rb, _)| match &mut rb.source {
-                                    ResidentTexSource::Direct {
-                                        handle,
-                                        surface_key,
-                                        ..
-                                    }
-                                    | ResidentTexSource::FeedbackCopy {
-                                        handle,
-                                        surface_key,
-                                        ..
-                                    } => self
-                                        .mirror
-                                        .by_key
-                                        .get(surface_key)
-                                        .and_then(|&idx| snapshots.get(idx))
-                                        .is_some_and(|s| {
-                                            if s.dirty_on_gpu {
-                                                *handle = s.handle;
-                                                return true;
-                                            }
-                                            all_dirty_now = false;
-                                            if s.page_stamps.is_empty() {
-                                                false
-                                            } else {
-                                                clean_res_stamps.push(&s.page_stamps);
-                                                *handle = s.handle;
-                                                true
-                                            }
-                                        }),
-                                    ResidentTexSource::MipChainAssemble { mips, .. } => {
-                                        mips.iter().all(
-                                            |MipChainSlice {
-                                                 surface: mip_key, ..
-                                             }| {
-                                                self.mirror
-                                                    .by_key
-                                                    .get(mip_key)
-                                                    .and_then(|&idx| snapshots.get(idx))
-                                                    .is_some_and(|s| {
-                                                        if s.dirty_on_gpu {
-                                                            true
-                                                        } else {
-                                                            all_dirty_now = false;
-                                                            if s.page_stamps.is_empty() {
-                                                                false
-                                                            } else {
-                                                                clean_res_stamps
-                                                                    .push(&s.page_stamps);
-                                                                true
-                                                            }
-                                                        }
-                                                    })
-                                            },
-                                        )
-                                    }
-                                });
-                        // Capture lock-free region epochs BEFORE `validate_gpu_page_epochs` so any
-                        // concurrent CPU write either fails validation or bumps the epoch after.
-                        let pre_res_regions = if rbs_lookup_ok && !clean_res_stamps.is_empty() {
-                            ArmedRegionEpochs::capture_from_slices(bus, &clean_res_stamps)
-                        } else {
-                            ArmedRegionEpochs::NONE
-                        };
-                        let rbs_still_valid = rbs_lookup_ok
-                            && clean_res_stamps
-                                .iter()
-                                .all(|stamps| bus.validate_gpu_page_epochs(stamps));
-                        let normal_disjoint = m.topology_epoch == cur_topology_for_memo
-                            || !self.mirror.covers_any(
-                                &m.normal_tex_phys_ranges,
-                                m.normal_tex_phys_min,
-                                m.normal_tex_phys_max,
-                            );
-                        if rbs_still_valid && normal_disjoint {
-                            m.topology_epoch = cur_topology_for_memo;
-                            m.land_epoch = cur_land_for_memo;
-                            m.mirror_epoch = cur_mirror_for_memo;
-                            m.all_resident_dirty = all_dirty_now;
-                            m.res_armed_epoch = (!all_dirty_now && !pre_res_regions.is_empty())
-                                .then_some(pre_res_armed)
-                                .flatten();
-                            m.res_region_epochs = if all_dirty_now {
-                                ArmedRegionEpochs::NONE
-                            } else {
-                                pre_res_regions
-                            };
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
+                let changes = self.mirror.changes();
+                let untouched = |bounds: (u64, u64)| {
+                    let since = m.seen_changes;
+                    since.is_some_and(|seen| !changes.any_since(seen, bounds))
                 };
-                let key_ok = base_key_ok && res_epochs_ok;
+                let feedback_ok = if m.fb_copies != 0 {
+                    m.active_write_ranges == active_write_ranges
+                } else {
+                    // Hundreds of surfaces may make up one texture, so all of them at once first.
+                    let written = |&(start, end): &(u64, u64)| {
+                        let all = [(start, end.saturating_sub(start))];
+                        ranges_overlap(&all, &active_write_ranges)
+                    };
+                    active_write_ranges.is_empty()
+                        || m.resident_bindings.iter().zip(&m.resident_bounds).all(
+                            |((rb, _), bounds)| {
+                                !written(bounds)
+                                    || rb.source.surfaces().all(|key| {
+                                        !ranges_overlap(&key.phys_ranges, &active_write_ranges)
+                                    })
+                            },
+                        )
+                };
+                let normal_ok = if m.normal_tex_phys_valid {
+                    let (min, max) = (m.normal_tex_phys_min, m.normal_tex_phys_max);
+                    untouched((min, max))
+                        || !self.mirror.covers_any(&m.normal_tex_phys_ranges, min, max)
+                } else {
+                    untouched((0, u64::MAX))
+                };
+                let clean_ok = m.all_resident_dirty
+                    || (m.res_armed_epoch.is_some() && m.res_armed_epoch == cur_armed_tex)
+                    || (!m.res_region_epochs.is_empty() && m.res_region_epochs.is_valid(bus))
+                    || (cur_armed_tex.is_none() && m.global_write_epoch == cg);
+                let surfaces_ok = if !(base_key_ok && use_snap_map_tex && feedback_ok && normal_ok)
+                {
+                    false
+                } else if m.resident_bindings.is_empty()
+                    || (clean_ok && m.resident_bounds.iter().copied().all(untouched))
+                {
+                    if !m.all_resident_dirty && m.res_armed_epoch.is_some() {
+                        m.res_armed_epoch = cur_armed_tex;
+                    }
+                    true
+                } else {
+                    let pre_res_armed = bus.armed_invalidation_epoch();
+                    let mut clean_res_stamps: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
+                    let mut all_dirty_now = true;
+                    let rbs_lookup_ok = m.resident_bindings.iter_mut().all(|(rb, _)| match &mut rb
+                        .source
+                    {
+                        ResidentTexSource::Direct {
+                            handle,
+                            surface_key,
+                            ..
+                        }
+                        | ResidentTexSource::FeedbackCopy {
+                            handle,
+                            surface_key,
+                            ..
+                        } => surfaces.get(surface_key).is_some_and(|s| {
+                            if s.dirty_on_gpu {
+                                *handle = s.handle;
+                                return true;
+                            }
+                            all_dirty_now = false;
+                            if s.page_stamps.is_empty() {
+                                false
+                            } else {
+                                clean_res_stamps.push(&s.page_stamps);
+                                *handle = s.handle;
+                                true
+                            }
+                        }),
+                        ResidentTexSource::MipChainAssemble { mips, .. } => mips.iter().all(
+                            |MipChainSlice {
+                                 surface: mip_key, ..
+                             }| {
+                                surfaces.get(mip_key).is_some_and(|s| {
+                                    if s.dirty_on_gpu {
+                                        true
+                                    } else {
+                                        all_dirty_now = false;
+                                        if s.page_stamps.is_empty() {
+                                            false
+                                        } else {
+                                            clean_res_stamps.push(&s.page_stamps);
+                                            true
+                                        }
+                                    }
+                                })
+                            },
+                        ),
+                    });
+                    // Capture lock-free region epochs BEFORE `validate_gpu_page_epochs` so any
+                    // concurrent CPU write either fails validation or bumps the epoch after.
+                    let pre_res_regions = if rbs_lookup_ok && !clean_res_stamps.is_empty() {
+                        ArmedRegionEpochs::capture_from_slices(bus, &clean_res_stamps)
+                    } else {
+                        ArmedRegionEpochs::NONE
+                    };
+                    let rbs_still_valid = rbs_lookup_ok
+                        && clean_res_stamps
+                            .iter()
+                            .all(|stamps| bus.validate_gpu_page_epochs(stamps));
+                    if rbs_still_valid {
+                        m.all_resident_dirty = all_dirty_now;
+                        m.res_armed_epoch = (!all_dirty_now && !pre_res_regions.is_empty())
+                            .then_some(pre_res_armed)
+                            .flatten();
+                        m.res_region_epochs = if all_dirty_now {
+                            ArmedRegionEpochs::NONE
+                        } else {
+                            pre_res_regions
+                        };
+                    }
+                    rbs_still_valid
+                };
+                if surfaces_ok {
+                    m.seen_changes = Some(changes.now());
+                }
                 let uploaded_ok =
-                    if key_ok {
+                    if surfaces_ok {
                         if m.all_uploaded {
                             true
                         } else if m.normal_textures.iter().all(|t| {
@@ -1325,54 +1287,18 @@ impl VkMaxwell3dSink {
                     } else {
                         let mut clean_slices: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
                         let mut all_clean_ok = true;
-                        for (rb, _) in &resident_bindings {
-                            match &rb.source {
-                                ResidentTexSource::Direct { surface_key, .. }
-                                | ResidentTexSource::FeedbackCopy { surface_key, .. } => {
-                                    if let Some(s) = self
-                                        .mirror
-                                        .by_key
-                                        .get(surface_key)
-                                        .and_then(|&idx| snapshots.get(idx))
-                                    {
-                                        if !s.dirty_on_gpu {
-                                            if s.page_stamps.is_empty() {
-                                                all_clean_ok = false;
-                                                break;
-                                            }
-                                            clean_slices.push(&s.page_stamps);
-                                        }
-                                    } else {
-                                        all_clean_ok = false;
-                                        break;
-                                    }
+                        for key in resident_bindings
+                            .iter()
+                            .flat_map(|(rb, _)| rb.source.surfaces())
+                        {
+                            match surfaces.get(key) {
+                                Some(s) if s.dirty_on_gpu => {}
+                                Some(s) if !s.page_stamps.is_empty() => {
+                                    clean_slices.push(&s.page_stamps);
                                 }
-                                ResidentTexSource::MipChainAssemble { mips, .. } => {
-                                    for MipChainSlice {
-                                        surface: mip_key, ..
-                                    } in mips.iter()
-                                    {
-                                        if let Some(s) = self
-                                            .mirror
-                                            .by_key
-                                            .get(mip_key)
-                                            .and_then(|&idx| snapshots.get(idx))
-                                        {
-                                            if !s.dirty_on_gpu {
-                                                if s.page_stamps.is_empty() {
-                                                    all_clean_ok = false;
-                                                    break;
-                                                }
-                                                clean_slices.push(&s.page_stamps);
-                                            }
-                                        } else {
-                                            all_clean_ok = false;
-                                            break;
-                                        }
-                                    }
-                                    if !all_clean_ok {
-                                        break;
-                                    }
+                                _ => {
+                                    all_clean_ok = false;
+                                    break;
                                 }
                             }
                         }
@@ -1395,6 +1321,10 @@ impl VkMaxwell3dSink {
                             (None, ArmedRegionEpochs::NONE)
                         }
                     };
+                    let resident_bounds = resident_bindings
+                        .iter()
+                        .map(|(binding, _)| binding.source.bounds())
+                        .collect();
                     let memo_entry = StageTexBankMemo {
                         shader_key: *sk,
                         tic_pool: cmd.tic_pool,
@@ -1402,9 +1332,6 @@ impl VkMaxwell3dSink {
                         via_header_index: ctx.via_header_index,
                         gmmu_gen,
                         host_epoch: cur_host_for_memo,
-                        mirror_epoch: cur_mirror_for_memo,
-                        topology_epoch: cur_topology_for_memo,
-                        land_epoch: cur_land_for_memo,
                         all_resident_dirty,
                         res_armed_epoch,
                         res_region_epochs,
@@ -1440,6 +1367,8 @@ impl VkMaxwell3dSink {
                         sint_mask,
                         sampled_buffer_mask,
                         resident_bindings,
+                        resident_bounds,
+                        seen_changes: use_snap_map_tex.then(|| self.mirror.changes().now()),
                         resident_guest_ranges: res_tex_ctx
                             .out_guest_ranges
                             .get(res_range_base..)
@@ -1702,11 +1631,8 @@ impl VkMaxwell3dSink {
                                 ) {
                                 if !overlap_phys.is_empty() {
                                     let is_mismatched_transient_alias =
-                                        res_tex_ctx.snapshots.iter().any(|s| {
-                                            s.dirty_on_gpu
-                                                && ranges_overlap(&s.key.phys_ranges, &overlap_phys)
-                                                && s.key.phys_ranges.as_ref()
-                                                    != overlap_phys.as_slice()
+                                        surfaces.drawn_on(&overlap_phys).any(|s| {
+                                            s.key.phys_ranges.as_ref() != overlap_phys.as_slice()
                                         });
                                     if is_mismatched_transient_alias {
                                         cleared_tics.push(slot);
@@ -2747,17 +2673,6 @@ impl VkMaxwell3dSink {
                 ))?;
             verify_pre_rt_pixels.push(vec![0u8; dummy_len]);
         }
-        let use_snap_map =
-            self.cached_mirror_epoch != 0 && Arc::ptr_eq(&snapshots, &self.mirror.snapshots);
-        let lookup_snap = |map: &FxHashMap<ResidentSurfaceKey, usize>,
-                           k: &ResidentSurfaceKey|
-         -> Option<&ResidentSurfaceSnapshot> {
-            if use_snap_map {
-                map.get(k).and_then(|&idx| snapshots.get(idx))
-            } else {
-                snapshots.iter().find(|s| s.key == *k)
-            }
-        };
         let mut resident_rts = std::mem::take(&mut self.scratch_resident_rts);
         resident_rts.clear();
         let mut all_rt_dirty_handles: Option<Vec<Option<DirtyRt>>> = (!is_verify
@@ -2808,7 +2723,7 @@ impl VkMaxwell3dSink {
                         continue;
                     };
                     let (is_hit, is_dirty, snap_handle) = {
-                        let snap = lookup_snap(&self.mirror.by_key, key);
+                        let snap = self.mirror.surfaces(&snapshots).get(key);
                         let dirty = snap.is_some_and(|s| s.dirty_on_gpu);
                         let hit = snap.is_some_and(|s| {
                             s.dirty_on_gpu
@@ -2888,7 +2803,7 @@ impl VkMaxwell3dSink {
                     } = surface;
                     let footprint = *footprint;
                     let (is_hit, is_dirty, snap_handle) = {
-                        let snap = lookup_snap(&self.mirror.by_key, key);
+                        let snap = self.mirror.surfaces(&snapshots).get(key);
                         let dirty = snap.is_some_and(|s| s.dirty_on_gpu);
                         let hit = snap.is_some_and(|s| {
                             s.dirty_on_gpu
@@ -3183,7 +3098,12 @@ impl VkMaxwell3dSink {
             || resident_storage_images
                 .iter()
                 .filter(|r| r.writable)
-                .all(|r| lookup_snap(&self.mirror.by_key, &r.key).is_some_and(|s| s.dirty_on_gpu));
+                .all(|r| {
+                    self.mirror
+                        .surfaces(&snapshots)
+                        .get(&r.key)
+                        .is_some_and(|s| s.dirty_on_gpu)
+                });
         let mut uploaded_draw_textures: Vec<(u64, bool)> = Vec::new();
         for t in &normal_textures {
             if t.content_id != 0 && !t.is_texel_buffer && !t.pixels.is_empty() {
@@ -3423,12 +3343,17 @@ impl VkMaxwell3dSink {
 
         let all_rts_already_dirty = memo_hit_all_dirty
             || rt_keys.iter().flatten().all(|target| {
-                lookup_snap(&self.mirror.by_key, &target.surface.key)
+                self.mirror
+                    .surfaces(&snapshots)
+                    .get(&target.surface.key)
                     .is_some_and(|s| s.dirty_on_gpu)
             });
         let zeta_already_dirty = memo_hit_all_dirty
             || zeta_key_info.as_ref().is_none_or(|(zeta, _)| {
-                lookup_snap(&self.mirror.by_key, &zeta.key).is_some_and(|s| s.dirty_on_gpu)
+                self.mirror
+                    .surfaces(&snapshots)
+                    .get(&zeta.key)
+                    .is_some_and(|s| s.dirty_on_gpu)
             });
         self.scratch_active_write_ranges = active_write_ranges;
         if has_any_resident_write && let Some(ref mut heap) = self.cached_bindless_heap {
@@ -3496,26 +3421,27 @@ impl VkMaxwell3dSink {
             && self.device_caps_synced
             && self.worker.is_some()
             && self.cached_mirror_epoch != 0
-            && Arc::ptr_eq(&snapshots, &self.mirror.snapshots)
+            && self.mirror.surfaces(&snapshots).are_current()
         {
-            let all_present = rt_keys
-                .iter()
-                .flatten()
-                .all(|t| lookup_snap(&self.mirror.by_key, &t.surface.key).is_some())
-                && zeta_key_info
-                    .as_ref()
-                    .is_none_or(|(z, _)| lookup_snap(&self.mirror.by_key, &z.key).is_some())
+            let all_present = rt_keys.iter().flatten().all(|t| {
+                self.mirror
+                    .surfaces(&snapshots)
+                    .get(&t.surface.key)
+                    .is_some()
+            }) && zeta_key_info
+                .as_ref()
+                .is_none_or(|(z, _)| self.mirror.surfaces(&snapshots).get(&z.key).is_some())
                 && req
                     .resident_storage_images
                     .iter()
                     .filter(|r| r.writable)
-                    .all(|r| lookup_snap(&self.mirror.by_key, &r.key).is_some());
+                    .all(|r| self.mirror.surfaces(&snapshots).get(&r.key).is_some());
             if all_present {
                 let mut added_snaps: Vec<ResidentSurfaceSnapshot> = Vec::new();
                 let mut pre_mark_ranges: Vec<(u64, u64)> = Vec::new();
                 let mut newly_dirty_producers = Vec::new();
                 for target in rt_keys.iter().flatten() {
-                    if let Some(s) = lookup_snap(&self.mirror.by_key, &target.surface.key)
+                    if let Some(s) = self.mirror.surfaces(&snapshots).get(&target.surface.key)
                         && !s.dirty_on_gpu
                         && !added_snaps.iter().any(|a| a.key == s.key)
                     {
@@ -3528,7 +3454,7 @@ impl VkMaxwell3dSink {
                 }
                 if zeta_writes
                     && let Some((zeta, _)) = zeta_key_info.as_ref()
-                    && let Some(s) = lookup_snap(&self.mirror.by_key, &zeta.key)
+                    && let Some(s) = self.mirror.surfaces(&snapshots).get(&zeta.key)
                     && !s.dirty_on_gpu
                     && !added_snaps.iter().any(|a| a.key == s.key)
                 {
@@ -3539,7 +3465,7 @@ impl VkMaxwell3dSink {
                     added_snaps.push(next);
                 }
                 for r in req.resident_storage_images.iter().filter(|r| r.writable) {
-                    if let Some(s) = lookup_snap(&self.mirror.by_key, &r.key)
+                    if let Some(s) = self.mirror.surfaces(&snapshots).get(&r.key)
                         && !s.dirty_on_gpu
                         && !added_snaps.iter().any(|a| a.key == s.key)
                     {

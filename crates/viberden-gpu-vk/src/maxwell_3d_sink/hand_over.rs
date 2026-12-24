@@ -14,7 +14,7 @@ use super::worker::{ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg};
 use crate::maxwell_3d::{HandOverReq, ResidentSurfaceSnapshot, TargetFormat};
 use crate::resident_surfaces::{
     RESIDENT_SURFACE_MAX_ENTRIES, ResidentSurfaceKey, ResidentSurfaceLayout,
-    ResidentSurfacePackingMeta, ranges_overlap,
+    ResidentSurfacePackingMeta,
 };
 use crate::surface_bytes::HandOver;
 
@@ -117,35 +117,31 @@ impl VkMaxwell3dSink {
         if !self.device_caps_synced || self.worker.is_none() || self.cached_mirror_epoch == 0 {
             return Ok(HandedOver::Refused("no_session"));
         }
-        if self.mirror.snapshots.len() >= RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64) {
+        if self.mirror.len() >= RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64) {
             return Ok(HandedOver::Refused("too_many_surfaces"));
         }
-        if self.mirror.by_key.contains_key(next.key) {
+        if self.mirror.get(next.key).is_some() {
             return Ok(HandedOver::Refused("already_there"));
         }
-        let snapshots = Arc::clone(&self.mirror.snapshots);
-        let under = |snap: &&ResidentSurfaceSnapshot| {
-            ranges_overlap(&snap.key.phys_ranges, &next.key.phys_ranges)
-        };
-        let (drawn, clean): (Vec<_>, Vec<_>) = snapshots
-            .iter()
-            .filter(under)
-            .partition(|snap| snap.dirty_on_gpu);
-        if drawn.iter().chain(&clean).any(|snap| {
-            superseded.contains(&snap.image_id) || kept.iter().any(|other| *other.key == snap.key)
+        let snapshots = self.mirror.list();
+        let (drawn, clean): (Vec<_>, Vec<_>) = self
+            .mirror
+            .surfaces(&snapshots)
+            .on(&next.key.phys_ranges)
+            .into_iter()
+            .map(|snap| (snap.image_id, &snap.key, snap.dirty_on_gpu))
+            .partition(|&(.., drawn)| drawn);
+        if drawn.iter().chain(&clean).any(|&(image_id, key, _)| {
+            superseded.contains(&image_id) || kept.iter().any(|other| other.key == key)
         }) {
             return Ok(HandedOver::Refused("in_use"));
         }
-        let sources: Vec<&ResidentSurfaceKey> = drawn.iter().map(|snap| &snap.key).collect();
+        let sources: Vec<&ResidentSurfaceKey> = drawn.iter().map(|&(_, key, _)| key).collect();
         let plan = match HandOver::plan(next.key, &sources) {
             Ok(plan) => plan,
             Err(why) => return Ok(HandedOver::Refused(why)),
         };
-        if plan
-            .rest
-            .iter()
-            .any(|key| self.mirror.by_key.contains_key(key))
-        {
+        if plan.rest.iter().any(|key| self.mirror.get(key).is_some()) {
             return Ok(HandedOver::Refused("rest_is_there"));
         }
         let owed = |&(start, len): &(u64, u64)| bus.owes_physical_range(start, len);
@@ -182,17 +178,11 @@ impl VkMaxwell3dSink {
             rest.push((plain_packing(key), id));
         }
         // Making an image takes the surfaces under it that guest memory has.
-        let removed: Vec<u64> = snapshots
-            .iter()
-            .filter(|snap| {
-                drawn.iter().any(|old| old.image_id == snap.image_id)
-                    || (!snap.dirty_on_gpu
-                        && added
-                            .iter()
-                            .any(|new| ranges_overlap(&snap.key.phys_ranges, &new.key.phys_ranges)))
-            })
-            .map(|snap| snap.image_id)
-            .collect();
+        let surfaces = self.mirror.surfaces(&snapshots);
+        let mut removed: Vec<u64> = drawn.iter().map(|&(image_id, ..)| image_id).collect();
+        for new in &added {
+            removed.extend(surfaces.replaced_by(&new.key));
+        }
         let owed: Vec<(u64, u64)> = added
             .iter()
             .flat_map(|snap| snap.key.phys_ranges.iter().copied())
@@ -239,8 +229,8 @@ impl VkMaxwell3dSink {
         }
         // Only now do the old ones owe nothing: an access of the guest that lands in between finds
         // either them or the new ones at the worker.
-        for old in &drawn {
-            if let Err(err) = bus.discard_gpu_image_producer(old.image_id) {
+        for &(image_id, ..) in &drawn {
+            if let Err(err) = bus.discard_gpu_image_producer(image_id) {
                 self.cached_mirror_epoch = 0;
                 return Err(err);
             }

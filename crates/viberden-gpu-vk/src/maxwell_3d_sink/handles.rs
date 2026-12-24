@@ -14,12 +14,13 @@ use viberden_types::{ContentEpoch, PageIndex, WorkSeq};
 use super::cpu_copies::CpuCopies;
 use super::dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays, ssbo_producer_id};
 use super::lands_in_flight::InFlightLand;
+use super::surface_mirror::Surfaces;
 use super::target_layers::PackedSurface;
 use super::textures::ResidentTexLookupCtx;
 use super::vk_err_to_exec_err;
 use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
 use crate::VkBackendError;
-use crate::maxwell_3d::{ResidentSurfaceSnapshot, Vk3dPerfAtomics, is_report_page_id};
+use crate::maxwell_3d::{Vk3dPerfAtomics, is_report_page_id};
 use crate::maxwell_3d_pool::{ShaderBuildCounters, ShaderBuildSnapshot};
 use crate::resident_surfaces::{DirtySurfaceIndex, ResidentSurfaceKey, join_phys_ranges};
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
@@ -649,7 +650,7 @@ impl VkMaxwell3dLandHandle {
         self.perf.land_tic_calls.fetch_add(1, Ordering::Relaxed);
         self.perf.image_landings.record_texture(
             tic,
-            lookup.snapshots,
+            lookup.surfaces,
             phys_ranges,
             lookup.through_memory,
         );
@@ -658,13 +659,13 @@ impl VkMaxwell3dLandHandle {
     pub(super) fn count_target_landing(
         &self,
         target: &ResidentSurfaceKey,
-        snapshots: &[ResidentSurfaceSnapshot],
+        surfaces: Surfaces<'_, '_>,
         why: &'static str,
     ) {
         self.perf.land_pre_calls.fetch_add(1, Ordering::Relaxed);
         self.perf
             .image_landings
-            .record_target(target, snapshots, why);
+            .record_target(target, surfaces, why);
     }
 
     /// Lands all dirty resident surfaces whose physical backing overlaps `ranges`.

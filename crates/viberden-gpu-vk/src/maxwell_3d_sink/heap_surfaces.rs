@@ -12,7 +12,7 @@ use super::bindless_heap::{
     CachedBindlessHeapState, HEAP_SLOT_BITSET_WORDS, MAX_INCREMENTAL_HEAP_PATCH, mark_slot,
     match_candidate_against_surface,
 };
-use crate::maxwell_3d::{ResidentSurfaceSnapshot, ResidentTexBinding};
+use crate::maxwell_3d::{ResidentSurfaceSnapshot, ResidentTexBinding, SurfaceList};
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey, ranges_overlap};
 
 /// Stretches of memory, `(start, end)`, in ascending order that neither overlap nor touch.
@@ -66,7 +66,7 @@ pub(super) struct SeenSurfaces {
 }
 
 impl SeenSurfaces {
-    pub(super) fn of(surfaces: &[ResidentSurfaceSnapshot], bus: &dyn GpuMemoryBus) -> Self {
+    pub(super) fn of(surfaces: &SurfaceList, bus: &dyn GpuMemoryBus) -> Self {
         let mut seen = Self::default();
         seen.follow(surfaces, bus);
         seen
@@ -74,15 +74,11 @@ impl SeenSurfaces {
 
     /// Compares `surfaces` with those of the last time and keeps them for the next. Returns the
     /// memory of the ones that came, left or changed state. The first time that is all of them.
-    fn follow(
-        &mut self,
-        surfaces: &[ResidentSurfaceSnapshot],
-        bus: &dyn GpuMemoryBus,
-    ) -> Stretches {
+    fn follow(&mut self, surfaces: &SurfaceList, bus: &dyn GpuMemoryBus) -> Stretches {
         self.round = self.round.wrapping_add(1);
         let round = self.round;
         let mut changed: Vec<Arc<[(u64, u64)]>> = Vec::new();
-        for surface in surfaces {
+        for surface in surfaces.iter() {
             let ranges = &surface.key.phys_ranges;
             let drawn = surface.dirty_on_gpu;
             let usable = drawn
@@ -144,7 +140,7 @@ impl CachedBindlessHeapState {
     /// the bits of `scratch_changed_tic_bits`.
     pub(super) fn match_surfaces(
         &mut self,
-        surfaces: &[ResidentSurfaceSnapshot],
+        surfaces: &SurfaceList,
         everything: bool,
         changed_tics: &mut Vec<(u32, [u32; 8])>,
         bus: &dyn GpuMemoryBus,
@@ -220,7 +216,7 @@ impl CachedBindlessHeapState {
 
         // Textures that wait for the surfaces of all their levels.
         self.last_drawn.clear();
-        for surface in surfaces {
+        for surface in surfaces.iter() {
             let Some(&(first, _)) = surface.key.phys_ranges.first() else {
                 continue;
             };
@@ -401,13 +397,15 @@ mod tests {
         };
         let drawn = |image, at| surface(image, &[(at, 0x100)], true);
         let mut guest = Written(Vec::new());
-        let first = [clean(1, 0x1000, 1), drawn(2, 0x2000), clean(3, 0x3000, 3)];
+        let list = |surfaces: &[ResidentSurfaceSnapshot]| surfaces.iter().cloned().collect();
+        let first: SurfaceList =
+            list(&[clean(1, 0x1000, 1), drawn(2, 0x2000), clean(3, 0x3000, 3)]);
         let mut seen = SeenSurfaces::of(&first, &guest);
         assert!(first.iter().all(|surface| seen.is_usable(surface)));
         assert_eq!(seen.follow(&first, &guest).0, []);
 
         // One leaves, one comes, and one is drawn into.
-        let second = [clean(1, 0x1000, 1), drawn(3, 0x3000), drawn(4, 0x4000)];
+        let second: SurfaceList = list(&[clean(1, 0x1000, 1), drawn(3, 0x3000), drawn(4, 0x4000)]);
         let changed = seen.follow(&second, &guest);
         let of = |at: u64| (at, at + 0x100);
         assert_eq!(changed.0, [of(0x2000), of(0x3000), of(0x4000)]);
@@ -416,13 +414,13 @@ mod tests {
         // The guest writes over all of them. Only what is in its memory anyway is lost.
         guest.0 = vec![1, 3, 4];
         assert_eq!(seen.follow(&second, &guest).0, [of(0x1000)]);
-        assert!(!seen.is_usable(&second[0]));
-        assert!(seen.is_usable(&second[1]));
+        assert!(!seen.is_usable(second.get(0).unwrap()));
+        assert!(seen.is_usable(second.get(1).unwrap()));
         assert_eq!(seen.follow(&second, &guest).0, []);
         // Nothing says what a surface without stamps holds.
-        let unknown = [surface(5, &[(0x5000, 0x100)], false)];
-        seen.follow(&unknown, &guest);
-        assert!(!seen.is_usable(&unknown[0]));
-        assert!(!seen.is_usable(&second[1]));
+        let unknown = surface(5, &[(0x5000, 0x100)], false);
+        seen.follow(&list(std::slice::from_ref(&unknown)), &guest);
+        assert!(!seen.is_usable(&unknown));
+        assert!(!seen.is_usable(second.get(1).unwrap()));
     }
 }

@@ -13,6 +13,7 @@ use super::cbufs::{read_cbuf_word, read_native_root_table_word, stage_const_buff
 use super::ranges::{PhysRangeCache, gpu_ranges_alias};
 use super::ssbos::{record_ssbo_alias_reject, reject_overlapping_writable_ssbos_diag};
 use super::state::first_stage;
+use super::surface_mirror::Surfaces;
 use super::tic::{
     DESCRIPTOR_BYTES, DecodedTexture2d, decode_tic_metadata_with_format,
     format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag, tic_format_info,
@@ -23,7 +24,7 @@ use crate::kepler_compute_sink::{
     StorageImageWriteback, resolve_storage_image_slice_layout, storage_image_view_format,
     validate_storage_image_tic_view, write_storage_image_readback_to_bus_with_gob_swap,
 };
-use crate::maxwell_3d::{ResidentGraphicsStorageImageReq, ResidentSurfaceSnapshot};
+use crate::maxwell_3d::ResidentGraphicsStorageImageReq;
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{
     ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
@@ -336,7 +337,7 @@ pub(super) fn fetch_stage_graphics_storage_images_resident(
     turing_gob_swap: bool,
     extended_formats_supported: bool,
     allow_resident: bool,
-    snapshots: &[ResidentSurfaceSnapshot],
+    surfaces: Surfaces<'_, '_>,
     active_write_ranges: &[(u64, u64)],
     phys_range_cache: &mut PhysRangeCache,
     bus: &mut dyn GpuMemoryBus,
@@ -461,7 +462,7 @@ pub(super) fn fetch_stage_graphics_storage_images_resident(
                         canonical_format: canonical_resident_color_format(storage_vk_format),
                         zeta_guest_format: None,
                     };
-                    let snap = snapshots.iter().find(|s| s.key == key);
+                    let snap = surfaces.get(&key);
                     let is_hit = snap.is_some_and(|s| {
                         s.dirty_on_gpu
                             || (!s.page_stamps.is_empty()

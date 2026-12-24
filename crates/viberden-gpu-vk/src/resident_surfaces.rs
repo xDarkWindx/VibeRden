@@ -88,6 +88,7 @@ use viberden_gpu_core::maxwell::{
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_types::{ContentEpoch, ImageDomain, ImageHandle, PageIndex, SlotMap};
 
+use crate::by_address::bounds_of;
 use crate::held_surfaces::HeldSurfaces;
 
 use crate::VkBackendError as E;
@@ -689,6 +690,14 @@ impl DirtySurfaceIndex {
                     .is_some_and(|&(s, _)| s < start.saturating_add(len))
             })
     }
+}
+
+/// The first byte of the surfaces of `keys` and the one past the last.
+pub(crate) fn bounds_of_all<'a>(keys: impl Iterator<Item = &'a ResidentSurfaceKey>) -> (u64, u64) {
+    keys.map(|key| bounds_of(&key.phys_ranges))
+        .fold((u64::MAX, 0), |all, one| {
+            (all.0.min(one.0), all.1.max(one.1))
+        })
 }
 
 /// Single resident Color RT or Depth/Stencil ZETA image with cached alias views and coherence metadata.

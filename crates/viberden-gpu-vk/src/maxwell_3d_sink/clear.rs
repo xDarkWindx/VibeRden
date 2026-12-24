@@ -215,7 +215,7 @@ impl VkMaxwell3dSink {
                     | RenderTargetNumericClass::Snorm
                     | RenderTargetNumericClass::Srgb => Maxwell3dClearColor::Float(cmd.clear_color),
                 };
-                let snap = snapshots.iter().find(|s| s.key == key);
+                let snap = self.mirror.surfaces(&snapshots).get(&key);
                 let is_hit = snap.is_some_and(|s| {
                     s.dirty_on_gpu
                         || (!s.page_stamps.is_empty()
@@ -290,7 +290,7 @@ impl VkMaxwell3dSink {
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
             let zfmt = decode_supported_zeta_format(zeta.format)?;
             let host_depth_fmt = map_zeta_host_depth(zfmt)?;
-            let snap = snapshots.iter().find(|s| s.key == key);
+            let snap = self.mirror.surfaces(&snapshots).get(&key);
             let is_hit = snap.is_some_and(|s| {
                 s.dirty_on_gpu
                     || (!s.page_stamps.is_empty()
@@ -357,12 +357,13 @@ impl VkMaxwell3dSink {
         let zeta_phys = zeta_req.as_ref().map(|z| z.key.phys_ranges.clone());
 
         let force_flush = self.config.residency_mode == GpuResidencyMode::Verify;
+        let surfaces = self.mirror.surfaces(&snapshots);
         let color_already_dirty = color_req
             .as_ref()
-            .is_none_or(|c| snapshots.iter().any(|s| s.key == c.key && s.dirty_on_gpu));
+            .is_none_or(|c| surfaces.get(&c.key).is_some_and(|s| s.dirty_on_gpu));
         let zeta_already_dirty = zeta_req
             .as_ref()
-            .is_none_or(|z| snapshots.iter().any(|s| s.key == z.key && s.dirty_on_gpu));
+            .is_none_or(|z| surfaces.get(&z.key).is_some_and(|s| s.dirty_on_gpu));
         self.mark_written_again(
             color_req
                 .iter()
@@ -399,7 +400,7 @@ impl VkMaxwell3dSink {
             && self.device_caps_synced
             && self.worker.is_some()
             && self.cached_mirror_epoch != 0
-            && Arc::ptr_eq(&snapshots, &self.mirror.snapshots)
+            && self.mirror.surfaces(&snapshots).are_current()
             && snapshots.len()
                 < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
         {
@@ -413,11 +414,7 @@ impl VkMaxwell3dSink {
             let mut zeta_id_opt: Option<u64> = None;
 
             if let Some(ref mut c) = color_req {
-                let existing = self
-                    .mirror
-                    .by_key
-                    .get(&c.key)
-                    .and_then(|&idx| snapshots.get(idx));
+                let existing = self.mirror.surfaces(&snapshots).get(&c.key);
                 let (img_id, mut snap) = if let Some(s) = existing {
                     let mut next = s.clone();
                     if c.initial_pixels.is_some() {
@@ -430,15 +427,7 @@ impl VkMaxwell3dSink {
                     }
                     (s.image_id, next)
                 } else {
-                    for s in snapshots.iter() {
-                        if !s.dirty_on_gpu
-                            && s.key != c.key
-                            && ranges_overlap(&s.key.phys_ranges, &c.key.phys_ranges)
-                            && !removed_ids.contains(&s.image_id)
-                        {
-                            removed_ids.push(s.image_id);
-                        }
-                    }
+                    removed_ids.extend(self.mirror.surfaces(&snapshots).replaced_by(&c.key));
                     let new_id = self.alloc_image_id();
                     c.pre_assigned_image_id = Some(new_id);
                     let supports_storage =
@@ -480,11 +469,7 @@ impl VkMaxwell3dSink {
             }
 
             if let Some(ref mut z) = zeta_req {
-                let existing = self
-                    .mirror
-                    .by_key
-                    .get(&z.key)
-                    .and_then(|&idx| snapshots.get(idx));
+                let existing = self.mirror.surfaces(&snapshots).get(&z.key);
                 let (img_id, mut snap) = if let Some(s) = existing {
                     let mut next = s.clone();
                     if z.initial_depth.is_some() || z.initial_stencil.is_some() {
@@ -497,15 +482,7 @@ impl VkMaxwell3dSink {
                     }
                     (s.image_id, next)
                 } else {
-                    for s in snapshots.iter() {
-                        if !s.dirty_on_gpu
-                            && s.key != z.key
-                            && ranges_overlap(&s.key.phys_ranges, &z.key.phys_ranges)
-                            && !removed_ids.contains(&s.image_id)
-                        {
-                            removed_ids.push(s.image_id);
-                        }
-                    }
+                    removed_ids.extend(self.mirror.surfaces(&snapshots).replaced_by(&z.key));
                     let new_id = self.alloc_image_id();
                     z.pre_assigned_image_id = Some(new_id);
                     let base_format = self.host_depth_format(z.depth_format);

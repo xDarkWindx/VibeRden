@@ -1,145 +1,96 @@
 //! What the sink knows of the surfaces kept on the GPU, with the lookups that each draw does.
 //!
-//! The worker owns the surfaces. A draw changes one or two of hundreds, so a change here costs what
-//! changed and not a new list with everything found and sorted again.
+//! The worker owns the surfaces. A draw changes one or two of a thousand, so a change here costs
+//! what changed and not a new list with everything found and sorted again.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use crate::maxwell_3d::ResidentSurfaceSnapshot;
-use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey};
-
-/// How many surfaces are on each stretch of memory: `start -> (end, surfaces)`, without gaps of
-/// zero and without two stretches on one byte.
-#[derive(Debug, Default)]
-struct CoveredBytes(BTreeMap<u64, (u64, u32)>);
-
-impl CoveredBytes {
-    fn add(&mut self, ranges: &[(u64, u64)]) {
-        for (start, end) in stretches(ranges) {
-            self.split_at(start);
-            self.split_at(end);
-            let mut uncovered = Vec::new();
-            let mut at = start;
-            for (&from, (to, surfaces)) in self.0.range_mut(start..end) {
-                if at < from {
-                    uncovered.push((at, from));
-                }
-                *surfaces = surfaces.saturating_add(1);
-                at = *to;
-            }
-            if at < end {
-                uncovered.push((at, end));
-            }
-            self.0
-                .extend(uncovered.into_iter().map(|(from, to)| (from, (to, 1))));
-            self.join_at(start);
-            self.join_at(end);
-        }
-    }
-
-    fn remove(&mut self, ranges: &[(u64, u64)]) {
-        for (start, end) in stretches(ranges) {
-            self.split_at(start);
-            self.split_at(end);
-            let mut left = Vec::new();
-            for (&from, (_, surfaces)) in self.0.range_mut(start..end) {
-                *surfaces = surfaces.saturating_sub(1);
-                if *surfaces == 0 {
-                    left.push(from);
-                }
-            }
-            for from in left {
-                self.0.remove(&from);
-            }
-            self.join_at(start);
-            self.join_at(end);
-        }
-    }
-
-    fn overlaps(&self, ranges: &[(u64, u64)]) -> bool {
-        stretches(ranges).any(|(start, end)| {
-            self.0
-                .range(..end)
-                .next_back()
-                .is_some_and(|(_, &(to, _))| to > start)
-        })
-    }
-
-    /// The first covered byte and the one past the last.
-    fn bounds(&self) -> (u64, u64) {
-        match (self.0.first_key_value(), self.0.last_key_value()) {
-            (Some((&start, _)), Some((_, &(end, _)))) => (start, end),
-            _ => (u64::MAX, 0),
-        }
-    }
-
-    fn split_at(&mut self, at: u64) {
-        if let Some((_, stretch)) = self.0.range_mut(..at).next_back()
-            && stretch.0 > at
-        {
-            let rest = *stretch;
-            stretch.0 = at;
-            self.0.insert(at, rest);
-        }
-    }
-
-    /// Undoes a split that no longer tells two counts apart.
-    fn join_at(&mut self, at: u64) {
-        let Some(&(end, surfaces)) = self.0.get(&at) else {
-            return;
-        };
-        if let Some((_, before)) = self.0.range_mut(..at).next_back()
-            && *before == (at, surfaces)
-        {
-            before.0 = end;
-            self.0.remove(&at);
-        }
-    }
-}
-
-fn stretches(ranges: &[(u64, u64)]) -> impl Iterator<Item = (u64, u64)> + '_ {
-    ranges
-        .iter()
-        .filter(|&&(_, len)| len > 0)
-        .map(|&(start, len)| (start, start.saturating_add(len)))
-}
+use crate::by_address::{ByAddress, RecentChanges};
+use crate::maxwell_3d::{ResidentSurfaceSnapshot, SurfaceList};
+use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey, ranges_overlap};
 
 /// The surfaces, each at a place that it keeps while others come and go, and where to find them.
 #[derive(Debug, Default)]
 pub(super) struct SurfaceMirror {
-    pub(super) snapshots: Arc<[ResidentSurfaceSnapshot]>,
-    pub(super) by_key: FxHashMap<ResidentSurfaceKey, usize>,
+    list: SurfaceList,
+    by_key: FxHashMap<ResidentSurfaceKey, usize>,
     /// Surfaces by the address of their first byte.
-    pub(super) by_first_phys: FxHashMap<u64, Vec<usize>>,
-    /// Those that hold bytes guest memory lacks.
-    pub(super) drawn: Vec<usize>,
-    pub(super) total_bytes: u64,
+    by_first_phys: FxHashMap<u64, Vec<usize>>,
     by_image: FxHashMap<u64, usize>,
-    covered: CoveredBytes,
-    bounds: (u64, u64),
+    on_memory: ByAddress<usize>,
+    /// How many hold bytes that guest memory lacks.
+    drawn: u64,
+    total_bytes: u64,
+    changes: RecentChanges,
+}
+
+/// Whether nothing but the time of the last use tells `old` from `new`, which have the same key.
+fn is_same_surface(old: &ResidentSurfaceSnapshot, new: &ResidentSurfaceSnapshot) -> bool {
+    old.image_id == new.image_id
+        && old.handle == new.handle
+        && old.base_format == new.base_format
+        && old.supports_storage == new.supports_storage
+        && old.dirty_on_gpu == new.dirty_on_gpu
+        && old.region_write_epoch == new.region_write_epoch
+        && old.page_stamps == new.page_stamps
 }
 
 impl SurfaceMirror {
-    /// Takes the list of the worker, which comes in no particular order.
-    pub(super) fn replace(&mut self, surfaces: Arc<[ResidentSurfaceSnapshot]>) {
-        let same_places = self.snapshots.len() == surfaces.len()
-            && self
-                .snapshots
-                .iter()
-                .zip(surfaces.iter())
-                .all(|(old, new)| old.image_id == new.image_id && old.key == new.key);
-        if same_places {
-            self.settle(surfaces);
-            return;
+    /// A copy of the list, which stays as it is now.
+    pub(super) fn list(&self) -> SurfaceList {
+        self.list.clone()
+    }
+
+    pub(super) const fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub(super) const fn drawn(&self) -> u64 {
+        self.drawn
+    }
+
+    pub(super) const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Where the surfaces that came, left or changed were. What was derived from the others holds.
+    pub(super) const fn changes(&self) -> &RecentChanges {
+        &self.changes
+    }
+
+    /// `list` with the lookups, as long as nothing here changed since it was copied.
+    pub(super) fn surfaces<'l>(&self, list: &'l SurfaceList) -> Surfaces<'l, '_> {
+        Surfaces {
+            list,
+            mirror: self.list.is_same(list).then_some(self),
         }
-        let mut kept: Vec<Option<&ResidentSurfaceSnapshot>> = vec![None; self.snapshots.len()];
+    }
+
+    pub(super) fn get(&self, key: &ResidentSurfaceKey) -> Option<&ResidentSurfaceSnapshot> {
+        self.list.get(*self.by_key.get(key)?)
+    }
+
+    /// Whether `image_id` holds bytes that guest memory lacks.
+    pub(super) fn is_drawn(&self, image_id: u64) -> bool {
+        self.by_image
+            .get(&image_id)
+            .and_then(|&at| self.list.get(at))
+            .is_some_and(|surface| surface.dirty_on_gpu)
+    }
+
+    /// Whether any surface is on `ranges`, which start at `min` and end at `max`.
+    pub(super) fn covers_any(&self, ranges: &[(u64, u64)], min: u64, max: u64) -> bool {
+        let (first, last) = self.on_memory.bounds();
+        min < last && max > first && self.on_memory.any_on(ranges)
+    }
+
+    /// Takes the list of the worker, which comes in no particular order.
+    pub(super) fn replace(&mut self, surfaces: &SurfaceList) {
+        let mut kept: Vec<Option<&ResidentSurfaceSnapshot>> = vec![None; self.list.len()];
         let mut added = Vec::new();
         for surface in surfaces.iter() {
             let place = self
                 .by_image
                 .get(&surface.image_id)
-                .and_then(|&at| Some((self.snapshots.get(at)?, kept.get_mut(at)?)));
+                .and_then(|&at| Some((self.list.get(at)?, kept.get_mut(at)?)));
             match place {
                 Some((old, place)) if old.key == surface.key && place.is_none() => {
                     *place = Some(surface);
@@ -147,17 +98,14 @@ impl SurfaceMirror {
                 _ => added.push(surface.clone()),
             }
         }
-        let gone: Vec<usize> = (0..kept.len())
-            .filter(|&at| kept.get(at).is_some_and(Option::is_none))
-            .collect();
-        // The old value stands in for one that left until `change` takes it out.
-        let list = self
-            .snapshots
-            .iter()
-            .zip(kept)
-            .map(|(old, new)| new.unwrap_or(old).clone())
-            .collect();
-        self.change(list, &gone, added);
+        let mut gone = Vec::new();
+        for (at, surface) in kept.into_iter().enumerate() {
+            match surface {
+                Some(surface) => self.put(at, surface.clone()),
+                None => gone.push(at),
+            }
+        }
+        self.change(&gone, added);
     }
 
     /// Puts `added` in, over the surfaces with the same keys, and takes the images `removed` out.
@@ -168,62 +116,63 @@ impl SurfaceMirror {
             .collect();
         gone.sort_unstable();
         gone.dedup();
-        self.change(self.snapshots.to_vec(), &gone, added);
+        self.change(&gone, added);
     }
 
     /// `gone` in ascending order.
-    fn change(
-        &mut self,
-        mut list: Vec<ResidentSurfaceSnapshot>,
-        gone: &[usize],
-        added: Vec<ResidentSurfaceSnapshot>,
-    ) {
+    fn change(&mut self, gone: &[usize], added: Vec<ResidentSurfaceSnapshot>) {
         for &at in gone.iter().rev() {
-            if at >= list.len() {
+            let Some(old) = self.list.swap_remove(at) else {
                 continue;
-            }
-            let last = list.len().saturating_sub(1);
-            let old = list.swap_remove(at);
+            };
             self.forget(at, &old);
-            if let Some(moved) = list.get(at) {
-                self.forget(last, moved);
-                self.remember(at, moved);
+            self.drawn = self.drawn.saturating_sub(u64::from(old.dirty_on_gpu));
+            self.total_bytes = self.total_bytes.saturating_sub(bytes_of(&old));
+            self.changes.note(&old.key.phys_ranges);
+            // The last one took its place.
+            if let Some(moved) = self.list.get(at).cloned() {
+                self.forget(self.list.len(), &moved);
+                self.remember(at, &moved);
             }
         }
         for surface in added {
-            if let Some(&at) = self.by_key.get(&surface.key)
-                && let Some(place) = list.get_mut(at)
-            {
-                self.by_image.remove(&place.image_id);
-                self.by_image.insert(surface.image_id, at);
-                *place = surface;
-            } else {
-                self.remember(list.len(), &surface);
-                list.push(surface);
+            if let Some(&at) = self.by_key.get(&surface.key) {
+                self.put(at, surface);
+                continue;
             }
+            self.remember(self.list.len(), &surface);
+            self.drawn = self.drawn.saturating_add(u64::from(surface.dirty_on_gpu));
+            self.total_bytes = self.total_bytes.saturating_add(bytes_of(&surface));
+            self.changes.note(&surface.key.phys_ranges);
+            self.list.push(surface);
         }
-        self.bounds = self.covered.bounds();
-        self.settle(Arc::from(list));
     }
 
-    fn settle(&mut self, surfaces: Arc<[ResidentSurfaceSnapshot]>) {
-        self.snapshots = surfaces;
-        self.drawn.clear();
-        self.total_bytes = 0;
-        for (at, surface) in self.snapshots.iter().enumerate() {
-            self.total_bytes = self
-                .total_bytes
-                .saturating_add(u64::try_from(surface.footprint_bytes).unwrap_or(u64::MAX));
-            if surface.dirty_on_gpu {
-                self.drawn.push(at);
-            }
+    /// Puts `new` over the surface at `at`, which has the same key.
+    fn put(&mut self, at: usize, new: ResidentSurfaceSnapshot) {
+        let Some(place) = self.list.get_mut(at) else {
+            return;
+        };
+        if !is_same_surface(place, &new) {
+            self.changes.note(&new.key.phys_ranges);
         }
+        if place.image_id != new.image_id {
+            self.by_image.remove(&place.image_id);
+            self.by_image.insert(new.image_id, at);
+        }
+        let flags = [place.dirty_on_gpu, new.dirty_on_gpu].map(u64::from);
+        self.drawn = self.drawn.saturating_sub(flags[0]).saturating_add(flags[1]);
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(bytes_of(place))
+            .saturating_add(bytes_of(&new));
+        *place = new;
     }
 
     fn remember(&mut self, at: usize, surface: &ResidentSurfaceSnapshot) {
         self.by_key.insert(surface.key.clone(), at);
         self.by_image.insert(surface.image_id, at);
-        self.covered.add(&surface.key.phys_ranges);
+        self.on_memory.add(at, &surface.key.phys_ranges);
         if let Some(&(first, _)) = surface.key.phys_ranges.first() {
             self.by_first_phys.entry(first).or_default().push(at);
         }
@@ -232,7 +181,7 @@ impl SurfaceMirror {
     fn forget(&mut self, at: usize, surface: &ResidentSurfaceSnapshot) {
         self.by_key.remove(&surface.key);
         self.by_image.remove(&surface.image_id);
-        self.covered.remove(&surface.key.phys_ranges);
+        self.on_memory.remove(at, &surface.key.phys_ranges);
         if let Some(&(first, _)) = surface.key.phys_ranges.first()
             && let Some(places) = self.by_first_phys.get_mut(&first)
         {
@@ -242,23 +191,101 @@ impl SurfaceMirror {
             }
         }
     }
+}
 
-    /// Whether `image_id` holds bytes that guest memory lacks.
-    pub(super) fn is_drawn(&self, image_id: u64) -> bool {
-        self.by_image
-            .get(&image_id)
-            .and_then(|&at| self.snapshots.get(at))
-            .is_some_and(|surface| surface.dirty_on_gpu)
+fn bytes_of(surface: &ResidentSurfaceSnapshot) -> u64 {
+    u64::try_from(surface.footprint_bytes).unwrap_or(u64::MAX)
+}
+
+/// The surfaces that one operation of the game looks at. It gives the same answers with the lookups
+/// of the mirror and without.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Surfaces<'l, 'm> {
+    list: &'l SurfaceList,
+    /// `None` when the list is not the one that the mirror has now.
+    mirror: Option<&'m SurfaceMirror>,
+}
+
+impl<'l, 'm> Surfaces<'l, 'm> {
+    pub(super) const fn list(self) -> &'l SurfaceList {
+        self.list
     }
 
-    /// Whether any surface is on `ranges`, which start at `min` and end at `max`.
-    pub(super) fn covers_any(&self, ranges: &[(u64, u64)], min: u64, max: u64) -> bool {
-        min < self.bounds.1 && max > self.bounds.0 && self.covered.overlaps(ranges)
+    /// Whether the lookups are those of the mirror, so its changes tell what is out of date.
+    pub(super) const fn are_current(self) -> bool {
+        self.mirror.is_some()
+    }
+
+    pub(super) fn get(self, key: &ResidentSurfaceKey) -> Option<&'l ResidentSurfaceSnapshot> {
+        match self.mirror {
+            Some(mirror) => self.list.get(*mirror.by_key.get(key)?),
+            None => self.list.iter().find(|surface| surface.key == *key),
+        }
+    }
+
+    /// Those whose first byte is at `first`.
+    pub(super) fn starting_at(
+        self,
+        first: u64,
+    ) -> impl Iterator<Item = &'l ResidentSurfaceSnapshot> + use<'l, 'm> {
+        let places = self.mirror.map(|mirror| {
+            mirror
+                .by_first_phys
+                .get(&first)
+                .map_or(&[][..], Vec::as_slice)
+        });
+        let list = self.list;
+        let indexed = places.unwrap_or_default().iter();
+        let searched = places.is_none().then(|| list.iter());
+        indexed
+            .filter_map(|&at| list.get(at))
+            .chain(searched.into_iter().flatten().filter(move |surface| {
+                let ranges = &surface.key.phys_ranges;
+                ranges.first().is_some_and(|&(start, _)| start == first)
+            }))
+    }
+
+    /// Those that have a byte of `ranges`, in the order of the list.
+    pub(super) fn on(self, ranges: &[(u64, u64)]) -> Vec<&'l ResidentSurfaceSnapshot> {
+        match self.mirror {
+            Some(mirror) => mirror
+                .on_memory
+                .on(ranges)
+                .into_iter()
+                .filter_map(|at| self.list.get(at))
+                .collect(),
+            None => self
+                .list
+                .iter()
+                .filter(|surface| ranges_overlap(&surface.key.phys_ranges, ranges))
+                .collect(),
+        }
+    }
+
+    /// Those of [`Self::on`] that hold bytes guest memory lacks.
+    pub(super) fn drawn_on(
+        self,
+        ranges: &[(u64, u64)],
+    ) -> impl Iterator<Item = &'l ResidentSurfaceSnapshot> + use<'l> {
+        self.on(ranges)
+            .into_iter()
+            .filter(|surface| surface.dirty_on_gpu)
+    }
+
+    /// The images that go when one for `key` is made, because guest memory has their bytes.
+    pub(super) fn replaced_by(self, key: &ResidentSurfaceKey) -> Vec<u64> {
+        self.on(&key.phys_ranges)
+            .into_iter()
+            .filter(|surface| !surface.dirty_on_gpu && surface.key != *key)
+            .map(|surface| surface.image_id)
+            .collect()
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::sync::Arc;
+
     use ash::vk;
 
     use super::*;
@@ -318,63 +345,73 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn covered_bytes_are_those_of_the_surfaces_that_are_left() {
-        let mut dice = Dice(7);
-        let mut covered = CoveredBytes::default();
-        let mut there: Vec<Vec<(u64, u64)>> = Vec::new();
-        for _ in 0..600 {
-            if there.len() < 6 || dice.roll(2) == 0 {
-                let ranges = dice.ranges();
-                covered.add(&ranges);
-                there.push(ranges);
-            } else {
-                let at = usize::try_from(dice.roll(there.len() as u64)).unwrap();
-                covered.remove(&there.swap_remove(at));
-            }
-            let count = |byte: u64| {
-                let on = |&&(start, len): &&(u64, u64)| (start..start + len).contains(&byte);
-                there.iter().flatten().filter(on).count()
-            };
-            for byte in 0..80 {
-                assert_eq!(covered.overlaps(&[(byte, 1)]), count(byte) > 0, "{byte}");
-            }
-            // As few stretches as the counts allow.
-            let counts: Vec<usize> = (0..80).map(count).collect();
-            let runs = counts.chunk_by(|a, b| a == b).filter(|run| run[0] > 0);
-            assert_eq!(covered.0.len(), runs.count());
-        }
-        for ranges in there {
-            covered.remove(&ranges);
-        }
-        assert!(covered.0.is_empty());
-        assert_eq!(covered.bounds(), (u64::MAX, 0));
-    }
-
     /// The lookups say what a search through the whole list says.
     fn check(mirror: &SurfaceMirror, expected: &[ResidentSurfaceSnapshot]) {
-        assert_eq!(mirror.snapshots.len(), expected.len());
+        let list = mirror.list();
+        let ids = |surfaces: Vec<&ResidentSurfaceSnapshot>| -> Vec<u64> {
+            surfaces.iter().map(|surface| surface.image_id).collect()
+        };
+        let looked_up = mirror.surfaces(&list);
+        // The same surfaces in a list that is not the one of the mirror.
+        let copy: SurfaceList = list.iter().cloned().collect();
+        let searched = mirror.surfaces(&copy);
+        assert!(looked_up.are_current() && !searched.are_current());
+
+        assert_eq!(mirror.len(), expected.len());
         assert_eq!(mirror.by_key.len(), expected.len());
         assert_eq!(mirror.by_image.len(), expected.len());
         for want in expected {
-            let at = mirror.by_key[&want.key];
-            let found = &mirror.snapshots[at];
-            assert_eq!(found.image_id, want.image_id);
-            assert_eq!(found.dirty_on_gpu, want.dirty_on_gpu);
-            assert_eq!(mirror.by_image[&want.image_id], at);
-            assert_eq!(mirror.drawn.contains(&at), want.dirty_on_gpu);
-            assert!(mirror.by_first_phys[&want.key.phys_ranges[0].0].contains(&at));
+            for surfaces in [looked_up, searched] {
+                let found = surfaces.get(&want.key).unwrap();
+                assert_eq!(found.image_id, want.image_id);
+                assert_eq!(found.dirty_on_gpu, want.dirty_on_gpu);
+            }
+            assert_eq!(mirror.is_drawn(want.image_id), want.dirty_on_gpu);
         }
+        assert!(
+            looked_up
+                .get(&surface(1000, &[(0, 1)], false).key)
+                .is_none()
+        );
         let places: usize = mirror.by_first_phys.values().map(Vec::len).sum();
         assert_eq!(places, expected.len());
-        assert_eq!(mirror.total_bytes, expected.len() as u64 * 10);
+        assert_eq!(mirror.total_bytes(), expected.len() as u64 * 10);
+        let drawn = expected.iter().filter(|surface| surface.dirty_on_gpu);
+        assert_eq!(mirror.drawn(), drawn.count() as u64);
         for byte in 0..80 {
-            let covered = expected
+            let mut covering: Vec<u64> = expected
                 .iter()
-                .flat_map(|s| s.key.phys_ranges.iter())
-                .any(|&(start, len)| (start..start + len).contains(&byte));
+                .filter(|surface| ranges_overlap(&surface.key.phys_ranges, &[(byte, 1)]))
+                .map(|surface| surface.image_id)
+                .collect();
             let asked = mirror.covers_any(&[(byte, 1)], byte, byte + 1);
-            assert_eq!(asked, covered, "{byte}");
+            assert_eq!(asked, !covering.is_empty(), "{byte}");
+            let on = ids(looked_up.on(&[(byte, 1)]));
+            assert_eq!(on, ids(searched.on(&[(byte, 1)])), "{byte}");
+            let mut on = on;
+            on.sort_unstable();
+            covering.sort_unstable();
+            assert_eq!(on, covering, "{byte}");
+            // Another image there takes the place of those that guest memory has.
+            let mut here = surface(1000, &[(byte, 1)], true).key;
+            for surfaces in [looked_up, searched] {
+                let mut replaced = surfaces.replaced_by(&here);
+                replaced.sort_unstable();
+                let mut wanted = on.clone();
+                wanted.retain(|&image_id| !mirror.is_drawn(image_id));
+                assert_eq!(replaced, wanted, "{byte}");
+                if let Some(&other) = wanted.first() {
+                    let own = expected.iter().find(|surface| surface.image_id == other);
+                    here = own.unwrap().key.clone();
+                    assert!(!surfaces.replaced_by(&here).contains(&other));
+                    here = surface(1000, &[(byte, 1)], true).key;
+                }
+            }
+            let mut starting = ids(looked_up.starting_at(byte).collect());
+            let mut wanted = ids(searched.starting_at(byte).collect());
+            starting.sort_unstable();
+            wanted.sort_unstable();
+            assert_eq!(starting, wanted, "{byte}");
         }
     }
 
@@ -397,16 +434,18 @@ pub(super) mod tests {
                 added.push(changed.clone());
             }
             expected.push(added[0].clone());
+            let before = mirror.list();
             if dice.roll(2) == 0 {
                 mirror.update(added, &removed);
             } else {
                 // The worker's own order, which says nothing about the places here.
                 expected.rotate_left(1);
-                mirror.replace(Arc::from(expected.clone()));
+                mirror.replace(&expected.iter().cloned().collect());
             }
+            assert!(!mirror.surfaces(&before).are_current());
             check(&mirror, &expected);
         }
-        mirror.replace(Arc::from([]));
+        mirror.replace(&SurfaceList::default());
         check(&mirror, &[]);
     }
 
@@ -422,7 +461,57 @@ pub(super) mod tests {
         // The same from the worker, whose list says nothing about the image that left.
         let mut newer = new;
         newer.image_id = 12;
-        mirror.replace(Arc::from([newer.clone(), surface(4, &[(4, 8)], false)]));
-        check(&mirror, &[newer, surface(4, &[(4, 8)], false)]);
+        let list = [newer.clone(), surface(4, &[(4, 8)], false)];
+        mirror.replace(&list.iter().cloned().collect());
+        check(&mirror, &list);
+    }
+
+    /// What `change` does to a mirror of three surfaces is told where it is and nowhere else.
+    fn check_told(what: &str, touched: [bool; 3], change: impl FnOnce(&mut SurfaceMirror)) {
+        let mut mirror = SurfaceMirror::default();
+        let surfaces = [1, 2, 3].map(|id| surface(id, &[(id * 100, 10)], id == 2));
+        mirror.update(surfaces.to_vec(), &[]);
+        let before = mirror.changes().now();
+        change(&mut mirror);
+        let told = [100, 200, 300].map(|at| mirror.changes().any_since(before, (at, at + 10)));
+        assert_eq!(told, touched, "{what}");
+    }
+
+    #[test]
+    fn a_change_is_told_where_it_is() {
+        let drawn = |id: u64| surface(id, &[(id * 100, 10)], true);
+        check_told("drawn", [true, false, false], |mirror| {
+            mirror.update(vec![drawn(1)], &[]);
+        });
+        check_told("drawn again", [false; 3], |mirror| {
+            mirror.update(vec![drawn(2)], &[]);
+        });
+        check_told("gone", [true, false, false], |mirror| {
+            // The last one moves to its place, which changes nothing about it.
+            mirror.update(Vec::new(), &[1]);
+        });
+        check_told("new", [false, false, true], |mirror| {
+            mirror.update(vec![surface(7, &[(305, 1)], false)], &[]);
+        });
+        check_told("the list of the worker", [true, false, true], |mirror| {
+            let mut stamped = surface(3, &[(300, 10)], false);
+            stamped.region_write_epoch = Some(4);
+            let mut used = drawn(2);
+            used.last_used_seq = 9;
+            mirror.replace(&[stamped, used].into_iter().collect());
+        });
+        check_told("another image", [false, true, false], |mirror| {
+            let mut other = drawn(2);
+            other.image_id = 20;
+            mirror.replace(
+                &[
+                    surface(1, &[(100, 10)], false),
+                    other,
+                    surface(3, &[(300, 10)], false),
+                ]
+                .into_iter()
+                .collect(),
+            );
+        });
     }
 }

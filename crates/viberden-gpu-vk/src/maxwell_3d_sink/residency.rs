@@ -24,13 +24,13 @@ use super::worker::{
 use crate::cache_budget::CacheBudget;
 use crate::fermi_2d_sink::map_fermi2d_format_to_vk;
 use crate::maxwell_3d::{
-    ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, TargetFormat, Vk3dPerfAtomics,
-    map_rt_format_to_vk,
+    ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, SurfaceList, TargetFormat,
+    Vk3dPerfAtomics, map_rt_format_to_vk,
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, MaxwellDepthFormat};
 use crate::resident_surfaces::{
     ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
-    canonical_resident_color_format, normalize_phys_ranges, ranges_overlap,
+    canonical_resident_color_format, normalize_phys_ranges,
 };
 
 /// What it took to have the surfaces of an operation ready.
@@ -50,7 +50,7 @@ impl VkMaxwell3dSink {
     pub(super) fn pre_land_for_resident_keys(
         &mut self,
         target_keys: &[NextSurface<'_>],
-        snapshots: &mut Arc<[ResidentSurfaceSnapshot]>,
+        snapshots: &mut SurfaceList,
         target: &ActiveSessionKey,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreLanded, GpuExecError> {
@@ -77,8 +77,7 @@ impl VkMaxwell3dSink {
                 full_overwrite,
                 ..
             } = next;
-            let use_dirty_index =
-                self.cached_mirror_epoch != 0 && Arc::ptr_eq(snapshots, &self.mirror.snapshots);
+            let surfaces = self.mirror.surfaces(snapshots);
             if !is_verify
                 && cur_mirror_epoch != 0
                 && cur_mirror_epoch == self.last_pre_land_mirror_epoch
@@ -89,12 +88,9 @@ impl VkMaxwell3dSink {
             let mut has_alias = false;
             let mut skipped_covered = false;
             let superseded_by_others = superseded_image_ids.len();
-            let mut check_snap = |snap: &ResidentSurfaceSnapshot| {
-                if !snap.dirty_on_gpu
-                    || snap.key == *key
-                    || !ranges_overlap(&snap.key.phys_ranges, &key.phys_ranges)
-                {
-                    return;
+            for snap in surfaces.drawn_on(&key.phys_ranges) {
+                if snap.key == *key {
+                    continue;
                 }
                 if full_overwrite
                     && !is_verify
@@ -109,23 +105,12 @@ impl VkMaxwell3dSink {
                     if !superseded_image_ids.contains(&snap.image_id) {
                         superseded_image_ids.push(snap.image_id);
                     }
-                    return;
+                    continue;
                 }
                 has_alias = true;
-            };
-            if use_dirty_index {
-                for &idx in &self.mirror.drawn {
-                    if let Some(snap) = snapshots.get(idx) {
-                        check_snap(snap);
-                    }
-                }
-            } else {
-                for snap in snapshots.iter() {
-                    check_snap(snap);
-                }
             }
             if has_alias {
-                let way = if use_dirty_index {
+                let way = if self.cached_mirror_epoch != 0 && surfaces.are_current() {
                     // The new image takes the bytes of the covered ones too.
                     let by_others = superseded_image_ids
                         .get(..superseded_by_others)
@@ -140,11 +125,11 @@ impl VkMaxwell3dSink {
                         handed_over = handed_over.saturating_add(1);
                         // What is known of the next targets was true before these images.
                         cur_mirror_epoch = 0;
-                        *snapshots = Arc::clone(&self.mirror.snapshots);
+                        *snapshots = self.mirror.list();
                     }
                     HandedOver::Refused(why) => {
                         let land_handle = &self.cached_land_handle;
-                        land_handle.count_target_landing(key, snapshots, why);
+                        land_handle.count_target_landing(key, self.mirror.surfaces(snapshots), why);
                         if land_handle.land_overlapping_phys_ranges(&key.phys_ranges, bus)? > 0 {
                             landed_any = true;
                         }
@@ -155,11 +140,9 @@ impl VkMaxwell3dSink {
             }
         }
         let land_handle = &self.cached_land_handle;
-        let use_dirty_index =
-            self.cached_mirror_epoch != 0 && Arc::ptr_eq(snapshots, &self.mirror.snapshots);
         let mut rem_count = snapshots.len();
-        let mut rem_bytes: u64 = if use_dirty_index {
-            self.mirror.total_bytes
+        let mut rem_bytes: u64 = if self.mirror.surfaces(snapshots).are_current() {
+            self.mirror.total_bytes()
         } else {
             snapshots
                 .iter()
@@ -254,13 +237,13 @@ impl VkMaxwell3dSink {
     pub(super) fn query_resident_surfaces(
         &mut self,
         target: &ActiveSessionKey,
-    ) -> Result<Arc<[ResidentSurfaceSnapshot]>, GpuExecError> {
+    ) -> Result<SurfaceList, GpuExecError> {
         let cur_epoch = self.mirror_epoch.load(Ordering::Acquire);
         if self.cached_mirror_epoch == cur_epoch
-            && self.mirror.snapshots.len()
+            && self.mirror.len()
                 < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
         {
-            return Ok(Arc::clone(&self.mirror.snapshots));
+            return Ok(self.mirror.list());
         }
         let t_q = self.perf.start_timer();
         self.perf
@@ -278,11 +261,11 @@ impl VkMaxwell3dSink {
         }
         let snaps = self.finish_worker_reply(reply_rx.recv())?;
         if self.mirror_epoch.load(Ordering::Acquire) == cur_epoch {
-            self.mirror.replace(snaps);
+            self.mirror.replace(&snaps);
             self.cached_mirror_epoch = cur_epoch;
             self.has_optimistic_snapshots = false;
             Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
-            return Ok(Arc::clone(&self.mirror.snapshots));
+            return Ok(self.mirror.list());
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
         Ok(snaps)
@@ -297,10 +280,8 @@ impl VkMaxwell3dSink {
         removed_ids: &[u64],
         added_new_color_surface: bool,
     ) -> (usize, u64) {
-        let topology_changed = !removed_ids.is_empty()
-            || added
-                .iter()
-                .any(|s| !self.mirror.by_key.contains_key(&s.key));
+        let topology_changed =
+            !removed_ids.is_empty() || added.iter().any(|s| self.mirror.get(&s.key).is_none());
         self.mirror.update(added, removed_ids);
         self.local_mirror_bumps = self.local_mirror_bumps.wrapping_add(1);
         if topology_changed {
@@ -311,7 +292,7 @@ impl VkMaxwell3dSink {
         if added_new_color_surface {
             self.has_optimistic_snapshots = true;
         }
-        (self.mirror.snapshots.len(), self.mirror.drawn.len() as u64)
+        (self.mirror.len(), self.mirror.drawn())
     }
 
     pub(super) fn readback_resident_surface_for_verify(

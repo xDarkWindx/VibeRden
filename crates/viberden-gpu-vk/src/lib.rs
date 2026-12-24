@@ -6,6 +6,7 @@
 pub mod astc;
 pub(crate) mod astc_gpu;
 pub(crate) mod bindless_heap;
+pub(crate) mod by_address;
 pub(crate) mod cache_budget;
 pub(crate) mod cmd_ops;
 pub mod context;
@@ -28,6 +29,7 @@ pub(crate) mod resident_surfaces;
 pub(crate) mod resources;
 pub mod seams;
 pub mod shaders;
+pub(crate) mod shared_list;
 pub(crate) mod surface_bytes;
 pub(crate) mod swapchain;
 #[cfg(windows)]

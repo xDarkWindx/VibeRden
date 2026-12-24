@@ -25,6 +25,7 @@ use super::handles::VkMaxwell3dLandHandle;
 use super::ranges::PhysRangeCache;
 use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_resident_tex_binding};
 use super::state::first_stage;
+use super::surface_mirror::Surfaces;
 use super::texture_cache::{DrawScratchBuffers, RegionEpochs, TextureDecodeCache};
 use super::tic::{
     DecodedTexture2d, build_sampler_from_tsc, compute_tic_cache_footprint,
@@ -35,10 +36,10 @@ use super::tic::{
 
 use super::worker::{CbufData, OptionalDrawStages, empty_bytes_arc};
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
-use crate::maxwell_3d::{ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource};
+use crate::maxwell_3d::{ResidentTexBinding, ResidentTexSource};
 
 use crate::maxwell_3d_state::{MAX_TEXTURE_2D_SLOTS, Maxwell3dSamplerConfig, SampleGrid};
-use crate::resident_surfaces::{FxHashMap, ranges_overlap};
+use crate::resident_surfaces::ranges_overlap;
 
 /// Fetches and decodes all referenced 2D textures for `stage` from guest TIC/TSC descriptor pools
 /// and GPU memory.
@@ -72,9 +73,7 @@ pub fn fetch_maxwell_textures_2d(
 }
 
 pub(super) struct ResidentTexLookupCtx<'a> {
-    pub(super) snapshots: &'a [ResidentSurfaceSnapshot],
-    /// Pre-indexed set of `snap.key.phys_ranges[0].0` across `snapshots` for O(1) miss rejection.
-    pub(super) snapshot_first_phys: Option<&'a FxHashMap<u64, Vec<usize>>>,
+    pub(super) surfaces: Surfaces<'a, 'a>,
     pub(super) topology_epoch: u64,
     pub(super) land_epoch: u64,
     pub(super) active_write_ranges: &'a [(u64, u64)],
@@ -101,18 +100,6 @@ impl ResidentTexLookupCtx<'_> {
         self.through_memory = why;
         false
     }
-}
-
-/// Snapshots listed by `indices`, or every snapshot when no index applies.
-pub(super) fn candidate_snapshots<'a>(
-    snapshots: &'a [ResidentSurfaceSnapshot],
-    indices: Option<&'a [usize]>,
-) -> impl Iterator<Item = &'a ResidentSurfaceSnapshot> {
-    let count = indices.map_or(snapshots.len(), <[usize]>::len);
-    (0..count).filter_map(move |pos| match indices {
-        Some(indices) => snapshots.get(*indices.get(pos)?),
-        None => snapshots.get(pos),
-    })
 }
 
 #[expect(
@@ -895,12 +882,10 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 .overlaps_va(tic.address.get(), footprint.unwrap_or(0))
                         {
                             let fp_ok = match resident_ctx.as_deref() {
-                                Some(rctx) if !rctx.snapshots.is_empty() => {
-                                    first_phys.is_some_and(|fp| {
-                                        rctx.snapshot_first_phys
-                                            .is_some_and(|map| !map.contains_key(&fp))
-                                    })
-                                }
+                                Some(rctx) if !rctx.surfaces.list().is_empty() => first_phys
+                                    .is_some_and(|fp| {
+                                        rctx.surfaces.starting_at(fp).next().is_none()
+                                    }),
                                 _ => true,
                             };
                             let dirty_ok = if fp_ok {
@@ -1029,9 +1014,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 aspect,
                                 swizzle,
                             } => {
-                                if let Some(snap) =
-                                    rctx.snapshots.iter().find(|s| s.key == *surface_key)
-                                {
+                                if let Some(snap) = rctx.surfaces.get(surface_key) {
                                     let region_epochs = if snap.dirty_on_gpu {
                                         RegionEpochs::None
                                     } else {
@@ -1072,9 +1055,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 swizzle,
                                 copy_extent,
                             } => {
-                                if let Some(snap) =
-                                    rctx.snapshots.iter().find(|s| s.key == *surface_key)
-                                {
+                                if let Some(snap) = rctx.surfaces.get(surface_key) {
                                     let region_epochs = if snap.dirty_on_gpu {
                                         RegionEpochs::None
                                     } else {
@@ -1356,11 +1337,10 @@ pub(super) fn resolve_tic_texture(
             // extents (e.g. a sub-allocation or multi-RT overlap) is a dead alias; skip it
             // instead of landing live render targets to CPU RAM.
             if speculative_heap {
-                let is_mismatched_transient_alias = res_ctx.snapshots.iter().any(|s| {
-                    s.dirty_on_gpu
-                        && ranges_overlap(&s.key.phys_ranges, &overlap_phys)
-                        && s.key.phys_ranges.as_ref() != overlap_phys.as_slice()
-                });
+                let is_mismatched_transient_alias = res_ctx
+                    .surfaces
+                    .drawn_on(&overlap_phys)
+                    .any(|s| s.key.phys_ranges.as_ref() != overlap_phys.as_slice());
                 if is_mismatched_transient_alias {
                     return Err(GpuExecError::InvalidSurface(
                         "bindless_heap_transient_alias",

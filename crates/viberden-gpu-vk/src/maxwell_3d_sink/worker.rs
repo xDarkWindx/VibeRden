@@ -39,10 +39,10 @@ use crate::maxwell_3d::{
     ResidentBlit2dReq, ResidentBlit2dResult, ResidentClearColorReq, ResidentClearResult,
     ResidentClearZetaReq, ResidentComputeOutput, ResidentComputeReq, ResidentComputeUbo,
     ResidentDrawOutput, ResidentDrawRequest, ResidentGraphicsStorageImageReq,
-    ResidentRtAttachmentReq, ResidentSsboUpdate, ResidentSurfaceReadbackBytes,
-    ResidentSurfaceSnapshot, ResidentTexBinding, ResidentZetaAttachmentReq, SsboReadback,
-    Vk3dPerfAtomics, XfbBufferTarget, ZPassLedger, ZPassReportTarget, is_report_page_id,
-    load_pipeline_cache_from_disk, save_pipeline_cache_to_disk,
+    ResidentRtAttachmentReq, ResidentSsboUpdate, ResidentSurfaceReadbackBytes, ResidentTexBinding,
+    ResidentZetaAttachmentReq, SsboReadback, SurfaceList, Vk3dPerfAtomics, XfbBufferTarget,
+    ZPassLedger, ZPassReportTarget, is_report_page_id, load_pipeline_cache_from_disk,
+    save_pipeline_cache_to_disk,
 };
 use crate::maxwell_3d_state::{
     BlendState, DepthBiasParams, DepthState, Maxwell3dSampleCount, Maxwell3dTextureUpload,
@@ -691,7 +691,7 @@ pub(super) enum WorkerMsg {
     },
     RdcCapture(Arc<RdcCapture>, RdcCaptureStep),
     QueryResidentSurfaces {
-        reply: SyncSender<Result<Arc<[ResidentSurfaceSnapshot]>, VkBackendError>>,
+        reply: SyncSender<Result<SurfaceList, VkBackendError>>,
     },
     ResidentClear {
         target: ActiveSessionKey,
@@ -2422,7 +2422,7 @@ impl WorkerState {
             WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
             WorkerMsg::QueryResidentSurfaces { reply } => {
                 let res = Ok(self.session.as_ref().map_or_else(
-                    || Arc::from([]),
+                    SurfaceList::default,
                     Maxwell3dVkSession::resident_surface_snapshots,
                 ));
                 let _ = reply.send(res);

@@ -16,7 +16,7 @@ use super::compute_ssbos::{DispatchSsbos, SsboLookup};
 use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_resident_tex_binding};
 use super::ssbos::find_overlapping_writable_alias_pair_with_scratch;
 use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
-use super::textures::{ResidentTexLookupCtx, candidate_snapshots, tic_dirty_overlap_phys_ranges};
+use super::textures::{ResidentTexLookupCtx, tic_dirty_overlap_phys_ranges};
 use super::tic::TicDecodedData;
 use super::worker::{COMPUTE_REQ_BATCH_XFER, WorkerMsg};
 use super::written_ssbos::add_written_range;
@@ -25,7 +25,7 @@ use crate::kepler_compute_sink::{
 };
 use crate::maxwell_3d::{
     MipChainSlice, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
-    ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
+    ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, SurfaceList,
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig};
 use crate::resident_surfaces::{
@@ -410,18 +410,16 @@ impl VkMaxwell3dSink {
         if need_simg && self.has_optimistic_snapshots {
             self.cached_mirror_epoch = 0;
         }
-        let snapshots: Arc<[ResidentSurfaceSnapshot]> = if need_simg || need_tex {
+        let snapshots = if need_simg || need_tex {
             self.query_resident_surfaces(&target)?
         } else {
-            Arc::from([])
+            SurfaceList::default()
         };
         let (storage_images, image_writebacks, storage_img_ranges) = if need_simg {
             let t_simg = timers_enabled.then(Instant::now);
             let ext_formats = compute_sink.compute_limits().storage_image_extended_formats;
             let mut phys_cache = std::mem::take(&mut self.phys_range_cache);
-            let snap_first_phys_simg = (self.cached_mirror_epoch != 0
-                && Arc::ptr_eq(&snapshots, &self.mirror.snapshots))
-            .then_some(&self.mirror.by_first_phys);
+            let surfaces = self.mirror.surfaces(&snapshots);
             let mut promoted_phys: Vec<Arc<[(u64, u64)]>> = Vec::new();
             let mut matcher = |tic: &TicDescriptor,
                                layout: &crate::kepler_compute_sink::ResolvedStorageImageSlice,
@@ -471,15 +469,8 @@ impl VkMaxwell3dSink {
                                     })))
                     };
                 let is_3d = layout.target == viberden_shader::TexTarget::Color3D;
-                let simg_cand_indices: Option<&[usize]> = if let Some(first_map) =
-                    snap_first_phys_simg
-                    && let Some(&(fp, _)) = all_phys.first()
-                {
-                    Some(first_map.get(&fp).map_or(&[][..], Vec::as_slice))
-                } else {
-                    None
-                };
-                for snap in candidate_snapshots(&snapshots, simg_cand_indices) {
+                let first_phys = all_phys.first().map_or(0, |&(start, _)| start);
+                for snap in surfaces.starting_at(first_phys) {
                     if !snap.supports_storage
                         || snap.key.is_depth_stencil
                         || snap.key.is_3d != is_3d
@@ -564,18 +555,12 @@ impl VkMaxwell3dSink {
                 let overlaps_promoted = promoted_phys
                     .iter()
                     .any(|other| ranges_overlap(&key.phys_ranges, other));
-                let overlaps_other_dirty = snapshots.iter().any(|s| {
-                    s.dirty_on_gpu
-                        && s.key != key
-                        && ranges_overlap(&key.phys_ranges, &s.key.phys_ranges)
-                });
+                let overlaps_other_dirty =
+                    surfaces.drawn_on(&key.phys_ranges).any(|s| s.key != key);
                 if overlaps_promoted || overlaps_other_dirty {
                     return Ok(None);
                 }
-                let exact_fresh = snapshots
-                    .iter()
-                    .find(|s| s.key == key)
-                    .is_some_and(|s| is_snap_fresh(s, bus));
+                let exact_fresh = surfaces.get(&key).is_some_and(|s| is_snap_fresh(s, bus));
                 let mut page_stamps_vec = Vec::new();
                 let (need_initial_pixels, region_write_epoch) = if exact_fresh {
                     (false, None)
@@ -658,10 +643,7 @@ impl VkMaxwell3dSink {
             let mut scratch_for_cp = std::mem::take(&mut self.scratch_buffers);
             let mut textures = DispatchTextures {
                 lookup: ResidentTexLookupCtx {
-                    snapshots: &snapshots,
-                    snapshot_first_phys: (self.cached_mirror_epoch != 0
-                        && Arc::ptr_eq(&snapshots, &self.mirror.snapshots))
-                    .then_some(&self.mirror.by_first_phys),
+                    surfaces: self.mirror.surfaces(&snapshots),
                     topology_epoch: 0,
                     land_epoch: 0,
                     active_write_ranges: &[],
@@ -960,7 +942,8 @@ impl VkMaxwell3dSink {
                     && img
                         .resident_surface
                         .as_ref()
-                        .is_some_and(|k| snapshots.iter().any(|s| s.key == *k && s.dirty_on_gpu)))
+                        .and_then(|key| self.mirror.surfaces(&snapshots).get(key))
+                        .is_some_and(|s| s.dirty_on_gpu))
         });
         let can_async =
             image_writebacks.is_empty() && !has_inline_wr_ssbo && all_simgs_already_dirty;

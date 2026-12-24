@@ -285,7 +285,7 @@ impl VkMaxwell3dSink {
         }
         let again: Vec<_> = keys
             .into_iter()
-            .filter_map(|key| self.mirror.snapshots.get(*self.mirror.by_key.get(key)?))
+            .filter_map(|key| self.mirror.get(key))
             .filter(|s| s.dirty_on_gpu && self.drawn_for_cpu.copied.contains(&s.image_id))
             .map(|s| (s.image_id, Arc::clone(&s.key.phys_ranges)))
             .collect();

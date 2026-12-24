@@ -2061,17 +2061,9 @@ impl VkMaxwell3dSink {
                                 cached.mip_chain_candidates.push(cand);
                             }
                         }
-                        for entry in &mut cached.watched_ranges {
-                            if slot_was_changed(entry.0) {
-                                entry.0 = u32::MAX;
-                            }
+                        for &(slot, _) in &patch.changed_tics {
+                            cached.unwatch(slot);
                         }
-                        cached.unarmed_watch_indices.retain(|&idx| {
-                            cached
-                                .watched_ranges
-                                .get(idx)
-                                .is_some_and(|e| e.0 != u32::MAX)
-                        });
                         for tex in &patch_textures {
                             if let Some(r) = tex.guest_range
                                 && let Some(ep) =
@@ -2080,50 +2072,7 @@ impl VkMaxwell3dSink {
                                 let stamps = self
                                     .texture_cache
                                     .page_stamps_for_content_id(tex.content_id);
-                                let w_idx = cached.watched_ranges.len();
-                                let mut prev_reg = usize::MAX;
-                                for &(page, _) in stamps.iter() {
-                                    let reg_idx = usize::try_from(
-                                        page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT,
-                                    )
-                                    .unwrap_or(usize::MAX);
-                                    if reg_idx == usize::MAX || reg_idx == prev_reg {
-                                        continue;
-                                    }
-                                    prev_reg = reg_idx;
-                                    if let Some(reg_ep) = read_armed_region_epoch(bus, reg_idx) {
-                                        if let Some(&pos) = cached.watched_region_map.get(&reg_idx)
-                                        {
-                                            if let Some(slot_entry) =
-                                                cached.watched_regions.get_mut(pos)
-                                            {
-                                                if !slot_entry.2.contains(&w_idx) {
-                                                    slot_entry.2.push(w_idx);
-                                                }
-                                                slot_entry.1 = reg_ep;
-                                            }
-                                        } else {
-                                            let pos = cached.watched_regions.len();
-                                            cached.watched_region_map.insert(reg_idx, pos);
-                                            cached.watched_regions.push((
-                                                reg_idx,
-                                                reg_ep,
-                                                vec![w_idx],
-                                            ));
-                                        }
-                                    }
-                                }
-                                if stamps.is_empty() {
-                                    cached.unarmed_watch_indices.push(w_idx);
-                                    cached.armed_invalidation_epoch = None;
-                                }
-                                cached.watched_ranges.push((
-                                    tex.slot,
-                                    r.gpu_va(),
-                                    r.len(),
-                                    ep,
-                                    stamps,
-                                ));
+                                cached.watch((tex.slot, r.gpu_va(), r.len(), ep, stamps), bus);
                             }
                         }
                         if let Some(tw) = patch.new_tic_words {
@@ -2609,6 +2558,11 @@ impl VkMaxwell3dSink {
                                 global_write_epoch: pre_global,
                                 armed_invalidation_epoch,
                                 watched_armed_epoch,
+                                watch_of_slot: watched_ranges
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(at, watched)| (watched.0, at))
+                                    .collect(),
                                 watched_ranges,
                                 unarmed_watch_indices,
                                 watched_regions,

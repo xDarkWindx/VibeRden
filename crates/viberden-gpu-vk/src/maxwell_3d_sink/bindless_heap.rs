@@ -11,7 +11,9 @@ use viberden_hw_spec::maxwell::{
     MsaaMode, TextureType, TicDescriptor, TicHeaderVersion, TscDescriptor,
 };
 use viberden_shader::{ShaderStage, TexTarget};
-use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex};
+use viberden_types::{
+    ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
+};
 
 use super::ranges::{
     PhysRangeCache, PhysRangeList, effective_mapping_epochs, page_stamps_overlap_phys,
@@ -1091,6 +1093,8 @@ pub(super) struct CachedBindlessHeapState {
     pub(super) watched_armed_epoch: Option<u64>,
     /// `(slot, gpu_va, len, region_epoch, page_stamps)` covering resolved static textures.
     pub(super) watched_ranges: Vec<WatchedHeapRange>,
+    /// Where the texture of a slot is or last was in `watched_ranges`.
+    pub(super) watch_of_slot: FxHashMap<u32, usize>,
     /// Indices into `watched_ranges` whose `page_stamps` are empty (unarmed/volatile), checked
     /// separately without wiping `watched_regions` for all other RO-armed textures.
     pub(super) unarmed_watch_indices: Vec<usize>,
@@ -1236,6 +1240,59 @@ impl CachedBindlessHeapState {
             .first()
             .map_or(u64::MAX, |iv| iv.start);
         self.crop_mip_phys_max = max_end;
+    }
+
+    /// Follows the guest memory of a texture, in place of the one that its slot had.
+    pub(super) fn watch(&mut self, texture: WatchedHeapRange, bus: &dyn GpuMemoryBus) {
+        let slot = texture.0;
+        let stamps = Arc::clone(&texture.4);
+        self.unwatch(slot);
+        let at = *self
+            .watch_of_slot
+            .entry(slot)
+            .or_insert(self.watched_ranges.len());
+        if let Some(place) = self.watched_ranges.get_mut(at) {
+            *place = texture;
+        } else {
+            self.watched_ranges.push(texture);
+        }
+        if stamps.is_empty() {
+            self.unarmed_watch_indices.push(at);
+            self.armed_invalidation_epoch = None;
+        }
+        let mut last_region = None;
+        for &(page, _) in stamps.iter() {
+            let region = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT);
+            let Ok(region) = region else { continue };
+            if last_region.replace(region) == Some(region) {
+                continue;
+            }
+            let Some(epoch) = read_armed_region_epoch(bus, region) else {
+                continue;
+            };
+            if let Some(&place) = self.watched_region_map.get(&region)
+                && let Some((_, _, textures)) = self.watched_regions.get_mut(place)
+            {
+                // The epoch stays: the others in the region may have changed since they were
+                // compared with it.
+                if !textures.contains(&at) {
+                    textures.push(at);
+                }
+            } else {
+                self.watched_region_map
+                    .insert(region, self.watched_regions.len());
+                self.watched_regions.push((region, epoch, vec![at]));
+            }
+        }
+    }
+
+    pub(super) fn unwatch(&mut self, slot: u32) {
+        if let Some(&at) = self.watch_of_slot.get(&slot) {
+            if let Some(watched) = self.watched_ranges.get_mut(at) {
+                watched.0 = u32::MAX;
+            }
+            self.unarmed_watch_indices.retain(|&unarmed| unarmed != at);
+        }
     }
 
     #[inline]
@@ -2641,6 +2698,7 @@ mod tests {
             armed_invalidation_epoch: Some(1),
             watched_armed_epoch: Some(1),
             watched_ranges: Vec::new(),
+            watch_of_slot: FxHashMap::default(),
             unarmed_watch_indices: Vec::new(),
             watched_regions: Vec::new(),
             watched_region_map: FxHashMap::default(),
@@ -2666,6 +2724,81 @@ mod tests {
         };
         heap.refresh_has_crop_slots();
         heap
+    }
+
+    /// Guest memory whose pages count as written when their number is in `written`.
+    struct PagesBus {
+        region_epoch: u64,
+        written: Vec<u64>,
+    }
+
+    impl viberden_gpu_core::maxwell::GpuMemoryReader for PagesBus {
+        fn read_gpu(&mut self, _addr: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            dst.fill(0);
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for PagesBus {
+        fn write_gpu(&mut self, _addr: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn gpu_ticks(&self) -> u64 {
+            0
+        }
+        fn physical_region_armed_invalidation_epoch(&self, _region: usize) -> Option<u64> {
+            Some(self.region_epoch)
+        }
+        fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+            stamps
+                .iter()
+                .all(|(page, _)| !self.written.contains(&page.get()))
+        }
+    }
+
+    fn pages(numbers: &[u64]) -> Arc<[(PageIndex, ContentEpoch)]> {
+        numbers
+            .iter()
+            .map(|&page| (PageIndex::new(page), ContentEpoch::new(1)))
+            .collect()
+    }
+
+    #[test]
+    fn a_texture_read_again_is_watched_once_and_hides_no_write_to_its_neighbour() {
+        let mut bus = PagesBus {
+            region_epoch: 7,
+            written: Vec::new(),
+        };
+        let watched = |slot, at: u64, stamps: &[u64]| {
+            let stamps = pages(stamps);
+            (slot, GpuVAddr::new(at), ByteLen::new(0x1000), 1, stamps)
+        };
+        let mut heap = make_test_heap(Vec::new(), Vec::new());
+        heap.watch(watched(3, 0x3000, &[3]), &bus);
+        heap.watch(watched(4, 0x4000, &[4, 600]), &bus);
+        bus.region_epoch = 8;
+        for at in 5..100 {
+            heap.watch(watched(3, at << 12, &[at]), &bus);
+        }
+        assert_eq!(heap.watched_ranges.len(), 2);
+        assert_eq!(heap.watched_ranges[0].1.get(), 99 << 12);
+        // The neighbour was compared at epoch 7 and not since.
+        assert_eq!(heap.watched_regions, [(0, 7, vec![0, 1]), (1, 7, vec![1])]);
+
+        // One whose pages could not be armed is asked for by its range, for as long as it is so.
+        heap.watch(watched(4, 0x5000, &[]), &bus);
+        heap.watch(watched(4, 0x6000, &[]), &bus);
+        assert_eq!(heap.unarmed_watch_indices, [1]);
+        assert_eq!(heap.armed_invalidation_epoch, None);
+        heap.watch(watched(4, 0x6000, &[6]), &bus);
+        assert_eq!(heap.unarmed_watch_indices, Vec::<usize>::new());
+        assert_eq!(heap.watched_ranges[1].0, 4);
+        heap.unwatch(4);
+        heap.unwatch(12);
+        assert_eq!(heap.watched_ranges[1].0, u32::MAX);
     }
 
     #[test]

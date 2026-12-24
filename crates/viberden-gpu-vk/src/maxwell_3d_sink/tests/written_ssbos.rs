@@ -130,7 +130,6 @@ fn counter(bus: &ResidentTestBus, va: u64) -> u32 {
 }
 
 fn assert_clean(sink: VkMaxwell3dSink) {
-    let mut sink = sink;
     let report = sink.finish().unwrap();
     assert_eq!(report.error_count, 0, "{:?}", report.messages);
     assert_eq!(report.warning_count, 0, "{:?}", report.messages);

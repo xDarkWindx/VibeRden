@@ -29,7 +29,6 @@ use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::{KernelState, SvcId};
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc_a32};
 use crate::svc_table::apply_pending_writeback_a32;
-use crate::translation_wait::WakeWaitStats;
 
 /// Truncates a 64-bit value to its low 32 bits cleanly without `as` casts.
 const fn trunc_u32(val: u64) -> u32 {
@@ -1009,7 +1008,6 @@ where
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
-            wake_waits: WakeWaitStats::default(),
         }
     }
 }

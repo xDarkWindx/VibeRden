@@ -15,7 +15,6 @@ pub mod loader;
 pub mod memory_types;
 pub mod multicore;
 pub mod page_table;
-pub mod peer_pace;
 mod placement;
 mod preemption;
 pub mod published_table;
@@ -27,7 +26,6 @@ pub mod services;
 pub mod svc;
 pub mod svc_abi;
 pub mod svc_table;
-pub mod translation_wait;
 pub mod user_mutex;
 
 pub use cheats::{CheatEngine, CheatParseError, CheatProgram};

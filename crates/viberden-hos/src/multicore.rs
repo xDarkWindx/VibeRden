@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,6 @@ use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, Thr
 use crate::ipc::IpcBridge;
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::ZeroedPhysicalReceipt;
-use crate::peer_pace::PeerPace;
 use crate::preemption::pin_if_asked;
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
@@ -42,7 +41,6 @@ use crate::runner::{
 use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::KernelState;
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
-use crate::translation_wait::{TranslationWatch, WakeWaitStats};
 
 /// Monotonic wall-clock `CNTPCT_EL0` source shared across all guest CPU cores and the host timer.
 #[derive(Debug)]
@@ -145,9 +143,6 @@ pub trait MultiCoreCpuEnv: CpuEnv {
     /// Drains any pending `IC *` maintenance operations recorded by this core.
     fn drain_icache_invalidation(&mut self) -> IcacheDrain;
 
-    /// Hands over the counter to [`TranslationWatch::note`] on every [`CpuEnv::read_code`].
-    fn watch_translation(&mut self, watch: TranslationWatch);
-
     /// Optional hook invoked once at the start of the OS worker thread running `core_id`
     /// (e.g., to apply host physical-core thread placement).
     fn on_worker_thread_start(&mut self, _core_id: u8) {}
@@ -209,12 +204,6 @@ struct SharedMultiCoreState<P, I, H> {
     in_flight_thread: Vec<Option<KernelObjectHandle>>,
     active_running_cores: usize,
     pending_icache: Vec<PendingCoreIcache>,
-    /// Per core, what it has to translate.
-    translation: Vec<TranslationWatch>,
-    /// Per core, the core whose call last changed the thread it runs.
-    woken_by: Vec<Option<usize>>,
-    wake_waits: WakeWaitStats,
-    peer_pace: PeerPace,
     faulting_thread: Option<KernelObjectHandle>,
     snapshot_request: bool,
     stop_reason: Option<StopReason>,
@@ -244,36 +233,6 @@ where
             .iter()
             .enumerate()
             .find_map(|(idx, &slot)| (idx != own_core && slot == Some(handle)).then_some(idx))
-    }
-
-    /// Priority the thread runs with, or the lowest one when it is gone.
-    fn thread_priority(&self, handle: KernelObjectHandle) -> u8 {
-        self.kernel
-            .objects()
-            .get(handle)
-            .ok()
-            .and_then(KObject::as_thread)
-            .map_or(u8::MAX, |thread| thread.priority)
-    }
-
-    /// See [`PeerPace::lead`].
-    fn peer_lead(&mut self, core_idx: usize, thread: KernelObjectHandle, priority: u8) -> Duration {
-        let translation = &self.translation;
-        let scheduler = self.kernel.scheduler();
-        self.peer_pace.lead(
-            core_idx,
-            thread,
-            priority,
-            Instant::now(),
-            |core| {
-                translation
-                    .get(core)
-                    .map_or(Duration::ZERO, TranslationWatch::translated)
-            },
-            |core, peer| {
-                u8::try_from(core).is_ok_and(|core| scheduler.running_thread(core) == Some(peer))
-            },
-        )
     }
 
     fn write_thread_context(
@@ -354,9 +313,6 @@ where
             let prev = before.get(idx).copied().flatten();
             if now != prev {
                 any_changed = true;
-                if let Some(slot) = self.woken_by.get_mut(idx) {
-                    *slot = skip_core.filter(|&waker| waker != idx);
-                }
                 if skip_core != Some(idx)
                     && let Some(ih) = interrupts.get(idx)
                 {
@@ -456,7 +412,6 @@ where
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
-            wake_waits: self.wake_waits,
         }
     }
 }
@@ -650,10 +605,6 @@ where
                 in_flight_thread: vec![None; n],
                 active_running_cores: 0,
                 pending_icache,
-                translation: (0..n).map(|_| TranslationWatch::default()).collect(),
-                woken_by: vec![None; n],
-                wake_waits: WakeWaitStats::default(),
-                peer_pace: PeerPace::new(n),
                 faulting_thread: None,
                 snapshot_request: false,
                 stop_reason: None,
@@ -712,9 +663,6 @@ where
                 .map(|(core, _)| core.interrupt_handle())
                 .collect(),
         );
-        for (core, watch) in self.shared.translation.iter().enumerate() {
-            watch.call_peers(self.shared.peer_pace.calls(core, &interrupts));
-        }
         let shared = Mutex::new(self.shared);
         let sched_cv = Condvar::new();
         let timer_cv = Arc::new(Condvar::new());
@@ -873,44 +821,6 @@ where
     }
 }
 
-/// Longest wait for peers at a time: whatever else the core has to do is looked at in between.
-const MAX_PEER_WAIT: Duration = Duration::from_millis(1);
-
-/// Lets `thread` stand still for as long as it is ahead of its peers, or a part of it.
-fn wait_for_peers<'a, P, I, H>(
-    st: MutexGuard<'a, SharedMultiCoreState<P, I, H>>,
-    shared: &'a Mutex<SharedMultiCoreState<P, I, H>>,
-    sched_cv: &Condvar,
-    thread: KernelObjectHandle,
-    lead: Duration,
-) -> MutexGuard<'a, SharedMultiCoreState<P, I, H>>
-where
-    P: MappingPublisher,
-    I: IpcBridge,
-    H: GuestMemoryAccess,
-{
-    let start = Instant::now();
-    let mut st = if lead >= MAX_PEER_WAIT {
-        sched_cv
-            .wait_timeout(st, MAX_PEER_WAIT)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-    } else {
-        // The host does not sleep for less than a millisecond.
-        drop(st);
-        while start.elapsed() < lead {
-            std::hint::spin_loop();
-        }
-        shared.lock().unwrap_or_else(PoisonError::into_inner)
-    };
-    // A wait that took longer than it was meant to is no reason for the peers to wait in turn.
-    let waited = start.elapsed().min(lead);
-    let total = st.peer_pace.add_wait(thread, waited, Instant::now());
-    let limit = st.config.peer_limit;
-    st.wake_waits.add_peer(waited, total, limit);
-    st
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "worker binds core state, shared kernel mutex, scheduler/timer condvars, clock, and interrupt handles"
@@ -944,15 +854,9 @@ fn run_core_worker<C, E, P, I, H>(
     // between lets the thread this call woke get ahead of the one that made the call, by as long as
     // the host takes to hand the lock back; on the console the caller is back in the guest at once.
     let mut held = None;
-    let (watch, wake_wait) = {
-        let st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let watch = st.translation.get(core_idx).cloned().unwrap_or_default();
-        (watch, st.config.wake_wait)
-    };
-    env.watch_translation(watch.clone());
 
     loop {
-        let (run_handle, budget, tick_now, waker) = {
+        let (run_handle, budget, tick_now) = {
             let mut st = held
                 .take()
                 .unwrap_or_else(|| shared.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1086,15 +990,6 @@ fn run_core_worker<C, E, P, I, H>(
 
                 // Apply any deferred SVC wakeup writeback and load context into core if needed.
                 let switching = loaded_thread != Some(next_handle);
-                let priority = st.thread_priority(next_handle);
-                let lead = st.peer_lead(core_idx, next_handle, priority);
-                let waited = st.peer_pace.waiting(next_handle);
-                let left = st.config.peer_limit.saturating_sub(waited);
-                if lead > st.config.peer_slack && !left.is_zero() {
-                    st.peer_pace.begin_wait(core_idx);
-                    st = wait_for_peers(st, shared, sched_cv, next_handle, lead.min(left));
-                    continue;
-                }
                 let pending_wb = if let Some(ts) = st.threads.get(&next_handle) {
                     ts.pending_writeback
                 } else {
@@ -1172,8 +1067,6 @@ fn run_core_worker<C, E, P, I, H>(
                     *slot = Some(next_handle);
                 }
                 st.active_running_cores = st.active_running_cores.saturating_add(1);
-                st.peer_pace
-                    .enter_guest(core_idx, next_handle, priority, watch.translated());
                 // Consume any stale BREAK_LOOP raised before this lock acquisition — every
                 // scheduler/icache/checkpoint condition that raised it was handled above.
                 let _ = core.take_interrupt(InterruptMask::BREAK_LOOP);
@@ -1183,21 +1076,14 @@ fn run_core_worker<C, E, P, I, H>(
                     st.config.quantum_ticks
                 };
                 let tick_now = clock.now_ticks();
-                let waker = st
-                    .woken_by
-                    .get_mut(core_idx)
-                    .and_then(Option::take)
-                    .and_then(|waker| st.translation.get(waker).cloned());
-                break (next_handle, budget, tick_now, waker);
+                break (next_handle, budget, tick_now);
             }
         };
 
         // Execute guest code outside the kernel lock (true parallel execution across all cores).
-        let waited = waker.and_then(|waker| waker.wait(wake_wait));
         env.set_ticks_remaining(budget);
         env.set_cntpct_el0(tick_now);
         let halt = core.run(&mut env);
-        watch.clear();
         let executed = env.ticks_executed();
         let local_icache = env.drain_icache_invalidation();
 
@@ -1211,13 +1097,8 @@ fn run_core_worker<C, E, P, I, H>(
 
         // Re-acquire kernel lock to dispatch halt / SVC / cross-core wakeups.
         let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        st.peer_pace
-            .leave_guest(core_idx, watch.translated(), Instant::now());
         st.active_running_cores = st.active_running_cores.saturating_sub(1);
         st.total_steps = st.total_steps.saturating_add(executed);
-        if let Some(waited) = waited {
-            st.wake_waits.add(waited, wake_wait);
-        }
         st.broadcast_icache_drain(&local_icache, core_idx, interrupts);
 
         let now_tick = clock.now_ticks();
@@ -1385,7 +1266,6 @@ fn run_core_worker<C, E, P, I, H>(
                     }
                     SvcOutcome::ThreadReclaimed { thread }
                     | SvcOutcome::ThreadExited { thread } => {
-                        st.peer_pace.remove(thread);
                         if let Some(exec) = st.threads.remove(&thread) {
                             st.tls_allocator.release_slot(exec.tls_va);
                         }

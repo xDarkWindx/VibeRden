@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use viberden_hw_spec::PlatformFacts;
 use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
@@ -29,14 +28,12 @@ use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, Thr
 use crate::ipc::{IpcBridge, IpcDiagStats, ServiceGapReport, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::{PageTableError, ZeroedPhysicalReceipt};
-use crate::peer_pace::{DEFAULT_PEER_LIMIT, DEFAULT_PEER_SLACK};
 use crate::preemption::CoreTurns;
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
 use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::{BreakEvent, KernelState, SvcId};
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
-use crate::translation_wait::{WakeWait, WakeWaitStats};
 
 /// Default per-thread execution quantum in ticks (`10_000`).
 pub const DEFAULT_QUANTUM_TICKS: u64 = 10_000;
@@ -161,12 +158,6 @@ pub struct RunnerConfig {
     /// runner switches to `CpuCore::step` (budget `1`), and otherwise caps `run()` budget to
     /// `steps_left - guard`. Default `0` (exact single-instruction interpreter backends).
     pub max_run_overshoot_guard: u64,
-    /// How long a woken thread waits for the core of the thread that woke it to translate code.
-    pub wake_wait: WakeWait,
-    /// How far a thread may get ahead of one of the same priority whose core translates code.
-    pub peer_slack: Duration,
-    /// How long it waits for that one before it goes on anyway.
-    pub peer_limit: Duration,
 }
 
 impl RunnerConfig {
@@ -213,9 +204,6 @@ impl Default for RunnerConfig {
             halt_on_unimplemented_svc: false,
             single_step: false,
             max_run_overshoot_guard: 0,
-            wake_wait: WakeWait::default(),
-            peer_slack: DEFAULT_PEER_SLACK,
-            peer_limit: DEFAULT_PEER_LIMIT,
         }
     }
 }
@@ -426,8 +414,6 @@ pub struct RunReport {
     pub gpu_counters: HeadlessGpuCounters,
     /// Live snapshot of defensive IPC buffer, truncation, and chunked-streaming counters.
     pub ipc_diag: IpcDiagStats,
-    /// Waits of woken threads for the translation of the code of the thread that woke them.
-    pub wake_waits: WakeWaitStats,
 }
 
 /// Per-thread architectural execution state tracked by [`GuestMachine`].
@@ -1405,7 +1391,6 @@ where
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
-            wake_waits: WakeWaitStats::default(),
         }
     }
 }
@@ -1563,7 +1548,6 @@ mod tests {
     use crate::result::ResultCode;
     use crate::scheduler::ThreadCreateParams;
     use crate::svc::{KernelConfig, KernelState, SvcId, SvcPayload, SvcRequest};
-    use crate::translation_wait::{TranslationWatch, WakeWait};
 
     // Minimal AArch64 encodings supported by our deterministic test CPU core:
     const OP_NOP: u32 = 0xD503_201F;
@@ -1579,10 +1563,6 @@ mod tests {
     const OP_COUNT_SLOWLY: u32 = 0xDEAD_0005; // forever: 5 ms, X10 += 1 and [COUNTER_VA] = X10
     const OP_FAULT_IF_COUNTING: u32 = 0xDEAD_0006; // [COUNTER_VA] must not change for 20 ms
     const OP_NEXT_ARGS: u32 = 0xDEAD_0007; // once [COUNTER_VA] != 0: X0, X1 = X20, X21 = X22, X23
-    const OP_RAISE_LATE: u32 = 0xDEAD_0008; // 20 ms, then [COUNTER_VA] = 1
-    const OP_FAULT_UNLESS_RAISED: u32 = 0xDEAD_0009; // [COUNTER_VA] must not be 0
-    const OP_WORK: u32 = 0xDEAD_000A; // 1 ms
-    const OP_RAISE_TRANSLATED: u32 = 0xDEAD_000B; // 100 ms of translation, then [COUNTER_VA] = 1
     const COUNTER_VA: u64 = 0x4000_0004;
     const SPIN_LOCK_VA: u64 = 0x4000_0000;
     const CONTEXT_VA: u64 = 0x4000_1000;
@@ -1603,10 +1583,6 @@ mod tests {
         cntpct: u64,
         clear_exclusive_calls: u32,
         pending_icache: IcacheDrain,
-        translation: TranslationWatch,
-        /// The code after the next call to the kernel is known to be new, so that a thread the call
-        /// wakes finds the core at its translation however late that thread gets a host CPU.
-        translates_after_call: bool,
     }
 
     impl MockRunnerEnv {
@@ -1619,8 +1595,6 @@ mod tests {
                 cntpct: 0,
                 clear_exclusive_calls: 0,
                 pending_icache: IcacheDrain::None,
-                translation: TranslationWatch::default(),
-                translates_after_call: false,
             }
         }
 
@@ -1708,7 +1682,6 @@ mod tests {
 
     impl CpuEnv for MockRunnerEnv {
         fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
-            self.translation.note();
             self.code.get(&addr.get()).copied().ok_or(CpuMemoryFault {
                 addr,
                 size: ByteLen::new(4),
@@ -1833,7 +1806,6 @@ mod tests {
             Self {
                 code: self.code.clone(),
                 ram: Arc::clone(&self.ram),
-                translates_after_call: self.translates_after_call,
                 ..Self::new()
             }
         }
@@ -1850,13 +1822,7 @@ mod tests {
             self.cntpct = cntpct;
         }
         fn drain_icache_invalidation(&mut self) -> IcacheDrain {
-            if std::mem::take(&mut self.translates_after_call) {
-                self.translation.note();
-            }
             std::mem::take(&mut self.pending_icache)
-        }
-        fn watch_translation(&mut self, watch: TranslationWatch) {
-            self.translation = watch;
         }
     }
 
@@ -1964,10 +1930,7 @@ mod tests {
                 OP_COUNT_SLOWLY
                 | OP_FAULT_IF_COUNTING
                 | OP_NEXT_ARGS
-                | OP_RAISE_LATE
-                | OP_RAISE_TRANSLATED
-                | OP_WORK
-                | OP_FAULT_UNLESS_RAISED => {
+                => {
                     let counter = GuestVAddr::new(COUNTER_VA);
                     let mut done = true;
                     match word {
@@ -1976,26 +1939,6 @@ mod tests {
                             self.ctx.x[10] = self.ctx.x[10].wrapping_add(1);
                             env.map_ram(counter, &self.ctx.x[10].to_le_bytes()[..4]);
                             done = false;
-                        }
-                        OP_RAISE_LATE => {
-                            std::thread::sleep(std::time::Duration::from_millis(20));
-                            env.map_ram(counter, &1_u32.to_le_bytes());
-                        }
-                        OP_WORK => {
-                            let start = std::time::Instant::now();
-                            while start.elapsed().as_millis() < 1 {
-                                std::hint::spin_loop();
-                            }
-                        }
-                        OP_RAISE_TRANSLATED => {
-                            while env.translation.translated().as_millis() < 100 {
-                                env.translation.note();
-                            }
-                            env.map_ram(counter, &1_u32.to_le_bytes());
-                        }
-                        OP_FAULT_UNLESS_RAISED if env.read_ram_u32(counter) != 0 => {}
-                        OP_FAULT_UNLESS_RAISED => {
-                            return HaltReason::UndefinedInstruction { pc, opcode: word };
                         }
                         OP_NEXT_ARGS if env.read_ram_u32(counter) == 0 => done = false,
                         OP_NEXT_ARGS => {
@@ -3986,75 +3929,6 @@ mod tests {
         let report = run_on_parallel_cores(m, main_h);
         assert_eq!(report.stop_reason, StopReason::ProcessExited);
         assert_eq!(report.svc_histogram.get(&0x36).copied(), Some(1));
-    }
-
-    #[test]
-    fn a_woken_thread_waits_for_the_code_its_waker_has_to_translate() {
-        let (mut m, main_h, _) = two_thread_machine(
-            &[op_svc(0x09), OP_RAISE_LATE, op_svc(0x0A)], // StartThread, .., ExitThread
-            &[OP_FAULT_UNLESS_RAISED, op_svc(0x07)],      // ExitProcess
-            1,
-            1_000,
-        );
-        m.env.map_ram(GuestVAddr::new(COUNTER_VA), &[0; 4]);
-        m.env.translates_after_call = true;
-        let long = std::time::Duration::from_secs(20);
-        m.config.wake_wait = WakeWait {
-            quiet: long,
-            limit: long,
-        };
-        let report = run_on_parallel_cores(m, main_h);
-        assert_eq!(report.stop_reason, StopReason::ProcessExited);
-        assert_eq!(report.wake_waits.waits, 1);
-        assert_eq!(report.wake_waits.limit_hits, 0);
-    }
-
-    /// Runs a thread that has 100 ms of code to translate beside one that has 40 ms of work before
-    /// it needs the result of the first one.
-    fn run_beside_translation(child_priority: u8, limit_ms: u64) -> RunReport {
-        let mut child_ops = vec![OP_WORK; 40];
-        child_ops.extend([OP_FAULT_UNLESS_RAISED, op_svc(0x07)]); // .., ExitProcess
-        let (mut m, main_h, child) = two_thread_machine(
-            &[op_svc(0x09), OP_RAISE_TRANSLATED, op_svc(0x0A)], // StartThread, .., ExitThread
-            &child_ops,
-            1,
-            1_000,
-        );
-        m.env.map_ram(GuestVAddr::new(COUNTER_VA), &[0; 4]);
-        let zero = std::time::Duration::ZERO;
-        m.config.wake_wait = WakeWait {
-            quiet: zero,
-            limit: zero,
-        };
-        m.config.peer_limit = std::time::Duration::from_millis(limit_ms);
-        let thread = m.kernel_mut().objects_mut().get_mut(child).unwrap();
-        thread.as_thread_mut().unwrap().priority = child_priority;
-        run_on_parallel_cores(m, main_h)
-    }
-
-    #[test]
-    fn a_thread_does_not_overtake_one_of_its_priority_that_has_code_to_translate() {
-        let report = run_beside_translation(44, 20_000);
-        assert_eq!(report.stop_reason, StopReason::ProcessExited);
-        // How long it waits depends on the PC: time that the thread is held up otherwise counts.
-        assert!(report.wake_waits.peer_waits > 0);
-        assert_eq!(report.wake_waits.peer_limit_hits, 0);
-    }
-
-    #[test]
-    fn a_thread_of_another_priority_does_not_wait_for_translation() {
-        let report = run_beside_translation(20, 20_000);
-        assert_eq!(report.wake_waits.peer_waits, 0);
-    }
-
-    #[test]
-    fn a_thread_goes_on_when_its_peer_translates_for_too_long() {
-        // On a busy PC the thread may lose so much time by itself that it is not ahead for long.
-        let waits = (0..20)
-            .map(|_| run_beside_translation(44, 10).wake_waits)
-            .find(|waits| waits.peer_limit_hits > 0)
-            .unwrap();
-        assert_eq!(waits.peer_longest, std::time::Duration::from_millis(10));
     }
 
     /// A thread on core 1 pauses `main` while it holds a spin lock, and then wants the lock.

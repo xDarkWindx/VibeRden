@@ -178,7 +178,7 @@ pub struct QmdDescriptor {
     pub program: QmdProgramLocation,
     /// Workgroup (CTA) thread dimensions `[x, y, z]` (all strictly `> 0`).
     pub cta_thread_dim: [u16; 3],
-    /// Grid (CTA raster) dimensions `[width, height, depth]` (all strictly `> 0`).
+    /// Grid (CTA raster) dimensions `[width, height, depth]`: see [`Self::runs_nothing`].
     pub cta_raster_dim: [u32; 3],
     /// Per-CTA shared memory allocation in bytes (`word 17` bits `[17:0]`).
     pub shared_memory_size: u32,
@@ -198,6 +198,14 @@ pub struct QmdDescriptor {
     pub register_count: u16,
 }
 
+impl QmdDescriptor {
+    /// Whether the grid is empty. The console accepts that and starts no workgroup.
+    #[must_use]
+    pub fn runs_nothing(&self) -> bool {
+        self.cta_raster_dim.contains(&0)
+    }
+}
+
 /// Fail-closed decode error returned by [`decode_qmd`] and [`decode_qmd_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QmdDecodeError {
@@ -212,8 +220,6 @@ pub enum QmdDecodeError {
     },
     /// One or more CTA thread (workgroup) dimensions were zero.
     ZeroBlockDimension([u16; 3]),
-    /// One or more CTA raster (grid) dimensions were zero.
-    ZeroGridDimension([u32; 3]),
     /// A GPU virtual address field exceeded the 40-bit Maxwell address space.
     InvalidAddress {
         /// Static label of the failing address field.
@@ -238,9 +244,6 @@ impl fmt::Display for QmdDecodeError {
             Self::ZeroBlockDimension(dim) => {
                 write!(f, "QMD CTA thread dimensions must be non-zero: {dim:?}")
             }
-            Self::ZeroGridDimension(dim) => {
-                write!(f, "QMD CTA raster dimensions must be non-zero: {dim:?}")
-            }
             Self::InvalidAddress { field, high } => {
                 write!(f, "QMD {field} upper bits 0x{high:x} exceed 40-bit GPU VA")
             }
@@ -257,7 +260,6 @@ impl QmdDecodeError {
             Self::InvalidByteLength(_) => "compute QMD has the wrong length",
             Self::UnsupportedVersion { .. } => "compute QMD version not supported",
             Self::ZeroBlockDimension(_) => "compute QMD has an empty workgroup",
-            Self::ZeroGridDimension(_) => "compute QMD has an empty grid",
             Self::InvalidAddress { .. } => "compute QMD address exceeds 40-bit GPU VA",
         }
     }
@@ -418,10 +420,6 @@ pub fn decode_qmd(words: &[u32; QMD_WORDS]) -> Result<QmdDescriptor, QmdDecodeEr
         QmdVersion::V2_2 => decode_qmd_v2_2_fields(words, cb_valid_mask)?,
         QmdVersion::V3_0 => decode_qmd_v3_0_fields(words, cb_valid_mask)?,
     };
-
-    if cta_raster_dim[0] == 0 || cta_raster_dim[1] == 0 || cta_raster_dim[2] == 0 {
-        return Err(QmdDecodeError::ZeroGridDimension(cta_raster_dim));
-    }
 
     Ok(QmdDescriptor {
         version,
@@ -1258,10 +1256,16 @@ impl MaxwellComputeEngine {
             bus.read_gpu(qmd_va, &mut qmd_bytes)?;
             let done = self
                 .build_dispatch_snapshot(&qmd_bytes)
-                .and_then(|snapshot| sink.dispatch(&snapshot, bus));
+                .and_then(|snapshot| {
+                    let runs = !snapshot.qmd.runs_nothing();
+                    if runs {
+                        sink.dispatch(&snapshot, bus)?;
+                    }
+                    Ok(runs)
+                });
             return match done {
                 Err(err) if !sink.skip_failed(&err) => Err(err),
-                done => Ok(done.is_ok()),
+                done => Ok(done.unwrap_or(false)),
             };
         }
         Ok(false)
@@ -2075,25 +2079,6 @@ mod tests {
             assert!(format!("{err}").contains("thread"));
         }
 
-        for (dim_idx, mutator) in [
-            (
-                0_usize,
-                Box::new(|w: &mut [u32; QMD_WORDS]| w[12] = 0)
-                    as Box<dyn Fn(&mut [u32; QMD_WORDS])>,
-            ),
-            (1, Box::new(|w: &mut [u32; QMD_WORDS]| w[13] &= 0xFFFF_0000)),
-            (2, Box::new(|w: &mut [u32; QMD_WORDS]| w[13] &= 0x0000_FFFF)),
-        ] {
-            let mut w = make_valid_v0_6_qmd();
-            mutator(&mut w);
-            let err = decode_qmd(&w).unwrap_err();
-            assert!(
-                matches!(err, QmdDecodeError::ZeroGridDimension(d) if d[dim_idx] == 0),
-                "err={err}"
-            );
-            assert!(format!("{err}").contains("raster"));
-        }
-
         // QMD v2.2 > 40-bit program_address and > 40-bit enabled CB address fail closed.
         let mut bad_prog = make_valid_v2_2_qmd();
         bad_prog[49] = 0x0100;
@@ -2253,6 +2238,41 @@ mod tests {
             GpuVAddr::new(0xFF_0050_0000)
         );
         assert_eq!(sink.dispatches.len(), 2);
+    }
+
+    #[test]
+    fn a_dispatch_with_an_empty_grid_runs_nothing() {
+        let qmd_va = 0x0010_0000_u64;
+        let launch = disp(
+            maxwell_compute_reg::LAUNCH,
+            maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE,
+        );
+        // Width, height and depth.
+        for (word, kept) in [(12, 0), (13, 0xFFFF_0000), (13, 0x0000_FFFF)] {
+            let mut engine = KeplerComputeEngine::new();
+            engine
+                .call_method(disp(
+                    maxwell_compute_reg::LAUNCH_DESC_ADDRESS,
+                    u32::try_from(qmd_va >> 8).unwrap(),
+                ))
+                .unwrap();
+            let mut qmd = make_valid_v0_6_qmd();
+            let mut bus = MemBus::new(qmd_va, 0x1000);
+            bus.write_bytes(qmd_va, &qmd_words_to_bytes(&qmd));
+            // This sink refuses whatever reaches it.
+            let mut sink = FailClosedComputeSink;
+            assert!(
+                engine
+                    .call_method_with_sink(launch, &mut bus, &mut sink)
+                    .is_err()
+            );
+            qmd[word] &= kept;
+            bus.write_bytes(qmd_va, &qmd_words_to_bytes(&qmd));
+            assert_eq!(
+                engine.call_method_with_sink(launch, &mut bus, &mut sink),
+                Ok(false)
+            );
+        }
     }
 
     #[test]

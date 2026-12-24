@@ -272,6 +272,9 @@ impl BindlessHeap {
 
     /// `places` are `(slot, place)`.
     pub(crate) fn set_places(&mut self, places: &[(u32, u32)]) {
+        if places.is_empty() {
+            return;
+        }
         for &(slot, place) in places {
             if let Some(of_slot) = self.places.get_mut(slot as usize) {
                 *of_slot = place;
@@ -867,6 +870,22 @@ mod tests {
             view: vk::ImageView::from_raw(view),
             layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         }
+    }
+
+    #[test]
+    fn a_draw_that_changes_no_place_owes_none() {
+        let mut heap = heap_with(Vec::new(), Vec::new());
+        // Even when the pool has no slots at all.
+        for slots in [0, 2] {
+            heap.empty_pool(slots);
+            assert!(heap.active_owes_places());
+            heap.slots[0].owed_places = OwedPlaces::Of(Vec::new());
+            heap.set_places(&[]);
+            assert!(!heap.active_owes_places());
+        }
+        heap.set_places(&[(1, 7)]);
+        assert!(heap.active_owes_places());
+        assert_eq!(heap.places, [0, 7]);
     }
 
     #[test]

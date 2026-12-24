@@ -20,6 +20,16 @@ pub(super) type DirtySsboSpanList = Vec<(u64, u64)>;
 /// Paired `(page_aligned_spans, exact_byte_spans)` for one GPU-dirty SSBO entry.
 pub(super) type DirtySsboSpanPair = (DirtySsboSpanList, DirtySsboSpanList);
 
+/// What a record holds after bytes were added to it.
+pub(super) struct AddedSpans {
+    /// All pages and all bytes that the record holds.
+    pub(super) held: DirtySsboSpanPair,
+    /// Where the bytes that it did not hold before are in memory.
+    pub(super) new_phys: Arc<[(u64, u64)]>,
+    /// The generation of the index from now on.
+    pub(super) index_gen: u64,
+}
+
 /// Result of advancing a dirty SSBO record's `write_seq`.
 pub(super) enum EarlyLandWriteSeqStatus {
     /// No early landing is in flight; `HostMemory` pages are already armed.
@@ -97,6 +107,14 @@ fn clip_segments_to_spans(
     }
     normalize_phys_ranges(&mut out);
     Arc::from(out)
+}
+
+/// The parts of `spans` that `held` does not cover, both in order and apart from each other.
+fn spans_not_held(spans: &[(u64, u64)], held: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    spans
+        .iter()
+        .flat_map(|&(start, end)| subtract_dirty_spans(start, end, held))
+        .collect()
 }
 
 /// Returns the sub-intervals of `[off_pg, end_pg)` not already covered by sorted disjoint `existing`.
@@ -614,35 +632,28 @@ impl DirtySsboIndex {
             )
     }
 
-    /// Merges an additional exact byte span into an existing dirty SSBO record whose backing
-    /// 4 KiB pages are already registered, updating `exact_phys_ranges` without extra GMMU walks.
-    /// Returns `None` if `content_id` was concurrently landed and removed.
+    /// Adds bytes on pages that the record holds already. Returns `None` when the record landed.
     pub(super) fn add_exact_dirty_span(
         &self,
         content_id: u64,
         exact_span: (u64, u64),
-    ) -> Option<(Vec<(u64, u64)>, u64)> {
+    ) -> Option<AddedSpans> {
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let rec = guard.iter_mut().find(|r| r.content_id == content_id)?;
-        if exact_span.0 >= exact_span.1
-            || rec
-                .exact_dirty_spans
-                .iter()
-                .any(|&(s, e)| exact_span.0 >= s && exact_span.1 <= e)
-        {
-            return Some((
-                rec.exact_dirty_spans.clone(),
-                self.mutation_gen.load(Ordering::Acquire),
-            ));
-        }
-        merge_disjoint_dirty_spans(&mut rec.exact_dirty_spans, &[exact_span]);
-        rec.exact_phys_ranges = clip_segments_to_spans(&rec.phys_segments, &rec.exact_dirty_spans);
-        let exact_clone = rec.exact_dirty_spans.clone();
-        let next_gen = self
-            .mutation_gen
-            .fetch_add(1, Ordering::Release)
-            .wrapping_add(1);
-        Some((exact_clone, next_gen))
+        let new = spans_not_held(&[exact_span], &rec.exact_dirty_spans);
+        let index_gen = if new.is_empty() {
+            self.mutation_gen.load(Ordering::Acquire)
+        } else {
+            merge_disjoint_dirty_spans(&mut rec.exact_dirty_spans, &new);
+            rec.exact_phys_ranges =
+                clip_segments_to_spans(&rec.phys_segments, &rec.exact_dirty_spans);
+            self.next_mutation_gen()
+        };
+        Some(AddedSpans {
+            held: (rec.dirty_spans.clone(), rec.exact_dirty_spans.clone()),
+            new_phys: clip_segments_to_spans(&rec.phys_segments, &new),
+            index_gen,
+        })
     }
 
     /// Advances `rec.write_seq` to at least `write_seq` and returns `EarlyLandingActive(phys)`
@@ -658,7 +669,7 @@ impl DirtySsboIndex {
         rec.write_seq = rec.write_seq.max(write_seq);
         if rec.block_overlays {
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(Arc::clone(
-                &rec.phys_ranges,
+                &rec.exact_phys_ranges,
             )))
         } else {
             Some(EarlyLandWriteSeqStatus::Updated)
@@ -719,7 +730,7 @@ impl DirtySsboIndex {
         add_spans: &[(u64, u64)],
         add_exact_spans: &[(u64, u64)],
         add_segments: &[(u64, u64, u64)],
-    ) -> (DirtySsboSpanList, DirtySsboSpanList, u64) {
+    ) -> AddedSpans {
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         for &(s, e) in add_spans {
             if e > s {
@@ -739,6 +750,7 @@ impl DirtySsboIndex {
         }
         if let Some(rec) = guard.iter_mut().find(|r| r.content_id == content_id) {
             rec.write_seq = rec.write_seq.max(write_seq);
+            let new = spans_not_held(add_exact_spans, &rec.exact_dirty_spans);
             merge_disjoint_dirty_spans(&mut rec.dirty_spans, add_spans);
             merge_disjoint_dirty_spans(&mut rec.exact_dirty_spans, add_exact_spans);
             let mut segs: Vec<(u64, u64, u64)> =
@@ -749,15 +761,14 @@ impl DirtySsboIndex {
             let mut ranges: Vec<(u64, u64)> = segs.iter().map(|&(_, pa, len)| (pa, len)).collect();
             normalize_phys_ranges(&mut ranges);
             rec.exact_phys_ranges = clip_segments_to_spans(&segs, &rec.exact_dirty_spans);
+            let new_phys = clip_segments_to_spans(&segs, &new);
             rec.phys_segments = Arc::from(segs);
             rec.phys_ranges = Arc::from(ranges);
-            let spans_clone = rec.dirty_spans.clone();
-            let exact_clone = rec.exact_dirty_spans.clone();
-            let next_gen = self
-                .mutation_gen
-                .fetch_add(1, Ordering::Release)
-                .wrapping_add(1);
-            return (spans_clone, exact_clone, next_gen);
+            return AddedSpans {
+                held: (rec.dirty_spans.clone(), rec.exact_dirty_spans.clone()),
+                new_phys,
+                index_gen: self.next_mutation_gen(),
+            };
         }
         let mut dirty_spans = Vec::with_capacity(add_spans.len());
         merge_disjoint_dirty_spans(&mut dirty_spans, add_spans);
@@ -768,8 +779,8 @@ impl DirtySsboIndex {
         let mut ranges: Vec<(u64, u64)> = segs.iter().map(|&(_, pa, len)| (pa, len)).collect();
         normalize_phys_ranges(&mut ranges);
         let exact_phys_ranges = clip_segments_to_spans(&segs, &exact_dirty_spans);
-        let spans_clone = dirty_spans.clone();
-        let exact_clone = exact_dirty_spans.clone();
+        let held = (dirty_spans.clone(), exact_dirty_spans.clone());
+        let new_phys = Arc::clone(&exact_phys_ranges);
         guard.push(DirtySsboRecord {
             entry_base,
             dirty_spans,
@@ -783,11 +794,17 @@ impl DirtySsboIndex {
             pending_overlays: Vec::new(),
         });
         self.count.store(guard.len() as u64, Ordering::Release);
-        let next_gen = self
-            .mutation_gen
+        AddedSpans {
+            held,
+            new_phys,
+            index_gen: self.next_mutation_gen(),
+        }
+    }
+
+    fn next_mutation_gen(&self) -> u64 {
+        self.mutation_gen
             .fetch_add(1, Ordering::Release)
-            .wrapping_add(1);
-        (spans_clone, exact_clone, next_gen)
+            .wrapping_add(1)
     }
 
     /// Whether bytes on the page at `pa` belong to a record other than `content_id`.
@@ -1316,7 +1333,7 @@ mod tests {
             42,
             1,
             &[(0, 0x1000)],
-            &[(0, 0x1000)],
+            &[(0, 0x100)],
             &[(0, 0x50_0000, 0x1000)],
         );
 
@@ -1333,7 +1350,7 @@ mod tests {
         // Concurrent dispatch arriving mid-early-land MUST receive phys ranges to synchronize HostMemory.
         match idx.set_write_seq_if_early_landing(42, 3) {
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(ranges)) => {
-                assert_eq!(&*ranges, &[(0x50_0000, 0x1000)]);
+                assert_eq!(&*ranges, &[(0x50_0000, 0x100)]);
             }
             _ => panic!("expected EarlyLandingActive while begin_early_land is in flight"),
         }
@@ -1514,7 +1531,7 @@ mod tests {
     fn exact_subpage_spans_eliminate_false_sharing_and_track_subsequent_writes() {
         let idx = DirtySsboIndex::default();
         // Compute wrote only [0x000..0x2D0) inside a 4 KiB page whose physical backing is 0x50_0000.
-        let (pg, exact, gen1) = idx.insert_dirty_spans(
+        let first = idx.insert_dirty_spans(
             0x9065_27000,
             48,
             1,
@@ -1522,8 +1539,8 @@ mod tests {
             &[(0, 0x2D0)],
             &[(0, 0x50_0000, 0x1000)],
         );
-        assert_eq!(pg, vec![(0, 0x1000)]);
-        assert_eq!(exact, vec![(0, 0x2D0)]);
+        assert_eq!(first.held, (vec![(0, 0x1000)], vec![(0, 0x2D0)]));
+        assert_eq!(&*first.new_phys, &[(0x50_0000, 0x2D0)]);
 
         // Page-level queries (CPU fault / write_gpu) still match the entire 4 KiB page.
         assert!(idx.overlaps_phys(&[(0x50_0E30, 4)]));
@@ -1543,11 +1560,13 @@ mod tests {
 
         // A second compute dispatch writes a disjoint sub-page range [0xE00..0xF00) on the same
         // already-dirty page; `add_exact_dirty_span` must expose it to exact queries immediately.
-        let (updated_exact, gen2) = idx
-            .add_exact_dirty_span(48, (0xE00, 0xF00))
-            .expect("record must still be live");
-        assert!(gen2 > gen1);
-        assert_eq!(updated_exact, vec![(0, 0x2D0), (0xE00, 0xF00)]);
+        let second = idx.add_exact_dirty_span(48, (0xE00, 0xF00)).unwrap();
+        assert!(second.index_gen > first.index_gen);
+        assert_eq!(second.held.1, vec![(0, 0x2D0), (0xE00, 0xF00)]);
+        assert_eq!(&*second.new_phys, &[(0x50_0E00, 0x100)]);
+        let known = idx.add_exact_dirty_span(48, (0xE10, 0xF00)).unwrap();
+        assert_eq!(known.index_gen, second.index_gen);
+        assert!(known.new_phys.is_empty());
         assert!(idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
         assert!(!idx.overlaps_exact_phys(&[(0x50_0F30, 4)]));
 
@@ -1557,6 +1576,18 @@ mod tests {
             vec![(0x9065_27000, 0x9065_272D0), (0x9065_27E00, 0x9065_27F00)]
         );
 
+        // Bytes that go on into the next page are new only from where the held ones end.
+        let next = idx.insert_dirty_spans(
+            0x9065_27000,
+            48,
+            1,
+            &[(0x1000, 0x2000)],
+            &[(0xE80, 0x1080)],
+            &[(0x1000, 0x70_0000, 0x1000)],
+        );
+        assert_eq!(&*next.new_phys, &[(0x50_0F00, 0x100), (0x70_0000, 0x80)]);
+        assert_eq!(next.held.1, vec![(0, 0x2D0), (0xE00, 0x1080)]);
+
         let taken = idx.take_overlapping_exact_phys(&[(0x50_0E30, 4)]);
         assert_eq!(taken.records.len(), 1);
         assert!(!idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
@@ -1564,20 +1595,20 @@ mod tests {
         // Restoring the record preserves exact sub-page ranges without widening to the full page.
         idx.restore_records(taken.records);
         assert!(idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
-        assert!(!idx.overlaps_exact_phys(&[(0x50_0F30, 4)]));
+        assert!(!idx.overlaps_exact_phys(&[(0x50_0D30, 4)]));
 
         // `can_bypass_exact_read` allows clean sibling reads on the SSBO-owned page, rejects
         // reads overlapping exact written bytes, rejects unowned pages, and rejects mid-early-land.
-        assert!(idx.can_bypass_exact_read(&[(0x50_0F30, 4)]));
+        assert!(idx.can_bypass_exact_read(&[(0x50_0D30, 4)]));
         assert!(!idx.can_bypass_exact_read(&[(0x50_0E30, 4)]));
         assert!(!idx.can_bypass_exact_read(&[(0x50_0100, 4)]));
         assert!(!idx.can_bypass_exact_read(&[(0x60_0000, 4)]));
         assert!(idx.begin_early_land(48, 1).is_some());
         assert!(idx.early_landing_active());
-        assert!(!idx.can_bypass_exact_read(&[(0x50_0F30, 4)]));
+        assert!(!idx.can_bypass_exact_read(&[(0x50_0D30, 4)]));
         idx.finish_early_land(48, 1, false);
         assert!(!idx.early_landing_active());
-        assert!(idx.can_bypass_exact_read(&[(0x50_0F30, 4)]));
+        assert!(idx.can_bypass_exact_read(&[(0x50_0D30, 4)]));
     }
 
     #[test]

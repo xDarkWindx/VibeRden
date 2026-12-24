@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_policy::ReadbackEagerMode;
-use viberden_types::{ByteLen, GpuVAddr};
+use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
 
 use super::VkMaxwell3dSink;
 use super::dirty_ssbo::{EarlyLandWriteSeqStatus, ssbo_producer_id, subtract_dirty_spans};
@@ -49,6 +49,15 @@ pub(super) fn add_written_range(
             end,
         });
     }
+}
+
+/// What the index does not hold yet of the bytes that a command writes.
+#[derive(Debug, PartialEq, Eq)]
+enum Unregistered {
+    /// These parts of the pages, and any of the bytes.
+    Pages(Vec<(u64, u64)>),
+    /// Bytes that are here in memory. The index holds them by now, but memory does not know yet.
+    Bytes(Arc<[(u64, u64)]>),
 }
 
 fn covers(spans: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
@@ -121,19 +130,28 @@ impl VkMaxwell3dSink {
             first.saturating_sub(entry_base),
             last.saturating_sub(entry_base).min(entry_len),
         );
-        let mut missing = self.unregistered_pages(content_id, pages, exact);
-        if missing.is_empty() {
-            let Some(copies) = early_copies.as_deref_mut() else {
-                return Ok(());
-            };
-            if self.number_registered_write(content_id, copies, bus)? {
-                return Ok(());
+        let missing = match self.unregistered(content_id, pages, exact) {
+            Unregistered::Pages(missing) => missing,
+            Unregistered::Bytes(phys) => {
+                if phys.is_empty() && early_copies.is_none() {
+                    return Ok(());
+                }
+                let copies = early_copies.as_deref_mut();
+                if let Some(write_seq) = self.number_registered_write(content_id, copies, bus)? {
+                    if !phys.is_empty() {
+                        bus.advance_gpu_image_producer_work_seq(
+                            ssbo_producer_id(content_id),
+                            &phys,
+                            write_seq,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                vec![pages]
             }
-            missing.push(pages);
-        }
+        };
         let write_seq = self.next_work_seq();
         let mut segments: Vec<(u64, u64, u64)> = Vec::new();
-        let mut owned: Vec<Arc<[(u64, u64)]>> = Vec::new();
         for &(start, end) in &missing {
             let Ok(phys) = self.phys_range_cache.resolve(
                 GpuVAddr::new(entry_base.saturating_add(start)),
@@ -147,16 +165,13 @@ impl VkMaxwell3dSink {
                 segments.push((at, pa, len));
                 at = at.saturating_add(len);
             }
-            if !phys.is_empty() {
-                owned.push(phys);
-            }
         }
         if segments.is_empty() {
             return Ok(());
         }
         // The index knows the bytes before memory traps on them: an access that traps looks for
         // them there.
-        let (spans, exact_spans, index_gen) = self.dirty_ssbos.insert_dirty_spans(
+        let added = self.dirty_ssbos.insert_dirty_spans(
             entry_base,
             content_id,
             write_seq.get(),
@@ -164,12 +179,15 @@ impl VkMaxwell3dSink {
             &[exact],
             &segments,
         );
-        for phys in &owned {
-            bus.mark_gpu_image_producer_ranges(ssbo_producer_id(content_id), phys, write_seq)?;
-        }
-        self.follow_dirty_ssbo_gen(index_gen);
-        self.local_dirty_ssbo_spans
-            .insert(content_id, (spans, exact_spans));
+        // Only these bytes: something else that is on the same page may be read and watched as if
+        // the GPU had not written there.
+        bus.mark_gpu_image_producer_ranges(
+            ssbo_producer_id(content_id),
+            &added.new_phys,
+            write_seq,
+        )?;
+        self.follow_dirty_ssbo_gen(added.index_gen);
+        self.local_dirty_ssbo_spans.insert(content_id, added.held);
         if let Some(copies) = early_copies {
             self.local_eager_submit_ws
                 .insert(content_id, (self.submit_seq, write_seq.get()));
@@ -178,69 +196,64 @@ impl VkMaxwell3dSink {
         Ok(())
     }
 
-    /// Parts of `pages` that the index does not hold yet. With none missing, it holds `exact` too.
-    fn unregistered_pages(
+    fn unregistered(
         &mut self,
         content_id: u64,
         pages: (u64, u64),
         exact: (u64, u64),
-    ) -> Vec<(u64, u64)> {
+    ) -> Unregistered {
         if self.local_dirty_ssbo_gen != self.dirty_ssbos.mutation_gen() {
             self.forget_dirty_ssbo_copies(self.dirty_ssbos.mutation_gen());
         }
-        let known = self
-            .local_dirty_ssbo_spans
-            .get(&content_id)
-            .filter(|(known_pages, _)| covers(known_pages, pages))
-            .map(|(_, known_exact)| covers(known_exact, exact));
-        if known == Some(true) {
-            return Vec::new();
+        let known = self.local_dirty_ssbo_spans.get(&content_id).is_some_and(
+            |(known_pages, known_exact)| covers(known_pages, pages) && covers(known_exact, exact),
+        );
+        if known {
+            return Unregistered::Bytes(Arc::from([]));
         }
-        let (live, live_exact) = self.dirty_ssbos.clone_dirty_and_exact_spans(content_id);
+        let (live, _) = self.dirty_ssbos.clone_dirty_and_exact_spans(content_id);
         let missing = subtract_dirty_spans(pages.0, pages.1, &live);
         if !missing.is_empty() {
-            return missing;
+            return Unregistered::Pages(missing);
         }
-        let live_exact = if covers(&live_exact, exact) {
-            live_exact
-        } else {
-            let Some((updated, index_gen)) =
-                self.dirty_ssbos.add_exact_dirty_span(content_id, exact)
-            else {
-                // It landed in between.
-                return vec![pages];
-            };
-            self.follow_dirty_ssbo_gen(index_gen);
-            updated
+        let Some(added) = self.dirty_ssbos.add_exact_dirty_span(content_id, exact) else {
+            // It landed in between.
+            return Unregistered::Pages(vec![pages]);
         };
-        self.local_dirty_ssbo_spans
-            .insert(content_id, (live, live_exact));
-        Vec::new()
+        self.follow_dirty_ssbo_gen(added.index_gen);
+        self.local_dirty_ssbo_spans.insert(content_id, added.held);
+        Unregistered::Bytes(added.new_phys)
     }
 
     /// Numbers a write over bytes that are registered, so an early copy of the bytes before it is
-    /// not taken for them. Returns whether the buffer still is registered.
+    /// not taken for them. Returns the number, or `None` when the buffer is not registered anymore.
     fn number_registered_write(
         &mut self,
         content_id: u64,
-        early_copies: &mut Vec<(u64, u64)>,
+        early_copies: Option<&mut Vec<(u64, u64)>>,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<bool, GpuExecError> {
+    ) -> Result<Option<WorkSeq>, GpuExecError> {
+        let ask = |write_seq: WorkSeq| {
+            if let Some(copies) = early_copies {
+                ask_early_copy(copies, content_id, write_seq.get());
+            }
+        };
         // Early copies land once every command of the submission was sent, so its writes can share
         // one number, unless a landing is under way.
         if !self.dirty_ssbos.early_landing_active()
             && let Some(&(submit_seq, write_seq)) = self.local_eager_submit_ws.get(&content_id)
             && submit_seq == self.submit_seq
         {
-            ask_early_copy(early_copies, content_id, write_seq);
-            return Ok(true);
+            let write_seq = WorkSeq::new(write_seq);
+            ask(write_seq);
+            return Ok(Some(write_seq));
         }
         let write_seq = self.next_work_seq();
         match self
             .dirty_ssbos
             .set_write_seq_if_early_landing(content_id, write_seq.get())
         {
-            None => return Ok(false),
+            None => return Ok(None),
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(phys)) => {
                 bus.advance_gpu_image_producer_work_seq(
                     ssbo_producer_id(content_id),
@@ -248,13 +261,12 @@ impl VkMaxwell3dSink {
                     write_seq,
                 )?;
             }
-            Some(EarlyLandWriteSeqStatus::Updated) => {
-                self.local_eager_submit_ws
-                    .insert(content_id, (self.submit_seq, write_seq.get()));
-            }
+            Some(EarlyLandWriteSeqStatus::Updated) => {}
         }
-        ask_early_copy(early_copies, content_id, write_seq.get());
-        Ok(true)
+        self.local_eager_submit_ws
+            .insert(content_id, (self.submit_seq, write_seq.get()));
+        ask(write_seq);
+        Ok(Some(write_seq))
     }
 
     /// Takes note that the index changed to `index_gen`. If somebody else changed it as well, what

@@ -735,8 +735,11 @@ impl GpuMemoryBus for ResidentTestBus {
         if self.failing_mark == Some(self.mark_calls) {
             return Err(GpuExecError::InvalidSurface("mark_that_fails"));
         }
-        self.producer_ranges
-            .insert(image_id, (phys_ranges.to_vec(), work_seq.get()));
+        let (held, last) = self.producer_ranges.entry(image_id).or_default();
+        let new = phys_ranges.iter().filter(|range| !held.contains(range));
+        let new: Vec<_> = new.copied().collect();
+        held.extend(new);
+        *last = work_seq.get();
         let mut parts = Vec::new();
         for &(phys, len) in phys_ranges {
             let len = usize::try_from(len).unwrap();

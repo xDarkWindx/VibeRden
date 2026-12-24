@@ -12,6 +12,7 @@ use viberden_shader::{MaxwellHeader, ShaderStage, SsboWriteExtent};
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::super::compute_ssbos::tests::{GrowingBus, MIB, VA, binding};
+use super::super::dirty_ssbo::ssbo_producer_id;
 use super::super::ssbo_cache::SsboContentCache;
 use super::super::ssbos::{
     FetchedDrawSsbos, SsboBytes, SsboRangeOwner, StageSsboAcc, WrittenSlice,
@@ -268,20 +269,27 @@ fn a_draw_waits_for_the_ones_that_still_read_what_it_writes() {
     assert_clean(sink);
 }
 
-#[test]
-fn a_draw_after_a_landing_registers_what_it_writes_again() {
-    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+/// A draw that counts at the start of a page and one that counts in the middle of it.
+fn two_on_a_page(bus: &mut ResidentTestBus) -> (Maxwell3dDrawSnapshot, Maxwell3dDrawSnapshot) {
     bus.inner.map_zero(COUNTERS_VA, 0x2000);
-    let whole = counting_draw(&mut bus, &[COUNTERS_VA]);
-    let mut late = whole.clone();
-    late.const_buffers[0][0] = Some(Maxwell3dConstBufferBinding {
+    let first = counting_draw(bus, &[COUNTERS_VA]);
+    let mut second = first.clone();
+    second.const_buffers[0][0] = Some(Maxwell3dConstBufferBinding {
         address: GpuVAddr::new(CBUF_VA + 0x100),
         size: 64,
     });
     bus.inner.map_zero(CBUF_VA + 0x100, 64);
-    let second = COUNTERS_VA + 0x800;
+    let pointer = COUNTERS_VA + 0x800;
     bus.inner
-        .write_bytes(CBUF_VA + 0x100, &second.to_le_bytes());
+        .write_bytes(CBUF_VA + 0x100, &pointer.to_le_bytes());
+    (first, second)
+}
+
+#[test]
+fn a_draw_after_a_landing_registers_what_it_writes_again() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    let (whole, late) = two_on_a_page(&mut bus);
+    let second = COUNTERS_VA + 0x800;
     let phys = |bus: &ResidentTestBus, va: u64| {
         let mut phys = Vec::new();
         bus.resolve_gpu_physical_ranges(GpuVAddr::new(va), ByteLen::new(4), &mut phys)
@@ -293,13 +301,23 @@ fn a_draw_after_a_landing_registers_what_it_writes_again() {
     let mut sink = sink(GpuResidencyMode::Resident);
     let handle = sink.land_handle();
     for round in 1..=2_u32 {
-        // Memory is watched by pages, but only the bytes that a draw writes are the GPU's.
+        // Only the bytes that a draw writes are the GPU's, not the rest of their page.
         sink.draw(&whole, &mut bus).unwrap();
-        assert!(bus.owes_physical_range(at_second[0].0, 4), "round {round}");
+        assert!(bus.owes_physical_range(at_start[0].0, 4), "round {round}");
+        assert!(!bus.owes_physical_range(at_second[0].0, 4), "round {round}");
         assert!(handle.overlaps_dirty_ssbo_exact_phys_ranges(&at_start));
         assert!(!handle.overlaps_dirty_ssbo_exact_phys_ranges(&at_second));
         sink.draw(&late, &mut bus).unwrap();
         assert!(handle.overlaps_dirty_ssbo_exact_phys_ranges(&at_second));
+        for at in [&at_start, &at_second] {
+            assert!(bus.owes_physical_range(at[0].0, 4), "round {round}");
+        }
+        // Writes over bytes that are the GPU's already have nothing new to say.
+        let marks = bus.mark_calls;
+        for cmd in [&whole, &late] {
+            sink.draw(cmd, &mut bus).unwrap();
+        }
+        assert_eq!(bus.mark_calls, marks, "round {round}");
 
         // Another thread takes the bytes, so the sink is not told.
         let landed = handle
@@ -312,8 +330,8 @@ fn a_draw_after_a_landing_registers_what_it_writes_again() {
                 bus.inner.write_bytes(base + *offset as u64, bytes);
             }
         }
-        assert_eq!(counter(&bus, COUNTERS_VA), round * VERTICES);
-        assert_eq!(counter(&bus, second), round * VERTICES);
+        assert_eq!(counter(&bus, COUNTERS_VA), 2 * round * VERTICES);
+        assert_eq!(counter(&bus, second), 2 * round * VERTICES);
     }
     assert_clean(sink);
 }
@@ -356,8 +374,7 @@ fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
     let policies = PolicySet::resolve(&[], Some("readback_eager=history"));
     assert!(policies.problems.is_empty(), "{:?}", policies.problems);
     let mut bus = ResidentTestBus::new(0xF_0000_0000);
-    bus.inner.map_zero(COUNTERS_VA, 0x2000);
-    let cmd = counting_draw(&mut bus, &[COUNTERS_VA]);
+    let (cmd, beside) = two_on_a_page(&mut bus);
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
         residency_mode: GpuResidencyMode::Resident,
         policies: policies.effective,
@@ -378,14 +395,28 @@ fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
     let (id, first) = number(&sink);
     sink.draw(&cmd, &mut bus).unwrap();
     assert_eq!(number(&sink), (id, first), "one submission");
+    // An early copy is not taken when memory knows of a later write than the one it stands for.
+    sink.draw(&beside, &mut bus).unwrap();
+    assert_eq!(number(&sink), (id, first), "one submission");
+    assert_eq!(bus.producer_ranges[&ssbo_producer_id(id)].1, first);
     assert!(sink.eager_ssbo_written_in_submit);
     sink.flush_pending_async_msgs().unwrap();
     assert!(!sink.eager_ssbo_written_in_submit);
     sink.draw(&cmd, &mut bus).unwrap();
     assert!(number(&sink).1 > first);
     assert_eq!(sink.dirty_ssbos.begin_early_land(id, first), None);
+
+    // While one comes back, every write counts for itself.
+    let (_, last) = number(&sink);
+    sink.dirty_ssbos.begin_early_land(id, last).unwrap();
+    sink.draw(&cmd, &mut bus).unwrap();
+    let (_, during) = number(&sink);
+    assert!(during > last);
+    assert_eq!(bus.producer_ranges[&ssbo_producer_id(id)].1, during);
+    sink.dirty_ssbos.finish_early_land(id, last, true);
     sink.flush_dirty_ssbos(&mut bus).unwrap();
-    assert_eq!(counter(&bus, COUNTERS_VA), 3 * VERTICES);
+    assert_eq!(counter(&bus, COUNTERS_VA), 4 * VERTICES);
+    assert_eq!(counter(&bus, COUNTERS_VA + 0x800), VERTICES);
     assert_clean(sink);
 }
 

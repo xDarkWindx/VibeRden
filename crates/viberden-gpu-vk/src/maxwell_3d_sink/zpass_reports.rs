@@ -144,11 +144,14 @@ impl VkMaxwell3dSink {
         // The worker must know the report before anyone can find the page and ask for it.
         self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(report.value, target)))?;
         let work_seq = self.next_work_seq();
-        if self
-            .dirty_ssbos
-            .insert_report(page, (page_va, frame), (start, end), work_seq.get())
-        {
-            bus.mark_gpu_image_producer_ranges(ssbo_producer_id(page), &phys, work_seq)?;
+        let (new_phys, had_reports) =
+            self.dirty_ssbos
+                .insert_report(page, (page_va, frame), (start, end), work_seq.get());
+        let producer = ssbo_producer_id(page);
+        if !had_reports {
+            bus.mark_gpu_image_producer_ranges(producer, &new_phys, work_seq)?;
+        } else if !new_phys.is_empty() {
+            bus.advance_gpu_image_producer_work_seq(producer, &new_phys, work_seq)?;
         }
         Ok(true)
     }

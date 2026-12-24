@@ -3453,6 +3453,16 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
             unread[4] = want[4];
             assert_eq!(reports(&bus), unread, "nobody read them yet");
             assert_eq!(sink.land_handle().dirty_ssbo_count(), 1);
+            // Whatever else is on the page can be read and watched without waiting for them.
+            for slot in 0..7 {
+                let mut at = Vec::new();
+                let va = GpuVAddr::new(u64::from(REPORTS) + slot * 16);
+                bus.resolve_gpu_physical_ranges(va, ByteLen::new(16), &mut at)
+                    .unwrap();
+                assert_eq!(bus.owes_physical_range(at[0].0, 16), slot != 4, "{slot}");
+            }
+            let page = bus.phys_offset + 0x0030_0000;
+            assert!(!bus.owes_physical_range(page, u64::from(REPORTS & 0xFFF)));
             sink.flush_dirty_ssbos(&mut bus).unwrap();
             assert_eq!(sink.land_handle().dirty_ssbo_count(), 0);
         }

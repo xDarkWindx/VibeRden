@@ -824,23 +824,23 @@ impl DirtySsboIndex {
         guard.iter().any(|r| r.content_id == content_id)
     }
 
-    /// Registers the bytes of a report on the page `(virtual, physical)`. Returns `true` when the page had no
-    /// record, so the caller must mark it as written by the GPU.
+    /// Registers the bytes of a report on the page `(virtual, physical)`. Returns where those that
+    /// were not registered yet are in memory, and whether the page had a record before.
     pub(super) fn insert_report(
         &self,
         content_id: u64,
         (page, frame): (u64, u64),
         span: (u64, u64),
         write_seq: u64,
-    ) -> bool {
+    ) -> (Arc<[(u64, u64)]>, bool) {
         self.drop_overlays_under(content_id, span);
-        if self.add_exact_dirty_span(content_id, span).is_some() {
-            return false;
+        if let Some(added) = self.add_exact_dirty_span(content_id, span) {
+            return (added.new_phys, true);
         }
         // The end of a landing frees the page from its producer, which must not undo this report.
         self.in_flight
             .wait_for_other_threads(&[(frame, REPORT_PAGE_BYTES)], false);
-        let _ = self.insert_dirty_spans(
+        let added = self.insert_dirty_spans(
             page,
             content_id,
             write_seq,
@@ -848,7 +848,7 @@ impl DirtySsboIndex {
             &[span],
             &[(0, frame, REPORT_PAGE_BYTES)],
         );
-        true
+        (added.new_phys, false)
     }
 
     /// Forgets what the CPU wrote under `span`, because the GPU writes there after it.

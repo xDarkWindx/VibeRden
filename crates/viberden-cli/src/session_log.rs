@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read as _, Write as _};
+use std::io::{self, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
 use viberden_hos::ipc::{ServiceGapEntry, ServiceGapKind, ServiceGapReport};
@@ -569,17 +569,21 @@ pub(crate) fn record_run_failure(
             ));
         }
         if opened_by_this_run {
-            let file = File::open(path).map_err(io_err)?;
+            let mut file = File::open(path).map_err(io_err)?;
+            // The programs before this one have an exit of their own.
+            let others = match prior.before_program {
+                Some((len, _)) if prior.before_program != prior.before_run => len,
+                _ => 0,
+            };
+            file.seek(SeekFrom::Start(others)).map_err(io_err)?;
             let mut bounded = Vec::new();
             file.take(MAX_SESSION_LOG_INSPECT_BYTES)
                 .read_to_end(&mut bounded)
                 .map_err(io_err)?;
-            // An exit from before this program is that of another one.
-            let is_from_before = current == prior.before_program;
-            if !is_from_before && String::from_utf8_lossy(&bounded).contains("[Exit] status=") {
+            if String::from_utf8_lossy(&bounded).contains("[Exit] status=") {
                 return Ok(());
             }
-            let stop = if is_from_before {
+            let stop = if current == prior.before_program {
                 "failed_to_start"
             } else {
                 "run_error"
@@ -1145,6 +1149,16 @@ mod tests {
         let both = fs::read_to_string(&cut).unwrap();
         let next = "[Stop] reason=failed_to_start detail=\"no program 1\"\n[Exit] status=unclean\n";
         assert_eq!(both, format!("{text}{next}"));
+        // The one after it did, and failed before the end.
+        prior.start_program(&cut);
+        fs::write(&cut, format!("{both}VibeRden build=test\n")).unwrap();
+        record_run_failure(&cut, &prior, build, "lost device").unwrap();
+        let all = fs::read_to_string(&cut).unwrap();
+        assert!(all.ends_with(
+            "build=test\n[Stop] reason=run_error detail=\"lost device\"\n[Exit] status=unclean\n"
+        ));
+        record_run_failure(&cut, &prior, build, "again").unwrap();
+        assert_eq!(fs::read_to_string(&cut).unwrap(), all);
 
         // 4. A file that is not a session log is never touched.
         let rom = dir.0.join("game.nsp");

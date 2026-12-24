@@ -8,10 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ash::vk;
 
 use super::Res;
-use crate::VkHeadlessContext;
+use super::ssbos::ResidentSsboBuffers;
 use crate::cache_budget::{CacheBudget, collect_lru};
-use crate::kepler_compute_sink::TransientTexelBuffer;
+use crate::context_probe::vk_err;
+use crate::kepler_compute_sink::{HOST_VISIBLE_COHERENT, TransientTexelBuffer};
 use crate::resident_surfaces::FxHashMap;
+use crate::resources::dev_handles;
+use crate::{VkBackendError as E, VkHeadlessContext};
 
 /// Content that was not used since is collected past this size.
 const BUDGET: CacheBudget = CacheBudget {
@@ -177,6 +180,48 @@ impl ResidentTexelBuffers {
         }
         self.bytes = 0;
     }
+}
+
+/// Where the texels of a buffer texture are that the GPU wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TexelWindow {
+    pub(crate) content_id: u64,
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
+}
+
+impl TexelWindow {
+    /// A view of them, which the caller destroys.
+    pub(super) fn view(
+        self,
+        ctx: &VkHeadlessContext,
+        buffers: &mut ResidentSsboBuffers,
+        format: vk::Format,
+    ) -> Res<vk::BufferView> {
+        let end = (self.offset.checked_add(self.len))
+            .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
+        let buffer = buffers
+            .buffer_by_content_id(ctx, self.content_id, end, HOST_VISIBLE_COHERENT)?
+            .ok_or(E::RecorderStateViolation("missing_resident_compute_ssbo"))?;
+        view_of_texels(ctx, buffer, format, (self.offset, self.len))
+    }
+}
+
+/// A view of the texels in `len` bytes of `buffer` from `offset` on.
+pub(super) fn view_of_texels(
+    ctx: &VkHeadlessContext,
+    buffer: vk::Buffer,
+    format: vk::Format,
+    (offset, len): (u64, u64),
+) -> Res<vk::BufferView> {
+    let (_, dev) = dev_handles(ctx)?;
+    let info = vk::BufferViewCreateInfo::default()
+        .buffer(buffer)
+        .format(format)
+        .offset(offset)
+        .range(len);
+    // SAFETY: `buffer` belongs to `dev` and holds the range, which the caller aligned.
+    unsafe { dev.create_buffer_view(&info, None) }.map_err(|e| vk_err("vkCreateBufferView", e))
 }
 
 fn byte_len(buffer: &TransientTexelBuffer) -> u64 {

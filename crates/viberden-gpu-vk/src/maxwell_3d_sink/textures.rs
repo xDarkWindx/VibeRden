@@ -1,5 +1,6 @@
 //! Textures bound to a draw, from the cache, resident surfaces or guest memory.
 
+use super::texel_windows::WrittenBuffers;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,9 +30,9 @@ use super::surface_mirror::Surfaces;
 use super::texture_cache::{DrawScratchBuffers, RegionEpochs, TextureDecodeCache};
 use super::tic::{
     DecodedTexture2d, build_sampler_from_tsc, compute_tic_cache_footprint,
-    decode_tic_metadata_only, format_tic_diagnostic, format_tic_unmapped_diagnostic,
-    make_null_decoded_texture_2d, read_descriptor_words, read_tic_texture_data_with_gob_swap,
-    retarget_decoded_texture,
+    decode_tic_metadata_only, decode_tic_metadata_with_format, format_tic_diagnostic,
+    format_tic_unmapped_diagnostic, make_null_decoded_texture_2d, read_descriptor_words,
+    read_tic_texture_data_with_gob_swap, retarget_decoded_texture,
 };
 
 use super::worker::{CbufData, OptionalDrawStages, empty_bytes_arc};
@@ -73,6 +74,7 @@ pub fn fetch_maxwell_textures_2d(
 }
 
 pub(super) struct ResidentTexLookupCtx<'a> {
+    pub(super) written: Option<WrittenBuffers<'a>>,
     pub(super) surfaces: Surfaces<'a, 'a>,
     pub(super) topology_epoch: u64,
     pub(super) land_epoch: u64,
@@ -1288,6 +1290,7 @@ pub(super) fn resolve_tic_texture(
             vk_format: decoded.vk_format,
             is_bc: false,
             is_texel_buffer: decoded.is_texel_buffer,
+            texel_window: None,
             aspect: decoded.aspect,
             swizzle: decoded.swizzle,
             mip_regions: Arc::from([]),
@@ -1299,6 +1302,27 @@ pub(super) fn resolve_tic_texture(
             pixels: Arc::from([]),
             astc_gpu_block_dims: None,
             sampler,
+        }));
+    }
+    if target == TexTarget::Color1D
+        && let Some(written) = resident_ctx
+            .as_deref_mut()
+            .and_then(|ctx| ctx.written.as_mut())
+        && let Some(window) = written.texels(&tic, bus)
+    {
+        let decoded = decode_tic_metadata_with_format(&tic)?;
+        let range = viberden_gpu_core::GpuVAddrRange::new(tic.address, ByteLen::new(window.len));
+        return Ok(Some(DecodedTexture2d {
+            width: decoded.width,
+            vk_format: decoded.vk_format,
+            is_texel_buffer: true,
+            texel_window: Some(window),
+            swizzle: decoded.swizzle,
+            normalized_coords: tic.normalized_coords,
+            sample_grid,
+            guest_range: range.ok(),
+            pixels: Arc::from([]),
+            ..make_null_decoded_texture_2d(stage, slot, target, sampler)
         }));
     }
     let pre_resolved_phys = if let Some(res_ctx) = resident_ctx.as_deref_mut() {
@@ -1448,6 +1472,7 @@ pub(super) fn resolve_tic_texture(
         vk_format: decoded.vk_format,
         is_bc: decoded.is_bc,
         is_texel_buffer: decoded.is_texel_buffer,
+        texel_window: None,
         aspect: decoded.aspect,
         swizzle: decoded.swizzle,
         mip_regions: decoded.mip_regions,

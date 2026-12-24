@@ -23,9 +23,22 @@ const SPARE_PASSES: usize = 8;
 /// A window that the dispatch writes: `(binding, window base, content id, offset, written bytes)`.
 pub(super) type WrittenWindow = (u32, u64, u64, usize, usize);
 
+/// Guest memory that a dispatch reads or writes as the texels of a buffer image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BufferTexels {
+    pub(super) binding: u32,
+    pub(super) address: u64,
+    pub(super) len: u64,
+    pub(super) writable: bool,
+}
+
 /// What a dispatch says about its storage buffers.
 pub(super) struct DispatchSsbos<'a, C> {
     pub(super) bindings: &'a [SsboBinding],
+    /// Buffer images, which join the storage buffers under their own binding.
+    pub(super) texels: &'a [BufferTexels],
+    /// What the offset of a view of texels is a multiple of.
+    pub(super) texel_align: u64,
     pub(super) cbufs: &'a [(ShaderStage, u32, C)],
     pub(super) cta_thread_dim: [u32; 3],
     pub(super) cta_raster_dim: [u32; 3],
@@ -182,6 +195,64 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
             }
             acc.slices.push((ShaderStage::Compute, ssbo.binding, bytes));
         }
+        for texels in self.texels {
+            self.look_up_texels(texels, lookup, bus, acc, written)?;
+        }
+        Ok(())
+    }
+
+    /// Adds a buffer image to `acc` if a window holds all of it where a view can start.
+    fn look_up_texels(
+        &self,
+        texels: &BufferTexels,
+        lookup: &mut SsboLookup<'_>,
+        bus: &mut dyn GpuMemoryBus,
+        acc: &mut StageSsboAcc,
+        written: &mut Vec<WrittenWindow>,
+    ) -> Result<(), GpuExecError> {
+        let probed = lookup.cache.get_or_probe_for_access(
+            texels.address,
+            texels.len,
+            u64::from(self.align),
+            texels.writable,
+            Some(lookup.dirty_surfaces),
+            Some(lookup.perf),
+            bus,
+        );
+        // Whoever reads the image from guest memory reports what is wrong with it.
+        let Ok((mut bytes, _)) = probed else {
+            return Ok(());
+        };
+        let len = usize::try_from(texels.len).map_err(|_| SIZE_OVERFLOW)?;
+        let offset = bytes.offset as u64;
+        if bytes.content_id == 0
+            || bytes.len() < len
+            || !offset.is_multiple_of(self.texel_align.max(1))
+        {
+            return Ok(());
+        }
+        bytes.truncate(len);
+        acc.probed_bytes = acc.probed_bytes.saturating_add(texels.len);
+        let range = GpuVAddrRange::new(GpuVAddr::new(texels.address), ByteLen::new(texels.len))
+            .map_err(|_| SIZE_OVERFLOW)?;
+        let end = texels.address.saturating_add(texels.len);
+        acc.ranges.push((range, texels.writable));
+        acc.min_ends.push(end);
+        if texels.writable {
+            acc.dirty_spans.push((texels.address, end));
+            let base = texels.address.saturating_sub(offset);
+            written.push((texels.binding, base, bytes.content_id, 0, len));
+            acc.writebacks.push(SsboWritebackEntry {
+                binding: texels.binding,
+                guest_va: GpuVAddr::new(texels.address),
+                sub_offset: 0,
+                upload_logical: Vec::new(),
+            });
+        } else {
+            acc.dirty_spans.push((0, 0));
+        }
+        acc.slices
+            .push((ShaderStage::Compute, texels.binding, bytes));
         Ok(())
     }
 }
@@ -288,6 +359,16 @@ pub(super) mod tests {
         bus: &mut GrowingBus,
         buffers: &[(u64, bool)],
     ) -> Result<Vec<(u32, u64)>, GpuExecError> {
+        resolve_with_texels(cache, bus, buffers, &[], 1)
+    }
+
+    fn resolve_with_texels(
+        cache: &mut SsboContentCache,
+        bus: &mut GrowingBus,
+        buffers: &[(u64, bool)],
+        texels: &[BufferTexels],
+        texel_align: u64,
+    ) -> Result<Vec<(u32, u64)>, GpuExecError> {
         let cbuf: Vec<u8> = buffers
             .iter()
             .flat_map(|(off, _)| (VA + off).to_le_bytes())
@@ -295,6 +376,8 @@ pub(super) mod tests {
         let bindings: Vec<_> = (0..).zip(buffers).map(|(i, b)| binding(i, b.1)).collect();
         let dispatch = DispatchSsbos {
             bindings: &bindings,
+            texels,
+            texel_align,
             cbufs: &[(ShaderStage::Compute, 0, cbuf)],
             cta_thread_dim: [1; 3],
             cta_raster_dim: [1; 3],
@@ -346,6 +429,36 @@ pub(super) mod tests {
             assert_eq!(evicts(cache.take_pending_updates()), 0);
             assert_eq!(evicts(cache.take_pending_updates()), 1);
         }
+    }
+
+    #[test]
+    fn a_buffer_image_joins_the_buffers_only_where_a_view_can_start() {
+        let mut cache = SsboContentCache::default();
+        let mut bus = GrowingBus {
+            mapped: MIB,
+            grows_to: Vec::new(),
+            generation: 1,
+        };
+        let image = BufferTexels {
+            binding: 5,
+            address: VA + 64,
+            len: 64,
+            writable: true,
+        };
+        let past_the_end = BufferTexels {
+            address: VA + MIB - 32,
+            ..image
+        };
+        let mut with = |texels, align| {
+            resolve_with_texels(&mut cache, &mut bus, &[(0, false)], &[texels], align)
+                .unwrap()
+                .iter()
+                .map(|named| named.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(with(image, 64), [0, 5]);
+        assert_eq!(with(image, 128), [0]);
+        assert_eq!(with(past_the_end, 1), [0]);
     }
 
     #[test]

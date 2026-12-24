@@ -1097,6 +1097,7 @@ fn make_tex(tex: &DecodedTexture2d) -> (ShaderStage, u32, Maxwell3dTextureUpload
             astc_gpu_block_dims: tex.astc_gpu_block_dims,
             sampler: tex.sampler,
             is_texel_buffer: tex.is_texel_buffer,
+            texel_window: tex.texel_window,
         },
         tex.content_id,
     )
@@ -1388,6 +1389,7 @@ impl WorkerState {
                         astc_gpu_block_dims: tex.astc_gpu_block_dims,
                         sampler: tex.sampler,
                         is_texel_buffer: tex.is_texel_buffer,
+                        texel_window: tex.texel_window,
                     },
                     tex.content_id,
                 )
@@ -2658,6 +2660,7 @@ impl WorkerState {
                                 astc_gpu_block_dims: tex.astc_gpu_block_dims,
                                 sampler: tex.sampler,
                                 is_texel_buffer: false,
+                                texel_window: None,
                             },
                             tex.content_id,
                         )

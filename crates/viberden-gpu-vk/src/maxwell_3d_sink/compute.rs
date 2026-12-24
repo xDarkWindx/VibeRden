@@ -14,7 +14,8 @@ use super::VkMaxwell3dSink;
 use super::cbufs::fetch_compute_cbufs_cached_into;
 use super::compute_ssbos::{DispatchSsbos, SsboLookup};
 use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_resident_tex_binding};
-use super::ssbos::find_overlapping_writable_alias_pair_with_scratch;
+use super::ssbos::{StageSsboAcc, find_overlapping_writable_alias_pair_with_scratch};
+use super::texel_windows::{WrittenBuffers, buffer_images, kept_bindings};
 use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
 use super::textures::{ResidentTexLookupCtx, tic_dirty_overlap_phys_ranges};
 use super::tic::TicDecodedData;
@@ -26,7 +27,7 @@ use crate::kepler_compute_sink::{
 use crate::maxwell_3d::{
     MipChainSlice, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
     ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, SCRATCH_SSBO_CONTENT_ID,
-    SurfaceList,
+    SurfaceList, TexelWindow,
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig};
 use crate::resident_surfaces::{
@@ -89,6 +90,14 @@ impl ComputeTextureSource for DispatchTextures<'_> {
         let ranges = std::mem::take(&mut self.lookup.out_guest_ranges);
         let binding = self.lookup.out_bindings.pop().filter(|_| bound);
         Ok(binding.and_then(|(binding, _)| drawn_texture(binding, ranges)))
+    }
+
+    fn written_texels(
+        &mut self,
+        tic: &TicDescriptor,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<TexelWindow> {
+        self.lookup.written.as_mut()?.texels(tic, bus)
     }
 
     fn decode(
@@ -317,8 +326,12 @@ impl VkMaxwell3dSink {
         let t_ssbo = timers_enabled.then(Instant::now);
         let ssbo_acc = std::mem::take(&mut self.scratch_compute_ssbo_acc);
         let mut resident_rw_meta = std::mem::take(&mut self.scratch_compute_rw_meta);
-        let resolved = DispatchSsbos {
+        let limits = *compute_sink.compute_limits();
+        let texels = buffer_images(&tr.resources.storage_images, &cbufs, snapshot, &limits, bus);
+        let mut dispatch = DispatchSsbos {
             bindings: &tr.resources.ssbos,
+            texels: &texels,
+            texel_align: limits.texel_buffer_offset_align,
             cbufs: &cbufs,
             cta_thread_dim: snapshot.qmd.cta_thread_dim.map(u32::from),
             cta_raster_dim: snapshot.qmd.cta_raster_dim,
@@ -326,18 +339,25 @@ impl VkMaxwell3dSink {
                 .translate_config
                 .device_caps
                 .effective_ssbo_offset_align(),
+        };
+        let mut lookup = SsboLookup {
+            cache: &mut self.ssbo_content_cache,
+            dirty_surfaces: &self.dirty_surfaces,
+            perf: &self.perf,
+            last_err: compute_sink.last_vk_error_mut(),
+        };
+        let mut resolved = dispatch.resolve(&mut lookup, bus, ssbo_acc, &mut resident_rw_meta);
+        let mut in_buffers = match &resolved {
+            Ok((fetched, _)) => kept_bindings(&texels, fetched),
+            Err(_) if texels.is_empty() => Some(Vec::new()),
+            Err(_) => None,
+        };
+        if in_buffers.is_none() {
+            dispatch.texels = &[];
+            let acc = StageSsboAcc::default();
+            resolved = dispatch.resolve(&mut lookup, bus, acc, &mut resident_rw_meta);
         }
-        .resolve(
-            &mut SsboLookup {
-                cache: &mut self.ssbo_content_cache,
-                dirty_surfaces: &self.dirty_surfaces,
-                perf: &self.perf,
-                last_err: compute_sink.last_vk_error_mut(),
-            },
-            bus,
-            ssbo_acc,
-            &mut resident_rw_meta,
-        );
+        let in_buffers = in_buffers.take().unwrap_or_default();
         let (mut fetched_ssbos, probed_bytes) = match resolved {
             Ok(v) => v,
             Err(err) => {
@@ -615,6 +635,7 @@ impl VkMaxwell3dSink {
                 Some(compute_sink.last_vk_error_mut()),
                 None,
                 Some(&mut matcher),
+                &in_buffers,
             );
             self.phys_range_cache = phys_cache;
             let (storage_images, image_writebacks, storage_img_ranges) = simg_res?;
@@ -644,6 +665,11 @@ impl VkMaxwell3dSink {
             let mut scratch_for_cp = std::mem::take(&mut self.scratch_buffers);
             let mut textures = DispatchTextures {
                 lookup: ResidentTexLookupCtx {
+                    written: Some(WrittenBuffers {
+                        cache: &mut self.ssbo_content_cache,
+                        dirty_surfaces: &self.dirty_surfaces,
+                        texel_align: compute_limits.texel_buffer_offset_align,
+                    }),
                     surfaces: self.mirror.surfaces(&snapshots),
                     topology_epoch: 0,
                     land_epoch: 0,
@@ -939,6 +965,7 @@ impl VkMaxwell3dSink {
                 .any(|g| g.writable && g.resident.is_none());
         let all_simgs_already_dirty = storage_images.iter().all(|img| {
             !img.writable
+                || in_buffers.contains(&img.binding)
                 || (img.promote.is_none()
                     && img
                         .resident_surface

@@ -39,6 +39,7 @@ mod storage_images;
 mod surface_io;
 mod surface_mirror;
 mod target_layers;
+mod texel_windows;
 mod texture_cache;
 mod textures;
 mod tic;

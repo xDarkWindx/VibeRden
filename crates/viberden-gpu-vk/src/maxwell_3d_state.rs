@@ -4,6 +4,7 @@
 //! Pure state/validation helpers sit alongside minimal `unsafe` `ash` FFI helpers with explicit
 //! `// SAFETY:` invariants.
 
+use crate::maxwell_3d::TexelWindow;
 use std::collections::BTreeMap;
 use std::ops::BitOr;
 
@@ -939,6 +940,8 @@ pub struct Maxwell3dTextureUpload<'a> {
     /// True for `TextureType::Texture1DBuffer` (`TicHeaderVersion::OneDBuffer`), bound as
     /// `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER` via `VkBufferView`.
     pub is_texel_buffer: bool,
+    /// Where the texels of a buffer texture are when the GPU wrote them. `data` is empty then.
+    pub(crate) texel_window: Option<TexelWindow>,
 }
 
 /// Borrowed 2D RGBA/BGRA texture upload descriptor for [`crate::Maxwell3dVkSession::upload_texture_2d`].

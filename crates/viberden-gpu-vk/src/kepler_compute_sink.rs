@@ -5,6 +5,7 @@
 //! cached `VkPipeline`s, and writes back modified SSBO byte spans and writable 2D storage images
 //! to guest GPU memory with fail-closed validation.
 
+use crate::maxwell_3d::TexelWindow;
 use crate::maxwell_3d_sink::SsboBytes;
 use crate::resident_surfaces::FxHashMap;
 use std::collections::BTreeMap;
@@ -129,6 +130,8 @@ pub(crate) struct ComputeDeviceLimits {
     pub(crate) sampler_mirror_clamp_to_edge: bool,
     pub(crate) sampler_filter_minmax: bool,
     pub(crate) storage_image_extended_formats: bool,
+    /// What the offset of a view of a buffer's texels is a multiple of.
+    pub(crate) texel_buffer_offset_align: u64,
     pub(crate) min_subgroup_size: u32,
     pub(crate) subgroup_size: u32,
     pub(crate) subgroup_supported_operations: vk::SubgroupFeatureFlags,
@@ -146,6 +149,7 @@ impl Default for ComputeDeviceLimits {
             sampler_mirror_clamp_to_edge: false,
             sampler_filter_minmax: false,
             storage_image_extended_formats: false,
+            texel_buffer_offset_align: 256,
             min_subgroup_size: 32,
             subgroup_size: 32,
             subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
@@ -181,6 +185,7 @@ impl ComputeDeviceLimits {
             sampler_mirror_clamp_to_edge,
             sampler_filter_minmax,
             storage_image_extended_formats,
+            texel_buffer_offset_align: limits.min_texel_buffer_offset_alignment,
             min_subgroup_size,
             subgroup_size,
             subgroup_supported_operations,
@@ -877,7 +882,7 @@ pub(crate) fn fetch_compute_cbufs_with_counter(
     Ok(out)
 }
 
-fn read_u32_from_cbufs<B: AsRef<[u8]>>(
+pub(crate) fn read_u32_from_cbufs<B: AsRef<[u8]>>(
     cbufs: &[(ShaderStage, u32, B)],
     slot: u32,
     byte_offset: u32,
@@ -901,7 +906,7 @@ fn read_u32_from_cbufs<B: AsRef<[u8]>>(
     Ok(u32::from_le_bytes(arr))
 }
 
-fn read_pool_descriptor_words(
+pub(crate) fn read_pool_descriptor_words(
     pool_base: GpuVAddr,
     pool_limit: u32,
     index: u32,
@@ -1022,6 +1027,8 @@ pub(crate) struct ComputeSampledTextureReq {
     pub(crate) resident_assemble: Option<ComputeMipAssembleReq>,
     /// Non-zero content ID from `TextureCache` so static read-only textures stay VRAM-resident.
     pub(crate) content_id: u64,
+    /// Where the texels of a buffer texture are when the GPU wrote them.
+    pub(crate) texel_window: Option<TexelWindow>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1164,6 +1171,7 @@ fn fetch_compute_storage_images_inner(
         last_err,
         origins,
         None,
+        &[],
     )
 }
 
@@ -1184,6 +1192,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
     mut last_err: Option<&mut Option<String>>,
     mut origins: Option<&mut Vec<ComputeRangeOrigin>>,
     mut resident_matcher: Option<&mut ResidentStorageMatcher<'_>>,
+    in_buffers: &[u32],
 ) -> Result<ComputeStorageImageFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut writebacks = Vec::new();
@@ -1295,6 +1304,23 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
                     "kepler_compute_storage_image_overflow",
                 ))?;
             check_surface_limit(byte_len)?;
+            if in_buffers.contains(&img.binding) {
+                reqs.push(ComputeStorageImageReq {
+                    binding: img.binding,
+                    target: TexTarget::Color1D,
+                    is_texel_buffer: true,
+                    vk_format: storage_vk_format,
+                    width,
+                    height: 1,
+                    depth: 1,
+                    array_layers: 1,
+                    writable: img.writable,
+                    pixels: Vec::new(),
+                    resident_surface: None,
+                    promote: None,
+                });
+                continue;
+            }
             let mut pixels = vec![0u8; byte_len];
             let read_res = if tic.is_sparse {
                 bus.read_gpu_zero_unmapped(tic.address, &mut pixels)
@@ -1677,6 +1703,7 @@ fn make_null_compute_texture(
         resident_surface: None,
         resident_assemble: None,
         content_id: fnv1a64(b"viberden_null_compute_tex") | 1,
+        texel_window: None,
     }
 }
 
@@ -1780,6 +1807,13 @@ pub(crate) trait ComputeTextureSource {
         sampler: Maxwell3dSamplerConfig,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<DrawnTexture>, GpuExecError>;
+
+    /// The buffer texture of `tic` as the GPU wrote it, `None` when guest memory has it.
+    fn written_texels(
+        &mut self,
+        tic: &TicDescriptor,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<TexelWindow>;
 
     /// The texture of `tic` from guest memory.
     fn decode(
@@ -1986,6 +2020,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 resident_surface: None,
                 resident_assemble: None,
                 content_id: 0,
+                texel_window: None,
             });
             continue;
         }
@@ -1998,6 +2033,44 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             return Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_sampler_filter_minmax_unsupported",
             });
+        }
+        if let Some(source) = source.as_deref_mut()
+            && tex.target == TexTarget::Color1D
+            && let Some(window) = source.written_texels(&tic, bus)
+        {
+            let decoded = decode_tic_metadata_with_format(&tic)?;
+            let range = GpuVAddrRange::new(tic.address, ByteLen::new(window.len));
+            ranges.push((
+                range.map_err(|_| {
+                    GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow")
+                })?,
+                false,
+            ));
+            reqs.push(ComputeSampledTextureReq {
+                binding: tex.binding,
+                target: tex.target,
+                is_texel_buffer: true,
+                vk_format: decoded.vk_format,
+                aspect: decoded.aspect,
+                width: decoded.width,
+                height: 1,
+                depth: 1,
+                array_layers: 1,
+                view_layers: 1,
+                mip_levels: 1,
+                swizzle: decoded.swizzle,
+                mip_regions: Arc::from([]),
+                pixels: Arc::from([]),
+                metadata_only: false,
+                normalized_coords: tic.normalized_coords,
+                sample_grid,
+                sampler,
+                resident_surface: None,
+                resident_assemble: None,
+                content_id: 0,
+                texel_window: Some(window),
+            });
+            continue;
         }
         if let Some(source) = source.as_deref_mut()
             && let Some(drawn) = source.drawn(&tic, tic_words, shader_target, sampler, bus)?
@@ -2054,6 +2127,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 resident_surface,
                 resident_assemble,
                 content_id: 0,
+                texel_window: None,
             });
             continue;
         }
@@ -2163,6 +2237,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             resident_surface: None,
             resident_assemble: None,
             content_id: decoded.content_id,
+            texel_window: None,
         });
     }
     Ok((reqs, ranges))

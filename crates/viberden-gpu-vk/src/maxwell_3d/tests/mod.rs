@@ -547,6 +547,7 @@ fn w22c_make_2d_upload(
 ) -> Maxwell3dTextureUpload<'_> {
     Maxwell3dTextureUpload {
         is_texel_buffer: false,
+        texel_window: None,
         vk_format,
         is_bc,
         aspect,

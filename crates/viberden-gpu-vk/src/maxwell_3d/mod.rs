@@ -134,6 +134,7 @@ use targets::{
     validate_rt_blend_support, verify_color_target_format_supported,
 };
 use texel_buffers::ResidentTexelBuffers;
+pub(crate) use texel_buffers::TexelWindow;
 pub(crate) use textures::validate_texture_view_geometry;
 use textures::{ResidentTextureEntry, SamplerCacheEntry};
 pub(crate) use vertex::stream_max_attr_end;

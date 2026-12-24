@@ -1250,6 +1250,7 @@ fn w22c_tic_mipmaps_bc1_array_cube_3d_swizzle_and_unnorm_mask() {
     // compute_unnormalized_tex_masks tracks VS/FS bits and ignores normalized / slot >= 128.
     let make_tex = |stage, slot, normalized_coords| DecodedTexture2d {
         is_texel_buffer: false,
+        texel_window: None,
         stage,
         slot,
         format: viberden_gpu_core::PixelFormat::Rgba8Unorm,

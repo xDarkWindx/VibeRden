@@ -69,6 +69,8 @@ pub(super) struct DrawTransient {
     pub(super) compute_ssbo_bufs: Vec<VkBufferEntry>,
     pub(super) compute_transient_images: Vec<crate::kepler_compute_sink::TransientImage>,
     pub(super) compute_texel_buffers: Vec<crate::kepler_compute_sink::TransientTexelBuffer>,
+    /// Views of the texels of buffers that live on.
+    pub(super) buffer_views: Vec<vk::BufferView>,
     pub(super) ssbos: Vec<(u32, bool, usize, VkBufferEntry)>,
     pub(super) storage_images: Vec<TransientGraphicsStorageImage>,
     pub(super) tex_stagings: Vec<VkBufferEntry>,
@@ -100,6 +102,7 @@ impl DrawTransient {
             compute_ssbo_bufs: Vec::new(),
             compute_transient_images: Vec::new(),
             compute_texel_buffers: Vec::new(),
+            buffer_views: Vec::new(),
             ssbos: Vec::new(),
             storage_images: Vec::new(),
             tex_stagings: Vec::new(),
@@ -129,6 +132,7 @@ impl DrawTransient {
             .append(&mut other.compute_transient_images);
         self.compute_texel_buffers
             .append(&mut other.compute_texel_buffers);
+        self.buffer_views.append(&mut other.buffer_views);
         self.ssbos.append(&mut other.ssbos);
         self.storage_images.append(&mut other.storage_images);
         self.tex_stagings.append(&mut other.tex_stagings);
@@ -173,6 +177,10 @@ impl DrawTransient {
                     unsafe { dev.destroy_sampler(sampler, None) };
                 }
             }
+            for view in self.buffer_views.drain(..) {
+                // SAFETY: Caller ensures GPU work referencing `view` has completed.
+                unsafe { dev.destroy_buffer_view(view, None) };
+            }
             for tex in self.retired_textures.drain(..) {
                 tex.destroy(ctx);
             }
@@ -209,6 +217,7 @@ impl DrawTransient {
             self.desc_pool = vk::DescriptorPool::null();
             self.extra_desc_pools.clear();
             self.retired_samplers.clear();
+            self.buffer_views.clear();
             self.retired_textures.clear();
             self.pending_textures.clear();
             self.transient_textures.clear();
@@ -1819,19 +1828,25 @@ impl Maxwell3dVkSession {
         for (stage, slot, map_key, upload, content_id) in items {
             if upload.is_texel_buffer {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let metadata_only = upload.data.is_empty() && upload.mip_regions.is_empty();
-                let buffer_view = self.texel_buffers.view(
-                    ctx,
-                    &TexelBufferUse {
-                        binding: slot,
-                        format: upload.vk_format,
-                        texels: upload.data,
-                        only_width: metadata_only.then_some(upload.width),
-                        content_id,
-                    },
-                    &self.perf.texel_buffers,
-                    &mut transient.compute_texel_buffers,
-                )?;
+                let buffer_view = if let Some(window) = upload.texel_window {
+                    let view = window.view(ctx, &mut self.resident_ssbos, upload.vk_format)?;
+                    transient.buffer_views.push(view);
+                    view
+                } else {
+                    let metadata_only = upload.data.is_empty() && upload.mip_regions.is_empty();
+                    self.texel_buffers.view(
+                        ctx,
+                        &TexelBufferUse {
+                            binding: slot,
+                            format: upload.vk_format,
+                            texels: upload.data,
+                            only_width: metadata_only.then_some(upload.width),
+                            content_id,
+                        },
+                        &self.perf.texel_buffers,
+                        &mut transient.compute_texel_buffers,
+                    )?
+                };
                 if let Some(keys) = transient_bound_keys.as_deref_mut() {
                     keys.push(map_key);
                 }

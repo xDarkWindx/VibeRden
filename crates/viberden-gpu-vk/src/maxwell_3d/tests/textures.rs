@@ -321,6 +321,7 @@ fn w22c_validate_texture_upload_preconditions_and_caps() {
     }]);
     let base_up = Maxwell3dTextureUpload {
         is_texel_buffer: false,
+        texel_window: None,
         vk_format: vk::Format::R8G8B8A8_UNORM,
         is_bc: false,
         aspect: vk::ImageAspectFlags::COLOR,
@@ -1163,6 +1164,7 @@ fn gpu_texture_content_id_hit_skips_reupload_and_miss_reuploads() {
     let pixels = [0xFFu8; 16];
     let mut upload = Maxwell3dTextureUpload {
         is_texel_buffer: false,
+        texel_window: None,
         vk_format: vk::Format::R8G8B8A8_UNORM,
         is_bc: false,
         aspect: vk::ImageAspectFlags::COLOR,
@@ -1274,6 +1276,7 @@ fn evict_resident_textures_by_content_ids_evicts_currently_bound_slot() {
     let tex_pixels = [10u8, 20, 30, 255].repeat(4);
     let tex_upload = Maxwell3dTextureUpload {
         is_texel_buffer: false,
+        texel_window: None,
         width: 2,
         height: 2,
         depth: 1,

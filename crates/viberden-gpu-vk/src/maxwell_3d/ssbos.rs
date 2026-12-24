@@ -369,7 +369,9 @@ impl ResidentSsboBuffers {
             .bitor(BufUse::TRANSFER_DST)
             .bitor(BufUse::TRANSFER_SRC)
             .bitor(BufUse::VERTEX_BUFFER)
-            .bitor(BufUse::INDEX_BUFFER);
+            .bitor(BufUse::INDEX_BUFFER)
+            .bitor(BufUse::STORAGE_TEXEL_BUFFER)
+            .bitor(BufUse::UNIFORM_TEXEL_BUFFER);
         for upd in updates {
             match upd {
                 ResidentSsboUpdate::Evict { content_id } => {

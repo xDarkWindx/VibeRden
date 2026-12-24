@@ -245,6 +245,7 @@ pub(super) fn heap_texture_uploads(
                         astc_gpu_block_dims: tex.astc_gpu_block_dims,
                         sampler: tex.sampler,
                         is_texel_buffer: false,
+                        texel_window: None,
                     },
                     tex.content_id,
                 )
@@ -390,6 +391,7 @@ pub(super) fn finalize_heap_decoded_tex(
         vk_format: decoded.vk_format,
         is_bc: decoded.is_bc,
         is_texel_buffer: decoded.is_texel_buffer,
+        texel_window: None,
         aspect: decoded.aspect,
         swizzle: decoded.swizzle,
         mip_regions: decoded.mip_regions,

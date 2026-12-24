@@ -23,7 +23,7 @@ use super::requests::{
     ResidentComputeOutput, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
 };
 use super::targets::reclaim_transient_pools;
-use super::texel_buffers::TexelBufferUse;
+use super::texel_buffers::{TexelBufferUse, view_of_texels};
 use super::{DirtySurfaceRanges, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::{
@@ -124,14 +124,18 @@ impl Maxwell3dVkSession {
         for (b, _) in &req.ubos {
             bindings.push((*b, vk::DescriptorType::UNIFORM_BUFFER));
         }
-        for (b, _, _) in &req.ssbos {
-            bindings.push((*b, vk::DescriptorType::STORAGE_BUFFER));
-        }
-        for g in &req.shared_ssbos {
-            for &(_, b, _, _) in &g.members {
-                bindings.push((b, vk::DescriptorType::STORAGE_BUFFER));
-            }
-        }
+        // Buffer images whose texels are in one of the storage buffers.
+        let buffer_images: Vec<u32> = (req.storage_images.iter())
+            .filter(|img| img.is_texel_buffer)
+            .map(|img| img.binding)
+            .collect();
+        let alone = req.ssbos.iter().map(|&(b, ..)| b);
+        let shared = (req.shared_ssbos.iter()).flat_map(|g| g.members.iter().map(|m| m.1));
+        bindings.extend(
+            (alone.chain(shared))
+                .filter(|b| !buffer_images.contains(b))
+                .map(|b| (b, vk::DescriptorType::STORAGE_BUFFER)),
+        );
         for img in &req.storage_images {
             let desc_ty = if img.is_texel_buffer {
                 vk::DescriptorType::STORAGE_TEXEL_BUFFER
@@ -196,6 +200,8 @@ impl Maxwell3dVkSession {
         let mut ubo_descs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::with_capacity(req.ubos.len());
         let mut inline_ssbo_bufs: Vec<(u32, VkBufferEntry, usize, bool)> = Vec::new();
         let mut ssbo_descs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::new();
+        let mut texels_in_buffers: Vec<(u32, vk::Buffer, u64, u64)> = Vec::new();
+        let mut storage_texel_views: Vec<(u32, vk::BufferView)> = Vec::new();
         let mut resident_writable_ssbos: Vec<(u32, u64, u64, usize)> = Vec::new();
         let mut resident_storage_views: Vec<(u32, ResidentSurfaceKey, vk::ImageView, bool)> =
             Vec::new();
@@ -352,6 +358,7 @@ impl Maxwell3dVkSession {
                     sampler: tex.sampler,
                     astc_gpu_block_dims: None,
                     is_texel_buffer: false,
+                    texel_window: None,
                 };
                 // Metadata-only (`TXQ`) images carry no texels (`content_id == 0`); key them under
                 // sentinel `address = u64::MAX` so they never collide with real uploaded textures
@@ -547,7 +554,11 @@ impl Maxwell3dVkSession {
                             .resident_ssbos
                             .buffer_by_content_id(ctx, *content_id, req_end, host_flags)?
                             .ok_or(E::RecorderStateViolation("missing_resident_compute_ssbo"))?;
-                        ssbo_descs.push((*binding, vk_buf, *buf_offset, size));
+                        if buffer_images.contains(binding) {
+                            texels_in_buffers.push((*binding, vk_buf, *buf_offset, *len as u64));
+                        } else {
+                            ssbo_descs.push((*binding, vk_buf, *buf_offset, size));
+                        }
                         if *writable {
                             let dirty_start = buf_offset.saturating_add(*sub_offset as u64);
                             let clamped_dirty = (*dirty_len).min(len.saturating_sub(*sub_offset));
@@ -609,12 +620,13 @@ impl Maxwell3dVkSession {
                         .buffer_by_content_id(ctx, meta.content_id, req_end, host_flags)?
                         .ok_or(E::RecorderStateViolation("missing_resident_compute_ssbo"))?;
                     for &(_, binding, offset, range) in &group.members {
-                        ssbo_descs.push((
-                            binding,
-                            vk_buf,
-                            meta.buf_offset.saturating_add(offset),
-                            range,
-                        ));
+                        let descs = if buffer_images.contains(&binding) {
+                            &mut texels_in_buffers
+                        } else {
+                            &mut ssbo_descs
+                        };
+                        let offset = meta.buf_offset.saturating_add(offset);
+                        descs.push((binding, vk_buf, offset, range));
                     }
                     if group.writable {
                         if group.dirty_spans.is_empty() {
@@ -687,6 +699,15 @@ impl Maxwell3dVkSession {
                 vk::ComponentSwizzle::IDENTITY,
             ];
             for img in &req.storage_images {
+                let in_buffer = texels_in_buffers
+                    .iter()
+                    .find(|texels| texels.0 == img.binding);
+                if let Some(&(binding, buffer, offset, len)) = in_buffer {
+                    let view = view_of_texels(ctx, buffer, img.vk_format, (offset, len))?;
+                    transient.buffer_views.push(view);
+                    storage_texel_views.push((binding, view));
+                    continue;
+                }
                 if img.is_texel_buffer {
                     let tb = crate::kepler_compute_sink::TransientTexelBuffer::create(
                         ctx,
@@ -756,6 +777,12 @@ impl Maxwell3dVkSession {
                 }
             }
             for (tex_idx, tex) in req.sampled_textures.iter().enumerate() {
+                if let Some(window) = tex.texel_window {
+                    let view = window.view(ctx, &mut self.resident_ssbos, tex.vk_format)?;
+                    transient.buffer_views.push(view);
+                    uniform_texel_views.push((tex.binding, view));
+                    continue;
+                }
                 if tex.is_texel_buffer {
                     let view = self.texel_buffers.view(
                         ctx,
@@ -870,7 +897,9 @@ impl Maxwell3dVkSession {
                 (vk::DescriptorType::STORAGE_IMAGE, total_simgs),
                 (
                     vk::DescriptorType::STORAGE_TEXEL_BUFFER,
-                    inline_texel_bufs.len(),
+                    inline_texel_bufs
+                        .len()
+                        .saturating_add(storage_texel_views.len()),
                 ),
                 (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, total_sampled),
                 (
@@ -1070,13 +1099,16 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
-            for tb in &inline_texel_bufs {
+            let views = inline_texel_bufs.iter().map(|tb| (tb.binding, &tb.view));
+            for (binding, view) in
+                views.chain(storage_texel_views.iter().map(|(b, view)| (*b, view)))
+            {
                 writes.push(
                     vk::WriteDescriptorSet::default()
                         .dst_set(set)
-                        .dst_binding(tb.binding)
+                        .dst_binding(binding)
                         .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
-                        .texel_buffer_view(std::slice::from_ref(&tb.view)),
+                        .texel_buffer_view(std::slice::from_ref(view)),
                 );
             }
             for &(binding, _, _, _, _, _) in &resident_sampled_views {
@@ -1171,6 +1203,9 @@ impl Maxwell3dVkSession {
                 }) || req.shared_ssbos.iter().any(|g| {
                     g.resident
                         .is_some_and(|m| self.cp_dirty_ssbos.contains(&m.content_id))
+                }) || req.sampled_textures.iter().any(|tex| {
+                    tex.texel_window
+                        .is_some_and(|window| self.cp_dirty_ssbos.contains(&window.content_id))
                 }) || req.ubos.iter().any(|(_, u)| {
                     matches!(
                         u,
@@ -1235,7 +1270,10 @@ impl Maxwell3dVkSession {
                 .chain(req.ubos.iter().filter_map(|(_, ubo)| match ubo {
                     ResidentComputeUbo::ResidentSsbo { content_id, .. } => Some(*content_id),
                     ResidentComputeUbo::Inline(_) => None,
-                }));
+                }))
+                .chain(
+                    (req.sampled_textures.iter()).filter_map(|t| Some(t.texel_window?.content_id)),
+                );
             let sampled = resident_sampled_views.iter().map(|(_, key, ..)| key);
             let images = resident_storage_views.iter().map(|(_, key, ..)| key);
             (self.pending_reads).dispatch(buffers, sampled.chain(images), heap_set.is_some());

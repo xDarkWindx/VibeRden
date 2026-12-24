@@ -792,6 +792,7 @@ impl Maxwell3dVkSession {
                 sampler: Maxwell3dSamplerConfig::default(),
                 astc_gpu_block_dims: None,
                 is_texel_buffer: false,
+                texel_window: None,
             };
             let (_, view_type, _) = tex_target_to_vk_types(target);
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;

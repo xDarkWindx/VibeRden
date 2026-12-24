@@ -1,5 +1,6 @@
 //! Draws on resident resources.
 
+use super::texel_windows::WrittenBuffers;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
@@ -560,6 +561,12 @@ impl VkMaxwell3dSink {
         let land_handle = &self.cached_land_handle;
         let surfaces = self.mirror.surfaces(&snapshots);
         let mut res_tex_ctx = ResidentTexLookupCtx {
+            written: Some(WrittenBuffers {
+                cache: &mut self.ssbo_content_cache,
+                dirty_surfaces: &self.dirty_surfaces,
+                texel_align: (self.cached_compute_limits.unwrap_or_default())
+                    .texel_buffer_offset_align,
+            }),
             surfaces,
             topology_epoch: cur_topology_for_memo,
             land_epoch: cur_land_for_memo,
@@ -1041,9 +1048,9 @@ impl VkMaxwell3dSink {
                 && all_regions_covered
                 && let (Some(sk), Some(gmmu_gen), Some(cg)) =
                     (shader_key_opt, cur_gmmu_for_memo, cur_global_tex)
-                && fetched_stage
-                    .iter()
-                    .all(|t| t.content_id != 0 || t.pixels.len() <= 24)
+                && fetched_stage.iter().all(|t| {
+                    t.texel_window.is_none() && (t.content_id != 0 || t.pixels.len() <= 24)
+                })
             {
                 let desc_region_epochs = RegionEpochs::from_pairs(watched_epochs.regions);
                 let mut tex_only_regions: Vec<(usize, u64)> = Vec::new();
@@ -3728,6 +3735,7 @@ impl VkMaxwell3dSink {
                 vk_format: eff_vk_fmt,
                 is_bc: false,
                 is_texel_buffer: false,
+                texel_window: None,
                 aspect: eff_aspect,
                 swizzle,
                 mip_regions: Arc::from([Maxwell3dMipCopyRegion {

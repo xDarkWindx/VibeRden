@@ -1,17 +1,24 @@
 //! Compute programs that run beside the draws, on what those left on the card.
 
-use viberden_gpu_core::maxwell::{GpuMemoryReader, Maxwell3dDrawSink as _};
+use std::sync::atomic::Ordering;
+
+use viberden_gpu_core::maxwell::{
+    GpuMemoryReader, Maxwell3dDescriptorPool, Maxwell3dDrawSink as _,
+};
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, KeplerComputeSink as _};
+use viberden_hw_spec::maxwell::TicDescriptor;
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_types::GpuVAddr;
 
 use super::super::VkMaxwell3dSink;
+use super::super::texel_windows::WrittenBuffers;
 use super::drawn_textures::{
-    ARRAY, GREEN, HEADERS, PLAIN, RED, SAMPLERS, SIDE, Scene, TEXTURE, bytes_of,
+    ARRAY, BLUE, GREEN, HEADERS, PLAIN, RED, SAMPLERS, SIDE, Scene, TEXTURE, bytes_of,
 };
 use super::written_ssbos::draw_without_targets;
 use super::{PRED_PT, ResidentTestBus, enc_ast, enc_exit, enc_mov32i, make_tic_a8b8g8r8, make_tsc};
+use crate::cache_budget::CacheBudget;
 use crate::kepler_compute_sink::{
     VkKeplerComputeSink, VkKeplerComputeSinkConfig, tests::sample_qmd,
 };
@@ -244,5 +251,153 @@ fn a_program_waits_for_the_draws_and_the_programs_that_still_read_what_it_writes
     }
     sink.flush_dirty_ssbos(bus).unwrap();
     assert_eq!(bus.inner.read_bytes(OTHER, 4), [9, 0, 0, 0]);
+    computer.finish();
+}
+
+/// The header of a buffer texture of `texels` texels at `address`.
+fn buffer_of_texels(address: u64, texels: u32) -> [u32; 8] {
+    let mut header = make_tic_a8b8g8r8(address, texels, 1, false, 0, 6);
+    header[2] &= 0xFFFF;
+    header
+}
+
+#[test]
+fn the_texels_that_a_program_writes_to_a_buffer_stay_on_the_card_for_programs_and_draws() {
+    const TEXELS: u32 = 64;
+    const DRAWN: u64 = RESULT + 0x800;
+    const ELSEWHERE: u64 = 0x0080_0000;
+    // The texel in register four, of the header that the fourth word of the arguments names.
+    const STORE_TEXEL_R0: u64 =
+        (0xEB20 << 48) | (1 << 51) | (4 << 36) | (1 << 33) | (0xF << 20) | PRED_PT | (4 << 8);
+    const FETCH_TEXEL_R0: u64 =
+        (0xDC00 << 48) | (7 << 51) | (4 << 36) | (0xF << 31) | (0xFF << 20) | PRED_PT | (4 << 8);
+    let load_r8 = |slot: u64| (0xEF95 << 48) | (slot * 8) << 20 | PRED_PT | (255 << 8) | 8;
+    let store_at_r8 = |register: u64, offset: u64| {
+        (0xEEDC << 48) | (1 << 45) | PRED_PT | offset << 20 | (8 << 8) | register
+    };
+    let header = buffer_of_texels(TEXTURE, TEXELS);
+    let mut computer = Computer::new();
+    let bus = &mut computer.scene.bus;
+    bus.cpu_write(TEXTURE, &[7; TEXELS as usize * 4]);
+    bus.inner.map_zero(ELSEWHERE, 0x1000);
+    bus.counted = TEXTURE..TEXTURE + 4 * u64::from(TEXELS);
+
+    // Shows the texel at the first pointer of the arguments.
+    let mut fetch = vec![enc_mov32i(4, 2), FETCH_TEXEL_R0, load_r8(0)];
+    fetch.extend((0..4).map(|component| store_at_r8(component, component * 4)));
+    let mut draws = draw_without_targets(bus, 0x0054_0000, fetch.clone(), &[DRAWN, 0, 0]);
+    // A draw that writes orders all of its stages. This one only reads.
+    let looks = [&fetch[..2], &[enc_ast(0, 0x70, 0)]].concat();
+    let mut looks = draw_without_targets(bus, 0x0056_0000, looks, &[DRAWN, 0, 0]);
+    let pool = |at| Maxwell3dDescriptorPool {
+        address: GpuVAddr::new(at),
+        limit: 0,
+    };
+    for draw in [&mut draws, &mut looks] {
+        (draw.tic_pool, draw.tsc_pool) = (pool(HEADERS), pool(SAMPLERS));
+    }
+    let reads = [fetch, vec![enc_exit()]].concat();
+    // The first texel is written as a storage buffer over the same memory when it has a `number`.
+    let writes = |color: [f32; 4], number: Option<u32>| {
+        let registers = (0..).zip(color.map(f32::to_bits)).chain([(4, 2)]);
+        let mut code: Vec<_> = registers.map(|(r, value)| enc_mov32i(r, value)).collect();
+        code.push(STORE_TEXEL_R0);
+        if let Some(number) = number {
+            code.extend([load_r8(1), enc_mov32i(5, number), store_at_r8(5, 0)]);
+        }
+        code.push(enc_exit());
+        code
+    };
+    let run = |computer: &mut Computer, program: &[u64], second_pointer: u64| {
+        let dispatch = computer.program(program, header);
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        bus.cpu_write(ARGUMENTS + 8, &second_pointer.to_le_bytes());
+        let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        let unsent = sink.pending_async.count.load(Ordering::Relaxed);
+        assert_ne!(unsent, 0, "it does not wait for the worker");
+    };
+
+    let mut first_texel = [7; 4];
+    let rounds = [Some(1), None, Some(2), None];
+    for (number, colors) in rounds
+        .into_iter()
+        .zip([[RED, GREEN, BLUE], [BLUE, RED, GREEN]].repeat(2))
+    {
+        // The validation layer reports accesses that nothing orders.
+        run(&mut computer, &writes(colors[0], number), TEXTURE);
+        let before = computer.scene.bus.counted_reads;
+        run(&mut computer, &reads, TEXTURE);
+        run(&mut computer, &writes(colors[1], number), TEXTURE);
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        sink.draw(&draws, bus).unwrap();
+        sink.draw(&looks, bus).unwrap();
+        run(&mut computer, &writes(colors[2], number), TEXTURE);
+
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        assert_eq!(bus.counted_reads, before);
+        sink.flush_dirty_ssbos(bus).unwrap();
+        let bytes = |color: [f32; 4]| color.map(f32::to_le_bytes).concat();
+        assert_eq!(bus.inner.read_bytes(RESULT, 16), bytes(colors[0]));
+        assert_eq!(bus.inner.read_bytes(DRAWN, 16), bytes(colors[1]));
+        first_texel = number.map_or(first_texel, u32::to_le_bytes);
+        let mut texels = [7; TEXELS as usize * 4];
+        texels[..4].copy_from_slice(&first_texel);
+        texels[8..12].copy_from_slice(&bytes_of(colors[2]));
+        assert_eq!(bus.inner.read_bytes(TEXTURE, texels.len()), texels);
+    }
+    let perf = computer.dispatches.perf_mut();
+    let waits = perf.sync_wr_simg_dispatches + perf.sync_wr_ssbo_dispatches;
+    assert_eq!((waits, perf.sync_other_dispatches), (0, 0));
+
+    // Writes what memory has, so landing it changes nothing that a kept answer would look at.
+    run(&mut computer, &writes(GREEN, None), TEXTURE);
+    let Scene { sink, bus, .. } = &mut computer.scene;
+    for _ in 0..2 {
+        sink.draw(&draws, bus).unwrap();
+    }
+    sink.flush_dirty_ssbos(bus).unwrap();
+    sink.ssbo_content_cache.budget = CacheBudget {
+        expected: 0,
+        minimum: 0,
+    };
+    let clears = [load_r8(1), store_at_r8(255, 0), enc_exit()];
+    run(&mut computer, &clears, ELSEWHERE);
+    let Scene { sink, bus, .. } = &mut computer.scene;
+    bus.cpu_write(DRAWN, &[0; 16]);
+    sink.draw(&draws, bus).unwrap();
+    sink.flush_dirty_ssbos(bus).unwrap();
+    let green = GREEN.map(f32::to_le_bytes).concat();
+    assert_eq!(bus.inner.read_bytes(DRAWN, 16), green);
+    computer.finish();
+}
+
+#[test]
+fn a_view_of_written_texels_starts_where_the_device_can_start_one() {
+    const STORE_TEXEL_R0: u64 =
+        (0xEB20 << 48) | (1 << 51) | (4 << 36) | (1 << 33) | (0xF << 20) | PRED_PT | (4 << 8);
+    let mut computer = Computer::new();
+    computer.scene.bus.cpu_write(TEXTURE, &[7; 256]);
+    let program = [enc_mov32i(4, 0), STORE_TEXEL_R0, enc_exit()];
+    let dispatch = computer.program(&program, buffer_of_texels(TEXTURE, 64));
+    let Scene { sink, bus, .. } = &mut computer.scene;
+    let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
+    assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+    let mut texels = |header: [u32; 8], texel_align| {
+        let mut written = WrittenBuffers {
+            cache: &mut sink.ssbo_content_cache,
+            dirty_surfaces: &sink.dirty_surfaces,
+            texel_align,
+        };
+        let window = written.texels(&TicDescriptor::decode(header).unwrap(), bus);
+        window.map(|window| (window.offset, window.len))
+    };
+    assert_eq!(
+        texels(buffer_of_texels(TEXTURE + 16, 8), 16),
+        Some((16, 32))
+    );
+    assert_eq!(texels(buffer_of_texels(TEXTURE + 16, 8), 64), None);
+    let image = make_tic_a8b8g8r8(TEXTURE, 8, 8, false, 32, 1);
+    assert_eq!(texels(image, 1), None);
     computer.finish();
 }

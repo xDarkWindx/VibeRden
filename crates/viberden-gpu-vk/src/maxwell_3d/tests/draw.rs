@@ -1431,6 +1431,7 @@ fn w25a_b1_geometry_stage_cbuf_texture_and_barrier() {
     );
     let tex_up = Maxwell3dTextureUpload {
         is_texel_buffer: false,
+        texel_window: None,
         vk_format: vk::Format::R8G8B8A8_UNORM,
         is_bc: false,
         aspect: vk::ImageAspectFlags::COLOR,
@@ -1960,6 +1961,7 @@ fn fused_draw_failure_does_not_mark_unsubmitted_texture_as_cached() {
     let tex_pixels = [64u8, 192, 128, 255].repeat(4);
     let tex_upload = Maxwell3dTextureUpload {
         is_texel_buffer: false,
+        texel_window: None,
         vk_format: vk::Format::R8G8B8A8_UNORM,
         is_bc: false,
         aspect: vk::ImageAspectFlags::COLOR,
@@ -2208,6 +2210,7 @@ fn fused_draw_deduplicates_pending_textures_on_two_slots() {
     let tex_pixels = [11u8, 22, 33, 255].repeat(4);
     let tex_upload = Maxwell3dTextureUpload {
         is_texel_buffer: false,
+        texel_window: None,
         width: 2,
         height: 2,
         depth: 1,
@@ -2318,6 +2321,7 @@ fn fused_draw_content_id_zero_uses_transient_without_evicting_lru() {
     let tex_pixels = [44u8, 55, 66, 255].repeat(4);
     let tex_upload = Maxwell3dTextureUpload {
         is_texel_buffer: false,
+        texel_window: None,
         width: 2,
         height: 2,
         depth: 1,

@@ -894,6 +894,8 @@ impl Maxwell3dVkSession {
         scratch.ubo_gpu_copies.clear();
         scratch.read_buffers.clear();
         (scratch.read_buffers).extend(self.resident_ssbos.bound_contents());
+        let texels = (req.normal_textures.iter()).filter_map(|(.., upload, _)| upload.texel_window);
+        (scratch.read_buffers).extend(texels.map(|window| window.content_id));
         let desc_set = if let Some(ref p) = pipe {
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
             let ubo_offset_align = self.device_limits.effective_ubo_offset_align();

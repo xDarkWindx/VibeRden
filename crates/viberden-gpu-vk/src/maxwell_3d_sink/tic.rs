@@ -1,5 +1,6 @@
 //! Texture and sampler descriptors, and the texel data they describe.
 
+use crate::maxwell_3d::TexelWindow;
 use std::sync::Arc;
 
 use ash::vk;
@@ -56,6 +57,8 @@ pub struct DecodedTexture2d {
     pub vk_format: vk::Format,
     pub is_bc: bool,
     pub is_texel_buffer: bool,
+    /// Where the texels of a buffer texture are when the GPU wrote them. `pixels` is empty then.
+    pub(crate) texel_window: Option<TexelWindow>,
     pub aspect: vk::ImageAspectFlags,
     pub swizzle: [vk::ComponentSwizzle; 4],
     pub mip_regions: Arc<[Maxwell3dMipCopyRegion]>,
@@ -1702,6 +1705,7 @@ pub(super) fn make_null_decoded_texture_2d(
         vk_format: vk::Format::R8G8B8A8_UNORM,
         is_bc: false,
         is_texel_buffer: false,
+        texel_window: None,
         aspect: vk::ImageAspectFlags::COLOR,
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         mip_regions,

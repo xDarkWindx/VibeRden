@@ -1212,7 +1212,8 @@ pub struct HostMemory<T, L> {
     /// `ExclusiveMonitor` has already verified and cleared the exclusive reservation before
     /// invoking `MemoryWriteExclusive*` fallback callbacks on protected pages; perform a direct
     /// hardware atomic compare-exchange instead of requiring a Rust `PhysicalExclusiveMonitor`
-    /// reservation.
+    /// reservation. An exclusive read makes none either: it would write-protect the page for
+    /// a reservation that nobody looks at.
     fastmem_inline_exclusives: AtomicBool,
     producer_write_lands: AtomicU64,
     producer_read_lands: AtomicU64,
@@ -3787,7 +3788,9 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     .read_physical(seg.paddr, slice)
                     .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
             }
-            if let Some(core_id) = mark_exclusive_core {
+            if let Some(core_id) = mark_exclusive_core
+                && !self.fastmem_inline_exclusives.load(Ordering::Acquire)
+            {
                 let first = segments
                     .first()
                     .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;

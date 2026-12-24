@@ -1557,6 +1557,34 @@ fn prevalidate_ledger_range_and_flat_guest_map_overflow_atomicity() {
     );
 }
 
+/// A page is protected for a reservation only while somebody here looks at it.
+#[test]
+fn an_exclusive_read_makes_no_reservation_when_the_generated_code_holds_them() {
+    let host = HostMemory::new(
+        small_config(4, 6, 32, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    host.register_writer(WriterId::CpuCore(0)).unwrap();
+    let va = GuestVAddr::new(0xA0_0000);
+    host.translator()
+        .map_pages(va, GuestPAddr::new(0), 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    let mut cpu = HostCpuMemoryAdapter::new(&host, 0, 1000, 19_200_000).unwrap();
+    cpu.write_u64(va, 5).unwrap();
+    for (inline, reserved) in [(false, true), (true, false)] {
+        host.set_fastmem_inline_exclusives(inline);
+        assert_eq!(cpu.read_exclusive_u64(va), Ok(5));
+        assert_eq!(
+            host.exclusive_monitor().reservation_of(0).is_some(),
+            reserved,
+            "inline: {inline}"
+        );
+        cpu.clear_exclusive();
+    }
+}
+
 /// 1.3.1b test 1: `exclusive_64b_granule_invalidation_across_all_writers`
 #[expect(
     clippy::too_many_lines,

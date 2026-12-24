@@ -122,7 +122,12 @@ impl SurfaceBytes {
                 let before_last =
                     u64::from(pitch_bytes).checked_mul(u64::from(key.height.saturating_sub(1)))?;
                 let used = before_last.checked_add(u64::from(row_bytes))?;
-                if !pitch_bytes.is_multiple_of(4) || pitch_bytes < row_bytes || used > len {
+                // No row has the bytes after the last one.
+                let rows = u64::from(pitch_bytes).checked_mul(u64::from(key.height))?;
+                if !pitch_bytes.is_multiple_of(4)
+                    || pitch_bytes < row_bytes
+                    || !(used..=rows).contains(&len)
+                {
                     return None;
                 }
                 (pitch_bytes, None)
@@ -699,6 +704,15 @@ mod tests {
         assert!(HandOver::plan(&new, &[&old, &tiled(0x1400, 64, 16)]).is_err());
         assert!(HandOver::plan(&new, &[&old, &tiled(0x9000, 64, 16)]).is_err());
         assert!(HandOver::plan(&new, &[]).is_err());
+        // The last row may end with its texels. Nothing may come after it.
+        for (len, is_ok) in [(0x7C0, true), (0x800, true), (0x804, false), (0x7BC, false)] {
+            let rows = ResidentSurfaceKey {
+                phys_ranges: Arc::from([(0x1000, len)]),
+                layout: ResidentSurfaceLayout::Linear { pitch_bytes: 128 },
+                ..linear(0x1000, 64, 16)
+            };
+            assert_eq!(SurfaceBytes::of(&rows).is_some(), is_ok, "{len:#x}");
+        }
         // More than one buffer holds.
         let huge = |start| ResidentSurfaceKey {
             phys_ranges: Arc::from([(start, 65 << 20)]),

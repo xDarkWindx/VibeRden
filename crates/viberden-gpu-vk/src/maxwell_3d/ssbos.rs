@@ -11,7 +11,7 @@ use ash::vk::{
 use viberden_shader::{MAX_SSBO_BIND_RANGE, ShaderStage};
 use viberden_types::GpuFenceSeq;
 
-use super::barriers::graphics_shader_stages;
+use super::barriers::{buffer_writers, graphics_shader_stages};
 use super::batch::MAX_EAGER_STAGING_POOL;
 use super::descriptors::{alloc_transient_buffer, ensure_upload_ring};
 use super::fused_draw::DrawTransient;
@@ -956,12 +956,7 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             let dev = dev.clone();
             self.end_active_render_pass(&dev, cb);
-            Self::record_ssbo_patch_copies(
-                &dev,
-                cb,
-                &copies,
-                graphics_shader_stages(&self.device_limits),
-            );
+            Self::record_ssbo_patch_copies(&dev, cb, &copies, buffer_writers(&self.device_limits));
         }
         copies.clear();
         self.resident_ssbos.copy_scratch = copies;
@@ -972,7 +967,7 @@ impl Maxwell3dVkSession {
         dev: &ash::Device,
         cb: vk::CommandBuffer,
         copies: &[SsboPatchCopy],
-        graphics_stages: Stg,
+        (writers, writes): (Stg, Acc),
     ) {
         let mut patched_bufs: Vec<vk::Buffer> = Vec::with_capacity(copies.len());
         for c in copies {
@@ -980,12 +975,10 @@ impl Maxwell3dVkSession {
                 patched_bufs.push(c.dst_buf);
             }
         }
-        let user_stages = Stg::VERTEX_INPUT
-            .bitor(graphics_stages)
-            .bitor(Stg::COMPUTE_SHADER)
-            .bitor(Stg::TRANSFER);
-        let user_access = Acc::SHADER_READ
-            .bitor(Acc::SHADER_WRITE)
+        // What writes storage buffers are the shaders, and every shader also reads them.
+        let user_stages = writers.bitor(Stg::VERTEX_INPUT).bitor(Stg::TRANSFER);
+        let user_access = writes
+            .bitor(Acc::SHADER_READ)
             .bitor(Acc::UNIFORM_READ)
             .bitor(Acc::VERTEX_ATTRIBUTE_READ)
             .bitor(Acc::INDEX_READ)
@@ -1169,14 +1162,15 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             let dev = dev.clone();
             self.end_active_render_pass(&dev, cb);
+            let (writers, writes) = buffer_writers(&self.device_limits);
             let pre_bar = vk::MemoryBarrier::default()
-                .src_access_mask(Acc::SHADER_WRITE)
+                .src_access_mask(writes)
                 .dst_access_mask(Acc::TRANSFER_READ);
             // SAFETY: `cb` is recording outside any render pass.
             unsafe {
                 dev.cmd_pipeline_barrier(
                     cb,
-                    Stg::COMPUTE_SHADER.bitor(graphics_shader_stages(&self.device_limits)),
+                    writers,
                     Stg::TRANSFER,
                     vk::DependencyFlags::empty(),
                     std::slice::from_ref(&pre_bar),

@@ -12,8 +12,7 @@ use ash::vk::{
 use viberden_types::{ContentEpoch, GpuFenceSeq, ImageHandle, PageIndex};
 
 use super::barriers::{
-    cmd_post_render_pass_general_barrier, cmd_resident_surface_barrier_layers,
-    graphics_shader_stages,
+    buffer_writers, cmd_post_render_pass_general_barrier, cmd_resident_surface_barrier_layers,
 };
 use super::descriptors::create_reusable_descriptor_pool;
 use super::fused_draw::DrawTransient;
@@ -603,14 +602,15 @@ impl Maxwell3dVkSession {
             };
             self.end_active_render_pass(&dev, cb);
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (writers, writes) = buffer_writers(&self.device_limits);
             let pre_bar = vk::MemoryBarrier::default()
-                .src_access_mask(Acc::SHADER_WRITE)
+                .src_access_mask(writes)
                 .dst_access_mask(Acc::TRANSFER_READ);
             // SAFETY: `cb` is recording outside any render pass.
             unsafe {
                 dev.cmd_pipeline_barrier(
                     cb,
-                    Stg::COMPUTE_SHADER.bitor(graphics_shader_stages(&self.device_limits)),
+                    writers,
                     Stg::TRANSFER,
                     vk::DependencyFlags::empty(),
                     std::slice::from_ref(&pre_bar),
@@ -887,11 +887,7 @@ impl Maxwell3dVkSession {
                 &[],
             );
         }
-        self.pending_reads.barrier(src_stage, dst_stage);
-        self.cp_dirty_surfaces.clear();
-        self.cp_dirty_ssbos.clear();
-        self.cp_dirty_any_inline = false;
-        self.gfx_wrote_general_surface = false;
+        self.pending_reads.barrier(writers, readers);
     }
 
     pub(super) fn flush_pending_cp_barriers_all(

@@ -38,6 +38,21 @@ pub(super) fn graphics_shader_stages(limits: &Maxwell3dDeviceLimits) -> vk::Pipe
     stages
 }
 
+/// Every stage of this device that writes storage buffers, with how it does it.
+pub(super) fn buffer_writers(
+    limits: &Maxwell3dDeviceLimits,
+) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+    let stages = graphics_shader_stages(limits) | vk::PipelineStageFlags::COMPUTE_SHADER;
+    if limits.transform_feedback {
+        (
+            stages | vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT,
+            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFORM_FEEDBACK_WRITE_EXT,
+        )
+    } else {
+        (stages, vk::AccessFlags::SHADER_WRITE)
+    }
+}
+
 fn resident_layout_sync(layout: Lay) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
     match layout {
         Lay::UNDEFINED => (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE),

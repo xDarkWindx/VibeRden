@@ -1988,9 +1988,11 @@ mod tests {
                             }
                         }
                         OP_RAISE_TRANSLATED => {
+                            env.translation.translation(true);
                             while env.translation.translated().as_millis() < 100 {
                                 env.translation.note();
                             }
+                            env.translation.translation(false);
                             env.map_ram(counter, &1_u32.to_le_bytes());
                         }
                         OP_FAULT_UNLESS_RAISED if env.read_ram_u32(counter) != 0 => {}
@@ -3920,6 +3922,13 @@ mod tests {
 
     /// Runs the threads of `m` with one host thread for each guest core.
     fn run_on_parallel_cores(m: TestMachine, main_h: KernelObjectHandle) -> RunReport {
+        run_with_clock(m, main_h).0
+    }
+
+    fn run_with_clock(
+        m: TestMachine,
+        main_h: KernelObjectHandle,
+    ) -> (RunReport, Arc<SharedGuestClock>) {
         let state = m.thread_state(main_h).unwrap();
         let (main_ctx, main_tls) = (state.ctx.clone(), state.tls_va);
         let threads: Vec<_> = m.threads.iter().map(|(&h, t)| (h, t.clone())).collect();
@@ -3929,7 +3938,7 @@ mod tests {
             .collect();
         let mut multi = MultiCoreGuestMachine::new(
             cores,
-            clock,
+            Arc::clone(&clock),
             m.env.on_another_core(),
             MockPublisher::new(),
             m.kernel,
@@ -3944,9 +3953,10 @@ mod tests {
             multi.add_thread(handle, thread);
         }
         let start = std::time::Instant::now();
-        multi
+        let report = multi
             .run_until_stop_with_observer(None, |_| start.elapsed().as_secs() >= 10, || Ok(()))
-            .unwrap()
+            .unwrap();
+        (report, clock)
     }
 
     #[test]
@@ -3990,7 +4000,10 @@ mod tests {
 
     /// Runs a thread that has 100 ms of code to translate beside one that has 40 ms of work before
     /// it needs the result of the first one.
-    fn run_beside_translation(child_priority: u8, limit_ms: u64) -> RunReport {
+    fn run_beside_translation(
+        child_priority: u8,
+        limit_ms: u64,
+    ) -> (RunReport, Arc<SharedGuestClock>) {
         let mut child_ops = vec![OP_WORK; 40];
         child_ops.extend([OP_FAULT_UNLESS_RAISED, op_svc(0x07)]); // .., ExitProcess
         let (mut m, main_h, child) = two_thread_machine(
@@ -4008,12 +4021,12 @@ mod tests {
         m.config.peer_limit = std::time::Duration::from_millis(limit_ms);
         let thread = m.kernel_mut().objects_mut().get_mut(child).unwrap();
         thread.as_thread_mut().unwrap().priority = child_priority;
-        run_on_parallel_cores(m, main_h)
+        run_with_clock(m, main_h)
     }
 
     #[test]
     fn a_thread_does_not_overtake_one_of_its_priority_that_has_code_to_translate() {
-        let report = run_beside_translation(44, 20_000);
+        let (report, _) = run_beside_translation(44, 20_000);
         assert_eq!(report.stop_reason, StopReason::ProcessExited);
         // How long it waits depends on the PC: time that the thread is held up otherwise counts.
         assert!(report.wake_waits.peer_waits > 0);
@@ -4021,8 +4034,19 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_of_the_guest_leaves_out_translation_and_makes_up_for_a_part_of_it() {
+        let (report, clock) = run_beside_translation(44, 20_000);
+        let stats = report.wake_waits;
+        assert!(stats.clock_stood_still.as_millis() >= 100);
+        assert_eq!(stats.clock_longest_still, stats.clock_stood_still);
+        // The other thread still had some milliseconds of work after that.
+        let made_up = stats.clock_stood_still.saturating_sub(clock.behind());
+        assert!(!made_up.is_zero());
+    }
+
+    #[test]
     fn a_thread_of_another_priority_does_not_wait_for_translation() {
-        let report = run_beside_translation(20, 20_000);
+        let (report, _) = run_beside_translation(20, 20_000);
         assert_eq!(report.wake_waits.peer_waits, 0);
     }
 
@@ -4030,7 +4054,7 @@ mod tests {
     fn a_thread_goes_on_when_its_peer_translates_for_too_long() {
         // On a busy PC the thread may lose so much time by itself that it is not ahead for long.
         let waits = (0..20)
-            .map(|_| run_beside_translation(44, 10).wake_waits)
+            .map(|_| run_beside_translation(44, 10).0.wake_waits)
             .find(|waits| waits.peer_limit_hits > 0)
             .unwrap();
         assert_eq!(waits.peer_longest, std::time::Duration::from_millis(10));

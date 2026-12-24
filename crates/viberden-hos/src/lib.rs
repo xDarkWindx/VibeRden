@@ -7,6 +7,7 @@
 pub mod cheats;
 pub mod container;
 pub mod guest_report;
+mod guest_time;
 pub mod handle_table;
 pub mod homebrew;
 pub mod ipc;

@@ -132,6 +132,8 @@ public:
 
     // Patching
     void Unpatch(const IR::LocationDescriptor& target_desc) override;
+    /// Takes `location` out of the dispatcher's table, which notes whatever address a lookup gives.
+    void ForgetDispatchTarget(const IR::LocationDescriptor& location);
     /// The blocks to remove with `location`: the halves of a copy loop and the block that picks one
     /// share the PC, and the dispatcher, which only knows the PC, would find the picking block again
     /// instead of a missing half.

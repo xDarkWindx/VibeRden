@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,32 @@ public:
      * running, or under 256 MiB of code space left, where a full cache would be thrown away).
      */
     bool PrecompileBlock(std::uint64_t location);
+
+    /// For the owner of a core with UserConfig::cold_block_runs, at the start of a block that it is
+    /// about to run without a translation: whether Run would go on there, because the block is
+    /// translated or has run often enough by now. If not, this run of it is counted.
+    /// With `translate` Run goes on there whatever the count. Not while Run runs.
+    bool EnterColdBlock(std::uint64_t pc, std::uint32_t fpcr, bool translate);
+
+    /// An exclusive load that the owner does for this core, in two steps: the reservation comes
+    /// before the load, the value after it. Generated code may do the store. Without
+    /// UserConfig::fastmem_exclusive_access the callbacks hold address and value, and the owner uses
+    /// MarkExclusive alone.
+    void MarkExclusive(VAddr vaddr);
+    void KeepExclusiveValue(Vector value);
+    /// An exclusive store that the owner does for this core: ends its reservation, and if it was on
+    /// `vaddr` and still held, those of all cores there, and returns the value to compare with.
+    std::optional<Vector> TakeExclusive(VAddr vaddr);
+
+    /// What the core did instead of running generated code.
+    struct CodeStats {
+        std::uint64_t cold_stops = 0;    ///< Returns from Run at a block not worth a translation.
+        std::uint64_t cold_runs = 0;     ///< Runs of blocks by the owner.
+        std::uint64_t translations = 0;  ///< Blocks translated, those behind another one not counted.
+        std::uint64_t translation_ns = 0;
+        std::uint64_t longest_translation_ns = 0;
+    };
+    CodeStats GetCodeStats() const;
 
     /**
      * Reset CPU state to state at startup. Does not clear code cache.

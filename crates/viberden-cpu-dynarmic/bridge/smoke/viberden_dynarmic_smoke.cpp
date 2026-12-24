@@ -90,7 +90,8 @@ VIBERDEN_EXPORT uint32_t viberden_dynarmic_abi_info(ViberdenDynarmicAbiInfo* out
     out_info->flags = 0u;
     out_info->supported_jit_off_mask = 0x3u;
     out_info->supported_host_feature_mask = 0x07FFu;
-    out_info->supported_config_flags = VIBERDEN_CFG_ALL_KNOWN;
+    // Without the functions of the cold blocks.
+    out_info->supported_config_flags = VIBERDEN_CFG_ALL_KNOWN & ~VIBERDEN_CFG_INTERPRET_COLD_BLOCKS;
     out_info->_reserved = 0u;
 
     const char* build_str = "smoke:" VIBERDEN_SMOKE_CXX_COMPILER;

@@ -21,6 +21,13 @@
 #pragma comment(linker, "/export:viberden_dynarmic_invalidate_cache_range")
 #pragma comment(linker, "/export:viberden_dynarmic_clear_cache")
 #pragma comment(linker, "/export:viberden_dynarmic_clear_exclusive_state")
+#ifdef VIBERDEN_DYNARMIC_FAST
+#pragma comment(linker, "/export:viberden_dynarmic_enter_cold_block")
+#pragma comment(linker, "/export:viberden_dynarmic_mark_exclusive")
+#pragma comment(linker, "/export:viberden_dynarmic_keep_exclusive")
+#pragma comment(linker, "/export:viberden_dynarmic_take_exclusive")
+#pragma comment(linker, "/export:viberden_dynarmic_code_stats")
+#endif
 #pragma comment(linker, "/export:viberden_dynarmic_a32_query_abi")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_create")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_destroy")
@@ -92,10 +99,10 @@ constexpr uint32_t kImageKind = VIBERDEN_IMAGE_BASE;
 constexpr const char* kImageBuildId = "dynarmic-base/" VIBERDEN_BRIDGE_CXX_COMPILER;
 constexpr uint64_t kSupportedJitOffMask = 0x1FULL;
 constexpr uint32_t kSupportedConfigFlags =
-    VIBERDEN_CFG_ALL_KNOWN & ~VIBERDEN_CFG_ALLOW_UNSAFE_OPTIMIZATIONS;
+    VIBERDEN_CFG_ALL_KNOWN & ~(VIBERDEN_CFG_ALLOW_UNSAFE_OPTIMIZATIONS | VIBERDEN_CFG_INTERPRET_COLD_BLOCKS);
 #endif
 constexpr uint32_t kA32SupportedConfigFlags =
-    VIBERDEN_CFG_ALL_KNOWN & ~VIBERDEN_CFG_ALLOW_UNSAFE_OPTIMIZATIONS;
+    VIBERDEN_CFG_ALL_KNOWN & ~(VIBERDEN_CFG_ALLOW_UNSAFE_OPTIMIZATIONS | VIBERDEN_CFG_INTERPRET_COLD_BLOCKS);
 
 constexpr uint8_t kPriorityPanic = 6;
 constexpr uint8_t kPriorityBackendError = 5;
@@ -250,6 +257,8 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
     uint64_t tpidrro_el0 = 0;
     uint64_t exclusive_expected[2]{0, 0};
     bool exclusive_armed = false;
+    /// The generated code keeps address and value in the global monitor, not here and in the callbacks.
+    bool inline_exclusives = false;
     void* active_user_data = nullptr;
     bool executing = false;
     bool suppress_one_trap_tick = false;
@@ -998,6 +1007,11 @@ uint32_t RunOrStep(ViberdenDynarmicHandle* handle,
         return VIBERDEN_STATUS_OK;
     }
 
+    if (static_cast<uint32_t>(hr & Dynarmic::HaltReason::UserDefined5) != 0) {
+        out_halt->kind = VIBERDEN_HALT_COLD_BLOCK;
+        return VIBERDEN_STATUS_OK;
+    }
+
     out_halt->kind = is_step ? VIBERDEN_HALT_STEP_COMPLETE : VIBERDEN_HALT_TICKS_EXHAUSTED;
     return VIBERDEN_STATUS_OK;
 }
@@ -1154,6 +1168,10 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
         config->fastmem_arena_ptr == nullptr) {
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }
+    if ((config->config_flags & VIBERDEN_CFG_INTERPRET_COLD_BLOCKS) != 0 &&
+        config->enable_cycle_counting != 0) {
+        return VIBERDEN_STATUS_INVALID_CONFIG;
+    }
     if ((config->cpu_jit_off_mask & ~kSupportedJitOffMask) != 0) {
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }
@@ -1189,12 +1207,14 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
 
 #ifdef VIBERDEN_DYNARMIC_FAST
         uc.jit_off_mask = static_cast<uint32_t>(config->cpu_jit_off_mask >> 5);
+        uc.cold_block_runs = (config->config_flags & VIBERDEN_CFG_INTERPRET_COLD_BLOCKS) != 0 ? VIBERDEN_COLD_BLOCK_RUNS : 0;
 #endif
 
         if (config->fastmem_arena_ptr != nullptr) {
             uc.fastmem_pointer = reinterpret_cast<std::uintptr_t>(config->fastmem_arena_ptr);
             uc.fastmem_address_space_bits = allow_unsafe ? 64u : config->fastmem_address_space_bits;
             uc.fastmem_exclusive_access = (config->config_flags & VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS) != 0;
+            handle->inline_exclusives = uc.fastmem_exclusive_access;
             ConfigureFastmemFaultPolicy(uc, config);
         }
 
@@ -1368,6 +1388,76 @@ VIBERDEN_API uint32_t viberden_dynarmic_clear_exclusive_state(ViberdenDynarmicHa
     handle->jit->ClearExclusiveState();
     return VIBERDEN_STATUS_OK;
 }
+
+#ifdef VIBERDEN_DYNARMIC_FAST
+VIBERDEN_API uint32_t viberden_dynarmic_enter_cold_block(
+    ViberdenDynarmicHandle* handle,
+    uint64_t pc,
+    uint32_t fpcr,
+    uint32_t translate) {
+    // Without a core the answer is to go back to `run`, which reports the null pointer.
+    if (handle == nullptr || !handle->jit) {
+        return 1;
+    }
+    return handle->jit->EnterColdBlock(pc, fpcr, translate != 0) ? 1 : 0;
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_mark_exclusive(ViberdenDynarmicHandle* handle, uint64_t vaddr) {
+    if (handle == nullptr || !handle->jit) {
+        return VIBERDEN_STATUS_NULL_POINTER;
+    }
+    handle->jit->MarkExclusive(vaddr);
+    return VIBERDEN_STATUS_OK;
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_keep_exclusive(ViberdenDynarmicHandle* handle, uint64_t lo, uint64_t hi) {
+    if (handle == nullptr || !handle->jit) {
+        return VIBERDEN_STATUS_NULL_POINTER;
+    }
+    if (handle->inline_exclusives) {
+        handle->jit->KeepExclusiveValue({lo, hi});
+    } else {
+        handle->exclusive_expected[0] = lo;
+        handle->exclusive_expected[1] = hi;
+        handle->exclusive_armed = true;
+    }
+    return VIBERDEN_STATUS_OK;
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_take_exclusive(
+    ViberdenDynarmicHandle* handle,
+    uint64_t vaddr,
+    uint64_t* out_expected) {
+    if (handle == nullptr || out_expected == nullptr || !handle->jit) {
+        return 0;
+    }
+    if (!handle->inline_exclusives) {
+        const bool held = handle->exclusive_armed;
+        out_expected[0] = handle->exclusive_expected[0];
+        out_expected[1] = handle->exclusive_expected[1];
+        handle->ClearLocalExclusive();
+        return held ? 1 : 0;
+    }
+    const auto kept = handle->jit->TakeExclusive(vaddr);
+    if (!kept) {
+        return 0;
+    }
+    out_expected[0] = (*kept)[0];
+    out_expected[1] = (*kept)[1];
+    return 1;
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_code_stats(
+    const ViberdenDynarmicHandle* handle,
+    ViberdenCodeStats* out_stats) {
+    if (handle == nullptr || out_stats == nullptr || !handle->jit) {
+        return VIBERDEN_STATUS_NULL_POINTER;
+    }
+    const auto stats = handle->jit->GetCodeStats();
+    *out_stats = {stats.cold_stops, stats.cold_runs, stats.translations, stats.translation_ns, stats.longest_translation_ns};
+    return VIBERDEN_STATUS_OK;
+}
+#endif
 
 }  // extern "C"
 

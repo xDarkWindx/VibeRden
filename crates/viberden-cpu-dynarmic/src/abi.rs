@@ -100,6 +100,8 @@ pub const VIBERDEN_HALT_UNSUPPORTED_INSTRUCTION: u32 = 7;
 pub const VIBERDEN_HALT_MEMORY_FAULT: u32 = 8;
 /// Halt kind raw value: `InternalFault`.
 pub const VIBERDEN_HALT_INTERNAL_FAULT: u32 = 9;
+/// Halt kind raw value: the caller runs the next block itself ([`CONFIG_FLAG_INTERPRET_COLD_BLOCKS`]).
+pub const VIBERDEN_HALT_COLD_BLOCK: u32 = 10;
 
 /// Data cache operation raw value: `DC CISW`.
 pub const VIBERDEN_DC_CLEAN_AND_INVALIDATE_BY_SET_WAY: u32 = 1;
@@ -146,8 +148,11 @@ pub const CONFIG_FLAG_DISABLE_IR_OPTIMIZATIONS: u32 = 0x0000_0040;
 pub const CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD: u32 = 0x0000_0080;
 /// `ViberdenCpuConfig::config_flags` bit 8: enable fastmem exclusive access.
 pub const CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS: u32 = 0x0000_0100;
-/// Bitmask of all known `ViberdenCpuConfig::config_flags` bits (`0..=8`).
-pub const CONFIG_FLAGS_ALL_KNOWN: u32 = 0x0000_01FF;
+/// `ViberdenCpuConfig::config_flags` bit 9: leave the blocks that ran only a few times to the caller
+/// (A64 core of `dynarmic-fast`, without cycle counting).
+pub const CONFIG_FLAG_INTERPRET_COLD_BLOCKS: u32 = 0x0000_0200;
+/// Bitmask of all known `ViberdenCpuConfig::config_flags` bits (`0..=9`).
+pub const CONFIG_FLAGS_ALL_KNOWN: u32 = 0x0000_03FF;
 
 /// Dynamic library variant enforced under `PolicyBoundary::Process`.
 #[repr(u32)]
@@ -495,7 +500,7 @@ pub struct ViberdenCpuConfig {
     pub detect_misaligned_vaddr: u8,
     /// `0 = Recompile`, `1 = Keep`, `2 = ByCause`.
     pub fastmem_fault_site_mode: u8,
-    /// Closed bitmask of `CONFIG_FLAG_*` bits (`0..=8`).
+    /// Closed bitmask of `CONFIG_FLAG_*` bits (`0..=9`).
     pub config_flags: u32,
 }
 
@@ -886,6 +891,41 @@ pub struct ViberdenDynarmicA32Vtable {
     pub clear_exclusive_state: CoreA32ClearExclusiveStateFn,
 }
 
+/// What a core did instead of running translated code (C ABI v1, 40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViberdenCodeStats {
+    /// Returns with [`VIBERDEN_HALT_COLD_BLOCK`].
+    pub cold_stops: u64,
+    /// Runs of blocks by the caller.
+    pub cold_runs: u64,
+    /// Blocks translated.
+    pub translations: u64,
+    /// Time of all translations.
+    pub translation_ns: u64,
+    /// Time of the longest one.
+    pub longest_translation_ns: u64,
+}
+
+const _: () = assert!(size_of::<ViberdenCodeStats>() == 40);
+
+/// The functions of an image that leaves cold blocks to the caller
+/// ([`CONFIG_FLAG_INTERPRET_COLD_BLOCKS`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ColdBlockVtable {
+    /// `viberden_dynarmic_enter_cold_block(handle, pc, fpcr, translate)`.
+    pub enter: unsafe extern "C" fn(*mut ViberdenDynarmicHandle, u64, u32, u32) -> u32,
+    /// `viberden_dynarmic_mark_exclusive(handle, vaddr)`.
+    pub mark_exclusive: unsafe extern "C" fn(*mut ViberdenDynarmicHandle, u64) -> u32,
+    /// `viberden_dynarmic_keep_exclusive(handle, lo, hi)`.
+    pub keep_exclusive: unsafe extern "C" fn(*mut ViberdenDynarmicHandle, u64, u64) -> u32,
+    /// `viberden_dynarmic_take_exclusive(handle, vaddr, out_expected)`.
+    pub take_exclusive: unsafe extern "C" fn(*mut ViberdenDynarmicHandle, u64, *mut u64) -> u32,
+    /// `viberden_dynarmic_code_stats(handle, out_stats)`.
+    pub code_stats:
+        unsafe extern "C" fn(*const ViberdenDynarmicHandle, *mut ViberdenCodeStats) -> u32,
+}
+
 /// Complete 18-symbol vtable resolved from a `dynarmic-base` or `dynarmic-fast` library.
 #[derive(Debug, Clone, Copy)]
 pub struct ViberdenDynarmicVtable {
@@ -925,6 +965,8 @@ pub struct ViberdenDynarmicVtable {
     pub clear_cache: CoreClearCacheFn,
     /// `viberden_dynarmic_clear_exclusive_state`.
     pub clear_exclusive_state: CoreClearExclusiveStateFn,
+    /// Only `dynarmic-fast` has these.
+    pub cold_blocks: Option<ColdBlockVtable>,
 }
 
 /// Fail-closed validation error returned by [`validate_abi_info`], [`validate_cpu_config`], and
@@ -1246,6 +1288,13 @@ fn validate_config_flags(
     if (config.config_flags & !abi_info.supported_config_flags) != 0 {
         return Err(AbiValidationError::InvalidConfig {
             reason: "config_flags requests an unsupported mandatory flag",
+        });
+    }
+    if (config.config_flags & CONFIG_FLAG_INTERPRET_COLD_BLOCKS) != 0
+        && config.enable_cycle_counting != 0
+    {
+        return Err(AbiValidationError::InvalidConfig {
+            reason: "INTERPRET_COLD_BLOCKS requires enable_cycle_counting == 0",
         });
     }
     if (config.config_flags & CONFIG_FLAG_HOOK_DATA_CACHE_OPS) != 0
@@ -1820,7 +1869,7 @@ mod tests {
         );
 
         let mut bad = base;
-        bad.supported_config_flags = CONFIG_FLAGS_ALL_KNOWN | (1 << 9);
+        bad.supported_config_flags = CONFIG_FLAGS_ALL_KNOWN | (1 << 10);
         assert!(matches!(
             validate_abi_info(&bad, DynarmicImageKind::Base),
             Err(AbiValidationError::InvalidConfig { .. })
@@ -2006,7 +2055,7 @@ mod tests {
 
         // Unknown config_flags bit
         let mut bad = cfg;
-        bad.config_flags |= 1 << 9;
+        bad.config_flags |= 1 << 10;
         assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
 
         // [B8] (HOOK_DATA_CACHE_OPS && !check_halt_on_memory_access) rejected in all modes
@@ -2303,7 +2352,8 @@ mod tests {
             | CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS
             | CONFIG_FLAG_DISABLE_IR_OPTIMIZATIONS
             | CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD
-            | CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
+            | CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS
+            | CONFIG_FLAG_INTERPRET_COLD_BLOCKS;
         assert_eq!(all_flags, CONFIG_FLAGS_ALL_KNOWN);
     }
 

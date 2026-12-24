@@ -24,6 +24,7 @@ use crate::{
     process_image_registry,
 };
 
+mod cold_blocks;
 #[cfg(windows)]
 mod copy_faults;
 #[cfg(windows)]

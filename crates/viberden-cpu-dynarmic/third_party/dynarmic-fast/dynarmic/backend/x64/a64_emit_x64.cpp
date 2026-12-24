@@ -3162,6 +3162,17 @@ void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
     code.EnsurePatchLocationSize(patch_location, 10);
 }
 
+void A64EmitX64::ForgetDispatchTarget(const IR::LocationDescriptor& location) {
+    if (!conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+        return;
+    }
+    if (fast_dispatch_table_lookup_in != nullptr) {
+        (*fast_dispatch_table_lookup_in)(location.Value(), fast_dispatch_table.get()) = {};
+    } else {
+        (*fast_dispatch_table_lookup)(location.Value()) = {};
+    }
+}
+
 ::Common::unordered_set<IR::LocationDescriptor> A64EmitX64::RemovedTogether(const IR::LocationDescriptor& location) {
     const A64::LocationDescriptor block{location};
     if (block.Kind() != A64::BlockKind::ByteCopyWide && block.Kind() != A64::BlockKind::ByteCopyNarrow) {
@@ -3179,11 +3190,7 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
     }
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
         code.DisableWriting();
-        if (fast_dispatch_table_lookup_in != nullptr) {
-            (*fast_dispatch_table_lookup_in)(location.Value(), fast_dispatch_table.get()) = {};
-        } else {
-            (*fast_dispatch_table_lookup)(location.Value()) = {};
-        }
+        ForgetDispatchTarget(location);
         code.EnableWriting();
     }
     // Fritchii (FRITCHII_JIT_INDIRECT_CACHE): a block removed outside a range invalidation (the

@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -32,6 +33,7 @@
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/devirtualize.h"
+#include "dynarmic/backend/x64/exclusive_monitor_friend.h"
 #include "dynarmic/backend/x64/jitstate_info.h"
 #include "dynarmic/backend/x64/shared_code.h"
 #include "dynarmic/common/atomic.h"
@@ -471,6 +473,10 @@ public:
         , shared_verify(shared != nullptr && A64EmitX64::SharedMode() == 2)
     {
         ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
+        if (conf.cold_block_runs != 0) {
+            ASSERT(!conf.enable_cycle_counting && shared == nullptr);
+            cold_runs_of.reset(new u8[cold_counts]{});
+        }
         // Fritchii (FRITCHII_JIT_VERIFY=2): the guest registers whose slots hold a poison while
         // generated code runs.
         if (block_of_code.Pins().shadow) {
@@ -544,7 +550,15 @@ public:
             run_start_ns = SteadyNs();
             halt_request_ns.store(0, std::memory_order_relaxed);
         }
-        const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
+        const HaltReason hr = [&] {
+            const auto before = static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason));
+            if (Has(before, HaltReason::UserDefined5)) {
+                // A cold block at the very start: no code to run, and none that clears the bit.
+                ClearHalt(HaltReason::UserDefined5);
+                return before;
+            }
+            return block_of_code.RunCode(&jit_state, current_code_ptr);
+        }();
         if (shared != nullptr) {
             LeaveCode();
         }
@@ -754,6 +768,50 @@ public:
         jit_state.exclusive_state = 0;
     }
 
+    void MarkExclusive(u64 vaddr) {
+        // As the generated code does it: whoever stores there from now on ends the reservation.
+        static_cast<void>(conf.global_monitor->ReadAndMark<Vector>(conf.processor_id, vaddr, [] { return Vector{}; }));
+        jit_state.exclusive_state = 1;
+    }
+
+    void KeepExclusiveValue(Vector value) {
+        *GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id) = value;
+    }
+
+    std::optional<Vector> TakeExclusive(u64 vaddr) {
+        if (std::exchange(jit_state.exclusive_state, u8(0)) == 0) {
+            return std::nullopt;
+        }
+        std::optional<Vector> kept;
+        static_cast<void>(conf.global_monitor->DoExclusiveOperation<Vector>(conf.processor_id, vaddr, [&kept](Vector value) {
+            kept = value;
+            return true;
+        }));
+        return kept;
+    }
+
+    bool EnterColdBlock(u64 pc, u32 fpcr, bool translate) {
+        ASSERT(!is_executing);
+        if (!cold_runs_of) {
+            return true;
+        }
+        u8& runs = ColdRuns(pc);
+        if (translate) {
+            runs = 0xFF;
+            return true;
+        }
+        if (runs >= conf.cold_block_runs || emitter.GetBasicBlock(A64::LocationDescriptor{pc, FP::FPCR{fpcr}})) {
+            return true;
+        }
+        ++runs;
+        ++code_stats.cold_runs;
+        return false;
+    }
+
+    CodeStats GetCodeStats() const {
+        return code_stats;
+    }
+
     bool IsExecuting() const {
         return is_executing;
     }
@@ -783,7 +841,39 @@ private:
         if (conf.counters) {
             ++conf.counters->block_lookups;
         }
-        return GetBlock(GetCurrentLocation());
+        const IR::LocationDescriptor here = GetCurrentLocation();
+        if (IsCold(jit_state.pc) && !emitter.GetBasicBlock(here)) {
+            ++code_stats.cold_stops;
+            emitter.ForgetDispatchTarget(here);
+            HaltExecution(HaltReason::UserDefined5);
+            return block_of_code.GetForceReturnFromRunCodeAddress();
+        }
+        return GetBlock(here);
+    }
+
+    /// How often the block at `pc` ran without a translation. Addresses may share a count.
+    u8& ColdRuns(u64 pc) const {
+        return cold_runs_of[size_t(pc >> 2) & (cold_counts - 1)];
+    }
+
+    bool IsCold(u64 pc) const {
+        return cold_runs_of && ColdRuns(pc) < conf.cold_block_runs;
+    }
+
+    /// The code at `[first, last]` changed: it starts to count again.
+    void ForgetColdRuns(u64 first, u64 last) {
+        if (!cold_runs_of) {
+            return;
+        }
+        const u64 count = (last >> 2) - (first >> 2) + 1;
+        if (count >= cold_counts) {
+            std::fill_n(cold_runs_of.get(), cold_counts, u8(0));
+            return;
+        }
+        const size_t begin = size_t(first >> 2) & (cold_counts - 1);
+        const size_t to_end = (std::min)(size_t(count), cold_counts - begin);
+        std::fill_n(cold_runs_of.get() + begin, to_end, u8(0));
+        std::fill_n(cold_runs_of.get(), size_t(count) - to_end, u8(0));
     }
 
 public:
@@ -843,7 +933,13 @@ private:
             invalidate_entire_cache = true;
             PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
         }
-        return CompileBlock(descriptor);
+        const s64 begin = SteadyNs();
+        const CodePtr entry = CompileBlock(descriptor);
+        const u64 took = u64(SteadyNs() - begin);
+        ++code_stats.translations;
+        code_stats.translation_ns += took;
+        code_stats.longest_translation_ns = (std::max)(code_stats.longest_translation_ns, took);
+        return entry;
     }
 
     /// Translates, emits and links the block (EDEN_JIT_SHARED: under the compile lock).
@@ -991,8 +1087,12 @@ private:
                 }
                 block_of_code.ClearCache();
                 emitter.ClearCache();
+                ForgetColdRuns(0, ~u64{0});
             } else {
                 emitter.InvalidateCacheRanges(invalid_cache_ranges);
+                for (const auto& range : invalid_cache_ranges) {
+                    ForgetColdRuns(range.lower(), range.upper());
+                }
             }
             invalid_cache_ranges.clear();
             invalidate_entire_cache = false;
@@ -1516,6 +1616,10 @@ private:
     std::vector<std::pair<u64, u64>>& block_code_ranges;
     SharedCode* const shared;
     const bool shared_verify;  ///< FRITCHII_JIT_SHARED=2
+    /// conf.cold_block_runs: 16 MiB of code before two addresses share a count.
+    static constexpr size_t cold_counts = size_t{1} << 22;
+    std::unique_ptr<u8[]> cold_runs_of;
+    CodeStats code_stats;
     CodeDump code_dump{conf, block_of_code}; // after the code: written out before it goes
     // FRITCHII_JIT_SHARED: this core's dispatch table, indirect slots and counters (the emitter's
     // for the core that made the engine, the own_* ones for the others), and what of the shared
@@ -1667,6 +1771,26 @@ void Jit::SetPstate(u32 value) {
 
 void Jit::ClearExclusiveState() {
     impl->ClearExclusiveState();
+}
+
+bool Jit::EnterColdBlock(u64 pc, u32 fpcr, bool translate) {
+    return impl->EnterColdBlock(pc, fpcr, translate);
+}
+
+void Jit::MarkExclusive(VAddr vaddr) {
+    impl->MarkExclusive(vaddr);
+}
+
+void Jit::KeepExclusiveValue(Vector value) {
+    impl->KeepExclusiveValue(value);
+}
+
+std::optional<Vector> Jit::TakeExclusive(VAddr vaddr) {
+    return impl->TakeExclusive(vaddr);
+}
+
+Jit::CodeStats Jit::GetCodeStats() const {
+    return impl->GetCodeStats();
 }
 
 bool Jit::IsExecuting() const {

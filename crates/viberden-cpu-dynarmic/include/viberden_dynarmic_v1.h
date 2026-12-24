@@ -80,7 +80,7 @@ typedef uint32_t ViberdenInternalFaultKind;
 #define VIBERDEN_INTERNAL_FAULT_BACKEND_ERROR 2u
 #define VIBERDEN_INTERNAL_FAULT_INVALID_STATE 3u
 
-/* Halt kind (`0` and `>= 10` invalid) */
+/* Halt kind (`0` and `>= 11` invalid) */
 typedef uint32_t ViberdenHaltKind;
 #define VIBERDEN_HALT_STEP_COMPLETE 1u
 #define VIBERDEN_HALT_TICKS_EXHAUSTED 2u
@@ -91,6 +91,8 @@ typedef uint32_t ViberdenHaltKind;
 #define VIBERDEN_HALT_UNSUPPORTED_INSTRUCTION 7u
 #define VIBERDEN_HALT_MEMORY_FAULT 8u
 #define VIBERDEN_HALT_INTERNAL_FAULT 9u
+/* Only with VIBERDEN_CFG_INTERPRET_COLD_BLOCKS: the caller runs the next block itself. */
+#define VIBERDEN_HALT_COLD_BLOCK 10u
 
 /* Data cache operations (`0` invalid) */
 typedef uint32_t ViberdenDataCacheOp;
@@ -116,7 +118,7 @@ typedef uint8_t ViberdenFastmemFaultSiteMode;
 #define VIBERDEN_FASTMEM_FAULT_KEEP 1u
 #define VIBERDEN_FASTMEM_FAULT_BY_CAUSE 2u
 
-/* Closed bitmask for `ViberdenCpuConfig::config_flags` (bits 0..=8; bits 9..=31 reserved 0) */
+/* Closed bitmask for `ViberdenCpuConfig::config_flags` (bits 0..=9; bits 10..=31 reserved 0) */
 #define VIBERDEN_CFG_HOOK_ISB (1u << 0)
 #define VIBERDEN_CFG_HOOK_DATA_CACHE_OPS (1u << 1)
 #define VIBERDEN_CFG_HOOK_HINT_INSTRUCTIONS (1u << 2)
@@ -126,7 +128,13 @@ typedef uint8_t ViberdenFastmemFaultSiteMode;
 #define VIBERDEN_CFG_DISABLE_IR_OPTIMIZATIONS (1u << 6)
 #define VIBERDEN_CFG_ENABLE_REGALLOC_BRANCH_GUARD (1u << 7)
 #define VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS (1u << 8)
-#define VIBERDEN_CFG_ALL_KNOWN 0x000001FFu
+/* Leave blocks that ran only VIBERDEN_COLD_BLOCK_RUNS times to the caller (A64 core of the fast
+   image, without cycle counting). */
+#define VIBERDEN_CFG_INTERPRET_COLD_BLOCKS (1u << 9)
+#define VIBERDEN_CFG_ALL_KNOWN 0x000003FFu
+
+/* How often a block runs in the interpreter before it is translated. */
+#define VIBERDEN_COLD_BLOCK_RUNS 8u
 
 /* Opaque handles */
 typedef struct ViberdenDynarmicHandle ViberdenDynarmicHandle;
@@ -222,7 +230,7 @@ VIBERDEN_STATIC_ASSERT(offsetof(ViberdenMemoryFaultOut, _reserved) == 24, "Viber
 
 /* 4. ViberdenHaltInfo (48 bytes, align 8) */
 typedef struct ViberdenHaltInfo {
-    uint32_t kind;                /*  0: 1..=9 */
+    uint32_t kind;                /*  0: 1..=10 */
     uint32_t opcode;              /*  4 */
     uint64_t fault_pc;            /*  8 */
     uint64_t fault_addr;          /* 16 */
@@ -336,6 +344,33 @@ uint32_t viberden_dynarmic_invalidate_cache_range(ViberdenDynarmicHandle* handle
                                                   uint64_t size);
 uint32_t viberden_dynarmic_clear_cache(ViberdenDynarmicHandle* handle);
 uint32_t viberden_dynarmic_clear_exclusive_state(ViberdenDynarmicHandle* handle);
+
+/* Functions of an image with VIBERDEN_CFG_INTERPRET_COLD_BLOCKS (5 symbols). For the thread that owns
+   the handle, not while it runs. */
+typedef struct ViberdenCodeStats {
+    uint64_t cold_stops;             /*  0: returns with VIBERDEN_HALT_COLD_BLOCK */
+    uint64_t cold_runs;              /*  8: runs of blocks by the caller */
+    uint64_t translations;           /* 16 */
+    uint64_t translation_ns;         /* 24 */
+    uint64_t longest_translation_ns; /* 32 */
+} ViberdenCodeStats;
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenCodeStats) == 40, "ViberdenCodeStats size must be 40");
+
+/* 1: `run` goes on at `pc`. 0: the caller runs this block, and the run is counted. With `translate`
+   it is always 1. */
+uint32_t viberden_dynarmic_enter_cold_block(ViberdenDynarmicHandle* handle,
+                                            uint64_t pc,
+                                            uint32_t fpcr,
+                                            uint32_t translate);
+/* An exclusive load by the caller: `mark` before the load, `keep` with its value after it. */
+uint32_t viberden_dynarmic_mark_exclusive(ViberdenDynarmicHandle* handle, uint64_t vaddr);
+uint32_t viberden_dynarmic_keep_exclusive(ViberdenDynarmicHandle* handle, uint64_t lo, uint64_t hi);
+/* An exclusive store by the caller. 1: the reservation held, and `out_expected` (2 words) is what
+   memory must still hold. 0: the store fails. */
+uint32_t viberden_dynarmic_take_exclusive(ViberdenDynarmicHandle* handle,
+                                          uint64_t vaddr,
+                                          uint64_t* out_expected);
+uint32_t viberden_dynarmic_code_stats(const ViberdenDynarmicHandle* handle, ViberdenCodeStats* out_stats);
 
 /* Optional additive A32 C ABI v1 functions (13 symbols; discovered lazily via query_abi) */
 uint32_t viberden_dynarmic_a32_query_abi(ViberdenDynarmicA32AbiInfo* out_info);

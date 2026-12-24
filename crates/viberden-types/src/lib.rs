@@ -30,7 +30,7 @@ pub use addr::{
 };
 pub use cache_padded::CachePadded;
 pub use cpu::{
-    A32_EXT_REG_COUNT, A32_GPR_COUNT, ActiveInterrupts, Cpsr, CpuContext, CpuContextA32,
+    A32_EXT_REG_COUNT, A32_GPR_COUNT, ActiveInterrupts, CodeStats, Cpsr, CpuContext, CpuContextA32,
     CpuControlError, CpuCore, CpuCoreA32, CpuEnv, CpuInterruptController, CpuInterruptHandle,
     CpuMemoryFault, CpuStateError, DataCacheOp, FpRoundingMode, Fpcr, Fpscr, Fpsr, GPR_COUNT,
     GuestArch, HaltReason, InstructionCacheOp, InternalFaultKind, InterruptControlError,

@@ -313,7 +313,10 @@ impl<E: CpuEnv> DynarmicA32<E> {
                         return HaltReason::Interrupt(active);
                     }
                 }
-                Err(_) => return HaltReason::InternalFault(InternalFaultKind::InvalidState),
+                // Only the 64-bit core leaves blocks to its caller.
+                Ok(RawHaltEvent::ColdBlock) | Err(_) => {
+                    return HaltReason::InternalFault(InternalFaultKind::InvalidState);
+                }
             }
         }
     }

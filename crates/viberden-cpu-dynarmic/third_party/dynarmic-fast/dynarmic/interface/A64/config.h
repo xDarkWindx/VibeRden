@@ -245,6 +245,12 @@ struct UserConfig {
     /// The guest address the main image (its first module) was loaded at, 0 when not known.
     std::uint64_t image_base = 0;
 
+    /// Run returns with HaltReason::UserDefined5 at a block without a translation that ran fewer
+    /// times than this, instead of translating it. The owner then runs it by other means and asks
+    /// Jit::EnterColdBlock at the start of each block whether to come back. 0 translates everything.
+    /// Not with enable_cycle_counting: nobody counts the blocks that run elsewhere.
+    std::uint32_t cold_block_runs = 0;
+
     /// Optional per-core JIT dispatcher/compile counters.
     struct Counters {
         std::uint64_t block_lookups = 0;

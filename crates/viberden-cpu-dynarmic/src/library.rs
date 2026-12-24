@@ -701,6 +701,7 @@ mod tests {
             invalidate_cache_range: noop_inv_range,
             clear_cache: noop_handle,
             clear_exclusive_state: noop_handle,
+            cold_blocks: None,
         }
     }
 

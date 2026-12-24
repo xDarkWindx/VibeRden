@@ -22,12 +22,14 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use viberden_cpu_interp::{BlockOwner, BlocksEnd, InterpA64};
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
-    CpuContext, CpuControlError, CpuCore, CpuEnv, CpuInterruptController, CpuInterruptHandle,
-    CpuStateError, HaltReason, InternalFaultKind, InterruptControlError, InterruptMask,
-    InterruptWake,
+    CodeStats, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuInterruptController,
+    CpuInterruptHandle, CpuStateError, HaltReason, InternalFaultKind, InterruptControlError,
+    InterruptMask, InterruptWake, u128_from_le_u64_pair, u128_to_le_u64_pair,
 };
 
 pub use a32::DynarmicA32;
@@ -52,7 +54,10 @@ pub use library::{
 pub use os_loader::library_close_failures;
 pub use trampoline::build_callbacks;
 
-use abi::VIBERDEN_STATUS_OK;
+use abi::{
+    CONFIG_FLAG_INTERPRET_COLD_BLOCKS, ColdBlockVtable, CoreClearExclusiveStateFn,
+    VIBERDEN_STATUS_OK, ViberdenCodeStats,
+};
 use library::ExclusiveMonitorInner;
 use wake::DynarmicWakeState;
 
@@ -279,6 +284,8 @@ pub struct DynarmicA64<E: CpuEnv> {
     // `core -> monitor -> fastmem_arena -> image (OsLibraryHandle)`.
     _image: LoadedDynarmicImage,
     configured_cntfrq_el0: u32,
+    /// Runs the blocks that are not worth a translation, with the functions for that.
+    cold: Option<(InterpA64, ColdBlockVtable)>,
     fatal_fault: Option<InternalFaultKind>,
     state_op_failures: AtomicU64,
     control_op_failures: AtomicU64,
@@ -355,6 +362,15 @@ impl<E: CpuEnv> DynarmicA64<E> {
         validate_callbacks(&callbacks).map_err(DynarmicCoreError::Validation)?;
 
         let vtable = *image.vtable();
+        let cold_blocks = if config.config_flags & CONFIG_FLAG_INTERPRET_COLD_BLOCKS == 0 {
+            None
+        } else {
+            Some(vtable.cold_blocks.ok_or(DynarmicCoreError::Validation(
+                AbiValidationError::InvalidConfig {
+                    reason: "image has no functions for INTERPRET_COLD_BLOCKS",
+                },
+            ))?)
+        };
         let mut raw_handle: *mut ViberdenDynarmicHandle = ptr::null_mut();
         // SAFETY: `config`, `callbacks`, and `raw_handle` are valid aligned pointers for the
         // duration of `viberden_dynarmic_create`.
@@ -369,6 +385,10 @@ impl<E: CpuEnv> DynarmicA64<E> {
         let wake_state = DynarmicWakeState::new(raw_handle, vtable.halt_execution, vtable.destroy);
         let interrupt_controller =
             CpuInterruptController::new(Some(Arc::clone(&wake_state) as Arc<dyn InterruptWake>));
+        let cold = cold_blocks.map(|functions| {
+            let interp = InterpA64::new().interrupted_by(interrupt_controller.handle());
+            (interp, functions)
+        });
 
         Ok(Self {
             vtable,
@@ -378,6 +398,7 @@ impl<E: CpuEnv> DynarmicA64<E> {
             _fastmem_arena: fastmem_arena,
             _image: image,
             configured_cntfrq_el0: config.cntfrq_el0,
+            cold,
             fatal_fault: None,
             state_op_failures: AtomicU64::new(0),
             control_op_failures: AtomicU64::new(0),
@@ -414,6 +435,45 @@ impl<E: CpuEnv> DynarmicA64<E> {
         self.control_op_failures.fetch_add(1, Ordering::Relaxed);
         if self.fatal_fault.is_none() {
             self.fatal_fault = Some(fault_kind);
+        }
+    }
+
+    /// Interprets blocks up to one that is translated or has run often enough to be. `None`: the
+    /// translated code goes on.
+    fn run_cold_blocks(&mut self, env: &mut E) -> Option<HaltReason> {
+        const BROKEN: InternalFaultKind = InternalFaultKind::BackendError;
+        let Ok(ctx) = self.context() else {
+            self.record_control_failure(BROKEN);
+            return Some(HaltReason::InternalFault(BROKEN));
+        };
+        let Some((interp, functions)) = &mut self.cold else {
+            return Some(HaltReason::InternalFault(InternalFaultKind::InvalidState));
+        };
+        interp.take_over(&ctx);
+        let mut owner = ColdBlockOwner {
+            handle: self.wake_state.raw_handle(),
+            functions,
+            clear_exclusive_state: self.vtable.clear_exclusive_state,
+            interrupts: &self.interrupt_controller,
+        };
+        // The core stopped at the start of a block, so this run of it counts too.
+        let end = if owner.enter(&ctx) {
+            BlocksEnd::Entered
+        } else {
+            interp.run_blocks(env, &mut owner)
+        };
+        let ctx = interp.registers().clone();
+        if end == BlocksEnd::NotHere {
+            owner.translate(&ctx);
+        }
+        if self.set_context(&ctx).is_err() {
+            // Its registers are those from before the blocks: it must not go on.
+            self.record_control_failure(BROKEN);
+            return Some(HaltReason::InternalFault(BROKEN));
+        }
+        match end {
+            BlocksEnd::Halt(halt) => Some(halt),
+            BlocksEnd::Entered | BlocksEnd::NotHere => None,
         }
     }
 
@@ -486,9 +546,68 @@ impl<E: CpuEnv> DynarmicA64<E> {
                         return HaltReason::Interrupt(active);
                     }
                 }
-                Err(_) => return HaltReason::InternalFault(InternalFaultKind::InvalidState),
+                Ok(RawHaltEvent::ColdBlock) if !is_step => {
+                    if let Some(halt) = self.run_cold_blocks(env) {
+                        return halt;
+                    }
+                }
+                Ok(RawHaltEvent::ColdBlock) | Err(_) => {
+                    return HaltReason::InternalFault(InternalFaultKind::InvalidState);
+                }
             }
         }
+    }
+}
+
+/// The core while its interpreter runs blocks.
+struct ColdBlockOwner<'a> {
+    /// Live, and the thread that runs the blocks owns it; it does not run meanwhile.
+    handle: *mut ViberdenDynarmicHandle,
+    functions: &'a ColdBlockVtable,
+    clear_exclusive_state: CoreClearExclusiveStateFn,
+    interrupts: &'a CpuInterruptController,
+}
+
+impl ColdBlockOwner<'_> {
+    /// Has the core translate the block at `ctx.pc` whatever its count.
+    fn translate(&self, ctx: &CpuContext) {
+        // SAFETY: see `handle`.
+        unsafe { (self.functions.enter)(self.handle, ctx.pc.get(), ctx.fpcr.raw(), 1) };
+    }
+}
+
+// The status of the calls is not looked at: they only fail for a null handle, and `enter` then
+// answers 1, so that the next `run` reports it.
+impl BlockOwner for ColdBlockOwner<'_> {
+    fn enter(&mut self, ctx: &CpuContext) -> bool {
+        self.interrupts.active().is_some()
+            // SAFETY: see `handle`.
+            || unsafe { (self.functions.enter)(self.handle, ctx.pc.get(), ctx.fpcr.raw(), 0) } != 0
+    }
+
+    fn mark_exclusive(&mut self, addr: GuestVAddr) {
+        // SAFETY: see `handle`.
+        unsafe { (self.functions.mark_exclusive)(self.handle, addr.get()) };
+    }
+
+    fn keep_exclusive(&mut self, value: u128) {
+        let [lo, hi] = u128_to_le_u64_pair(value);
+        // SAFETY: see `handle`.
+        unsafe { (self.functions.keep_exclusive)(self.handle, lo, hi) };
+    }
+
+    fn take_exclusive(&mut self, addr: GuestVAddr) -> Option<u128> {
+        let mut expected = [0_u64; 2];
+        // SAFETY: see `handle`; `expected` has room for the two words.
+        let held = unsafe {
+            (self.functions.take_exclusive)(self.handle, addr.get(), expected.as_mut_ptr())
+        };
+        (held != 0).then(|| u128_from_le_u64_pair(expected))
+    }
+
+    fn clear_exclusive(&mut self) {
+        // SAFETY: see `handle`.
+        unsafe { (self.clear_exclusive_state)(self.handle) };
     }
 }
 
@@ -636,6 +755,24 @@ impl<E: CpuEnv> CpuCore<E> for DynarmicA64<E> {
             });
         }
         Ok(())
+    }
+
+    fn code_stats(&self) -> CodeStats {
+        let handle = self.wake_state.raw_handle();
+        let Some((_, functions)) = &self.cold else {
+            return CodeStats::default();
+        };
+        let mut raw = ViberdenCodeStats::default();
+        // SAFETY: `handle` is live or null, which the function refuses, and `raw` is a valid
+        // out-pointer.
+        unsafe { (functions.code_stats)(handle, &raw mut raw) };
+        CodeStats {
+            cold_stops: raw.cold_stops,
+            cold_runs: raw.cold_runs,
+            translations: raw.translations,
+            translation: Duration::from_nanos(raw.translation_ns),
+            longest_translation: Duration::from_nanos(raw.longest_translation_ns),
+        }
     }
 
     fn clear_exclusive_state(&mut self, env: &mut E) -> Result<(), CpuControlError> {
@@ -1237,6 +1374,7 @@ mod tests {
             invalidate_cache_range: mock_core_inv_range,
             clear_cache: mock_core_clear_cache,
             clear_exclusive_state: mock_core_clear_exclusive,
+            cold_blocks: None,
         }
     }
 

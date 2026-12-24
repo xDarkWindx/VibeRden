@@ -15,14 +15,14 @@ use crate::abi::{
     VIBERDEN_DC_CLEAN_BY_SET_WAY, VIBERDEN_DC_CLEAN_BY_VA_TO_POC, VIBERDEN_DC_CLEAN_BY_VA_TO_POP,
     VIBERDEN_DC_CLEAN_BY_VA_TO_POU, VIBERDEN_DC_INVALIDATE_BY_SET_WAY,
     VIBERDEN_DC_INVALIDATE_BY_VA_TO_POC, VIBERDEN_DC_ZERO_BY_VA, VIBERDEN_HALT_BREAKPOINT,
-    VIBERDEN_HALT_EXTERNAL_INTERRUPT, VIBERDEN_HALT_INTERNAL_FAULT, VIBERDEN_HALT_MEMORY_FAULT,
-    VIBERDEN_HALT_STEP_COMPLETE, VIBERDEN_HALT_SVC, VIBERDEN_HALT_TICKS_EXHAUSTED,
-    VIBERDEN_HALT_UNDEFINED_INSTRUCTION, VIBERDEN_HALT_UNSUPPORTED_INSTRUCTION,
-    VIBERDEN_IC_INVALIDATE_ALL_TO_POU, VIBERDEN_IC_INVALIDATE_ALL_TO_POU_INNER_SHAREABLE,
-    VIBERDEN_IC_INVALIDATE_BY_VA_TO_POU, VIBERDEN_INTERNAL_FAULT_BACKEND_ERROR,
-    VIBERDEN_INTERNAL_FAULT_FFI_CALLBACK_PANIC, VIBERDEN_INTERNAL_FAULT_INVALID_STATE,
-    VIBERDEN_MEM_ACCESS_EXECUTE, VIBERDEN_MEM_ACCESS_READ, VIBERDEN_MEM_ACCESS_WRITE,
-    VIBERDEN_MEM_FAULT_ALIGNMENT, VIBERDEN_MEM_FAULT_HOST_ARENA_FAULT,
+    VIBERDEN_HALT_COLD_BLOCK, VIBERDEN_HALT_EXTERNAL_INTERRUPT, VIBERDEN_HALT_INTERNAL_FAULT,
+    VIBERDEN_HALT_MEMORY_FAULT, VIBERDEN_HALT_STEP_COMPLETE, VIBERDEN_HALT_SVC,
+    VIBERDEN_HALT_TICKS_EXHAUSTED, VIBERDEN_HALT_UNDEFINED_INSTRUCTION,
+    VIBERDEN_HALT_UNSUPPORTED_INSTRUCTION, VIBERDEN_IC_INVALIDATE_ALL_TO_POU,
+    VIBERDEN_IC_INVALIDATE_ALL_TO_POU_INNER_SHAREABLE, VIBERDEN_IC_INVALIDATE_BY_VA_TO_POU,
+    VIBERDEN_INTERNAL_FAULT_BACKEND_ERROR, VIBERDEN_INTERNAL_FAULT_FFI_CALLBACK_PANIC,
+    VIBERDEN_INTERNAL_FAULT_INVALID_STATE, VIBERDEN_MEM_ACCESS_EXECUTE, VIBERDEN_MEM_ACCESS_READ,
+    VIBERDEN_MEM_ACCESS_WRITE, VIBERDEN_MEM_FAULT_ALIGNMENT, VIBERDEN_MEM_FAULT_HOST_ARENA_FAULT,
     VIBERDEN_MEM_FAULT_PERMISSION_DENIED, VIBERDEN_MEM_FAULT_UNMAPPED, ViberdenCpuContext,
     ViberdenHaltInfo, ViberdenMemoryFaultOut,
 };
@@ -114,6 +114,8 @@ impl Error for AbiConversionError {}
 pub enum RawHaltEvent {
     /// External halt (`UserDefined1`); caller must inspect `CpuInterruptController::active()`.
     ExternalInterrupt,
+    /// The next block is not worth a translation yet; the caller runs it.
+    ColdBlock,
     /// Fully resolved [`HaltReason`].
     Resolved(HaltReason),
 }
@@ -368,7 +370,8 @@ impl TryFrom<&ViberdenHaltInfo> for RawHaltEvent {
         match raw.kind {
             VIBERDEN_HALT_STEP_COMPLETE
             | VIBERDEN_HALT_TICKS_EXHAUSTED
-            | VIBERDEN_HALT_EXTERNAL_INTERRUPT => {
+            | VIBERDEN_HALT_EXTERNAL_INTERRUPT
+            | VIBERDEN_HALT_COLD_BLOCK => {
                 check_zero_u32(raw.kind, "opcode", raw.opcode)?;
                 check_zero_u64(raw.kind, "fault_pc", raw.fault_pc)?;
                 check_no_mem_or_internal_fields(raw)?;
@@ -377,6 +380,7 @@ impl TryFrom<&ViberdenHaltInfo> for RawHaltEvent {
                     VIBERDEN_HALT_STEP_COMPLETE => Ok(Self::Resolved(HaltReason::StepComplete)),
                     VIBERDEN_HALT_TICKS_EXHAUSTED => Ok(Self::Resolved(HaltReason::TicksExhausted)),
                     VIBERDEN_HALT_EXTERNAL_INTERRUPT => Ok(Self::ExternalInterrupt),
+                    VIBERDEN_HALT_COLD_BLOCK => Ok(Self::ColdBlock),
                     other => Err(AbiConversionError::InvalidHaltKind { raw: other }),
                 }
             }
@@ -758,18 +762,24 @@ mod tests {
             )))
         );
 
-        // Invalid kinds 0 and 10
+        let h10 = ViberdenHaltInfo {
+            kind: VIBERDEN_HALT_COLD_BLOCK,
+            ..ViberdenHaltInfo::default()
+        };
+        assert_eq!(RawHaltEvent::try_from(&h10), Ok(RawHaltEvent::ColdBlock));
+
+        // Invalid kinds 0 and 11
         assert_eq!(
             RawHaltEvent::try_from(&ViberdenHaltInfo::default()),
             Err(AbiConversionError::InvalidHaltKind { raw: 0 })
         );
-        let h10 = ViberdenHaltInfo {
-            kind: 10,
+        let h11 = ViberdenHaltInfo {
+            kind: 11,
             ..ViberdenHaltInfo::default()
         };
         assert_eq!(
-            RawHaltEvent::try_from(&h10),
-            Err(AbiConversionError::InvalidHaltKind { raw: 10 })
+            RawHaltEvent::try_from(&h11),
+            Err(AbiConversionError::InvalidHaltKind { raw: 11 })
         );
 
         // Non-zero reserved

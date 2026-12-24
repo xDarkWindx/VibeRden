@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
-    A32QueryAbiFn, AbiInfoFn, CoreA32ClearCacheFn, CoreA32ClearExclusiveStateFn,
+    A32QueryAbiFn, AbiInfoFn, ColdBlockVtable, CoreA32ClearCacheFn, CoreA32ClearExclusiveStateFn,
     CoreA32ClearHaltFn, CoreA32CreateFn, CoreA32DestroyFn, CoreA32GetContextFn,
     CoreA32HaltExecutionFn, CoreA32InvalidateCacheRangeFn, CoreA32RunFn, CoreA32SetContextFn,
     CoreA32SetTpidruroFn, CoreA32StepFn, CoreClearCacheFn, CoreClearExclusiveStateFn,
@@ -59,6 +59,12 @@ const SYM_SET_TPIDRRO_EL0: &CStr = c"viberden_dynarmic_set_tpidrro_el0";
 const SYM_INVALIDATE_CACHE_RANGE: &CStr = c"viberden_dynarmic_invalidate_cache_range";
 const SYM_CLEAR_CACHE: &CStr = c"viberden_dynarmic_clear_cache";
 const SYM_CLEAR_EXCLUSIVE_STATE: &CStr = c"viberden_dynarmic_clear_exclusive_state";
+
+const SYM_ENTER_COLD_BLOCK: &CStr = c"viberden_dynarmic_enter_cold_block";
+const SYM_MARK_EXCLUSIVE: &CStr = c"viberden_dynarmic_mark_exclusive";
+const SYM_KEEP_EXCLUSIVE: &CStr = c"viberden_dynarmic_keep_exclusive";
+const SYM_TAKE_EXCLUSIVE: &CStr = c"viberden_dynarmic_take_exclusive";
+const SYM_CODE_STATS: &CStr = c"viberden_dynarmic_code_stats";
 
 const SYM_A32_QUERY_ABI: &CStr = c"viberden_dynarmic_a32_query_abi";
 const SYM_A32_CREATE: &CStr = c"viberden_dynarmic_a32_create";
@@ -155,6 +161,30 @@ unsafe fn resolve_typed<R: SymbolResolver, F: Copy>(
     Ok(unsafe { cast_symbol::<F>(ptr) })
 }
 
+/// Resolves the functions for cold blocks, which come all together or not at all.
+///
+/// # Safety
+/// As [`resolve_vtable`].
+unsafe fn resolve_cold_blocks<R: SymbolResolver>(
+    resolver: &R,
+) -> Result<Option<ColdBlockVtable>, DynarmicLoadError> {
+    if resolver.resolve_raw(SYM_ENTER_COLD_BLOCK).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(ColdBlockVtable {
+        // SAFETY: The symbol has the signature of the field in `include/viberden_dynarmic_v1.h`.
+        enter: unsafe { resolve_typed(resolver, SYM_ENTER_COLD_BLOCK) }?,
+        // SAFETY: Same invariant.
+        mark_exclusive: unsafe { resolve_typed(resolver, SYM_MARK_EXCLUSIVE) }?,
+        // SAFETY: Same invariant.
+        keep_exclusive: unsafe { resolve_typed(resolver, SYM_KEEP_EXCLUSIVE) }?,
+        // SAFETY: Same invariant.
+        take_exclusive: unsafe { resolve_typed(resolver, SYM_TAKE_EXCLUSIVE) }?,
+        // SAFETY: Same invariant.
+        code_stats: unsafe { resolve_typed(resolver, SYM_CODE_STATS) }?,
+    }))
+}
+
 /// Resolves all 18 mandatory C ABI v1 symbols in deterministic order, failing closed on the first
 /// missing or null symbol.
 ///
@@ -206,6 +236,8 @@ pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
     // SAFETY: Same invariant for `viberden_dynarmic_clear_exclusive_state`.
     let clear_exclusive_state: CoreClearExclusiveStateFn =
         unsafe { resolve_typed(resolver, SYM_CLEAR_EXCLUSIVE_STATE) }?;
+    // SAFETY: Same invariant for the functions of cold blocks.
+    let cold_blocks = unsafe { resolve_cold_blocks(resolver) }?;
 
     Ok(ViberdenDynarmicVtable {
         abi_info,
@@ -226,6 +258,7 @@ pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
         invalidate_cache_range,
         clear_cache,
         clear_exclusive_state,
+        cold_blocks,
     })
 }
 

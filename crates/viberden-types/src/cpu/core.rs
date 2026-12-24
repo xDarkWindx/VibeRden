@@ -7,6 +7,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::time::Duration;
 
 use crate::addr::{ByteLen, GuestVAddr};
 use crate::cpu::context::CpuContext;
@@ -85,6 +86,30 @@ impl fmt::Display for CpuControlError {
 }
 
 impl Error for CpuControlError {}
+
+/// How a core got through the code of the guest that it met for the first time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodeStats {
+    /// Times it left translated code for a block that had run too few times to be translated.
+    pub cold_stops: u64,
+    /// Runs of such blocks in the interpreter.
+    pub cold_runs: u64,
+    /// Blocks translated, with the time of all and of the longest one: the guest stands meanwhile.
+    pub translations: u64,
+    pub translation: Duration,
+    pub longest_translation: Duration,
+}
+
+impl CodeStats {
+    /// Adds what another core did.
+    pub fn add(&mut self, other: &Self) {
+        self.cold_stops = self.cold_stops.saturating_add(other.cold_stops);
+        self.cold_runs = self.cold_runs.saturating_add(other.cold_runs);
+        self.translations = self.translations.saturating_add(other.translations);
+        self.translation = self.translation.saturating_add(other.translation);
+        self.longest_translation = self.longest_translation.max(other.longest_translation);
+    }
+}
 
 /// Unified execution and state-control contract implemented by every AArch64 CPU backend.
 ///
@@ -210,6 +235,11 @@ pub trait CpuCore<E: CpuEnv>: Sized {
     ///   core so all subsequent [`Self::run`] and [`Self::step`] calls return
     ///   [`HaltReason::InternalFault`] with zero backend execution.
     fn clear_exclusive_state(&mut self, env: &mut E) -> Result<(), CpuControlError>;
+
+    /// How it got through new code. All zero for a core that translates nothing or everything.
+    fn code_stats(&self) -> CodeStats {
+        CodeStats::default()
+    }
 }
 
 /// Sibling execution and state-control contract implemented by every `AArch32` CPU backend

@@ -11,6 +11,7 @@
 
 pub mod nvdec;
 pub mod vic;
+mod vic_pixels;
 mod vp9;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -644,6 +645,118 @@ mod tests {
         );
         assert_eq!(&mem.read_slice(out_luma_iova, 4), &[200, 200, 200, 200]);
         assert_eq!(&mem.read_slice(out_chroma_iova, 4), &[110, 140, 110, 140]);
+    }
+
+    type Encode = fn([u8; 4]) -> [u8; 4];
+
+    #[test]
+    fn vic_writes_the_bytes_of_each_output_format_inside_the_target() {
+        const CONFIG: u64 = 0x1000_0000;
+        const FRAME: u64 = 0x1000_1000;
+        const PLANES: [u64; 3] = [0x1000_2000, 0x1000_4000, 0x1000_5000];
+        const WIDTH: usize = 32;
+        const TOP: usize = 4;
+        // Each sample tells where it is: luma by column and row, chroma by pair of columns.
+        let luma = |x: usize, y: usize| u8::try_from(x + y * 8).unwrap();
+        let (cb, cr) = (
+            |x: usize| u8::try_from(100 + x / 2).unwrap(),
+            |x: usize| u8::try_from(200 + x / 2).unwrap(),
+        );
+        let row = |f: &dyn Fn(usize) -> u8| (0..WIDTH).map(f).collect::<Vec<u8>>();
+        let half = |f: &dyn Fn(usize) -> u8| (0..WIDTH).step_by(2).map(f).collect::<Vec<u8>>();
+        let picture = Arc::new(Picture {
+            width: 32,
+            height: 16,
+            full_range: false,
+            submission_id: 1,
+            planes: PicturePlanes::Yuv420 {
+                y: (0..16).flat_map(|y| row(&|x| luma(x, y))).collect(),
+                u: half(&cb).repeat(8),
+                v: half(&cr).repeat(8),
+            },
+        });
+        let of_pixels: [(u32, Encode); 6] = [
+            (31, |[r, g, b, a]| [r, g, b, a]),
+            (32, |[r, g, b, a]| [b, g, r, a]),
+            (33, |[r, g, b, a]| [a, r, g, b]),
+            (34, |[r, g, b, a]| [a, b, g, r]),
+            (35, |[r, g, b, _]| [r, g, b, 255]),
+            (36, |[r, g, b, _]| [b, g, r, 255]),
+        ];
+        let mut queue = Host1xFrameQueue::new();
+        queue.open_channel(1);
+        queue.store_frame(1, FRAME, picture);
+        let run = |queue: &mut Host1xFrameQueue, format: u32| {
+            let mut mem = SyntheticMem::new(CONFIG, 0x8000);
+            let mut config = build_vic_config(32, 16, format, 0, 0, false);
+            // The slot is shown from its fourth row on, with an alpha of its own.
+            let rect = u64::from_le_bytes(config[0xC0..0xC8].try_into().unwrap());
+            let top = u64::try_from(TOP - 1).unwrap();
+            config[0xC0..0xC8].copy_from_slice(&(rect | (top << 32)).to_le_bytes());
+            let planar = (1023u64 << 10) | (480u64 << 32);
+            config[0xA0..0xA8].copy_from_slice(&planar.to_le_bytes());
+            mem.write_raw(CONFIG, &config);
+            let mut vic = vic::VicChannel::new();
+            let mut set = |method, value: u64| {
+                let value = u32::try_from(value).unwrap();
+                vic.process_method(method, value, &mut mem, queue).unwrap()
+            };
+            set(vic::reg::CONFIG_STRUCT_OFFSET, CONFIG >> 8);
+            set(vic::reg::SURFACES_BASE, FRAME >> 8);
+            for (plane, at) in (0..).zip(PLANES) {
+                set(vic::reg::OUTPUT_SURFACE_LUMA + plane, at >> 8);
+            }
+            assert!(set(vic::reg::EXECUTE, 0));
+            mem
+        };
+
+        for (format, encode) in of_pixels {
+            let mem = run(&mut queue, format);
+            for y in 0..16 {
+                let want: Vec<u8> = (0..WIDTH)
+                    .flat_map(|x| {
+                        encode(if y < TOP {
+                            [0; 4]
+                        } else {
+                            [luma(x, y), cb(x), cr(x), 120]
+                        })
+                    })
+                    .collect();
+                let at = PLANES[0] + (y * WIDTH * 4) as u64;
+                assert_eq!(
+                    mem.read_slice(at, WIDTH * 4),
+                    want,
+                    "format {format}, row {y}"
+                );
+            }
+        }
+
+        let pairs = |first: &dyn Fn(usize) -> u8, second: &dyn Fn(usize) -> u8| {
+            row(&|x| if x % 2 == 0 { first(x) } else { second(x) })
+        };
+        let chroma = [
+            (67, vec![pairs(&cr, &cb)]),
+            (68, vec![pairs(&cb, &cr)]),
+            (72, vec![half(&cb), half(&cr)]),
+        ];
+        for (format, planes) in chroma {
+            let mem = run(&mut queue, format);
+            for y in 0..16 {
+                let shown = |bytes: &[u8]| {
+                    let bytes = bytes.to_vec();
+                    if y < TOP { vec![0; bytes.len()] } else { bytes }
+                };
+                let at = |plane: usize, y: usize, len: usize| {
+                    mem.read_slice(PLANES[plane] + (y * len) as u64, len)
+                };
+                let want = shown(&row(&|x| luma(x, y)));
+                assert_eq!(at(0, y, WIDTH), want, "format {format}, row {y}");
+                for (plane, bytes) in planes.iter().enumerate() {
+                    let got = at(plane + 1, y / 2, bytes.len());
+                    assert_eq!(got, shown(bytes), "format {format}, chroma of row {y}");
+                }
+            }
+        }
     }
 
     #[test]

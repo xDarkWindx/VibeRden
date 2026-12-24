@@ -5,9 +5,12 @@ use viberden_gpu_core::maxwell::exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, swizzle_subrect,
 };
 
-use crate::backend::{Picture, PicturePlanes};
+use crate::backend::Picture;
 
 use super::nvdec::{read_u32_le, read_u64_le};
+use super::vic_pixels::{
+    Matrix3x4, OutputPlanes, PictureRow, Slot, SlotColors, SlotScan, encode_row,
+};
 use super::{Host1xFrameQueue, Host1xMemory, Host1xVideoError, MAX_VIC_SURFACE_DIM};
 
 /// Total 32-bit register slots in the Tegra X1 VIC register file (`0x446` words = `0x1118` bytes).
@@ -52,26 +55,6 @@ mod frame_format {
     pub(super) const BOTTOM_FIELD: u32 = 4;
 }
 
-#[inline]
-fn to_u8_10bit(channel: u16) -> u8 {
-    u8::try_from((channel >> 2).min(255)).unwrap_or(255)
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Pixel10 {
-    r: u16,
-    g: u16,
-    b: u16,
-    a: u16,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Matrix3x4 {
-    c: [[i32; 4]; 3],
-    r_shift: u32,
-    enable: bool,
-}
-
 #[derive(Debug, Clone, Copy)]
 #[expect(
     clippy::struct_field_names,
@@ -101,9 +84,7 @@ struct OutputSurfaceConfig {
 struct SlotInfo {
     enabled: bool,
     frame_format: u32,
-    soft_clamp_low: u16,
-    soft_clamp_high: u16,
-    planar_alpha: u16,
+    colors: SlotColors,
     source_left: u32,
     source_right: u32,
     source_top: u32,
@@ -114,7 +95,6 @@ struct SlotInfo {
     dest_bottom: u32,
     surface_width: u32,
     surface_height: u32,
-    color_matrix: Matrix3x4,
 }
 
 /// Per-FD VIC channel state: full register file, bound NVDEC channel hint, and scratch surfaces.
@@ -122,8 +102,8 @@ pub struct VicChannel {
     regs: [u32; VIC_NUM_REGS],
     bound_nvdec_fd: Option<i32>,
     has_decoded_frame: bool,
-    slot_surface: Vec<Pixel10>,
-    output_surface: Vec<Pixel10>,
+    picture_row: PictureRow,
+    output: OutputPlanes,
     luma_scratch: Vec<u8>,
     chroma_scratch: Vec<u8>,
     chroma_v_scratch: Vec<u8>,
@@ -153,8 +133,8 @@ impl VicChannel {
             regs: [0u32; VIC_NUM_REGS],
             bound_nvdec_fd: None,
             has_decoded_frame: false,
-            slot_surface: Vec::new(),
-            output_surface: Vec::new(),
+            picture_row: PictureRow::default(),
+            output: OutputPlanes::default(),
             luma_scratch: Vec::new(),
             chroma_scratch: Vec::new(),
             chroma_v_scratch: Vec::new(),
@@ -228,7 +208,7 @@ impl VicChannel {
                 width: out_surf.surface_width,
                 height: out_surf.surface_height,
             })?;
-        self.output_surface.resize(out_pixels, Pixel10::default());
+        self.output.resize(out_pixels);
 
         let mut decoded_any = false;
         for slot_idx in 0..NUM_SLOTS {
@@ -240,8 +220,7 @@ impl VicChannel {
             }
             let luma_iova = self.slot_current_luma_addr(slot_idx);
             if let Some(frame) = frame_queue.lookup_for_vic(&mut self.bound_nvdec_fd, luma_iova) {
-                self.read_slot_from_picture(&slot, &frame)?;
-                self.blend_slot(&out_cfg, &out_surf, &slot);
+                self.blend_slot(&out_cfg, &out_surf, &slot, &frame)?;
                 decoded_any = true;
             }
         }
@@ -269,105 +248,21 @@ impl VicChannel {
         }
     }
 
-    fn read_slot_from_picture(
-        &mut self,
-        slot: &SlotInfo,
-        frame: &Picture,
-    ) -> Result<(), Host1xVideoError> {
-        let interlaced = matches!(
-            slot.frame_format,
-            frame_format::TOP_FIELD | frame_format::BOTTOM_FIELD
-        );
-        let out_w = slot.surface_width;
-        let out_h = if interlaced {
-            slot.surface_height.saturating_mul(2)
-        } else {
-            slot.surface_height
-        };
-        validate_dim(out_w, out_h)?;
-
-        let out_w_us = usize::try_from(out_w).unwrap_or(0);
-        let out_rows = usize::try_from(out_h).unwrap_or(0);
-        let total = out_w_us
-            .checked_mul(out_rows)
-            .ok_or(Host1xVideoError::InvalidDimensions {
-                width: out_w,
-                height: out_h,
-            })?;
-        self.slot_surface.resize(total, Pixel10::default());
-
-        let in_w = usize::try_from(frame.width.min(out_w)).unwrap_or(0);
-        let in_h = usize::try_from(frame.height.min(out_h)).unwrap_or(0);
-        let frame_w = usize::try_from(frame.width).unwrap_or(0);
-        let chroma_stride = usize::try_from(frame.chroma_width()).unwrap_or(0);
-        let alpha = slot.planar_alpha;
-
-        match slot.frame_format {
-            frame_format::TOP_FIELD | frame_format::BOTTOM_FIELD => {
-                let top_field = slot.frame_format == frame_format::TOP_FIELD;
-                let start_y = usize::from(!top_field);
-                let max_y = usize::try_from(frame.chroma_height())
-                    .unwrap_or(0)
-                    .saturating_mul(2)
-                    .min(out_rows);
-                let mut y = start_y;
-                while y < max_y {
-                    let dst_row = y.saturating_mul(out_w_us);
-                    fill_slot_row(
-                        &mut self.slot_surface,
-                        dst_row,
-                        in_w,
-                        y,
-                        frame_w,
-                        chroma_stride,
-                        alpha,
-                        &frame.planes,
-                    );
-                    let other_y = if top_field {
-                        y.saturating_add(1)
-                    } else {
-                        y.saturating_sub(1)
-                    };
-                    if other_y < out_rows {
-                        let other_row = other_y.saturating_mul(out_w_us);
-                        for x in 0..in_w {
-                            if let Some(px) =
-                                self.slot_surface.get(dst_row.saturating_add(x)).copied()
-                                && let Some(dst) =
-                                    self.slot_surface.get_mut(other_row.saturating_add(x))
-                            {
-                                *dst = px;
-                            }
-                        }
-                    }
-                    y = y.saturating_add(2);
-                }
-            }
-            _ => {
-                for y in 0..in_h {
-                    let dst_row = y.saturating_mul(out_w_us);
-                    fill_slot_row(
-                        &mut self.slot_surface,
-                        dst_row,
-                        in_w,
-                        y,
-                        frame_w,
-                        chroma_stride,
-                        alpha,
-                        &frame.planes,
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn blend_slot(
         &mut self,
         out_cfg: &OutputConfig,
         out_surf: &OutputSurfaceConfig,
         slot: &SlotInfo,
-    ) {
+        picture: &Picture,
+    ) -> Result<(), Host1xVideoError> {
+        let (scan, rows) = match slot.frame_format {
+            frame_format::TOP_FIELD => (SlotScan::TopField, slot.surface_height.saturating_mul(2)),
+            frame_format::BOTTOM_FIELD => {
+                (SlotScan::BottomField, slot.surface_height.saturating_mul(2))
+            }
+            _ => (SlotScan::Progressive, slot.surface_height),
+        };
+        validate_dim(slot.surface_width, rows)?;
         let add_one = |v: u32| v.saturating_add(u32::from(v > 0));
         let mut src_l = add_one(slot.source_left);
         let mut src_r = add_one(slot.source_right);
@@ -393,10 +288,9 @@ impl VicChannel {
         src_b = src_b.min(rect_b).min(out_surf.surface_height);
 
         if src_r <= src_l || src_b <= src_t {
-            return;
+            return Ok(());
         }
 
-        let in_w = usize::try_from(slot.surface_width).unwrap_or(0);
         let out_w = usize::try_from(out_surf.surface_width).unwrap_or(0);
         let src_l_us = usize::try_from(src_l).unwrap_or(0);
         let src_right = usize::try_from(src_r).unwrap_or(0);
@@ -405,69 +299,28 @@ impl VicChannel {
         let rect_l_us = usize::try_from(rect_l).unwrap_or(0);
         let width_us = src_right.saturating_sub(src_l_us);
 
-        if slot.color_matrix.enable {
-            let matrix = slot.color_matrix;
-            let clamp_lo = i32::from(slot.soft_clamp_low);
-            let clamp_hi = i32::from(slot.soft_clamp_high);
-            let r_shift = matrix.r_shift.min(31);
-            for y in src_top..src_bottom {
-                let src_base = y.saturating_mul(in_w).saturating_add(src_l_us);
-                let dst_base = y.saturating_mul(out_w).saturating_add(rect_l_us);
-                let Some(src_slice) = self
-                    .slot_surface
-                    .get(src_base..src_base.saturating_add(width_us))
-                else {
-                    continue;
-                };
-                let Some(dst_slice) = self
-                    .output_surface
-                    .get_mut(dst_base..dst_base.saturating_add(width_us))
-                else {
-                    continue;
-                };
-                for (dst_px, src_px) in dst_slice.iter_mut().zip(src_slice.iter()) {
-                    let r_in = i32::from(src_px.r);
-                    let g_in = i32::from(src_px.g);
-                    let b_in = i32::from(src_px.b);
-                    let mut r = r_in
-                        .wrapping_mul(matrix.c[0][0])
-                        .wrapping_add(g_in.wrapping_mul(matrix.c[0][1]))
-                        .wrapping_add(b_in.wrapping_mul(matrix.c[0][2]));
-                    let mut g = r_in
-                        .wrapping_mul(matrix.c[1][0])
-                        .wrapping_add(g_in.wrapping_mul(matrix.c[1][1]))
-                        .wrapping_add(b_in.wrapping_mul(matrix.c[1][2]));
-                    let mut b = r_in
-                        .wrapping_mul(matrix.c[2][0])
-                        .wrapping_add(g_in.wrapping_mul(matrix.c[2][1]))
-                        .wrapping_add(b_in.wrapping_mul(matrix.c[2][2]));
-                    r = (r >> r_shift).wrapping_add(matrix.c[0][3]) >> 8;
-                    g = (g >> r_shift).wrapping_add(matrix.c[1][3]) >> 8;
-                    b = (b >> r_shift).wrapping_add(matrix.c[2][3]) >> 8;
-                    let a = i32::from(src_px.a).clamp(clamp_lo, clamp_hi);
-                    *dst_px = Pixel10 {
-                        r: u16::try_from(r.clamp(clamp_lo, clamp_hi)).unwrap_or(0),
-                        g: u16::try_from(g.clamp(clamp_lo, clamp_hi)).unwrap_or(0),
-                        b: u16::try_from(b.clamp(clamp_lo, clamp_hi)).unwrap_or(0),
-                        a: u16::try_from(a).unwrap_or(0),
-                    };
-                }
-            }
+        let width = if slot.colors.matrix.enable {
+            width_us
         } else {
-            let copy_w = width_us.min(usize::try_from(rect_r.saturating_sub(rect_l)).unwrap_or(0));
-            for y in src_top..src_bottom {
-                let src_base = y.saturating_mul(in_w).saturating_add(src_l_us);
-                let dst_base = y.saturating_mul(out_w).saturating_add(rect_l_us);
-                if let (Some(src_slice), Some(dst_slice)) = (
-                    self.slot_surface
-                        .get(src_base..src_base.saturating_add(copy_w)),
-                    self.output_surface
-                        .get_mut(dst_base..dst_base.saturating_add(copy_w)),
-                ) {
-                    dst_slice.copy_from_slice(src_slice);
-                }
-            }
+            width_us.min(usize::try_from(rect_r.saturating_sub(rect_l)).unwrap_or(0))
+        };
+        let shown = Slot {
+            picture,
+            scan,
+            width: usize::try_from(slot.surface_width).unwrap_or(0),
+            rows: usize::try_from(rows).unwrap_or(0),
+            colors: slot.colors,
+        };
+        for y in src_top..src_bottom {
+            let to = y.saturating_mul(out_w).saturating_add(rect_l_us);
+            shown.write_row(
+                (src_l_us, y),
+                to..to.saturating_add(width),
+                &mut self.picture_row,
+                &mut self.output,
+            );
         }
+        Ok(())
     }
 
     fn write_rgba(
@@ -494,33 +347,22 @@ impl VicChannel {
         self.luma_scratch.resize(out_size, 0);
         let fmt = cfg.pixel_format;
         for y in 0..surf_h {
-            let src_row = y.saturating_mul(surf_stride);
-            let dst_row = y.saturating_mul(out_stride_us);
-            for x in 0..surf_w {
-                let Some(px) = self.output_surface.get(src_row.saturating_add(x)).copied() else {
-                    continue;
-                };
-                let red = to_u8_10bit(px.r);
-                let green = to_u8_10bit(px.g);
-                let blue = to_u8_10bit(px.b);
-                let alpha = if matches!(fmt, pixel_format::X8B8G8R8 | pixel_format::X8R8G8B8) {
-                    0xFF
-                } else {
-                    to_u8_10bit(px.a)
-                };
-                let encoded = match fmt {
-                    pixel_format::A8R8G8B8 | pixel_format::X8R8G8B8 => [blue, green, red, alpha],
-                    pixel_format::R8G8B8A8 => [alpha, blue, green, red],
-                    pixel_format::B8G8R8A8 => [alpha, red, green, blue],
-                    _ => [red, green, blue, alpha], // A8B8G8R8 / X8B8G8R8 (standard RGBA8 in little-endian)
-                };
-                let dst_off = dst_row.saturating_add(x.saturating_mul(4));
-                if let Some(dst) = self
-                    .luma_scratch
-                    .get_mut(dst_off..dst_off.saturating_add(4))
-                {
-                    dst.copy_from_slice(&encoded);
-                }
+            let start = y.saturating_mul(out_stride_us);
+            let bytes = start..start.saturating_add(surf_w.saturating_mul(4));
+            let (Some(row), Some(out)) = (
+                self.output.row(y, surf_stride, surf_w),
+                self.luma_scratch.get_mut(bytes),
+            ) else {
+                continue;
+            };
+            match fmt {
+                pixel_format::A8R8G8B8 => encode_row(row, out, |[r, g, b, a]| [b, g, r, a]),
+                pixel_format::X8R8G8B8 => encode_row(row, out, |[r, g, b, _]| [b, g, r, 0xFF]),
+                pixel_format::R8G8B8A8 => encode_row(row, out, |[r, g, b, a]| [a, b, g, r]),
+                pixel_format::B8G8R8A8 => encode_row(row, out, |[r, g, b, a]| [a, r, g, b]),
+                pixel_format::X8B8G8R8 => encode_row(row, out, |[r, g, b, _]| [r, g, b, 0xFF]),
+                // A8B8G8R8, which is plain RGBA8 in memory.
+                _ => encode_row(row, out, |rgba| rgba),
             }
         }
 
@@ -573,41 +415,25 @@ impl VicChannel {
         self.luma_scratch.resize(luma_size, 0);
         self.chroma_scratch.resize(chroma_size, 0);
 
+        // Only whole pairs of pixels are written.
+        let surf_w = surf_w & !1;
         for y in 0..surf_h {
-            let src_row = y.saturating_mul(surf_stride);
-            let dst_luma = y.saturating_mul(luma_stride_us);
-            let dst_chroma = (y >> 1).saturating_mul(chroma_stride_us);
-            let mut x = 0usize;
-            while x.saturating_add(1) < surf_w {
-                let p0 = self
-                    .output_surface
-                    .get(src_row.saturating_add(x))
-                    .copied()
-                    .unwrap_or_default();
-                let p1 = self
-                    .output_surface
-                    .get(src_row.saturating_add(x).saturating_add(1))
-                    .copied()
-                    .unwrap_or_default();
-                if let Some(slot) = self.luma_scratch.get_mut(dst_luma.saturating_add(x)) {
-                    *slot = to_u8_10bit(p0.r);
-                }
-                if let Some(slot) = self
-                    .luma_scratch
-                    .get_mut(dst_luma.saturating_add(x).saturating_add(1))
+            let Some([luma, cb, cr, _]) = self.output.row(y, surf_stride, surf_w) else {
+                continue;
+            };
+            write_row(&mut self.luma_scratch, y, luma_stride_us, luma);
+            if (y & 1) == 0 {
+                let start = (y >> 1).saturating_mul(chroma_stride_us);
+                let out = self
+                    .chroma_scratch
+                    .get_mut(start..start.saturating_add(surf_w))
+                    .unwrap_or(&mut []);
+                let (cb, cr) = (cb.as_chunks::<2>().0, cr.as_chunks::<2>().0);
+                for ((out, &[cb, _]), &[cr, _]) in
+                    out.as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr)
                 {
-                    *slot = to_u8_10bit(p1.r);
+                    *out = if swap_uv { [cr, cb] } else { [cb, cr] };
                 }
-                if (y & 1) == 0 {
-                    let cb = to_u8_10bit(p0.g);
-                    let cr = to_u8_10bit(p0.b);
-                    let pair = if swap_uv { [cr, cb] } else { [cb, cr] };
-                    let c_off = dst_chroma.saturating_add(x);
-                    if let Some(dst) = self.chroma_scratch.get_mut(c_off..c_off.saturating_add(2)) {
-                        dst.copy_from_slice(&pair);
-                    }
-                }
-                x = x.saturating_add(2);
             }
         }
 
@@ -673,25 +499,19 @@ impl VicChannel {
         self.chroma_v_scratch.resize(chroma_size, 0);
 
         for y in 0..surf_h {
-            let src_row = y.saturating_mul(surf_stride);
-            let dst_luma = y.saturating_mul(luma_stride_us);
-            let dst_chroma = (y >> 1).saturating_mul(chroma_stride_us);
-            for x in 0..surf_w {
-                let p = self
-                    .output_surface
-                    .get(src_row.saturating_add(x))
-                    .copied()
-                    .unwrap_or_default();
-                if let Some(slot) = self.luma_scratch.get_mut(dst_luma.saturating_add(x)) {
-                    *slot = to_u8_10bit(p.r);
-                }
-                if (y & 1) == 0 && (x & 1) == 0 {
-                    let c_off = dst_chroma.saturating_add(x >> 1);
-                    if let Some(u_slot) = self.chroma_scratch.get_mut(c_off) {
-                        *u_slot = to_u8_10bit(p.g);
-                    }
-                    if let Some(v_slot) = self.chroma_v_scratch.get_mut(c_off) {
-                        *v_slot = to_u8_10bit(p.b);
+            let Some([luma, cb, cr, _]) = self.output.row(y, surf_stride, surf_w) else {
+                continue;
+            };
+            write_row(&mut self.luma_scratch, y, luma_stride_us, luma);
+            if (y & 1) == 0 {
+                for (plane, samples) in [
+                    (&mut self.chroma_scratch, cb),
+                    (&mut self.chroma_v_scratch, cr),
+                ] {
+                    let start = (y >> 1).saturating_mul(chroma_stride_us);
+                    let out = plane.get_mut(start..).unwrap_or(&mut []);
+                    for (out, &sample) in out.iter_mut().zip(samples.iter().step_by(2)) {
+                        *out = sample;
                     }
                 }
             }
@@ -736,66 +556,11 @@ impl VicChannel {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "reads one YUV420/NV12 scanline into VIC's 10-bit slot surface"
-)]
-fn fill_slot_row(
-    slot_surface: &mut [Pixel10],
-    dst_row: usize,
-    in_w: usize,
-    y: usize,
-    frame_w: usize,
-    chroma_stride: usize,
-    alpha: u16,
-    planes: &PicturePlanes,
-) {
-    let src_luma_row = y.saturating_mul(frame_w);
-    match planes {
-        PicturePlanes::Yuv420 {
-            y: yp,
-            u: up,
-            v: vp,
-        } => {
-            let src_c_row = (y >> 1).saturating_mul(chroma_stride);
-            for x in 0..in_w {
-                let luma = yp
-                    .get(src_luma_row.saturating_add(x))
-                    .copied()
-                    .unwrap_or(16);
-                let cx = x >> 1;
-                let cb = up.get(src_c_row.saturating_add(cx)).copied().unwrap_or(128);
-                let cr = vp.get(src_c_row.saturating_add(cx)).copied().unwrap_or(128);
-                if let Some(dst) = slot_surface.get_mut(dst_row.saturating_add(x)) {
-                    *dst = Pixel10 {
-                        r: u16::from(luma) << 2,
-                        g: u16::from(cb) << 2,
-                        b: u16::from(cr) << 2,
-                        a: alpha,
-                    };
-                }
-            }
-        }
-        PicturePlanes::Nv12 { y: yp, uv } => {
-            let src_c_row = (y >> 1).saturating_mul(chroma_stride.saturating_mul(2));
-            for x in 0..in_w {
-                let luma = yp
-                    .get(src_luma_row.saturating_add(x))
-                    .copied()
-                    .unwrap_or(16);
-                let pair = src_c_row.saturating_add(x & !1);
-                let cb = uv.get(pair).copied().unwrap_or(128);
-                let cr = uv.get(pair.saturating_add(1)).copied().unwrap_or(128);
-                if let Some(dst) = slot_surface.get_mut(dst_row.saturating_add(x)) {
-                    *dst = Pixel10 {
-                        r: u16::from(luma) << 2,
-                        g: u16::from(cb) << 2,
-                        b: u16::from(cr) << 2,
-                        a: alpha,
-                    };
-                }
-            }
-        }
+/// Copies a row of samples to row `y` of a plane, as far as the plane goes.
+fn write_row(plane: &mut [u8], y: usize, stride: usize, samples: &[u8]) {
+    let out = plane.get_mut(y.saturating_mul(stride)..).unwrap_or(&mut []);
+    for (out, &sample) in out.iter_mut().zip(samples) {
+        *out = sample;
     }
 }
 
@@ -951,14 +716,16 @@ fn parse_slot_info(raw: &[u8], off: usize) -> SlotInfo {
     // SlotSurfaceConfig starts at slot + 0x40.
     let sc_w1 = read_u32_le(raw, off.saturating_add(0x44));
     // MatrixStruct color_matrix starts at slot + 0x60.
-    let color_matrix = parse_matrix(raw, off.saturating_add(0x60));
 
     SlotInfo {
         enabled: (q0 & 1) != 0,
         frame_format: ((q0 >> 16) & 0xF) as u32,
-        soft_clamp_low: (q2 & 0x3FF) as u16,
-        soft_clamp_high: ((q2 >> 10) & 0x3FF) as u16,
-        planar_alpha: ((q2 >> 32) & 0x3FF) as u16,
+        colors: SlotColors {
+            matrix: parse_matrix(raw, off.saturating_add(0x60)),
+            soft_clamp_low: (q2 & 0x3FF) as u16,
+            soft_clamp_high: ((q2 >> 10) & 0x3FF) as u16,
+            planar_alpha: ((q2 >> 32) & 0x3FF) as u16,
+        },
         source_left: (q4 & 0x3FFF_FFFF) as u32,
         source_right: ((q4 >> 32) & 0x3FFF_FFFF) as u32,
         source_top: (q5 & 0x3FFF_FFFF) as u32,
@@ -969,6 +736,5 @@ fn parse_slot_info(raw: &[u8], off: usize) -> SlotInfo {
         dest_bottom: ((q6 >> 48) & 0x3FFF) as u32,
         surface_width: (sc_w1 & 0x3FFF).saturating_add(1),
         surface_height: ((sc_w1 >> 14) & 0x3FFF).saturating_add(1),
-        color_matrix,
     }
 }

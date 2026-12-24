@@ -27,3 +27,5 @@
 - Added `UserCallbacks::TranslationRaised` (A64 and A32) with the `TranslationNotice` guard: the core
   tells when it stops its guest to translate code, or to wait for another core that does. The clock of
   the guest stands still for as long.
+- Shared code (`shared_code.h`) also works without a page table: the fastmem arena says which cores
+  share an address space. The wide byte copy is on with shared code too.

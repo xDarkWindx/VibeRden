@@ -83,13 +83,13 @@ impl VkMaxwell3dSink {
                 return;
             }
         }
-        self.bring_back(targets);
+        Self::bring_back(targets);
     }
 
     /// Lets the draw bring its vertices back when one of its buffers was replaced since.
     pub(super) fn check_captures(&self, targets: &mut [CaptureTarget]) {
         if self.lost_a_capture(targets) {
-            self.bring_back(targets);
+            Self::bring_back(targets);
         }
     }
 
@@ -98,7 +98,7 @@ impl VkMaxwell3dSink {
         (self.ssbo_content_cache).any_retired(named.map(|kept| kept.content_id))
     }
 
-    fn bring_back(&self, targets: &mut [CaptureTarget]) {
+    fn bring_back(targets: &mut [CaptureTarget]) {
         for target in targets {
             target.kept = None;
         }

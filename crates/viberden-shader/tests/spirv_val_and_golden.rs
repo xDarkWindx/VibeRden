@@ -3072,14 +3072,14 @@ fn passthrough_of(
 
 /// `OpExecutionMode %main OutputVertices n`.
 fn output_vertices(spirv: &[u32]) -> Option<u32> {
-    let mut idx = 5usize;
-    while let Some(&word) = spirv.get(idx) {
-        if word == (4 << 16 | 16) && spirv.get(idx + 2) == Some(&26) {
-            return spirv.get(idx + 3).copied();
+    let mut left = spirv.get(5..)?;
+    loop {
+        match *left {
+            [0x0004_0010, _, 26, vertices, ..] => return Some(vertices),
+            [word, ..] => left = left.get(((word >> 16) as usize).max(1)..)?,
+            [] => return None,
         }
-        idx = idx.saturating_add(((word >> 16) as usize).max(1));
     }
-    None
 }
 
 #[test]
@@ -3791,7 +3791,7 @@ fn a_pointer_loaded_under_the_predicate_of_the_access_is_resolved() {
     let c0 = |byte: u64| (byte / 4) << 20;
     // LDG.E.32 R0, [R6]; STG.E.32 [R6], R12
     let ldg = (0xEED4u64 << 48) | (1u64 << 45) | PRED_PT | (6u64 << 8);
-    let stg = (0xEEDCu64 << 48) | (1u64 << 45) | PRED_PT | (6u64 << 8) | 12;
+    let stg = (0xEEDCu64 << 48) | (1u64 << 45) | PRED_PT | (6u64 << 8) | 0xC;
     let mov = |dest: u64, byte| (0x4C98u64 << 48) | (15u64 << 39) | c0(byte) | PRED_PT | dest;
     // ISCADD.CC R6, R12, c0[byte], 2; IADD.X R7, RZ, c0[byte + 4]
     let iscadd_cc = |byte| {

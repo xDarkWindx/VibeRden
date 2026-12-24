@@ -254,8 +254,11 @@ pub(super) fn read_zeta_layers(
     Ok((depth, stencil))
 }
 
-/// A surface as guest memory has it: the bytes of each layer and where they go.
-pub(super) struct PackedSurface<'a>(Vec<(Vec<u8>, &'a [(u64, u64)])>);
+/// The bytes of one layer and the runs of physical memory where they go.
+type LayerBytes<'a> = (Vec<u8>, &'a [(u64, u64)]);
+
+/// A surface as guest memory has it.
+pub(super) struct PackedSurface<'a>(Vec<LayerBytes<'a>>);
 
 impl<'a> PackedSurface<'a> {
     pub(super) fn new(
@@ -294,10 +297,10 @@ impl<'a> PackedSurface<'a> {
 }
 
 /// Bytes of each layer of a surface that went back to guest memory, and where they go.
-fn pack_layers<'a>(
-    readback: &'a DirtySurfaceReadback,
+fn pack_layers(
+    readback: &DirtySurfaceReadback,
     turing_gob_swap: bool,
-) -> Result<Option<PackedLayers<'a>>, GpuExecError> {
+) -> Result<Option<PackedLayers<'_>>, GpuExecError> {
     const MISMATCH: GpuExecError = GpuExecError::InvalidSurface("zeta_layer_readback_mismatch");
     match &readback.packing_meta {
         ResidentSurfacePackingMeta::Layers {

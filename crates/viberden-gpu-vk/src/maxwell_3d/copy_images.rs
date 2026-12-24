@@ -175,6 +175,10 @@ impl Maxwell3dVkSession {
 
     /// The view of the image that holds the levels of `req`. `copies` gets those that changed
     /// since the image last held them.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "finds or makes the image, then lists the copies of drawn levels and of guest levels"
+    )]
     pub(super) fn prepare_mip_chain_assemble(
         &mut self,
         req: &MipChainRequest<'_>,
@@ -349,9 +353,9 @@ impl Maxwell3dVkSession {
         }
         let written = self.resident_surfaces.written();
         match &mut cached.copied {
-            Some(copied) if has_all => copied.seen = written.now(),
-            copied => {
-                *copied = Some(CopiedSlices {
+            Some(last) if has_all => last.seen = written.now(),
+            last => {
+                *last = Some(CopiedSlices {
                     slices: Arc::clone(req.slices),
                     bounds: bounds_of_all(slices.iter().map(|slice| &slice.surface)),
                     seen: written.now(),

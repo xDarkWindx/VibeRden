@@ -355,10 +355,6 @@ type MipChainCacheKey = (
 /// Physical memory, layout and depth format of a converted level.
 type LevelBytesKey = (Arc<[(u64, u64)]>, ResidentSurfaceLayout, Option<u32>);
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is an independent device capability or session option"
-)]
 pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
     swapchain: Option<WindowSwapchainCore>,

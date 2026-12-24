@@ -1378,7 +1378,7 @@ pub(super) fn resolve_tic_texture(
         bus,
     ) {
         if !overlap_phys.is_empty()
-            && let Some(res_ctx) = resident_ctx.as_deref_mut()
+            && let Some(res_ctx) = resident_ctx
         {
             if speculative_heap && res_ctx.is_covered(slot, &tic, &overlap_phys) {
                 return Err(GpuExecError::InvalidSurface(

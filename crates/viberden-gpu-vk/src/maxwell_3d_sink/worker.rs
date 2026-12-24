@@ -2581,7 +2581,7 @@ impl WorkerState {
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self
                     .ensure_session_resident(&target)
-                    .and_then(|session| session.resident_hand_over(*req));
+                    .and_then(|session| session.resident_hand_over(&req));
                 let failed = res.is_err();
                 if let Err(err) = res {
                     let mut slot = self

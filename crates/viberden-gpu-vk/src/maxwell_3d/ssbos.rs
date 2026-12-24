@@ -968,7 +968,7 @@ impl Maxwell3dVkSession {
         dev: &ash::Device,
         cb: vk::CommandBuffer,
         copies: &[SsboPatchCopy],
-        (writers, writes): (Stg, Acc),
+        (writers, write_access): (Stg, Acc),
     ) {
         let mut patched_bufs: Vec<vk::Buffer> = Vec::with_capacity(copies.len());
         for c in copies {
@@ -978,7 +978,7 @@ impl Maxwell3dVkSession {
         }
         // What writes storage buffers are the shaders, and every shader also reads them.
         let user_stages = writers.bitor(Stg::VERTEX_INPUT).bitor(Stg::TRANSFER);
-        let user_access = writes
+        let user_access = write_access
             .bitor(Acc::SHADER_READ)
             .bitor(Acc::UNIFORM_READ)
             .bitor(Acc::VERTEX_ATTRIBUTE_READ)
@@ -1163,9 +1163,9 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             let dev = dev.clone();
             self.end_active_render_pass(&dev, cb);
-            let (writers, writes) = buffer_writers(&self.device_limits);
+            let (writers, write_access) = buffer_writers(&self.device_limits);
             let pre_bar = vk::MemoryBarrier::default()
-                .src_access_mask(writes)
+                .src_access_mask(write_access)
                 .dst_access_mask(Acc::TRANSFER_READ);
             // SAFETY: `cb` is recording outside any render pass.
             unsafe {

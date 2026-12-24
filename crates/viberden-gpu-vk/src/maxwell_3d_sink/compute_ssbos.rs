@@ -544,7 +544,7 @@ pub(super) mod tests {
             assert_eq!(places, [(VA + 0x1004 - base, 64)], "{buffers:?}");
             let aligned = |group: &crate::kepler_compute_sink::ComputeSharedSsboGroup| {
                 let buffers = group.members.iter().filter(|member| member.1 != 5);
-                buffers.fold(true, |all, member| all && member.2 % 16 == 0)
+                buffers.clone().all(|member| member.2 % 16 == 0)
             };
             assert!(fetched.shared_groups.iter().all(aligned));
         }

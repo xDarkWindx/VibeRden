@@ -94,14 +94,16 @@ fn parse_table(header: &[u8; 16], table: &[u8]) -> Result<(Vec<Block>, u64), Con
     let leaves = table
         .get(nodes_len..)
         .ok_or(ContainerError::Overflow)?
-        .chunks_exact(BKTR_NODE_SIZE);
-    for (index, leaf) in leaves.take(sets).enumerate() {
+        .as_chunks::<BKTR_NODE_SIZE>()
+        .0;
+    for (index, leaf) in leaves.iter().take(sets).enumerate() {
         let (in_leaf, _) = parse_leaf_node_header(leaf, index, per_node)?;
         let entries = leaf
             .get(BKTR_NODE_HEADER_SIZE..)
             .ok_or(ContainerError::Overflow)?
-            .chunks_exact(ENTRY_SIZE);
-        for entry in entries.take(in_leaf) {
+            .as_chunks::<ENTRY_SIZE>()
+            .0;
+        for entry in entries.iter().take(in_leaf) {
             let block = table_entry(entry)?;
             let ordered = blocks.last().map_or(block.virt_offset == 0, |prev| {
                 prev.virt_offset < block.virt_offset
@@ -236,6 +238,10 @@ impl VirtualStorage for CompressedRomFsStorage {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test offsets are small constants"
+)]
 mod tests {
     use super::*;
     use crate::container::bktr::BKTR_VERSION;
@@ -243,11 +249,11 @@ mod tests {
     use crate::services::romfs::MemoryStorage;
 
     /// LZ4 block with one run: `lead` as a literal, then copies of it at distance `lead.len()`.
-    fn lz4_repeat(lead: &[u8; 4], total: usize) -> Vec<u8> {
+    fn lz4_repeat(lead: [u8; 4], total: usize) -> Vec<u8> {
         // Match of `total - 4 - 5` bytes, then five literals to end the block, as LZ4 asks.
         let copies = total - 4 - 5;
         let mut out = vec![0x4F];
-        out.extend_from_slice(lead);
+        out.extend_from_slice(&lead);
         out.extend_from_slice(&4_u16.to_le_bytes());
         let mut extra = copies - 4 - 15;
         while extra >= 255 {
@@ -269,7 +275,7 @@ mod tests {
     /// Stored blocks of each kind: 0x40 plain, 0x100 zeros, 0x1000 LZ4, 0x20 plain.
     fn fixture() -> Fixture {
         let plain: Vec<u8> = (0..0x40_u8).collect();
-        let packed = lz4_repeat(b"abcd", 0x1000);
+        let packed = lz4_repeat(*b"abcd", 0x1000);
         let tail = [0xEE_u8; 0x20];
         let mut stored = plain.clone();
         stored.extend_from_slice(&packed);

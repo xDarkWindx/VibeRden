@@ -909,6 +909,7 @@ fn w22b_b2_negative_static_ssbo_offset_passes_fetch_stage_ssbos() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "one buffer in every kind of overlap")]
 fn w22p1_delta1_ssbo_overlapping_writable_alias_and_diff_writeback() {
     use super::super::ssbos::{diff_changed_byte_spans, fetch_all_draw_ssbos};
     use super::super::surface_io::write_draw_readbacks_to_bus;

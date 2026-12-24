@@ -188,7 +188,7 @@ impl LowerCtx<'_> {
             match viewports {
                 None => self.copy_vertices(&attrs, vertices, None),
                 // No primitive comes out, but the next stage still needs the outputs declared.
-                Some(all) if all & 0xFFFF == 0 => self.copy_vertex(&attrs, 0),
+                Some(all) if all.trailing_zeros() >= VIEWPORTS => self.copy_vertex(&attrs, 0),
                 Some(all) => {
                     for viewport in (0..VIEWPORTS).filter(|n| (all >> n) & 1 != 0) {
                         // A primitive goes to the first viewport anyway, and naming it needs a

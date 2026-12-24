@@ -652,19 +652,25 @@ fn heap_config() -> TranslateConfig {
 /// The operands of every instruction `op`, the result type and id included.
 fn operands(spirv: &[u32], op: u16) -> Vec<&[u32]> {
     let mut found = Vec::new();
-    let mut at = 5;
-    while at < spirv.len() {
-        let len = (spirv[at] >> 16) as usize;
-        if spirv[at] & 0xFFFF == u32::from(op) {
-            found.push(&spirv[at + 1..at + len]);
+    let (_, mut left) = spirv.split_at(5);
+    while let [first, ..] = *left {
+        let (instruction, rest) = left.split_at((first >> 16) as usize);
+        left = rest;
+        if first & 0xFFFF == u32::from(op) {
+            found.extend(instruction.get(1..));
         }
-        at += len;
     }
     found
 }
 
 #[test]
 fn ampere_fragment_dynamic_cbuf_handle_reads_through_bindless_heap() {
+    const DECORATE: u16 = 71;
+    const ACCESS_CHAIN: u16 = 65;
+    const LOAD: u16 = 61;
+    const ARRAY_LENGTH: u16 = 68;
+    const SUB: u16 = 130;
+    const EXT_INST: u16 = 12;
     // FE fs_846d8b433d35323d @0xc7e0 with its real handle load `LDC R36, c[9][R39 + 0x300]`: the
     // offset is a register, so the handle is not one cbuf word and is read through the heap.
     let fs_hdr =
@@ -697,12 +703,6 @@ fn ampere_fragment_dynamic_cbuf_handle_reads_through_bindless_heap() {
 
     // The image comes from the place that the buffer gives for the slot, whose last word serves
     // every slot past the end.
-    const DECORATE: u16 = 71;
-    const ACCESS_CHAIN: u16 = 65;
-    const LOAD: u16 = 61;
-    const ARRAY_LENGTH: u16 = 68;
-    const SUB: u16 = 130;
-    const EXT_INST: u16 = 12;
     let variable = |binding: u32| {
         let has = |what: &[u32]| operands(&res.spirv, DECORATE).contains(&what);
         (0..res.spirv[3])

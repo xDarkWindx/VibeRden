@@ -1674,7 +1674,7 @@ impl VkMaxwell3dSink {
                                     );
                                     handle_patch_tex_result(
                                         slot,
-                                        res,
+                                        Ok(res),
                                         &mut patch_textures,
                                         &mut cleared_tics,
                                         &mut patch_unmapped_slots,
@@ -2651,9 +2651,8 @@ impl VkMaxwell3dSink {
                 .chain(resident_tex_with_norm.iter().map(|(b, _)| b.sample_grid)),
         )?
         .unwrap_or_default();
-        rasterizer_state.geometry_passthrough = opt_stages_ref
-            .map(|stages| stages.passthrough)
-            .unwrap_or_default();
+        rasterizer_state.geometry_passthrough =
+            opt_stages_ref.map_or_default(|stages| stages.passthrough);
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
         rasterizer_state.vs_uint_tex_mask = vs_unsigned_tex;

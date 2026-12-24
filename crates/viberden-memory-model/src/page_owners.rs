@@ -175,9 +175,9 @@ mod tests {
             random ^= random >> 7;
             random ^= random << 17;
             let page = PAGES[(random % 5) as usize];
-            let who = owner((random >> 8) as u32 % 5);
+            let who = owner(u32::try_from((random >> 8) % 5).unwrap());
             let index = PageIndex::new(page);
-            if (random >> 16) % 2 == 0 {
+            if (random >> 16).is_multiple_of(2) {
                 let there = plain.entry(page).or_default();
                 let _ = there.insert(who);
                 assert_eq!(owners.add(index, who), there.len() == 1, "{step}");

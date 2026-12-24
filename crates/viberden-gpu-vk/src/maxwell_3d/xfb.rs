@@ -25,7 +25,7 @@ pub(super) enum XfbCapture {
     /// `(buffer, offset, size)` by slot, in buffers that live on.
     Kept([Option<(vk::Buffer, u64, u64)>; 4]),
     /// Buffers of this draw, which brings them back to memory.
-    ReadBack(TransientXfbCapture),
+    ReadBack(Box<TransientXfbCapture>),
 }
 
 pub(super) struct TransientXfbCapture {
@@ -72,7 +72,8 @@ pub(super) fn prepare_xfb(
     kept: &mut ResidentSsboBuffers,
 ) -> Res<Option<XfbCapture>> {
     if targets.iter().any(|target| target.kept.is_none()) {
-        return Ok(allocate_transient_xfb(ctx, targets)?.map(XfbCapture::ReadBack));
+        let own = allocate_transient_xfb(ctx, targets)?;
+        return Ok(own.map(|own| XfbCapture::ReadBack(Box::new(own))));
     }
     let mut bound = [None; 4];
     for target in targets {

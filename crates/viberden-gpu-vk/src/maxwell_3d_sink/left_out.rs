@@ -147,6 +147,11 @@ fn join_spans(spans: &mut Vec<Range<usize>>) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::single_range_in_vec_init,
+    reason = "test offsets are small constants, and one span is a list of spans"
+)]
 mod tests {
     use std::sync::Arc;
 

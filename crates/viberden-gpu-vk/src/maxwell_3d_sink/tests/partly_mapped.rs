@@ -159,7 +159,7 @@ fn the_levels_without_memory_of_a_drawn_texture_are_zero() {
             .unwrap();
     let first = block_surface(PARTLY, 64, 64, 3);
     let last = PARTLY + layouts[2].offset;
-    assert!(last % PAGE == 0 && layouts[2].footprint <= PAGE);
+    assert!(last.is_multiple_of(PAGE) && layouts[2].footprint <= PAGE);
     let mut header = make_tic_a8b8g8r8(PARTLY, 64, 64, true, 3, 1);
     header[3] |= (LEVELS - 1) << 28;
     header[5] |= 1 << 30;

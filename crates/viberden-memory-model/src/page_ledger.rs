@@ -8865,7 +8865,7 @@ mod tests {
         ledger
             .mark_gpu_producer_batch_only(
                 owner,
-                GuestPAddr::new(PAGE + offset),
+                GuestPAddr::new(PAGE.strict_add(offset)),
                 ByteLen::new(len),
                 WorkSeq::new(work_seq),
                 GpuFenceSeq::new(work_seq),
@@ -8877,7 +8877,7 @@ mod tests {
         ledger
             .arm_ro_and_snapshot_pages(
                 &[PageIndex::new(1)],
-                &[(GuestPAddr::new(PAGE + offset), ByteLen::new(len))],
+                &[(GuestPAddr::new(PAGE.strict_add(offset)), ByteLen::new(len))],
             )
             .unwrap()
     }
@@ -9055,7 +9055,8 @@ mod tests {
             random % below
         };
         // The access of the host's pages as the batches told it.
-        let mut access = vec![HostPageAccess::ReadWrite; PAGES as usize];
+        let index = |page: u64| usize::try_from(page).unwrap();
+        let mut access = vec![HostPageAccess::ReadWrite; index(PAGES)];
         let mut shared = 0;
         for work in 1..2000 {
             let owner = test_img_prod(u32::try_from(next(4)).unwrap());
@@ -9083,8 +9084,8 @@ mod tests {
                 }
             };
             for change in batch.transitions() {
-                let first = change.start_host_page.get() as usize;
-                access[first..][..change.host_page_count as usize].fill(change.access);
+                let first = index(change.start_host_page.get());
+                access[first..][..index(change.host_page_count)].fill(change.access);
             }
             for page in (0..PAGES).map(PageIndex::new) {
                 let owners = ledger.page_producers.of(page);
@@ -9104,7 +9105,7 @@ mod tests {
                         .is_empty()
                 });
                 assert_eq!(owners, owners_there.collect::<Vec<_>>(), "{work} {page:?}");
-                let expected = access[page.get() as usize];
+                let expected = access[index(page.get())];
                 assert_eq!(record.cpu_access(), expected, "{work} {page:?}");
             }
         }

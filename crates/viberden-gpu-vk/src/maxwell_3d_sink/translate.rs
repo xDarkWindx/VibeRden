@@ -394,6 +394,10 @@ impl VkMaxwell3dSink {
         Ok((vs_tr, fs_tr))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one independent fact about the draw"
+    )]
     pub(super) fn fetch_and_translate_optional_draw_stages(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
@@ -502,8 +506,7 @@ impl VkMaxwell3dSink {
         )?;
         let passthrough = gs
             .as_ref()
-            .map(|(bc, _)| passthrough_words(bc, written, cmd.attribute_skip_mask))
-            .unwrap_or_default();
+            .map_or_default(|(bc, _)| passthrough_words(bc, written, cmd.attribute_skip_mask));
         // Task and mesh are the first and last stages of a mesh pipeline, so the mesh program goes
         // where a geometry program would.
         let out = if mesh.is_some() {

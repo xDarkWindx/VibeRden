@@ -120,9 +120,11 @@ fn nca_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).map_err(error)? {
         let path = entry.map_err(error)?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let name = name.to_ascii_lowercase();
-        if name.ends_with(".nca") && !name.ends_with(".cnmt.nca") {
+        let has_extension = |name: &Path, extension: &str| {
+            (name.extension()).is_some_and(|found| found.eq_ignore_ascii_case(extension))
+        };
+        let stem = path.file_stem().unwrap_or_default();
+        if has_extension(&path, "nca") && !has_extension(Path::new(stem), "cnmt") {
             files.push(path);
         }
     }
@@ -130,11 +132,11 @@ fn nca_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// The id and the contents of the archive at `path`, or `None` when the emulator has no use for it.
-fn open_archive(
-    path: &Path,
-    keys: &KeySet,
-) -> Result<Option<(u64, Arc<dyn VirtualStorage>)>, String> {
+/// The id of an archive and its contents.
+type OpenArchive = (u64, Arc<dyn VirtualStorage>);
+
+/// The archive at `path`, or `None` when the emulator has no use for it.
+fn open_archive(path: &Path, keys: &KeySet) -> Result<Option<OpenArchive>, String> {
     let file = File::open(path).map_err(|err| err.to_string())?;
     let size = file.metadata().map_err(|err| err.to_string())?.len();
     let mut start = [0; viberden_hos::container::NCA_HEADER_SIZE];

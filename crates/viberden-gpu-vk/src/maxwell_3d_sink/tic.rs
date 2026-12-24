@@ -1662,13 +1662,13 @@ pub(super) fn make_null_decoded_texture_2d(
     target: TexTarget,
     sampler: Maxwell3dSamplerConfig,
 ) -> DecodedTexture2d {
-    let target = target.on_sample_grid();
     static NULL_PIXELS_1: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
     static NULL_PIXELS_6: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
     static NULL_MIP_REGIONS: std::sync::OnceLock<Arc<[Maxwell3dMipCopyRegion]>> =
         std::sync::OnceLock::new();
     static EMPTY_GUEST_RANGES: std::sync::OnceLock<Arc<[viberden_gpu_core::GpuVAddrRange]>> =
         std::sync::OnceLock::new();
+    let target = target.on_sample_grid();
     let (array_layers, pixels) = match target {
         TexTarget::ColorCube | TexTarget::ColorArrayCube => (
             6u32,
@@ -1777,15 +1777,21 @@ fn packed_host_channel(
     source: vk::ComponentSwizzle,
 ) -> vk::ComponentSwizzle {
     use vk::ComponentSwizzle as S;
-    match (format.raw(), source) {
+    match format.raw() {
         // A4B4G4R4 (alpha in the top bits) read as B4G4R4A4.
-        (0x12, S::R) => S::A,
-        (0x12, S::G) => S::R,
-        (0x12, S::B) => S::G,
-        (0x12, S::A) => S::B,
+        0x12 => match source {
+            S::R => S::A,
+            S::G => S::R,
+            S::B => S::G,
+            S::A => S::B,
+            constant => constant,
+        },
         // A1B5G5R5 read as A1R5G5B5.
-        (0x14, S::R) => S::B,
-        (0x14, S::B) => S::R,
+        0x14 => match source {
+            S::R => S::B,
+            S::B => S::R,
+            same => same,
+        },
         _ => source,
     }
 }

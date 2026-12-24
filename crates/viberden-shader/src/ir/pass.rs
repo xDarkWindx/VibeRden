@@ -246,14 +246,8 @@ pub fn collect_resources(
                     format,
                     ..
                 } => {
-                    let is_read = matches!(
-                        node.inst,
-                        Inst::ImageRead { .. } | Inst::ImageAtomicU32 { .. }
-                    );
-                    let is_write = matches!(
-                        node.inst,
-                        Inst::ImageWrite { .. } | Inst::ImageAtomicU32 { .. }
-                    );
+                    let is_read = !matches!(node.inst, Inst::ImageWrite { .. });
+                    let is_write = !matches!(node.inst, Inst::ImageRead { .. });
                     let view = StorageImageView {
                         handle,
                         dim,
@@ -1061,10 +1055,6 @@ struct LocalStoreIndex {
 impl LocalStoreIndex {
     const MAX_ITERS: usize = 32;
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single walk that builds every table of the analysis"
-    )]
     fn build(program: &IrProgram) -> Self {
         let n_blocks = program.blocks.len();
         let mut block_idx_by_id: BTreeMap<BlockId, usize> = BTreeMap::new();

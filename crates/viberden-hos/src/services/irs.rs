@@ -70,12 +70,14 @@ pub const IRS_COMMANDS: &[ServiceCmdMeta] = &[
 #[must_use]
 pub fn encode_irs_shared_memory() -> Vec<u8> {
     let mut page = vec![0_u8; IRS_SHARED_MEMORY_SIZE];
-    for device in page.chunks_exact_mut(IRS_DEVICE_STRIDE).take(IRS_DEVICES) {
-        for (word, value) in device
-            .chunks_exact_mut(4)
+    let (devices, _) = page.as_chunks_mut::<IRS_DEVICE_STRIDE>();
+    for device in devices.iter_mut().take(IRS_DEVICES) {
+        let (words, _) = device.as_chunks_mut::<4>();
+        for (word, value) in words
+            .iter_mut()
             .zip([IR_CAMERA_UNCONNECTED, IR_CAMERA_INTERNAL_READY])
         {
-            word.copy_from_slice(&value.to_le_bytes());
+            *word = value.to_le_bytes();
         }
     }
     page
@@ -189,7 +191,7 @@ impl ServiceHandler for IrsService {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
                 // Bytes 0 and 1 are the controller and its style, which has to be the one given.
-                if handle & 0xFFFF >= IRS_DEVICES as u32 {
+                if (handle & 0xFFFF) as usize >= IRS_DEVICES {
                     return IpcResponse::err(IRS_INVALID_CAMERA_HANDLE);
                 }
                 if req.cmd_id == 309 {

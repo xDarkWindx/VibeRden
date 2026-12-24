@@ -4472,7 +4472,7 @@ impl CliGpuExecDiagnostics {
         self.compute_perf = sink_compute.perf_snapshot();
     }
 
-    fn record_ok(&mut self, stats: SubmitStats) {
+    fn record_ok(&mut self, stats: &SubmitStats) {
         self.submits_ok = self.submits_ok.saturating_add(1);
         self.clears_3d = self.clears_3d.saturating_add(stats.clears_3d);
         self.draws_3d = self.draws_3d.saturating_add(stats.draws_3d);
@@ -5671,7 +5671,7 @@ impl CliMaxwellGpuBackend {
                     d.perf_timing.blit2d_ns = d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
                     d.perf_timing.async_flush_ns =
                         d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
-                    d.record_ok(stats);
+                    d.record_ok(&stats);
                     d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
                 }
                 Ok(completed)
@@ -7075,7 +7075,7 @@ impl AsyncGpuPipelineBackend {
                                         d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
                                     d.perf_timing.async_flush_ns =
                                         d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
-                                    d.record_ok(stats);
+                                    d.record_ok(&stats);
                                     d.record_front_diag(
                                         end.front_ns,
                                         end.front_diag,
@@ -7205,7 +7205,7 @@ impl AsyncGpuPipelineBackend {
                                             .perf_timing
                                             .async_flush_ns
                                             .saturating_add(async_flush_ns);
-                                        d.record_ok(stats);
+                                        d.record_ok(&stats);
                                         d.record_front_diag(
                                             end.front_ns,
                                             end.front_diag,
@@ -8835,10 +8835,13 @@ fn read_host_shared_font(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|err| format!("failed to read shared font `{}`: {err}", path.display()))
 }
 
+/// The bytes of all fonts, where each is, and whether they are those of a console.
+type SharedFontImage = (Vec<u8>, Option<[FontRegion; PL_SHARED_FONT_COUNT]>, bool);
+
 fn load_shared_font_image(
     shared_font_dir: Option<&Path>,
     firmware: Option<&crate::firmware::Firmware>,
-) -> Result<(Vec<u8>, Option<[FontRegion; PL_SHARED_FONT_COUNT]>, bool), String> {
+) -> Result<SharedFontImage, String> {
     if let Some(dir) = shared_font_dir
         && !dir.is_dir()
     {
@@ -8917,6 +8920,10 @@ struct BootServicesInit {
     service_set: ServiceSet,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one service after the other, with the memory each shares with the guest"
+)]
 fn init_boot_services_and_shmem<P: MappingPublisher>(
     kernel: &mut KernelState,
     publisher: &mut P,
@@ -9033,8 +9040,7 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     };
     let archives = resources
         .firmware
-        .map(|firmware| Arc::clone(&firmware.archives))
-        .unwrap_or_default();
+        .map_or_default(|firmware| Arc::clone(&firmware.archives));
     let firmware_gaps = resources.firmware_gaps.cloned().unwrap_or_default();
     if romfs_storage.is_some()
         || save_backend.is_some()
@@ -14761,10 +14767,6 @@ fn merge_policy_layer(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "resolves every setting in precedence order"
-)]
 pub(crate) fn resolve_run_config(
     args: &RunArgs,
     env_result: Result<Option<String>, PolicyProblem>,
@@ -19995,7 +19997,7 @@ mod tests {
             );
         }
         // Storage buffers go by numbers of images too, far from those.
-        let ssbo = image_handle_from_id((0x8000_0000 << 32) | 77).unwrap();
+        let ssbo = image_handle_from_id((0x8000_0000 << 32) | 0x4D).unwrap();
         assert_eq!(image_id_of_owner(ProducerOwner::Image(ssbo)), None);
         let buffer = viberden_types::BufferHandle::from_raw_parts(77, 1).unwrap();
         assert_eq!(image_id_of_owner(ProducerOwner::Buffer(buffer)), None);
@@ -22002,7 +22004,7 @@ mod tests {
         report: &viberden_hos::runner::RunReport,
     ) {
         let mut gpu_diag = super::CliGpuExecDiagnostics::new(true);
-        gpu_diag.record_ok(viberden_gpu_core::maxwell::SubmitStats {
+        gpu_diag.record_ok(&viberden_gpu_core::maxwell::SubmitStats {
             clears_3d: 2,
             draws_3d: 5,
             blits_2d: 1,
@@ -25754,7 +25756,7 @@ mod tests {
 
         let mut diag = super::CliGpuExecDiagnostics::new(false);
         assert!(!diag.vk_validation);
-        diag.record_ok(SubmitStats {
+        diag.record_ok(&SubmitStats {
             clears_3d: 1,
             draws_3d: 2,
             blits_2d: 3,
@@ -35893,11 +35895,14 @@ mod tests {
     fn page_stamps_match_a_range_whose_physical_pages_are_out_of_order() {
         use super::{ContentEpoch, PageIndex};
 
+        /// What is odd about it, stamped pages, runs of memory, and whether they match.
+        type Case = (&'static str, &'static [u64], &'static [(u64, u64)], bool);
+
         let stamps = |pages: &[u64]| -> Vec<(PageIndex, ContentEpoch)> {
             let epoch = ContentEpoch::default();
             pages.iter().map(|&p| (PageIndex::new(p), epoch)).collect()
         };
-        let cases: [(&str, &[u64], &[(u64, u64)], bool); 9] = [
+        let cases: [Case; 9] = [
             (
                 "in order",
                 &[1, 2, 5],
@@ -36966,7 +36971,7 @@ mod tests {
 
         // A counter that is not implemented is named once, and is not an error.
         for uncounted_report_kinds in [1 << 5, 1 << 5, (1 << 5) | (1 << 3)] {
-            diag.record_ok(viberden_gpu_core::maxwell::SubmitStats {
+            diag.record_ok(&viberden_gpu_core::maxwell::SubmitStats {
                 uncounted_reports: 2,
                 uncounted_report_kinds,
                 ..Default::default()
@@ -36989,7 +36994,7 @@ mod tests {
         assert_eq!(diag.exec_errors.len(), 2);
 
         // Draws that were left out are errors, one kind for each kind of draw.
-        diag.record_ok(viberden_gpu_core::maxwell::SubmitStats {
+        diag.record_ok(&viberden_gpu_core::maxwell::SubmitStats {
             undrawn: viberden_gpu_core::maxwell::Undrawn {
                 inline_indexed: 2,
                 textures: 1,

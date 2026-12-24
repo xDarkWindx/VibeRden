@@ -32,8 +32,10 @@ pub(crate) fn session_clock(zone: &str) -> Result<(SessionClock, String), String
         .ok_or_else(|| String::from("the clock of the PC is before 1970"))?;
     let found = if zone == AUTO {
         let samples: Option<Vec<_>> = (0..SAMPLES)
-            .map(|n| now + n * SAMPLE_STEP_SECS)
-            .map(|time| Some((time, host_offset(time)?)))
+            .map(|n| {
+                let time = now.checked_add(n.checked_mul(SAMPLE_STEP_SECS)?)?;
+                Some((time, host_offset(time)?))
+            })
             .collect();
         samples.and_then(|s| time_zone::location_with_offsets(&s))
     } else {
@@ -95,17 +97,15 @@ fn host_offset(time: i64) -> Option<i32> {
     let mut utc = win::SystemTimeParts::default();
     let mut local = win::SystemTimeParts::default();
     let mut local_file = win::FileTime::default();
-    // SAFETY: Every pointer is a live local with the documented layout, and a null zone means the
-    // current one.
-    let ok = unsafe {
-        win::FileTimeToSystemTime(&raw const utc_file, &raw mut utc) != 0
-            && win::SystemTimeToTzSpecificLocalTime(
-                core::ptr::null(),
-                &raw const utc,
-                &raw mut local,
-            ) != 0
-            && win::SystemTimeToFileTime(&raw const local, &raw mut local_file) != 0
-    };
+    let current_zone = core::ptr::null();
+    // SAFETY: Both pointers are live locals with the documented layout.
+    let ok = unsafe { win::FileTimeToSystemTime(&raw const utc_file, &raw mut utc) } != 0
+        // SAFETY: As above, and a null zone means the current one.
+        && unsafe {
+            win::SystemTimeToTzSpecificLocalTime(current_zone, &raw const utc, &raw mut local)
+        } != 0
+        // SAFETY: Both pointers are live locals with the documented layout.
+        && unsafe { win::SystemTimeToFileTime(&raw const local, &raw mut local_file) } != 0;
     let local_units = (u64::from(local_file[1]) << 32) | u64::from(local_file[0]);
     let apart = i64::try_from(local_units)
         .ok()?

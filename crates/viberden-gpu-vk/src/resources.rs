@@ -983,6 +983,10 @@ fn image_with_memory(
 }
 
 /// Creates a 3D `DEVICE_LOCAL` image for resident volumetric storage/sampled textures.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one field of the image"
+)]
 pub(crate) fn create_3d_image_mutable_with_formats(
     ctx: &VkHeadlessContext,
     width: u32,

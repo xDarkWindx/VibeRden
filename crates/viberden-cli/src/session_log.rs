@@ -770,10 +770,11 @@ mod tests {
 
     #[test]
     fn a_program_that_follows_another_goes_on_in_its_log() {
-        let tmp = TempDir::new("append");
-        let path = tmp.0.join("run.log");
         type Open =
             fn(LogSelection, Option<&Path>, Option<&Path>) -> Result<SessionLogWriter, String>;
+
+        let tmp = TempDir::new("append");
+        let path = tmp.0.join("run.log");
         let write = |open: Open, line: &str| {
             let mut writer = open(LogSelection::off(), Some(&path), None).unwrap();
             writer.write_config_line(line).unwrap();

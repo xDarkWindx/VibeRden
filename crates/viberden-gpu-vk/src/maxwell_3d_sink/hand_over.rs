@@ -276,13 +276,13 @@ fn take_memory(
         .iter()
         .fold(0_u64, |sum, &(_, len)| sum.saturating_add(len));
     let unreadable = GpuExecError::InvalidSurface("hand_over_memory_is_not_readable");
-    let mut bytes = vec![0; usize::try_from(len).map_err(|_| unreadable.clone())?];
+    let mut bytes = vec![0; usize::try_from(len).map_err(|_| unreadable)?];
     let mut left = bytes.as_mut_slice();
     for &(start, len) in ranges {
         let (piece, others) = usize::try_from(len)
             .ok()
             .and_then(|len| left.split_at_mut_checked(len))
-            .ok_or_else(|| unreadable.clone())?;
+            .ok_or(unreadable)?;
         if !bus.read_marked_physical_bytes(start, piece) {
             return Err(unreadable);
         }

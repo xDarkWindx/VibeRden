@@ -70,13 +70,12 @@ impl<T: Clone> SharedList<T> {
 
     pub(crate) fn push(&mut self, item: T) {
         let chunks = Arc::make_mut(&mut self.chunks);
-        match chunks.last_mut().filter(|chunk| chunk.len() < CHUNK) {
-            Some(chunk) => Arc::make_mut(chunk).push(item),
-            None => {
-                let mut chunk = Vec::with_capacity(CHUNK);
-                chunk.push(item);
-                chunks.push(Arc::new(chunk));
-            }
+        if let Some(chunk) = chunks.last_mut().filter(|chunk| chunk.len() < CHUNK) {
+            Arc::make_mut(chunk).push(item);
+        } else {
+            let mut chunk = Vec::with_capacity(CHUNK);
+            chunk.push(item);
+            chunks.push(Arc::new(chunk));
         }
         self.len = self.len.saturating_add(1);
     }

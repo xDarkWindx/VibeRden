@@ -192,7 +192,7 @@ mod tests {
 
     /// Adds `bytes` to the immediate offset of a global memory instruction.
     const fn past(instruction: u64, bytes: u64) -> u64 {
-        instruction + (bytes << 20)
+        instruction.strict_add(bytes << 20)
     }
 
     fn buffers(instructions: &[u64]) -> Result<Vec<SsboBinding>, ShaderError> {

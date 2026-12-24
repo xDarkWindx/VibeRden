@@ -228,14 +228,18 @@ impl RecentChanges {
 }
 
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test offsets are small constants"
+)]
+pub(crate) mod tests {
     use super::*;
 
     /// Numbers that look random and are the same on every run.
-    struct Dice(u64);
+    pub(crate) struct Dice(pub(crate) u64);
 
     impl Dice {
-        fn roll(&mut self, sides: u64) -> u64 {
+        pub(crate) fn roll(&mut self, sides: u64) -> u64 {
             self.0 = self
                 .0
                 .wrapping_mul(6_364_136_223_846_793_005)
@@ -243,7 +247,7 @@ mod tests {
             (self.0 >> 33) % sides
         }
 
-        fn ranges(&mut self) -> Vec<(u64, u64)> {
+        pub(crate) fn ranges(&mut self) -> Vec<(u64, u64)> {
             let first = self.roll(40);
             let gap = 1 + self.roll(6);
             let len = self.roll(12);

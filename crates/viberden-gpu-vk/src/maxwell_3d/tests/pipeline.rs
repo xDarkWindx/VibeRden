@@ -1133,6 +1133,10 @@ fn compute_pipeline_key_distinguishes_emulated_d24_and_fallback_log_dedups() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "every state with and without its feature"
+)]
 fn w19_rasterizer_extras_and_depth_bias_validators_gate_features() {
     use crate::maxwell_3d_state::{
         DepthBiasMode, DepthBiasParams, LogicOp, PolygonMode, PrimitiveRestartMode,

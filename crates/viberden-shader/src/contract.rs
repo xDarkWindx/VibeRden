@@ -759,11 +759,11 @@ impl AttributeWords {
                 AttrId::Layer => 25,
                 AttrId::ViewportIndex => 26,
                 AttrId::PointSize => 27,
-                AttrId::Position(c) => 28 + (usize::from(c) & 3),
+                AttrId::Position(c) => usize::from(c & 3).saturating_add(28),
                 AttrId::Generic(slot, c) => {
-                    32 + (usize::from(slot) & 31) * 4 + (usize::from(c) & 3)
+                    usize::from(((slot & 31) << 2) | (c & 3)).saturating_add(32)
                 }
-                AttrId::ClipDistance(plane) => 176 + (usize::from(plane) & 7),
+                AttrId::ClipDistance(plane) => usize::from(plane & 7).saturating_add(176),
                 _ => continue,
             };
             if let Some(bits) = words.0.get_mut(word / 32) {

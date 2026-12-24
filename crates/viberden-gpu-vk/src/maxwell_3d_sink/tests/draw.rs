@@ -1270,6 +1270,10 @@ fn edge_cases_cover_rt_cbuf_clear_and_draw_boundaries() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one draw after another on the same sink"
+)]
 fn edge_cases_cover_draw_base_vertex_instance_rt_and_finish() {
     let mut bus = SparseBus::default();
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
@@ -2898,6 +2902,7 @@ fn w26a1_d3_msaa_mode_and_patches_topology_guards() {
 /// A target of 4x4 pixels with 2x2 samples each is 8x8 texels in guest memory, one per sample.
 #[test]
 fn rtx_a_multisampled_target_is_drawn_on_its_grid_of_samples() {
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
     let (rt_va, vb_va, prog_va, cmd_va) = (
         0x0010_0000u32,
         0x0014_0000u32,
@@ -2957,11 +2962,10 @@ fn rtx_a_multisampled_target_is_drawn_on_its_grid_of_samples() {
     };
     let texels = |bus: &SparseBus| -> Vec<[u8; 4]> {
         bus.read_bytes(u64::from(rt_va), 8 * 8 * 4)
-            .chunks_exact(4)
-            .map(|texel| texel.try_into().unwrap())
-            .collect()
+            .as_chunks()
+            .0
+            .to_vec()
     };
-    const BLUE: [u8; 4] = [0, 0, 255, 255];
     // Middle of sample `i` along an axis: 0.25, 0.75, 1.25... pixels of 4.
     let place = |i: usize| u8::try_from((i * 2 + 1) * 255 / 16).unwrap();
 

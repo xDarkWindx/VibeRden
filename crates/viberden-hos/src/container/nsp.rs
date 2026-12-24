@@ -892,6 +892,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one container that breaks each rule of the parser"
+    )]
     fn nca_and_nsp_reject_missing_keys_bad_magic_and_malformed_sections() {
         let (keys, header_key, kak_app, _) = test_keys();
 

@@ -2873,11 +2873,12 @@ mod tests {
         let words = emit_spirv_with_config(&program, &config.device_caps, &config).unwrap();
         let mut values = BTreeMap::new();
         let mut vectors = BTreeMap::new();
-        let mut at = 5;
-        while at < words.len() {
-            let len = (words[at] >> 16) as usize;
-            let op = words[at] & 0xFFFF;
-            let args = &words[at + 1..at + len];
+        let mut left = &words[5..];
+        while let [first, ..] = *left {
+            let (instruction, rest) = left.split_at((first >> 16) as usize);
+            left = rest;
+            let op = first & 0xFFFF;
+            let args = &instruction[1..];
             if op == OP_CONSTANT {
                 values.insert(args[1], args[2]);
             } else if op == u32::from(OP_COMPOSITE_CONSTRUCT) {
@@ -2896,7 +2897,6 @@ mod tests {
                 };
                 values.insert(id, folded);
             }
-            at += len;
         }
         panic!("no fetch");
     }

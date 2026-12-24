@@ -146,8 +146,8 @@ fn the_vertices_that_a_draw_captures_stay_on_the_card_for_the_draws_that_read_th
             // The validation layer reports accesses that nothing orders.
             for constant in [constant + 1.0, constant] {
                 bus.cpu_write(CONSTANTS, &constant.to_bits().to_le_bytes());
-                let captured = sink.draw(&captures, &mut bus);
-                assert!(captured.is_ok(), "{captured:?} {:?}", sink.last_vk_error);
+                let drawn = sink.draw(&captures, &mut bus);
+                assert!(drawn.is_ok(), "{drawn:?} {:?}", sink.last_vk_error);
                 sink.draw(&copies, &mut bus).unwrap();
             }
             if mode == GpuResidencyMode::Resident {

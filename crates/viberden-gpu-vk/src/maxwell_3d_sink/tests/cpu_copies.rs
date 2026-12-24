@@ -223,7 +223,7 @@ fn every_kind_of_write_makes_the_copy_old() {
     let blitted = assert_copied(scene, &surface);
     assert_ne!(blitted, drawn);
 
-    computer.store(header(TEXTURE), &[3, 2], RED);
+    computer.store(header(TEXTURE), [3, 2], RED);
     let scene = &mut computer.scene;
     let stored = assert_copied(scene, &surface);
     let differs: Vec<usize> = (0..stored.len())

@@ -86,10 +86,10 @@ impl Computer {
     }
 
     /// Stores `color` at `coordinates` of the image of `header`, beside the draws.
-    pub(super) fn store(&mut self, header: [u32; 8], coordinates: &[u32; 2], color: [f32; 4]) {
+    pub(super) fn store(&mut self, header: [u32; 8], coordinates: [u32; 2], color: [f32; 4]) {
         const SUST_2D: u64 =
             (0xEB20 << 48) | (1 << 51) | (4 << 36) | (3 << 33) | (0xF << 20) | PRED_PT | (4 << 8);
-        let registers = color.map(f32::to_bits).into_iter().chain(*coordinates);
+        let registers = color.map(f32::to_bits).into_iter().chain(coordinates);
         let mut program: Vec<u64> = (0..)
             .zip(registers)
             .map(|(register, value)| enc_mov32i(register, value))
@@ -233,11 +233,11 @@ fn what_a_program_writes_through_a_null_pointer_is_gone_and_nobody_waits_for_it(
 fn a_program_waits_for_the_draws_and_the_programs_that_still_read_what_it_writes() {
     // The validation layer reports accesses that nothing orders.
     const OTHER: u64 = 0x0053_0000;
+    const LOAD_R4_AT_R0: u64 = (0xEED4 << 48) | (1 << 45) | PRED_PT | 4;
+    const STORE_R4_AT_R8: u64 = (0xEEDC << 48) | (1 << 45) | PRED_PT | (8 << 8) | 4;
     let load = |to: u8, slot: u64| {
         (0xEF95 << 48) | (slot * 8) << 20 | PRED_PT | (255 << 8) | u64::from(to)
     };
-    const LOAD_R4_AT_R0: u64 = (0xEED4 << 48) | (1 << 45) | PRED_PT | 4;
-    const STORE_R4_AT_R8: u64 = (0xEEDC << 48) | (1 << 45) | PRED_PT | (8 << 8) | 4;
     let mut computer = Computer::new();
     computer.scene.bus.inner.map_zero(OTHER, 0x1000);
     let programs = [

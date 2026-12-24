@@ -132,7 +132,10 @@ impl LdnHostedNetwork {
         put(&mut info, 0, field(&config, 0, 0x10));
         put(&mut info, network_info::SESSION_ID, session_id);
         put(&mut info, network_info::BSSID, &mac);
-        let ssid: String = session_id.iter().map(|b| format!("{b:02x}")).collect();
+        let digits = session_id.iter().flat_map(|byte| [byte >> 4, byte & 0xF]);
+        let ssid: String = digits
+            .filter_map(|digit| char::from_digit(u32::from(digit), 16))
+            .collect();
         put(&mut info, network_info::SSID, &[32]);
         put(
             &mut info,
@@ -1141,6 +1144,10 @@ impl ServiceHandler for LdnClientProcessMonitor {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test offsets are small constants"
+)]
 mod tests {
     use viberden_hw_spec::PlatformFacts;
 
@@ -1205,7 +1212,7 @@ mod tests {
             .result,
             ResultCode::SUCCESS
         );
-        let room = [BufferDescriptorC {
+        let answer = [BufferDescriptorC {
             address: BUF_C0_VA,
             size: u16::try_from(LDN_NETWORK_INFO_SIZE).unwrap(),
         }];
@@ -1215,7 +1222,7 @@ mod tests {
             caller,
             ldn_sess,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &room, 102, &[]),
+            &build_cmif_req(false, &[], &[], &[], &[], &answer, 102, &[]),
         );
         assert_eq!(scan.result, ResultCode::SUCCESS);
         assert_eq!(

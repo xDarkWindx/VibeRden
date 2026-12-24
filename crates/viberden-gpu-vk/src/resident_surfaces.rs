@@ -619,8 +619,11 @@ impl DirtySurfaceIndex {
             st.pending_pre_marks.retain(|(s, _)| *s > seq);
         }
         st.worker_ranges.clear();
-        st.worker_ranges
-            .extend(surfaces.into_iter().flat_map(|table| table.drawn_memory()));
+        st.worker_ranges.extend(
+            surfaces
+                .into_iter()
+                .flat_map(ResidentSurfaceTable::drawn_memory),
+        );
         st.worker_count = surfaces.map_or(0, ResidentSurfaceTable::dirty_count);
         self.rebuild_and_publish_locked(&mut st);
     }
@@ -1650,6 +1653,10 @@ pub(crate) mod tests {
     }
 
     /// The lookups and counts say what a search through all surfaces says.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "a handful of surfaces of 100 bytes"
+    )]
     fn check_lookups(table: &ResidentSurfaceTable, images: &[u64]) {
         let mut there: Vec<u64> = table.values().map(|entry| entry.image_id).collect();
         there.sort_unstable();

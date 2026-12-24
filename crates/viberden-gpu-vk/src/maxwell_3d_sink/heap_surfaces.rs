@@ -221,10 +221,7 @@ impl CachedBindlessHeapState {
                 continue;
             };
             for texture in self.mip_chain_candidates.starting_at(first) {
-                let over_change = texture
-                    .phys_ranges
-                    .as_deref()
-                    .is_none_or(|ranges| touched(ranges));
+                let over_change = texture.phys_ranges.as_deref().is_none_or(&touched);
                 if over_change && !has_slot(found, texture.slot) {
                     again.push(texture.slot);
                 }

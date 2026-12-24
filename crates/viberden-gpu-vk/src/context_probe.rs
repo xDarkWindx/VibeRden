@@ -333,6 +333,10 @@ pub(crate) fn check_instance_api_version(raw: Option<u32>) -> Res<()> {
 }
 
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one thing that the installation has or lacks"
+)]
 pub(crate) struct InstanceAvail {
     pub(crate) val_layer: bool,
     pub(crate) debug: bool,

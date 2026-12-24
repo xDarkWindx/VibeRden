@@ -874,20 +874,18 @@ impl TextureDecodeCache {
     }
 
     /// The texture that was decoded from the same bytes, which `read` watches from now on.
-    fn find_same_bytes(&mut self, read: TextureRead) -> Result<TicDecodedData, TextureRead> {
+    fn find_same_bytes(&mut self, read: &mut TextureRead) -> Option<TicDecodedData> {
         let same = |entry: &&mut TextureDecodeCacheEntry| {
             entry.footprint == read.footprint && entry.content_hash == read.content_hash
         };
-        let Some(entry) = self.entries.get_mut(&read.key).filter(same) else {
-            return Err(read);
-        };
+        let entry = self.entries.get_mut(&read.key).filter(same)?;
         if !entry.volatile && read.watch.as_ref().is_some_and(TextureWatch::is_complete) {
             let content_id = entry.decoded.content_id;
             note_pages(&mut self.content_stamps, content_id, read.watch.as_ref());
-            entry.watch = read.watch;
+            entry.watch = read.watch.take();
         }
         self.hits = self.hits.saturating_add(1);
-        Ok(entry.use_again(read.seq))
+        Some(entry.use_again(read.seq))
     }
 
     pub(super) fn get_or_decode_inner(
@@ -914,16 +912,16 @@ impl TextureDecodeCache {
             if let Some(content_hash) =
                 Self::read_and_hash_guest_bytes(tic.address, footprint, tic.is_sparse, bus, scratch)
             {
-                let read = match self.find_same_bytes(TextureRead {
+                let mut read = TextureRead {
                     key,
                     seq,
                     footprint,
                     content_hash,
                     watch,
-                }) {
-                    Ok(decoded) => return Ok(decoded),
-                    Err(read) => read,
                 };
+                if let Some(decoded) = self.find_same_bytes(&mut read) {
+                    return Ok(decoded);
+                }
                 let base = tic.address.get();
                 let raw_guest = scratch.tex_raw_scratch.as_slice();
                 let recompress_bc3 = self.should_recompress_astc_bc3();
@@ -1008,16 +1006,16 @@ impl TextureDecodeCache {
         } else {
             bus.read_gpu(tic.address, &mut raw_guest)?;
         }
-        let read = TextureRead {
+        let mut read = TextureRead {
             key,
             seq,
             footprint,
             content_hash: crate::maxwell_3d::fnv1a_128_fast(&raw_guest),
             watch,
         };
-        Ok(match self.find_same_bytes(read) {
-            Ok(decoded) => BatchTexPrepare::Hit(decoded),
-            Err(read) => BatchTexPrepare::Pending(PendingBatchTexDecode {
+        Ok(match self.find_same_bytes(&mut read) {
+            Some(decoded) => BatchTexPrepare::Hit(decoded),
+            None => BatchTexPrepare::Pending(PendingBatchTexDecode {
                 tic: *tic,
                 read,
                 raw_guest,

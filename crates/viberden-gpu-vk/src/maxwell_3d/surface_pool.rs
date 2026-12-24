@@ -42,11 +42,10 @@ impl PooledSurfaceImage {
             // SAFETY: the pool only takes images that no GPU work refers to any more.
             unsafe { dev.destroy_image_view(view, None) };
         }
-        // SAFETY: as above, and the memory is only bound to this image.
-        unsafe {
-            dev.destroy_image(self.image, None);
-            dev.free_memory(self.memory, None);
-        }
+        // SAFETY: as above.
+        unsafe { dev.destroy_image(self.image, None) };
+        // SAFETY: only this image was bound to the memory.
+        unsafe { dev.free_memory(self.memory, None) };
     }
 }
 

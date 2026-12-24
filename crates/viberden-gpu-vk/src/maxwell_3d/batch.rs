@@ -599,9 +599,9 @@ impl Maxwell3dVkSession {
             };
             self.end_active_render_pass(&dev, cb);
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (writers, writes) = buffer_writers(&self.device_limits);
+            let (writers, write_access) = buffer_writers(&self.device_limits);
             let pre_bar = vk::MemoryBarrier::default()
-                .src_access_mask(writes)
+                .src_access_mask(write_access)
                 .dst_access_mask(Acc::TRANSFER_READ);
             // SAFETY: `cb` is recording outside any render pass.
             unsafe {
@@ -858,16 +858,16 @@ impl Maxwell3dVkSession {
         &mut self,
         dev: &ash::Device,
         cb: vk::CommandBuffer,
-        (writers, writes): (Stg, Acc),
-        (readers, reads): (Stg, Acc),
+        (writers, write_access): (Stg, Acc),
+        (readers, read_access): (Stg, Acc),
     ) {
         if writers.is_empty() {
             return;
         }
         self.end_active_render_pass(dev, cb);
         let mem_bar = vk::MemoryBarrier::default()
-            .src_access_mask(writes)
-            .dst_access_mask(reads);
+            .src_access_mask(write_access)
+            .dst_access_mask(read_access);
         // SAFETY: `cb` is recording outside any render pass.
         unsafe {
             dev.cmd_pipeline_barrier(

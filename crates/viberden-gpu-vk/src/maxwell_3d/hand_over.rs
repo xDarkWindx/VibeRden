@@ -475,20 +475,18 @@ const ANY_STEP: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
 
 impl Maxwell3dVkSession {
     /// Makes the new surface and those of the rest, with the bytes that the old ones held.
-    pub(crate) fn resident_hand_over(&mut self, req: HandOverReq) -> Res<()> {
+    pub(crate) fn resident_hand_over(&mut self, req: &HandOverReq) -> Res<()> {
         let mut transient = DrawTransient::empty();
         // The table lets go of the old images first, so that making room cannot take one of them.
         let mut sources = Vec::with_capacity(req.plan.sources.len());
         for part in &req.plan.sources {
-            match self.resident_surfaces.take_out(&part.key) {
-                Some(entry) => sources.push(entry),
-                None => {
-                    self.retire_resident_surfaces(sources)?;
-                    return Err(E::RecorderStateViolation("hand_over_source_is_gone"));
-                }
-            }
+            let Some(entry) = self.resident_surfaces.take_out(&part.key) else {
+                self.retire_resident_surfaces(sources)?;
+                return Err(E::RecorderStateViolation("hand_over_source_is_gone"));
+            };
+            sources.push(entry);
         }
-        let res = self.record_hand_over(&req, &mut sources, &mut transient);
+        let res = self.record_hand_over(req, &mut sources, &mut transient);
         self.pending_transient.merge_from(&mut transient);
         self.retire_resident_surfaces(sources)?;
         res?;

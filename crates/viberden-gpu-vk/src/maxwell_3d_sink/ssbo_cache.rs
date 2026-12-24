@@ -1183,12 +1183,11 @@ impl SsboContentCache {
         // them. What is beside them on their page is in memory. A page that something else wrote
         // (another window, a surface, a report) has them there and nowhere else: `bus.read_gpu`
         // lands them.
-        if !dirty_pages.is_empty() {
-            if let Some(entry) = self.entries.get(&entry_base)
-                && !entry.hot_pages.is_empty()
-            {
-                dirty_pages.retain(|p| !entry.is_hot_page(*p));
-            }
+        if !dirty_pages.is_empty()
+            && let Some(entry) = self.entries.get(&entry_base)
+            && !entry.hot_pages.is_empty()
+        {
+            dirty_pages.retain(|p| !entry.is_hot_page(*p));
         }
         let written = if dirty_pages.is_empty() {
             Vec::new()

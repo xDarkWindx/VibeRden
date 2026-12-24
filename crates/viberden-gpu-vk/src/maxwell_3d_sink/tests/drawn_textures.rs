@@ -803,12 +803,12 @@ fn the_heap_leaves_out_textures_that_are_not_read_as_float() {
     // G24R8 with unsigned stencil and normalized depth.
     let depth_stencil = |swizzle: u32| {
         let mut words = color;
-        words[0] = 0x0E | (4 << 7) | (2 << 10) | (2 << 13) | (2 << 16) | (swizzle * 0o1111 << 19);
+        words[0] = 0x0E | (4 << 7) | (2 << 10) | (2 << 13) | (2 << 16) | ((swizzle * 0o1111) << 19);
         words
     };
     let integer = {
         let mut words = color;
-        words[0] = (words[0] & !(0o7777 << 7)) | (4 * 0o1111 << 7);
+        words[0] = (words[0] & !(0o7777 << 7)) | ((4 * 0o1111) << 7);
         words
     };
     let target = |words| heap_tic_target(&TicDescriptor::decode(words).unwrap());
@@ -1303,8 +1303,8 @@ fn a_texture_of_one_dimension_shows_the_first_row_of_what_was_drawn() {
         scene.paint(surface, 4, RED);
         // A line has one row, whatever its header says.
         let line = make_tic_a8b8g8r8(TEXTURE, WIDTH, 4, true, 0, 0);
-        let shown = [5_u32, 40].map(|x| {
-            let at = (x as f32 + 0.5) / WIDTH as f32;
+        let shown = [5_u16, 40].map(|x| {
+            let at = (f32::from(x) + 0.5) / f32::from(WIDTH as u16);
             scene.show_at(LINE, &[at.to_bits()]);
             scene.sample(line, 0)
         });

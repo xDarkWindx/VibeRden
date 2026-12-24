@@ -5009,10 +5009,6 @@ error={err_msg}
         Ok((final_arc, code_hash, isa, tr))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "forwards typed and unnormalized sampled texture masks for resident compute retranslation"
-    )]
     pub(crate) fn retranslate_for_resident(
         &mut self,
         qmd: &viberden_gpu_core::QmdDescriptor,
@@ -5117,10 +5113,6 @@ error={err_msg}
         self.translate_compute_cached_with_tex_traits(qmd, code, isa, ComputeTexTraits::default())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "forwards typed, unnormalized, and buffer texture masks to cached translation"
-    )]
     fn translate_compute_cached_with_tex_traits(
         &mut self,
         qmd: &viberden_gpu_core::QmdDescriptor,
@@ -5131,10 +5123,6 @@ error={err_msg}
         self.translate_compute_cached_with_arc_and_hash(qmd, code, None, None, isa, tex)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "supports zero-copy Arc<[u8]> pointer equality and precomputed FNV-1a bytecode hash"
-    )]
     fn translate_compute_cached_with_arc_and_hash(
         &mut self,
         qmd: &viberden_gpu_core::QmdDescriptor,
@@ -5445,14 +5433,11 @@ fn with_jump_tables(
                 "kepler_compute_missing_jump_table_cbuf",
             ))?;
         if u64::from(offset).saturating_add(4) > u64::from(cb.size) {
-            return Err(out_of_bounds.clone());
+            return Err(out_of_bounds);
         }
         let addr = cb.address.get().checked_add(u64::from(offset));
         let mut word = [0u8; 4];
-        bus.read_gpu(
-            GpuVAddr::new(addr.ok_or_else(|| out_of_bounds.clone())?),
-            &mut word,
-        )?;
+        bus.read_gpu(GpuVAddr::new(addr.ok_or(out_of_bounds)?), &mut word)?;
         Ok(u32::from_le_bytes(word))
     };
     let mut buf = code.to_vec();

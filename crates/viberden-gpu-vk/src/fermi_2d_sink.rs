@@ -224,7 +224,6 @@ pub(crate) type BlitOffsetPair = ([vk::Offset3D; 2], [vk::Offset3D; 2]);
 
 /// Validates blit parameters, applies `clip_rect`, and computes Vulkan `[src_offsets, dst_offsets]`.
 /// Returns `Ok(None)` when `clip_rect` yields an empty destination intersection (clean no-op).
-#[expect(clippy::similar_names, reason = "x and y pairs of the same quantity")]
 pub(crate) fn compute_fermi2d_blit_regions(
     op: &Maxwell2dBlitOp,
 ) -> Result<Option<BlitOffsetPair>, GpuExecError> {

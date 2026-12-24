@@ -1059,11 +1059,9 @@ pub(super) fn try_resolve_resident_tex_binding(
         return Ok((false, None));
     };
     ctx.through_memory = "levels_or_layers";
-    if texture.is_chain() && !texture.is_3d() {
-        if texture.bind_drawn_chain(ctx, bus)? {
-            return Ok((true, None));
-        }
-        // An array or a cube may be one surface with all of its layers.
+    // If not, an array or a cube may be one surface with all of its layers.
+    if texture.is_chain() && !texture.is_3d() && texture.bind_drawn_chain(ctx, bus)? {
+        return Ok((true, None));
     }
     if !texture.has_one_level() {
         return Ok((false, None));

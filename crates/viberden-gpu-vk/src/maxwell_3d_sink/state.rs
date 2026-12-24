@@ -997,6 +997,10 @@ pub(super) fn resolve_fixed_point_size_bits(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one independent fact about the draw"
+)]
 pub(super) fn resolve_draw_rasterizer_and_bias(
     cmd: &Maxwell3dDrawSnapshot,
     topology: Maxwell3dTopology,

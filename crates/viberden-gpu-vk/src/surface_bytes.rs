@@ -614,6 +614,10 @@ fn plain_surfaces(start: u64, len: u64) -> Option<Vec<ResidentSurfaceKey>> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test offsets are small constants"
+)]
 mod tests {
     use super::*;
 
@@ -702,12 +706,8 @@ mod tests {
         assert_eq!(plan.sources[0].layers[0].guest_at, None);
         assert_eq!(plan.sources[0].layers[0].pieces[1].offset, 0x800);
         // A surface in one piece has nothing to put together.
-        assert!(
-            HandOver::plan(&tiled(0x9000, 64, 16), &[&old])
-                .unwrap()
-                .gathered()
-                .is_empty()
-        );
+        let whole = HandOver::plan(&tiled(0x9000, 64, 16), &[&old]).unwrap();
+        assert_eq!(whole.gathered(), []);
         // Bytes that are not whole words, and one that the surface has twice.
         let all = tiled(0x1000, 64, 64);
         for bad in [
@@ -790,7 +790,7 @@ mod tests {
         };
         let new = linear(0x10_0000, 0x100, 1);
         let plan = HandOver::plan(&new, &[&old]).unwrap();
-        assert!(plan.from_memory.is_empty());
+        assert_eq!(plan.from_memory, []);
         let mut at = 0x10_0100;
         for key in &plan.rest {
             assert_eq!(key.phys_ranges[0].0, at);

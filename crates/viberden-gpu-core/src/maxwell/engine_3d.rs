@@ -9856,6 +9856,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one draw before the registers are written and one after"
+    )]
     fn draw_decodes_point_size_and_point_sprite_registers() -> Result<(), Box<dyn std::error::Error>>
     {
         let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;

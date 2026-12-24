@@ -40,6 +40,7 @@ use crate::{
 };
 
 const PAGE: u64 = GUEST_PAGE_SIZE;
+const PAGE_LEN: usize = 0x1000;
 
 type HookHostSlot = Arc<Mutex<Option<Arc<HostMemory<FlatGuestMap, HookLander>>>>>;
 
@@ -7327,7 +7328,7 @@ impl ProducerLander for Arc<CopyLander> {
             .filter(|(of, ..)| *of == written)
             .find_map(|(_, start, bytes)| {
                 let from = usize::try_from(paddr.get().checked_sub(*start)?).unwrap();
-                bytes.get(from..from + dst.len())
+                bytes.get(from..)?.get(..dst.len())
             })
             .is_some_and(|bytes| {
                 dst.copy_from_slice(bytes);
@@ -7357,8 +7358,8 @@ impl CopyHost {
     fn new(read_trap_mode: ReadTrapMode) -> Self {
         let hp = probe_host_page_size().unwrap();
         let gran = probe_allocation_granularity().unwrap().max(PAGE);
-        let dram_bytes = ByteLen::new(gran * 2);
-        let bits = gran.trailing_zeros() + 3;
+        let dram_bytes = ByteLen::new(gran.strict_mul(2));
+        let bits = gran.trailing_zeros().strict_add(3);
         let (memory, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, bits).unwrap();
         let config = HostMemoryConfig {
             dram_bytes,
@@ -7394,7 +7395,7 @@ impl CopyHost {
         )
         .unwrap();
         host.device_memory()
-            .write_physical(pa, &[0x11; 2 * PAGE as usize])
+            .write_physical(pa, &[0x11; 2 * PAGE_LEN])
             .unwrap();
         Self {
             host: Arc::new(host),
@@ -7410,7 +7411,10 @@ impl CopyHost {
         self.host
             .advance_image_producer_work_seq(
                 make_image_handle(image),
-                &[(GuestPAddr::new(self.pa.get() + at), ByteLen::new(len))],
+                &[(
+                    self.pa.checked_add(ByteLen::new(at)).unwrap(),
+                    ByteLen::new(len),
+                )],
                 GpuFenceSeq::new(written),
                 WorkSeq::new(written),
             )
@@ -7418,7 +7422,11 @@ impl CopyHost {
     }
 
     fn copy(&self, at: u64, len: usize, written: u64, byte: u8) -> (WorkSeq, u64, Vec<u8>) {
-        (WorkSeq::new(written), self.pa.get() + at, vec![byte; len])
+        (
+            WorkSeq::new(written),
+            self.pa.get().strict_add(at),
+            vec![byte; len],
+        )
     }
 
     fn read(&self, at: u64, len: usize) -> Option<Vec<u8>> {
@@ -7426,7 +7434,7 @@ impl CopyHost {
         self.host
             .open_producer_view(WriterId::HleService(0))
             .unwrap()
-            .read_bytes(GuestVAddr::new(self.va.get() + at), &mut bytes)
+            .read_bytes(self.va.checked_add(ByteLen::new(at)).unwrap(), &mut bytes)
             .ok()?;
         Some(bytes)
     }
@@ -7434,7 +7442,8 @@ impl CopyHost {
     /// Whether the guest reads and writes the page at `at` without a trap.
     fn direct(&self, at: u64) -> (bool, bool) {
         let direct = |write| {
-            self.arena.classify_access(self.va.get() + at, 1, write)
+            self.arena
+                .classify_access(self.va.get().strict_add(at), 1, write)
                 == crate::fastmem::FastmemAccessCause::Marked
         };
         (direct(false), direct(true))
@@ -7457,17 +7466,17 @@ fn the_cpu_reads_what_the_gpu_wrote_from_copies_until_the_next_write() {
     assert_eq!(memory.read(0x110, 1), None, "there is no copy");
     assert_eq!(memory.lander.waits.load(Ordering::Relaxed), 0);
 
-    let first = memory.copy(0x100, PAGE as usize, 5, 0xA);
+    let first = memory.copy(0x100, PAGE_LEN, 5, 0xA);
     memory.lander.copies.lock().unwrap().push(first);
     assert_eq!(memory.read(0x110, 1), None, "one of the two");
     let second = memory.copy(0x140, 0x20, 6, 0xB);
     memory.lander.copies.lock().unwrap().push(second);
     assert_eq!(memory.read(0x110, 1), Some(vec![0xA]));
     let read = memory.pieces_read();
-    let mut page = vec![0x11; PAGE as usize];
+    let mut page = vec![0x11; PAGE_LEN];
     page[0x100..].fill(0xA);
     page[0x140..0x160].fill(0xB);
-    assert_eq!(memory.read(0, PAGE as usize), Some(page));
+    assert_eq!(memory.read(0, PAGE_LEN), Some(page));
     assert_eq!(memory.pieces_read(), read, "guest memory has the page now");
     // Writes still have to wait for the GPU, and so has the page that nobody read.
     assert_eq!(memory.direct(0), (true, false));
@@ -7492,7 +7501,7 @@ fn the_cpu_reads_what_the_gpu_wrote_from_copies_until_the_next_write() {
     assert_eq!(memory.direct(0), (false, false));
     assert_eq!(memory.direct(PAGE), (false, false));
     assert_eq!(memory.read(0x110, 1), None);
-    let newer = memory.copy(0x100, PAGE as usize, 7, 0xC);
+    let newer = memory.copy(0x100, PAGE_LEN, 7, 0xC);
     memory.lander.copies.lock().unwrap().push(newer);
     assert_eq!(
         memory.read(0x13F, 2),

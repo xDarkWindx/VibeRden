@@ -1250,6 +1250,10 @@ pub(super) fn coalesce_overlapping_va_ssbos(
     coalesce_overlapping_va_ssbos_into(acc, Vec::new(), bus, last_err)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "finds the overlapping buffers of a draw and gives each group one place"
+)]
 fn coalesce_overlapping_va_ssbos_into(
     mut acc: StageSsboAcc,
     mut out_owners: Vec<SsboRangeOwner>,

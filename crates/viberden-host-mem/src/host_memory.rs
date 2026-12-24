@@ -1895,11 +1895,7 @@ impl<T, L> HostMemory<T, L> {
             fastmem_cb_unmapped: self.fastmem_cb_unmapped.load(Ordering::Relaxed),
             fastmem_cb_protected: self.fastmem_cb_protected.load(Ordering::Relaxed),
             fastmem_cb_marked: self.fastmem_cb_marked.load(Ordering::Relaxed),
-            prepared: self
-                .preparer
-                .get()
-                .map(MemoryPreparer::progress)
-                .unwrap_or_default(),
+            prepared: self.preparer.get().map_or_default(MemoryPreparer::progress),
         }
     }
 

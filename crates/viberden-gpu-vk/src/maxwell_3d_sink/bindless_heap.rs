@@ -358,15 +358,13 @@ pub(super) fn finalize_heap_decoded_tex(
     target: TexTarget,
     tic: &TicDescriptor,
     decoded: TicDecodedData,
-) -> Result<Option<DecodedTexture2d>, GpuExecError> {
-    let Some(decoded) = retarget_decoded_texture(decoded, target) else {
-        return Ok(None);
-    };
+) -> Option<DecodedTexture2d> {
+    let decoded = retarget_decoded_texture(decoded, target)?;
     let guest_range = decoded.guest_ranges.first().copied().or_else(|| {
         viberden_gpu_core::GpuVAddrRange::new(tic.address, ByteLen::new(decoded.guest_footprint))
             .ok()
     });
-    Ok(Some(DecodedTexture2d {
+    Some(DecodedTexture2d {
         stage: ShaderStage::Fragment,
         slot,
         width: decoded.width,
@@ -392,7 +390,7 @@ pub(super) fn finalize_heap_decoded_tex(
         pixels: decoded.pixels,
         astc_gpu_block_dims: decoded.astc_gpu_block_dims,
         sampler: Maxwell3dSamplerConfig::default(),
-    }))
+    })
 }
 
 /// Decodes a batch of snapshotted heap textures across CPU cores in parallel (deswizzle + all
@@ -494,7 +492,7 @@ pub(super) fn flush_heap_decode_batch(
             Ok(decoded) => {
                 let committed = cache.commit_batch_decode(item.pending, decoded);
                 let finalized = finalize_heap_decoded_tex(slot, target, &tic, committed);
-                on_tex(slot, finalized);
+                on_tex(slot, Ok(finalized));
             }
             Err(err) => on_tex(slot, Err(err)),
         }
@@ -749,7 +747,7 @@ pub(super) fn fetch_bindless_heap(
                             finalize_heap_decoded_tex(index, target, &decoded_tic, decoded);
                         accept_heap_tex(
                             index,
-                            finalized,
+                            Ok(finalized),
                             &mut out,
                             &mut cache,
                             &mut preload_batch,

@@ -1,4 +1,9 @@
 //! Sink tests by subject, with the fake buses and pushbuffer builders they share.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    reason = "sizes, offsets and colours of the scenes are small constants"
+)]
 
 mod buffers;
 mod captures;

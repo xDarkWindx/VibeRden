@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
 use viberden_types::{
-    ByteLen, CpuContext, CpuCore, CpuEnv, CpuInterruptHandle, GuestPAddr, GuestVAddr, HaltReason,
-    InterruptMask, KernelObjectHandle, WriterId,
+    ByteLen, CodeStats, CpuContext, CpuCore, CpuEnv, CpuInterruptHandle, GuestPAddr, GuestVAddr,
+    HaltReason, InterruptMask, KernelObjectHandle, WriterId,
 };
 
 use crate::SvcId;
@@ -215,6 +215,8 @@ struct SharedMultiCoreState<P, I, H> {
     fatal_error: Option<RunnerError>,
     total_steps: u64,
     max_steps: Option<u64>,
+    /// Of the cores that have ended.
+    code_stats: CodeStats,
 }
 
 impl<P, I, H> SharedMultiCoreState<P, I, H>
@@ -417,6 +419,7 @@ where
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
+            code: self.code_stats,
         }
     }
 }
@@ -620,6 +623,7 @@ where
                 fatal_error: None,
                 total_steps: 0,
                 max_steps: None,
+                code_stats: CodeStats::default(),
             },
         })
     }
@@ -691,7 +695,7 @@ where
 
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(cores.len());
-            for (core_idx, (core, env)) in cores.into_iter().enumerate() {
+            for (core_idx, (mut core, env)) in cores.into_iter().enumerate() {
                 let core_id = u8::try_from(core_idx).unwrap_or(0);
                 let shared_ref = &shared;
                 let cv_ref = &sched_cv;
@@ -702,7 +706,7 @@ where
                 let spawn_res = builder.spawn_scoped(scope, move || {
                     run_core_worker(
                         core_id,
-                        core,
+                        &mut core,
                         env,
                         shared_ref,
                         cv_ref,
@@ -710,6 +714,8 @@ where
                         &clock_ref,
                         &interrupts_ref,
                     );
+                    let mut st = shared_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.code_stats.add(&core.code_stats());
                 });
                 if let Ok(h) = spawn_res {
                     handles.push(h);
@@ -845,7 +851,7 @@ where
 )]
 fn run_core_worker<C, E, P, I, H>(
     core_id: u8,
-    mut core: C,
+    core: &mut C,
     mut env: E,
     shared: &Mutex<SharedMultiCoreState<P, I, H>>,
     sched_cv: &Condvar,
@@ -896,7 +902,7 @@ fn run_core_worker<C, E, P, I, H>(
                     .pending_icache
                     .get_mut(core_idx)
                     .map_or(IcacheDrain::None, PendingCoreIcache::take);
-                if let Err(err) = apply_icache_to_core(&mut core, &pending_ic) {
+                if let Err(err) = apply_icache_to_core(core, &pending_ic) {
                     st.set_fatal(err, interrupts);
                     sched_cv.notify_all();
                     return;
@@ -1101,7 +1107,7 @@ fn run_core_worker<C, E, P, I, H>(
         let executed = env.ticks_executed();
         let local_icache = env.drain_icache_invalidation();
 
-        if let Err(err) = apply_icache_to_core(&mut core, &local_icache) {
+        if let Err(err) = apply_icache_to_core(core, &local_icache) {
             let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
             st.active_running_cores = st.active_running_cores.saturating_sub(1);
             st.set_fatal(err, interrupts);
@@ -1198,7 +1204,7 @@ fn run_core_worker<C, E, P, I, H>(
                 let outcome = {
                     let state = &mut *st;
                     let mut host = MultiCoreSvcHost {
-                        core: &mut core,
+                        core: &mut *core,
                         publisher: &mut state.publisher,
                         pending_icache: &mut state.pending_icache,
                         interrupts,

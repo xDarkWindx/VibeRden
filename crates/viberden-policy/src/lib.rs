@@ -24,12 +24,12 @@ pub use log_selection::{
     read_env_stats,
 };
 pub use registry::{
-    AstcDecodeMode, CpuAccuracyMode, CpuThreadingMode, DepthD24EarlyZMode, DetachedSurfaceMode,
-    ENV_POLICY_VAR, FastmemFaultSiteMode, FeedbackBarrierMode, GpuResidencyMode, GuestMemoryMode,
-    ImageAliasMode, MemoryLayoutMode, PageRewatchMode, PolicyId, PolicyResolution, PolicySelection,
-    PolicySet, PresentFilterMode, PresentFilterSpec, ProducerCpuWriteMode, ReadTrapMode,
-    ReadbackEagerMode, RequirementResolutionAction, StorageSpeedMode, decide_requirement_action,
-    read_env_policy,
+    AstcDecodeMode, CpuAccuracyMode, CpuColdCodeMode, CpuThreadingMode, DepthD24EarlyZMode,
+    DetachedSurfaceMode, ENV_POLICY_VAR, FastmemFaultSiteMode, FeedbackBarrierMode,
+    GpuResidencyMode, GuestMemoryMode, ImageAliasMode, MemoryLayoutMode, PageRewatchMode, PolicyId,
+    PolicyResolution, PolicySelection, PolicySet, PresentFilterMode, PresentFilterSpec,
+    ProducerCpuWriteMode, ReadTrapMode, ReadbackEagerMode, RequirementResolutionAction,
+    StorageSpeedMode, decide_requirement_action, read_env_policy,
 };
 pub use spec::{
     ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,

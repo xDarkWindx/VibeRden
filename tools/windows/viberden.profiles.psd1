@@ -31,7 +31,7 @@
     fast = @{
         Description  = 'Relaxed performance profile matching --perf-preset fast (split GPU, resident, overlay, eager readback, GPU ASTC)'
         StatsTokens  = @()
-        PolicyTokens = @('gpu_threading=split', 'gpu_residency=resident', 'producer_cpu_write=overlay', 'readback_eager=history', 'fastmem_fault_site=keep', 'page_rewatch=learned', 'feedback_barrier=general', 'astc_decode=gpu')
+        PolicyTokens = @('gpu_threading=split', 'gpu_residency=resident', 'producer_cpu_write=overlay', 'readback_eager=history', 'fastmem_fault_site=keep', 'page_rewatch=learned', 'cpu_cold_code=interpret', 'feedback_barrier=general', 'astc_decode=gpu')
         Env          = @{}
     }
     full = @{

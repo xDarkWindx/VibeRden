@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use viberden_memory_model::KernelZeroKind;
 use viberden_types::{
-    ByteLen, Cpsr, CpuContextA32, CpuCoreA32, Fpscr, GuestPAddr, GuestVAddr, HaltReason,
+    ByteLen, CodeStats, Cpsr, CpuContextA32, CpuCoreA32, Fpscr, GuestPAddr, GuestVAddr, HaltReason,
     InterruptMask, KernelObjectHandle, WriterId,
 };
 
@@ -1009,6 +1009,7 @@ where
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
+            code: CodeStats::default(),
         }
     }
 }

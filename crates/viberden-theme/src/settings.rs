@@ -6,6 +6,8 @@ use std::fmt::{self, Write as _};
 use viberden_policy::{GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicySet};
 use viberden_types::Platform;
 
+/// Policy that goes with several cores.
+const COLD_CODE: &str = "cpu_cold_code";
 /// Maximum persisted settings file size (`64 KiB`).
 pub const MAX_SETTINGS_BYTES: usize = 65_536;
 /// Minimum log aggregation window in seconds (`1 s`).
@@ -754,7 +756,19 @@ impl GuiSettings {
         if multicore {
             self.perf_policies
                 .insert(String::from("cpu_threading"), String::from("multicore"));
+            self.interpret_cold_code();
         }
+    }
+
+    fn interpret_cold_code(&mut self) {
+        self.perf_policies
+            .insert(String::from(COLD_CODE), String::from("interpret"));
+    }
+
+    fn runs_on_several_cores(&self) -> bool {
+        self.perf_policies
+            .get("cpu_threading")
+            .is_some_and(|mode| mode == "multicore")
     }
 
     /// Resets CPU backend, GPU residency, and all hidden Performance Lab overrides to safe defaults.
@@ -885,6 +899,14 @@ impl GuiSettings {
         for (pol_key, pol_mode) in &self.perf_policies {
             let _ = writeln!(out, "policy_{pol_key}={pol_mode}");
         }
+        if self.runs_on_several_cores() && !self.perf_policies.contains_key(COLD_CODE) {
+            // Says that the player chose the default, see `from_kv_str`.
+            let _ = writeln!(
+                out,
+                "policy_{COLD_CODE}={}",
+                PolicyId::CpuColdCode.spec().default_mode
+            );
+        }
         if let Some(ref sd) = self.sd_dir {
             let _ = writeln!(out, "sd_dir={sd}");
         }
@@ -965,6 +987,14 @@ impl GuiSettings {
             apply_kv(&mut cfg, key, val, line_no)?;
         }
         cfg.validate()?;
+        // A build that did not know the policy yet saved this choice of the player without it.
+        let knew_it = raw
+            .lines()
+            .filter_map(|line| line.split_once('=')?.0.trim().strip_prefix("policy_"))
+            .any(|name| name == COLD_CODE);
+        if cfg.runs_on_several_cores() && !knew_it {
+            cfg.interpret_cold_code();
+        }
         Ok(cfg)
     }
 }
@@ -1314,6 +1344,21 @@ mod tests {
         let kv = cfg.to_kv_string();
         let parsed = GuiSettings::from_kv_str(&kv).unwrap();
         assert_eq!(parsed, cfg);
+
+        // The preset as a build saved it that did not know the policy yet.
+        let line = "policy_cpu_cold_code=interpret\n";
+        assert!(kv.contains(line));
+        let from_before = GuiSettings::from_kv_str(&kv.replace(line, "")).unwrap();
+        assert_eq!(from_before, cfg);
+        // Turned off by the player: it stays off.
+        cfg.perf_policies.remove("cpu_cold_code");
+        let turned_off = GuiSettings::from_kv_str(&cfg.to_kv_string()).unwrap();
+        assert_eq!(turned_off, cfg);
+        // Nothing to add with one core.
+        cfg.apply_fast_perf_preset(false);
+        assert!(!cfg.perf_policies.contains_key("cpu_cold_code"));
+        assert!(!cfg.to_kv_string().contains("cpu_cold_code"));
+        assert_eq!(GuiSettings::from_kv_str(&cfg.to_kv_string()).unwrap(), cfg);
 
         cfg.reset_perf_policies_to_exact();
         assert!(!cfg.has_non_default_perf_policies());

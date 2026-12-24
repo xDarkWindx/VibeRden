@@ -1120,6 +1120,62 @@ const CPU_ACCURACY_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::CpuColdCode` (`docs/architecture.md` §6).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CpuColdCodeMode {
+    /// Every block is translated before it runs (`translate`).
+    #[default]
+    Translate,
+    /// A block runs in the interpreter until it has shown that it comes back (`interpret`).
+    Interpret,
+}
+
+impl CpuColdCodeMode {
+    /// Every declared `cpu_cold_code` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Translate, Self::Interpret];
+
+    /// Canonical lowercase mode token matching `PolicyId::CpuColdCode`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Translate => "translate",
+            Self::Interpret => "interpret",
+        }
+    }
+
+    /// Parses a `cpu_cold_code` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for CpuColdCodeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const CPU_COLD_CODE_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(CpuColdCodeMode::Translate.as_str());
+const CPU_COLD_CODE_SPEC: PolicySpec = PolicySpec {
+    name: "cpu_cold_code",
+    modes: &[
+        CPU_COLD_CODE_EXACT,
+        PolicyModeSpec::relaxed(
+            CpuColdCodeMode::Interpret.as_str(),
+            "runs a block of a 64-bit game in the interpreter the first times, so that no guest thread stands still for the translation of code that does not come back",
+            None,
+            false,
+        ),
+    ],
+    default_mode: CpuColdCodeMode::Translate.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 /// Typed modes declared for `PolicyId::CpuThreading` (`docs/architecture.md` §5.1–§5.3).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CpuThreadingMode {
@@ -1414,6 +1470,8 @@ define_policy_ids! {
     CpuAccuracy => (cpu_accuracy, CPU_ACCURACY_SPEC, CPU_ACCURACY_EXACT),
     /// Guest CPU host-threading policy (`exact | multicore`, §5.1–§5.3).
     CpuThreading => (cpu_threading, CPU_THREADING_SPEC, CPU_THREADING_EXACT),
+    /// How code of the guest runs the first times (`translate | interpret`, §6).
+    CpuColdCode => (cpu_cold_code, CPU_COLD_CODE_SPEC, CPU_COLD_CODE_EXACT),
     /// Resident GPU layout and bindless feedback-barrier policy (`exact | general`, §8.2).
     FeedbackBarrier => (feedback_barrier, FEEDBACK_BARRIER_SPEC, FEEDBACK_BARRIER_EXACT),
     /// ASTC texture decoding execution target (`cpu | gpu`, §8.1).
@@ -1701,6 +1759,12 @@ impl PolicySet {
     #[must_use]
     pub fn cpu_accuracy_mode(&self) -> CpuAccuracyMode {
         CpuAccuracyMode::from_mode_name(self.mode_name(PolicyId::CpuAccuracy)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`CpuColdCodeMode`] selected for `PolicyId::CpuColdCode`.
+    #[must_use]
+    pub fn cpu_cold_code_mode(&self) -> CpuColdCodeMode {
+        CpuColdCodeMode::from_mode_name(self.mode_name(PolicyId::CpuColdCode)).unwrap_or_default()
     }
 
     /// Returns the typed [`CpuThreadingMode`] selected for `PolicyId::CpuThreading`.

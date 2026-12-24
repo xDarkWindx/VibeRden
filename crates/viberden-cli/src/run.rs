@@ -109,18 +109,19 @@ use viberden_memory_model::{
     MappingEpochClock, PageRewatchConfig, ProducerOwner, ReadTrapMode,
 };
 use viberden_policy::{
-    CpuAccuracyMode, GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem,
-    PolicySet, ProducerCpuWriteMode,
+    CpuAccuracyMode, CpuColdCodeMode, GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicyOrigin,
+    PolicyProblem, PolicySet, ProducerCpuWriteMode,
 };
 #[cfg(feature = "dynarmic")]
 use viberden_policy::{CpuThreadingMode, GuestMemoryMode, PageRewatchMode};
 #[cfg(feature = "dynarmic")]
 use viberden_types::CpuInterruptHandle;
 use viberden_types::{
-    ByteLen, ChannelHandle, ContentEpoch, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv,
-    CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE, GpuFenceSeq,
-    GpuVAddr, GuestArch, GuestPAddr, GuestVAddr, ImageHandle, InstructionCacheOp,
-    KernelObjectHandle, MappingEpoch, PageIndex, Platform, TitleId, WorkSeq, WriterId,
+    ByteLen, ChannelHandle, CodeStats, ContentEpoch, CpuContext, CpuContextA32, CpuCore,
+    CpuCoreA32, CpuEnv, CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT,
+    GUEST_PAGE_SIZE, GpuFenceSeq, GpuVAddr, GuestArch, GuestPAddr, GuestVAddr, ImageHandle,
+    InstructionCacheOp, KernelObjectHandle, MappingEpoch, PageIndex, Platform, TitleId, WorkSeq,
+    WriterId,
 };
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_types::{HaltReason, InterruptMask};
@@ -222,6 +223,11 @@ const DYNARMIC_FLAG_DEFINE_UNPREDICTABLE: u32 =
 #[cfg(feature = "dynarmic")]
 const DYNARMIC_FLAG_ALLOW_UNSAFE: u32 =
     viberden_cpu_dynarmic::abi::CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS;
+
+/// `CONFIG_FLAG_INTERPRET_COLD_BLOCKS` bit (`1 << 9`, `cpu_cold_code=interpret`).
+#[cfg(feature = "dynarmic")]
+const DYNARMIC_FLAG_INTERPRET_COLD: u32 =
+    viberden_cpu_dynarmic::abi::CONFIG_FLAG_INTERPRET_COLD_BLOCKS;
 
 type ProducerLandCallback =
     dyn Fn(LandRequest) -> Result<LandOutcome, CoherenceFaultKind> + Send + Sync;
@@ -8105,16 +8111,18 @@ const fn guest_arch_str(arch: GuestArch) -> &'static str {
 fn detect_guest_arch(image: &GuestImage<'_>) -> Result<GuestArch, String> {
     match image {
         GuestImage::Nro(_) => Ok(GuestArch::A64),
-        GuestImage::Exefs { npdm_bytes, .. } => {
-            let npdm = NpdmMetadata::parse(npdm_bytes)
-                .map_err(|err| format!("failed to parse NPDM metadata: {err}"))?;
-            Ok(if npdm.header.is_64_bit {
-                GuestArch::A64
-            } else {
-                GuestArch::A32
-            })
-        }
+        GuestImage::Exefs { npdm_bytes, .. } => guest_arch_from_npdm(npdm_bytes),
     }
+}
+
+fn guest_arch_from_npdm(npdm_bytes: &[u8]) -> Result<GuestArch, String> {
+    let npdm = NpdmMetadata::parse(npdm_bytes)
+        .map_err(|err| format!("failed to parse NPDM metadata: {err}"))?;
+    Ok(if npdm.header.is_64_bit {
+        GuestArch::A64
+    } else {
+        GuestArch::A32
+    })
 }
 
 /// Guest binary image passed to single-CPU and dual-CPU execution paths.
@@ -9799,6 +9807,7 @@ fn create_dynarmic_core_opt_fastmem<E: CpuEnv>(
 #[cfg(feature = "dynarmic")]
 #[expect(
     clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
     reason = "internal helper creates N DynarmicA64 cores sharing one ExclusiveMonitor and FastmemArena"
 )]
 fn create_dynarmic_multicore_set<E: CpuEnv>(
@@ -9808,6 +9817,7 @@ fn create_dynarmic_multicore_set<E: CpuEnv>(
     mode: CoreExecutionMode,
     allow_unsafe: bool,
     enable_cycle_counting: bool,
+    interpret_cold: bool,
     fastmem_arena: Option<&Arc<FastmemArena>>,
     gpu_residency_mode: GpuResidencyMode,
     fault_site_policy: viberden_policy::FastmemFaultSiteMode,
@@ -9871,6 +9881,11 @@ fn create_dynarmic_multicore_set<E: CpuEnv>(
         }
         | if enable_unsafe {
             DYNARMIC_FLAG_ALLOW_UNSAFE
+        } else {
+            0
+        }
+        | if interpret_cold {
+            DYNARMIC_FLAG_INTERPRET_COLD
         } else {
             0
         };
@@ -10071,6 +10086,20 @@ fn format_service_diag_summary_line(diag: &ServiceDiagnostics) -> String {
         diag.bsd_infinite_timeout_immediate_returns,
         diag.audout_instant_releases
     )
+}
+
+/// How the cores got through new code, when the interpreter runs it first.
+fn format_code_stats_line(stats: &CodeStats) -> Option<String> {
+    (*stats != CodeStats::default()).then(|| {
+        format!(
+            "cold_code: stops={} interpreted_blocks={} translations={} translated_ms={} longest_us={}",
+            stats.cold_stops,
+            stats.cold_runs,
+            stats.translations,
+            stats.translation.as_millis(),
+            stats.longest_translation.as_micros()
+        )
+    })
 }
 
 fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
@@ -13691,6 +13720,7 @@ fn build_run_report(
         service_gaps: ipc.gaps().clone(),
         gpu_counters: ipc.gpu_counters(),
         ipc_diag: ipc.ipc_diag_stats(),
+        code: viberden_types::CodeStats::default(),
     }
 }
 
@@ -14749,7 +14779,7 @@ pub(crate) fn resolve_run_config(
     if let Some(crate::args::PerfPreset::Fast) = args.log.perf_preset {
         merge_policy_layer(
             &mut merged,
-            "gpu_residency=resident,producer_cpu_write=overlay,readback_eager=history,fastmem_fault_site=keep,page_rewatch=learned,gpu_threading=split,cpu_accuracy=fast,feedback_barrier=general,astc_decode=gpu",
+            "gpu_residency=resident,producer_cpu_write=overlay,readback_eager=history,fastmem_fault_site=keep,page_rewatch=learned,gpu_threading=split,cpu_accuracy=fast,cpu_cold_code=interpret,feedback_barrier=general,astc_decode=gpu",
             "--perf-preset",
         )?;
     }
@@ -14848,6 +14878,19 @@ pub(crate) fn resolve_run_config(
     })
 }
 
+/// What of this run keeps the interpreter away from code that runs for the first time.
+fn why_cold_code_is_translated(args: &RunArgs, policies: &PolicySet) -> Option<&'static str> {
+    if policies.mode_name(PolicyId::CpuBackend) != "dynarmic-fast" {
+        Some("only cpu_backend=dynarmic-fast leaves code untranslated")
+    } else if policies.cpu_threading_mode() != CpuThreadingMode::Multicore {
+        Some("requires cpu_threading=multicore")
+    } else if policies.cpu_accuracy_mode() == CpuAccuracyMode::Exact || args.max_steps.is_some() {
+        Some("cpu_accuracy=exact and --max-steps count ticks, which the interpreted blocks do not")
+    } else {
+        None
+    }
+}
+
 /// Adapts the chosen policies to the run and refuses the modes it cannot honour.
 fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), String> {
     if args.log.record_trace.is_some() {
@@ -14861,6 +14904,12 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             viberden_policy::EXP_GPU_FRONT_BACK,
             "record_trace requires synchronous exact GPU execution",
         );
+    }
+
+    if policies.cpu_cold_code_mode() == CpuColdCodeMode::Interpret
+        && let Some(reason) = why_cold_code_is_translated(args, policies)
+    {
+        let _ = policies.downgrade_to_exact(PolicyId::CpuColdCode, reason);
     }
 
     for &id in PolicyId::ALL {
@@ -14894,6 +14943,7 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::AstcDecode
             | PolicyId::StorageSpeed
             | PolicyId::GuestMemory
+            | PolicyId::CpuColdCode
             | PolicyId::ImageAlias => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             PolicyId::CpuAccuracy => {
@@ -15007,6 +15057,14 @@ fn apply_program(
             .map_err(|err| format!("failed to parse main.npdm: {err}"))?;
         let title = TitleId::new(npdm.aci.title_id);
         apply_title_profile(args, &mut out, title, &crate::title_profile::host_dirs())?;
+    }
+    if out.policies.cpu_cold_code_mode() == CpuColdCodeMode::Interpret
+        && guest_arch_from_npdm(npdm_bytes)? == GuestArch::A32
+    {
+        let _ = out.policies.downgrade_to_exact(
+            PolicyId::CpuColdCode,
+            "a 32-bit program runs on a core without it",
+        );
     }
     out.dram_layout = dram_layout_for_platform(out.platform, &out.policies)?;
     let dram = dram_override.unwrap_or_else(|| resolve_dram_bytes(out.dram_layout));
@@ -17790,6 +17848,11 @@ fn log_run_stop_with_swapchain(
     {
         let ipc_line = format_ipc_diag_summary_line(&report.ipc_diag);
         write_res = writer.write_config_line(&format!("[Stop] {}", ipc_line.trim_end()));
+        if write_res.is_ok()
+            && let Some(code) = format_code_stats_line(&report.code)
+        {
+            write_res = writer.write_config_line(&format!("[Stop] {code}"));
+        }
     }
     if write_res.is_ok()
         && let Some((sw_stats, sw_dropped)) = swapchain_present
@@ -18776,6 +18839,8 @@ fn execute_run_guest_backend(
                         .max(1);
                     let use_cycle_counting =
                         args.max_steps.is_some() || cpu_accuracy == CpuAccuracyMode::Exact;
+                    let interpret_cold =
+                        resolved.policies.cpu_cold_code_mode() == CpuColdCodeMode::Interpret;
                     run_with_multicore_host_fastmem(dram_bytes, rewatch, core_count, |host| {
                         prepare_guest_memory(host, &resolved.policies)?;
                         let arena = host.fastmem_arena().cloned();
@@ -18802,6 +18867,7 @@ fn execute_run_guest_backend(
                                     mode,
                                     allow_unsafe,
                                     use_cycle_counting,
+                                    interpret_cold,
                                     arena.as_ref(),
                                     residency,
                                     fault_site_policy,
@@ -21890,6 +21956,7 @@ mod tests {
                 nvdrv_gpfifo_entries_rejected: 11,
             },
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         let json = super::format_run_report_json(
             &resolved,
@@ -22054,6 +22121,7 @@ mod tests {
             service_gaps: ServiceGapReport::default(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         let mut zero_gpu = super::CliGpuExecDiagnostics::new(false);
         zero_gpu.pipelines_evicted = 9;
@@ -27047,6 +27115,7 @@ mod tests {
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let vk_val_diag = super::CliGpuExecDiagnostics::new(true);
@@ -27222,6 +27291,7 @@ mod tests {
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let mut dump_err_diag = clean_diag.clone();
@@ -29657,6 +29727,7 @@ mod tests {
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let summary = super::RunArtifactSummary {
@@ -32089,6 +32160,81 @@ mod tests {
             assert!(err.contains(&file.display().to_string()), "{err}");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn code_is_interpreted_first_only_where_the_run_can_do_it() {
+        use viberden_policy::CpuColdCodeMode::{self, Interpret, Translate};
+
+        let mut args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("dummy.nro")),
+            cpu: Some(CpuBackend::DynarmicFast),
+            sd_dir: None,
+            argv: None,
+            max_steps: None,
+            max_frames: None,
+            platform: None,
+            platform_explicit: false,
+            no_config: true,
+            json: false,
+            log: crate::args::RunLogArgs {
+                perf_preset: Some(crate::args::PerfPreset::Fast),
+                policy: Some(String::from("cpu_threading=multicore")),
+                ..crate::args::RunLogArgs::default()
+            },
+        };
+        let resolve = |args: &RunArgs| resolve_run_config(args, Ok(None)).unwrap();
+        // The mode, and whether the log says why it is not the one that was asked for.
+        let effective = |config: &super::ResolvedRunConfig| -> (CpuColdCodeMode, bool) {
+            let log = config.policies.format_effective_log();
+            let told = log.contains("safe_downgrade: cpu_cold_code=translate: ");
+            (config.policies.cpu_cold_code_mode(), told)
+        };
+        let config = resolve(&args);
+        assert_eq!(effective(&config), (Interpret, false));
+
+        let mut npdm = build_synthetic_npdm_64bit(0x0100_0000_0000_4000, 0x10_0000);
+        let (of_program, _) = super::apply_program(&args, &config, &npdm, Some(1 << 30)).unwrap();
+        assert_eq!(effective(&of_program), (Interpret, false));
+        npdm[0x0C] = 0; // 32-bit code and address space
+        let (of_program, _) = super::apply_program(&args, &config, &npdm, Some(1 << 30)).unwrap();
+        assert_eq!(effective(&of_program), (Translate, true));
+
+        args.max_steps = NonZeroU64::new(16);
+        assert_eq!(effective(&resolve(&args)), (Translate, true));
+        args.max_steps = None;
+        for policy in [
+            "cpu_threading=exact",
+            "cpu_threading=multicore,cpu_accuracy=exact",
+        ] {
+            args.log.policy = Some(String::from(policy));
+            assert_eq!(effective(&resolve(&args)), (Translate, true), "{policy}");
+        }
+        args.log.policy = Some(String::from("cpu_threading=multicore"));
+        args.cpu = Some(CpuBackend::Dynarmic);
+        assert_eq!(effective(&resolve(&args)), (Translate, true));
+
+        args.log.perf_preset = None;
+        assert_eq!(effective(&resolve(&args)), (Translate, false));
+    }
+
+    #[test]
+    fn the_log_says_how_new_code_ran() {
+        let stats = viberden_types::CodeStats {
+            cold_stops: 5,
+            cold_runs: 40,
+            translations: 3,
+            translation: std::time::Duration::from_micros(12_345),
+            longest_translation: std::time::Duration::from_micros(6_789),
+        };
+        assert_eq!(
+            super::format_code_stats_line(&stats).unwrap(),
+            "cold_code: stops=5 interpreted_blocks=40 translations=3 translated_ms=12 longest_us=6789"
+        );
+        assert_eq!(
+            super::format_code_stats_line(&viberden_types::CodeStats::default()),
+            None
+        );
     }
 
     #[test]
@@ -34548,6 +34694,7 @@ mod tests {
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         report.svc_histogram.insert(0x21, 7);
         report.svc_histogram.insert(0x26, 1);
@@ -34784,6 +34931,7 @@ mod tests {
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         finish_run_session_artifacts(
             &empty_args,
@@ -34829,6 +34977,7 @@ mod tests {
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         finish_run_session_artifacts(
             &clean_args,
@@ -35940,6 +36089,7 @@ mod tests {
             service_gaps: ServiceGapReport::default(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         let mut text = String::new();
         super::append_text_gpu_exec_diag(&mut text, &report, Some(&gpu_diag));
@@ -36352,6 +36502,7 @@ mod tests {
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         super::log_run_stop_with_swapchain(
             log_arc.as_ref(),
@@ -36863,6 +37014,7 @@ mod tests {
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
+            code: viberden_types::CodeStats::default(),
         };
         finish_run_session_artifacts(
             &args,

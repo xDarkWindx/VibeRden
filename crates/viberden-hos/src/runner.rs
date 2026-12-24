@@ -18,9 +18,9 @@ use std::sync::Arc;
 use viberden_hw_spec::PlatformFacts;
 use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
 use viberden_types::{
-    ActiveInterrupts, ByteLen, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuMemoryFault,
-    CpuStateError, GuestPAddr, GuestVAddr, HaltReason, InternalFaultKind, InterruptControlError,
-    InterruptMask, KernelObjectHandle, WriterId,
+    ActiveInterrupts, ByteLen, CodeStats, CpuContext, CpuControlError, CpuCore, CpuEnv,
+    CpuMemoryFault, CpuStateError, GuestPAddr, GuestVAddr, HaltReason, InternalFaultKind,
+    InterruptControlError, InterruptMask, KernelObjectHandle, WriterId,
 };
 
 use crate::cheats::CheatEngine;
@@ -414,6 +414,8 @@ pub struct RunReport {
     pub gpu_counters: HeadlessGpuCounters,
     /// Live snapshot of defensive IPC buffer, truncation, and chunked-streaming counters.
     pub ipc_diag: IpcDiagStats,
+    /// How the cores got through new code, all of them together.
+    pub code: CodeStats,
 }
 
 /// Per-thread architectural execution state tracked by [`GuestMachine`].
@@ -1392,6 +1394,7 @@ where
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
+            code: self.core.code_stats(),
         }
     }
 }

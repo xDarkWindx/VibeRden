@@ -506,6 +506,7 @@ where
             return Err(RunnerError::InvalidConfig("quantum_ticks must be non-zero"));
         }
 
+        kernel.published_page_table_mut().watch_code();
         let tls_allocator = TlsSlotAllocator::for_process(main_tls_va, &mut kernel);
         let mut threads = BTreeMap::new();
         threads.insert(

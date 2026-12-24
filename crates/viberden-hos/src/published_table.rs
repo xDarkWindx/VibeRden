@@ -83,8 +83,9 @@ pub struct VaTranslation {
 pub struct PublishedPageTable {
     runs: Vec<PublishedVaRun>,
     epoch: MappingEpoch,
-    /// Where executable memory came, went or changed since [`Self::take_code_changes`].
-    code_changes: Vec<(GuestVAddr, ByteLen)>,
+    /// Where executable memory came, went or changed since [`Self::take_code_changes`], from
+    /// [`Self::watch_code`] on.
+    code_changes: Option<Vec<(GuestVAddr, ByteLen)>>,
 }
 
 impl PublishedPageTable {
@@ -94,7 +95,7 @@ impl PublishedPageTable {
         Self {
             runs: Vec::new(),
             epoch: initial_epoch,
-            code_changes: Vec::new(),
+            code_changes: None,
         }
     }
 
@@ -176,7 +177,11 @@ impl PublishedPageTable {
                     perms,
                 } => {
                     if perms.contains(MemoryPermission::EXECUTE) {
-                        self.code_changes.push((va_start, len));
+                        if let Some(changes) = &mut self.code_changes
+                            && !len.is_zero()
+                        {
+                            changes.push((va_start, len));
+                        }
                     } else {
                         self.note_code(va_start, len);
                     }
@@ -255,15 +260,24 @@ impl PublishedPageTable {
         Ok(self.epoch)
     }
 
+    /// Notes changes of code from here on, for cores that begin to run. What the loader mapped is
+    /// no change to them, and a table without cores has nobody to take the notes.
+    pub fn watch_code(&mut self) {
+        self.code_changes = Some(Vec::new());
+    }
+
     /// Takes the addresses whose translated code the cores must forget. Games give memory back
     /// hundreds of times per second, and none of it ever held code.
     #[must_use]
     pub fn take_code_changes(&mut self) -> Vec<(GuestVAddr, ByteLen)> {
-        core::mem::take(&mut self.code_changes)
+        self.code_changes.as_mut().map_or_default(core::mem::take)
     }
 
     /// Remembers the executable parts of `[va_start, va_start + len)`, about to change.
     fn note_code(&mut self, va_start: GuestVAddr, len: ByteLen) {
+        let Some(changes) = &mut self.code_changes else {
+            return;
+        };
         let start = va_start.get();
         let end = start.saturating_add(len.get());
         let first = self
@@ -276,8 +290,7 @@ impl PublishedPageTable {
                 break;
             }
             if run.perms.contains(MemoryPermission::EXECUTE) {
-                self.code_changes
-                    .push((GuestVAddr::new(from), ByteLen::new(to.saturating_sub(from))));
+                changes.push((GuestVAddr::new(from), ByteLen::new(to.saturating_sub(from))));
             }
         }
     }
@@ -411,7 +424,7 @@ impl PublishedPageTable {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch};
 
     use super::{
@@ -430,6 +443,17 @@ mod tests {
         }
     }
 
+    pub(crate) fn map_code(table: &mut PublishedPageTable) {
+        let code = VaMappingUpdate::Map {
+            va_start: GuestVAddr::new(0x7000_0000),
+            len: ByteLen::new(0x1000),
+            paddr: GuestPAddr::new(0x10_0000),
+            perms: MemoryPermission::READ_EXECUTE,
+        };
+        let epoch = table.current_epoch().checked_next().unwrap();
+        table.apply_batch(&batch(epoch.get(), vec![code])).unwrap();
+    }
+
     #[test]
     fn only_addresses_that_held_or_get_code_are_code_changes() {
         let map = |va, len, perms| VaMappingUpdate::Map {
@@ -445,7 +469,13 @@ mod tests {
         let data = MemoryPermission::READ_WRITE;
         let code = MemoryPermission::READ_EXECUTE;
         let mut table = PublishedPageTable::new(MappingEpoch::ZERO);
-        let mut epoch = 0;
+        // The code of the program, before any core runs.
+        let loaded = batch(1, vec![map(0x8000, 0x1000, code)]);
+        table.apply_batch(&loaded).unwrap();
+        assert_eq!(table.take_code_changes(), []);
+        table.watch_code();
+        assert_eq!(table.take_code_changes(), []);
+        let mut epoch = 1;
         let mut changes = |updates| {
             epoch += 1;
             table.apply_batch(&batch(epoch, updates)).unwrap();
@@ -455,9 +485,12 @@ mod tests {
                 .map(|(va, len)| (va.get(), len.get()))
                 .collect::<Vec<_>>()
         };
-        // Data comes and goes.
+        // Data comes and goes, and code of no length.
         assert_eq!(changes(vec![map(0x1000, 0x3000, data)]), []);
-        assert_eq!(changes(vec![unmap(0x2000, 0x1000)]), []);
+        assert_eq!(
+            changes(vec![unmap(0x2000, 0x1000), map(0x2000, 0, code)]),
+            []
+        );
         // Code comes, on memory that was there and on new memory.
         assert_eq!(changes(vec![map(0x3000, 0x3000, code)]), [(0x3000, 0x3000)]);
         // Memory beside it changes.

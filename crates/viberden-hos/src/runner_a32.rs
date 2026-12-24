@@ -205,6 +205,7 @@ where
         if config.quantum_ticks == 0 {
             return Err(RunnerError::InvalidConfig("quantum_ticks must be >= 1"));
         }
+        kernel.published_page_table_mut().watch_code();
         let tls_allocator = TlsSlotAllocator::for_process(main_tls_va, &mut kernel);
         let mut threads = BTreeMap::new();
         threads.insert(
@@ -1638,6 +1639,15 @@ mod tests {
         )
         .expect("machine init");
         (machine, main)
+    }
+
+    #[test]
+    fn a_machine_notes_changes_of_code_from_its_start() {
+        let (mut machine, _) = make_machine(Vec::new(), RunnerConfig::default());
+        let table = machine.kernel.published_page_table_mut();
+        assert_eq!(table.take_code_changes(), []);
+        crate::published_table::tests::map_code(table);
+        assert_eq!(table.take_code_changes().len(), 1);
     }
 
     #[test]

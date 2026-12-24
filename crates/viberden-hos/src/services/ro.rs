@@ -1295,6 +1295,7 @@ mod tests {
         assert_eq!(r_nrr.result, ResultCode::SUCCESS);
 
         // LoadModule succeeds and returns mapped alias-code base address with RX/R/RW+BSS perms.
+        kernel.published_page_table_mut().watch_code();
         let r_mod = send_cmif(
             &mut router,
             &mut kernel,

@@ -624,6 +624,18 @@ pub enum GlobalMemSize {
     U128,
 }
 
+impl GlobalMemSize {
+    pub(super) const fn bytes(self) -> u32 {
+        match self {
+            Self::U8 | Self::S8 => 1,
+            Self::U16 | Self::S16 => 2,
+            Self::B32 => 4,
+            Self::B64 => 8,
+            Self::B128 | Self::U128 => 16,
+        }
+    }
+}
+
 /// Maxwell `SM_53` global memory load cache operator (`LDG` bits `[47:46]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GlobalLoadCache {

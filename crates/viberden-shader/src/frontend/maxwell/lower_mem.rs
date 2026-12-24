@@ -83,7 +83,7 @@ impl LowerCtx<'_> {
     /// the same predicate is that pointer, whatever the registers held before.
     fn resolve_ssbo_addr(
         &mut self,
-        addr: GlobalMemAddr,
+        (addr, access_bytes): (GlobalMemAddr, u32),
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(u32, u32, ValueId), ShaderError> {
@@ -193,7 +193,9 @@ impl LowerCtx<'_> {
             return Ok((lo.binding, lo.byte_offset, dyn_off));
         }
 
-        if !hi_mismatch && let Some(target) = self.table_address((base_val, hi_val), imm_off, guard)
+        if !hi_mismatch
+            && let Some(target) =
+                self.table_address((base_val, hi_val), (imm_off, access_bytes), guard)
         {
             return Ok(target);
         }
@@ -272,7 +274,7 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let desc = decode_ldg(raw);
         let (cbuf_binding, cbuf_byte_offset, byte_offset) =
-            self.resolve_ssbo_addr(desc.addr, guard, offset)?;
+            self.resolve_ssbo_addr((desc.addr, desc.size.bytes()), guard, offset)?;
         match desc.size {
             GlobalMemSize::B32 => {
                 let val = self.emit(
@@ -381,7 +383,7 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let desc = decode_stg(raw, offset)?;
         let (cbuf_binding, cbuf_byte_offset, byte_offset) =
-            self.resolve_ssbo_addr(desc.addr, guard, offset)?;
+            self.resolve_ssbo_addr((desc.addr, desc.size.bytes()), guard, offset)?;
         if matches!(
             desc.size,
             GlobalMemSize::U8 | GlobalMemSize::S8 | GlobalMemSize::U16 | GlobalMemSize::S16
@@ -548,7 +550,7 @@ impl LowerCtx<'_> {
         }
 
         let (cbuf_binding, cbuf_byte_offset, byte_offset) =
-            self.resolve_ssbo_addr(desc.addr, guard, offset)?;
+            self.resolve_ssbo_addr((desc.addr, 4), guard, offset)?;
 
         if desc.op == GlobalAtomOp::Cas {
             if !desc.operand_reg.is_multiple_of(2) {

@@ -87,14 +87,18 @@ impl LowerCtx<'_> {
         })
     }
 
-    /// Buffer and byte offset of an access `delta` bytes past the address in `lo` and `hi`, when
-    /// the program loaded that address from a table.
+    /// Buffer and byte offset of an access to `access_bytes` that are `delta` past the address in
+    /// `lo` and `hi`, when the program loaded that address from a table. `None` for one before it:
+    /// the memory that is bound starts at the first of the pointers.
     pub(super) fn table_address(
         &mut self,
         (lo, hi): (ValueId, ValueId),
-        delta: u32,
+        (delta, access_bytes): (u32, u32),
         guard: Option<ValueId>,
     ) -> Option<(u32, u32, ValueId)> {
+        let past_access = u32::try_from(delta.cast_signed())
+            .ok()?
+            .checked_add(access_bytes)?;
         let (word, at_pointer) = self.loaded_word(lo, guard, MAX_ADDRESS_DEPTH)?;
         let (high_word, _) =
             self.loaded_word(self.strip_carry_of(hi, lo, guard), guard, MAX_ADDRESS_DEPTH)?;
@@ -110,8 +114,7 @@ impl LowerCtx<'_> {
         let memory = table.pack(TablePart::Memory)?;
         let place = table.pack(TablePart::Place)?;
 
-        // An access is 16 bytes at most.
-        let reach = (at_pointer && delta.cast_signed() >= 0).then(|| delta.saturating_add(16));
+        let reach = at_pointer.then_some(past_access);
         self.program
             .table_reach
             .entry((word.binding, memory))
@@ -234,7 +237,9 @@ mod tests {
         let with = |rest: &[u64]| buffers(&[&load, rest, &[EXIT]].concat()).unwrap();
 
         let stores = with(&[past(STORE, 0x10), STORE]);
-        assert_eq!(named(&stores)[1..], expected(table, true, 0x20));
+        assert_eq!(named(&stores)[1..], expected(table, true, 0x14));
+        let loads = with(&[past(LOAD_POINTER, 0x18)]);
+        assert_eq!(named(&loads)[1..], expected(table, false, 0x20));
         assert_eq!(named(&stores)[0].0, 0x110);
 
         // An index moves the address any distance past the pointer.
@@ -247,15 +252,12 @@ mod tests {
             named(&with(&[STORE, add_index, STORE]))[1..],
             expected(table, true, 0)
         );
-        // So does going back.
-        let before = STORE | 0xFF_FFFCu64 << 20;
-        assert_eq!(named(&with(&[before]))[1..], expected(table, true, 0));
 
         let load_4 = past(LOAD_POINTER, 4);
         let shifted = [LOAD_INDEX, ENTRY_LO, ENTRY_HI, load_4, STORE, EXIT];
         let table = PointerTable { first: 4, ..table };
         let shifted = buffers(&shifted).unwrap();
-        assert_eq!(named(&shifted)[1..], expected(table, true, 0x10));
+        assert_eq!(named(&shifted)[1..], expected(table, true, 4));
     }
 
     #[test]
@@ -267,6 +269,10 @@ mod tests {
             _ => false,
         };
         let with = |load: [u64; 4]| [&load[..], &[STORE, EXIT]].concat();
+        // Nothing before the first of the pointers is bound.
+        let load = [LOAD_INDEX, ENTRY_LO, ENTRY_HI, LOAD_POINTER];
+        let before = STORE | 0xFF_FFFCu64 << 20;
+        assert!(refused(&[&load[..], &[before, EXIT]].concat()));
         // Any byte can be the first of an entry.
         let unscaled = ENTRY_LO & !(0x1F << 39);
         assert!(refused(&with([

@@ -29,11 +29,7 @@ pub(super) fn surface_bytes(key: &ResidentSurfaceKey) -> usize {
 
 /// Lets a shader read the layers of `key` as the faces of a cube.
 pub(super) fn cube_flag(key: &ResidentSurfaceKey) -> vk::ImageCreateFlags {
-    if !key.is_3d
-        && key.array_layers >= 6
-        && key.width == key.height
-        && !key.sample_count.is_multisampled()
-    {
+    if key.may_be_cubes() {
         vk::ImageCreateFlags::CUBE_COMPATIBLE
     } else {
         vk::ImageCreateFlags::empty()

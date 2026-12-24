@@ -484,6 +484,7 @@ impl Maxwell3dVkSession {
             .map(|r| ((r.stage.as_u8(), r.slot), r))
             .chain(heap_resident.iter().map(|r| ((HEAP_BIND_STAGE, r.slot), r)));
         for (map_key, rtex) in resident_items {
+            self.device_limits.check_view(rtex.view_type)?;
             let (rtex_vk_format, rtex_aspect) = match &rtex.source {
                 ResidentTexSource::Direct {
                     vk_format, aspect, ..

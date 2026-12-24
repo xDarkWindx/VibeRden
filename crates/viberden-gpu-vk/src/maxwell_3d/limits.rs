@@ -219,6 +219,14 @@ impl Maxwell3dDeviceLimits {
         (self.extra_features & Self::FEAT_IMAGE_CUBE_ARRAY) != 0
     }
 
+    /// Fails when the device has no view of `kind`.
+    pub(super) fn check_view(&self, kind: vk::ImageViewType) -> Res<()> {
+        if kind == vk::ImageViewType::CUBE_ARRAY && !self.image_cube_array() {
+            return Err(E::UnsupportedDeviceFeature("image_cube_array"));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub const fn shader_image_gather_extended(&self) -> bool {
         (self.extra_features & Self::FEAT_SHADER_IMAGE_GATHER_EXTENDED) != 0

@@ -819,13 +819,8 @@ impl Maxwell3dVkSession {
                         .get(tex_idx)
                         .and_then(|s| *s)
                         .ok_or_else(finished_err)?;
-                    let view_type = match tex.target {
-                        viberden_shader::TexTarget::Color3D => vk::ImageViewType::TYPE_3D,
-                        viberden_shader::TexTarget::ColorArray2D => {
-                            vk::ImageViewType::TYPE_2D_ARRAY
-                        }
-                        _ => vk::ImageViewType::TYPE_2D,
-                    };
+                    let (_, view_type, _) = tex_target_to_vk_types(tex.target);
+                    self.device_limits.check_view(view_type)?;
                     let entry = self
                         .resident_surfaces
                         .get_mut(surface_key)

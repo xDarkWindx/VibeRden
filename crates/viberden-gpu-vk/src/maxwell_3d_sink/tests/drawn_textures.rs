@@ -43,10 +43,10 @@ pub(super) const SIDE: u32 = 16;
 pub(super) const PLAIN: u64 = 0b010;
 pub(super) const ARRAY: u64 = 0b011;
 pub(super) const LINE: u64 = 0;
-const CUBE: u64 = 0b110;
+pub(super) const CUBE: u64 = 0b110;
 const CUBE_ARRAY: u64 = 0b111;
 /// Directions along which a cube shows its faces, in the order of its layers.
-const SIDES: [[f32; 3]; 6] = [
+pub(super) const SIDES: [[f32; 3]; 6] = [
     [1.0, 0.0, 0.0],
     [-1.0, 0.0, 0.0],
     [0.0, 1.0, 0.0],
@@ -606,7 +606,7 @@ fn an_array_of_cubes_shows_the_faces_that_were_drawn_one_by_one() {
 }
 
 /// Six layers of one surface, the faces of a cube.
-fn faces() -> Maxwell3dRenderTarget {
+pub(super) fn faces() -> Maxwell3dRenderTarget {
     let len = ByteLen::new(6 * 0x400);
     Maxwell3dRenderTarget {
         depth: 6,
@@ -640,6 +640,33 @@ fn a_cube_shows_the_layers_of_the_surface_that_it_is() {
     let pixels = scene.land_layers(faces(), reds.len());
     let layers = pixels.chunks_exact(pixels.len() / reds.len());
     assert!(layers.map(|layer| layer[0]).eq(reds));
+    scene.finish();
+}
+
+#[test]
+fn layers_that_are_not_square_are_no_faces_of_a_cube() {
+    let (width, height) = (SIDE * 2, SIDE);
+    let layers = Maxwell3dRenderTarget {
+        depth: 6,
+        layer_stride: 0x800,
+        range: GpuVAddrRange::new(GpuVAddr::new(TEXTURE), ByteLen::new(6 * 0x800)).unwrap(),
+        ..block_surface(TEXTURE, width, height, 1)
+    };
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    scene.paint_layers(layers, &[RED; 6]).unwrap();
+    scene.show_at(CUBE, &SIDES[0].map(f32::to_bits));
+    let header = make_tic_a8b8g8r8(TEXTURE, width, height, true, 1, 3);
+    scene
+        .bus
+        .cpu_write(HEADERS, &header.map(u32::to_le_bytes).concat());
+    let shown = scene.sink.draw(&scene.show, &mut scene.bus);
+    assert_eq!(
+        shown.err(),
+        Some(GpuExecError::InvalidSurface(
+            "maxwell3d_tex_cube_invalid_geometry"
+        ))
+    );
+    // The validation layer has nothing to say of it.
     scene.finish();
 }
 
@@ -1268,7 +1295,8 @@ fn a_texture_of_one_dimension_shows_the_first_row_of_what_was_drawn() {
         }
         let surface = block_surface(TEXTURE, WIDTH, 8, 0);
         scene.paint(surface, 4, RED);
-        let line = make_tic_a8b8g8r8(TEXTURE, WIDTH, 1, true, 0, 0);
+        // A line has one row, whatever its header says.
+        let line = make_tic_a8b8g8r8(TEXTURE, WIDTH, 4, true, 0, 0);
         let shown = [5_u32, 40].map(|x| {
             let at = (x as f32 + 0.5) / WIDTH as f32;
             scene.show_at(LINE, &[at.to_bits()]);

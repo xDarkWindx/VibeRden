@@ -182,10 +182,7 @@ impl Maxwell3dVkSession {
         copies: &mut Vec<MipChainCopy>,
     ) -> Res<(vk::Image, vk::ImageView)> {
         const MAX_CACHED_MIP_CHAINS: usize = 256;
-        if req.view_type == vk::ImageViewType::CUBE_ARRAY && !self.device_limits.image_cube_array()
-        {
-            return Err(E::UnsupportedDeviceFeature("image_cube_array"));
-        }
+        self.device_limits.check_view(req.view_type)?;
         let first = req.slices.first().ok_or_else(finished_err)?;
         let (width, height) = req
             .slices

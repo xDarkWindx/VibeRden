@@ -300,6 +300,13 @@ impl<'a> SampledTexture<'a> {
             (TexTarget::Color1D, T::Texture1D) => (vk::ImageViewType::TYPE_1D, 1),
             _ => return None,
         };
+        let is_cube = matches!(
+            view_type,
+            vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY
+        );
+        if is_cube && tic.width != tic.height {
+            return None;
+        }
         let last_level = u8::try_from(sampled_levels(tic).1).ok()?;
         Some(Self {
             tic,
@@ -322,6 +329,11 @@ impl<'a> SampledTexture<'a> {
     /// Whether no image of a surface can be seen as the texture, only a copy of its bytes.
     fn is_1d(&self) -> bool {
         self.view_type == vk::ImageViewType::TYPE_1D
+    }
+
+    /// Rows of the first level. The header of a texture of one dimension may hold any height.
+    fn height(&self) -> u32 {
+        if self.is_1d() { 1 } else { self.tic.height }
     }
 
     fn is_cube(&self) -> bool {
@@ -713,7 +725,7 @@ impl<'a> SampledTexture<'a> {
             layer: 0,
             mip: 0,
             width: self.tic.width,
-            height: self.tic.height,
+            height: self.height(),
             converted: Some(Arc::new(ConvertedLevel {
                 plan,
                 texels,
@@ -843,6 +855,7 @@ impl<'a> SampledTexture<'a> {
         if !self.is_1d()
             && let Ok(range) = GpuVAddrRange::new(self.tic.address, ByteLen::new(footprint))
             && let Some(found) = Self::find(&level, range, &phys_ranges, ctx, bus)
+            && (!self.is_cube() || found.surface.key.may_be_cubes())
         {
             let is_clean = !found.surface.dirty_on_gpu;
             if self.bind_surface(found, (level.width, level.height), ctx) {
@@ -873,7 +886,7 @@ impl<'a> SampledTexture<'a> {
         Some(ResidentSurfaceKey {
             phys_ranges: Arc::clone(phys_ranges),
             width: tic.width,
-            height: tic.height,
+            height: self.height(),
             depth: 1,
             is_3d: false,
             array_layers: 1,

@@ -14,7 +14,8 @@ use viberden_types::GpuVAddr;
 use super::super::VkMaxwell3dSink;
 use super::super::texel_windows::WrittenBuffers;
 use super::drawn_textures::{
-    ARRAY, BLUE, GREEN, HEADERS, PLAIN, RED, SAMPLERS, SIDE, Scene, TEXTURE, bytes_of,
+    ARRAY, BLUE, CUBE, GREEN, HEADERS, PLAIN, RED, SAMPLERS, SIDE, SIDES, Scene, TEXTURE, bytes_of,
+    faces,
 };
 use super::written_ssbos::draw_without_targets;
 use super::{PRED_PT, ResidentTestBus, enc_ast, enc_exit, enc_mov32i, make_tic_a8b8g8r8, make_tsc};
@@ -100,8 +101,14 @@ impl Computer {
         assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
     }
 
-    /// What a program reads at `coordinates` of the texture of `header`, seen as `kind`.
-    fn read(&mut self, header: [u32; 8], kind: u64, coordinates: &[u32]) -> [f32; 4] {
+    /// A run of a program that tells what is at `coordinates` of the texture of `header`, seen as
+    /// `kind`.
+    fn reader(
+        &mut self,
+        header: [u32; 8],
+        kind: u64,
+        coordinates: &[u32],
+    ) -> KeplerComputeDispatchSnapshot {
         // The first level, from the coordinates in register four on into the first four.
         const TEX_LZ: u64 =
             (0xC0B8 << 48) | (4 << 36) | (0xF << 31) | (0xFF << 20) | PRED_PT | (4 << 8);
@@ -114,23 +121,29 @@ impl Computer {
         program.extend([TEX_LZ | (kind << 28), LDC_ADDRESS_R8]);
         program.extend((0..4).map(|component| STORE_AT_R8 | (component * 4) << 20 | component));
         program.push(enc_exit());
-        let dispatch = self.program(&program, header);
-        let bus = &mut self.scene.bus;
-        let read = |bus: &mut ResidentTestBus| {
-            let mut bytes = [0; 16];
-            bus.read_gpu(GpuVAddr::new(RESULT), &mut bytes).unwrap();
-            [0, 4, 8, 12].map(|at| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
-        };
-        self.dispatches.dispatch(&dispatch, bus).unwrap();
-        let exact = read(bus);
+        self.program(&program, header)
+    }
+
+    /// The result of `dispatch`, run beside the draws.
+    fn result_beside(&mut self, dispatch: &KeplerComputeDispatchSnapshot) -> [f32; 4] {
+        let Scene { sink, bus, .. } = &mut self.scene;
         bus.cpu_write(RESULT, &[0; 16]);
         let before = bus.counted_reads;
-        let sink = &mut self.scene.sink;
-        let done = sink.try_resident_compute_dispatch(&dispatch, &mut self.dispatches, bus);
+        let done = sink.try_resident_compute_dispatch(dispatch, &mut self.dispatches, bus);
         assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
         self.reads += bus.counted_reads - before;
         sink.flush_dirty_ssbos(bus).unwrap();
-        assert_eq!(read(bus), exact, "the two ways of running a program agree");
+        result(bus)
+    }
+
+    /// What a program reads at `coordinates` of the texture of `header`, seen as `kind`.
+    fn read(&mut self, header: [u32; 8], kind: u64, coordinates: &[u32]) -> [f32; 4] {
+        let dispatch = self.reader(header, kind, coordinates);
+        let bus = &mut self.scene.bus;
+        self.dispatches.dispatch(&dispatch, bus).unwrap();
+        let exact = result(bus);
+        let beside = self.result_beside(&dispatch);
+        assert_eq!(beside, exact, "the two ways of running a program agree");
         exact
     }
 
@@ -139,6 +152,27 @@ impl Computer {
         assert_eq!((report.error_count, report.warning_count), (0, 0));
         self.scene.finish();
     }
+}
+
+fn result(bus: &mut ResidentTestBus) -> [f32; 4] {
+    let mut bytes = [0; 16];
+    bus.read_gpu(GpuVAddr::new(RESULT), &mut bytes).unwrap();
+    [0, 4, 8, 12].map(|at| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+}
+
+#[test]
+fn a_program_reads_a_cube_from_the_layers_of_a_surface() {
+    let colors = [RED, GREEN, BLUE, BLUE, RED, GREEN];
+    let header = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 1, 3);
+    let mut computer = Computer::new();
+    computer.scene.paint_layers(faces(), &colors).unwrap();
+    let landings = computer.scene.bus.land_calls;
+    for (color, direction) in colors.into_iter().zip(SIDES) {
+        let dispatch = computer.reader(header, CUBE, &direction.map(f32::to_bits));
+        assert_eq!(computer.result_beside(&dispatch), color);
+    }
+    assert_eq!(computer.scene.bus.land_calls, landings);
+    computer.finish();
 }
 
 #[test]

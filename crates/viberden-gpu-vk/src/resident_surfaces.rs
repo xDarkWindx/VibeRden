@@ -186,6 +186,14 @@ impl ResidentSurfaceKey {
         }
     }
 
+    /// Whether the image lets a shader read its layers as the faces of cubes.
+    pub(crate) fn may_be_cubes(&self) -> bool {
+        !self.is_3d
+            && self.array_layers >= 6
+            && self.width == self.height
+            && !self.sample_count.is_multisampled()
+    }
+
     /// The view that a draw writes the surface through.
     pub(crate) fn target_view_type(&self) -> vk::ImageViewType {
         if self.is_3d || self.array_layers > 1 {

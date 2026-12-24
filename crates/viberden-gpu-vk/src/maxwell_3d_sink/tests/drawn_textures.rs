@@ -26,13 +26,17 @@ use super::{
 
 pub(super) const TARGET: u64 = 0x0032_0000;
 pub(super) const TEXTURE: u64 = 0x0040_0000;
-const HEADERS: u64 = 0x0023_0000;
-const SAMPLERS: u64 = 0x0024_0000;
+pub(super) const HEADERS: u64 = 0x0023_0000;
+pub(super) const SAMPLERS: u64 = 0x0024_0000;
 pub(super) const CONSTANTS: u64 = 0x0022_0000;
 const VERTICES: u64 = 0x0020_0000;
 pub(super) const PROGRAMS: u64 = 0x0011_0000;
 const COLORS: u64 = 0x0026_0000;
 pub(super) const SIDE: u32 = 16;
+
+/// Kinds of texture in a TEX instruction.
+pub(super) const PLAIN: u64 = 0b010;
+pub(super) const ARRAY: u64 = 0b011;
 
 pub(super) const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 pub(super) const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
@@ -379,7 +383,7 @@ impl Scene {
         assert!(pixels == expected, "a layer has another colour");
     }
 
-    fn finish(self) {
+    pub(super) fn finish(self) {
         assert_eq!(self.sink.finish().unwrap().error_count, 0);
     }
 }

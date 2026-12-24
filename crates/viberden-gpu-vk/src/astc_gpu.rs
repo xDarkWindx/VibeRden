@@ -17,7 +17,7 @@ use ash::vk::Handle as _;
 use crate::VkBackendError as E;
 use crate::context::VkHeadlessContext;
 use crate::context_probe::vk_err;
-use crate::maxwell_3d_state::Maxwell3dMipCopyRegion;
+use crate::maxwell_3d_state::{Maxwell3dMipCopyRegion, cmd_tex_to_shader_read_range};
 use crate::resources::{VkBufferEntry, create_2d_array_image_mutable_with_formats, dev_handles};
 
 type Res<T> = Result<T, E>;
@@ -776,29 +776,7 @@ impl AstcGpuTranscoder {
                 }
             }
 
-            let dst_to_read = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(item.dst_image)
-                .subresource_range(full_range)
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ);
-            // SAFETY: Transition `dst_image` to `SHADER_READ_ONLY_OPTIMAL` for sampling.
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cb,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER
-                        .bitor(vk::PipelineStageFlags::VERTEX_SHADER)
-                        .bitor(vk::PipelineStageFlags::COMPUTE_SHADER),
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[dst_to_read],
-                );
-            }
+            cmd_tex_to_shader_read_range(dev, cb, item.dst_image, full_range);
         }
         Ok(())
     }

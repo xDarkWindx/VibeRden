@@ -1439,33 +1439,21 @@ pub(crate) fn cmd_depth_barrier_to_attachment(
     );
 }
 
+/// Lets the shaders, those of compute too, read an image that a copy has just filled.
 pub(crate) fn cmd_tex_to_shader_read_range(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
     image: vk::Image,
     range: vk::ImageSubresourceRange,
 ) {
-    let bar = [vk::ImageMemoryBarrier::default()
-        .src_access_mask(Acc::TRANSFER_WRITE)
-        .dst_access_mask(Acc::SHADER_READ)
-        .old_layout(Lay::TRANSFER_DST_OPTIMAL)
-        .new_layout(Lay::SHADER_READ_ONLY_OPTIMAL)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image)
-        .subresource_range(range)];
-    // SAFETY: `cb` is recording outside a render pass and `image` belongs to `dev`.
-    unsafe {
-        dev.cmd_pipeline_barrier(
-            cb,
-            Stg::TRANSFER,
-            Stg::ALL_GRAPHICS,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &bar,
-        );
-    }
+    cmd_image_barrier_range(
+        dev,
+        cb,
+        image,
+        range,
+        Lay::TRANSFER_DST_OPTIMAL,
+        Lay::SHADER_READ_ONLY_OPTIMAL,
+    );
 }
 
 /// Transitions a sampled 2D color texture from `TRANSFER_DST_OPTIMAL` to `SHADER_READ_ONLY_OPTIMAL`.

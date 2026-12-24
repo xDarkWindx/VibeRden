@@ -2,6 +2,7 @@
 
 mod buffers;
 mod clear;
+mod compute;
 mod draw;
 mod drawn_textures;
 mod fixed_function;

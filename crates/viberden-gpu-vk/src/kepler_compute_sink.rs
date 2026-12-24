@@ -5688,7 +5688,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
@@ -5834,7 +5834,7 @@ mod tests {
             | u64::from(data_reg)
     }
 
-    fn sample_qmd(grid: [u32; 3], block: [u16; 3], shared_mem: u32) -> QmdDescriptor {
+    pub(crate) fn sample_qmd(grid: [u32; 3], block: [u16; 3], shared_mem: u32) -> QmdDescriptor {
         QmdDescriptor {
             version: QmdVersion::V0_6,
             qmd_major_version: 0,

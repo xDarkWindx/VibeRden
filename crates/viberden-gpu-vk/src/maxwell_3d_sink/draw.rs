@@ -3657,7 +3657,7 @@ impl VkMaxwell3dSink {
                         if let Err(err) =
                             bus.mark_gpu_image_producer_ranges(*img_id, phys, work_seq)
                         {
-                            self.dirty_surfaces.retire_pre_marks(pre_seq);
+                            self.dirty_surfaces.cancel_pre_mark(pre_seq);
                             self.cached_mirror_epoch = 0;
                             self.scratch_rt_keys = rt_keys;
                             self.recycle_fetched_ssbos(fetched_ssbos);
@@ -3680,7 +3680,7 @@ impl VkMaxwell3dSink {
                     optimistic_sync,
                 }) {
                     if let Some(sync) = optimistic_sync {
-                        self.dirty_surfaces.retire_pre_marks(sync.pre_mark_seq);
+                        self.dirty_surfaces.cancel_pre_mark(sync.pre_mark_seq);
                         self.cached_mirror_epoch = 0;
                     }
                     return Err(err);

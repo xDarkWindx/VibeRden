@@ -569,7 +569,7 @@ impl VkMaxwell3dSink {
                 if let Err(err) =
                     bus.mark_gpu_image_producer_ranges(dst_img_id, &dst_phys, work_seq)
                 {
-                    self.dirty_surfaces.retire_pre_marks(pre_seq);
+                    self.dirty_surfaces.cancel_pre_mark(pre_seq);
                     self.cached_mirror_epoch = 0;
                     return Err(err);
                 }
@@ -589,7 +589,7 @@ impl VkMaxwell3dSink {
                     expected_dirty_count,
                 }),
             }) {
-                self.dirty_surfaces.retire_pre_marks(pre_seq);
+                self.dirty_surfaces.cancel_pre_mark(pre_seq);
                 self.cached_mirror_epoch = 0;
                 return Err(err);
             }

@@ -636,6 +636,17 @@ impl DirtySurfaceIndex {
         }
     }
 
+    /// Takes back the pre-mark of an op that never got to the worker. Those of the ops before it,
+    /// which may still wait there, stay.
+    pub(crate) fn cancel_pre_mark(&self, seq: u64) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = st.pending_pre_marks.len();
+        st.pending_pre_marks.retain(|&(other, _)| other != seq);
+        if st.pending_pre_marks.len() != before {
+            self.rebuild_and_publish_locked(&mut st);
+        }
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -1716,6 +1727,15 @@ mod tests {
         idx.retire_pre_marks(2);
         assert!(!idx.overlaps(&[(0x40_0000, 0x1000)]));
         assert!(idx.overlaps(&[(0x20_1000, 0x1000)]));
+
+        // An op that is given up before the worker gets it says nothing about the one before.
+        idx.pre_mark(3, Arc::from([(0x50_0000_u64, 0x1000_u64)]));
+        idx.pre_mark(4, Arc::from([(0x60_0000_u64, 0x1000_u64)]));
+        idx.cancel_pre_mark(4);
+        assert!(!idx.overlaps(&[(0x60_0000, 0x1000)]));
+        assert!(idx.overlaps(&[(0x50_0000, 0x1000)]));
+        idx.publish_with_retire(Some(&table), Some(3));
+        assert!(!idx.overlaps(&[(0x50_0000, 0x1000)]));
     }
 
     #[test]

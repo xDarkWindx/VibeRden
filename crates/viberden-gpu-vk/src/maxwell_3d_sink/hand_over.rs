@@ -261,7 +261,7 @@ impl VkMaxwell3dSink {
             // One that was not marked yet has nothing to discard.
             let _ = bus.discard_gpu_image_producer(image_id);
         }
-        self.dirty_surfaces.retire_pre_marks(pre_mark_seq);
+        self.dirty_surfaces.cancel_pre_mark(pre_mark_seq);
         self.cached_mirror_epoch = 0;
     }
 }

@@ -24,6 +24,11 @@ use crate::{
     process_image_registry,
 };
 
+#[cfg(windows)]
+mod copy_faults;
+#[cfg(windows)]
+mod guest_ram;
+
 const CNTFRQ_DEFAULT: u32 = 19_200_000;
 const HOST_FEATURE_AVX512F: u64 = 1 << 5;
 const HOST_FEATURE_FMA: u64 = 1 << 14;

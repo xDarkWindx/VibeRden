@@ -116,7 +116,7 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_, u64 fault_addr) {
                     drop = entry != 0 && rip_ >= entry && rip_ - entry < current->second.size;
                 }
                 if (drop) {
-                    InvalidateBasicBlocks({std::get<0>(marker)});
+                    InvalidateBasicBlocks(RemovedTogether(std::get<0>(marker)));
                 }
             }
         }

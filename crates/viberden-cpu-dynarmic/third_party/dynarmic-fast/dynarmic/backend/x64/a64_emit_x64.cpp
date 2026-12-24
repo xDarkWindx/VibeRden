@@ -3162,6 +3162,14 @@ void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
     code.EnsurePatchLocationSize(patch_location, 10);
 }
 
+::Common::unordered_set<IR::LocationDescriptor> A64EmitX64::RemovedTogether(const IR::LocationDescriptor& location) {
+    const A64::LocationDescriptor block{location};
+    if (block.Kind() != A64::BlockKind::ByteCopyWide && block.Kind() != A64::BlockKind::ByteCopyNarrow) {
+        return {location};
+    }
+    return {block.SetKind(A64::BlockKind::Normal), block.SetKind(A64::BlockKind::ByteCopyWide), block.SetKind(A64::BlockKind::ByteCopyNarrow)};
+}
+
 void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
     EmitX64::Unpatch(location);
     if (shared_code) {

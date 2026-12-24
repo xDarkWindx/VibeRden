@@ -27,3 +27,5 @@
   same. `LocationDescriptor` gained a `BlockKind` for the blocks that share the loop's PC.
 - `SharedMode()` is 0: each core has its own code. One translator for all cores is one lock for all
   of them, and a thread of the game waited in it for the translation of another one.
+- `RemovedTogether`: a fastmem fault in one half of a copy loop also removes the block that picks a half
+  and the other half. The picking block alone went round through the dispatcher forever.

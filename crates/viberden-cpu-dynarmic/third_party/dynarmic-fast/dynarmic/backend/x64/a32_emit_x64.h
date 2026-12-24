@@ -122,6 +122,7 @@ public:
 
     // Patching
     void Unpatch(const IR::LocationDescriptor& target_desc) override;
+    static ::Common::unordered_set<IR::LocationDescriptor> RemovedTogether(const IR::LocationDescriptor& location) { return {location}; }
     void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;

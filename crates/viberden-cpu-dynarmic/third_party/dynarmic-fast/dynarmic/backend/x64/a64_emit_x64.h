@@ -132,6 +132,10 @@ public:
 
     // Patching
     void Unpatch(const IR::LocationDescriptor& target_desc) override;
+    /// The blocks to remove with `location`: the halves of a copy loop and the block that picks one
+    /// share the PC, and the dispatcher, which only knows the PC, would find the picking block again
+    /// instead of a missing half.
+    static ::Common::unordered_set<IR::LocationDescriptor> RemovedTogether(const IR::LocationDescriptor& location);
     void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;

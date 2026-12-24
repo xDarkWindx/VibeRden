@@ -12,7 +12,7 @@ use viberden_gpu_core::maxwell::{Maxwell3dReportValue, counter_report_bytes};
 use viberden_types::{ChannelHandle, GpuFenceSeq};
 
 use super::perf::Vk3dPerfAtomics;
-use super::ssbos::NULL_SSBO_CONTENT_ID;
+use super::ssbos::{NULL_SSBO_CONTENT_ID, SCRATCH_SSBO_CONTENT_ID};
 use super::{Maxwell3dVkSession, Res, SsboReadback, finished_err};
 use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
@@ -36,7 +36,7 @@ pub(crate) const fn report_page_id(index: u32) -> u64 {
 
 /// Whether an id of the index of bytes the GPU wrote is a page of reports.
 pub(crate) const fn is_report_page_id(id: u64) -> bool {
-    id >= FIRST_REPORT_PAGE_ID && id != NULL_SSBO_CONTENT_ID
+    id >= FIRST_REPORT_PAGE_ID && id != NULL_SSBO_CONTENT_ID && id != SCRATCH_SSBO_CONTENT_ID
 }
 
 /// Occlusion query of one stretch of draws.
@@ -527,7 +527,7 @@ mod tests {
         QuerySlot, ZPassLedger, ZPassReportTarget, counted_samples, is_report_page_id,
         report_page_id,
     };
-    use crate::maxwell_3d::NULL_SSBO_CONTENT_ID;
+    use crate::maxwell_3d::{NULL_SSBO_CONTENT_ID, SCRATCH_SSBO_CONTENT_ID};
 
     fn counter(index: u32) -> ChannelHandle {
         ChannelHandle::from_raw_parts(index, 1).unwrap()
@@ -647,5 +647,6 @@ mod tests {
         assert!(!is_report_page_id(1));
         assert!(!is_report_page_id(0x7FFF_FFFF));
         assert!(!is_report_page_id(NULL_SSBO_CONTENT_ID));
+        assert!(!is_report_page_id(SCRATCH_SSBO_CONTENT_ID));
     }
 }

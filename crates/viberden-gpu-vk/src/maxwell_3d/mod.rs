@@ -117,7 +117,9 @@ pub(crate) use requests::{
 };
 use resident_draw::{ActivePassFastKey, ActiveRenderPassKey, ResidentDrawScratch};
 use ssbos::ResidentSsboBuffers;
-pub(crate) use ssbos::{NULL_SSBO_CONTENT_ID, diff_and_update_shadow};
+pub(crate) use ssbos::{
+    NULL_SSBO_BYTES, NULL_SSBO_CONTENT_ID, SCRATCH_SSBO_CONTENT_ID, diff_and_update_shadow,
+};
 use surface_pool::SurfaceImagePool;
 pub(crate) use target_io::decode_f32_le_to_u24_le;
 use target_io::record_depth_fallback_if_emulated;

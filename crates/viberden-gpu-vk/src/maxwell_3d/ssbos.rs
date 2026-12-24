@@ -139,6 +139,13 @@ fn overwrites_unordered_copy(copies: &[SsboPatchCopy], first: usize, next: usize
 /// Reserved `content_id` for shared zero-filled dummy buffers backing NULL guest SSBO pointers.
 pub(crate) const NULL_SSBO_CONTENT_ID: u64 = u64::MAX;
 
+/// Reserved `content_id` of the buffers that back NULL guest pointers that a shader may write
+/// through. Each use gets zeros of its own, and nobody reads them back.
+pub(crate) const SCRATCH_SSBO_CONTENT_ID: u64 = u64::MAX - 1;
+
+/// What a [`SCRATCH_SSBO_CONTENT_ID`] buffer holds before its use, and the most bytes it can have.
+pub(crate) static NULL_SSBO_BYTES: [u8; 4096] = [0; 4096];
+
 /// Tag bit identifying resident geometry (VB/IB) buffers, which are managed exclusively by
 /// `GeomBufferCache` and never LRU-evicted by `ResidentSsboBuffers`.
 const GEOM_CONTENT_ID_BIT: u64 = 1u64 << 62;
@@ -490,6 +497,21 @@ impl ResidentSsboBuffers {
             }
         }
         Ok(())
+    }
+
+    /// The zeros to bind for a NULL pointer that the shader may write through, `None` for any other.
+    pub(super) fn scratch_for_binding(
+        &self,
+        stage: ShaderStage,
+        binding: u32,
+    ) -> Res<Option<&'static [u8]>> {
+        match self.draw_resident_bindings.get(&(stage.as_u8(), binding)) {
+            Some(&(SCRATCH_SSBO_CONTENT_ID, _, len)) => (NULL_SSBO_BYTES.get(..len))
+                .filter(|zeros| !zeros.is_empty())
+                .map(Some)
+                .ok_or(E::RecorderStateViolation("ssbo_range_overflow")),
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn resident_for_binding(

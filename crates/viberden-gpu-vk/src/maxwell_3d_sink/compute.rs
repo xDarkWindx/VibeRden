@@ -25,7 +25,8 @@ use crate::kepler_compute_sink::{
 };
 use crate::maxwell_3d::{
     MipChainSlice, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
-    ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, SurfaceList,
+    ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, SCRATCH_SSBO_CONTENT_ID,
+    SurfaceList,
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig};
 use crate::resident_surfaces::{
@@ -841,7 +842,8 @@ impl VkMaxwell3dSink {
         }
         req.ssbos.clear();
         for (binding, sb, writable) in fetched_ssbos.ssbos {
-            let slice = if sb.content_id != 0 {
+            // What goes through a null pointer is not writable here, as nobody reads it back.
+            let slice = if sb.content_id != 0 && sb.content_id != SCRATCH_SSBO_CONTENT_ID {
                 let (sub_offset, dirty_len) = resident_rw_meta
                     .iter()
                     .find(|m| m.0 == binding)

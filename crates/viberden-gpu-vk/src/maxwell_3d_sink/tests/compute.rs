@@ -154,3 +154,34 @@ fn a_compute_program_reads_the_layer_and_the_kind_that_it_names() {
     }
     computer.finish();
 }
+
+#[test]
+fn what_a_program_writes_through_a_null_pointer_is_gone_and_nobody_waits_for_it() {
+    const LDC_NULL_R0: u64 = (0xEF95 << 48) | (8 << 20) | PRED_PT | (255 << 8);
+    const LDC_RESULT_R8: u64 = (0xEF95 << 48) | PRED_PT | (255 << 8) | 8;
+    const LOAD_R4_AT_R0: u64 = (0xEED4 << 48) | (1 << 45) | PRED_PT | 4;
+    const STORE_R2_AT_R0: u64 = (0xEEDC << 48) | (1 << 45) | PRED_PT | 2;
+    const STORE_R4_AT_R8: u64 = (0xEEDC << 48) | (1 << 45) | PRED_PT | (8 << 8) | 4;
+    let mut computer = Computer::new();
+    let program = [
+        LDC_NULL_R0,
+        LOAD_R4_AT_R0,
+        enc_mov32i(2, 9),
+        STORE_R2_AT_R0,
+        LDC_RESULT_R8,
+        STORE_R4_AT_R8,
+        enc_exit(),
+    ];
+    let dispatch = computer.program(&program, [0; 8]);
+    for _ in 0..3 {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        bus.cpu_write(RESULT, &[7; 4]);
+        let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        sink.flush_dirty_ssbos(bus).unwrap();
+        assert_eq!(bus.inner.read_bytes(RESULT, 4), [0; 4]);
+    }
+    let waits = computer.dispatches.perf_mut().sync_wr_ssbo_dispatches;
+    assert_eq!(waits, 0);
+    computer.finish();
+}

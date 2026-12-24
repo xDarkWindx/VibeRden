@@ -2217,7 +2217,7 @@ impl SsboContentCache {
             self.rebuild_hot_pages_bloom();
         }
         self.next_content_id = self.next_content_id.wrapping_add(1).max(1);
-        if self.next_content_id == crate::maxwell_3d::NULL_SSBO_CONTENT_ID {
+        if self.next_content_id >= crate::maxwell_3d::SCRATCH_SSBO_CONTENT_ID {
             self.next_content_id = 1;
         }
         let content_id = self.next_content_id;

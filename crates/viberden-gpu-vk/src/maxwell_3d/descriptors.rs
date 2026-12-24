@@ -959,6 +959,25 @@ fn prepare_ssbo_descriptors_into(
             push_ssbo!((spec.descriptor_binding, info));
             continue;
         }
+        if let Some(zeros) =
+            resident_ssbos.scratch_for_binding(spec.stage, spec.descriptor_binding)?
+        {
+            let (buf, offset) = alloc_transient_buffer(
+                ctx,
+                ring,
+                zeros,
+                min_ssbo_offset_align,
+                BufUse::STORAGE_BUFFER,
+                host_flags,
+                transient,
+            )?;
+            let info = vk::DescriptorBufferInfo::default()
+                .buffer(buf)
+                .offset(offset)
+                .range(zeros.len() as u64);
+            push_ssbo!((spec.descriptor_binding, info));
+            continue;
+        }
         if let Some((buffer, offset_u64, len_u64)) = resident_ssbos.resident_for_binding(
             ctx,
             spec.stage,

@@ -484,17 +484,15 @@ impl StageSsboAcc {
         static ZEROS: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
         let len = usize::try_from(ssbo.min_byte_range.clamp(4, 4096)).unwrap_or(64);
         let len = len.saturating_add(3) & !3;
-        let bytes = if ssbo.writable {
-            // Zeros of its own, dropped with the draw: what the shader writes here must not show up
-            // in the zeros that everything else reads.
-            SsboBytes::from(vec![0u8; len])
+        // What a shader writes here must not show up in the zeros that everything else reads.
+        let content_id = if ssbo.writable {
+            crate::maxwell_3d::SCRATCH_SSBO_CONTENT_ID
         } else {
-            let zeros = ZEROS.get_or_init(|| Arc::new(vec![0u8; 4096]));
-            let mut zeros =
-                SsboBytes::shared(Arc::clone(zeros), crate::maxwell_3d::NULL_SSBO_CONTENT_ID);
-            zeros.truncate(len);
-            zeros
+            crate::maxwell_3d::NULL_SSBO_CONTENT_ID
         };
+        let zeros = ZEROS.get_or_init(|| Arc::new(crate::maxwell_3d::NULL_SSBO_BYTES.to_vec()));
+        let mut bytes = SsboBytes::shared(Arc::clone(zeros), content_id);
+        bytes.truncate(len);
         self.null_slices.push((stage, ssbo.binding, bytes));
     }
 

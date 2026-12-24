@@ -47,6 +47,12 @@ const STG_R0_R2: u64 = 0xEEDC_2000_0007_0002;
 /// `ldg.e.u32 r4, [r0]`
 const LDG_R4_R0: u64 = 0xEED4_2000_0007_0004;
 
+/// `iadd r2, r2, r4`
+const IADD_R2_R2_R4: u64 = 0x5C10_0000_0047_0202;
+
+/// Primitive topology of a draw that runs its vertex shader once per vertex.
+const POINTS: u32 = 0;
+
 /// A draw without targets whose vertex shader adds one, atomically, through each of the pointers.
 fn counting_draw(bus: &mut ResidentTestBus, pointers: &[u64]) -> Maxwell3dDrawSnapshot {
     let mut code = Vec::new();
@@ -161,6 +167,48 @@ fn what_draws_write_stays_on_the_gpu_until_somebody_reads_it() {
         sink.draw(&cmd, &mut bus).unwrap();
         sink.flush_dirty_ssbos(&mut bus).unwrap();
         assert_eq!(counter(&bus, COUNTERS_VA), 7 + VERTICES, "{mode:?}");
+        assert_clean(sink);
+    }
+}
+
+#[test]
+fn what_a_draw_writes_through_a_null_pointer_is_gone_and_nobody_waits_for_it() {
+    for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {
+        let mut bus = ResidentTestBus::new(0xF_0000_0000);
+        bus.inner.map_zero(COUNTERS_VA, 0x2000);
+        // `1 + [null]` goes to the counters, after a draw that writes nine through that pointer.
+        let writes = vec![enc_ldc_pointer(0, 0), enc_mov32i(2, 9), STG_R0_R2];
+        let writes = draw_without_targets(&mut bus, VS_VA, writes, &[0, COUNTERS_VA]);
+        let adds_what_it_reads = vec![
+            enc_ldc_pointer(0, 0),
+            LDG_R4_R0,
+            enc_mov32i(2, 1),
+            IADD_R2_R2_R4,
+            STG_R0_R2,
+            enc_ldc_pointer(0, 8),
+            RED_ADD_R0_R2,
+        ];
+        let reads = draw_without_targets(
+            &mut bus,
+            VS_VA + 0x1000,
+            adds_what_it_reads,
+            &[0, COUNTERS_VA],
+        );
+        let reads = Maxwell3dDrawSnapshot {
+            vertex_count: 1,
+            topology: POINTS,
+            ..reads
+        };
+        let mut sink = sink(mode);
+        for cmd in [&writes, &reads, &writes, &reads, &reads] {
+            sink.draw(cmd, &mut bus).unwrap();
+        }
+        if mode == GpuResidencyMode::Resident {
+            let waits = &sink.perf.vk_defer_reject_writable;
+            assert_eq!(waits.load(Ordering::Relaxed), 0);
+        }
+        sink.flush_dirty_ssbos(&mut bus).unwrap();
+        assert_eq!(counter(&bus, COUNTERS_VA), 3, "{mode:?}");
         assert_clean(sink);
     }
 }

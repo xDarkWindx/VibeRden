@@ -1070,13 +1070,20 @@ impl SsboContentCache {
         had_hot
     }
 
-    pub(crate) fn mark_entry_gpu_dirty(&mut self, entry_base: u64, content_id: u64) -> Option<u64> {
-        let entry = self.entries.get_mut(&entry_base)?;
-        if entry.content_id != content_id {
-            return None;
+    /// The length of the window at `entry_base`, unless another one has taken its place.
+    pub(super) fn window_len(&self, entry_base: u64, content_id: u64) -> Option<u64> {
+        let entry = self.entries.get(&entry_base)?;
+        (entry.content_id == content_id)
+            .then(|| u64::try_from(entry.byte_len).ok())
+            .flatten()
+    }
+
+    /// The card has bytes of the window that memory lacks. They are registered by now: only their
+    /// landing takes this back.
+    pub(crate) fn mark_entry_gpu_dirty(&mut self, entry_base: u64, content_id: u64) {
+        if let Some(entry) = self.window_of(entry_base, content_id) {
+            entry.gpu_dirty = true;
         }
-        entry.gpu_dirty = true;
-        u64::try_from(entry.byte_len).ok()
     }
 
     /// The window at `entry_base`, unless another one has taken its place.
@@ -3425,7 +3432,7 @@ mod hot_page_tests {
         fn draw(&mut self) {
             if self.gpu_dirty {
                 let content_id = self.cache.entries[&VA].content_id;
-                let _ = self.cache.mark_entry_gpu_dirty(VA, content_id);
+                self.cache.mark_entry_gpu_dirty(VA, content_id);
             }
             let (seen, _) = self
                 .cache
@@ -3514,7 +3521,7 @@ mod hot_page_tests {
     fn dirty_window_with_cpu_writes() -> Window {
         let mut window = Window::new(false);
         let content_id = window.cache.entries[&VA].content_id;
-        let _ = window.cache.mark_entry_gpu_dirty(VA, content_id);
+        window.cache.mark_entry_gpu_dirty(VA, content_id);
         let page = PAGE as u64;
         window.cache.dirty_ssbos.insert_dirty_spans(
             VA,
@@ -3680,7 +3687,7 @@ mod hot_page_tests {
             let at = VA + (page * PAGE) as u64;
             if *gpu_dirty {
                 let content_id = cache.entries[&VA].content_id;
-                let _ = cache.mark_entry_gpu_dirty(VA, content_id);
+                cache.mark_entry_gpu_dirty(VA, content_id);
             }
             let surfaces = Some(&self.surfaces);
             let bound = cache.get_or_probe_for_access(at, reach, 16, false, surfaces, None, bus);
@@ -3861,7 +3868,7 @@ mod hot_page_tests {
         for vertices in [true, false] {
             let mut scene = DrawnBeside::new(true);
             let content_id = scene.window.cache.entries[&VA].content_id;
-            let _ = scene.window.cache.mark_entry_gpu_dirty(VA, content_id);
+            scene.window.cache.mark_entry_gpu_dirty(VA, content_id);
             // Vertices only come from here when the GPU wrote some of them.
             let spans = &scene.window.cache.dirty_ssbos;
             spans.insert_dirty_spans(VA, content_id, 1, &[(0, 4)], &[(0, 4)], &[(0, VA, 4)]);

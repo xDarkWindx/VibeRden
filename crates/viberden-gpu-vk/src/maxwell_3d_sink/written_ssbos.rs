@@ -113,10 +113,7 @@ impl VkMaxwell3dSink {
             content_id,
             ..
         } = range;
-        let Some(entry_len) = self
-            .ssbo_content_cache
-            .mark_entry_gpu_dirty(entry_base, content_id)
-        else {
+        let Some(entry_len) = self.ssbo_content_cache.window_len(entry_base, content_id) else {
             return Ok(());
         };
         let exact = (range.start.min(entry_len), range.end.min(entry_len));
@@ -133,19 +130,11 @@ impl VkMaxwell3dSink {
         let missing = match self.unregistered(content_id, pages, exact) {
             Unregistered::Pages(missing) => missing,
             Unregistered::Bytes(phys) => {
-                if phys.is_empty() && early_copies.is_none() {
-                    return Ok(());
-                }
                 let copies = early_copies.as_deref_mut();
-                if let Some(write_seq) = self.number_registered_write(content_id, copies, bus)? {
-                    if !phys.is_empty() {
-                        // Whoever read these bytes from their page must look again.
-                        bus.mark_gpu_image_producer_ranges(
-                            ssbo_producer_id(content_id),
-                            &phys,
-                            write_seq,
-                        )?;
-                    }
+                if (phys.is_empty() && copies.is_none())
+                    || self.number_registered_write(content_id, &phys, copies, bus)?
+                {
+                    (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
                     return Ok(());
                 }
                 vec![pages]
@@ -180,6 +169,7 @@ impl VkMaxwell3dSink {
             &[exact],
             &segments,
         );
+        (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
         // Only these bytes: something else that is on the same page may be read and watched as if
         // the GPU had not written there.
         bus.mark_gpu_image_producer_ranges(
@@ -227,13 +217,22 @@ impl VkMaxwell3dSink {
     }
 
     /// Numbers a write over bytes that are registered, so an early copy of the bytes before it is
-    /// not taken for them. Returns the number, or `None` when the buffer is not registered anymore.
+    /// not taken for them. Memory does not know yet of those at `new`. Returns whether the buffer is
+    /// still registered.
     fn number_registered_write(
         &mut self,
         content_id: u64,
+        new: &[(u64, u64)],
         early_copies: Option<&mut Vec<(u64, u64)>>,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<Option<WorkSeq>, GpuExecError> {
+    ) -> Result<bool, GpuExecError> {
+        // Whoever read these bytes from their page must look again.
+        let mark_new = |write_seq: WorkSeq, bus: &mut dyn GpuMemoryBus| {
+            if new.is_empty() {
+                return Ok(());
+            }
+            bus.mark_gpu_image_producer_ranges(ssbo_producer_id(content_id), new, write_seq)
+        };
         let ask = |write_seq: WorkSeq| {
             if let Some(copies) = early_copies {
                 ask_early_copy(copies, content_id, write_seq.get());
@@ -246,15 +245,18 @@ impl VkMaxwell3dSink {
             && submit_seq == self.submit_seq
         {
             let write_seq = WorkSeq::new(write_seq);
+            mark_new(write_seq, bus)?;
             ask(write_seq);
-            return Ok(Some(write_seq));
+            return Ok(true);
         }
         let write_seq = self.next_work_seq();
-        match self
-            .dirty_ssbos
-            .set_write_seq_if_early_landing(content_id, write_seq.get())
-        {
-            None => return Ok(None),
+        let status = (self.dirty_ssbos).set_write_seq_if_early_landing(content_id, write_seq.get());
+        if status.is_some() {
+            mark_new(write_seq, bus)?;
+        }
+        match status {
+            None => return Ok(false),
+            // Every byte of the record, those at `new` too.
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(phys)) => {
                 bus.advance_gpu_image_producer_work_seq(
                     ssbo_producer_id(content_id),
@@ -267,7 +269,7 @@ impl VkMaxwell3dSink {
         self.local_eager_submit_ws
             .insert(content_id, (self.submit_seq, write_seq.get()));
         ask(write_seq);
-        Ok(Some(write_seq))
+        Ok(true)
     }
 
     /// Takes note that the index changed to `index_gen`. If somebody else changed it as well, what

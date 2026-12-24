@@ -430,6 +430,45 @@ fn a_buffer_whose_window_is_gone_stays_until_every_landing_has_read_it() {
 }
 
 #[test]
+fn a_window_that_no_write_was_registered_for_owes_nothing() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x2000);
+    let cmd = counting_draw(&mut bus, &[COUNTERS_VA]);
+    let mut sink = sink(GpuResidencyMode::Resident);
+    sink.draw(&cmd, &mut bus).unwrap();
+    sink.flush_dirty_ssbos(&mut bus).unwrap();
+    let (&entry_base, window) = (sink.ssbo_content_cache.entries.iter().next()).unwrap();
+    let content_id = window.content_id;
+    assert!(!window.gpu_dirty);
+    let len = (sink.ssbo_content_cache)
+        .window_len(entry_base, content_id)
+        .unwrap();
+
+    let start = COUNTERS_VA - entry_base;
+    let mut register = |start: u64, bus: &mut ResidentTestBus| {
+        let written = [WrittenRange {
+            entry_base,
+            content_id,
+            start,
+            end: start + 4,
+        }];
+        sink.register_written_ssbos(&written, &mut Vec::new(), bus)
+            .unwrap();
+        sink.ssbo_content_cache.entries[&entry_base].gpu_dirty
+    };
+    assert!(!register(len, &mut bus), "past the end of the window");
+    let memory = std::mem::take(&mut bus.inner.mem);
+    bus.mapping_gen += 1;
+    bus.moved_mappings += 1;
+    assert!(!register(start, &mut bus), "not mapped any more");
+    bus.inner.mem = memory;
+    bus.mapping_gen += 1;
+    bus.moved_mappings += 1;
+    assert!(register(start, &mut bus));
+    assert_clean(sink);
+}
+
+#[test]
 fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
     let policies = PolicySet::resolve(&[], Some("readback_eager=history"));
     assert!(policies.problems.is_empty(), "{:?}", policies.problems);

@@ -3794,29 +3794,24 @@ mod tests {
         env.load_code(child_entry, &[OP_NOP, op_svc(0x0A)]);
 
         let (mut m, main_h) = build_machine(main_entry, env, RunnerConfig::default());
-        // Move main thread onto core 1 with multi-core affinity (0b1111) so preemption by a
-        // higher-priority child on core 1 migrates main onto core 0.
-        assert_eq!(
-            m.kernel_mut()
-                .dispatch_svc(
-                    main_h,
-                    SvcRequest::SetThreadCoreMask {
-                        handle: crate::handle_table::PSEUDO_HANDLE_CURRENT_THREAD,
-                        ideal_core: 1,
-                        affinity_mask: 0b1111,
-                    },
-                    None,
-                )
-                .result,
-            ResultCode::SUCCESS
-        );
-        // Move main to core 1 via YieldWithCoreMigration (-1).
-        assert_eq!(
-            m.kernel_mut()
-                .dispatch_svc(main_h, SvcRequest::SleepThread { timeout_ns: -1 }, None)
-                .result,
-            ResultCode::SUCCESS
-        );
+        // Main leaves core 0 when its mask excludes that one, and may then run on all cores: a child
+        // that takes core 1 from it sends it to core 0.
+        for affinity_mask in [0b0010, 0b1111] {
+            assert_eq!(
+                m.kernel_mut()
+                    .dispatch_svc(
+                        main_h,
+                        SvcRequest::SetThreadCoreMask {
+                            handle: crate::handle_table::PSEUDO_HANDLE_CURRENT_THREAD,
+                            ideal_core: 1,
+                            affinity_mask,
+                        },
+                        None,
+                    )
+                    .result,
+                ResultCode::SUCCESS
+            );
+        }
         assert_eq!(m.kernel().scheduler().running_thread(1), Some(main_h));
 
         let child_tls = GuestVAddr::new(m.thread_state(main_h).unwrap().tls_va.get() + 0x200);

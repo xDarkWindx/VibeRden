@@ -128,6 +128,10 @@ pub struct KThread {
     pub current_core: Option<u8>,
     /// Core this thread was last given, kept while it waits for its next turn.
     pub last_core: Option<u8>,
+    /// Core this thread runs on or waits at; `None` after it gave its turn to any other thread.
+    pub active_core: Option<u8>,
+    /// Turn of the scheduler in which this thread last lost a core: the lower, the longer it waits.
+    pub lost_core_at: u64,
     /// Bitmask of permitted CPU cores.
     pub affinity_mask: u64,
     /// Current lifecycle/scheduling state.

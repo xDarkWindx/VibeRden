@@ -348,3 +348,72 @@ pub const CORES: Test = Test {
         let _ = write!(line, " worst_wake_us={}", WORST_WAKE_US.load(Relaxed));
     },
 };
+
+static TIED_EVENT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static TIED_ASKED: AtomicU64 = AtomicU64::new(0);
+static TIED_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// A thread that may run anywhere goes to an idle core rather than keep one that a thread tied to it
+/// waits for, however less urgent that one is.
+pub const TIED: Test = Test {
+    name: "tied",
+    threads: 2,
+    priority: |id| if id == 0 { 0x1D } else { 0x2B },
+    prepare: || {
+        TIED_ASKED.store(0, Relaxed);
+        TIED_SEEN.store(0, Relaxed);
+        if let Ok((w, r)) = svc::create_event() {
+            TIED_EVENT[0].store(w, Relaxed);
+            TIED_EVENT[1].store(r, Relaxed);
+        }
+    },
+    body: |me| {
+        let [w, r] = [0, 1].map(|k| TIED_EVENT[k].load(Relaxed));
+        if me.id == 1 {
+            svc::set_thread_core_mask(me.handle.into(), 0, 1);
+            loop {
+                me.step(1, 0);
+                svc::wait_synchronization(&[r], -1);
+                svc::reset_signal(r.into());
+                let asked = TIED_ASKED.load(Relaxed);
+                TIED_SEEN.store(asked, Relaxed);
+                if asked == u64::MAX {
+                    return;
+                }
+                me.count();
+            }
+        }
+        let mut n = 0;
+        while running() {
+            // To the core of the other one, and free to leave it again.
+            svc::set_thread_core_mask(me.handle.into(), 0, 1);
+            svc::set_thread_core_mask(me.handle.into(), 0, (1 << cores()) - 1);
+            // Lets the other thread reach its wait.
+            svc::sleep(200_000);
+            n += 1;
+            me.step(2, n);
+            TIED_ASKED.store(n, Relaxed);
+            svc::signal_event(w.into());
+            // Makes no call, so nothing but the kernel's choice of cores lets the other one run.
+            let start = svc::ticks();
+            while TIED_SEEN.load(Relaxed) != n {
+                if svc::ticks_to_us(svc::ticks() - start) > 100_000 {
+                    fail(
+                        "a tied thread waits beside idle cores",
+                        n,
+                        TIED_SEEN.load(Relaxed),
+                    );
+                    break;
+                }
+            }
+            me.count();
+        }
+        TIED_ASKED.store(u64::MAX, Relaxed);
+        svc::signal_event(w.into());
+    },
+    check: |_| {
+        for h in &TIED_EVENT {
+            svc::close_handle(h.load(Relaxed).into());
+        }
+    },
+};

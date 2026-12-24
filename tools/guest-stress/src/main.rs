@@ -169,6 +169,7 @@ static TESTS: &[Test] = &[
     threads::ONE_CORE,
     threads::PREEMPT,
     threads::CORES,
+    threads::TIED,
     order::COUNTERS,
     order::MESSAGES,
     order::STORE_LOAD,

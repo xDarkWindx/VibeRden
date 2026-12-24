@@ -1,8 +1,7 @@
 //! Pure, deterministic multi-core Horizon OS kernel scheduler (`KernelScheduler`).
 //!
-//! Enforces 1 active thread per application core (`PlatformFacts::application_cores`),
-//! deterministic priority selection (lower value = higher priority, `ideal_core` preference,
-//! FIFO tie-breaking), `affinity_mask` filtering, timer wakeups, and `WaitSynchronization`.
+//! Keeps the queues, the timer wakeups and `WaitSynchronization`. Which ready thread each application
+//! core runs is the rule of [`crate::placement`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -10,10 +9,15 @@ use viberden_hw_spec::PlatformFacts;
 use viberden_types::{GuestVAddr, KernelObjectHandle};
 
 use crate::kernel_objects::{
-    IDEAL_CORE_NO_UPDATE, IDEAL_CORE_USE_PROCESS_VALUE, KObject, KThread, KernelObjectStore,
-    ThreadState, valid_core_mask, validate_core_affinity, validate_thread_priority,
+    IDEAL_CORE_DONT_CARE, IDEAL_CORE_NO_UPDATE, IDEAL_CORE_USE_PROCESS_VALUE, KObject, KThread,
+    KernelObjectStore, ThreadState, valid_core_mask, validate_core_affinity,
+    validate_thread_priority,
 };
+use crate::placement::{Candidate, MOST_URGENT_THAT_LETS_OTHERS_MOVE, place};
 use crate::result::ResultCode;
+
+/// Most application cores a scheduler plays; the consoles have 4 and 6.
+const MAX_CORES: u8 = 16;
 
 /// Core reserved for system threads on both consoles.
 const SYSTEM_CORE: u8 = 3;
@@ -80,13 +84,19 @@ pub struct KernelScheduler {
     /// Per core, the thread that keeps it whatever the priorities say ([`Self::pin_thread`]).
     pinned: Vec<Option<KernelObjectHandle>>,
     next_thread_id: u64,
+    /// Counts how often a thread lost its core ([`KThread::lost_core_at`]).
+    turns: u64,
+    /// Threads that [`Self::reschedule`] gives cores to, each with its facts at the same index of
+    /// `candidates`. Kept between calls for their room only.
+    runnable: Vec<KernelObjectHandle>,
+    candidates: Vec<Candidate>,
 }
 
 impl KernelScheduler {
     /// Creates a new deterministic scheduler sized to `platform.application_cores`.
     #[must_use]
     pub fn new(platform: PlatformFacts) -> Self {
-        let core_count = platform.application_cores.max(1);
+        let core_count = platform.application_cores.clamp(1, MAX_CORES);
         Self {
             core_count,
             running: vec![None; usize::from(core_count)],
@@ -100,6 +110,9 @@ impl KernelScheduler {
             stop_waits: BTreeMap::new(),
             pinned: vec![None; usize::from(core_count)],
             next_thread_id: 1,
+            turns: 0,
+            runnable: Vec::new(),
+            candidates: Vec::new(),
         }
     }
 
@@ -170,6 +183,8 @@ impl KernelScheduler {
             ideal_core,
             current_core: None,
             last_core: None,
+            active_core: Some(ideal_core),
+            lost_core_at: 0,
             affinity_mask,
             state: ThreadState::Created,
             signaled: false,
@@ -271,7 +286,7 @@ impl KernelScheduler {
         if thread.state == ThreadState::Running {
             thread.state = ThreadState::Runnable;
             thread.current_core = None;
-            self.detach_from_running_and_ready(caller);
+            self.detach_from_running_and_ready(objects, caller);
             self.ready_queue.push_front(caller);
         }
     }
@@ -297,12 +312,9 @@ impl KernelScheduler {
             return false;
         };
         *slot = Some(handle);
-        self.detach_from_running_and_ready(handle);
+        self.detach_from_running_and_ready(objects, handle);
         if let Some(other) = self.running_thread(core) {
-            if let Ok(t) = get_thread_mut(objects, other) {
-                t.state = ThreadState::Runnable;
-                t.current_core = None;
-            }
+            self.back_to_ready(objects, other);
             self.ready_queue.push_front(other);
         }
         self.assign_running(objects, core, handle);
@@ -336,7 +348,7 @@ impl KernelScheduler {
         {
             t.state = ThreadState::Runnable;
             t.current_core = None;
-            self.detach_from_running_and_ready(handle);
+            self.detach_from_running_and_ready(objects, handle);
             if !paused {
                 self.ready_queue.push_back(handle);
             }
@@ -366,7 +378,7 @@ impl KernelScheduler {
             return Ok(());
         }
         if matches!(state, ThreadState::Running | ThreadState::Runnable) {
-            self.detach_from_running_and_ready(handle);
+            self.detach_from_running_and_ready(objects, handle);
             let thread = get_thread_mut(objects, handle)?;
             thread.state = ThreadState::Runnable;
             thread.current_core = None;
@@ -416,7 +428,7 @@ impl KernelScheduler {
         thread.waiting_mutex_addr = None;
         thread.waiting_condvar_addr = None;
 
-        self.detach_from_all_queues(handle);
+        self.detach_from_all_queues(objects, handle);
         for &waiter_h in &self.mutex_waiters {
             if let Ok(w) = get_thread_mut(objects, waiter_h)
                 && w.waiting_mutex_owner == Some(handle)
@@ -450,14 +462,7 @@ impl KernelScheduler {
         if timeout_ns <= 0 {
             match timeout_ns {
                 YIELD_WITHOUT_CORE_MIGRATION => self.yield_without_core_migration(objects, handle),
-                YIELD_WITH_CORE_MIGRATION => {
-                    self.detach_from_running_and_ready(handle);
-                    let thread = get_thread_mut(objects, handle)?;
-                    thread.state = ThreadState::Runnable;
-                    thread.current_core = None;
-                    self.ready_queue.push_back(handle);
-                    self.reschedule(objects);
-                }
+                YIELD_WITH_CORE_MIGRATION => self.yield_with_core_migration(objects, handle),
                 YIELD_TO_ANY_THREAD => self.yield_to_any_thread(objects, handle),
                 _ => {}
             }
@@ -475,7 +480,7 @@ impl KernelScheduler {
         handle: KernelObjectHandle,
         wake_tick: u64,
     ) -> Result<(), ResultCode> {
-        self.detach_from_running_and_ready(handle);
+        self.detach_from_running_and_ready(objects, handle);
         let thread = get_thread_mut(objects, handle)?;
         thread.state = ThreadState::Sleeping;
         thread.current_core = None;
@@ -596,7 +601,7 @@ impl KernelScheduler {
             Some(compute_wake_tick(now_tick, timeout_ns, platform)?)
         };
 
-        self.detach_from_running_and_ready(caller);
+        self.detach_from_running_and_ready(objects, caller);
         let caller_mut = get_thread_mut(objects, caller)?;
         caller_mut.state = ThreadState::WaitingSync;
         caller_mut.current_core = None;
@@ -746,12 +751,22 @@ impl KernelScheduler {
         let thread = get_thread_mut(objects, target)?;
         thread.ideal_core = new_ideal;
         thread.affinity_mask = new_mask;
+        if thread
+            .active_core
+            .is_some_and(|core| new_mask & (1u64 << core) == 0)
+        {
+            thread.active_core = if ideal_core == IDEAL_CORE_DONT_CARE {
+                highest_core(new_mask)
+            } else {
+                Some(new_ideal)
+            };
+        }
 
         if let Some(core) = cur_core
             && (new_mask & (1u64 << core)) == 0
             && !self.is_pinned(target)
         {
-            self.detach_from_running_and_ready(target);
+            self.detach_from_running_and_ready(objects, target);
             if let Ok(t) = get_thread_mut(objects, target) {
                 t.state = ThreadState::Runnable;
                 t.current_core = None;
@@ -773,7 +788,7 @@ impl KernelScheduler {
         owner_thread: Option<KernelObjectHandle>,
     ) -> Result<(), ResultCode> {
         let effective_owner = owner_thread.filter(|&o| o != thread);
-        self.detach_from_running_and_ready(thread);
+        self.detach_from_running_and_ready(objects, thread);
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingMutex;
         t.current_core = None;
@@ -801,7 +816,7 @@ impl KernelScheduler {
         guest_handle: u32,
         wake_tick: Option<u64>,
     ) -> Result<(), ResultCode> {
-        self.detach_from_running_and_ready(thread);
+        self.detach_from_running_and_ready(objects, thread);
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingCondVar;
         t.current_core = None;
@@ -999,7 +1014,7 @@ impl KernelScheduler {
         addr: GuestVAddr,
         wake_tick: Option<u64>,
     ) -> Result<(), ResultCode> {
-        self.detach_from_running_and_ready(thread);
+        self.detach_from_running_and_ready(objects, thread);
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingCondVar;
         t.current_core = None;
@@ -1072,75 +1087,91 @@ impl KernelScheduler {
         self.timed_waiters.retain(|&w| w != thread);
     }
 
-    /// Re-evaluates all cores deterministically: honors `ideal_core` placement and preemption
-    /// before spilling ready threads onto non-ideal idle cores, then fills remaining idle cores
-    /// and preempts lower-priority running threads.
-    ///
-    /// Iterates to a fixed point (at most `core_count + 1` passes) so a thread preempted on one
-    /// core is immediately migrated onto an idle core or cascades to preempt a lower-priority
-    /// thread on another core.
+    /// Gives every core the thread that the console would run there ([`place`]).
     pub fn reschedule(&mut self, objects: &mut KernelObjectStore) {
-        for _ in 0..=self.core_count {
-            let mut changed = false;
-
-            // Phase 1: Honor `ideal_core` placement and preemption before spilling onto idle cores.
-            for core in 0..self.core_count {
-                let Some(pos) = self.pick_best_ready_for_core(objects, core, true) else {
-                    continue;
-                };
-                if self.try_place_or_preempt(objects, core, pos) {
-                    changed = true;
-                }
+        if self.ready_queue.is_empty() {
+            return;
+        }
+        let mut runnable = std::mem::take(&mut self.runnable);
+        let mut candidates = std::mem::take(&mut self.candidates);
+        runnable.clear();
+        candidates.clear();
+        let has_paused = !self.paused_threads.is_empty();
+        let has_stop_waits = !self.stop_waits.is_empty();
+        let running = self.running.iter().copied().flatten();
+        for handle in running.chain(self.ready_queue.iter().copied()) {
+            let pinned = self
+                .pinned
+                .iter()
+                .position(|&slot| slot == Some(handle))
+                .and_then(|core| u8::try_from(core).ok());
+            if pinned.is_none()
+                && ((has_paused && self.paused_threads.contains(&handle))
+                    || (has_stop_waits && self.waits_for_pinned(handle)))
+            {
+                continue;
             }
+            let Ok(thread) = get_thread(objects, handle) else {
+                continue;
+            };
+            runnable.push(handle);
+            candidates.push(Candidate {
+                priority: thread.priority,
+                core: pinned.or(thread.active_core),
+                allowed: thread.affinity_mask,
+                pinned: pinned.is_some(),
+            });
+        }
+        let reserved = (0u8..)
+            .zip(&self.pinned)
+            .filter(|(_, slot)| slot.is_some())
+            .fold(0u64, |mask, (core, _)| mask | (1u64 << core));
+        let mut tops = [None; MAX_CORES as usize];
+        let tops = tops
+            .get_mut(..usize::from(self.core_count))
+            .unwrap_or_default();
+        place(&mut candidates, reserved, tops);
+        self.hand_out_cores(objects, &runnable, tops);
+        self.runnable = runnable;
+        self.candidates = candidates;
+    }
 
-            // Phase 2: Fill remaining idle cores and preempt any lower-priority running threads.
-            for core in 0..self.core_count {
-                let Some(pos) = self.pick_best_ready_for_core(objects, core, false) else {
-                    continue;
-                };
-                if self.try_place_or_preempt(objects, core, pos) {
-                    changed = true;
-                }
-            }
-
-            if !changed {
-                break;
+    /// Makes each core run its thread of `tops`, an index in `runnable`.
+    fn hand_out_cores(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        runnable: &[KernelObjectHandle],
+        tops: &[Option<usize>],
+    ) {
+        let chosen = |top: &Option<usize>| top.and_then(|index| runnable.get(index)).copied();
+        for index in 0..tops.len() {
+            let next = tops.get(index).and_then(chosen);
+            let Some(slot) = self.running.get_mut(index).filter(|slot| **slot != next) else {
+                continue;
+            };
+            let Some(before) = slot.take() else {
+                continue;
+            };
+            self.back_to_ready(objects, before);
+            // It goes on ahead of the threads that already waited, here or at its new core.
+            self.ready_queue.push_front(before);
+        }
+        for (core, top) in (0u8..).zip(tops) {
+            if let Some(next) = chosen(top)
+                && self.running_thread(core) != Some(next)
+            {
+                self.ready_queue.retain(|&h| h != next);
+                self.assign_running(objects, core, next);
             }
         }
     }
 
-    fn try_place_or_preempt(
-        &mut self,
-        objects: &mut KernelObjectStore,
-        core: u8,
-        pos: usize,
-    ) -> bool {
-        let core_idx = usize::from(core);
-        let Some(&cand_handle) = self.ready_queue.get(pos) else {
-            return false;
-        };
-        let current = self.running.get(core_idx).copied().flatten();
-        if let Some(cur_handle) = current {
-            let cur_prio = get_thread(objects, cur_handle).map_or(u8::MAX, |t| t.priority);
-            let cand_prio = get_thread(objects, cand_handle).map_or(u8::MAX, |t| t.priority);
-            if cand_prio >= cur_prio {
-                return false;
-            }
-            let Some(next) = self.ready_queue.remove(pos) else {
-                return false;
-            };
-            if let Ok(cur_t) = get_thread_mut(objects, cur_handle) {
-                cur_t.state = ThreadState::Runnable;
-                cur_t.current_core = None;
-            }
-            self.ready_queue.push_front(cur_handle);
-            self.assign_running(objects, core, next);
-            true
-        } else if let Some(next) = self.ready_queue.remove(pos) {
-            self.assign_running(objects, core, next);
-            true
-        } else {
-            false
+    /// Takes the turn of a thread that lost its core; the caller puts it in the queue.
+    fn back_to_ready(&mut self, objects: &mut KernelObjectStore, handle: KernelObjectHandle) {
+        self.note_lost_core(objects, handle);
+        if let Ok(t) = get_thread_mut(objects, handle) {
+            t.state = ThreadState::Runnable;
+            t.current_core = None;
         }
     }
 
@@ -1157,24 +1188,65 @@ impl KernelScheduler {
             t.state = ThreadState::Running;
             t.current_core = Some(core);
             t.last_core = Some(core);
+            t.active_core = Some(core);
         }
     }
 
     /// Rotates threads of the preemption priority on every core, as the kernel does every 10 ms.
     ///
-    /// Only these priorities are time-sliced; any other thread runs until it blocks or yields.
+    /// Only these priorities are time-sliced; any other thread runs until it blocks or yields. A core
+    /// with nothing better than them also takes a more urgent thread that waits at another core.
     pub(crate) fn rotate_preemption_priorities(&mut self, objects: &mut KernelObjectStore) {
         for core in 0..self.core_count {
+            if self.ready_queue.is_empty() {
+                return;
+            }
             let preemption_priority = if self.core_count <= 4 && core == SYSTEM_CORE {
                 SYSTEM_CORE_PREEMPTION_PRIORITY
             } else {
                 APPLICATION_CORE_PREEMPTION_PRIORITY
             };
-            if let Some(handle) = self.running_thread(core)
-                && get_thread(objects, handle).is_ok_and(|t| t.priority == preemption_priority)
-            {
-                self.yield_without_core_migration(objects, handle);
-            }
+            self.rotate_queue(objects, core, preemption_priority);
+            self.reschedule(objects);
+        }
+    }
+
+    fn rotate_queue(&mut self, objects: &mut KernelObjectStore, core: u8, priority: u8) {
+        if self
+            .pinned
+            .get(usize::from(core))
+            .is_none_or(Option::is_some)
+        {
+            return;
+        }
+        let same = |t: &KThread| t.priority == priority;
+        let front = self
+            .running_thread(core)
+            .filter(|&h| get_thread(objects, h).is_ok_and(same))
+            .or_else(|| self.first_ready_at(objects, core, same));
+        let front_id = front.and_then(|h| get_thread(objects, h).ok().map(|t| t.thread_id));
+        let next = self.first_ready_at(objects, core, |t| same(t) && Some(t.thread_id) != front_id);
+        let other = self
+            .first_ready_elsewhere(objects, core, same)
+            .filter(|&other| next.is_none_or(|next| !waited_longer(objects, next, other)));
+        if let Some(front) = front
+            && (next.is_some() || other.is_some())
+        {
+            self.send_to_back(objects, front);
+        }
+        if let Some(other) = other {
+            self.bring_to_core(objects, core, other);
+        }
+        let best = self
+            .running_thread(core)
+            .into_iter()
+            .chain(self.first_ready_at(objects, core, |_| true))
+            .filter_map(|h| get_thread(objects, h).ok().map(|t| t.priority))
+            .min();
+        if let Some(best) = best.filter(|&best| best >= priority)
+            && let Some(other) = self.first_ready_elsewhere(objects, core, |t| t.priority < best)
+        {
+            self.bring_to_core(objects, core, other);
         }
     }
 
@@ -1200,116 +1272,157 @@ impl KernelScheduler {
             return false;
         };
         let Some(next) = self
-            .pick_best_ready_for_core(objects, core, false)
-            .and_then(|pos| self.ready_queue.remove(pos))
+            .first_ready_at(objects, core, |_| true)
+            .or_else(|| self.first_ready_elsewhere(objects, core, |_| true))
         else {
             return false;
         };
-        if let Ok(sender) = get_thread_mut(objects, handle) {
-            sender.state = ThreadState::Runnable;
-            sender.current_core = None;
-        }
+        self.ready_queue.retain(|&h| h != next);
+        self.back_to_ready(objects, handle);
         self.ready_queue.push_front(handle);
         self.assign_running(objects, core, next);
         true
     }
 
+    /// `svcSleepThread(0)`: lets a thread that waits at the same core go first.
     fn yield_without_core_migration(
         &mut self,
         objects: &mut KernelObjectStore,
         handle: KernelObjectHandle,
     ) {
-        let Ok((cur_core, cur_prio)) =
-            get_thread(objects, handle).map(|t| (t.current_core, t.priority))
-        else {
+        let Some((core, priority)) = turn_of(objects, handle) else {
             return;
         };
-        let Some(core) = cur_core else {
-            return;
-        };
-        let Some(pos) = self.pick_best_ready_for_core(objects, core, false) else {
-            return;
-        };
-        let cand_prio = self
-            .ready_queue
-            .get(pos)
-            .and_then(|&h| get_thread(objects, h).ok())
-            .map_or(u8::MAX, |t| t.priority);
-        if cand_prio > cur_prio {
-            return;
-        }
-        if let Some(next) = self.ready_queue.remove(pos) {
-            if let Ok(cur_t) = get_thread_mut(objects, handle) {
-                cur_t.state = ThreadState::Runnable;
-                cur_t.current_core = None;
-            }
-            self.ready_queue.push_back(handle);
-            self.assign_running(objects, core, next);
+        if self
+            .first_ready_at(objects, core, |t| t.priority <= priority)
+            .is_some()
+        {
+            self.send_to_back(objects, handle);
+            self.reschedule(objects);
         }
     }
 
-    fn yield_to_any_thread(&mut self, objects: &mut KernelObjectStore, handle: KernelObjectHandle) {
-        let cur_core = get_thread(objects, handle)
-            .ok()
-            .and_then(|t| t.current_core);
-        self.detach_from_running_and_ready(handle);
-        if let Ok(cur_t) = get_thread_mut(objects, handle) {
-            cur_t.state = ThreadState::Runnable;
-            cur_t.current_core = None;
-        }
-        if let Some(core) = cur_core
-            && let Some(pos) = self.pick_best_ready_for_core(objects, core, false)
-            && let Some(next) = self.ready_queue.remove(pos)
-        {
-            self.assign_running(objects, core, next);
-            self.ready_queue.push_back(handle);
+    /// `svcSleepThread(-1)`: also lets a thread that waits at another core go first.
+    fn yield_with_core_migration(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) {
+        let Some((core, priority)) = turn_of(objects, handle) else {
+            return;
+        };
+        let next = self.first_ready_at(objects, core, |t| t.priority <= priority);
+        let other = self
+            .first_ready_elsewhere(objects, core, |t| t.priority <= priority)
+            .filter(|&other| {
+                let as_urgent = get_thread(objects, other).is_ok_and(|t| t.priority == priority);
+                !as_urgent || next.is_none_or(|next| !waited_longer(objects, next, other))
+            });
+        if next.is_none() && other.is_none() {
             return;
         }
-        self.ready_queue.push_back(handle);
+        self.send_to_back(objects, handle);
+        if let Some(other) = other {
+            self.bring_to_core(objects, core, other);
+        }
         self.reschedule(objects);
     }
 
-    fn pick_best_ready_for_core(
+    /// `svcSleepThread(-2)`: gives the core to whoever waits for it, however little urgent, and takes
+    /// any core that has nothing to do.
+    fn yield_to_any_thread(&mut self, objects: &mut KernelObjectStore, handle: KernelObjectHandle) {
+        let Some((core, _)) = turn_of(objects, handle) else {
+            return;
+        };
+        self.send_to_back(objects, handle);
+        if let Ok(thread) = get_thread_mut(objects, handle) {
+            thread.active_core = None;
+        }
+        if self.first_ready_at(objects, core, |_| true).is_none()
+            && let Some(other) = self.first_ready_elsewhere(objects, core, |_| true)
+        {
+            self.bring_to_core(objects, core, other);
+        }
+        self.reschedule(objects);
+    }
+
+    fn send_to_back(&mut self, objects: &mut KernelObjectStore, handle: KernelObjectHandle) {
+        self.detach_from_running_and_ready(objects, handle);
+        if let Ok(thread) = get_thread_mut(objects, handle) {
+            thread.state = ThreadState::Runnable;
+            thread.current_core = None;
+        }
+        self.ready_queue.push_back(handle);
+    }
+
+    /// Lets a ready thread of another core wait at `core`, first in line.
+    fn bring_to_core(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        core: u8,
+        handle: KernelObjectHandle,
+    ) {
+        self.ready_queue.retain(|&h| h != handle);
+        self.ready_queue.push_front(handle);
+        if let Ok(thread) = get_thread_mut(objects, handle) {
+            thread.active_core = Some(core);
+        }
+    }
+
+    /// The most urgent thread that waits at `core` and that `wanted` accepts.
+    fn first_ready_at(
         &self,
         objects: &KernelObjectStore,
         core: u8,
-        ideal_only: bool,
-    ) -> Option<usize> {
+        wanted: impl Fn(&KThread) -> bool,
+    ) -> Option<KernelObjectHandle> {
+        self.first_ready(objects, core, |t| t.active_core == Some(core) && wanted(t))
+    }
+
+    /// The most urgent thread that waits at another core, may move to `core` and that `wanted` accepts.
+    fn first_ready_elsewhere(
+        &self,
+        objects: &KernelObjectStore,
+        core: u8,
+        wanted: impl Fn(&KThread) -> bool,
+    ) -> Option<KernelObjectHandle> {
+        self.first_ready(objects, core, |t| {
+            let kept_there = t
+                .active_core
+                .and_then(|other| self.running_thread(other))
+                .and_then(|top| get_thread(objects, top).ok())
+                .is_some_and(|top| top.priority < MOST_URGENT_THAT_LETS_OTHERS_MOVE);
+            t.active_core != Some(core)
+                && t.affinity_mask & (1u64 << core) != 0
+                && !kept_there
+                && wanted(t)
+        })
+    }
+
+    fn first_ready(
+        &self,
+        objects: &KernelObjectStore,
+        core: u8,
+        wanted: impl Fn(&KThread) -> bool,
+    ) -> Option<KernelObjectHandle> {
         if let Some(pinned) = self.pinned.get(usize::from(core)).copied().flatten() {
-            return self.ready_queue.iter().position(|&h| h == pinned);
+            return self.ready_queue.iter().copied().find(|&h| h == pinned);
         }
-        let core_bit = 1u64 << core;
-        let has_paused = !self.paused_threads.is_empty();
-        let has_stop_waits = !self.stop_waits.is_empty();
-        let mut best: Option<(usize, u8, bool)> = None;
-        for (pos, &handle) in self.ready_queue.iter().enumerate() {
-            if (has_paused && self.paused_threads.contains(&handle))
-                || self.is_pinned(handle)
-                || (has_stop_waits && self.waits_for_pinned(handle))
-            {
-                continue;
-            }
+        let mut best: Option<(KernelObjectHandle, u8)> = None;
+        for &handle in &self.ready_queue {
             let Ok(thread) = get_thread(objects, handle) else {
                 continue;
             };
-            if (thread.affinity_mask & core_bit) == 0 {
-                continue;
-            }
-            if ideal_only && thread.ideal_core != core {
-                continue;
-            }
-            let non_ideal = thread.ideal_core != core;
-            let is_better = match best {
-                None => true,
-                Some((_, best_prio, best_non_ideal)) => {
-                    (thread.priority, non_ideal) < (best_prio, best_non_ideal)
-                }
-            };
-            if is_better {
-                best = Some((pos, thread.priority, non_ideal));
+            if best.is_none_or(|(_, priority)| thread.priority < priority)
+                && wanted(thread)
+                && !self.paused_threads.contains(&handle)
+                && !self.is_pinned(handle)
+                && !self.waits_for_pinned(handle)
+            {
+                best = Some((handle, thread.priority));
             }
         }
-        best.map(|(pos, _, _)| pos)
+        best.map(|(handle, _)| handle)
     }
 
     fn wake_sync_waiters_for(
@@ -1349,17 +1462,37 @@ impl KernelScheduler {
         }
     }
 
-    fn detach_from_running_and_ready(&mut self, handle: KernelObjectHandle) {
+    fn detach_from_running_and_ready(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) {
+        let mut ran = false;
         for slot in &mut self.running {
             if *slot == Some(handle) {
                 *slot = None;
+                ran = true;
             }
+        }
+        if ran {
+            self.note_lost_core(objects, handle);
         }
         self.ready_queue.retain(|&h| h != handle);
     }
 
-    fn detach_from_all_queues(&mut self, handle: KernelObjectHandle) {
-        self.detach_from_running_and_ready(handle);
+    fn note_lost_core(&mut self, objects: &mut KernelObjectStore, handle: KernelObjectHandle) {
+        self.turns = self.turns.saturating_add(1);
+        if let Ok(t) = get_thread_mut(objects, handle) {
+            t.lost_core_at = self.turns;
+        }
+    }
+
+    fn detach_from_all_queues(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) {
+        self.detach_from_running_and_ready(objects, handle);
         self.sync_waiters.retain(|&h| h != handle);
         self.timed_waiters.retain(|&h| h != handle);
         self.mutex_waiters.retain(|&h| h != handle);
@@ -1377,6 +1510,22 @@ impl KernelScheduler {
             }
         }
     }
+}
+
+/// Core and priority of a thread that runs.
+fn turn_of(objects: &KernelObjectStore, handle: KernelObjectHandle) -> Option<(u8, u8)> {
+    let thread = get_thread(objects, handle).ok()?;
+    Some((thread.current_core?, thread.priority))
+}
+
+/// Whether `a` lost its core before `b` did.
+fn waited_longer(
+    objects: &KernelObjectStore,
+    a: KernelObjectHandle,
+    b: KernelObjectHandle,
+) -> bool {
+    let since = |h| get_thread(objects, h).map_or(u64::MAX, |t| t.lost_core_at);
+    since(a) < since(b)
 }
 
 pub(crate) fn compute_wake_tick(
@@ -1413,6 +1562,11 @@ fn get_thread_mut(
         .ok_or(ResultCode::KERNEL_INVALID_HANDLE)
 }
 
+fn highest_core(mask: u64) -> Option<u8> {
+    mask.checked_ilog2()
+        .and_then(|core| u8::try_from(core).ok())
+}
+
 /// `svcSetThreadCoreMask` argument rules (Mesosphere `svc_thread.cpp` + `KThread::SetCoreMask`):
 /// `UseProcessValue` replaces the mask with the process ideal core; otherwise the mask must sit in
 /// the process cores (`InvalidCoreId`) and be non-zero (`InvalidCombination`); `NoUpdate` keeps the
@@ -1439,8 +1593,7 @@ fn resolve_set_core_mask(
         if affinity_mask & (1u64 << current_ideal) != 0 {
             return Ok((current_ideal, affinity_mask));
         }
-        let highest = 63_u32.saturating_sub(affinity_mask.leading_zeros());
-        let core = u8::try_from(highest).map_err(|_| ResultCode::KERNEL_INVALID_CORE_ID)?;
+        let core = highest_core(affinity_mask).ok_or(ResultCode::KERNEL_INVALID_CORE_ID)?;
         return Ok((core, affinity_mask));
     }
     validate_core_affinity(ideal_core, affinity_mask, core_count)
@@ -1487,12 +1640,12 @@ mod tests {
         );
     }
     use viberden_hw_spec::PlatformFacts;
-    use viberden_types::{GuestVAddr, SlotMap};
+    use viberden_types::{GuestVAddr, KernelObjectHandle, SlotMap};
 
     use super::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
     use crate::kernel_objects::{
-        DEFAULT_MAX_KERNEL_OBJECTS, IDEAL_CORE_NO_UPDATE, KEvent, KObject, KernelObjectStore,
-        ThreadState,
+        DEFAULT_MAX_KERNEL_OBJECTS, IDEAL_CORE_DONT_CARE, IDEAL_CORE_NO_UPDATE, KEvent, KObject,
+        KernelObjectStore, ThreadState,
     };
     use crate::result::ResultCode;
 
@@ -1787,13 +1940,13 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_reset_thread_signal_priority_preempt_and_ideal_core_tiebreak() {
+    fn scheduler_reset_thread_signal_and_priority_preempt_at_the_same_core() {
         let mut objects: KernelObjectStore =
             SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
         let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
 
-        // Ideal core tie-break: t_other has ideal_core=0, t_ideal has ideal_core=1, both eligible
-        // for core 1 at priority 40 while core 0 is occupied by a higher-priority thread.
+        // t_other waits at core 0 and t_ideal at core 1. Both may run on core 1, which goes to the one
+        // that waits there although t_other came first.
         let t_busy0 = sched
             .create_thread(&mut objects, make_params(1, 0, 0b0001))
             .unwrap();
@@ -1833,9 +1986,12 @@ mod tests {
             .unwrap();
         assert_eq!(sched.running_thread(1), Some(t_ideal));
 
-        // set_thread_priority raises t_other to priority 5, preempting t_ideal on core 1.
+        // t_other waits at core 0: however urgent, it does not take core 1 from t_ideal. t_peer waits
+        // at core 1 and does.
         sched.set_thread_priority(&mut objects, t_other, 5).unwrap();
-        assert_eq!(sched.running_thread(1), Some(t_other));
+        assert_eq!(sched.running_thread(1), Some(t_ideal));
+        sched.set_thread_priority(&mut objects, t_peer, 5).unwrap();
+        assert_eq!(sched.running_thread(1), Some(t_peer));
         assert_eq!(
             sched.set_thread_priority(&mut objects, t_other, 64),
             Err(ResultCode::KERNEL_INVALID_PRIORITY)
@@ -2018,35 +2174,64 @@ mod tests {
     }
 
     #[test]
-    fn reschedule_cascades_preemption_to_fixed_point() {
+    fn a_thread_that_lost_its_core_waits_there_while_the_others_are_busy() {
         let mut objects: KernelObjectStore =
             SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
         let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let mut start = |sched: &mut KernelScheduler, priority: u8, core: i32, mask: u64| {
+            let handle = sched
+                .create_thread(&mut objects, make_params(priority, core, mask))
+                .unwrap();
+            sched.start_thread(&mut objects, handle).unwrap();
+            handle
+        };
+        let on_core_0 = start(&mut sched, 40, 0, 0b0011);
+        let displaced = start(&mut sched, 20, 1, 0b0011);
+        let others = [
+            start(&mut sched, 59, 2, 0b0100),
+            start(&mut sched, 59, 3, 0b1000),
+        ];
 
-        let t1 = sched
-            .create_thread(&mut objects, make_params(40, 0, 0b11))
-            .unwrap();
-        let t2 = sched
-            .create_thread(&mut objects, make_params(20, 1, 0b11))
-            .unwrap();
-        let t3 = sched
-            .create_thread(&mut objects, make_params(10, 1, 0b10))
-            .unwrap();
-
-        sched.start_thread(&mut objects, t1).unwrap();
-        sched.start_thread(&mut objects, t2).unwrap();
-        assert_eq!(sched.running_thread(0), Some(t1));
-        assert_eq!(sched.running_thread(1), Some(t2));
-
-        // T3(prio 10, mask 0b10) preempts T2(prio 20) on core 1, and T2 cascades to preempt
-        // T1(prio 40) on core 0 in the same reschedule call.
-        sched.start_thread(&mut objects, t3).unwrap();
-        assert_eq!(sched.running_thread(1), Some(t3));
-        assert_eq!(sched.running_thread(0), Some(t2));
+        // Less urgent than `displaced`, but `displaced` waits at core 1 now.
+        let urgent = start(&mut sched, 10, 1, 0b0010);
+        assert_eq!(sched.running_thread(1), Some(urgent));
+        assert_eq!(sched.running_thread(0), Some(on_core_0));
+        assert_eq!(sched.running_thread(2), Some(others[0]));
+        let waiting = objects.get(displaced).unwrap().as_thread().unwrap();
         assert_eq!(
-            objects.get(t1).unwrap().as_thread().unwrap().state,
-            ThreadState::Runnable
+            (waiting.state, waiting.current_core, waiting.active_core),
+            (ThreadState::Runnable, None, Some(1))
         );
+
+        // Core 0 has nobody left, so it looks at who waits elsewhere.
+        sched.exit_thread(&mut objects, on_core_0).unwrap();
+        assert_eq!(sched.running_thread(0), Some(displaced));
+    }
+
+    #[test]
+    fn an_idle_core_takes_over_the_runner_that_keeps_a_tied_thread_waiting() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let mut start = |sched: &mut KernelScheduler, priority: u8, core: i32, mask: u64| {
+            let handle = sched
+                .create_thread(&mut objects, make_params(priority, core, mask))
+                .unwrap();
+            sched.start_thread(&mut objects, handle).unwrap();
+            handle
+        };
+        // Dragon Quest XI: the sound may run on three cores, the threads of its opening movie only on
+        // core 0. One of those holds the lock of the allocator that the rest of the game waits for.
+        let holds_lock = start(&mut sched, 43, 0, 0b0001);
+        let sound = start(&mut sched, 29, 0, 0b0111);
+        assert_eq!(sched.running_thread(0), Some(holds_lock));
+        assert_eq!(sched.running_thread(1), Some(sound));
+
+        // It stays at its new core, also after it slept.
+        sched.sleep_thread_until(&mut objects, sound, 10).unwrap();
+        sched.advance_tick(&mut objects, 10);
+        assert_eq!(sched.running_thread(0), Some(holds_lock));
+        assert_eq!(sched.running_thread(1), Some(sound));
     }
 
     #[test]
@@ -2389,131 +2574,231 @@ mod tests {
         assert_eq!(sched2.running_thread(1), Some(worker));
     }
 
-    #[test]
-    fn sleep_thread_yield_modes_honor_hos_core_migration_semantics() {
-        let mut objects: KernelObjectStore =
-            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
-        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
-
-        // Place t_stay on core 1 even though its ideal_core is 0 (core 0 occupied by blocker).
-        let blocker = sched
-            .create_thread(&mut objects, make_params(10, 0, 0b0001))
-            .unwrap();
-        let t_stay = sched
-            .create_thread(&mut objects, make_params(30, 0, 0b0011))
-            .unwrap();
-        sched.start_thread(&mut objects, blocker).unwrap();
-        sched.start_thread(&mut objects, t_stay).unwrap();
-        assert_eq!(sched.running_thread(0), Some(blocker));
-        assert_eq!(sched.running_thread(1), Some(t_stay));
-
-        // Blocker exits so core 0 becomes idle; YieldWithoutCoreMigration (0) keeps t_stay on core 1!
-        sched.exit_thread(&mut objects, blocker).unwrap();
-        assert_eq!(sched.running_thread(0), None);
-        assert_eq!(sched.running_thread(1), Some(t_stay));
+    fn yield_core(
+        sched: &mut KernelScheduler,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+        mode: i64,
+    ) {
         sched
-            .sleep_thread(&mut objects, t_stay, 0, 0, PlatformFacts::SWITCH1)
+            .sleep_thread(objects, handle, mode, 0, PlatformFacts::SWITCH1)
             .unwrap();
-        assert_eq!(sched.running_thread(1), Some(t_stay));
-        assert_eq!(sched.running_thread(0), None);
+    }
 
-        // Invalid negative yield (-3) is a no-op.
-        sched
-            .sleep_thread(&mut objects, t_stay, -3, 0, PlatformFacts::SWITCH1)
-            .unwrap();
-        assert_eq!(sched.running_thread(1), Some(t_stay));
-
-        // YieldWithCoreMigration (-1) allows t_stay to migrate onto its idle ideal_core 0.
-        sched
-            .sleep_thread(&mut objects, t_stay, -1, 0, PlatformFacts::SWITCH1)
-            .unwrap();
-        assert_eq!(sched.running_thread(0), Some(t_stay));
-        assert_eq!(sched.running_thread(1), None);
-
-        // Add equal-priority peer pinned to core 0, plus a lower-priority peer on core 0.
-        let peer_eq = sched
-            .create_thread(&mut objects, make_params(30, 0, 0b0001))
-            .unwrap();
-        let peer_lo = sched
-            .create_thread(&mut objects, make_params(45, 0, 0b0001))
-            .unwrap();
-        sched.start_thread(&mut objects, peer_eq).unwrap();
-        sched.start_thread(&mut objects, peer_lo).unwrap();
-        assert_eq!(sched.running_thread(0), Some(t_stay));
-
-        // YieldWithoutCoreMigration (0) yields to equal-priority peer_eq on core 0 and does NOT
-        // migrate t_stay onto idle core 1.
-        sched
-            .sleep_thread(&mut objects, t_stay, 0, 0, PlatformFacts::SWITCH1)
-            .unwrap();
-        assert_eq!(sched.running_thread(0), Some(peer_eq));
-        assert_eq!(sched.running_thread(1), None);
-
-        // YieldWithCoreMigration (-1) from peer_eq yields core 0 to t_stay (no migration for
-        // pinned peer_eq), then t_stay yields (-1) allowing t_stay to migrate to core 1 while
-        // peer_eq takes core 0.
-        sched
-            .sleep_thread(&mut objects, peer_eq, -1, 0, PlatformFacts::SWITCH1)
-            .unwrap();
-        assert_eq!(sched.running_thread(0), Some(t_stay));
-        sched
-            .sleep_thread(&mut objects, t_stay, -1, 0, PlatformFacts::SWITCH1)
-            .unwrap();
-        assert_eq!(sched.running_thread(0), Some(peer_eq));
-        assert_eq!(sched.running_thread(1), Some(t_stay));
-
-        // YieldWithoutCoreMigration (0) does NOT yield to strictly lower-priority peer_lo.
-        sched
-            .sleep_thread(&mut objects, peer_eq, 0, 0, PlatformFacts::SWITCH1)
-            .unwrap();
-        assert_eq!(sched.running_thread(0), Some(peer_eq));
-
-        // YieldToAnyThread (-2) DOES yield to strictly lower-priority peer_lo on core 0!
-        sched
-            .sleep_thread(&mut objects, peer_eq, -2, 0, PlatformFacts::SWITCH1)
-            .unwrap();
-        assert_eq!(sched.running_thread(0), Some(peer_lo));
-
-        // YieldToAnyThread (-2) with no ready peers on core 1 keeps t_stay running (via reschedule).
-        sched.exit_thread(&mut objects, peer_lo).unwrap();
-        sched.exit_thread(&mut objects, peer_eq).unwrap();
-        assert_eq!(sched.running_thread(0), None);
-        assert_eq!(sched.running_thread(1), Some(t_stay));
-        sched
-            .sleep_thread(&mut objects, t_stay, -2, 0, PlatformFacts::SWITCH1)
-            .unwrap();
-        assert_eq!(sched.running_thread(0), Some(t_stay));
+    /// Threads tied to cores 1..=3, more urgent than any other thread of the tests.
+    fn keep_the_other_cores_busy(sched: &mut KernelScheduler, objects: &mut KernelObjectStore) {
+        for core in 1..4 {
+            let busy = sched
+                .create_thread(objects, make_params(10, core, 1 << core))
+                .unwrap();
+            sched.start_thread(objects, busy).unwrap();
+        }
     }
 
     #[test]
-    fn reschedule_cascades_preemption_across_cores_into_lower_indexed_idle_core() {
+    fn a_plain_yield_only_lets_equals_of_the_same_core_go_first() {
         let mut objects: KernelObjectStore =
             SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
         let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        keep_the_other_cores_busy(&mut sched, &mut objects);
+        let mut start = |sched: &mut KernelScheduler, priority: u8, core: i32, mask: u64| {
+            let handle = sched
+                .create_thread(&mut objects, make_params(priority, core, mask))
+                .unwrap();
+            sched.start_thread(&mut objects, handle).unwrap();
+            handle
+        };
+        let first = start(&mut sched, 30, 0, 0b0001);
+        let _elsewhere = start(&mut sched, 30, 1, 0b0011);
+        let _less_urgent = start(&mut sched, 45, 0, 0b0001);
+        yield_core(&mut sched, &mut objects, first, 0);
+        assert_eq!(sched.running_thread(0), Some(first));
 
-        // Core 0 is idle; Core 1 runs very_low (prio 50, mask 0b0011); Core 2 runs low (prio 40,
-        // mask 0b0110). Starting high (prio 20, ideal 2, mask 0b0100) preempts low on core 2,
-        // which cascades to preempt very_low on core 1, which then migrates onto idle core 0 in
-        // the next reschedule pass.
-        let very_low = sched
-            .create_thread(&mut objects, make_params(50, 1, 0b0011))
+        let second = sched
+            .create_thread(&mut objects, make_params(30, 0, 0b0001))
             .unwrap();
-        let low = sched
-            .create_thread(&mut objects, make_params(40, 2, 0b0110))
+        sched.start_thread(&mut objects, second).unwrap();
+        yield_core(&mut sched, &mut objects, first, 0);
+        assert_eq!(sched.running_thread(0), Some(second));
+        yield_core(&mut sched, &mut objects, second, 0);
+        assert_eq!(sched.running_thread(0), Some(first));
+
+        // A yield that the console does not know does nothing.
+        yield_core(&mut sched, &mut objects, first, -3);
+        assert_eq!(sched.running_thread(0), Some(first));
+    }
+
+    #[test]
+    fn a_yield_with_migration_prefers_who_waited_longest() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        keep_the_other_cores_busy(&mut sched, &mut objects);
+        let mut start = |sched: &mut KernelScheduler, priority: u8, core: i32, mask: u64| {
+            let handle = sched
+                .create_thread(&mut objects, make_params(priority, core, mask))
+                .unwrap();
+            sched.start_thread(&mut objects, handle).unwrap();
+            handle
+        };
+        let first = start(&mut sched, 30, 0, 0b0001);
+        let less_urgent = start(&mut sched, 45, 1, 0b0011);
+        yield_core(&mut sched, &mut objects, first, -1);
+        assert_eq!(sched.running_thread(0), Some(first));
+
+        let elsewhere = sched
+            .create_thread(&mut objects, make_params(30, 1, 0b0011))
             .unwrap();
-        let high = sched
-            .create_thread(&mut objects, make_params(20, 2, 0b0100))
+        sched.start_thread(&mut objects, elsewhere).unwrap();
+        yield_core(&mut sched, &mut objects, first, -1);
+        assert_eq!(sched.running_thread(0), Some(elsewhere));
+        let moved = objects.get(elsewhere).unwrap().as_thread().unwrap();
+        assert_eq!(moved.active_core, Some(0));
+
+        // `first` lost its core after `late`, which never had one, and before `elsewhere` did.
+        let late = sched
+            .create_thread(&mut objects, make_params(30, 1, 0b0011))
             .unwrap();
-        sched.start_thread(&mut objects, very_low).unwrap();
-        sched.start_thread(&mut objects, low).unwrap();
+        sched.start_thread(&mut objects, late).unwrap();
+        yield_core(&mut sched, &mut objects, elsewhere, -1);
+        assert_eq!(sched.running_thread(0), Some(late));
+        sched
+            .set_thread_core_mask(&mut objects, elsewhere, 1, 0b0010)
+            .unwrap();
+        sched
+            .set_thread_core_mask(&mut objects, elsewhere, 1, 0b0011)
+            .unwrap();
+        yield_core(&mut sched, &mut objects, late, -1);
+        assert_eq!(sched.running_thread(0), Some(first));
+        let waiting = objects.get(less_urgent).unwrap().as_thread().unwrap();
+        assert_eq!(waiting.active_core, Some(1));
+    }
+
+    #[test]
+    fn a_yield_to_anybody_gives_the_core_to_less_urgent_threads() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        keep_the_other_cores_busy(&mut sched, &mut objects);
+        let mut start = |sched: &mut KernelScheduler, priority: u8, core: i32, mask: u64| {
+            let handle = sched
+                .create_thread(&mut objects, make_params(priority, core, mask))
+                .unwrap();
+            sched.start_thread(&mut objects, handle).unwrap();
+            handle
+        };
+        // Alone, it goes on.
+        let first = start(&mut sched, 30, 0, 0b0011);
+        yield_core(&mut sched, &mut objects, first, -2);
+        assert_eq!(sched.running_thread(0), Some(first));
+
+        let less_urgent = sched
+            .create_thread(&mut objects, make_params(45, 0, 0b0001))
+            .unwrap();
+        sched.start_thread(&mut objects, less_urgent).unwrap();
+        yield_core(&mut sched, &mut objects, first, -2);
+        assert_eq!(sched.running_thread(0), Some(less_urgent));
+        let waiting = objects.get(first).unwrap().as_thread().unwrap();
+        assert_eq!(waiting.active_core, None);
+
+        // It waits at no core: the first one with nothing to do takes it.
+        let busy = sched.running_thread(1).unwrap();
+        sched.exit_thread(&mut objects, busy).unwrap();
+        assert_eq!(sched.running_thread(0), Some(less_urgent));
+        assert_eq!(sched.running_thread(1), Some(first));
+    }
+
+    #[test]
+    fn the_rotation_brings_in_who_waits_at_another_core() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        keep_the_other_cores_busy(&mut sched, &mut objects);
+        let mut start = |sched: &mut KernelScheduler, priority: u8, core: i32, mask: u64| {
+            let handle = sched
+                .create_thread(&mut objects, make_params(priority, core, mask))
+                .unwrap();
+            sched.start_thread(&mut objects, handle).unwrap();
+            handle
+        };
+        // Threads of the sliced priority take turns, also with one that waits at another core.
+        let first = start(&mut sched, 59, 0, 0b0001);
+        let elsewhere = start(&mut sched, 59, 1, 0b0011);
+        sched.rotate_preemption_priorities(&mut objects);
+        assert_eq!(sched.running_thread(0), Some(elsewhere));
+        sched.rotate_preemption_priorities(&mut objects);
+        assert_eq!(sched.running_thread(0), Some(first));
+
+        // A more urgent thread of another core does not wait for them, but no sooner than this.
+        let urgent = sched
+            .create_thread(&mut objects, make_params(44, 1, 0b0011))
+            .unwrap();
+        sched.start_thread(&mut objects, urgent).unwrap();
+        assert_eq!(sched.running_thread(0), Some(first));
+        sched.rotate_preemption_priorities(&mut objects);
+        assert_eq!(sched.running_thread(0), Some(urgent));
+
+        // Other priorities keep their core for as long as they like.
+        let equal = sched
+            .create_thread(&mut objects, make_params(44, 0, 0b0001))
+            .unwrap();
+        sched.start_thread(&mut objects, equal).unwrap();
+        sched.rotate_preemption_priorities(&mut objects);
+        assert_eq!(sched.running_thread(0), Some(urgent));
+    }
+
+    #[test]
+    fn a_core_stays_idle_when_who_waits_may_not_run_there() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let mut start = |sched: &mut KernelScheduler, priority: u8, core: i32, mask: u64| {
+            let handle = sched
+                .create_thread(&mut objects, make_params(priority, core, mask))
+                .unwrap();
+            sched.start_thread(&mut objects, handle).unwrap();
+            handle
+        };
+        // Core 0 could take over `alone`, but nobody waits at core 1 to go on there.
+        let alone = start(&mut sched, 50, 1, 0b0011);
+        let displaced = start(&mut sched, 40, 2, 0b0110);
+        let high = start(&mut sched, 20, 2, 0b0100);
         assert_eq!(sched.running_thread(0), None);
-        assert_eq!(sched.running_thread(1), Some(very_low));
-        assert_eq!(sched.running_thread(2), Some(low));
-
-        sched.start_thread(&mut objects, high).unwrap();
+        assert_eq!(sched.running_thread(1), Some(alone));
         assert_eq!(sched.running_thread(2), Some(high));
-        assert_eq!(sched.running_thread(1), Some(low));
-        assert_eq!(sched.running_thread(0), Some(very_low));
+        let waiting = objects.get(displaced).unwrap().as_thread().unwrap();
+        assert_eq!(waiting.active_core, Some(2));
+    }
+
+    #[test]
+    fn a_thread_leaves_a_core_that_its_new_mask_excludes_also_while_it_sleeps() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let mut start = |sched: &mut KernelScheduler, priority: u8, core: i32, mask: u64| {
+            let handle = sched
+                .create_thread(&mut objects, make_params(priority, core, mask))
+                .unwrap();
+            sched.start_thread(&mut objects, handle).unwrap();
+            handle
+        };
+        let sleeper = start(&mut sched, 44, 0, 0b0001);
+        let other = start(&mut sched, 44, 1, 0b0010);
+        sched.sleep_thread_until(&mut objects, sleeper, 10).unwrap();
+        // "Any core" keeps the core it waits at if the mask has it, else takes the highest one.
+        for (mask, core) in [(0b0111, 0), (0b0110, 2), (0b0011, 1)] {
+            sched
+                .set_thread_core_mask(&mut objects, sleeper, IDEAL_CORE_DONT_CARE, mask)
+                .unwrap();
+            let thread = objects.get(sleeper).unwrap().as_thread().unwrap();
+            assert_eq!(thread.active_core, Some(core), "mask {mask:#b}");
+        }
+        sched
+            .set_thread_core_mask(&mut objects, sleeper, 2, 0b1100)
+            .unwrap();
+        sched.advance_tick(&mut objects, 10);
+        assert_eq!(sched.running_thread(1), Some(other));
+        assert_eq!(sched.running_thread(2), Some(sleeper));
     }
 
     #[test]

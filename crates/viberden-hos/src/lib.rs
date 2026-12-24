@@ -17,6 +17,7 @@ pub mod memory_types;
 pub mod multicore;
 pub mod page_table;
 pub mod peer_pace;
+mod placement;
 mod preemption;
 pub mod published_table;
 pub mod result;

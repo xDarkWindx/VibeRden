@@ -27,6 +27,11 @@ impl OutputPlanes {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_channels(&mut self, channels: [&[u8]; 4]) {
+        self.channels = channels.map(<[u8]>::to_vec);
+    }
+
     /// `width` pixels of row `y`, or nothing if the surface has no such row.
     pub(super) fn row(&self, y: usize, stride: usize, width: usize) -> Option<[&[u8]; 4]> {
         let start = y.saturating_mul(stride);

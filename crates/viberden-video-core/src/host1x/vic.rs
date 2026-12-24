@@ -423,11 +423,7 @@ impl VicChannel {
             };
             write_row(&mut self.luma_scratch, y, luma_stride_us, luma);
             if (y & 1) == 0 {
-                let start = (y >> 1).saturating_mul(chroma_stride_us);
-                let out = self
-                    .chroma_scratch
-                    .get_mut(start..start.saturating_add(surf_w))
-                    .unwrap_or(&mut []);
+                let out = row_mut(&mut self.chroma_scratch, y >> 1, chroma_stride_us);
                 let (cb, cr) = (cb.as_chunks::<2>().0, cr.as_chunks::<2>().0);
                 for ((out, &[cb, _]), &[cr, _]) in
                     out.as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr)
@@ -508,8 +504,7 @@ impl VicChannel {
                     (&mut self.chroma_scratch, cb),
                     (&mut self.chroma_v_scratch, cr),
                 ] {
-                    let start = (y >> 1).saturating_mul(chroma_stride_us);
-                    let out = plane.get_mut(start..).unwrap_or(&mut []);
+                    let out = row_mut(plane, y >> 1, chroma_stride_us);
                     for (out, &sample) in out.iter_mut().zip(samples.iter().step_by(2)) {
                         *out = sample;
                     }
@@ -556,10 +551,17 @@ impl VicChannel {
     }
 }
 
-/// Copies a row of samples to row `y` of a plane, as far as the plane goes.
+/// The bytes of row `y` of a plane, none if it has no such row. The planes of an output may be
+/// narrower than its surface, which then ends with them.
+fn row_mut(plane: &mut [u8], y: usize, stride: usize) -> &mut [u8] {
+    let start = y.saturating_mul(stride);
+    plane
+        .get_mut(start..start.saturating_add(stride))
+        .unwrap_or(&mut [])
+}
+
 fn write_row(plane: &mut [u8], y: usize, stride: usize, samples: &[u8]) {
-    let out = plane.get_mut(y.saturating_mul(stride)..).unwrap_or(&mut []);
-    for (out, &sample) in out.iter_mut().zip(samples) {
+    for (out, &sample) in row_mut(plane, y, stride).iter_mut().zip(samples) {
         *out = sample;
     }
 }
@@ -736,5 +738,51 @@ fn parse_slot_info(raw: &[u8], off: usize) -> SlotInfo {
         dest_bottom: ((q6 >> 48) & 0x3FFF) as u32,
         surface_width: (sc_w1 & 0x3FFF).saturating_add(1),
         surface_height: ((sc_w1 >> 14) & 0x3FFF).saturating_add(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The addresses of the planes are zero in these tests, so nothing gets here.
+    struct NoMemory;
+
+    impl Host1xMemory for NoMemory {
+        fn read_bytes(&self, _: u64, _: &mut [u8]) -> Result<(), Host1xVideoError> {
+            Err(Host1xVideoError::MemoryAccess)
+        }
+
+        fn write_bytes(&mut self, _: u64, _: &[u8]) -> Result<(), Host1xVideoError> {
+            Err(Host1xVideoError::MemoryAccess)
+        }
+    }
+
+    #[test]
+    fn a_row_ends_where_a_narrower_plane_does() {
+        let narrow = OutputSurfaceConfig {
+            pixel_format: pixel_format::Y8_V8U8_N420,
+            block_kind: blk_kind::PITCH,
+            block_height: 0,
+            surface_width: 48,
+            surface_height: 4,
+            luma_width: 48,
+            luma_height: 4,
+            chroma_width: 8,
+            chroma_height: 3,
+        };
+        let mut vic = VicChannel::new();
+        vic.output.resize(48 * 4);
+        let rows: Vec<u8> = (0..4u8).flat_map(|y| [10 + y; 48]).collect();
+        vic.output.set_channels([&rows[..], &rows, &rows, &rows]);
+        let expected = [[10; 16], [12; 16], [0; 16]].concat();
+        vic.write_nv12(&narrow, false, &mut NoMemory).unwrap();
+        assert_eq!(vic.chroma_scratch, expected);
+        assert_eq!(vic.luma_scratch, rows);
+
+        vic.chroma_scratch.clear();
+        vic.write_i420(&narrow, &mut NoMemory).unwrap();
+        assert_eq!(vic.chroma_scratch, expected);
+        assert_eq!(vic.chroma_v_scratch, expected);
     }
 }

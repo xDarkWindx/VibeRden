@@ -104,7 +104,6 @@ pub use handles::{
     ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
 pub(crate) use landings::ImageLandings;
-pub use lands_in_flight::InFlightLand;
 use mesh_programs::MeshProgramCache;
 use ranges::PhysRangeCache;
 pub(crate) use shader_code::ShaderBytecodeCache;
@@ -875,7 +874,7 @@ impl VkMaxwell3dSink {
         self.ssbo_content_cache.sync_landed_ssbos(bus);
         let TakenSsbos {
             records: dirty,
-            in_flight: _in_flight,
+            in_flight,
         } = self.dirty_ssbos.take_all();
         if dirty.is_empty() {
             return Ok((0, 0));
@@ -941,6 +940,10 @@ impl VkMaxwell3dSink {
                 self.ssbo_content_cache
                     .clear_entry_gpu_dirty(rec.entry_base, rec.content_id);
             }
+        }
+        drop(in_flight);
+        for rec in &dirty {
+            self.ssbo_content_cache.release_landed(rec.content_id);
         }
         let wb_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok((wb_bytes, wb_ns))

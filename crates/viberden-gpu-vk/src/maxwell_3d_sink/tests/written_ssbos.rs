@@ -324,12 +324,15 @@ fn a_draw_after_a_landing_registers_what_it_writes_again() {
             .readback_overlapping_dirty_ssbos_exact(&at_start)
             .unwrap();
         assert_eq!(landed.entries.len(), 1);
-        for (producer, base, _, spans) in &landed.entries {
-            bus.producer_ranges.remove(producer);
-            for (offset, bytes) in spans {
-                bus.inner.write_bytes(base + *offset as u64, bytes);
-            }
-        }
+        landed
+            .commit(|(producer, base, _, spans)| {
+                bus.producer_ranges.remove(producer);
+                for (offset, bytes) in spans {
+                    bus.inner.write_bytes(base + *offset as u64, bytes);
+                }
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
         assert_eq!(counter(&bus, COUNTERS_VA), 2 * round * VERTICES);
         assert_eq!(counter(&bus, second), 2 * round * VERTICES);
     }
@@ -361,11 +364,68 @@ fn what_came_back_before_a_write_does_not_count_as_that_write() {
         .unwrap();
     sink.ssbo_content_cache.sync_landed_ssbos(&mut bus);
     assert_eq!(entry(&sink), (entry_base, content_id, true));
-    // The write itself comes back.
-    sink.dirty_ssbos.take_all();
+    // The write itself comes back. Its bytes are still in the buffer when the news of the one
+    // before arrives.
+    let taken = sink.dirty_ssbos.take_all();
+    sink.dirty_ssbos.push_host_sync(entry_base, content_id);
+    sink.ssbo_content_cache.sync_landed_ssbos(&mut bus);
+    assert_eq!(entry(&sink), (entry_base, content_id, true));
+    drop(taken);
     sink.dirty_ssbos.push_host_sync(entry_base, content_id);
     sink.ssbo_content_cache.sync_landed_ssbos(&mut bus);
     assert_eq!(entry(&sink), (entry_base, content_id, false));
+    assert_clean(sink);
+}
+
+#[test]
+fn a_buffer_whose_window_is_gone_stays_until_every_landing_has_read_it() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x2000);
+    let cmd = counting_draw(&mut bus, &[COUNTERS_VA]);
+    let mut sink = sink(GpuResidencyMode::Resident);
+    sink.draw(&cmd, &mut bus).unwrap();
+    let mut phys = Vec::new();
+    bus.resolve_gpu_physical_ranges(GpuVAddr::new(COUNTERS_VA), ByteLen::new(4), &mut phys)
+        .unwrap();
+    let (&base, window) = (sink.ssbo_content_cache.entries.iter().next()).unwrap();
+    let content_id = window.content_id;
+    sink.ssbo_content_cache.set_aside(base);
+    let held = |sink: &VkMaxwell3dSink| {
+        let cache = &sink.ssbo_content_cache;
+        (cache.owing.len(), cache.retired.clone())
+    };
+    assert_eq!(held(&sink), (1, vec![]));
+
+    let landed = (sink.land_handle())
+        .readback_overlapping_dirty_ssbos_exact(&phys)
+        .unwrap();
+    // News of a landing before this one, whose bytes are not in memory yet.
+    sink.dirty_ssbos.push_host_sync(base, content_id);
+    sink.ssbo_content_cache.sync_landed_ssbos(&mut bus);
+    assert_eq!(held(&sink), (1, vec![]));
+
+    landed
+        .commit(|(producer, base, _, spans)| {
+            bus.producer_ranges.remove(producer);
+            for (offset, bytes) in spans {
+                bus.inner.write_bytes(base + *offset as u64, bytes);
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+    assert_eq!(counter(&bus, COUNTERS_VA), VERTICES);
+    sink.ssbo_content_cache.sync_landed_ssbos(&mut bus);
+    assert_eq!(held(&sink), (0, vec![content_id]));
+
+    // The same for all of them at once.
+    sink.draw(&cmd, &mut bus).unwrap();
+    let (&base, window) = (sink.ssbo_content_cache.entries.iter().next()).unwrap();
+    let content_id = window.content_id;
+    sink.ssbo_content_cache.set_aside(base);
+    assert_eq!(held(&sink), (1, vec![]));
+    sink.flush_dirty_ssbos(&mut bus).unwrap();
+    assert_eq!(held(&sink), (0, vec![content_id]));
+    assert_eq!(counter(&bus, COUNTERS_VA), 2 * VERTICES);
     assert_clean(sink);
 }
 

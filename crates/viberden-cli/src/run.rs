@@ -441,11 +441,11 @@ impl DynamicGpuProducerLander {
                     let landed_ssbos = cb_handle
                         .readback_overlapping_dirty_ssbos(&page_range, true)
                         .map_err(|err| fail("ssbo readback", &err))?;
-                    for (producer_id, entry_base, phys_segments, spans) in landed_ssbos.entries {
-                        commit_ssbo_landing_to_host(&host, producer_id, &phys_segments, &spans)
-                            .map_err(|err| fail("ssbo commit", &err))?;
-                        cb_handle.record_landed_ssbo_sync(producer_id, entry_base);
-                    }
+                    landed_ssbos
+                        .commit(|(producer_id, _, phys_segments, spans)| {
+                            commit_ssbo_landing_to_host(&host, *producer_id, phys_segments, spans)
+                        })
+                        .map_err(|err| fail("ssbo commit", &err))?;
                 }
                 Ok(LandOutcome::Landed)
             }));
@@ -2357,12 +2357,11 @@ fn land_phys_ranges_with_guards(
         } else {
             handle.readback_overlapping_dirty_ssbos(phys_ranges, false)?
         };
-        for (producer_id, entry_base, phys_segments, spans) in landed_ssbos.entries {
-            for guard in guards {
-                commit_ssbo_landing_to_host(guard.host(), producer_id, &phys_segments, &spans)?;
-            }
-            handle.record_landed_ssbo_sync(producer_id, entry_base);
-        }
+        landed_ssbos.commit(|(producer_id, _, phys_segments, spans)| {
+            guards.iter().try_for_each(|guard| {
+                commit_ssbo_landing_to_host(guard.host(), *producer_id, phys_segments, spans)
+            })
+        })?;
     }
     Ok(())
 }
@@ -2437,15 +2436,15 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     } else {
                         handle.readback_overlapping_dirty_ssbos_exact(&phys_ranges)?
                     };
-                    for (producer_id, entry_base, _phys_segments, spans) in landed_ssbos.entries {
-                        for (off, data) in &spans {
-                            if !data.is_empty() {
+                    landed_ssbos.commit(|(_, entry_base, _, spans)| {
+                        spans
+                            .iter()
+                            .filter(|(_, data)| !data.is_empty())
+                            .try_for_each(|(off, data)| {
                                 let va = GpuVAddr::new(entry_base.saturating_add(*off as u64));
-                                self.write_gpu(va, data)?;
-                            }
-                        }
-                        handle.record_landed_ssbo_sync(producer_id, entry_base);
-                    }
+                                self.write_gpu(va, data)
+                            })
+                    })?;
                 }
             } else {
                 land_phys_ranges_with_guards(

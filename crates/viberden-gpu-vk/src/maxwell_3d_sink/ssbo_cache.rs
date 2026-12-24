@@ -933,11 +933,11 @@ impl SsboContentCache {
         }
     }
 
-    /// The writes to the buffer `content_id` came to memory. If its window left the cache before
-    /// that, the buffer goes now.
-    fn release_landed(&mut self, content_id: u64) {
+    /// Writes to the buffer `content_id` came to memory. If its window left the cache before that
+    /// and no others are on their way, the buffer goes now.
+    pub(super) fn release_landed(&mut self, content_id: u64) {
         if let Some(at) = self.owing.iter().position(|&(id, _)| id == content_id)
-            && !self.dirty_ssbos.has_record(content_id)
+            && !self.dirty_ssbos.owes_memory(content_id)
         {
             let (_, len) = self.owing.swap_remove(at);
             self.total_bytes = self.total_bytes.saturating_sub(len);
@@ -985,7 +985,7 @@ impl SsboContentCache {
     /// memory is not mapped like before. Every binding it covers would get a new window, never find
     /// that one either, and take it from the binding before. Returns whether the window had a copy
     /// that the host can read.
-    fn set_aside(&mut self, base: u64) -> bool {
+    pub(super) fn set_aside(&mut self, base: u64) -> bool {
         let host_cached = self.entries.get(&base).is_some_and(|old| old.host_cached);
         if self.retire(base) {
             self.rebuild_hot_pages_bloom();
@@ -1458,13 +1458,13 @@ impl SsboContentCache {
     /// any modified pages (both landed GPU writes and any subsequent bus/DMA writes) from guest RAM.
     ///
     /// Another thread may have brought a buffer back while a later write to it was registered. That
-    /// write is still only on the card.
+    /// write is still only on the card, also while one more thread is bringing it.
     pub(crate) fn sync_landed_ssbos(&mut self, _bus: &mut dyn GpuMemoryBus) {
         if !self.dirty_ssbos.has_pending_syncs() {
             return;
         }
         for (entry_base, content_id) in self.dirty_ssbos.take_host_syncs() {
-            let owes = self.dirty_ssbos.has_record(content_id);
+            let owes = self.dirty_ssbos.owes_memory(content_id);
             if let Some(entry) = self.window_of(entry_base, content_id) {
                 entry.gpu_dirty &= owes;
                 entry.region_epochs = ArmedRegionEpochs::NONE;

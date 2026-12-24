@@ -219,14 +219,38 @@ pub type EarlySsboLandCallback = dyn Fn(u64, &[(u64, u64, u64)], &[(usize, Vec<u
 /// Producer id, cache entry base, backing `(va_offset, paddr, len)` segments and changed spans.
 pub type LandedSsbo = (u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>);
 
-/// GPU-written storage buffers read back and ready to commit to guest RAM.
-#[derive(Debug)]
+/// GPU-written storage buffers read back, whose bytes [`Self::commit`] writes to guest RAM. Until
+/// then other threads stay off these bytes.
 #[must_use = "the bytes are lost unless the caller commits them"]
 pub struct LandedSsbos {
-    /// Buffers to commit.
-    pub entries: Vec<LandedSsbo>,
-    /// Keeps other threads off these bytes. Drop it only after committing every entry.
-    pub in_flight: Option<InFlightLand>,
+    pub(super) entries: Vec<LandedSsbo>,
+    in_flight: Option<InFlightLand>,
+    dirty_ssbos: Arc<DirtySsboIndex>,
+}
+
+impl std::fmt::Debug for LandedSsbos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LandedSsbos")
+            .field("entries", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LandedSsbos {
+    /// Writes every buffer to guest RAM with `write` and tells the cache of windows about it.
+    pub fn commit<E>(self, write: impl FnMut(&LandedSsbo) -> Result<(), E>) -> Result<(), E> {
+        self.entries.iter().try_for_each(write)?;
+        // The cache keeps a buffer for as long as a landing has it, so this one ends first.
+        drop(self.in_flight);
+        for &(producer_id, entry_base, ..) in &self.entries {
+            let content_id = producer_id & 0xFFFF_FFFF;
+            // A page of reports has no storage buffer of its own, only maybe one at the same address.
+            if !is_report_page_id(content_id) {
+                self.dirty_ssbos.push_host_sync(entry_base, content_id);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -385,10 +409,8 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.try_record_overlays(writes)
     }
 
-    /// Lands all GPU-dirty resident SSBOs whose physical backing overlaps `phys_ranges`,
-    /// returning `(producer_id, entry_base, phys_ranges, spans)` so the caller commits changed
-    /// spans to guest RAM, disarms the producer ownership on `phys_ranges`, and calls
-    /// [`Self::record_landed_ssbo_sync`].
+    /// Lands all GPU-dirty resident SSBOs whose physical backing overlaps `phys_ranges`. The caller
+    /// commits the changed spans to guest RAM and disarms the producer ownership on `phys_ranges`.
     pub fn readback_overlapping_dirty_ssbos(
         &self,
         phys_ranges: &[(u64, u64)],
@@ -422,6 +444,7 @@ impl VkMaxwell3dLandHandle {
             return Ok(LandedSsbos {
                 entries: Vec::new(),
                 in_flight,
+                dirty_ssbos: Arc::clone(&self.dirty_ssbos),
             });
         }
         if from_host {
@@ -489,16 +512,8 @@ impl VkMaxwell3dLandHandle {
         Ok(LandedSsbos {
             entries: out,
             in_flight,
+            dirty_ssbos: Arc::clone(&self.dirty_ssbos),
         })
-    }
-
-    /// Records a bus-landed dirty SSBO so `SsboContentCache` mirrors its host copy & RO stamps.
-    pub fn record_landed_ssbo_sync(&self, producer_id: u64, entry_base: u64) {
-        let content_id = producer_id & 0xFFFF_FFFF;
-        // A page of reports has no storage buffer of its own, only maybe one at the same address.
-        if !is_report_page_id(content_id) {
-            self.dirty_ssbos.push_host_sync(entry_base, content_id);
-        }
     }
 
     /// Returns `true` if any dirty resident surface overlaps `phys_ranges` (fast bbox pre-check).

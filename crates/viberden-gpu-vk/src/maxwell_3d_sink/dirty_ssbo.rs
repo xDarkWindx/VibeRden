@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::lands_in_flight::{InFlightLand, LandsInFlight};
+use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
 use crate::resident_surfaces::{
     FxHashMap, FxHashSet, PhysBlockBitmap, normalize_phys_ranges, ranges_overlap,
 };
@@ -848,6 +848,14 @@ impl DirtySsboIndex {
         guard.iter().any(|r| r.content_id == content_id)
     }
 
+    /// Whether writes to the buffer `content_id` are yet to reach guest RAM: they are registered, or
+    /// a landing took them and still reads them from the buffer.
+    pub(super) fn owes_memory(&self, content_id: u64) -> bool {
+        // A landing takes records, and gives them back, with the lock held.
+        let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.iter().any(|r| r.content_id == content_id) || self.in_flight.holds(content_id)
+    }
+
     /// Registers the bytes of a report on the page `(virtual, physical)`. Returns where those that
     /// were not registered yet are in memory, and whether the page had a record before.
     pub(super) fn insert_report(
@@ -1209,7 +1217,11 @@ impl DirtySsboIndex {
         self.in_flight.begin(
             records
                 .iter()
-                .map(|r| (Arc::clone(&r.phys_ranges), Arc::clone(&r.exact_phys_ranges)))
+                .map(|r| TakenBuffer {
+                    content_id: r.content_id,
+                    pages: Arc::clone(&r.phys_ranges),
+                    bytes: Arc::clone(&r.exact_phys_ranges),
+                })
                 .collect(),
         )
     }

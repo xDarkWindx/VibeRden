@@ -11,13 +11,17 @@ use std::thread::{self, ThreadId};
 
 use crate::resident_surfaces::ranges_overlap;
 
-/// Page-level and exact physical `(paddr, len)` ranges of one taken record.
-pub(super) type LandRanges = (Arc<[(u64, u64)]>, Arc<[(u64, u64)]>);
+/// The buffer of one taken record, with its page-level and exact physical `(paddr, len)` ranges.
+pub(super) struct TakenBuffer {
+    pub(super) content_id: u64,
+    pub(super) pages: Arc<[(u64, u64)]>,
+    pub(super) bytes: Arc<[(u64, u64)]>,
+}
 
 struct Land {
     id: u64,
     thread: ThreadId,
-    ranges: Vec<LandRanges>,
+    buffers: Vec<TakenBuffer>,
 }
 
 #[derive(Default)]
@@ -37,7 +41,7 @@ pub(super) struct LandsInFlight {
 
 /// One landing in flight; dropping it, after the commit or on failure, wakes the waiting threads.
 #[must_use = "the landing counts as finished as soon as this is dropped"]
-pub struct InFlightLand {
+pub(super) struct InFlightLand {
     lands: Arc<LandsInFlight>,
     id: u64,
 }
@@ -50,6 +54,18 @@ impl LandsInFlight {
     /// Times a thread waited for another thread's landing.
     pub(super) fn waits(&self) -> u64 {
         self.waits.load(Ordering::Relaxed)
+    }
+
+    /// Whether some thread, this one included, has writes to the buffer `content_id` that are not in
+    /// guest RAM yet.
+    pub(super) fn holds(&self, content_id: u64) -> bool {
+        self.count() != 0
+            && (self.table.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .lands
+                .iter()
+                .flat_map(|land| &land.buffers)
+                .any(|buffer| buffer.content_id == content_id)
     }
 
     /// Whether another thread is landing bytes in `phys_ranges`. The thread that owns a landing is
@@ -69,8 +85,11 @@ impl LandsInFlight {
             .lands
             .iter()
             .filter(|land| land.thread != this_thread)
-            .flat_map(|land| &land.ranges)
-            .any(|(pages, bytes)| ranges_overlap(if exact { bytes } else { pages }, phys_ranges))
+            .flat_map(|land| &land.buffers)
+            .any(|buffer| {
+                let ranges = if exact { &buffer.bytes } else { &buffer.pages };
+                ranges_overlap(ranges, phys_ranges)
+            })
     }
 
     /// Waits until no other thread is landing bytes in `phys_ranges`.
@@ -90,14 +109,14 @@ impl LandsInFlight {
 
     /// Registers a landing. Call it while the dirty records are still locked, so that no thread can
     /// see the record gone and the landing missing.
-    pub(super) fn begin(self: &Arc<Self>, ranges: Vec<LandRanges>) -> InFlightLand {
+    pub(super) fn begin(self: &Arc<Self>, buffers: Vec<TakenBuffer>) -> InFlightLand {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         let id = table.next_id;
         table.next_id = id.wrapping_add(1);
         table.lands.push(Land {
             id,
             thread: thread::current().id(),
-            ranges,
+            buffers,
         });
         self.count
             .store(table.lands.len() as u64, Ordering::Release);

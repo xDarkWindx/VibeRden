@@ -18,6 +18,7 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
 use super::VkMaxwell3dSink;
 use super::bindless_heap::fetch_bindless_heap;
+use super::captures::CaptureTarget;
 use super::cbufs::fetch_all_draw_cbufs_cached;
 use super::clear::{
     clear_color_mask, clear_without_missing_aspects, slice_rt_for_clear_layer,
@@ -58,14 +59,12 @@ use super::worker::{
     ResidentDrawInputs, WorkerDrawReq, WorkerMsg, ZPassMsg, compute_stream_attr_ends,
 };
 use crate::cache_budget::CacheBudget;
-use crate::maxwell_3d::{
-    MAX_COLOR_ATTACHMENTS, Maxwell3dTopology, Vk3dPerfAtomics, XfbBufferTarget,
-};
+use crate::maxwell_3d::{MAX_COLOR_ATTACHMENTS, Maxwell3dTopology, Vk3dPerfAtomics};
 use crate::maxwell_3d_state::{BlendState, Maxwell3dSampleCount, RasterizerState, StencilState};
 use crate::resident_surfaces::ranges_overlap;
 
 /// Transform feedback layout and its `(buffer, address, size)` targets.
-type TransformFeedback = (Option<Arc<XfbConfig>>, Vec<(u8, GpuVAddr, u32)>);
+type TransformFeedback = (Option<Arc<XfbConfig>>, Vec<CaptureTarget>);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ValidatedDrawContext {
@@ -890,7 +889,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         )?;
 
         let topology = draw_topology(cmd)?;
-        let (xfb_config, xfb_targets) = decode_maxwell_transform_feedback(cmd, topology)?;
+        let (xfb_config, mut xfb_targets) = decode_maxwell_transform_feedback(cmd, topology)?;
         let viewport = resolve_draw_viewport(cmd, ctx.pixel_width, ctx.height)?;
         let scissor = map_draw_scissor(
             cmd.scissor,
@@ -1341,6 +1340,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         self.scratch_resident_ubos = resident_ubos;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
         cbuf_res?;
+        if allow_res_ubos {
+            self.keep_captures(&mut xfb_targets, bus);
+        }
         let mut fetched_ssbos = self.fetch_draw_ssbos_recorded(
             vs_tr.stage,
             &vs_tr.resources.ssbos,
@@ -1351,6 +1353,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             !scattered,
             bus,
         )?;
+        self.check_captures(&mut xfb_targets);
         if self.config.residency_mode == GpuResidencyMode::Exact {
             // Every draw of this mode carries its bytes, so no buffer of the worker waits for these.
             drop(self.ssbo_content_cache.take_pending_updates());
@@ -1773,10 +1776,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             first_instance: cmd.base_instance,
             instance_id_offset: cmd.draw_instance_offset,
             xfb_config,
-            xfb_buffers: xfb_targets
-                .iter()
-                .map(|&(slot, _, size_bytes)| XfbBufferTarget { slot, size_bytes })
-                .collect(),
+            xfb_buffers: xfb_targets.iter().map(CaptureTarget::bound).collect(),
             kind,
         });
 
@@ -1855,10 +1855,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             bus,
         )?;
         for (slot, bytes) in xfb_readbacks {
-            if let Some(&(_, dst_va, _)) = xfb_targets.iter().find(|&&(s, ..)| s == slot)
+            if let Some(target) = xfb_targets.iter().find(|target| target.slot == slot)
                 && !bytes.is_empty()
             {
-                bus.write_gpu(dst_va, &bytes)?;
+                bus.write_gpu(target.address, &bytes)?;
             }
         }
         Ok(())
@@ -1985,7 +1985,7 @@ fn decode_maxwell_transform_feedback(
             u64::from(raw_size).clamp(4, MAX_XFB_BUFFER_BYTES)
         };
         let alloc_u32 = u32::try_from(alloc_u64).unwrap_or(u32::MAX);
-        targets.push((buf_u8, dst_va, alloc_u32));
+        targets.push(CaptureTarget::new(buf_u8, dst_va, alloc_u32));
     }
     if varyings.is_empty() || targets.is_empty() {
         return Ok((None, Vec::new()));

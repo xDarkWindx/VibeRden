@@ -364,7 +364,13 @@ impl ResidentSsboBuffers {
     ) -> Res<()> {
         copies.clear();
         let seq = self.seq;
+        let captures = if ctx.transform_feedback_enabled() {
+            BufUse::TRANSFORM_FEEDBACK_BUFFER_EXT
+        } else {
+            BufUse::empty()
+        };
         let ssbo_usage = BufUse::STORAGE_BUFFER
+            .bitor(captures)
             .bitor(BufUse::UNIFORM_BUFFER)
             .bitor(BufUse::TRANSFER_DST)
             .bitor(BufUse::TRANSFER_SRC)
@@ -903,12 +909,17 @@ impl Maxwell3dVkSession {
             .bitor(shaders)
             .bitor(Stg::COMPUTE_SHADER)
             .bitor(Stg::TRANSFER);
+        let writers = if self.device_limits.transform_feedback {
+            shaders.bitor(Stg::TRANSFORM_FEEDBACK_EXT)
+        } else {
+            shaders
+        };
         // SAFETY: `cb` is recording outside any render pass.
         unsafe {
             dev.cmd_pipeline_barrier(
                 cb,
                 readers,
-                shaders,
+                writers,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],

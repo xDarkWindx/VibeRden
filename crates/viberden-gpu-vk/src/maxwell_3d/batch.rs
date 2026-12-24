@@ -817,6 +817,15 @@ impl Maxwell3dVkSession {
         true
     }
 
+    /// The writes of transform feedback, which only devices that have it know.
+    fn capture_writes(&self) -> Acc {
+        if self.device_limits.transform_feedback {
+            Acc::TRANSFORM_FEEDBACK_WRITE_EXT
+        } else {
+            Acc::empty()
+        }
+    }
+
     pub(super) fn flush_pending_cp_barriers(
         &mut self,
         dev: &ash::Device,
@@ -832,14 +841,16 @@ impl Maxwell3dVkSession {
         }
         self.end_active_render_pass(dev, cb);
         let mut src_stage = Stg::empty();
+        let mut src_access = Acc::SHADER_WRITE;
         if has_cp {
             src_stage = src_stage.bitor(Stg::COMPUTE_SHADER);
         }
         if self.gfx_wrote_general_surface {
             src_stage = src_stage.bitor(Stg::ALL_GRAPHICS);
+            src_access = src_access.bitor(self.capture_writes());
         }
         let mem_bar = vk::MemoryBarrier::default()
-            .src_access_mask(Acc::SHADER_WRITE)
+            .src_access_mask(src_access)
             .dst_access_mask(dst_access);
         // SAFETY: `cb` is recording outside any render pass.
         unsafe {
@@ -876,7 +887,8 @@ impl Maxwell3dVkSession {
             .bitor(Acc::COLOR_ATTACHMENT_READ)
             .bitor(Acc::COLOR_ATTACHMENT_WRITE)
             .bitor(Acc::DEPTH_STENCIL_ATTACHMENT_READ)
-            .bitor(Acc::DEPTH_STENCIL_ATTACHMENT_WRITE);
+            .bitor(Acc::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .bitor(self.capture_writes());
         // `ALL_COMMANDS` leaves the host out.
         self.flush_pending_cp_barriers(dev, cb, Stg::ALL_COMMANDS.bitor(Stg::HOST), dst_access);
     }

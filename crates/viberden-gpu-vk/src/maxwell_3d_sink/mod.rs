@@ -9,6 +9,7 @@
 
 mod bindless_heap;
 mod blit;
+mod captures;
 mod cbufs;
 mod clear;
 mod compute;

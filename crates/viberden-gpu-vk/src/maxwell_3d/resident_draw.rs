@@ -38,7 +38,7 @@ use super::target_io::encode_u24_le_to_f32_le;
 use super::targets::{CachedFeedbackImage, reclaim_transient_pools};
 use super::vertex::{DUMMY_ZERO_VERTEX_INDEX_BYTES, find_vertex_buffer_bytes};
 use super::viewport::{effective_vk_viewport_for_depth_clamp, resolve_draw_viewport_and_scissor};
-use super::xfb::{allocate_transient_xfb, cmd_begin_xfb, cmd_end_xfb, cmd_xfb_host_barrier};
+use super::xfb::{XfbCapture, cmd_begin_xfb, cmd_end_xfb, cmd_xfb_host_barrier, prepare_xfb};
 use super::{COLOR_LAYERS, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::bindless_heap::HEAP_BIND_STAGE;
@@ -993,7 +993,7 @@ impl Maxwell3dVkSession {
                 if !self.device_limits.transform_feedback {
                     return Err(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"));
                 }
-                transient.xfb = allocate_transient_xfb(ctx, req.xfb_buffers)?;
+                transient.xfb = prepare_xfb(ctx, req.xfb_buffers, &mut self.resident_ssbos)?;
             }
             ps
         } else {
@@ -1881,7 +1881,7 @@ impl Maxwell3dVkSession {
                 draw_inv_res?;
                 let has_writable_draw_res = transient.ssbos.iter().any(|(_, w, ..)| *w)
                     || transient.storage_images.iter().any(|s| s.writable)
-                    || transient.xfb.is_some();
+                    || transient.xfb.as_ref().is_some_and(XfbCapture::is_read_back);
                 if has_writable_draw_res {
                     self.end_active_render_pass(&dev, cb);
                     cmd_ssbo_write_barrier_if_needed(&dev, cb, &transient.ssbos);
@@ -1943,7 +1943,7 @@ impl Maxwell3dVkSession {
         }
         let has_writable_resources = transient.ssbos.iter().any(|(_, w, ..)| *w)
             || transient.storage_images.iter().any(|s| s.writable)
-            || transient.xfb.is_some();
+            || transient.xfb.as_ref().is_some_and(XfbCapture::is_read_back);
         let can_defer =
             self.can_defer_current_op(force_flush, has_writable_resources, transient.desc_pool);
         let (ssbo_readbacks, storage_image_readbacks, xfb_readbacks) = if can_defer {

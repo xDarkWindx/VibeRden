@@ -1,5 +1,6 @@
 //! Draws on resident resources.
 
+use super::captures::CaptureTarget;
 use super::texel_windows::WrittenBuffers;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
@@ -294,7 +295,7 @@ impl VkMaxwell3dSink {
         mut fetched_ssbos: FetchedDrawSsbos,
         ext_si_formats: bool,
         xfb_config: Option<Arc<XfbConfig>>,
-        xfb_targets: &[(u8, GpuVAddr, u32)],
+        xfb_targets: &[CaptureTarget],
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t_rdraw = self.perf.start_timer();
@@ -2973,10 +2974,8 @@ impl VkMaxwell3dSink {
                 (None, z_req, false)
             };
 
-        let xfb_buffers: Vec<XfbBufferTarget> = xfb_targets
-            .iter()
-            .map(|&(slot, _, size_bytes)| XfbBufferTarget { slot, size_bytes })
-            .collect();
+        let xfb_buffers: Vec<XfbBufferTarget> =
+            xfb_targets.iter().map(CaptureTarget::bound).collect();
         let verify_req = if is_verify {
             let ResidentDrawInputs::Owned {
                 blend_states: ref v_blends,
@@ -3068,6 +3067,9 @@ impl VkMaxwell3dSink {
 
         let mut written = std::mem::take(&mut self.scratch_written_ranges);
         fetched_ssbos.written_ranges_into(&mut written);
+        for target in xfb_targets {
+            target.add_written(&mut written);
+        }
         let mut eager_readback_ids = Vec::new();
         self.register_written_ssbos(&written, &mut eager_readback_ids, bus)?;
         let written_ssbos: Vec<(u64, u64, u64)> = written
@@ -3382,7 +3384,7 @@ impl VkMaxwell3dSink {
         let can_try_async_draw = !is_verify
             && fetched_ssbos.writebacks.is_empty()
             && storage_img_writebacks.is_empty()
-            && xfb_targets.is_empty();
+            && xfb_targets.iter().all(CaptureTarget::is_kept);
         if can_try_async_draw
             && all_rts_already_dirty
             && zeta_already_dirty
@@ -3611,10 +3613,10 @@ impl VkMaxwell3dSink {
             bus,
         )?;
         for (slot, bytes) in out.xfb_readbacks {
-            if let Some(&(_, dst_va, _)) = xfb_targets.iter().find(|&&(s, ..)| s == slot)
+            if let Some(target) = xfb_targets.iter().find(|target| target.slot == slot)
                 && !bytes.is_empty()
             {
-                bus.write_gpu(dst_va, &bytes)?;
+                bus.write_gpu(target.address, &bytes)?;
             }
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_post_ns, t_post);

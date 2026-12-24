@@ -38,9 +38,7 @@ use super::vertex::{
     validate_vertex_bounds,
 };
 use super::viewport::{effective_vk_viewport_for_depth_clamp, resolve_draw_viewport_and_scissor};
-use super::xfb::{
-    TransientXfbCapture, allocate_transient_xfb, cmd_begin_xfb, cmd_end_xfb, cmd_xfb_host_barrier,
-};
+use super::xfb::{XfbCapture, cmd_begin_xfb, cmd_end_xfb, cmd_xfb_host_barrier, prepare_xfb};
 use super::zpass_counter::{LoneDrawQuery, record_counted};
 use super::{
     COLOR_LAYERS, Maxwell3dDrawDesc, Maxwell3dResourceReadbacks, Maxwell3dSharedSsboGroup,
@@ -62,7 +60,7 @@ use crate::{VkBackendError as E, VkHeadlessContext};
 pub(super) struct DrawTransient {
     pub(super) vbs: Vec<(u32, vk::Buffer, u64, u64)>,
     pub(super) ib: Option<(vk::Buffer, u64)>,
-    pub(super) xfb: Option<TransientXfbCapture>,
+    pub(super) xfb: Option<XfbCapture>,
     pub(super) owned_buffers: Vec<VkBufferEntry>,
     pub(super) pooled_depth_to_r32_bufs: Vec<VkBufferEntry>,
     pub(super) compute_ubo_bufs: Vec<VkBufferEntry>,
@@ -1544,7 +1542,7 @@ impl Maxwell3dVkSession {
                 return Err(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"));
             }
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            transient.xfb = allocate_transient_xfb(ctx, req.xfb_buffers)?;
+            transient.xfb = prepare_xfb(ctx, req.xfb_buffers, &mut self.resident_ssbos)?;
         }
 
         let cb = self.begin_command_buffer()?;

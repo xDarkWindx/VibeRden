@@ -5,7 +5,9 @@ use std::ops::BitOr;
 use ash::vk;
 use ash::vk::{AccessFlags as Acc, BufferUsageFlags as BufUse, PipelineStageFlags as Stg};
 
+use super::ssbos::ResidentSsboBuffers;
 use super::{Maxwell3dVkSession, Res, finished_err};
+use crate::kepler_compute_sink::HOST_VISIBLE_COHERENT;
 use crate::resources::VkBufferEntry;
 use crate::{VkBackendError as E, VkHeadlessContext};
 
@@ -14,6 +16,16 @@ use crate::{VkBackendError as E, VkHeadlessContext};
 pub(crate) struct XfbBufferTarget {
     pub(crate) slot: u8,
     pub(crate) size_bytes: u32,
+    /// `(content id, offset)` of the buffer that the GPU keeps, the same for all slots or none.
+    pub(crate) kept: Option<(u64, u64)>,
+}
+
+/// Where a draw captures vertices.
+pub(super) enum XfbCapture {
+    /// `(buffer, offset, size)` by slot, in buffers that live on.
+    Kept([Option<(vk::Buffer, u64, u64)>; 4]),
+    /// Buffers of this draw, which brings them back to memory.
+    ReadBack(TransientXfbCapture),
 }
 
 pub(super) struct TransientXfbCapture {
@@ -22,7 +34,7 @@ pub(super) struct TransientXfbCapture {
 }
 
 impl TransientXfbCapture {
-    pub(super) fn destroy(self, ctx: &VkHeadlessContext) {
+    fn destroy(self, ctx: &VkHeadlessContext) {
         for (_, buf) in self.buffers.into_iter().flatten() {
             buf.destroy(ctx);
         }
@@ -30,7 +42,56 @@ impl TransientXfbCapture {
     }
 }
 
-pub(super) fn allocate_transient_xfb(
+impl XfbCapture {
+    pub(super) fn is_read_back(&self) -> bool {
+        matches!(self, Self::ReadBack(_))
+    }
+
+    pub(super) fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Self::ReadBack(own) = self {
+            own.destroy(ctx);
+        }
+    }
+
+    /// `(buffer, offset, size)` by slot.
+    fn bound(&self) -> [Option<(vk::Buffer, u64, u64)>; 4] {
+        match self {
+            Self::Kept(bound) => *bound,
+            Self::ReadBack(own) => own.buffers.each_ref().map(|slot| {
+                let (size, entry) = slot.as_ref()?;
+                Some((entry.buffer, 0, u64::from(*size)))
+            }),
+        }
+    }
+}
+
+/// Finds or makes the buffers of `targets`.
+pub(super) fn prepare_xfb(
+    ctx: &VkHeadlessContext,
+    targets: &[XfbBufferTarget],
+    kept: &mut ResidentSsboBuffers,
+) -> Res<Option<XfbCapture>> {
+    if targets.iter().any(|target| target.kept.is_none()) {
+        return Ok(allocate_transient_xfb(ctx, targets)?.map(XfbCapture::ReadBack));
+    }
+    let mut bound = [None; 4];
+    for target in targets {
+        let Some((content_id, offset)) = target.kept else {
+            continue;
+        };
+        let size = u64::from(target.size_bytes);
+        let end = (offset.checked_add(size)).ok_or(E::RecorderStateViolation("xfb_overflow"))?;
+        let buffer = kept
+            .buffer_by_content_id(ctx, content_id, end, HOST_VISIBLE_COHERENT)?
+            .ok_or(E::RecorderStateViolation("missing_resident_xfb_buffer"))?;
+        *(bound.get_mut(usize::from(target.slot)))
+            .ok_or(E::RecorderStateViolation("invalid_xfb_buffer_target"))? =
+            Some((buffer, offset, size));
+    }
+    Ok(Some(XfbCapture::Kept(bound)))
+}
+
+fn allocate_transient_xfb(
     ctx: &VkHeadlessContext,
     targets: &[XfbBufferTarget],
 ) -> Res<Option<TransientXfbCapture>> {
@@ -88,16 +149,12 @@ pub(super) fn allocate_transient_xfb(
 pub(super) fn cmd_begin_xfb(
     tfb_dev: &ash::ext::transform_feedback::Device,
     cb: vk::CommandBuffer,
-    xfb: &TransientXfbCapture,
+    xfb: &XfbCapture,
 ) {
-    for (slot, opt) in xfb.buffers.iter().enumerate() {
-        if let Some((sz, entry)) = opt {
-            let binding = u32::try_from(slot).unwrap_or(0);
-            let buf = entry.buffer;
-            let off = 0u64;
-            let size = u64::from(*sz);
+    for (binding, opt) in (0u32..).zip(xfb.bound()) {
+        if let Some((buf, off, size)) = opt {
             // SAFETY: `cb` is recording and transform feedback is inactive; `buf` has
-            // `TRANSFORM_FEEDBACK_BUFFER_EXT` usage and covers at least `size` bytes, and
+            // `TRANSFORM_FEEDBACK_BUFFER_EXT` usage and covers `size` bytes from the word `off`, and
             // `VK_EXT_transform_feedback` was enabled on this logical device.
             unsafe {
                 (tfb_dev.fp().cmd_bind_transform_feedback_buffers_ext)(
@@ -127,8 +184,23 @@ pub(super) fn cmd_begin_xfb(
 pub(super) fn cmd_end_xfb(
     tfb_dev: &ash::ext::transform_feedback::Device,
     cb: vk::CommandBuffer,
-    xfb: &TransientXfbCapture,
+    xfb: &XfbCapture,
 ) {
+    // Only a draw that reads its vertices back asks how many there are.
+    let XfbCapture::ReadBack(xfb) = xfb else {
+        // SAFETY: `cb` is inside dynamic rendering with active transform feedback, and no counter
+        // is written.
+        unsafe {
+            (tfb_dev.fp().cmd_end_transform_feedback_ext)(
+                cb,
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+        return;
+    };
     let mut active_end = 0usize;
     let mut counter_bufs = [vk::Buffer::null(); 4];
     let mut counter_offs = [0u64; 4];
@@ -157,11 +229,11 @@ pub(super) fn cmd_end_xfb(
     }
 }
 
-pub(super) fn cmd_xfb_host_barrier(
-    dev: &ash::Device,
-    cb: vk::CommandBuffer,
-    xfb: &TransientXfbCapture,
-) {
+pub(super) fn cmd_xfb_host_barrier(dev: &ash::Device, cb: vk::CommandBuffer, xfb: &XfbCapture) {
+    // Whoever uses a buffer that lives on waits for what was written there.
+    let XfbCapture::ReadBack(xfb) = xfb else {
+        return;
+    };
     let mut bars = Vec::with_capacity(5);
     for (sz, entry) in xfb.buffers.iter().flatten() {
         bars.push(
@@ -202,9 +274,9 @@ pub(super) fn cmd_xfb_host_barrier(
 impl Maxwell3dVkSession {
     pub(super) fn readback_transient_xfb(
         &self,
-        xfb: Option<&TransientXfbCapture>,
+        xfb: Option<&XfbCapture>,
     ) -> Res<Vec<(u8, Vec<u8>)>> {
-        let Some(xfb) = xfb else {
+        let Some(XfbCapture::ReadBack(xfb)) = xfb else {
             return Ok(Vec::new());
         };
         let Some(ctx) = self.context.as_ref() else {

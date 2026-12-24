@@ -1,5 +1,6 @@
 //! Copies of images that the CPU reads while the GPU goes on drawing them.
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use viberden_gpu_core::maxwell::{
@@ -17,6 +18,7 @@ use super::drawn_textures::{
     BLUE, GREEN, HEADERS, RED, SAMPLERS, SIDE, Scene, TEXTURE, block_surface,
 };
 use super::{ResidentTestBus, make_tic_a8b8g8r8, make_tsc};
+use crate::maxwell_3d::SurfaceList;
 
 const COPIES: &str = "readback_eager=history";
 
@@ -205,9 +207,12 @@ fn every_kind_of_write_makes_the_copy_old() {
     let mut draw = scene.show.clone();
     draw.render_targets = vec![Some(surface)];
     draw.rt0 = Some(surface);
-    scene.sink.draw(&draw, &mut scene.bus).unwrap();
-    let drawn = assert_copied(scene, &surface);
-    assert_ne!(drawn, red);
+    // The last ones find their target in what is remembered of the ones before.
+    for _ in 0..4 {
+        scene.sink.draw(&draw, &mut scene.bus).unwrap();
+        assert_ne!(assert_copied(scene, &surface), red);
+    }
+    let drawn = copy_of(scene, &surface).unwrap();
 
     scene.paint(other, 0, BLUE);
     let blit = blit(&other, &surface);
@@ -228,6 +233,25 @@ fn every_kind_of_write_makes_the_copy_old() {
     assert_eq!(differs, [usize::try_from((2 * SIDE + 3) * 4).unwrap()]);
     assert_eq!(stored, cpu_reads(scene, &surface));
     computer.finish();
+}
+
+#[test]
+fn a_new_write_is_told_of_an_image_that_the_mirror_does_not_have_yet() {
+    let surface = linear_surface();
+    let mut scene = Scene::with_policy(GpuResidencyMode::Resident, COPIES);
+    scene.paint(surface, 0, RED);
+    cpu_reads(&mut scene, &surface);
+    scene.paint(surface, 0, GREEN);
+    assert_copied(&mut scene, &surface);
+    let Scene { sink, bus, .. } = &mut scene;
+    let surfaces = sink.mirror.list();
+    let key = surfaces.iter().next().unwrap().key.clone();
+    sink.mirror.replace(&SurfaceList::default());
+    let marks = bus.mark_calls;
+    sink.mark_written_again([&key], &surfaces, bus).unwrap();
+    assert_eq!(bus.mark_calls, marks + 1);
+    sink.mirror.replace(&surfaces);
+    scene.finish();
 }
 
 #[test]
@@ -298,5 +322,14 @@ fn images_that_left_the_gpu_are_forgotten_and_those_with_copies_are_not() {
     assert_copied(&mut scene, &other);
     let left = &scene.sink.drawn_for_cpu.copied;
     assert_eq!((left.len(), left[0]), (2, there[0]));
+
+    // What is not up to date does not tell which images left.
+    let gone = 1_000_000..1_000_000 + MAX_COPIED as u64;
+    scene.sink.drawn_for_cpu.copied.extend(gone);
+    scene.paint(other, 0, GREEN);
+    scene.sink.mirror_epoch.fetch_add(1, Ordering::Release);
+    assert_copied(&mut scene, &other);
+    assert_eq!(scene.sink.drawn_for_cpu.copied.len(), 2 + MAX_COPIED);
+    assert_eq!(scene.sink.drawn_for_cpu.copied[0], there[0]);
     scene.finish();
 }

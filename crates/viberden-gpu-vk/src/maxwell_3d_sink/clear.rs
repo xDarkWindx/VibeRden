@@ -369,6 +369,7 @@ impl VkMaxwell3dSink {
                 .iter()
                 .map(|color| &color.key)
                 .chain(zeta_req.iter().map(|zeta| &zeta.key)),
+            &snapshots,
             bus,
         )?;
         if !force_flush && color_already_dirty && zeta_already_dirty {

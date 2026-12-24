@@ -15,7 +15,7 @@ use viberden_types::WorkSeq;
 use super::VkMaxwell3dSink;
 use super::target_layers::PackedSurface;
 use super::worker::{WorkerMsg, WorkerState};
-use crate::maxwell_3d::DirtySurfaceReadback;
+use crate::maxwell_3d::{DirtySurfaceReadback, SurfaceList};
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey};
 
 /// Bytes of the largest image that is copied.
@@ -274,18 +274,21 @@ impl VkMaxwell3dSink {
         }
     }
 
-    /// Tells the ledger of a new write to those of `keys` that have a copy.
+    /// Tells the ledger of a new write to those of `keys` that have a copy, among `surfaces`, which
+    /// may be newer than the mirror.
     pub(super) fn mark_written_again<'k>(
         &mut self,
         keys: impl IntoIterator<Item = &'k ResidentSurfaceKey>,
+        surfaces: &SurfaceList,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         if self.drawn_for_cpu.copied.is_empty() {
             return Ok(());
         }
+        let surfaces = self.mirror.surfaces(surfaces);
         let again: Vec<_> = keys
             .into_iter()
-            .filter_map(|key| self.mirror.get(key))
+            .filter_map(|key| surfaces.get(key))
             .filter(|s| s.dirty_on_gpu && self.drawn_for_cpu.copied.contains(&s.image_id))
             .map(|s| (s.image_id, Arc::clone(&s.key.phys_ranges)))
             .collect();
@@ -310,8 +313,11 @@ impl VkMaxwell3dSink {
         if images.is_empty() {
             return Ok(());
         }
+        let is_mirror_current = self.cached_mirror_epoch != 0
+            && self.cached_mirror_epoch == self.mirror_epoch.load(Ordering::Acquire);
         let copied = &mut self.drawn_for_cpu.copied;
-        if copied.len() > MAX_COPIED {
+        // An image that is missing from an old mirror may well be there.
+        if copied.len() > MAX_COPIED && is_mirror_current {
             copied.retain(|&id| self.mirror.is_drawn(id));
         }
         copied.extend(images.iter().map(|&(id, _)| id));

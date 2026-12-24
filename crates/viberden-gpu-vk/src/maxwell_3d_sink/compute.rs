@@ -980,6 +980,7 @@ impl VkMaxwell3dSink {
                 .iter()
                 .filter(|img| img.writable)
                 .filter_map(|img| img.resident_surface.as_ref()),
+            &snapshots,
             bus,
         )?;
         let mut uploaded_cp_textures: Vec<u64> = Vec::new();

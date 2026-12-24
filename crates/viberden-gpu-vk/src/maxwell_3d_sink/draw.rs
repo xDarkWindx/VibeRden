@@ -3367,6 +3367,7 @@ impl VkMaxwell3dSink {
             }
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_rt_ns, t_rt_prep);
+        let remembered_targets = req.cached_rt_zeta.as_deref();
         self.mark_written_again(
             rt_keys
                 .iter()
@@ -3378,7 +3379,9 @@ impl VkMaxwell3dSink {
                         .iter()
                         .filter(|image| image.writable)
                         .map(|image| &image.key),
-                ),
+                )
+                .chain(remembered_targets.iter().flat_map(|targets| targets.keys())),
+            &snapshots,
             bus,
         )?;
         let can_try_async_draw = !is_verify

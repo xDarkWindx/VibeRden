@@ -598,6 +598,13 @@ pub(super) struct CachedRtZetaReqs {
     pub(super) zeta: Option<ResidentZetaAttachmentReq>,
 }
 
+impl CachedRtZetaReqs {
+    pub(super) fn keys(&self) -> impl Iterator<Item = &ResidentSurfaceKey> {
+        let targets = self.rts.iter().flatten().map(|target| &target.key);
+        targets.chain(self.zeta.iter().map(|zeta| &zeta.key))
+    }
+}
+
 pub(super) struct WorkerResidentDrawReq {
     pub(super) target: ActiveSessionKey,
     /// Bindless heap content when a stage reads the heap.

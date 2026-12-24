@@ -180,7 +180,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
     clippy::arithmetic_side_effects,
     reason = "test offsets are small constants"
 )]
-mod tests {
+pub(super) mod tests {
     use viberden_gpu_core::maxwell::GpuMemoryReader;
     use viberden_shader::ir::SsboWriteExtent;
     use viberden_types::{ContentEpoch, PageIndex};
@@ -188,14 +188,14 @@ mod tests {
     use super::*;
     use crate::maxwell_3d::ResidentSsboUpdate;
 
-    const MIB: u64 = 1 << 20;
-    const VA: u64 = 0x1_0000_0000;
+    pub(in crate::maxwell_3d_sink) const MIB: u64 = 1 << 20;
+    pub(in crate::maxwell_3d_sink) const VA: u64 = 0x1_0000_0000;
 
     /// Memory mapped one to one up to `mapped`. The guest maps the rest right after a read.
-    struct GrowingBus {
-        mapped: u64,
-        grows_to: Vec<u64>,
-        generation: u64,
+    pub(in crate::maxwell_3d_sink) struct GrowingBus {
+        pub(in crate::maxwell_3d_sink) mapped: u64,
+        pub(in crate::maxwell_3d_sink) grows_to: Vec<u64>,
+        pub(in crate::maxwell_3d_sink) generation: u64,
     }
 
     impl GpuMemoryReader for GrowingBus {
@@ -258,7 +258,7 @@ mod tests {
         }
     }
 
-    fn binding(index: u32, writable: bool) -> SsboBinding {
+    pub(in crate::maxwell_3d_sink) fn binding(index: u32, writable: bool) -> SsboBinding {
         SsboBinding {
             binding: index,
             cbuf_binding: 0,

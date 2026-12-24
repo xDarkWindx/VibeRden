@@ -1030,6 +1030,12 @@ impl Maxwell3dVkSession {
             )
         };
         self.flush_pending_cp_barriers_all(&dev, cb);
+        if !req.written_ssbos.is_empty() {
+            self.end_active_render_pass(&dev, cb);
+            self.wait_for_ssbo_readers(&dev, cb);
+            // Whatever comes next waits for what this draw writes.
+            self.gfx_wrote_general_surface = true;
+        }
         {
             let any_direct_tex_barrier = direct_tex_transitions.iter().any(|&(h, _)| {
                 self.resident_surfaces
@@ -1939,6 +1945,15 @@ impl Maxwell3dVkSession {
             );
         }
 
+        if !zero_draw {
+            for &(content_id, start, end) in req.written_ssbos {
+                let len = usize::try_from(end.saturating_sub(start))
+                    .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
+                self.resident_ssbos
+                    .mark_dirty_range(content_id, start, len)?;
+            }
+            self.resident_ssbos.ask_early_copies(req.eager_readback_ids);
+        }
         let has_writable_resources = transient.ssbos.iter().any(|(_, w, ..)| *w)
             || transient.storage_images.iter().any(|s| s.writable)
             || transient.xfb.is_some();

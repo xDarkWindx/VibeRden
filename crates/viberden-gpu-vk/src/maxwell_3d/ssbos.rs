@@ -648,6 +648,17 @@ impl ResidentSsboBuffers {
         Ok(())
     }
 
+    /// Copies `(content_id, write_seq)` back with the batch that writes them, because the CPU reads
+    /// them again and again.
+    pub(super) fn ask_early_copies(&mut self, ids: &[(u64, u64)]) {
+        for (content_id, write_seq) in ids {
+            if let Some(buf) = self.buffers.get_mut(content_id) {
+                buf.eager_history = true;
+                buf.puller_write_seq = buf.puller_write_seq.max(*write_seq);
+            }
+        }
+    }
+
     fn collect_dirty_copy_jobs(&self, filter_ids: Option<&[u64]>) -> (Vec<DirtyCopyJob>, u64) {
         let mut jobs = Vec::new();
         let mut cur_off = 0u64;
@@ -960,6 +971,28 @@ impl Maxwell3dVkSession {
                     eager.staging.destroy(ctx);
                 }
             }
+        }
+    }
+
+    /// Lets every command recorded so far finish with the storage buffers it reads, before a draw
+    /// writes them.
+    pub(super) fn wait_for_ssbo_readers(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
+        let shaders = graphics_shader_stages(&self.device_limits);
+        let readers = Stg::VERTEX_INPUT
+            .bitor(shaders)
+            .bitor(Stg::COMPUTE_SHADER)
+            .bitor(Stg::TRANSFER);
+        // SAFETY: `cb` is recording outside any render pass.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                readers,
+                shaders,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[],
+            );
         }
     }
 

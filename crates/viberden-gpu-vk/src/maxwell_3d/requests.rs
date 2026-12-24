@@ -321,6 +321,10 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) extra_blend_states: &'a [BlendState],
     pub(crate) ssbos: &'a [(ShaderStage, u32, &'a [u8])],
     pub(crate) ssbo_updates: &'a [ResidentSsboUpdate],
+    /// Bytes `(content_id, start, end)` that the draw may write in buffers that stay on the GPU.
+    pub(crate) written_ssbos: &'a [(u64, u64, u64)],
+    /// Written buffers `(content_id, write_seq)` to copy back before anybody asks.
+    pub(crate) eager_readback_ids: &'a [(u64, u64)],
     pub(crate) shared_ssbos: &'a [Maxwell3dSharedSsboGroup<'a>],
     pub(crate) storage_images: &'a [Maxwell3dStorageImageInput<'a>],
     pub(crate) resident_storage_images: &'a [ResidentGraphicsStorageImageReq],

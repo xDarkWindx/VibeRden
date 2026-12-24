@@ -1680,6 +1680,7 @@ fn probe25_targetless_3d_draw_exact_and_resident_with_ssbo_writeback() {
             ..VkMaxwell3dSinkConfig::default()
         });
         sink.draw(&cmd, &mut bus).unwrap();
+        sink.flush_dirty_ssbos(&mut bus).unwrap();
         assert_eq!(
             bus.inner.read_bytes(ssbo_va, 4),
             0xDEAD_BEEFu32.to_le_bytes(),
@@ -1687,11 +1688,12 @@ fn probe25_targetless_3d_draw_exact_and_resident_with_ssbo_writeback() {
         );
 
         // Also verify targetless draw WITH rasterization enabled + valid viewport clip!
-        bus.inner.write_bytes(ssbo_va, &0u32.to_le_bytes());
+        bus.cpu_write(ssbo_va, &0u32.to_le_bytes());
         cmd.rasterize_enable = true;
         cmd.viewport.clip.width = 8;
         cmd.viewport.clip.height = 8;
         sink.draw(&cmd, &mut bus).unwrap();
+        sink.flush_dirty_ssbos(&mut bus).unwrap();
         assert_eq!(
             bus.inner.read_bytes(ssbo_va, 4),
             0xDEAD_BEEFu32.to_le_bytes(),
@@ -1703,6 +1705,7 @@ fn probe25_targetless_3d_draw_exact_and_resident_with_ssbo_writeback() {
         bus.cpu_write(cb0_va, &0u64.to_le_bytes());
         bus.cpu_write(ssbo_va, &7u32.to_le_bytes());
         sink.draw(&cmd, &mut bus).unwrap();
+        sink.flush_dirty_ssbos(&mut bus).unwrap();
         assert_eq!(bus.inner.read_bytes(ssbo_va, 4), 7u32.to_le_bytes());
 
         let report = sink.finish().unwrap();
@@ -1720,6 +1723,7 @@ fn probe25_3d_greedy_ssbo_tail_trim_overcap_and_cross_class() {
     let va0 = 0x2000_0000u64;
     let va1 = va0 + 10 * 1024 * 1024;
     let acc = StageSsboAcc {
+        keep_writes_on_gpu: false,
         dirty_spans: Vec::new(),
         null_slices: Vec::new(),
         slices: vec![

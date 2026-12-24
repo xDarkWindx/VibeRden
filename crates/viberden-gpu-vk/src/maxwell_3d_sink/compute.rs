@@ -9,18 +9,17 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion};
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::{ShaderStage, TexTarget};
-use viberden_types::{ByteLen, GpuVAddr};
 
 use super::VkMaxwell3dSink;
 use super::cbufs::fetch_compute_cbufs_cached_into;
 use super::compute_ssbos::{DispatchSsbos, SsboLookup};
-use super::dirty_ssbo::{ssbo_producer_id, subtract_dirty_spans};
 use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_resident_tex_binding};
 use super::ssbos::find_overlapping_writable_alias_pair_with_scratch;
 use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
 use super::textures::{ResidentTexLookupCtx, candidate_snapshots, tic_dirty_overlap_phys_ranges};
 use super::tic::TicDecodedData;
 use super::worker::{COMPUTE_REQ_BATCH_XFER, WorkerMsg};
+use super::written_ssbos::add_written_range;
 use crate::kepler_compute_sink::{
     ComputeMipAssembleReq, ComputeTextureSource, DrawnTexture, DrawnTextureImage,
 };
@@ -891,24 +890,8 @@ impl VkMaxwell3dSink {
         // Collect exact writable subranges `(entry_base, content_id, dirty_off, dirty_end)` so
         // fastmem only arms `PAGE_NOACCESS` on the actually writable bytes (bounded by proven
         // shader write extents when available) and never bridges clean gaps between disjoint writes.
-        let mut dirty_rw_targets = std::mem::take(&mut self.scratch_compute_dirty_rw_targets);
+        let mut dirty_rw_targets = std::mem::take(&mut self.scratch_written_ranges);
         dirty_rw_targets.clear();
-        let mut record_rw_target =
-            |entry_base: u64, content_id: u64, buf_offset: u64, span_len: u64| {
-                if span_len == 0 {
-                    return;
-                }
-                let end = buf_offset.saturating_add(span_len.max(4));
-                if let Some(existing) = dirty_rw_targets
-                    .iter_mut()
-                    .find(|t| t.1 == content_id && buf_offset <= t.3 && end >= t.2)
-                {
-                    existing.2 = existing.2.min(buf_offset);
-                    existing.3 = existing.3.max(end);
-                } else {
-                    dirty_rw_targets.push((entry_base, content_id, buf_offset, end));
-                }
-            };
         for &(binding, ref slice, writable) in &req.ssbos {
             if writable
                 && let ResidentComputeSsboSlice::Resident {
@@ -921,7 +904,8 @@ impl VkMaxwell3dSink {
                 && let Some(&(_, entry_base, _, _, _)) =
                     resident_rw_meta.iter().find(|m| m.0 == binding)
             {
-                record_rw_target(
+                add_written_range(
+                    &mut dirty_rw_targets,
                     entry_base,
                     content_id,
                     buf_offset.saturating_add(sub_offset as u64),
@@ -937,11 +921,23 @@ impl VkMaxwell3dSink {
                     let sub = u64::try_from(meta.sub_offset).unwrap_or(0);
                     let wr_off = meta.buf_offset.saturating_add(sub);
                     let wr_len = (meta.span_len as u64).saturating_sub(sub);
-                    record_rw_target(meta.entry_base, meta.content_id, wr_off, wr_len);
+                    add_written_range(
+                        &mut dirty_rw_targets,
+                        meta.entry_base,
+                        meta.content_id,
+                        wr_off,
+                        wr_len,
+                    );
                 } else {
                     for &(rel_off, span_len) in &g.dirty_spans {
                         let wr_off = meta.buf_offset.saturating_add(rel_off as u64);
-                        record_rw_target(meta.entry_base, meta.content_id, wr_off, span_len as u64);
+                        add_written_range(
+                            &mut dirty_rw_targets,
+                            meta.entry_base,
+                            meta.content_id,
+                            wr_off,
+                            span_len as u64,
+                        );
                     }
                 }
             }
@@ -975,283 +971,8 @@ impl VkMaxwell3dSink {
             }
         }
         let evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
-        req.eager_readback_ids.clear();
-        let eager_history_enabled = self.config.policies.readback_eager_mode()
-            == viberden_policy::ReadbackEagerMode::History;
-        if eager_history_enabled {
-            let cur_rh_gen = self.dirty_ssbos.read_history_gen();
-            if self.local_read_history_gen != cur_rh_gen {
-                self.local_read_history_gen = self
-                    .dirty_ssbos
-                    .snapshot_active_read_history(&mut self.local_read_history_bases);
-            }
-        }
         let t_wb_pre = (can_async && timers_enabled).then(Instant::now);
-        let mut newly_dirty_ssbos = std::mem::take(&mut self.scratch_compute_newly_dirty_ssbos);
-        newly_dirty_ssbos.clear();
-        let mut pre_registered_dirty_ssbos = false;
-        if can_async && !dirty_rw_targets.is_empty() {
-            pre_registered_dirty_ssbos = true;
-            // Register writable resident compute SSBOs in `DirtySsboIndex` and `HostMemory` BEFORE
-            // queueing `ResidentComputeAsync` so `VulkanWorker` early-landing on fence retirement
-            // always sees the exact `puller_write_seq` stamped in both structures.
-            for (entry_base, content_id, raw_off, raw_end) in dirty_rw_targets.drain(..) {
-                if let Some(entry_len) = self
-                    .ssbo_content_cache
-                    .mark_entry_gpu_dirty(entry_base, content_id)
-                {
-                    let exact_off = raw_off.min(entry_len);
-                    let exact_end = raw_end.min(entry_len);
-                    if exact_off >= exact_end {
-                        continue;
-                    }
-                    let va_start = entry_base.saturating_add(exact_off);
-                    let va_end = entry_base.saturating_add(exact_end);
-                    let va_pg_start = (va_start & !0xFFF).max(entry_base);
-                    let va_pg_end = (va_end.saturating_add(0xFFF) & !0xFFF)
-                        .min(entry_base.saturating_add(entry_len));
-                    let off_pg = va_pg_start.saturating_sub(entry_base);
-                    let end_pg = va_pg_end.saturating_sub(entry_base);
-                    if off_pg >= end_pg {
-                        continue;
-                    }
-                    let is_eager = eager_history_enabled
-                        && self.local_read_history_bases.contains(&entry_base);
-                    let producer_id = ssbo_producer_id(content_id);
-                    let cur_ssbo_gen = self.dirty_ssbos.mutation_gen();
-                    if self.local_dirty_ssbo_gen != cur_ssbo_gen {
-                        self.local_dirty_ssbo_spans.clear();
-                        self.local_eager_submit_ws.clear();
-                        self.local_dirty_ssbo_gen = cur_ssbo_gen;
-                    }
-                    let (page_covered, exact_covered) = self
-                        .local_dirty_ssbo_spans
-                        .get(&content_id)
-                        .map_or((false, false), |(pg_spans, ex_spans)| {
-                            (
-                                pg_spans.iter().any(|&(s, e)| off_pg >= s && end_pg <= e),
-                                ex_spans
-                                    .iter()
-                                    .any(|&(s, e)| exact_off >= s && exact_end <= e),
-                            )
-                        });
-                    let mut fast_covered = page_covered && exact_covered;
-                    if page_covered
-                        && !exact_covered
-                        && let Some((updated_exact, new_gen)) = self
-                            .dirty_ssbos
-                            .add_exact_dirty_span(content_id, (exact_off, exact_end))
-                    {
-                        if self.local_dirty_ssbo_gen == new_gen
-                            || self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen
-                        {
-                            self.local_dirty_ssbo_gen = new_gen;
-                            if let Some((_, ex_slot)) =
-                                self.local_dirty_ssbo_spans.get_mut(&content_id)
-                            {
-                                *ex_slot = updated_exact;
-                            }
-                        } else {
-                            self.local_dirty_ssbo_spans.clear();
-                            self.local_eager_submit_ws.clear();
-                            self.local_dirty_ssbo_gen = new_gen;
-                        }
-                        fast_covered = true;
-                    }
-                    if fast_covered {
-                        if is_eager {
-                            // When no early landing is active and this submit already stamped a
-                            // `write_seq` on `content_id` in `DirtySsboIndex`, reuse it lock-free:
-                            // `EndSubmitEagerLand` only arms after all dispatches in this submit.
-                            if !self.dirty_ssbos.early_landing_active()
-                                && let Some(&(cached_sub, cached_ws)) =
-                                    self.local_eager_submit_ws.get(&content_id)
-                                && cached_sub == self.submit_seq
-                            {
-                                if let Some(slot) = req
-                                    .eager_readback_ids
-                                    .iter_mut()
-                                    .find(|(cid, _)| *cid == content_id)
-                                {
-                                    slot.1 = slot.1.max(cached_ws);
-                                } else {
-                                    req.eager_readback_ids.push((content_id, cached_ws));
-                                }
-                                continue;
-                            }
-                            let ws = self.next_work_seq();
-                            if let Some(status) = self
-                                .dirty_ssbos
-                                .set_write_seq_if_early_landing(content_id, ws.get())
-                            {
-                                match status {
-                                    super::dirty_ssbo::EarlyLandWriteSeqStatus::EarlyLandingActive(
-                                        existing_phys,
-                                    ) => {
-                                        bus.advance_gpu_image_producer_work_seq(
-                                            producer_id,
-                                            &existing_phys,
-                                            ws,
-                                        )?;
-                                    }
-                                    super::dirty_ssbo::EarlyLandWriteSeqStatus::Updated => {
-                                        self.local_eager_submit_ws
-                                            .insert(content_id, (self.submit_seq, ws.get()));
-                                    }
-                                }
-                                if let Some(slot) = req
-                                    .eager_readback_ids
-                                    .iter_mut()
-                                    .find(|(cid, _)| *cid == content_id)
-                                {
-                                    slot.1 = slot.1.max(ws.get());
-                                } else {
-                                    req.eager_readback_ids.push((content_id, ws.get()));
-                                }
-                                continue;
-                            }
-                        } else {
-                            continue;
-                        }
-                    }
-                    let (live_spans, mut live_exact) =
-                        self.dirty_ssbos.clone_dirty_and_exact_spans(content_id);
-                    let mut missing = subtract_dirty_spans(off_pg, end_pg, &live_spans);
-                    if missing.is_empty() {
-                        let mut exact_ready = live_exact
-                            .iter()
-                            .any(|&(s, e)| exact_off >= s && exact_end <= e);
-                        if !exact_ready {
-                            if let Some((updated_exact, new_gen)) = self
-                                .dirty_ssbos
-                                .add_exact_dirty_span(content_id, (exact_off, exact_end))
-                            {
-                                if self.local_dirty_ssbo_gen != new_gen
-                                    && self.local_dirty_ssbo_gen.wrapping_add(1) != new_gen
-                                {
-                                    self.local_dirty_ssbo_spans.clear();
-                                    self.local_eager_submit_ws.clear();
-                                }
-                                self.local_dirty_ssbo_gen = new_gen;
-                                live_exact = updated_exact;
-                                exact_ready = true;
-                            } else {
-                                // Concurrently landed between clone and update; re-register cleanly.
-                                missing.push((off_pg, end_pg));
-                            }
-                        }
-                        if exact_ready {
-                            self.local_dirty_ssbo_spans
-                                .insert(content_id, (live_spans, live_exact));
-                            if is_eager {
-                                let ws = self.next_work_seq();
-                                if let Some(status) = self
-                                    .dirty_ssbos
-                                    .set_write_seq_if_early_landing(content_id, ws.get())
-                                {
-                                    match status {
-                                        super::dirty_ssbo::EarlyLandWriteSeqStatus::EarlyLandingActive(
-                                            existing_phys,
-                                        ) => {
-                                            bus.advance_gpu_image_producer_work_seq(
-                                                producer_id,
-                                                &existing_phys,
-                                                ws,
-                                            )?;
-                                        }
-                                        super::dirty_ssbo::EarlyLandWriteSeqStatus::Updated => {
-                                            self.local_eager_submit_ws
-                                                .insert(content_id, (self.submit_seq, ws.get()));
-                                        }
-                                    }
-                                    if let Some(slot) = req
-                                        .eager_readback_ids
-                                        .iter_mut()
-                                        .find(|(cid, _)| *cid == content_id)
-                                    {
-                                        slot.1 = slot.1.max(ws.get());
-                                    } else {
-                                        req.eager_readback_ids.push((content_id, ws.get()));
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                    let ws = self.next_work_seq();
-                    let mut add_segments: Vec<(u64, u64, u64)> = Vec::new();
-                    let mut arm_phys: Vec<Arc<[(u64, u64)]>> = Vec::new();
-                    for &(ms, me) in &missing {
-                        let span_len = me.saturating_sub(ms);
-                        if span_len == 0 {
-                            continue;
-                        }
-                        if let Ok(pr) = self.phys_range_cache.resolve(
-                            GpuVAddr::new(entry_base.saturating_add(ms)),
-                            ByteLen::new(span_len),
-                            bus,
-                        ) && !pr.is_empty()
-                        {
-                            let mut seg_va_off = ms;
-                            for &(pa, seg_len) in pr.iter() {
-                                add_segments.push((seg_va_off, pa, seg_len));
-                                seg_va_off = seg_va_off.saturating_add(seg_len);
-                            }
-                            arm_phys.push(pr);
-                        }
-                    }
-                    if !add_segments.is_empty() {
-                        // Publish into `DirtySsboIndex` BEFORE arming `HostMemory` `Producer`
-                        // protection so any concurrent CPU read faulting on the newly armed page
-                        // always observes the exact dirty spans in `DirtySsboIndex`.
-                        let (updated_spans, updated_exact, new_gen) =
-                            self.dirty_ssbos.insert_dirty_spans(
-                                entry_base,
-                                content_id,
-                                ws.get(),
-                                &missing,
-                                &[(exact_off, exact_end)],
-                                &add_segments,
-                            );
-                        for pr in &arm_phys {
-                            bus.mark_gpu_image_producer_ranges(producer_id, pr, ws)?;
-                        }
-                        if self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen {
-                            self.local_dirty_ssbo_gen = new_gen;
-                            self.local_dirty_ssbo_spans
-                                .insert(content_id, (updated_spans, updated_exact));
-                        } else {
-                            self.local_dirty_ssbo_spans.clear();
-                            self.local_eager_submit_ws.clear();
-                            self.local_dirty_ssbo_gen = new_gen;
-                            self.local_dirty_ssbo_spans
-                                .insert(content_id, (updated_spans, updated_exact));
-                        }
-                        if is_eager {
-                            self.local_eager_submit_ws
-                                .insert(content_id, (self.submit_seq, ws.get()));
-                            if let Some(slot) = req
-                                .eager_readback_ids
-                                .iter_mut()
-                                .find(|(cid, _)| *cid == content_id)
-                            {
-                                slot.1 = slot.1.max(ws.get());
-                            } else {
-                                req.eager_readback_ids.push((content_id, ws.get()));
-                            }
-                        }
-                    }
-                }
-            }
-        } else if eager_history_enabled {
-            for &(entry_base, content_id, _, _) in &dirty_rw_targets {
-                if self.local_read_history_bases.contains(&entry_base)
-                    && !req.eager_readback_ids.iter().any(|&(c, _)| c == content_id)
-                {
-                    req.eager_readback_ids.push((content_id, 0));
-                }
-            }
-        }
+        self.register_written_ssbos(&dirty_rw_targets, &mut req.eager_readback_ids, bus)?;
         if !req.eager_readback_ids.is_empty() && can_async {
             self.eager_ssbo_written_in_submit = true;
         }
@@ -1339,152 +1060,6 @@ impl VkMaxwell3dSink {
 
         let t_wb = timers_enabled.then(Instant::now);
         let mut wb_ssbo_bytes = 0u64;
-        // Mark writable resident compute SSBOs GPU-dirty and arm fastmem producer ownership ONLY
-        // on the page-aligned writable subrange `[off_pg..end_pg)` so pure-GPU SSBOs stay in VRAM
-        // without false-sharing faults on unrelated buffers in the read-only `[0..off_pg)` prefix.
-        if !pre_registered_dirty_ssbos {
-            for (entry_base, content_id, raw_off, raw_end) in dirty_rw_targets.drain(..) {
-                if let Some(entry_len) = self
-                    .ssbo_content_cache
-                    .mark_entry_gpu_dirty(entry_base, content_id)
-                {
-                    let exact_off = raw_off.min(entry_len);
-                    let exact_end = raw_end.min(entry_len);
-                    if exact_off >= exact_end {
-                        continue;
-                    }
-                    let va_start = entry_base.saturating_add(exact_off);
-                    let va_end = entry_base.saturating_add(exact_end);
-                    let va_pg_start = (va_start & !0xFFF).max(entry_base);
-                    let va_pg_end = (va_end.saturating_add(0xFFF) & !0xFFF)
-                        .min(entry_base.saturating_add(entry_len));
-                    let off_pg = va_pg_start.saturating_sub(entry_base);
-                    let end_pg = va_pg_end.saturating_sub(entry_base);
-                    if off_pg >= end_pg {
-                        continue;
-                    }
-                    let producer_id = ssbo_producer_id(content_id);
-                    let cur_ssbo_gen = self.dirty_ssbos.mutation_gen();
-                    if self.local_dirty_ssbo_gen != cur_ssbo_gen {
-                        self.local_dirty_ssbo_spans.clear();
-                        self.local_dirty_ssbo_gen = cur_ssbo_gen;
-                    }
-                    let (page_covered, exact_covered) = self
-                        .local_dirty_ssbo_spans
-                        .get(&content_id)
-                        .map_or((false, false), |(pg_spans, ex_spans)| {
-                            (
-                                pg_spans.iter().any(|&(s, e)| off_pg >= s && end_pg <= e),
-                                ex_spans
-                                    .iter()
-                                    .any(|&(s, e)| exact_off >= s && exact_end <= e),
-                            )
-                        });
-                    if page_covered && exact_covered {
-                        continue;
-                    }
-                    if page_covered
-                        && !exact_covered
-                        && let Some((updated_exact, new_gen)) = self
-                            .dirty_ssbos
-                            .add_exact_dirty_span(content_id, (exact_off, exact_end))
-                    {
-                        if self.local_dirty_ssbo_gen == new_gen
-                            || self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen
-                        {
-                            self.local_dirty_ssbo_gen = new_gen;
-                            if let Some((_, ex_slot)) =
-                                self.local_dirty_ssbo_spans.get_mut(&content_id)
-                            {
-                                *ex_slot = updated_exact;
-                            }
-                        } else {
-                            self.local_dirty_ssbo_spans.clear();
-                            self.local_dirty_ssbo_gen = new_gen;
-                        }
-                        continue;
-                    }
-                    let (live_spans, mut live_exact) =
-                        self.dirty_ssbos.clone_dirty_and_exact_spans(content_id);
-                    let mut missing = subtract_dirty_spans(off_pg, end_pg, &live_spans);
-                    if missing.is_empty() {
-                        let mut exact_ready = live_exact
-                            .iter()
-                            .any(|&(s, e)| exact_off >= s && exact_end <= e);
-                        if !exact_ready {
-                            if let Some((updated_exact, new_gen)) = self
-                                .dirty_ssbos
-                                .add_exact_dirty_span(content_id, (exact_off, exact_end))
-                            {
-                                if self.local_dirty_ssbo_gen != new_gen
-                                    && self.local_dirty_ssbo_gen.wrapping_add(1) != new_gen
-                                {
-                                    self.local_dirty_ssbo_spans.clear();
-                                }
-                                self.local_dirty_ssbo_gen = new_gen;
-                                live_exact = updated_exact;
-                                exact_ready = true;
-                            } else {
-                                missing.push((off_pg, end_pg));
-                            }
-                        }
-                        if exact_ready {
-                            self.local_dirty_ssbo_spans
-                                .insert(content_id, (live_spans, live_exact));
-                            continue;
-                        }
-                    }
-                    let mut add_segments: Vec<(u64, u64, u64)> = Vec::new();
-                    for &(ms, me) in &missing {
-                        let span_len = me.saturating_sub(ms);
-                        if span_len == 0 {
-                            continue;
-                        }
-                        if let Ok(pr) = self.phys_range_cache.resolve(
-                            GpuVAddr::new(entry_base.saturating_add(ms)),
-                            ByteLen::new(span_len),
-                            bus,
-                        ) && !pr.is_empty()
-                        {
-                            let mut seg_va_off = ms;
-                            for &(pa, seg_len) in pr.iter() {
-                                add_segments.push((seg_va_off, pa, seg_len));
-                                seg_va_off = seg_va_off.saturating_add(seg_len);
-                            }
-                            newly_dirty_ssbos.push((producer_id, pr));
-                        }
-                    }
-                    if !add_segments.is_empty() {
-                        let ws = self.next_work_seq();
-                        let (updated_spans, updated_exact, new_gen) =
-                            self.dirty_ssbos.insert_dirty_spans(
-                                entry_base,
-                                content_id,
-                                ws.get(),
-                                &missing,
-                                &[(exact_off, exact_end)],
-                                &add_segments,
-                            );
-                        if self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen {
-                            self.local_dirty_ssbo_gen = new_gen;
-                            self.local_dirty_ssbo_spans
-                                .insert(content_id, (updated_spans, updated_exact));
-                        } else {
-                            self.local_dirty_ssbo_spans.clear();
-                            self.local_dirty_ssbo_gen = new_gen;
-                            self.local_dirty_ssbo_spans
-                                .insert(content_id, (updated_spans, updated_exact));
-                        }
-                    }
-                }
-            }
-            if !newly_dirty_ssbos.is_empty() {
-                for (producer_id, phys) in &newly_dirty_ssbos {
-                    let work_seq = self.next_work_seq();
-                    bus.mark_gpu_image_producer_ranges(*producer_id, phys, work_seq)?;
-                }
-            }
-        }
         let mut wb_img_bytes = 0u64;
         let defer_status = if let Some(out) = out_opt {
             for diff in &out.resident_ssbo_diffs {
@@ -1539,7 +1114,6 @@ impl VkMaxwell3dSink {
             cp.bus_ssbo_lands = self.dirty_ssbos.bus_lands();
             cp.host_ssbo_lands = self.dirty_ssbos.host_lands();
         }
-        newly_dirty_ssbos.clear();
         resident_rw_meta.clear();
         cbufs.clear();
         self.scratch_compute_cbufs = cbufs;
@@ -1547,8 +1121,7 @@ impl VkMaxwell3dSink {
         self.scratch_compute_ssbo_acc.min_ends = fetched_ssbos.range_min_ends;
         self.scratch_compute_ssbo_acc.writebacks = fetched_ssbos.writebacks;
         self.scratch_compute_ssbo_acc.clear();
-        self.scratch_compute_newly_dirty_ssbos = newly_dirty_ssbos;
-        self.scratch_compute_dirty_rw_targets = dirty_rw_targets;
+        self.scratch_written_ranges = dirty_rw_targets;
         self.scratch_compute_rw_meta = resident_rw_meta;
         compute_sink.record_resident_dispatch_ok(probed_bytes);
         Ok(true)

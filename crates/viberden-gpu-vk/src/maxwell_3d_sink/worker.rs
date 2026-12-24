@@ -629,6 +629,9 @@ pub(super) struct WorkerResidentDrawReq {
     pub(super) resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
     pub(super) ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
+    /// Bytes `(content_id, start, end)` that the draw may write in buffers that stay on the GPU.
+    pub(super) written_ssbos: Vec<(u64, u64, u64)>,
+    pub(super) eager_readback_ids: Vec<(u64, u64)>,
     pub(super) shared_ssbo_groups: Vec<OwnedSharedSsboGroup>,
     pub(super) storage_images: Vec<WorkerStorageImage>,
     pub(super) resident_storage_images: Vec<ResidentGraphicsStorageImageReq>,
@@ -965,6 +968,8 @@ fn reset_draw_req_for_pool(
     req.shared_ssbo_groups.clear();
     req.storage_images.clear();
     req.xfb_config = None;
+    req.written_ssbos.clear();
+    req.eager_readback_ids.clear();
     req.xfb_buffers.clear();
     req.resident_storage_images.clear();
     req.blend_states.clear();
@@ -1882,6 +1887,8 @@ impl WorkerState {
                     extra_blend_states: extra_blends,
                     ssbos: ssbo_refs,
                     ssbo_updates: &req.ssbo_updates,
+                    written_ssbos: &req.written_ssbos,
+                    eager_readback_ids: &req.eager_readback_ids,
                     shared_ssbos: &shared_ssbo_refs,
                     storage_images: &si_refs,
                     resident_storage_images: &req.resident_storage_images,

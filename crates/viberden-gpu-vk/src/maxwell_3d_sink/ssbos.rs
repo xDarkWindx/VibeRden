@@ -11,8 +11,15 @@ use viberden_types::{ByteLen, GpuVAddr};
 use super::ranges::{gpu_ranges_alias, sorted_end_ranges_overlap};
 use super::ssbo_cache::SsboContentCache;
 use super::worker::{OptionalDrawStages, OwnedSharedSsboGroup};
+use super::written_ssbos::{WrittenRange, add_written_range};
 use crate::maxwell_3d::Vk3dPerfAtomics;
 use crate::resident_surfaces::DirtySurfaceIndex;
+
+const SIZE_OVERFLOW: GpuExecError = GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow");
+
+/// Times that the buffers of a draw are looked up again because one of them was replaced
+/// meanwhile. After that, what the draw writes comes back right away, which needs no lasting buffer.
+const SETTLE_PASSES: usize = 8;
 
 /// Returns `true` if `tail_va` (immediately after a non-cap-hit SSBO window) is now mapped and
 /// clean (not overlapping a dirty resident surface), meaning a newly mapped buffer extended the
@@ -460,6 +467,8 @@ pub(crate) struct StageSsboAcc {
     pub(crate) null_slices: Vec<(ShaderStage, u32, SsboBytes)>,
     pub(crate) any_cap_hit: bool,
     pub(crate) probed_bytes: u64,
+    /// Whether what the shader writes may stay in the cached buffers of the GPU.
+    pub(crate) keep_writes_on_gpu: bool,
 }
 
 impl StageSsboAcc {
@@ -495,6 +504,7 @@ impl StageSsboAcc {
         self.null_slices.clear();
         self.any_cap_hit = false;
         self.probed_bytes = 0;
+        self.keep_writes_on_gpu = false;
     }
 }
 
@@ -709,14 +719,16 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
             .max(4);
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
         let probed = match content_cache.as_deref_mut() {
-            Some(cache) if !ssbo.writable => cache.get_or_probe(
-                aligned_base,
-                min_bytes,
-                align_u64,
-                dirty_surfaces,
-                perf,
-                bus,
-            ),
+            Some(cache) if !ssbo.writable || acc.keep_writes_on_gpu => cache
+                .get_or_probe_for_access(
+                    aligned_base,
+                    min_bytes,
+                    align_u64,
+                    ssbo.writable,
+                    dirty_surfaces,
+                    perf,
+                    bus,
+                ),
             _ => {
                 if ssbo.writable
                     && let Some(p) = perf
@@ -754,16 +766,29 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
         if ssbo.writable {
             let sub_usize = usize::try_from(sub_offset)
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-            let upload_logical = bytes
-                .get(sub_usize..)
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
-                .to_vec();
+            let available = phys_len.saturating_sub(sub_offset);
+            let written = ssbo
+                .write_extent
+                .resolve_bytes([1; 3], Some([1; 3]))
+                .map_or(available, |reach| reach.min(available));
+            acc.dirty_spans
+                .push((guest_va, guest_va.saturating_add(written)));
+            let upload_logical = if bytes.content_id == 0 {
+                bytes
+                    .get(sub_usize..)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
             acc.writebacks.push(SsboWritebackEntry {
                 binding: ssbo.binding,
                 guest_va: GpuVAddr::new(guest_va),
                 sub_offset: sub_usize,
                 upload_logical,
             });
+        } else {
+            acc.dirty_spans.push((0, 0));
         }
         acc.slices.push((stage, ssbo.binding, bytes));
     }
@@ -1020,8 +1045,32 @@ pub(crate) fn record_ssbo_alias_reject<T>(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SsboRangeOwner {
-    Slice(usize),
+    /// `count` slices from `first` on: one buffer, or several over the same cached window.
+    Slices {
+        first: usize,
+        count: usize,
+    },
     SharedGroup(usize),
+}
+
+impl SsboRangeOwner {
+    pub(crate) const fn slice(index: usize) -> Self {
+        Self::Slices {
+            first: index,
+            count: 1,
+        }
+    }
+}
+
+/// Bytes that a draw may write through a slice whose buffer stays on the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WrittenSlice {
+    pub(super) slice: usize,
+    /// Guest address of the cached window that holds the slice.
+    pub(super) entry_base: u64,
+    /// First written byte and the number of them, counted from the start of the slice.
+    pub(super) offset: usize,
+    pub(super) len: usize,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1032,9 +1081,30 @@ pub(super) struct FetchedDrawSsbos {
     pub(super) ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
     pub(super) range_min_ends: Vec<u64>,
     pub(super) range_owners: Vec<SsboRangeOwner>,
+    pub(super) written: Vec<WrittenSlice>,
     pub(super) any_cap_hit: bool,
     #[cfg(test)]
     pub(super) probed_bytes: u64,
+}
+
+impl FetchedDrawSsbos {
+    /// Collects what the draw may write in buffers that stay on the GPU.
+    pub(super) fn written_ranges_into(&self, out: &mut Vec<WrittenRange>) {
+        out.clear();
+        for written in &self.written {
+            // A surface behind the buffer may have cut the slice short since.
+            if let Some((_, _, bytes)) = self.slices.get(written.slice) {
+                let left = bytes.len().saturating_sub(written.offset);
+                add_written_range(
+                    out,
+                    written.entry_base,
+                    bytes.content_id,
+                    bytes.offset.saturating_add(written.offset) as u64,
+                    written.len.min(left) as u64,
+                );
+            }
+        }
+    }
 }
 
 pub(super) fn validate_coalesced_ssbo_span(span_len: u64) -> Result<usize, GpuExecError> {
@@ -1071,6 +1141,21 @@ fn build_ssbo_clusters(acc: &StageSsboAcc) -> Vec<(u64, u64, bool, Vec<usize>)> 
     clusters
 }
 
+/// Whether every one of `members` is bound from the same cached window.
+fn in_one_cached_window(
+    slices: &[Option<(ShaderStage, u32, SsboBytes)>],
+    members: &[usize],
+) -> bool {
+    let content = |idx: &usize| {
+        let (_, _, bytes) = slices.get(*idx)?.as_ref()?;
+        (bytes.content_id != 0).then_some(bytes.content_id)
+    };
+    let Some(first) = members.first().and_then(content) else {
+        return false;
+    };
+    members.iter().all(|idx| content(idx) == Some(first))
+}
+
 /// Coalesces intra-class VA-overlapping SSBO intervals (where at least one member is writable)
 /// into shared-backing groups backed by a single `vk::Buffer` (`#286(a)`). Distinct GPU VAs that
 /// alias the same physical page are NOT merged here and remain rejected fail-closed by
@@ -1097,7 +1182,7 @@ fn coalesce_overlapping_va_ssbos_into(
         out_owners.clear();
         out_owners.reserve(n);
         for i in 0..n {
-            out_owners.push(SsboRangeOwner::Slice(i));
+            out_owners.push(SsboRangeOwner::slice(i));
             if let (Some((range, _)), Some(min_end)) = (acc.ranges.get(i), acc.min_ends.get_mut(i))
             {
                 let end_va = range.gpu_va().get().saturating_add(range.len().get());
@@ -1112,6 +1197,7 @@ fn coalesce_overlapping_va_ssbos_into(
             ranges: acc.ranges,
             range_min_ends: acc.min_ends,
             range_owners: out_owners,
+            written: Vec::new(),
             any_cap_hit: acc.any_cap_hit,
             #[cfg(test)]
             probed_bytes: acc.probed_bytes,
@@ -1143,9 +1229,48 @@ fn coalesce_overlapping_va_ssbos_into(
     let mut out_ranges = Vec::new();
     let mut out_min_ends = Vec::new();
     let mut out_owners = Vec::new();
+    let mut out_written = Vec::new();
 
     for (start, end, any_writable, members_idx) in clusters {
-        if members_idx.len() >= 2 && any_writable {
+        if any_writable && in_one_cached_window(&slices_opt, &members_idx) {
+            // The descriptors name one buffer already, so what one of them writes is what the
+            // others read, and the bytes stay where the shader puts them.
+            let first = out_slices.len();
+            let mut min_end = start;
+            for idx in members_idx {
+                let (Some(&(range, _)), Some(slice)) = (
+                    acc.ranges.get(idx),
+                    slices_opt.get_mut(idx).and_then(Option::take),
+                ) else {
+                    continue;
+                };
+                let base = range.gpu_va().get();
+                let slice_end = base.saturating_add(range.len().get());
+                min_end = min_end.max(acc.min_ends.get(idx).copied().unwrap_or(slice_end));
+                if let Some(&(from, to)) = acc.dirty_spans.get(idx).filter(|(from, to)| from < to) {
+                    wb_by_binding.remove(&slice.1);
+                    out_written.push(WrittenSlice {
+                        slice: out_slices.len(),
+                        entry_base: base.saturating_sub(slice.2.offset as u64),
+                        offset: usize::try_from(from.saturating_sub(base))
+                            .map_err(|_| SIZE_OVERFLOW)?,
+                        len: usize::try_from(to.saturating_sub(from)).map_err(|_| SIZE_OVERFLOW)?,
+                    });
+                }
+                out_slices.push(slice);
+            }
+            let range = viberden_gpu_core::GpuVAddrRange::new(
+                GpuVAddr::new(start),
+                ByteLen::new(end.saturating_sub(start)),
+            )
+            .map_err(|_| SIZE_OVERFLOW)?;
+            out_ranges.push((range, true));
+            out_min_ends.push(min_end.min(end));
+            out_owners.push(SsboRangeOwner::Slices {
+                first,
+                count: out_slices.len().saturating_sub(first),
+            });
+        } else if members_idx.len() >= 2 && any_writable {
             let span_len = end.saturating_sub(start);
             let span_usize = match validate_coalesced_ssbo_span(span_len) {
                 Ok(v) => v,
@@ -1221,7 +1346,7 @@ fn coalesce_overlapping_va_ssbos_into(
                         let slice_idx = out_slices.len();
                         out_ranges.push((range, writable));
                         out_min_ends.push(min_end);
-                        out_owners.push(SsboRangeOwner::Slice(slice_idx));
+                        out_owners.push(SsboRangeOwner::slice(slice_idx));
                         if writable && let Some(wb) = wb_by_binding.remove(&slice.1) {
                             out_writebacks.push(wb);
                         }
@@ -1239,6 +1364,7 @@ fn coalesce_overlapping_va_ssbos_into(
         ranges: out_ranges,
         range_min_ends: out_min_ends,
         range_owners: out_owners,
+        written: out_written,
         any_cap_hit: acc.any_cap_hit,
         #[cfg(test)]
         probed_bytes: acc.probed_bytes,
@@ -1287,9 +1413,12 @@ pub(super) fn trim_greedy_draw_ssbos_against_non_ssbos(
         };
         *range = new_range;
         match ssbos.range_owners.get(slot_idx).copied() {
-            Some(SsboRangeOwner::Slice(s_idx)) => {
-                if let Some((_, binding, bytes)) = ssbos.slices.get_mut(s_idx) {
-                    bytes.truncate(new_len_usize);
+            Some(SsboRangeOwner::Slices { first, count }) => {
+                let owned = ssbos.slices.iter().skip(first).take(count);
+                let base = owned.map(|(_, _, bytes)| bytes.offset).min().unwrap_or(0);
+                for (_, binding, bytes) in ssbos.slices.iter_mut().skip(first).take(count) {
+                    let into_range = bytes.offset.saturating_sub(base);
+                    bytes.truncate(new_len_usize.saturating_sub(into_range));
                     let b = *binding;
                     if let Some(wb) = ssbos.writebacks.iter_mut().find(|w| w.binding == b) {
                         wb.upload_logical
@@ -1340,25 +1469,42 @@ pub(super) fn fetch_all_draw_ssbos_recorded_into<C: AsRef<[u8]>>(
     mut acc: StageSsboAcc,
     out_owners: Vec<SsboRangeOwner>,
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
-    let mut fetch_res = fetch_stage_ssbos_with_root_tables(
-        first_stage,
-        vs_ssbos,
-        cbufs,
-        native_root_tables,
-        effective_align,
-        bus,
-        &mut acc,
-        content_cache.as_deref_mut(),
-        dirty_surfaces,
-        perf,
-    );
-    if fetch_res.is_ok()
-        && let Some(opt) = opt_stages
-    {
-        fetch_res = opt.try_for_each_stage(|stage, _, tr| {
+    let mut pass = 0usize;
+    loop {
+        let mut fetch_res = fetch_stage_ssbos_with_root_tables(
+            first_stage,
+            vs_ssbos,
+            cbufs,
+            native_root_tables,
+            effective_align,
+            bus,
+            &mut acc,
+            content_cache.as_deref_mut(),
+            dirty_surfaces,
+            perf,
+        );
+        if fetch_res.is_ok()
+            && let Some(opt) = opt_stages
+        {
+            fetch_res = opt.try_for_each_stage(|stage, _, tr| {
+                fetch_stage_ssbos_with_root_tables(
+                    stage,
+                    &tr.resources.ssbos,
+                    cbufs,
+                    native_root_tables,
+                    effective_align,
+                    bus,
+                    &mut acc,
+                    content_cache.as_deref_mut(),
+                    dirty_surfaces,
+                    perf,
+                )
+            });
+        }
+        let fetch_res = fetch_res.and_then(|()| {
             fetch_stage_ssbos_with_root_tables(
-                stage,
-                &tr.resources.ssbos,
+                ShaderStage::Fragment,
+                fs_ssbos,
                 cbufs,
                 native_root_tables,
                 effective_align,
@@ -1369,25 +1515,24 @@ pub(super) fn fetch_all_draw_ssbos_recorded_into<C: AsRef<[u8]>>(
                 perf,
             )
         });
+        // #286 [D2]: Always account for bytes already probed from guest memory, even if a later
+        // binding fails or the draw is subsequently rejected for overlapping writable SSBO aliases.
+        *probed_bytes = probed_bytes.saturating_add(acc.probed_bytes);
+        fetch_res?;
+        // Looking up one buffer may replace the window of an earlier one, and a write through the
+        // replaced buffer would be lost.
+        let replaced = acc.keep_writes_on_gpu
+            && !acc.writebacks.is_empty()
+            && content_cache.as_deref().is_some_and(|cache| {
+                cache.any_retired(acc.slices.iter().map(|(_, _, bytes)| bytes.content_id))
+            });
+        if !replaced {
+            break;
+        }
+        pass = pass.saturating_add(1);
+        acc.clear();
+        acc.keep_writes_on_gpu = pass < SETTLE_PASSES;
     }
-    let fetch_res = fetch_res.and_then(|()| {
-        fetch_stage_ssbos_with_root_tables(
-            ShaderStage::Fragment,
-            fs_ssbos,
-            cbufs,
-            native_root_tables,
-            effective_align,
-            bus,
-            &mut acc,
-            content_cache,
-            dirty_surfaces,
-            perf,
-        )
-    });
-    // #286 [D2]: Always account for bytes already probed from guest memory, even if a later
-    // binding fails or the draw is subsequently rejected for overlapping writable SSBO aliases.
-    *probed_bytes = probed_bytes.saturating_add(acc.probed_bytes);
-    fetch_res?;
     let coalesced = record_ssbo_alias_reject(
         coalesce_overlapping_va_ssbos_into(acc, out_owners, bus, last_err.as_deref_mut()),
         alias_rejects,

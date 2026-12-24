@@ -39,6 +39,7 @@ mod textures;
 mod tic;
 mod translate;
 mod worker;
+mod written_ssbos;
 mod zpass_reports;
 
 use std::collections::VecDeque;
@@ -67,9 +68,9 @@ use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, validate_fermi2d_format_class_pair,
 };
 use crate::maxwell_3d::{
-    DirtySurfaceRanges, Maxwell3dClearColor, Maxwell3dScissor, Maxwell3dVertexLayout,
-    ResidentComputeReq, ResidentRtAttachmentReq, ResidentTexBinding, Vk3dPerfAtomics,
-    Vk3dPerfSnapshot, ZPassLedger, is_report_page_id,
+    Maxwell3dClearColor, Maxwell3dScissor, Maxwell3dVertexLayout, ResidentComputeReq,
+    ResidentRtAttachmentReq, ResidentTexBinding, Vk3dPerfAtomics, Vk3dPerfSnapshot, ZPassLedger,
+    is_report_page_id,
 };
 use crate::maxwell_3d_pool::ShaderBuildCounters;
 use crate::maxwell_3d_state::{BlendState, ListRestart, Maxwell3dSampleCount, MaxwellDepthFormat};
@@ -363,8 +364,7 @@ pub struct VkMaxwell3dSink {
     scratch_raw_watched_tex_pages: Vec<(PageIndex, ContentEpoch)>,
     scratch_raw_watched_desc_words: Vec<(GpuVAddr, [u32; 8])>,
     scratch_compute_rw_meta: Vec<compute_ssbos::WrittenWindow>,
-    scratch_compute_dirty_rw_targets: Vec<(u64, u64, u64, u64)>,
-    scratch_compute_newly_dirty_ssbos: Vec<DirtySurfaceRanges>,
+    scratch_written_ranges: Vec<written_ssbos::WrittenRange>,
     scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     scratch_ctx_rts: Vec<Option<Maxwell3dRenderTarget>>,
     scratch_ctx_formats: Vec<MaxwellRtFormat>,
@@ -613,8 +613,7 @@ impl VkMaxwell3dSink {
             scratch_raw_watched_tex_pages: Vec::new(),
             scratch_raw_watched_desc_words: Vec::new(),
             scratch_compute_rw_meta: Vec::new(),
-            scratch_compute_dirty_rw_targets: Vec::new(),
-            scratch_compute_newly_dirty_ssbos: Vec::new(),
+            scratch_written_ranges: Vec::new(),
             scratch_worker_ssbos: Vec::new(),
             scratch_ctx_rts: Vec::new(),
             scratch_ctx_formats: Vec::new(),
@@ -1211,6 +1210,8 @@ impl VkMaxwell3dSink {
         let t_ssbo = self.perf.start_timer();
         let mut acc = std::mem::take(&mut self.scratch_ssbo_acc);
         acc.clear();
+        acc.keep_writes_on_gpu =
+            use_cache && self.config.residency_mode == GpuResidencyMode::Resident;
         let mut owners = std::mem::take(&mut self.scratch_ssbo_owners);
         owners.clear();
         let res = fetch_all_draw_ssbos_recorded_into(
@@ -1242,6 +1243,7 @@ impl VkMaxwell3dSink {
         fetched.range_min_ends.clear();
         fetched.writebacks.clear();
         fetched.range_owners.clear();
+        fetched.written.clear();
         self.scratch_ssbo_acc.slices = fetched.slices;
         self.scratch_ssbo_acc.ranges = fetched.ranges;
         self.scratch_ssbo_acc.min_ends = fetched.range_min_ends;

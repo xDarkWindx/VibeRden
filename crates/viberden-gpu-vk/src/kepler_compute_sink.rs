@@ -2530,7 +2530,7 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
             if let Some(min_end) = acc.min_ends.get_mut(idx) {
                 *min_end = (*min_end).min(end_va);
             }
-            out_owners.push(SsboRangeOwner::Slice(out_ssbos.len()));
+            out_owners.push(SsboRangeOwner::slice(out_ssbos.len()));
             out_ssbos.push((binding, bytes, writable));
         }
         out_ssbos.extend(
@@ -2722,7 +2722,7 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
                         let slice_idx = out_ssbos.len();
                         out_ranges.push((range, writable));
                         out_min_ends.push(min_end);
-                        out_owners.push(SsboRangeOwner::Slice(slice_idx));
+                        out_owners.push(SsboRangeOwner::slice(slice_idx));
                         if writable && let Some(wb) = wb_by_binding.remove(&binding) {
                             out_writebacks.push(wb);
                         }
@@ -2784,8 +2784,8 @@ pub(crate) fn trim_greedy_compute_ssbos_against_non_ssbos(
         };
         *range = new_range;
         match ssbos.range_owners.get(slot_idx).copied() {
-            Some(SsboRangeOwner::Slice(s_idx)) => {
-                if let Some((binding, bytes, _)) = ssbos.ssbos.get_mut(s_idx) {
+            Some(SsboRangeOwner::Slices { first, count }) => {
+                for (binding, bytes, _) in ssbos.ssbos.iter_mut().skip(first).take(count) {
                     bytes.truncate(new_len_usize);
                     let b = *binding;
                     if let Some(wb) = ssbos.writebacks.iter_mut().find(|w| w.binding == b) {
@@ -8486,6 +8486,7 @@ mod tests {
         let va0 = 0x1000_0000u64;
         let va1 = va0 + 12 * 1024 * 1024;
         let acc = StageSsboAcc {
+            keep_writes_on_gpu: false,
             dirty_spans: Vec::new(),
             null_slices: Vec::new(),
             slices: vec![

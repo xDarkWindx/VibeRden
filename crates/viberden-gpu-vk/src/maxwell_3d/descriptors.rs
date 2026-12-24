@@ -959,14 +959,12 @@ fn prepare_ssbo_descriptors_into(
             push_ssbo!((spec.descriptor_binding, info));
             continue;
         }
-        if !spec.writable
-            && let Some((buffer, offset_u64, len_u64)) = resident_ssbos.resident_for_binding(
-                ctx,
-                spec.stage,
-                spec.descriptor_binding,
-                host_flags,
-            )?
-        {
+        if let Some((buffer, offset_u64, len_u64)) = resident_ssbos.resident_for_binding(
+            ctx,
+            spec.stage,
+            spec.descriptor_binding,
+            host_flags,
+        )? {
             let info = vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(offset_u64)

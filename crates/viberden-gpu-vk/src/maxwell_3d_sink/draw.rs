@@ -3269,6 +3269,16 @@ impl VkMaxwell3dSink {
         self.scratch_res_tex_bindings = resident_tex_with_norm;
         self.scratch_res_tex_ranges = resident_tex_ranges;
 
+        let mut written = std::mem::take(&mut self.scratch_written_ranges);
+        fetched_ssbos.written_ranges_into(&mut written);
+        let mut eager_readback_ids = Vec::new();
+        self.register_written_ssbos(&written, &mut eager_readback_ids, bus)?;
+        let written_ssbos: Vec<(u64, u64, u64)> = written
+            .iter()
+            .map(|r| (r.content_id, r.start, r.end))
+            .collect();
+        self.scratch_written_ranges = written;
+
         let mut worker_ssbos = std::mem::take(&mut self.scratch_worker_ssbos);
         worker_ssbos.clear();
         worker_ssbos.extend(fetched_ssbos.slices.drain(..).map(|(stage, binding, sb)| {
@@ -3405,6 +3415,8 @@ impl VkMaxwell3dSink {
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
             self.scratch_worker_ssbos = worker_ssbos;
             req.ssbo_updates = ssbo_updates;
+            req.written_ssbos = written_ssbos;
+            req.eager_readback_ids = eager_readback_ids;
             req.shared_ssbo_groups = std::mem::take(&mut fetched_ssbos.shared_groups);
             req.storage_images = storage_images;
             req.resident_storage_images = resident_storage_images;
@@ -3512,6 +3524,8 @@ impl VkMaxwell3dSink {
                 resident_ubos: std::mem::take(&mut self.scratch_resident_ubos),
                 ssbos: worker_ssbos,
                 ssbo_updates,
+                written_ssbos,
+                eager_readback_ids,
                 shared_ssbo_groups: std::mem::take(&mut fetched_ssbos.shared_groups),
                 storage_images,
                 resident_storage_images,

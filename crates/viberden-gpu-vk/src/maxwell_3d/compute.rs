@@ -1712,12 +1712,8 @@ impl Maxwell3dVkSession {
             }
             self.pending_transient.merge_from(&mut transient);
             self.pending_ops = self.pending_ops.saturating_add(1);
-            for &(cid, pws) in &req.eager_readback_ids {
-                if let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid) {
-                    buf.eager_history = true;
-                    buf.puller_write_seq = buf.puller_write_seq.max(pws);
-                }
-            }
+            self.resident_ssbos
+                .ask_early_copies(&req.eager_readback_ids);
             if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS
                 || (self.pending_ops >= SOFT_BATCHED_RESIDENT_OPS
                     && self.active_render_pass.is_none())

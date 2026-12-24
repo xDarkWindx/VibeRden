@@ -1,0 +1,471 @@
+//! Storage buffers that draws write and that stay on the GPU.
+
+use std::sync::atomic::Ordering;
+
+use viberden_gpu_core::GpuVAddrRange;
+use viberden_gpu_core::maxwell::{
+    GpuMemoryBus as _, Maxwell3dConstBufferBinding, Maxwell3dDrawSink as _, Maxwell3dDrawSnapshot,
+    Maxwell3dRenderTarget, Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceLayout,
+};
+use viberden_policy::{GpuResidencyMode, PolicySet};
+use viberden_shader::{MaxwellHeader, ShaderStage};
+use viberden_types::{ByteLen, GpuVAddr};
+
+use super::super::compute_ssbos::tests::{GrowingBus, MIB, VA, binding};
+use super::super::ssbo_cache::SsboContentCache;
+use super::super::ssbos::{
+    FetchedDrawSsbos, SsboBytes, SsboRangeOwner, StageSsboAcc, WrittenSlice,
+    coalesce_overlapping_va_ssbos, fetch_all_draw_ssbos_recorded_into,
+    trim_greedy_draw_ssbos_against_non_ssbos,
+};
+use super::super::written_ssbos::{WrittenRange, add_written_range};
+use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
+use super::{
+    ResidentTestBus, SparseBus, build_shader_stream, enc_ast, enc_exit, enc_mov32i,
+    sample_draw_snapshot,
+};
+
+const VS_VA: u64 = 0x10_0000;
+const FS_VA: u64 = 0x11_0000;
+const CBUF_VA: u64 = 0x12_0000;
+const COUNTERS_VA: u64 = 0x13_0000;
+
+/// Vertices of a draw, each of which adds one.
+const VERTICES: u32 = 3;
+
+/// `ldc.b64` of a pointer in the first constant buffer.
+fn enc_ldc_pointer(dest: u8, byte_off: u64) -> u64 {
+    (0xEF95u64 << 48) | (byte_off << 20) | (7 << 16) | (255 << 8) | u64::from(dest)
+}
+
+/// `red.e.add.u32 [r0], r2`
+const RED_ADD_R0_R2: u64 = 0xEBF9_0000_0007_0002;
+
+/// `stg.e.u32 r2, [r0]`
+const STG_R0_R2: u64 = 0xEEDC_2000_0007_0002;
+
+/// `ldg.e.u32 r4, [r0]`
+const LDG_R4_R0: u64 = 0xEED4_2000_0007_0004;
+
+/// A draw without targets whose vertex shader adds one, atomically, through each of the pointers.
+fn counting_draw(bus: &mut ResidentTestBus, pointers: &[u64]) -> Maxwell3dDrawSnapshot {
+    let mut code = Vec::new();
+    for slot in 0..pointers.len() as u64 {
+        code.extend([
+            enc_ldc_pointer(0, slot * 8),
+            enc_mov32i(2, 1),
+            RED_ADD_R0_R2,
+        ]);
+    }
+    draw_without_targets(bus, VS_VA, code, pointers)
+}
+
+fn draw_without_targets(
+    bus: &mut ResidentTestBus,
+    vs_va: u64,
+    mut code: Vec<u64>,
+    pointers: &[u64],
+) -> Maxwell3dDrawSnapshot {
+    code.push(enc_exit());
+    let vs = build_shader_stream(MaxwellHeader::synthetic_vertex(&[], 0xF, &[]), &code);
+    let fs = build_shader_stream(
+        MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+        &[enc_exit()],
+    );
+    bus.inner.write_bytes(vs_va, &vs);
+    bus.inner.write_bytes(FS_VA, &fs);
+    bus.inner.map_zero(CBUF_VA, 64);
+    for (slot, pointer) in pointers.iter().enumerate() {
+        bus.inner
+            .write_bytes(CBUF_VA + slot as u64 * 8, &pointer.to_le_bytes());
+    }
+
+    let program = |va: u64| Maxwell3dShaderProgramSnapshot {
+        enabled: true,
+        offset: 0,
+        gpu_va: GpuVAddr::new(va),
+    };
+    let mut cmd = sample_draw_snapshot(Maxwell3dRenderTarget {
+        layer_stride: 0,
+        is_volume: false,
+        slot: 0,
+        address: GpuVAddr::new(0x20_0000),
+        width: 16,
+        height: 4,
+        depth: 1,
+        format: 0xD5,
+        layout: Maxwell3dSurfaceLayout::Linear,
+        range: GpuVAddrRange::new(GpuVAddr::new(0x20_0000), ByteLen::new(64)).unwrap(),
+    });
+    cmd.rt0 = None;
+    cmd.render_targets.clear();
+    cmd.zeta = None;
+    cmd.rasterize_enable = false;
+    cmd.viewport.clip.width = 0;
+    cmd.viewport.clip.height = 0;
+    cmd.surface_clip.width = 0;
+    cmd.surface_clip.height = 0;
+    cmd.vertex_program = program(vs_va);
+    cmd.fragment_program = program(FS_VA);
+    cmd.const_buffers[0][0] = Some(Maxwell3dConstBufferBinding {
+        address: GpuVAddr::new(CBUF_VA),
+        size: 64,
+    });
+    cmd.vertex_streams = Vec::new();
+    cmd.vertex_attribs = Vec::new();
+    cmd.vertex_count = VERTICES;
+    cmd
+}
+
+fn sink(residency_mode: GpuResidencyMode) -> VkMaxwell3dSink {
+    VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        residency_mode,
+        validation: true,
+        ..VkMaxwell3dSinkConfig::default()
+    })
+}
+
+fn counter(bus: &ResidentTestBus, va: u64) -> u32 {
+    u32::from_le_bytes(bus.inner.read_bytes(va, 4).try_into().unwrap())
+}
+
+fn assert_clean(sink: VkMaxwell3dSink) {
+    let mut sink = sink;
+    let report = sink.finish().unwrap();
+    assert_eq!(report.error_count, 0, "{:?}", report.messages);
+    assert_eq!(report.warning_count, 0, "{:?}", report.messages);
+}
+
+#[test]
+fn what_draws_write_stays_on_the_gpu_until_somebody_reads_it() {
+    for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {
+        let mut bus = ResidentTestBus::new(0xF_0000_0000);
+        bus.inner.map_zero(COUNTERS_VA, 0x2000);
+        bus.inner.write_bytes(COUNTERS_VA, &100u32.to_le_bytes());
+        let cmd = counting_draw(&mut bus, &[COUNTERS_VA]);
+        let mut sink = sink(mode);
+        for _ in 0..3 {
+            sink.draw(&cmd, &mut bus).unwrap();
+        }
+        if mode == GpuResidencyMode::Resident {
+            assert_eq!(counter(&bus, COUNTERS_VA), 100, "nobody read it yet");
+            assert_eq!(sink.land_handle().dirty_ssbo_count(), 1);
+            sink.flush_dirty_ssbos(&mut bus).unwrap();
+            assert_eq!(sink.land_handle().dirty_ssbo_count(), 0);
+            let waits = &sink.perf.vk_defer_reject_writable;
+            assert_eq!(waits.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(counter(&bus, COUNTERS_VA), 100 + 3 * VERTICES, "{mode:?}");
+
+        // What the CPU writes after that is what the next draw counts from.
+        bus.cpu_write(COUNTERS_VA, &7u32.to_le_bytes());
+        sink.draw(&cmd, &mut bus).unwrap();
+        sink.flush_dirty_ssbos(&mut bus).unwrap();
+        assert_eq!(counter(&bus, COUNTERS_VA), 7 + VERTICES, "{mode:?}");
+        assert_clean(sink);
+    }
+}
+
+#[test]
+fn buffers_that_overlap_share_what_a_draw_writes() {
+    // The guest gives no sizes here, so each buffer reaches to the end of the mapped memory and the
+    // first one holds the second. The last pointer names the same counter as the first.
+    let second = COUNTERS_VA + 0x100;
+    for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {
+        let mut bus = ResidentTestBus::new(0xF_0000_0000);
+        bus.inner.map_zero(COUNTERS_VA, 0x2000);
+        let cmd = counting_draw(&mut bus, &[COUNTERS_VA, second, COUNTERS_VA]);
+        let mut sink = sink(mode);
+        for _ in 0..2 {
+            sink.draw(&cmd, &mut bus).unwrap();
+        }
+        if mode == GpuResidencyMode::Resident {
+            assert_eq!(counter(&bus, second), 0, "nobody read it yet");
+            let waits = &sink.perf.vk_defer_reject_writable;
+            assert_eq!(waits.load(Ordering::Relaxed), 0);
+        }
+        sink.flush_dirty_ssbos(&mut bus).unwrap();
+        assert_eq!(counter(&bus, COUNTERS_VA), 4 * VERTICES, "{mode:?}");
+        assert_eq!(counter(&bus, second), 2 * VERTICES, "{mode:?}");
+        assert_clean(sink);
+    }
+}
+
+#[test]
+fn a_draw_waits_for_the_ones_that_still_read_what_it_writes() {
+    // The validation layer reports an access that nothing orders. It does not look at atomic ones.
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x2000);
+    let writes = draw_without_targets(
+        &mut bus,
+        VS_VA,
+        vec![enc_ldc_pointer(0, 0), enc_mov32i(2, 9), STG_R0_R2],
+        &[COUNTERS_VA],
+    );
+    let reads = draw_without_targets(
+        &mut bus,
+        VS_VA + 0x1000,
+        vec![enc_ldc_pointer(0, 0), LDG_R4_R0, enc_ast(4, 0x70, 0)],
+        &[COUNTERS_VA],
+    );
+    let mut sink = sink(GpuResidencyMode::Resident);
+    for cmd in [&reads, &writes, &reads, &reads, &writes] {
+        sink.draw(cmd, &mut bus).unwrap();
+    }
+    sink.flush_dirty_ssbos(&mut bus).unwrap();
+    assert_eq!(counter(&bus, COUNTERS_VA), 9);
+    assert_clean(sink);
+}
+
+#[test]
+fn a_draw_after_a_landing_registers_what_it_writes_again() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x2000);
+    let whole = counting_draw(&mut bus, &[COUNTERS_VA]);
+    let mut late = whole.clone();
+    late.const_buffers[0][0] = Some(Maxwell3dConstBufferBinding {
+        address: GpuVAddr::new(CBUF_VA + 0x100),
+        size: 64,
+    });
+    bus.inner.map_zero(CBUF_VA + 0x100, 64);
+    let second = COUNTERS_VA + 0x800;
+    bus.inner
+        .write_bytes(CBUF_VA + 0x100, &second.to_le_bytes());
+    let phys = |bus: &ResidentTestBus, va: u64| {
+        let mut phys = Vec::new();
+        bus.resolve_gpu_physical_ranges(GpuVAddr::new(va), ByteLen::new(4), &mut phys)
+            .unwrap();
+        phys
+    };
+    let (at_start, at_second) = (phys(&bus, COUNTERS_VA), phys(&bus, second));
+
+    let mut sink = sink(GpuResidencyMode::Resident);
+    let handle = sink.land_handle();
+    for round in 1..=2_u32 {
+        // Memory is watched by pages, but only the bytes that a draw writes are the GPU's.
+        sink.draw(&whole, &mut bus).unwrap();
+        assert!(bus.owes_physical_range(at_second[0].0, 4), "round {round}");
+        assert!(handle.overlaps_dirty_ssbo_exact_phys_ranges(&at_start));
+        assert!(!handle.overlaps_dirty_ssbo_exact_phys_ranges(&at_second));
+        sink.draw(&late, &mut bus).unwrap();
+        assert!(handle.overlaps_dirty_ssbo_exact_phys_ranges(&at_second));
+
+        // Another thread takes the bytes, so the sink is not told.
+        let landed = handle
+            .readback_overlapping_dirty_ssbos_exact(&at_start)
+            .unwrap();
+        assert_eq!(landed.entries.len(), 1);
+        for (producer, base, _, spans) in &landed.entries {
+            bus.producer_ranges.remove(producer);
+            for (offset, bytes) in spans {
+                bus.inner.write_bytes(base + *offset as u64, bytes);
+            }
+        }
+        assert_eq!(counter(&bus, COUNTERS_VA), round * VERTICES);
+        assert_eq!(counter(&bus, second), round * VERTICES);
+    }
+    assert_clean(sink);
+}
+
+#[test]
+fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
+    let policies = PolicySet::resolve(&[], Some("readback_eager=history"));
+    assert!(policies.problems.is_empty(), "{:?}", policies.problems);
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x2000);
+    let cmd = counting_draw(&mut bus, &[COUNTERS_VA]);
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        residency_mode: GpuResidencyMode::Resident,
+        policies: policies.effective,
+        validation: true,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    sink.dirty_ssbos.record_read_history(COUNTERS_VA);
+    let number = |sink: &VkMaxwell3dSink| {
+        let numbers: Vec<(u64, (u64, u64))> = sink
+            .local_eager_submit_ws
+            .iter()
+            .map(|(id, number)| (*id, *number))
+            .collect();
+        assert_eq!(numbers.len(), 1);
+        (numbers[0].0, numbers[0].1.1)
+    };
+    sink.draw(&cmd, &mut bus).unwrap();
+    let (id, first) = number(&sink);
+    sink.draw(&cmd, &mut bus).unwrap();
+    assert_eq!(number(&sink), (id, first), "one submission");
+    sink.flush_pending_async_msgs().unwrap();
+    sink.draw(&cmd, &mut bus).unwrap();
+    assert!(number(&sink).1 > first);
+    assert_eq!(sink.dirty_ssbos.begin_early_land(id, first), None);
+    sink.flush_dirty_ssbos(&mut bus).unwrap();
+    assert_eq!(counter(&bus, COUNTERS_VA), 3 * VERTICES);
+    assert_clean(sink);
+}
+
+/// Buffers at the start and one MiB later, the first one written, as the draw ends up with them.
+fn fetch_two(cache: &mut SsboContentCache, bus: &mut GrowingBus) -> FetchedDrawSsbos {
+    let cbuf: Vec<u8> = [VA, VA + MIB]
+        .iter()
+        .flat_map(|p| p.to_le_bytes())
+        .collect();
+    let acc = StageSsboAcc {
+        keep_writes_on_gpu: true,
+        ..StageSsboAcc::default()
+    };
+    fetch_all_draw_ssbos_recorded_into(
+        ShaderStage::Vertex,
+        &[binding(0, true), binding(1, false)],
+        &[],
+        None,
+        &[(ShaderStage::Vertex, 0, cbuf)],
+        None,
+        16,
+        bus,
+        &mut 0,
+        &mut 0,
+        None,
+        Some(cache),
+        None,
+        None,
+        acc,
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_draw_writes_no_buffer_that_was_replaced_while_it_was_prepared() {
+    let mut cache = SsboContentCache::default();
+    let mut bus = GrowingBus {
+        mapped: 2 * MIB,
+        grows_to: vec![3 * MIB],
+        generation: 1,
+    };
+    let found = fetch_two(&mut cache, &mut bus);
+    assert_eq!(found.written.len(), 1);
+    assert_eq!(found.writebacks, []);
+    let named: Vec<u64> = found.slices.iter().map(|(_, _, b)| b.content_id).collect();
+    assert_eq!(named, [cache.next_content_id; 2]);
+}
+
+#[test]
+fn a_draw_whose_memory_never_stops_changing_brings_its_writes_back() {
+    let mut cache = SsboContentCache::default();
+    let mut bus = GrowingBus {
+        mapped: 2 * MIB,
+        grows_to: (3..99).rev().map(|mib| mib * MIB).collect(),
+        generation: 1,
+    };
+    let found = fetch_two(&mut cache, &mut bus);
+    assert_eq!(found.written, []);
+    assert_eq!(found.writebacks.len(), 1);
+}
+
+fn range(va: u64, len: u64) -> GpuVAddrRange {
+    GpuVAddrRange::new(GpuVAddr::new(va), ByteLen::new(len)).unwrap()
+}
+
+/// Two buffers of one cached window that starts at 0x1000: one that is only read, and one that is
+/// written from its byte 0x40 on.
+fn two_of_one_window(contents: [u64; 2]) -> FetchedDrawSsbos {
+    let slice = |binding, offset, len, content| {
+        (
+            ShaderStage::Fragment,
+            binding,
+            SsboBytes::resident_only(offset, len, content),
+        )
+    };
+    let acc = StageSsboAcc {
+        slices: vec![
+            slice(40, 0x100, 0x1000, contents[0]),
+            slice(41, 0x300, 0x1000, contents[1]),
+        ],
+        ranges: vec![
+            (range(0x1100, 0x1000), false),
+            (range(0x1300, 0x1000), true),
+        ],
+        min_ends: vec![0x1180, 0x1380],
+        dirty_spans: vec![(0, 0), (0x1340, 0x2300)],
+        keep_writes_on_gpu: true,
+        ..StageSsboAcc::default()
+    };
+    let mut bus = SparseBus::default();
+    bus.map_zero(0x1000, 0x2000);
+    coalesce_overlapping_va_ssbos(acc, &mut bus, None).unwrap()
+}
+
+#[test]
+fn a_surface_behind_the_buffers_of_a_window_cuts_all_of_them_at_one_address() {
+    let mut ssbos = two_of_one_window([5, 5]);
+    assert_eq!(ssbos.shared_groups, []);
+    assert_eq!(ssbos.ranges, [(range(0x1100, 0x1200), true)]);
+    assert_eq!(
+        ssbos.range_owners,
+        [SsboRangeOwner::Slices { first: 0, count: 2 }]
+    );
+    assert_eq!(
+        ssbos.written,
+        [WrittenSlice {
+            slice: 1,
+            entry_base: 0x1000,
+            offset: 0x40,
+            len: 0xFC0,
+        }]
+    );
+    let lens = |ssbos: &FetchedDrawSsbos| -> Vec<usize> {
+        ssbos.slices.iter().map(|(_, _, b)| b.len()).collect()
+    };
+    // Before the bytes that the second one needs nothing can be cut.
+    trim_greedy_draw_ssbos_against_non_ssbos(&mut ssbos, &[range(0x1200, 0x100)]);
+    assert_eq!(lens(&ssbos), [0x1000, 0x1000]);
+    trim_greedy_draw_ssbos_against_non_ssbos(&mut ssbos, &[range(0x1800, 0x100)]);
+    assert_eq!(lens(&ssbos), [0x700, 0x500]);
+    let mut written = Vec::new();
+    ssbos.written_ranges_into(&mut written);
+    assert_eq!(
+        written,
+        [WrittenRange {
+            entry_base: 0x1000,
+            content_id: 5,
+            start: 0x340,
+            end: 0x800,
+        }]
+    );
+}
+
+#[test]
+fn buffers_of_two_windows_that_overlap_are_joined_in_memory() {
+    let ssbos = two_of_one_window([5, 6]);
+    assert_eq!(ssbos.written, []);
+    assert_eq!(ssbos.slices, []);
+    assert_eq!(ssbos.shared_groups.len(), 1);
+}
+
+#[test]
+fn written_ranges_of_one_window_join_where_they_touch() {
+    let mut ranges = Vec::new();
+    let written = |content_id, start, end| WrittenRange {
+        entry_base: 0x1000,
+        content_id,
+        start,
+        end,
+    };
+    add_written_range(&mut ranges, 0x1000, 5, 0x100, 0x100);
+    add_written_range(&mut ranges, 0x1000, 5, 0x80, 0);
+    assert_eq!(ranges, [written(5, 0x100, 0x200)]);
+    add_written_range(&mut ranges, 0x1000, 5, 0x200, 0x10);
+    add_written_range(&mut ranges, 0x1000, 5, 0xF0, 0x20);
+    assert_eq!(ranges, [written(5, 0xF0, 0x210)]);
+    // Neither a gap nor another buffer is bridged, and a write has at least one word.
+    add_written_range(&mut ranges, 0x1000, 5, 0x300, 1);
+    add_written_range(&mut ranges, 0x1000, 6, 0x210, 0x10);
+    assert_eq!(
+        ranges,
+        [
+            written(5, 0xF0, 0x210),
+            written(5, 0x300, 0x304),
+            written(6, 0x210, 0x220)
+        ]
+    );
+}

@@ -13,6 +13,7 @@ mod storage_images;
 mod surfaces;
 mod switch2;
 mod textures;
+mod written_ssbos;
 
 use std::collections::BTreeMap;
 

@@ -1416,28 +1416,6 @@ impl SsboContentCache {
         None
     }
 
-    /// Bytes bound at `aligned_base` for a binding that needs `min_bytes`, and whether the probe
-    /// hit the bind-range cap.
-    pub(super) fn get_or_probe(
-        &mut self,
-        aligned_base: u64,
-        min_bytes: u64,
-        min_offset_align: u64,
-        dirty_surfaces: Option<&DirtySurfaceIndex>,
-        perf: Option<&Vk3dPerfAtomics>,
-        bus: &mut dyn GpuMemoryBus,
-    ) -> Result<(SsboBytes, bool), GpuExecError> {
-        self.get_or_probe_for_access(
-            aligned_base,
-            min_bytes,
-            min_offset_align,
-            false,
-            dirty_surfaces,
-            perf,
-            bus,
-        )
-    }
-
     /// Looks up a live GPU-dirty resident SSBO covering `[gpu_va, gpu_va + len)` so a pure-UBO
     /// constant buffer can bind the resident `vk::Buffer` directly without forcing a synchronous
     /// GPU-to-CPU landing. Flushes any pending CPU overlay patches for that SSBO into `pending_updates`.

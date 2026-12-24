@@ -2781,6 +2781,7 @@ fn w26a1_d3_msaa_mode_and_patches_topology_guards() {
         viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(va), ByteLen::new(len)).unwrap()
     };
     let adj_acc = StageSsboAcc {
+        keep_writes_on_gpu: false,
         dirty_spans: Vec::new(),
         null_slices: Vec::new(),
         slices: vec![
@@ -2816,6 +2817,7 @@ fn w26a1_d3_msaa_mode_and_patches_topology_guards() {
     // [B4]/[D5]: Aligned overlapping RO (0x1_0000..0x1_0020) + RW (0x1_0010..0x1_0030)
     // picks RW binding 11 and preserves min_logical_va = 0x1_0010 (sub_offset = 16)!
     let ro_rw_acc = StageSsboAcc {
+        keep_writes_on_gpu: false,
         dirty_spans: Vec::new(),
         null_slices: Vec::new(),
         slices: vec![
@@ -2849,6 +2851,7 @@ fn w26a1_d3_msaa_mode_and_patches_topology_guards() {
     // Overlapping RW (0x1_0000, binding 10) + RW (0x1_0010, binding 11) keeps FIRST writable
     // binding (10) as readback_binding and min_logical_va = 0x1_0000 (sub_offset = 0).
     let dual_writable_acc = StageSsboAcc {
+        keep_writes_on_gpu: false,
         dirty_spans: Vec::new(),
         null_slices: Vec::new(),
         slices: vec![

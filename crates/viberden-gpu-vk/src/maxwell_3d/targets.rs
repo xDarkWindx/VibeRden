@@ -8,6 +8,7 @@ use ash::vk::ImageLayout as Lay;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 
 use super::compute::ResidentComputeState;
+use super::copy_images::CopyImageKind;
 use super::formats::map_rt_format_to_vk;
 use super::fused_draw::DrawTransient;
 use super::surface_pool::SurfaceImagePool;
@@ -274,7 +275,7 @@ pub(super) struct PooledFeedbackImage {
     pub(super) height: u32,
     pub(super) mip_levels: u32,
     pub(super) array_layers: u32,
-    pub(super) cube_compatible: bool,
+    pub(super) kind: CopyImageKind,
     pub(super) base_format: vk::Format,
     pub(super) sample_count: vk::SampleCountFlags,
     pub(super) image: vk::Image,

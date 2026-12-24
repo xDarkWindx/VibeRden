@@ -75,6 +75,7 @@ use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 use batch::{FreeBatchSlot, InFlightBatch, PendingCoherenceCommit};
 pub(crate) use blit::resident_blit_is_raw_alias_copy;
 use compute::ResidentComputeState;
+use copy_images::CopyImageKind;
 pub use descriptors::Maxwell3dStorageImageInput;
 use descriptors::{DescSetCache, PreparedSet0, UniformKeepCache, create_reusable_descriptor_pool};
 pub(crate) use descriptors::{validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps};
@@ -346,7 +347,7 @@ type MipChainCacheKey = (
     u32,
     u32,
     u32,
-    bool,
+    CopyImageKind,
     vk::Format,
     Option<LevelBytesKey>,
 );

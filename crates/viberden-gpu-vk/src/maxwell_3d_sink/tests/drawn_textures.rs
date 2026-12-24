@@ -3,7 +3,8 @@
 use std::cell::RefCell;
 
 use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuMemoryBus, GpuMemoryReader, block_linear_footprint_bytes,
+    BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus, GpuMemoryReader, block_linear_byte_offset,
+    block_linear_footprint_bytes,
 };
 use viberden_gpu_core::maxwell::{
     Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool,
@@ -41,6 +42,7 @@ pub(super) const SIDE: u32 = 16;
 /// Kinds of texture in a TEX instruction.
 pub(super) const PLAIN: u64 = 0b010;
 pub(super) const ARRAY: u64 = 0b011;
+const LINE: u64 = 0;
 const CUBE: u64 = 0b110;
 const CUBE_ARRAY: u64 = 0b111;
 /// Directions along which a cube shows its faces, in the order of its layers.
@@ -1243,4 +1245,43 @@ fn a_texture_that_programs_read_as_different_kinds_is_read_from_memory_once() {
             scene.finish();
         }
     }
+}
+
+#[test]
+fn a_texture_of_one_dimension_shows_the_first_row_of_what_was_drawn() {
+    const WIDTH: u32 = 64;
+    let texel = |x: u32, y: u32| [x * 3, y * 20, 0x55, 0xFF].map(|value| value as u8);
+    let shown = |mode, policy| {
+        let mut scene = Scene::with_policy(mode, policy);
+        // The CPU makes the picture and a draw changes its last rows, so that only the image has
+        // all of it.
+        let blocks = BlockLinearSurfaceDesc {
+            width_bytes: WIDTH * 4,
+            height: 8,
+            depth: 1,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        };
+        for (x, y) in (0..8).flat_map(|y| (0..WIDTH).map(move |x| (x, y))) {
+            let at = block_linear_byte_offset(blocks, x * 4, y, 0).unwrap();
+            scene.bus.cpu_write(TEXTURE + at as u64, &texel(x, y));
+        }
+        let surface = block_surface(TEXTURE, WIDTH, 8, 0);
+        scene.paint(surface, 4, RED);
+        let line = make_tic_a8b8g8r8(TEXTURE, WIDTH, 1, true, 0, 0);
+        let shown = [5_u32, 40].map(|x| {
+            let at = (x as f32 + 0.5) / WIDTH as f32;
+            scene.show_at(LINE, &[at.to_bits()]);
+            scene.sample(line, 0)
+        });
+        scene.finish();
+        shown
+    };
+    let colors = [5, 40].map(|x| texel(x, 0));
+    let exact = shown(GpuResidencyMode::Exact, "");
+    assert_eq!(exact.map(|(color, _)| color), colors);
+    let land = shown(GpuResidencyMode::Resident, "image_alias=land");
+    assert_eq!(land.map(|(color, _)| color), colors);
+    let gpu = shown(GpuResidencyMode::Resident, "image_alias=gpu");
+    assert_eq!(gpu, colors.map(|color| (color, 0)));
 }

@@ -6,6 +6,7 @@ use ash::vk;
 use ash::vk::{BufferUsageFlags as BufUse, ImageLayout as Lay, MemoryPropertyFlags as Mpf};
 
 use super::barriers::cmd_resident_surface_barrier;
+use super::copy_images::CopyImageKind;
 use super::fused_draw::DrawTransient;
 use super::perf::Vk3dPerfAtomics;
 use super::requests::{ResidentBlit2dReq, ResidentBlit2dResult};
@@ -232,7 +233,7 @@ impl Maxwell3dVkSession {
                     && p.height == h
                     && p.mip_levels == 1
                     && p.array_layers == 1
-                    && !p.cube_compatible
+                    && p.kind == CopyImageKind::Flat
                     && p.base_format == vk::Format::R32_SFLOAT
                     && p.sample_count == vk::SampleCountFlags::TYPE_1
             }) {
@@ -255,7 +256,7 @@ impl Maxwell3dVkSession {
                     height: h,
                     mip_levels: 1,
                     array_layers: 1,
-                    cube_compatible: false,
+                    kind: CopyImageKind::Flat,
                     base_format: vk::Format::R32_SFLOAT,
                     sample_count: vk::SampleCountFlags::TYPE_1,
                     image: img,

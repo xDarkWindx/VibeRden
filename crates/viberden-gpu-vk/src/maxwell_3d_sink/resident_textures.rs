@@ -297,6 +297,7 @@ impl<'a> SampledTexture<'a> {
                 tic.depth.max(1).saturating_mul(6),
             ),
             (TexTarget::Color3D, T::Texture3D) => (vk::ImageViewType::TYPE_3D, 1),
+            (TexTarget::Color1D, T::Texture1D) => (vk::ImageViewType::TYPE_1D, 1),
             _ => return None,
         };
         let last_level = u8::try_from(sampled_levels(tic).1).ok()?;
@@ -316,6 +317,11 @@ impl<'a> SampledTexture<'a> {
 
     fn is_3d(&self) -> bool {
         self.view_type == vk::ImageViewType::TYPE_3D
+    }
+
+    /// Whether no image of a surface can be seen as the texture, only a copy of its bytes.
+    fn is_1d(&self) -> bool {
+        self.view_type == vk::ImageViewType::TYPE_1D
     }
 
     fn is_cube(&self) -> bool {
@@ -339,6 +345,7 @@ impl<'a> SampledTexture<'a> {
     fn can_be_put_together(&self) -> bool {
         self.tic.header_version == TicHeaderVersion::BlockLinear
             && !self.is_3d()
+            && !self.is_1d()
             && self.layers <= MAX_CHAIN_LAYERS
             && self.first_level <= self.last_level
             && self.last_level <= self.tic.max_mip_level
@@ -833,7 +840,8 @@ impl<'a> SampledTexture<'a> {
             is_3d: self.is_3d(),
             ..self.level(self.tic.width, self.tic.height, layout)
         };
-        if let Ok(range) = GpuVAddrRange::new(self.tic.address, ByteLen::new(footprint))
+        if !self.is_1d()
+            && let Ok(range) = GpuVAddrRange::new(self.tic.address, ByteLen::new(footprint))
             && let Some(found) = Self::find(&level, range, &phys_ranges, ctx, bus)
         {
             let is_clean = !found.surface.dirty_on_gpu;
@@ -892,6 +900,10 @@ impl<'a> SampledTexture<'a> {
         let slice = self.converted(phys_ranges, texels, ctx)?;
         let target = slice.converted.as_ref().map(|level| &level.plan.target);
         let target = target.ok_or("shape")?;
+        // Not every device has images of one dimension with depths.
+        if self.is_1d() && target.key.is_depth_stencil {
+            return Err("depth_1d");
+        }
         let range = GpuVAddrRange::new(self.tic.address, ByteLen::new(target.bytes.len))
             .map_err(|_| "address")?;
         // What the texture is when guest memory has it.

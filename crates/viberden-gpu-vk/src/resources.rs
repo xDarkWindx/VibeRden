@@ -987,7 +987,6 @@ pub(crate) fn create_2d_mip_array_image_mutable_with_flags(
     if !valid_image_extent(width, height, ctx.policy().caps.max_image_dimension_2d) {
         return Err(E::RecorderStateViolation("create_image_invalid_extent"));
     }
-    let (h, dev) = dev_handles(ctx)?;
     let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(compatible_formats);
     let mut flags = extra_flags;
     if compatible_formats.len() > 1 {
@@ -1012,9 +1011,53 @@ pub(crate) fn create_2d_mip_array_image_mutable_with_flags(
     if compatible_formats.len() > 1 {
         img_info = img_info.push_next(&mut format_list);
     }
+    image_with_memory(ctx, &img_info)
+}
+
+/// Creates a `DEVICE_LOCAL` image of one dimension, on a device that takes `max_width` of it.
+pub(crate) fn create_1d_image_mutable_with_formats(
+    ctx: &VkHeadlessContext,
+    width: u32,
+    max_width: u32,
+    vk_format: vk::Format,
+    compatible_formats: &[vk::Format],
+    usage: vk::ImageUsageFlags,
+) -> Res<(vk::Image, vk::DeviceMemory)> {
+    if !valid_image_extent(width, 1, max_width) {
+        return Err(E::RecorderStateViolation("create_image_invalid_extent"));
+    }
+    let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(compatible_formats);
+    let mut img_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_1D)
+        .format(vk_format)
+        .extent(vk::Extent3D {
+            width,
+            height: 1,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    if compatible_formats.len() > 1 {
+        img_info = img_info
+            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+            .push_next(&mut format_list);
+    }
+    image_with_memory(ctx, &img_info)
+}
+
+fn image_with_memory(
+    ctx: &VkHeadlessContext,
+    img_info: &vk::ImageCreateInfo<'_>,
+) -> Res<(vk::Image, vk::DeviceMemory)> {
+    let (h, dev) = dev_handles(ctx)?;
     // SAFETY: `dev` is live and extent/format/usage satisfy Vulkan 1.3 image creation rules.
     let image =
-        unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
+        unsafe { dev.create_image(img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
     // SAFETY: `dev` and `image` are live handles.
     let req = unsafe { dev.get_image_memory_requirements(image) };
     let (memory, _) = match alloc_mem(h, dev, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, true) {
@@ -1051,7 +1094,6 @@ pub(crate) fn create_3d_image_mutable_with_formats(
     if width == 0 || height == 0 || d == 0 {
         return Err(E::RecorderStateViolation("create_image_invalid_extent"));
     }
-    let (h, dev) = dev_handles(ctx)?;
     let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(compatible_formats);
     let flags = if compatible_formats.len() > 1 {
         extra_flags | vk::ImageCreateFlags::MUTABLE_FORMAT
@@ -1077,28 +1119,7 @@ pub(crate) fn create_3d_image_mutable_with_formats(
     if compatible_formats.len() > 1 {
         img_info = img_info.push_next(&mut format_list);
     }
-    // SAFETY: `dev` is live and extent/format/usage satisfy Vulkan 1.3 image creation rules.
-    let image =
-        unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
-    // SAFETY: `dev` and `image` are live handles.
-    let req = unsafe { dev.get_image_memory_requirements(image) };
-    let (memory, _) = match alloc_mem(h, dev, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, true) {
-        Ok(pair) => pair,
-        Err(e) => {
-            // SAFETY: `image` is unbound and unreferenced.
-            unsafe { dev.destroy_image(image, None) };
-            return Err(e);
-        }
-    };
-    // SAFETY: `image` and `memory` were allocated on `dev` with matching requirements.
-    if let Err(e) = unsafe { dev.bind_image_memory(image, memory, 0) } {
-        // SAFETY: Binding failed; `memory` is unreferenced.
-        unsafe { dev.free_memory(memory, None) };
-        // SAFETY: Binding failed; `image` is unreferenced.
-        unsafe { dev.destroy_image(image, None) };
-        return Err(vk_err("vkBindImageMemory", e));
-    }
-    Ok((image, memory))
+    image_with_memory(ctx, &img_info)
 }
 
 /// Device RGBA8 color attachment image paired with its memory, `VkImageView`, and tracked state.

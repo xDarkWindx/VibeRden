@@ -18,7 +18,8 @@ use super::barriers::{
     cmd_resident_surface_barrier, cmd_resident_surface_barrier_layers, graphics_shader_stages,
 };
 use super::copy_images::{
-    CopyImageShape, MipChainCopy, MipChainRequest, is_in_heap, record_mip_chain_copies,
+    CopyImageKind, CopyImageShape, MipChainCopy, MipChainRequest, is_in_heap,
+    record_mip_chain_copies,
 };
 use super::descriptors::{
     VERTEX_INDEX_RING_ALIGN, alloc_transient_buffer, bind_bindless_heap,
@@ -572,7 +573,9 @@ impl Maxwell3dVkSession {
                                 height: h.min(entry.key.height).max(1),
                                 mip_levels: 1,
                                 array_layers: entry.key.array_layers.max(1),
-                                cube_compatible: !cube_flag(&entry.key).is_empty(),
+                                kind: CopyImageKind::flat_or_cube(
+                                    !cube_flag(&entry.key).is_empty(),
+                                ),
                                 format: copy_format_for_view(entry.base_format, *vk_format),
                                 sample_count: entry.key.sample_count.to_vk(),
                             },

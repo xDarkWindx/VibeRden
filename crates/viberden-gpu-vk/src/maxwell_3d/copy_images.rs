@@ -23,9 +23,26 @@ use crate::resident_surfaces::{
 };
 use crate::resources::{
     VkBufferEntry, compatible_formats_for, copy_format_for_view,
-    create_2d_mip_array_image_mutable_with_flags, dev_handles,
+    create_1d_image_mutable_with_formats, create_2d_mip_array_image_mutable_with_flags,
+    dev_handles,
 };
 use crate::surface_bytes::Conventions;
+
+/// The views that an image of copies can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum CopyImageKind {
+    /// Of one dimension, which no other image can be seen as.
+    Line,
+    Flat,
+    /// Like the flat one, and as cubes.
+    Cube,
+}
+
+impl CopyImageKind {
+    pub(super) const fn flat_or_cube(is_cube: bool) -> Self {
+        if is_cube { Self::Cube } else { Self::Flat }
+    }
+}
 
 /// What tells one image of copies from another in the pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +51,7 @@ pub(super) struct CopyImageShape {
     pub(super) height: u32,
     pub(super) mip_levels: u32,
     pub(super) array_layers: u32,
-    pub(super) cube_compatible: bool,
+    pub(super) kind: CopyImageKind,
     pub(super) format: vk::Format,
     pub(super) sample_count: vk::SampleCountFlags,
 }
@@ -102,7 +119,7 @@ impl Maxwell3dVkSession {
                 height: p.height,
                 mip_levels: p.mip_levels,
                 array_layers: p.array_layers,
-                cube_compatible: p.cube_compatible,
+                kind: p.kind,
                 format: p.base_format,
                 sample_count: p.sample_count,
             } == shape
@@ -110,30 +127,44 @@ impl Maxwell3dVkSession {
             return Ok(self.feedback_image_pool.swap_remove(pos));
         }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let (image, memory) = create_2d_mip_array_image_mutable_with_flags(
-            ctx,
-            shape.width,
-            shape.height,
-            shape.mip_levels,
-            shape.array_layers,
-            shape.format,
-            compatible_formats_for(shape.format),
-            shape.sample_count,
-            vk::ImageUsageFlags::TRANSFER_DST
-                .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
-                .bitor(vk::ImageUsageFlags::SAMPLED),
-            if shape.cube_compatible {
-                vk::ImageCreateFlags::CUBE_COMPATIBLE
-            } else {
-                vk::ImageCreateFlags::empty()
-            },
-        )?;
+        let usage = vk::ImageUsageFlags::TRANSFER_DST
+            .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
+            .bitor(vk::ImageUsageFlags::SAMPLED);
+        let formats = compatible_formats_for(shape.format);
+        let flags = match shape.kind {
+            CopyImageKind::Cube => vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            _ => vk::ImageCreateFlags::empty(),
+        };
+        let (image, memory) = if shape.kind == CopyImageKind::Line {
+            let max_width = self.device_limits.max_image_dimension_1d;
+            create_1d_image_mutable_with_formats(
+                ctx,
+                shape.width,
+                max_width,
+                shape.format,
+                formats,
+                usage,
+            )?
+        } else {
+            create_2d_mip_array_image_mutable_with_flags(
+                ctx,
+                shape.width,
+                shape.height,
+                shape.mip_levels,
+                shape.array_layers,
+                shape.format,
+                formats,
+                shape.sample_count,
+                usage,
+                flags,
+            )?
+        };
         Ok(PooledFeedbackImage {
             width: shape.width,
             height: shape.height,
             mip_levels: shape.mip_levels,
             array_layers: shape.array_layers,
-            cube_compatible: shape.cube_compatible,
+            kind: shape.kind,
             base_format: shape.format,
             sample_count: shape.sample_count,
             image,
@@ -169,6 +200,10 @@ impl Maxwell3dVkSession {
             .ok_or_else(finished_err)?;
         let mip_levels = req.mip_levels.max(1);
         let array_layers = req.array_layers.max(1);
+        let kind = match req.view_type {
+            vk::ImageViewType::TYPE_1D => CopyImageKind::Line,
+            _ => CopyImageKind::flat_or_cube(req.cube_compatible),
+        };
         let (first_image_id, format, aspect_all, bytes_key) = {
             let entry = self
                 .resident_surfaces
@@ -204,7 +239,7 @@ impl Maxwell3dVkSession {
             height,
             mip_levels,
             array_layers,
-            req.cube_compatible,
+            kind,
             format,
             bytes_key,
         );
@@ -229,7 +264,7 @@ impl Maxwell3dVkSession {
                 height,
                 mip_levels,
                 array_layers,
-                cube_compatible: req.cube_compatible,
+                kind,
                 format,
                 sample_count: vk::SampleCountFlags::TYPE_1,
             })?;

@@ -903,7 +903,7 @@ function Invoke-Release {
     }
     $binDir = Split-Path -Parent $cli.ExePath
     $files = @(Get-ChildItem -LiteralPath $binDir -File | Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object FullName)
-    $targetDir = $env:CARGO_TARGET_DIR ? $env:CARGO_TARGET_DIR : (Join-Path $RepoRoot 'target')
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot 'target' }
     $files += Join-Path $targetDir 'release\viberden-gui.exe'
     $files += Join-Path $RepoRoot 'LICENSE'
     if (-not $PSCmdlet.ShouldProcess($Destination, 'Publish VibeRden')) { return }

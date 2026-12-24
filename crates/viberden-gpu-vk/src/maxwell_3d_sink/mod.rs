@@ -325,6 +325,8 @@ pub struct VkMaxwell3dSink {
     mirror_epoch: Arc<AtomicU64>,
     topology_epoch: Arc<AtomicU64>,
     land_epoch: Arc<AtomicU64>,
+    /// Those of the last list of surfaces.
+    listed: residency::SurfaceEpochs,
     shared_next_image_id: Arc<AtomicU64>,
     next_pre_mark_seq: u64,
     local_mirror_bumps: u64,
@@ -578,6 +580,7 @@ impl VkMaxwell3dSink {
             mirror_epoch: Arc::new(AtomicU64::new(1)),
             topology_epoch: Arc::new(AtomicU64::new(1)),
             land_epoch: Arc::new(AtomicU64::new(1)),
+            listed: residency::SurfaceEpochs::default(),
             shared_next_image_id: Arc::new(AtomicU64::new(1)),
             next_pre_mark_seq: 0,
             local_mirror_bumps: 0,

@@ -367,8 +367,8 @@ impl VkMaxwell3dSink {
         } else {
             0
         };
-        let mut cur_topology_for_memo = self.topology_epoch.load(Ordering::Acquire);
-        let cur_land_for_memo = self.land_epoch.load(Ordering::Acquire);
+        let mut cur_topology_for_memo = self.listed.topology;
+        let cur_land_for_memo = self.listed.land;
 
         let mut rt_keys = std::mem::take(&mut self.scratch_rt_keys);
         rt_keys.clear();
@@ -1436,12 +1436,8 @@ impl VkMaxwell3dSink {
         self.scratch_raw_watched_tex_pages = raw_watched_tex_pages;
         self.scratch_raw_watched_desc_words = raw_watched_desc_words;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.tex_fetch_ns, t_tex);
-        let cur_mirror_epoch = self
-            .mirror_epoch
-            .load(Ordering::Acquire)
-            .wrapping_add(self.local_mirror_bumps);
-        let cur_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
-        let cur_land_epoch = self.land_epoch.load(Ordering::Acquire);
+        // `snapshots` is that list. What lands from here on is for the next draw to notice.
+        let listed = self.listed;
         let general_feedback = self.config.residency_mode == GpuResidencyMode::Resident
             && self.config.policies.feedback_barrier_mode() == FeedbackBarrierMode::General;
         let heap_fetch = if (vs_tr_ref.resources.bindless_heap_bindings
@@ -1458,9 +1454,9 @@ impl VkMaxwell3dSink {
                     cmd.tic_pool,
                     cmd.tsc_pool,
                     ctx.via_header_index,
-                    cur_mirror_epoch,
-                    cur_topology_epoch,
-                    cur_land_epoch,
+                    listed.mirror,
+                    listed.topology,
+                    listed.land,
                     &snapshots,
                     &active_write_ranges,
                     general_feedback,
@@ -2358,12 +2354,6 @@ impl VkMaxwell3dSink {
                                 ArmedRegionEpochs::capture(bus, &tic_page_stamps);
                             let tsc_region_epochs =
                                 ArmedRegionEpochs::capture(bus, &tsc_page_stamps);
-                            let post_mirror_epoch = self
-                                .mirror_epoch
-                                .load(Ordering::Acquire)
-                                .wrapping_add(self.local_mirror_bumps);
-                            let post_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
-                            let post_land_epoch = self.land_epoch.load(Ordering::Acquire);
                             let tic_armed_epoch =
                                 (!tic_page_stamps.is_empty()).then_some(pre_armed).flatten();
                             let tsc_armed_epoch =
@@ -2384,9 +2374,9 @@ impl VkMaxwell3dSink {
                                 host_epoch: pre_inval_host,
                                 raw_gmmu_gen: pre_raw_gmmu,
                                 raw_host_epoch: pre_raw_host,
-                                mirror_epoch: post_mirror_epoch,
-                                topology_epoch: post_topology_epoch,
-                                land_epoch: post_land_epoch,
+                                mirror_epoch: listed.mirror,
+                                topology_epoch: listed.topology,
+                                land_epoch: listed.land,
                                 follows_mirror: res_tex_ctx.any_clean_resident_hit
                                     || res_tex_ctx.skipped_stale_resident,
                                 seen_surfaces,

@@ -42,6 +42,16 @@ pub(super) struct PreLanded {
     pub(super) handed_over: u64,
 }
 
+/// The state of the surfaces that a list of them shows, or an earlier one. What is worked out from
+/// the list is good for as long as the counters stay there. A surface may land at any time on
+/// another thread, so counters read after the list may stand for a change that it does not have.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct SurfaceEpochs {
+    pub(super) mirror: u64,
+    pub(super) topology: u64,
+    pub(super) land: u64,
+}
+
 impl VkMaxwell3dSink {
     #[expect(
         clippy::too_many_lines,
@@ -238,7 +248,16 @@ impl VkMaxwell3dSink {
         &mut self,
         target: &ActiveSessionKey,
     ) -> Result<SurfaceList, GpuExecError> {
+        // The worker moves the mirror's counter before the others, so whoever sees one of those
+        // moved finds the copy of the list out of date as well.
+        let topology = self.topology_epoch.load(Ordering::Acquire);
+        let land = self.land_epoch.load(Ordering::Acquire);
         let cur_epoch = self.mirror_epoch.load(Ordering::Acquire);
+        self.listed = SurfaceEpochs {
+            mirror: cur_epoch.wrapping_add(self.local_mirror_bumps),
+            topology,
+            land,
+        };
         if self.cached_mirror_epoch == cur_epoch
             && self.mirror.len()
                 < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
@@ -284,8 +303,10 @@ impl VkMaxwell3dSink {
             !removed_ids.is_empty() || added.iter().any(|s| self.mirror.get(&s.key).is_none());
         self.mirror.update(added, removed_ids);
         self.local_mirror_bumps = self.local_mirror_bumps.wrapping_add(1);
+        self.listed.mirror = self.listed.mirror.wrapping_add(1);
         if topology_changed {
             self.topology_epoch.fetch_add(1, Ordering::Release);
+            self.listed.topology = self.listed.topology.wrapping_add(1);
         }
         self.last_pre_land_mirror_epoch = 0;
         self.pre_land_clean_keys.clear();

@@ -10,16 +10,21 @@ use viberden_types::GpuVAddr;
 
 use super::super::tic::compute_block_linear_mip_layout_stack;
 use super::drawn_textures::{
-    BLUE, CONSTANTS, GREEN, LINE, PLAIN, PROGRAMS, RED, SIDE, Scene, TARGET, TEXTURE,
-    block_surface, bytes_of,
+    BLUE, CONSTANTS, GREEN, LINE, PLAIN, RED, SIDE, Scene, TARGET, TEXTURE, block_surface, bytes_of,
 };
 use super::{
-    PRED_PT, build_shader_stream, enc_exit, enc_ipa, enc_ldc_b32, make_tic_a8b8g8r8, make_tsc,
+    PRED_PT, build_shader_stream, enc_exit, enc_ipa, enc_ldc_b32, enc_texs_rgba_2d,
+    make_tic_a8b8g8r8, make_tsc,
 };
 
 const POOL: u64 = 0x0100_0000;
 const TEXTURE_SAMPLERS: u64 = 0x0024_0000;
 const NOTHING: [u8; 4] = [0; 4];
+
+/// `TEX.B R0, [Rx], handle R4, RGBA` for the number of the register at bit 8.
+const TEX_B: u64 = (0xDE80 << 48) | (7 << 51) | (0xF << 31) | (4 << 20) | PRED_PT;
+/// `R4 = R4 & 0xFFFFF`
+const HANDLE: u64 = (0x0400 << 48) | (0xF_FFFF << 20) | PRED_PT | (4 << 8) | 4;
 
 /// A renderer whose program shows the texture in the slot of the pool that a constant names.
 struct Heap {
@@ -44,11 +49,6 @@ impl Heap {
 
     /// The program reads textures of kind `kind`.
     fn of_kind(kind: u64, slots: u32, policy: &str) -> Self {
-        // TEX.B R0, [R2], handle R4, RGBA
-        const TEX_B: u64 =
-            (0xDE80 << 48) | (7 << 51) | (0xF << 31) | (4 << 20) | PRED_PT | (2 << 8);
-        // R4 = R4 & 0xFFFFF
-        const HANDLE: u64 = (0x0400 << 48) | (0xF_FFFF << 20) | PRED_PT | (4 << 8) | 4;
         let mut scene = Scene::with_policy(GpuResidencyMode::Resident, policy);
         let interpolated = [
             PixelImap::Perspective,
@@ -63,12 +63,11 @@ impl Heap {
                 HANDLE,
                 enc_ipa(2, 0x20),
                 enc_ipa(3, 0x21),
-                TEX_B | (kind << 28),
+                TEX_B | (kind << 28) | (2 << 8),
                 enc_exit(),
             ],
         );
-        scene.bus.inner.write_bytes(PROGRAMS + 0x800, &fragment);
-        scene.show.fragment_program.gpu_va = GpuVAddr::new(PROGRAMS + 0x800);
+        scene.set_fragment_program(&fragment);
         scene.bus.inner.map_zero(POOL, slots as usize * 32);
         scene.show.tic_pool = Maxwell3dDescriptorPool {
             address: GpuVAddr::new(POOL),
@@ -111,6 +110,11 @@ impl Heap {
     fn show(&mut self, slot: u32) -> [u8; 4] {
         self.scene.bus.cpu_write(CONSTANTS, &slot.to_le_bytes());
         self.draw();
+        self.target()
+    }
+
+    /// What the last draw left.
+    fn target(&mut self) -> [u8; 4] {
         self.land(TARGET);
         let mut texel = [0; 4];
         self.scene
@@ -344,8 +348,97 @@ fn a_line_over_a_surface_shows_its_latest_first_row_without_a_trip_through_memor
     heap.scene
         .paint(block_surface(DRAWN + 0x1000, SIDE, 8, 0), 0, BLUE);
     assert_eq!(heap.show(2), bytes_of(BLUE));
+    // Also when it never was in guest memory in between.
+    for (rows, shown, left_out) in [(16, NOTHING, 1), (8, bytes_of(GREEN), 0)] {
+        heap.scene
+            .paint(block_surface(DRAWN + 0x1000, SIDE, rows, 0), 0, GREEN);
+        heap.draw();
+        let known = heap.scene.sink.cached_bindless_heap.as_ref().unwrap();
+        assert_eq!(known.covered.len(), left_out);
+        assert_eq!(heap.target(), shown);
+    }
     assert_eq!(heap.full_walks(), 1);
     heap.finish();
+}
+
+#[test]
+fn a_slot_left_out_shows_a_surface_that_lands_for_another_slot() {
+    const DRAWN: u64 = TEXTURE + 0x8000;
+    let mut heap = Heap::of_kind(LINE, 4, "image_alias=land");
+    heap.scene.bus.cpu_write(CONSTANTS, &1_u32.to_le_bytes());
+    heap.draw();
+    heap.scene.paint(block_surface(DRAWN, SIDE, 16, 0), 0, RED);
+    // The first has a part of the surface. The second has all of it, in a row that it cannot give.
+    heap.put(1, make_tic_a8b8g8r8(DRAWN, SIDE, 1, true, 0, 0));
+    heap.put(2, make_tic_a8b8g8r8(DRAWN, SIDE * 2, 1, true, 0, 0));
+    heap.scene.sink.cached_bindless_heap = None;
+    let landings = heap.scene.bus.land_calls;
+    heap.draw();
+    let known = heap.scene.sink.cached_bindless_heap.as_ref().unwrap();
+    assert_eq!(known.covered.len(), 1);
+    assert_eq!(heap.scene.bus.land_calls - landings, 1);
+
+    // Nothing else changes for the next draw.
+    heap.draw();
+    assert_eq!(heap.target(), bytes_of(RED));
+    let known = heap.scene.sink.cached_bindless_heap.as_ref().unwrap();
+    assert!(known.covered.is_empty());
+    assert_eq!(heap.full_walks(), 2);
+    heap.finish();
+}
+
+#[test]
+fn a_surface_that_lands_while_a_draw_is_prepared_is_seen_by_the_next_one() {
+    const DRAWN: u64 = TEXTURE + 0x8000;
+    const BOUND_SLOT: u32 = 3;
+    // The place in the heap's texture comes from a texture that is bound: its descriptor is read
+    // after the list of surfaces and before the heap is looked at.
+    let interpolated = [
+        PixelImap::Perspective,
+        PixelImap::Perspective,
+        PixelImap::Unused,
+        PixelImap::Unused,
+    ];
+    let fragment = build_shader_stream(
+        MaxwellHeader::synthetic_fragment(&[(0, interpolated)], 0xF, false),
+        &[
+            enc_ldc_b32(4, 0, 0),
+            HANDLE,
+            enc_ipa(2, 0x20),
+            enc_ipa(3, 0x21),
+            enc_texs_rgba_2d(6, 8, 2, 3, 1),
+            TEX_B | (LINE << 28) | (6 << 8),
+            enc_exit(),
+        ],
+    );
+    for read in [POOL + u64::from(BOUND_SLOT) * 32, POOL] {
+        for walks in [1, 2] {
+            let mut heap = Heap::of_kind(LINE, 4, "image_alias=gpu");
+            heap.scene.set_fragment_program(&fragment);
+            let constants = [1, BOUND_SLOT].map(u32::to_le_bytes).concat();
+            heap.scene.bus.cpu_write(CONSTANTS, &constants);
+            heap.put(1, make_tic_a8b8g8r8(DRAWN, SIDE, 1, true, 0, 0));
+            heap.put(BOUND_SLOT, header(1));
+            heap.scene.paint(block_surface(DRAWN, SIDE, 16, 0), 0, RED);
+            heap.draw();
+            heap.draw();
+            let bytes = (heap.scene.bus.phys_offset + DRAWN, 0x400);
+            let handle = heap.scene.sink.land_handle();
+            // It has to be read again.
+            heap.scene.bus.note_change(read, 1);
+            heap.scene.bus.land_before_read = Some((read, handle, bytes));
+            if walks == 2 {
+                heap.scene.sink.cached_bindless_heap = None;
+            }
+            heap.draw();
+            let landed = heap.scene.bus.land_before_read.is_none();
+            assert!(landed, "{read:#x}, {walks}");
+            heap.draw();
+            assert_eq!(heap.target(), bytes_of(RED), "{read:#x}, {walks}");
+            assert_eq!(heap.full_walks(), walks);
+            heap.finish();
+        }
+    }
 }
 
 #[test]
@@ -389,7 +482,7 @@ fn a_texture_whose_levels_are_drawn_one_by_one_shows_each_of_them() {
     words[3] |= (LEVELS - 1) << 28;
     words[7] = (LEVELS - 1) << 4;
     let mut heap = Heap::new(16);
-    heap.scene.bus.cpu_write(DRAWN, &[0x11; 0x8000]);
+    heap.scene.bus.cpu_write(DRAWN, &vec![0x11; 0x8000]);
     heap.put(5, words);
     let shown = |heap: &mut Heap| {
         [0, 1, 2].map(|level| {

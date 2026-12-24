@@ -157,6 +157,12 @@ impl Scene {
         Self { bus, sink, show }
     }
 
+    /// The program that decides the colours of `show`.
+    pub(super) fn set_fragment_program(&mut self, fragment: &[u8]) {
+        self.bus.inner.write_bytes(PROGRAMS + 0x800, fragment);
+        self.show.fragment_program.gpu_va = GpuVAddr::new(PROGRAMS + 0x800);
+    }
+
     /// Paints the rows from `first_row` of `surface`.
     pub(super) fn paint(
         &mut self,

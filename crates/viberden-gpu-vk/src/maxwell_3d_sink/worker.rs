@@ -1996,13 +1996,15 @@ impl WorkerState {
         );
         let snap_changed =
             should_publish_resident_snapshot(is_err, session_recreated, before_rev, after_rev);
-        if topo_changed && !optimistic_matched {
-            self.topology_epoch.fetch_add(1, Ordering::Release);
-        }
+        // The mirror's counter moves first: see `VkMaxwell3dSink::query_resident_surfaces`.
+        let topology_moved = topo_changed && !optimistic_matched;
         let retire_seq = optimistic_sync.map(|s| s.pre_mark_seq);
         if snap_changed {
             if !optimistic_matched {
                 self.mirror_epoch.fetch_add(1, Ordering::Release);
+            }
+            if topology_moved {
+                self.topology_epoch.fetch_add(1, Ordering::Release);
             }
             self.dirty_surfaces.publish_with_retire(
                 self.session
@@ -2011,9 +2013,9 @@ impl WorkerState {
                 retire_seq,
             );
         } else {
-            if optimistic_sync.is_some() && !optimistic_matched {
-                self.topology_epoch.fetch_add(1, Ordering::Release);
+            if topology_moved || (optimistic_sync.is_some() && !optimistic_matched) {
                 self.mirror_epoch.fetch_add(1, Ordering::Release);
+                self.topology_epoch.fetch_add(1, Ordering::Release);
             }
             if let Some(seq) = retire_seq {
                 self.dirty_surfaces.retire_pre_marks(seq);

@@ -562,6 +562,9 @@ struct ResidentTestBus {
     failing_mark: Option<u64>,
     /// What the guest writes right before the next mark.
     write_before_mark: Option<(u64, Vec<u8>)>,
+    /// The surfaces on these physical bytes land when something at the address is read, as if the
+    /// guest had asked for them on another thread.
+    land_before_read: Option<(u64, super::VkMaxwell3dLandHandle, (u64, u64))>,
     land_calls: u64,
     rejected_land_calls: u64,
     write_epoch: u64,
@@ -590,6 +593,7 @@ impl ResidentTestBus {
             mark_calls: 0,
             failing_mark: None,
             write_before_mark: None,
+            land_before_read: None,
             land_calls: 0,
             rejected_land_calls: 0,
             write_epoch: 1,
@@ -677,6 +681,11 @@ impl GpuMemoryReader for ResidentTestBus {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         if self.counted.contains(&gpu_va.get()) {
             self.counted_reads += 1;
+        }
+        if let Some((_, handle, bytes)) =
+            (self.land_before_read).take_if(|(at, ..)| *at == gpu_va.get())
+        {
+            assert_ne!(handle.land_overlapping_phys_ranges(&[bytes], self)?, 0);
         }
         self.inner.read_gpu(gpu_va, dst)
     }

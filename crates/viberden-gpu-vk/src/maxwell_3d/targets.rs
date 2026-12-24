@@ -294,17 +294,17 @@ pub(super) struct CachedFeedbackImage {
 }
 
 /// What a level of a [`CachedMipChainImage`] was copied from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LevelContent {
     Surface {
         image_id: u64,
         producer_gen: u64,
     },
-    /// The bytes of a surface that the level has from `start` on, in this layout.
+    /// The bytes of a surface that the level has in `phys_ranges`, in this layout.
     Converted {
         image_id: u64,
         producer_gen: u64,
-        start: u64,
+        phys_ranges: Arc<[(u64, u64)]>,
         layout: ResidentSurfaceLayout,
     },
     Guest(u64),
@@ -341,8 +341,8 @@ impl CachedMipChainImage {
         })
     }
 
-    pub(super) fn holds(&self, layer: u32, mip: u32, content: LevelContent) -> bool {
-        self.levels.get(&(layer, mip)) == Some(&content)
+    pub(super) fn holds(&self, layer: u32, mip: u32, content: &LevelContent) -> bool {
+        self.levels.get(&(layer, mip)) == Some(content)
     }
 
     /// Notes that a level will hold `content`, and gives the layout that it is in.

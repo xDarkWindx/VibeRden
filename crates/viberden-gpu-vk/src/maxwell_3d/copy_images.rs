@@ -281,7 +281,7 @@ impl Maxwell3dVkSession {
                     LevelContent::Converted {
                         image_id,
                         producer_gen,
-                        start: key.phys_ranges.first().map_or(0, |&(start, _)| start),
+                        phys_ranges: Arc::clone(&key.phys_ranges),
                         layout: key.layout,
                     }
                 }
@@ -290,7 +290,7 @@ impl Maxwell3dVkSession {
                     producer_gen,
                 },
             };
-            if !cached.holds(slice.layer, slice.mip, content) {
+            if !cached.holds(slice.layer, slice.mip, &content) {
                 self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
                 self.perf.wk_mc_copies.fetch_add(1, Ordering::Relaxed);
                 let surface = slice.surface.clone();
@@ -327,7 +327,7 @@ impl Maxwell3dVkSession {
         }
         for level in req.guest_levels {
             let content = LevelContent::Guest(level.content_id);
-            if !cached.holds(level.layer, level.mip, content) {
+            if !cached.holds(level.layer, level.mip, &content) {
                 let len = u64::try_from(level.pixels.len())
                     .map_err(|_| E::RecorderStateViolation("mip_chain_level_size_overflow"))?;
                 let buf = VkBufferEntry::create(

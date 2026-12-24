@@ -381,11 +381,21 @@ fn pieces_of(
     turing_gob_swap: bool,
 ) -> Result<Pieces, GpuExecError> {
     let packed = PackedSurface::new(readback, turing_gob_swap)?;
-    Ok(packed
-        .writes()
-        .into_iter()
-        .map(|(start, bytes)| (start, bytes.to_vec()))
-        .collect())
+    Ok(joined(&packed.writes()))
+}
+
+/// Joins what follows without a gap: a page may hold the end of one layer and the start of the next.
+fn joined(writes: &[(u64, &[u8])]) -> Pieces {
+    let mut pieces = Pieces::new();
+    for &(start, bytes) in writes {
+        match pieces.last_mut() {
+            Some((first, piece)) if first.saturating_add(piece.len() as u64) == start => {
+                piece.extend_from_slice(bytes);
+            }
+            _ => pieces.push((start, bytes.to_vec())),
+        }
+    }
+    pieces
 }
 
 #[cfg(test)]
@@ -402,6 +412,13 @@ mod tests {
             copies.want(&surface(1, &[(place, 8)], true).key);
         }
         copies
+    }
+
+    #[test]
+    fn pieces_that_touch_are_one() {
+        let writes: [(u64, &[u8]); 4] = [(16, &[1, 2]), (18, &[3]), (20, &[4]), (4, &[5])];
+        let pieces = [(16, vec![1, 2, 3]), (20, vec![4]), (4, vec![5])];
+        assert_eq!(joined(&writes), pieces);
     }
 
     #[test]

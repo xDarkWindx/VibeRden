@@ -850,6 +850,15 @@ pub(crate) fn validate_shared_ssbo_group_bounds(
     members: &[(ShaderStage, u32, u64, u64)],
     min_ssbo_offset_align: u64,
 ) -> Res<()> {
+    validate_shared_group_bounds(group_len, members, |_| min_ssbo_offset_align)
+}
+
+/// Like [`validate_shared_ssbo_group_bounds`], with an alignment for each binding.
+pub(super) fn validate_shared_group_bounds(
+    group_len: u64,
+    members: &[(ShaderStage, u32, u64, u64)],
+    offset_align: impl Fn(u32) -> u64,
+) -> Res<()> {
     if group_len == 0 {
         return Err(E::RecorderStateViolation("shared_ssbo_group_empty"));
     }
@@ -859,9 +868,8 @@ pub(crate) fn validate_shared_ssbo_group_bounds(
     if group_len > MAX_SSBO_BIND_RANGE {
         return Err(E::RecorderStateViolation("ssbo_range_overflow"));
     }
-    let align = min_ssbo_offset_align.max(1);
-    for &(_, _, offset, range) in members {
-        if !offset.is_multiple_of(align) {
+    for &(_, binding, offset, range) in members {
+        if !offset.is_multiple_of(offset_align(binding).max(1)) {
             return Err(E::RecorderStateViolation("shared_ssbo_offset_unaligned"));
         }
         let end = offset

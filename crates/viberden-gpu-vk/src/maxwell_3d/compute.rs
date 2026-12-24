@@ -15,7 +15,7 @@ use super::batch::{MAX_BATCHED_RESIDENT_OPS, SOFT_BATCHED_RESIDENT_OPS};
 use super::copy_images::{MipChainCopy, MipChainRequest, record_mip_chain_copies};
 use super::descriptors::{
     MAX_POOLED_BUFFERS, MAX_POOLED_IMAGES, alloc_transient_buffer, ensure_upload_ring,
-    validate_shared_ssbo_group_bounds,
+    validate_shared_group_bounds, validate_shared_ssbo_group_bounds,
 };
 use super::formats::is_bc_vk_format;
 use super::fused_draw::{DrawTransient, FusedTexUpload};
@@ -546,7 +546,8 @@ impl Maxwell3dVkSession {
                         sub_offset,
                         dirty_len,
                     } => {
-                        let size = u64::try_from((*len).max(4)).unwrap_or(4);
+                        let is_image = buffer_images.contains(binding);
+                        let size = if is_image { *len } else { (*len).max(4) } as u64;
                         let req_end = buf_offset
                             .checked_add(size)
                             .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
@@ -554,8 +555,8 @@ impl Maxwell3dVkSession {
                             .resident_ssbos
                             .buffer_by_content_id(ctx, *content_id, req_end, host_flags)?
                             .ok_or(E::RecorderStateViolation("missing_resident_compute_ssbo"))?;
-                        if buffer_images.contains(binding) {
-                            texels_in_buffers.push((*binding, vk_buf, *buf_offset, *len as u64));
+                        if is_image {
+                            texels_in_buffers.push((*binding, vk_buf, *buf_offset, size));
                         } else {
                             ssbo_descs.push((*binding, vk_buf, *buf_offset, size));
                         }
@@ -610,7 +611,15 @@ impl Maxwell3dVkSession {
                 if let Some(meta) = group.resident {
                     let group_len = u64::try_from(meta.span_len)
                         .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
-                    validate_shared_ssbo_group_bounds(group_len, &group.members, min_ssbo_align)?;
+                    // Whoever joined an image to the buffers knows where a view of it can start.
+                    let align = |binding| {
+                        if buffer_images.contains(&binding) {
+                            1
+                        } else {
+                            min_ssbo_align
+                        }
+                    };
+                    validate_shared_group_bounds(group_len, &group.members, align)?;
                     let req_end = meta
                         .buf_offset
                         .checked_add(group_len)

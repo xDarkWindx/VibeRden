@@ -274,11 +274,22 @@ fn a_program_reads_as_integers_the_texels_that_it_writes_as_colors() {
     const TEXEL: u64 = (1 << 51) | (4 << 36) | (1 << 33) | PRED_PT | (4 << 8);
     const STORE_TEXEL_R0: u64 = (0xEB20 << 48) | (0xF << 20) | TEXEL;
     const LOAD_BITS_R5: u64 = (0xEB00 << 48) | (1 << 52) | (4 << 20) | TEXEL | 5;
-    let header = buffer_of_texels(TEXTURE, 64);
     let mut computer = Computer::new();
-    computer.scene.bus.cpu_write(TEXTURE, &[7; 64 * 4]);
+    computer.scene.bus.cpu_write(TEXTURE, &[7; 80 * 4]);
     let mut before = [7; 4].to_vec();
-    for color in [RED, GREEN, BLUE] {
+    // The second place is not one where a storage buffer can start.
+    for (color, first) in [
+        (RED, 0),
+        (GREEN, 0),
+        (BLUE, 0),
+        (RED, 16 + 4),
+        (BLUE, 16 + 4),
+    ] {
+        let first = TEXTURE + first;
+        let header = buffer_of_texels(first, 64);
+        if color == RED {
+            before = computer.scene.bus.inner.read_bytes(first + 8, 4);
+        }
         let registers = (0..).zip(color.map(f32::to_bits)).chain([(4, 2)]);
         let mut code: Vec<_> = registers.map(|(r, value)| enc_mov32i(r, value)).collect();
         code.extend([LOAD_BITS_R5, STORE_TEXEL_R0]);
@@ -292,7 +303,7 @@ fn a_program_reads_as_integers_the_texels_that_it_writes_as_colors() {
         sink.flush_dirty_ssbos(bus).unwrap();
         assert_eq!(bus.inner.read_bytes(RESULT, 4), before);
         before = bytes_of(color).to_vec();
-        assert_eq!(bus.inner.read_bytes(TEXTURE + 8, 4), before);
+        assert_eq!(bus.inner.read_bytes(first + 8, 4), before);
     }
     computer.finish();
 }

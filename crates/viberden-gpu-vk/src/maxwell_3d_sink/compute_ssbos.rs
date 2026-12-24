@@ -66,12 +66,13 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         mut acc: StageSsboAcc,
         written: &mut Vec<WrittenWindow>,
     ) -> Result<(FetchedComputeSsbos, u64), GpuExecError> {
-        for _ in 0..self.bindings.len().saturating_add(SPARE_PASSES) {
+        let buffers = self.bindings.len().saturating_add(self.texels.len());
+        for _ in 0..buffers.saturating_add(SPARE_PASSES) {
             acc.clear();
             written.clear();
             self.look_up(lookup, bus, &mut acc, written)?;
             let bytes = acc.probed_bytes;
-            let fetched = coalesce_overlapping_compute_ssbos_resident(
+            let mut fetched = coalesce_overlapping_compute_ssbos_resident(
                 std::mem::take(&mut acc),
                 bus,
                 Some(&mut *lookup.cache),
@@ -86,6 +87,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 .cache
                 .any_retired(named.chain(groups.map(|window| window.content_id)))
             {
+                self.find_first_texels(&mut fetched)?;
                 return Ok((fetched, bytes));
             }
         }
@@ -201,6 +203,30 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         Ok(())
     }
 
+    /// How far into the window of a storage buffer the texels start. Windows start where such a
+    /// buffer can, so that the image shares one with the buffers that overlap it.
+    fn bytes_before(&self, texels: &BufferTexels) -> u64 {
+        texels.address & u64::from(self.align).saturating_sub(1)
+    }
+
+    /// Moves the start of every buffer image in `fetched` from its window to its first texel.
+    fn find_first_texels(&self, fetched: &mut FetchedComputeSsbos) -> Result<(), GpuExecError> {
+        for texels in self.texels {
+            let into = self.bytes_before(texels);
+            let of_image = |binding: u32| binding == texels.binding;
+            for (_, bytes, _) in fetched.ssbos.iter_mut().filter(|s| of_image(s.0)) {
+                bytes.skip(usize::try_from(into).map_err(|_| SIZE_OVERFLOW)?);
+            }
+            let groups = fetched.shared_groups.iter_mut();
+            let members = groups.flat_map(|group| &mut group.members);
+            for (_, _, offset, len) in members.filter(|member| of_image(member.1)) {
+                *offset = offset.checked_add(into).ok_or(SIZE_OVERFLOW)?;
+                *len = texels.len;
+            }
+        }
+        Ok(())
+    }
+
     /// Adds a buffer image to `acc` if a window holds all of it where a view can start.
     fn look_up_texels(
         &self,
@@ -210,9 +236,12 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         acc: &mut StageSsboAcc,
         written: &mut Vec<WrittenWindow>,
     ) -> Result<(), GpuExecError> {
+        let into = self.bytes_before(texels);
+        let start = texels.address.saturating_sub(into);
+        let len = into.checked_add(texels.len).ok_or(SIZE_OVERFLOW)?;
         let probed = lookup.cache.get_or_probe_for_access(
-            texels.address,
-            texels.len,
+            start,
+            len,
             u64::from(self.align),
             texels.writable,
             Some(lookup.dirty_surfaces),
@@ -223,25 +252,27 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         let Ok((mut bytes, _)) = probed else {
             return Ok(());
         };
-        let len = usize::try_from(texels.len).map_err(|_| SIZE_OVERFLOW)?;
+        let window_len = usize::try_from(len).map_err(|_| SIZE_OVERFLOW)?;
+        let texels_len = usize::try_from(texels.len).map_err(|_| SIZE_OVERFLOW)?;
         let offset = bytes.offset as u64;
+        let first_texel = offset.saturating_add(into);
         if bytes.content_id == 0
-            || bytes.len() < len
-            || !offset.is_multiple_of(self.texel_align.max(1))
+            || bytes.len() < window_len
+            || !first_texel.is_multiple_of(self.texel_align.max(1))
         {
             return Ok(());
         }
-        bytes.truncate(len);
-        acc.probed_bytes = acc.probed_bytes.saturating_add(texels.len);
-        let range = GpuVAddrRange::new(GpuVAddr::new(texels.address), ByteLen::new(texels.len))
+        bytes.truncate(window_len);
+        acc.probed_bytes = acc.probed_bytes.saturating_add(len);
+        let range = GpuVAddrRange::new(GpuVAddr::new(start), ByteLen::new(len))
             .map_err(|_| SIZE_OVERFLOW)?;
         let end = texels.address.saturating_add(texels.len);
         acc.ranges.push((range, texels.writable));
         acc.min_ends.push(end);
         if texels.writable {
             acc.dirty_spans.push((texels.address, end));
-            let base = texels.address.saturating_sub(offset);
-            written.push((texels.binding, base, bytes.content_id, 0, len));
+            let base = start.saturating_sub(offset);
+            written.push((texels.binding, base, bytes.content_id, 0, texels_len));
             acc.writebacks.push(SsboWritebackEntry {
                 binding: texels.binding,
                 guest_va: GpuVAddr::new(texels.address),
@@ -369,6 +400,27 @@ pub(super) mod tests {
         texels: &[BufferTexels],
         texel_align: u64,
     ) -> Result<Vec<(u32, u64)>, GpuExecError> {
+        let fetched = fetch_with_texels(cache, bus, buffers, texels, texel_align)?;
+        let mut contents: Vec<_> = fetched
+            .ssbos
+            .iter()
+            .map(|(binding, bytes, _)| (*binding, bytes.content_id))
+            .collect();
+        for group in &fetched.shared_groups {
+            let content = group.resident.map_or(0, |window| window.content_id);
+            contents.extend(group.members.iter().map(|m| (m.1, content)));
+        }
+        contents.sort_unstable();
+        Ok(contents)
+    }
+
+    fn fetch_with_texels(
+        cache: &mut SsboContentCache,
+        bus: &mut GrowingBus,
+        buffers: &[(u64, bool)],
+        texels: &[BufferTexels],
+        texel_align: u64,
+    ) -> Result<FetchedComputeSsbos, GpuExecError> {
         let cbuf: Vec<u8> = buffers
             .iter()
             .flat_map(|(off, _)| (VA + off).to_le_bytes())
@@ -389,19 +441,8 @@ pub(super) mod tests {
             perf: &Vk3dPerfAtomics::default(),
             last_err: &mut None,
         };
-        let (fetched, _) =
-            dispatch.resolve(&mut lookup, bus, StageSsboAcc::default(), &mut Vec::new())?;
-        let mut contents: Vec<_> = fetched
-            .ssbos
-            .iter()
-            .map(|(binding, bytes, _)| (*binding, bytes.content_id))
-            .collect();
-        for group in &fetched.shared_groups {
-            let content = group.resident.map_or(0, |window| window.content_id);
-            contents.extend(group.members.iter().map(|m| (m.1, content)));
-        }
-        contents.sort_unstable();
-        Ok(contents)
+        let fetched = dispatch.resolve(&mut lookup, bus, StageSsboAcc::default(), &mut Vec::new());
+        fetched.map(|(fetched, _)| fetched)
     }
 
     #[test]
@@ -459,6 +500,54 @@ pub(super) mod tests {
         assert_eq!(with(image, 64), [0, 5]);
         assert_eq!(with(image, 128), [0]);
         assert_eq!(with(past_the_end, 1), [0]);
+        let between = BufferTexels {
+            address: VA + 72,
+            ..image
+        };
+        assert_eq!(with(between, 8), [0, 5]);
+        assert_eq!(with(between, 16), [0]);
+    }
+
+    #[test]
+    fn a_buffer_image_starts_anywhere_in_the_window_of_the_buffers_around_it() {
+        let image = |writable| BufferTexels {
+            binding: 5,
+            address: VA + 0x1004,
+            len: 64,
+            writable,
+        };
+        // Storage buffers of these tests start at multiples of 16.
+        for (buffers, writable) in [
+            (vec![], true),
+            (vec![(0x1000, false)], false),
+            (vec![(0x1000, true)], false),
+            (vec![(0x1000, false), (0x1010, false)], true),
+        ] {
+            let mut cache = SsboContentCache::default();
+            let mut bus = GrowingBus {
+                mapped: MIB,
+                grows_to: Vec::new(),
+                generation: 1,
+            };
+            let texels = [image(writable)];
+            let fetched = fetch_with_texels(&mut cache, &mut bus, &buffers, &texels, 4).unwrap();
+            assert_eq!(cache.entries.len(), 1, "two buffers for the same memory");
+            let (&base, _) = cache.entries.iter().next().unwrap();
+            let alone = fetched.ssbos.iter().filter(|s| s.0 == 5);
+            let alone = alone.map(|(_, bytes, _)| (bytes.offset as u64, bytes.len() as u64));
+            let shared = fetched.shared_groups.iter().flat_map(|group| {
+                let window = group.resident.unwrap().buf_offset;
+                let of_image = group.members.iter().filter(|member| member.1 == 5);
+                of_image.map(move |member| (window + member.2, member.3))
+            });
+            let places: Vec<_> = alone.chain(shared).collect();
+            assert_eq!(places, [(VA + 0x1004 - base, 64)], "{buffers:?}");
+            let aligned = |group: &crate::kepler_compute_sink::ComputeSharedSsboGroup| {
+                let buffers = group.members.iter().filter(|member| member.1 != 5);
+                buffers.fold(true, |all, member| all && member.2 % 16 == 0)
+            };
+            assert!(fetched.shared_groups.iter().all(aligned));
+        }
     }
 
     #[test]

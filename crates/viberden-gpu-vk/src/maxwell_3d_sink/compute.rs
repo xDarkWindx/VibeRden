@@ -348,7 +348,7 @@ impl VkMaxwell3dSink {
         };
         let mut resolved = dispatch.resolve(&mut lookup, bus, ssbo_acc, &mut resident_rw_meta);
         let mut in_buffers = match &resolved {
-            Ok((fetched, _)) => kept_bindings(&texels, fetched),
+            Ok((fetched, _)) => kept_bindings(&texels, dispatch.texel_align, fetched),
             Err(_) if texels.is_empty() => Some(Vec::new()),
             Err(_) => None,
         };

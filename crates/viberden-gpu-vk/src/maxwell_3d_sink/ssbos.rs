@@ -429,6 +429,13 @@ impl SsboBytes {
     pub(crate) fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);
     }
+
+    /// Leaves out the first `count` bytes.
+    pub(crate) fn skip(&mut self, count: usize) {
+        let count = count.min(self.len);
+        self.offset = self.offset.saturating_add(count);
+        self.len = self.len.saturating_sub(count);
+    }
 }
 
 impl From<Vec<u8>> for SsboBytes {

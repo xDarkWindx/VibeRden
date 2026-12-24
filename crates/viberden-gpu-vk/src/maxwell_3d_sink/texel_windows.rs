@@ -69,9 +69,11 @@ pub(super) fn buffer_images<C: AsRef<[u8]>>(
 }
 
 /// Which of `texels` are in buffers that the GPU keeps, by binding. `None` when one of them shares
-/// memory with something that is not, so that no buffer can hold both.
+/// memory with something and no buffer can hold both: nothing keeps it, or no view, whose offset
+/// is a multiple of `texel_align`, can start at the image.
 pub(super) fn kept_bindings(
     texels: &[BufferTexels],
+    texel_align: u64,
     fetched: &FetchedComputeSsbos,
 ) -> Option<Vec<u32>> {
     let mut kept = Vec::new();
@@ -80,12 +82,18 @@ pub(super) fn kept_bindings(
             .ssbos
             .iter()
             .any(|(binding, ..)| *binding == wanted.binding);
-        let mut groups = fetched.shared_groups.iter();
-        let group = groups.find(|g| g.members.iter().any(|m| m.1 == wanted.binding));
-        if group.is_some_and(|group| group.resident.is_none()) {
-            return None;
+        let mut shared = fetched.shared_groups.iter().flat_map(|group| {
+            let members = group.members.iter();
+            members.map(|member| (group.resident, member))
+        });
+        let shared = shared.find(|(_, member)| member.1 == wanted.binding);
+        if let Some((window, member)) = shared {
+            let offset = window?.buf_offset.checked_add(member.2)?;
+            if !offset.is_multiple_of(texel_align.max(1)) {
+                return None;
+            }
         }
-        if alone || group.is_some() {
+        if alone || shared.is_some() {
             kept.push(wanted.binding);
         }
     }
@@ -153,14 +161,15 @@ mod tests {
             range_min_ends: Vec::new(),
             range_owners: Vec::new(),
         };
-        assert_eq!(kept_bindings(&texels, &fetched), None);
+        assert_eq!(kept_bindings(&texels, 1, &fetched), None);
         fetched.shared_groups = vec![group(Some(ResidentSharedSsboMeta {
             content_id: 1,
             entry_base: 0x1000,
-            buf_offset: 0,
+            buf_offset: 16,
             span_len: 64,
             sub_offset: 0,
         }))];
-        assert_eq!(kept_bindings(&texels, &fetched), Some(vec![3]));
+        assert_eq!(kept_bindings(&texels, 16, &fetched), Some(vec![3]));
+        assert_eq!(kept_bindings(&texels, 32, &fetched), None);
     }
 }

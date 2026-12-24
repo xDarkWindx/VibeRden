@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockWriteGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use viberden_cpu_interp::{InterpA32, InterpA64};
 use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
@@ -142,6 +142,7 @@ use crate::session_log::{
     ExitMarker, FrametimeSample, HealthSummary, SessionLogWriter, resolve_log_selection,
     write_service_gaps_json,
 };
+use crate::submit_gate::SubmitGate;
 
 /// Maximum `.nro` file size accepted by `viberden-cli run` (`256 MiB`).
 const MAX_NRO_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -231,9 +232,16 @@ type PullerDrainCallback = dyn Fn() + Send + Sync;
 #[derive(Clone, Default)]
 struct DynamicGpuProducerLander {
     callback: Arc<Mutex<Option<Arc<ProducerLandCallback>>>>,
-    land_handle: Arc<Mutex<Option<VkMaxwell3dLandHandle>>>,
+    land_path: Arc<Mutex<Option<LandPath>>>,
     puller_drain: Arc<Mutex<Option<Arc<PullerDrainCallback>>>>,
     failures: Arc<Mutex<LandFailures>>,
+}
+
+/// How GPU results get back to guest RAM.
+#[derive(Clone)]
+struct LandPath {
+    handle: VkMaxwell3dLandHandle,
+    gate: Arc<SubmitGate>,
 }
 
 /// GPU results that could not be returned to guest RAM. The guest thread only sees an opaque
@@ -247,10 +255,10 @@ struct LandFailures {
 impl std::fmt::Debug for DynamicGpuProducerLander {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let attached = self.callback.lock().is_ok_and(|g| g.is_some());
-        let has_land_handle = self.land_handle.lock().is_ok_and(|g| g.is_some());
+        let has_land_path = self.land_path.lock().is_ok_and(|g| g.is_some());
         f.debug_struct("DynamicGpuProducerLander")
             .field("attached", &attached)
-            .field("land_handle", &has_land_handle)
+            .field("land_path", &has_land_path)
             .finish_non_exhaustive()
     }
 }
@@ -392,9 +400,11 @@ impl DynamicGpuProducerLander {
     fn attach_land_handle(
         &self,
         handle: VkMaxwell3dLandHandle,
+        gate: &Arc<SubmitGate>,
         host_weak: std::sync::Weak<CliHostMemory>,
     ) {
         let cb_handle = handle.clone();
+        let cb_gate = Arc::clone(gate);
         let failures = Arc::clone(&self.failures);
         if let Ok(mut guard) = self.callback.lock() {
             *guard = Some(Arc::new(move |req| {
@@ -408,6 +418,7 @@ impl DynamicGpuProducerLander {
                     return Err(fail("page", &"physical address overflow"));
                 };
                 let page_range = [(paddr.get(), GUEST_PAGE_SIZE)];
+                let _access = cb_gate.access_results();
                 let surf_n = cb_handle
                     .land_overlapping_phys_ranges_with_rearm(
                         "cpu access",
@@ -436,8 +447,11 @@ impl DynamicGpuProducerLander {
                 Ok(LandOutcome::Landed)
             }));
         }
-        if let Ok(mut guard) = self.land_handle.lock() {
-            *guard = Some(handle);
+        if let Ok(mut guard) = self.land_path.lock() {
+            *guard = Some(LandPath {
+                handle,
+                gate: Arc::clone(gate),
+            });
         }
     }
 
@@ -462,7 +476,7 @@ impl DynamicGpuProducerLander {
         if let Ok(mut guard) = self.callback.lock() {
             *guard = None;
         }
-        if let Ok(mut guard) = self.land_handle.lock() {
+        if let Ok(mut guard) = self.land_path.lock() {
             *guard = None;
         }
         if let Ok(mut guard) = self.puller_drain.lock() {
@@ -470,16 +484,20 @@ impl DynamicGpuProducerLander {
         }
     }
 
+    fn land_path(&self) -> Option<LandPath> {
+        self.land_path.lock().ok().and_then(|guard| guard.clone())
+    }
+
     fn land_handle(&self) -> Option<VkMaxwell3dLandHandle> {
-        self.land_handle.lock().ok().and_then(|guard| guard.clone())
+        self.land_path().map(|path| path.handle)
     }
 
     fn flush_dirty_surfaces(&self, host: &CliHostMemory) -> Result<(), GpuExecError> {
         self.run_puller_drain();
-        let handle = self.land_handle.lock().ok().and_then(|guard| guard.clone());
-        if let Some(handle) = handle
+        if let Some(LandPath { handle, gate }) = self.land_path()
             && handle.dirty_surface_count() > 0
         {
+            let _access = gate.access_results();
             let _ = handle.land_all_dirty_surfaces_with_rearm(
                 &mut |image_id, writes, still_current| {
                     commit_image_landing_to_host(host, image_id, writes, still_current)
@@ -497,7 +515,7 @@ impl DynamicGpuProducerLander {
         len: usize,
     ) -> Result<(), GpuExecError> {
         self.run_puller_drain();
-        let Some(handle) = self.land_handle.lock().ok().and_then(|guard| guard.clone()) else {
+        let Some(LandPath { handle, gate }) = self.land_path() else {
             return Ok(());
         };
         if len == 0 || handle.dirty_surface_count() == 0 {
@@ -523,6 +541,7 @@ impl DynamicGpuProducerLander {
             .map(|seg| (seg.paddr.get(), seg.len.get()))
             .collect();
         if !phys_ranges.is_empty() {
+            let _access = gate.access_results();
             let _ = handle.land_overlapping_phys_ranges_with_rearm(
                 "service access",
                 &phys_ranges,
@@ -554,12 +573,12 @@ impl ProducerLander for DynamicGpuProducerLander {
         &self,
         writes: &[(GuestPAddr, &[u8])],
     ) -> Result<bool, CoherenceFaultKind> {
-        let handle = self
-            .land_handle
+        let path = self
+            .land_path
             .lock()
             .map_err(|_| CoherenceFaultKind::ReadbackFailed)?
             .clone();
-        let Some(handle) = handle else {
+        let Some(LandPath { handle, .. }) = path else {
             return Ok(false);
         };
         let mut raw = [(0u64, &[][..]); 8];
@@ -580,12 +599,12 @@ impl ProducerLander for DynamicGpuProducerLander {
         &self,
         ranges: &[(GuestPAddr, ByteLen)],
     ) -> Result<bool, CoherenceFaultKind> {
-        let handle = self
-            .land_handle
+        let path = self
+            .land_path
             .lock()
             .map_err(|_| CoherenceFaultKind::ReadbackFailed)?
             .clone();
-        let Some(handle) = handle else {
+        let Some(LandPath { handle, .. }) = path else {
             return Ok(false);
         };
         let mut raw = [(0u64, 0u64); 8];
@@ -5048,6 +5067,7 @@ struct CliMaxwellGpuBackend {
     sink_compute: VkKeplerComputeSink,
     sink_2d: VkFermi2dSink,
     land_handle: Option<VkMaxwell3dLandHandle>,
+    submit_gate: Arc<SubmitGate>,
     present_handle: Option<VkMaxwell3dPresentHandle>,
     diag: Arc<Mutex<CliGpuExecDiagnostics>>,
     live_control: Option<Arc<LiveControlMetrics>>,
@@ -5285,11 +5305,15 @@ impl CliMaxwellGpuBackend {
         let land_handle = (policies.gpu_residency_mode() != GpuResidencyMode::Exact)
             .then(|| sink_3d.land_handle());
         let overlay_enabled = policies.producer_cpu_write_mode() == ProducerCpuWriteMode::Overlay;
+        let submit_gate = Arc::new(SubmitGate::default());
         if let Some(ref handle) = land_handle {
             for host in &hosts {
                 host.set_producer_cpu_write_overlay(overlay_enabled);
-                host.lander()
-                    .attach_land_handle(handle.clone(), Arc::downgrade(host));
+                host.lander().attach_land_handle(
+                    handle.clone(),
+                    &submit_gate,
+                    Arc::downgrade(host),
+                );
             }
             if policies.readback_eager_mode() == viberden_policy::ReadbackEagerMode::History
                 && let Some(primary) = hosts.first()
@@ -5336,6 +5360,7 @@ impl CliMaxwellGpuBackend {
             sink_compute,
             sink_2d,
             land_handle,
+            submit_gate,
             present_handle,
             diag,
             live_control,
@@ -5476,6 +5501,7 @@ impl CliMaxwellGpuBackend {
         let Some(executor) = self.executors.get_mut(&channel_fd) else {
             return Err(NvResult::InvalidState);
         };
+        let _commands = self.submit_gate.run_commands();
         let mut bus = RecordingGpuBus {
             inner: CliGpuMemoryBus {
                 guards,
@@ -6721,6 +6747,7 @@ impl AsyncGpuPipelineBackend {
                                         temp_guards.len() == back_hosts.len()
                                     };
                                     if guards_ok {
+                                        let _commands = inner.submit_gate.run_commands();
                                         let active_guards = if use_persistent {
                                             persistent_guards.as_mut_slice()
                                         } else {
@@ -17753,11 +17780,13 @@ fn log_run_stop_with_swapchain(
 fn format_host_memory_diag_line(
     counters: &viberden_host_mem::HostMemoryCounters,
     failures: &LandFailures,
-    waits: u64,
+    ssbo_waits: u64,
+    (command_waits, waited): (u64, Duration),
 ) -> String {
     let mut line = format!(
-        "mem_diag: lands={} land_waits={waits} remap_retries={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} land_failures={}",
+        "mem_diag: lands={} land_waits={ssbo_waits} command_waits={command_waits} command_waited_ms={} remap_retries={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} land_failures={}",
         counters.land_first_retries,
+        waited.as_millis(),
         counters.remap_revalidations,
         counters.max_revalidation_retries_exceeded,
         counters.write_log_full_rejections,
@@ -17778,12 +17807,15 @@ fn log_host_memory_stop(session_log: Option<&Arc<Mutex<SessionLogWriter>>>, host
     let Ok(mut writer) = log_arc.lock() else {
         return;
     };
+    let (ssbo_waits, command_waits) = host.lander().land_path().map_or_else(
+        || (0, (0, Duration::ZERO)),
+        |path| (path.handle.ssbo_land_waits(), path.gate.waits()),
+    );
     let line = format_host_memory_diag_line(
         &host.counters(),
         &host.lander().failures(),
-        host.lander()
-            .land_handle()
-            .map_or(0, |handle| handle.ssbo_land_waits()),
+        ssbo_waits,
+        command_waits,
     );
     if let Err(err) = writer
         .write_config_line(&format!("[Stop] {line}"))
@@ -35538,14 +35570,15 @@ mod tests {
     #[test]
     fn mem_diag_line_names_the_first_landing_failure() {
         let lander = super::DynamicGpuProducerLander::default();
+        let waits = (5, std::time::Duration::from_micros(4500));
         let counters = viberden_host_mem::HostMemoryCounters {
             land_first_retries: 7,
             max_revalidation_retries_exceeded: 2,
             ..Default::default()
         };
         assert_eq!(
-            super::format_host_memory_diag_line(&counters, &lander.failures(), 3),
-            "mem_diag: lands=7 land_waits=3 remap_retries=0 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 land_failures=0"
+            super::format_host_memory_diag_line(&counters, &lander.failures(), 3, waits),
+            "mem_diag: lands=7 land_waits=3 command_waits=5 command_waited_ms=4 remap_retries=0 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 land_failures=0"
         );
         for cause in ["device lost", "later"] {
             assert_eq!(
@@ -35554,7 +35587,7 @@ mod tests {
             );
         }
         assert!(
-            super::format_host_memory_diag_line(&counters, &lander.failures(), 3)
+            super::format_host_memory_diag_line(&counters, &lander.failures(), 3, waits)
                 .ends_with(" land_failures=2 first_land_failure=\"surface: device lost\"")
         );
     }
@@ -35587,6 +35620,55 @@ mod tests {
             Ok(())
         );
         let _ = super::teardown_host_memory(&host);
+    }
+
+    #[test]
+    fn a_guest_access_to_gpu_results_waits_for_the_commands_that_run() {
+        use std::sync::Arc;
+        use viberden_hos::services::nvdrv::{
+            NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, SyncpointTable,
+        };
+        use viberden_host_mem::ProducerLander;
+        use viberden_memory_model::DecisionReason;
+        use viberden_types::{GpuFenceSeq, PageIndex, WorkSeq};
+
+        let host = Arc::new(super::create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let policies = PolicySet::resolve(&[], Some("gpu_residency=resident")).effective;
+        let mut backend =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], policies).unwrap();
+        let req = viberden_host_mem::LandRequest {
+            page: PageIndex::new(0),
+            fence_seq: GpuFenceSeq::new(1),
+            work_seq: WorkSeq::new(1),
+            reason: DecisionReason::ActiveGpuProducer,
+        };
+        let commands = backend.submit_gate.run_commands();
+        std::thread::scope(|scope| {
+            let access = scope.spawn(|| host.lander().wait_and_land(req));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!access.is_finished());
+            drop(commands);
+            assert_eq!(
+                access.join().unwrap(),
+                Ok(viberden_host_mem::LandOutcome::Landed)
+            );
+        });
+        let gate = Arc::clone(&backend.submit_gate);
+        assert_eq!(gate.waits().0, 1);
+
+        // And the next commands wait for an access that is under way.
+        let access = gate.access_results();
+        std::thread::scope(|scope| {
+            let submit = scope.spawn(|| {
+                let as_view = OwnedNvGpuAsView::unbound();
+                let mut syncpoints = SyncpointTable::new();
+                backend.submit_gpfifo(10, &[], &as_view, &mut syncpoints, 0)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!submit.is_finished());
+            drop(access);
+            assert_eq!(submit.join().unwrap(), NvResult::Success);
+        });
     }
 
     #[test]

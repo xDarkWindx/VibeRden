@@ -21,4 +21,4 @@ pub use maxwell::{
     MaxwellFormatAspect, MaxwellFormatInfo, MaxwellRtFormat, MaxwellRtFormatInfo,
     MaxwellZetaFormat, RenderTargetNumericClass,
 };
-pub use platform::{DramLayout, PlatformFacts, TickConversionError};
+pub use platform::{DramLayout, GPU_TICKS_PER_SYSTEM_TICK, PlatformFacts, TickConversionError};

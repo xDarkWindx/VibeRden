@@ -2193,7 +2193,7 @@ struct CliGpuMemoryBus<'a, 'h, 'g> {
     as_space: &'a OwnedNvGpuAsView,
     syncpoints: &'a mut SyncpointTable,
     published_syncpoints: Option<&'a PublishedSyncpoints>,
-    gpu_time_ns: u64,
+    gpu_ticks: u64,
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
     scratch: RefCell<CliBusScratch>,
 }
@@ -3093,8 +3093,8 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .ok_or(GpuExecError::InvalidSurface("syncpoint id out of range"))
     }
 
-    fn timestamp_ns(&self) -> u64 {
-        self.gpu_time_ns
+    fn gpu_ticks(&self) -> u64 {
+        self.gpu_ticks
     }
 
     fn resolve_backing_ranges(
@@ -3754,8 +3754,8 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         Ok(())
     }
 
-    fn timestamp_ns(&self) -> u64 {
-        self.inner.timestamp_ns()
+    fn gpu_ticks(&self) -> u64 {
+        self.inner.gpu_ticks()
     }
 
     fn resolve_backing_ranges(
@@ -5469,7 +5469,7 @@ impl CliMaxwellGpuBackend {
         what: ChannelRun<'_>,
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
     ) -> Result<usize, NvResult> {
         let hosts = self.hosts.clone();
         let mut guards = Vec::with_capacity(hosts.len());
@@ -5484,7 +5484,7 @@ impl CliMaxwellGpuBackend {
             what,
             as_space,
             syncpoints,
-            gpu_time_ns,
+            gpu_ticks,
             &mut guards,
         )
     }
@@ -5495,7 +5495,7 @@ impl CliMaxwellGpuBackend {
         what: ChannelRun<'_>,
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
         guards: &mut [HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     ) -> Result<usize, NvResult> {
         let Some(executor) = self.executors.get_mut(&channel_fd) else {
@@ -5508,7 +5508,7 @@ impl CliMaxwellGpuBackend {
                 as_space,
                 syncpoints,
                 published_syncpoints: self.published_syncpoints.as_deref(),
-                gpu_time_ns,
+                gpu_ticks,
                 land_handle: self.land_handle.as_ref(),
                 scratch: RefCell::new(std::mem::take(&mut self.bus_scratch)),
             },
@@ -5648,7 +5648,7 @@ impl CliMaxwellGpuBackend {
         entries: &[u64],
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
         guards: &mut [HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     ) -> NvResult {
         if !self.executors.contains_key(&channel_fd) {
@@ -5681,7 +5681,7 @@ impl CliMaxwellGpuBackend {
             ChannelRun::Submit(work_seq, entries),
             as_space,
             syncpoints,
-            gpu_time_ns,
+            gpu_ticks,
             guards,
         ) {
             Ok(_) => {
@@ -5702,7 +5702,7 @@ impl CliMaxwellGpuBackend {
         channel_fd: i32,
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
         guards: &mut [HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     ) -> Result<usize, NvResult> {
         if !self.channel_parked(channel_fd) {
@@ -5713,7 +5713,7 @@ impl CliMaxwellGpuBackend {
             ChannelRun::Resume,
             as_space,
             syncpoints,
-            gpu_time_ns,
+            gpu_ticks,
             guards,
         )
     }
@@ -5726,7 +5726,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
         entries: &[u64],
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
     ) -> NvResult {
         if !self.executors.contains_key(&channel_fd) {
             if self.executors.len() >= MAX_GPU_CHANNELS {
@@ -5758,7 +5758,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             ChannelRun::Submit(work_seq, entries),
             as_space,
             syncpoints,
-            gpu_time_ns,
+            gpu_ticks,
         ) {
             Ok(_) => {
                 if let Some(rec_arc) = &self.trace_recorder
@@ -5784,7 +5784,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
         channel_fd: i32,
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
     ) -> Result<usize, NvResult> {
         if !self.channel_parked(channel_fd) {
             return Ok(0);
@@ -5794,7 +5794,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             ChannelRun::Resume,
             as_space,
             syncpoints,
-            gpu_time_ns,
+            gpu_ticks,
         )
     }
 
@@ -6039,7 +6039,7 @@ impl AsyncGpuPullerBackend {
                                     &job.entries,
                                     &job.as_view,
                                     &mut local,
-                                    job.gpu_time_ns,
+                                    job.gpu_ticks,
                                     &mut persistent_guards,
                                 )
                             } else {
@@ -6048,7 +6048,7 @@ impl AsyncGpuPullerBackend {
                                     &job.entries,
                                     &job.as_view,
                                     &mut local,
-                                    job.gpu_time_ns,
+                                    job.gpu_ticks,
                                 )
                             };
                             let parked =
@@ -6211,7 +6211,7 @@ impl NvGpuChannelBackend for AsyncGpuPullerBackend {
         _entries: &[u64],
         _as_space: &OwnedNvGpuAsView,
         _syncpoints: &mut SyncpointTable,
-        _gpu_time_ns: u64,
+        _gpu_ticks: u64,
     ) -> NvResult {
         NvResult::InvalidState
     }
@@ -6295,7 +6295,7 @@ enum BackStageMsg {
         ops: Vec<BackOp>,
         end_seq: u64,
         as_view: Arc<OwnedNvGpuAsView>,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
     },
     GpuVisibleForRange {
         phys_ranges: Vec<(u64, u64)>,
@@ -6346,7 +6346,7 @@ struct CliFrontReadBridge<'a, 'h, 'g> {
     channel_fd: i32,
     as_view: &'a Arc<OwnedNvGpuAsView>,
     published_syncpoints: Option<&'a PublishedSyncpoints>,
-    gpu_time_ns: u64,
+    gpu_ticks: u64,
     guards: &'g mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
     scratch: &'a mut CliBusScratch,
@@ -6387,7 +6387,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                 ops,
                 end_seq,
                 as_view: Arc::clone(self.as_view),
-                gpu_time_ns: self.gpu_time_ns,
+                gpu_ticks: self.gpu_ticks,
             })
             .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))
     }
@@ -6720,7 +6720,7 @@ impl AsyncGpuPipelineBackend {
                             mut ops,
                             end_seq,
                             as_view,
-                            gpu_time_ns,
+                            gpu_ticks,
                         } => {
                             #[cfg(test)]
                             if !back_batch_delay.is_zero() {
@@ -6760,7 +6760,7 @@ impl AsyncGpuPipelineBackend {
                                             published_syncpoints: inner
                                                 .published_syncpoints
                                                 .as_deref(),
-                                            gpu_time_ns,
+                                            gpu_ticks,
                                             land_handle: inner.land_handle.as_ref(),
                                             scratch: RefCell::new(std::mem::take(
                                                 &mut inner.bus_scratch,
@@ -7262,7 +7262,7 @@ impl AsyncGpuPipelineBackend {
                                     channel_fd: *fd,
                                     as_view: &view_arc,
                                     published_syncpoints: front_published_syncpoints.as_deref(),
-                                    gpu_time_ns: *time,
+                                    gpu_ticks: *time,
                                     guards: active_guards,
                                     land_handle: front_land_handle.as_ref(),
                                     scratch: bus_scratch,
@@ -7521,7 +7521,7 @@ impl AsyncGpuPipelineBackend {
                                         channel_fd: job.channel_fd,
                                         as_view: &view_arc,
                                         published_syncpoints: front_published_syncpoints.as_deref(),
-                                        gpu_time_ns: job.gpu_time_ns,
+                                        gpu_ticks: job.gpu_ticks,
                                         guards: active_guards,
                                         land_handle: front_land_handle.as_ref(),
                                         scratch: &mut bus_scratch,
@@ -7837,7 +7837,7 @@ impl NvGpuChannelBackend for AsyncGpuPipelineBackend {
         _entries: &[u64],
         _as_space: &OwnedNvGpuAsView,
         _syncpoints: &mut SyncpointTable,
-        _gpu_time_ns: u64,
+        _gpu_ticks: u64,
     ) -> NvResult {
         NvResult::InvalidState
     }
@@ -22073,7 +22073,7 @@ mod tests {
             fn increment_syncpoint(&mut self, _: u32) -> Result<(), GpuExecError> {
                 Ok(())
             }
-            fn timestamp_ns(&self) -> u64 {
+            fn gpu_ticks(&self) -> u64 {
                 0
             }
         }
@@ -23586,7 +23586,7 @@ mod tests {
                 &mut publisher,
             )
             .unwrap();
-            // Advance system tick to 19_200_000 (1.0 s on Switch 1 -> gpu_time_ns == 1_000_000_000).
+            // Advance system tick to 19_200_000 (1.0 s on Switch 1 -> gpu_ticks == 614_400_000).
             let _ = booted.kernel.advance_ticks(19_200_000);
             super::attach_maxwell_gpu_backend(
                 &booted.nvdrv_state,
@@ -23942,7 +23942,7 @@ mod tests {
             // Build pushbuffer placed at pb_gpu0 + 0x0FF0 (crosses into pb_gpu1 -> multi-chunk read_gpu):
             // 1. Bind subch 3 = I2M (0xA140)
             // 2. Linear I2M upload of 16 bytes to dst_gpu0 + 0x0FF8 (crosses into dst_gpu1 -> multi-chunk write_gpu)
-            // 3. 16-byte semaphore release to misc_gpu (verifies payload + exact gpu_time_ns)
+            // 3. 16-byte semaphore release to misc_gpu (verifies payload + exact gpu_ticks)
             // 4. Host1x syncpoint increment for `ch_sp`
             let dst_write_gpu = dst_gpu0 + 0x0FF8;
             let mut words = Vec::new();
@@ -24077,7 +24077,7 @@ mod tests {
                 assert_eq!(u32::from_le_bytes(sem[4..8].try_into().unwrap()), 0);
                 assert_eq!(
                     u64::from_le_bytes(sem[8..16].try_into().unwrap()),
-                    1_000_000_000
+                    614_400_000
                 );
             }
 
@@ -25991,7 +25991,7 @@ mod tests {
             as_space: &unbound_as,
             syncpoints: &mut sp,
             published_syncpoints: None,
-            gpu_time_ns: 0,
+            gpu_ticks: 0,
             land_handle: None,
             scratch: RefCell::new(super::CliBusScratch::default()),
         };
@@ -26007,7 +26007,7 @@ mod tests {
             as_space: &unbound_as,
             syncpoints: &mut sp,
             published_syncpoints: None,
-            gpu_time_ns: 0,
+            gpu_ticks: 0,
             land_handle: None,
             scratch: RefCell::new(super::CliBusScratch::default()),
         };
@@ -31869,7 +31869,7 @@ mod tests {
                 as_space: &as_space,
                 syncpoints: &mut syncpoints,
                 published_syncpoints: None,
-                gpu_time_ns: 0,
+                gpu_ticks: 0,
                 land_handle: None,
                 scratch: RefCell::new(super::CliBusScratch::default()),
             },
@@ -31895,7 +31895,7 @@ mod tests {
                 as_space: &as_space,
                 syncpoints: &mut syncpoints,
                 published_syncpoints: None,
-                gpu_time_ns: 0,
+                gpu_ticks: 0,
                 land_handle: None,
                 scratch: RefCell::new(super::CliBusScratch::default()),
             },
@@ -35749,7 +35749,7 @@ mod tests {
                 as_space: &unbound_as,
                 syncpoints: &mut syncpoints,
                 published_syncpoints: None,
-                gpu_time_ns: 0,
+                gpu_ticks: 0,
                 land_handle: None,
                 scratch: RefCell::new(super::CliBusScratch::default()),
             };
@@ -35771,7 +35771,7 @@ mod tests {
                 as_space: &unbound_as,
                 syncpoints: &mut syncpoints,
                 published_syncpoints: None,
-                gpu_time_ns: 0,
+                gpu_ticks: 0,
                 land_handle: None,
                 scratch: RefCell::new(super::CliBusScratch::default()),
             },
@@ -36948,7 +36948,7 @@ mod tests {
                 as_space: &as_view,
                 syncpoints: &mut local,
                 published_syncpoints: Some(published.as_ref()),
-                gpu_time_ns: 0,
+                gpu_ticks: 0,
                 land_handle: None,
                 scratch: RefCell::new(super::CliBusScratch::default()),
             };
@@ -37138,7 +37138,7 @@ mod tests {
                 channel_syncpoint: sp,
                 num_entries: 1,
                 fence_delta: 1,
-                gpu_time_ns: 0,
+                gpu_ticks: 0,
                 as_view: as_view.clone(),
                 entries: vec![park_entry],
                 nvdrv_state: Arc::clone(&nvdrv),
@@ -37209,7 +37209,7 @@ mod tests {
                 _entries: &[u64],
                 _as_space: &OwnedNvGpuAsView,
                 _syncpoints: &mut SyncpointTable,
-                _gpu_time_ns: u64,
+                _gpu_ticks: u64,
             ) -> NvResult {
                 NvResult::Success
             }
@@ -37686,7 +37686,7 @@ mod tests {
                         channel_syncpoint: sp,
                         num_entries: 1,
                         fence_delta: 0,
-                        gpu_time_ns: 0,
+                        gpu_ticks: 0,
                         as_view: as_view.clone(),
                         entries: vec![entry],
                         nvdrv_state: Arc::clone(&nvdrv),
@@ -37705,7 +37705,7 @@ mod tests {
                     channel_syncpoint: sp2,
                     num_entries: 1,
                     fence_delta: 0,
-                    gpu_time_ns: 0,
+                    gpu_ticks: 0,
                     as_view,
                     entries: vec![entry2],
                     nvdrv_state: Arc::clone(&nvdrv),
@@ -37838,7 +37838,7 @@ mod tests {
                 channel_syncpoint: sp,
                 num_entries: 1,
                 fence_delta: 0,
-                gpu_time_ns: 0,
+                gpu_ticks: 0,
                 as_view: as_view.clone(),
                 entries: vec![entry],
                 nvdrv_state: Arc::clone(&nvdrv),
@@ -38001,7 +38001,7 @@ mod tests {
                     channel_syncpoint: sp,
                     num_entries: 1,
                     fence_delta: 0,
-                    gpu_time_ns: 0,
+                    gpu_ticks: 0,
                     as_view,
                     entries: vec![entry],
                     nvdrv_state: Arc::clone(&nvdrv),
@@ -38163,7 +38163,7 @@ mod tests {
                     channel_syncpoint: sp,
                     num_entries: 1,
                     fence_delta: 0,
-                    gpu_time_ns: 0,
+                    gpu_ticks: 0,
                     as_view,
                     entries: vec![entry],
                     nvdrv_state: Arc::clone(&nvdrv),

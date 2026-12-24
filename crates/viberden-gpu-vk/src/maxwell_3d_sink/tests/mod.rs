@@ -160,7 +160,7 @@ impl GpuMemoryBus for SparseBus {
         Ok(())
     }
 
-    fn timestamp_ns(&self) -> u64 {
+    fn gpu_ticks(&self) -> u64 {
         1_000_000
     }
 }
@@ -521,8 +521,8 @@ impl GpuMemoryBus for AliasingBus {
     fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
         self.inner.increment_syncpoint(id)
     }
-    fn timestamp_ns(&self) -> u64 {
-        self.inner.timestamp_ns()
+    fn gpu_ticks(&self) -> u64 {
+        self.inner.gpu_ticks()
     }
     fn resolve_backing_ranges(
         &self,
@@ -655,8 +655,8 @@ impl GpuMemoryBus for ResidentTestBus {
         self.inner.increment_syncpoint(id)
     }
 
-    fn timestamp_ns(&self) -> u64 {
-        self.inner.timestamp_ns()
+    fn gpu_ticks(&self) -> u64 {
+        self.inner.gpu_ticks()
     }
 
     fn resolve_gpu_physical_ranges(

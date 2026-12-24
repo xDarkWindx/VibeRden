@@ -55,7 +55,7 @@ pub(crate) struct ZPassReportTarget {
     pub(crate) offset: u16,
     /// `4` or `16`.
     pub(crate) byte_len: u8,
-    pub(crate) timestamp_ns: u64,
+    pub(crate) gpu_ticks: u64,
 }
 
 /// Query of a draw that is submitted alone, and how precise it is.
@@ -188,7 +188,7 @@ impl ZPassLedger {
                             Maxwell3dReportValue::ZPass(counter) => self.total(counter),
                             Maxwell3dReportValue::Known(value) => u64::from(value),
                         };
-                        let report = counter_report_bytes(value, target.timestamp_ns);
+                        let report = counter_report_bytes(value, target.gpu_ticks);
                         if let Some(page) = self.pages.get_mut(&target.page) {
                             page.waiting = page.waiting.saturating_sub(1);
                             let bytes = report
@@ -546,7 +546,7 @@ mod tests {
             page: report_page_id(page),
             offset,
             byte_len,
-            timestamp_ns: u64::from(offset),
+            gpu_ticks: u64::from(offset),
         }
     }
 

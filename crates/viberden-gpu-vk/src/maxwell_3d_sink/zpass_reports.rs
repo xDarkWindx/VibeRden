@@ -139,7 +139,7 @@ impl VkMaxwell3dSink {
             page,
             offset,
             byte_len: report.byte_len,
-            timestamp_ns: bus.timestamp_ns(),
+            gpu_ticks: bus.gpu_ticks(),
         };
         // The worker must know the report before anyone can find the page and ask for it.
         self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(report.value, target)))?;

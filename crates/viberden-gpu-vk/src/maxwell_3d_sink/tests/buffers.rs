@@ -664,7 +664,7 @@ fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
         fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
             Ok(())
         }
-        fn timestamp_ns(&self) -> u64 {
+        fn gpu_ticks(&self) -> u64 {
             0
         }
     }
@@ -822,8 +822,8 @@ fn a_buffer_that_a_draw_writes_is_read_up_to_its_declared_size() {
         fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
             self.inner.increment_syncpoint(id)
         }
-        fn timestamp_ns(&self) -> u64 {
-            self.inner.timestamp_ns()
+        fn gpu_ticks(&self) -> u64 {
+            self.inner.gpu_ticks()
         }
         fn resolve_gpu_physical_ranges(
             &self,

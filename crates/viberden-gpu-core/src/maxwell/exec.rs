@@ -357,8 +357,8 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     }
     /// Increments Host1x syncpoint `id` by 1.
     fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError>;
-    /// Returns the deterministic GPU timestamp in nanoseconds.
-    fn timestamp_ns(&self) -> u64;
+    /// Returns the counter of the GPU, which reports carry (`GPU_TICKS_PER_SYSTEM_TICK`).
+    fn gpu_ticks(&self) -> u64;
 
     /// Resolves `[gpu_va, gpu_va + len)` into ordered non-empty backing-memory intervals
     /// `(start, len)` in a canonical address domain where aliased GPU VAs (e.g. duplicate
@@ -5039,8 +5039,8 @@ fn write_semaphore_release(
         16 => {
             let mut report = [0u8; 16];
             report[0..4].copy_from_slice(&payload.to_le_bytes());
-            // Bytes [4..8) are zero; bytes [8..16) hold the 64-bit GPU timestamp in nanoseconds.
-            report[8..16].copy_from_slice(&bus.timestamp_ns().to_le_bytes());
+            // Bytes [4..8) are zero; bytes [8..16) hold the 64-bit counter of the GPU.
+            report[8..16].copy_from_slice(&bus.gpu_ticks().to_le_bytes());
             bus.write_gpu(addr, &report)
         }
         _ => Err(GpuExecError::InvalidSurface(
@@ -6175,16 +6175,16 @@ mod tests {
     struct MockGpuBus {
         regions: Vec<(u64, Vec<u8>)>,
         syncpoints: BTreeMap<u32, u32>,
-        timestamp_ns: u64,
+        gpu_ticks: u64,
         read_addrs: Vec<u64>,
     }
 
     impl MockGpuBus {
-        fn new(timestamp_ns: u64) -> Self {
+        fn new(gpu_ticks: u64) -> Self {
             Self {
                 regions: Vec::new(),
                 syncpoints: BTreeMap::new(),
-                timestamp_ns,
+                gpu_ticks,
                 read_addrs: Vec::new(),
             }
         }
@@ -6294,8 +6294,8 @@ mod tests {
             Ok(())
         }
 
-        fn timestamp_ns(&self) -> u64 {
-            self.timestamp_ns
+        fn gpu_ticks(&self) -> u64 {
+            self.gpu_ticks
         }
     }
 
@@ -7879,8 +7879,8 @@ mod tests {
         fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
             self.ram.increment_syncpoint(id)
         }
-        fn timestamp_ns(&self) -> u64 {
-            self.ram.timestamp_ns()
+        fn gpu_ticks(&self) -> u64 {
+            self.ram.gpu_ticks()
         }
     }
 
@@ -9462,7 +9462,7 @@ mod tests {
             fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
                 Ok(())
             }
-            fn timestamp_ns(&self) -> u64 {
+            fn gpu_ticks(&self) -> u64 {
                 0
             }
         }
@@ -9650,7 +9650,7 @@ mod tests {
             fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
                 Ok(())
             }
-            fn timestamp_ns(&self) -> u64 {
+            fn gpu_ticks(&self) -> u64 {
                 0
             }
         }
@@ -10869,7 +10869,7 @@ mod tests {
             fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
                 Ok(())
             }
-            fn timestamp_ns(&self) -> u64 {
+            fn gpu_ticks(&self) -> u64 {
                 0
             }
             fn validate_gpu_page_epochs(&self, _stamps: &[(PageIndex, ContentEpoch)]) -> bool {

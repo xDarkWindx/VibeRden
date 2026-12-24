@@ -99,6 +99,15 @@ pub struct PlatformFacts {
     pub virtual_address_bits: u8,
 }
 
+/// Steps of the GPU's counter, the one in reports and in `NVGPU_GPU_IOCTL_GET_GPU_TIME`, for each
+/// step of `CNTPCT_EL0`.
+///
+/// It gives 614.4 MHz on Switch 1, where programs multiply by 625 and divide by 384 to get
+/// nanoseconds (`deko3d.h`, `dkTimestampToNs`; the same in the graphics library that ships inside
+/// the titles), and 1 GHz on Switch 2, whose titles read nanoseconds (`Vibeden` @ `356f8d66`,
+/// `video_core/gpu_timestamp.h`).
+pub const GPU_TICKS_PER_SYSTEM_TICK: u64 = 32;
+
 impl PlatformFacts {
     /// Declarative platform facts for Nintendo Switch 1 (64-bit bring-up scaffold).
     ///

@@ -957,7 +957,7 @@ mod tests {
             Ok(())
         }
 
-        fn timestamp_ns(&self) -> u64 {
+        fn gpu_ticks(&self) -> u64 {
             42_000
         }
     }

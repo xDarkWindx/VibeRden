@@ -482,7 +482,7 @@ struct ReplayGpuBus<'a> {
     space: &'a GmmuAddressSpace,
     ram: &'a mut GuestSparseRam,
     syncpoints: &'a mut BTreeMap<u32, u64>,
-    gpu_time_ns: u64,
+    gpu_ticks: u64,
 }
 
 impl GpuMemoryReader for ReplayGpuBus<'_> {
@@ -542,8 +542,8 @@ impl GpuMemoryBus for ReplayGpuBus<'_> {
         Ok(())
     }
 
-    fn timestamp_ns(&self) -> u64 {
-        self.gpu_time_ns
+    fn gpu_ticks(&self) -> u64 {
+        self.gpu_ticks
     }
 
     fn resolve_backing_ranges(
@@ -736,7 +736,7 @@ pub struct MaxwellTraceReplaySession {
     syncpoints: BTreeMap<u32, u64>,
     frames: Vec<MaxwellReplayFrame>,
     submits_ok: u64,
-    gpu_time_ns: u64,
+    gpu_ticks: u64,
     acquire_waiters: AcquireWaiters,
 }
 
@@ -765,7 +765,7 @@ impl MaxwellTraceReplaySession {
             syncpoints: BTreeMap::new(),
             frames: Vec::new(),
             submits_ok: 0,
-            gpu_time_ns: 0,
+            gpu_ticks: 0,
             acquire_waiters: AcquireWaiters::default(),
         })
     }
@@ -871,7 +871,7 @@ impl MaxwellTraceReplaySession {
                     space,
                     ram: &mut self.ram,
                     syncpoints: &mut self.syncpoints,
-                    gpu_time_ns: self.gpu_time_ns,
+                    gpu_ticks: self.gpu_ticks,
                 };
                 let (stats, completed) = slot
                     .executor
@@ -1044,7 +1044,7 @@ impl MaxwellTraceReplaySession {
                     space,
                     ram: &mut self.ram,
                     syncpoints: &mut self.syncpoints,
-                    gpu_time_ns: self.gpu_time_ns,
+                    gpu_ticks: self.gpu_ticks,
                 };
                 let _stats = slot
                     .executor
@@ -1053,7 +1053,7 @@ impl MaxwellTraceReplaySession {
                 if !slot.executor.is_parked() {
                     self.submits_ok = self.submits_ok.saturating_add(1);
                 }
-                self.gpu_time_ns = self.gpu_time_ns.saturating_add(1_000_000);
+                self.gpu_ticks = self.gpu_ticks.saturating_add(1_000_000);
                 self.run_parked(sink_3d)?;
             }
             R::Present {
@@ -1757,7 +1757,7 @@ mod tests {
         w_syn_present.push_record(R::End).unwrap();
         assert!(!is_maxwell_gpfifo_trace(&w_syn_present.finish().unwrap()));
 
-        // 2. Direct `ReplayGpuBus` coverage (increment_syncpoint, timestamp_ns, resolve_backing_ranges).
+        // 2. Direct `ReplayGpuBus` coverage (increment_syncpoint, gpu_ticks, resolve_backing_ranges).
         let clock = MappingEpochClock::new();
         let mut gmmu = GmmuAddressSpace::with_config(sp, clock, 40, DEFAULT_MAX_MAPPINGS).unwrap();
         gmmu.map(
@@ -1772,9 +1772,9 @@ mod tests {
             space: &gmmu,
             ram: &mut ram,
             syncpoints: &mut syncpoints,
-            gpu_time_ns: 42,
+            gpu_ticks: 42,
         };
-        assert_eq!(bus.timestamp_ns(), 42);
+        assert_eq!(bus.gpu_ticks(), 42);
         bus.increment_syncpoint(5).unwrap();
         let mut ranges = Vec::new();
         bus.resolve_backing_ranges(GpuVAddr::new(0x10_0000), 64, &mut ranges)

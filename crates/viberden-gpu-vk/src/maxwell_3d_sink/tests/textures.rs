@@ -527,8 +527,8 @@ fn w26a1_astc_4k_budget_and_texture_decode_cache_coherency() {
         fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
             self.inner.increment_syncpoint(id)
         }
-        fn timestamp_ns(&self) -> u64 {
-            self.inner.timestamp_ns()
+        fn gpu_ticks(&self) -> u64 {
+            self.inner.gpu_ticks()
         }
     }
 
@@ -1600,8 +1600,8 @@ fn lote3b_resident_ro_texture_epoch_fast_hit_fallback_invalidation_volatile_and_
         fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
             self.inner.increment_syncpoint(id)
         }
-        fn timestamp_ns(&self) -> u64 {
-            self.inner.timestamp_ns()
+        fn gpu_ticks(&self) -> u64 {
+            self.inner.gpu_ticks()
         }
         fn global_write_epoch(&self) -> Option<u64> {
             Some(self.write_epoch)
@@ -1749,8 +1749,8 @@ fn b2_gmmu_remap_invalidates_resident_ro_cache_without_physical_writes() {
         fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
             self.inner.increment_syncpoint(id)
         }
-        fn timestamp_ns(&self) -> u64 {
-            self.inner.timestamp_ns()
+        fn gpu_ticks(&self) -> u64 {
+            self.inner.gpu_ticks()
         }
         fn region_write_epoch_for_gpu_range(
             &self,
@@ -1863,8 +1863,8 @@ fn d1_pitch_texture_unmapped_tail_falls_through_to_read_tic_texture_data() {
         fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
             self.inner.increment_syncpoint(id)
         }
-        fn timestamp_ns(&self) -> u64 {
-            self.inner.timestamp_ns()
+        fn gpu_ticks(&self) -> u64 {
+            self.inner.gpu_ticks()
         }
         fn region_write_epoch_for_gpu_range(
             &self,
@@ -1935,8 +1935,8 @@ fn d3_epoch_and_gmmu_gen_read_before_arm_ro_gpu_range() {
         fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
             self.inner.increment_syncpoint(id)
         }
-        fn timestamp_ns(&self) -> u64 {
-            self.inner.timestamp_ns()
+        fn gpu_ticks(&self) -> u64 {
+            self.inner.gpu_ticks()
         }
         fn region_write_epoch_for_gpu_range(
             &self,
@@ -2026,8 +2026,8 @@ fn d5_d6_residency_modes_exact_and_verify() {
         fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
             self.inner.increment_syncpoint(id)
         }
-        fn timestamp_ns(&self) -> u64 {
-            self.inner.timestamp_ns()
+        fn gpu_ticks(&self) -> u64 {
+            self.inner.gpu_ticks()
         }
         fn region_write_epoch_for_gpu_range(
             &self,
@@ -2138,8 +2138,8 @@ fn o3_volatile_cooldown_resets_invalidation_count_and_exits_volatile() {
         fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
             self.inner.increment_syncpoint(id)
         }
-        fn timestamp_ns(&self) -> u64 {
-            self.inner.timestamp_ns()
+        fn gpu_ticks(&self) -> u64 {
+            self.inner.gpu_ticks()
         }
         fn region_write_epoch_for_gpu_range(
             &self,

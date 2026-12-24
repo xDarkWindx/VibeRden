@@ -570,7 +570,7 @@ fn backing_ranges_overlap_and_aliased_bus_reject_rt_zeta_alias_without_mutation(
         fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
             Ok(())
         }
-        fn timestamp_ns(&self) -> u64 {
+        fn gpu_ticks(&self) -> u64 {
             0
         }
         fn resolve_backing_ranges(
@@ -1438,8 +1438,8 @@ fn pre_swizzled_rt_and_zeta_writeback_preserves_padding_without_reread() {
         fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
             self.inner.increment_syncpoint(id)
         }
-        fn timestamp_ns(&self) -> u64 {
-            self.inner.timestamp_ns()
+        fn gpu_ticks(&self) -> u64 {
+            self.inner.gpu_ticks()
         }
     }
 

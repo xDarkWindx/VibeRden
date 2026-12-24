@@ -42,7 +42,7 @@ pub struct Maxwell3dReportWrite {
 impl Maxwell3dReportWrite {
     /// Writes the report to guest memory now.
     pub fn write(&self, value: u64, bus: &mut dyn GpuMemoryBus) -> Result<(), GpuExecError> {
-        let bytes = counter_report_bytes(value, bus.timestamp_ns());
+        let bytes = counter_report_bytes(value, bus.gpu_ticks());
         let wanted = bytes.get(..usize::from(self.byte_len));
         bus.write_gpu(self.addr, wanted.unwrap_or(&bytes))
     }
@@ -51,10 +51,10 @@ impl Maxwell3dReportWrite {
 /// Bytes of a counter report, of which the first `byte_len` (`4` or `16`) are written: the value,
 /// followed by the GPU timestamp in the long form.
 #[must_use]
-pub fn counter_report_bytes(value: u64, timestamp_ns: u64) -> [u8; 16] {
+pub fn counter_report_bytes(value: u64, gpu_ticks: u64) -> [u8; 16] {
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&value.to_le_bytes());
-    bytes[8..].copy_from_slice(&timestamp_ns.to_le_bytes());
+    bytes[8..].copy_from_slice(&gpu_ticks.to_le_bytes());
     bytes
 }
 
@@ -856,7 +856,7 @@ mod tests {
             Ok(())
         }
 
-        fn timestamp_ns(&self) -> u64 {
+        fn gpu_ticks(&self) -> u64 {
             1_000_000
         }
     }

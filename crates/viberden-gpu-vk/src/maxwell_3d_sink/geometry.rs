@@ -2055,7 +2055,7 @@ mod geom_cache_tests {
         fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
             Ok(())
         }
-        fn timestamp_ns(&self) -> u64 {
+        fn gpu_ticks(&self) -> u64 {
             0
         }
         fn global_write_epoch(&self) -> Option<u64> {

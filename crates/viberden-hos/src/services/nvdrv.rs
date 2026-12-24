@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use viberden_hw_spec::GPU_TICKS_PER_SYSTEM_TICK;
 use viberden_memory_model::GuestMemoryAccess;
 use viberden_types::{GuestVAddr, KernelObjectHandle, WriterId};
 use viberden_video_core::host1x::{Host1xMemory, Host1xVideoEngine, Host1xVideoError};
@@ -1236,7 +1237,7 @@ struct NvHostGpuState {
     /// each completes on the channel syncpoint when the backend reports its submit done.
     owed_fences: VecDeque<u32>,
     /// GPU timestamp of the newest submit, used when parked work resumes.
-    last_gpu_time_ns: u64,
+    last_gpu_ticks: u64,
 }
 
 impl NvHostGpuState {
@@ -1265,7 +1266,7 @@ impl NvHostGpuState {
             ctx_objs: [None; 6],
             submit_count: 0,
             owed_fences: VecDeque::new(),
-            last_gpu_time_ns: 0,
+            last_gpu_ticks: 0,
         }
     }
 }
@@ -1777,8 +1778,8 @@ pub struct AsyncGpuSubmitJob {
     pub num_entries: u32,
     /// Reserved syncpoint delta to complete when this submit finishes.
     pub fence_delta: u32,
-    /// Deterministic guest GPU timestamp in nanoseconds.
-    pub gpu_time_ns: u64,
+    /// Counter of the GPU.
+    pub gpu_ticks: u64,
     /// Immutable GPU address space snapshot captured at submit time.
     pub as_view: OwnedNvGpuAsView,
     /// Resolved 64-bit GPFIFO entries copied before returning to the guest.
@@ -1811,8 +1812,8 @@ pub struct PendingGpuSubmit {
     pub in_band_increments: u32,
     /// Optional pre-submit syncpoint dependency (`SUBMIT_FLAG_FENCE_WAIT`) satisfied before enqueue.
     pub wait_fence: Option<(u32, u32)>,
-    /// Deterministic guest GPU timestamp in nanoseconds captured in Step 2.
-    pub gpu_time_ns: u64,
+    /// Counter of the GPU captured in Step 2.
+    pub gpu_ticks: u64,
     /// Original 24-byte `SubmitGpfifo` header copied from guest input.
     pub header_buf: [u8; 24],
     /// Whether the ioctl writes an output buffer (`ioctl.is_out`).
@@ -2393,7 +2394,7 @@ impl fmt::Debug for PendingGpuSubmit {
             .field("num_entries", &self.num_entries)
             .field("fence_delta", &self.fence_delta)
             .field("in_band_increments", &self.in_band_increments)
-            .field("gpu_time_ns", &self.gpu_time_ns)
+            .field("gpu_ticks", &self.gpu_ticks)
             .field("ioctl_is_out", &self.ioctl_is_out)
             .field("is_domain", &self.is_domain)
             .field("entries", &self.entries)
@@ -2430,7 +2431,7 @@ impl PendingGpuSubmit {
                         entries,
                         &self.as_view,
                         &mut local_syncpoints,
-                        self.gpu_time_ns,
+                        self.gpu_ticks,
                     ),
                     PendingGpfifoEntries::KickoffGuest { va, num_entries } => {
                         match num_entries.checked_mul(8) {
@@ -2446,7 +2447,7 @@ impl PendingGpuSubmit {
                                             &entries,
                                             &self.as_view,
                                             &mut local_syncpoints,
-                                            self.gpu_time_ns,
+                                            self.gpu_ticks,
                                         ),
                                     },
                                 }
@@ -2474,7 +2475,7 @@ impl PendingGpuSubmit {
         let mut owes = false;
         if let Some(OpenDevice::HostGpu(gpu)) = state.open_fds.get_mut(&self.channel_fd) {
             gpu.submit_count = gpu.submit_count.saturating_add(1);
-            gpu.last_gpu_time_ns = self.gpu_time_ns;
+            gpu.last_gpu_ticks = self.gpu_ticks;
             // Work behind a parked acquire completes later: hand out the threshold now and
             // complete it when the backend reports this submit done.
             if parked {
@@ -2541,7 +2542,7 @@ impl PendingGpuSubmit {
             }
             if let Some(OpenDevice::HostGpu(gpu)) = state.open_fds.get_mut(&self.channel_fd) {
                 gpu.submit_count = gpu.submit_count.saturating_add(1);
-                gpu.last_gpu_time_ns = self.gpu_time_ns;
+                gpu.last_gpu_ticks = self.gpu_ticks;
             }
             let val = self.reserve_threshold(&mut state);
             state.syncpoint_notify.begin_in_flight();
@@ -2552,7 +2553,7 @@ impl PendingGpuSubmit {
             channel_syncpoint: self.channel_syncpoint,
             num_entries: self.num_entries,
             fence_delta: self.fence_delta,
-            gpu_time_ns: self.gpu_time_ns,
+            gpu_ticks: self.gpu_ticks,
             as_view: self.as_view.clone(),
             entries,
             nvdrv_state: Arc::clone(&self.nvdrv_state),
@@ -2613,7 +2614,7 @@ pub fn resume_parked_gpu_channels(state_arc: &Arc<Mutex<NvDrvState>>) -> Result<
                 OpenDevice::HostGpu(gpu) if !gpu.owed_fences.is_empty() => Some((
                     fd,
                     state.snapshot_as_view(gpu.bound_as_fd),
-                    gpu.last_gpu_time_ns,
+                    gpu.last_gpu_ticks,
                 )),
                 _ => None,
             })
@@ -2775,7 +2776,7 @@ pub trait NvGpuChannelBackend: Send {
         entries: &[u64],
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
     ) -> NvResult;
 
     /// Reads `dst.len()` bytes from guest virtual address `va` (used by `Ioctl1` `KickoffPb` when
@@ -2802,7 +2803,7 @@ pub trait NvGpuChannelBackend: Send {
         _channel_fd: i32,
         _as_space: &OwnedNvGpuAsView,
         _syncpoints: &mut SyncpointTable,
-        _gpu_time_ns: u64,
+        _gpu_ticks: u64,
     ) -> Result<usize, NvResult> {
         Ok(0)
     }
@@ -3392,10 +3393,10 @@ impl NvDrvState {
         ioctl: Ioctl,
         input: &[u8],
         output: &mut [u8],
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
     ) -> (NvResult, Option<&'static str>, Option<PendingGpuSubmit>) {
         let (r, p, ps, _, _) =
-            self.dispatch_ioctl1_with_abi(state_arc, fd, ioctl, input, output, gpu_time_ns, false);
+            self.dispatch_ioctl1_with_abi(state_arc, fd, ioctl, input, output, gpu_ticks, false);
         let gpu_pending = match ps {
             Some(PendingNvSubmit::Gpu(g)) => Some(*g),
             _ => None,
@@ -3415,7 +3416,7 @@ impl NvDrvState {
         ioctl: Ioctl,
         input: &[u8],
         output: &mut [u8],
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
         native_abi: bool,
     ) -> (
         NvResult,
@@ -3433,7 +3434,7 @@ impl NvDrvState {
             DeviceKind::Map => (self.nvmap_ioctl1(ioctl, input, output), None),
             DeviceKind::HostCtrl => (self.nvhost_ctrl_ioctl1(fd, ioctl, input, output), None),
             DeviceKind::HostCtrlGpu => (
-                self.nvhost_ctrl_gpu_ioctl1(ioctl, input, output, gpu_time_ns),
+                self.nvhost_ctrl_gpu_ioctl1(ioctl, input, output, gpu_ticks),
                 None,
             ),
             DeviceKind::HostAsGpu => (
@@ -3441,15 +3442,8 @@ impl NvDrvState {
                 None,
             ),
             DeviceKind::HostGpu => {
-                let (r, p, zf) = self.nvhost_gpu_ioctl1(
-                    state_arc,
-                    fd,
-                    ioctl,
-                    input,
-                    output,
-                    gpu_time_ns,
-                    native_abi,
-                );
+                let (r, p, zf) = self
+                    .nvhost_gpu_ioctl1(state_arc, fd, ioctl, input, output, gpu_ticks, native_abi);
                 zero_fill = zf;
                 (r, p.map(Box::new).map(PendingNvSubmit::Gpu))
             }
@@ -3480,7 +3474,7 @@ impl NvDrvState {
         input: &[u8],
         inline_input: &[u8],
         output: &mut [u8],
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
     ) -> (NvResult, Option<&'static str>, Option<PendingGpuSubmit>) {
         let (r, p, ps) = self.dispatch_ioctl2_with_abi(
             state_arc,
@@ -3489,7 +3483,7 @@ impl NvDrvState {
             input,
             inline_input,
             output,
-            gpu_time_ns,
+            gpu_ticks,
             false,
         );
         let gpu_pending = match ps {
@@ -3511,7 +3505,7 @@ impl NvDrvState {
         input: &[u8],
         inline_input: &[u8],
         output: &mut [u8],
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
         native_abi: bool,
     ) -> (NvResult, Option<&'static str>, Option<PendingNvSubmit>) {
         let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
@@ -3526,7 +3520,7 @@ impl NvDrvState {
                     input,
                     inline_input,
                     output,
-                    gpu_time_ns,
+                    gpu_ticks,
                     native_abi,
                 );
                 (r, p.map(Box::new).map(PendingNvSubmit::Gpu))
@@ -3913,7 +3907,7 @@ impl NvDrvState {
         ioctl: Ioctl,
         input: &[u8],
         output: &mut [u8],
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
     ) -> NvResult {
         if ioctl.group != b'G' {
             return NvResult::NotImplemented;
@@ -3973,7 +3967,7 @@ impl NvDrvState {
             }
             0x1C => {
                 let mut buf = [0u8; 16];
-                put_u64_le(&mut buf, 0, gpu_time_ns);
+                put_u64_le(&mut buf, 0, gpu_ticks);
                 store_fixed(output, &buf);
                 NvResult::Success
             }
@@ -5692,7 +5686,7 @@ impl NvDrvState {
         ioctl: Ioctl,
         input: &[u8],
         output: &mut [u8],
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
         native_abi: bool,
     ) -> (NvResult, Option<PendingGpuSubmit>, Option<(u64, usize)>) {
         match (ioctl.group, ioctl.cmd) {
@@ -5729,7 +5723,7 @@ impl NvDrvState {
                     None,
                     output,
                     false,
-                    gpu_time_ns,
+                    gpu_ticks,
                     native_abi,
                 );
                 (r, p, None)
@@ -5800,7 +5794,7 @@ impl NvDrvState {
                     None,
                     output,
                     true,
-                    gpu_time_ns,
+                    gpu_ticks,
                     native_abi,
                 );
                 (r, p, None)
@@ -5872,7 +5866,7 @@ impl NvDrvState {
         input: &[u8],
         inline_input: &[u8],
         output: &mut [u8],
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
         native_abi: bool,
     ) -> (NvResult, Option<PendingGpuSubmit>) {
         if ioctl.group == b'H' && ioctl.cmd == 0x1B {
@@ -5884,7 +5878,7 @@ impl NvDrvState {
                 Some(inline_input),
                 output,
                 false,
-                gpu_time_ns,
+                gpu_ticks,
                 native_abi,
             )
         } else {
@@ -5981,7 +5975,7 @@ impl NvDrvState {
         inline_input: Option<&[u8]>,
         output: &mut [u8],
         kickoff: bool,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
         native_abi: bool,
     ) -> (NvResult, Option<PendingGpuSubmit>) {
         let mut buf = load_fixed::<24>(input);
@@ -6112,7 +6106,7 @@ impl NvDrvState {
                     fence_delta,
                     in_band_increments,
                     wait_fence,
-                    gpu_time_ns,
+                    gpu_ticks,
                     header_buf: buf,
                     ioctl_is_out,
                     is_domain: false,
@@ -7440,15 +7434,15 @@ impl NvDrvService {
     }
 
     fn handle_ioctl1(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        let gpu_time_ns = deterministic_gpu_time_ns(ctx);
-        self.handle_ioctl1_with_time(Some(ctx), req, gpu_time_ns)
+        let gpu_ticks = gpu_ticks_at(ctx);
+        self.handle_ioctl1_with_time(Some(ctx), req, gpu_ticks)
     }
 
     fn handle_ioctl1_with_time(
         &mut self,
         ctx: Option<&mut IpcContext<'_>>,
         req: &IpcRequest<'_>,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
     ) -> IpcResponse {
         let (Some(fd), Some(raw_ioctl)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
         else {
@@ -7484,7 +7478,7 @@ impl NvDrvService {
                 ioctl,
                 input,
                 &mut out_buf,
-                gpu_time_ns,
+                gpu_ticks,
                 native_abi,
             );
             let backend = if tn.is_some() {
@@ -7572,15 +7566,15 @@ impl NvDrvService {
     }
 
     fn handle_ioctl2(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        let gpu_time_ns = deterministic_gpu_time_ns(ctx);
-        self.handle_ioctl2_inner(Some(ctx), req, gpu_time_ns)
+        let gpu_ticks = gpu_ticks_at(ctx);
+        self.handle_ioctl2_inner(Some(ctx), req, gpu_ticks)
     }
 
     fn handle_ioctl2_inner(
         &self,
         ctx: Option<&mut IpcContext<'_>>,
         req: &IpcRequest<'_>,
-        gpu_time_ns: u64,
+        gpu_ticks: u64,
     ) -> IpcResponse {
         let (Some(fd), Some(raw_ioctl)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
         else {
@@ -7610,7 +7604,7 @@ impl NvDrvService {
             input,
             inline_input,
             &mut out_buf,
-            gpu_time_ns,
+            gpu_ticks,
             native_abi,
         );
         let mut ctx = ctx;
@@ -8117,14 +8111,8 @@ fn nv_response(res: NvResult) -> IpcResponse {
     IpcResponse::ok_raw(res.to_le_bytes().to_vec())
 }
 
-fn deterministic_gpu_time_ns(ctx: &IpcContext<'_>) -> u64 {
-    let tick = u128::from(ctx.system_tick());
-    let freq = u128::from(ctx.platform().cntfrq_hz.max(1));
-    let ns = tick
-        .saturating_mul(1_000_000_000)
-        .checked_div(freq)
-        .unwrap_or(0);
-    u64::try_from(ns).unwrap_or(u64::MAX)
+fn gpu_ticks_at(ctx: &IpcContext<'_>) -> u64 {
+    ctx.system_tick().saturating_mul(GPU_TICKS_PER_SYSTEM_TICK)
 }
 
 fn align_up_u64(val: u64, align: u64) -> Option<u64> {
@@ -8981,7 +8969,7 @@ mod tests {
         let _ = env.kernel.advance_ticks(19_200_000);
         let (res, out) = env.ioctl1(fd, make_ioctl(b'G', 0x1C, 16, false, true), &[], 16);
         assert_eq!(res, NvResult::Success.as_u32());
-        assert_eq!(get_u64_le(&out, 0), 1_000_000_000);
+        assert_eq!(get_u64_le(&out, 0), 614_400_000);
 
         // QueryEvent 1 & 2 succeed; 3 fails
         assert_eq!(env.query_event(fd, 1).0, NvResult::Success.as_u32());
@@ -11535,12 +11523,12 @@ mod tests {
             entries: &[u64],
             as_space: &OwnedNvGpuAsView,
             syncpoints: &mut SyncpointTable,
-            gpu_time_ns: u64,
+            gpu_ticks: u64,
         ) -> NvResult {
             self.submitted
                 .lock()
                 .expect("lock")
-                .push((channel_fd, entries.to_vec(), gpu_time_ns));
+                .push((channel_fd, entries.to_vec(), gpu_ticks));
             if let Some((va, len)) = self.probe_va_len {
                 self.translated
                     .lock()
@@ -11724,7 +11712,7 @@ mod tests {
             _entries: &[u64],
             _as_space: &OwnedNvGpuAsView,
             _syncpoints: &mut SyncpointTable,
-            _gpu_time_ns: u64,
+            _gpu_ticks: u64,
         ) -> NvResult {
             NvResult::Success
         }
@@ -11951,7 +11939,7 @@ mod tests {
             _entries: &[u64],
             _as_space: &OwnedNvGpuAsView,
             syncpoints: &mut SyncpointTable,
-            _gpu_time_ns: u64,
+            _gpu_ticks: u64,
         ) -> NvResult {
             self.submit_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -14093,7 +14081,7 @@ mod tests {
                 _entries: &[u64],
                 _as_view: &OwnedNvGpuAsView,
                 _syncpoints: &mut SyncpointTable,
-                _gpu_time_ns: u64,
+                _gpu_ticks: u64,
             ) -> NvResult {
                 NvResult::Success
             }
@@ -14892,7 +14880,7 @@ mod tests {
                 _entries: &[u64],
                 _as_space: &OwnedNvGpuAsView,
                 _syncpoints: &mut SyncpointTable,
-                _gpu_time_ns: u64,
+                _gpu_ticks: u64,
             ) -> NvResult {
                 NvResult::Success
             }

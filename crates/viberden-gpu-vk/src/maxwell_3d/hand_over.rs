@@ -344,7 +344,7 @@ impl BytesRun {
             })
             .collect();
         if !gathered.is_empty() {
-            cmd_buffer_step(dev, cb, last, COPY_READ);
+            cmd_buffer_step(dev, cb, last, COPY_READ_WRITE);
             // SAFETY: the plan puts the pieces after the bytes that they are copied from.
             unsafe { dev.cmd_copy_buffer(cb, buffer, buffer, &gathered) };
             last = (last.0 | COPY_WRITE.0, last.1 | COPY_WRITE.1);
@@ -433,6 +433,12 @@ const COPY_WRITE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
 const COPY_READ: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
     vk::PipelineStageFlags2::ALL_TRANSFER,
     vk::AccessFlags2::TRANSFER_READ,
+);
+const COPY_READ_WRITE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
+    vk::PipelineStageFlags2::ALL_TRANSFER,
+    vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
+    ),
 );
 const SHADER_READ_WRITE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
     vk::PipelineStageFlags2::COMPUTE_SHADER,

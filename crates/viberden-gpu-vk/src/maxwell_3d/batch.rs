@@ -126,8 +126,6 @@ impl Maxwell3dVkSession {
         self.bound_depth_bounds = None;
         self.bound_vbs = [None; 16];
         self.bound_ib = None;
-        self.gfx_read_ssbo_as_geom = false;
-        self.general_transfer_read_pending = false;
         self.gpu_prof_pass_begins = 0;
         self.gpu_prof_pass_reuses = 0;
         self.gpu_profiler.command_buffer_span = None;
@@ -855,6 +853,7 @@ impl Maxwell3dVkSession {
                 &[],
             );
         }
+        self.pending_reads.barrier(src_stage, dst_stage);
         self.cp_dirty_surfaces.clear();
         self.cp_dirty_ssbos.clear();
         self.cp_dirty_any_inline = false;

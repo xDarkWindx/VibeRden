@@ -152,6 +152,11 @@ const GEOM_CONTENT_ID_BIT: u64 = 1u64 << 62;
 const GEOM_BUF_CACHE_SLOTS: usize = 64;
 const GEOM_BUF_CACHE_MASK: usize = GEOM_BUF_CACHE_SLOTS - 1;
 
+/// Whether shaders may write the buffer that a draw takes its vertices or indices from.
+pub(super) const fn is_shared_geometry(content_id: u64) -> bool {
+    content_id & GEOM_CONTENT_ID_BIT == 0
+}
+
 struct GeomBufDirectCache {
     slots: [(u64, vk::Buffer, u64); GEOM_BUF_CACHE_SLOTS],
 }
@@ -342,9 +347,12 @@ impl ResidentSsboBuffers {
         }
     }
 
-    #[inline]
-    pub(crate) fn has_resident_ubos(&self) -> bool {
-        !self.draw_resident_ubos.is_empty()
+    /// The buffers of guest memory that the draw to come reads as storage or constants.
+    pub(super) fn bound_contents(&self) -> impl Iterator<Item = u64> + '_ {
+        (self.draw_resident_bindings.values())
+            .chain(self.draw_resident_ubos.values())
+            .map(|&(content_id, ..)| content_id)
+            .filter(|&id| id != NULL_SSBO_CONTENT_ID && id != SCRATCH_SSBO_CONTENT_ID)
     }
 
     #[inline]

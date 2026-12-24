@@ -1,15 +1,17 @@
 //! Compute programs that run beside the draws, on what those left on the card.
 
-use viberden_gpu_core::maxwell::GpuMemoryReader;
+use viberden_gpu_core::maxwell::{GpuMemoryReader, Maxwell3dDrawSink as _};
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, KeplerComputeSink as _};
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_types::GpuVAddr;
 
+use super::super::VkMaxwell3dSink;
 use super::drawn_textures::{
     ARRAY, GREEN, HEADERS, PLAIN, RED, SAMPLERS, SIDE, Scene, TEXTURE, bytes_of,
 };
-use super::{PRED_PT, ResidentTestBus, enc_exit, enc_mov32i, make_tic_a8b8g8r8, make_tsc};
+use super::written_ssbos::draw_without_targets;
+use super::{PRED_PT, ResidentTestBus, enc_ast, enc_exit, enc_mov32i, make_tic_a8b8g8r8, make_tsc};
 use crate::kepler_compute_sink::{
     VkKeplerComputeSink, VkKeplerComputeSinkConfig, tests::sample_qmd,
 };
@@ -183,5 +185,64 @@ fn what_a_program_writes_through_a_null_pointer_is_gone_and_nobody_waits_for_it(
     }
     let waits = computer.dispatches.perf_mut().sync_wr_ssbo_dispatches;
     assert_eq!(waits, 0);
+    computer.finish();
+}
+
+#[test]
+fn a_program_waits_for_the_draws_and_the_programs_that_still_read_what_it_writes() {
+    // The validation layer reports accesses that nothing orders.
+    const OTHER: u64 = 0x0053_0000;
+    let load = |to: u8, slot: u64| {
+        (0xEF95 << 48) | (slot * 8) << 20 | PRED_PT | (255 << 8) | u64::from(to)
+    };
+    const LOAD_R4_AT_R0: u64 = (0xEED4 << 48) | (1 << 45) | PRED_PT | 4;
+    const STORE_R4_AT_R8: u64 = (0xEEDC << 48) | (1 << 45) | PRED_PT | (8 << 8) | 4;
+    let mut computer = Computer::new();
+    computer.scene.bus.inner.map_zero(OTHER, 0x1000);
+    let programs = [
+        // Writes what the others read.
+        vec![load(8, 0), enc_mov32i(4, 9), STORE_R4_AT_R8, enc_exit()],
+        // Copies it elsewhere.
+        vec![
+            load(0, 0),
+            LOAD_R4_AT_R0,
+            load(8, 1),
+            STORE_R4_AT_R8,
+            enc_exit(),
+        ],
+    ];
+    let [writes, copies] = [0, 1].map(|i: usize| {
+        let mut dispatch = computer.program(&programs[i], [0; 8]);
+        let at = PROGRAM + 0x1000 * (i as u64 + 1);
+        let bus = &mut computer.scene.bus;
+        bus.cpu_write(at, &pack_bundles(&programs[i]));
+        dispatch.program_address = GpuVAddr::new(at);
+        dispatch
+    });
+    computer
+        .scene
+        .bus
+        .cpu_write(ARGUMENTS + 8, &OTHER.to_le_bytes());
+    let reads = draw_without_targets(
+        &mut computer.scene.bus,
+        0x0054_0000,
+        vec![load(0, 0), LOAD_R4_AT_R0, enc_ast(4, 0x70, 0)],
+        &[RESULT],
+    );
+    let Scene { sink, bus, .. } = &mut computer.scene;
+    let mut run = |sink: &mut VkMaxwell3dSink, bus: &mut ResidentTestBus, dispatch| {
+        let done = sink.try_resident_compute_dispatch(dispatch, &mut computer.dispatches, bus);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+    };
+    sink.draw(&reads, bus).unwrap();
+    for dispatch in [&writes, &copies, &writes] {
+        run(sink, bus, dispatch);
+    }
+    sink.draw(&reads, bus).unwrap();
+    for dispatch in [&writes, &copies] {
+        run(sink, bus, dispatch);
+    }
+    sink.flush_dirty_ssbos(bus).unwrap();
+    assert_eq!(bus.inner.read_bytes(OTHER, 4), [9, 0, 0, 0]);
     computer.finish();
 }

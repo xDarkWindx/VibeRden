@@ -33,6 +33,7 @@ use super::pipeline::{
     cmd_set_depth_bias_with_repr, cmd_set_depth_bounds, validate_depth_bias_params,
 };
 use super::requests::{ResidentDrawOutput, ResidentDrawRequest, ResidentTexSource};
+use super::ssbos::is_shared_geometry;
 use super::target_io::encode_u24_le_to_f32_le;
 use super::targets::{CachedFeedbackImage, reclaim_transient_pools};
 use super::vertex::{DUMMY_ZERO_VERTEX_INDEX_BYTES, find_vertex_buffer_bytes};
@@ -93,6 +94,8 @@ pub(super) struct ResidentDrawScratch {
     vbs: Vec<(u32, vk::Buffer, u64, u64)>,
     tex_uploads: Vec<FusedTexUpload>,
     ubo_gpu_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64)>,
+    /// The buffers of guest memory that the draw reads.
+    read_buffers: Vec<u64>,
 }
 
 impl ResidentDrawScratch {
@@ -889,6 +892,8 @@ impl Maxwell3dVkSession {
 
         let t_desc = self.perf.start_timer();
         scratch.ubo_gpu_copies.clear();
+        scratch.read_buffers.clear();
+        (scratch.read_buffers).extend(self.resident_ssbos.bound_contents());
         let desc_set = if let Some(ref p) = pipe {
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
             let ubo_offset_align = self.device_limits.effective_ubo_offset_align();
@@ -908,8 +913,8 @@ impl Maxwell3dVkSession {
                         && let Some((buf, b_off, b_sz)) =
                             self.resident_ssbos.resident_geom_buffer(cid, off, sz)
                     {
-                        if cid & (1u64 << 62) == 0 {
-                            self.gfx_read_ssbo_as_geom = true;
+                        if is_shared_geometry(cid) {
+                            scratch.read_buffers.push(cid);
                         }
                         scratch.vbs.push((stream.binding, buf, b_off, b_sz));
                         continue;
@@ -937,6 +942,9 @@ impl Maxwell3dVkSession {
                 && let Some((buf, b_off, _)) =
                     self.resident_ssbos.resident_geom_buffer(cid, off, sz)
             {
+                if is_shared_geometry(cid) {
+                    scratch.read_buffers.push(cid);
+                }
                 transient.ib = Some((buf, b_off));
             } else if let Some(ib_bytes) = prepared_ib {
                 vb_ib_bytes = vb_ib_bytes.saturating_add(ib_bytes.len() as u64);
@@ -955,10 +963,6 @@ impl Maxwell3dVkSession {
             self.perf
                 .wk_vb_bytes
                 .fetch_add(vb_ib_bytes, Ordering::Relaxed);
-            let has_res_ubos = self.resident_ssbos.has_resident_ubos();
-            if has_res_ubos {
-                self.gfx_read_ssbo_as_geom = true;
-            }
             let ps = prepare_descriptors(
                 ctx,
                 dev,
@@ -1010,6 +1014,7 @@ impl Maxwell3dVkSession {
             )
         };
         self.flush_pending_cp_barriers_all(&dev, cb);
+        (self.pending_reads).draw(scratch.read_buffers.iter().copied());
         if !req.written_ssbos.is_empty() {
             self.end_active_render_pass(&dev, cb);
             self.wait_for_ssbo_readers(&dev, cb);
@@ -1309,7 +1314,7 @@ impl Maxwell3dVkSession {
             }
             record_mip_chain_copies(
                 &mut self.resident_surfaces,
-                &mut self.general_transfer_read_pending,
+                &mut self.pending_reads,
                 &dev,
                 cb,
                 mip_chain_copies,

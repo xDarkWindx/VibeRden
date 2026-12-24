@@ -11,6 +11,7 @@ use ash::vk::{BufferUsageFlags as BufUse, ImageLayout as Lay, MemoryPropertyFlag
 use super::barriers::{cmd_resident_surface_barrier, cmd_resident_surface_barrier_mip};
 use super::fused_draw::DrawTransient;
 use super::hand_over::{BytesRun, SourceImage};
+use super::pending_reads::PendingReads;
 use super::requests::GuestLevel;
 use super::targets::{CachedMipChainImage, CopiedSlices, LevelContent, PooledFeedbackImage};
 use super::{ConvertedLevel, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
@@ -360,11 +361,11 @@ impl Maxwell3dVkSession {
     }
 }
 
-/// Records `copies`, outside of a render pass. `general_read_pending` is set when a source stayed
-/// in the general layout, which later writes to it have to wait for.
+/// Records `copies`, outside of a render pass. `reads` learns when a source stayed in the general
+/// layout, which later writes to it have to wait for.
 pub(super) fn record_mip_chain_copies(
     surfaces: &mut ResidentSurfaceTable,
-    general_read_pending: &mut bool,
+    reads: &mut PendingReads,
     dev: &ash::Device,
     cb: vk::CommandBuffer,
     copies: &[MipChainCopy],
@@ -376,7 +377,7 @@ pub(super) fn record_mip_chain_copies(
                 if entry.current_layout == Lay::GENERAL {
                     // Copies read from the general layout, and earlier writes were already waited
                     // for. A change of layout here would stall the next write to the surface.
-                    *general_read_pending = true;
+                    reads.copied_surface = true;
                 } else {
                     cmd_resident_surface_barrier(
                         dev,

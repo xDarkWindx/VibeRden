@@ -16,6 +16,7 @@ mod formats;
 mod fused_draw;
 mod hand_over;
 mod limits;
+mod pending_reads;
 mod perf;
 mod pipeline;
 mod pipeline_cache_saver;
@@ -87,6 +88,7 @@ use fused_draw::DrawTransient;
 use hand_over::SurfaceBytesPass;
 pub(crate) use hand_over::{ConvertedLevel, HandOverReq, LevelTexels, TargetFormat};
 pub use limits::Maxwell3dDeviceLimits;
+use pending_reads::PendingReads;
 pub(crate) use perf::Vk3dPerfAtomics;
 pub use perf::Vk3dPerfSnapshot;
 use pipeline::create_vk_pipeline_cache;
@@ -444,14 +446,7 @@ pub struct Maxwell3dVkSession {
     cp_dirty_ssbos: FxHashSet<u64>,
     cp_dirty_any_inline: bool,
     gfx_wrote_general_surface: bool,
-    /// Graphics draw bound a resident SSBO directly as a vertex/index buffer since the last
-    /// compute write barrier (needs a `VERTEX_INPUT -> COMPUTE_SHADER` `WaR` execution barrier
-    /// before compute overwrites any resident SSBO in the same command buffer).
-    gfx_read_ssbo_as_geom: bool,
-    /// A `vkCmdCopyImage` read a `Lay::GENERAL` resident surface directly without transitioning
-    /// it out of `GENERAL`; emit one `TRANSFER -> COMPUTE_SHADER` `WaR` execution barrier before
-    /// the next compute write to a resident storage image in this command buffer.
-    general_transfer_read_pending: bool,
+    pending_reads: PendingReads,
     pool: PipelineCompilePool,
     shader_builds: Arc<ShaderBuildCounters>,
     pipeline_cache_saver: PipelineCacheSaver,
@@ -669,8 +664,7 @@ impl Maxwell3dVkSession {
             cp_dirty_ssbos: FxHashSet::default(),
             cp_dirty_any_inline: false,
             gfx_wrote_general_surface: false,
-            gfx_read_ssbo_as_geom: false,
-            general_transfer_read_pending: false,
+            pending_reads: PendingReads::default(),
             pool,
             pipeline_cache_saver: PipelineCacheSaver::new(config.shader_builds.snapshot().built),
             shader_builds: Arc::clone(&config.shader_builds),

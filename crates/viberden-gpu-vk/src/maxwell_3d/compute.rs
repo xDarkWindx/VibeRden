@@ -1201,23 +1201,22 @@ impl Maxwell3dVkSession {
                         .bitor(Acc::TRANSFER_WRITE),
                 );
             }
-            let has_writable_res_ssbo = req
-                .ssbos
-                .iter()
-                .any(|(_, s, w)| *w && matches!(s, ResidentComputeSsboSlice::Resident { .. }))
-                || req
-                    .shared_ssbos
-                    .iter()
-                    .any(|g| g.writable && g.resident.is_some());
-            if self.gfx_read_ssbo_as_geom && has_writable_res_ssbo {
+            let graphics = Stg::VERTEX_INPUT.bitor(graphics_shader_stages(&self.device_limits));
+            let written = (resident_storage_views.iter()).filter(|(_, _, _, written)| *written);
+            let readers = self.pending_reads.before_writes(
+                resident_writable_ssbos.iter().map(|&(_, id, _, _)| id),
+                written.map(|(_, key, _, _)| key),
+                graphics,
+            );
+            if !readers.is_empty() {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (_, dev) = dev_handles(ctx)?;
-                // SAFETY: `cb` is recording outside any render pass (`end_active_render_pass` ran above).
-                // Execution-only WaR barrier ensures prior 3D vertex/shader fetches finish before compute overwrites SSBOs.
+                // SAFETY: `cb` is recording outside any render pass (`end_active_render_pass` ran
+                // above). Order is enough here: nothing was written that the program has to see.
                 unsafe {
                     dev.cmd_pipeline_barrier(
                         cb,
-                        Stg::VERTEX_INPUT.bitor(graphics_shader_stages(&self.device_limits)),
+                        readers,
                         Stg::COMPUTE_SHADER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -1225,29 +1224,21 @@ impl Maxwell3dVkSession {
                         &[],
                     );
                 }
-                self.gfx_read_ssbo_as_geom = false;
+                self.pending_reads.barrier(readers, Stg::COMPUTE_SHADER);
             }
-            if self.general_transfer_read_pending
-                && resident_storage_views.iter().any(|(_, _, _, w)| *w)
-            {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let (_, dev) = dev_handles(ctx)?;
-                // SAFETY: `cb` is recording outside any render pass. Execution-only WaR barrier
-                // ensures prior `vkCmdCopyImage` reads from `GENERAL` surfaces complete before
-                // compute overwrites any resident storage image.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cb,
-                        Stg::TRANSFER,
-                        Stg::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[],
-                    );
-                }
-                self.general_transfer_read_pending = false;
-            }
+            let buffers = (req.ssbos.iter())
+                .filter_map(|(_, slice, _)| match slice {
+                    ResidentComputeSsboSlice::Resident { content_id, .. } => Some(*content_id),
+                    ResidentComputeSsboSlice::Inline(_) => None,
+                })
+                .chain((req.shared_ssbos.iter()).filter_map(|g| Some(g.resident?.content_id)))
+                .chain(req.ubos.iter().filter_map(|(_, ubo)| match ubo {
+                    ResidentComputeUbo::ResidentSsbo { content_id, .. } => Some(*content_id),
+                    ResidentComputeUbo::Inline(_) => None,
+                }));
+            let sampled = resident_sampled_views.iter().map(|(_, key, ..)| key);
+            let images = resident_storage_views.iter().map(|(_, key, ..)| key);
+            (self.pending_reads).dispatch(buffers, sampled.chain(images), heap_set.is_some());
         }
         {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -1355,7 +1346,7 @@ impl Maxwell3dVkSession {
             // Assemble any multi-mip 2D / 6-face cubemap resident sampled textures GPU-to-GPU.
             record_mip_chain_copies(
                 &mut self.resident_surfaces,
-                &mut self.general_transfer_read_pending,
+                &mut self.pending_reads,
                 dev,
                 cb,
                 &cp_mip_chain_copies,

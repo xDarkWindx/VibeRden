@@ -1225,16 +1225,7 @@ impl Maxwell3dVkSession {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (_, dev) = dev_handles(ctx)?;
                 let dev = dev.clone();
-                self.flush_pending_cp_barriers(
-                    &dev,
-                    cb,
-                    Stg::COMPUTE_SHADER.bitor(Stg::TRANSFER),
-                    Acc::SHADER_READ
-                        .bitor(Acc::SHADER_WRITE)
-                        .bitor(Acc::UNIFORM_READ)
-                        .bitor(Acc::TRANSFER_READ)
-                        .bitor(Acc::TRANSFER_WRITE),
-                );
+                self.flush_pending_cp_barriers(&dev, cb);
             }
             let graphics = Stg::VERTEX_INPUT.bitor(graphics_shader_stages(&self.device_limits));
             let written = (resident_storage_views.iter()).filter(|(_, _, _, written)| *written);

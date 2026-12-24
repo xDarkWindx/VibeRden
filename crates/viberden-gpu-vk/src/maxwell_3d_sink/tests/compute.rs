@@ -251,6 +251,13 @@ fn a_program_waits_for_the_draws_and_the_programs_that_still_read_what_it_writes
     }
     sink.flush_dirty_ssbos(bus).unwrap();
     assert_eq!(bus.inner.read_bytes(OTHER, 4), [9, 0, 0, 0]);
+    // A program between them that only reads: what it writes goes through a null pointer.
+    bus.cpu_write(ARGUMENTS + 8, &[0; 8]);
+    for dispatch in [&writes, &copies] {
+        run(sink, bus, dispatch);
+    }
+    sink.draw(&reads, bus).unwrap();
+    sink.flush_dirty_ssbos(bus).unwrap();
     computer.finish();
 }
 

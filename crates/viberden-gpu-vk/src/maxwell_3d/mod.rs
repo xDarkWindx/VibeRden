@@ -447,6 +447,8 @@ pub struct Maxwell3dVkSession {
     cp_dirty_ssbos: FxHashSet<u64>,
     cp_dirty_any_inline: bool,
     gfx_wrote_general_surface: bool,
+    /// Writes that only dispatches have waited for.
+    writes_unseen_by_draws: (vk::PipelineStageFlags, vk::AccessFlags),
     pending_reads: PendingReads,
     pool: PipelineCompilePool,
     shader_builds: Arc<ShaderBuildCounters>,
@@ -665,6 +667,7 @@ impl Maxwell3dVkSession {
             cp_dirty_ssbos: FxHashSet::default(),
             cp_dirty_any_inline: false,
             gfx_wrote_general_surface: false,
+            writes_unseen_by_draws: Default::default(),
             pending_reads: PendingReads::default(),
             pool,
             pipeline_cache_saver: PipelineCacheSaver::new(config.shader_builds.snapshot().built),

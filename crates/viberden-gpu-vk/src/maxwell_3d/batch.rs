@@ -826,38 +826,61 @@ impl Maxwell3dVkSession {
         }
     }
 
-    pub(super) fn flush_pending_cp_barriers(
-        &mut self,
-        dev: &ash::Device,
-        cb: vk::CommandBuffer,
-        dst_stage: Stg,
-        dst_access: Acc,
-    ) {
+    /// Lets a dispatch see what the commands before it wrote. A draw that comes next still has to
+    /// wait for the same writes.
+    pub(super) fn flush_pending_cp_barriers(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
+        let (stages, writes) = self.take_pending_writes();
+        self.writes_unseen_by_draws.0 |= stages;
+        self.writes_unseen_by_draws.1 |= writes;
+        let reads = Acc::SHADER_READ
+            .bitor(Acc::SHADER_WRITE)
+            .bitor(Acc::UNIFORM_READ)
+            .bitor(Acc::TRANSFER_READ)
+            .bitor(Acc::TRANSFER_WRITE);
+        let readers = Stg::COMPUTE_SHADER.bitor(Stg::TRANSFER);
+        self.wait_for_writes(dev, cb, (stages, writes), (readers, reads));
+    }
+
+    /// The writes that no later command waited for yet, which from now on count as waited for.
+    fn take_pending_writes(&mut self) -> (Stg, Acc) {
         let has_cp = !self.cp_dirty_surfaces.is_empty()
             || !self.cp_dirty_ssbos.is_empty()
             || self.cp_dirty_any_inline;
-        if !has_cp && !self.gfx_wrote_general_surface {
+        let mut pending = (Stg::empty(), Acc::empty());
+        if has_cp {
+            pending = (Stg::COMPUTE_SHADER, Acc::SHADER_WRITE);
+        }
+        if self.gfx_wrote_general_surface {
+            pending.0 |= Stg::ALL_GRAPHICS;
+            pending.1 |= Acc::SHADER_WRITE | self.capture_writes();
+        }
+        self.cp_dirty_surfaces.clear();
+        self.cp_dirty_ssbos.clear();
+        self.cp_dirty_any_inline = false;
+        self.gfx_wrote_general_surface = false;
+        pending
+    }
+
+    fn wait_for_writes(
+        &mut self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        (writers, writes): (Stg, Acc),
+        (readers, reads): (Stg, Acc),
+    ) {
+        if writers.is_empty() {
             return;
         }
         self.end_active_render_pass(dev, cb);
-        let mut src_stage = Stg::empty();
-        let mut src_access = Acc::SHADER_WRITE;
-        if has_cp {
-            src_stage = src_stage.bitor(Stg::COMPUTE_SHADER);
-        }
-        if self.gfx_wrote_general_surface {
-            src_stage = src_stage.bitor(Stg::ALL_GRAPHICS);
-            src_access = src_access.bitor(self.capture_writes());
-        }
         let mem_bar = vk::MemoryBarrier::default()
-            .src_access_mask(src_access)
-            .dst_access_mask(dst_access);
+            .src_access_mask(writes)
+            .dst_access_mask(reads);
         // SAFETY: `cb` is recording outside any render pass.
         unsafe {
             dev.cmd_pipeline_barrier(
                 cb,
-                src_stage,
-                dst_stage,
+                writers,
+                readers,
                 vk::DependencyFlags::empty(),
                 std::slice::from_ref(&mem_bar),
                 &[],
@@ -876,7 +899,10 @@ impl Maxwell3dVkSession {
         dev: &ash::Device,
         cb: vk::CommandBuffer,
     ) {
-        let dst_access = Acc::HOST_READ
+        let (stages, writes) = self.take_pending_writes();
+        let unseen = std::mem::take(&mut self.writes_unseen_by_draws);
+        let pending = (stages | unseen.0, writes | unseen.1);
+        let reads = Acc::HOST_READ
             .bitor(Acc::TRANSFER_READ)
             .bitor(Acc::TRANSFER_WRITE)
             .bitor(Acc::SHADER_READ)
@@ -890,7 +916,8 @@ impl Maxwell3dVkSession {
             .bitor(Acc::DEPTH_STENCIL_ATTACHMENT_WRITE)
             .bitor(self.capture_writes());
         // `ALL_COMMANDS` leaves the host out.
-        self.flush_pending_cp_barriers(dev, cb, Stg::ALL_COMMANDS.bitor(Stg::HOST), dst_access);
+        let readers = Stg::ALL_COMMANDS.bitor(Stg::HOST);
+        self.wait_for_writes(dev, cb, pending, (readers, reads));
     }
 
     fn submit_async(&mut self, cb: vk::CommandBuffer) -> Res<GpuFenceSeq> {

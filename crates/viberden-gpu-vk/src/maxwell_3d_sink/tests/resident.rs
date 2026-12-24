@@ -2634,6 +2634,24 @@ fn resident_vram_direct_swapchain_present_and_flip_zero_vl_errors() {
         "{bot_flipped:?}"
     );
 
+    // A frame of fewer rows shows only those of the surface: two thirds of it are red. It covers
+    // rows 28 to 100 of the window.
+    for (flip_v, red, blue) in [(false, 72, 88), (true, 56, 40)] {
+        assert!(
+            present_handle
+                .try_present_resident(phys_ranges.clone(), rt_w, 48, flip_v)
+                .unwrap()
+        );
+        let shot = present_handle.capture_screenshot().unwrap();
+        let (red, blue) = (
+            screenshot_px_at(&shot, 64, red),
+            screenshot_px_at(&shot, 64, blue),
+        );
+        assert!(red[0] > 200 && red[2] < 50, "{flip_v}: {red:?}");
+        assert!(blue[2] > 200 && blue[0] < 50, "{flip_v}: {blue:?}");
+    }
+    assert_eq!(sink.resident_rt_landings(), 0);
+
     // 3. Post-present re-clear on the same resident Color RT (0 Sync Validation hazards).
     sink.clear(
         &make_direct_present_clear(rt_va, rt_w, rt_h, [0.0, 1.0, 0.0, 1.0], None),

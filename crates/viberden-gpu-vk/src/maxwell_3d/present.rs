@@ -209,11 +209,8 @@ impl Maxwell3dVkSession {
             return Ok(None);
         };
         let Some(base_format) = self.resident_surfaces.get(&key).and_then(|e| {
-            let valid_dims = e.key.width == width
-                && e.key.height == height
-                && e.key.bpp_bytes == 4
-                && e.key.depth.max(1) == 1
-                && e.key.array_layers.max(1) == 1;
+            let valid_dims =
+                e.key.bpp_bytes == 4 && e.key.depth.max(1) == 1 && e.key.array_layers.max(1) == 1;
             let supported_fmt = matches!(
                 e.base_format,
                 vk::Format::R8G8B8A8_UNORM
@@ -360,6 +357,8 @@ impl Maxwell3dVkSession {
             Vk3dPerfAtomics::add_ns(&self.perf.wk_pres_ns, t_pres);
             return Ok(false);
         };
+        // The surface may have more rows than the frame.
+        let crop = crop.or(Some([0, 0, width, height]));
         let presented = self.present_resident_by_key(&key, crop, flip_v, None, screenshot_out)?;
         if presented {
             self.last_presented = LastPresentedSource::Resident { key, crop, flip_v };

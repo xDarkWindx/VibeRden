@@ -4,6 +4,7 @@
 //! clears, draws, and RT-as-texture reads, keyed by canonical physical backing ranges so aliased
 //! GPU VAs and sRGB/UNORM format views share the same backing `VkImage`.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU32;
@@ -1154,6 +1155,9 @@ impl ResidentSurfaceTable {
     /// Matches exact normalized physical ranges first, then tolerates trailing alignment padding
     /// differences between VI `tiled_size` and Maxwell block-linear RT footprint while rejecting
     /// depth/stencil, MSAA, uninitialized, and integer-format surfaces.
+    ///
+    /// Without one of that size, the smallest larger surface whose first rows the frame is: games
+    /// draw on surfaces rounded up to whole blocks. The caller crops it.
     #[must_use]
     pub(crate) fn find_presentable_color_key(
         &self,
@@ -1164,15 +1168,16 @@ impl ResidentSurfaceTable {
         if phys_ranges.is_empty() || width == 0 || height == 0 {
             return None;
         }
-        let eligible = |entry: &ResidentSurfaceEntry| -> bool {
+        let presentable = |entry: &ResidentSurfaceEntry| -> bool {
             let key = &entry.key;
             !key.is_depth_stencil
                 && key.array_layers == 1
                 && key.sample_count == Maxwell3dSampleCount::S1
-                && key.width == width
-                && key.height == height
                 && is_presentable_color_vk_format(key.canonical_format)
                 && entry.current_layout != vk::ImageLayout::UNDEFINED
+        };
+        let eligible = |entry: &ResidentSurfaceEntry| -> bool {
+            entry.key.width == width && entry.key.height == height && presentable(entry)
         };
         if let Some(entry) = self
             .values()
@@ -1189,13 +1194,25 @@ impl ResidentSurfaceTable {
             return Some(entry.key.clone());
         }
         let query_first_start = phys_ranges.first().map(|&(s, _)| s);
+        let starts_with_frame = |e: &ResidentSurfaceEntry| {
+            e.key.phys_ranges.first().map(|&(s, _)| s) == query_first_start
+                && ranges_cover(&e.key.phys_ranges, phys_ranges)
+        };
+        if let Some(entry) = self
+            .values()
+            .filter(|e| eligible(e) && starts_with_frame(e))
+            .max_by_key(|e| e.last_used_seq)
+        {
+            return Some(entry.key.clone());
+        }
         self.values()
             .filter(|e| {
-                eligible(e)
-                    && e.key.phys_ranges.first().map(|&(s, _)| s) == query_first_start
-                    && ranges_cover(&e.key.phys_ranges, phys_ranges)
+                e.key.width == width
+                    && e.key.height > height
+                    && presentable(e)
+                    && starts_with_frame(e)
             })
-            .max_by_key(|e| e.last_used_seq)
+            .min_by_key(|e| (e.key.height, Reverse(e.last_used_seq)))
             .map(|e| e.key.clone())
     }
 
@@ -1377,13 +1394,17 @@ impl ResidentSurfaceTable {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use viberden_gpu_core::GpuVAddrRange;
     use viberden_gpu_core::maxwell::Maxwell3dSurfaceLayout;
     use viberden_types::{ByteLen, GpuVAddr};
 
-    fn dummy_key(phys_start: u64, len: u64, is_depth_stencil: bool) -> ResidentSurfaceKey {
+    pub(crate) fn dummy_key(
+        phys_start: u64,
+        len: u64,
+        is_depth_stencil: bool,
+    ) -> ResidentSurfaceKey {
         ResidentSurfaceKey {
             phys_ranges: Arc::from([(phys_start, len)]),
             width: 64,
@@ -1797,6 +1818,20 @@ mod tests {
             table.find_presentable_color_key(&[(0x1000, 0x1800)], 64, 64),
             Some(live_key)
         );
+        // The frame is the first rows of a surface rounded up to whole blocks.
+        assert_eq!(
+            table.find_presentable_color_key(&[(0x1000, 0x2000)], 64, 60),
+            table.find_presentable_color_key(&[(0x1000, 0x2000)], 64, 64)
+        );
+        for (frame, width, height) in [
+            ((0x1000, 0x2000), 60, 60),
+            ((0x1000, 0x2000), 64, 65),
+            ((0x1000, 0x2001), 64, 60),
+            ((0x1800, 0x1800), 64, 60),
+        ] {
+            let found = table.find_presentable_color_key(&[frame], width, height);
+            assert_eq!(found, None, "{frame:x?} {width}x{height}");
+        }
         // Wrong base physical address or dimensions must miss cleanly.
         assert!(
             table

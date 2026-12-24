@@ -876,7 +876,23 @@ unsafe fn atomic_bytes_equal_backing(src: *const AtomicU8, exp: *const u8, len: 
 /// - No `&mut [u8]` reference may exist over `DeviceMemory` backing.
 unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usize) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if len == 4 {
+    if len == 2 {
+        let src_ptr = src.cast::<u8>();
+        let dst_ptr = dst;
+        // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, non-overlapping for 2 bytes;
+        // x86-64 `mov` performs relaxed byte-atomic load/store without creating `&mut [u8]`.
+        unsafe {
+            core::arch::asm!(
+                "movzx {tmp:e}, word ptr [{src}]",
+                "mov word ptr [{dst}], {tmp:x}",
+                src = in(reg) src_ptr,
+                dst = in(reg) dst_ptr,
+                tmp = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    } else if len == 4 {
         let src_ptr = src.cast::<u8>();
         let dst_ptr = dst;
         // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, non-overlapping for 4 bytes;
@@ -1002,7 +1018,23 @@ unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usiz
 /// - No `&mut [u8]` reference may exist over `DeviceMemory` backing.
 unsafe fn atomic_copy_to_backing(src: *const u8, dst: *const AtomicU8, len: usize) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if len == 4 {
+    if len == 2 {
+        let src_ptr = src;
+        let dst_ptr = dst.cast::<u8>().cast_mut();
+        // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, non-overlapping for 2 bytes;
+        // x86-64 `mov` performs relaxed byte-atomic load/store without creating `&mut [u8]`.
+        unsafe {
+            core::arch::asm!(
+                "movzx {tmp:e}, word ptr [{src}]",
+                "mov word ptr [{dst}], {tmp:x}",
+                src = in(reg) src_ptr,
+                dst = in(reg) dst_ptr,
+                tmp = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    } else if len == 4 {
         let src_ptr = src;
         let dst_ptr = dst.cast::<u8>().cast_mut();
         // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, non-overlapping for 4 bytes;
@@ -1199,6 +1231,34 @@ mod tests {
             bytes: ByteLen::new(0),
         })?;
         DeviceMemory::new_aligned(ByteLen::new(dram_bytes_u64), align)
+    }
+
+    /// The guest expects it of every aligned access, whichever engine makes it.
+    #[test]
+    fn an_access_of_a_register_width_is_never_seen_in_halves() {
+        const ROUNDS: u32 = 100_000;
+        let memory = test_device_memory(1).unwrap();
+        for size in [2, 4, 8] {
+            let (zeros, ones) = ([0_u8; 8], [0xFF_u8; 8]);
+            let at = GuestPAddr::new(64);
+            let torn = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        memory.write_physical(at, &ones[..size]).unwrap();
+                        memory.write_physical(at, &zeros[..size]).unwrap();
+                    }
+                });
+                let mut torn = 0_u32;
+                while !writer.is_finished() {
+                    let mut seen = [0_u8; 8];
+                    memory.read_physical(at, &mut seen[..size]).unwrap();
+                    torn +=
+                        u32::from(seen[..size] != ones[..size] && seen[..size] != zeros[..size]);
+                }
+                torn
+            });
+            assert_eq!(torn, 0, "{size} bytes");
+        }
     }
 
     #[test]

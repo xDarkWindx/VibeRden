@@ -134,11 +134,13 @@ impl TextureLevel {
             aspect,
             copied,
         };
-        // A shader that reads a depth texture without comparing gets the same number from R32F.
-        if base == vk::Format::R32_SFLOAT
-            && self.vk_format == vk::Format::D32_SFLOAT
-            && !self.compares
-        {
+        // A shader that reads a depth texture without comparing gets the same number from R32F. The
+        // other depth formats have the same format on the host, but not the bits of a float.
+        let is_float_depth = matches!(
+            depth_surface_format(self.format),
+            Some(MaxwellZetaFormat::Z32Float)
+        );
+        if base == vk::Format::R32_SFLOAT && is_float_depth && !self.compares {
             return Some(view(base, vk::ImageAspectFlags::COLOR, !whole));
         }
         let aspect = tic_format_aspect(self.format);
@@ -562,6 +564,10 @@ impl<'a> SampledTexture<'a> {
             return Ok(ctx.goes_through_memory("no_level_drawn"));
         };
         let reads_stencil = tic_is_stencil_sampling(self.tic);
+        let shows_stencil = |view: LevelView| view.aspect == vk::ImageAspectFlags::STENCIL;
+        if reads_stencil && !chain.view.is_some_and(shows_stencil) {
+            return Ok(ctx.goes_through_memory("stencil"));
+        }
         let texel_format = if reads_stencil {
             vk::Format::R8_UINT
         } else {
@@ -659,9 +665,12 @@ impl<'a> SampledTexture<'a> {
         let beside = chain.slices.first().ok_or("no_level_drawn")?;
         let target = slice.converted.as_ref().map(|level| &level.plan.target);
         let target = target.ok_or("shape")?;
-        // Depth of 16 bits is the only one whose texels in the image are not a float or 24 bits.
+        // Depth of 16 bits is the only one whose texels in the image are not a float or 24 bits, and
+        // the bits of a float are not a number of 24 bits.
+        let is_float = target.key.zeta_guest_format == Some(MaxwellZetaFormat::Z32Float.raw());
         let has_same_texels = target.key.is_depth_stencil == beside.surface.is_depth_stencil
-            && chain.base != Some(vk::Format::D16_UNORM);
+            && chain.base != Some(vk::Format::D16_UNORM)
+            && !(is_float && chain.base == Some(vk::Format::D24_UNORM_S8_UINT));
         if !has_same_texels {
             return Err("level_format");
         }

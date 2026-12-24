@@ -1098,6 +1098,48 @@ fn the_stencil_of_levels_that_no_pass_drew_comes_from_memory() {
 }
 
 #[test]
+fn a_color_surface_of_floats_shows_as_such_only_a_depth_of_floats() {
+    const LEVELS: u32 = 2;
+    let (levels, _, _) =
+        compute_block_linear_mip_layout_stack(64, 64, 1, 1, 1, 4, 3, 0, 0, false, false, LEVELS)
+            .unwrap();
+    let [first, second] = [0, 1].map(|i: usize| levels[i]);
+    let surface = Maxwell3dRenderTarget {
+        format: MaxwellRtFormat::R32Float.raw(),
+        ..block_surface(TEXTURE, first.width, first.height, first.height_log2)
+    };
+    // Depth of floats, then depth and stencil of 24 and 8 bits.
+    for (format, component) in [(0x2F, 7), (0x29, 2), (0x0E, 2)] {
+        let mut header = header_of(TEXTURE, (64, 64), 3, format, component);
+        header[3] |= (LEVELS - 1) << 28;
+        header[7] = (LEVELS - 1) << 4;
+        if format == 0x0E {
+            header[0] = (header[0] & !(0xFFF << 19)) | (0o2222 << 19);
+        }
+        let ways = [
+            (GpuResidencyMode::Exact, "image_alias=land"),
+            (GpuResidencyMode::Resident, "image_alias=land"),
+            (GpuResidencyMode::Resident, "image_alias=gpu"),
+        ];
+        let [exact, land, gpu] = ways.map(|(mode, policy)| {
+            let mut scene = Scene::with_policy(mode, policy);
+            if format == 0x0E {
+                scene.show_byte();
+            }
+            let in_memory = 0.75_f32.to_le_bytes().repeat(second.footprint as usize / 4);
+            scene.bus.cpu_write(TEXTURE + second.offset, &in_memory);
+            scene.paint(surface, 0, [0.3, 0.0, 0.0, 0.0]);
+            let shown = [0, 1].map(|level| scene.sample(header, level).0);
+            scene.finish();
+            shown
+        });
+        assert_ne!(exact[0], exact[1], "{format:#x}");
+        assert_eq!(exact, land, "{format:#x}, through memory");
+        assert_eq!(exact, gpu, "{format:#x}, on the GPU");
+    }
+}
+
+#[test]
 fn a_texture_that_programs_read_as_different_kinds_is_read_from_memory_once() {
     const LAYER: u64 = 0x400;
     let half = 0.5_f32.to_bits();

@@ -69,6 +69,8 @@ pub(crate) enum BranchSysInst {
         imm: u16,
     },
     Nop,
+    /// `DMB` or `DSB`.
+    Barrier,
     Clrex,
     Isb,
     DataCache {
@@ -265,9 +267,9 @@ const fn decode_system(op: u32) -> DecodeOutcome {
     if (op & 0xFFFF_F0FF) == 0xD503_305F {
         return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Clrex));
     }
-    // DSB / DMB (sequential interpreter no-op)
+    // DSB / DMB
     if (op & 0xFFFF_F0FF) == 0xD503_309F || (op & 0xFFFF_F0FF) == 0xD503_30BF {
-        return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Nop));
+        return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Barrier));
     }
     // ISB
     if (op & 0xFFFF_F0FF) == 0xD503_30DF {
@@ -575,8 +577,8 @@ mod tests {
         }
         for (op, expected) in [
             (0xD503_3F5F, BranchSysInst::Clrex),
-            (0xD503_3F9F, BranchSysInst::Nop), // DSB SY
-            (0xD503_3FBF, BranchSysInst::Nop), // DMB SY
+            (0xD503_3F9F, BranchSysInst::Barrier), // DSB SY
+            (0xD503_3FBF, BranchSysInst::Barrier), // DMB SY
             (0xD503_3FDF, BranchSysInst::Isb),
         ] {
             assert_eq!(

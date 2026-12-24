@@ -7,7 +7,8 @@ use viberden_types::cpu::{
     InterruptControlError, InterruptMask, MemoryAccessKind, MemoryFaultKind,
 };
 
-use crate::decode::{self, DecodeOutcome, DecodedInst};
+use crate::decode::{self, BranchSysInst, DecodeOutcome, DecodedInst};
+use crate::exec_atomic::ExclusiveUse;
 use crate::{
     exec_atomic, exec_branch_sys, exec_dp_imm, exec_dp_reg, exec_fp_simd, exec_ldst, exec_neon,
 };
@@ -31,6 +32,35 @@ pub(crate) enum ExecStep {
     Breakpoint { imm: u16 },
 }
 
+/// `XPACLRI`, which takes the signature off `LR` where there is pointer authentication and is a hint
+/// elsewhere.
+const OP_XPACLRI: u32 = 0xD503_20FF;
+
+/// The core for which [`InterpA64::run_blocks`] runs blocks. The reservation of an exclusive load
+/// belongs to it, so that the store may run in either engine and the stores of other cores end it.
+pub trait BlockOwner {
+    /// At the start of a block: whether the owner goes on from here.
+    fn enter(&mut self, ctx: &CpuContext) -> bool;
+    /// Reserves `addr` for an exclusive load that comes next.
+    fn mark_exclusive(&mut self, addr: GuestVAddr);
+    /// Keeps the value of that load.
+    fn keep_exclusive(&mut self, value: u128);
+    /// Ends the reservation for a store to `addr`. The value of the load, if it still held.
+    fn take_exclusive(&mut self, addr: GuestVAddr) -> Option<u128>;
+    /// Ends the reservation.
+    fn clear_exclusive(&mut self);
+}
+
+/// Why [`InterpA64::run_blocks`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlocksEnd {
+    /// At the start of a block that the owner wants to run.
+    Entered,
+    /// Before an instruction for the owner: about its own translations, or unknown here.
+    NotHere,
+    Halt(HaltReason),
+}
+
 /// Pure AArch64 EL0 interpreter implementing [`CpuCore`].
 ///
 /// Owned exclusively by a single Guest CPU thread (`&mut self`). Cross-thread signaling uses
@@ -41,6 +71,8 @@ pub struct InterpA64 {
     interrupts: CpuInterruptController,
     poisoned: Option<InternalFaultKind>,
     exclusive: Option<ExclusiveReservation>,
+    /// The interrupts of the core this one runs blocks for.
+    owner_interrupts: Option<CpuInterruptHandle>,
 }
 
 impl Default for InterpA64 {
@@ -64,7 +96,15 @@ impl InterpA64 {
             interrupts: CpuInterruptController::new(None),
             poisoned: None,
             exclusive: None,
+            owner_interrupts: None,
         }
+    }
+
+    /// Ends the retry loops of the atomic instructions when `interrupts` has something pending too.
+    #[must_use]
+    pub fn interrupted_by(mut self, interrupts: CpuInterruptHandle) -> Self {
+        self.owner_interrupts = Some(interrupts);
+        self
     }
 
     /// Returns `true` if a prior control failure permanently poisoned this core.
@@ -103,7 +143,10 @@ impl InterpA64 {
     }
 
     pub(crate) fn active_interrupt(&self) -> Option<ActiveInterrupts> {
-        self.interrupts.active()
+        self.interrupts.active().or_else(|| {
+            let owner = self.owner_interrupts.as_ref()?;
+            ActiveInterrupts::new(owner.pending())
+        })
     }
 
     /// Reads general-purpose register `X[reg]`, returning `0` for `XZR` (`reg == 31`).
@@ -142,6 +185,110 @@ impl InterpA64 {
     /// Writes 128-bit SIMD/FP vector register `V[reg]`.
     pub(crate) fn write_simd(&mut self, reg: u8, val: u128) {
         let _ = self.ctx.set_simd(reg, val);
+    }
+
+    /// Takes over the registers of the core that [`Self::run_blocks`] runs for.
+    pub fn take_over(&mut self, ctx: &CpuContext) {
+        self.ctx.clone_from(ctx);
+    }
+
+    /// The registers to give back to it.
+    #[must_use]
+    pub const fn registers(&self) -> &CpuContext {
+        &self.ctx
+    }
+
+    /// Runs block after block for `owner` until it goes on itself. Counts no ticks.
+    pub fn run_blocks<E: CpuEnv, O: BlockOwner>(
+        &mut self,
+        env: &mut E,
+        owner: &mut O,
+    ) -> BlocksEnd {
+        loop {
+            let pc = self.ctx.pc;
+            // The owner reports the fault of an address that has no code.
+            if (pc.get() & 3) != 0 || (pc.get() >> 56) != 0 {
+                return BlocksEnd::NotHere;
+            }
+            let Ok(opcode) = env.read_code(pc) else {
+                return BlocksEnd::NotHere;
+            };
+            let DecodeOutcome::Decoded(inst) = decode::decode_a64(opcode) else {
+                return BlocksEnd::NotHere;
+            };
+            if opcode == OP_XPACLRI
+                || matches!(
+                    inst,
+                    DecodedInst::BranchSys(BranchSysInst::Isb | BranchSysInst::InstCache { .. })
+                )
+            {
+                return BlocksEnd::NotHere;
+            }
+            let step = self.execute_for(env, owner, pc, inst);
+            match step {
+                Ok(ExecStep::NextPc(next_pc)) => {
+                    self.ctx.pc = next_pc;
+                    if ends_block(inst) && owner.enter(&self.ctx) {
+                        return BlocksEnd::Entered;
+                    }
+                }
+                Ok(ExecStep::Svc { imm }) => {
+                    // The way back from the kernel ends the reservation.
+                    owner.clear_exclusive();
+                    self.ctx.pc = GuestVAddr::new(pc.get().wrapping_add(4));
+                    return BlocksEnd::Halt(HaltReason::Svc { imm });
+                }
+                Ok(ExecStep::Breakpoint { imm }) => {
+                    return BlocksEnd::Halt(HaltReason::Breakpoint { pc, imm });
+                }
+                Err(halt) => return BlocksEnd::Halt(halt),
+            }
+        }
+    }
+
+    /// Executes `inst` with the reservation of `owner`.
+    fn execute_for<E: CpuEnv, O: BlockOwner>(
+        &mut self,
+        env: &mut E,
+        owner: &mut O,
+        pc: GuestVAddr,
+        inst: DecodedInst,
+    ) -> Result<ExecStep, HaltReason> {
+        let exclusive = match inst {
+            DecodedInst::Atomic(atomic) => atomic.exclusive_use(),
+            _ => None,
+        };
+        match exclusive {
+            Some(ExclusiveUse::Load { rn }) => {
+                owner.mark_exclusive(GuestVAddr::new(self.read_gpr_or_sp(rn)));
+                let step = self.execute_inst(env, pc, inst);
+                match self.exclusive.take() {
+                    Some(made) => owner.keep_exclusive(made.expected),
+                    // The load faulted.
+                    None => owner.clear_exclusive(),
+                }
+                step
+            }
+            Some(ExclusiveUse::Store { rn, size }) => {
+                let addr = GuestVAddr::new(self.read_gpr_or_sp(rn));
+                self.exclusive = owner
+                    .take_exclusive(addr)
+                    .map(|expected| ExclusiveReservation {
+                        addr,
+                        size,
+                        expected,
+                    });
+                let step = self.execute_inst(env, pc, inst);
+                self.exclusive = None;
+                step
+            }
+            None => {
+                if inst == DecodedInst::BranchSys(BranchSysInst::Clrex) {
+                    owner.clear_exclusive();
+                }
+                self.execute_inst(env, pc, inst)
+            }
+        }
     }
 
     fn execute_one<E: CpuEnv>(
@@ -184,6 +331,15 @@ impl InterpA64 {
                 return Err(HaltReason::UnsupportedInstruction { pc, opcode });
             }
         };
+        self.execute_inst(env, pc, inst)
+    }
+
+    fn execute_inst<E: CpuEnv>(
+        &mut self,
+        env: &mut E,
+        pc: GuestVAddr,
+        inst: DecodedInst,
+    ) -> Result<ExecStep, HaltReason> {
         Ok(match inst {
             DecodedInst::BranchSys(bs) => exec_branch_sys::execute(self, env, pc, bs)
                 .map_err(|fault| HaltReason::MemoryFault { pc, fault })?,
@@ -196,6 +352,20 @@ impl InterpA64 {
             DecodedInst::Neon(neon) => exec_neon::execute(self, pc, neon),
         })
     }
+}
+
+/// Whether another block begins after `inst`, wherever it leads.
+const fn ends_block(inst: DecodedInst) -> bool {
+    matches!(
+        inst,
+        DecodedInst::BranchSys(
+            BranchSysInst::BranchImm { .. }
+                | BranchSysInst::BranchCond { .. }
+                | BranchSysInst::CompareBranch { .. }
+                | BranchSysInst::TestBranch { .. }
+                | BranchSysInst::BranchReg { .. }
+        )
+    )
 }
 
 impl<E: CpuEnv> CpuCore<E> for InterpA64 {
@@ -1089,5 +1259,149 @@ mod tests {
         assert_eq!(core.ctx().x[2], 0x07C8_9F00);
         assert_eq!(core.ctx().fpsr.raw(), 0x0800_009F);
         assert_eq!(core.ctx().x[3], 0x0800_009F);
+    }
+
+    /// Goes on itself at one address, and notes the blocks.
+    struct Entries {
+        takes_over_at: Option<GuestVAddr>,
+        entered: Vec<u64>,
+        cleared: u32,
+    }
+
+    impl Entries {
+        const fn until(takes_over_at: Option<GuestVAddr>) -> Self {
+            Self {
+                takes_over_at,
+                entered: Vec::new(),
+                cleared: 0,
+            }
+        }
+    }
+
+    impl BlockOwner for Entries {
+        fn enter(&mut self, ctx: &CpuContext) -> bool {
+            let from_start = ctx.pc.get().strict_sub(BASE_PC.get());
+            self.entered.push(from_start / 4);
+            self.takes_over_at == Some(ctx.pc)
+        }
+        fn mark_exclusive(&mut self, _addr: GuestVAddr) {}
+        fn keep_exclusive(&mut self, _value: u128) {}
+        fn take_exclusive(&mut self, _addr: GuestVAddr) -> Option<u128> {
+            None
+        }
+        fn clear_exclusive(&mut self) {
+            self.cleared = self.cleared.strict_add(1);
+        }
+    }
+
+    const fn at(index: u64) -> GuestVAddr {
+        GuestVAddr::new(BASE_PC.get().strict_add(index.strict_mul(4)))
+    }
+
+    #[test]
+    fn blocks_begin_after_every_branch_taken_or_not() {
+        let mut env = TestEnv::new(0);
+        env.load_program(
+            BASE_PC,
+            &[
+                enc_b(2, false),
+                OP_NOP,
+                0xEB00_001F, // cmp x0, x0
+                enc_b_cond(2, 1),
+                enc_cbz(true, false, 2, 31),
+                OP_NOP,
+                enc_tbz(true, 1, 2, 31),
+                0xD63F_00A0, // blr x5
+                0xD400_0121, // svc #9
+                0xD65F_03C0, // ret
+            ],
+        );
+        let begin = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        let mut ctx = begin.clone();
+        ctx.x[5] = at(9).get();
+        let mut core = InterpA64::new();
+        core.take_over(&ctx);
+        let mut owner = Entries::until(None);
+        assert_eq!(
+            core.run_blocks(&mut env, &mut owner),
+            BlocksEnd::Halt(HaltReason::Svc { imm: 9 })
+        );
+        assert_eq!(owner.entered, [2, 4, 6, 7, 9, 8]);
+        assert_eq!(core.registers().pc, at(9));
+        assert_eq!(core.registers().x[30], at(8).get());
+        assert_eq!(owner.cleared, 1, "the kernel ends a reservation");
+        assert_eq!(env.ticks_added, 0);
+
+        core.take_over(&ctx);
+        let mut owner = Entries::until(Some(at(6)));
+        assert_eq!(
+            core.run_blocks(&mut env, &mut owner),
+            BlocksEnd::Entered,
+            "the owner goes on"
+        );
+        assert_eq!(owner.entered, [2, 4, 6]);
+        assert_eq!(core.registers().pc, at(6));
+        assert_eq!(owner.cleared, 0);
+    }
+
+    #[test]
+    fn blocks_stop_before_what_is_for_the_owner() {
+        for (name, opcode) in [
+            ("xpaclri", 0xD503_20FF),
+            ("isb", OP_ISB),
+            ("ic ivau, x1", 0xD50B_7521),
+            ("sm4e v0.4s, v1.4s", 0xCEC0_8420),
+            ("udf #0", 0),
+        ] {
+            let mut env = TestEnv::new(0);
+            env.load_program(BASE_PC, &[0x9100_0400, opcode]);
+            let mut core = core_at(BASE_PC);
+            let mut owner = Entries::until(None);
+            assert_eq!(
+                core.run_blocks(&mut env, &mut owner),
+                BlocksEnd::NotHere,
+                "{name}"
+            );
+            assert_eq!(core.registers().pc, at(1), "{name}");
+            assert_eq!(core.registers().x[0], 1, "{name}");
+            assert_eq!(env.isb_calls, 0, "{name}");
+        }
+        for pc in [
+            at(100),
+            GuestVAddr::new(BASE_PC.get() + 2),
+            GuestVAddr::new(BASE_PC.get() | 1 << 56),
+        ] {
+            let mut env = TestEnv::new(0);
+            env.load_program(BASE_PC, &[OP_NOP]);
+            // Where the address would lead if nobody looked at it.
+            env.code.insert(GuestVAddr::new(BASE_PC.get() + 2), OP_NOP);
+            env.code
+                .insert(GuestVAddr::new(BASE_PC.get() | 1 << 56), OP_NOP);
+            let mut core = core_at(pc);
+            let mut owner = Entries::until(None);
+            assert_eq!(core.run_blocks(&mut env, &mut owner), BlocksEnd::NotHere);
+            assert_eq!(core.registers().pc, pc);
+        }
+    }
+
+    #[test]
+    fn blocks_run_barriers_and_stop_at_a_breakpoint() {
+        let mut env = TestEnv::new(0);
+        env.load_program(BASE_PC, &[OP_DMB_SY, OP_DSB_SY, 0xD420_0840]);
+        let mut core = core_at(BASE_PC);
+        let mut owner = Entries::until(None);
+        assert_eq!(
+            core.run_blocks(&mut env, &mut owner),
+            BlocksEnd::Halt(HaltReason::Breakpoint {
+                pc: at(2),
+                imm: 0x42
+            })
+        );
+        assert_eq!(core.registers().pc, at(2));
+        assert_eq!(owner.entered, []);
+        assert_eq!(owner.cleared, 0);
     }
 }

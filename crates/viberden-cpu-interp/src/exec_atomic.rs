@@ -1,5 +1,7 @@
 //! Decoding and execution of A64 LL/SC exclusives, ordered loads/stores, and LSE atomics.
 
+use std::sync::atomic::{Ordering, fence};
+
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{CpuEnv, CpuMemoryFault, HaltReason, MemoryAccessKind, MemoryFaultKind};
 
@@ -84,6 +86,34 @@ pub(crate) enum AtomicInst {
         rn: u8,
         rt: u8,
     },
+}
+
+/// What an instruction does with the reservation of its core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExclusiveUse {
+    /// Makes one at the address in `rn`.
+    Load { rn: u8 },
+    /// Uses it up, for `size` bytes at the address in `rn`.
+    Store { rn: u8, size: u8 },
+}
+
+impl AtomicInst {
+    pub(crate) const fn exclusive_use(self) -> Option<ExclusiveUse> {
+        match self {
+            Self::LoadExcl { rn, .. } | Self::LoadExclPair { rn, .. } => {
+                Some(ExclusiveUse::Load { rn })
+            }
+            Self::StoreExcl { width, rn, .. } => Some(ExclusiveUse::Store {
+                rn,
+                size: width_bytes(width),
+            }),
+            Self::StoreExclPair { width, rn, .. } => Some(ExclusiveUse::Store {
+                rn,
+                size: pair_bytes(width),
+            }),
+            _ => None,
+        }
+    }
 }
 
 const fn width_from_size(size: u32) -> MemWidth {
@@ -438,12 +468,14 @@ pub(crate) fn execute<E: CpuEnv>(
                 MemWidth::X => env.read_u64(addr),
             }
             .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+            fence(Ordering::Acquire);
             core.write_gpr_or_zr(rt, val);
         }
         AtomicInst::StoreOrdered { width, rn, rt } => {
             let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
             check_align(pc, addr, width_bytes(width), MemoryAccessKind::Write)?;
             let val = core.read_gpr_or_zr(rt);
+            fence(Ordering::Release);
             match width {
                 MemWidth::B => env.write_u8(addr, low_u8_64(val)),
                 MemWidth::H => env.write_u16(addr, low_u16_64(val)),
@@ -451,6 +483,8 @@ pub(crate) fn execute<E: CpuEnv>(
                 MemWidth::X => env.write_u64(addr, val),
             }
             .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+            // A later ordered load may not be seen before this store.
+            fence(Ordering::SeqCst);
         }
         AtomicInst::Cas { width, rs, rn, rt } => exec_cas(core, env, pc, width, rs, rn, rt)?,
         AtomicInst::Casp { width, rs, rn, rt } => exec_casp(core, env, pc, width, rs, rn, rt)?,
@@ -478,6 +512,8 @@ fn exec_load_excl<E: CpuEnv>(
     check_align(pc, addr, size, MemoryAccessKind::Read)?;
     let val =
         read_excl_width(env, addr, width).map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+    // As `LDAXR`: more order than `LDXR` asks for, which costs nothing on this host.
+    fence(Ordering::Acquire);
     core.set_exclusive(ExclusiveReservation {
         addr,
         size,
@@ -511,6 +547,7 @@ fn exec_store_excl<E: CpuEnv>(
     }
     let val = core.read_gpr_or_zr(rt);
     let (expected_lo, _) = split_u128(res.expected);
+    fence(Ordering::Release);
     let committed = write_excl_width(env, addr, width, val, expected_lo)
         .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
     core.clear_local_exclusive();
@@ -545,6 +582,7 @@ fn exec_load_excl_pair<E: CpuEnv>(
             (lo, hi, raw)
         }
     };
+    fence(Ordering::Acquire);
     core.set_exclusive(ExclusiveReservation {
         addr,
         size,
@@ -579,6 +617,7 @@ fn exec_store_excl_pair<E: CpuEnv>(
     }
     let v1 = core.read_gpr_or_zr(rt);
     let v2 = core.read_gpr_or_zr(rt2);
+    fence(Ordering::Release);
     let committed = match width {
         PairWidth::W64 => {
             let packed = join_u64(low_u32_64(v1), low_u32_64(v2));
@@ -771,6 +810,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::core::{BlockOwner, BlocksEnd};
     use crate::decode::decode_a64;
 
     const BASE_PC: GuestVAddr = GuestVAddr::new(0x0000_0008_0000_3000);
@@ -1962,5 +2002,157 @@ mod tests {
             decode_a64(enc_lse!(3, true, false, 0, true, 4, 0, 2)), // Rs != 31
             DecodeOutcome::Undefined
         );
+    }
+
+    /// Holds one reservation for the core, and notes what is asked of it.
+    #[derive(Default)]
+    struct Holder {
+        held: Option<u128>,
+        calls: Vec<(&'static str, u128)>,
+    }
+
+    impl BlockOwner for Holder {
+        fn enter(&mut self, _ctx: &CpuContext) -> bool {
+            false
+        }
+        fn mark_exclusive(&mut self, addr: GuestVAddr) {
+            self.calls.push(("mark", addr.get().into()));
+        }
+        fn keep_exclusive(&mut self, value: u128) {
+            self.calls.push(("keep", value));
+            self.held = Some(value);
+        }
+        fn take_exclusive(&mut self, addr: GuestVAddr) -> Option<u128> {
+            self.calls.push(("take", addr.get().into()));
+            self.held.take()
+        }
+        fn clear_exclusive(&mut self) {
+            self.calls.push(("clear", 0));
+            self.held = None;
+        }
+    }
+
+    const SVC: u32 = 0xD400_0001;
+
+    /// Runs `code` and an `SVC` for `owner`, with `x1` at the data. Returns the registers.
+    fn run_for(
+        owner: &mut Holder,
+        env: &mut AtomicEnv,
+        code: &[u32],
+        x: &[(usize, u64)],
+    ) -> CpuContext {
+        for (at, &opcode) in (BASE_PC.get()..).step_by(4).zip(code.iter().chain(&[SVC])) {
+            env.code.insert(GuestVAddr::new(at), opcode);
+        }
+        let mut ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        ctx.x[1] = DATA_BASE;
+        for &(register, value) in x {
+            ctx.x[register] = value;
+        }
+        let mut interp = InterpA64::new();
+        interp.take_over(&ctx);
+        assert_eq!(
+            interp.run_blocks(env, owner),
+            BlocksEnd::Halt(HaltReason::Svc { imm: 0 })
+        );
+        interp.registers().clone()
+    }
+
+    #[test]
+    fn the_owner_holds_the_reservation() {
+        let data = u128::from(DATA_BASE);
+        // Every width, one register and two: load to x0 (and x3), store of x2 (and x5), status in w4.
+        for (load, store, size) in [
+            (0x085F_7C20, 0x0804_7C22, 1),
+            (0x485F_7C20, 0x4804_7C22, 2),
+            (0x885F_7C20, 0x8804_7C22, 4),
+            (0xC85F_7C20, 0xC804_7C22, 8),
+            (0x887F_0C20, 0x8824_1422, 8),
+            (0xC87F_0C20, 0xC824_1422, 16),
+        ] {
+            let mut env = AtomicEnv::new();
+            let before: [u8; 16] = std::array::from_fn(|i| u8::try_from(i).unwrap() + 0x81);
+            env.put_bytes(DATA_BASE, &before);
+            let mut value = [0; 16];
+            value[..size].copy_from_slice(&before[..size]);
+            let value = u128::from_le_bytes(value);
+
+            let mut owner = Holder::default();
+            run_for(&mut owner, &mut env, &[load], &[]);
+            assert_eq!(
+                owner.calls,
+                [("mark", data), ("keep", value), ("clear", 0)],
+                "{size} bytes: load, then the call to the kernel"
+            );
+            owner.held = Some(value);
+            owner.calls.clear();
+            // Another run, as when the translation did the load.
+            let words = [
+                (2, 0x1111_1111_1111_1111),
+                (4, 7),
+                (5, 0x2222_2222_2222_2222),
+            ];
+            let ctx = run_for(&mut owner, &mut env, &[store], &words);
+            assert_eq!(owner.calls[0], ("take", data), "{size} bytes");
+            assert_eq!(ctx.x[4], 0, "{size} bytes: the store goes through");
+            let after: [u8; 16] = env.read_bytes(GuestVAddr::new(DATA_BASE)).unwrap();
+            assert!(after[..size].iter().all(|b| matches!(b, 0x11 | 0x22)));
+            assert_eq!(after[size..], before[size..], "{size} bytes");
+
+            owner.held = None;
+            owner.calls.clear();
+            let ctx = run_for(&mut owner, &mut env, &[load, 0xD503_3F5F, store], &words);
+            assert_eq!(ctx.x[4], 1, "{size} bytes: CLREX in between");
+            let calls: Vec<&str> = owner.calls.iter().map(|call| call.0).collect();
+            assert_eq!(calls, ["mark", "keep", "clear", "take", "clear"]);
+            // The owner lost it, although this environment still has its own.
+            env.phys_res = Some((GuestVAddr::new(DATA_BASE), u8::try_from(size).unwrap()));
+            let ctx = run_for(&mut owner, &mut env, &[store], &words);
+            assert_eq!(ctx.x[4], 1, "{size} bytes: no reservation");
+        }
+    }
+
+    #[test]
+    fn a_load_that_faults_leaves_no_reservation() {
+        let mut env = AtomicEnv::new();
+        env.fault_read_addr = Some(DATA_BASE);
+        env.code.insert(BASE_PC, 0xC85F_7C20);
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        core.ctx_mut().x[1] = DATA_BASE;
+        let mut owner = Holder::default();
+        assert!(matches!(
+            core.run_blocks(&mut env, &mut owner),
+            BlocksEnd::Halt(HaltReason::MemoryFault { pc: BASE_PC, .. })
+        ));
+        assert_eq!(owner.calls, [("mark", u128::from(DATA_BASE)), ("clear", 0)]);
+    }
+
+    #[test]
+    fn an_atomic_that_has_to_try_again_looks_at_the_interrupts_of_the_owner() {
+        let owners = viberden_types::cpu::CpuInterruptController::new(None);
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        })
+        .interrupted_by(owners.handle());
+        core.ctx_mut().x[1] = DATA_BASE;
+        let mut env = AtomicEnv::new();
+        env.code.insert(BASE_PC, 0xF822_0020); // ldadd x2, x0, [x1]
+        env.fail_writes_left = 3;
+        env.interrupt_on_retry = Some((owners.handle(), InterruptMask::BREAK_LOOP));
+        assert_eq!(
+            core.run_blocks(&mut env, &mut Holder::default()),
+            BlocksEnd::Halt(HaltReason::Interrupt(
+                ActiveInterrupts::new(InterruptMask::BREAK_LOOP).unwrap()
+            ))
+        );
+        assert_eq!(env.write_excl_calls, 3);
+        assert_eq!(core.registers().pc, BASE_PC);
     }
 }

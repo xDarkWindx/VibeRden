@@ -1,5 +1,7 @@
 //! Execution of A64 Branches, Exception Generating & System instructions.
 
+use std::sync::atomic::{Ordering, fence};
+
 use viberden_types::addr::GuestVAddr;
 use viberden_types::cpu::{CpuEnv, CpuMemoryFault, Fpcr, Fpsr, Pstate};
 
@@ -95,6 +97,12 @@ pub(crate) fn execute<E: CpuEnv>(
         BranchSysInst::Svc { imm } => ExecStep::Svc { imm },
         BranchSysInst::Brk { imm } => ExecStep::Breakpoint { imm },
         BranchSysInst::Nop => ExecStep::NextPc(next_seq),
+        BranchSysInst::Barrier => {
+            // Whatever the domain and the type: the host has no weaker fence that orders a store
+            // before a later load.
+            fence(Ordering::SeqCst);
+            ExecStep::NextPc(next_seq)
+        }
         BranchSysInst::Clrex => {
             core.clear_local_exclusive();
             env.clear_exclusive();

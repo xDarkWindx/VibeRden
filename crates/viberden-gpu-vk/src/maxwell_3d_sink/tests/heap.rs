@@ -10,7 +10,8 @@ use viberden_types::GpuVAddr;
 
 use super::super::tic::compute_block_linear_mip_layout_stack;
 use super::drawn_textures::{
-    BLUE, CONSTANTS, GREEN, PROGRAMS, RED, SIDE, Scene, TARGET, TEXTURE, block_surface, bytes_of,
+    BLUE, CONSTANTS, GREEN, LINE, PLAIN, PROGRAMS, RED, SIDE, Scene, TARGET, TEXTURE,
+    block_surface, bytes_of,
 };
 use super::{
     PRED_PT, build_shader_stream, enc_exit, enc_ipa, enc_ldc_b32, make_tic_a8b8g8r8, make_tsc,
@@ -38,12 +39,17 @@ fn header(number: u32) -> [u32; 8] {
 
 impl Heap {
     fn new(slots: u32) -> Self {
-        // TEX.B R0, [R2], handle R4, 2D, RGBA
+        Self::of_kind(PLAIN, slots, "image_alias=land")
+    }
+
+    /// The program reads textures of kind `kind`.
+    fn of_kind(kind: u64, slots: u32, policy: &str) -> Self {
+        // TEX.B R0, [R2], handle R4, RGBA
         const TEX_B: u64 =
-            (0xDE80 << 48) | (7 << 51) | (0xF << 31) | (2 << 28) | (4 << 20) | PRED_PT | (2 << 8);
+            (0xDE80 << 48) | (7 << 51) | (0xF << 31) | (4 << 20) | PRED_PT | (2 << 8);
         // R4 = R4 & 0xFFFFF
         const HANDLE: u64 = (0x0400 << 48) | (0xF_FFFF << 20) | PRED_PT | (4 << 8) | 4;
-        let mut scene = Scene::new(GpuResidencyMode::Resident);
+        let mut scene = Scene::with_policy(GpuResidencyMode::Resident, policy);
         let interpolated = [
             PixelImap::Perspective,
             PixelImap::Perspective,
@@ -57,7 +63,7 @@ impl Heap {
                 HANDLE,
                 enc_ipa(2, 0x20),
                 enc_ipa(3, 0x21),
-                TEX_B,
+                TEX_B | (kind << 28),
                 enc_exit(),
             ],
         );
@@ -287,6 +293,44 @@ fn a_surface_shows_through_every_slot_over_its_memory_for_as_long_as_it_holds_th
     assert_eq!(shown(&mut heap), after_write);
     heap.scene.paint(surfaces[1], 0, RED);
     assert_eq!(shown(&mut heap), [green, red, green, guest, red, green]);
+    assert_eq!(heap.full_walks(), 1);
+    heap.finish();
+}
+
+#[test]
+fn a_line_over_a_surface_shows_its_latest_first_row_without_a_trip_through_memory() {
+    const DRAWN: u64 = TEXTURE + 0x8000;
+    let mut heap = Heap::of_kind(LINE, 4, "image_alias=gpu");
+    heap.put(1, make_tic_a8b8g8r8(DRAWN, SIDE, 1, true, 0, 0));
+    heap.scene.bus.cpu_write(DRAWN, &[0x11; 0x1000]);
+    assert_eq!(heap.show(1), [0x11; 4]);
+
+    let surface = block_surface(DRAWN, SIDE, 8, 0);
+    let before = heap.scene.bus.land_calls;
+    for (first_row, color, shown) in [(0, RED, RED), (4, GREEN, RED), (0, BLUE, BLUE)] {
+        heap.scene.paint(surface, first_row, color);
+        assert_eq!(heap.show(1), bytes_of(shown));
+        assert_eq!(heap.show(1), bytes_of(shown));
+    }
+    // Only what was shown, once for each draw.
+    assert_eq!(heap.scene.bus.land_calls - before, 6);
+    let copies = |heap: &Heap| heap.scene.sink.perf.wk_mc_copies.load(Ordering::Relaxed);
+    assert_eq!(copies(&heap), 3);
+
+    // The guest gets the picture and writes over it.
+    heap.land(DRAWN);
+    heap.scene.bus.cpu_write(DRAWN, &[0x77; 0x1000]);
+    assert_eq!(heap.show(1), [0x77; 4]);
+    heap.scene.paint(surface, 0, GREEN);
+    assert_eq!(heap.show(1), bytes_of(GREEN));
+    assert_eq!(copies(&heap), 4);
+
+    // A slot over a part of a surface costs no copy.
+    heap.scene
+        .paint(block_surface(DRAWN + 0x1000, SIDE, 16, 0), 0, RED);
+    heap.put(2, make_tic_a8b8g8r8(DRAWN + 0x1000, SIDE, 1, true, 0, 0));
+    assert_eq!(heap.show(1), bytes_of(GREEN));
+    assert_eq!(copies(&heap), 4);
     assert_eq!(heap.full_walks(), 1);
     heap.finish();
 }

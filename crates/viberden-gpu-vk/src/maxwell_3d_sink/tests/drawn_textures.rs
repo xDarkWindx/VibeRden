@@ -42,7 +42,7 @@ pub(super) const SIDE: u32 = 16;
 /// Kinds of texture in a TEX instruction.
 pub(super) const PLAIN: u64 = 0b010;
 pub(super) const ARRAY: u64 = 0b011;
-const LINE: u64 = 0;
+pub(super) const LINE: u64 = 0;
 const CUBE: u64 = 0b110;
 const CUBE_ARRAY: u64 = 0b111;
 /// Directions along which a cube shows its faces, in the order of its layers.

@@ -1059,8 +1059,16 @@ pub(super) fn try_resolve_resident_tex_binding(
     let (bound, phys_ranges) = texture.bind_whole(ctx, bus)?;
     ctx.through_memory = match &phys_ranges {
         _ if bound => return Ok((true, phys_ranges)),
-        _ if speculative_heap => "heap",
         None => "footprint",
+        // Most slots over a part of a surface are left from another use of the memory, and a copy
+        // for each of them after every draw is work for nothing.
+        Some(phys_ranges)
+            if speculative_heap
+                && (ctx.surfaces.drawn_on(phys_ranges))
+                    .any(|surface| surface.key.phys_ranges != *phys_ranges) =>
+        {
+            "heap"
+        }
         Some(phys_ranges) => match texture.bind_converted(phys_ranges, ctx) {
             Ok(()) => return Ok((true, None)),
             Err(why) => why,

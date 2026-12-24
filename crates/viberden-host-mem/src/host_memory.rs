@@ -11,7 +11,7 @@ use viberden_memory_model::{
     ArmRoPagesOutcome, CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite,
     CpuWriteAction, CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DisarmOutcome,
     DrainStats, EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr,
-    KernelZeroKind, PageLedger, PageLedgerError, PageProtectionState, PageSnapshot,
+    HostPageAccess, KernelZeroKind, PageLedger, PageLedgerError, PageProtectionState, PageSnapshot,
     ProducerDiscardReason, ProducerOwner, ReadTrapMode, ReadbackError, ReadbackLandingResult,
     ReadbackTicket, WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with,
     decide_cpu_read, decide_cpu_write,
@@ -195,6 +195,9 @@ fn scan_read_producers(
             let snap = ledger
                 .page_snapshot(page)
                 .map_err(|_| CoherenceFaultKind::LedgerError)?;
+            if snap.producers_in_ram {
+                continue;
+            }
             let decision = decide_cpu_read(CpuReadDecisionInput {
                 protection_state: snap.protection_state,
                 producer_fence_seq: snap.max_producer_fence_seq(),
@@ -224,6 +227,15 @@ fn scan_read_producers(
         }
     }
     Ok((None, shadow_verify))
+}
+
+/// Whether guest RAM got the bytes that the GPU holds from copies of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FromCopies {
+    Done,
+    /// There is no copy of this write yet. It may be on its way.
+    Coming(ProducerOwner, WorkSeq),
+    Missing,
 }
 
 /// Guest physical page and permissions a guest virtual page maps to.
@@ -316,13 +328,11 @@ struct StagedFastmemCommit<'a> {
     undo_log: Vec<(u64, u64, VmProtect, VmProtect)>,
 }
 
-const fn ledger_state_cap(state: PageProtectionState) -> VmProtect {
-    match state {
-        PageProtectionState::Producer | PageProtectionState::Landing(_) => VmProtect::NoAccess,
-        PageProtectionState::Armed => VmProtect::ReadOnly,
-        PageProtectionState::Untracked
-        | PageProtectionState::Quiet
-        | PageProtectionState::Volatile => VmProtect::ReadWrite,
+const fn vm_protect_of(access: HostPageAccess) -> VmProtect {
+    match access {
+        HostPageAccess::NoAccess => VmProtect::NoAccess,
+        HostPageAccess::ReadOnly => VmProtect::ReadOnly,
+        HostPageAccess::ReadWrite => VmProtect::ReadWrite,
     }
 }
 
@@ -336,9 +346,7 @@ fn effective_shared_page_protect(
     let page = paddr.page_index();
     let ledger_cap = ledger
         .page_snapshot(page)
-        .map_or(VmProtect::NoAccess, |snap| {
-            ledger_state_cap(snap.protection_state)
-        });
+        .map_or(VmProtect::NoAccess, |snap| vm_protect_of(snap.cpu_access()));
     let mut eff = guest_prot.most_restrictive(ledger_cap);
     if reserved_pages.contains(&page) {
         eff = eff.most_restrictive(VmProtect::ReadOnly);
@@ -529,14 +537,14 @@ fn effective_shared_protect_runs(
 ) -> Vec<(u64, u64, VmProtect)> {
     let guest_prot = VmProtect::from_guest_perms(perms);
     let mut runs: Vec<(u64, u64, VmProtect)> =
-        match ledger.protection_state_runs(PageIndex::new(pa_page), len) {
+        match ledger.cpu_access_runs(PageIndex::new(pa_page), len) {
             Ok(states) => states
                 .into_iter()
-                .map(|(page, count, state)| {
+                .map(|(page, count, access)| {
                     (
                         page.get(),
                         count,
-                        guest_prot.most_restrictive(ledger_state_cap(state)),
+                        guest_prot.most_restrictive(vm_protect_of(access)),
                     )
                 })
                 .collect(),
@@ -3693,6 +3701,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             return Err(fault(addr, len, CoherenceFaultKind::Other));
         };
 
+        // A copy that was newer writes away when it came is not waited for again.
+        let mut waited = false;
         let mut budget = self.retry_budget(guest_page_count(addr, len));
         if skip_producer_land && mark_exclusive_core.is_none() {
             // Fast path for GPU-coherent reads (`DirtySurfaceIndex` already landed exact overlaps):
@@ -3722,7 +3732,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         }
 
         let needs_shadow_verify = loop {
-            let state = self
+            let mut state = self
                 .lock_gate()
                 .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
             let epoch = self.translator.translate_range(addr, len, segments)?;
@@ -3739,7 +3749,20 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 {
                     // Clean sub-page bytes on an SSBO Producer page can be read directly from RAM.
                 } else {
+                    let filled = self
+                        .fill_from_copies(&mut state, segments)
+                        .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
                     drop(state);
+                    match filled {
+                        FromCopies::Done => continue,
+                        FromCopies::Coming(owner, written)
+                            if !std::mem::replace(&mut waited, true)
+                                && self.lander.wait_for_copy(owner, written) =>
+                        {
+                            continue;
+                        }
+                        _ => {}
+                    }
                     self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
                     self.wait_and_land_outside_gate(req, &mut budget)
                         .map_err(|err| Self::map_land_err(addr, len, err))?;
@@ -3810,6 +3833,63 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             self.verify_shadow_segments(addr, len, segments, dst)?;
         }
         Ok(())
+    }
+
+    /// Brings what the GPU holds on the pages of `segments` to guest RAM from copies of it. The GPU
+    /// keeps the pages, and the CPU may read them until the next GPU write.
+    fn fill_from_copies(
+        &self,
+        state: &mut CoherenceState,
+        segments: &[GuestMappedSegment],
+    ) -> Result<FromCopies, HostMemoryError> {
+        if !self.lander.has_copies() || state.read_trap_mode == ReadTrapMode::Verify {
+            return Ok(FromCopies::Missing);
+        }
+        for seg in segments {
+            let Some((start_page, end_page)) = page_span_for_range(seg.paddr, seg.len) else {
+                return Ok(FromCopies::Missing);
+            };
+            for page in (start_page..end_page).map(PageIndex::new) {
+                let snap = state.ledger.page_snapshot(page)?;
+                match snap.protection_state {
+                    PageProtectionState::Producer if !snap.producers_in_ram => {}
+                    PageProtectionState::Landing(_) => return Ok(FromCopies::Missing),
+                    _ => continue,
+                }
+                let mut pieces = Vec::new();
+                for write in state.ledger.writes_on_page(page)? {
+                    let mut bytes = vec![0; usize::try_from(write.len.get()).unwrap_or(0)];
+                    let (owner, written) = (write.owner, write.work_seq());
+                    if !self
+                        .lander
+                        .read_copy(owner, written, write.paddr, &mut bytes)
+                    {
+                        return Ok(FromCopies::Coming(owner, written));
+                    }
+                    pieces.push((write, bytes));
+                }
+                for (write, bytes) in &pieces {
+                    self.device_memory.write_physical(write.paddr, bytes)?;
+                    // Reservations on the bytes are on this page, which gets its protection below.
+                    let _ = self
+                        .exclusive_monitor
+                        .invalidate_physical_range_returning_cleared(write.paddr, write.len);
+                }
+                let _ = state.ledger.note_producers_in_ram(page)?;
+                if let Some(binding) = &self.fastmem {
+                    sync_shared_fastmem_for_physical_pages(
+                        binding,
+                        &self.device_memory,
+                        &state.ledger,
+                        &self.trapped_reservation_pages(),
+                        &[page],
+                        &self.fastmem_vm_failures,
+                        &self.fastmem_protection_updates,
+                    )?;
+                }
+            }
+        }
+        Ok(FromCopies::Done)
     }
 
     /// Checks whether all `PageProtectionState::Producer` sub-slices of `segments` can safely

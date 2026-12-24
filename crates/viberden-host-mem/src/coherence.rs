@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, RwLock, RwLockWriteGuard, TryLockError};
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
     CoherenceFaultKind, CpuWriteLogBank, DecisionReason, GuestAccessError, MappingEpochClock,
-    PageLedger, PageRewatchConfig, ReadTrapMode,
+    PageLedger, PageRewatchConfig, ProducerOwner, ReadTrapMode,
 };
 use viberden_types::{
     ByteLen, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, GuestVAddr,
@@ -530,6 +530,31 @@ pub trait ProducerLander {
         _ranges: &[(GuestPAddr, ByteLen)],
     ) -> Result<bool, CoherenceFaultKind> {
         Ok(false)
+    }
+
+    /// Whether [`Self::read_copy`] may have anything now.
+    fn has_copies(&self) -> bool {
+        false
+    }
+
+    /// Reads bytes that the GPU holds from a copy of what the write `written` of `owner` left
+    /// there. Returns `false` if there is none.
+    ///
+    /// Implementations must never wait or re-enter `HostMemory`.
+    fn read_copy(
+        &self,
+        _owner: ProducerOwner,
+        _written: WorkSeq,
+        _paddr: GuestPAddr,
+        _dst: &mut [u8],
+    ) -> bool {
+        false
+    }
+
+    /// Waits for the copy of what the write `written` of `owner` left, if one is on its way, and
+    /// tells whether it is there. Called outside all host-memory locks.
+    fn wait_for_copy(&self, _owner: ProducerOwner, _written: WorkSeq) -> bool {
+        false
     }
 
     /// Verification oracle hook for `ReadTrapMode::Verify` (invoked outside `SessionCoherenceGate`

@@ -7263,3 +7263,258 @@ fn back_write_drains_full_write_log_and_retries_once() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].paddr, GuestPAddr::new(PAGE + 0x20));
 }
+
+/// Has copies of what the GPU wrote, and refuses to bring anything back.
+#[derive(Debug, Default)]
+struct CopyLander {
+    /// The write, where it starts and its bytes.
+    copies: Mutex<Vec<(WorkSeq, u64, Vec<u8>)>>,
+    /// Copies that are there after a wait.
+    coming: Mutex<Vec<(WorkSeq, u64, Vec<u8>)>>,
+    pieces_read: AtomicUsize,
+    waits: AtomicUsize,
+}
+
+impl ProducerLander for Arc<CopyLander> {
+    fn wait_and_land(&self, _req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
+        Err(CoherenceFaultKind::Other)
+    }
+
+    fn has_copies(&self) -> bool {
+        !self.copies.lock().unwrap().is_empty() || !self.coming.lock().unwrap().is_empty()
+    }
+
+    fn read_copy(
+        &self,
+        _owner: ProducerOwner,
+        written: WorkSeq,
+        paddr: GuestPAddr,
+        dst: &mut [u8],
+    ) -> bool {
+        self.pieces_read.fetch_add(1, Ordering::Relaxed);
+        self.copies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(of, ..)| *of == written)
+            .find_map(|(_, start, bytes)| {
+                let from = usize::try_from(paddr.get().checked_sub(*start)?).unwrap();
+                bytes.get(from..from + dst.len())
+            })
+            .is_some_and(|bytes| {
+                dst.copy_from_slice(bytes);
+                true
+            })
+    }
+
+    fn wait_for_copy(&self, _owner: ProducerOwner, written: WorkSeq) -> bool {
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        let coming = std::mem::take(&mut *self.coming.lock().unwrap());
+        let there = coming.iter().any(|(of, ..)| *of == written);
+        self.copies.lock().unwrap().extend(coming);
+        there
+    }
+}
+
+/// Memory with `pages` pages at `PAGE`, and where the guest sees them.
+struct CopyHost {
+    host: Arc<HostMemory<FlatGuestMap, Arc<CopyLander>>>,
+    lander: Arc<CopyLander>,
+    arena: Arc<FastmemArena>,
+    va: GuestVAddr,
+    pa: GuestPAddr,
+}
+
+impl CopyHost {
+    fn new(read_trap_mode: ReadTrapMode) -> Self {
+        let hp = probe_host_page_size().unwrap();
+        let gran = probe_allocation_granularity().unwrap().max(PAGE);
+        let dram_bytes = ByteLen::new(gran * 2);
+        let bits = gran.trailing_zeros() + 3;
+        let (memory, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, bits).unwrap();
+        let config = HostMemoryConfig {
+            dram_bytes,
+            host_page_size: hp,
+            read_trap_mode,
+            ..small_config(1, 4, 64, 4)
+        };
+        let lander = Arc::new(CopyLander::default());
+        let host = HostMemory::with_fastmem(
+            config,
+            memory,
+            FlatGuestMap::new(),
+            Arc::clone(&lander),
+            Arc::clone(&arena),
+        )
+        .unwrap();
+        host.register_writer(WriterId::CpuCore(0)).unwrap();
+        host.register_writer(WriterId::HleService(0)).unwrap();
+        let (va, pa) = (GuestVAddr::new(gran), GuestPAddr::new(gran));
+        let perms = GuestPagePerms::READ_WRITE;
+        host.apply_va_backing_change(
+            &[(pa, ByteLen::new(gran))],
+            &[VaBackingUpdate {
+                va_start: va,
+                len: ByteLen::new(gran),
+                mapping: Some((pa, perms)),
+            }],
+            MappingEpoch::new(1),
+            |tr| tr.prepare_map_pages(va, pa, gran / PAGE, perms),
+            |_, prep| {
+                let _ = prep.commit();
+            },
+        )
+        .unwrap();
+        host.device_memory()
+            .write_physical(pa, &[0x11; 2 * PAGE as usize])
+            .unwrap();
+        Self {
+            host: Arc::new(host),
+            lander,
+            arena,
+            va,
+            pa,
+        }
+    }
+
+    /// The GPU writes `len` bytes at `at` with image `image`.
+    fn draw(&self, image: u32, at: u64, len: u64, written: u64) {
+        self.host
+            .advance_image_producer_work_seq(
+                make_image_handle(image),
+                &[(GuestPAddr::new(self.pa.get() + at), ByteLen::new(len))],
+                GpuFenceSeq::new(written),
+                WorkSeq::new(written),
+            )
+            .unwrap();
+    }
+
+    fn copy(&self, at: u64, len: usize, written: u64, byte: u8) -> (WorkSeq, u64, Vec<u8>) {
+        (WorkSeq::new(written), self.pa.get() + at, vec![byte; len])
+    }
+
+    fn read(&self, at: u64, len: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; len];
+        self.host
+            .open_producer_view(WriterId::HleService(0))
+            .unwrap()
+            .read_bytes(GuestVAddr::new(self.va.get() + at), &mut bytes)
+            .ok()?;
+        Some(bytes)
+    }
+
+    /// Whether the guest reads and writes the page at `at` without a trap.
+    fn direct(&self, at: u64) -> (bool, bool) {
+        let direct = |write| {
+            self.arena.classify_access(self.va.get() + at, 1, write)
+                == crate::fastmem::FastmemAccessCause::Marked
+        };
+        (direct(false), direct(true))
+    }
+
+    fn pieces_read(&self) -> usize {
+        self.lander.pieces_read.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn the_cpu_reads_what_the_gpu_wrote_from_copies_until_the_next_write() {
+    let memory = CopyHost::new(ReadTrapMode::Owner);
+    let epoch = memory.host.global_write_epoch();
+    // The second image is on a part of the first, which goes on in the next page.
+    memory.draw(1, 0x100, PAGE, 5);
+    memory.draw(2, 0x140, 0x20, 6);
+    assert!(memory.host.global_write_epoch() > epoch);
+    assert_eq!(memory.direct(0), (false, false));
+    assert_eq!(memory.read(0x110, 1), None, "there is no copy");
+    assert_eq!(memory.lander.waits.load(Ordering::Relaxed), 0);
+
+    let first = memory.copy(0x100, PAGE as usize, 5, 0xA);
+    memory.lander.copies.lock().unwrap().push(first);
+    assert_eq!(memory.read(0x110, 1), None, "one of the two");
+    let second = memory.copy(0x140, 0x20, 6, 0xB);
+    memory.lander.copies.lock().unwrap().push(second);
+    assert_eq!(memory.read(0x110, 1), Some(vec![0xA]));
+    let read = memory.pieces_read();
+    let mut page = vec![0x11; PAGE as usize];
+    page[0x100..].fill(0xA);
+    page[0x140..0x160].fill(0xB);
+    assert_eq!(memory.read(0, PAGE as usize), Some(page));
+    assert_eq!(memory.pieces_read(), read, "guest memory has the page now");
+    // Writes still have to wait for the GPU, and so has the page that nobody read.
+    assert_eq!(memory.direct(0), (true, false));
+    assert_eq!(memory.direct(PAGE), (false, false));
+    let write = |at: u64| {
+        let writer = WriterId::CpuCore(0);
+        let mut view = memory.host.open_producer_view(writer).unwrap();
+        view.write_bytes(GuestVAddr::new(memory.va.get() + at), writer, &[1])
+    };
+    assert!(write(0x110).is_err());
+    assert_eq!(memory.read(0x110, 1), Some(vec![0xA]));
+
+    let across = memory.read(PAGE - 1, 0x102).unwrap();
+    assert_eq!(across[..0x101], [0xA; 0x101]);
+    assert_eq!(across[0x101], 0x11);
+    assert_eq!(memory.direct(PAGE), (true, false));
+
+    // The next write makes the bytes in guest memory old, also those of the other page.
+    let epoch = memory.host.global_write_epoch();
+    memory.draw(1, 0x100, PAGE, 7);
+    assert!(memory.host.global_write_epoch() > epoch);
+    assert_eq!(memory.direct(0), (false, false));
+    assert_eq!(memory.direct(PAGE), (false, false));
+    assert_eq!(memory.read(0x110, 1), None);
+    let newer = memory.copy(0x100, PAGE as usize, 7, 0xC);
+    memory.lander.copies.lock().unwrap().push(newer);
+    assert_eq!(
+        memory.read(0x13F, 2),
+        Some(vec![0xC, 0xC]),
+        "the last write"
+    );
+}
+
+#[test]
+fn a_read_waits_once_for_a_copy_that_is_coming() {
+    let memory = CopyHost::new(ReadTrapMode::Owner);
+    memory.draw(1, 0, 0x100, 5);
+    let waits = || memory.lander.waits.load(Ordering::Relaxed);
+    let copy = memory.copy(0, 0x100, 5, 0xA);
+    memory.lander.coming.lock().unwrap().push(copy);
+    assert_eq!(memory.read(0x10, 1), Some(vec![0xA]));
+    assert_eq!(waits(), 1);
+    // The copy that comes has less than the image, so waiting again would not help.
+    memory.draw(1, 0, 0x100, 6);
+    let copy = memory.copy(0, 0x80, 6, 0xB);
+    memory.lander.coming.lock().unwrap().push(copy);
+    assert_eq!(memory.read(0x10, 1), None);
+    assert_eq!(waits(), 2);
+}
+
+#[test]
+fn bytes_from_a_copy_end_the_reservations_on_them() {
+    let memory = CopyHost::new(ReadTrapMode::Owner);
+    let mut cpu = HostCpuMemoryAdapter::new(memory.host.as_ref(), 0, 1000, 19_200_000).unwrap();
+    assert_eq!(cpu.read_exclusive_u32(memory.va), Ok(0x1111_1111));
+    memory.draw(1, 0, 0x100, 5);
+    let copy = memory.copy(0, 0x100, 5, 0xA);
+    memory.lander.copies.lock().unwrap().push(copy);
+    assert_eq!(memory.read(0, 1), Some(vec![0xA]));
+    memory
+        .host
+        .discard_image_producer_for_overwrite(make_image_handle(1))
+        .unwrap();
+    assert_eq!(
+        cpu.write_exclusive_u32(memory.va, 7, 0x0A0A_0A0A),
+        Ok(false)
+    );
+}
+
+#[test]
+fn the_mode_that_checks_every_read_uses_no_copies() {
+    let memory = CopyHost::new(ReadTrapMode::Verify);
+    memory.draw(1, 0, 0x100, 5);
+    let copy = memory.copy(0, 0x100, 5, 0xA);
+    memory.lander.copies.lock().unwrap().push(copy);
+    assert_eq!(memory.read(0x10, 1), None);
+    assert_eq!(memory.pieces_read(), 0);
+}

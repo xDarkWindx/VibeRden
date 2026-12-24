@@ -565,6 +565,8 @@ pub struct PageSnapshot {
     pub image_producer: ProducerSlotSnapshot,
     /// Active query producer tracking.
     pub query_producer: ProducerSlotSnapshot,
+    /// Guest RAM has the bytes of the producers too, until one of them writes again.
+    pub producers_in_ram: bool,
 }
 
 impl PageSnapshot {
@@ -586,6 +588,16 @@ impl PageSnapshot {
     #[must_use]
     pub const fn has_live_resources(&self) -> bool {
         self.live_buffers > 0 || self.live_images > 0
+    }
+
+    /// What the CPU may do on this page without anyone's help.
+    #[must_use]
+    pub const fn cpu_access(&self) -> HostPageAccess {
+        if self.producers_in_ram && matches!(self.protection_state, PageProtectionState::Producer) {
+            HostPageAccess::ReadOnly
+        } else {
+            self.protection_state.required_host_access()
+        }
     }
 
     /// Returns the snapshot for one specific [`ProducerDomain`].
@@ -994,6 +1006,7 @@ struct PageRecord {
     buffer_producer: ProducerSlotSnapshot,
     image_producer: ProducerSlotSnapshot,
     query_producer: ProducerSlotSnapshot,
+    producers_in_ram: bool,
     volatile_write_streak: u32,
     volatile_clean_streak: u32,
     last_written_frame: Option<FrameId>,
@@ -1014,6 +1027,7 @@ impl Default for PageRecord {
             buffer_producer: ProducerSlotSnapshot::default(),
             image_producer: ProducerSlotSnapshot::default(),
             query_producer: ProducerSlotSnapshot::default(),
+            producers_in_ram: false,
             volatile_write_streak: 0,
             volatile_clean_streak: 0,
             last_written_frame: None,
@@ -1035,7 +1049,12 @@ impl PageRecord {
             buffer_producer: self.buffer_producer,
             image_producer: self.image_producer,
             query_producer: self.query_producer,
+            producers_in_ram: self.producers_in_ram,
         }
+    }
+
+    const fn cpu_access(self) -> HostPageAccess {
+        self.to_snapshot().cpu_access()
     }
 
     #[inline]
@@ -1057,7 +1076,7 @@ impl PageRecord {
         {
             HostPageAccess::NoAccess
         } else {
-            self.protection_state.required_host_access()
+            self.cpu_access()
         }
     }
 
@@ -1574,29 +1593,29 @@ impl PageLedger {
         Ok(None)
     }
 
-    /// Protection states of pages `[start, start + count)` as maximal `(first, count, state)` runs.
+    /// CPU access to pages `[start, start + count)` as maximal `(first, count, access)` runs.
     ///
     /// Unallocated chunks hold default records and are reported a chunk at a time, so a range
     /// over untouched DRAM costs its number of chunks, not its number of pages.
-    pub fn protection_state_runs(
+    pub fn cpu_access_runs(
         &self,
         start: PageIndex,
         count: u64,
-    ) -> Result<Vec<(PageIndex, u64, PageProtectionState)>, PageLedgerError> {
-        let mut out: Vec<(PageIndex, u64, PageProtectionState)> = Vec::new();
+    ) -> Result<Vec<(PageIndex, u64, HostPageAccess)>, PageLedgerError> {
+        let mut out: Vec<(PageIndex, u64, HostPageAccess)> = Vec::new();
         if count == 0 {
             return Ok(out);
         }
         let end = start.get().saturating_add(count);
         self.validate_page(PageIndex::new(end.saturating_sub(1)))?;
-        let mut push = |first: u64, n: u64, state: PageProtectionState| {
+        let mut push = |first: u64, n: u64, access: HostPageAccess| {
             if let Some(last) = out.last_mut()
                 && last.0.get().saturating_add(last.1) == first
-                && last.2 == state
+                && last.2 == access
             {
                 last.1 = last.1.saturating_add(n);
             } else {
-                out.push((PageIndex::new(first), n, state));
+                out.push((PageIndex::new(first), n, access));
             }
         };
         let mut page = start.get();
@@ -1609,17 +1628,17 @@ impl PageLedger {
                 .and_then(Option::as_ref);
             if let Some(chunk) = chunk {
                 for p in page..chunk_end {
-                    let state = usize::try_from(p.saturating_sub(chunk_base))
+                    let access = usize::try_from(p.saturating_sub(chunk_base))
                         .ok()
                         .and_then(|i| chunk.get(i))
                         .copied()
                         .unwrap_or_default()
-                        .protection_state;
-                    push(p, 1, state);
+                        .cpu_access();
+                    push(p, 1, access);
                 }
             } else {
-                let state = PageRecord::default().protection_state;
-                push(page, chunk_end.saturating_sub(page), state);
+                let access = PageRecord::default().cpu_access();
+                push(page, chunk_end.saturating_sub(page), access);
             }
             page = chunk_end;
         }
@@ -3121,6 +3140,41 @@ impl PageLedger {
             .collect())
     }
 
+    /// What the producers of `page` wrote on it, the oldest write first, each cut to the page.
+    pub fn writes_on_page(&self, page: PageIndex) -> Result<Vec<ProducerExtent>, PageLedgerError> {
+        let mut owners = BTreeSet::new();
+        if let Some(on_page) = self.page_producers.get(&page) {
+            on_page.extend_into(&mut owners);
+        }
+        let (page_start, page_end) = page_byte_bounds(page);
+        let mut writes = Vec::new();
+        for owner in owners {
+            for ext in self.owner_extents_on_page(page, owner)? {
+                let start = ext.paddr.get().max(page_start);
+                writes.push(ProducerExtent {
+                    paddr: GuestPAddr::new(start),
+                    len: ByteLen::new(ext.end_paddr().min(page_end).saturating_sub(start)),
+                    ..ext
+                });
+            }
+        }
+        writes.sort_by_key(|ext| ext.write_pos);
+        Ok(writes)
+    }
+
+    /// Guest RAM now has what [`Self::writes_on_page`] tells, so the CPU may read `page` until the
+    /// next GPU write. Its writes still have to wait for the producers.
+    pub fn note_producers_in_ram(
+        &mut self,
+        page: PageIndex,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        self.validate_page(page)?;
+        if let Some(rec) = self.ensure_record_mut(page) {
+            rec.producers_in_ram = rec.protection_state == PageProtectionState::Producer;
+        }
+        Ok(self.recompute_host_pages_slice(&[page]))
+    }
+
     /// Returns `true` if any GPU producer owner other than `owner` holds an active extent
     /// intersecting `[paddr, paddr + len)` (`§7.3` Rule 4).
     pub fn has_foreign_producer_in_range(
@@ -3699,7 +3753,7 @@ impl PageLedger {
             {
                 HostPageAccess::NoAccess
             } else {
-                rec.protection_state.required_host_access()
+                rec.cpu_access()
             };
             strictest = strictest.strictest(access);
         }
@@ -3782,6 +3836,7 @@ impl PageLedger {
                 ProducerDomain::ImageProducer => rec.image_producer = slot,
                 ProducerDomain::QueryProducer => rec.query_producer = slot,
             }
+            rec.producers_in_ram = false;
             rec.protection_state = PageProtectionState::Producer;
             rec.visibility = VisibilityState::DeviceDirty;
             if was_armed {
@@ -3925,6 +3980,7 @@ impl PageLedger {
             rec.buffer_producer = buf;
             rec.image_producer = img;
             rec.query_producer = qry;
+            rec.producers_in_ram = false;
             if rec.has_any_producer() {
                 if let Some(fence_seq) = landing_fence {
                     rec.protection_state = PageProtectionState::Landing(fence_seq);
@@ -4196,15 +4252,15 @@ mod tests {
     const PAGE: u64 = GUEST_PAGE_SIZE;
 
     #[test]
-    fn protection_state_runs_coalesce_untouched_chunks_and_split_at_armed_pages() {
+    fn cpu_access_runs_coalesce_untouched_chunks_and_split_at_armed_pages() {
         let chunk = PAGE_LEDGER_CHUNK_PAGES as u64;
         let total = chunk * 4;
         let host_4k = HostPageSize::new(PAGE).unwrap();
         let mut ledger = PageLedger::new(total, host_4k, PageRewatchConfig::Always).unwrap();
-        let untracked = PageProtectionState::Untracked;
+        let untracked = HostPageAccess::ReadWrite;
         assert_eq!(
             ledger
-                .protection_state_runs(PageIndex::new(5), total - 5)
+                .cpu_access_runs(PageIndex::new(5), total - 5)
                 .unwrap(),
             [(PageIndex::new(5), total - 5, untracked)]
         );
@@ -4216,15 +4272,9 @@ mod tests {
                 ByteLen::new(PAGE),
             )
             .unwrap();
-        let armed = ledger
-            .page_snapshot(PageIndex::new(armed_page))
-            .unwrap()
-            .protection_state;
-        assert_ne!(armed, untracked);
+        let armed = HostPageAccess::ReadOnly;
         assert_eq!(
-            ledger
-                .protection_state_runs(PageIndex::new(0), total)
-                .unwrap(),
+            ledger.cpu_access_runs(PageIndex::new(0), total).unwrap(),
             [
                 (PageIndex::new(0), armed_page, untracked),
                 (PageIndex::new(armed_page), 1, armed),
@@ -4237,13 +4287,98 @@ mod tests {
         );
         assert!(
             ledger
-                .protection_state_runs(PageIndex::new(0), total + 1)
+                .cpu_access_runs(PageIndex::new(0), total + 1)
                 .is_err()
         );
-        assert_eq!(
-            ledger.protection_state_runs(PageIndex::new(3), 0).unwrap(),
-            []
-        );
+        assert_eq!(ledger.cpu_access_runs(PageIndex::new(3), 0).unwrap(), []);
+    }
+
+    #[test]
+    fn a_page_is_readable_while_guest_ram_has_the_writes_of_its_producers() {
+        for host_page in [PAGE, 4 * PAGE] {
+            let host_page = HostPageSize::new(host_page).unwrap();
+            let mut ledger = PageLedger::new(8, host_page, PageRewatchConfig::Always).unwrap();
+            let mark = |ledger: &mut PageLedger, owner, at, len, seq| {
+                let (at, len) = (GuestPAddr::new(at), ByteLen::new(len));
+                let (seq, fence) = (WorkSeq::new(seq), GpuFenceSeq::new(seq));
+                let _ = ledger
+                    .mark_gpu_producer(owner, at, len, seq, fence)
+                    .unwrap();
+            };
+            let (first, second) = (test_img_prod(2), test_img_prod(1));
+            mark(&mut ledger, second, PAGE + 0x40, 0x20, 9);
+            mark(&mut ledger, first, PAGE - 0x10, 2 * PAGE, 8);
+            let writes = |ledger: &PageLedger, page| -> Vec<(ProducerOwner, u64, u64)> {
+                ledger
+                    .writes_on_page(PageIndex::new(page))
+                    .unwrap()
+                    .iter()
+                    .map(|ext| (ext.owner, ext.paddr.get(), ext.len.get()))
+                    .collect()
+            };
+            assert_eq!(writes(&ledger, 0), [(first, PAGE - 0x10, 0x10)]);
+            assert_eq!(
+                writes(&ledger, 1),
+                [(first, PAGE, PAGE), (second, PAGE + 0x40, 0x20)]
+            );
+            assert_eq!(writes(&ledger, 2), [(first, 2 * PAGE, PAGE - 0x10)]);
+            assert_eq!(writes(&ledger, 3), []);
+
+            let access = |ledger: &PageLedger, page| {
+                let page = PageIndex::new(page);
+                let snap = ledger.page_snapshot(page).unwrap();
+                let runs = ledger.cpu_access_runs(page, 1).unwrap();
+                assert_eq!(runs, [(page, 1, snap.cpu_access())]);
+                snap.cpu_access()
+            };
+            for page in [1, 3] {
+                let _ = ledger.note_producers_in_ram(PageIndex::new(page)).unwrap();
+            }
+            assert_eq!(access(&ledger, 0), HostPageAccess::NoAccess);
+            assert_eq!(access(&ledger, 1), HostPageAccess::ReadOnly);
+            assert_eq!(access(&ledger, 2), HostPageAccess::NoAccess);
+            assert_eq!(access(&ledger, 3), HostPageAccess::ReadWrite);
+            let untouched = ledger.page_snapshot(PageIndex::new(3)).unwrap();
+            assert!(!untouched.producers_in_ram);
+            let one = host_page.get() == PAGE;
+            let host_access =
+                |ledger: &PageLedger| ledger.host_page_access(HostPageIndex::new(u64::from(one)));
+            let strictest = |of_page| {
+                if one {
+                    of_page
+                } else {
+                    HostPageAccess::NoAccess
+                }
+            };
+            assert_eq!(host_access(&ledger), strictest(HostPageAccess::ReadOnly));
+            for page in [0, 2] {
+                let _ = ledger.note_producers_in_ram(PageIndex::new(page)).unwrap();
+            }
+            assert_eq!(host_access(&ledger), HostPageAccess::ReadOnly);
+
+            // A write of either one takes that back.
+            mark(&mut ledger, second, PAGE + 0x40, 0x20, 10);
+            assert_eq!(access(&ledger, 1), HostPageAccess::NoAccess);
+            assert_eq!(access(&ledger, 2), HostPageAccess::ReadOnly);
+            assert_eq!(host_access(&ledger), HostPageAccess::NoAccess);
+            mark(&mut ledger, first, 0, 3 * PAGE, 11);
+            assert_eq!(access(&ledger, 2), HostPageAccess::NoAccess);
+            assert!(ledger.note_producers_in_ram(PageIndex::new(8)).is_err());
+        }
+        // The same for a page with a single owner, which has a way of its own.
+        let host_page = HostPageSize::new(PAGE).unwrap();
+        let mut ledger = PageLedger::new(2, host_page, PageRewatchConfig::Always).unwrap();
+        for seq in 1..3 {
+            let (owner, len) = (test_img_prod(1), ByteLen::new(PAGE));
+            let (seq, fence) = (WorkSeq::new(seq), GpuFenceSeq::new(seq));
+            let _ = ledger
+                .mark_gpu_producer_batch_only(owner, GuestPAddr::ZERO, len, seq, fence)
+                .unwrap();
+            let page = HostPageIndex::new(0);
+            assert_eq!(ledger.host_page_access(page), HostPageAccess::NoAccess);
+            let _ = ledger.note_producers_in_ram(PageIndex::ZERO).unwrap();
+            assert_eq!(ledger.host_page_access(page), HostPageAccess::ReadOnly);
+        }
     }
 
     fn test_buf_owner(idx: u32) -> ResourceOwner {
@@ -6977,6 +7112,7 @@ mod tests {
             buffer_producer: ProducerSlotSnapshot::default(),
             image_producer: ProducerSlotSnapshot::default(),
             query_producer: ProducerSlotSnapshot::default(),
+            producers_in_ram: false,
         };
         assert_eq!(
             synthetic.effective_wait_fence_seq(),

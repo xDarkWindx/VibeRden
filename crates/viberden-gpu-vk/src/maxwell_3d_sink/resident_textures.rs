@@ -905,8 +905,8 @@ const fn depth_surface_format(format: TextureFormat) -> Option<MaxwellZetaFormat
         0x2F => MaxwellZetaFormat::Z32Float,
         0x3A => MaxwellZetaFormat::Z16Unorm,
         0x0E | 0x29 => MaxwellZetaFormat::Z24UnormS8Uint,
-        0x0D | 0x2B => MaxwellZetaFormat::S8Z24Unorm,
-        0x2A => MaxwellZetaFormat::X8Z24Unorm,
+        // The last one names no stencil, but a texture may still read that byte.
+        0x0D | 0x2B | 0x2A => MaxwellZetaFormat::S8Z24Unorm,
         0x05 | 0x30 => MaxwellZetaFormat::Z32FloatX24S8Uint,
         _ => return None,
     })

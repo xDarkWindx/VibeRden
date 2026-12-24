@@ -389,7 +389,7 @@ bool SameCodeShape(const UserConfig& a, const UserConfig& b) {
            a.cntfrq_el0 == b.cntfrq_el0 && a.ctr_el0 == b.ctr_el0 && a.dczid_el0 == b.dczid_el0 &&
            a.fastmem_address_space_bits == b.fastmem_address_space_bits && a.code_cache_size == b.code_cache_size &&
            a.detect_misaligned_access_via_page_table == b.detect_misaligned_access_via_page_table &&
-           a.hook_data_cache_operations == b.hook_data_cache_operations && a.hook_isb == b.hook_isb &&
+           a.hook_data_cache_operations == b.hook_data_cache_operations && a.hook_isb == b.hook_isb && a.jit_off_mask == b.jit_off_mask &&
            a.hook_hint_instructions == b.hook_hint_instructions &&
            a.enable_pauth_returns == b.enable_pauth_returns &&
            a.silently_mirror_page_table == b.silently_mirror_page_table &&
@@ -848,6 +848,7 @@ private:
 
     /// Translates, emits and links the block (EDEN_JIT_SHARED: under the compile lock).
     CodePtr CompileBlock(IR::LocationDescriptor descriptor) {
+        SetJitOptOffMask(conf.jit_off_mask);
         block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
 
         // JIT Compile

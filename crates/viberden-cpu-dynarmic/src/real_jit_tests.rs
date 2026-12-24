@@ -34,6 +34,14 @@ fn load_real_base_image() -> LoadedDynarmicImage {
         .expect("viberden_dynarmic_base must load and pass C ABI v1 handshake")
 }
 
+/// The process registry holds one kind of image, the base one in these tests.
+fn load_real_fast_image() -> LoadedDynarmicImage {
+    static FAST_IMAGE: crate::ImageRegistry = crate::ImageRegistry::new();
+    FAST_IMAGE
+        .load_from_path(DynarmicImageKind::Fast, crate::fast_library_path())
+        .expect("viberden_dynarmic_fast must load and pass C ABI v1 handshake")
+}
+
 fn base_config(monitor: &ExclusiveMonitor, extra_flags: u32) -> ViberdenCpuConfig {
     ViberdenCpuConfig {
         abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
@@ -3669,70 +3677,81 @@ fn real_jit_fastmem_fault_by_cause_keeps_rw_raced_sites() {
     assert_eq!(u64::from_le_bytes(phys_bytes), val2);
 }
 
-/// Runs `ldrb w9, [x1], #step; subs x2, x2, #1; strb w9, [x8], #step; b.ne; svc #0` on the fast
-/// image. Returns the memory page and the context after it, and how many 16-byte stores it made.
-fn run_byte_copy(
-    step: i64,
-    source: u64,
-    destination: u64,
-    count: u64,
-    jit_off_mask: u64,
-) -> (Vec<u8>, CpuContext, u64) {
-    // The process registry holds one kind of image, the base one in these tests.
-    static FAST_IMAGE: crate::ImageRegistry = crate::ImageRegistry::new();
-    let img = FAST_IMAGE
-        .load_from_path(DynarmicImageKind::Fast, crate::fast_library_path())
-        .expect("viberden_dynarmic_fast must load and pass C ABI v1 handshake");
-    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
-    let mut cfg = base_config(&mon, 0);
-    cfg.cpu_jit_off_mask = jit_off_mask;
-    let mut core =
-        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
-
-    let (text_va, data) = (0x1000_u64, 0x4000_u64);
-    let mut env = TestJitEnv::new(1_000_000);
-    env.map_page(text_va, PagePerms::RWX);
-    env.map_page(data, PagePerms::RW);
-    let pattern: Vec<u8> = (0..4096_u32)
+/// The bytes that the copy loops start from.
+fn copy_pattern() -> Vec<u8> {
+    (0..4096_u32)
         .map(|i| {
-            i.wrapping_mul(167).to_le_bytes()[0] >> 3 | (i.wrapping_mul(167).to_le_bytes()[1] << 5)
+            let [low, high, ..] = i.wrapping_mul(167).to_le_bytes();
+            low >> 3 | high << 5
         })
-        .collect();
-    env.write_raw_bytes(data, &pattern);
-    let imm9 = (u32::from_le_bytes(i32::try_from(step).unwrap().to_le_bytes()) & 0x1FF) << 12;
-    env.write_insns(
-        text_va,
-        &[
-            0x3840_0400 | imm9 | (1 << 5) | 9,
-            0xF100_0400 | (2 << 5) | 2,
-            0x3800_0400 | imm9 | (8 << 5) | 9,
-            0x54FF_FFA1,
-            0xD400_0001,
-        ],
-    );
-    let mut ctx = CpuContext {
-        pc: GuestVAddr::new(text_va),
-        ..CpuContext::default()
-    };
-    ctx.x[1] = data.wrapping_add(source);
-    ctx.x[2] = count;
-    ctx.x[8] = data.wrapping_add(destination);
-    core.set_context(&ctx).unwrap();
-    let halt = core.run(&mut env);
-    assert_eq!(halt, HaltReason::Svc { imm: 0 });
-    let page = env.pages.get(&data).unwrap().data.to_vec();
-    (page, core.context().unwrap(), env.write_u128_calls)
+        .collect()
+}
+
+/// `ldrb w9, [x1], #step; subs x2, x2, #1; strb w9, [x8], #step; b.ne; svc #0` on the fast image.
+struct ByteCopy {
+    core: DynarmicA64<TestJitEnv>,
+    env: TestJitEnv,
+}
+
+impl ByteCopy {
+    const TEXT: u64 = 0x1000;
+    const DATA: u64 = 0x4000;
+
+    fn new(step: i64, jit_off_mask: u64) -> Self {
+        let img = load_real_fast_image();
+        let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+        let mut cfg = base_config(&mon, 0);
+        cfg.cpu_jit_off_mask = jit_off_mask;
+        let core =
+            DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+        let mut env = TestJitEnv::new(0);
+        env.map_page(Self::TEXT, PagePerms::RWX);
+        env.map_page(Self::DATA, PagePerms::RW);
+        let imm9 = (u32::from_le_bytes(i32::try_from(step).unwrap().to_le_bytes()) & 0x1FF) << 12;
+        env.write_insns(
+            Self::TEXT,
+            &[
+                0x3840_0400 | imm9 | (1 << 5) | 9,
+                0xF100_0400 | (2 << 5) | 2,
+                0x3800_0400 | imm9 | (8 << 5) | 9,
+                0x54FF_FFA1,
+                0xD400_0001,
+            ],
+        );
+        Self { core, env }
+    }
+
+    /// The memory page and the context after a copy, and how many 16-byte stores it made.
+    fn run(&mut self, source: u64, destination: u64, count: u64) -> (Vec<u8>, CpuContext, u64) {
+        self.env.write_raw_bytes(Self::DATA, &copy_pattern());
+        self.env.ticks_remaining = 1_000_000;
+        self.env.write_u128_calls = 0;
+        let mut ctx = CpuContext {
+            pc: GuestVAddr::new(Self::TEXT),
+            ..CpuContext::default()
+        };
+        ctx.x[1] = Self::DATA.wrapping_add(source);
+        ctx.x[2] = count;
+        ctx.x[8] = Self::DATA.wrapping_add(destination);
+        self.core.set_context(&ctx).unwrap();
+        assert_eq!(self.core.run(&mut self.env), HaltReason::Svc { imm: 0 });
+        let page = self.env.pages[&Self::DATA].data.to_vec();
+        (
+            page,
+            self.core.context().unwrap(),
+            self.env.write_u128_calls,
+        )
+    }
 }
 
 #[test]
 fn real_jit_wide_byte_copy_matches_the_loop_as_written() {
     const BYTE_COPY_OFF: u64 = 1 << 24;
-    let pattern: Vec<u8> = (0..4096_u32)
-        .map(|i| {
-            i.wrapping_mul(167).to_le_bytes()[0] >> 3 | (i.wrapping_mul(167).to_le_bytes()[1] << 5)
-        })
-        .collect();
+    let pattern = copy_pattern();
     for step in [1_i64, -1] {
+        // Side by side: the switch belongs to one core.
+        let mut wide_copy = ByteCopy::new(step, 0);
+        let mut plain_copy = ByteCopy::new(step, BYTE_COPY_OFF);
         // A store that a later load reads back must be seen by it, so the distance matters both ways.
         for distance in [-300_i64, -17, -16, -15, -2, -1, 0, 1, 2, 15, 16, 17, 300] {
             for count in [1_u64, 2, 15, 16, 17, 18, 31, 32, 33, 34, 100, 257] {
@@ -3746,14 +3765,13 @@ fn real_jit_wide_byte_copy_matches_the_loop_as_written() {
                     expected[at(destination)] = expected[at(source)];
                 }
                 let case = format!("step {step}, distance {distance}, count {count}");
-                let (page, ctx, wide) = run_byte_copy(step, source, destination, count, 0);
+                let (page, ctx, wide) = wide_copy.run(source, destination, count);
                 assert!(page == expected, "{case}: wrong bytes");
                 let ahead = distance * step;
                 let safe = !(0..16).contains(&ahead);
                 let wide_expected = if safe { (count - 1) / 16 } else { 0 };
                 assert_eq!(wide, wide_expected, "{case}: 16-byte stores");
-                let (page, as_written, wide) =
-                    run_byte_copy(step, source, destination, count, BYTE_COPY_OFF);
+                let (page, as_written, wide) = plain_copy.run(source, destination, count);
                 assert!(
                     page == expected,
                     "{case}: wrong bytes with the optimization off"

@@ -263,6 +263,9 @@ struct UserConfig {
     /// Processor ID
     std::uint8_t processor_id = 0;
 
+    /// The JitOpt optimizations that this core does without, one bit each.
+    std::uint32_t jit_off_mask = 0;
+
     /// This enables unsafe optimizations that reduce emulation accuracy in favour of speed.
     /// For safety, in order to enable unsafe optimizations you have to set BOTH this flag
     /// AND the appropriate flag bits above.

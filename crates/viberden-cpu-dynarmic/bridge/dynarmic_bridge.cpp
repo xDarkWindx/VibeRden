@@ -1188,7 +1188,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
         uc.host_feature_mask = config->host_feature_mask;
 
 #ifdef VIBERDEN_DYNARMIC_FAST
-        Dynarmic::SetJitOptOffMask(static_cast<uint32_t>(config->cpu_jit_off_mask >> 5));
+        uc.jit_off_mask = static_cast<uint32_t>(config->cpu_jit_off_mask >> 5);
 #endif
 
         if (config->fastmem_arena_ptr != nullptr) {
@@ -2330,6 +2330,9 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
         uc.enable_regalloc_branch_guard = (config->config_flags & VIBERDEN_CFG_ENABLE_REGALLOC_BRANCH_GUARD) != 0;
         uc.host_feature_mask = config->host_feature_mask;
         uc.coprocessors[15] = handle->cp15;
+#ifdef VIBERDEN_DYNARMIC_FAST
+        uc.jit_off_mask = static_cast<uint32_t>(config->cpu_jit_off_mask >> 5);
+#endif
 
         if (config->fastmem_arena_ptr != nullptr) {
             uc.fastmem_pointer = reinterpret_cast<std::uintptr_t>(config->fastmem_arena_ptr);

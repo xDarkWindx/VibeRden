@@ -10,7 +10,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -53,15 +52,16 @@ inline constexpr std::string_view names[] = {
 };
 static_assert(std::size(names) == static_cast<size_t>(JitOpt::Count));
 
-inline std::atomic<uint32_t>& MaskStorage() noexcept {
-    static std::atomic<uint32_t> mask{0};
+/// Of the core that this thread translates for, from its UserConfig::jit_off_mask.
+inline uint32_t& MaskStorage() noexcept {
+    thread_local uint32_t mask = 0;
     return mask;
 }
 
 }  // namespace JitOptOffDetail
 
 inline void SetJitOptOffMask(uint32_t mask) noexcept {
-    JitOptOffDetail::MaskStorage().store(mask, std::memory_order_relaxed);
+    JitOptOffDetail::MaskStorage() = mask;
 }
 
 inline int JitOptBitIndexByName(const char* name) noexcept {
@@ -83,8 +83,7 @@ inline bool VerifyUpperZero() noexcept {
 
 /// Returns true if the given fast-JIT optimization is disabled via C ABI `cpu_jit_off_mask`.
 inline bool JitOptOff(JitOpt opt) noexcept {
-    const uint32_t mask = JitOptOffDetail::MaskStorage().load(std::memory_order_relaxed);
-    return ((mask >> static_cast<unsigned>(opt)) & 1u) != 0;
+    return ((JitOptOffDetail::MaskStorage() >> static_cast<unsigned>(opt)) & 1u) != 0;
 }
 
 }  // namespace Dynarmic

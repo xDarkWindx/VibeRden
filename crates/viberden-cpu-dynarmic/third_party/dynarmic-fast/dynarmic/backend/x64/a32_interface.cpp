@@ -15,6 +15,7 @@
 #include "common/assert.h"
 #include <bit>
 #include "common/common_types.h"
+#include "dynarmic/common/jit_opt_off.h"
 #include "dynarmic/common/llvm_disassemble.h"
 
 #include "dynarmic/backend/x64/a32_emit_x64.h"
@@ -216,6 +217,7 @@ private:
             invalidate_entire_cache = true;
             PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
         }
+        SetJitOptOffMask(conf.jit_off_mask);
         block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
 
         // LocationDescriptor ctor() does important ops (like tflags) do not skip

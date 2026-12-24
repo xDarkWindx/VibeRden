@@ -1338,7 +1338,11 @@ impl SsboContentCache {
                         &entry.page_stamps,
                     )
                     || (!entry.cap_hit
-                        && ssbo_tail_extended(entry_base.saturating_add(entry_len_u64), None, bus))
+                        && ssbo_tail_extended(
+                            entry_base.saturating_add(entry_len_u64),
+                            dirty_surfaces,
+                            bus,
+                        ))
                 {
                     return None;
                 }
@@ -2670,6 +2674,15 @@ mod joined_window_tests {
         fn host_mapping_epoch(&self) -> Option<u64> {
             Some(1)
         }
+        fn validate_gpu_page_mapping(
+            &self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+            _stamps: &[(PageIndex, ContentEpoch)],
+        ) -> bool {
+            self.resolve_gpu_physical_ranges(gpu_va, len, &mut Vec::new())
+                .is_ok()
+        }
         fn resolve_gpu_physical_ranges(
             &self,
             gpu_va: GpuVAddr,
@@ -2923,6 +2936,68 @@ mod joined_window_tests {
         // It would take the window over the hole.
         let _ = bind(&mut cache, &mut bus, 0, 16, true);
         assert_eq!(windows(&cache)[0], (0, 20 * MIB));
+    }
+
+    /// Binds four bytes at `off`, next to drawn surfaces.
+    fn bind_beside(
+        cache: &mut SsboContentCache,
+        bus: &mut FlatBus,
+        off: u64,
+        surfaces: &DirtySurfaceIndex,
+    ) -> u64 {
+        let four = BindingReach::declared(4, None);
+        let bound =
+            cache.get_or_probe_for_access(VA + off, four, 256, true, Some(surfaces), None, bus);
+        bound.unwrap().0.content_id
+    }
+
+    #[test]
+    fn a_window_before_a_drawn_surface_outlives_the_mappings_of_others() {
+        // The surface may start inside a page, and so may the window. In the last case it starts
+        // where the longest window would end.
+        let cases = [
+            (0, 8 * MIB),
+            (0, 8 * MIB + 0x200),
+            (0x10, 8 * MIB + 0x200),
+            (0x10, 16 * MIB + 8),
+        ];
+        for (base, drawn_at) in cases {
+            let mut bus = FlatBus::new(20);
+            let mut cache = SsboContentCache::default();
+            let surfaces = DirtySurfaceIndex::default();
+            surfaces.pre_mark(1, Arc::from([(VA + drawn_at, 0x1000)]));
+            let first = bind_beside(&mut cache, &mut bus, base + 0x1000, &surfaces);
+            assert_eq!(windows(&cache), [(base, (drawn_at & !0xFFF) - base)]);
+            bus.mapping += 1;
+            let again = bind_beside(&mut cache, &mut bus, base + 0x1000, &surfaces);
+            assert_eq!(first, again, "{base:#x} {drawn_at:#x}");
+
+            // Vertices come from it too.
+            let page = [(0, 0x1000)];
+            let segments = [(0, VA + base, 0x1000)];
+            cache
+                .dirty_ssbos
+                .insert_dirty_spans(VA + base, first, 1, &page, &page, &segments);
+            cache.mark_entry_gpu_dirty(VA + base, first);
+            bus.mapping += 1;
+            let vertices =
+                cache.try_bind_dirty_ssbo_as_vb(VA + base, 0x100, Some(&surfaces), &mut bus);
+            assert_eq!(vertices, Some((first, 0)));
+        }
+    }
+
+    #[test]
+    fn a_window_grows_when_memory_follows_it() {
+        let mut bus = FlatBus::new(8);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let short = bind_beside(&mut cache, &mut bus, 0x1000, &surfaces);
+        assert_eq!(windows(&cache), [(0, 8 * MIB)]);
+        bus.ram.resize(bus.ram.len() * 2, 0);
+        bus.mapping += 1;
+        let long = bind_beside(&mut cache, &mut bus, 0x1000, &surfaces);
+        assert_ne!(short, long);
+        assert_eq!(windows(&cache), [(0, 16 * MIB)]);
     }
 
     #[test]

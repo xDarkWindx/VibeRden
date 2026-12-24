@@ -20,28 +20,31 @@ use crate::resident_surfaces::DirtySurfaceIndex;
 
 const SIZE_OVERFLOW: GpuExecError = GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow");
 
+const PAGE: u64 = 0x1000;
+
 /// Times that the buffers of a draw are looked up again because one of them was replaced
 /// meanwhile. After that, what the draw writes comes back right away, which needs no lasting buffer.
 const SETTLE_PASSES: usize = 8;
 
-/// Returns `true` if `tail_va` (immediately after a non-cap-hit SSBO window) is now mapped and
-/// clean (not overlapping a dirty resident surface), meaning a newly mapped buffer extended the
-/// contiguous mapped span past the previously cached end.
+/// Whether a window that ends at `end` would be longer if it were made now: whether memory follows
+/// it that is not under a drawn surface.
+///
+/// [`probe_contiguous_mapped_len`] ends a window at the last page before such a surface, which may
+/// start later in that page.
 pub(super) fn ssbo_tail_extended(
-    tail_va: u64,
+    end: u64,
     dirty_surfaces: Option<&DirtySurfaceIndex>,
     bus: &dyn GpuMemoryBus,
 ) -> bool {
-    if tail_va == 0 {
+    if end == 0 {
         return false;
     }
-    let mut tmp = Vec::new();
-    match bus.resolve_gpu_physical_ranges(GpuVAddr::new(tail_va), ByteLen::new(4), &mut tmp) {
-        Ok(()) if !tmp.is_empty() => {
-            !dirty_surfaces.is_some_and(|d| d.count() > 0 && d.overlaps(&tmp))
-        }
-        _ => false,
-    }
+    let rest_of_page = ByteLen::new(PAGE.saturating_sub(end % PAGE));
+    let mut after = Vec::new();
+    bus.resolve_gpu_physical_ranges(GpuVAddr::new(end), rest_of_page, &mut after)
+        .is_ok()
+        && !after.is_empty()
+        && !dirty_surfaces.is_some_and(|d| d.count() > 0 && d.overlaps(&after))
 }
 
 /// Finds a coarse-aligned mapped start VA `<= aligned_base` (up to 4 MiB below, bounded so at
@@ -225,29 +228,31 @@ pub(super) fn probe_contiguous_mapped_len(
             .is_ok()
             && dirty.overlaps(&tmp)
         {
-            let mut safe_lo = min_aligned;
-            let mut dirty_hi = lo;
-            while dirty_hi.saturating_sub(safe_lo) > 4096 {
-                let mid = safe_lo.saturating_add(dirty_hi.saturating_sub(safe_lo) >> 1) & !0xFFF;
-                if mid <= safe_lo {
+            // At a page of the guest, wherever the window starts: see `ssbo_tail_extended`.
+            let mut clean = tail_va;
+            let mut drawn = aligned_base.saturating_add(lo);
+            loop {
+                let half = clean.midpoint(drawn) & !(PAGE - 1);
+                let mid = half.max((clean & !(PAGE - 1)).saturating_add(PAGE));
+                if mid >= drawn {
                     break;
                 }
                 tmp.clear();
                 let tail_overlaps = bus
                     .resolve_gpu_physical_ranges(
                         GpuVAddr::new(tail_va),
-                        ByteLen::new(mid.saturating_sub(min_aligned)),
+                        ByteLen::new(mid.saturating_sub(tail_va)),
                         &mut tmp,
                     )
                     .is_ok()
                     && dirty.overlaps(&tmp);
                 if tail_overlaps {
-                    dirty_hi = mid;
+                    drawn = mid;
                 } else {
-                    safe_lo = mid;
+                    clean = mid;
                 }
             }
-            lo = safe_lo;
+            lo = clean.saturating_sub(aligned_base);
             // Stopped at a dirty resident surface boundary rather than the 16 MiB cap.
             cap_hit = false;
         }

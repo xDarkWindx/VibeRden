@@ -29,3 +29,5 @@
   the guest stands still for as long.
 - Shared code (`shared_code.h`) also works without a page table: the fastmem arena says which cores
   share an address space. The wide byte copy is on with shared code too.
+- `A64EmitX64::Reserve` and `SharedCode::expected_blocks` give the tables of the translator their room
+  at the start: with shared code, one that grows stops every core meanwhile.

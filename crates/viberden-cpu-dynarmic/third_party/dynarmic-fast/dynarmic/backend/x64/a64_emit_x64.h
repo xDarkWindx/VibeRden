@@ -52,6 +52,10 @@ struct A64EmitContext final : public EmitContext {
 class A64EmitX64 final : public EmitX64 {
 public:
     A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface);
+
+    /// VibeRden: room for `blocks` from the start. A table that doubles copies all it holds, and
+    /// with one cache for all guest cores every core stands still meanwhile, for up to 10 ms.
+    void Reserve(size_t blocks);
     ~A64EmitX64() override;
 
     /// Emit host machine code for a basic block with intermediate representation `block`.

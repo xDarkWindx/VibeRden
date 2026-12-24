@@ -59,7 +59,9 @@ struct SharedCode {
         u32 waiting = 0;  ///< bit k: core k was in code when the table was replaced
     };
 
-    static constexpr unsigned initial_bits = 16;
+    /// VibeRden: see `A64EmitX64::Reserve`.
+    static constexpr size_t expected_blocks = size_t(1) << 19;
+    static constexpr unsigned initial_bits = 20;
 
     SharedCode() {
         tables.push_back(std::make_unique<Table>(initial_bits));

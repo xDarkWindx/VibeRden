@@ -319,6 +319,9 @@ struct CodeEngine {
         , creator(jit_impl)
         , creator_conf(conf) {
         emitter.shared_code = shared_code.get();
+        if (shared) {
+            emitter.Reserve(SharedCode::expected_blocks);
+        }
     }
 
     std::unique_ptr<SharedCode> shared_code;  ///< null = one cache per core

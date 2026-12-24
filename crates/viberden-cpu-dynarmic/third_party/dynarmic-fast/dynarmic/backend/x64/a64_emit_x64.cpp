@@ -721,6 +721,14 @@ A64EmitX64::~A64EmitX64() {
     }
 }
 
+void A64EmitX64::Reserve(size_t blocks) {
+    block_descriptors.reserve(blocks);
+    patch_information.reserve(blocks);
+    block_ranges.Reserve(blocks);
+    fastmem_patch_info.reserve(blocks * 4);
+    link_stubs.reserve(blocks);
+}
+
 A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool chained, const std::vector<std::pair<u64, u64>>* code_ranges) try {
     if (conf.very_verbose_debugging_output) [[unlikely]] {
         std::puts(IR::DumpBlock(block).c_str());

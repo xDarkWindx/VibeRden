@@ -2,4 +2,5 @@
 
 pub mod ampere;
 pub mod maxwell;
+mod scaled_index;
 pub(crate) mod structurize;

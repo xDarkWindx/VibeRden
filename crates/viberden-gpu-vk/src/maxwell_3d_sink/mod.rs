@@ -27,6 +27,7 @@ mod heap_surfaces;
 mod landings;
 mod lands_in_flight;
 mod mesh_programs;
+mod pointer_tables;
 mod ranges;
 mod residency;
 mod resident_textures;

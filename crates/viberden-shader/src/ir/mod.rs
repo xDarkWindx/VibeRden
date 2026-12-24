@@ -1,11 +1,13 @@
 //! Ampere-superset pure SSA IR (`docs/architecture.md` §8.3).
 
 pub mod pass;
+mod pointer_table;
 
 pub use pass::{
     IrPassBudget, IrPassWatchdog, MAX_LOCAL_MEM_WORDS, MAX_SHARED_MEM_WORDS, MemoCache,
     WatchdogReport, collect_resources, trace_cbuf_origin, trace_unique_cbuf_origin,
 };
+pub use pointer_table::{PointerTable, TablePart};
 
 use std::collections::BTreeMap;
 
@@ -402,12 +404,15 @@ pub struct SsboBinding {
     pub binding: u32,
     /// Guest Maxwell constant buffer bank holding the SSBO base address (`0..18`).
     pub cbuf_binding: u32,
-    /// Byte offset of the base address within `cbuf_binding`, or a table entry
-    /// ([`split_table_entry`]).
+    /// Byte offset of the base address within `cbuf_binding`, a table entry
+    /// ([`split_table_entry`]) or a [`PointerTable`].
     pub cbuf_byte_offset: u32,
     /// True when any instruction writes (`STG`/`ATOM`/`ATOMCAS`/`RED`) to this SSBO.
     pub writable: bool,
     /// Minimum byte range accessed above the base address (4-byte aligned, `>= 4`).
+    ///
+    /// For [`TablePart::Memory`], the most that is accessed above each pointer, and zero when that
+    /// is not known.
     pub min_byte_range: u32,
     /// Proven upper bound on bytes written relative to the guest base pointer (when `writable`).
     pub write_extent: SsboWriteExtent,
@@ -1110,8 +1115,13 @@ pub const fn pack_table_entry(holder_offset: u32, entry_offset: u32) -> Option<u
 
 /// Splits the pointer location of a storage buffer into the constant buffer offset and, when the
 /// address is an entry of a table, the offset of the entry ([`pack_table_entry`]).
+///
+/// For a [`PointerTable`], the constant buffer offset is that of the buffer with the table.
 #[must_use]
 pub const fn split_table_entry(pointer_offset: u32) -> (u32, Option<u32>) {
+    if let Some((table, _)) = PointerTable::unpack(pointer_offset) {
+        return (table.holder, None);
+    }
     match pointer_offset >> 16 {
         0 => (pointer_offset, None),
         entry => (pointer_offset & 0xFFFF, Some(entry.saturating_sub(1) << 2)),
@@ -1397,6 +1407,9 @@ pub struct IrProgram {
     pub blocks: Vec<Block>,
     pub locals: Vec<LocalVar>,
     pub resources: ResourceInfo,
+    /// For the [`TablePart::Memory`] of each [`PointerTable`], by constant buffer and location: the
+    /// most bytes accessed above a pointer, when that is known.
+    pub(crate) table_reach: BTreeMap<(u32, u32), Option<u32>>,
     next_value_id: u32,
     next_block_id: u32,
     next_local_id: u32,
@@ -1420,6 +1433,7 @@ impl IrProgram {
             blocks: Vec::new(),
             locals: Vec::new(),
             resources: ResourceInfo::default(),
+            table_reach: BTreeMap::new(),
             next_value_id: 0,
             next_block_id: 0,
             next_local_id: 0,

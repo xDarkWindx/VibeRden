@@ -5,9 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, NativeRootTables};
-use viberden_shader::{MAX_SSBO_BIND_RANGE, ShaderStage, SsboBinding, split_table_entry};
+use viberden_shader::{
+    MAX_SSBO_BIND_RANGE, PointerTable, ShaderStage, SsboBinding, TablePart, split_table_entry,
+};
 use viberden_types::{ByteLen, GpuVAddr};
 
+use super::pointer_tables::{TableMemories, TableMemory};
 use super::ranges::{gpu_ranges_alias, sorted_end_ranges_overlap};
 use super::ssbo_cache::SsboContentCache;
 use super::worker::{OptionalDrawStages, OwnedSharedSsboGroup};
@@ -461,7 +464,8 @@ pub(crate) struct StageSsboAcc {
     pub(crate) min_ends: Vec<u64>,
     /// Optional per-slice proven writable GPU VA interval `(guest_va, end_va)` (parallel to `ranges`).
     pub(crate) dirty_spans: Vec<(u64, u64)>,
-    /// Zero-filled stand-ins for NULL (`guest_va == 0`) SSBO pointers. They name no guest memory,
+    /// Zero-filled stand-ins for NULL (`guest_va == 0`) SSBO pointers, and what the host itself
+    /// tells the program ([`LocatedSsbo::Own`]). They name no guest memory,
     /// so they stay out of `slices`/`ranges`/`min_ends` (which are index-parallel), never cluster
     /// or write back, and are still bound so the pipeline layout covers every shader SSBO.
     pub(crate) null_slices: Vec<(ShaderStage, u32, SsboBytes)>,
@@ -627,39 +631,90 @@ pub(super) fn ssbo_guest_address(
     }
 }
 
-/// Length of a buffer up to the size that the guest declared for it, counted from `sub_offset` bytes
-/// before its start. `None` where the guest declared none.
-///
-/// What follows a buffer in a heap belongs to something else: bound with it, it joins this buffer to
-/// its neighbours and counts as written when the shader writes. The size never goes below
-/// `min_len`, the bytes the shader is known to reach.
-fn declared_len(ssbo: &SsboBinding, cbuf: &[u8], sub_offset: u64, min_len: u64) -> Option<usize> {
-    let size = usize::try_from(ssbo.cbuf_byte_offset)
-        .ok()
-        .filter(|_| ssbo.size_follows)
-        .and_then(|address| cbuf.get(address.checked_add(8)?..address.checked_add(16)?))
-        .and_then(|word| Some(u64::from_le_bytes(word.try_into().ok()?)))
-        // Zero, or bits past the first word: something else is stored there.
-        .filter(|&size| size != 0 && u32::try_from(size).is_ok())?;
-    let end = sub_offset.saturating_add(size).saturating_add(3) & !3;
-    usize::try_from(end.max(min_len)).ok()
+/// Size that the guest's driver wrote behind the address at `address_offset` of a constant buffer.
+pub(super) fn declared_size(address_offset: u32, cbuf: &[u8]) -> Option<u64> {
+    let address = usize::try_from(address_offset).ok()?;
+    let word = cbuf.get(address.checked_add(8)?..address.checked_add(16)?)?;
+    // Zero, or bits past the first word: something else is stored there.
+    Some(u64::from_le_bytes(word.try_into().ok()?))
+        .filter(|&size| size != 0 && u32::try_from(size).is_ok())
 }
 
-/// Ends `bytes`, which start `sub_offset` before the buffer and run as far as memory is mapped, at
-/// [`declared_len`]. Returns whether that shortened them.
-pub(super) fn cut_at_declared_size(
+/// A storage buffer in guest memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GuestBuffer {
+    pub(super) address: u64,
+    /// The size that the guest declared for it. What follows it in a heap belongs to something else:
+    /// bound with it, it joins this buffer to its neighbours and counts as written when the shader
+    /// writes.
+    size: Option<u64>,
+    /// The bytes that the shader is known to reach.
+    pub(super) reached: u64,
+}
+
+impl GuestBuffer {
+    /// Bytes to bind, counted from `sub_offset` before the buffer: up to the declared size but no
+    /// less than `min_len`. `None` where the guest declared none.
+    fn declared_len(self, sub_offset: u64, min_len: u64) -> Option<usize> {
+        let end = sub_offset.saturating_add(self.size?).saturating_add(3) & !3;
+        usize::try_from(end.max(min_len)).ok()
+    }
+
+    /// Ends `bytes`, which start `sub_offset` before the buffer and run as far as memory is mapped,
+    /// at [`Self::declared_len`]. Returns whether that shortened them.
+    pub(super) fn cut_at_declared_size(
+        self,
+        sub_offset: u64,
+        min_len: u64,
+        bytes: &mut SsboBytes,
+    ) -> bool {
+        let Some(len) = self.declared_len(sub_offset, min_len) else {
+            return false;
+        };
+        let shorter = len < bytes.len();
+        bytes.truncate(len);
+        shorter
+    }
+}
+
+/// What to bind for a storage buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LocatedSsbo {
+    Null,
+    Guest(GuestBuffer),
+    /// Bytes that are nowhere in guest memory.
+    Own(Vec<u8>),
+}
+
+/// Finds `ssbo`, one of `ssbos`, from the constant buffer bytes `cbuf`.
+pub(super) fn locate_ssbo(
     ssbo: &SsboBinding,
+    ssbos: &[SsboBinding],
     cbuf: &[u8],
-    sub_offset: u64,
-    min_len: u64,
-    bytes: &mut SsboBytes,
-) -> bool {
-    let Some(len) = declared_len(ssbo, cbuf, sub_offset, min_len) else {
-        return false;
-    };
-    let shorter = len < bytes.len();
-    bytes.truncate(len);
-    shorter
+    align: u64,
+    tables: &mut TableMemories,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<LocatedSsbo, GpuExecError> {
+    if let Some((table, part)) = PointerTable::unpack(ssbo.cbuf_byte_offset) {
+        let memory = tables.of(ssbo.cbuf_binding, table, ssbos, cbuf, align, bus)?;
+        return Ok(match (part, memory) {
+            (TablePart::Place, _) => LocatedSsbo::Own(TableMemory::place(memory)),
+            (TablePart::Memory, None) => LocatedSsbo::Null,
+            (TablePart::Memory, Some(memory)) => LocatedSsbo::Guest(GuestBuffer {
+                address: memory.start,
+                size: memory.exact.then_some(memory.reached),
+                reached: memory.reached,
+            }),
+        });
+    }
+    Ok(match ssbo_guest_address(ssbo, cbuf, bus)? {
+        0 => LocatedSsbo::Null,
+        address => LocatedSsbo::Guest(GuestBuffer {
+            address,
+            size: declared_size(ssbo.cbuf_byte_offset, cbuf).filter(|_| ssbo.size_follows),
+            reached: u64::from(ssbo.min_byte_range),
+        }),
+    })
 }
 
 #[expect(
@@ -680,23 +735,25 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
 ) -> Result<(), GpuExecError> {
     let align_u64 = u64::from(effective_align.max(16));
     let align_mask = align_u64.saturating_sub(1);
+    let mut tables = TableMemories::default();
     for ssbo in ssbos {
-        let mut sizes: &[u8] = &[];
-        let guest_va = if NativeRootTables::is_bank(ssbo.cbuf_binding) {
+        let mut locate =
+            |cbuf: &[u8]| locate_ssbo(ssbo, ssbos, cbuf, align_u64, &mut tables, &mut *bus);
+        let located = if NativeRootTables::is_bank(ssbo.cbuf_binding) {
             if let Some(words) = native_root_tables.and_then(|rt| rt.data(ssbo.cbuf_binding)) {
                 let mut rt_bytes = [0u8; NativeRootTables::SIZE_BYTES];
                 for (dst, &w) in rt_bytes.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
                     *dst = w.to_le_bytes();
                 }
-                ssbo_guest_address(ssbo, &rt_bytes, bus)?
+                locate(&rt_bytes)?
             } else if let Some(cbuf_bytes) = cbufs
                 .iter()
                 .find(|(st, slot, _)| *st == stage && *slot == ssbo.cbuf_binding)
                 .map(|(_, _, data)| data.as_ref())
             {
-                ssbo_guest_address(ssbo, cbuf_bytes, bus)?
+                locate(cbuf_bytes)?
             } else {
-                0
+                LocatedSsbo::Null
             }
         } else {
             let cbuf_bytes = cbufs
@@ -704,16 +761,24 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
                 .find(|(st, slot, _)| *st == stage && *slot == ssbo.cbuf_binding)
                 .map(|(_, _, data)| data.as_ref())
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
-            sizes = cbuf_bytes;
-            ssbo_guest_address(ssbo, cbuf_bytes, bus)?
+            locate(cbuf_bytes)?
         };
-        if guest_va == 0 {
-            acc.push_null(stage, ssbo);
-            continue;
-        }
+        let buffer = match located {
+            LocatedSsbo::Guest(buffer) => buffer,
+            LocatedSsbo::Null => {
+                acc.push_null(stage, ssbo);
+                continue;
+            }
+            LocatedSsbo::Own(bytes) => {
+                acc.null_slices.push((stage, ssbo.binding, bytes.into()));
+                continue;
+            }
+        };
+        let guest_va = buffer.address;
         let aligned_base = guest_va & !align_mask;
         let sub_offset = guest_va & align_mask;
-        let min_bytes = u64::from(ssbo.min_byte_range)
+        let min_bytes = buffer
+            .reached
             .checked_add(sub_offset)
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
             .max(4);
@@ -738,7 +803,7 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
                 probe_contiguous_mapped_ssbo_with_dirty(
                     aligned_base,
                     min_bytes,
-                    declared_len(ssbo, sizes, sub_offset, min_aligned),
+                    buffer.declared_len(sub_offset, min_aligned),
                     dirty_surfaces,
                     bus,
                 )
@@ -750,7 +815,7 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
             acc.push_null(stage, ssbo);
             continue;
         };
-        let cut = cut_at_declared_size(ssbo, sizes, sub_offset, min_aligned, &mut bytes);
+        let cut = buffer.cut_at_declared_size(sub_offset, min_aligned, &mut bytes);
         acc.any_cap_hit |= cap_hit && !cut;
         let phys_len = u64::try_from(bytes.len())
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;

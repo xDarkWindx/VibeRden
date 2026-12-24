@@ -8,7 +8,7 @@ use crate::contract::{
 };
 use crate::ir::{
     AttrId, BlockId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, LocalId,
-    PointerArray, SsboBinding, SsboWriteExtent, StorageImageBinding, StorageImageDim,
+    PointerArray, PointerTable, SsboBinding, SsboWriteExtent, StorageImageBinding, StorageImageDim,
     StorageImageFormat, StorageImageHandle, SysVal, TexTarget, Texture2dBinding, ValueId,
     split_table_entry,
 };
@@ -401,6 +401,10 @@ fn finalize_collected_resources(
             );
             continue;
         }
+        let min_byte_range = match program.table_reach.get(&(cbuf_binding, location)) {
+            Some(reach) => reach.unwrap_or(0),
+            None => min_byte_range,
+        };
         let write_extent = if writable {
             write_extents
                 .get(&(cbuf_binding, location))
@@ -771,8 +775,11 @@ fn record_ssbo_inst(
         _ => return,
     };
     let cbuf_entry = cbuf_max.entry(key.0).or_insert(0);
-    // The constant buffer may end before the last element an index could reach.
-    if PointerArray::unpack(key.1).is_none() {
+    if let Some((table, _)) = PointerTable::unpack(key.1) {
+        // The size of the table is behind its address.
+        *cbuf_entry = (*cbuf_entry).max(table.holder.saturating_add(12));
+    } else if PointerArray::unpack(key.1).is_none() {
+        // The constant buffer may end before the last element an index could reach.
         *cbuf_entry = (*cbuf_entry).max(split_table_entry(key.1).0.saturating_add(4));
     }
     let min_range = static_ssbo_min_range(program, byte_offset, width_bytes);

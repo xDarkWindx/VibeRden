@@ -24,8 +24,8 @@ use crate::backend::spirv::ops::{
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeKey};
 use crate::contract::{ShaderError, ShaderStage, split_array_binding};
 use crate::ir::{
-    AtomicOp, BarrierScope, Inst, PointerArray, SsboBinding, StorageImageBinding, StorageImageDim,
-    StorageImageFormat, ValueId, split_table_entry,
+    AtomicOp, BarrierScope, Inst, PointerArray, PointerTable, SsboBinding, StorageImageBinding,
+    StorageImageDim, StorageImageFormat, ValueId, split_table_entry,
 };
 
 impl SpirvBuilder<'_> {
@@ -345,8 +345,9 @@ impl SpirvBuilder<'_> {
 
 /// Bytes between the bound start of a storage buffer and the address the guest holds.
 ///
-/// Zero for a table entry or an array element: the frontend measured its byte offset from the bound
-/// start already, because the address is not at a fixed place of a constant buffer.
+/// Zero for a table entry, an array element or the memory of a table: the frontend measured its byte
+/// offset from the bound start already, because the address is not at a fixed place of a constant
+/// buffer.
 fn emit_ssbo_sub_offset(
     b: &mut SpirvBuilder<'_>,
     cbuf_binding: u32,
@@ -355,6 +356,7 @@ fn emit_ssbo_sub_offset(
     let zero_id = b.const_u32(0);
     if split_table_entry(cbuf_byte_offset).1.is_some()
         || PointerArray::unpack(cbuf_byte_offset).is_some()
+        || PointerTable::unpack(cbuf_byte_offset).is_some()
     {
         return Ok(zero_id);
     }

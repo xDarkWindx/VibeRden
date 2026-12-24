@@ -9,6 +9,7 @@ mod drawn_textures;
 mod fixed_function;
 mod hand_over;
 mod heap;
+mod pointer_tables;
 mod resident;
 mod shaders;
 mod state;

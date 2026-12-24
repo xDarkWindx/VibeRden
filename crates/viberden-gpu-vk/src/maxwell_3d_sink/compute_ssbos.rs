@@ -5,10 +5,9 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_shader::{ShaderStage, SsboBinding};
 use viberden_types::{ByteLen, GpuVAddr};
 
+use super::pointer_tables::TableMemories;
 use super::ssbo_cache::SsboContentCache;
-use super::ssbos::{
-    SsboWritebackEntry, StageSsboAcc, cut_at_declared_size, mapped_or_null, ssbo_guest_address,
-};
+use super::ssbos::{LocatedSsbo, SsboWritebackEntry, StageSsboAcc, locate_ssbo, mapped_or_null};
 use crate::kepler_compute_sink::{
     FetchedComputeSsbos, coalesce_overlapping_compute_ssbos_resident,
 };
@@ -90,6 +89,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         written: &mut Vec<WrittenWindow>,
     ) -> Result<(), GpuExecError> {
         let align_mask = u64::from(self.align).saturating_sub(1);
+        let mut tables = TableMemories::default();
         for ssbo in self.bindings {
             let cbuf_bytes = self
                 .cbufs
@@ -97,14 +97,25 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 .find(|(st, slot, _)| *st == ShaderStage::Compute && *slot == ssbo.cbuf_binding)
                 .map(|(_, _, data)| data.as_ref())
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
-            let guest_va = ssbo_guest_address(ssbo, cbuf_bytes, bus)?;
-            if guest_va == 0 {
-                acc.push_null(ShaderStage::Compute, ssbo);
-                continue;
-            }
+            let align = u64::from(self.align);
+            let buffer =
+                match locate_ssbo(ssbo, self.bindings, cbuf_bytes, align, &mut tables, bus)? {
+                    LocatedSsbo::Guest(buffer) => buffer,
+                    LocatedSsbo::Null => {
+                        acc.push_null(ShaderStage::Compute, ssbo);
+                        continue;
+                    }
+                    LocatedSsbo::Own(bytes) => {
+                        let own = (ShaderStage::Compute, ssbo.binding, bytes.into());
+                        acc.null_slices.push(own);
+                        continue;
+                    }
+                };
+            let guest_va = buffer.address;
             let aligned_base = guest_va & !align_mask;
             let sub_offset = guest_va & align_mask;
-            let min_bytes = u64::from(ssbo.min_byte_range)
+            let min_bytes = buffer
+                .reached
                 .checked_add(sub_offset)
                 .ok_or(SIZE_OVERFLOW)?
                 .max(4);
@@ -124,7 +135,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 acc.push_null(ShaderStage::Compute, ssbo);
                 continue;
             };
-            let cut = cut_at_declared_size(ssbo, cbuf_bytes, sub_offset, min_aligned, &mut bytes);
+            let cut = buffer.cut_at_declared_size(sub_offset, min_aligned, &mut bytes);
             acc.any_cap_hit |= cap_hit && !cut;
             let phys_len = u64::try_from(bytes.len()).map_err(|_| SIZE_OVERFLOW)?;
             acc.probed_bytes = acc.probed_bytes.saturating_add(phys_len);

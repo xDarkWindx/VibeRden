@@ -14,6 +14,7 @@ mod lower_int;
 mod lower_int_ext;
 mod lower_io;
 mod lower_mem;
+mod lower_ptr_table;
 mod lower_stage2;
 mod lower_surface;
 mod lower_tex;

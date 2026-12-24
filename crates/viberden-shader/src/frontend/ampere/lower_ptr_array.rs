@@ -9,10 +9,8 @@
 use crate::contract::ShaderError;
 use crate::frontend::ampere::decode::{REG_RZ, UREG_URZ};
 use crate::frontend::ampere::lower::{AmpereLowerCtx, CbufOrigin};
+use crate::frontend::scaled_index::scaled_index;
 use crate::ir::{Inst, IrProgram, IrType, LocalId, PointerArray, ValueId};
-
-/// Deepest index expression followed ([`scaled_index`]).
-const MAX_INDEX_DEPTH: u32 = 4;
 
 /// Deepest address expression followed to the pointer it starts from.
 const MAX_ADDRESS_DEPTH: u32 = 4;
@@ -58,63 +56,10 @@ impl GlobalAddress {
     }
 }
 
-/// Splits `value` into `constant + n * stride`, with `n` known only at run time.
-///
-/// A stride of zero is a plain constant. Unknown values have stride 1.
-fn scaled_index(program: &IrProgram, value: ValueId, depth: u32) -> (u32, u32) {
-    const UNKNOWN: (u32, u32) = (0, 1);
-    let Some(node) = program.get_inst(value) else {
-        return UNKNOWN;
-    };
-    let Some(depth) = depth.checked_sub(1) else {
-        return UNKNOWN;
-    };
-    let scaled = |v: ValueId, factor: ValueId| match scaled_index(program, factor, depth) {
-        (factor, 0) => {
-            let (constant, stride) = scaled_index(program, v, depth);
-            (
-                constant.wrapping_mul(factor),
-                stride.checked_mul(factor).unwrap_or(1),
-            )
-        }
-        _ => UNKNOWN,
-    };
-    match node.inst {
-        Inst::ConstU32(c) => (c, 0),
-        Inst::IAdd(a, b) => {
-            let (ca, sa) = scaled_index(program, a, depth);
-            let (cb, sb) = scaled_index(program, b, depth);
-            (ca.wrapping_add(cb), gcd(sa, sb))
-        }
-        Inst::Shl(v, amount) => match scaled_index(program, amount, depth) {
-            (amount @ 0..=31, 0) => {
-                let (constant, stride) = scaled_index(program, v, depth);
-                (
-                    constant << amount,
-                    stride.checked_mul(1 << amount).unwrap_or(1),
-                )
-            }
-            _ => UNKNOWN,
-        },
-        Inst::IMul(a, b) => match scaled(a, b) {
-            UNKNOWN => scaled(b, a),
-            known => known,
-        },
-        _ => UNKNOWN,
-    }
-}
-
-const fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while let Some(rest) = a.checked_rem(b) {
-        (a, b) = (b, rest);
-    }
-    a
-}
-
 /// The array of pointers that `value` can be an offset into: a multiple of at least 8 bytes plus a
 /// constant.
 pub(super) fn array_index(program: &IrProgram, value: ValueId) -> Option<PointerArray> {
-    match scaled_index(program, value, MAX_INDEX_DEPTH) {
+    match scaled_index(program, value) {
         (_, 0..=7) => None,
         (first, stride) => Some(PointerArray {
             first,

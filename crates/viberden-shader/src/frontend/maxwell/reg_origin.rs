@@ -70,7 +70,7 @@ pub(crate) fn mark_sized_buffers(ssbos: &mut [SsboBinding]) {
 }
 
 impl CbufWord {
-    fn is_nvn_descriptor(self) -> bool {
+    pub(super) fn is_nvn_descriptor(self) -> bool {
         self.binding == 0
             && NVN_DESCRIPTORS.contains(&self.byte_offset)
             && self.byte_offset & 8 == 0

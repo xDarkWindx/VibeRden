@@ -10,12 +10,17 @@ use crate::frontend::maxwell::decode::{
 };
 use crate::frontend::maxwell::lower::{LowerCtx, REG_RZ, reg_field};
 use crate::frontend::maxwell::reg_origin::CbufWord;
-use crate::ir::{AtomicOp, BarrierScope, CmpOp, Inst, IrType, ValueId};
+use crate::ir::{AtomicOp, BarrierScope, CmpOp, Inst, IrType, PointerTable, ValueId};
 
 impl LowerCtx<'_> {
     /// Strips the carry of a 64-bit addition from its high half: `IADD.CC lo; IADD.X hi` leaves
     /// `hi + (lo < operand ? 1 : 0)`, with `lo` the low half this access goes through.
-    fn strip_carry_of(&self, hi_val: ValueId, lo_val: ValueId, guard: Option<ValueId>) -> ValueId {
+    pub(super) fn strip_carry_of(
+        &self,
+        hi_val: ValueId,
+        lo_val: ValueId,
+        guard: Option<ValueId>,
+    ) -> ValueId {
         let inst_of = |val| {
             let val = self.resolve_u32_under_guard(val, guard);
             self.program.get_inst(val).map(|n| &n.inst)
@@ -188,6 +193,11 @@ impl LowerCtx<'_> {
             return Ok((lo.binding, lo.byte_offset, dyn_off));
         }
 
+        if !hi_mismatch && let Some(target) = self.table_address((base_val, hi_val), imm_off, guard)
+        {
+            return Ok(target);
+        }
+
         self.origin_missing = true;
         if self.probing_origins {
             return Ok((0, 0, self.const_u32(0)));
@@ -231,7 +241,22 @@ impl LowerCtx<'_> {
         }
     }
 
-    fn add_byte_delta(&mut self, base_off: ValueId, delta: u32) -> ValueId {
+    /// A word with the low bits of the address that the byte offsets into a buffer count from.
+    fn low_bits_of_start(&mut self, binding: u32, location: u32) -> ValueId {
+        if PointerTable::unpack(location).is_some() {
+            // They count from where the buffer is bound.
+            return self.const_u32(0);
+        }
+        self.emit(
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding,
+                byte_offset: location,
+            },
+        )
+    }
+
+    pub(super) fn add_byte_delta(&mut self, base_off: ValueId, delta: u32) -> ValueId {
         if delta == 0 {
             return base_off;
         }
@@ -277,13 +302,7 @@ impl LowerCtx<'_> {
                         access_bytes,
                     },
                 );
-                let addr_lo = self.emit(
-                    Some(IrType::U32),
-                    Inst::LoadCbuf {
-                        binding: cbuf_binding,
-                        byte_offset: cbuf_byte_offset,
-                    },
-                );
+                let addr_lo = self.low_bits_of_start(cbuf_binding, cbuf_byte_offset);
                 let eff_byte = self.emit(Some(IrType::U32), Inst::IAdd(byte_offset, addr_lo));
                 let c3 = self.const_u32(3);
                 let shifted = self.emit(Some(IrType::U32), Inst::Shl(eff_byte, c3));
@@ -374,13 +393,7 @@ impl LowerCtx<'_> {
             };
             let mask_imm = if bit_cnt == 8 { 0xFFu32 } else { 0xFFFFu32 };
             let val = self.read_u32(desc.data_reg);
-            let addr_lo = self.emit(
-                Some(IrType::U32),
-                Inst::LoadCbuf {
-                    binding: cbuf_binding,
-                    byte_offset: cbuf_byte_offset,
-                },
-            );
+            let addr_lo = self.low_bits_of_start(cbuf_binding, cbuf_byte_offset);
             let eff_byte = self.emit(Some(IrType::U32), Inst::IAdd(byte_offset, addr_lo));
             let c3 = self.const_u32(3);
             let byte_lane = self.emit(Some(IrType::U32), Inst::BitAnd(eff_byte, c3));

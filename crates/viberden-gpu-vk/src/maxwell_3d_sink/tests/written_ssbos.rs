@@ -60,7 +60,7 @@ fn counting_draw(bus: &mut ResidentTestBus, pointers: &[u64]) -> Maxwell3dDrawSn
     draw_without_targets(bus, VS_VA, code, pointers)
 }
 
-fn draw_without_targets(
+pub(super) fn draw_without_targets(
     bus: &mut ResidentTestBus,
     vs_va: u64,
     mut code: Vec<u64>,
@@ -117,7 +117,7 @@ fn draw_without_targets(
     cmd
 }
 
-fn sink(residency_mode: GpuResidencyMode) -> VkMaxwell3dSink {
+pub(super) fn sink(residency_mode: GpuResidencyMode) -> VkMaxwell3dSink {
     VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
         residency_mode,
         validation: true,
@@ -129,7 +129,7 @@ fn counter(bus: &ResidentTestBus, va: u64) -> u32 {
     u32::from_le_bytes(bus.inner.read_bytes(va, 4).try_into().unwrap())
 }
 
-fn assert_clean(sink: VkMaxwell3dSink) {
+pub(super) fn assert_clean(sink: VkMaxwell3dSink) {
     let report = sink.finish().unwrap();
     assert_eq!(report.error_count, 0, "{:?}", report.messages);
     assert_eq!(report.warning_count, 0, "{:?}", report.messages);

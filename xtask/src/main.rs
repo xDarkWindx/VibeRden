@@ -10,6 +10,7 @@
 mod code_map;
 mod controlled_build;
 mod rules;
+mod stress;
 
 use std::env;
 use std::fs;
@@ -21,13 +22,14 @@ use code_map::{CrateSources, SourceFile, module_summary, render_map, undocumente
 use controlled_build::{build_controlled_cli, clear_confirmation_env, maybe_run_as_rustc_wrapper};
 use rules::{
     BuildCliOptions, CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, ReplayStageSummary,
-    TestSummary, WindowsNonPureCrossCheckPlan, check_mutants_outcomes, check_tracked_paths_nul,
-    find_forbidden_pure_deps, find_untracked_rust_or_workspace_files, format_replay_stage_failure,
-    format_test_stage_failure, has_tracked_or_workspace_changes, parse_args,
-    parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
+    StressOptions, TestSummary, WindowsNonPureCrossCheckPlan, check_mutants_outcomes,
+    check_tracked_paths_nul, find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
+    format_replay_stage_failure, format_test_stage_failure, has_tracked_or_workspace_changes,
+    parse_args, parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
     parse_workspace_members, plan_windows_non_pure_cross_check, select_mutants_diff_args,
     self_test_target_dir, usage, validate_required_workspace_crates,
 };
+use stress::run_stress;
 
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 const ANDROID_TARGET: &str = "aarch64-linux-android";
@@ -415,7 +417,8 @@ fn run_cross_check_non_pure(
     )
 }
 
-fn run_replay_stage(root: &Path, cargo: &str) -> Result<ReplayStageSummary, String> {
+/// Replays a trace, then runs the guest stress program in the same build.
+fn run_replay_stage(root: &Path, cargo: &str) -> Result<(ReplayStageSummary, u64), String> {
     let tmp = TempDirGuard::new(root)?;
     let bin_dir = tmp.0.join("cli-bin");
     let cli_bin = build_controlled_cli(
@@ -470,7 +473,13 @@ fn run_replay_stage(root: &Path, cargo: &str) -> Result<ReplayStageSummary, Stri
             "replay artifact check failed (summary_eq={sum_ok}, hashes_nonempty={hash_ok}, trace_nonempty={trace_ok})"
         ));
     }
-    Ok(summary)
+    let short = StressOptions {
+        guest_args: String::from("ms=100"),
+        ..StressOptions::default()
+    };
+    let stress_passed = run_stress(root, &cli_bin, &short)
+        .map_err(|err| format!("guest stress program failed: {err}"))?;
+    Ok((summary, stress_passed))
 }
 
 fn emit_bridge_status(has_dynarmic: bool, windows_only: bool) {
@@ -694,12 +703,15 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         win_non_pure_plan.total_count()
     ));
 
-    out_line("[6/7] replay: running headless synthetic .vrtrace replay + round-trip...");
-    let r = run_replay_stage(&root, &cargo)?;
+    out_line(
+        "[6/7] replay: running headless synthetic .vrtrace replay + round-trip, guest stress...",
+    );
+    let (r, stress_passed) = run_replay_stage(&root, &cargo)?;
     out_line(&format!(
         "      replay ok: device=\"{}\", surface={}, validation=true, frames={}, round_trip=ok compared={}",
         r.device_name, r.surface, r.frames, r.round_trip_compared
     ));
+    out_line(&format!("      guest stress ok: {stress_passed} passed"));
 
     let has_shader = members.iter().any(|m| m.manifest.name == "viberden-shader");
     let shader_passed = if has_shader {
@@ -817,6 +829,28 @@ fn run_build_cli(opts: &BuildCliOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn run_stress_command(opts: &StressOptions) -> Result<(), String> {
+    let root = workspace_root()?;
+    let cli = match &opts.cli {
+        Some(path) => PathBuf::from(path),
+        None => build_controlled_cli(
+            &root,
+            &cargo_bin(),
+            &BuildCliOptions {
+                release: true,
+                target: None,
+                out_dir: None,
+                target_dir: None,
+                workspace_root: None,
+                rustc_args: Vec::new(),
+            },
+        )?,
+    };
+    let passed = run_stress(&root, &cli, opts)?;
+    out_line(&format!("stress ok: {passed} test(s) passed"));
+    Ok(())
+}
+
 fn run_map(filter: Option<&str>) -> Result<(), String> {
     let root = workspace_root()?;
     let members = load_workspace_members(&root)?;
@@ -849,6 +883,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 err_line(&format!("xtask build-cli FAILED: {err}"));
+                ExitCode::FAILURE
+            }
+        },
+        Ok(CliCommand::Stress(opts)) => match run_stress_command(&opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                err_line(&format!("xtask stress FAILED: {err}"));
                 ExitCode::FAILURE
             }
         },

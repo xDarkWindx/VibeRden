@@ -11,6 +11,7 @@ pub(crate) enum CliCommand {
     Check(CheckOptions),
     BuildCli(BuildCliOptions),
     Map(Option<String>),
+    Stress(StressOptions),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,27 @@ pub(crate) struct BuildCliOptions {
     pub(crate) target_dir: Option<String>,
     pub(crate) workspace_root: Option<String>,
     pub(crate) rustc_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StressOptions {
+    /// The CLI to run in place of a new release build.
+    pub(crate) cli: Option<String>,
+    pub(crate) cpu: String,
+    /// Percent of the PC that another program takes meanwhile.
+    pub(crate) load: u8,
+    pub(crate) guest_args: String,
+}
+
+impl Default for StressOptions {
+    fn default() -> Self {
+        Self {
+            cli: None,
+            cpu: String::from("dynarmic-fast"),
+            load: 0,
+            guest_args: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +102,7 @@ pub(crate) const fn usage() -> &'static str {
      cargo xtask check [--windows-only] [--mutants] [--mutants-base <git-ref>]\n  \
      cargo xtask build-cli [--release] [--target <triple>] [--out-dir <dir>] [-- <rustc-args>...]\n  \
      cargo xtask map [<crate>|<text>]\n  \
+     cargo xtask stress [--cli <path>] [--cpu <backend>] [--load <percent>] [-- <key=value>...]\n  \
      cargo xtask --help\n\n\
      Options:\n  \
      --windows-only          Run pure-crate guard + x86_64-pc-windows-msvc check (pure + non-bridge Rust crates)\n  \
@@ -87,7 +110,8 @@ pub(crate) const fn usage() -> &'static str {
      --mutants-base <ref>    Git base ref for --mutants (default: HEAD if dirty, HEAD~1 if clean)\n  \
      --release               Build controlled viberden-cli in release profile\n  \
      --target <triple>       Target triple for controlled viberden-cli build\n  \
-     --out-dir <dir>         Fresh output directory for controlled viberden-cli binary"
+     --out-dir <dir>         Fresh output directory for controlled viberden-cli binary\n  \
+     --load <percent>        Let another program take that much of the processor during `stress`"
 }
 
 fn parse_flag_value<'a>(
@@ -158,6 +182,34 @@ fn parse_map_args(rest: &[String]) -> Result<CliCommand, String> {
     }
 }
 
+fn parse_stress_args(rest: &[String]) -> Result<CliCommand, String> {
+    let mut opts = StressOptions::default();
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--cli" => opts.cli = Some(parse_flag_value(&mut iter, "--cli")?.to_owned()),
+            "--cpu" => parse_flag_value(&mut iter, "--cpu")?.clone_into(&mut opts.cpu),
+            "--load" => {
+                let value = parse_flag_value(&mut iter, "--load")?;
+                let percent = value
+                    .parse()
+                    .ok()
+                    .filter(|percent| (1..=100).contains(percent));
+                opts.load = percent.ok_or_else(|| format!("invalid --load value `{value}`"))?;
+            }
+            "--" => {
+                opts.guest_args = iter.as_slice().join(" ");
+                break;
+            }
+            other => {
+                return Err(format!("unknown flag `{other}`.\n\n{}", usage()));
+            }
+        }
+    }
+    Ok(CliCommand::Stress(opts))
+}
+
 pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
     let Some((first, rest)) = args.split_first() else {
         return Err(format!("missing subcommand.\n\n{}", usage()));
@@ -172,6 +224,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         }
         "build-cli" => return parse_build_cli_args(rest),
         "map" => return parse_map_args(rest),
+        "stress" => return parse_stress_args(rest),
         "check" => {}
         other => {
             return Err(format!("unknown subcommand `{other}`.\n\n{}", usage()));
@@ -1209,7 +1262,7 @@ pub(crate) fn self_test_target_dir(
 mod tests {
     use super::{
         CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, MutantOutcomes,
-        ReplayStageSummary, TestSummary, build_script_env, check_mutants_outcomes,
+        ReplayStageSummary, StressOptions, TestSummary, build_script_env, check_mutants_outcomes,
         check_tracked_paths_nul, find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
         format_replay_stage_failure, has_tracked_or_workspace_changes, is_forbidden_tracked_path,
         parse_args, parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
@@ -1287,6 +1340,23 @@ mod tests {
         for help in ["-h", "--help"] {
             assert_eq!(parse_args(&args(&["map", help])), Ok(CliCommand::Help));
         }
+        let stress = |list: &[&str]| match parse_args(&args(list)) {
+            Ok(CliCommand::Stress(opts)) => Some(opts),
+            _ => None,
+        };
+        assert_eq!(stress(&["stress"]), Some(StressOptions::default()));
+        let line = "stress --cli a.exe --cpu interp --load 40 -- ms=100 only=cold,clock";
+        let words: Vec<&str> = line.split(' ').collect();
+        let opts = stress(&words).unwrap();
+        assert_eq!(
+            (opts.cli.as_deref(), &*opts.cpu, opts.load),
+            (Some("a.exe"), "interp", 40)
+        );
+        assert_eq!(opts.guest_args, "ms=100 only=cold,clock");
+        for bad in ["0", "101", "x"] {
+            assert!(parse_args(&args(&["stress", "--load", bad])).is_err());
+        }
+        assert!(parse_args(&args(&["stress", "ms=100"])).is_err());
         for bad in [&["map", ""][..], &["map", "--crate"], &["map", "a", "b"]] {
             assert!(parse_args(&args(bad)).is_err());
         }

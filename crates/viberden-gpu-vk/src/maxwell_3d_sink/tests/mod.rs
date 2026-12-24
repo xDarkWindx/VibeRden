@@ -10,6 +10,7 @@ mod drawn_textures;
 mod fixed_function;
 mod hand_over;
 mod heap;
+mod partly_mapped;
 mod pointer_tables;
 mod resident;
 mod shaders;
@@ -563,6 +564,8 @@ struct ResidentTestBus {
     land_calls: u64,
     rejected_land_calls: u64,
     write_epoch: u64,
+    /// Counts new mappings as well, unlike the epochs of what stopped being mapped.
+    mapping_gen: u64,
     /// Memory whose reads are counted.
     counted: std::ops::Range<u64>,
     counted_reads: u64,
@@ -584,6 +587,7 @@ impl ResidentTestBus {
             land_calls: 0,
             rejected_land_calls: 0,
             write_epoch: 1,
+            mapping_gen: 1,
             counted: 0..0,
             counted_reads: 0,
             page_epochs: std::collections::HashMap::new(),
@@ -800,7 +804,21 @@ impl GpuMemoryBus for ResidentTestBus {
     }
 
     fn gmmu_mapping_generation(&self) -> Option<u64> {
-        Some(1)
+        Some(self.mapping_gen)
+    }
+
+    fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+        Some((1, 1))
+    }
+
+    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        let is_mapped = |at: usize| {
+            let at = va.get().saturating_add(at as u64);
+            self.inner.mem.contains_key(&at)
+        };
+        let first = is_mapped(0);
+        let same = (1..len).take_while(|&at| is_mapped(at) == first).count();
+        Some((same + 1, first))
     }
 
     fn region_write_epoch_for_gpu_range(&self, _gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {
@@ -818,6 +836,7 @@ impl GpuMemoryBus for ResidentTestBus {
         len: ByteLen,
     ) -> Result<Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>, GpuExecError>
     {
+        self.resolve_gpu_physical_ranges(gpu_va, len, &mut Vec::new())?;
         Ok(Some(self.page_stamps(gpu_va.get(), len.get())))
     }
 

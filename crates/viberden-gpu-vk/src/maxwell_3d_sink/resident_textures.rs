@@ -577,10 +577,10 @@ impl<'a> SampledTexture<'a> {
             let Some(level) = layout.level(index) else {
                 return Ok(ctx.goes_through_memory("chain_layout"));
             };
+            let tic = level_header(self.tic, &level, range.gpu_va());
             let phys_ranges = ctx
                 .phys_range_cache
-                .resolve(range.gpu_va(), range.len(), bus)?;
-            let tic = level_header(self.tic, &level, range.gpu_va());
+                .resolve_texture(&tic, range.len(), bus)?;
             let under_surface = ctx.land_handle.overlaps_dirty_phys_ranges(&phys_ranges);
             if under_surface {
                 let mip = self.level_in_view(index);
@@ -749,6 +749,20 @@ impl<'a> SampledTexture<'a> {
         ))
     }
 
+    /// The memory of a level. A sparse texture may lack some of it, and then no surface has it.
+    fn resolve_surface(
+        &self,
+        address: GpuVAddr,
+        len: ByteLen,
+        ctx: &mut ResidentTexLookupCtx<'_>,
+        bus: &dyn GpuMemoryBus,
+    ) -> Result<Option<PhysRangeList>, GpuExecError> {
+        match ctx.phys_range_cache.resolve(address, len, bus) {
+            Err(GpuExecError::UnmappedGpuVa { .. }) if self.tic.is_sparse => Ok(None),
+            ranges => ranges.map(Some),
+        }
+    }
+
     fn find_slice(
         &self,
         level: &TextureLevel,
@@ -756,9 +770,9 @@ impl<'a> SampledTexture<'a> {
         ctx: &mut ResidentTexLookupCtx<'_>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<FoundLevel>, GpuExecError> {
-        let phys_ranges = ctx
-            .phys_range_cache
-            .resolve(range.gpu_va(), range.len(), bus)?;
+        let Some(phys_ranges) = self.resolve_surface(range.gpu_va(), range.len(), ctx, bus)? else {
+            return Ok(None);
+        };
         // The image that the levels are copied to has one sample per texel.
         Ok(Self::find(level, range, &phys_ranges, ctx, bus)
             .filter(|found| found.surface.key.sample_count == Maxwell3dSampleCount::S1))
@@ -805,9 +819,10 @@ impl<'a> SampledTexture<'a> {
         ) else {
             return Ok((false, None));
         };
-        let phys_ranges =
-            ctx.phys_range_cache
-                .resolve(self.tic.address, ByteLen::new(footprint), bus)?;
+        let len = ByteLen::new(footprint);
+        let Some(phys_ranges) = self.resolve_surface(self.tic.address, len, ctx, bus)? else {
+            return Ok((false, None));
+        };
         let level = TextureLevel {
             depth: if self.is_3d() {
                 self.tic.depth.max(1)

@@ -208,7 +208,7 @@ impl Scene {
 
     /// The colour that level `level` of the texture of `header` has at a quarter of its width and
     /// height, and how many times the GPU's work was brought to guest memory for that.
-    fn sample(&mut self, header: [u32; 8], level: u32) -> ([u8; 4], u64) {
+    pub(super) fn sample(&mut self, header: [u32; 8], level: u32) -> ([u8; 4], u64) {
         let landings = self.draw_texture(header, level);
         let mut texel = [0; 4];
         self.bus

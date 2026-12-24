@@ -24,8 +24,7 @@ use super::ranges::{
 };
 use super::resident_textures::{TextureLevel, starts_with, try_resolve_resident_tex_binding};
 use super::texture_cache::{
-    ArmedRegionEpochs, DrawScratchBuffers, RegionEpochs, TextureDecodeCache, TextureDecodeCacheKey,
-    read_armed_region_epoch,
+    ArmedRegionEpochs, DrawScratchBuffers, TextureDecodeCache, TextureRead, read_armed_region_epoch,
 };
 use super::textures::{
     ResidentTexLookupCtx, is_sint_vk_format, is_uint_vk_format, resolve_tic_texture,
@@ -337,19 +336,9 @@ pub(super) fn heap_tic_target(tic: &TicDescriptor) -> Option<TexTarget> {
 }
 
 pub(super) struct PendingBatchTexDecode {
-    pub(super) key: TextureDecodeCacheKey,
-    pub(super) seq: u64,
     pub(super) tic: TicDescriptor,
-    pub(super) footprint: u64,
-    pub(super) content_hash: (u64, u64),
+    pub(super) read: TextureRead,
     pub(super) raw_guest: Vec<u8>,
-    pub(super) armed_epoch: Option<u64>,
-    pub(super) armed_gmmu_gen: Option<u64>,
-    pub(super) armed_host_epoch: Option<u64>,
-    pub(super) armed_region_epochs: RegionEpochs,
-    pub(super) armed_stamps: Vec<(PageIndex, ContentEpoch)>,
-    pub(super) prev_invalidation_count: u32,
-    pub(super) is_volatile: bool,
 }
 
 pub(super) enum BatchTexPrepare {

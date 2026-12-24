@@ -42,6 +42,7 @@ mod surface_mirror;
 mod target_layers;
 mod texel_windows;
 mod texture_cache;
+mod texture_watch;
 mod textures;
 mod tic;
 mod translate;

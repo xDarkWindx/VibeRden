@@ -161,7 +161,7 @@ pub(super) fn tic_dirty_overlap_phys_ranges(
     let footprint = compute_tic_cache_footprint(tic)?;
     let Ok(tic_phys) = res_ctx
         .phys_range_cache
-        .resolve(tic.address, ByteLen::new(footprint), bus)
+        .resolve_texture(tic, ByteLen::new(footprint), bus)
     else {
         return Some(Vec::new());
     };

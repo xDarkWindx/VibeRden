@@ -6,13 +6,12 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_hw_spec::maxwell::TicDescriptor;
 use viberden_policy::GpuResidencyMode;
 use viberden_types::{
-    ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
-    REGION_WRITE_EPOCH_SHIFT,
+    ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT, REGION_WRITE_EPOCH_SHIFT,
 };
 
 use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode};
 use super::dirty_ssbo::DirtySsboIndex;
-use super::ranges::effective_mapping_epochs;
+use super::texture_watch::{TextureWatch, Watched};
 use super::tic::{
     MAX_CACHEABLE_TEXTURE_BYTES, TicDecodedData, compute_tic_cache_footprint, read_from_snapshot,
     read_tic_texture_data_with_gob_swap, read_tic_texture_data_with_reader,
@@ -330,6 +329,15 @@ impl RegionEpochs {
     }
 }
 
+/// The bytes of a texture as they were read.
+pub(super) struct TextureRead {
+    key: TextureDecodeCacheKey,
+    seq: u64,
+    footprint: u64,
+    content_hash: (u64, u64),
+    watch: Option<TextureWatch>,
+}
+
 pub(super) struct TextureDecodeCacheEntry {
     last_used: u64,
     footprint: u64,
@@ -337,14 +345,26 @@ pub(super) struct TextureDecodeCacheEntry {
     content_hash: (u64, u64),
     decoded: TicDecodedData,
     uploaded: bool,
-    write_epoch: Option<u64>,
-    gmmu_mapping_gen: Option<u64>,
-    host_mapping_epoch: Option<u64>,
-    region_epochs: RegionEpochs,
-    page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    watch: Option<TextureWatch>,
     cpu_invalidation_count: u32,
     unchanged_hits: u32,
     volatile: bool,
+}
+
+impl TextureDecodeCacheEntry {
+    /// The texture is the same as when it was last used.
+    fn use_again(&mut self, seq: u64) -> TicDecodedData {
+        self.last_used = seq;
+        self.unchanged_hits = self.unchanged_hits.saturating_add(1);
+        if self.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+            self.cpu_invalidation_count = 0;
+            if self.volatile {
+                self.volatile = false;
+                self.unchanged_hits = 0;
+            }
+        }
+        self.decoded.clone()
+    }
 }
 
 const DRAW_SCRATCH_BUFFER_CAP_BYTES: usize = 16_777_216;
@@ -476,7 +496,7 @@ pub(super) struct TextureDecodeCache {
     /// Pinned content ids whose entry is gone: the draw being built may still name them, so the
     /// worker is told to drop them only with the message after that draw.
     evict_after_next_draw: Vec<u64>,
-    content_stamps: FxHashMap<u64, Arc<[(PageIndex, ContentEpoch)]>>,
+    content_stamps: ContentStamps,
     pub(super) eviction_gen: u64,
     pub(super) total_bytes: usize,
     pub(super) budget: CacheBudget,
@@ -493,6 +513,19 @@ pub(super) struct TextureDecodeCache {
 impl Default for TextureDecodeCache {
     fn default() -> Self {
         Self::with_residency_mode(GpuResidencyMode::Exact)
+    }
+}
+
+type ContentStamps = FxHashMap<u64, Arc<[(PageIndex, ContentEpoch)]>>;
+
+fn note_pages(stamps: &mut ContentStamps, content_id: u64, watch: Option<&TextureWatch>) {
+    match watch.and_then(TextureWatch::pages) {
+        Some(pages) => {
+            stamps.insert(content_id, Arc::clone(pages));
+        }
+        None => {
+            stamps.remove(&content_id);
+        }
     }
 }
 
@@ -692,7 +725,8 @@ impl TextureDecodeCache {
         self.entries
             .get(&key)
             .filter(|e| e.decoded.content_id == content_id && !e.volatile)
-            .map_or(RegionEpochs::None, |e| e.region_epochs.clone())
+            .and_then(|e| e.watch.as_ref())
+            .map_or(RegionEpochs::None, TextureWatch::regions)
     }
 
     pub(super) fn read_and_hash_guest_bytes(
@@ -715,30 +749,22 @@ impl TextureDecodeCache {
         Some(crate::maxwell_3d::fnv1a_128_fast(raw))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal cache insertion helper preserves RO epoch stamps and volatile state"
-    )]
-    pub(super) fn insert_entry(
-        &mut self,
-        key: TextureDecodeCacheKey,
-        seq: u64,
-        footprint: u64,
-        content_hash: (u64, u64),
-        decoded: &mut TicDecodedData,
-        write_epoch: Option<u64>,
-        gmmu_mapping_gen: Option<u64>,
-        host_mapping_epoch: Option<u64>,
-        region_epochs: RegionEpochs,
-        page_stamps: Vec<(PageIndex, ContentEpoch)>,
-        cpu_invalidation_count: u32,
-        volatile: bool,
-    ) {
+    /// Keeps `decoded`, the texture of the bytes that `read` tells of.
+    fn insert_entry(&mut self, read: TextureRead, decoded: &mut TicDecodedData) {
+        let TextureRead {
+            key,
+            seq,
+            footprint,
+            content_hash,
+            watch,
+        } = read;
         let entry_bytes = decoded.resident_vram_bytes();
         if !is_cacheable_texture_footprint(entry_bytes) {
             return;
         }
+        let mut history = (0, false);
         if let Some(prev) = self.entries.remove(&key) {
+            history = (prev.cpu_invalidation_count, prev.volatile);
             self.total_bytes = self.total_bytes.saturating_sub(prev.decoded_bytes);
             self.content_id_to_key.remove(&prev.decoded.content_id);
             self.content_stamps.remove(&prev.decoded.content_id);
@@ -774,11 +800,7 @@ impl TextureDecodeCache {
             self.next_content_id = 1;
         }
         decoded.content_id = self.next_content_id;
-        let stamps_arc: Arc<[(PageIndex, ContentEpoch)]> = Arc::from(page_stamps);
-        if !stamps_arc.is_empty() {
-            self.content_stamps
-                .insert(decoded.content_id, Arc::clone(&stamps_arc));
-        }
+        note_pages(&mut self.content_stamps, decoded.content_id, watch.as_ref());
         self.content_id_to_key.insert(decoded.content_id, key);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.insert(
@@ -790,22 +812,84 @@ impl TextureDecodeCache {
                 content_hash,
                 decoded: decoded.clone(),
                 uploaded: false,
-                write_epoch,
-                gmmu_mapping_gen,
-                host_mapping_epoch,
-                region_epochs,
-                page_stamps: stamps_arc,
-                cpu_invalidation_count,
+                watch,
+                cpu_invalidation_count: history.0,
                 unchanged_hits: 0,
-                volatile,
+                volatile: history.1,
             },
         );
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "lookup, revalidation and decode share the borrowed cache entry"
-    )]
+    /// The texture of `key`, when the watch on its memory tells that it is still the same.
+    fn find_watched(
+        &mut self,
+        key: &TextureDecodeCacheKey,
+        seq: u64,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<TicDecodedData> {
+        let entry = self.entries.get_mut(key)?;
+        if entry.volatile || self.dirty_ssbos.overlaps_va(key.guest_va, entry.footprint) {
+            return None;
+        }
+        let address = GpuVAddr::new(key.guest_va);
+        let checked = entry.watch.as_mut()?.check(address, entry.footprint, bus);
+        let hits = match checked {
+            Watched::Untouched => &mut self.epoch_fast_hits,
+            Watched::Unchanged => &mut self.epoch_fallback_hits,
+            Watched::Unknown => return None,
+            Watched::Written => {
+                entry.watch = None;
+                entry.unchanged_hits = 0;
+                entry.cpu_invalidation_count = entry.cpu_invalidation_count.saturating_add(1);
+                if entry.cpu_invalidation_count >= TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
+                    entry.volatile = true;
+                    self.volatile_promotions = self.volatile_promotions.saturating_add(1);
+                }
+                self.content_stamps.remove(&entry.decoded.content_id);
+                return None;
+            }
+        };
+        *hits = hits.saturating_add(1);
+        self.hits = self.hits.saturating_add(1);
+        Some(entry.use_again(seq))
+    }
+
+    /// Watches the memory of a texture that is about to be read, unless `can_watch` is false or it
+    /// changes too often.
+    fn watch(
+        &self,
+        key: &TextureDecodeCacheKey,
+        tic: &TicDescriptor,
+        footprint: u64,
+        can_watch: bool,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<Option<TextureWatch>, GpuExecError> {
+        if !can_watch
+            || self.entries.get(key).is_some_and(|entry| entry.volatile)
+            || self.dirty_ssbos.overlaps_va(key.guest_va, footprint)
+        {
+            return Ok(None);
+        }
+        TextureWatch::new(tic.address, footprint, tic.is_sparse, bus)
+    }
+
+    /// The texture that was decoded from the same bytes, which `read` watches from now on.
+    fn find_same_bytes(&mut self, read: TextureRead) -> Result<TicDecodedData, TextureRead> {
+        let same = |entry: &&mut TextureDecodeCacheEntry| {
+            entry.footprint == read.footprint && entry.content_hash == read.content_hash
+        };
+        let Some(entry) = self.entries.get_mut(&read.key).filter(same) else {
+            return Err(read);
+        };
+        if !entry.volatile && read.watch.as_ref().is_some_and(TextureWatch::is_complete) {
+            let content_id = entry.decoded.content_id;
+            note_pages(&mut self.content_stamps, content_id, read.watch.as_ref());
+            entry.watch = read.watch;
+        }
+        self.hits = self.hits.saturating_add(1);
+        Ok(entry.use_again(read.seq))
+    }
+
     pub(super) fn get_or_decode_inner(
         &mut self,
         tic: &TicDescriptor,
@@ -820,174 +904,26 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        // 1) Hit-first fast path & page-epoch fallback for resident RO textures (`Lote 3B` / `#375`):
-        //    look up `entries` using the cached `footprint` before `compute_tic_cache_footprint`,
-        //    and check `physical_region_write_epoch` in O(1) for single-region surfaces.
-        if allow_resident_fast_path {
-            let (cur_gmmu_gen, cur_host_epoch) = effective_mapping_epochs(bus);
-            let mut hit_invalidated = false;
-            if let Some(entry) = self.entries.get_mut(&key)
-                && !entry.volatile
-                && !self
-                    .dirty_ssbos
-                    .overlaps_va(tic.address.get(), entry.footprint)
-                && let Some(cur_gen) = cur_gmmu_gen
-            {
-                let mapping_same = entry.gmmu_mapping_gen == Some(cur_gen)
-                    && entry.host_mapping_epoch == cur_host_epoch;
-                let cached_fp = entry.footprint;
-                if mapping_same {
-                    if entry.region_epochs.is_valid(bus) {
-                        entry.last_used = seq;
-                        entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                            entry.cpu_invalidation_count = 0;
-                        }
-                        self.hits = self.hits.saturating_add(1);
-                        self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
-                        return Ok(entry.decoded.clone());
-                    }
-                    let cur_epoch = bus
-                        .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(cached_fp))
-                        .or_else(|| bus.global_write_epoch());
-                    if let (Some(cur_epoch), Some(cached_epoch)) = (cur_epoch, entry.write_epoch) {
-                        if cur_epoch == cached_epoch {
-                            entry.last_used = seq;
-                            entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-                            if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                                entry.cpu_invalidation_count = 0;
-                            }
-                            self.hits = self.hits.saturating_add(1);
-                            self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
-                            return Ok(entry.decoded.clone());
-                        }
-                        let pre_regions = RegionEpochs::capture(bus, &entry.page_stamps);
-                        if !entry.page_stamps.is_empty()
-                            && bus.validate_gpu_page_epochs(&entry.page_stamps)
-                        {
-                            entry.write_epoch = Some(cur_epoch);
-                            entry.region_epochs = pre_regions;
-                            entry.last_used = seq;
-                            entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-                            if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                                entry.cpu_invalidation_count = 0;
-                            }
-                            self.hits = self.hits.saturating_add(1);
-                            self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
-                            return Ok(entry.decoded.clone());
-                        }
-                        hit_invalidated = true;
-                    }
-                } else if !entry.page_stamps.is_empty() {
-                    let pre_epoch = bus
-                        .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(cached_fp))
-                        .or_else(|| bus.global_write_epoch());
-                    let pre_regions = RegionEpochs::capture(bus, &entry.page_stamps);
-                    if bus.validate_gpu_page_epochs_for_range(
-                        tic.address,
-                        ByteLen::new(cached_fp),
-                        &entry.page_stamps,
-                    ) {
-                        entry.gmmu_mapping_gen = Some(cur_gen);
-                        entry.host_mapping_epoch = cur_host_epoch;
-                        entry.write_epoch = pre_epoch;
-                        entry.region_epochs = pre_regions;
-                        entry.last_used = seq;
-                        entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                            entry.cpu_invalidation_count = 0;
-                        }
-                        self.hits = self.hits.saturating_add(1);
-                        self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
-                        return Ok(entry.decoded.clone());
-                    }
-                }
-            }
-            if hit_invalidated && let Some(entry) = self.entries.get_mut(&key) {
-                entry.unchanged_hits = 0;
-                entry.cpu_invalidation_count = entry.cpu_invalidation_count.saturating_add(1);
-                entry.write_epoch = None;
-                entry.gmmu_mapping_gen = None;
-                entry.host_mapping_epoch = None;
-                entry.region_epochs = RegionEpochs::None;
-                entry.page_stamps = Arc::from([]);
-                self.content_stamps.remove(&entry.decoded.content_id);
-                if entry.cpu_invalidation_count >= TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
-                    entry.volatile = true;
-                    self.volatile_promotions = self.volatile_promotions.saturating_add(1);
-                }
-            }
+        if allow_resident_fast_path && let Some(decoded) = self.find_watched(&key, seq, bus) {
+            return Ok(decoded);
         }
         if let Some(footprint) = compute_tic_cache_footprint(tic)
             && usize::try_from(footprint).is_ok_and(is_cacheable_texture_footprint)
         {
-            let allow_resident_fast_path = allow_resident_fast_path
-                && !self.dirty_ssbos.overlaps_va(tic.address.get(), footprint);
-
-            let (prev_invalidation_count, is_volatile) = self
-                .entries
-                .get(&key)
-                .map_or((0, false), |e| (e.cpu_invalidation_count, e.volatile));
-            let (armed_stamps, armed_epoch, armed_gmmu_gen, armed_host_epoch, armed_region_epochs) =
-                if !allow_resident_fast_path || is_volatile {
-                    (None, None, None, None, RegionEpochs::None)
-                } else {
-                    // Read epoch, GMMU generation, and host epoch BEFORE `arm_ro_gpu_range` (`[D3]`).
-                    let pre_epoch = bus
-                        .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint))
-                        .or_else(|| bus.global_write_epoch());
-                    let (pre_gmmu_gen, pre_host_epoch) = effective_mapping_epochs(bus);
-                    let stamps = match bus.arm_ro_gpu_range(tic.address, ByteLen::new(footprint)) {
-                        Ok(stamps) => stamps,
-                        Err(GpuExecError::UnmappedGpuVa { .. }) => None,
-                        Err(err) => return Err(err),
-                    };
-                    if let Some(ref st) = stamps {
-                        // Read region epochs after arming and BEFORE `read_and_hash_guest_bytes`.
-                        let region_eps = RegionEpochs::capture(bus, st);
-                        (stamps, pre_epoch, pre_gmmu_gen, pre_host_epoch, region_eps)
-                    } else {
-                        (None, None, None, None, RegionEpochs::None)
-                    }
-                };
-
+            let watch = self.watch(&key, tic, footprint, allow_resident_fast_path, bus)?;
             if let Some(content_hash) =
                 Self::read_and_hash_guest_bytes(tic.address, footprint, tic.is_sparse, bus, scratch)
             {
-                if let Some(entry) = self.entries.get_mut(&key)
-                    && entry.footprint == footprint
-                    && entry.content_hash == content_hash
-                {
-                    entry.last_used = seq;
-                    entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-                    if entry.volatile {
-                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                            entry.volatile = false;
-                            entry.cpu_invalidation_count = 0;
-                            entry.unchanged_hits = 0;
-                        }
-                    } else {
-                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                            entry.cpu_invalidation_count = 0;
-                        }
-                        if let (Some(stamps), Some(epoch), Some(gmmu_gen)) =
-                            (armed_stamps, armed_epoch, armed_gmmu_gen)
-                        {
-                            let stamps_arc: Arc<[(PageIndex, ContentEpoch)]> = Arc::from(stamps);
-                            if !stamps_arc.is_empty() {
-                                self.content_stamps
-                                    .insert(entry.decoded.content_id, Arc::clone(&stamps_arc));
-                            }
-                            entry.page_stamps = stamps_arc;
-                            entry.write_epoch = Some(epoch);
-                            entry.gmmu_mapping_gen = Some(gmmu_gen);
-                            entry.host_mapping_epoch = armed_host_epoch;
-                            entry.region_epochs = armed_region_epochs;
-                        }
-                    }
-                    self.hits = self.hits.saturating_add(1);
-                    return Ok(entry.decoded.clone());
-                }
+                let read = match self.find_same_bytes(TextureRead {
+                    key,
+                    seq,
+                    footprint,
+                    content_hash,
+                    watch,
+                }) {
+                    Ok(decoded) => return Ok(decoded),
+                    Err(read) => read,
+                };
                 let base = tic.address.get();
                 let raw_guest = scratch.tex_raw_scratch.as_slice();
                 let recompress_bc3 = self.should_recompress_astc_bc3();
@@ -1000,20 +936,7 @@ impl TextureDecodeCache {
                     &mut |va, dst| read_from_snapshot(base, raw_guest, va, dst),
                 )?;
                 self.misses = self.misses.saturating_add(1);
-                self.insert_entry(
-                    key,
-                    seq,
-                    footprint,
-                    content_hash,
-                    &mut decoded,
-                    armed_epoch,
-                    armed_gmmu_gen,
-                    armed_host_epoch,
-                    armed_region_epochs,
-                    armed_stamps.unwrap_or_default(),
-                    prev_invalidation_count,
-                    is_volatile,
-                );
+                self.insert_entry(read, &mut decoded);
                 return Ok(decoded);
             }
         }
@@ -1053,10 +976,6 @@ impl TextureDecodeCache {
     /// Checks cache + content hash and, on a cacheable miss, snapshots the raw guest texture
     /// bytes so callers can deswizzle/decode/transcode a batch of textures in parallel across
     /// CPU cores without holding `&mut dyn GpuMemoryBus`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "splits a draw into cache hits and parallel decode jobs"
-    )]
     pub(super) fn prepare_batch_decode(
         &mut self,
         tic: &TicDescriptor,
@@ -1064,107 +983,14 @@ impl TextureDecodeCache {
         bus: &mut dyn GpuMemoryBus,
         force_no_fast_path: bool,
     ) -> Result<BatchTexPrepare, GpuExecError> {
-        let allow_resident_fast_path = !force_no_fast_path;
         let key = TextureDecodeCacheKey {
             guest_va: tic.address.get(),
             raw_header,
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        if allow_resident_fast_path {
-            let (cur_gmmu_gen, cur_host_epoch) = effective_mapping_epochs(bus);
-            let mut hit_invalidated = false;
-            if let Some(entry) = self.entries.get_mut(&key)
-                && !entry.volatile
-                && !self
-                    .dirty_ssbos
-                    .overlaps_va(tic.address.get(), entry.footprint)
-                && let Some(cur_gen) = cur_gmmu_gen
-            {
-                let mapping_same = entry.gmmu_mapping_gen == Some(cur_gen)
-                    && entry.host_mapping_epoch == cur_host_epoch;
-                let cached_fp = entry.footprint;
-                if mapping_same {
-                    if entry.region_epochs.is_valid(bus) {
-                        entry.last_used = seq;
-                        entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                            entry.cpu_invalidation_count = 0;
-                        }
-                        self.hits = self.hits.saturating_add(1);
-                        self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
-                        return Ok(BatchTexPrepare::Hit(entry.decoded.clone()));
-                    }
-                    let cur_epoch = bus
-                        .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(cached_fp))
-                        .or_else(|| bus.global_write_epoch());
-                    if let (Some(cur_epoch), Some(cached_epoch)) = (cur_epoch, entry.write_epoch) {
-                        if cur_epoch == cached_epoch {
-                            entry.last_used = seq;
-                            entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-                            if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                                entry.cpu_invalidation_count = 0;
-                            }
-                            self.hits = self.hits.saturating_add(1);
-                            self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
-                            return Ok(BatchTexPrepare::Hit(entry.decoded.clone()));
-                        }
-                        let pre_regions = RegionEpochs::capture(bus, &entry.page_stamps);
-                        if !entry.page_stamps.is_empty()
-                            && bus.validate_gpu_page_epochs(&entry.page_stamps)
-                        {
-                            entry.write_epoch = Some(cur_epoch);
-                            entry.region_epochs = pre_regions;
-                            entry.last_used = seq;
-                            entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-                            if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                                entry.cpu_invalidation_count = 0;
-                            }
-                            self.hits = self.hits.saturating_add(1);
-                            self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
-                            return Ok(BatchTexPrepare::Hit(entry.decoded.clone()));
-                        }
-                        hit_invalidated = true;
-                    }
-                } else if !entry.page_stamps.is_empty() {
-                    let pre_epoch = bus
-                        .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(cached_fp))
-                        .or_else(|| bus.global_write_epoch());
-                    let pre_regions = RegionEpochs::capture(bus, &entry.page_stamps);
-                    if bus.validate_gpu_page_epochs_for_range(
-                        tic.address,
-                        ByteLen::new(cached_fp),
-                        &entry.page_stamps,
-                    ) {
-                        entry.gmmu_mapping_gen = Some(cur_gen);
-                        entry.host_mapping_epoch = cur_host_epoch;
-                        entry.write_epoch = pre_epoch;
-                        entry.region_epochs = pre_regions;
-                        entry.last_used = seq;
-                        entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                            entry.cpu_invalidation_count = 0;
-                        }
-                        self.hits = self.hits.saturating_add(1);
-                        self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
-                        return Ok(BatchTexPrepare::Hit(entry.decoded.clone()));
-                    }
-                }
-            }
-            if hit_invalidated && let Some(entry) = self.entries.get_mut(&key) {
-                entry.unchanged_hits = 0;
-                entry.cpu_invalidation_count = entry.cpu_invalidation_count.saturating_add(1);
-                entry.write_epoch = None;
-                entry.gmmu_mapping_gen = None;
-                entry.host_mapping_epoch = None;
-                entry.region_epochs = RegionEpochs::None;
-                entry.page_stamps = Arc::from([]);
-                self.content_stamps.remove(&entry.decoded.content_id);
-                if entry.cpu_invalidation_count >= TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
-                    entry.volatile = true;
-                    self.volatile_promotions = self.volatile_promotions.saturating_add(1);
-                }
-            }
+        if !force_no_fast_path && let Some(decoded) = self.find_watched(&key, seq, bus) {
+            return Ok(BatchTexPrepare::Hit(decoded));
         }
         let Some(footprint) = compute_tic_cache_footprint(tic) else {
             return Ok(BatchTexPrepare::Uncacheable);
@@ -1175,90 +1001,28 @@ impl TextureDecodeCache {
         if !is_cacheable_texture_footprint(len) {
             return Ok(BatchTexPrepare::Uncacheable);
         }
-        let allow_resident_fast_path =
-            allow_resident_fast_path && !self.dirty_ssbos.overlaps_va(tic.address.get(), footprint);
-        let (prev_invalidation_count, is_volatile) = self
-            .entries
-            .get(&key)
-            .map_or((0, false), |e| (e.cpu_invalidation_count, e.volatile));
-        let (armed_stamps, armed_epoch, armed_gmmu_gen, armed_host_epoch, armed_region_epochs) =
-            if !allow_resident_fast_path || is_volatile {
-                (None, None, None, None, RegionEpochs::None)
-            } else {
-                let pre_epoch = bus
-                    .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint))
-                    .or_else(|| bus.global_write_epoch());
-                let (pre_gmmu_gen, pre_host_epoch) = effective_mapping_epochs(bus);
-                let stamps = match bus.arm_ro_gpu_range(tic.address, ByteLen::new(footprint)) {
-                    Ok(stamps) => stamps,
-                    Err(GpuExecError::UnmappedGpuVa { .. }) => None,
-                    Err(err) => return Err(err),
-                };
-                if let Some(ref st) = stamps {
-                    let region_eps = RegionEpochs::capture(bus, st);
-                    (stamps, pre_epoch, pre_gmmu_gen, pre_host_epoch, region_eps)
-                } else {
-                    (None, None, None, None, RegionEpochs::None)
-                }
-            };
+        let watch = self.watch(&key, tic, footprint, !force_no_fast_path, bus)?;
         let mut raw_guest = vec![0u8; len];
-        let read_res = if tic.is_sparse {
-            bus.read_gpu_zero_unmapped(tic.address, &mut raw_guest)
-                .map(|_| ())
+        if tic.is_sparse {
+            bus.read_gpu_zero_unmapped(tic.address, &mut raw_guest)?;
         } else {
-            bus.read_gpu(tic.address, &mut raw_guest)
-        };
-        read_res?;
-        let content_hash = crate::maxwell_3d::fnv1a_128_fast(&raw_guest);
-        if let Some(entry) = self.entries.get_mut(&key)
-            && entry.footprint == footprint
-            && entry.content_hash == content_hash
-        {
-            entry.last_used = seq;
-            entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-            if entry.volatile {
-                if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                    entry.volatile = false;
-                    entry.cpu_invalidation_count = 0;
-                    entry.unchanged_hits = 0;
-                }
-            } else {
-                if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                    entry.cpu_invalidation_count = 0;
-                }
-                if let (Some(stamps), Some(epoch), Some(gmmu_gen)) =
-                    (armed_stamps, armed_epoch, armed_gmmu_gen)
-                {
-                    let stamps_arc: Arc<[(PageIndex, ContentEpoch)]> = Arc::from(stamps);
-                    if !stamps_arc.is_empty() {
-                        self.content_stamps
-                            .insert(entry.decoded.content_id, Arc::clone(&stamps_arc));
-                    }
-                    entry.page_stamps = stamps_arc;
-                    entry.write_epoch = Some(epoch);
-                    entry.gmmu_mapping_gen = Some(gmmu_gen);
-                    entry.host_mapping_epoch = armed_host_epoch;
-                    entry.region_epochs = armed_region_epochs;
-                }
-            }
-            self.hits = self.hits.saturating_add(1);
-            return Ok(BatchTexPrepare::Hit(entry.decoded.clone()));
+            bus.read_gpu(tic.address, &mut raw_guest)?;
         }
-        Ok(BatchTexPrepare::Pending(PendingBatchTexDecode {
+        let read = TextureRead {
             key,
             seq,
-            tic: *tic,
             footprint,
-            content_hash,
-            raw_guest,
-            armed_epoch,
-            armed_gmmu_gen,
-            armed_host_epoch,
-            armed_region_epochs,
-            armed_stamps: armed_stamps.unwrap_or_default(),
-            prev_invalidation_count,
-            is_volatile,
-        }))
+            content_hash: crate::maxwell_3d::fnv1a_128_fast(&raw_guest),
+            watch,
+        };
+        Ok(match self.find_same_bytes(read) {
+            Ok(decoded) => BatchTexPrepare::Hit(decoded),
+            Err(read) => BatchTexPrepare::Pending(PendingBatchTexDecode {
+                tic: *tic,
+                read,
+                raw_guest,
+            }),
+        })
     }
 
     pub(super) fn commit_batch_decode(
@@ -1268,30 +1032,18 @@ impl TextureDecodeCache {
     ) -> TicDecodedData {
         // Two heap slots with the same descriptor in one batch both miss. The second keeps the
         // content id of the first; a new one would upload a second image that nothing tracks.
-        if let Some(entry) = self.entries.get_mut(&pending.key)
-            && entry.footprint == pending.footprint
-            && entry.content_hash == pending.content_hash
+        let read = pending.read;
+        if let Some(entry) = self.entries.get_mut(&read.key)
+            && entry.footprint == read.footprint
+            && entry.content_hash == read.content_hash
             && !entry.decoded.pixels.is_empty()
         {
-            entry.last_used = pending.seq;
+            entry.last_used = read.seq;
             self.hits = self.hits.saturating_add(1);
             return entry.decoded.clone();
         }
         self.misses = self.misses.saturating_add(1);
-        self.insert_entry(
-            pending.key,
-            pending.seq,
-            pending.footprint,
-            pending.content_hash,
-            &mut decoded,
-            pending.armed_epoch,
-            pending.armed_gmmu_gen,
-            pending.armed_host_epoch,
-            pending.armed_region_epochs,
-            pending.armed_stamps,
-            pending.prev_invalidation_count,
-            pending.is_volatile,
-        );
+        self.insert_entry(read, &mut decoded);
         decoded
     }
 

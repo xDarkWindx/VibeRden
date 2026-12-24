@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{BlockLinearRuns, GpuExecError, GpuMemoryBus};
+use viberden_hw_spec::maxwell::TicDescriptor;
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
 
 use crate::maxwell_3d::Vk3dPerfAtomics;
@@ -71,6 +72,61 @@ pub(super) fn phys_len_ranges_overlap_end_ranges(
     })
 }
 
+/// Memory at some of the addresses of the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MappedPart {
+    pub(super) va: u64,
+    physical: u64,
+    pub(super) len: u64,
+}
+
+/// The memory that there is from `address` on, in order. `None` when the bus cannot tell.
+pub(super) fn mapped_parts(
+    address: GpuVAddr,
+    footprint: u64,
+    bus: &dyn GpuMemoryBus,
+) -> Option<Vec<MappedPart>> {
+    let mut parts: Vec<MappedPart> = Vec::new();
+    let mut found = Vec::new();
+    let mut va = address.get();
+    let mut left = usize::try_from(footprint).ok()?;
+    while left > 0 {
+        let (len, is_mapped) = bus.dma_segment(GpuVAddr::new(va), left)?;
+        let len = len.min(left);
+        if len == 0 {
+            return None;
+        }
+        let end = va.checked_add(len as u64)?;
+        if is_mapped {
+            found.clear();
+            bus.resolve_gpu_physical_ranges(
+                GpuVAddr::new(va),
+                ByteLen::new(len as u64),
+                &mut found,
+            )
+            .ok()?;
+            for &(physical, len) in &found {
+                match parts.last_mut() {
+                    Some(last)
+                        if last.va.saturating_add(last.len) == va
+                            && last.physical.saturating_add(last.len) == physical =>
+                    {
+                        last.len = last.len.saturating_add(len);
+                    }
+                    _ => parts.push(MappedPart { va, physical, len }),
+                }
+                va = va.checked_add(len)?;
+            }
+            if va != end {
+                return None;
+            }
+        }
+        va = end;
+        left = left.saturating_sub(len);
+    }
+    Some(parts)
+}
+
 const MAX_PHYS_RANGE_CACHE_ENTRIES: usize = 16_384;
 
 pub(super) type PhysRangeList = Arc<[(u64, u64)]>;
@@ -80,16 +136,18 @@ pub(super) struct PhysRangeCache {
     gmmu_gen: Option<u64>,
     host_epoch: Option<u64>,
     entries: FxHashMap<(u64, u64), PhysRangeList>,
+    /// Those of addresses that lack memory for a part, as of these mappings. The epochs of the
+    /// others do not count new mappings.
+    partly_mapped: FxHashMap<(u64, u64), PhysRangeList>,
+    partly_mapped_at: (Option<u64>, Option<u64>),
     perf: Option<Arc<Vk3dPerfAtomics>>,
 }
 
 impl PhysRangeCache {
     pub(super) fn with_perf(perf: Arc<Vk3dPerfAtomics>) -> Self {
         Self {
-            gmmu_gen: None,
-            host_epoch: None,
-            entries: FxHashMap::default(),
             perf: Some(perf),
+            ..Self::default()
         }
     }
 
@@ -105,6 +163,42 @@ impl PhysRangeCache {
             return Ok(extent);
         }
         Ok(Arc::from(runs.carve(&extent)))
+    }
+
+    /// Physical ranges of a texture, which may lack memory for a part when it is sparse.
+    pub(super) fn resolve_texture(
+        &mut self,
+        tic: &TicDescriptor,
+        len: ByteLen,
+        bus: &dyn GpuMemoryBus,
+    ) -> Result<PhysRangeList, GpuExecError> {
+        if !tic.is_sparse {
+            return self.resolve(tic.address, len, bus);
+        }
+        let mappings = (bus.gmmu_mapping_generation(), bus.host_mapping_epoch());
+        if self.partly_mapped_at != mappings {
+            self.partly_mapped.clear();
+            self.partly_mapped_at = mappings;
+        }
+        let key = (tic.address.get(), len.get());
+        if let Some(ranges) = self.partly_mapped.get(&key) {
+            return Ok(Arc::clone(ranges));
+        }
+        let unmapped = match self.resolve(tic.address, len, bus) {
+            Err(err @ GpuExecError::UnmappedGpuVa { .. }) => err,
+            all => return all,
+        };
+        let parts = mapped_parts(tic.address, len.get(), bus).ok_or(unmapped)?;
+        let mut ranges: Vec<_> = parts.iter().map(|part| (part.physical, part.len)).collect();
+        join_phys_ranges(&mut ranges);
+        let ranges: PhysRangeList = Arc::from(ranges);
+        if mappings.0.is_some() {
+            if self.partly_mapped.len() >= MAX_PHYS_RANGE_CACHE_ENTRIES {
+                self.partly_mapped.clear();
+            }
+            self.partly_mapped.insert(key, Arc::clone(&ranges));
+        }
+        Ok(ranges)
     }
 
     pub(super) fn resolve(

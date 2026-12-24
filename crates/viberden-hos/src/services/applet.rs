@@ -3996,8 +3996,9 @@ fn default_offline_applet_output(applet_id: AppletId) -> Vec<u8> {
             out.extend_from_slice(&DEFAULT_USER_ID);
             out
         }
-        AppletId::Web | AppletId::OfflineWeb => {
-            // WebCommonReturnValue (0x1010 bytes): exit_reason = 0, empty last_url.
+        AppletId::Web | AppletId::Shop | AppletId::OfflineWeb | AppletId::LoginShare => {
+            // WebCommonReturnValue (0x1010 bytes): exit_reason = 0 (left with the button), empty
+            // last_url. `nn::ec` aborts on a shorter one.
             vec![0u8; 0x1010]
         }
         AppletId::MiiEdit => {
@@ -8040,13 +8041,15 @@ mod tests {
         );
         let lac_sess = resolve_move_session(&kernel, lac_resp.move_handles[0]);
 
-        let cases: [(u32, usize); 6] = [
+        let cases: [(u32, usize); 8] = [
             (AppletId::Error as u32, 0x1000),
             (AppletId::SoftwareKeyboard as u32, 0x7D8),
             (AppletId::ProfileSelect as u32, 0x18),
             (AppletId::Controller as u32, 0xC),
             (AppletId::Web as u32, 0x1010),
             (AppletId::MiiEdit as u32, 0x20),
+            (AppletId::Shop as u32, 0x1010),
+            (AppletId::LoginShare as u32, 0x1010),
         ];
         for (idx, (applet_id, expected_out_len)) in cases.iter().enumerate() {
             let mut raw = Vec::new();

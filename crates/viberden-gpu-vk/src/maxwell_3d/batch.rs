@@ -878,7 +878,8 @@ impl Maxwell3dVkSession {
             .bitor(Acc::COLOR_ATTACHMENT_WRITE)
             .bitor(Acc::DEPTH_STENCIL_ATTACHMENT_READ)
             .bitor(Acc::DEPTH_STENCIL_ATTACHMENT_WRITE);
-        self.flush_pending_cp_barriers(dev, cb, Stg::ALL_COMMANDS, dst_access);
+        // `ALL_COMMANDS` leaves the host out.
+        self.flush_pending_cp_barriers(dev, cb, Stg::ALL_COMMANDS.bitor(Stg::HOST), dst_access);
     }
 
     fn submit_async(&mut self, cb: vk::CommandBuffer) -> Res<GpuFenceSeq> {

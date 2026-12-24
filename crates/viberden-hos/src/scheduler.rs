@@ -489,22 +489,17 @@ impl KernelScheduler {
     ///
     /// Returns the number of threads woken.
     pub fn advance_tick(&mut self, objects: &mut KernelObjectStore, now_tick: u64) -> usize {
-        let mut remaining = Vec::with_capacity(self.timed_waiters.len());
+        // Every system call comes here, and most find nothing due.
         let mut expired = Vec::new();
-        for handle in self.timed_waiters.drain(..) {
-            let is_expired = objects
-                .get(handle)
-                .ok()
-                .and_then(KObject::as_thread)
-                .and_then(|t| t.wake_tick)
-                .is_some_and(|deadline| deadline <= now_tick);
+        self.timed_waiters.retain(|&handle| {
+            let thread = objects.get(handle).ok().and_then(KObject::as_thread);
+            let deadline = thread.and_then(|thread| thread.wake_tick);
+            let is_expired = deadline.is_some_and(|deadline| deadline <= now_tick);
             if is_expired {
                 expired.push(handle);
-            } else {
-                remaining.push(handle);
             }
-        }
-        self.timed_waiters = remaining;
+            !is_expired
+        });
 
         let mut woken = 0usize;
         for handle in expired {
@@ -1710,7 +1705,9 @@ mod tests {
             Ok(WaitSyncOutcome::Blocked)
         );
         assert_eq!(sched.advance_tick(&mut objects, 100), 0);
+        assert_eq!(sched.timed_waiters, [t1]);
         assert_eq!(sched.advance_tick(&mut objects, 100_000), 1);
+        assert_eq!(sched.timed_waiters, []);
         assert_eq!(sched.running_thread(0), Some(t1));
         assert_eq!(
             objects.get(t1).unwrap().as_thread().unwrap().wait_result,

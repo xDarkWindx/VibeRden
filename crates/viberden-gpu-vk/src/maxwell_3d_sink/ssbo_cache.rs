@@ -1728,7 +1728,19 @@ impl SsboContentCache {
                 // (O(1) fast path when clean) and flush pending CPU overlays before binding.
                 let cid = entry.content_id;
                 entry.last_used = seq;
-                let _ = self.refresh_gpu_dirty_clean_pages(entry_base, &asked, dirty_surfaces, bus);
+                if !self.refresh_gpu_dirty_clean_pages(entry_base, &asked, dirty_surfaces, bus) {
+                    // Its buffer lacks bytes that the binding asks for, and memory has the rest.
+                    let need_host_cached = self.set_aside(entry_base) || need_host_cached;
+                    return self.get_or_probe_window(
+                        aligned_base,
+                        reach,
+                        min_offset_align,
+                        need_host_cached,
+                        dirty_surfaces,
+                        perf,
+                        bus,
+                    );
+                }
                 self.hits = self.hits.saturating_add(1);
                 if let Some(p) = perf {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);

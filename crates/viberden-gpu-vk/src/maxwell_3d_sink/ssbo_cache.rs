@@ -9,7 +9,7 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_shader::MAX_SSBO_BIND_RANGE;
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
-use super::dirty_ssbo::DirtySsboIndex;
+use super::dirty_ssbo::{DirtySsboIndex, subtract_dirty_spans};
 use super::left_out::{LeftOutPages, bytes_of, is_asked};
 use super::ranges::{effective_mapping_epochs, find_dirty_pages_in_regions, set_page_stamp};
 use super::ssbos::{
@@ -77,6 +77,43 @@ struct SsboHotPage {
     len: usize,
     shadow: Box<[u8]>,
     clean_submits: u16,
+}
+
+impl SsboHotPage {
+    /// The bytes of the window that the page has.
+    fn span(&self) -> (u64, u64) {
+        (
+            self.va_off as u64,
+            self.va_off.saturating_add(self.len) as u64,
+        )
+    }
+
+    /// Compares `parts` of the page, bytes of the window, with memory. Adds what changed to `patches`.
+    fn compare_parts(
+        &mut self,
+        entry_base: u64,
+        parts: &[(u64, u64)],
+        patches: &mut Vec<(u64, Vec<u8>)>,
+        bus: &mut dyn GpuMemoryBus,
+    ) {
+        for &(start, end) in parts {
+            let Ok(len) = usize::try_from(end.saturating_sub(start)) else {
+                continue;
+            };
+            let at = usize::try_from(start).unwrap_or(usize::MAX);
+            let shadow = self.shadow.get_mut(at.saturating_sub(self.va_off)..);
+            let Some(shadow) = shadow.and_then(|shadow| shadow.get_mut(..len)) else {
+                continue;
+            };
+            let mut live = vec![0; len];
+            let va = GpuVAddr::new(entry_base.saturating_add(start));
+            if bus.read_gpu(va, &mut live).is_ok()
+                && let Some((offset, bytes)) = diff_hot_page_and_update_shadow(shadow, &live)
+            {
+                patches.push((start.saturating_add(offset as u64), bytes));
+            }
+        }
+    }
 }
 
 fn diff_hot_page_and_update_shadow(shadow: &mut [u8], live: &[u8]) -> Option<(usize, Vec<u8>)> {
@@ -148,6 +185,15 @@ fn capture_hot_page_region_epochs(
         out.push((reg, ep));
     }
     true
+}
+
+/// The parts of `bytes` that `written` leaves out.
+fn not_written(bytes: &Range<usize>, written: &[(u64, u64)]) -> Vec<(usize, usize)> {
+    let place = |at: u64| usize::try_from(at).unwrap_or(usize::MAX);
+    subtract_dirty_spans(bytes.start as u64, bytes.end as u64, written)
+        .into_iter()
+        .map(|(start, end)| (place(start), place(end)))
+        .collect()
 }
 
 pub(crate) struct SsboContentCache {
@@ -685,6 +731,7 @@ impl SsboContentCache {
         };
         let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut demote_indices: Vec<usize> = Vec::new();
+        let written = self.dirty_ssbos.written_of(content_id);
         let mut unchecked: Vec<usize> = Vec::new();
         let mut tmp = [0u8; 4096];
         let mut need_rebuild_regions = false;
@@ -698,7 +745,10 @@ impl SsboContentCache {
                         continue;
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
-                    if self.dirty_ssbos.owns_va(content_id, va, hot.len as u64) {
+                    let (start, end) = hot.span();
+                    let beside = subtract_dirty_spans(start, end, &written);
+                    if beside != [(start, end)] {
+                        hot.compare_parts(entry_base, &beside, &mut patches, bus);
                         unchecked.push(idx);
                         continue;
                     }
@@ -738,7 +788,10 @@ impl SsboContentCache {
                         continue;
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
-                    if self.dirty_ssbos.owns_va(content_id, va, hot.len as u64) {
+                    let (start, end) = hot.span();
+                    let beside = subtract_dirty_spans(start, end, &written);
+                    if beside != [(start, end)] {
+                        hot.compare_parts(entry_base, &beside, &mut patches, bus);
                         unchecked.push(idx);
                         continue;
                     }
@@ -1119,18 +1172,22 @@ impl SsboContentCache {
             self.scratch_dirty_pages = dirty_pages;
             return false;
         }
-        // The newest bytes of a page this window wrote are in its own buffer, so memory must not
-        // replace them. A page that something else wrote (another window, a surface, a report) has
-        // them there and nowhere else: `bus.read_gpu` lands them.
+        // The newest bytes that this window wrote are in its own buffer, so memory must not replace
+        // them. What is beside them on their page is in memory. A page that something else wrote
+        // (another window, a surface, a report) has them there and nowhere else: `bus.read_gpu`
+        // lands them.
         if !dirty_pages.is_empty() {
             if let Some(entry) = self.entries.get(&entry_base)
                 && !entry.hot_pages.is_empty()
             {
                 dirty_pages.retain(|p| !entry.is_hot_page(*p));
             }
-            self.dirty_ssbos
-                .retain_pages_not_owned_by(cid, &mut dirty_pages);
         }
+        let written = if dirty_pages.is_empty() {
+            Vec::new()
+        } else {
+            self.dirty_ssbos.written_of(cid)
+        };
         if let Some(entry) = self.entries.get_mut(&entry_base)
             && !entry.phys_runs_by_pa.is_empty()
         {
@@ -1169,8 +1226,13 @@ impl SsboContentCache {
             let mut hot_count = entry.hot_pages.len();
             for &page in &dirty_pages {
                 let first_span_idx = spans.len();
-                spans.extend(bytes_of(page, &entry.phys_runs_by_pa).map(|b| (b.start, b.end)));
-                if allow_hot {
+                let mut is_whole = true;
+                for bytes in bytes_of(page, &entry.phys_runs_by_pa) {
+                    let beside = not_written(&bytes, &written);
+                    is_whole &= beside == [(bytes.start, bytes.end)];
+                    spans.extend(beside);
+                }
+                if allow_hot && is_whole {
                     let strike = entry.rearm_strikes.entry(page).or_insert(0);
                     *strike = strike.saturating_add(1);
                     if *strike >= SSBO_HOT_PAGE_STRIKE_THRESHOLD
@@ -3960,6 +4022,60 @@ mod hot_page_tests {
         for page in [3, 5] {
             assert_eq!(window.on_gpu[page * PAGE], 0xD3, "page {page}");
             assert!(window.bus.waits(page), "page {page} did not have to land");
+        }
+    }
+
+    /// The GPU wrote a part of a page. What else is written there is only in memory.
+    #[test]
+    fn a_dirty_window_takes_what_memory_got_beside_the_bytes_it_wrote() {
+        const AFTER: usize = 0x800;
+        for written in [0, 0x100] {
+            let mut window = Window::new(true);
+            for step in 1..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+                window.submit(&[(3, step)]);
+            }
+            let content_id = window.cache.entries[&VA].content_id;
+            let pages = [3, 5];
+            for page in pages {
+                let at = (page * PAGE) as u64;
+                window.cache.dirty_ssbos.insert_dirty_spans(
+                    VA,
+                    content_id,
+                    1,
+                    &[(at, at + PAGE as u64)],
+                    &[(at + written as u64, at + written as u64 + 4)],
+                    &[(at, VA + at, PAGE as u64)],
+                );
+                window.bus.gpu_write(page * PAGE + written, 0xD3);
+                window.on_gpu[page * PAGE + written] = 0xD3;
+            }
+            for value in 0xA0..0xA8 {
+                for page in pages {
+                    window.bus.ram[page * PAGE + AFTER] = value;
+                    window.bus.gpu_inline_write(page, value);
+                }
+                if value % 2 == 0 {
+                    window.submit(&[]);
+                } else {
+                    for page in pages {
+                        let Window { bus, cache, .. } = &mut window;
+                        let at = VA + (page * PAGE) as u64;
+                        let bound = cache.try_bind_dirty_ssbo_as_vb(at, PAGE as u64, None, bus);
+                        assert_eq!(bound, Some((content_id, at - VA)));
+                    }
+                    window.apply_updates();
+                }
+                for page in pages {
+                    let at = page * PAGE;
+                    let mut seen = [0, written, AFTER].map(|offset| window.on_gpu[at + offset]);
+                    if written == 0 {
+                        seen[0] = value;
+                    }
+                    assert_eq!(seen, [value, 0xD3, value], "page {page}");
+                    assert!(window.bus.waits(page), "page {page} did not have to land");
+                }
+                assert_eq!(window.hot_pages(), 1, "only the page that was hot before");
+            }
         }
     }
 

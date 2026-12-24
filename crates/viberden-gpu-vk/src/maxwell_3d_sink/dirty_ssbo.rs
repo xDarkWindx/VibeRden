@@ -3,8 +3,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use viberden_types::PageIndex;
-
 use super::lands_in_flight::{InFlightLand, LandsInFlight};
 use crate::resident_surfaces::{
     FxHashMap, FxHashSet, PhysBlockBitmap, normalize_phys_ranges, ranges_overlap,
@@ -973,6 +971,8 @@ impl DirtySsboIndex {
         })
     }
 
+    /// Start and buffer of the only record on the pages of this range, and whether the GPU wrote all
+    /// of it.
     pub(super) fn sole_overlapping_record(&self, va: u64, len: u64) -> Option<(u64, u64, bool)> {
         if len == 0 || self.count.load(Ordering::Acquire) == 0 {
             return None;
@@ -986,19 +986,16 @@ impl DirtySsboIndex {
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let mut found: Option<(u64, u64, bool)> = None;
         for r in guard.iter() {
-            let mut overlaps = false;
-            let mut fully_covered = false;
-            for &(s, e) in &r.dirty_spans {
-                let r_start = r.entry_base.saturating_add(s);
-                let r_end = r.entry_base.saturating_add(e);
-                if va < r_end && r_start < end {
-                    overlaps = true;
-                    if va >= r_start && end <= r_end {
-                        fully_covered = true;
-                    }
-                }
-            }
-            if overlaps {
+            let place = |&(s, e): &(u64, u64)| {
+                (
+                    r.entry_base.saturating_add(s),
+                    r.entry_base.saturating_add(e),
+                )
+            };
+            let mut pages = r.dirty_spans.iter().map(place);
+            if pages.any(|(from, to)| va < to && from < end) {
+                let mut written = r.exact_dirty_spans.iter().map(place);
+                let fully_covered = written.any(|(from, to)| va >= from && end <= to);
                 if found.is_some() {
                     return None;
                 }
@@ -1139,55 +1136,15 @@ impl DirtySsboIndex {
         true
     }
 
-    /// Whether the buffer `content_id` holds bytes of this range that memory does not have yet.
-    pub(super) fn owns_va(&self, content_id: u64, va: u64, len: u64) -> bool {
-        if !self.overlaps_va(va, len) {
-            return false;
-        }
-        let end = va.saturating_add(len);
-        let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .iter()
-            .filter(|r| r.content_id == content_id)
-            .any(|r| {
-                r.dirty_spans.iter().any(|&(s, e)| {
-                    va < r.entry_base.saturating_add(e) && r.entry_base.saturating_add(s) < end
-                })
-            })
-    }
-
-    /// Keeps the pages whose newest bytes are not in the buffer `content_id`.
-    pub(super) fn retain_pages_not_owned_by(&self, content_id: u64, pages: &mut Vec<PageIndex>) {
-        if pages.is_empty() || self.count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let lo = self.phys_bbox_min.load(Ordering::Acquire);
-        let hi = self.phys_bbox_max.load(Ordering::Acquire);
-        if lo >= hi
-            || !pages.iter().any(|&pg| {
-                let s = pg.get().wrapping_shl(12);
-                s < hi && s.saturating_add(0x1000) > lo
-            })
-        {
-            return;
+    /// The bytes of its window, in order, that only the buffer `content_id` has.
+    pub(super) fn written_of(&self, content_id: u64) -> Vec<(u64, u64)> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
         }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        pages.retain(|&pg| {
-            let s = pg.get().wrapping_shl(12);
-            let e = s.saturating_add(0x1000);
-            if s >= hi || e <= lo {
-                return true;
-            }
-            !guard.iter().any(|r| {
-                if r.content_id != content_id {
-                    return false;
-                }
-                let idx = r
-                    .phys_ranges
-                    .partition_point(|&(rs, rl)| rs.saturating_add(rl) <= s);
-                r.phys_ranges.get(idx).is_some_and(|&(rs, _)| rs < e)
-            })
-        });
+        let mut records = guard.iter();
+        let record = records.find(|record| record.content_id == content_id);
+        record.map_or_else(Vec::new, |record| record.exact_dirty_spans.clone())
     }
 
     /// Takes the records on these pages. Returns nothing when another thread was already landing

@@ -253,10 +253,6 @@ pub trait CpuEnv {
     fn is_read_only_memory(&self, _addr: GuestVAddr) -> bool {
         false
     }
-
-    /// The core stops its guest to translate code, or to wait for another core that does
-    /// (`begins`), or is done with that.
-    fn translation(&mut self, _begins: bool) {}
 }
 
 #[cfg(test)]

@@ -756,7 +756,7 @@ mod tests {
                 image_kind: DynarmicImageKind::Base as u32,
                 backend_arch: DynarmicBackendArch::X86_64 as u32,
                 config_struct_size: 80,
-                callbacks_struct_size: 248,
+                callbacks_struct_size: 240,
                 context_struct_size: 808,
                 halt_info_struct_size: 48,
                 memory_fault_out_struct_size: 32,

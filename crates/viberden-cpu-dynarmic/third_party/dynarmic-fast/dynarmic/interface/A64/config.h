@@ -160,21 +160,6 @@ struct UserCallbacks {
     virtual std::uint64_t GetTicksRemaining() = 0;
     // Get value in the emulated counter-timer physical count register.
     virtual std::uint64_t GetCNTPCT() = 0;
-    // The core stops its guest to translate code, or to wait for another core that does (begins),
-    // or is done with that.
-    virtual void TranslationRaised(bool /*begins*/) {}
-};
-
-/// Tells the callbacks of a translation for as long as it lives.
-class TranslationNotice {
-public:
-    explicit TranslationNotice(UserCallbacks& callbacks_) : callbacks(callbacks_) { callbacks.TranslationRaised(true); }
-    ~TranslationNotice() { callbacks.TranslationRaised(false); }
-    TranslationNotice(const TranslationNotice&) = delete;
-    TranslationNotice& operator=(const TranslationNotice&) = delete;
-
-private:
-    UserCallbacks& callbacks;
 };
 
 struct UserConfig {

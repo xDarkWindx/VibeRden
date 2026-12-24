@@ -140,7 +140,7 @@ typedef struct ViberdenDynarmicAbiInfo {
     uint32_t image_kind;                   /*   8 */
     uint32_t backend_arch;                 /*  12 */
     uint32_t config_struct_size;           /*  16: 80 */
-    uint32_t callbacks_struct_size;        /*  20: 248 */
+    uint32_t callbacks_struct_size;        /*  20: 240 */
     uint32_t context_struct_size;          /*  24: 808 */
     uint32_t halt_info_struct_size;        /*  28: 48 */
     uint32_t memory_fault_out_struct_size; /*  32: 32 */
@@ -264,10 +264,10 @@ VIBERDEN_STATIC_ASSERT(sizeof(ViberdenCpuConfig) == 80, "ViberdenCpuConfig size 
 VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenCpuConfig) == 8, "ViberdenCpuConfig align must be 8");
 VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuConfig, config_flags) == 76, "ViberdenCpuConfig.config_flags offset");
 
-/* 6. ViberdenDynarmicCallbacks (248 bytes, align 8; 8 + 30 * 8) */
+/* 6. ViberdenDynarmicCallbacks (240 bytes, align 8; 8 + 29 * 8) */
 typedef struct ViberdenDynarmicCallbacks {
     uint32_t abi_version; /*   0: 1 */
-    uint32_t struct_size; /*   4: 248 */
+    uint32_t struct_size; /*   4: 240 */
     uint32_t (*memory_read_8)(void* user_data, uint64_t vaddr, uint8_t* out_val, ViberdenMemoryFaultOut* out_fault);                         /*   8 */
     uint32_t (*memory_read_16)(void* user_data, uint64_t vaddr, uint16_t* out_val, ViberdenMemoryFaultOut* out_fault);                       /*  16 */
     uint32_t (*memory_read_32)(void* user_data, uint64_t vaddr, uint32_t* out_val, ViberdenMemoryFaultOut* out_fault);                       /*  24 */
@@ -297,14 +297,11 @@ typedef struct ViberdenDynarmicCallbacks {
     uint32_t (*add_ticks)(void* user_data, uint64_t ticks);                                                                                  /* 216 */
     uint32_t (*get_ticks_remaining)(void* user_data, uint64_t* out_ticks);                                                                   /* 224 */
     uint32_t (*get_cntpct)(void* user_data, uint64_t* out_cntpct);                                                                           /* 232 */
-    /* The core stops its guest to translate code, or to wait for another core that does (begins = 1), and is done (0). */
-    uint32_t (*translation)(void* user_data, uint32_t begins);                                                                               /* 240 */
 } ViberdenDynarmicCallbacks;
 
-VIBERDEN_STATIC_ASSERT(sizeof(ViberdenDynarmicCallbacks) == 248, "ViberdenDynarmicCallbacks size must be 248");
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenDynarmicCallbacks) == 240, "ViberdenDynarmicCallbacks size must be 240");
 VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenDynarmicCallbacks) == 8, "ViberdenDynarmicCallbacks align must be 8");
 VIBERDEN_STATIC_ASSERT(offsetof(ViberdenDynarmicCallbacks, get_cntpct) == 232, "ViberdenDynarmicCallbacks.get_cntpct offset");
-VIBERDEN_STATIC_ASSERT(offsetof(ViberdenDynarmicCallbacks, translation) == 240, "ViberdenDynarmicCallbacks.translation offset");
 
 /* Exported C ABI v1 functions (18 symbols) */
 uint32_t viberden_dynarmic_abi_info(ViberdenDynarmicAbiInfo* out_info);

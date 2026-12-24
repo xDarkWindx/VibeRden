@@ -231,7 +231,7 @@ bool ValidateCallbacksNonNull(const ViberdenDynarmicCallbacks& cb) noexcept {
            cb.is_read_only_memory != nullptr && cb.data_cache_op != nullptr &&
            cb.instruction_cache_op != nullptr && cb.isb_raised != nullptr &&
            cb.add_ticks != nullptr && cb.get_ticks_remaining != nullptr &&
-           cb.get_cntpct != nullptr && cb.translation != nullptr;
+           cb.get_cntpct != nullptr;
 }
 
 }  // namespace
@@ -910,13 +910,6 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
             return 0;
         }
         return cntpct;
-    }
-
-    void TranslationRaised(bool begins) override {
-        const uint32_t st = cb.translation(active_user_data, begins ? 1u : 0u);
-        if (st != VIBERDEN_CB_OK) {
-            SignalCallbackPanic(false);
-        }
     }
 };
 
@@ -2075,13 +2068,6 @@ struct ViberdenDynarmicA32Handle final : public Dynarmic::A32::UserCallbacks {
             return 0;
         }
         return ticks;
-    }
-
-    void TranslationRaised(bool begins) override {
-        const uint32_t st = cb.translation(active_user_data, begins ? 1u : 0u);
-        if (st != VIBERDEN_CB_OK) {
-            SignalCallbackPanic(false);
-        }
     }
 };
 

@@ -143,6 +143,11 @@ pub trait MultiCoreCpuEnv: CpuEnv {
     /// Drains any pending `IC *` maintenance operations recorded by this core.
     fn drain_icache_invalidation(&mut self) -> IcacheDrain;
 
+    /// Gives the interrupts of the core that runs here. An `IC *` has to request
+    /// [`InterruptMask::BREAK_LOOP`] with them: the guest may tell another core about the new code
+    /// with its next instructions, and the machine has to have told that core before.
+    fn set_core_interrupts(&mut self, own: CpuInterruptHandle);
+
     /// Optional hook invoked once at the start of the OS worker thread running `core_id`
     /// (e.g., to apply host physical-core thread placement).
     fn on_worker_thread_start(&mut self, _core_id: u8) {}
@@ -548,7 +553,7 @@ where
         reason = "constructor binds per-core backends, shared clock, HLE memory, publisher, kernel, IPC, main thread, and config explicitly"
     )]
     pub fn new(
-        cores: Vec<(C, E)>,
+        mut cores: Vec<(C, E)>,
         clock: Arc<SharedGuestClock>,
         hle_mem: H,
         publisher: P,
@@ -569,6 +574,9 @@ where
             ));
         }
 
+        for (core, env) in &mut cores {
+            env.set_core_interrupts(core.interrupt_handle());
+        }
         kernel.published_page_table_mut().watch_code();
         let tls_allocator = TlsSlotAllocator::for_process(main_tls_va, &mut kernel);
         let mut threads = BTreeMap::new();
@@ -614,6 +622,11 @@ where
                 max_steps: None,
             },
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn kernel_mut(&mut self) -> &mut KernelState {
+        &mut self.shared.kernel
     }
 
     /// Adds a thread that a test created without a guest `svcCreateThread`.

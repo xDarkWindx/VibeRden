@@ -1564,6 +1564,9 @@ mod tests {
     const OP_COUNT_SLOWLY: u32 = 0xDEAD_0005; // forever: 5 ms, X10 += 1 and [COUNTER_VA] = X10
     const OP_FAULT_IF_COUNTING: u32 = 0xDEAD_0006; // [COUNTER_VA] must not change for 20 ms
     const OP_NEXT_ARGS: u32 = 0xDEAD_0007; // once [COUNTER_VA] != 0: X0, X1 = X20, X21 = X22, X23
+    const OP_NEW_CODE: u32 = 0xDEAD_0008; // IC IVAU, X0
+    const OP_TELL: u32 = 0xDEAD_0009; // [COUNTER_VA] = 1
+    const OP_WHEN_TOLD: u32 = 0xDEAD_000A; // once [COUNTER_VA] != 0: this core must know of new code
     const COUNTER_VA: u64 = 0x4000_0004;
     const SPIN_LOCK_VA: u64 = 0x4000_0000;
     const CONTEXT_VA: u64 = 0x4000_1000;
@@ -1584,6 +1587,7 @@ mod tests {
         cntpct: u64,
         clear_exclusive_calls: u32,
         pending_icache: IcacheDrain,
+        own_interrupts: Option<CpuInterruptHandle>,
     }
 
     impl MockRunnerEnv {
@@ -1596,6 +1600,7 @@ mod tests {
                 cntpct: 0,
                 clear_exclusive_calls: 0,
                 pending_icache: IcacheDrain::None,
+                own_interrupts: None,
             }
         }
 
@@ -1785,7 +1790,12 @@ mod tests {
         ) -> Result<(), CpuMemoryFault> {
             Ok(())
         }
-        fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _addr: GuestVAddr) {}
+        fn instruction_cache_op(&mut self, _op: InstructionCacheOp, addr: GuestVAddr) {
+            self.pending_icache = IcacheDrain::Ranges(vec![(addr, ByteLen::new(64))]);
+            if let Some(own) = &self.own_interrupts {
+                own.request(InterruptMask::BREAK_LOOP);
+            }
+        }
         fn add_ticks(&mut self, ticks: u64) {
             self.ticks_remaining = self.ticks_remaining.saturating_sub(ticks);
             self.ticks_executed = self.ticks_executed.saturating_add(ticks);
@@ -1824,6 +1834,9 @@ mod tests {
         }
         fn drain_icache_invalidation(&mut self) -> IcacheDrain {
             std::mem::take(&mut self.pending_icache)
+        }
+        fn set_core_interrupts(&mut self, own: CpuInterruptHandle) {
+            self.own_interrupts = Some(own);
         }
     }
 
@@ -1928,10 +1941,7 @@ mod tests {
                     env.add_ticks(1);
                     HaltReason::StepComplete
                 }
-                OP_COUNT_SLOWLY
-                | OP_FAULT_IF_COUNTING
-                | OP_NEXT_ARGS
-                => {
+                OP_COUNT_SLOWLY | OP_FAULT_IF_COUNTING | OP_NEXT_ARGS => {
                     let counter = GuestVAddr::new(COUNTER_VA);
                     let mut done = true;
                     match word {
@@ -1957,6 +1967,26 @@ mod tests {
                     if done {
                         self.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
                     }
+                    env.add_ticks(1);
+                    HaltReason::StepComplete
+                }
+                OP_NEW_CODE | OP_TELL | OP_WHEN_TOLD => {
+                    let told = GuestVAddr::new(COUNTER_VA);
+                    match word {
+                        OP_NEW_CODE => {
+                            let addr = GuestVAddr::new(self.ctx.x[0]);
+                            env.instruction_cache_op(InstructionCacheOp::InvalidateByVaToPoU, addr);
+                        }
+                        OP_TELL => env.map_ram(told, &1_u32.to_le_bytes()),
+                        _ if env.read_ram_u32(told) == 0 || self.interrupts.active().is_some() => {
+                            return HaltReason::StepComplete;
+                        }
+                        _ if self.icache_ranges.is_empty() => {
+                            return HaltReason::UndefinedInstruction { pc, opcode: word };
+                        }
+                        _ => {}
+                    }
+                    self.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
                     env.add_ticks(1);
                     HaltReason::StepComplete
                 }
@@ -3883,8 +3913,11 @@ mod tests {
         (m, main_h)
     }
 
-    /// Runs the threads of `m` with one host thread for each guest core.
-    fn run_on_parallel_cores(m: TestMachine, main_h: KernelObjectHandle) -> RunReport {
+    type ParallelMachine =
+        MultiCoreGuestMachine<MiniA64Core, MockRunnerEnv, MockPublisher, MockIpc, MockRunnerEnv>;
+
+    /// The threads of `m` with one host thread for each guest core.
+    fn on_parallel_cores(m: TestMachine, main_h: KernelObjectHandle) -> ParallelMachine {
         let state = m.thread_state(main_h).unwrap();
         let (main_ctx, main_tls) = (state.ctx.clone(), state.tls_va);
         let threads: Vec<_> = m.threads.iter().map(|(&h, t)| (h, t.clone())).collect();
@@ -3908,8 +3941,16 @@ mod tests {
         for (handle, thread) in threads {
             multi.add_thread(handle, thread);
         }
-        let start = std::time::Instant::now();
         multi
+    }
+
+    fn run_on_parallel_cores(m: TestMachine, main_h: KernelObjectHandle) -> RunReport {
+        run_for_ten_seconds_at_most(on_parallel_cores(m, main_h))
+    }
+
+    fn run_for_ten_seconds_at_most(machine: ParallelMachine) -> RunReport {
+        let start = std::time::Instant::now();
+        machine
             .run_until_stop_with_observer(None, |_| start.elapsed().as_secs() >= 10, || Ok(()))
             .unwrap()
     }
@@ -4007,6 +4048,30 @@ mod tests {
         let counted = env.read_ram_u32(GuestVAddr::new(COUNTER_VA));
         assert_ne!(counted, 0);
         assert_eq!(env.read_ram_u32(GuestVAddr::new(CONTEXT_VA + 80)), counted);
+    }
+
+    #[test]
+    fn a_core_hears_of_new_code_before_the_guest_can_tell_it() {
+        let (mut m, main_h, _) = two_thread_machine(
+            &[
+                op_svc(0x09), // StartThread
+                OP_NEW_CODE,
+                OP_TELL,
+                OP_FAULT_IF_COUNTING, // takes 20 ms
+                OP_B_SELF,
+            ],
+            &[OP_WHEN_TOLD, op_svc(0x07)], // ExitProcess
+            1,
+            1_000,
+        );
+        m.env.map_ram(GuestVAddr::new(COUNTER_VA), &[0; 4]);
+        crate::published_table::tests::map_code(m.kernel.published_page_table_mut());
+        let mut machine = on_parallel_cores(m, main_h);
+        // The cores begin now, with the code that is there.
+        let table = machine.kernel_mut().published_page_table_mut();
+        assert_eq!(table.take_code_changes(), []);
+        let report = run_for_ten_seconds_at_most(machine);
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
     }
 
     /// Runs `m` on one host thread and on parallel cores until `main` breaks, and returns X0 and X1

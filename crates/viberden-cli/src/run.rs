@@ -114,6 +114,8 @@ use viberden_policy::{
 };
 #[cfg(feature = "dynarmic")]
 use viberden_policy::{CpuThreadingMode, GuestMemoryMode, PageRewatchMode};
+#[cfg(feature = "dynarmic")]
+use viberden_types::CpuInterruptHandle;
 use viberden_types::{
     ByteLen, ChannelHandle, ContentEpoch, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv,
     CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE, GpuFenceSeq,
@@ -1490,6 +1492,7 @@ struct HostMultiCoreCpuEnv<'a> {
     cpu: HostCpuMemoryAdapter<'a, PublishedTranslator, DynamicGpuProducerLander>,
     clock: Arc<SharedGuestClock>,
     icache_scratch: Vec<PendingIcacheOp>,
+    own_interrupts: Option<CpuInterruptHandle>,
     worker_affinity_mask: usize,
 }
 
@@ -1507,6 +1510,7 @@ impl<'a> HostMultiCoreCpuEnv<'a> {
             cpu,
             clock,
             icache_scratch: Vec::new(),
+            own_interrupts: None,
             worker_affinity_mask,
         })
     }
@@ -1610,6 +1614,9 @@ impl CpuEnv for HostMultiCoreCpuEnv<'_> {
     }
     fn instruction_cache_op(&mut self, op: InstructionCacheOp, addr: GuestVAddr) {
         self.cpu.instruction_cache_op(op, addr);
+        if let Some(own) = &self.own_interrupts {
+            own.request(InterruptMask::BREAK_LOOP);
+        }
     }
     fn instruction_barrier(&mut self) {
         self.cpu.instruction_barrier();
@@ -1645,6 +1652,9 @@ impl MultiCoreCpuEnv for HostMultiCoreCpuEnv<'_> {
     fn drain_icache_invalidation(&mut self) -> IcacheDrain {
         let full_clear = self.cpu.drain_icache_ops(&mut self.icache_scratch);
         convert_icache_ops(full_clear, &self.icache_scratch)
+    }
+    fn set_core_interrupts(&mut self, own: CpuInterruptHandle) {
+        self.own_interrupts = Some(own);
     }
     fn on_worker_thread_start(&mut self, _core_id: u8) {
         if self.worker_affinity_mask != 0 {
@@ -20901,6 +20911,29 @@ mod tests {
         assert_eq!(env.ticks_executed(), 10);
         env.set_cntpct_el0(12_345);
         assert_eq!(env.cntpct_el0(), 12_345);
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn new_code_ends_the_run_of_a_core_among_others() {
+        use viberden_hos::multicore::{MultiCoreCpuEnv, SharedGuestClock};
+        use viberden_types::{CpuInterruptController, InstructionCacheOp};
+
+        let host = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let interrupts = CpuInterruptController::new(None);
+        let cntfrq = super::PlatformFacts::SWITCH1.cntfrq_hz;
+        let clock = std::sync::Arc::new(SharedGuestClock::new(cntfrq, 0));
+        let mut env = super::HostMultiCoreCpuEnv::new(&host, 0, cntfrq, clock, 0).unwrap();
+        env.set_core_interrupts(interrupts.handle());
+        assert!(interrupts.active().is_none());
+        env.instruction_cache_op(
+            InstructionCacheOp::InvalidateByVaToPoU,
+            GuestVAddr::new(0x1000),
+        );
+        let active = interrupts.active().unwrap();
+        assert!(active.contains(InterruptMask::BREAK_LOOP));
+        drop(env);
+        teardown_host_memory(&host).unwrap();
     }
 
     #[test]

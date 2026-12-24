@@ -17,6 +17,7 @@ pub mod address_space;
 pub mod decision;
 pub mod guest_access;
 pub mod page_ledger;
+mod page_owners;
 pub mod readback;
 pub mod write_log;
 

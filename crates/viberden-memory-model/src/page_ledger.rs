@@ -25,6 +25,7 @@ use viberden_types::{
 };
 
 use crate::address_space::{AddressSpace, StaleSpanError, ValidatedSpan, VirtualAddress};
+use crate::page_owners::OwnersByPage;
 
 /// Number of 4 KiB guest pages allocated per demand chunk (4 MiB guest span per chunk).
 pub const PAGE_LEDGER_CHUNK_PAGES: usize = 1024;
@@ -917,77 +918,14 @@ impl Error for PageLedgerError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PageProducerOwners {
-    Single(ProducerOwner),
-    Many(BTreeSet<ProducerOwner>),
-}
-
-impl PageProducerOwners {
-    #[inline]
-    fn insert(&mut self, owner: ProducerOwner) -> bool {
-        match self {
-            Self::Single(existing) => {
-                if *existing == owner {
-                    false
-                } else {
-                    let mut set = BTreeSet::new();
-                    let _ = set.insert(*existing);
-                    let _ = set.insert(owner);
-                    *self = Self::Many(set);
-                    true
-                }
-            }
-            Self::Many(set) => set.insert(owner),
-        }
-    }
-
-    #[inline]
-    fn remove(&mut self, owner: ProducerOwner) -> bool {
-        match self {
-            Self::Single(existing) => *existing == owner,
-            Self::Many(set) => {
-                let _ = set.remove(&owner);
-                if set.len() == 1
-                    && let Some(&only) = set.iter().next()
-                {
-                    *self = Self::Single(only);
-                }
-                false
-            }
-        }
-    }
-
-    #[inline]
-    fn is_single(&self, owner: ProducerOwner) -> bool {
-        matches!(self, Self::Single(existing) if *existing == owner)
-    }
-
-    #[inline]
-    fn contains(&self, owner: &ProducerOwner) -> bool {
-        match self {
-            Self::Single(existing) => existing == owner,
-            Self::Many(set) => set.contains(owner),
-        }
-    }
-
-    #[inline]
-    fn has_other_than(&self, owner: ProducerOwner) -> bool {
-        match self {
-            Self::Single(existing) => *existing != owner,
-            Self::Many(set) => set.iter().any(|&other| other != owner),
-        }
-    }
-
-    #[inline]
-    fn extend_into(&self, dst: &mut BTreeSet<ProducerOwner>) {
-        match self {
-            Self::Single(owner) => {
-                let _ = dst.insert(*owner);
-            }
-            Self::Many(set) => dst.extend(set.iter().copied()),
-        }
-    }
+/// What the extents of `owners` say of a page, and of those after it with the same owners up to
+/// `until`.
+struct ProducerSlots {
+    owners: Vec<ProducerOwner>,
+    until: PageIndex,
+    buffer: ProducerSlotSnapshot,
+    image: ProducerSlotSnapshot,
+    query: ProducerSlotSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1157,7 +1095,7 @@ pub struct PageLedger {
     next_arm_gen: u64,
     watch_owners: BTreeMap<ResourceOwner, Vec<(PageIndex, PageIndex)>>,
     producer_extents: BTreeMap<ProducerOwner, Vec<ProducerExtent>>,
-    page_producers: BTreeMap<PageIndex, PageProducerOwners>,
+    page_producers: OwnersByPage,
     page_landings: BTreeMap<PageIndex, BTreeMap<ProducerOwner, GpuFenceSeq>>,
     landed_work_seq: BTreeMap<u64, (u64, WritePos)>,
     host_access: BTreeMap<HostPageIndex, HostPageAccess>,
@@ -1242,7 +1180,7 @@ impl PageLedger {
             next_arm_gen: 0,
             watch_owners: BTreeMap::new(),
             producer_extents: BTreeMap::new(),
-            page_producers: BTreeMap::new(),
+            page_producers: OwnersByPage::default(),
             page_landings: BTreeMap::new(),
             landed_work_seq: BTreeMap::new(),
             host_access: BTreeMap::new(),
@@ -1879,11 +1817,8 @@ impl PageLedger {
                 .get(owner)
                 .is_none_or(|extents| extent_slice_intersects_range(extents, start, end))
         };
-        match self.page_producers.get(&page) {
-            None => true,
-            Some(PageProducerOwners::Single(owner)) => holds(owner),
-            Some(PageProducerOwners::Many(owners)) => owners.iter().any(holds),
-        }
+        let owners = self.page_producers.of(page);
+        owners.is_empty() || owners.iter().any(holds)
     }
 
     /// Watches `pages`, the pages of `ranges`, for writes and returns a `(PageIndex, ContentEpoch)`
@@ -2154,16 +2089,17 @@ impl PageLedger {
         let page_count =
             usize::try_from(end_page.get().saturating_sub(start_page.get())).unwrap_or(0);
         let mut tokens = Vec::with_capacity(page_count);
+        let mut slots = None;
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
-            let sole_owner = self.add_owner_to_page_index(page, owner);
+            let sole_owner = self.page_producers.add(page, owner);
             if sole_owner && single_extent && self.page_landings.is_empty() {
                 self.apply_single_owner_producer_page(page, owner.domain(), fast_slot);
             } else {
                 if let Some(rec) = self.ensure_record_mut(page) {
                     rec.reset_volatile_streaks();
                 }
-                self.sync_page_producer_state(page);
+                self.sync_page_after(page, &mut slots);
             }
             tokens.push(ProducerArmToken {
                 page,
@@ -2244,16 +2180,17 @@ impl PageLedger {
             latest_fence_seq: fence_seq,
         };
 
+        let mut slots = None;
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
-            let sole_owner = self.add_owner_to_page_index(page, owner);
+            let sole_owner = self.page_producers.add(page, owner);
             if sole_owner && single_extent && self.page_landings.is_empty() {
                 self.apply_single_owner_producer_page(page, owner.domain(), fast_slot);
             } else {
                 if let Some(rec) = self.ensure_record_mut(page) {
                     rec.reset_volatile_streaks();
                 }
-                self.sync_page_producer_state(page);
+                self.sync_page_after(page, &mut slots);
             }
         }
 
@@ -2324,11 +2261,7 @@ impl PageLedger {
     ) -> Result<ProtectionBatch, PageLedgerError> {
         for &page in pages {
             self.validate_page(page)?;
-            if !self
-                .page_producers
-                .get(&page)
-                .is_some_and(|owners| owners.contains(&owner))
-            {
+            if !self.page_producers.of(page).contains(&owner) {
                 return Err(PageLedgerError::NotProducerPage { page });
             }
         }
@@ -2492,12 +2425,12 @@ impl PageLedger {
                 Some(completed_fence_seq),
             );
         } else {
-            self.remove_owner_from_page_index(token.page, token.owner);
+            self.page_producers.remove(token.page, token.owner);
             let _ = self.clear_page_landing_for_owner(token.page, token.owner, None);
         }
         self.sync_page_producer_state(token.page);
 
-        let page_still_producer = self.page_producers.contains_key(&token.page);
+        let page_still_producer = !self.page_producers.of(token.page).is_empty();
         let protection_batch = if page_still_producer {
             ProtectionBatch::default()
         } else {
@@ -2614,9 +2547,9 @@ impl PageLedger {
                         self.clear_page_landing_for_owner(page, owner, Some(completed_fence_seq));
                 }
                 self.sync_page_producer_state(page);
-                self.page_producers.contains_key(&page)
+                !self.page_producers.of(page).is_empty()
             } else {
-                let emptied = self.remove_owner_from_page_index(page, owner);
+                let emptied = self.page_producers.remove(page, owner);
                 if !no_landings {
                     let _ = self.clear_page_landing_for_owner(page, owner, None);
                 }
@@ -2625,7 +2558,7 @@ impl PageLedger {
                     false
                 } else {
                     self.sync_page_producer_state(page);
-                    self.page_producers.contains_key(&page)
+                    !self.page_producers.of(page).is_empty()
                 }
             };
             if page_still_producer {
@@ -2704,17 +2637,18 @@ impl PageLedger {
         }
         merge_u64_intervals(&mut page_intervals);
         let no_landings = self.page_landings.is_empty();
+        let mut slots = None;
         for &(start, end) in &page_intervals {
             for idx in start..end {
                 let page = PageIndex::new(idx);
-                let emptied = self.remove_owner_from_page_index(page, owner);
+                let emptied = self.page_producers.remove(page, owner);
                 if !no_landings {
                     let _ = self.clear_page_landing_for_owner(page, owner, None);
                 }
                 if emptied && no_landings {
                     self.clear_producer_state_on_empty_page(page);
                 } else {
-                    self.sync_page_producer_state(page);
+                    self.sync_page_after(page, &mut slots);
                 }
             }
         }
@@ -2760,7 +2694,11 @@ impl PageLedger {
             }
             let start_page = PageIndex::from_paddr(GuestPAddr::new(start)).get();
             let end_page = end.div_ceil(GUEST_PAGE_SIZE);
-            (start_page..end_page).any(|idx| self.page_producers.contains_key(&PageIndex::new(idx)))
+            let pages = (PageIndex::new(start_page), PageIndex::new(end_page));
+            self.page_producers
+                .in_range(pages.0, pages.1)
+                .next()
+                .is_some()
         });
         before.saturating_sub(self.landed_work_seq.len())
     }
@@ -2995,10 +2933,11 @@ impl PageLedger {
         token_slices: &[(ProducerArmToken, Vec<(u64, u64)>)],
     ) -> Result<(bool, bool), PageLedgerError> {
         self.validate_page(page)?;
-        let Some(owners) = self.page_producers.get(&page) else {
+        let owners = self.page_producers.of(page);
+        if owners.is_empty() {
             return Ok((false, false));
-        };
-        let has_sibling = owners.has_other_than(owner);
+        }
+        let has_sibling = owners.iter().any(|&other| other != owner);
         let (page_start, page_end) = page_byte_bounds(page);
 
         let mut merged_by_token: Vec<(ProducerArmToken, Vec<(u64, u64)>)> =
@@ -3109,7 +3048,7 @@ impl PageLedger {
             let landing_cleared = if owner_still_on_page {
                 self.clear_page_landing_for_owner(page, owner, Some(ticket_fence_seq))
             } else {
-                self.remove_owner_from_page_index(page, owner);
+                self.page_producers.remove(page, owner);
                 self.clear_page_landing_for_owner(page, owner, None)
             };
             if page_disarmed || landing_cleared {
@@ -3142,13 +3081,9 @@ impl PageLedger {
 
     /// What the producers of `page` wrote on it, the oldest write first, each cut to the page.
     pub fn writes_on_page(&self, page: PageIndex) -> Result<Vec<ProducerExtent>, PageLedgerError> {
-        let mut owners = BTreeSet::new();
-        if let Some(on_page) = self.page_producers.get(&page) {
-            on_page.extend_into(&mut owners);
-        }
         let (page_start, page_end) = page_byte_bounds(page);
         let mut writes = Vec::new();
-        for owner in owners {
+        for &owner in self.page_producers.of(page) {
             for ext in self.owner_extents_on_page(page, owner)? {
                 let start = ext.paddr.get().max(page_start);
                 writes.push(ProducerExtent {
@@ -3595,6 +3530,54 @@ impl PageLedger {
         }
     }
 
+    /// For the pages `[start, end)` of a host whose pages are as large as those of the guest.
+    fn recompute_guest_sized_pages(&mut self, start: u64, end: u64, batch: &mut ProtectionBatch) {
+        let mut page = start;
+        let end = end.min(self.total_guest_pages);
+        let read_trap_mode = self.read_trap_mode;
+        while page < end {
+            let raw_chunk_idx = page / CHUNK_PAGES_U64;
+            let chunk_base = raw_chunk_idx.saturating_mul(CHUNK_PAGES_U64);
+            let chunk_end = chunk_base.saturating_add(CHUNK_PAGES_U64).min(end);
+            let span_pages = chunk_end.saturating_sub(page);
+            let chunk_opt = usize::try_from(raw_chunk_idx)
+                .ok()
+                .and_then(|idx| self.chunks.get_mut(idx))
+                .and_then(Option::as_deref_mut);
+            if let Some(chunk) = chunk_opt {
+                let start_in = usize::try_from(page.saturating_sub(chunk_base)).unwrap_or(0);
+                let end_in = usize::try_from(chunk_end.saturating_sub(chunk_base))
+                    .unwrap_or(chunk.len())
+                    .min(chunk.len());
+                if let Some(slice) = chunk.get_mut(start_in..end_in) {
+                    for (off, rec) in slice.iter_mut().enumerate() {
+                        let required = rec.required_host_access_4k(read_trap_mode);
+                        if required == rec.host_access {
+                            batch.skipped_noop_host_pages =
+                                batch.skipped_noop_host_pages.saturating_add(1);
+                            self.counters.noop_protection_skips =
+                                self.counters.noop_protection_skips.saturating_add(1);
+                        } else {
+                            rec.host_access = required;
+                            let hp = HostPageIndex::new(
+                                page.saturating_add(u64::try_from(off).unwrap_or(0)),
+                            );
+                            batch.push_host_page(hp, required);
+                        }
+                    }
+                }
+            } else {
+                batch.skipped_noop_host_pages =
+                    batch.skipped_noop_host_pages.saturating_add(span_pages);
+                self.counters.noop_protection_skips = self
+                    .counters
+                    .noop_protection_skips
+                    .saturating_add(span_pages);
+            }
+            page = chunk_end;
+        }
+    }
+
     fn recompute_host_page_range(
         &mut self,
         start_page: PageIndex,
@@ -3602,50 +3585,7 @@ impl PageLedger {
     ) -> ProtectionBatch {
         if self.host_page_size.get() == GUEST_PAGE_SIZE {
             let mut batch = ProtectionBatch::default();
-            let mut page = start_page.get();
-            let end = end_page.get().min(self.total_guest_pages);
-            let read_trap_mode = self.read_trap_mode;
-            while page < end {
-                let raw_chunk_idx = page / CHUNK_PAGES_U64;
-                let chunk_base = raw_chunk_idx.saturating_mul(CHUNK_PAGES_U64);
-                let chunk_end = chunk_base.saturating_add(CHUNK_PAGES_U64).min(end);
-                let span_pages = chunk_end.saturating_sub(page);
-                let chunk_opt = usize::try_from(raw_chunk_idx)
-                    .ok()
-                    .and_then(|idx| self.chunks.get_mut(idx))
-                    .and_then(Option::as_deref_mut);
-                if let Some(chunk) = chunk_opt {
-                    let start_in = usize::try_from(page.saturating_sub(chunk_base)).unwrap_or(0);
-                    let end_in = usize::try_from(chunk_end.saturating_sub(chunk_base))
-                        .unwrap_or(chunk.len())
-                        .min(chunk.len());
-                    if let Some(slice) = chunk.get_mut(start_in..end_in) {
-                        for (off, rec) in slice.iter_mut().enumerate() {
-                            let required = rec.required_host_access_4k(read_trap_mode);
-                            if required == rec.host_access {
-                                batch.skipped_noop_host_pages =
-                                    batch.skipped_noop_host_pages.saturating_add(1);
-                                self.counters.noop_protection_skips =
-                                    self.counters.noop_protection_skips.saturating_add(1);
-                            } else {
-                                rec.host_access = required;
-                                let hp = HostPageIndex::new(
-                                    page.saturating_add(u64::try_from(off).unwrap_or(0)),
-                                );
-                                batch.push_host_page(hp, required);
-                            }
-                        }
-                    }
-                } else {
-                    batch.skipped_noop_host_pages =
-                        batch.skipped_noop_host_pages.saturating_add(span_pages);
-                    self.counters.noop_protection_skips = self
-                        .counters
-                        .noop_protection_skips
-                        .saturating_add(span_pages);
-                }
-                page = chunk_end;
-            }
+            self.recompute_guest_sized_pages(start_page.get(), end_page.get(), &mut batch);
             return batch;
         }
         let first_hp = self.host_page_size.host_page_of(start_page);
@@ -3672,6 +3612,10 @@ impl PageLedger {
         merge_u64_intervals(&mut hp_intervals);
         let mut batch = ProtectionBatch::default();
         for (hp_start, hp_end) in hp_intervals {
+            if self.host_page_size.get() == GUEST_PAGE_SIZE {
+                self.recompute_guest_sized_pages(hp_start, hp_end, &mut batch);
+                continue;
+            }
             for hp_raw in hp_start..hp_end {
                 self.apply_host_page_access(HostPageIndex::new(hp_raw), &mut batch);
             }
@@ -3782,39 +3726,6 @@ impl PageLedger {
         }
     }
 
-    /// Inserts `owner` into `page_producers[page]`, returning `true` iff `owner` is the sole
-    /// producer owner on `page` after insertion.
-    #[inline]
-    fn add_owner_to_page_index(&mut self, page: PageIndex, owner: ProducerOwner) -> bool {
-        match self.page_producers.entry(page) {
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(PageProducerOwners::Single(owner));
-                true
-            }
-            std::collections::btree_map::Entry::Occupied(mut o) => {
-                let owners = o.get_mut();
-                let _ = owners.insert(owner);
-                owners.is_single(owner)
-            }
-        }
-    }
-
-    /// Removes `owner` from `page_producers[page]`, returning `true` iff `page` now has no
-    /// remaining active producer owners.
-    #[inline]
-    fn remove_owner_from_page_index(&mut self, page: PageIndex, owner: ProducerOwner) -> bool {
-        match self.page_producers.entry(page) {
-            std::collections::btree_map::Entry::Vacant(_) => true,
-            std::collections::btree_map::Entry::Occupied(mut o) => {
-                let empty = o.get_mut().remove(owner);
-                if empty {
-                    let _ = o.remove();
-                }
-                empty
-            }
-        }
-    }
-
     #[inline]
     fn apply_single_owner_producer_page(
         &mut self,
@@ -3889,8 +3800,13 @@ impl PageLedger {
         end_page: PageIndex,
     ) -> BTreeSet<ProducerOwner> {
         let mut owners = BTreeSet::new();
-        for (_page, page_owners) in self.page_producers.range(start_page..end_page) {
-            page_owners.extend_into(&mut owners);
+        let mut before: &[ProducerOwner] = &[];
+        for on_page in self.page_producers.in_range(start_page, end_page) {
+            // Most pages have those of the page before.
+            if on_page != before {
+                owners.extend(on_page);
+                before = on_page;
+            }
         }
         owners
     }
@@ -3921,47 +3837,69 @@ impl PageLedger {
         removed
     }
 
-    fn sync_page_producer_state(&mut self, page: PageIndex) {
-        let (page_start, page_end) = page_byte_bounds(page);
-        let mut buf = ProducerSlotSnapshot::default();
-        let mut img = ProducerSlotSnapshot::default();
-        let mut qry = ProducerSlotSnapshot::default();
+    /// What the producers of `page` are, from their extents. `last` is what this gave for a page
+    /// before that one, for as long as no extent changes: a target has thousands of pages alike.
+    fn producer_slots<'s>(
+        &self,
+        page: PageIndex,
+        last: &'s mut Option<ProducerSlots>,
+    ) -> &'s ProducerSlots {
+        let owners = self.page_producers.of(page);
+        let still = last
+            .take()
+            .filter(|last| page < last.until && last.owners == owners);
+        last.insert(still.unwrap_or_else(|| self.read_producer_slots(page, owners)))
+    }
 
-        if let Some(owners) = self.page_producers.get(&page) {
-            let mut apply_owner = |owner: ProducerOwner| {
-                let Some(extents) = self.producer_extents.get(&owner) else {
-                    return;
-                };
-                let slot = match owner.domain() {
-                    ProducerDomain::BufferProducer => &mut buf,
-                    ProducerDomain::ImageProducer => &mut img,
-                    ProducerDomain::QueryProducer => &mut qry,
-                };
-                let mut touched = false;
-                for ext in extents {
-                    if ext.paddr.get() < page_end && ext.end_paddr() > page_start {
-                        touched = true;
-                        slot.arm_gen = slot.arm_gen.max(ext.arm_gen);
-                        slot.latest_work_seq = WorkSeq::new(
-                            slot.latest_work_seq.get().max(ext.write_pos.work_seq.get()),
-                        );
-                        slot.latest_fence_seq =
-                            GpuFenceSeq::new(slot.latest_fence_seq.get().max(ext.fence_seq.get()));
-                    }
-                }
-                if touched {
-                    slot.active_count = slot.active_count.saturating_add(1);
-                }
+    fn read_producer_slots(&self, page: PageIndex, owners: &[ProducerOwner]) -> ProducerSlots {
+        let mut slots = ProducerSlots {
+            owners: owners.to_vec(),
+            until: PageIndex::new(u64::MAX),
+            buffer: ProducerSlotSnapshot::default(),
+            image: ProducerSlotSnapshot::default(),
+            query: ProducerSlotSnapshot::default(),
+        };
+        for owner in owners {
+            let Some(extents) = self.producer_extents.get(owner) else {
+                continue;
             };
-            match owners {
-                PageProducerOwners::Single(owner) => apply_owner(*owner),
-                PageProducerOwners::Many(set) => {
-                    for &owner in set {
-                        apply_owner(owner);
-                    }
+            let slot = match owner.domain() {
+                ProducerDomain::BufferProducer => &mut slots.buffer,
+                ProducerDomain::ImageProducer => &mut slots.image,
+                ProducerDomain::QueryProducer => &mut slots.query,
+            };
+            let mut touched = false;
+            for ext in extents {
+                let start = ext.paddr.page_index();
+                let end = PageIndex::new(ext.end_paddr().div_ceil(GUEST_PAGE_SIZE));
+                if end <= page {
+                    continue;
                 }
+                if page < start {
+                    slots.until = slots.until.min(start);
+                    continue;
+                }
+                slots.until = slots.until.min(end);
+                touched = true;
+                slot.arm_gen = slot.arm_gen.max(ext.arm_gen);
+                slot.latest_work_seq = slot.latest_work_seq.max(ext.write_pos.work_seq);
+                slot.latest_fence_seq = slot.latest_fence_seq.max(ext.fence_seq);
+            }
+            if touched {
+                slot.active_count = slot.active_count.saturating_add(1);
             }
         }
+        slots
+    }
+
+    fn sync_page_producer_state(&mut self, page: PageIndex) {
+        self.sync_page_after(page, &mut None);
+    }
+
+    /// Like [`Self::sync_page_producer_state`] for one of many pages, see [`Self::producer_slots`].
+    fn sync_page_after(&mut self, page: PageIndex, last: &mut Option<ProducerSlots>) {
+        let slots = self.producer_slots(page, last);
+        let (buf, img, qry) = (slots.buffer, slots.image, slots.query);
 
         let landing_fence = if self.page_landings.is_empty() {
             None
@@ -9102,5 +9040,102 @@ mod tests {
                 .map(|(page, _)| page),
             Some(PageIndex::new(1))
         );
+    }
+
+    #[test]
+    fn pages_marked_in_one_go_say_what_each_of_them_says_alone() {
+        const PAGES: u64 = 24;
+        let host_4k = HostPageSize::new(PAGE).unwrap();
+        let mut ledger = PageLedger::new(PAGES, host_4k, PageRewatchConfig::Always).unwrap();
+        let mut random = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = |below: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % below
+        };
+        // The access of the host's pages as the batches told it.
+        let mut access = vec![HostPageAccess::ReadWrite; PAGES as usize];
+        let mut shared = 0;
+        for work in 1..2000 {
+            let owner = test_img_prod(u32::try_from(next(4)).unwrap());
+            let batch = if next(4) == 0 {
+                ledger
+                    .discard_producer_owner_for_recovery(
+                        owner,
+                        ProducerDiscardReason::SessionShutdown,
+                    )
+                    .protection_batch
+            } else {
+                let start = next(PAGES * 8 - 1);
+                let len = next(PAGES * 8 - start) + 1;
+                let (at, len) = (GuestPAddr::new(start * 512), ByteLen::new(len * 512));
+                let (work, fence) = (WorkSeq::new(work), GpuFenceSeq::new(work));
+                if next(2) == 0 {
+                    ledger
+                        .mark_gpu_producer(owner, at, len, work, fence)
+                        .unwrap()
+                        .1
+                } else {
+                    ledger
+                        .mark_gpu_producer_batch_only(owner, at, len, work, fence)
+                        .unwrap()
+                }
+            };
+            for change in batch.transitions() {
+                let first = change.start_host_page.get() as usize;
+                access[first..][..change.host_page_count as usize].fill(change.access);
+            }
+            for page in (0..PAGES).map(PageIndex::new) {
+                let owners = ledger.page_producers.of(page);
+                shared += u32::from(owners.len() > 1);
+                let alone = ledger.read_producer_slots(page, owners);
+                let record = ledger.read_record_or_default(page);
+                assert_eq!(record.image_producer, alone.image, "{work} {page:?}");
+                assert_eq!(
+                    record.has_any_producer(),
+                    !owners.is_empty(),
+                    "{work} {page:?}"
+                );
+                let owners_there = (0..4).map(test_img_prod).filter(|&owner| {
+                    !ledger
+                        .owner_extents_on_page(page, owner)
+                        .unwrap()
+                        .is_empty()
+                });
+                assert_eq!(owners, owners_there.collect::<Vec<_>>(), "{work} {page:?}");
+                let expected = access[page.get() as usize];
+                assert_eq!(record.cpu_access(), expected, "{work} {page:?}");
+            }
+        }
+        assert!(shared > 1000, "{shared}");
+    }
+
+    #[test]
+    fn a_write_in_the_order_of_another_is_found_whatever_page_that_one_is_on() {
+        let host_4k = HostPageSize::new(PAGE).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let mut mark = |owner, first_page: u64, pages: u64, work| {
+            ledger.mark_gpu_producer_batch_only(
+                test_img_prod(owner),
+                GuestPAddr::new(first_page * PAGE),
+                ByteLen::new(pages * PAGE),
+                WorkSeq::new(work),
+                GpuFenceSeq::new(work),
+            )
+        };
+        for (page, work) in [(0, 1), (1, 1), (2, 2), (3, 3)] {
+            let _ = mark(u32::try_from(page).unwrap(), page, 1, work).unwrap();
+        }
+        for (work, page) in [(2, 2), (3, 3)] {
+            let expected = PageLedgerError::AmbiguousWriteOrder {
+                owner: test_img_prod(9),
+                conflicting_owner: Some(test_img_prod(u32::try_from(page).unwrap())),
+                write_pos: WritePos::new(WorkSeq::new(work), 0),
+                paddr: GuestPAddr::new(page * PAGE),
+            };
+            assert_eq!(mark(9, 0, 4, work), Err(expected));
+        }
+        assert!(mark(9, 0, 4, 4).is_ok());
     }
 }

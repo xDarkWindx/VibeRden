@@ -284,6 +284,29 @@ fn words_to_le_bytes(words: &[[u32; 8]], out: &mut Vec<u8>) {
     }
 }
 
+/// Puts `changes` in the words of a pool, and in its bytes if they are kept.
+pub(super) fn change_pool_words(
+    changes: &[(u32, [u32; 8])],
+    words: &mut [[u32; 8]],
+    raw: &mut Vec<u8>,
+) {
+    let kept = raw.len() == words.len().saturating_mul(32);
+    if !kept {
+        raw.clear();
+    }
+    for &(slot, new) in changes {
+        let slot = slot as usize;
+        if let Some(old) = words.get_mut(slot) {
+            *old = new;
+        }
+        if let Some(old) = raw.as_chunks_mut::<32>().0.get_mut(slot) {
+            for (dst, word) in old.as_chunks_mut::<4>().0.iter_mut().zip(new) {
+                *dst = word.to_le_bytes();
+            }
+        }
+    }
+}
+
 fn decode_pool_words_from_bytes(raw: &[u8]) -> Vec<[u32; 8]> {
     raw.as_chunks::<32>()
         .0
@@ -1044,8 +1067,9 @@ pub(super) struct HeapIncrementalPatch {
     pub(super) places: Vec<(u32, u32)>,
     pub(super) changed_tics: Vec<(u32, [u32; 8])>,
     pub(super) changed_tscs: Vec<(u32, [u32; 8])>,
-    pub(super) new_tic_words: Option<Vec<[u32; 8]>>,
-    pub(super) new_tsc_words: Option<Vec<[u32; 8]>>,
+    /// `(slot, words)` of what changed in each pool, `None` if nothing did.
+    pub(super) new_tic_words: Option<Vec<(u32, [u32; 8])>>,
+    pub(super) new_tsc_words: Option<Vec<(u32, [u32; 8])>>,
     pub(super) new_tic_epoch: Option<u64>,
     pub(super) new_tsc_epoch: Option<u64>,
     pub(super) new_global_epoch: Option<u64>,
@@ -1496,8 +1520,8 @@ impl CachedBindlessHeapState {
         let mut changed_tics: Vec<(u32, [u32; 8])> = Vec::new();
         let mut changed_tscs: Vec<(u32, [u32; 8])> = Vec::new();
         let mut moved_slots: Vec<(u32, u32)> = Vec::new();
-        let mut new_tic_words: Option<Vec<[u32; 8]>> = None;
-        let mut new_tsc_words: Option<Vec<[u32; 8]>> = None;
+        let mut new_tic_words: Option<Vec<(u32, [u32; 8])>> = None;
+        let mut new_tsc_words: Option<Vec<(u32, [u32; 8])>> = None;
         let mut new_tic_epoch: Option<u64> = None;
         let mut new_tsc_epoch: Option<u64> = None;
         let clear_slot_bits_from_tics =
@@ -1691,10 +1715,9 @@ impl CachedBindlessHeapState {
                                         self.tic_epoch = ep;
                                     }
                                 } else {
-                                    new_tic_words = Some(decode_pool_words_from_bytes(raw_slice));
                                     new_tic_epoch = cur_tic;
                                     let mut changed_places = Vec::new();
-                                    for (slot, words) in pool_changes {
+                                    for &(slot, words) in &pool_changes {
                                         let place =
                                             self.places.put(slot, words, &mut changed_places);
                                         moved_slots.push((slot, place));
@@ -1704,6 +1727,7 @@ impl CachedBindlessHeapState {
                                             changed_tics.push((place, self.places.words(place)));
                                         }
                                     }
+                                    new_tic_words = Some(pool_changes);
                                 }
                             } else {
                                 return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
@@ -1898,7 +1922,7 @@ impl CachedBindlessHeapState {
                                         self.tsc_epoch = ep;
                                     }
                                 } else {
-                                    new_tsc_words = Some(decode_pool_words_from_bytes(raw_slice));
+                                    new_tsc_words = Some(changed_tscs.clone());
                                     new_tsc_epoch = cur_tsc;
                                 }
                             } else {
@@ -2424,6 +2448,32 @@ mod tests {
             .iter()
             .map(|&page| (PageIndex::new(page), ContentEpoch::new(1)))
             .collect()
+    }
+
+    #[test]
+    fn a_change_of_a_pool_reaches_its_words_and_the_bytes_that_are_kept() {
+        let old = vec![[1; 8], [2; 8], [3; 8]];
+        let new = [0x0102_0304, 5, 6, 7, 8, 9, 10, 0xFF00_0000];
+        let expected = vec![[1; 8], new, [3; 8]];
+        let bytes_of = |words: &[[u32; 8]]| {
+            let mut bytes = Vec::new();
+            words_to_le_bytes(words, &mut bytes);
+            bytes
+        };
+        // Bytes of another length are not those of these words.
+        let other_length = bytes_of(&old[..2]);
+        let cases = [
+            (bytes_of(&old), bytes_of(&expected)),
+            (Vec::new(), Vec::new()),
+            (other_length, Vec::new()),
+        ];
+        for (mut raw, raw_after) in cases {
+            let mut words = old.clone();
+            // The last one is beyond the pool.
+            change_pool_words(&[(1, new), (3, new)], &mut words, &mut raw);
+            assert_eq!(words, expected);
+            assert_eq!(raw, raw_after);
+        }
     }
 
     #[test]

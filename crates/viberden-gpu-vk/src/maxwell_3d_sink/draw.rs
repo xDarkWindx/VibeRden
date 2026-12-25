@@ -24,8 +24,8 @@ use super::bindless_heap::{
     BatchTexPrepare, BindlessHeapFetch, CachedBindlessHeapState, CachedHeapCandidateSlot,
     CachedHeapMipChainCandidate, CachedHeapMipChainSlot, CachedHeapResidentSlot,
     HEAP_SLOT_BITSET_WORDS, HeapCacheOutcome, HeapMissReason, PendingHeapTexItem,
-    fetch_bindless_heap, finalize_heap_decoded_tex, flush_heap_decode_batch, heap_tic_target,
-    try_build_heap_mip_chain_candidate,
+    change_pool_words, fetch_bindless_heap, finalize_heap_decoded_tex, flush_heap_decode_batch,
+    heap_tic_target, try_build_heap_mip_chain_candidate,
 };
 use super::cbufs::stage_const_buffers;
 use super::exact_draw::{ValidatedDrawContext, span_to_gpu_range};
@@ -1946,9 +1946,9 @@ impl VkMaxwell3dSink {
                                 .page_stamps_for_content_id(tex.content_id);
                             cached.watch((tex.slot, r.gpu_va(), r.len(), ep, stamps), bus);
                         }
-                        if let Some(tw) = patch.new_tic_words {
-                            cached.tic_words = tw;
-                            cached.tic_raw_bytes.clear();
+                        if let Some(changes) = patch.new_tic_words {
+                            let (words, raw) = (&mut cached.tic_words, &mut cached.tic_raw_bytes);
+                            change_pool_words(&changes, words, raw);
                             cached.tic_phys_addr = None;
                             cached.tic_checked_submit_seq = self.submit_seq;
                             cached.tic_checked_global = patch.new_global_epoch;
@@ -1977,9 +1977,9 @@ impl VkMaxwell3dSink {
                                 .then_some(pre_tic_arm)
                                 .flatten();
                         }
-                        if let Some(sw) = patch.new_tsc_words {
-                            cached.tsc_words = sw;
-                            cached.tsc_raw_bytes.clear();
+                        if let Some(changes) = patch.new_tsc_words {
+                            let (words, raw) = (&mut cached.tsc_words, &mut cached.tsc_raw_bytes);
+                            change_pool_words(&changes, words, raw);
                             cached.tsc_phys_addr = None;
                             cached.tsc_checked_submit_seq = self.submit_seq;
                             cached.tsc_checked_global = patch.new_global_epoch;

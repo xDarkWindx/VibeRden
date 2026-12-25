@@ -89,13 +89,15 @@ impl SsboHotPage {
     }
 
     /// Compares `parts` of the page, bytes of the window, with memory. Adds what changed to `patches`.
+    /// Gives whether all of them could be read.
     fn compare_parts(
         &mut self,
         entry_base: u64,
         parts: &[(u64, u64)],
         patches: &mut Vec<(u64, Vec<u8>)>,
         bus: &mut dyn GpuMemoryBus,
-    ) {
+    ) -> bool {
+        let mut is_known = true;
         for &(start, end) in parts {
             let Ok(len) = usize::try_from(end.saturating_sub(start)) else {
                 continue;
@@ -107,12 +109,13 @@ impl SsboHotPage {
             };
             let mut live = vec![0; len];
             let va = GpuVAddr::new(entry_base.saturating_add(start));
-            if bus.read_gpu(va, &mut live).is_ok()
-                && let Some((offset, bytes)) = diff_hot_page_and_update_shadow(shadow, &live)
-            {
+            if bus.read_gpu(va, &mut live).is_err() {
+                is_known = false;
+            } else if let Some((offset, bytes)) = diff_hot_page_and_update_shadow(shadow, &live) {
                 patches.push((start.saturating_add(offset as u64), bytes));
             }
         }
+        is_known
     }
 }
 
@@ -850,9 +853,9 @@ impl SsboContentCache {
                         Ok(None) | Err(_) => is_tracked = false,
                     }
                 }
-                hot.compare_parts(entry_base, &parts, &mut patches, bus);
-                if !is_tracked {
-                    // Without write tracking only the comparison sees CPU writes.
+                let is_known = hot.compare_parts(entry_base, &parts, &mut patches, bus);
+                if !is_tracked || !is_known {
+                    // Only a later comparison sees what the CPU wrote.
                     hot.clean_submits = 0;
                     if parts != [hot.span()] {
                         unchecked.push(idx);

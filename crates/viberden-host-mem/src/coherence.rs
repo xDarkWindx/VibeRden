@@ -506,10 +506,6 @@ pub trait ProducerLander {
     /// Always called **strictly outside** `SessionCoherenceGate` and `PhysicalExclusiveMonitor`.
     fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind>;
 
-    /// Waits for the commands that were already sent. Called before a page lands that the GPU took
-    /// back during the same access, so that they cannot take it until the access gives up.
-    fn finish_queued_commands(&self) {}
-
     /// Attempts to record exact CPU write overlays for active GPU-producer physical ranges
     /// without waiting for or landing the GPU producer (`producer_cpu_write=overlay`, §7.2 rule 2).
     ///

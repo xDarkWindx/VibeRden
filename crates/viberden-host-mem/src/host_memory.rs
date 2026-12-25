@@ -3268,8 +3268,6 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
         {
             budget.pages = pages;
             budget.left = self.max_land_revalidation_retries;
-        } else {
-            self.lander.finish_queued_commands();
         }
         self.consume_retry_budget(budget)
             .map_err(HostMemoryError::CoherenceFault)?;

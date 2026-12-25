@@ -24,7 +24,7 @@ use super::{
 pub const AMPERE_COMPUTE_REG_COUNT: usize = 0x0E00;
 
 /// Maximum buffered MME64 parameter words for a single Ampere Compute macro call.
-const MAX_COMPUTE_MACRO_PARAMS: usize = 4096;
+pub(super) const MAX_COMPUTE_MACRO_PARAMS: usize = 4096;
 
 /// Word indices of the three QMD v3.0 semaphore release slots (`native_qmd.h:23`).
 pub const QMD3_RELEASE_WORDS: [usize; 3] = [24, 28, 52];
@@ -886,7 +886,7 @@ impl NativeQmdScheduler {
 
 /// Lightweight transactional register overlay for Ampere Compute (`0xC7C0`) MME64 macros.
 #[derive(Debug, Clone)]
-struct ComputeOverlayScratch {
+pub(super) struct ComputeOverlayScratch {
     epoch: u32,
     epochs: Box<[u32]>,
     vals: Box<[u32]>,
@@ -914,13 +914,13 @@ impl ComputeOverlayScratch {
     }
 }
 
-struct ComputeNativeRegOverlay<'a> {
+pub(super) struct ComputeNativeRegOverlay<'a> {
     base: &'a [u32],
     scratch: &'a mut ComputeOverlayScratch,
 }
 
 impl<'a> ComputeNativeRegOverlay<'a> {
-    fn new(base: &'a [u32], scratch: &'a mut ComputeOverlayScratch) -> Self {
+    pub(super) fn new(base: &'a [u32], scratch: &'a mut ComputeOverlayScratch) -> Self {
         scratch.reset();
         Self { base, scratch }
     }

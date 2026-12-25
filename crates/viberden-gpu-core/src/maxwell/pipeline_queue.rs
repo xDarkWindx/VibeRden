@@ -846,19 +846,18 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         // One-shot adaptive primer batch: when `GPUBack` has drained everything published so far,
         // flush ONE small primer batch (up to 4 ops) to wake `GPUBack` immediately, then coalesce
         // a full `batch_limit` batch even if `GPUBack` finishes the primer quickly (preventing
-        // back-to-back micro-batch ping-pong on lightweight register streams).
-        let back_idle = self.bridge.back_consumed_seq() >= self.last_flushed_seq;
-        let primer_allowed = back_idle && self.last_flushed_seq != self.last_primer_seq;
-        let effective_limit = if primer_allowed {
-            (self.batch_limit / 16).clamp(1, 4)
-        } else {
-            self.batch_limit
-        };
-        if self.pending_ops.len() >= effective_limit {
+        // back-to-back micro-batch ping-pong on lightweight register streams). Check the local
+        // queue length and `last_primer_seq` BEFORE reading the cross-thread `back_consumed_seq`
+        // atomic to avoid constant cache-line bouncing on `GPUFront`.
+        let pending_len = self.pending_ops.len();
+        if pending_len >= self.batch_limit {
             self.flush_pending()?;
-            if primer_allowed {
-                self.last_primer_seq = self.last_flushed_seq;
-            }
+        } else if self.last_flushed_seq != self.last_primer_seq
+            && pending_len >= (self.batch_limit / 16).clamp(1, 4)
+            && self.bridge.back_consumed_seq() >= self.last_flushed_seq
+        {
+            self.flush_pending()?;
+            self.last_primer_seq = self.last_flushed_seq;
         }
         Ok(op_seq)
     }
@@ -909,6 +908,23 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         }
         self.bridge
             .read_gpu_coherent(gpu_va, dst, FrontRead::Commands)
+    }
+
+    fn read_pushbuffer_entry(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+        wait_seq: u64,
+        between_methods: bool,
+    ) -> Result<(), GpuExecError> {
+        // Between-methods GPFIFO entries (`puller.in_method() == false`) are CPU-written command
+        // lists unless an unconsumed inline/I2M/DMA write overlaps or a GPU producer owns the
+        // backing page. Mid-method entries (GPU-written indirect arguments) always wait on
+        // `wait_seq` so `GPUBack` lands the producer before `GPUFront` reads the arguments.
+        if wait_seq > 0 && between_methods && self.try_read_qmd_nonblocking(gpu_va, dst) {
+            return Ok(());
+        }
+        self.read_pushbuffer(gpu_va, dst, wait_seq)
     }
 
     fn read_macro(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {

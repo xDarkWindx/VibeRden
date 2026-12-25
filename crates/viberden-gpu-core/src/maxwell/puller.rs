@@ -155,6 +155,13 @@ impl Puller {
         self.native_ampere_mode
     }
 
+    /// Returns `true` when the puller is currently mid-method (expecting argument words for an
+    /// active method header across GPFIFO entry boundaries, such as GPU-written indirect params).
+    #[must_use]
+    pub const fn in_method(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(crate) fn placeholder() -> Self {
         Self {
             limits: PullerLimits::default(),

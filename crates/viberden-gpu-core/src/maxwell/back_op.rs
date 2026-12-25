@@ -418,6 +418,20 @@ pub trait BackOpSink {
         wait_seq: u64,
     ) -> Result<(), GpuExecError>;
 
+    /// Like [`Self::read_pushbuffer`], additionally informing the sink whether the puller is
+    /// cleanly between method packets (`between_methods == true`). Between-methods command lists
+    /// are CPU-written unless an unconsumed inline/DMA write overlaps or a GPU producer owns the
+    /// backing page, allowing queued sinks to avoid draining `GPUBack` on clean host pushbuffers.
+    fn read_pushbuffer_entry(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+        wait_seq: u64,
+        _between_methods: bool,
+    ) -> Result<(), GpuExecError> {
+        self.read_pushbuffer(gpu_va, dst, wait_seq)
+    }
+
     /// Reads guest GPU memory for a Maxwell 3D macro (`ConditionalRender` or MME64 FIFO DMA
     /// `op 7`). Queued sinks flush all pending ops and wait for `GPUBack` to reach
     /// [`Self::current_seq`] (plus dirty landing) before reading.

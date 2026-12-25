@@ -763,6 +763,54 @@ fn draws_with_the_same_texture_follow_what_happens_to_its_surface() {
     scene.finish();
 }
 
+/// The surfaces of a texture may be in different regions of physical memory, of which only those
+/// with guest memory that is up to date are watched. One more of them is, once it lands.
+#[test]
+fn a_surface_that_landed_is_watched_by_every_draw_that_shows_it() {
+    let level = |at, side| block_surface(TEXTURE + at, side, side, 0);
+    let (layouts, _, _) =
+        compute_block_linear_mip_layout_stack(64, 64, 1, 1, 1, 4, 0, 0, 0, false, false, 2)
+            .unwrap();
+    let (large, small) = (level(0, 64), level(layouts[1].offset, 32));
+    let mut header = make_tic_a8b8g8r8(TEXTURE, 64, 64, true, 0, 1);
+    header[3] |= 1 << 28;
+    header[7] = 1 << 4;
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    scene.bus.is_watched = true;
+    let small_at = small.address.get();
+    assert_eq!(small_at % 0x1000, 0);
+    let far = (scene.bus.phys_offset + small_at) / 0x1000 + 0x1000;
+    scene.bus.moved_pages.insert(small_at / 0x1000, far);
+    scene.bus.pages_moved_from.insert(far, small_at / 0x1000);
+
+    // The same texture and sampler by two names, for each of which it is found separately.
+    let name = |scene: &mut Scene, name: u32| {
+        scene.bus.cpu_write(CONSTANTS, &(name << 20).to_le_bytes());
+        show_again(scene)
+    };
+    let mut sampler = make_tsc(2, 2, 1, 1);
+    sampler[1] = (sampler[1] & !(3 << 6)) | (2 << 6);
+    sampler[2] = (1 << 8) | (1 << 20);
+    let sampler = sampler.map(u32::to_le_bytes).concat();
+    scene.bus.cpu_write(SAMPLERS, &sampler.repeat(2));
+    scene
+        .bus
+        .cpu_write(HEADERS, &header.map(u32::to_le_bytes).concat());
+    scene.show.tsc_pool.limit = 1;
+    scene.paint(large, 0, RED);
+    scene.paint(small, 0, GREEN);
+    land(&mut scene, TEXTURE);
+    for _ in 0..3 {
+        assert_eq!([0, 1].map(|n| name(&mut scene, n)), [bytes_of(GREEN); 2]);
+    }
+    let small_far = far * 0x1000 - scene.bus.phys_offset;
+    land(&mut scene, small_far);
+    assert_eq!([0, 1].map(|n| name(&mut scene, n)), [bytes_of(GREEN); 2]);
+    scene.bus.cpu_write(small_at, &[0x55; 0x1000]);
+    assert_eq!([0, 1].map(|n| name(&mut scene, n)), [[0x55; 4]; 2]);
+    scene.finish();
+}
+
 /// A scene whose headers and samplers have the whole of their pages, which can be watched then.
 fn scene_with_pools() -> Scene {
     let mut scene = Scene::new(GpuResidencyMode::Resident);

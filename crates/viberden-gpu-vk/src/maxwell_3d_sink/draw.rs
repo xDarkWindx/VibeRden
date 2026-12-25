@@ -828,6 +828,8 @@ impl VkMaxwell3dSink {
                     }
                     true
                 } else {
+                    // Otherwise some may be clean now that these numbers say nothing about.
+                    let are_same_surfaces = m.resident_bounds.iter().copied().all(untouched);
                     let pre_res_armed = bus.armed_invalidation_epoch();
                     let mut clean_res_stamps: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
                     let mut clean_res_ids: Vec<(u64, &Arc<[_]>)> = Vec::new();
@@ -922,7 +924,10 @@ impl VkMaxwell3dSink {
                         }
                     }
                     let pre_res_regions = if rbs_still_valid && !clean_res_stamps.is_empty() {
-                        if !any_slow_validated && !m.res_region_epochs.is_empty() {
+                        if are_same_surfaces
+                            && !any_slow_validated
+                            && !m.res_region_epochs.is_empty()
+                        {
                             let mut regions = m.res_region_epochs.clone();
                             regions.follow(writes_seen, bus);
                             regions

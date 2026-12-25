@@ -591,6 +591,9 @@ struct ResidentTestBus {
     untold: std::ops::Range<u64>,
     /// Pages written through `cpu_write`; every other page is still at epoch 1.
     page_epochs: std::collections::HashMap<u64, u64>,
+    /// Whether somebody who watches memory hears of writes, for each region of 2 MiB.
+    is_watched: bool,
+    region_epochs: std::collections::HashMap<u64, u64>,
 }
 
 impl ResidentTestBus {
@@ -618,7 +621,15 @@ impl ResidentTestBus {
             arm_calls: 0,
             untold: 0..0,
             page_epochs: std::collections::HashMap::new(),
+            is_watched: false,
+            region_epochs: std::collections::HashMap::new(),
         }
+    }
+
+    /// The number of the last write to a region of 2 MiB.
+    fn region_epoch(&self, region: usize) -> u64 {
+        let epoch = self.region_epochs.get(&(region as u64));
+        epoch.copied().unwrap_or(1)
     }
 
     /// Puts the groups of `group` pages of these virtual addresses in physical memory from the last
@@ -665,6 +676,7 @@ impl ResidentTestBus {
         self.write_epoch = self.write_epoch.saturating_add(1);
         for (page, _) in self.page_stamps(va, len) {
             self.page_epochs.insert(page.get(), self.write_epoch);
+            (self.region_epochs).insert(page.get() >> 9, self.write_epoch);
         }
     }
 
@@ -907,9 +919,23 @@ impl GpuMemoryBus for ResidentTestBus {
         resolved.ok().filter(|()| told).map(|()| self.write_epoch)
     }
 
-    /// All memory is one region, so the sink has to ask for the pages after any write.
-    fn physical_region_write_epoch(&self, _region: usize) -> Option<u64> {
-        Some(self.write_epoch)
+    /// All memory is one region unless it is watched, so the sink has to ask for the pages after
+    /// any write.
+    fn physical_region_write_epoch(&self, region: usize) -> Option<u64> {
+        Some(if self.is_watched {
+            self.region_epoch(region)
+        } else {
+            self.write_epoch
+        })
+    }
+
+    /// Every page that was written counts as one that was watched.
+    fn armed_invalidation_epoch(&self) -> Option<u64> {
+        self.is_watched.then_some(self.write_epoch)
+    }
+
+    fn physical_region_armed_invalidation_epoch(&self, region: usize) -> Option<u64> {
+        self.is_watched.then(|| self.region_epoch(region))
     }
 
     fn arm_ro_gpu_range(

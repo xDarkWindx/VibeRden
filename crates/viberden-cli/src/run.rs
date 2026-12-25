@@ -23,6 +23,9 @@ use viberden_cpu_interp::{InterpA32, InterpA64};
 use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
+use viberden_gpu_core::maxwell::list_indirect::{
+    ListDrawWords, ListSlotStatsSnapshot, SLOT_WORDS,
+};
 use viberden_gpu_core::maxwell::{
     AcquireWaiters, BackOp, BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT,
     Fermi2dBlitSink, FrontRead, FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits,
@@ -4472,6 +4475,8 @@ struct CliGpuExecDiagnostics {
     cpu_copies: (u64, u64),
     /// Buffer textures: bindings served by a kept buffer, uploads, bytes uploaded.
     texel_buffers: (u64, u64, u64),
+    /// SL-5 indirect command-list carry/snapshot/dispatch/draw telemetry.
+    list_indirect: ListSlotStatsSnapshot,
     /// Optional weak sink to flush each distinct GPU execution error immediately on first occurrence.
     live_session_log: LiveSessionLogWeak,
     /// Cumulative wall-time breakdown of GPU submission, compute, 2D blits, and presentation.
@@ -4572,6 +4577,7 @@ impl CliGpuExecDiagnostics {
         self.buffer_landings = sink_3d.buffer_landings(MAX_IMAGE_LANDINGS_IN_LOG);
         self.cpu_copies = sink_3d.cpu_copy_counts();
         self.texel_buffers = sink_3d.texel_buffer_counts();
+        self.list_indirect = sink_3d.list_slots().stats();
         self.vk3d_perf = sink_3d.perf_snapshot();
         self.compute_perf = sink_compute.perf_snapshot();
     }
@@ -5112,6 +5118,44 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
             sink.notify_inline_cbuf_writes(writes);
         }
     }
+
+    fn snapshot_list_words(
+        &mut self,
+        slot: u32,
+        gpu_va: GpuVAddr,
+        count: u8,
+        draw_words: Option<ListDrawWords>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.sink
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
+            .snapshot_list_words(slot, gpu_va, count, draw_words, bus)
+    }
+
+    fn land_list_word(
+        &mut self,
+        dst_va: GpuVAddr,
+        slot: u32,
+        word: u8,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.sink
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
+            .land_list_word(dst_va, slot, word, bus)
+    }
+
+    fn read_list_slots(
+        &mut self,
+        slots: &[u32],
+        out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        self.sink
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
+            .read_list_slots(slots, out_words)
+    }
 }
 
 fn fermi2d_surface_phys_ranges(
@@ -5263,6 +5307,17 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
             label
         };
         self.skipped.record(label)
+    }
+
+    fn read_list_slots(
+        &mut self,
+        slots: &[u32],
+        out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        self.sink_3d
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
+            .read_list_slots(slots, out_words)
     }
 }
 
@@ -6549,6 +6604,11 @@ enum BackStageMsg {
         channel_fd: i32,
         reply: std::sync::mpsc::SyncSender<Option<bool>>,
     },
+    /// SL-5: read raw 3-word payloads for carried indirect-list slots from GPU.
+    ReadListSlots {
+        slots: Vec<u32>,
+        reply: std::sync::mpsc::SyncSender<Result<Vec<u32>, GpuExecError>>,
+    },
     SubmitEnd(Box<BackSubmitEnd>),
     ResumeChannelEnd(Box<BackResumeChannelEnd>),
     ResumeBatchCommit {
@@ -6879,6 +6939,58 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
     fn address_space_id(&self) -> u64 {
         Arc::as_ptr(self.as_view) as usize as u64
     }
+
+    fn probe_list_entry_nonblocking(&mut self, gpu_va: GpuVAddr, byte_len: u64) -> Option<bool> {
+        if byte_len == 0 {
+            return Some(false);
+        }
+        let h = self.land_handle?;
+        let (phys_start, true, _, _) = lookup_or_fill_span_tlb(
+            self.guards,
+            self.as_view,
+            gpu_va.get(),
+            byte_len,
+            &mut self.scratch.span,
+        )?
+        else {
+            return None;
+        };
+        let single = [(phys_start, byte_len)];
+        let dirty = (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+            || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single));
+        Some(dirty)
+    }
+
+    fn read_list_slots(
+        &mut self,
+        slots: &[u32],
+        out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let need = slots.len().saturating_mul(SLOT_WORDS as usize);
+        if out_words.len() < need {
+            return Err(GpuExecError::InvalidSurface(
+                "list_slot_readback_buffer_too_small",
+            ));
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.back_tx
+            .send(BackStageMsg::ReadListSlots {
+                slots: slots.to_vec(),
+                reply: reply_tx,
+            })
+            .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))?;
+        let words = reply_rx
+            .recv()
+            .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))??;
+        if words.len() < need {
+            return Err(GpuExecError::InvalidSurface("list_slot_readback_short"));
+        }
+        out_words[..need].copy_from_slice(&words[..need]);
+        Ok(())
+    }
 }
 
 /// 3-stage asynchronous GPU pipeline backend (`P16`):
@@ -6936,6 +7048,19 @@ impl AsyncGpuPipelineBackend {
         let front_land_handle = inner.land_handle.clone();
         let front_published_syncpoints = inner.published_syncpoints.clone();
         let perf_timing_enabled = inner.perf_timing_enabled;
+        // Opt-in experimental SL-5 indirect command-list carrying (`VIBERDEN_EXP_LIST_INDIRECT=on`).
+        // Default OFF until the delayed foliage flicker observed under SL-5 (`r13d-clean`) is
+        // resolved and GPUBack E||R split can harvest the GPUFront drain savings (`fland: ~11k->1`).
+        let list_indirect_enabled = matches!(
+            std::env::var("VIBERDEN_EXP_LIST_INDIRECT")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE")
+        );
+        let list_slots = list_indirect_enabled.then(|| inner.sink_3d.list_slots());
+        let back_list_slots = list_slots.clone();
+        let front_list_slots = list_slots;
         inner.writer_id = GPU_PULLER_WRITER_ID;
 
         let progress = Arc::new(BackStageProgress::new());
@@ -7020,6 +7145,9 @@ impl AsyncGpuPipelineBackend {
                             ) {
                                 exec.set_timing_enabled(inner.perf_timing_enabled);
                                 exec.set_acquire_waiters(waiters);
+                                if let Some(ref table) = back_list_slots {
+                                    exec.set_list_slots(Arc::clone(table));
+                                }
                                 let _ = back_executors.insert(channel_fd, Box::new(exec));
                             }
                         }
@@ -7240,6 +7368,15 @@ impl AsyncGpuPipelineBackend {
                                 .filter(|_| current_error.is_none())
                                 .map(|exec| exec.render_condition());
                             let _ = reply.send(paints);
+                        }
+                        BackStageMsg::ReadListSlots { slots, reply } => {
+                            let _at_work = back_notify.gpu_at_work();
+                            let mut words = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+                            let res = inner
+                                .sink_3d
+                                .read_list_slots_inner(&slots, &mut words)
+                                .map(|()| words);
+                            let _ = reply.send(res);
                         }
                         BackStageMsg::SubmitEnd(end) => {
                             // The last draws may still wait for their pipelines.
@@ -7768,6 +7905,9 @@ impl AsyncGpuPipelineBackend {
                                         let waiters = waiters.in_space(job.as_view.address_space());
                                         exec.set_acquire_waiters(waiters.clone());
                                         exec.set_back_qmd_scheduler(Arc::clone(&qmd_sched));
+                                        if let Some(ref table) = front_list_slots {
+                                            exec.set_list_slots(Arc::clone(table));
+                                        }
                                         if back_tx_guard
                                             .back_tx
                                             .send(BackStageMsg::EnsureChannel {
@@ -18436,6 +18576,27 @@ fn finish_run_session_artifacts(
         if uploads != 0 {
             writer.write_config_line(&format!(
                 "[Stop] texel_buffers: reused={reused} uploads={uploads} uploaded_bytes={bytes}"
+            ))?;
+        }
+        let li = summary.gpu_exec_diag.list_indirect;
+        if li.carried_compute != 0
+            || li.carried_draw != 0
+            || li.refused_dry_run != 0
+            || li.refused_no_slot != 0
+        {
+            writer.write_config_line(&format!(
+                "[Stop] list_indirect: compute={} draw={} snap_gpu={} snap_cpu={} ind_disp={} ind_draw={} owed={} rb_f={} rb_b={} ref_dry={} ref_slot={}",
+                li.carried_compute,
+                li.carried_draw,
+                li.snapshots_gpu,
+                li.snapshots_cpu,
+                li.indirect_dispatches,
+                li.indirect_draws,
+                li.owed_words_landed,
+                li.readbacks_front,
+                li.readbacks_back,
+                li.refused_dry_run,
+                li.refused_no_slot,
             ))?;
         }
         let _ = writer.emit_stats_line(

@@ -1298,7 +1298,11 @@ fn the_image_of_a_chain_serves_the_next_surfaces_on_the_same_memory() {
     paint_levels(&mut scene, stays, [GREEN, BLUE]);
     show(&mut scene, stays, [GREEN, BLUE]);
     for round in 0..ROUNDS {
-        let colors = if round % 2 == 0 { [BLUE, RED] } else { [RED, GREEN] };
+        let colors = if round % 2 == 0 {
+            [BLUE, RED]
+        } else {
+            [RED, GREEN]
+        };
         // The other surface on the same memory takes the place of those of the levels.
         scene.paint(block_surface(TEXTURE, 256, 64, 0), 0, RED);
         paint_levels(&mut scene, TEXTURE, colors);

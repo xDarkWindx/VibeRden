@@ -7,7 +7,7 @@ use super::dirty_records::{DirtyRecords, DirtySsboRecord, Segment};
 use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
 use crate::maxwell_3d::{SsboPart, is_report_page_id};
-use crate::resident_surfaces::{FxHashMap, FxHashSet, PhysBlockBitmap, normalize_phys_ranges};
+use crate::resident_surfaces::{FxHashMap, PhysBlockBitmap, normalize_phys_ranges};
 use crate::spans;
 
 /// Cache entry and physical segments an SSBO is landed into.
@@ -447,7 +447,9 @@ impl DirtySsboIndex {
             .read_history_leases
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let active = leases.iter().filter(|(_, lease)| lease.probe_started_at == 0);
+        let active = leases
+            .iter()
+            .filter(|(_, lease)| lease.probe_started_at == 0);
         out.extend(active.map(|(&piece, _)| piece));
         out.sort_unstable();
         self.read_history_gen.load(Ordering::Acquire)
@@ -1223,7 +1225,10 @@ mod tests {
         assert_eq!(begin(3), there);
         index.finish_early_land(id, 3, &whole, true);
         assert!(index.records().get(id).is_none());
-        assert!(index.take_host_syncs().is_empty(), "no storage buffer landed");
+        assert!(
+            index.take_host_syncs().is_empty(),
+            "no storage buffer landed"
+        );
     }
 
     #[test]

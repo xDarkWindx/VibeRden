@@ -5,9 +5,7 @@ use ash::vk;
 
 use super::recent_pool::{Kept, RecentPool};
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
-use crate::resident_surfaces::{
-    FxHashMap, ResidentSurfaceEntry, ResidentSurfaceViewKey,
-};
+use crate::resident_surfaces::{FxHashMap, ResidentSurfaceEntry, ResidentSurfaceViewKey};
 
 /// Images to keep: more than the targets that a frame replaces.
 const MAX_IMAGES: usize = 512;

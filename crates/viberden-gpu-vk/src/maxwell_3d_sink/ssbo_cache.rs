@@ -657,9 +657,7 @@ impl SsboContentCache {
             .entries
             .get(&entry_base)
             .is_some_and(|e| e.hot_checked_submit_seq == cur_submit_seq);
-        if !same_submit_check
-            && let Some(surfaces) = surfaces
-        {
+        if !same_submit_check && let Some(surfaces) = surfaces {
             self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus);
         }
         let (is_new_submit, content_id, dirty_hot_only) = {
@@ -1196,8 +1194,8 @@ impl SsboContentCache {
                 return false;
             };
             let has_all = !entry.left_out.overlaps(asked);
-            let armed_clean =
-                entry.armed_invalidation_epoch.is_some() && cur_armed == entry.armed_invalidation_epoch;
+            let armed_clean = entry.armed_invalidation_epoch.is_some()
+                && cur_armed == entry.armed_invalidation_epoch;
             if has_all && armed_clean {
                 self.refresh_hot_pages_if_needed(entry_base, asked, surfaces, bus);
                 return true;
@@ -2157,7 +2155,11 @@ impl SsboContentCache {
                         if let Some(epoch) = cur_epoch {
                             entry.write_epoch = epoch;
                         }
-                        (entry.region_epochs).settle(captured_empty_regions, has_searched, &dirty_updates);
+                        (entry.region_epochs).settle(
+                            captured_empty_regions,
+                            has_searched,
+                            &dirty_updates,
+                        );
                         if cur_armed.is_some() && !entry.page_stamps.is_empty() {
                             entry.armed_invalidation_epoch = cur_armed;
                         }
@@ -2501,7 +2503,11 @@ impl SsboContentCache {
                     if let Some(epoch) = cur_epoch {
                         entry.write_epoch = epoch;
                     }
-                    (entry.region_epochs).settle(captured_empty_regions, has_searched, &dirty_updates);
+                    (entry.region_epochs).settle(
+                        captured_empty_regions,
+                        has_searched,
+                        &dirty_updates,
+                    );
                     if cur_armed.is_some() && !entry.page_stamps.is_empty() {
                         entry.armed_invalidation_epoch = cur_armed;
                     }

@@ -287,11 +287,7 @@ fn words_to_le_bytes(words: &[[u32; 8]], out: &mut Vec<u8>) {
 }
 
 /// Puts `changes` in the words of a pool, and in its bytes if they are kept.
-fn change_pool_words(
-    changes: &[(u32, [u32; 8])],
-    words: &mut [[u32; 8]],
-    raw: &mut Vec<u8>,
-) {
+fn change_pool_words(changes: &[(u32, [u32; 8])], words: &mut [[u32; 8]], raw: &mut Vec<u8>) {
     let kept = raw.len() == words.len().saturating_mul(32);
     if !kept {
         raw.clear();
@@ -1540,7 +1536,9 @@ impl CachedBindlessHeapState {
                 all_spans.push((pa, len.get()));
             } else {
                 scratch.clear();
-                if bus.resolve_gpu_physical_ranges(va, len, &mut scratch).is_ok()
+                if bus
+                    .resolve_gpu_physical_ranges(va, len, &mut scratch)
+                    .is_ok()
                     && !scratch.is_empty()
                 {
                     all_spans.extend_from_slice(&scratch);
@@ -1741,38 +1739,37 @@ impl CachedBindlessHeapState {
         };
         let raw_map_changed = !self.unmapped_tic_slots.is_empty()
             && (cur_raw_gmmu != self.raw_gmmu_gen || cur_raw_host != self.raw_host_epoch);
-        let pool_unarmed_fast_ok =
-            |checked_submit: u64,
-             checked_global: Option<u64>,
-             checked_non_inline: Option<u64>,
-             checked_inline_seq: u64,
-             phys_span: Option<(u64, u32)>,
-             phys_regions: &RegionEpochs,
-             bus_ref: &dyn GpuMemoryBus|
-             -> bool {
-                if submit_seq == 0 || checked_submit != submit_seq {
-                    return false;
-                }
-                if cur_global.is_some() && cur_global == checked_global {
+        let pool_unarmed_fast_ok = |checked_submit: u64,
+                                    checked_global: Option<u64>,
+                                    checked_non_inline: Option<u64>,
+                                    checked_inline_seq: u64,
+                                    phys_span: Option<(u64, u32)>,
+                                    phys_regions: &RegionEpochs,
+                                    bus_ref: &dyn GpuMemoryBus|
+         -> bool {
+            if submit_seq == 0 || checked_submit != submit_seq {
+                return false;
+            }
+            if cur_global.is_some() && cur_global == checked_global {
+                return true;
+            }
+            if cur_non_inline.is_some()
+                && cur_non_inline == checked_non_inline
+                && let Some(tbl) = inline_epochs
+            {
+                if let Some((spg, pcnt)) = phys_span
+                    && tbl.span_clean_wide(spg, pcnt, checked_inline_seq)
+                {
                     return true;
                 }
-                if cur_non_inline.is_some()
-                    && cur_non_inline == checked_non_inline
-                    && let Some(tbl) = inline_epochs
+                if !phys_regions.is_empty()
+                    && phys_regions.inline_clean_since(tbl, checked_inline_seq)
                 {
-                    if let Some((spg, pcnt)) = phys_span
-                        && tbl.span_clean_wide(spg, pcnt, checked_inline_seq)
-                    {
-                        return true;
-                    }
-                    if !phys_regions.is_empty()
-                        && phys_regions.inline_clean_since(tbl, checked_inline_seq)
-                    {
-                        return true;
-                    }
+                    return true;
                 }
-                !phys_regions.is_empty() && phys_regions.is_valid(bus_ref)
-            };
+            }
+            !phys_regions.is_empty() && phys_regions.is_valid(bus_ref)
+        };
         let static_fast_ok = if all_heap_armed {
             (self.armed_invalidation_epoch.is_some() && cur_armed == self.armed_invalidation_epoch)
                 || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch)
@@ -1792,7 +1789,8 @@ impl CachedBindlessHeapState {
                         || self.unarmed_watch_regions.is_valid(bus)));
             unarmed_watches_ok
                 && (self.watched_ranges.is_empty()
-                    || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch))
+                    || (self.watched_armed_epoch.is_some()
+                        && cur_armed == self.watched_armed_epoch))
                 && (header_pool.address.get() == 0
                     || (self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
                     || (self.tic_page_stamps.is_empty()

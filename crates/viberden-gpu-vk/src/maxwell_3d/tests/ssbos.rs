@@ -1076,7 +1076,9 @@ fn a_copy_that_memory_refuses_is_offered_once_and_serves_whoever_asks() {
                 offers += 1;
                 false
             };
-            session.drain_completed_eager_ssbo_readbacks(refuse).unwrap();
+            session
+                .drain_completed_eager_ssbo_readbacks(refuse)
+                .unwrap();
             assert!(!session.has_pending_eager_readbacks());
         }
         assert_eq!(offers, u32::from(write_seq > 0));
@@ -1127,7 +1129,9 @@ fn a_refused_copy_is_left_alone_while_that_of_another_buffer_comes() {
             offered.push(copy.content_id);
             false
         };
-        session.drain_completed_eager_ssbo_readbacks(refuse).unwrap();
+        session
+            .drain_completed_eager_ssbo_readbacks(refuse)
+            .unwrap();
     }
     assert_eq!(offered, [1, 3]);
     session.finish().unwrap();

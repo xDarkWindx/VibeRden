@@ -446,7 +446,9 @@ impl VkMaxwell3dLandHandle {
         let parts = there.parts();
         let (reply, done) = mpsc::sync_channel(1);
         if let Some(worker) = worker
-            && worker.send(WorkerMsg::LandSsbosEarly { parts, reply }).is_ok()
+            && worker
+                .send(WorkerMsg::LandSsbosEarly { parts, reply })
+                .is_ok()
         {
             // Without a worker the landing fails, and says so.
             let _ = done.recv();

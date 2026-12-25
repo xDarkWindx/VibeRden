@@ -922,9 +922,7 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         if count == 0 || u32::from(count) > SLOT_WORDS {
-            return Err(GpuExecError::InvalidSurface(
-                "invalid_list_slot_word_count",
-            ));
+            return Err(GpuExecError::InvalidSurface("invalid_list_slot_word_count"));
         }
         let byte_len = u64::from(count).saturating_mul(4);
         if self.config.residency_mode != GpuResidencyMode::Exact {
@@ -987,9 +985,7 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         if u32::from(word) >= SLOT_WORDS {
-            return Err(GpuExecError::InvalidSurface(
-                "invalid_list_slot_word_index",
-            ));
+            return Err(GpuExecError::InvalidSurface("invalid_list_slot_word_index"));
         }
         if self.config.residency_mode != GpuResidencyMode::Exact {
             let align = u64::from(
@@ -1023,8 +1019,9 @@ impl VkMaxwell3dSink {
                     &mut early_copies,
                     bus,
                 )?;
-                self.eager_ssbo_written_in_submit |=
-                    early_copies.iter().any(crate::maxwell_3d::EarlyCopy::has_bytes);
+                self.eager_ssbo_written_in_submit |= early_copies
+                    .iter()
+                    .any(crate::maxwell_3d::EarlyCopy::has_bytes);
                 let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
                 self.send_async_worker_msg(WorkerMsg::LandListWordAsync {
                     target: self.compute_dummy_target.clone(),

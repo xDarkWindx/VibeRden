@@ -17,7 +17,9 @@ use viberden_shader::{ShaderStage, TexTarget, Texture2dBinding, texture_2d_descr
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::bindless_heap::{CachedHeapCandidateSlot, CachedHeapMipChainCandidate, CoveredTexture};
-use super::cbufs::{CbufReadCache, read_cbuf_word, read_native_root_table_word, stage_const_buffers};
+use super::cbufs::{
+    CbufReadCache, read_cbuf_word, read_native_root_table_word, stage_const_buffers,
+};
 use super::descriptor_cache::{
     CachedResidentTexFast, CachedResidentTexFastSource, CachedStaticTexFast, CachedTicSlot,
     DescriptorPoolCache, tic_raw_address_is_unmapped,
@@ -308,8 +310,7 @@ pub(super) fn read_stage_tex_handles(
                     && tex_cb.address.get() != 0
                     && let Ok(span_usize) = usize::try_from(max_end.saturating_sub(min_off))
                     && span_usize <= STACK_BATCH_CAP
-                    && let Some(addr) =
-                        tex_cb.address.checked_add(ByteLen::new(u64::from(min_off)))
+                    && let Some(addr) = tex_cb.address.checked_add(ByteLen::new(u64::from(min_off)))
                 {
                     if let Some(cache) = cbuf_cache.as_deref_mut()
                         && let Some(data) = cache.read_cached_span_fast(addr, span_usize, bus)

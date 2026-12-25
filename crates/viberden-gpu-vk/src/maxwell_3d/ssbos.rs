@@ -1241,7 +1241,9 @@ impl Maxwell3dVkSession {
             return Ok(());
         }
         if self.resident_ssbos.early_copies_of(&jobs).is_none() {
-            let asked = parts.into_iter().map(|part| EarlyCopy { part, write_seq: 0 });
+            let asked = parts
+                .into_iter()
+                .map(|part| EarlyCopy { part, write_seq: 0 });
             let asked: Vec<_> = asked.collect();
             self.resident_ssbos.ask_early_copies(&asked);
             let _ = self.acquire_batched_command_buffer()?;

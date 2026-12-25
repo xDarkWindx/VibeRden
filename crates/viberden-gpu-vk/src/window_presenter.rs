@@ -404,7 +404,11 @@ pub(crate) struct WindowSwapchainCore {
     completed_fence_raw: u64,
     cached_src: Option<CachedSourceSurface>,
     cached_crop: Option<(ScratchImage, u32, u32, vk::Format)>,
-    cached_window_params: Option<((u32, u32), viberden_session::VSyncMode, WindowSwapchainParams)>,
+    cached_window_params: Option<(
+        (u32, u32),
+        viberden_session::VSyncMode,
+        WindowSwapchainParams,
+    )>,
     needs_recreate: bool,
     /// The presentation config changed since the last present, so a still image is stale too.
     display_changed: bool,

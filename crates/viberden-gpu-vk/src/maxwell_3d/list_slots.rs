@@ -251,7 +251,8 @@ impl Maxwell3dVkSession {
 
         match *src {
             ListSnapshotSrc::ResidentSsbo { content_id, offset } => {
-                let Some((src_buf, src_size)) = self.resident_ssbos.buffer_for_content_id(content_id)
+                let Some((src_buf, src_size)) =
+                    self.resident_ssbos.buffer_for_content_id(content_id)
                 else {
                     return Err(E::RecorderStateViolation("list_snapshot_missing_ssbo"));
                 };

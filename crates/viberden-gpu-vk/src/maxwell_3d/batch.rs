@@ -362,8 +362,7 @@ impl Maxwell3dVkSession {
         // alive across hand-overs avoids redundant mip re-copies and `BindlessHeap` view churn.
         let copies = (self.feedback_copy_cache)
             .remove_all(|&(source, ..)| retired.iter().any(|r| r.handle == Some(source)));
-        let evicted_fb: Vec<PooledFeedbackImage> =
-            copies.into_iter().map(|copy| copy.fb).collect();
+        let evicted_fb: Vec<PooledFeedbackImage> = copies.into_iter().map(|copy| copy.fb).collect();
         self.note_kept_copies();
         let hits_last_presented = matches!(
             &self.last_presented,

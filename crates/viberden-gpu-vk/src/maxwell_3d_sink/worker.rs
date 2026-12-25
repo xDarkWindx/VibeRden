@@ -34,8 +34,8 @@ use super::{
     TranslatedStage, VkMaxwell3dSinkConfig,
 };
 use crate::maxwell_3d::{
-    DirtySurfaceReadback, DrawKind, FusedDrawRequest, HandOverReq, HeapDrawInput,
-    ListSnapshotSrc, MAX_COLOR_ATTACHMENTS, MaxIndexScan, Maxwell3dClearColor, Maxwell3dDrawDesc,
+    DirtySurfaceReadback, DrawKind, FusedDrawRequest, HandOverReq, HeapDrawInput, ListSnapshotSrc,
+    MAX_COLOR_ATTACHMENTS, MaxIndexScan, Maxwell3dClearColor, Maxwell3dDrawDesc,
     Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup,
     Maxwell3dStorageImageInput, Maxwell3dTessellationStages, Maxwell3dTopology,
     Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCacheIdentity,
@@ -1109,12 +1109,6 @@ pub(super) struct WorkerState {
     pub(super) eager_land_armed: bool,
 }
 
-/// TRIAL: whether early copies and reports go to the card at once.
-fn submits_early() -> bool {
-    static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *EARLY.get_or_init(|| std::env::var("VIBERDEN_SUBMITS").as_deref() != Ok("late"))
-}
-
 pub(super) fn session_needs_recreate_for_samples(
     current: Maxwell3dSampleCount,
     target: Maxwell3dSampleCount,
@@ -2134,10 +2128,6 @@ impl WorkerState {
         let mut shot = None;
         let shot_out = (!self.waiting_captures.is_empty()).then_some(&mut shot);
         let res = session.try_present_resident(phys_ranges, width, height, crop, flip_v, shot_out);
-        if submits_early() {
-            let done = session.submit_recorded_reports();
-            self.note_async_error(done);
-        }
         self.sync_resident_batch_flushes();
         self.sync_swapchain_stats();
         self.answer_waiting_capture(shot);
@@ -2754,19 +2744,9 @@ impl WorkerState {
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self
                     .ensure_session_resident(&target)
-                    .and_then(|session| {
-                        let r = session.execute_resident_compute_dispatch(&req);
-                        if r.is_ok() && mark_eager && submits_early() {
-                            // Kick off history-predicted compute readback asynchronously right
-                            // away so mid-submit `FrontRead::Commands` / GPU reads do not stall
-                            // waiting for `EndSubmitEagerLand`.
-                            session.submit_if_eager_ssbo_pending()?;
-                        }
-                        r
-                    });
+                    .and_then(|session| session.execute_resident_compute_dispatch(&req));
                 if res.is_ok() && mark_eager {
-                    self.has_eager_ssbo_pending = !submits_early();
-                    self.eager_land_armed |= submits_early();
+                    self.has_eager_ssbo_pending = true;
                 }
                 self.finish_resident_op(
                     before_rev,
@@ -2789,17 +2769,10 @@ impl WorkerState {
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self
                     .ensure_session_resident(&target)
-                    .and_then(|session| {
-                        let r = session.execute_resident_compute_dispatch(&req);
-                        if r.is_ok() && mark_eager && submits_early() {
-                            session.submit_if_eager_ssbo_pending()?;
-                        }
-                        r
-                    });
+                    .and_then(|session| session.execute_resident_compute_dispatch(&req));
                 let is_err = res.is_err();
                 if !is_err && mark_eager {
-                    self.has_eager_ssbo_pending = !submits_early();
-                    self.eager_land_armed |= submits_early();
+                    self.has_eager_ssbo_pending = true;
                 } else if let Err(err) = res {
                     let mut slot = self
                         .async_error
@@ -2877,11 +2850,9 @@ impl WorkerState {
                 draw_words,
                 ssbo_updates,
             } => {
-                let res = self
-                    .ensure_session_resident(&target)
-                    .and_then(|session| {
-                        session.snapshot_list_words(slot, &src, count, draw_words, &ssbo_updates)
-                    });
+                let res = self.ensure_session_resident(&target).and_then(|session| {
+                    session.snapshot_list_words(slot, &src, count, draw_words, &ssbo_updates)
+                });
                 self.note_async_error(res);
             }
             WorkerMsg::LandListWordAsync {
@@ -2893,18 +2864,16 @@ impl WorkerState {
                 ssbo_updates,
                 early_copies,
             } => {
-                let res = self
-                    .ensure_session_resident(&target)
-                    .and_then(|session| {
-                        session.copy_list_word_to_ssbo(
-                            slot,
-                            word,
-                            dst_content_id,
-                            dst_offset,
-                            &ssbo_updates,
-                            &early_copies,
-                        )
-                    });
+                let res = self.ensure_session_resident(&target).and_then(|session| {
+                    session.copy_list_word_to_ssbo(
+                        slot,
+                        word,
+                        dst_content_id,
+                        dst_offset,
+                        &ssbo_updates,
+                        &early_copies,
+                    )
+                });
                 self.note_async_error(res);
             }
             WorkerMsg::ReadListSlots { slots, reply } => {
@@ -3048,13 +3017,6 @@ impl WorkerState {
                         if slot.is_none() {
                             *slot = Some(err.to_string());
                         }
-                    }
-                    // Proactively submit recorded ZPass reports at submit end so the GPU finishes
-                    // them asynchronously before guest CPU threads fault on report pages (avoids
-                    // 250us idle-timer flush storms and CPU read-trap stalls).
-                    if submits_early() {
-                        let done = session.submit_recorded_reports();
-                        self.note_async_error(done);
                     }
                     self.sync_resident_batch_flushes();
                 }

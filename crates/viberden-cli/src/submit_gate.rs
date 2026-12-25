@@ -10,7 +10,7 @@
 //! steps by itself. No side waits for the other while it holds the gate.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,11 @@ pub(crate) struct CommandsRun<'a>(&'a SubmitGate);
 #[must_use = "the gate opens as soon as this is dropped"]
 pub(crate) struct ResultsAccess<'a>(Option<&'a SubmitGate>);
 
+/// Like [`ResultsAccess`], for whoever cannot borrow the gate.
+#[derive(Debug)]
+#[must_use = "the gate opens as soon as this is dropped"]
+pub(crate) struct CommandsAway(Option<Arc<SubmitGate>>);
+
 impl SubmitGate {
     fn inside(&self) -> MutexGuard<'_, Inside> {
         self.inside.lock().unwrap_or_else(PoisonError::into_inner)
@@ -60,9 +65,19 @@ impl SubmitGate {
 
     /// Waits for the commands that run now.
     pub(crate) fn access_results(&self) -> ResultsAccess<'_> {
+        ResultsAccess(self.enter_access().then_some(self))
+    }
+
+    /// Waits for the commands that run now, and lets no others run until the guard is dropped.
+    pub(crate) fn keep_commands_away(self: &Arc<Self>) -> CommandsAway {
+        CommandsAway(self.enter_access().then(|| Arc::clone(self)))
+    }
+
+    /// Returns `false` for the thread that runs the commands, which does not enter.
+    fn enter_access(&self) -> bool {
         let mut inside = self.inside();
         if inside.commands == Some(thread::current().id()) {
-            return ResultsAccess(None);
+            return false;
         }
         inside.accesses = inside.accesses.saturating_add(1);
         if inside.commands.is_some() {
@@ -76,7 +91,14 @@ impl SubmitGate {
             let waited = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.waited.fetch_add(waited, Ordering::Relaxed);
         }
-        ResultsAccess(Some(self))
+        true
+    }
+
+    fn leave_access(&self) {
+        let mut inside = self.inside();
+        inside.accesses = inside.accesses.saturating_sub(1);
+        drop(inside);
+        self.left.notify_all();
     }
 
     /// How many accesses waited for commands, and for how long together.
@@ -98,17 +120,22 @@ impl Drop for CommandsRun<'_> {
 impl Drop for ResultsAccess<'_> {
     fn drop(&mut self) {
         if let Some(gate) = self.0 {
-            let mut inside = gate.inside();
-            inside.accesses = inside.accesses.saturating_sub(1);
-            drop(inside);
-            gate.left.notify_all();
+            gate.leave_access();
+        }
+    }
+}
+
+impl Drop for CommandsAway {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.0 {
+            gate.leave_access();
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use super::SubmitGate;
@@ -172,5 +199,30 @@ mod tests {
         drop(commands);
         assert_eq!(gate.waits(), (0, Duration::ZERO));
         drop(gate.run_commands());
+    }
+
+    #[test]
+    fn commands_stay_away_until_the_guard_is_gone() {
+        let gate = Arc::new(SubmitGate::default());
+        let (ran, has_run) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let away = gate.keep_commands_away();
+            // Bringing results back under the guard is the point of it.
+            drop(gate.access_results());
+            let commands = Arc::clone(&gate);
+            scope.spawn(move || {
+                drop(commands.run_commands());
+                ran.send(()).unwrap();
+            });
+            assert!(has_run.recv_timeout(A_WHILE).is_err());
+            drop(away);
+            assert_eq!(has_run.recv_timeout(SOON), Ok(()));
+        });
+        // The thread of the commands waits for nobody and opens nothing.
+        let commands = gate.run_commands();
+        drop(gate.keep_commands_away());
+        assert!(gate.inside().commands.is_some());
+        drop(commands);
+        assert_eq!(gate.inside().accesses, 0);
     }
 }

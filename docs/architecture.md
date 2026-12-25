@@ -492,16 +492,19 @@ os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `fa
     genérico — execução síncrona direta em `exact`, lote reciclado em fila limitada no modo
     assíncrono) para `GpuBack` (dona exclusiva dos caches, coerência e escritas em RAM do guest),
     mantendo o modo `exact` (1 thread) intacto atrás de política (`gpu_threading=exact|split|verify`).
-    A isenção de dreno no caminho `wait_and_land` usa flag `thread_local!` ativa em todos os
-    estágios GPU (`Front` e `Back`), evitando auto-espera quando escritas do `Back` atingem páginas
-    de produtor. `--record-trace` força `gpu_threading=exact` e registra o motivo no log.
+    O acesso da CPU a uma página da GPU (`wait_and_land`) não drena a fila: tudo que o guest pode ter
+    visto como concluído (syncpoint, semáforo) o `Back` já executou, e por isso já está nos índices. Só
+    os acessos de serviço que devolvem imagens (`flush_dirty_surfaces`, `flush_overlapping_guest_range`)
+    ainda drenam, e a isenção deles nos estágios GPU usa flag `thread_local!`. `--record-trace` força `gpu_threading=exact` e registra o motivo no log.
   - **Comandos e acessos aos resultados se revezam (`SubmitGate`, `viberden-cli/src/submit_gate.rs`).**
     Enquanto os comandos de uma submissão ou de um lote do `Back` rodam, os bytes trocam de dono em
     etapas: a página já nomeia uma imagem que a thread das imagens ainda não conhece, ou uma imagem que
     já era a dona ganha mais um draw. Um acesso da CPU no meio disso não acharia quem lhe desse os bytes,
     ou levaria os de antes do draw e deixaria a página aberta para sempre. Por isso ele espera os comandos
     que estão rodando, e os seguintes esperam os acessos que já pediram a vez. Acessos correm lado a lado,
-    e o da própria thread dos comandos passa. Vale também em `exact`, que não tem dreno. O resumo mostra as
+    e o da própria thread dos comandos passa. Um acesso cuja página volta a ser da GPU logo depois de
+    pousar segura a vez até acabar (`keep_producers_away`), senão uma GPU ocupada o faria repetir até o
+    limite; conta em `kept_away`. Vale também em `exact`, que não tem dreno. O resumo mostra as
     esperas em `mem_diag` (`command_waits`, `command_waited_ms`).
   - **Leituras do `GpuFront` por posição:** antes de qualquer leitura que possa depender do stream
     anterior, o `Front` despeja `PendingCbufWrite` como `InlineCbufBatch` e publica o lote parcial,

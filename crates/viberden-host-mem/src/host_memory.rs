@@ -134,6 +134,8 @@ struct RetryBudget {
     left: u32,
     landed: Option<PageIndex>,
     pages: u64,
+    /// Held from the first landing that was no progress to the end of the access.
+    producers_away: Option<Box<dyn Send>>,
 }
 
 /// Pages a guest range touches, whatever its alignment.
@@ -1193,6 +1195,7 @@ pub struct HostMemory<T, L> {
     arm_ro_deferred_live_producer: AtomicU64,
     gate_poison_errors: AtomicU64,
     land_first_retries: AtomicU64,
+    producers_kept_away: AtomicU64,
     remap_revalidations: AtomicU64,
     write_log_full_rejections: AtomicU64,
     max_revalidation_retries_exceeded: AtomicU64,
@@ -1383,6 +1386,7 @@ impl<T, L> HostMemory<T, L> {
             arm_ro_deferred_live_producer: AtomicU64::new(0),
             gate_poison_errors: AtomicU64::new(0),
             land_first_retries: AtomicU64::new(0),
+            producers_kept_away: AtomicU64::new(0),
             remap_revalidations: AtomicU64::new(0),
             write_log_full_rejections: AtomicU64::new(0),
             max_revalidation_retries_exceeded: AtomicU64::new(0),
@@ -1882,6 +1886,7 @@ impl<T, L> HostMemory<T, L> {
                 .load(Ordering::Relaxed),
             gate_poison_errors: self.gate_poison_errors.load(Ordering::Relaxed),
             land_first_retries: self.land_first_retries.load(Ordering::Relaxed),
+            producers_kept_away: self.producers_kept_away.load(Ordering::Relaxed),
             remap_revalidations: self.remap_revalidations.load(Ordering::Relaxed),
             write_log_full_rejections: self.write_log_full_rejections.load(Ordering::Relaxed),
             max_revalidation_retries_exceeded: self
@@ -3243,6 +3248,7 @@ impl<T, L> HostMemory<T, L> {
             left: self.max_land_revalidation_retries,
             landed: None,
             pages,
+            producers_away: None,
         }
     }
 
@@ -3268,6 +3274,11 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
         {
             budget.pages = pages;
             budget.left = self.max_land_revalidation_retries;
+        } else if budget.producers_away.is_none() {
+            budget.producers_away = self.lander.keep_producers_away();
+            if budget.producers_away.is_some() {
+                self.producers_kept_away.fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.consume_retry_budget(budget)
             .map_err(HostMemoryError::CoherenceFault)?;

@@ -4502,6 +4502,101 @@ fn write_physical_bytes_triggers_gpu_producer_land_first_outside_gate() {
     assert_eq!(stuck_host.counters().max_revalidation_retries_exceeded, 1);
 }
 
+/// Lands a page and takes it again at once, as the commands of a busy GPU do while nobody keeps
+/// them away.
+#[derive(Default)]
+struct BusyGpu {
+    host: Mutex<Option<Arc<HostMemory<FlatGuestMap, Self>>>>,
+    away: Arc<AtomicUsize>,
+}
+
+impl BusyGpu {
+    fn take_page(host: &HostMemory<FlatGuestMap, Self>, page: PageIndex, seq: u64) {
+        host.with_ledger_mut(|l| {
+            l.mark_gpu_producer(
+                ProducerOwner::Buffer(make_buffer_handle(77)),
+                page.base_paddr().unwrap(),
+                ByteLen::new(PAGE),
+                WorkSeq::new(seq),
+                GpuFenceSeq::new(seq),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    }
+}
+
+impl ProducerLander for BusyGpu {
+    fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
+        let host = self.host.lock().unwrap().clone().unwrap();
+        let ticket = host.with_ledger_mut(|l| {
+            let epoch = l.current_content_epoch();
+            let range = ReadbackRange {
+                paddr: req.page.base_paddr().unwrap(),
+                len: ByteLen::new(PAGE),
+                staging_offset: ByteLen::ZERO,
+            };
+            let owner = ProducerOwner::Buffer(make_buffer_handle(77));
+            build_readback_ticket(l, owner, &[range], req.work_seq, req.fence_seq, epoch)
+        });
+        let written = u8::try_from(req.work_seq.get()).unwrap();
+        let staging = vec![written; usize::try_from(PAGE).unwrap()];
+        host.commit_readback_landing(&ticket.unwrap().unwrap(), req.fence_seq, &[], &staging)
+            .unwrap();
+        if self.away.load(Ordering::SeqCst) == 0 {
+            Self::take_page(&host, req.page, req.work_seq.get() + 1);
+        }
+        Ok(LandOutcome::Landed)
+    }
+
+    fn keep_producers_away(&self) -> Option<Box<dyn Send>> {
+        struct Guard(Arc<AtomicUsize>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.away.fetch_add(1, Ordering::SeqCst);
+        Some(Box::new(Guard(Arc::clone(&self.away))))
+    }
+}
+
+#[test]
+fn an_access_gets_through_while_the_gpu_takes_its_page_again_and_again() {
+    let (va, w) = (GuestVAddr::new(0x60_0000), WriterId::CpuCore(0));
+    let gpu = BusyGpu::default();
+    let away = Arc::clone(&gpu.away);
+    let host = HostMemory::new(small_config(4, 4, 8, 2), FlatGuestMap::new(), gpu);
+    let host = Arc::new(host.unwrap());
+    *host.lander().host.lock().unwrap() = Some(Arc::clone(&host));
+    host.register_writer(w).unwrap();
+    host.translator()
+        .map_pages(va, GuestPAddr::new(0), 2, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    let (first, second) = (PageIndex::new(0), PageIndex::new(1));
+    BusyGpu::take_page(&host, first, 1);
+
+    let mut got = [0_u8; 4];
+    let mut view = host.open_producer_view(w).unwrap();
+    view.read_bytes(va, &mut got).unwrap();
+    assert_eq!(got, [2; 4], "what the last commands before the read wrote");
+    let counters = host.counters();
+    assert_eq!(counters.producers_kept_away, 1);
+    assert_eq!(counters.land_first_retries, 2);
+    assert_eq!(away.load(Ordering::SeqCst), 0, "only for that read");
+
+    // Landing another page is progress, but landing the first one once more is not.
+    BusyGpu::take_page(&host, first, 3);
+    BusyGpu::take_page(&host, second, 3);
+    let mut across = [0_u8; 8];
+    view.read_bytes(GuestVAddr::new(va.get() + PAGE - 4), &mut across)
+        .unwrap();
+    assert_eq!(host.counters().producers_kept_away, 2);
+    assert_eq!(away.load(Ordering::SeqCst), 0);
+    drop(view);
+    *host.lander().host.lock().unwrap() = None;
+}
+
 /// `#47 [B4]` concurrent registration of `WriterId::CpuCore(0)` and `WriterId::HleService(0)` with
 /// two distinct `HostMemoryAccessGuard`s writing CPU data, TLS, IPC B-buffer, user mutex, and
 /// `READ_ONLY` `time` shared memory cleanly with zero `WriterMismatch`/`UnknownWriter`.

@@ -82,6 +82,8 @@ pub struct HostMemoryCounters {
     pub gate_poison_errors: u64,
     /// Number of `land-first` waits executed outside `SessionCoherenceGate`.
     pub land_first_retries: u64,
+    /// Accesses that kept the GPU's commands away because their page was taken again after it landed.
+    pub producers_kept_away: u64,
     /// Number of access retries triggered by a mid-operation `MappingEpoch` change.
     pub remap_revalidations: u64,
     /// Number of writes rejected in Phase 1 because `CpuWriteLogBank` lacked `K` free slots.
@@ -505,6 +507,14 @@ pub trait ProducerLander {
     ///
     /// Always called **strictly outside** `SessionCoherenceGate` and `PhysicalExclusiveMonitor`.
     fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind>;
+
+    /// Lets no command of the GPU take pages over until the guard is dropped. An access asks for it
+    /// when its page was taken again after it landed, as commands could do that for ever.
+    ///
+    /// Called outside all host-memory locks, and the guard may be dropped within them.
+    fn keep_producers_away(&self) -> Option<Box<dyn Send>> {
+        None
+    }
 
     /// Attempts to record exact CPU write overlays for active GPU-producer physical ranges
     /// without waiting for or landing the GPU producer (`producer_cpu_write=overlay`, §7.2 rule 2).

@@ -577,7 +577,6 @@ impl DynamicGpuProducerLander {
 
 impl ProducerLander for DynamicGpuProducerLander {
     fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
-        self.run_puller_drain();
         let cb = self
             .callback
             .lock()
@@ -587,6 +586,11 @@ impl ProducerLander for DynamicGpuProducerLander {
             return Err(CoherenceFaultKind::ReadbackFailed);
         };
         cb(req)
+    }
+
+    fn keep_producers_away(&self) -> Option<Box<dyn Send>> {
+        let LandPath { gate, .. } = self.land_path()?;
+        Some(Box::new(gate.keep_commands_away()))
     }
 
     fn try_overlay_cpu_writes(
@@ -17908,10 +17912,11 @@ fn format_host_memory_diag_line(
     (command_waits, waited): (u64, Duration),
 ) -> String {
     let mut line = format!(
-        "mem_diag: lands={} land_waits={ssbo_waits} command_waits={command_waits} command_waited_ms={} remap_retries={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} land_failures={}",
+        "mem_diag: lands={} land_waits={ssbo_waits} command_waits={command_waits} command_waited_ms={} remap_retries={} kept_away={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} land_failures={}",
         counters.land_first_retries,
         waited.as_millis(),
         counters.remap_revalidations,
+        counters.producers_kept_away,
         counters.max_revalidation_retries_exceeded,
         counters.write_log_full_rejections,
         counters.gate_poison_errors,
@@ -35829,11 +35834,12 @@ mod tests {
         let counters = viberden_host_mem::HostMemoryCounters {
             land_first_retries: 7,
             max_revalidation_retries_exceeded: 2,
+            producers_kept_away: 4,
             ..Default::default()
         };
         assert_eq!(
             super::format_host_memory_diag_line(&counters, &lander.failures(), 3, waits),
-            "mem_diag: lands=7 land_waits=3 command_waits=5 command_waited_ms=4 remap_retries=0 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 land_failures=0"
+            "mem_diag: lands=7 land_waits=3 command_waits=5 command_waited_ms=4 remap_retries=0 kept_away=4 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 land_failures=0"
         );
         for cause in ["device lost", "later"] {
             assert_eq!(
@@ -35849,6 +35855,8 @@ mod tests {
 
     #[test]
     fn dynamic_gpu_producer_lander_fails_closed_when_detached_and_flushes_noop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use viberden_host_mem::ProducerLander;
         use viberden_memory_model::{CoherenceFaultKind, DecisionReason};
         use viberden_types::{GpuFenceSeq, PageIndex, WorkSeq};
@@ -35861,11 +35869,19 @@ mod tests {
             work_seq: WorkSeq::new(1),
             reason: DecisionReason::ActiveGpuProducer,
         };
+        let drains = Arc::new(AtomicUsize::new(0));
+        let drained = Arc::clone(&drains);
+        lander.attach_puller_drain(Arc::new(move || {
+            drained.fetch_add(1, Ordering::Relaxed);
+        }));
         assert_eq!(
             lander.wait_and_land(req),
             Err(CoherenceFaultKind::ReadbackFailed)
         );
+        // Commands that did not run yet are none of what the guest may expect to see.
+        assert_eq!(drains.load(Ordering::Relaxed), 0);
         assert_eq!(lander.flush_dirty_surfaces(&host), Ok(()));
+        assert_eq!(drains.load(Ordering::Relaxed), 1);
         assert_eq!(
             lander.flush_overlapping_guest_range(
                 &host,

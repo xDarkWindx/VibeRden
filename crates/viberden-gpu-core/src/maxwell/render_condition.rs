@@ -73,6 +73,28 @@ pub(crate) enum RenderCondition {
     OnBack,
 }
 
+/// Where the mode with the test of a condition stands in for the `0` or `1` that a macro wrote after
+/// comparing two reports that only `GPUBack` knows. All of them stand in for the last condition that
+/// was sent, until somebody reads the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct StandIns {
+    /// In `RENDER_ENABLE_MODE`.
+    pub register: bool,
+    /// In its shadow.
+    pub shadow: bool,
+}
+
+impl StandIns {
+    pub(crate) const NONE: Self = Self {
+        register: false,
+        shadow: false,
+    };
+
+    pub(crate) const fn any(self) -> bool {
+        self.register || self.shadow
+    }
+}
+
 /// What becomes of a draw or clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Painting {

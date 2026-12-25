@@ -23,7 +23,8 @@ use super::{
     LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT,
     MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError, MaxwellI2mState,
     MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, RenderTest, RootTableBankUpdate,
-    ShadowRamControl, TuringMmeInterpreter, TuringMmeProgramSnapshot, TuringMmeSharedContext,
+    ShadowRamControl, TuringMmeError, TuringMmeInterpreter, TuringMmeProgramSnapshot,
+    TuringMmeSharedContext,
     back_op::Front3dOp,
     combine_gpu_va_40, depth_format_bpp,
     exec_3d::build_clear_snapshot,
@@ -31,7 +32,7 @@ use super::{
     mme_turing::TURING_MME_DRAM_WORDS,
     mme_turing_hle::NativeMacroHleId,
     reg_file::{FastMaxwell3dProvisionalView, ProvisionalRegScratch},
-    render_condition::{Painting, RENDER_REPORT_BYTES, RenderCondition},
+    render_condition::{Painting, RENDER_REPORT_BYTES, RenderCondition, StandIns},
     render_target_format_bpp,
 };
 
@@ -2510,10 +2511,7 @@ pub struct Maxwell3dEngine {
     draw_instance_offset: u32,
     /// What the condition of `RENDER_ENABLE_MODE` `2..=4` said when the mode was written.
     render_condition: RenderCondition,
-    /// A macro wrote `0` or `1` to `RENDER_ENABLE_MODE` after comparing two reports that only
-    /// `GPUBack` knows. The register holds the mode with the same test until somebody reads it, or
-    /// until the shadow control changes: so the shadow holds it too exactly while writes are tracked.
-    render_mode_stands_in: bool,
+    render_mode_stand_ins: StandIns,
     #[expect(
         clippy::vec_box,
         reason = "the boxes are recycled as they are, moving the large state would defeat the pool"
@@ -2660,7 +2658,7 @@ impl Maxwell3dEngine {
             undrawn: Undrawn::default(),
             draw_instance_offset: 0,
             render_condition: RenderCondition::Known(true),
-            render_mode_stands_in: false,
+            render_mode_stand_ins: StandIns::NONE,
             draw_state_pool: Vec::new(),
             draw_delta_pool: Vec::new(),
             cached_draw_state: None,
@@ -3180,7 +3178,10 @@ impl Maxwell3dEngine {
             return Ok(());
         }
         let mut bus = bus;
-        let next_shadow_control = self.next_shadow_control(method, argument, bus.as_deref_mut())?;
+        let next_shadow_control = next_shadow_control(method, argument)?;
+        if method == maxwell3d_reg::RENDER_ENABLE_MODE {
+            self.settle_before_mode(argument, bus.as_deref_mut())?;
+        }
         let resolved = self.regs.write(method, argument)?;
         if let Some(ctrl) = next_shadow_control {
             self.regs.set_shadow_control(ctrl);
@@ -3220,40 +3221,100 @@ impl Maxwell3dEngine {
         self.painting() != Painting::Skipped
     }
 
-    /// The shadow control that a write of `argument` to `method` sets, with nothing left that
-    /// stands in for a value where the control until now put it.
-    fn next_shadow_control(
-        &mut self,
-        method: u16,
-        argument: u32,
-        bus: Option<&mut (dyn GpuMemoryReader + '_)>,
-    ) -> Result<Option<ShadowRamControl>, MaxwellFrontError> {
-        if method != MAXWELL_3D_SHADOW_RAM_CONTROL {
-            return Ok(None);
-        }
-        let next = ShadowRamControl::decode(argument)?;
-        if next != self.regs.shadow_control() {
-            self.settle_render_mode(bus)?;
-        }
-        Ok(Some(next))
-    }
-
-    /// Puts what a macro would have written to `RENDER_ENABLE_MODE` in the place of the mode that
-    /// stands in for it, before somebody reads the register or its shadow.
+    /// Puts what a macro would have written to `RENDER_ENABLE_MODE` in the place of the modes that
+    /// stand in for it, before somebody reads one. Returns what it was, if there were any.
     fn settle_render_mode(
         &mut self,
         bus: Option<&mut (dyn GpuMemoryReader + '_)>,
-    ) -> Result<(), MaxwellFrontError> {
-        if !self.render_mode_stands_in {
-            return Ok(());
+    ) -> Result<Option<bool>, MaxwellFrontError> {
+        if !self.render_mode_stand_ins.any() {
+            return Ok(None);
         }
         let paints = bus.and_then(|bus| bus.render_condition().ok()).ok_or(
             MaxwellFrontError::InvalidEngineConfig("render enable mode is not known"),
         )?;
-        self.regs
-            .replace_value(maxwell3d_reg::RENDER_ENABLE_MODE, u32::from(paints));
-        self.render_mode_stands_in = false;
-        Ok(())
+        self.replace_stand_ins(paints);
+        Ok(Some(paints))
+    }
+
+    fn replace_stand_ins(&mut self, paints: bool) {
+        let places = std::mem::replace(&mut self.render_mode_stand_ins, StandIns::NONE);
+        let (mode, value) = (maxwell3d_reg::RENDER_ENABLE_MODE, u32::from(paints));
+        if places.register {
+            let _ = self.regs.write_direct(mode, value);
+        }
+        if places.shadow {
+            self.regs.write_shadow_direct(mode, value);
+        }
+    }
+
+    /// Settles the render mode if a write of `argument` to it reads the shadow, or if it sends
+    /// another condition while the shadow still stands in for the last one.
+    fn settle_before_mode(
+        &mut self,
+        argument: u32,
+        bus: Option<&mut (dyn GpuMemoryReader + '_)>,
+    ) -> Result<Option<bool>, MaxwellFrontError> {
+        let settles = self.render_mode_stand_ins.shadow
+            && match self.regs.shadow_control() {
+                ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => false,
+                ShadowRamControl::Passthrough => RenderTest::of_mode(argument).is_some(),
+                ShadowRamControl::Replay => true,
+            };
+        if settles {
+            self.settle_render_mode(bus)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The render mode was written, and what was written stands in for a value or not.
+    fn render_mode_written(&mut self, stands_in: bool) {
+        self.render_mode_stand_ins = StandIns {
+            register: stands_in,
+            shadow: if self.regs.tracks_writes() {
+                stands_in
+            } else {
+                self.render_mode_stand_ins.shadow
+            },
+        };
+    }
+
+    /// Runs a macro of the program and puts the methods that it sends in `emitted`.
+    ///
+    /// Most macros that read registers read other ones than the render mode, and to know that one
+    /// takes a wait for all that was sent. So only a macro that comes to read it is held up, and
+    /// starts again.
+    fn run_turing_macro(
+        &mut self,
+        program: &TuringMmeProgramSnapshot,
+        macro_index: usize,
+        params: &[u32],
+        mut bus: Option<&mut (dyn GpuMemoryReader + '_)>,
+        emitted: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<(), MaxwellFrontError> {
+        loop {
+            let unknown =
+                (self.render_mode_stand_ins.any()).then_some(maxwell3d_reg::RENDER_ENABLE_MODE);
+            let mut view =
+                FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch)
+                    .without(unknown);
+            let bus = &mut bus;
+            let run = (self.turing_mme).execute_snapshot(
+                program,
+                macro_index,
+                params,
+                &mut view,
+                bus.as_deref_mut(),
+                emitted,
+            );
+            match run {
+                Err(TuringMmeError::ValueNotKnown { .. }) => {
+                    self.settle_render_mode(bus.as_deref_mut())?;
+                }
+                run => return Ok(run.map(|_| ())?),
+            }
+        }
     }
 
     /// Evaluates the condition of a `RENDER_ENABLE_MODE` write, or sends it to who can. The hardware
@@ -3264,7 +3325,7 @@ impl Maxwell3dEngine {
         bus: Option<&mut (dyn GpuMemoryReader + '_)>,
         out: &mut O,
     ) -> Result<(), MaxwellFrontError> {
-        self.render_mode_stands_in = false;
+        self.render_mode_written(false);
         let Some(test) = RenderTest::of_mode(mode) else {
             return match mode {
                 0 | 1 => Ok(()),
@@ -3416,39 +3477,29 @@ impl Maxwell3dEngine {
             }
         }
 
-        // The program may read the mode.
-        if self.render_mode_stands_in
-            && (!self.ampere_mode
-                || self
-                    .turing_snapshot_cache
-                    .as_ref()
-                    .is_none_or(|(_, snap)| snap.macro_reads_state(macro_index)))
-        {
+        // Such a program tells only by running that it reads the mode, and may not be run again.
+        if !self.ampere_mode {
             self.settle_render_mode(bus.as_deref_mut())?;
         }
 
         let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
         emitted.clear();
         let exec_res = if self.ampere_mode {
-            if let Some((_, ref snap)) = self.turing_snapshot_cache {
-                let mut provisional_view =
-                    FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch);
-                self.turing_mme
-                    .execute_snapshot(
-                        snap,
-                        macro_index,
-                        params,
-                        &mut provisional_view,
-                        bus.as_deref_mut(),
-                        &mut emitted,
-                    )
-                    .map(|_| ())
-                    .map_err(MaxwellFrontError::from)
-            } else {
-                Err(MaxwellFrontError::InvalidEngineConfig(
+            let cache = self.turing_snapshot_cache.take();
+            let result = match &cache {
+                Some((_, snap)) => self.run_turing_macro(
+                    snap,
+                    macro_index,
+                    params,
+                    bus.as_deref_mut(),
+                    &mut emitted,
+                ),
+                None => Err(MaxwellFrontError::InvalidEngineConfig(
                     "Turing MME64 snapshot missing",
-                ))
-            }
+                )),
+            };
+            self.turing_snapshot_cache = cache;
+            result
         } else {
             self.mme
                 .execute_macro_for_engine(
@@ -3494,7 +3545,8 @@ impl Maxwell3dEngine {
         let prev_draw_gen = self.regs.draw_state_gen();
         let draw_indexed_snapshot = self.draw_indexed;
         let draw_instance_offset_snapshot = self.draw_instance_offset;
-        let mut render_condition_snapshot = (self.render_condition, self.render_mode_stands_in);
+        let render_condition_snapshot = (self.render_condition, self.render_mode_stand_ins);
+        let mut settled = None;
         let (prev_rt_sel, prev_rt_off) = self.native_root_tables.selected_offset();
         let mut mme_snapshot: Option<Box<MaxwellMmeState>> = None;
         let mut upload_snapshot: Option<Box<MaxwellI2mState>> = None;
@@ -3546,12 +3598,11 @@ impl Maxwell3dEngine {
             }
             let prev_out_len = out.len();
             let step_res = (|| -> Result<(), MaxwellFrontError> {
-                let stood_in = self.render_mode_stands_in;
-                let next_shadow_control =
-                    self.next_shadow_control(m, item.arg, bus.as_deref_mut())?;
-                if stood_in && !self.render_mode_stands_in {
-                    // The value that the register has now is no write of this macro.
-                    render_condition_snapshot.1 = false;
+                let next_shadow_control = next_shadow_control(m, item.arg)?;
+                if m == maxwell3d_reg::RENDER_ENABLE_MODE {
+                    settled = self
+                        .settle_before_mode(item.arg, bus.as_deref_mut())?
+                        .or(settled);
                 }
                 let (entry, resolved) = self.regs.save_undo_and_write_resolved(m, item.arg)?;
                 reg_undo.push(entry);
@@ -3584,7 +3635,10 @@ impl Maxwell3dEngine {
                 self.last_front_draw = None;
                 self.draw_indexed = draw_indexed_snapshot;
                 self.draw_instance_offset = draw_instance_offset_snapshot;
-                (self.render_condition, self.render_mode_stands_in) = render_condition_snapshot;
+                (self.render_condition, self.render_mode_stand_ins) = render_condition_snapshot;
+                if let Some(paints) = settled {
+                    self.replace_stand_ins(paints);
+                }
                 if let Some(mme) = mme_snapshot {
                     self.mme = *mme;
                 }
@@ -4012,7 +4066,7 @@ impl Maxwell3dEngine {
                     return false;
                 };
                 let _ = self.regs.write(maxwell3d_reg::RENDER_ENABLE_MODE, p0);
-                self.render_mode_stands_in = false;
+                self.render_mode_written(false);
                 self.turing_mme.record_hle_execution(1, 0);
                 true
             }
@@ -4156,10 +4210,13 @@ impl Maxwell3dEngine {
                 };
                 let mode = maxwell3d_reg::RENDER_ENABLE_MODE;
                 if O::IS_FAST_FRONT && bus.defers_render_conditions() {
+                    if (self.settle_before_mode(test.mode(), Some(&mut *bus))).is_err() {
+                        return false;
+                    }
                     out.push_render_condition(addr, test);
                     let _ = self.regs.write(mode, test.mode());
                     self.render_condition = RenderCondition::OnBack;
-                    self.render_mode_stands_in = true;
+                    self.render_mode_written(true);
                     self.turing_mme.record_hle_execution(1, 0);
                     return true;
                 }
@@ -4168,7 +4225,7 @@ impl Maxwell3dEngine {
                     return false;
                 }
                 let _ = self.regs.write(mode, u32::from(test.paints(&reports)));
-                self.render_mode_stands_in = false;
+                self.render_mode_written(false);
                 self.turing_mme.record_hle_execution(1, 1);
                 true
             }
@@ -7139,6 +7196,17 @@ const fn build_special_3d_method_mask() -> [u64; SPECIAL_3D_METHOD_MASK_WORDS] {
 
 static SPECIAL_3D_METHOD_MASK: [u64; SPECIAL_3D_METHOD_MASK_WORDS] = build_special_3d_method_mask();
 
+/// The shadow control that a write of `argument` to `method` sets.
+fn next_shadow_control(
+    method: u16,
+    argument: u32,
+) -> Result<Option<ShadowRamControl>, MaxwellFrontError> {
+    if method != MAXWELL_3D_SHADOW_RAM_CONTROL {
+        return Ok(None);
+    }
+    Ok(Some(ShadowRamControl::decode(argument)?))
+}
+
 #[inline]
 pub(crate) fn is_special_3d_method(method: u16) -> bool {
     let idx = usize::from(method);
@@ -9410,7 +9478,7 @@ mod tests {
         }
 
         fn render_condition(&mut self) -> Result<bool, crate::maxwell::GpuExecError> {
-            self.asked += 1;
+            self.asked = self.asked.saturating_add(1);
             Ok(self.paints)
         }
     }
@@ -9530,28 +9598,38 @@ mod tests {
         ];
         let nop = instruction(&idle);
         let end = instruction(&[&idle[..], &[(0, 1)]].concat());
-        // `STATE` (22) of the mode, emitted to the plain register `0x0D00`.
-        let state = instruction(&[
-            (5, 24),
-            (10, 22),
-            (15, 24),
-            (20, 25),
-            (25, 24),
-            (30, u128::from(MODE)),
-            (51, 24),
-            (56, 24),
-            (61, 24),
-            (66, 0x0D00),
-            (82, 6),
-            (85, 1),
-        ]);
+        // `STATE` (22) of a register, emitted to a plain one.
+        let state = |of: u16, to: u16| {
+            instruction(&[
+                (5, 24),
+                (10, 22),
+                (15, 24),
+                (20, 25),
+                (25, 24),
+                (30, u128::from(of)),
+                (51, 24),
+                (56, 24),
+                (61, 24),
+                (66, u128::from(to)),
+                (82, 6),
+                (85, 1),
+            ])
+        };
         let ampere = |eng: &mut Maxwell3dEngine, bus: &mut AheadBus, m: u16, v: u32| {
             let mut call = dispatch(m, v, true);
             call.class = MaxwellEngineClass::Ampere3d;
             eng.call_method_with_bus_fast(pos(0), ch()?, call, Some(bus), &mut Vec::new())
         };
         ampere(&mut eng, &mut bus, LOAD_MME_INSTRUCTION_RAM_POINTER, 0)?;
-        for word in [state, end, nop, end, nop].concat() {
+        let program = [
+            state(MODE, 0x0D00),
+            end,
+            nop,
+            state(0x0D01, 0x0D02),
+            end,
+            nop,
+        ];
+        for word in program.concat() {
             ampere(&mut eng, &mut bus, LOAD_MME_INSTRUCTION_RAM, word)?;
         }
         for (slot, start) in [(0, 0), (1, 3)] {
@@ -9561,13 +9639,16 @@ mod tests {
         for paints in [true, false] {
             bus = AheadBus { paints, asked: 0 };
             conditional_render(&mut eng, &mut bus, 1)?;
+            let other = u32::from(paints).wrapping_add(7);
+            write(&mut eng, &mut bus, 0x0D01, other)?;
             ampere(
                 &mut eng,
                 &mut bus,
                 maxwell3d_reg::MACRO_REGISTERS_START + 2,
                 0,
             )?;
-            assert_eq!(bus.asked, 0, "a program that reads nothing");
+            assert_eq!(eng.regs().read(0x0D02), other);
+            assert_eq!(bus.asked, 0, "a program that reads another register");
             for _ in 0..2 {
                 ampere(&mut eng, &mut bus, maxwell3d_reg::MACRO_REGISTERS_START, 0)?;
                 assert_eq!(eng.regs().read(0x0D00), u32::from(paints));
@@ -9577,7 +9658,8 @@ mod tests {
             assert_eq!(eng.rendering_enabled(), paints);
         }
 
-        // Writing the mode back from its shadow reads it too, also from a program that does both.
+        // Writing the mode back from its shadow reads it, also from a program that does both, but
+        // to change the shadow control does not.
         // `ADD` of a parameter and nothing, to the register that the immediate tells.
         let send = |method: u16, last: u128| {
             instruction(&[
@@ -9599,15 +9681,23 @@ mod tests {
             send(MODE, 0),
             send(MAXWELL_3D_SHADOW_RAM_CONTROL, 1),
             nop,
+            send(MAXWELL_3D_SHADOW_RAM_CONTROL, 0),
+            send(MODE, 0),
+            send(MAXWELL_3D_SHADOW_RAM_CONTROL, 0),
+            state(MODE, 0x0D00),
+            end,
+            nop,
         ];
         ampere(&mut eng, &mut bus, LOAD_MME_INSTRUCTION_RAM_POINTER, 8)?;
         for word in program.concat() {
             ampere(&mut eng, &mut bus, LOAD_MME_INSTRUCTION_RAM, word)?;
         }
         ampere(&mut eng, &mut bus, LOAD_MME_START_ADDRESS_RAM_POINTER, 2)?;
-        ampere(&mut eng, &mut bus, LOAD_MME_START_ADDRESS_RAM, 8)?;
-        let run = |eng: &mut Maxwell3dEngine, bus: &mut AheadBus, params: [u32; 3]| {
-            let first = maxwell3d_reg::MACRO_REGISTERS_START + 4;
+        for start in [8, 12] {
+            ampere(&mut eng, &mut bus, LOAD_MME_START_ADDRESS_RAM, start)?;
+        }
+        let call = |eng: &mut Maxwell3dEngine, bus: &mut AheadBus, slot: u16, params: [u32; 3]| {
+            let first = maxwell3d_reg::MACRO_REGISTERS_START + slot * 2;
             let mut done = Ok(());
             for (at, param) in (0_u16..).zip(params) {
                 let mut call = dispatch(first + at.min(1), param, at == 2);
@@ -9627,20 +9717,21 @@ mod tests {
             let value = u32::from(paints);
             bus = AheadBus { paints, asked: 0 };
             conditional_render(&mut eng, &mut bus, 0)?;
-            write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 0)?;
-            assert_eq!(bus.asked, 0, "the control did not change");
-            write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 3)?;
+            for control in [0, 2, 1, 3] {
+                write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, control)?;
+            }
+            assert_eq!((mode(&eng), bus.asked), ((4, 4), 0));
             assert!(write(&mut eng, &mut bus, MODE, 7)?.is_empty());
             assert_eq!((mode(&eng), bus.asked), ((value, value), 1));
             write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 0)?;
 
             conditional_render(&mut eng, &mut bus, 0)?;
-            run(&mut eng, &mut bus, [3, 7, 0])?;
+            call(&mut eng, &mut bus, 2, [3, 7, 0])?;
             assert_eq!((mode(&eng), bus.asked), ((value, value), 2));
 
             // The macro is undone, but not what others did before it.
             conditional_render(&mut eng, &mut bus, 0)?;
-            assert!(run(&mut eng, &mut bus, [3, 7, 9]).is_err());
+            assert!(call(&mut eng, &mut bus, 2, [3, 7, 9]).is_err());
             assert_eq!((mode(&eng), bus.asked), ((value, value), 3));
             assert_eq!(eng.rendering_enabled(), paints);
             ampere(&mut eng, &mut bus, maxwell3d_reg::MACRO_REGISTERS_START, 0)?;
@@ -9650,9 +9741,45 @@ mod tests {
             write(&mut eng, &mut bus, MODE, 4)?;
             write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 2)?;
             conditional_render(&mut eng, &mut bus, 0)?;
-            assert_eq!(mode(&eng), (4, 4));
             write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 0)?;
+            assert_eq!((mode(&eng), bus.asked), ((4, 4), 3));
+            ampere(&mut eng, &mut bus, maxwell3d_reg::MACRO_REGISTERS_START, 0)?;
             assert_eq!((mode(&eng), bus.asked), ((value, 4), 4));
+
+            // So the shadow goes on to stand in for the value of a mode that others wrote over.
+            conditional_render(&mut eng, &mut bus, 0)?;
+            write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 2)?;
+            write(&mut eng, &mut bus, MODE, 1)?;
+            assert_eq!((mode(&eng), bus.asked), ((1, 4), 4));
+            write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 3)?;
+            write(&mut eng, &mut bus, MODE, 7)?;
+            assert_eq!((mode(&eng), bus.asked), ((value, value), 5));
+
+            // A program that writes it back and then reads the mode reads the shadow.
+            write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 0)?;
+            conditional_render(&mut eng, &mut bus, 0)?;
+            write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 2)?;
+            write(&mut eng, &mut bus, MODE, 1)?;
+            call(&mut eng, &mut bus, 3, [3, 7, 0])?;
+            assert_eq!((eng.regs().read(0x0D00), bus.asked), (value, 6));
+
+            // The next condition is not the one that the shadow is about.
+            for by_macro in [true, false] {
+                bus.asked = 0;
+                write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 0)?;
+                conditional_render(&mut eng, &mut bus, 0)?;
+                write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 2)?;
+                let ops = if by_macro {
+                    conditional_render(&mut eng, &mut bus, 1)?
+                } else {
+                    write(&mut eng, &mut bus, MODE, 3)?
+                };
+                assert!(matches!(ops[..], [Front3dOp::RenderCondition { .. }]));
+                assert_eq!((mode(&eng), bus.asked), ((3, value), 1));
+                assert_eq!(eng.render_mode_stand_ins.register, by_macro);
+                assert!(!eng.render_mode_stand_ins.shadow);
+            }
+            write(&mut eng, &mut bus, MAXWELL_3D_SHADOW_RAM_CONTROL, 0)?;
         }
 
         // A mode written after the macro is the mode.

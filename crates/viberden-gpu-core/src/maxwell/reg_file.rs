@@ -581,22 +581,12 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         Ok(())
     }
 
-    /// Puts `value` where the last write of the register went, if the shadow control did not change
-    /// since then.
-    pub(crate) fn replace_value(&mut self, method: u16, value: u32) {
-        let idx = usize::from(method);
-        if let Some(slot) = self.regs.get_mut(idx) {
-            *slot = value;
-        }
-        let tracked = matches!(
+    /// Whether writes go to the shadow too.
+    pub(crate) const fn tracks_writes(&self) -> bool {
+        matches!(
             self.shadow_control,
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
-        );
-        if let Some(shadow) = self.shadow.get_mut(idx).filter(|_| tracked) {
-            *shadow = value;
-        }
-        self.dirty.mark(idx);
-        self.generation = self.generation.saturating_add(1);
+        )
     }
 
     pub(crate) fn write_shadow_direct(&mut self, method: u16, value: u32) {
@@ -999,6 +989,7 @@ impl ProvisionalRegScratch {
 pub(crate) struct FastMaxwell3dProvisionalView<'a> {
     bank: &'a RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
     scratch: &'a mut ProvisionalRegScratch,
+    unknown: Option<u16>,
 }
 
 impl<'a> FastMaxwell3dProvisionalView<'a> {
@@ -1008,12 +999,28 @@ impl<'a> FastMaxwell3dProvisionalView<'a> {
         scratch: &'a mut ProvisionalRegScratch,
     ) -> Self {
         scratch.reset(bank.shadow_control());
-        Self { bank, scratch }
+        Self {
+            bank,
+            scratch,
+            unknown: None,
+        }
+    }
+
+    /// The view while something stands in for the value of `unknown`.
+    #[must_use]
+    pub(crate) fn without(mut self, unknown: Option<u16>) -> Self {
+        self.unknown = unknown;
+        self
     }
 }
 
 impl MmeRegisterFile for FastMaxwell3dProvisionalView<'_> {
     const PROVISIONAL_ONLY_FOR_READS: bool = true;
+
+    #[inline]
+    fn is_known(&self, method: u16) -> bool {
+        self.unknown != Some(method)
+    }
 
     #[inline]
     fn read_reg(&mut self, method: u16) -> u32 {

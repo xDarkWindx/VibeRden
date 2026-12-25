@@ -135,6 +135,11 @@ pub trait MmeRegisterFile {
     /// execution, so compiled macros containing no `Read` instructions may skip it.
     const PROVISIONAL_ONLY_FOR_READS: bool = false;
 
+    /// Whether the value of the register is there. If not, a macro that reads it does nothing and
+    /// is to be run again when it is.
+    fn is_known(&self, _method: u16) -> bool {
+        true
+    }
     /// Reads the current 12-bit Maxwell 3D register value, observing provisional writes.
     fn read_reg(&mut self, method: u16) -> u32;
     /// Records a provisional register write (and register-visible side effects) emitted by `Send`.

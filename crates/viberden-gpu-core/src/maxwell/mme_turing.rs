@@ -115,6 +115,11 @@ pub enum TuringMmeError {
     MacroIndexOutOfBounds(u16),
     /// Requested macro slot has no bound start PC.
     MacroNotLoaded(usize),
+    /// The macro reads a register whose value is not known yet ([`MmeRegisterFile::is_known`]).
+    ValueNotKnown {
+        /// The register.
+        method: u16,
+    },
     /// Program counter fell outside uploaded instruction RAM.
     InstructionOutsideRam {
         /// Faulting program counter.
@@ -199,6 +204,12 @@ impl fmt::Display for TuringMmeError {
                 write!(f, "Turing MME64 macro slot {idx} out of bounds")
             }
             Self::MacroNotLoaded(idx) => write!(f, "Turing MME64 macro slot {idx} is not loaded"),
+            Self::ValueNotKnown { method } => {
+                write!(
+                    f,
+                    "Turing MME64 reads register 0x{method:04x} before its value is known"
+                )
+            }
             Self::InstructionOutsideRam {
                 pc,
                 instruction_count,
@@ -1112,6 +1123,9 @@ impl TuringMmeInterpreter {
                 }
                 out.truncate(start_out_len);
                 regs.rollback();
+                if matches!(err, TuringMmeError::ValueNotKnown { .. }) {
+                    return Err(err);
+                }
                 self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
                 if matches!(err, TuringMmeError::StepBudgetExceeded { .. }) {
                     self.counters.step_budget_exceeded =
@@ -1560,7 +1574,11 @@ fn exec_alu_op<R: MmeRegisterFile>(
         }
         22 => {
             let [b0, b1, _, _] = x.wrapping_add(y).to_le_bytes();
-            regs.read_reg(u16::from_le_bytes([b0, b1]))
+            let method = u16::from_le_bytes([b0, b1]);
+            if !regs.is_known(method) {
+                return Err(TuringMmeError::ValueNotKnown { method });
+            }
+            regs.read_reg(method)
         }
         23 => {
             if *loop_count != 0 || imm_lane < 2 {

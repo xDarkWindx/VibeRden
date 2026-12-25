@@ -720,6 +720,54 @@ fn a_core_that_the_monitor_clears_has_no_reservation() {
     ram.close();
 }
 
+/// An access that has read memory may have its mark still on the way there, after the clearing.
+#[cfg(windows)]
+#[test]
+fn the_monitor_clears_nothing_while_somebody_stores() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    let ram = GuestRam::new(2);
+    let (cores, monitor) = Cores::with_monitor(&ram, true);
+    let first = cores.0[0].0.wake_state.raw_handle();
+    let functions = load_real_fast_image().vtable().cold_blocks.unwrap();
+    // The first of the locks, and the last one.
+    for at in [0, 0x3F0] {
+        let address = ram.data() + at;
+        // SAFETY: the core lives until the end of the test, does not run, and this thread owns it.
+        unsafe { (functions.mark_exclusive)(first, address) };
+        // SAFETY: as above.
+        unsafe { (functions.keep_exclusive)(first, 7, 0) };
+        let cleared = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let store = |_| {
+                for core in [None, Some(1)] {
+                    let (monitor, cleared) = (&monitor, &cleared);
+                    scope.spawn(move || {
+                        match core {
+                            Some(core) => monitor.clear_processor(core).unwrap(),
+                            None => monitor.clear().unwrap(),
+                        }
+                        cleared.fetch_add(1, Ordering::Release);
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                assert_eq!(cleared.load(Ordering::Acquire), 0, "{at:#x}");
+                true
+            };
+            crate::with_store_callback(store, |callback, store| {
+                // SAFETY: as above; `store` lives until the call returns.
+                let stored =
+                    unsafe { (functions.store_exclusive)(first, address, callback, store) };
+                assert_eq!(stored, 1);
+            });
+        });
+        assert_eq!(cleared.into_inner(), 2);
+    }
+    drop(cores);
+    ram.close();
+}
+
 /// The generated code and the interpreter have to pick the same lock for an address.
 #[cfg(windows)]
 #[test]

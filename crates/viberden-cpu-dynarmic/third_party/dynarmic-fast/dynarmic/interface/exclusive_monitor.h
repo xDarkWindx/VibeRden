@@ -39,12 +39,12 @@ public:
         const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
 
 #ifdef ARCHITECTURE_arm64
-        std::atomic_ref<VAddr>{reservations[processor_id].address}.store(masked_address, std::memory_order_release);
+        ReservedAddress(processor_id).store(masked_address, std::memory_order_release);
         const T value = op();
         std::memcpy(reservations[processor_id].value.data(), &value, sizeof(T));
 #else
         Lock(masked_address);
-        reservations[processor_id].address = masked_address;
+        ReservedAddress(processor_id).store(masked_address, std::memory_order_relaxed);
         const T value = op();
         std::memcpy(reservations[processor_id].value.data(), &value, sizeof(T));
         Unlock(masked_address);
@@ -73,9 +73,10 @@ public:
         return result;
     }
 
-    /// Unmark everything.
+    /// Unmark everything. Waits for the exclusive accesses that run, as one that has read memory
+    /// may have its mark still on the way there, and would be marked again.
     void Clear();
-    /// Unmark processor id
+    /// Unmark processor id. Waits like Clear.
     void ClearProcessor(size_t processor_id);
 
 private:
@@ -83,6 +84,24 @@ private:
 
     void Lock(VAddr address);
     void Unlock(VAddr address);
+
+    /// The address that a processor has marked. Others look at it, and clear it, under other locks.
+    std::atomic_ref<VAddr> ReservedAddress(size_t processor_id) {
+        return std::atomic_ref<VAddr>{reservations[processor_id].address};
+    }
+
+    /// Runs op while no exclusive access does.
+    template<typename Function>
+    void WithoutAccesses(Function op) {
+        // Whoever holds one lock never asks for another, so any order will do.
+        for (AddressLock& taken : locks) {
+            taken.lock.Lock();
+        }
+        op();
+        for (AddressLock& taken : locks) {
+            taken.lock.Unlock();
+        }
+    }
 
     friend volatile int* GetExclusiveMonitorLockPointer(ExclusiveMonitor*);
     friend size_t GetExclusiveMonitorProcessorCount(ExclusiveMonitor*);

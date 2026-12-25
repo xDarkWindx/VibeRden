@@ -32,12 +32,12 @@ void ExclusiveMonitor::Unlock(VAddr address) {
 bool ExclusiveMonitor::CheckAndClear(std::size_t processor_id, VAddr address) {
     const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
     Lock(masked_address);
-    if (reservations[processor_id].address != masked_address) {
+    if (ReservedAddress(processor_id).load(std::memory_order_relaxed) != masked_address) {
         Unlock(masked_address);
         return false;
     }
-    for (Reservation& other : reservations) {
-        const std::atomic_ref<VAddr> reserved{other.address};
+    for (size_t other = 0; other < reservations.size(); other++) {
+        const std::atomic_ref<VAddr> reserved = ReservedAddress(other);
         if (reserved.load(std::memory_order_relaxed) == masked_address)
             reserved.store(INVALID_EXCLUSIVE_ADDRESS, std::memory_order_relaxed);
     }
@@ -45,13 +45,17 @@ bool ExclusiveMonitor::CheckAndClear(std::size_t processor_id, VAddr address) {
 }
 
 void ExclusiveMonitor::Clear() {
-    for (size_t processor_id = 0; processor_id < reservations.size(); processor_id++) {
-        ClearProcessor(processor_id);
-    }
+    WithoutAccesses([this] {
+        for (size_t processor_id = 0; processor_id < reservations.size(); processor_id++) {
+            ReservedAddress(processor_id).store(INVALID_EXCLUSIVE_ADDRESS, std::memory_order_relaxed);
+        }
+    });
 }
 
 void ExclusiveMonitor::ClearProcessor(size_t processor_id) {
-    std::atomic_ref<VAddr>{reservations[processor_id].address}.store(INVALID_EXCLUSIVE_ADDRESS, std::memory_order_release);
+    WithoutAccesses([this, processor_id] {
+        ReservedAddress(processor_id).store(INVALID_EXCLUSIVE_ADDRESS, std::memory_order_relaxed);
+    });
 }
 
 }  // namespace Dynarmic

@@ -116,52 +116,31 @@ impl SsboHotPage {
     }
 }
 
+/// Brings `shadow` to `live`. Returns where they differed first and the bytes from there to the last
+/// one that did.
 fn diff_hot_page_and_update_shadow(shadow: &mut [u8], live: &[u8]) -> Option<(usize, Vec<u8>)> {
+    const BLOCK: usize = 32;
     let len = shadow.len().min(live.len());
-    let (Some(sh), Some(lv)) = (shadow.get_mut(..len), live.get(..len)) else {
-        return None;
+    let (shadow, live) = (shadow.get_mut(..len)?, live.get(..len)?);
+    // Equal blocks in front and behind are most of a page, and the compiler compares them at once.
+    let first = {
+        let (old, new) = (shadow.as_chunks::<BLOCK>().0, live.as_chunks::<BLOCK>().0);
+        let equal = old.iter().zip(new).take_while(|(old, new)| old == new);
+        let start = equal.count().saturating_mul(BLOCK);
+        let mut rest = shadow.iter().zip(live).skip(start);
+        start.saturating_add(rest.position(|(old, new)| old != new)?)
     };
-    // Scan 8-byte words forward and backward to tighten `[first..last)` without byte-wise loops.
-    let mut first = 0usize;
-    let word_bytes = len & !7usize;
-    while first < word_bytes {
-        let next = first.saturating_add(8);
-        if sh.get(first..next) != lv.get(first..next) {
-            break;
-        }
-        first = next;
-    }
-    while first < len && sh.get(first) == lv.get(first) {
-        first = first.saturating_add(1);
-    }
-    if first >= len {
-        return None;
-    }
-    let mut last = len;
-    while last > first
-        && (last & 7) != 0
-        && sh.get(last.saturating_sub(1)) == lv.get(last.saturating_sub(1))
-    {
-        last = last.saturating_sub(1);
-    }
-    while last >= first.saturating_add(8) {
-        let prev = last.saturating_sub(8);
-        if sh.get(prev..last) != lv.get(prev..last) {
-            break;
-        }
-        last = prev;
-    }
-    while last > first && sh.get(last.saturating_sub(1)) == lv.get(last.saturating_sub(1)) {
-        last = last.saturating_sub(1);
-    }
-    if first >= last {
-        return None;
-    }
-    let (Some(sh_slice), Some(lv_slice)) = (sh.get_mut(first..last), lv.get(first..last)) else {
-        return None;
+    let last = {
+        let (old, new) = (shadow.as_rchunks::<BLOCK>().1, live.as_rchunks::<BLOCK>().1);
+        let equal = old.iter().rev().zip(new.iter().rev());
+        let behind = equal.take_while(|(old, new)| old == new).count();
+        let end = len.saturating_sub(behind.saturating_mul(BLOCK));
+        let mut rest = shadow.iter().zip(live).take(end);
+        rest.rposition(|(old, new)| old != new)?.saturating_add(1)
     };
-    sh_slice.copy_from_slice(lv_slice);
-    Some((first, lv_slice.to_vec()))
+    let changed = live.get(first..last)?;
+    shadow.get_mut(first..last)?.copy_from_slice(changed);
+    Some((first, changed.to_vec()))
 }
 
 fn capture_hot_page_region_epochs(
@@ -3202,12 +3181,39 @@ mod joined_window_tests {
 )]
 mod hot_page_tests {
     use super::*;
+    use crate::by_address::tests::Dice;
     use viberden_gpu_core::maxwell::GpuMemoryReader;
 
     const PAGE: usize = 0x1000;
     const PAGES: usize = 16;
     /// Puts the first half of the pages in one 2 MiB region and the rest in the next.
     const VA: u64 = 0x1_0020_0000 - 8 * 0x1000;
+
+    #[test]
+    fn a_changed_page_gives_the_bytes_from_the_first_to_the_last_difference() {
+        let mut dice = Dice(5);
+        for round in 0..2_000 {
+            let len = usize::try_from(dice.roll(200)).unwrap();
+            let live: Vec<u8> = (0..len).map(|at| at.to_le_bytes()[0]).collect();
+            let mut shadow = live.clone();
+            for _ in 0..dice.roll(4) {
+                let at = usize::try_from(dice.roll(200)).unwrap();
+                if let Some(byte) = shadow.get_mut(at) {
+                    *byte ^= 0x80;
+                }
+            }
+            let differ = |at: &usize| shadow[*at] != live[*at];
+            let first = (0..len).find(differ);
+            let last = (0..len).rev().find(differ);
+            let wanted = first.zip(last).map(|(a, b)| (a, live[a..=b].to_vec()));
+            let found = diff_hot_page_and_update_shadow(&mut shadow, &live);
+            assert_eq!(found, wanted, "round {round}");
+            assert_eq!(shadow, live, "round {round}");
+        }
+        let (mut short, long) = ([1, 2, 3], [1, 9, 3, 4]);
+        let found = diff_hot_page_and_update_shadow(&mut short, &long);
+        assert_eq!((found, short), (Some((1, vec![9])), [1, 9, 3]));
+    }
 
     /// Memory mapped one to one whose pages report only the first CPU write after they are armed,
     /// like write protection does.

@@ -3151,12 +3151,15 @@ impl MaxwellBackExecutor {
                     Ok(snap) => {
                         // Install base unconditionally BEFORE calling `sink_3d.draw_with_state_epoch`
                         // so a failing draw followed by a DrawDelta still binds to the new base.
-                        let prev = self.cached_draw_snap.replace(CachedDrawSnap {
-                            gens: base.gens,
-                            snap: Box::new(snap),
-                        });
-                        if let Some(old) = prev {
-                            restore_draw_state_scratch(&mut base.state, *old.snap);
+                        if let Some(cached) = &mut self.cached_draw_snap {
+                            cached.gens = base.gens;
+                            let old = std::mem::replace(&mut *cached.snap, snap);
+                            restore_draw_state_scratch(&mut base.state, old);
+                        } else {
+                            self.cached_draw_snap = Some(CachedDrawSnap {
+                                gens: base.gens,
+                                snap: Box::new(snap),
+                            });
                         }
                         self.recycle_draw_state_box(base.state);
                         let done = if base.conditional && !self.render_condition {

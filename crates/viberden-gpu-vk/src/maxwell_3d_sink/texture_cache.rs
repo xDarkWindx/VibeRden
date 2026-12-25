@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
+use viberden_gpu_core::GpuVAddrRange;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_hw_spec::maxwell::TicDescriptor;
 use viberden_policy::GpuResidencyMode;
 use viberden_types::{
-    ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT, REGION_WRITE_EPOCH_SHIFT,
+    ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
+    REGION_WRITE_EPOCH_SHIFT,
 };
 
-use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode};
+use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode, WatchedHeapRange};
 use super::dirty_ssbo::DirtySsboIndex;
 use super::texture_watch::{TextureWatch, Watched};
 use super::tic::{
@@ -611,6 +613,8 @@ pub(super) struct TextureRead {
     footprint: u64,
     content_hash: (u64, u64),
     watch: Option<TextureWatch>,
+    /// The number of writes to its regions from before it was read.
+    written: Option<u64>,
 }
 
 pub(super) struct TextureDecodeCacheEntry {
@@ -621,6 +625,8 @@ pub(super) struct TextureDecodeCacheEntry {
     decoded: TicDecodedData,
     uploaded: bool,
     watch: Option<TextureWatch>,
+    /// The number of writes to its regions from before it was read last.
+    written: Option<u64>,
     cpu_invalidation_count: u32,
     unchanged_hits: u32,
     volatile: bool,
@@ -985,6 +991,34 @@ impl TextureDecodeCache {
             .unwrap_or_else(empty_page_stamps)
     }
 
+    /// Whether no write to its regions is told of that may have come since it was read last.
+    pub(super) fn is_as_read(&self, content_id: u64, bus: &dyn GpuMemoryBus) -> bool {
+        let entry = (self.content_id_to_key.get(&content_id))
+            .and_then(|key| Some((key, self.entries.get(key)?)));
+        entry.is_some_and(|(key, entry)| {
+            let (address, len) = (GpuVAddr::new(key.guest_va), ByteLen::new(entry.footprint));
+            entry.written.is_some()
+                && bus.region_write_epoch_for_gpu_range(address, len) == entry.written
+        })
+    }
+
+    /// What tells the heap that the texture of `slot`, which lies at `range`, was written. `None`
+    /// where nothing would.
+    pub(super) fn heap_watch(
+        &self,
+        (slot, content_id): (u32, u64),
+        range: GpuVAddrRange,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<WatchedHeapRange> {
+        let mut written = bus.region_write_epoch_for_gpu_range(range.gpu_va(), range.len())?;
+        let pages = self.page_stamps_for_content_id(content_id);
+        // Without pages nobody would find a write that is in the number and not in the texture.
+        if pages.is_empty() && !self.is_as_read(content_id, bus) {
+            written = u64::MAX;
+        }
+        Some((slot, range.gpu_va(), range.len(), written, pages))
+    }
+
     #[inline]
     pub(super) fn has_content_stamps(&self, content_id: u64) -> bool {
         self.content_stamps
@@ -1072,6 +1106,7 @@ impl TextureDecodeCache {
             footprint,
             content_hash,
             watch,
+            written,
         } = read;
         let entry_bytes = decoded.resident_vram_bytes();
         if !is_cacheable_texture_footprint(entry_bytes) {
@@ -1128,6 +1163,7 @@ impl TextureDecodeCache {
                 decoded: decoded.clone(),
                 uploaded: false,
                 watch,
+                written,
                 cpu_invalidation_count: history.0,
                 unchanged_hits: 0,
                 volatile: history.1,
@@ -1195,6 +1231,7 @@ impl TextureDecodeCache {
             entry.footprint == read.footprint && entry.content_hash == read.content_hash
         };
         let entry = self.entries.get_mut(&read.key).filter(same)?;
+        entry.written = read.written;
         if !entry.volatile && read.watch.as_ref().is_some_and(TextureWatch::is_complete) {
             let content_id = entry.decoded.content_id;
             // They may be others than before.
@@ -1226,6 +1263,8 @@ impl TextureDecodeCache {
         if let Some(footprint) = compute_tic_cache_footprint(tic)
             && usize::try_from(footprint).is_ok_and(is_cacheable_texture_footprint)
         {
+            let written =
+                bus.region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint));
             let watch = self.watch(&key, tic, footprint, allow_resident_fast_path, bus)?;
             if let Some(content_hash) =
                 Self::read_and_hash_guest_bytes(tic.address, footprint, tic.is_sparse, bus, scratch)
@@ -1236,6 +1275,7 @@ impl TextureDecodeCache {
                     footprint,
                     content_hash,
                     watch,
+                    written,
                 };
                 if let Some(decoded) = self.find_same_bytes(&mut read) {
                     return Ok(decoded);
@@ -1317,6 +1357,7 @@ impl TextureDecodeCache {
         if !is_cacheable_texture_footprint(len) {
             return Ok(BatchTexPrepare::Uncacheable);
         }
+        let written = bus.region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint));
         let watch = self.watch(&key, tic, footprint, !force_no_fast_path, bus)?;
         let mut raw_guest = vec![0u8; len];
         if tic.is_sparse {
@@ -1330,6 +1371,7 @@ impl TextureDecodeCache {
             footprint,
             content_hash: crate::maxwell_3d::fnv1a_128_fast(&raw_guest),
             watch,
+            written,
         };
         Ok(match self.find_same_bytes(&mut read) {
             Some(decoded) => BatchTexPrepare::Hit(decoded),

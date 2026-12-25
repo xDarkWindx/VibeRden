@@ -2244,16 +2244,11 @@ impl VkMaxwell3dSink {
                         let mut all_trackable = true;
                         for tex in &patch_textures {
                             let Some(r) = tex.guest_range else { continue };
-                            let Some(ep) =
-                                bus.region_write_epoch_for_gpu_range(r.gpu_va(), r.len())
-                            else {
+                            let of = (tex.slot, tex.content_id);
+                            let Some(texture) = self.texture_cache.heap_watch(of, r, bus) else {
                                 all_trackable = false;
                                 continue;
                             };
-                            let stamps = self
-                                .texture_cache
-                                .page_stamps_for_content_id(tex.content_id);
-                            let texture = (tex.slot, r.gpu_va(), r.len(), ep, stamps);
                             cached.watch(texture, patch.writes_seen, bus);
                         }
                         cached.take_over_pools(
@@ -2445,19 +2440,9 @@ impl VkMaxwell3dSink {
                                 if !seen.insert((tex.slot, r.gpu_va(), r.len())) {
                                     continue;
                                 }
-                                if let Some(ep) =
-                                    bus.region_write_epoch_for_gpu_range(r.gpu_va(), r.len())
-                                {
-                                    let stamps = self
-                                        .texture_cache
-                                        .page_stamps_for_content_id(tex.content_id);
-                                    watched_ranges.push((
-                                        tex.slot,
-                                        r.gpu_va(),
-                                        r.len(),
-                                        ep,
-                                        stamps,
-                                    ));
+                                let of = (tex.slot, tex.content_id);
+                                if let Some(texture) = self.texture_cache.heap_watch(of, r, bus) {
+                                    watched_ranges.push(texture);
                                 } else {
                                     all_trackable = false;
                                     break;

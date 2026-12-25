@@ -49,7 +49,7 @@ use crate::maxwell_3d_state::{Maxwell3dSamplerConfig, Maxwell3dTextureUpload};
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey, join_phys_ranges, ranges_overlap};
 
 /// Heap slot, guest range, region epoch and page stamps of a texture under watch.
-type WatchedHeapRange = (
+pub(super) type WatchedHeapRange = (
     u32,
     GpuVAddr,
     ByteLen,
@@ -1520,7 +1520,7 @@ impl CachedBindlessHeapState {
     }
 
     /// Follows the guest memory of a texture that was read after `seen`, in place of the one that
-    /// its slot had.
+    /// its slot had. Without pages, its number of writes has to be from before it was read.
     pub(super) fn watch(
         &mut self,
         mut texture: WatchedHeapRange,

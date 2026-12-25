@@ -1847,6 +1847,45 @@ fn b2_gmmu_remap_invalidates_resident_ro_cache_without_physical_writes() {
     assert_eq!(cache.epoch_fallback_hits, 0);
 }
 
+/// Without pages only the number of writes to its regions tells the heap of a later one.
+#[test]
+fn a_write_in_the_middle_of_a_read_is_not_in_the_number_that_the_heap_gets() {
+    use crate::maxwell_3d_sink::racing_bus::{PAGE, RacingBus, VA};
+    const LEN: usize = 6 * PAGE;
+    let words = make_tic_a8b8g8r8(VA, 512, 12, false, 2048, 1);
+    let tic = TicDescriptor::decode(words).unwrap();
+    let mut late = 0;
+    for seed in 0..600 {
+        let mut bus = RacingBus::new(seed);
+        // It watches nothing.
+        let mut cache = super::super::texture_cache::TextureDecodeCache::with_residency_mode(
+            viberden_policy::GpuResidencyMode::Exact,
+        );
+        let mut scratch = DrawScratchBuffers::default();
+        for round in 0..20 {
+            bus.race();
+            let texture = (cache.get_or_decode(&tic, words, &mut bus, &mut scratch)).unwrap();
+            let range =
+                viberden_gpu_core::GpuVAddrRange::new(tic.address, ByteLen::new(LEN as u64));
+            let range = range.unwrap();
+            let watch = cache.heap_watch((0, texture.content_id), range, &bus);
+            let (.., written, pages) = watch.unwrap();
+            assert!(pages.is_empty());
+            // The stores of other cores show in the next submission.
+            if bus.settle() {
+                continue;
+            }
+            let now = bus.region_write_epoch_for_gpu_range(range.gpu_va(), range.len());
+            if now == Some(written) {
+                assert!(texture.pixels[..] == bus.ram()[..LEN], "{seed} {round}");
+            } else {
+                late += 1;
+            }
+        }
+    }
+    assert!(late > 0, "nobody wrote");
+}
+
 /// The pages of a texture whose memory moved are others, though it still has the same bytes.
 #[test]
 fn a_texture_is_watched_on_the_pages_that_it_was_moved_to() {

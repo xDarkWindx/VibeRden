@@ -1080,6 +1080,9 @@ mod tests {
         let places = [(PAGES / 2 * PAGE - 0x80, 0x100), (5 * PAGE, 0x1800)];
         for (seed, (at, len)) in (0..600).flat_map(|seed| places.map(|place| (seed, place))) {
             let mut bus = RacingBus::new(seed);
+            if seed % 4 == 1 {
+                bus.refuse_watches();
+            }
             let mut cache = ShaderBytecodeCache::default();
             let address = GpuVAddr::new(VA + at as u64);
             let key = ShaderBytecodeCacheKey {
@@ -1104,6 +1107,9 @@ mod tests {
                 program
             };
             for round in 0..80 {
+                if bus.roll(8) == 0 {
+                    bus.map_elsewhere();
+                }
                 bus.race();
                 for _ in 0..=bus.roll(2) {
                     let _ = look(&mut bus);

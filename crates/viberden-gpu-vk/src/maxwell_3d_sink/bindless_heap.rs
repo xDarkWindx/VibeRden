@@ -3859,6 +3859,9 @@ mod tests {
         let (headers, samplers) = (pool(0), pool(PAGES - 1));
         for seed in 0..600 {
             let mut bus = RacingBus::new(seed);
+            if seed % 4 == 1 {
+                bus.refuse_watches();
+            }
             let mut texels = [const { Vec::new() }; 2];
             let mut draw = |heap: &mut CachedBindlessHeapState,
                             slots: &[usize],
@@ -3870,13 +3873,14 @@ mod tests {
                     let count =
                         |bus: &RacingBus| bus.region_write_epoch_for_gpu_range(address, len);
                     // One that changes too often is not watched.
-                    let is_watched = slot == 0 || seed % 3 == 0;
                     let before = count(bus).unwrap();
-                    let stamps = if is_watched {
-                        bus.arm_ro_gpu_range(address, len).unwrap().unwrap()
+                    let stamps = if slot == 0 || seed % 3 == 0 {
+                        bus.arm_ro_gpu_range(address, len).unwrap()
                     } else {
-                        Vec::new()
+                        None
                     };
+                    let is_watched = stamps.is_some();
+                    let stamps = stamps.unwrap_or_default();
                     texels[slot] = vec![0; PAGE];
                     bus.read_gpu(address, &mut texels[slot]).unwrap();
                     let written = if is_watched {
@@ -3907,6 +3911,9 @@ mod tests {
             draw(&mut heap, &[0, 1], seen, &mut bus);
             let mut submit = 1;
             for round in 0..40 {
+                if bus.roll(8) == 0 {
+                    bus.map_elsewhere();
+                }
                 let mut look = |submit: u64, bus: &mut RacingBus| {
                     let none = SurfaceList::default();
                     let outcome = heap.check_cache_with_inline(
@@ -3959,14 +3966,14 @@ mod tests {
     #[test]
     fn a_write_in_the_middle_of_a_look_at_the_pools_is_found_by_the_next_one() {
         use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
-        // The pools lie in both regions, and the header pool in pages of both.
+        // The pools lie in both regions, and one of them in pages of both.
         let pool = |page: usize, pages: usize| Maxwell3dDescriptorPool {
             address: GpuVAddr::new(VA + (page * PAGE) as u64),
             limit: u32::try_from(pages * PAGE / 32 - 1).unwrap(),
         };
-        let (headers, samplers) = (pool(PAGES / 2 - 1, 2), pool(PAGES - 2, 1));
+        let (across, small) = (pool(PAGES / 2 - 1, 2), pool(PAGES - 2, 1));
         // One that was read right now, and of which no number is known.
-        let read = |bus: &mut RacingBus| {
+        let read = |(headers, samplers), bus: &mut RacingBus| {
             let mut heap = make_test_heap(Vec::new(), Vec::new());
             (heap.header_pool, heap.sampler_pool) = (headers, samplers);
             (heap.armed_invalidation_epoch, heap.global_write_epoch) = (None, None);
@@ -3976,12 +3983,24 @@ mod tests {
             heap.places = HeapPlaces::new(&heap.tic_words);
             heap
         };
-        for seed in 0..600 {
+        for seed in 0..1_800 {
             let mut bus = RacingBus::new(seed);
-            let mut heap = read(&mut bus);
+            if seed % 4 != 0 {
+                bus.refuse_watches();
+            }
+            let pools = if seed % 8 < 4 {
+                (across, small)
+            } else {
+                (small, across)
+            };
+            let (headers, samplers) = pools;
+            let mut heap = read(pools, &mut bus);
             let mut inline = InlinePageEpochTable::default();
-            let mut submit = 1;
+            let (mut submit, mut drawn) = (1, 1);
             for round in 0..80 {
+                if bus.roll(8) == 0 {
+                    bus.map_elsewhere();
+                }
                 if bus.roll(3) == 0 {
                     submit += [1, 64][usize::try_from(bus.roll(2)).unwrap()];
                 }
@@ -3992,14 +4011,16 @@ mod tests {
                     inline.record_writes(&[(VA + at as u64, &bytes)]);
                 }
                 let mut look = |submit: u64, bus: &mut RacingBus| {
+                    // Surfaces that the heap does not show.
+                    drawn += u64::from(bus.roll(4) == 0);
                     let none = SurfaceList::default();
                     let outcome = heap.check_cache_with_inline(
                         headers,
                         samplers,
                         false,
-                        1,
-                        1,
-                        1,
+                        drawn,
+                        drawn,
+                        drawn,
                         &none,
                         &[],
                         true,
@@ -4010,11 +4031,10 @@ mod tests {
                     match outcome {
                         HeapCacheOutcome::HitNone => {}
                         HeapCacheOutcome::IncrementalPatch(patch) => {
-                            let pools = (headers, samplers);
                             heap.take_over_pools(&patch, pools, submit, inline.seq(), bus);
                         }
                         // A sampler that is gone.
-                        HeapCacheOutcome::Miss(HeapMissReason::TicTsc) => heap = read(bus),
+                        HeapCacheOutcome::Miss(HeapMissReason::TicTsc) => heap = read(pools, bus),
                         _ => panic!("{seed} {round}: there is no picture in the heap"),
                     }
                 };

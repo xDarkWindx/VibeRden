@@ -40,6 +40,14 @@ enum Step {
     Store(usize, u8),
 }
 
+/// A write that begins after some `calls` and goes on for so many `steps` at once. The rest comes
+/// when the race is over, so that whoever looks meanwhile sees it half told.
+#[derive(Debug, Clone, Copy)]
+struct OnlyWrite {
+    calls: u64,
+    steps: u64,
+}
+
 struct Memory {
     ram: Vec<u8>,
     dice: Dice,
@@ -47,8 +55,17 @@ struct Memory {
     steps: Vec<Step>,
     /// One in so many steps of the guest happens at a call. None at 0.
     odds: u64,
+    /// One in so many times when no write is under way another one begins. At 1 there is always one,
+    /// so that whatever takes long never finds the same bytes twice.
+    pause: u64,
+    /// Instead of all that, the only write of a race. It stops in the middle.
+    only: Option<OnlyWrite>,
     /// One in so many reads fails while the guest writes. None at 0.
     lost_reads: u64,
+    /// Where half of the writes go. The others go anywhere.
+    aim: (usize, usize),
+    /// Whether pages can be watched. Those that change often are not, for one.
+    can_watch: bool,
     /// Whether a store left no trace since the last look at this.
     is_silent: bool,
     /// How often bytes were read or compared.
@@ -63,6 +80,7 @@ struct Memory {
     begun_write: u64,
     settled: u64,
     begun_armed: u64,
+    mappings: u64,
 }
 
 impl Memory {
@@ -111,6 +129,21 @@ impl Memory {
 
     /// Any call may be when the guest goes on.
     fn pass(&mut self) {
+        if let Some(only) = &mut self.only {
+            if only.calls > 0 {
+                only.calls -= 1;
+                return;
+            }
+            let steps = std::mem::take(&mut only.steps);
+            if steps > 0 {
+                self.start();
+            }
+            for _ in 0..steps {
+                let Some(step) = self.steps.pop() else { return };
+                self.run(step);
+            }
+            return;
+        }
         while self.odds != 0 && self.dice.roll(self.odds) != 0 {
             if self.dice.roll(8) == 0 {
                 // Another core, which waits for nobody where the page is not watched.
@@ -120,14 +153,22 @@ impl Memory {
                 }
             }
             let Some(step) = self.steps.pop() else {
-                return self.start();
+                if self.dice.roll(self.pause) == 0 {
+                    self.start();
+                }
+                return;
             };
             self.run(step);
         }
     }
 
     fn any_place(&mut self) -> (usize, u8) {
-        let at = usize::try_from(self.dice.roll((PAGES * PAGE) as u64)).unwrap() & !63;
+        let (start, len) = if self.dice.roll(2) == 0 {
+            self.aim
+        } else {
+            (0, PAGES * PAGE)
+        };
+        let at = start + (usize::try_from(self.dice.roll(len as u64)).unwrap() & !63);
         (at, u8::try_from(self.dice.roll(256)).unwrap())
     }
 
@@ -160,7 +201,11 @@ impl RacingBus {
             dice: Dice(seed),
             steps: Vec::new(),
             odds: 0,
+            pause: 1,
+            only: None,
             lost_reads: 0,
+            can_watch: true,
+            aim: (0, PAGES * PAGE),
             is_silent: false,
             looks: 0,
             is_armed: [false; PAGES],
@@ -173,6 +218,7 @@ impl RacingBus {
             begun_write: 1,
             settled: 1,
             begun_armed: 1,
+            mappings: 1,
         }))
     }
 
@@ -182,7 +228,32 @@ impl RacingBus {
 
     /// From now on the guest writes while others use the bus.
     pub(super) fn race(&mut self) {
-        self.0.get_mut().odds = 3;
+        let memory = self.0.get_mut();
+        memory.odds = 3;
+        memory.pause = 1;
+        match memory.dice.roll(4) {
+            0 => {}
+            1 => memory.pause = 16,
+            _ => {
+                let (calls, steps) = (memory.dice.roll(24), 1 + memory.dice.roll(12));
+                memory.only = Some(OnlyWrite { calls, steps });
+            }
+        }
+    }
+
+    /// Half of the writes go to these bytes from now on.
+    pub(super) fn aim_at(&mut self, start: usize, len: usize) {
+        self.0.get_mut().aim = (start, len);
+    }
+
+    /// Something is mapped elsewhere. All that is here stays.
+    pub(super) fn map_elsewhere(&mut self) {
+        self.0.get_mut().mappings += 1;
+    }
+
+    /// Nobody may watch a page of this memory.
+    pub(super) fn refuse_watches(&mut self) {
+        self.0.get_mut().can_watch = false;
     }
 
     /// Lets one in `odds` reads fail during a race, as when memory is unmapped for a moment.
@@ -195,6 +266,7 @@ impl RacingBus {
     pub(super) fn settle(&mut self) -> bool {
         let memory = self.0.get_mut();
         memory.odds = 0;
+        memory.only = None;
         while let Some(step) = memory.steps.pop() {
             memory.run(step);
         }
@@ -264,8 +336,11 @@ impl RacingBus {
         usize::try_from(page.get() - (VA >> 12)).unwrap()
     }
 
-    fn region_of(region: usize) -> Option<usize> {
-        region.checked_sub(usize::try_from(VA >> 21).unwrap())
+    /// Nobody writes to the regions around these two, for which some ask, too.
+    fn number_of(region: usize, numbers: &[u64; 2]) -> u64 {
+        let first = usize::try_from(VA >> 21).unwrap();
+        let number = region.checked_sub(first).and_then(|at| numbers.get(at));
+        number.copied().unwrap_or(1)
     }
 }
 
@@ -324,8 +399,7 @@ impl GpuMemoryBus for RacingBus {
     }
 
     fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
-        let region = Self::region_of(region_idx)?;
-        self.now(|memory| memory.regions.get(region).copied())
+        Some(self.now(|memory| Self::number_of(region_idx, &memory.regions)))
     }
 
     /// One region after the other, as `HostMemory` reads them. The numbers only grow, so a sum
@@ -340,12 +414,11 @@ impl GpuMemoryBus for RacingBus {
     }
 
     fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
-        let region = Self::region_of(region_idx)?;
-        self.now(|memory| memory.armed_regions.get(region).copied())
+        Some(self.now(|memory| Self::number_of(region_idx, &memory.armed_regions)))
     }
 
     fn gmmu_mapping_generation(&self) -> Option<u64> {
-        Some(1)
+        Some(self.now(|memory| memory.mappings))
     }
 
     fn host_mapping_epoch(&self) -> Option<u64> {
@@ -385,6 +458,9 @@ impl GpuMemoryBus for RacingBus {
         gpu_va: GpuVAddr,
         len: ByteLen,
     ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+        if !self.0.get_mut().can_watch {
+            return Ok(None);
+        }
         let pages = gpu_va.get() >> 12..=(gpu_va.get() + len.get() - 1) >> 12;
         Ok(Some(self.locked(|memory| {
             let arm = |page| {

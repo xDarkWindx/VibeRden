@@ -2227,6 +2227,9 @@ mod geom_cache_tests {
         const LEN: u64 = (PAGES * PAGE) as u64;
         for seed in 0..600 {
             let mut bus = RacingBus::new(seed);
+            if seed % 4 == 1 {
+                bus.refuse_watches();
+            }
             let new_cache = || GeomBufferCache {
                 hot_page_cooldown_enabled: seed % 2 == 0,
                 budget: CacheBudget::buffers_from_device_local(64 * 1024 * 1024),
@@ -2271,6 +2274,9 @@ mod geom_cache_tests {
                 shown.map_or_else(|read| read, |content_id| on_gpu[&content_id].clone())
             };
             for round in 0..60 {
+                if bus.roll(8) == 0 {
+                    bus.map_elsewhere();
+                }
                 if bus.roll(4) == 0 {
                     cache.on_submit_boundary();
                 }

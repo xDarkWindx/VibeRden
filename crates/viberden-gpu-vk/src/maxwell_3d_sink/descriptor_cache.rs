@@ -595,12 +595,16 @@ mod tests {
             let mut cache = DescriptorPoolCache::default();
             let nothing = DirtySsboIndex::default();
             for round in 0..80 {
+                if bus.roll(8) == 0 {
+                    bus.map_elsewhere();
+                }
                 if bus.roll(3) == 0 {
                     cache.on_submit_boundary();
                 }
                 // Few of them, in pages of both regions, so that they come again.
                 let page = PAGES / 2 - 2 + usize::try_from(bus.roll(4)).unwrap();
                 let slot = page * PAGE / 32 + 2 * usize::try_from(bus.roll(4)).unwrap();
+                bus.aim_at(slot * 32, 32);
                 let is_sampler = bus.roll(2) == 0;
                 // `None` for one that makes no sampler.
                 let look = |cache: &mut DescriptorPoolCache, bus: &mut RacingBus| {

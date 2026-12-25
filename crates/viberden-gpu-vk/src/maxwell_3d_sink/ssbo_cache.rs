@@ -3729,6 +3729,9 @@ mod hot_page_tests {
                 on_gpu.clone()
             };
             for round in 0..60 {
+                if bus.roll(8) == 0 {
+                    bus.map_elsewhere();
+                }
                 if bus.roll(4) == 0 {
                     cache.on_submit_boundary();
                 }
@@ -3821,6 +3824,9 @@ mod hot_page_tests {
             };
             draw(&mut cache, true, &mut bus);
             for round in 0..60 {
+                if bus.roll(8) == 0 {
+                    bus.map_elsewhere();
+                }
                 if bus.roll(4) == 0 {
                     cache.on_submit_boundary();
                 }

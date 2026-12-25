@@ -277,6 +277,18 @@ mod tests {
         }
     }
 
+    /// A CPU core that writes to it tells nobody.
+    #[test]
+    fn an_image_that_nobody_watches_is_never_taken_for_unwritten() {
+        use crate::maxwell_3d_sink::racing_bus::{RacingBus, VA};
+        let mut bus = RacingBus::new(0);
+        bus.refuse_watches();
+        let (address, len) = (GpuVAddr::new(VA), ByteLen::new(64));
+        let (region, stamps) = watch_before_read(&[(address, len)], &mut bus);
+        assert!(region.is_some() && stamps.is_empty());
+        assert!(!is_unwritten(address, len, region, &stamps, &bus));
+    }
+
     /// Images of several pieces are told of by their pages alone.
     #[test]
     fn every_piece_of_an_image_is_watched() {

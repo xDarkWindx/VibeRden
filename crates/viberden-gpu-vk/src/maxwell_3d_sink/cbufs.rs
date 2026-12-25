@@ -2178,6 +2178,9 @@ mod inline_coherence_tests {
         use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
         for seed in 0..1_000 {
             let mut bus = RacingBus::new(seed);
+            if seed % 4 == 1 {
+                bus.refuse_watches();
+            }
             let mut cache = CbufReadCache::default();
             // Small ones and large ones, some in the same page and one across the regions.
             let places = [
@@ -2188,6 +2191,9 @@ mod inline_coherence_tests {
                 (5 * PAGE, 0x1000),
             ];
             for round in 0..80 {
+                if bus.roll(8) == 0 {
+                    bus.map_elsewhere();
+                }
                 if bus.roll(3) == 0 {
                     cache.on_submit_boundary();
                 }
@@ -2199,13 +2205,18 @@ mod inline_coherence_tests {
                     cache.on_inline_cbuf_writes(&[(VA + at as u64, &bytes)]);
                 }
                 let (at, len) = places[usize::try_from(bus.roll(5)).unwrap()];
+                bus.aim_at(at, len);
                 let read = |cache: &mut CbufReadCache, bus: &mut RacingBus| {
                     let address = GpuVAddr::new(VA + at as u64);
                     cache.read_cached_span_fast(address, len, bus).unwrap()
                 };
                 if bus.roll(8) == 0 {
-                    // Often long enough without a write for its pages to be watched.
-                    for _ in 0..bus.roll(16) {
+                    // About as long without a write as it takes until its pages are watched. That
+                    // happens once for each.
+                    if bus.roll(2) == 0 {
+                        cache = CbufReadCache::default();
+                    }
+                    for _ in 0..7 + bus.roll(4) {
                         cache.on_submit_boundary();
                         let _ = read(&mut cache, &mut bus);
                     }

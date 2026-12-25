@@ -21,13 +21,8 @@ use super::worker::{
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
 
-/// Pages just armed, with global armed, per-region armed, and global write epochs read before arming.
-type ArmedPages = (
-    Arc<[(PageIndex, ContentEpoch)]>,
-    Option<u64>,
-    Option<u64>,
-    Option<u64>,
-);
+/// Pages just armed, with the global and the per-region armed epochs read before arming.
+type ArmedPages = (Arc<[(PageIndex, ContentEpoch)]>, Option<u64>, Option<u64>);
 
 /// Resident constant buffer cache, the surfaces that may alias it, and the bindings found in it.
 type ResidentUboCtx<'a> = (
@@ -484,10 +479,57 @@ pub(super) struct CbufCacheEntry {
     arm_blocked: bool,
 }
 
+impl CbufCacheEntry {
+    /// The number of writes to the memory of the entry so far.
+    fn region_write_epoch_now(
+        &self,
+        address: GpuVAddr,
+        read: usize,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<u64> {
+        if read == 0 {
+            return Some(0);
+        }
+        if let Some(region) = self.phys_region_idx {
+            return bus.physical_region_write_epoch(region);
+        }
+        // Finding the regions takes long, which is not worth it for bytes that always change.
+        if self.consecutive_misses >= 4 {
+            return None;
+        }
+        let len = ByteLen::new(read as u64);
+        if self.zeroed_any {
+            bus.region_write_epoch_for_gpu_range_mapped(address, len)
+        } else {
+            bus.region_write_epoch_for_gpu_range(address, len)
+        }
+    }
+
+    /// Takes over the number of the region after inline writes to other bytes of it. `epochs` tell
+    /// that nobody else wrote.
+    fn follow_inline_writes(
+        &mut self,
+        inline: &InlinePageEpochTable,
+        epochs: CbufEpochSnapshot,
+        bus: &dyn GpuMemoryBus,
+    ) {
+        let Some(region) = (self.phys_region_idx)
+            .filter(|&region| inline.region_touched_since(region, self.inline_page_seq))
+        else {
+            return;
+        };
+        if let Some(written) = epochs.region_that_they_tell_of(region, bus) {
+            self.region_write_epoch = Some(written);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CbufEpochSnapshot {
     gmmu: Option<u64>,
     host: Option<u64>,
+    /// [`GpuMemoryBus::settled_write_epoch`] from before the others.
+    settled: Option<u64>,
     global: Option<u64>,
     non_inline: Option<u64>,
     armed: Option<u64>,
@@ -500,6 +542,7 @@ impl CbufEpochSnapshot {
     #[inline]
     fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
         let (gmmu, host) = effective_mapping_epochs(bus);
+        let settled = bus.settled_write_epoch();
         let global = bus.global_write_epoch();
         let non_inline = bus.non_inline_write_epoch();
         let armed = bus.armed_invalidation_epoch();
@@ -514,6 +557,7 @@ impl CbufEpochSnapshot {
         Self {
             gmmu,
             host,
+            settled,
             global,
             non_inline,
             armed,
@@ -521,6 +565,13 @@ impl CbufEpochSnapshot {
             dirty_va_min,
             dirty_va_max,
         }
+    }
+
+    /// The number of writes to the region, unless it may count one that these epochs do not tell
+    /// of yet: nobody would look for that afterwards.
+    fn region_that_they_tell_of(self, region: usize, bus: &dyn GpuMemoryBus) -> Option<u64> {
+        let written = bus.physical_region_write_epoch(region)?;
+        (bus.begun_write_epoch()? == self.settled?).then_some(written)
     }
 
     #[inline(always)]
@@ -692,9 +743,13 @@ impl CbufReadCache {
                                 && entry.armed_invalidation_epoch.is_some()
                                 && entry.armed_invalidation_epoch == epochs.armed)
                         {
-                            entry.global_write_epoch = global_ep;
-                            if let Some(ni) = epochs.non_inline {
-                                entry.non_inline_write_epoch = ni;
+                            // While nothing is told of a write, the other numbers may count it
+                            // already.
+                            if entry.global_write_epoch != global_ep {
+                                entry.global_write_epoch = global_ep;
+                                if let Some(ni) = epochs.non_inline {
+                                    entry.non_inline_write_epoch = ni;
+                                }
                             }
                             entry.inline_page_seq = cur_inline_seq;
                             entry.submit_seq = cur_submit_seq;
@@ -722,22 +777,11 @@ impl CbufReadCache {
                                         entry.inline_page_seq,
                                     )))
                         {
-                            let prev_inline_seq = entry.inline_page_seq;
+                            entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
                             entry.global_write_epoch = global_ep;
                             entry.inline_page_seq = cur_inline_seq;
                             entry.submit_seq = cur_submit_seq;
                             entry.consecutive_misses = 0;
-                            if let Some(reg_idx) = entry.phys_region_idx
-                                && self
-                                    .inline_page_epochs
-                                    .region_touched_since(reg_idx, prev_inline_seq)
-                            {
-                                let written = bus.physical_region_write_epoch(reg_idx);
-                                // Not if the guest wrote since the check above: nobody would look again.
-                                if bus.non_inline_write_epoch() == epochs.non_inline {
-                                    entry.region_write_epoch = written;
-                                }
-                            }
                             return Ok((
                                 entry.bytes.clone(),
                                 entry.cbuf_id,
@@ -768,6 +812,10 @@ impl CbufReadCache {
                                 false,
                             ));
                         }
+                        // Read before the writes of the region, which move first.
+                        let armed_region_epoch = (entry.phys_region_idx)
+                            .filter(|_| is_armed)
+                            .and_then(|reg| bus.physical_region_armed_invalidation_epoch(reg));
                         if read_usize > 0
                             && let (Some(reg_idx), Some(reg_ep)) =
                                 (entry.phys_region_idx, entry.region_write_epoch)
@@ -781,8 +829,7 @@ impl CbufReadCache {
                             entry.submit_seq = cur_submit_seq;
                             if is_armed {
                                 entry.armed_invalidation_epoch = epochs.armed;
-                                entry.armed_region_epoch =
-                                    bus.physical_region_armed_invalidation_epoch(reg_idx);
+                                entry.armed_region_epoch = armed_region_epoch;
                             }
                             entry.consecutive_misses = 0;
                             return Ok((
@@ -894,9 +941,7 @@ impl CbufReadCache {
             }
             if map_ok && can_trust_epochs {
                 if entry.global_write_epoch == global_ep {
-                    if let Some(ni) = cur_non_inline {
-                        entry.non_inline_write_epoch = ni;
-                    }
+                    // The other numbers may count a write already that this one does not show.
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
@@ -923,22 +968,11 @@ impl CbufReadCache {
                                 entry.inline_page_seq,
                             )))
                 {
-                    let prev_inline_seq = entry.inline_page_seq;
+                    entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
                     entry.global_write_epoch = global_ep;
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
-                    if let Some(reg_idx) = entry.phys_region_idx
-                        && self
-                            .inline_page_epochs
-                            .region_touched_since(reg_idx, prev_inline_seq)
-                    {
-                        let written = bus.physical_region_write_epoch(reg_idx);
-                        // Not if the guest wrote since the check above: nobody would look again.
-                        if bus.non_inline_write_epoch() == cur_non_inline {
-                            entry.region_write_epoch = written;
-                        }
-                    }
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -988,23 +1022,15 @@ impl CbufReadCache {
                         false,
                     ));
                 }
+                // Read before the writes of the region, which move first.
+                let armed_region_epoch = (entry.phys_region_idx)
+                    .filter(|_| is_armed)
+                    .and_then(|reg| bus.physical_region_armed_invalidation_epoch(reg));
                 if (entry.consecutive_misses < 4 || entry.phys_region_idx.is_some())
                     && read_usize > 0
                     && let Some(reg_ep) = entry.region_write_epoch
                 {
-                    let cur_reg = if let Some(reg_idx) = entry.phys_region_idx {
-                        bus.physical_region_write_epoch(reg_idx)
-                    } else if entry.zeroed_any {
-                        bus.region_write_epoch_for_gpu_range_mapped(
-                            address,
-                            ByteLen::new(read_usize as u64),
-                        )
-                    } else {
-                        bus.region_write_epoch_for_gpu_range(
-                            address,
-                            ByteLen::new(read_usize as u64),
-                        )
-                    };
+                    let cur_reg = entry.region_write_epoch_now(address, read_usize, bus);
                     checked_reg_ep = Some(cur_reg);
                     if cur_reg == Some(reg_ep) {
                         entry.global_write_epoch = global_ep;
@@ -1015,10 +1041,7 @@ impl CbufReadCache {
                         entry.submit_seq = cur_submit_seq;
                         if is_armed {
                             entry.armed_invalidation_epoch = cur_armed;
-                            if let Some(reg_idx) = entry.phys_region_idx {
-                                entry.armed_region_epoch =
-                                    bus.physical_region_armed_invalidation_epoch(reg_idx);
-                            }
+                            entry.armed_region_epoch = armed_region_epoch;
                         }
                         entry.consecutive_misses = 0;
                         return Ok((
@@ -1030,13 +1053,9 @@ impl CbufReadCache {
                         ));
                     }
                 }
-                let pre_val_reg_armed = if is_armed {
-                    entry
-                        .phys_region_idx
-                        .and_then(|r| bus.physical_region_armed_invalidation_epoch(r))
-                } else {
-                    None
-                };
+                let region_write_epoch = checked_reg_ep
+                    .unwrap_or_else(|| entry.region_write_epoch_now(address, read_usize, bus));
+                checked_reg_ep = Some(region_write_epoch);
                 if let Some(stamps) = entry.page_stamps.as_deref()
                     && bus.validate_gpu_page_epochs(stamps)
                 {
@@ -1046,21 +1065,9 @@ impl CbufReadCache {
                     }
                     entry.inline_page_seq = cur_inline_seq;
                     entry.armed_invalidation_epoch = cur_armed;
-                    entry.armed_region_epoch = pre_val_reg_armed;
+                    entry.armed_region_epoch = armed_region_epoch;
                     entry.submit_seq = cur_submit_seq;
-                    if read_usize > 0 {
-                        entry.region_write_epoch = checked_reg_ep.unwrap_or_else(|| {
-                            entry
-                                .phys_region_idx
-                                .and_then(|r| bus.physical_region_write_epoch(r))
-                                .or_else(|| {
-                                    bus.region_write_epoch_for_gpu_range(
-                                        address,
-                                        ByteLen::new(read_usize as u64),
-                                    )
-                                })
-                        });
-                    }
+                    entry.region_write_epoch = region_write_epoch;
                     entry.consecutive_misses = 0;
                     return Ok((
                         entry.bytes.clone(),
@@ -1086,19 +1093,17 @@ impl CbufReadCache {
                 && entry.clean_submits >= 8
                 && entry.consecutive_misses == 0
             {
+                // A write that comes once the page is watched may move this number before the page
+                // tells of it.
+                checked_reg_ep
+                    .get_or_insert_with(|| entry.region_write_epoch_now(address, read_usize, bus));
                 let pre_arm_armed = bus.armed_invalidation_epoch();
                 let pre_arm_reg_armed = entry
                     .phys_region_idx
                     .and_then(|r| bus.physical_region_armed_invalidation_epoch(r));
-                let pre_arm_global = bus.global_write_epoch();
                 match bus.arm_ro_gpu_range(address, ByteLen::new(read_usize as u64)) {
                     Ok(Some(stamps)) if !stamps.is_empty() => {
-                        newly_armed = Some((
-                            Arc::from(stamps),
-                            pre_arm_armed,
-                            pre_arm_reg_armed,
-                            pre_arm_global,
-                        ));
+                        newly_armed = Some((Arc::from(stamps), pre_arm_armed, pre_arm_reg_armed));
                     }
                     Ok(_) => {
                         entry.arm_blocked = true;
@@ -1106,6 +1111,12 @@ impl CbufReadCache {
                     Err(_) => {}
                 }
             }
+            // All that the next checks compare with is from before the bytes are read, and from
+            // before the pages are watched: a store is told of and ends the watch before it is
+            // done, so that the bytes that are read here may lack it.
+            let cur_non_inline = cur_non_inline.unwrap_or(global_ep);
+            let mut region_write_epoch = checked_reg_ep
+                .unwrap_or_else(|| entry.region_write_epoch_now(address, read_usize, bus));
             // Zero-copy physical fast path when the entry's single-span mapping (full range or
             // mapped prefix + unmapped zero tail) is still valid: compares directly against
             // physical guest DRAM via `bytes_equal_physical` (skipping GMMU walks and
@@ -1121,29 +1132,13 @@ impl CbufReadCache {
                 && let Some(eq) = bus.bytes_equal_physical(phys, cached_head)
             {
                 if eq {
-                    let post_global = if newly_armed.is_some() {
-                        bus.global_write_epoch().unwrap_or(global_ep)
-                    } else {
-                        global_ep
-                    };
-                    let post_non_inline = if newly_armed.is_some() {
-                        bus.non_inline_write_epoch()
-                            .unwrap_or_else(|| cur_non_inline.unwrap_or(post_global))
-                    } else {
-                        cur_non_inline.unwrap_or(post_global)
-                    };
                     if !same_submit {
                         entry.clean_submits = entry.clean_submits.saturating_add(1);
                     }
-                    if let Some((stamps, pre_arm_armed, pre_arm_reg_armed, pre_arm_global)) =
-                        newly_armed
-                    {
+                    if let Some((stamps, pre_arm_armed, pre_arm_reg_armed)) = newly_armed {
                         entry.page_stamps = Some(stamps);
-                        let arm_unchanged = pre_arm_global == Some(post_global);
-                        entry.armed_invalidation_epoch =
-                            arm_unchanged.then_some(pre_arm_armed).flatten();
-                        entry.armed_region_epoch =
-                            arm_unchanged.then_some(pre_arm_reg_armed).flatten();
+                        entry.armed_invalidation_epoch = pre_arm_armed;
+                        entry.armed_region_epoch = pre_arm_reg_armed;
                     } else if is_armed {
                         entry.page_stamps = None;
                         entry.armed_invalidation_epoch = None;
@@ -1151,26 +1146,12 @@ impl CbufReadCache {
                         entry.clean_submits = 0;
                         entry.arm_blocked = true;
                     }
-                    entry.global_write_epoch = post_global;
-                    entry.non_inline_write_epoch = post_non_inline;
+                    entry.global_write_epoch = global_ep;
+                    entry.non_inline_write_epoch = cur_non_inline;
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
-                    entry.region_write_epoch = checked_reg_ep.unwrap_or_else(|| {
-                        if let Some(reg_idx) = entry.phys_region_idx {
-                            bus.physical_region_write_epoch(reg_idx)
-                        } else if entry.zeroed_any {
-                            bus.region_write_epoch_for_gpu_range_mapped(
-                                address,
-                                ByteLen::new(read_usize as u64),
-                            )
-                        } else {
-                            bus.region_write_epoch_for_gpu_range(
-                                address,
-                                ByteLen::new(read_usize as u64),
-                            )
-                        }
-                    });
+                    entry.region_write_epoch = region_write_epoch;
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -1191,6 +1172,12 @@ impl CbufReadCache {
                     }
                 }
             }
+            // What is mapped over a page that reads zero comes after these, too.
+            let (raw_gmmu, raw_host) = if entry.zeroed_any {
+                (raw_gmmu_opt, raw_host_opt)
+            } else {
+                (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+            };
             // Existing entry missed epoch/submit validation: read directly into `read_scratch` and
             // update the entry in place with zero extra HashMap probes.
             let (fresh_slice, zeroed_any) = if direct_phys_changed {
@@ -1202,27 +1189,9 @@ impl CbufReadCache {
                 read_into_scratch(&mut self.read_scratch, bus, address, read_usize, len_usize)?
             };
             let (store_gmmu, store_host) = if zeroed_any {
-                (
-                    raw_gmmu_opt.or_else(|| bus.gmmu_mapping_generation()),
-                    if entry.zeroed_any {
-                        raw_host_opt
-                    } else {
-                        bus.host_mapping_epoch()
-                    },
-                )
+                (raw_gmmu, raw_host)
             } else {
                 (cur_gmmu, cur_host)
-            };
-            let post_global = if newly_armed.is_some() {
-                bus.global_write_epoch().unwrap_or(global_ep)
-            } else {
-                global_ep
-            };
-            let post_non_inline = if newly_armed.is_some() {
-                bus.non_inline_write_epoch()
-                    .unwrap_or_else(|| cur_non_inline.unwrap_or(post_global))
-            } else {
-                cur_non_inline.unwrap_or(post_global)
             };
             if !map_ok
                 || entry.zeroed_any != zeroed_any
@@ -1237,6 +1206,12 @@ impl CbufReadCache {
                 entry.phys_start_line = sln;
                 entry.phys_line_count = lcnt;
                 entry.phys_region_idx = ridx;
+                // That was the number of another region.
+                region_write_epoch = if read_usize == 0 {
+                    Some(0)
+                } else {
+                    ridx.and_then(|region| epochs.region_that_they_tell_of(region, bus))
+                };
             }
             if let Some(gmmu) = store_gmmu {
                 if entry.gmmu_mapping_gen == gmmu
@@ -1247,16 +1222,12 @@ impl CbufReadCache {
                     if !same_submit {
                         entry.clean_submits = entry.clean_submits.saturating_add(1);
                     }
-                    if let Some((stamps, pre_arm_armed, pre_arm_reg_armed, pre_arm_global)) =
-                        newly_armed
+                    if let Some((stamps, pre_arm_armed, pre_arm_reg_armed)) = newly_armed
                         && !zeroed_any
                     {
                         entry.page_stamps = Some(stamps);
-                        let arm_unchanged = pre_arm_global == Some(post_global);
-                        entry.armed_invalidation_epoch =
-                            arm_unchanged.then_some(pre_arm_armed).flatten();
-                        entry.armed_region_epoch =
-                            arm_unchanged.then_some(pre_arm_reg_armed).flatten();
+                        entry.armed_invalidation_epoch = pre_arm_armed;
+                        entry.armed_region_epoch = pre_arm_reg_armed;
                     } else if is_armed {
                         // Armed pages were invalidated/disarmed even though bytes ended up equal:
                         // this page shares writes with CPU data, so stop re-arming it.
@@ -1266,30 +1237,12 @@ impl CbufReadCache {
                         entry.clean_submits = 0;
                         entry.arm_blocked = true;
                     }
-                    entry.global_write_epoch = post_global;
-                    entry.non_inline_write_epoch = post_non_inline;
+                    entry.global_write_epoch = global_ep;
+                    entry.non_inline_write_epoch = cur_non_inline;
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
-                    entry.region_write_epoch = if read_usize > 0 {
-                        checked_reg_ep.unwrap_or_else(|| {
-                            if let Some(reg_idx) = entry.phys_region_idx {
-                                bus.physical_region_write_epoch(reg_idx)
-                            } else if zeroed_any {
-                                bus.region_write_epoch_for_gpu_range_mapped(
-                                    address,
-                                    ByteLen::new(read_usize as u64),
-                                )
-                            } else {
-                                bus.region_write_epoch_for_gpu_range(
-                                    address,
-                                    ByteLen::new(read_usize as u64),
-                                )
-                            }
-                        })
-                    } else {
-                        Some(0)
-                    };
+                    entry.region_write_epoch = region_write_epoch;
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -1331,31 +1284,10 @@ impl CbufReadCache {
                     self.next_cbuf_id = 1;
                 }
                 let cid = self.next_cbuf_id;
-                let region_write_epoch = if next_miss >= 4 && entry.phys_region_idx.is_none() {
-                    None
-                } else if read_usize > 0 {
-                    checked_reg_ep.unwrap_or_else(|| {
-                        if let Some(reg_idx) = entry.phys_region_idx {
-                            bus.physical_region_write_epoch(reg_idx)
-                        } else if zeroed_any {
-                            bus.region_write_epoch_for_gpu_range_mapped(
-                                address,
-                                ByteLen::new(read_usize as u64),
-                            )
-                        } else {
-                            bus.region_write_epoch_for_gpu_range(
-                                address,
-                                ByteLen::new(read_usize as u64),
-                            )
-                        }
-                    })
-                } else {
-                    Some(0)
-                };
                 entry.cbuf_id = cid;
                 entry.zeroed_any = zeroed_any;
-                entry.global_write_epoch = post_global;
-                entry.non_inline_write_epoch = post_non_inline;
+                entry.global_write_epoch = global_ep;
+                entry.non_inline_write_epoch = cur_non_inline;
                 entry.inline_page_seq = cur_inline_seq;
                 entry.region_write_epoch = region_write_epoch;
                 entry.armed_invalidation_epoch = None;
@@ -1380,30 +1312,23 @@ impl CbufReadCache {
             ));
         }
 
+        // From before the bytes are read, like all that the next checks compare with.
+        let (raw_gmmu, raw_host) = (bus.gmmu_mapping_generation(), bus.host_mapping_epoch());
+        let cur_inline_seq = self.inline_page_epochs.seq();
         let (fresh_slice, zeroed_any) =
             read_into_scratch(&mut self.read_scratch, bus, address, read_usize, len_usize)?;
         let inline_data = (len_usize <= INLINE_CBUF_CAP).then(|| CbufData::from_slice(fresh_slice));
         let (store_gmmu, store_host) = if zeroed_any {
-            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+            (raw_gmmu, raw_host)
         } else {
             (cur_gmmu, cur_host)
-        };
-        let post_global = if overlaps_dirty_ssbo {
-            bus.global_write_epoch()
-        } else {
-            cur_global
-        };
-        let post_non_inline = if overlaps_dirty_ssbo {
-            bus.non_inline_write_epoch()
-        } else {
-            cur_non_inline
         };
         let data = if let Some(inline_data) = inline_data {
             inline_data
         } else {
             self.alloc_shared_scratch_from_pool(len_usize)
         };
-        let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global) {
+        let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (store_gmmu, cur_global) {
             let cid = self.alloc_id();
             let (
                 phys_start,
@@ -1414,33 +1339,21 @@ impl CbufReadCache {
                 phys_line_count,
                 phys_region_idx,
             ) = resolve_cbuf_phys_span(bus, address, read_usize, zeroed_any);
-            // Capture `region_write_epoch` immediately via a single O(1) atomic load whenever the
-            // cbuf lies within one 2 MiB region, avoiding GMMU walks on subsequent validations.
-            let region_write_epoch = if read_usize == 0
-                || (zeroed_any && phys_start == Some(0) && phys_len == 0)
-            {
+            // Which region it is only came out after the bytes were read. Without its number, the
+            // next check that needs it compares the bytes once more.
+            let has_no_memory =
+                read_usize == 0 || (zeroed_any && phys_start == Some(0) && phys_len == 0);
+            let region_write_epoch = if has_no_memory {
                 Some(0)
-            } else if let Some(reg_idx) = phys_region_idx {
-                bus.physical_region_write_epoch(reg_idx)
-            } else if read_usize >= 512 {
-                if zeroed_any {
-                    bus.region_write_epoch_for_gpu_range_mapped(
-                        address,
-                        ByteLen::new(read_usize as u64),
-                    )
-                } else {
-                    bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64))
-                }
             } else {
-                None
+                phys_region_idx.and_then(|region| epochs.region_that_they_tell_of(region, bus))
             };
-            let cur_inline_seq = self.inline_page_epochs.seq();
             let new_entry = CbufCacheEntry {
                 bytes: data.clone(),
                 cbuf_id: cid,
                 zeroed_any,
                 global_write_epoch: global_ep,
-                non_inline_write_epoch: post_non_inline.unwrap_or(global_ep),
+                non_inline_write_epoch: cur_non_inline.unwrap_or(global_ep),
                 inline_page_seq: cur_inline_seq,
                 phys_addr: phys_start,
                 phys_len,
@@ -2267,6 +2180,51 @@ mod inline_coherence_tests {
         // Without the promise of the host, zeros fill the rest of the block.
         cache.zero_past_range = false;
         assert_eq!(cache.whole_cbuf_len(0x7210, declared), declared);
+    }
+
+    #[test]
+    fn a_write_in_the_middle_of_a_look_at_constants_is_found_by_the_next_one() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        for seed in 0..1_000 {
+            let mut bus = RacingBus::new(seed);
+            let mut cache = CbufReadCache::default();
+            // Small ones and large ones, some in the same page and one across the regions.
+            let places = [
+                (0, 16),
+                (0x40, 64),
+                (PAGE, 256),
+                (PAGES / 2 * PAGE - 64, 0x200),
+                (5 * PAGE, 0x1000),
+            ];
+            for round in 0..80 {
+                if bus.roll(3) == 0 {
+                    cache.on_submit_boundary();
+                }
+                if bus.roll(3) == 0 {
+                    let at = usize::try_from(bus.roll(PAGES as u64)).unwrap() * PAGE + 0x40;
+                    let bytes = [u8::try_from(bus.roll(256)).unwrap(); 16];
+                    bus.write_inline(at, &bytes);
+                    cache.on_inline_cbuf_writes(&[(VA + at as u64, &bytes)]);
+                }
+                let (at, len) = places[usize::try_from(bus.roll(5)).unwrap()];
+                let read = |cache: &mut CbufReadCache, bus: &mut RacingBus| {
+                    let address = GpuVAddr::new(VA + at as u64);
+                    cache.read_cached_span_fast(address, len, bus).unwrap()
+                };
+                bus.race();
+                for _ in 0..=bus.roll(2) {
+                    let _ = read(&mut cache, &mut bus);
+                }
+                if bus.settle() {
+                    cache.on_submit_boundary();
+                }
+                let seen = read(&mut cache, &mut bus);
+                assert!(
+                    seen.as_slice() == &bus.ram()[at..at + len],
+                    "{seed} {round}"
+                );
+            }
+        }
     }
 
     #[test]

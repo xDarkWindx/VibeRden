@@ -2943,6 +2943,13 @@ fn ampere_pointer_chosen_by_a_condition_binds_both_buffers() {
         let config = descriptor_indexing_config();
         let result = translate_ampere_compute_to_spirv(&code, 0, &config).expect(label);
         assert_spirv_val_passes(label, &result.spirv);
+        // The program keeps its own addresses in bank 4, those of the driver are in bank 0.
+        let ssbos = &result.resources.ssbos;
+        assert!(
+            ssbos
+                .iter()
+                .all(|s| s.size_follows == (s.cbuf_binding == 0))
+        );
         // Those two and nothing else of the constant buffer.
         assert_eq!(read_only_offsets(&result), [0x80, 0xB0], "{label}");
     }
@@ -2956,6 +2963,26 @@ fn ampere_pointer_chosen_by_a_condition_binds_both_buffers() {
         ssbo_locations(&result),
         [(0, 0x780, true), (4, 0x80, false)]
     );
+}
+
+#[test]
+fn ampere_a_kernel_takes_addresses_without_a_size() {
+    let sized = |first: [u32; 4]| {
+        let insns = [
+            first,
+            enc_ldc64(4, 255, 0, 0x180),
+            enc_stg_desc_pred(7, false, 4, 1, 4, 0, 4),
+            enc_exit(),
+        ];
+        let config = TranslateConfig::default();
+        let result = translate_ampere_compute_to_spirv(&pack_instructions(&insns), 0, &config)
+            .expect("translate");
+        assert_eq!(ssbo_locations(&result), [(0, 0x180, true)]);
+        result.resources.ssbos[0].size_follows
+    };
+    assert!(sized(enc_ldc(1, 255, 0, 0x20)));
+    // Its stack pointer.
+    assert!(!sized(enc_ldc(1, 255, 0, 0x28)));
 }
 
 fn under_all(pred: u8, insns: &[[u32; 4]]) -> Vec<[u32; 4]> {

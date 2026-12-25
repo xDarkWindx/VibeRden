@@ -52,8 +52,10 @@ pub use ir::{
 
 use std::time::Instant;
 
-use crate::frontend::ampere::lower_ampere;
-use crate::frontend::maxwell::{lower_maxwell, mark_sized_buffers};
+use crate::frontend::{
+    ampere::{self, lower_ampere},
+    maxwell::{self, lower_maxwell},
+};
 use crate::ir::collect_resources;
 
 /// Translates a combined `[80-byte SPH header | guest SASS bytecode]` stream to SPIR-V 1.3,
@@ -180,6 +182,7 @@ pub fn translate_ampere_parts(
     let mut budget = IrPassBudget::new(ampere_cfg.ir_visit_budget);
     seed_compute_shared_memory(&mut lowered.program, &ampere_cfg);
     collect_resources(&mut lowered.program, &mut budget)?;
+    ampere::mark_sized_buffers(&mut lowered.program);
     let res_ms = u64::try_from(t_res.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(report) = watchdog.check(cache_key, "collect_resources", res_ms, ir_nodes) {
         watchdog_alerts.push(report);
@@ -251,7 +254,7 @@ pub fn translate_maxwell_parts(
     let mut budget = IrPassBudget::new(config.ir_visit_budget);
     seed_compute_shared_memory(&mut lowered.program, config);
     collect_resources(&mut lowered.program, &mut budget)?;
-    mark_sized_buffers(&mut lowered.program.resources.ssbos);
+    maxwell::mark_sized_buffers(&mut lowered.program.resources.ssbos);
     let res_ms = u64::try_from(t_res.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(report) = watchdog.check(cache_key, "collect_resources", res_ms, ir_nodes) {
         watchdog_alerts.push(report);

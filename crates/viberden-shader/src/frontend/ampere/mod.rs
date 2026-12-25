@@ -3,6 +3,7 @@
 mod barriers;
 mod cfg;
 pub mod decode;
+mod driver_bank;
 pub mod jump_table;
 pub mod lower;
 mod lower_conv;
@@ -20,5 +21,6 @@ pub use decode::{
     OperandKind, PRED_PT, REG_RZ, UREG_URZ, classify, decode_instructions, extract_half_source,
     extract_source, extract_wide_slot, pack_instructions,
 };
+pub(crate) use driver_bank::mark_sized_buffers;
 pub use jump_table::{AmpereJumpTable, attach_jump_tables, discover_jump_tables};
 pub use lower::{AmpereLowerOutput, lower_ampere};

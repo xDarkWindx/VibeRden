@@ -1695,7 +1695,9 @@ storage e extensões de amostragem (Wave 22B/22C).
      descartada integralmente), acompanhado de **`ssbo_conservative_dirty_bytes`** por draw/sessão.
      **Fim da janela:** quando o descritor declara um tamanho plausível ao lado do ponteiro, a janela
      acaba nele (`ssbo_size`, regra de `Vibeden storage_buffer_size.h`); até o fim do heap, vizinhos se
-     juntavam numa faixa que cobria uma imagem do mesmo dispatch.
+     juntavam numa faixa que cobria uma imagem do mesmo dispatch. No Switch 2 o banco 0 guarda
+     endereço e tamanho em 16 bytes, mas só nos programas com descritores: um kernel de biblioteca de compute tem ali os
+     próprios argumentos, e a palavra seguinte a um endereço pode ser outro endereço (`driver_bank.rs`).
      **Janela trocada durante a preparação:** se o guest mapeia mais memória ou uma união pede um buffer
      maior, o buffer solto vive até o próximo comando e o dispatch que o citava é resolvido de novo.
      Abrir espaço nunca tira do cache uma janela do comando atual.

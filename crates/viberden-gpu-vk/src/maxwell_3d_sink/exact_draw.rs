@@ -1052,6 +1052,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             if let Some(hit) = sh_mru_hit {
                 hit
             } else {
+                // The new shaders may not be kept, and nobody may take these for them.
+                if !has_opt_stages {
+                    self.draw_shaders_cache.remove(&sh_pair_key);
+                }
                 let (vs_bc, vs_d, fs_bc, fs_d) = {
                     let (vs, vs_d) = self.shader_bytecode_cache.fetch_graphics_with_jump_tables(
                         cmd.vertex_program.gpu_va,

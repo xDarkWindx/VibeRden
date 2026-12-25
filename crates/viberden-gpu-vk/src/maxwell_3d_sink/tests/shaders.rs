@@ -626,6 +626,15 @@ fn a_draw_state_that_comes_back_is_drawn_with_the_programs_and_tables_of_now() {
         assert_eq!(written(&mut sink, &mut bus), 10, "state {state}");
     }
 
+    // The shaders of a draw that cannot be kept are not taken for those of the draw before it.
+    draw(&mut sink, &mut bus, 10, 0, 0);
+    sink.shader_bytecode_cache.forget(FRAGMENT);
+    bus.untold = FRAGMENT..FRAGMENT + 1;
+    draw(&mut sink, &mut bus, 11, 0, 1);
+    bus.untold = 0..0;
+    draw(&mut sink, &mut bus, 11, 0, 0);
+    assert_eq!(written(&mut sink, &mut bus), 10);
+
     bus.cpu_write(PROGRAMS[0], &shader_with_jump_table(30));
     draw(&mut sink, &mut bus, 1, 0, 0);
     assert_eq!(written(&mut sink, &mut bus), 30);

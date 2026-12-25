@@ -575,6 +575,11 @@ impl ShaderBytecodeCache {
         ))
     }
 
+    #[cfg(test)]
+    pub(super) fn forget(&mut self, gpu_va: u64) {
+        self.entries.retain(|key, _| key.gpu_va != gpu_va);
+    }
+
     /// The shader that is still in memory. One that may not be is forgotten, with its variants:
     /// what replaces it may be impossible to keep, and would not take its place.
     fn lookup_valid(

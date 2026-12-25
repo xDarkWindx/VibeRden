@@ -6903,8 +6903,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
         }
         if dst.len() == 4
             && let Some(shim) = self.as_view.syncpoint_shim_va()
-            && gpu_va.get() >= shim
-            && gpu_va.get().wrapping_sub(shim).trailing_zeros() >= 2
+            && (gpu_va.get().checked_sub(shim)).is_some_and(|off| off < 4096 && off % 4 == 0)
         {
             return false;
         }

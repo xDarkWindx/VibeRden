@@ -802,17 +802,6 @@ impl DirtySsboIndex {
             .wrapping_add(1)
     }
 
-    /// Whether bytes on the page at `pa` belong to a record other than `content_id`.
-    #[cfg(test)]
-    pub(super) fn page_has_other_record(&self, content_id: u64, pa: u64) -> bool {
-        let page = [(pa, REPORT_PAGE_BYTES)];
-        if !self.overlaps_record_pages(&page) {
-            return false;
-        }
-        let guard = self.records();
-        guard.pages().any_other_on(&page, content_id)
-    }
-
     /// Single-lock report precheck: verifies that `content_id` exists (when `require_existing` is
     /// true) and that no other record owns bytes on the 4 KiB physical page `pa`.
     pub(super) fn check_report_page(
@@ -830,12 +819,6 @@ impl DirtySsboIndex {
             return false;
         }
         !guard.pages().any_other_on(&page, content_id)
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_record(&self, content_id: u64) -> bool {
-        let guard = self.records();
-        guard.get(content_id).is_some()
     }
 
     /// Whether writes to the buffer `content_id` are yet to reach guest RAM: they are registered, or

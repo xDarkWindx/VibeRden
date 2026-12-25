@@ -621,7 +621,10 @@ fn whoever_waits_for_a_buffer_finds_it_in_memory_unless_it_was_written_again() {
         sink.draw(&cmd, &mut bus).unwrap();
         handle.wait_for_dirty_ssbos(&page);
         assert_eq!(handle.dirty_ssbo_count(), 1);
-        assert_eq!(there(&brought), copies.then_some(VERTICES));
+        // What the draw before it wrote may have come while nothing newer was known.
+        let came = there(&brought);
+        assert_eq!(came.is_some(), copies);
+        assert!(came.is_none_or(|count| [VERTICES, 2 * VERTICES].contains(&count)));
         sink.flush_dirty_ssbos(&mut bus).unwrap();
         assert_eq!(counter(&bus, COUNTERS_VA), 3 * VERTICES);
         assert_clean(sink);

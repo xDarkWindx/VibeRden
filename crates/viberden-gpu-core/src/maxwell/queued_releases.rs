@@ -14,6 +14,8 @@ pub(super) type Word = (u64, u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Release {
     word: Word,
+    /// Bytes from the word on that releases in the queue write: a long one has a time in the rest.
+    len: u64,
     /// `None` after a write whose value is not known here.
     value: Option<u32>,
     /// Position in the queue of the last write.
@@ -61,6 +63,7 @@ impl QueuedReleases {
         self.write(word, len, seq);
         if let Some(release) = self.list.iter_mut().find(|release| release.word == word) {
             release.value = value;
+            release.len = release.len.max(len);
             return;
         }
         if self.list.len() >= Self::MAX {
@@ -70,7 +73,12 @@ impl QueuedReleases {
             self.left_out = seq;
             return;
         }
-        self.list.push(Release { word, value, seq });
+        self.list.push(Release {
+            word,
+            len,
+            value,
+            seq,
+        });
     }
 
     /// Notes a write of `len` bytes that is no release of the words there.
@@ -94,10 +102,18 @@ impl QueuedReleases {
     /// What `word` holds when the queue is over, of which the back has run what is up to `consumed`.
     pub(super) fn at(&mut self, word: Word, consumed: u64) -> InQueue {
         self.forget(consumed);
-        match self.list.iter().find(|release| release.word == word) {
-            Some(release) => release.value.map_or(InQueue::Unknown, InQueue::Value),
-            None if self.left_out > consumed => InQueue::Unknown,
-            None => InQueue::Nothing,
+        let mut is_unknown = self.left_out > consumed;
+        for release in &self.list {
+            if release.word == word {
+                return release.value.map_or(InQueue::Unknown, InQueue::Value);
+            }
+            is_unknown |= release.word.0 == word.0
+                && (release.word.1..release.word.1.saturating_add(release.len)).contains(&word.1);
+        }
+        if is_unknown {
+            InQueue::Unknown
+        } else {
+            InQueue::Nothing
         }
     }
 }
@@ -118,7 +134,7 @@ mod tests {
         assert_eq!(queue.at((1, 0x104), 9), InQueue::Value(7));
         // The same address of another space, and one without a release.
         assert_eq!(queue.at((2, 0x100), 9), InQueue::Nothing);
-        assert_eq!(queue.at((1, 0x108), 9), InQueue::Nothing);
+        assert_eq!(queue.at((1, 0x114), 9), InQueue::Nothing);
         queue.release(WORD, 4, Some(6), 12, 9);
         assert_eq!(queue.at(WORD, 11), InQueue::Value(6));
         assert_eq!(queue.at((1, 0x104), 11), InQueue::Nothing);
@@ -168,7 +184,21 @@ mod tests {
             assert_eq!(queue.at(WORD, 19), expected, "{start:#x} {len}");
             assert_eq!(queue.at(WORD, 20), InQueue::Nothing);
         }
-        // The rest of a long release holds a time.
+        // The rest of a long release holds a time, whatever a shorter one does after it.
+        let mut queue = QueuedReleases::default();
+        queue.release(WORD, 16, Some(6), 10, 0);
+        queue.release(WORD, 4, Some(7), 11, 0);
+        assert_eq!(queue.at(WORD, 0), InQueue::Value(7));
+        for (word, expected) in [
+            ((1, 0xFC), InQueue::Nothing),
+            ((1, 0x104), InQueue::Unknown),
+            ((1, 0x10C), InQueue::Unknown),
+            ((1, 0x110), InQueue::Nothing),
+            ((2, 0x108), InQueue::Nothing),
+        ] {
+            assert_eq!(queue.at(word, 0), expected, "{word:?}");
+        }
+        assert_eq!(queue.at((1, 0x108), 11), InQueue::Nothing);
         let mut queue = QueuedReleases::default();
         queue.release((1, 0x108), 4, Some(5), 10, 0);
         queue.release(WORD, 16, Some(6), 11, 0);

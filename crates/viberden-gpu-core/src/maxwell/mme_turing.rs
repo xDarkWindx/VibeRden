@@ -567,8 +567,16 @@ fn macro_reaches_state_read(instructions: &[TuringMmeInstruction], start_pc: u32
         if is_delay {
             continue;
         }
-        let next_is_delay = inst.end_next;
-        worklist.push((pc.wrapping_add(1), next_is_delay));
+        let jump = |lane: usize| {
+            let imm = at2(inst.imm, lane);
+            let offset = (imm.wrapping_shl(19).cast_signed()) >> 19;
+            let jumps = matches!(at2(inst.op, lane), 25..=29) && offset != -4096;
+            jumps.then_some((offset, (imm & 0x4000) != 0))
+        };
+        // One lane may cancel the end and the other one tell where to go on.
+        let goes_on = (0..2).any(|lane| jump(lane).is_some_and(|(_, cancels_end)| cancels_end));
+        worklist.push((pc.wrapping_add(1), inst.end_next));
+        let next_is_delay = inst.end_next && !goes_on;
         for lane in 0..2_usize {
             let op_l = at2(inst.op, lane);
             let imm_l = at2(inst.imm, lane);
@@ -579,15 +587,12 @@ fn macro_reaches_state_read(instructions: &[TuringMmeInstruction], start_pc: u32
                 24 => {
                     worklist.push((pc.wrapping_add(imm_l & 0x7FFF), next_is_delay));
                 }
-                25..=29 => {
-                    let offset = (imm_l.wrapping_shl(19).cast_signed()) >> 19;
-                    if offset != -4096 {
-                        let cancels_end = (imm_l & 0x4000) != 0;
+                _ => {
+                    if let Some((offset, _)) = jump(lane) {
                         let target = pc.cast_signed().wrapping_add(offset).cast_unsigned();
-                        worklist.push((target, next_is_delay && !cancels_end));
+                        worklist.push((target, next_is_delay));
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -1929,6 +1934,45 @@ mod tests {
         store
             .write_upload_method(LOAD_MME_START_ADDRESS_RAM, start_pc)
             .unwrap();
+    }
+
+    #[test]
+    fn a_state_read_is_found_after_two_lanes_that_jump_at_once() {
+        const TAKEN: u16 = 0x8000;
+        const CANCELS_END: u16 = 0x4000;
+        const READ: u16 = 0x1234;
+        let program = |cancels: u16| {
+            let mut both = InstBuilder::nop();
+            both.end_next = true;
+            // `BEQ` of nothing with nothing to 5, and `JAL` to 2, which tells the place.
+            both.op = [29, 24];
+            both.imm = [TAKEN | cancels | 5, 2];
+            let mut end = InstBuilder::nop();
+            end.end_next = true;
+            let mut read = end;
+            read.op[0] = 22;
+            read.src_a[0] = 25;
+            read.imm[0] = READ;
+            read.out_method[0] = 5;
+            read.out_emit[0] = 1;
+            let nop = InstBuilder::nop();
+            let mut store = TuringMmeProgramStore::new();
+            let all = [both, end, nop, read, nop, end, nop].map(InstBuilder::encode);
+            upload_program(&mut store, 0, 0, &all);
+            store
+        };
+        for (cancels, reads) in [(CANCELS_END, true), (0, false)] {
+            let store = program(cancels);
+            let mut regs = TestRegs::default();
+            regs.committed.insert(READ, 7);
+            let mut out = Vec::new();
+            TuringMmeInterpreter::default()
+                .execute_macro(&store, 0, &[], &mut regs, None, &mut out)
+                .unwrap();
+            assert_eq!(out.iter().any(|sent| sent.arg == 7), reads, "{out:?}");
+            let snapshot = super::TuringMmeProgramSnapshot::from_store(&store);
+            assert_eq!(snapshot.macro_reads_state(0), reads);
+        }
     }
 
     #[test]

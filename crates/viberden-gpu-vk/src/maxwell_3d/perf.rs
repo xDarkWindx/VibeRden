@@ -82,6 +82,9 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) wk_fb_copies: AtomicU64,
     /// Images of copies that no free one served.
     pub(crate) wk_copy_images_made: AtomicU64,
+    /// Copies that wait for the next draw that asks for them, and their memory, by now.
+    pub(crate) wk_copies_kept: AtomicU64,
+    pub(crate) wk_copy_bytes_kept: AtomicU64,
     pub(crate) wk_mc_copies: AtomicU64,
     pub(crate) wk_mc_misses: AtomicU64,
     pub(crate) wk_mc_evicts: AtomicU64,
@@ -197,6 +200,8 @@ impl Vk3dPerfAtomics {
             wk_fb_ns: self.wk_fb_ns.load(Ordering::Relaxed),
             wk_fb_copies: self.wk_fb_copies.load(Ordering::Relaxed),
             wk_copy_images_made: self.wk_copy_images_made.load(Ordering::Relaxed),
+            wk_copies_kept: self.wk_copies_kept.load(Ordering::Relaxed),
+            wk_copy_bytes_kept: self.wk_copy_bytes_kept.load(Ordering::Relaxed),
             wk_mc_copies: self.wk_mc_copies.load(Ordering::Relaxed),
             wk_mc_misses: self.wk_mc_misses.load(Ordering::Relaxed),
             wk_mc_evicts: self.wk_mc_evicts.load(Ordering::Relaxed),
@@ -286,6 +291,8 @@ pub struct Vk3dPerfSnapshot {
     pub wk_fb_ns: u64,
     pub wk_fb_copies: u64,
     pub wk_copy_images_made: u64,
+    pub wk_copies_kept: u64,
+    pub wk_copy_bytes_kept: u64,
     pub wk_mc_copies: u64,
     pub wk_mc_misses: u64,
     pub wk_mc_evicts: u64,

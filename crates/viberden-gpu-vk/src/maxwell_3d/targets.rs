@@ -8,6 +8,7 @@ use ash::vk::ImageLayout as Lay;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 
 use super::compute::ResidentComputeState;
+use super::copy_cache::OnCard;
 use super::copy_images::CopyImageShape;
 use super::formats::map_rt_format_to_vk;
 use super::fused_draw::DrawTransient;
@@ -288,7 +289,12 @@ pub(super) struct CachedFeedbackImage {
     pub(super) source_image_id: u64,
     pub(super) source_producer_gen: u64,
     pub(super) current_layout: vk::ImageLayout,
-    pub(super) last_used: u64,
+}
+
+impl OnCard for CachedFeedbackImage {
+    fn bytes(&self) -> usize {
+        self.fb.bytes
+    }
 }
 
 /// What a level of a [`CachedMipChainImage`] was copied from.
@@ -315,7 +321,12 @@ pub(super) struct CachedMipChainImage {
     /// By layer and level. A level that is not here was never written.
     pub(super) levels: FxHashMap<(u32, u32), LevelContent>,
     pub(super) copied: Option<CopiedSlices>,
-    pub(super) last_used: u64,
+}
+
+impl OnCard for CachedMipChainImage {
+    fn bytes(&self) -> usize {
+        self.fb.bytes
+    }
 }
 
 /// The slices that an image had the last content of at some time.

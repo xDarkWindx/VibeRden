@@ -9,6 +9,7 @@ mod barriers;
 mod batch;
 mod blit;
 mod compute;
+mod copy_cache;
 mod copy_images;
 mod cpu_copies;
 mod descriptors;
@@ -78,6 +79,7 @@ use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 use batch::{FreeBatchSlot, InFlightBatch, PendingCoherenceCommit};
 pub(crate) use blit::resident_blit_is_raw_alias_copy;
 use compute::ResidentComputeState;
+use copy_cache::CopyCache;
 use copy_images::CopyImageKind;
 pub(crate) use copy_images::TexelsBeside;
 pub use descriptors::Maxwell3dStorageImageInput;
@@ -186,6 +188,10 @@ pub type Maxwell3dResourceReadbacks = (Vec<(u32, Vec<u8>)>, Vec<(u32, Vec<u8>)>)
 
 /// Maximum simultaneous color attachments supported in Maxwell 3D MRT (`RT0..RT7`).
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
+
+/// Copies of surfaces to keep, of each kind: several times what a frame of the heaviest scene takes.
+const MAX_COPIES: usize = 1024;
+const MAX_COPY_BYTES: usize = 512 << 20;
 
 /// Free images of copies to keep: more than a frame takes, with those that the card still reads.
 const MAX_FREE_COPY_IMAGES: usize = 256;
@@ -443,9 +449,8 @@ pub struct Maxwell3dVkSession {
     feedback_image_pool: RecentPool<PooledFeedbackImage>,
     surface_image_pool: SurfaceImagePool,
     heap_images: HeapImages,
-    feedback_copy_cache: FxHashMap<FeedbackCopyKey, CachedFeedbackImage>,
-    mip_chain_cache: FxHashMap<MipChainCacheKey, CachedMipChainImage>,
-    feedback_copy_seq: u64,
+    feedback_copy_cache: CopyCache<FeedbackCopyKey, CachedFeedbackImage>,
+    mip_chain_cache: CopyCache<MipChainCacheKey, CachedMipChainImage>,
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,
     pending_coherence_commits: Vec<PendingCoherenceCommit>,
@@ -664,9 +669,8 @@ impl Maxwell3dVkSession {
             feedback_image_pool: RecentPool::new(MAX_FREE_COPY_IMAGES, MAX_FREE_COPY_BYTES),
             surface_image_pool: SurfaceImagePool::default(),
             heap_images: HeapImages::default(),
-            feedback_copy_cache: FxHashMap::default(),
-            mip_chain_cache: FxHashMap::default(),
-            feedback_copy_seq: 0,
+            feedback_copy_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),
+            mip_chain_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),
             depth_to_r32_pool: Vec::new(),
             resident_batch_flushes: 0,
             pending_coherence_commits: Vec::new(),
@@ -1003,10 +1007,10 @@ impl Maxwell3dVkSession {
         self.cpu_copies.destroy(ctx);
         self.texel_buffers.destroy(ctx);
         self.compute_state.destroy(ctx, dev);
-        for (_, cached) in std::mem::take(&mut self.feedback_copy_cache) {
+        for cached in self.feedback_copy_cache.remove_all(|_| true) {
             cached.fb.destroy(dev);
         }
-        for (_, cached) in std::mem::take(&mut self.mip_chain_cache) {
+        for cached in self.mip_chain_cache.remove_all(|_| true) {
             cached.fb.destroy(dev);
         }
         for fb in self.feedback_image_pool.take_all() {

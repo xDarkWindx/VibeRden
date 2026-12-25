@@ -158,6 +158,14 @@ impl MipChainCopy {
 }
 
 impl Maxwell3dVkSession {
+    pub(super) fn note_kept_copies(&self) {
+        let sizes = [self.feedback_copy_cache.size(), self.mip_chain_cache.size()];
+        let sum = |all: [usize; 2]| all.map(|n| n as u64).iter().sum();
+        let perf = &self.perf;
+        (perf.wk_copies_kept).store(sum(sizes.map(|(count, _)| count)), Ordering::Relaxed);
+        (perf.wk_copy_bytes_kept).store(sum(sizes.map(|(_, bytes)| bytes)), Ordering::Relaxed);
+    }
+
     /// An image of copies of `shape`, one that is no longer used if there is any.
     pub(super) fn take_copy_image(&mut self, shape: CopyImageShape) -> Res<PooledFeedbackImage> {
         if let Some(kept) = self.feedback_image_pool.take(&shape) {
@@ -223,7 +231,6 @@ impl Maxwell3dVkSession {
         transient: &mut DrawTransient,
         copies: &mut Vec<MipChainCopy>,
     ) -> Res<(vk::Image, vk::ImageView)> {
-        const MAX_CACHED_MIP_CHAINS: usize = 256;
         self.device_limits.check_view(req.view_type)?;
         let first = req.slices.first().ok_or_else(finished_err)?;
         let (width, height) = req
@@ -270,8 +277,6 @@ impl Maxwell3dVkSession {
                 )
             }
         };
-        self.feedback_copy_seq = self.feedback_copy_seq.saturating_add(1);
-        let fb_seq = self.feedback_copy_seq;
         let cache_key = (
             first_image_id,
             width,
@@ -282,22 +287,8 @@ impl Maxwell3dVkSession {
             format,
             bytes_key,
         );
-        if !self.mip_chain_cache.contains_key(&cache_key) {
+        if self.mip_chain_cache.use_of(&cache_key).is_none() {
             self.perf.wk_mc_misses.fetch_add(1, Ordering::Relaxed);
-            if self.mip_chain_cache.len() >= MAX_CACHED_MIP_CHAINS {
-                let heap_ref = self.bindless_heap.as_ref();
-                if let Some(victim_key) = self
-                    .mip_chain_cache
-                    .iter()
-                    .filter(|(_, v)| v.last_used != fb_seq && !is_in_heap(heap_ref, &v.fb))
-                    .min_by_key(|(_, v)| v.last_used)
-                    .map(|(k, _)| k.clone())
-                    && let Some(evicted) = self.mip_chain_cache.remove(&victim_key)
-                {
-                    self.perf.wk_mc_evicts.fetch_add(1, Ordering::Relaxed);
-                    transient.pooled_feedback_images.push(evicted.fb);
-                }
-            }
             let fb = self.take_copy_image(CopyImageShape {
                 width,
                 height,
@@ -307,18 +298,20 @@ impl Maxwell3dVkSession {
                 format,
                 sample_count: vk::SampleCountFlags::TYPE_1,
             })?;
-            self.mip_chain_cache.insert(
-                cache_key.clone(),
-                CachedMipChainImage {
-                    fb,
-                    levels: FxHashMap::default(),
-                    copied: None,
-                    last_used: fb_seq,
-                },
-            );
+            let chain = CachedMipChainImage {
+                fb,
+                levels: FxHashMap::default(),
+                copied: None,
+            };
+            let heap = self.bindless_heap.as_ref();
+            let in_heap = |kept: &CachedMipChainImage| is_in_heap(heap, &kept.fb);
+            let evicted = (self.mip_chain_cache).insert(cache_key.clone(), chain, in_heap);
+            (self.perf.wk_mc_evicts).fetch_add(evicted.len() as u64, Ordering::Relaxed);
+            (transient.pooled_feedback_images).extend(evicted.into_iter().map(|old| old.fb));
+            self.note_kept_copies();
         }
         let written = self.resident_surfaces.written();
-        let has_all = (self.mip_chain_cache.get(&cache_key))
+        let has_all = (self.mip_chain_cache.use_of(&cache_key))
             .is_some_and(|cached| cached.has_last_of(req.slices, written));
         // Hundreds of slices, and most draws find none of them changed.
         let slices: &[MipChainSlice] = if has_all { &[] } else { req.slices };
@@ -331,11 +324,9 @@ impl Maxwell3dVkSession {
             .transpose()?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
-        let cached = self
-            .mip_chain_cache
-            .get_mut(&cache_key)
+        let cached = (self.mip_chain_cache)
+            .use_of(&cache_key)
             .ok_or_else(finished_err)?;
-        cached.last_used = fb_seq;
         let view = cached
             .fb
             .get_or_create_view(dev, (req.vk_format, req.aspect, req.swizzle, req.view_type))?;

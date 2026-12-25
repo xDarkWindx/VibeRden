@@ -580,53 +580,35 @@ impl Maxwell3dVkSession {
                             entry.content.producer_gen(),
                         )
                     };
-                    self.feedback_copy_seq = self.feedback_copy_seq.saturating_add(1);
-                    let fb_seq = self.feedback_copy_seq;
                     let cache_key = (resolved_h, shape.width, shape.height, shape.format);
-                    let shape_mismatch =
-                        self.feedback_copy_cache.get(&cache_key).is_some_and(|c| {
-                            c.fb.shape.array_layers != shape.array_layers
-                                || c.fb.shape.sample_count != shape.sample_count
-                        });
-                    if shape_mismatch && let Some(old) = self.feedback_copy_cache.remove(&cache_key)
+                    let there = (self.feedback_copy_cache.use_of(&cache_key)).map(|copy| {
+                        copy.fb.shape.array_layers == shape.array_layers
+                            && copy.fb.shape.sample_count == shape.sample_count
+                    });
+                    if there == Some(false)
+                        && let Some(old) = self.feedback_copy_cache.remove(&cache_key)
                     {
                         transient.pooled_feedback_images.push(old.fb);
                     }
-                    if !self.feedback_copy_cache.contains_key(&cache_key) {
-                        const MAX_CACHED_FEEDBACK_COPIES: usize = 64;
-                        if self.feedback_copy_cache.len() >= MAX_CACHED_FEEDBACK_COPIES
-                            && let Some(victim_key) = self
-                                .feedback_copy_cache
-                                .iter()
-                                .filter(|(_, v)| {
-                                    v.last_used != fb_seq
-                                        && !is_in_heap(self.bindless_heap.as_ref(), &v.fb)
-                                })
-                                .min_by_key(|(_, v)| v.last_used)
-                                .map(|(k, _)| *k)
-                            && let Some(evicted) = self.feedback_copy_cache.remove(&victim_key)
-                        {
-                            transient.pooled_feedback_images.push(evicted.fb);
-                        }
-                        let fb = self.take_copy_image(shape)?;
-                        self.feedback_copy_cache.insert(
-                            cache_key,
-                            CachedFeedbackImage {
-                                fb,
-                                source_image_id: 0,
-                                source_producer_gen: u64::MAX,
-                                current_layout: Lay::UNDEFINED,
-                                last_used: fb_seq,
-                            },
-                        );
+                    if there != Some(true) {
+                        let copy = CachedFeedbackImage {
+                            fb: self.take_copy_image(shape)?,
+                            source_image_id: 0,
+                            source_producer_gen: u64::MAX,
+                            current_layout: Lay::UNDEFINED,
+                        };
+                        let heap = self.bindless_heap.as_ref();
+                        let in_heap = |kept: &CachedFeedbackImage| is_in_heap(heap, &kept.fb);
+                        let evicted = self.feedback_copy_cache.insert(cache_key, copy, in_heap);
+                        (transient.pooled_feedback_images)
+                            .extend(evicted.into_iter().map(|old| old.fb));
+                        self.note_kept_copies();
                     }
                     let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                     let (_, dev) = dev_handles(ctx)?;
-                    let cached = self
-                        .feedback_copy_cache
-                        .get_mut(&cache_key)
+                    let cached = (self.feedback_copy_cache)
+                        .use_of(&cache_key)
                         .ok_or_else(finished_err)?;
-                    cached.last_used = fb_seq;
                     let fb_view = cached
                         .fb
                         .get_or_create_view(dev, (*vk_format, *aspect, *swizzle, rtex.view_type))?;

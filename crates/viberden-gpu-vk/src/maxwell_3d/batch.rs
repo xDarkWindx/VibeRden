@@ -358,13 +358,12 @@ impl Maxwell3dVkSession {
         }
         // Nobody finds the copies of an image that is gone again.
         let copies = (self.feedback_copy_cache)
-            .extract_if(|&(source, ..), _| retired.iter().any(|r| r.handle == Some(source)))
-            .map(|(_, copy)| copy.fb);
-        let mut evicted_fb: Vec<PooledFeedbackImage> = copies.collect();
-        let chains = (self.mip_chain_cache)
-            .extract_if(|key, _| retired.iter().any(|r| r.image_id == key.0))
-            .map(|(_, chain)| chain.fb);
-        evicted_fb.extend(chains);
+            .remove_all(|&(source, ..)| retired.iter().any(|r| r.handle == Some(source)));
+        let chains =
+            (self.mip_chain_cache).remove_all(|key| retired.iter().any(|r| r.image_id == key.0));
+        let evicted_fb: Vec<PooledFeedbackImage> = (copies.into_iter().map(|copy| copy.fb))
+            .chain(chains.into_iter().map(|chain| chain.fb))
+            .collect();
         let hits_last_presented = matches!(
             &self.last_presented,
             LastPresentedSource::Resident { key, .. } if retired.iter().any(|r| r.key == *key)

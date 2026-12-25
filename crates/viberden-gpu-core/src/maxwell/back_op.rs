@@ -10,6 +10,7 @@ use viberden_types::{ChannelHandle, GpuVAddr};
 use crate::pipeline::GpuVAddrRange;
 
 use super::exec::evaluate_acquire_word;
+use super::list_indirect::{ComputeListPatches, ListDrawWords, ListEntryProbe};
 use super::{
     DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError, I2mUploadOp,
     Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dCounter,
@@ -317,6 +318,33 @@ pub enum BackOp {
         /// Whether Turing/Ampere intra-GOB sector bit swap is active for inline I2M uploads.
         turing_gob_swap: bool,
     },
+    /// SL-5: snapshot `count` 32-bit words from `gpu_va` into device-local indirect slot `slot`.
+    SnapshotListWords {
+        /// Target slot index (`0..SLOT_COUNT`).
+        slot: u16,
+        /// Number of 32-bit words to snapshot (`1..=3`).
+        count: u8,
+        /// For 3D draw slots, `(count_word, first_word)` used to build `VkDrawIndirectCommand`.
+        draw_words: Option<ListDrawWords>,
+        /// Source 40-bit GPU VA of the GPU-written command list entry.
+        gpu_va: GpuVAddr,
+    },
+    /// SL-5: `GPUFront` dropped its last hold on `slot`; `GPUBack` drops its paired initial hold.
+    ReleaseListSlot {
+        /// Slot index (`0..SLOT_COUNT`).
+        slot: u16,
+    },
+    /// SL-5: copy one carried 32-bit word from `slot[word]` into a GPU-resident buffer at `dst_va`.
+    LandListWord {
+        /// Destination 40-bit GPU VA written by a 1-line linear compute I2M upload.
+        dst_va: GpuVAddr,
+        /// Source slot index (`0..SLOT_COUNT`).
+        slot: u16,
+        /// Word index within `slot` (`0..3`).
+        word: u8,
+    },
+    /// SL-5: concretized compute MME64 Data RAM and register patches applied before a macro runs.
+    PatchComputeListState(Box<ComputeListPatches>),
 }
 
 /// Internal lightweight 3D op produced by [`Maxwell3dEngine`](super::Maxwell3dEngine)'s fast Front
@@ -359,6 +387,9 @@ pub(crate) enum Front3dOp {
     },
     DrawBase(Box<BackDrawBase>),
     DrawDelta(Box<BackDrawDelta>),
+    ReleaseListSlot {
+        slot: u16,
+    },
 }
 
 /// Outcome of a semaphore acquire: whether its condition holds, and the word that decided it.
@@ -551,6 +582,28 @@ pub trait BackOpSink {
     /// execution time from `m3d_front_ns`.
     fn sync_back_ns(&self) -> u64 {
         0
+    }
+
+    /// SL-5: probes whether a mid-method GPFIFO entry is clean CPU RAM or a contiguously mapped
+    /// GPU-written carry candidate without draining `GPUBack`.
+    fn probe_list_entry(
+        &mut self,
+        _gpu_va: GpuVAddr,
+        _byte_len: u64,
+        _wait_seq: u64,
+    ) -> ListEntryProbe {
+        ListEntryProbe::Fallback
+    }
+
+    /// SL-5: flushes `GPUFront`, waits for `GPUBack`, and reads raw 3-word slots back to CPU.
+    fn read_list_slots(
+        &mut self,
+        _slots: &[u32],
+        _out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "list_indirect_read_slots",
+        })
     }
 }
 

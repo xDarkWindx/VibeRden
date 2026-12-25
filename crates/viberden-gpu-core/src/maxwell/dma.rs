@@ -262,6 +262,22 @@ impl MaxwellI2mState {
             .map(|upload| (upload.buffer.len(), upload.expected_bytes))
     }
 
+    /// Returns the destination GPU VA of the next 4-byte word when a 1-line linear inline upload
+    /// is active (used by SL-5 owed-word tracking for `LOAD_INLINE_DATA`).
+    #[must_use]
+    pub fn next_linear_word_va(&self) -> Option<GpuVAddr> {
+        let upload = self.active.as_ref()?;
+        if !matches!(upload.layout, I2mLayout::Linear { line_count: 1, .. }) {
+            return None;
+        }
+        let off = u64::try_from(upload.buffer.len()).ok()?;
+        let expected = u64::try_from(upload.expected_bytes).ok()?;
+        if off.checked_add(4)? > expected {
+            return None;
+        }
+        Some(GpuVAddr::new(upload.dst_va.get().checked_add(off)?))
+    }
+
     /// Processes a single I2M register write, emitting a completed [`I2mUploadOp`] and its
     /// validated destination [`GpuVAddrRange`] when the final payload word completes the upload.
     pub fn call_method(

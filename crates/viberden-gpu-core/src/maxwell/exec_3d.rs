@@ -7,6 +7,7 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
 use crate::pipeline::GpuVAddrRange;
 
+use super::list_indirect::ListDrawWords;
 use super::{
     DRAW_ARRAYS_INDIRECT_COMMAND_BYTES, DRAW_ELEMENTS_INDIRECT_COMMAND_BYTES,
     DrawArraysIndirectCommand, DrawElementsIndirectCommand, GpuExecError, GpuMemoryBus,
@@ -140,6 +141,44 @@ pub trait Maxwell3dDrawSink {
     /// Notifies the 3D sink that tracked inline `CONST_BUFFER_DATA` writes modified the exact
     /// `(phys_start, bytes)` physical spans without bumping `non_inline_write_epoch`.
     fn notify_inline_cbuf_writes(&mut self, _writes: &[(u64, &[u8])]) {}
+
+    /// SL-5: snapshots `count` 32-bit words from `gpu_va` into device-local indirect slot `slot`.
+    fn snapshot_list_words(
+        &mut self,
+        _slot: u32,
+        _gpu_va: GpuVAddr,
+        _count: u8,
+        _draw_words: Option<ListDrawWords>,
+        _bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "list_indirect_snapshot",
+        })
+    }
+
+    /// SL-5: copies one carried 32-bit word from `slot[word]` into a GPU-resident buffer at `dst_va`.
+    fn land_list_word(
+        &mut self,
+        _dst_va: GpuVAddr,
+        _slot: u32,
+        _word: u8,
+        _bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "list_indirect_land_word",
+        })
+    }
+
+    /// SL-5: flushes the GPU worker and downloads the raw 3-word payloads of `slots`.
+    fn read_list_slots(
+        &mut self,
+        _slots: &[u32],
+        _out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "list_indirect_read_slots",
+        })
+    }
 }
 
 /// Default fail-closed [`Maxwell3dDrawSink`] rejecting all Maxwell 3D clears and draws with
@@ -775,7 +814,8 @@ mod tests {
     use viberden_memory_model::WritePos;
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle, WorkSeq};
 
-    use super::{
+    use super::list_indirect::ListDrawWords;
+use super::{
         FailClosed3dSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
         Maxwell3dDrawSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite,
         execute_const_buffer_update,

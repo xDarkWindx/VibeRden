@@ -162,6 +162,15 @@ impl Puller {
         self.pending.is_some()
     }
 
+    /// Returns `(bound_class, method, remaining_words, incremented_once)` when the puller is
+    /// mid-method on a bound subchannel, used by SL-5 indirect list classification.
+    #[must_use]
+    pub fn pending_method_shape(&self) -> Option<(MaxwellEngineClass, u16, u16, bool)> {
+        let p = self.pending?;
+        let class = self.subchannels.get(usize::from(p.subchannel)).copied().flatten()?;
+        Some((class, p.method, p.remaining_words, p.incremented_once))
+    }
+
     pub(crate) fn placeholder() -> Self {
         Self {
             limits: PullerLimits::default(),

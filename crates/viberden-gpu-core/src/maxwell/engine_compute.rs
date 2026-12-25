@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex};
 use viberden_hw_spec::maxwell::{MaxwellEngineClass, ampere_compute_reg, i2m_reg};
 use viberden_types::GpuVAddr;
 
+use super::list_indirect::{
+    ComputeListPatches, ListSlotTable, SLOT_WORDS, any_placeholder, grid_slot, is_placeholder,
+    placeholder_slot, placeholder_word,
+};
 use super::{
     AcquireWaiters, EngineMethodDispatch, GpuExecError, GpuExecLimits, GpuMemoryBus, I2mUploadOp,
     MAX_GPU_VA_40_EXCLUSIVE, MaxwellFrontError, MaxwellI2mState, MmeEmittedMethod, MmeRegisterFile,
@@ -296,6 +300,8 @@ pub struct KeplerComputeDispatchSnapshot {
     /// `true` when dispatched as a Switch 2 / Ampere QMD v3.0 compute shader (`0xC7C0`);
     /// `false` for Switch 1 Maxwell/Kepler (`0xB1C0`).
     pub is_ampere_shader: bool,
+    /// SL-5: device-local indirect slot holding `[grid_x, grid_y, grid_z]` for `vkCmdDispatchIndirect`.
+    pub indirect_list_slot: Option<u32>,
 }
 
 /// Layer 1 execution sink for Kepler/Maxwell Compute (`0xB1C0`) dispatches.
@@ -311,6 +317,17 @@ pub trait KeplerComputeSink {
     /// this operation is lost; the default `false` rejects the rest of the submission.
     fn skip_failed(&mut self, _err: &GpuExecError) -> bool {
         false
+    }
+
+    /// SL-5: reads raw 3-word payloads for `slots` when a QMD grid holds mixed/unheld placeholders.
+    fn read_list_slots(
+        &mut self,
+        _slots: &[u32],
+        _out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "list_indirect_read_slots",
+        })
     }
 }
 
@@ -984,6 +1001,7 @@ pub struct MaxwellComputeEngine {
     turing_version: Arc<AtomicU64>,
     turing_snapshot_cache: Option<(u64, Arc<TuringMmeProgramSnapshot>)>,
     qmd_scheduler: Arc<Mutex<NativeQmdScheduler>>,
+    list_slots: Option<Arc<ListSlotTable>>,
     waiters: AcquireWaiters,
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
@@ -1018,6 +1036,7 @@ impl MaxwellComputeEngine {
             turing_version,
             turing_snapshot_cache: None,
             qmd_scheduler: Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            list_slots: None,
             waiters: AcquireWaiters::default(),
             pending_macro: None,
             macro_params: Vec::new(),
@@ -1045,6 +1064,37 @@ impl MaxwellComputeEngine {
         self.turing_shared = ctx;
         self.turing_version = ver;
         self.turing_snapshot_cache = None;
+    }
+
+    /// Attaches the shared SL-5 indirect list slot table for QMD grid tracking.
+    pub fn set_list_slots(&mut self, table: Arc<ListSlotTable>) {
+        self.list_slots = Some(table);
+    }
+
+    /// Applies concretized MME64 Data RAM and register patches sent by `GPUFront`.
+    pub fn patch_list_state(&mut self, patches: &ComputeListPatches) {
+        if patches.clear_pending_macro {
+            self.pending_macro = None;
+            self.macro_params.clear();
+        } else if !patches.macro_params_prefix.is_empty() {
+            self.macro_params.clear();
+            self.macro_params
+                .extend_from_slice(&patches.macro_params_prefix);
+        }
+        let dram = self.turing_mme.data_ram_mut();
+        for &(addr, val) in &patches.dram {
+            if let Some(slot) = dram.get_mut(usize::from(addr)) {
+                *slot = val;
+            }
+        }
+        for &(addr, val) in &patches.regs {
+            if let Some(slot) = self.native_regs.get_mut(usize::from(addr)) {
+                *slot = val;
+            }
+            if usize::from(addr) < MAXWELL_COMPUTE_REG_COUNT {
+                let _ = self.regs.write(addr, val);
+            }
+        }
     }
 
     /// Returns a cloned handle to the TSG-shared MME64 program store context.
@@ -1540,6 +1590,9 @@ impl MaxwellComputeEngine {
             *chunk = word.to_le_bytes();
         }
         bus.write_gpu(GpuVAddr::new(address), &qmd_bytes)?;
+        if let Some(ref table) = self.list_slots {
+            table.note_qmd_grid(address, inline_words[12], inline_words[13], inline_words[14]);
+        }
 
         let control = self.read_native_reg(maxwell_compute_reg::INLINE_QMD_CONTROL);
         // Word 4 of inline QMD sits at register 0x00C8 + 4 = 0x00CC (`kepler_compute.cpp:289`).
@@ -1616,9 +1669,67 @@ impl MaxwellComputeEngine {
                 true
             },
             |(bus_ref, sink_ref, fatal_err), desc_addr, qmd_words| {
+                let (indirect_slot, concrete_words) =
+                    if any_placeholder(qmd_words[12], qmd_words[13], qmd_words[14]) {
+                        let valid_slot = grid_slot(qmd_words[12], qmd_words[13], qmd_words[14])
+                            .filter(|&s| {
+                                self.list_slots.as_ref().is_some_and(|t| t.is_held(s))
+                            });
+                        if let Some(slot) = valid_slot {
+                            (Some(slot), None)
+                        } else {
+                            let mut slots = Vec::with_capacity(3);
+                            for &w in &qmd_words[12..=14] {
+                                if is_placeholder(w) {
+                                    let s = placeholder_slot(w);
+                                    if !slots.contains(&s) {
+                                        slots.push(s);
+                                    }
+                                }
+                            }
+                            let mut raw = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+                            if let Err(err) = sink_ref.read_list_slots(&slots, &mut raw) {
+                                if !sink_ref.skip_failed(&err) && fatal_err.is_none() {
+                                    *fatal_err = Some(err);
+                                }
+                                return false;
+                            }
+                            if let Some(ref table) = self.list_slots {
+                                table.readbacks_back.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let mut patched = *qmd_words;
+                            for idx in 12..=14 {
+                                let w = patched[idx];
+                                if is_placeholder(w) {
+                                    let s = placeholder_slot(w);
+                                    let wi = placeholder_word(w) as usize;
+                                    if let Some(pos) = slots.iter().position(|&x| x == s) {
+                                        patched[idx] = raw
+                                            .get(pos.saturating_mul(SLOT_WORDS as usize).saturating_add(wi))
+                                            .copied()
+                                            .unwrap_or(0);
+                                    }
+                                }
+                            }
+                            (None, Some(patched))
+                        }
+                    } else {
+                        (None, None)
+                    };
+                let words_ref = concrete_words.as_ref().unwrap_or(qmd_words);
                 let built = self
-                    .build_dispatch_snapshot_from_words(GpuVAddr::new(desc_addr), qmd_words, true)
-                    .and_then(|snapshot| sink_ref.dispatch(&snapshot, *bus_ref));
+                    .build_dispatch_snapshot_from_words(
+                        GpuVAddr::new(desc_addr),
+                        words_ref,
+                        true,
+                        indirect_slot,
+                    )
+                    .and_then(|snapshot| {
+                        if snapshot.indirect_list_slot.is_none() && snapshot.qmd.runs_nothing() {
+                            return Ok(());
+                        }
+                        sink_ref.dispatch(&snapshot, *bus_ref)
+                    });
                 match built {
                     Ok(()) => true,
                     Err(err) => {
@@ -1706,6 +1817,7 @@ impl MaxwellComputeEngine {
             launch_desc_address,
             qmd,
             self.ampere_mode || qmd.version.is_ampere(),
+            None,
         )
     }
 
@@ -1714,6 +1826,7 @@ impl MaxwellComputeEngine {
         launch_desc_address: GpuVAddr,
         qmd_words: &[u32; QMD_WORDS],
         is_ampere_shader: bool,
+        indirect_list_slot: Option<u32>,
     ) -> Result<KeplerComputeDispatchSnapshot, GpuExecError> {
         let qmd =
             decode_qmd(qmd_words).map_err(|err| GpuExecError::InvalidSurface(err.reason()))?;
@@ -1721,6 +1834,7 @@ impl MaxwellComputeEngine {
             launch_desc_address,
             qmd,
             is_ampere_shader || qmd.version.is_ampere(),
+            indirect_list_slot,
         )
     }
 
@@ -1729,6 +1843,7 @@ impl MaxwellComputeEngine {
         launch_desc_address: GpuVAddr,
         qmd: QmdDescriptor,
         is_ampere_shader: bool,
+        indirect_list_slot: Option<u32>,
     ) -> Result<KeplerComputeDispatchSnapshot, GpuExecError> {
         let program_address = match qmd.program {
             QmdProgramLocation::Offset(offset) => {
@@ -1786,6 +1901,7 @@ impl MaxwellComputeEngine {
                 .regs
                 .read(maxwell_compute_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT),
             is_ampere_shader,
+            indirect_list_slot,
         })
     }
 
@@ -1828,7 +1944,11 @@ mod tests {
     use viberden_hw_spec::maxwell::MaxwellEngineClass;
     use viberden_types::GpuVAddr;
 
-    use super::{
+    use super::list_indirect::{
+    ComputeListPatches, ListSlotTable, SLOT_WORDS, any_placeholder, grid_slot, is_placeholder,
+    placeholder_slot, placeholder_word,
+};
+use super::{
         ComputeDescriptorPool, FailClosedComputeSink, KeplerComputeDispatchSnapshot,
         KeplerComputeEngine, KeplerComputeSink, NUM_COMPUTE_CONST_BUFFERS, QMD_BYTE_SIZE,
         QMD_WORDS, QmdConstBuffer, QmdDecodeError, QmdProgramLocation, QmdSamplerIndex, QmdVersion,

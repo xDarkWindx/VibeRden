@@ -47,6 +47,11 @@ use super::{
         build_draw_arrays_snapshot_into, build_draw_indexed_snapshot_into,
         restore_draw_state_scratch,
     },
+    list_indirect::{
+        ComputeListFront, ComputeListPatches, ListEntryKind, ListEntryProbe, ListSlotTable,
+        SLOT_WORDS, TaggedWrite, UPLOAD_DATA, classify_entry, placeholder, placeholder_slot,
+        placeholder_word,
+    },
     maxwell_compute_reg,
     puller::{PullerStreamEvent, StreamControl, StreamWordsError},
     render_condition::RENDER_REPORT_BYTES,
@@ -318,6 +323,17 @@ pub trait GpuMemoryReader {
     fn render_condition(&mut self) -> Result<bool, GpuExecError> {
         Err(GpuExecError::UnsupportedOp {
             op: "render_condition_read",
+        })
+    }
+
+    /// SL-5: flushes prior ops and reads raw 3-word indirect slot payloads back to CPU.
+    fn read_list_slots(
+        &mut self,
+        _slots: &[u32],
+        _out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "list_indirect_read_slots",
         })
     }
 }
@@ -1129,6 +1145,15 @@ impl<S: BackOpSink> GpuMemoryReader for LazyFlushMacroBus<'_, S> {
     fn render_condition(&mut self) -> Result<bool, GpuExecError> {
         self.sink.render_condition()
     }
+
+    fn read_list_slots(
+        &mut self,
+        slots: &[u32],
+        out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        self.ensure_flushed()?;
+        self.sink.read_list_slots(slots, out_words)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1898,6 +1923,11 @@ pub struct MaxwellFrontExecutor {
     pending_cbuf_scratch: PendingCbufWrite,
     /// Gates per-op `Instant::now()` profiling timers (`false` when `--stats perf` is off).
     timing_enabled: bool,
+    /// SL-5 shared indirect list slot table (`None` disables SL-5 carrying).
+    list_slots: Option<Arc<ListSlotTable>>,
+    list_compute_front: ComputeListFront,
+    list_emits_scratch: Vec<TaggedWrite>,
+    list_releases_scratch: Vec<u16>,
 }
 
 impl Drop for MaxwellFrontExecutor {
@@ -1965,7 +1995,17 @@ impl MaxwellFrontExecutor {
             work_ops_scratch: VecDeque::new(),
             pending_cbuf_scratch: PendingCbufWrite::default(),
             timing_enabled: true,
+            list_slots: None,
+            list_compute_front: ComputeListFront::default(),
+            list_emits_scratch: Vec::new(),
+            list_releases_scratch: Vec::new(),
         })
+    }
+
+    /// Attaches the shared SL-5 indirect list slot table to both Compute and 3D front trackers.
+    pub fn set_list_slots(&mut self, table: Arc<ListSlotTable>) {
+        self.maxwell_3d.set_list_slots(Arc::clone(&table));
+        self.list_slots = Some(table);
     }
 
     /// Attaches the waits shared by the channels of the session, seen from this channel's address
@@ -2714,9 +2754,114 @@ impl MaxwellFrontExecutor {
                         self.maxwell_3d.push_recycled_draw_delta(recycled);
                     }
                 }
+                Front3dOp::ReleaseListSlot { slot } => {
+                    let _ = sink.push_op(BackOp::ReleaseListSlot { slot })?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Attempts SL-5 GPU-written indirect carrying for a mid-method macro argument GPFIFO entry.
+    /// Returns `Ok(true)` when the entry was carried with placeholders placed in `out_words`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates puller shape, entry VA, pending cbuf flush, back sink, and placeholder output"
+    )]
+    fn try_carry_list_entry<S: BackOpSink>(
+        &mut self,
+        kind: ListEntryKind,
+        macro_method: u16,
+        entry_addr: GpuVAddr,
+        word_count: usize,
+        pending_cbuf: &mut PendingCbufWrite,
+        sink: &mut S,
+        out_words: &mut Vec<u32>,
+    ) -> Result<bool, GpuExecError> {
+        let Some(table) = self.list_slots.clone() else {
+            return Ok(false);
+        };
+        match kind {
+            ListEntryKind::ComputeCall => {
+                if self.front_compute_pending_macro.is_some()
+                    || !self.front_compute_macro_params.is_empty()
+                {
+                    return Ok(false);
+                }
+                let Some(slot) = table.acquire() else {
+                    return Ok(false);
+                };
+                let snap = self.capture_compute_mme_snapshot()?;
+                let offset = usize::from(
+                    macro_method.wrapping_sub(maxwell_compute_reg::MACRO_REGISTERS_START),
+                );
+                let macro_index = offset.wrapping_shr(1) % TURING_MME_MACRO_COUNT;
+                let count_u8 = u8::try_from(word_count).unwrap_or(0);
+                self.list_releases_scratch.clear();
+                let accepted = self.list_compute_front.prepare_call(
+                    &snap,
+                    macro_index,
+                    slot,
+                    count_u8,
+                    self.front_compute_turing_mme.data_ram(),
+                    &self.front_compute_regs,
+                    &table,
+                    &mut self.list_releases_scratch,
+                );
+                for rel_slot in self.list_releases_scratch.drain(..) {
+                    let _ = sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                }
+                if !accepted {
+                    table.abort_acquire(slot);
+                    return Ok(false);
+                }
+                pending_cbuf.flush(sink)?;
+                let _ = sink.push_op(BackOp::SnapshotListWords {
+                    slot: u16::try_from(slot).unwrap_or(0),
+                    count: count_u8,
+                    draw_words: None,
+                    gpu_va: entry_addr,
+                })?;
+                out_words.clear();
+                for k in 0..word_count {
+                    out_words.push(placeholder(slot, u32::try_from(k).unwrap_or(0)));
+                }
+                table.carried_compute.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+            ListEntryKind::DrawCall => {
+                if !self.maxwell_3d.can_prepare_list_draw() {
+                    return Ok(false);
+                }
+                let Some(slot) = table.acquire() else {
+                    return Ok(false);
+                };
+                self.list_releases_scratch.clear();
+                let draw_words = self
+                    .maxwell_3d
+                    .prepare_list_draw(macro_method, slot, &mut self.list_releases_scratch)
+                    .map_err(GpuExecError::from)?;
+                for rel_slot in self.list_releases_scratch.drain(..) {
+                    let _ = sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                }
+                let Some(draw_words) = draw_words else {
+                    table.abort_acquire(slot);
+                    return Ok(false);
+                };
+                pending_cbuf.flush(sink)?;
+                let _ = sink.push_op(BackOp::SnapshotListWords {
+                    slot: u16::try_from(slot).unwrap_or(0),
+                    count: 2,
+                    draw_words: Some(draw_words),
+                    gpu_va: entry_addr,
+                })?;
+                out_words.clear();
+                out_words.push(placeholder(slot, 0));
+                out_words.push(placeholder(slot, 1));
+                table.carried_draw.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+        }
     }
 
     /// Fetches one GPFIFO entry's raw 32-bit pushbuffer words into `out_words`.
@@ -2758,6 +2903,45 @@ impl MaxwellFrontExecutor {
         let byte_len = word_count
             .checked_mul(4)
             .ok_or(GpuExecError::InvalidSurface("GPFIFO byte length overflow"))?;
+        if self.list_slots.is_some()
+            && let Some((class, method, rem, inc_once)) = puller.pending_method_shape()
+            && let Some(kind) = classify_entry(class, method, rem, inc_once, word_count)
+        {
+            match sink.probe_list_entry(
+                entry.addr,
+                u64::try_from(byte_len).unwrap_or(u64::MAX),
+                self.last_sync_seq,
+            ) {
+                ListEntryProbe::CarryCandidate => {
+                    if self.try_carry_list_entry(
+                        kind,
+                        method,
+                        entry.addr,
+                        word_count,
+                        pending_cbuf,
+                        sink,
+                        out_words,
+                    )? {
+                        stats.pushbuffer_words =
+                            stats.pushbuffer_words.saturating_add(word_count_u64);
+                        return Ok(());
+                    }
+                }
+                ListEntryProbe::Clean => {
+                    self.raw_bytes_scratch.resize(byte_len, 0u8);
+                    if sink.try_read_qmd_nonblocking(entry.addr, &mut self.raw_bytes_scratch) {
+                        let (word_chunks, _) = self.raw_bytes_scratch.as_chunks::<4>();
+                        out_words.clear();
+                        out_words.reserve(word_count);
+                        out_words.extend(word_chunks.iter().copied().map(u32::from_le_bytes));
+                        stats.pushbuffer_words =
+                            stats.pushbuffer_words.saturating_add(word_count_u64);
+                        return Ok(());
+                    }
+                }
+                ListEntryProbe::Fallback => {}
+            }
+        }
         self.raw_bytes_scratch.resize(byte_len, 0u8);
         self.last_op_tag = "gpfifo_fetch";
         sink.read_pushbuffer_entry(
@@ -3006,6 +3190,163 @@ impl MaxwellFrontExecutor {
                             }
                         }
                     }
+                    let mut carried_compute_emits: Option<Vec<TaggedWrite>> = None;
+                    let mut carried_releases: Vec<u16> = Vec::new();
+                    let mut dispatch = dispatch;
+                    if dispatch.class == MaxwellEngineClass::AmpereCompute
+                        && self.list_compute_front.busy()
+                        && !macro_malformed
+                        && let (Some(macro_method), Some(snap), Some(table)) =
+                            (macro_ready, front_snap.as_ref(), self.list_slots.clone())
+                    {
+                        let offset = usize::from(
+                            macro_method
+                                .wrapping_sub(maxwell_compute_reg::MACRO_REGISTERS_START),
+                        );
+                        let macro_index = offset.wrapping_shr(1) % TURING_MME_MACRO_COUNT;
+                        let mut emits_buf = std::mem::take(&mut self.list_emits_scratch);
+                        emits_buf.clear();
+                        let run_res = self.list_compute_front.run_macro(
+                            snap,
+                            macro_index,
+                            &self.front_compute_macro_params,
+                            self.front_compute_turing_mme.data_ram_mut(),
+                            &self.front_compute_regs,
+                            &table,
+                            &mut emits_buf,
+                            &mut carried_releases,
+                        );
+                        match run_res {
+                            Ok(true) => {
+                                self.front_compute_macro_params.clear();
+                                carried_compute_emits = Some(emits_buf);
+                            }
+                            Ok(false) => {
+                                emits_buf.clear();
+                                self.list_emits_scratch = emits_buf;
+                            }
+                            Err(slots) => {
+                                emits_buf.clear();
+                                self.list_emits_scratch = emits_buf;
+                                let mut raw =
+                                    vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+                                if !slots.is_empty() {
+                                    sink.read_list_slots(&slots, &mut raw)?;
+                                }
+                                let mut patches = self.list_compute_front.apply_concretized(
+                                    &slots,
+                                    &raw,
+                                    self.front_compute_turing_mme.data_ram_mut(),
+                                    &mut self.front_compute_regs,
+                                    &mut self.front_compute_macro_params,
+                                    &table,
+                                    &mut carried_releases,
+                                );
+                                if self.front_compute_macro_params.len() > 1 {
+                                    let prefix_len =
+                                        self.front_compute_macro_params.len().saturating_sub(1);
+                                    patches.macro_params_prefix.extend_from_slice(
+                                        &self.front_compute_macro_params[..prefix_len],
+                                    );
+                                }
+                                if !patches.dram.is_empty()
+                                    || !patches.regs.is_empty()
+                                    || !patches.macro_params_prefix.is_empty()
+                                {
+                                    let _ = sink.push_op(BackOp::PatchComputeListState(
+                                        Box::new(patches),
+                                    ))?;
+                                }
+                                if let Some(&last_param) = self.front_compute_macro_params.last() {
+                                    dispatch.argument = last_param;
+                                }
+                                for rel_slot in carried_releases.drain(..) {
+                                    let _ =
+                                        sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(mut emits_buf) = carried_compute_emits {
+                        let dram_stores = self.list_compute_front.last_dram_stores();
+                        let _ = sink.push_op(BackOp::PatchComputeListState(Box::new(
+                            ComputeListPatches {
+                                dram: dram_stores,
+                                regs: Vec::new(),
+                                clear_pending_macro: true,
+                                macro_params_prefix: Vec::new(),
+                            },
+                        )))?;
+                        let mut all_ok = true;
+                        let mut last_op_seq = sink.current_seq();
+                        let mut owed_lands: Vec<(GpuVAddr, u16, u8)> = Vec::new();
+                        for &tw in &emits_buf {
+                            if tw.address >= maxwell_compute_reg::MACRO_REGISTERS_START {
+                                self.front_qmd_current = false;
+                                sink.note_qmd_diag(4);
+                                all_ok = false;
+                                break;
+                            }
+                            if tw.address != UPLOAD_DATA && !owed_lands.is_empty() {
+                                for (dst_va, slot, word) in owed_lands.drain(..) {
+                                    let _ = sink.push_op(BackOp::LandListWord {
+                                        dst_va,
+                                        slot,
+                                        word,
+                                    })?;
+                                }
+                            }
+                            if tw.tagged && tw.address == UPLOAD_DATA {
+                                if let Some(dst_va) =
+                                    self.front_compute_i2m.next_linear_word_va()
+                                {
+                                    owed_lands.push((
+                                        dst_va,
+                                        u16::try_from(placeholder_slot(tw.value)).unwrap_or(0),
+                                        u8::try_from(placeholder_word(tw.value)).unwrap_or(0),
+                                    ));
+                                }
+                            }
+                            last_op_seq = sink.push_op(BackOp::ComputeMethod {
+                                dispatch: super::puller::EngineMethodDispatch {
+                                    method: tw.address,
+                                    argument: tw.value,
+                                    is_last_call: true,
+                                    ..dispatch
+                                },
+                                mme_snapshot: None,
+                                front_applied_mme_upload: false,
+                                turing_gob_swap: native_ampere_mode,
+                            })?;
+                            if !self.apply_front_ampere_method(
+                                tw.address,
+                                tw.value,
+                                true,
+                                last_op_seq,
+                                sink,
+                            ) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        emits_buf.clear();
+                        self.list_emits_scratch = emits_buf;
+                        for (dst_va, slot, word) in owed_lands {
+                            last_op_seq = sink.push_op(BackOp::LandListWord {
+                                dst_va,
+                                slot,
+                                word,
+                            })?;
+                        }
+                        for rel_slot in carried_releases.drain(..) {
+                            let _ = sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                        }
+                        if all_ok {
+                            sink.note_qmd_diag(0);
+                        }
+                        sink.finish_compute_release_tracking(last_op_seq, all_ok);
+                        return Ok(());
+                    }
                     let op_seq = sink.push_op(BackOp::ComputeMethod {
                         dispatch,
                         mme_snapshot,
@@ -3031,6 +3372,10 @@ impl MaxwellFrontExecutor {
                                     sink.note_qmd_diag(1);
                                     false
                                 };
+                                for rel_slot in carried_releases.drain(..) {
+                                    let _ =
+                                        sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                                }
                                 sink.finish_compute_release_tracking(op_seq, noted);
                             }
                         } else {
@@ -3041,6 +3386,21 @@ impl MaxwellFrontExecutor {
                                 op_seq,
                                 sink,
                             );
+                            if self.list_compute_front.busy()
+                                && let Some(table) = self.list_slots.clone()
+                            {
+                                self.list_releases_scratch.clear();
+                                self.list_compute_front.prune_all(
+                                    self.front_compute_turing_mme.data_ram(),
+                                    &self.front_compute_regs,
+                                    &table,
+                                    &mut self.list_releases_scratch,
+                                );
+                                for rel_slot in self.list_releases_scratch.drain(..) {
+                                    let _ =
+                                        sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                                }
+                            }
                             if may_write {
                                 if ok {
                                     sink.note_qmd_diag(0);
@@ -3501,6 +3861,7 @@ pub struct MaxwellBackExecutor {
     last_op_tag: &'static str,
     timing_enabled: bool,
     queued_mode: bool,
+    list_slots: Option<Arc<ListSlotTable>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled untagged boxes keep allocated Vec capacities across channels"
@@ -3541,6 +3902,7 @@ impl MaxwellBackExecutor {
             last_op_tag: "init",
             timing_enabled: true,
             queued_mode,
+            list_slots: None,
             free_draw_states: Vec::new(),
             free_draw_deltas: Vec::new(),
             free_cbuf_batches: Vec::new(),
@@ -3605,6 +3967,12 @@ impl MaxwellBackExecutor {
     /// Enables or disables per-op `Instant::now()` timing collection on this back executor.
     pub fn set_timing_enabled(&mut self, enabled: bool) {
         self.timing_enabled = enabled;
+    }
+
+    /// Attaches the shared SL-5 indirect list slot table to `GPUBack` and its compute engine.
+    pub fn set_list_slots(&mut self, table: Arc<ListSlotTable>) {
+        self.maxwell_compute.set_list_slots(Arc::clone(&table));
+        self.list_slots = Some(table);
     }
 
     /// Controls whether nested MME uploads inside compute macros fail explicitly (`true` for
@@ -4241,6 +4609,38 @@ impl MaxwellBackExecutor {
                     self.maxwell_compute
                         .call_method_with_front_upload(dispatch, front_applied_mme_upload)
                 }
+            }
+
+            BackOp::SnapshotListWords {
+                slot,
+                count,
+                draw_words,
+                gpu_va,
+            } => {
+                self.last_op_tag = "list_snapshot";
+                if let Some(ref table) = self.list_slots {
+                    table.set_draw_words(u32::from(slot), draw_words);
+                }
+                sink_3d.snapshot_list_words(u32::from(slot), gpu_va, count, draw_words, bus)
+            }
+
+            BackOp::ReleaseListSlot { slot } => {
+                self.last_op_tag = "list_release";
+                if let Some(ref table) = self.list_slots {
+                    table.back_drop(u32::from(slot));
+                }
+                Ok(())
+            }
+
+            BackOp::LandListWord { dst_va, slot, word } => {
+                self.last_op_tag = "list_land_word";
+                sink_3d.land_list_word(dst_va, u32::from(slot), word, bus)
+            }
+
+            BackOp::PatchComputeListState(patches) => {
+                self.last_op_tag = "list_patch_compute";
+                self.maxwell_compute.patch_list_state(&patches);
+                Ok(())
             }
         }
     }

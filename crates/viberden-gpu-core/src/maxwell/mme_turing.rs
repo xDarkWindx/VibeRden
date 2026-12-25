@@ -500,6 +500,7 @@ pub struct TuringMmeProgramSnapshot {
     decoded: Box<[TuringMmeInstruction]>,
     positions: [Option<u32>; TURING_MME_MACRO_COUNT],
     macro_has_state_read: [bool; TURING_MME_MACRO_COUNT],
+    macro_has_dram_read: [bool; TURING_MME_MACRO_COUNT],
     macro_hle: [NativeMacroHleId; TURING_MME_MACRO_COUNT],
 }
 
@@ -512,6 +513,18 @@ impl TuringMmeProgramSnapshot {
             .unwrap_or(NativeMacroHleId::None)
     }
 
+    #[inline]
+    #[must_use]
+    pub fn macro_start_pc(&self, macro_index: usize) -> Option<u32> {
+        self.positions.get(macro_index).copied().flatten()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn decoded_instructions(&self) -> &[TuringMmeInstruction] {
+        &self.decoded
+    }
+
     /// Whether the macro may read a register of its engine.
     #[inline]
     pub(crate) fn macro_reads_state(&self, macro_index: usize) -> bool {
@@ -521,15 +534,28 @@ impl TuringMmeProgramSnapshot {
             .unwrap_or(true)
     }
 
+    /// Whether the macro may read Turing MME64 Data RAM (`op == 30`, `DREAD`).
+    #[inline]
+    pub(crate) fn macro_reads_dram(&self, macro_index: usize) -> bool {
+        self.macro_has_dram_read
+            .get(macro_index)
+            .copied()
+            .unwrap_or(true)
+    }
+
     fn from_store(store: &TuringMmeProgramStore) -> Self {
         let mut macro_has_state_read = [false; TURING_MME_MACRO_COUNT];
+        let mut macro_has_dram_read = [false; TURING_MME_MACRO_COUNT];
         let mut macro_hle = [NativeMacroHleId::None; TURING_MME_MACRO_COUNT];
         for (slot_idx, pos_opt) in store.positions.iter().enumerate() {
             if let Some(start_pc) = *pos_opt {
-                if store.state_read_count > 0
-                    && let Some(flag) = macro_has_state_read.get_mut(slot_idx)
-                {
-                    *flag = macro_reaches_state_read(&store.decoded, start_pc);
+                let (reads_state, reads_dram) =
+                    macro_reaches_reads(&store.decoded, start_pc, store.state_read_count > 0);
+                if let Some(flag) = macro_has_state_read.get_mut(slot_idx) {
+                    *flag = reads_state;
+                }
+                if let Some(flag) = macro_has_dram_read.get_mut(slot_idx) {
+                    *flag = reads_dram;
                 }
                 if let Some(hle_slot) = macro_hle.get_mut(slot_idx) {
                     *hle_slot = match_turing_macro(&store.code_ram, start_pc);
@@ -540,18 +566,26 @@ impl TuringMmeProgramSnapshot {
             decoded: store.decoded.clone(),
             positions: store.positions,
             macro_has_state_read,
+            macro_has_dram_read,
             macro_hle,
         }
     }
 }
 
 /// Conservative reachability check for whether any instruction reachable from `start_pc`
-/// executes `STATE` (`op == 22`), accounting for branches, loops, and delay slots.
-fn macro_reaches_state_read(instructions: &[TuringMmeInstruction], start_pc: u32) -> bool {
+/// executes `STATE` (`op == 22`) or `DREAD` (`op == 30`), accounting for branches, loops,
+/// and delay slots.
+fn macro_reaches_reads(
+    instructions: &[TuringMmeInstruction],
+    start_pc: u32,
+    check_state: bool,
+) -> (bool, bool) {
     const WORDS: usize = TURING_MME_MAX_INSTRUCTIONS / 64;
     let mut visited_normal = [0_u64; WORDS];
     let mut visited_delay = [0_u64; WORDS];
     let mut worklist: Vec<(u32, bool)> = Vec::with_capacity(32);
+    let mut has_state = false;
+    let mut has_dram = false;
     worklist.push((start_pc, false));
     while let Some((pc, is_delay)) = worklist.pop() {
         let idx = pc as usize;
@@ -572,8 +606,14 @@ fn macro_reaches_state_read(instructions: &[TuringMmeInstruction], start_pc: u32
             continue;
         }
         *slot |= bit;
-        if inst.op[0] == 22 || inst.op[1] == 22 {
-            return true;
+        if check_state && (inst.op[0] == 22 || inst.op[1] == 22) {
+            has_state = true;
+        }
+        if inst.op[0] == 30 || inst.op[1] == 30 {
+            has_dram = true;
+        }
+        if (has_state || !check_state) && has_dram {
+            return (has_state, has_dram);
         }
         if is_delay {
             continue;
@@ -607,7 +647,7 @@ fn macro_reaches_state_read(instructions: &[TuringMmeInstruction], start_pc: u32
             }
         }
     }
-    false
+    (has_state, has_dram)
 }
 
 /// Pure Turing/Ampere MME64 program RAM (`0x1000` 96-bit instructions) and macro entry-point table.

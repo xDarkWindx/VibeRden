@@ -11,6 +11,7 @@ use std::sync::{Condvar, Mutex};
 
 use viberden_types::GpuVAddr;
 
+use super::list_indirect::ListEntryProbe;
 use super::{
     AcquireCheck, BackDrawDelta, BackOp, BackOpSink, Fermi2dEngine, GpuExecError, InlineCbufBatch,
     Maxwell3dDrawState, MaxwellComputeEngine, SemaphoreAcquireOp,
@@ -300,6 +301,23 @@ pub trait FrontReadBridge {
     /// tracking never aliases virtual addresses across different address spaces.
     fn address_space_id(&self) -> u64 {
         0
+    }
+
+    /// SL-5: probes whether `[gpu_va, gpu_va + byte_len)` is contiguously mapped (`Some(dirty_now)`)
+    /// or unmapped / non-contiguous / unsupported (`None`).
+    fn probe_list_entry_nonblocking(&mut self, _gpu_va: GpuVAddr, _byte_len: u64) -> Option<bool> {
+        None
+    }
+
+    /// SL-5: asks `GPUBack` / Vulkan worker to download raw 3-word payloads for `slots`.
+    fn read_list_slots(
+        &mut self,
+        _slots: &[u32],
+        _out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "list_indirect_read_slots",
+        })
     }
 }
 
@@ -782,6 +800,16 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
                     acq.last_unknown_write_origin = UnknownWriteOrigin::Compute;
                 }
             }
+            BackOp::LandListWord { dst_va, .. } => {
+                let consumed = self.bridge.back_consumed_seq();
+                self.pools
+                    .acquire
+                    .record_inline_run(dst_va.get(), 4, op_seq, consumed);
+                self.invalidate_pending_releases_in_range(dst_va.get(), 4);
+            }
+            BackOp::SnapshotListWords { .. }
+            | BackOp::ReleaseListSlot { .. }
+            | BackOp::PatchComputeListState(_) => {}
         }
     }
 
@@ -1200,6 +1228,44 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             _ => self.diag.qmd_miss_other = self.diag.qmd_miss_other.saturating_add(1),
         }
     }
+
+    fn probe_list_entry(
+        &mut self,
+        gpu_va: GpuVAddr,
+        byte_len: u64,
+        wait_seq: u64,
+    ) -> ListEntryProbe {
+        let Some(dirty_now) = self.bridge.probe_list_entry_nonblocking(gpu_va, byte_len) else {
+            return ListEntryProbe::Fallback;
+        };
+        if dirty_now {
+            return ListEntryProbe::CarryCandidate;
+        }
+        let consumed = self.bridge.back_consumed_seq();
+        let acq = &self.pools.acquire;
+        if (wait_seq > 0 && consumed < wait_seq)
+            || consumed < acq.last_unknown_mem_write_seq
+            || consumed < acq.last_dma_write_seq
+            || acq.inline_overlaps_unconsumed(gpu_va.get(), byte_len, consumed)
+        {
+            ListEntryProbe::CarryCandidate
+        } else {
+            ListEntryProbe::Clean
+        }
+    }
+
+    fn read_list_slots(
+        &mut self,
+        slots: &[u32],
+        out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        self.flush_pending()?;
+        let target = *self.seq;
+        if target > 0 {
+            self.wait_until(target, FrontRead::Macro)?;
+        }
+        self.bridge.read_list_slots(slots, out_words)
+    }
 }
 
 #[cfg(test)]
@@ -1223,7 +1289,8 @@ mod tests {
     };
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WordCount, WorkSeq};
 
-    use super::{
+    use super::list_indirect::ListEntryProbe;
+use super::{
         BackReturnItem, BackStageProgress, FrontRead, FrontReadBridge, FrontRecyclePools,
         QueuedBackOpSink,
     };

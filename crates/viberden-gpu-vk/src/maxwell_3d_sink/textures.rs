@@ -1004,6 +1004,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                     }
                     let pre_words = *header_words;
                     let pre_decode_armed = bus.armed_invalidation_epoch();
+                    let pre_decode_writes = WritesSeen::now(bus);
                     let pre_res_bind_len =
                         resident_ctx.as_deref().map_or(0, |r| r.out_bindings.len());
                     let pre_res_range_len = resident_ctx
@@ -1093,6 +1094,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                         RegionEpochs::None
                                     } else {
                                         RegionEpochs::capture(bus, &snap.page_stamps)
+                                            .read_since(pre_decode_writes, bus)
                                     };
                                     if snap.dirty_on_gpu || !region_epochs.is_empty() {
                                         *fast_resident = Some(Box::new(CachedResidentTexFast {
@@ -1134,6 +1136,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                         RegionEpochs::None
                                     } else {
                                         RegionEpochs::capture(bus, &snap.page_stamps)
+                                            .read_since(pre_decode_writes, bus)
                                     };
                                     if snap.dirty_on_gpu || !region_epochs.is_empty() {
                                         *fast_resident = Some(Box::new(CachedResidentTexFast {

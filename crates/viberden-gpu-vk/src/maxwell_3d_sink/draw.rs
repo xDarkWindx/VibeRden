@@ -1062,8 +1062,11 @@ impl VkMaxwell3dSink {
                                     m.inline_page_seq,
                                 )))
                     {
-                        m.global_write_epoch = cg;
-                        m.non_inline_write_epoch = cur_non_inline_tex;
+                        // While nothing is told of a write, the other number may count it already.
+                        if m.global_write_epoch != cg {
+                            m.global_write_epoch = cg;
+                            m.non_inline_write_epoch = cur_non_inline_tex;
+                        }
                         m.inline_page_seq = cur_inline_seq_tex;
                         m.submit_seq = self.submit_seq;
                         true
@@ -1254,6 +1257,7 @@ impl VkMaxwell3dSink {
             };
             let capture_memo = !is_verify_mode && shader_key_opt.is_some() && admit_memo;
             let pre_stage_armed = bus.armed_invalidation_epoch();
+            let pre_stage_writes = WritesSeen::now(bus);
             let fetched_stage = fetch_maxwell_textures_2d_inner_diag(
                 stage,
                 bindings,
@@ -1571,20 +1575,10 @@ impl VkMaxwell3dSink {
                             }
                         }
                         if all_clean_ok && !clean_slices.is_empty() {
-                            // Capture region epochs first, then confirm `pre_stage_armed` (or
-                            // `cur_global_tex` when fastmem is off) has not moved since before the
-                            // stage fetch, ruling out any TOCTOU window.
-                            let regs = ArmedRegionEpochs::capture_from_slices(bus, &clean_slices);
-                            let epochs_unchanged = if pre_stage_armed.is_some() {
-                                bus.armed_invalidation_epoch() == pre_stage_armed
-                            } else {
-                                bus.global_write_epoch() == cur_global_tex
-                            };
-                            if epochs_unchanged && !regs.is_empty() {
-                                (pre_stage_armed, regs)
-                            } else {
-                                (None, ArmedRegionEpochs::NONE)
-                            }
+                            // Not worth anything after a write since before the stage's fetch.
+                            let regs = ArmedRegionEpochs::capture_from_slices(bus, &clean_slices)
+                                .read_since(pre_stage_writes, bus);
+                            (pre_stage_armed, regs)
                         } else {
                             (None, ArmedRegionEpochs::NONE)
                         }
@@ -1604,15 +1598,11 @@ impl VkMaxwell3dSink {
                         && !watched_epochs.regions.is_empty()
                         && pre_stage_armed.is_some()
                     {
-                        let regs = ArmedRegionEpochs::from_region_indices(
+                        ArmedRegionEpochs::from_region_indices(
                             bus,
                             watched_epochs.regions.iter().map(|&(r, _)| r),
-                        );
-                        if bus.armed_invalidation_epoch() == pre_stage_armed {
-                            regs
-                        } else {
-                            ArmedRegionEpochs::NONE
-                        }
+                        )
+                        .read_since(pre_stage_writes, bus)
                     } else {
                         ArmedRegionEpochs::NONE
                     };
@@ -1622,15 +1612,11 @@ impl VkMaxwell3dSink {
                         && !tex_only_regions.is_empty()
                         && pre_stage_armed.is_some()
                     {
-                        let regs = ArmedRegionEpochs::from_region_indices(
+                        ArmedRegionEpochs::from_region_indices(
                             bus,
                             tex_only_regions.iter().map(|&(r, _)| r),
-                        );
-                        if bus.armed_invalidation_epoch() == pre_stage_armed {
-                            regs
-                        } else {
-                            ArmedRegionEpochs::NONE
-                        }
+                        )
+                        .read_since(pre_stage_writes, bus)
                     } else {
                         ArmedRegionEpochs::NONE
                     };

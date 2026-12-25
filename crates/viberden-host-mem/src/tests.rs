@@ -6675,6 +6675,44 @@ fn lote3b_validate_physical_page_epochs_detects_cpu_write_and_rearms() {
     host.drain_and_close();
 }
 
+#[test]
+fn an_image_may_have_written_ranges_that_overlap() {
+    let host = HostMemory::new(
+        HostMemoryConfig {
+            dram_bytes: ByteLen::new(64 * 1024),
+            host_page_size: host_page_4k(),
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::Owner,
+            write_log_max_writers: 4,
+            write_log_capacity_per_writer: 64,
+            max_land_revalidation_retries: 4,
+        },
+        FlatGuestMap::new(),
+        HookLander::new(|_| Err(CoherenceFaultKind::ReadbackFailed)),
+    )
+    .unwrap();
+    let range = |page: u64, pages: u64| {
+        let start = GuestPAddr::new(page * GUEST_PAGE_SIZE);
+        (start, ByteLen::new(pages * GUEST_PAGE_SIZE))
+    };
+    // In no order, one of them within another, one that goes on where that ends, and one alone.
+    host.mark_image_producer_physical_ranges(
+        make_image_handle(3),
+        &[range(10, 1), range(2, 1), range(4, 2), range(1, 4), range(3, 0)],
+        GpuFenceSeq::new(5),
+        WorkSeq::new(1),
+    )
+    .unwrap();
+    let state_of = |page| {
+        host.with_ledger_mut(|l| l.page_snapshot(PageIndex::new(page)).unwrap().protection_state)
+            .unwrap()
+    };
+    let written: Vec<u64> = (0..12)
+        .filter(|&page| state_of(page) == PageProtectionState::Producer)
+        .collect();
+    assert_eq!(written, [1, 2, 3, 4, 5, 10]);
+}
+
 /// Rearming after a landing runs inside the lander callback: a sibling producer sharing a page must
 /// defer the rearm (counted) instead of calling the lander again (self-deadlock in FE, page shared
 /// by two dirty resident surfaces).

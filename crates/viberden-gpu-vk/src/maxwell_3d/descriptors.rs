@@ -36,7 +36,7 @@ use crate::resources::{VkBufferEntry, dev_handles};
 use crate::upload_arena::UploadArena;
 use crate::{VkBackendError as E, VkHeadlessContext};
 
-const UNIFORM_KEEP_DIRECT_SLOTS: usize = 64;
+const UNIFORM_KEEP_DIRECT_SLOTS: usize = 1024;
 const UNIFORM_KEEP_DIRECT_MASK: usize = UNIFORM_KEEP_DIRECT_SLOTS - 1;
 
 type UniformKeepDirectSlot = (u64, u64, vk::Buffer, u64, u32);
@@ -88,7 +88,7 @@ impl UniformKeepCache {
 
     #[inline]
     pub(super) fn insert(&mut self, cbuf_id: u64, upload_u64: u64, pair: (vk::Buffer, u64)) {
-        if self.map.len() < 2048 {
+        if self.map.len() < 4096 {
             self.map.insert((cbuf_id, upload_u64), pair);
             let idx = Self::direct_idx(cbuf_id, upload_u64);
             if let Some(slot) = self.direct.get_mut(idx) {

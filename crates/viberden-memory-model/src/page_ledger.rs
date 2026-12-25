@@ -2184,17 +2184,23 @@ impl PageLedger {
             latest_fence_seq: fence_seq,
         };
 
+        let range_no_landings = self.page_landings.is_empty()
+            || self
+                .page_landings
+                .range(start_page..end_page)
+                .next()
+                .is_none();
         let mut slots = None;
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
             let sole_owner = self.page_producers.add(page, owner);
-            if sole_owner && single_extent && self.page_landings.is_empty() {
+            if sole_owner && single_extent && range_no_landings {
                 self.apply_single_owner_producer_page(page, owner.domain(), fast_slot);
             } else {
                 if let Some(rec) = self.ensure_record_mut(page) {
                     rec.reset_volatile_streaks();
                 }
-                self.sync_page_after(page, &mut slots);
+                self.sync_page_after_opt(page, &mut slots, !range_no_landings);
             }
         }
 
@@ -2640,19 +2646,25 @@ impl PageLedger {
             }
         }
         merge_u64_intervals(&mut page_intervals);
-        let no_landings = self.page_landings.is_empty();
+        let no_landings_global = self.page_landings.is_empty();
         let mut slots = None;
         for &(start, end) in &page_intervals {
+            let range_no_landings = no_landings_global
+                || self
+                    .page_landings
+                    .range(PageIndex::new(start)..PageIndex::new(end))
+                    .next()
+                    .is_none();
             for idx in start..end {
                 let page = PageIndex::new(idx);
                 let emptied = self.page_producers.remove(page, owner);
-                if !no_landings {
+                if !range_no_landings {
                     let _ = self.clear_page_landing_for_owner(page, owner, None);
                 }
-                if emptied && no_landings {
+                if emptied && range_no_landings {
                     self.clear_producer_state_on_empty_page(page);
                 } else {
-                    self.sync_page_after(page, &mut slots);
+                    self.sync_page_after_opt(page, &mut slots, !range_no_landings);
                 }
             }
         }
@@ -3902,10 +3914,20 @@ impl PageLedger {
 
     /// Like [`Self::sync_page_producer_state`] for one of many pages, see [`Self::producer_slots`].
     fn sync_page_after(&mut self, page: PageIndex, last: &mut Option<ProducerSlots>) {
+        let check_landings = !self.page_landings.is_empty();
+        self.sync_page_after_opt(page, last, check_landings);
+    }
+
+    fn sync_page_after_opt(
+        &mut self,
+        page: PageIndex,
+        last: &mut Option<ProducerSlots>,
+        check_landings: bool,
+    ) {
         let slots = self.producer_slots(page, last);
         let (buf, img, qry) = (slots.buffer, slots.image, slots.query);
 
-        let landing_fence = if self.page_landings.is_empty() {
+        let landing_fence = if !check_landings {
             None
         } else {
             self.page_landings
@@ -3950,8 +3972,12 @@ impl PageLedger {
             self.bump_armed_invalidation_for_page(page);
         }
         if clear_landings {
-            let _ = self.stamped_beside_producer.remove(&page);
-            let _ = self.page_landings.remove(&page);
+            if !self.stamped_beside_producer.is_empty() {
+                let _ = self.stamped_beside_producer.remove(&page);
+            }
+            if check_landings {
+                let _ = self.page_landings.remove(&page);
+            }
         }
     }
 

@@ -1072,6 +1072,8 @@ pub(super) struct WorkerState {
     /// Armed at `EndSubmitEagerLand` so completed eager SSBO copies early-land at submit end
     /// rather than ping-ponging `HostMemory` protections mid-submit.
     pub(super) eager_land_armed: bool,
+    /// Counts `EndSubmitEagerLand` ticks to coalesce proactive ZPass report submissions.
+    pub(super) report_submit_tick: u32,
 }
 
 pub(super) fn session_needs_recreate_for_samples(
@@ -2090,6 +2092,8 @@ impl WorkerState {
         let mut shot = None;
         let shot_out = (!self.waiting_captures.is_empty()).then_some(&mut shot);
         let res = session.try_present_resident(phys_ranges, width, height, crop, flip_v, shot_out);
+        let done = session.submit_recorded_reports();
+        self.note_async_error(done);
         self.sync_resident_batch_flushes();
         self.sync_swapchain_stats();
         self.answer_waiting_capture(shot);
@@ -2916,6 +2920,7 @@ impl WorkerState {
             }
             WorkerMsg::EndSubmitEagerLand => {
                 self.has_eager_ssbo_pending = false;
+                self.report_submit_tick = self.report_submit_tick.wrapping_add(1);
                 if let Some(session) = self.session.as_mut() {
                     if let Err(err) = session.submit_if_eager_ssbo_pending() {
                         let mut slot = self
@@ -2926,10 +2931,13 @@ impl WorkerState {
                             *slot = Some(err.to_string());
                         }
                     }
-                    // Proactively submit recorded ZPass reports at submit end so the GPU finishes
-                    // them asynchronously before guest CPU threads fault on report pages.
-                    let done = session.submit_recorded_reports();
-                    self.note_async_error(done);
+                    // Coalesce proactive ZPass report submission to every 4th submit (plus frame
+                    // present) to avoid 30+ extra tiny `vkQueueSubmit`s per frame while still
+                    // landing query pages asynchronously before CPU faults.
+                    if (self.report_submit_tick & 3) == 0 {
+                        let done = session.submit_recorded_reports();
+                        self.note_async_error(done);
+                    }
                     self.sync_resident_batch_flushes();
                 }
                 self.eager_land_armed = true;

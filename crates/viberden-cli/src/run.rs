@@ -4146,6 +4146,14 @@ struct CliPerfTiming {
     front_acquire_wait_compute: u64,
     front_acquire_wait_other: u64,
     front_acquire_wait_equal: u64,
+    front_qmd_noted: u64,
+    front_qmd_miss_macro: u64,
+    front_qmd_miss_read: u64,
+    front_qmd_miss_sched: u64,
+    front_qmd_miss_other: u64,
+    front_acq_fast_rel: u64,
+    front_acq_fast_pub: u64,
+    front_acq_fast_mem: u64,
     /// Acquires passed after their value was already replaced (`SubmitStats::acquires_met_late`).
     acquires_met_late: u64,
     front_land_requests: u64,
@@ -4234,7 +4242,7 @@ impl CliPerfTiming {
         if self.front_batches > 0 {
             let _ = write!(
                 line,
-                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={}/{:.1} acqw={}/{:.1}(p={}/d={}/c={}/o={}/eq={}) acql={} fland={})",
+                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={}/{:.1} acqw={}/{:.1}(p={}/d={}/c={}/o={}/eq={}) acqf=(r={}/p={}/m={}) qmd=(ok={}/mac={}/rd={}/sch={}/oth={}) acql={} fland={})",
                 Millis(self.front_ns),
                 Millis(self.front_wait_ns),
                 self.front_batches,
@@ -4248,6 +4256,14 @@ impl CliPerfTiming {
                 self.front_acquire_wait_compute,
                 self.front_acquire_wait_other,
                 self.front_acquire_wait_equal,
+                self.front_acq_fast_rel,
+                self.front_acq_fast_pub,
+                self.front_acq_fast_mem,
+                self.front_qmd_noted,
+                self.front_qmd_miss_macro,
+                self.front_qmd_miss_read,
+                self.front_qmd_miss_sched,
+                self.front_qmd_miss_other,
                 self.acquires_met_late,
                 self.front_land_requests,
             );
@@ -4752,6 +4768,38 @@ impl CliGpuExecDiagnostics {
             .perf_timing
             .front_acquire_wait_equal
             .saturating_add(diag.acquire_wait_equal_op);
+        self.perf_timing.front_qmd_noted = self
+            .perf_timing
+            .front_qmd_noted
+            .saturating_add(diag.qmd_noted);
+        self.perf_timing.front_qmd_miss_macro = self
+            .perf_timing
+            .front_qmd_miss_macro
+            .saturating_add(diag.qmd_miss_macro);
+        self.perf_timing.front_qmd_miss_read = self
+            .perf_timing
+            .front_qmd_miss_read
+            .saturating_add(diag.qmd_miss_read);
+        self.perf_timing.front_qmd_miss_sched = self
+            .perf_timing
+            .front_qmd_miss_sched
+            .saturating_add(diag.qmd_miss_sched);
+        self.perf_timing.front_qmd_miss_other = self
+            .perf_timing
+            .front_qmd_miss_other
+            .saturating_add(diag.qmd_miss_other);
+        self.perf_timing.front_acq_fast_rel = self
+            .perf_timing
+            .front_acq_fast_rel
+            .saturating_add(diag.acq_fast_rel);
+        self.perf_timing.front_acq_fast_pub = self
+            .perf_timing
+            .front_acq_fast_pub
+            .saturating_add(diag.acq_fast_pub);
+        self.perf_timing.front_acq_fast_mem = self
+            .perf_timing
+            .front_acq_fast_mem
+            .saturating_add(diag.acq_fast_mem);
         self.perf_timing.front_land_requests = self
             .perf_timing
             .front_land_requests
@@ -6827,6 +6875,10 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                 && primary.host().translator().invalidation_epoch() == host_inval
         })
     }
+
+    fn address_space_id(&self) -> u64 {
+        Arc::as_ptr(self.as_view) as usize as u64
+    }
 }
 
 /// 3-stage asynchronous GPU pipeline backend (`P16`):
@@ -7715,6 +7767,7 @@ impl AsyncGpuPipelineBackend {
                                         exec.set_timing_enabled(perf_timing_enabled);
                                         let waiters = waiters.in_space(job.as_view.address_space());
                                         exec.set_acquire_waiters(waiters.clone());
+                                        exec.set_back_qmd_scheduler(Arc::clone(&qmd_sched));
                                         if back_tx_guard
                                             .back_tx
                                             .send(BackStageMsg::EnsureChannel {

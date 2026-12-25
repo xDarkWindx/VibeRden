@@ -465,9 +465,56 @@ pub trait BackOpSink {
         Ok(AcquireCheck::of(word, payload, op))
     }
 
+    /// Evaluates a Puller `SemaphoreAction::Acquire` against `(gpu_va, payload, op)` in stream
+    /// order, optionally using a lock-free `published` word from `AcquireWaiters`.
+    fn check_acquire_with_published(
+        &mut self,
+        gpu_va: GpuVAddr,
+        payload: u32,
+        op: SemaphoreAcquireOp,
+        _published: Option<u32>,
+        watch: &dyn Fn(),
+    ) -> Result<AcquireCheck, GpuExecError> {
+        self.check_acquire(gpu_va, payload, op, watch)
+    }
+
+    /// Returns the highest sequence number known to have been consumed by `GPUBack` without
+    /// blocking (`u64::MAX` for synchronous sinks).
+    fn back_consumed_seq(&self) -> u64 {
+        u64::MAX
+    }
+
     /// Attempts a non-blocking read of clean (non-GPU-dirty) guest memory at `gpu_va` without
     /// draining `GPUBack`. Returns `true` when `dst` was populated cleanly.
     fn try_read_qmd_nonblocking(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> bool {
+        false
+    }
+
+    /// Attempts a non-blocking read of a clean 32-bit little-endian semaphore word at `gpu_va`
+    /// without draining `GPUBack`.
+    fn try_read_u32_nonblocking(&mut self, _gpu_va: GpuVAddr) -> Option<u32> {
+        None
+    }
+
+    /// Records a known ranged write (such as an inline QMD upload or Compute I2M upload) at
+    /// `op_seq`, invalidating only overlapping pending releases rather than wiping all tracking.
+    fn record_front_write_range(&mut self, _addr: GpuVAddr, _len: u64, _op_seq: u64) {}
+
+    /// Returns the newest inline/ranged write sequence overlapping `[addr, addr + len)`, or `0`
+    /// if none is tracked (or `u64::MAX` if overflow/unknown DMA writes are unconsumed).
+    fn latest_inline_overlap_seq(&self, _addr: GpuVAddr, _len: u64) -> u64 {
+        0
+    }
+
+    /// Returns the latest known pending release payload targeting `addr` if no unknown write
+    /// intervened, used to resolve QMD reduction-adds (`is_add`) without draining `GPUBack`.
+    fn latest_known_release_payload(&self, _addr: GpuVAddr) -> Option<u32> {
+        None
+    }
+
+    /// Returns `true` when `GPUBack` has consumed every unknown semaphore write and no unconsumed
+    /// ranged write overlaps `[addr, addr + 4)`.
+    fn is_semaphore_prefix_clean(&self, _addr: GpuVAddr) -> bool {
         false
     }
 
@@ -480,6 +527,10 @@ pub trait BackOpSink {
     /// Finalizes semaphore-release tracking for a `BackOp::ComputeMethod` pushed at `op_seq`.
     /// When `all_releases_noted` is `true`, no untracked semaphore writes occurred in that op.
     fn finish_compute_release_tracking(&mut self, _op_seq: u64, _all_releases_noted: bool) {}
+
+    /// Records a diagnostic outcome for front-side compute QMD release tracking (`0`=noted,
+    /// `1`=macro, `2`=read_fail, `3`=sched_fail, `4`=other_fail).
+    fn note_qmd_diag(&mut self, _kind: u8) {}
 
     /// Cumulative wall-clock nanoseconds spent synchronously inside `GPUBack` on the calling
     /// thread (`0` for asynchronous queued sinks). Used so `exact` mode excludes synchronous Back

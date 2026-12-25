@@ -129,8 +129,9 @@ struct HeapRingSlot {
     owed_places: OwedPlaces,
     /// Populated image slots, sorted by TIC index.
     images: Vec<HeapImageSlot>,
-    /// Reference counts of live `vk::ImageView`s in `images` for O(1) compute hazard queries.
-    view_counts: FxHashMap<vk::ImageView, u32>,
+    /// Reverse index mapping live `vk::ImageView`s to the TIC indices holding them in `images`
+    /// for O(1) compute hazard queries and O(k log N) idle-slot retirement.
+    view_tics: FxHashMap<vk::ImageView, Vec<u32>>,
     /// Populated sampler slots, sorted by TSC index.
     samplers: Vec<(u32, vk::Sampler)>,
     /// True while the currently open (not yet submitted) command buffer bound this set.
@@ -155,9 +156,25 @@ pub(crate) struct BindlessHeap {
     pub(crate) used_in_pending: bool,
 }
 
-fn add_view(counts: &mut FxHashMap<vk::ImageView, u32>, view: vk::ImageView) {
-    let count = counts.entry(view).or_insert(0);
-    *count = count.saturating_add(1);
+fn add_view_tic(map: &mut FxHashMap<vk::ImageView, Vec<u32>>, view: vk::ImageView, tic: u32) {
+    let tics = map.entry(view).or_default();
+    if !tics.contains(&tic) {
+        tics.push(tic);
+    }
+}
+
+fn remove_view_tic(map: &mut FxHashMap<vk::ImageView, Vec<u32>>, view: vk::ImageView, tic: u32) {
+    let empty = if let Some(tics) = map.get_mut(&view) {
+        if let Some(pos) = tics.iter().position(|&t| t == tic) {
+            let _ = tics.swap_remove(pos);
+        }
+        tics.is_empty()
+    } else {
+        false
+    };
+    if empty {
+        let _ = map.remove(&view);
+    }
 }
 
 impl BindlessHeap {
@@ -230,7 +247,7 @@ impl BindlessHeap {
                 places: None,
                 owed_places: OwedPlaces::All,
                 images: Vec::new(),
-                view_counts: FxHashMap::default(),
+                view_tics: FxHashMap::default(),
                 samplers: Vec::new(),
                 used_in_pending: false,
                 last_fence_seq: 0,
@@ -366,13 +383,13 @@ impl BindlessHeap {
     pub(crate) fn active_contains_view(&self, view: vk::ImageView) -> bool {
         self.slots
             .get(self.active)
-            .is_some_and(|slot| slot.view_counts.contains_key(&view))
+            .is_some_and(|slot| slot.view_tics.contains_key(&view))
     }
 
     pub(crate) fn any_slot_contains_view(&self, view: vk::ImageView) -> bool {
         self.slots
             .iter()
-            .any(|slot| slot.view_counts.contains_key(&view))
+            .any(|slot| slot.view_tics.contains_key(&view))
     }
 
     /// Empties what names `views` in the sets that no work uses, which are not written before they
@@ -397,22 +414,46 @@ impl BindlessHeap {
             .enumerate()
             .filter(|&(at, _)| at != active)
         {
-            if slot.used_in_pending || slot.last_fence_seq != 0 || slot.view_counts.is_empty() {
+            if slot.used_in_pending || slot.last_fence_seq != 0 || slot.view_tics.is_empty() {
                 continue;
             }
-            let any_hit = if views.len() <= slot.view_counts.len() {
-                views.iter().any(|view| slot.view_counts.contains_key(view))
+            let any_hit = if views.len() <= slot.view_tics.len() {
+                views.iter().any(|view| slot.view_tics.contains_key(view))
             } else {
-                slot.view_counts.keys().any(|view| views.contains(view))
+                slot.view_tics.keys().any(|view| views.contains(view))
             };
             if !any_hit {
                 continue;
             }
-            slot.view_counts.retain(|view, _| !views.contains(view));
-            let gone = slot
-                .images
-                .extract_if(.., |image| views.contains(&image.view));
-            let (places, infos): (Vec<_>, Vec<_>) = gone
+            let mut gone_images: Vec<HeapImageSlot> = Vec::new();
+            if views.len() <= 32 {
+                // Fast O(k log N) path: collect exact TICs for the few retired views without
+                // scanning all populated heap slots.
+                let mut tics_to_remove: Vec<u32> = Vec::new();
+                for view in views {
+                    if let Some(tics) = slot.view_tics.remove(view) {
+                        tics_to_remove.extend(tics);
+                    }
+                }
+                tics_to_remove.sort_unstable();
+                tics_to_remove.dedup();
+                for &tic in tics_to_remove.iter().rev() {
+                    if let Ok(idx) = slot.images.binary_search_by_key(&tic, |img| img.tic) {
+                        gone_images.push(slot.images.remove(idx));
+                    }
+                }
+            } else {
+                slot.view_tics.retain(|view, _| !views.contains(view));
+                gone_images.extend(
+                    slot.images
+                        .extract_if(.., |image| views.contains(&image.view)),
+                );
+            }
+            if gone_images.is_empty() {
+                continue;
+            }
+            let (places, infos): (Vec<_>, Vec<_>) = gone_images
+                .into_iter()
                 .map(|image| {
                     let view = null_view(image.binding).unwrap_or(vk::ImageView::null());
                     let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
@@ -699,9 +740,9 @@ impl BindlessHeap {
         if let Some(slot) = self.slots.get_mut(self.active) {
             slot.images.clear();
             slot.images.extend_from_slice(images);
-            slot.view_counts.clear();
+            slot.view_tics.clear();
             for s in images {
-                add_view(&mut slot.view_counts, s.view);
+                add_view_tic(&mut slot.view_tics, s.view, s.tic);
             }
             slot.samplers.clear();
             slot.samplers.extend_from_slice(samplers);
@@ -817,28 +858,19 @@ impl BindlessHeap {
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
         }
         if let Some(cur) = self.slots.get_mut(self.active) {
-            let dec_view = |counts: &mut FxHashMap<vk::ImageView, u32>, v: vk::ImageView| {
-                if let Some(c) = counts.get_mut(&v) {
-                    if *c <= 1 {
-                        counts.remove(&v);
-                    } else {
-                        *c = c.saturating_sub(1);
-                    }
-                }
-            };
             for &u in updates {
                 match cur.images.binary_search_by_key(&u.tic, |s| s.tic) {
                     Ok(idx) => {
                         if let Some(slot) = cur.images.get_mut(idx) {
                             if slot.view != u.view {
-                                dec_view(&mut cur.view_counts, slot.view);
-                                add_view(&mut cur.view_counts, u.view);
+                                remove_view_tic(&mut cur.view_tics, slot.view, u.tic);
+                                add_view_tic(&mut cur.view_tics, u.view, u.tic);
                             }
                             *slot = u;
                         }
                     }
                     Err(idx) => {
-                        add_view(&mut cur.view_counts, u.view);
+                        add_view_tic(&mut cur.view_tics, u.view, u.tic);
                         cur.images.insert(idx, u);
                     }
                 }
@@ -846,7 +878,7 @@ impl BindlessHeap {
             for &tic in cleared_tics {
                 if let Ok(idx) = cur.images.binary_search_by_key(&tic, |s| s.tic) {
                     let removed = cur.images.remove(idx);
-                    dec_view(&mut cur.view_counts, removed.view);
+                    remove_view_tic(&mut cur.view_tics, removed.view, removed.tic);
                 }
             }
             for &(tsc, sampler) in sampler_updates {
@@ -915,8 +947,8 @@ mod tests {
                 set: vk::DescriptorSet::null(),
                 places: None,
                 owed_places: OwedPlaces::All,
-                view_counts: images.iter().fold(FxHashMap::default(), |mut m, s| {
-                    super::add_view(&mut m, s.view);
+                view_tics: images.iter().fold(FxHashMap::default(), |mut m, s| {
+                    super::add_view_tic(&mut m, s.view, s.tic);
                     m
                 }),
                 images,

@@ -31,7 +31,8 @@ use super::{
     KeplerComputeSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dCounter,
     Maxwell3dDrawSink, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dReport, Maxwell3dReportValue,
     Maxwell3dReportWrite, Maxwell3dZPassCounterOp, MaxwellComputeEngine, MaxwellFrontError,
-    MaxwellOp, MaxwellOpKind, MmeLimits, NativeQmdScheduler, NativeRootTables, Puller,
+    MaxwellI2mState, MaxwellOp, MaxwellOpKind, MmeLimits, NativeQmdScheduler, NativeRootTables,
+    Puller,
     PullerLimits, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction, TuringMmeProgramSnapshot,
     TuringMmeSharedContext,
     back_op::Front3dOp,
@@ -1866,7 +1867,15 @@ pub struct MaxwellFrontExecutor {
     compute_in_macro: bool,
     front_qmd_launch_addr: u32,
     front_inline_qmd_ctrl: u32,
+    front_inline_qmd_addr_hi: u32,
+    front_inline_qmd_addr_lo: u32,
     front_inline_qmd_words: [u32; super::engine_compute::QMD_WORDS],
+    front_compute_i2m: MaxwellI2mState,
+    front_qmd_overlays: Vec<(u64, [u32; super::engine_compute::QMD_WORDS], u64)>,
+    front_qmd_overlay_head: usize,
+    back_qmd_sched: Option<Arc<Mutex<NativeQmdScheduler>>>,
+    front_qmd_sched: NativeQmdScheduler,
+    front_qmd_current: bool,
     native_ampere_seen: bool,
     last_sync_seq: u64,
     last_op_tag: &'static str,
@@ -1927,7 +1936,15 @@ impl MaxwellFrontExecutor {
             compute_in_macro: false,
             front_qmd_launch_addr: 0,
             front_inline_qmd_ctrl: 0,
+            front_inline_qmd_addr_hi: 0,
+            front_inline_qmd_addr_lo: 0,
             front_inline_qmd_words: [0_u32; super::engine_compute::QMD_WORDS],
+            front_compute_i2m: MaxwellI2mState::default(),
+            front_qmd_overlays: Vec::new(),
+            front_qmd_overlay_head: 0,
+            back_qmd_sched: None,
+            front_qmd_sched: NativeQmdScheduler::default(),
+            front_qmd_current: true,
             native_ampere_seen: false,
             last_sync_seq: 0,
             last_op_tag: "init",
@@ -1951,6 +1968,13 @@ impl MaxwellFrontExecutor {
         self.waiters = waiters;
     }
 
+    /// Attaches the shared back-end `NativeQmdScheduler` so `GPUFront` can resync its shadow
+    /// QMD dependency table whenever `GPUBack` drains.
+    pub fn set_back_qmd_scheduler(&mut self, sched: Arc<Mutex<NativeQmdScheduler>>) {
+        self.back_qmd_sched = Some(sched);
+        self.front_qmd_current = false;
+    }
+
     /// Decides an acquire by the word that is there now, or by a release that met it since the
     /// channel first waited for it and that a later one has overwritten.
     ///
@@ -1969,7 +1993,8 @@ impl MaxwellFrontExecutor {
                 met_late.set(self.waiters.wait(self.channel, addr, payload, op));
             }
         };
-        let check = sink.check_acquire(addr, payload, op, &watch);
+        let published = self.waiters.published_word(addr);
+        let check = sink.check_acquire_with_published(addr, payload, op, published, &watch);
         if !matches!(check, Ok(check) if !check.met) {
             self.waiters.forget(self.channel);
             return check.map(|_| None);
@@ -2795,7 +2820,11 @@ impl MaxwellFrontExecutor {
                 SemaphoreAction::Acquire { addr, payload, op } => {
                     self.last_op_tag = "puller_semaphore_acquire";
                     stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
-                    if sink.check_acquire(addr, payload, op, &|| {})?.met {
+                    let published = self.waiters.published_word(addr);
+                    if sink
+                        .check_acquire_with_published(addr, payload, op, published, &|| {})?
+                        .met
+                    {
                         Ok(())
                     } else {
                         Err(GpuExecError::UnsupportedOp {
@@ -2881,6 +2910,12 @@ impl MaxwellFrontExecutor {
                     self.last_op_tag = "compute_method";
                     let mut mme_snapshot = None;
                     let mut front_applied_mme_upload = false;
+                    let mut front_i2m_event: Option<
+                        Result<Option<(I2mUploadOp, crate::GpuVAddrRange)>, ()>,
+                    > = None;
+                    let is_i2m = (viberden_hw_spec::maxwell::i2m_reg::LINE_LENGTH_IN
+                        ..=viberden_hw_spec::maxwell::i2m_reg::LOAD_INLINE_DATA)
+                        .contains(&dispatch.method);
                     if dispatch.class == MaxwellEngineClass::AmpereCompute {
                         if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
                             self.compute_in_macro = !dispatch.is_last_call;
@@ -2889,6 +2924,16 @@ impl MaxwellFrontExecutor {
                             }
                         } else if self.compute_in_macro {
                             self.compute_in_macro = false;
+                        } else if is_i2m {
+                            front_i2m_event = Some(
+                                self.front_compute_i2m
+                                    .call_method(
+                                        dispatch.method,
+                                        dispatch.argument,
+                                        DEFAULT_MAX_INLINE_UPLOAD_BYTES,
+                                    )
+                                    .map_err(|_| ()),
+                            );
                         } else if matches!(
                             dispatch.method,
                             ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER
@@ -2908,6 +2953,10 @@ impl MaxwellFrontExecutor {
                             self.front_qmd_launch_addr = dispatch.argument;
                         } else if dispatch.method == maxwell_compute_reg::INLINE_QMD_CONTROL {
                             self.front_inline_qmd_ctrl = dispatch.argument;
+                        } else if dispatch.method == maxwell_compute_reg::INLINE_QMD_ADDRESS_HIGH {
+                            self.front_inline_qmd_addr_hi = dispatch.argument;
+                        } else if dispatch.method == maxwell_compute_reg::INLINE_QMD_ADDRESS_LOW {
+                            self.front_inline_qmd_addr_lo = dispatch.argument;
                         } else if (maxwell_compute_reg::LOAD_INLINE_QMD_DATA_FIRST
                             ..=maxwell_compute_reg::LOAD_INLINE_QMD_DATA_LAST)
                             .contains(&dispatch.method)
@@ -2921,6 +2970,12 @@ impl MaxwellFrontExecutor {
                                 *slot = dispatch.argument;
                             }
                         }
+                        // If our shadow QMD table drifted and GPUBack is caught up before we push
+                        // this compute op, resync from GPUBack's scheduler cleanly (zero race).
+                        if !self.front_qmd_current && sink.back_consumed_seq() >= sink.current_seq()
+                        {
+                            self.try_retake_front_qmd_scheduler();
+                        }
                     }
                     let op_seq = sink.push_op(BackOp::ComputeMethod {
                         dispatch,
@@ -2929,7 +2984,12 @@ impl MaxwellFrontExecutor {
                         turing_gob_swap: native_ampere_mode,
                     })?;
                     if MaxwellComputeEngine::method_may_write_memory(dispatch) {
-                        let noted = self.try_note_ampere_qmd_releases(dispatch, op_seq, sink);
+                        let noted = self.try_note_ampere_qmd_releases(
+                            dispatch,
+                            front_i2m_event,
+                            op_seq,
+                            sink,
+                        );
                         sink.finish_compute_release_tracking(op_seq, noted);
                     }
                     Ok(())
@@ -2941,84 +3001,293 @@ impl MaxwellFrontExecutor {
             },
         }
     }
-    /// Decodes Ampere QMD v3.0 semaphore release slots for a direct (non-macro) compute launch so
-    /// `GPUFront` can resolve subsequent acquires without draining `GPUBack`. Returns `true` only
-    /// when every semaphore write of `dispatch` is accounted for in `sink`.
-    fn try_note_ampere_qmd_releases(
+
+    fn try_retake_front_qmd_scheduler(&mut self) {
+        if let Some(back) = &self.back_qmd_sched
+            && let Ok(guard) = back.lock()
+        {
+            self.front_qmd_sched = guard.clone();
+            self.front_qmd_current = true;
+        }
+    }
+
+    fn store_front_qmd_overlay(
+        &mut self,
+        aligned_va: u64,
+        words: [u32; super::engine_compute::QMD_WORDS],
+        op_seq: u64,
+    ) {
+        const MAX_OVERLAYS: usize = 32;
+        for slot in &mut self.front_qmd_overlays {
+            if slot.0 == aligned_va {
+                slot.1 = words;
+                slot.2 = op_seq;
+                return;
+            }
+        }
+        if self.front_qmd_overlays.len() < MAX_OVERLAYS {
+            self.front_qmd_overlays.push((aligned_va, words, op_seq));
+        } else {
+            let idx = self.front_qmd_overlay_head % MAX_OVERLAYS;
+            if let Some(slot) = self.front_qmd_overlays.get_mut(idx) {
+                *slot = (aligned_va, words, op_seq);
+            }
+            self.front_qmd_overlay_head = self.front_qmd_overlay_head.wrapping_add(1);
+        }
+    }
+
+    fn lookup_front_qmd_overlay(
         &self,
+        aligned_va: u64,
+        sink: &dyn BackOpSink,
+    ) -> Option<[u32; super::engine_compute::QMD_WORDS]> {
+        use super::engine_compute::QMD_BYTE_SIZE;
+        let overlap_seq =
+            sink.latest_inline_overlap_seq(GpuVAddr::new(aligned_va), QMD_BYTE_SIZE as u64);
+        for &(va, words, seq) in &self.front_qmd_overlays {
+            if va == aligned_va && seq >= overlap_seq {
+                return Some(words);
+            }
+        }
+        None
+    }
+
+    fn patch_front_qmd_overlay_bytes(
+        &mut self,
+        dst_va: u64,
+        bytes: &[u8],
+        op_seq: u64,
+        sink: &mut dyn BackOpSink,
+    ) {
+        use super::engine_compute::{QMD_BYTE_SIZE, QMD_WORDS};
+        const GRANULE: u64 = QMD_BYTE_SIZE as u64;
+        const GRANULE_MASK: u64 = !(GRANULE - 1);
+        let mut off = 0_usize;
+        while off < bytes.len() {
+            let cur_va = dst_va.saturating_add(u64::try_from(off).unwrap_or(0));
+            let gran_va = cur_va & GRANULE_MASK;
+            let in_gran = usize::try_from(cur_va.saturating_sub(gran_va)).unwrap_or(0);
+            let chunk = (bytes.len().saturating_sub(off)).min(QMD_BYTE_SIZE.saturating_sub(in_gran));
+            let Some(src_slice) = bytes.get(off..off.saturating_add(chunk)) else {
+                break;
+            };
+            if in_gran == 0 && chunk == QMD_BYTE_SIZE {
+                let mut words = [0_u32; QMD_WORDS];
+                let (chunks, _) = src_slice.as_chunks::<4>();
+                for (slot, &c4) in words.iter_mut().zip(chunks) {
+                    *slot = u32::from_le_bytes(c4);
+                }
+                self.store_front_qmd_overlay(gran_va, words, op_seq);
+            } else {
+                let base_words = self.lookup_front_qmd_overlay(gran_va, sink).or_else(|| {
+                    let mut raw = [0_u8; QMD_BYTE_SIZE];
+                    if !sink.try_read_qmd_nonblocking(GpuVAddr::new(gran_va), &mut raw) {
+                        return None;
+                    }
+                    let mut words = [0_u32; QMD_WORDS];
+                    let (chunks, _) = raw.as_chunks::<4>();
+                    for (slot, &c4) in words.iter_mut().zip(chunks) {
+                        *slot = u32::from_le_bytes(c4);
+                    }
+                    Some(words)
+                });
+                if let Some(mut words) = base_words {
+                    let mut raw = [0_u8; QMD_BYTE_SIZE];
+                    for (i, &w) in words.iter().enumerate() {
+                        if let Some(dst4) = raw.get_mut(i * 4..i * 4 + 4) {
+                            dst4.copy_from_slice(&w.to_le_bytes());
+                        }
+                    }
+                    if let Some(dst_patch) = raw.get_mut(in_gran..in_gran.saturating_add(chunk)) {
+                        dst_patch.copy_from_slice(src_slice);
+                    }
+                    let (chunks, _) = raw.as_chunks::<4>();
+                    for (slot, &c4) in words.iter_mut().zip(chunks) {
+                        *slot = u32::from_le_bytes(c4);
+                    }
+                    self.store_front_qmd_overlay(gran_va, words, op_seq);
+                }
+            }
+            off = off.saturating_add(chunk);
+        }
+    }
+
+    /// Decodes Ampere Compute I2M uploads and QMD v3.0 semaphore release slots on `GPUFront` using
+    /// a shadow [`NativeQmdScheduler`] + QMD overlay ring so subsequent acquires resolve without
+    /// draining `GPUBack`. Returns `true` only when every semaphore write of `dispatch` is
+    /// accounted for in `sink`.
+    fn try_note_ampere_qmd_releases(
+        &mut self,
         dispatch: super::EngineMethodDispatch,
+        front_i2m_event: Option<Result<Option<(I2mUploadOp, crate::GpuVAddrRange)>, ()>>,
         op_seq: u64,
         sink: &mut dyn BackOpSink,
     ) -> bool {
-        use super::engine_compute::{QMD_BYTE_SIZE, QMD_WORDS, QMD3_RELEASE_WORDS};
-        if dispatch.class != MaxwellEngineClass::AmpereCompute
-            || dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START
-            || dispatch.method == viberden_hw_spec::maxwell::i2m_reg::LOAD_INLINE_DATA
-        {
+        use super::engine_compute::QMD_BYTE_SIZE;
+        if dispatch.class != MaxwellEngineClass::AmpereCompute {
+            sink.note_qmd_diag(4);
             return false;
         }
-        let words: [u32; QMD_WORDS] = match dispatch.method {
+        if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
+            self.front_qmd_current = false;
+            sink.note_qmd_diag(1);
+            return false;
+        }
+        if dispatch.method == viberden_hw_spec::maxwell::i2m_reg::LOAD_INLINE_DATA {
+            match front_i2m_event {
+                Some(Ok(None)) => {
+                    sink.note_qmd_diag(0);
+                    return true;
+                }
+                Some(Ok(Some((upload, range)))) => {
+                    let is_packed_linear = matches!(
+                        upload.layout,
+                        I2mLayout::Linear {
+                            line_count: 1,
+                            ..
+                        }
+                    ) || matches!(
+                        upload.layout,
+                        I2mLayout::Linear {
+                            pitch,
+                            line_length,
+                            ..
+                        } if pitch == line_length
+                    );
+                    if is_packed_linear && upload.bytes.len() <= 4096 {
+                        self.patch_front_qmd_overlay_bytes(
+                            upload.dst_va.get(),
+                            &upload.bytes,
+                            op_seq,
+                            sink,
+                        );
+                    }
+                    sink.record_front_write_range(range.gpu_va(), range.len().get(), op_seq);
+                    sink.note_qmd_diag(0);
+                    return true;
+                }
+                _ => {
+                    sink.note_qmd_diag(4);
+                    return false;
+                }
+            }
+        }
+
+        let (signal_va, signal_arg) = match dispatch.method {
             maxwell_compute_reg::LOAD_INLINE_QMD_DATA_LAST => {
+                let inline_addr = u64::from(self.front_inline_qmd_addr_hi)
+                    .wrapping_shl(32)
+                    .wrapping_add(u64::from(self.front_inline_qmd_addr_lo))
+                    .wrapping_shl(8);
+                self.store_front_qmd_overlay(inline_addr, self.front_inline_qmd_words, op_seq);
+                sink.record_front_write_range(
+                    GpuVAddr::new(inline_addr),
+                    QMD_BYTE_SIZE as u64,
+                    op_seq,
+                );
                 let w4 = self.front_inline_qmd_words[4];
                 let immediate =
                     (self.front_inline_qmd_ctrl & (1_u32 << 24)) != 0 || (w4 & (1_u32 << 12)) == 0;
                 if !immediate {
-                    // Only wrote QMD bytes to guest memory; conservative drain if anything reads it.
-                    return false;
+                    sink.note_qmd_diag(0);
+                    return true;
                 }
-                self.front_inline_qmd_words
+                let sig_addr = u64::from(u32::try_from((inline_addr >> 8) & 0xFFFF_FFFF).unwrap_or(0))
+                    .wrapping_shl(8);
+                (sig_addr, 3_u32)
             }
             maxwell_compute_reg::SEND_SIGNALING_PCAS_B
             | maxwell_compute_reg::SEND_SIGNALING_PCAS2_B => {
-                let action = dispatch.argument & 15;
-                if !matches!(action, 2 | 3) {
-                    return false;
-                }
                 let qmd_va = u64::from(self.front_qmd_launch_addr).wrapping_shl(8);
-                let mut raw = [0_u8; QMD_BYTE_SIZE];
-                if !sink.try_read_qmd_nonblocking(GpuVAddr::new(qmd_va), &mut raw) {
-                    return false;
-                }
-                let mut parsed = [0_u32; QMD_WORDS];
-                let (chunks, _) = raw.as_chunks::<4>();
-                for (slot, &chunk) in parsed.iter_mut().zip(chunks) {
-                    *slot = u32::from_le_bytes(chunk);
-                }
-                parsed
+                (qmd_va, dispatch.argument)
             }
-            _ => return false,
-        };
-        // Only handle standalone QMD v3.0 with zero initial dependencies and no dependent QMD chain.
-        if (words[18] & 0xFF) != 0x30
-            || (words[4] & 0x100) != 0
-            || ((words[4].wrapping_shr(14)) & 0xFFFF) != 0
-            || (words[16] & 1) != 0
-        {
-            return false;
-        }
-        for base in QMD3_RELEASE_WORDS {
-            let flags = words.get(base.wrapping_add(1)).copied().unwrap_or(0);
-            if (flags & (1_u32 << 23)) == 0 {
-                continue;
-            }
-            let is_add = (flags & (1_u32 << 26)) != 0;
-            if (flags & (0x3B_u32 << 24)) != 0
-                || flags.wrapping_shr(30) != 1
-                || (is_add && (flags & (7_u32 << 20)) != 0)
-            {
+            _ => {
+                sink.note_qmd_diag(4);
                 return false;
             }
-            let lo = words.get(base).copied().unwrap_or(0);
-            let dest = u64::from(flags & 0xFF)
-                .wrapping_shl(32)
-                .wrapping_add(u64::from(lo));
-            let payload = words.get(base.wrapping_add(2)).copied().unwrap_or(0);
-            if is_add {
-                sink.note_unknown_release(GpuVAddr::new(dest), op_seq);
+        };
+
+        if !self.front_qmd_current {
+            sink.note_qmd_diag(3);
+            return false;
+        }
+
+        const MAX_CAPTURED_RELEASES: usize = 32;
+        let mut captured = [(0_u64, 0_u32, false); MAX_CAPTURED_RELEASES];
+        let mut captured_len = 0_usize;
+        let mut read_failed = false;
+        let mut overflowed = false;
+
+        let overlays = &self.front_qmd_overlays;
+        let sig_res = {
+            let mut ctx = (
+                &mut *sink,
+                &mut captured,
+                &mut captured_len,
+                &mut read_failed,
+                &mut overflowed,
+            );
+            self.front_qmd_sched.signal(
+                &mut ctx,
+                signal_va,
+                signal_arg,
+                |(sink_ref, _, _, rf, _), addr, dst_words| {
+                    let overlap_seq = sink_ref
+                        .latest_inline_overlap_seq(GpuVAddr::new(addr), QMD_BYTE_SIZE as u64);
+                    for &(ova, owords, oseq) in overlays {
+                        if ova == addr && oseq >= overlap_seq {
+                            *dst_words = owords;
+                            return true;
+                        }
+                    }
+                    let mut raw = [0_u8; QMD_BYTE_SIZE];
+                    if !sink_ref.try_read_qmd_nonblocking(GpuVAddr::new(addr), &mut raw) {
+                        **rf = true;
+                        return false;
+                    }
+                    let (chunks, _) = raw.as_chunks::<4>();
+                    for (slot, &c4) in dst_words.iter_mut().zip(chunks) {
+                        *slot = u32::from_le_bytes(c4);
+                    }
+                    true
+                },
+                |(_, cap, cap_len, _, ovf), dest_addr, payload, is_add| {
+                    if let Some(slot) = cap.get_mut(**cap_len) {
+                        *slot = (dest_addr, payload, is_add);
+                        **cap_len = cap_len.saturating_add(1);
+                        true
+                    } else {
+                        **ovf = true;
+                        false
+                    }
+                },
+                |_, _, _| true,
+            )
+        };
+
+        if sig_res.is_err() || overflowed {
+            self.front_qmd_current = false;
+            sink.note_qmd_diag(if read_failed { 2 } else { 3 });
+            return false;
+        }
+
+        for &(dest, payload, is_add) in captured.get(..captured_len).unwrap_or(&[]) {
+            let va = GpuVAddr::new(dest);
+            if !is_add {
+                sink.note_known_release(va, payload, op_seq);
+            } else if let Some(base) = sink.latest_known_release_payload(va) {
+                sink.note_known_release(va, base.wrapping_add(payload), op_seq);
+            } else if sink.is_semaphore_prefix_clean(va)
+                && let Some(base) = self.waiters.published_word(va)
+            {
+                sink.note_known_release(va, base.wrapping_add(payload), op_seq);
+            } else if let Some(base) = sink.try_read_u32_nonblocking(va) {
+                sink.note_known_release(va, base.wrapping_add(payload), op_seq);
             } else {
-                sink.note_known_release(GpuVAddr::new(dest), payload, op_seq);
+                sink.note_unknown_release(va, op_seq);
             }
         }
+        sink.note_qmd_diag(0);
         true
     }
 }
@@ -3123,6 +3392,22 @@ impl MaxwellBackExecutor {
         sink_3d.write_report(report, bus)?;
         if let Maxwell3dReportValue::Known(value) = report.value {
             self.waiters.landed(report.addr, value);
+            if report.byte_len > 4 {
+                self.waiters
+                    .forget_published(GpuVAddr::new(report.addr.get().wrapping_add(8)));
+                self.waiters
+                    .forget_published(GpuVAddr::new(report.addr.get().wrapping_add(12)));
+            }
+        } else {
+            self.waiters.forget_published(report.addr);
+            if report.byte_len > 4 {
+                self.waiters
+                    .forget_published(GpuVAddr::new(report.addr.get().wrapping_add(4)));
+                self.waiters
+                    .forget_published(GpuVAddr::new(report.addr.get().wrapping_add(8)));
+                self.waiters
+                    .forget_published(GpuVAddr::new(report.addr.get().wrapping_add(12)));
+            }
         }
         Ok(())
     }

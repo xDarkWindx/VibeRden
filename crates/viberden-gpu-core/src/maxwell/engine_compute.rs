@@ -660,6 +660,7 @@ struct NativeQmdSlotState {
 pub struct NativeQmdScheduler {
     max_states: usize,
     states: BTreeMap<u64, NativeQmdSlotState>,
+    signal_count: u64,
 }
 
 impl Default for NativeQmdScheduler {
@@ -675,7 +676,14 @@ impl NativeQmdScheduler {
         Self {
             max_states,
             states: BTreeMap::new(),
+            signal_count: 0,
         }
+    }
+
+    /// Returns the total number of `signal` invocations applied to this scheduler.
+    #[must_use]
+    pub const fn signal_count(&self) -> u64 {
+        self.signal_count
     }
 
     /// Returns the number of distinct QMD addresses currently tracked.
@@ -736,6 +744,7 @@ impl NativeQmdScheduler {
         };
 
         let mut outcome = NativeQmdSignalOutcome::default();
+        self.signal_count = self.signal_count.saturating_add(1);
         let mut idx = 0_usize;
         while idx < pending_len {
             let Some(&request) = pending.get(idx) else {

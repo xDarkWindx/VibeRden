@@ -1561,6 +1561,7 @@ impl VkMaxwell3dSink {
                         pending_async: worker_pending_async,
                         has_eager_ssbo_pending: false,
                         eager_land_armed: false,
+                        report_submit_tick: 0,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);

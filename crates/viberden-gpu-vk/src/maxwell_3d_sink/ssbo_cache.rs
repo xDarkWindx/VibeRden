@@ -3251,6 +3251,8 @@ mod hot_page_tests {
         beside: [bool; PAGES],
         /// How often each page was read.
         reads: [u32; PAGES],
+        /// A page that cannot be read.
+        unreadable: Option<usize>,
     }
 
     impl TrackedBus {
@@ -3301,6 +3303,9 @@ mod hot_page_tests {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let off = usize::try_from(gpu_va.get() - VA).unwrap();
             let read = off..off + dst.len();
+            if (self.unreadable).is_some_and(|page| read.contains(&(page * PAGE + 0x800))) {
+                return Err(GpuExecError::InvalidSurface("unreadable"));
+            }
             for reads in &mut self.reads[off / PAGE..(off + dst.len()).div_ceil(PAGE)] {
                 *reads += 1;
             }
@@ -3442,6 +3447,7 @@ mod hot_page_tests {
                     has_regions: true,
                     beside: [false; PAGES],
                     reads: [0; PAGES],
+                    unreadable: None,
                 },
                 cache: SsboContentCache {
                     hot_page_cooldown_enabled: true,
@@ -4164,6 +4170,35 @@ mod hot_page_tests {
         window.draw();
         assert_eq!(window.on_gpu[at + 0x200], 0x78);
         assert!(window.bus.waits(3), "its own bytes did not have to land");
+    }
+
+    #[test]
+    fn a_page_that_could_not_be_read_is_compared_again() {
+        const AFTER: usize = 0x800;
+        let mut window = Window::new(true);
+        for step in 1..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+            window.submit(&[(3, step)]);
+        }
+        let content_id = window.cache.entries[&VA].content_id;
+        let (at, len) = (3 * PAGE, PAGE as u64);
+        let place = at as u64;
+        window.cache.dirty_ssbos.insert_dirty_spans(
+            VA,
+            content_id,
+            1,
+            &[(place, place + len)],
+            &[(place + 0x100, place + 0x104)],
+            &[(place, VA + place, len)],
+        );
+        window.bus.gpu_write(at + 0x100, 0xD3);
+        // Nobody reports it, as the page is under comparison.
+        window.bus.ram[at + AFTER] = 0x55;
+        window.bus.unreadable = Some(3);
+        window.submit(&[]);
+        assert_ne!(window.on_gpu[at + AFTER], 0x55);
+        window.bus.unreadable = None;
+        window.draw();
+        assert_eq!(window.on_gpu[at + AFTER], 0x55);
     }
 
     /// A window may begin in the middle of a page. Bytes that wait before its start stay pending, so

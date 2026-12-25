@@ -6107,7 +6107,8 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
 enum PullerMsg {
     Submit(Box<viberden_hos::services::nvdrv::AsyncGpuSubmitJob>),
     ResumeParked(Vec<(i32, OwnedNvGpuAsView, u64)>),
-    /// A release of the GPU met the acquire of a parked channel.
+    /// A release of the GPU met the acquire of a parked channel, or the commands ran that such a
+    /// channel came with.
     ResumeReleased,
     KickPendingResume,
     BindTsg {
@@ -7071,6 +7072,7 @@ impl AsyncGpuPipelineBackend {
         let (front_tx, front_rx) =
             std::sync::mpsc::sync_channel::<PullerMsg>(front_queue_capacity.max(1));
         let (back_tx, back_rx) =
+        let told_tx = front_tx.clone();
             std::sync::mpsc::sync_channel::<BackStageMsg>(back_queue_capacity.max(1));
         let (ret_tx, ret_rx) =
             std::sync::mpsc::sync_channel::<BackReturnItem>(Self::DEFAULT_RETURN_QUEUE_CAP);
@@ -7297,6 +7299,10 @@ impl AsyncGpuPipelineBackend {
                                         GpuExecError::InvalidSurface(
                                             "missing_back_channel_executor",
                                         ),
+                            // A full queue needs no message: the front looks after each one.
+                            if back_progress.take_told() {
+                                let _ = told_tx.try_send(PullerMsg::ResumeReleased);
+                            }
                                         "back_dispatch",
                                     ));
                                 }
@@ -8236,6 +8242,8 @@ impl AsyncGpuPipelineBackend {
                             let is_released = front_executors.get(fd).is_some_and(|exec| {
                                 let consumed = front_progress.consumed_seq();
                                 exec.is_released()
+                                    || (exec.unseen_seq())
+                                        .is_some_and(|seq| front_progress.is_reached_or_tell(seq))
                                     || exec.parked_acquire().is_some_and(|acquire| {
                                         pools.release_meets(
                                             view.address_space(),

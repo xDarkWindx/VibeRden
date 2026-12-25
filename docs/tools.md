@@ -307,8 +307,9 @@ guest e quem pediu. Dezenas por quadro explicam a lentidão sozinhas. `[Stop] im
 de uma imagem a outra dentro da placa, com `image_alias=gpu` (architecture §7.4.3).
 `[Stop] buffer_landings:` faz o mesmo para os buffers que a placa escreveu. Com `--stats perf`, em `timing_ms: gpfifo(...)`,
 `rc=N/ms` é o que custou decidir draws condicionais e `cull=N` quantos eles pularam; em `p16=`, `mrdw=N/ms` e `acqw=N/ms`
-são as esperas da frente por leituras de macro e por semáforos; em `mem_diag`, `kept_away` conta acessos do jogo que
-precisaram segurar a vez da GPU.
+são as esperas da frente por leituras de macro e por semáforos (`unknown=` as por um valor que ninguém sabe ainda),
+`acqm=(queue=/memory=)` os semáforos que não esperaram (um valor na fila ou na memória já servia) e `acqp=` os que
+estacionaram o canal; em `mem_diag`, `kept_away` conta acessos do jogo que precisaram segurar a vez da GPU.
 
 **Desenho ainda não implementado:** índice mandado dentro dos comandos e `DRAW_TEXTURE` não são desenhados e
 aparecem como `maxwell3d_draw_not_implemented: inline_index` ou `: texture` nos erros do resumo.

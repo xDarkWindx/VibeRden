@@ -519,6 +519,12 @@ os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `fa
     `Back` aterrissar as faixas; revalida `invalidation_epoch` após a leitura. Uploads de programa
     MME64 emitidos *de dentro* de uma macro compute retornam erro explícito contado no modo
     enfileirado (inalterados em `exact`).
+  - **Semáforo se responde pela fila (`queued_releases.rs`).** O `Front` guarda o último valor que os
+    comandos enfileirados, de todos os canais, escrevem em cada palavra, também o do fim de um dispatch
+    (QMD). Um acquire que esse valor satisfaz segue sem esperar; sem escrita na fila, vale a palavra na
+    memória, se já satisfaz. Sem valor que sirva, o canal estaciona na hora e a escrita que o satisfaz o
+    acorda; só uma escrita de valor desconhecido faz esperar o `Back`. O que shaders, clears e blits
+    escrevem não entra na lista: nenhum acquire do stream tem ordem com eles.
   - **Desenho condicional se decide no `Back` (`render_condition.rs`).** Um `ConditionalRender` compara
     relatórios que a GPU ainda deve, e o `Front` esperaria por eles em cada um (~1100 por quadro no
     Ocarina). Ele emite `BackOp::RenderCondition` (endereço e teste) e marca `conditional` os draws e

@@ -1163,6 +1163,11 @@ struct ParkedWork {
     queue: VecDeque<QueuedWork>,
     /// Semaphore word that left the acquire unmet when it was last checked.
     word: u32,
+    /// The last command that was in the queue when the channel came to the acquire, if the word was
+    /// read before that one ran.
+    unseen_seq: Option<u64>,
+    /// The channel was parked on the first of `ops` before.
+    is_retry: bool,
 }
 
 /// Semaphore acquire that holds a channel, so a stall can say what it waits for.
@@ -2083,6 +2088,34 @@ impl MaxwellFrontExecutor {
         self.parked.is_some() && self.waiters.is_met(self.channel)
     }
 
+    /// The command after which the word of the acquire that this channel is parked on has to be read
+    /// again: draws, clears and shaders in the queue may write it, and nothing tells when they do.
+    #[must_use]
+    pub fn unseen_seq(&self) -> Option<u64> {
+        self.parked.as_ref()?.unseen_seq
+    }
+
+    /// Parks the channel on the first of the `work`, up to the command `queued`. The word was read
+    /// when the back had `consumed` that much of the queue. What comes after this look is only seen
+    /// when a release meets the acquire, or with the next request of the guest.
+    fn park(
+        &mut self,
+        mut work: ParkedWork,
+        (word, consumed): (u32, u64),
+        queued: u64,
+        stats: &mut SubmitStats,
+    ) {
+        let until = if std::mem::take(&mut work.is_retry) {
+            work.unseen_seq
+        } else {
+            Some(queued)
+        };
+        work.unseen_seq = until.filter(|&seq| consumed < seq);
+        work.word = word;
+        stats.acquire_suspensions = stats.acquire_suspensions.saturating_add(1);
+        self.parked = Some(work);
+    }
+
     /// Returns the acquire this channel is parked on.
     #[must_use]
     pub fn parked_acquire(&self) -> Option<ParkedAcquire> {
@@ -2168,7 +2201,7 @@ impl MaxwellFrontExecutor {
         let work = ParkedWork {
             ops,
             queue,
-            word: 0,
+            ..ParkedWork::default()
         };
         self.run(work, sink, &mut stats)?;
         Ok(stats)
@@ -2181,9 +2214,10 @@ impl MaxwellFrontExecutor {
         sink: &mut impl BackOpSink,
     ) -> Result<(SubmitStats, usize), GpuExecError> {
         let mut stats = SubmitStats::default();
-        let Some(parked) = self.parked.take() else {
+        let Some(mut parked) = self.parked.take() else {
             return Ok((stats, 0));
         };
+        parked.is_retry = true;
         let completed = self.run(parked, sink, &mut stats)?;
         Ok((stats, completed))
     }
@@ -2243,6 +2277,7 @@ impl MaxwellFrontExecutor {
                             pending_cbuf.flush(sink)?;
                             stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
                             self.last_op_tag = "puller_semaphore_acquire";
+                            let consumed = sink.back_consumed_seq();
                             if let Some(word) =
                                 self.unmet_acquire(sink, *addr, *payload, *compare, stats)?
                             {
@@ -2255,12 +2290,10 @@ impl MaxwellFrontExecutor {
                                     );
                                 }
                                 work.ops.push_front(op);
-                                work.word = word;
-                                stats.acquire_suspensions =
-                                    stats.acquire_suspensions.saturating_add(1);
-                                self.parked = Some(work);
+                                self.park(work, (word, consumed), sink.current_seq(), stats);
                                 return Ok(completed);
                             }
+                            work.is_retry = false;
                             continue;
                         }
                         let native_ampere = puller.is_native_ampere_mode();
@@ -2318,7 +2351,7 @@ impl MaxwellFrontExecutor {
                             let pre_sub = sink.sync_back_ns();
                             decoded.clear();
                             let channel = self.channel;
-                            let mut unmet_word = 0;
+                            let mut unmet = (0, 0);
                             let stream_res = puller.stream_words(
                                 channel,
                                 work_seq,
@@ -2554,10 +2587,11 @@ impl MaxwellFrontExecutor {
                                                 stats.semaphore_acquires =
                                                     stats.semaphore_acquires.saturating_add(1);
                                                 self.last_op_tag = "puller_semaphore_acquire";
+                                                let consumed = sink.back_consumed_seq();
                                                 if let Some(word) = self.unmet_acquire(
                                                     sink, *addr, *payload, *compare, stats,
                                                 )? {
-                                                    unmet_word = word;
+                                                    unmet = (word, consumed);
                                                     return Ok(StreamControl::ParkSemaphore(op));
                                                 }
                                                 return Ok(StreamControl::Continue);
@@ -2587,11 +2621,8 @@ impl MaxwellFrontExecutor {
                                         );
                                     }
                                     work.ops.push_back(unmet_op);
-                                    work.word = unmet_word;
                                     work.ops.extend(decoded.drain(..));
-                                    stats.acquire_suspensions =
-                                        stats.acquire_suspensions.saturating_add(1);
-                                    self.parked = Some(work);
+                                    self.park(work, unmet, sink.current_seq(), stats);
                                     return Ok(completed);
                                 }
                                 Ok(None) => {}

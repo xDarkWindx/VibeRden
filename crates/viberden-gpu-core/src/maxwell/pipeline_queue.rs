@@ -115,6 +115,8 @@ pub struct BackStageProgress {
     consumed_seq: AtomicU64,
     /// The lowest sequence that somebody waits for, [`NOBODY_WAITS`] without one.
     wanted_seq: AtomicU64,
+    /// The lowest sequence that the front wants a message about, [`NOBODY_WAITS`] without one.
+    told_seq: AtomicU64,
     disconnected: AtomicBool,
     wait_mu: Mutex<()>,
     wait_cv: Condvar,
@@ -135,6 +137,7 @@ impl BackStageProgress {
         Self {
             consumed_seq: AtomicU64::new(0),
             wanted_seq: AtomicU64::new(NOBODY_WAITS),
+            told_seq: AtomicU64::new(NOBODY_WAITS),
             disconnected: AtomicBool::new(false),
             wait_mu: Mutex::new(()),
             wait_cv: Condvar::new(),
@@ -171,6 +174,34 @@ impl BackStageProgress {
             self.wait_cv.notify_all();
         }
         is_wanted
+    }
+
+    /// Whether the back got to `seq`. If not, [`Self::take_told`] says so once it did.
+    pub fn is_reached_or_tell(&self, seq: u64) -> bool {
+        if self.consumed_seq() >= seq {
+            return true;
+        }
+        let _ = self.told_seq.fetch_min(seq, Ordering::SeqCst);
+        // The back may have got there before it could see who asks.
+        self.consumed_seq.load(Ordering::SeqCst) >= seq
+    }
+
+    /// Whether the back got to what the front asked for in [`Self::is_reached_or_tell`], once for
+    /// all that was asked so far: whoever wants to know of more asks again when it is told.
+    pub fn take_told(&self) -> bool {
+        let mut told = self.told_seq.load(Ordering::SeqCst);
+        while told <= self.consumed_seq.load(Ordering::SeqCst) {
+            match (self.told_seq).compare_exchange(
+                told,
+                NOBODY_WAITS,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(now) => told = now,
+            }
+        }
+        false
     }
 
     /// Marks `GPUBack` as disconnected and wakes every waiter immediately so `GPUFront` returns an
@@ -2718,6 +2749,104 @@ mod tests {
         assert!(progress.advance_to(25));
         assert_eq!(last.join().unwrap(), 25);
         assert!(!progress.advance_to(26));
+    }
+
+    #[test]
+    fn whoever_asks_about_a_command_is_told_once_when_it_ran() {
+        let progress = BackStageProgress::new();
+        progress.advance_to(4);
+        assert!(!progress.take_told(), "nobody asked");
+        assert!(progress.is_reached_or_tell(4) && !progress.take_told());
+        assert!(!progress.is_reached_or_tell(9) && !progress.is_reached_or_tell(6));
+        progress.advance_to(5);
+        assert!(!progress.take_told());
+        progress.advance_to(7);
+        assert!(progress.take_told() && !progress.take_told());
+        // The later one asks again.
+        assert!(progress.is_reached_or_tell(6) && !progress.is_reached_or_tell(9));
+        progress.advance_to(12);
+        assert!(progress.take_told() && !progress.take_told());
+    }
+
+    #[test]
+    fn a_parked_channel_reads_the_word_again_after_the_commands_that_it_came_with() {
+        struct SlowBridge {
+            ram: SharedTestRam,
+            consumed: u64,
+        }
+        impl FrontReadBridge for SlowBridge {
+            fn send_batch(&mut self, _: Vec<BackOp>, _: u64) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                self.consumed
+            }
+            fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+                panic!("the front waits for {target_seq}")
+            }
+            fn read_gpu_coherent(
+                &mut self,
+                gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _by: FrontRead,
+            ) -> Result<(), GpuExecError> {
+                for (at, byte) in (gpu_va.get()..).zip(dst) {
+                    *byte = *self.ram.phys.get(&self.ram.translate(at)).unwrap_or(&0);
+                }
+                Ok(())
+            }
+            fn resumes_released_channels(&self) -> bool {
+                true
+            }
+        }
+
+        let (pb_va, sem_va) = (0x0082_0000_u64, 0x0083_0000_u64);
+        let one = |method, value| [hdr(0, SubmissionMode::Increasing, method, 1), value];
+        let increment = || one(puller_method::SYNCPOINT_ACTION, 1 | (5 << 8));
+        let pb = [
+            increment(),
+            increment(),
+            one(puller_method::SEMAPHORE_ADDRESS_HIGH, 0),
+            one(puller_method::SEMAPHORE_ADDRESS_LOW, 0x0083_0000),
+            one(puller_method::SEMAPHORE_SEQUENCE, 7),
+            one(puller_method::SEMAPHORE_TRIGGER, 1),
+            increment(),
+            one(puller_method::SEMAPHORE_SEQUENCE, 9),
+            one(puller_method::SEMAPHORE_TRIGGER, 1),
+        ]
+        .concat();
+        let mut bridge = SlowBridge {
+            ram: SharedTestRam::default(),
+            consumed: 0,
+        };
+        bridge.ram.write_words_va(pb_va, &pb);
+        bridge.ram.write_words_va(sem_va, &[0; 4]);
+        let channel = ChannelHandle::from_raw_parts(1, 1).unwrap();
+        let mut front = MaxwellFrontExecutor::new(channel, GpuExecLimits::default()).unwrap();
+        let (mut pools, mut seq) = (FrontRecyclePools::new(), 0);
+        let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+        let entry = [gpfifo(pb_va, pb.len(), false)];
+        (front.submit_gpfifo(WorkSeq::new(1), &entry, &mut sink)).unwrap();
+        sink.finish().unwrap();
+        assert!(front.is_parked());
+        assert_eq!((seq, front.unseen_seq()), (2, Some(2)));
+
+        // Commands of others come, and the ones it came with have not run yet.
+        let mut retry = |consumed: u64, word: u32| {
+            bridge.consumed = consumed;
+            bridge.ram.write_words_va(sem_va, &[word]);
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            sink.push_op(BackOp::SyncpointIncrement { id: 6 }).unwrap();
+            front.resume(&mut sink).unwrap();
+            sink.finish().unwrap();
+            (front.is_parked(), front.unseen_seq())
+        };
+        assert_eq!(retry(1, 0), (true, Some(2)));
+        // They ran, and the word is what it was: more looks would never end.
+        assert_eq!(retry(2, 0), (true, None));
+        // The next acquire has commands of its own before it: three of others and one more.
+        assert_eq!(retry(2, 7), (true, Some(6)));
+        assert_eq!(retry(6, 9), (false, None));
     }
 
     /// Contract Test #9: Queue capacity = 1 with `batch_limit = 64` proves partial flush executes

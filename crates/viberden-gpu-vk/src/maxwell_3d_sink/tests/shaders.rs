@@ -514,6 +514,52 @@ fn a_shader_that_cannot_be_kept_does_not_get_the_code_of_the_one_before() {
     }
 }
 
+/// Nothing tells of a store to a page that is not watched yet, so what was read before is no longer
+/// what the watch keeps.
+#[test]
+fn what_a_core_stores_right_before_the_watch_is_read() {
+    const CODE: u64 = 0x3_0000;
+    const TABLE: u64 = 0x4_0000;
+    let mut cbufs = [None; 18];
+    cbufs[2] = Some(Maxwell3dConstBufferBinding {
+        address: GpuVAddr::new(TABLE),
+        size: 0x20,
+    });
+    let (old, new) = (shader_with_jump_table(1), shader_with_jump_table(2));
+    for (stored, code, last) in [
+        ((CODE, new.clone()), &new, 24),
+        ((TABLE + 0x1C, 40u32.to_le_bytes().to_vec()), &old, 40),
+    ] {
+        let mut bus = ResidentTestBus::new(0x10_0000);
+        bus.is_watched = true;
+        bus.inner.write_bytes(CODE, &old);
+        bus.inner.map_zero(TABLE, 0x20);
+        bus.inner.write_words(TABLE + 0x10, &[0, 8, 16, 24]);
+        bus.store_before_watch = Some(stored);
+        let mut cache = ShaderBytecodeCache::default();
+        let mut fetch = |bus: &mut ResidentTestBus| {
+            let (shader, _) = cache
+                .fetch_graphics_with_jump_tables(
+                    GpuVAddr::new(CODE),
+                    ShaderStage::Vertex,
+                    false,
+                    &cbufs,
+                    None,
+                    &DirtySsboIndex::default(),
+                    bus,
+                )
+                .unwrap();
+            shader
+        };
+        // The store may come after the draw that asks here.
+        let _ = fetch(&mut bus);
+        assert!(bus.store_before_watch.is_none(), "it was stored");
+        let shader = fetch(&mut bus);
+        assert_eq!(&shader[..code.len()], *code);
+        assert_eq!(&shader[code.len() + 12..][..4], &u32::to_le_bytes(last));
+    }
+}
+
 /// What was worked out for a draw is used again when its state comes back. The programs and their
 /// jump tables are no part of the state, so they may be others by then.
 #[test]

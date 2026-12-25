@@ -15,7 +15,6 @@ use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 use super::cbufs::{read_cbuf_word, read_native_root_table_word};
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::effective_mapping_epochs;
-use super::texture_cache::WritesSeen;
 use crate::resident_surfaces::FxHashMap;
 
 /// A `ShaderBytecode` and its hash.
@@ -545,22 +544,6 @@ pub(crate) struct ShaderBytecodeCache {
 /// one that has none is `None`.
 pub(super) type ShadersWithTables = [Option<Arc<[u8]>>; 2];
 
-/// The mappings and the writes from before a program is read.
-#[derive(Clone, Copy)]
-struct BeforeRead {
-    mappings: (Option<u64>, Option<u64>),
-    writes: WritesSeen,
-}
-
-impl BeforeRead {
-    fn now(bus: &dyn GpuMemoryBus) -> Self {
-        Self {
-            mappings: effective_mapping_epochs(bus),
-            writes: WritesSeen::now(bus),
-        }
-    }
-}
-
 impl ShaderBytecodeCache {
     fn stage_tag(stage: ShaderStage) -> u8 {
         match stage {
@@ -695,11 +678,11 @@ impl ShaderBytecodeCache {
         digest: Option<ShaderBytecodeDigest>,
         code_hash: u64,
         has_brx: bool,
-        before: BeforeRead,
+        mappings_before_read: (Option<u64>, Option<u64>),
         read: impl FnOnce(&mut dyn GpuMemoryBus) -> Result<Vec<u8>, GpuExecError>,
         bus: &mut dyn GpuMemoryBus,
     ) {
-        let (Some(gmmu_gen), host_epoch) = before.mappings else {
+        let (Some(gmmu_gen), host_epoch) = mappings_before_read else {
             return;
         };
         let len = ByteLen::new(guest_byte_len);
@@ -719,7 +702,8 @@ impl ShaderBytecodeCache {
         if bus.armed_invalidation_epoch().is_some() && page_stamps.is_empty() {
             return;
         }
-        if !before.writes.nobody_wrote(bus) && !read(bus).is_ok_and(|now| *now == *bytecode) {
+        // Nothing tells of a store to a page that is not watched yet.
+        if !read(bus).is_ok_and(|now| *now == *bytecode) {
             return;
         }
         if self.entries.len() >= MAX_SHADER_BYTECODE_CACHE_ENTRIES
@@ -849,7 +833,6 @@ impl ShaderBytecodeCache {
         }
 
         // Miss: attach jump tables once while recording exact cbuf/root-table dependencies.
-        let writes_seen = WritesSeen::now(bus);
         let mut buf = base_arc.to_vec();
         let mut raw_cbuf_spans: Vec<(u32, Maxwell3dConstBufferBinding, u64, u64)> = Vec::new();
         let mut root_deps: Vec<(u32, u32, u32)> = Vec::new();
@@ -938,11 +921,11 @@ impl ShaderBytecodeCache {
                 }
                 cbuf_deps.push((bank, cb, va, len, ep));
             }
-            // The numbers may count a write to a table that came after it was read.
+            // The numbers may count a write to a table that came after it was read, and nothing
+            // tells of a store to a page that was not watched yet.
             deps_ok = deps_ok
-                && (writes_seen.nobody_wrote(bus)
-                    || (table_words.iter())
-                        .all(|words| words.are_bound(stage_cbufs, &mut self.scratch, bus)));
+                && (table_words.iter())
+                    .all(|words| words.are_bound(stage_cbufs, &mut self.scratch, bus));
             entry.brx_variants.insert(
                 0,
                 CachedBrxVariant {
@@ -976,7 +959,7 @@ impl ShaderBytecodeCache {
         if let Some((arc, has_brx, digest, _)) = self.lookup_valid(key, gpu_va, bus) {
             return Ok((arc, has_brx, digest));
         }
-        let before = BeforeRead::now(bus);
+        let before = effective_mapping_epochs(bus);
         let read = |bus: &mut dyn GpuMemoryBus| {
             if is_ampere {
                 fetch_ampere_shader_bytecode(gpu_va, expected_stage, bus)
@@ -1035,7 +1018,7 @@ impl ShaderBytecodeCache {
         if let Some((arc, has_brx, _, code_hash)) = self.lookup_valid(key, program_va, bus) {
             return Ok((arc, has_brx, code_hash));
         }
-        let before = BeforeRead::now(bus);
+        let before = effective_mapping_epochs(bus);
         let read = |bus: &mut dyn GpuMemoryBus| {
             if is_ampere {
                 fetch_ampere_sass_instructions(program_va, bus)
@@ -1108,7 +1091,7 @@ mod tests {
                 if let Some((program, ..)) = cache.lookup_valid(key, address, bus) {
                     return program;
                 }
-                let before = BeforeRead::now(bus);
+                let before = effective_mapping_epochs(bus);
                 let read = |bus: &mut dyn GpuMemoryBus| {
                     let mut program = vec![0; len];
                     bus.read_gpu(address, &mut program).map(|()| program)

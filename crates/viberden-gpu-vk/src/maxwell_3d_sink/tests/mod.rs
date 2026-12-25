@@ -587,6 +587,8 @@ struct ResidentTestBus {
     counted: std::ops::Range<u64>,
     counted_reads: u64,
     arm_calls: u64,
+    /// What a CPU core stores right before the page is watched, which nobody hears of.
+    store_before_watch: Option<(u64, Vec<u8>)>,
     /// Virtual addresses that nobody tells about when they are written.
     untold: std::ops::Range<u64>,
     /// Pages written through `cpu_write`; every other page is still at epoch 1.
@@ -619,6 +621,7 @@ impl ResidentTestBus {
             counted: 0..0,
             counted_reads: 0,
             arm_calls: 0,
+            store_before_watch: None,
             untold: 0..0,
             page_epochs: std::collections::HashMap::new(),
             is_watched: false,
@@ -945,6 +948,11 @@ impl GpuMemoryBus for ResidentTestBus {
     ) -> Result<Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>, GpuExecError>
     {
         self.arm_calls += 1;
+        let watched = gpu_va.get()..gpu_va.get() + len.get();
+        if let Some((at, bytes)) = (self.store_before_watch).take_if(|(at, _)| watched.contains(at))
+        {
+            self.inner.write_bytes(at, &bytes);
+        }
         self.resolve_gpu_physical_ranges(gpu_va, len, &mut Vec::new())?;
         Ok(Some(self.page_stamps(gpu_va.get(), len.get())))
     }

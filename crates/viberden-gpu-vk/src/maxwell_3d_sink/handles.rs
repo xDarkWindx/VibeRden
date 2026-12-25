@@ -14,6 +14,7 @@ use viberden_types::{ContentEpoch, PageIndex, WorkSeq};
 use super::cpu_copies::CpuCopies;
 use super::dirty_records::DirtySsboRecord;
 use super::dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays, ssbo_producer_id};
+use super::landings::WrittenBytes;
 use super::lands_in_flight::InFlightLand;
 use super::surface_mirror::Surfaces;
 use super::target_layers::PackedSurface;
@@ -420,7 +421,7 @@ impl VkMaxwell3dLandHandle {
     ) -> Result<LandedSsbos, GpuExecError> {
         let start = Instant::now();
         let taken = self.dirty_ssbos.take_overlapping_phys(phys_ranges);
-        let written = taken.written_bytes();
+        let written = taken.written();
         let landed = self.readback_dirty_ssbo_records(taken, from_host);
         self.count_buffer_landing(by, phys_ranges, written, start);
         landed
@@ -430,7 +431,7 @@ impl VkMaxwell3dLandHandle {
         &self,
         by: &'static str,
         phys_ranges: &[(u64, u64)],
-        written: Option<u64>,
+        written: Option<WrittenBytes>,
         start: Instant,
     ) {
         if let Some(written) = written {
@@ -448,7 +449,7 @@ impl VkMaxwell3dLandHandle {
     ) -> Result<LandedSsbos, GpuExecError> {
         let start = Instant::now();
         let taken = self.dirty_ssbos.take_overlapping_exact_phys(phys_ranges);
-        let written = taken.written_bytes();
+        let written = taken.written();
         let landed = self.readback_dirty_ssbo_records(taken, false);
         self.count_buffer_landing(by, phys_ranges, written, start);
         landed

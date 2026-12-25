@@ -116,15 +116,23 @@ impl ImageLandings {
 #[derive(Debug, Default)]
 pub(crate) struct BufferLandings(Mutex<BTreeMap<BufferLanding, (u64, Duration)>>);
 
-/// Who read, how many bytes, and how many were written.
-type BufferLanding = (&'static str, u64, u64);
+/// Who read, how many bytes, and what was written.
+type BufferLanding = (&'static str, u64, WrittenBytes);
+
+/// What the GPU may have written to the buffers of a landing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct WrittenBytes {
+    pub(super) bytes: u64,
+    /// Whether some of them are reports of a counter.
+    pub(super) reports: bool,
+}
 
 impl BufferLandings {
     pub(super) fn record(
         &self,
         by: &'static str,
         phys_ranges: &[(u64, u64)],
-        written: u64,
+        written: WrittenBytes,
         time: Duration,
     ) {
         let lens = phys_ranges.iter().map(|&(_, len)| len);
@@ -133,7 +141,7 @@ impl BufferLandings {
         let kind = if kinds.len() < MAX_KINDS || kinds.contains_key(&kind) {
             kind
         } else {
-            (by, 0, 0)
+            (by, 0, WrittenBytes::default())
         };
         let (count, sum) = kinds.entry(kind).or_default();
         *count = count.saturating_add(1);
@@ -147,10 +155,12 @@ impl BufferLandings {
         kinds.sort_by_key(|&(_, (_, time))| std::cmp::Reverse(time));
         kinds.truncate(count);
         let named = kinds.into_iter().map(|((by, read, written), (n, time))| {
-            let kind = if (read, written) == (0, 0) {
+            let WrittenBytes { bytes, reports } = written;
+            let what = if reports { " reports" } else { "" };
+            let kind = if (read, bytes) == (0, 0) {
                 format!("{by} others")
             } else {
-                format!("{by} of 0x{read:x} written=0x{written:x}")
+                format!("{by} of 0x{read:x} written=0x{bytes:x}{what}")
             };
             (kind, n, time)
         });
@@ -256,18 +266,30 @@ mod tests {
     fn the_waits_for_buffers_that_took_longest_come_first() {
         let landings = BufferLandings::default();
         let ms = Duration::from_millis;
-        landings.record("guest", &[(0x1000, 0x1000)], 0x40, ms(2));
-        landings.record("guest", &[(0x5000, 0x1000)], 0x40, ms(3));
-        landings.record("macro", &[(0x10, 4), (0x20, 4)], 0x80, ms(9));
+        let written = |bytes, reports| WrittenBytes { bytes, reports };
+        landings.record("guest", &[(0x1000, 0x1000)], written(0x40, false), ms(2));
+        landings.record("guest", &[(0x5000, 0x1000)], written(0x40, false), ms(3));
+        landings.record("guest", &[(0x5000, 0x1000)], written(0x40, true), ms(4));
+        landings.record(
+            "macro",
+            &[(0x10, 4), (0x20, 4)],
+            written(0x80, false),
+            ms(9),
+        );
         assert_eq!(
             landings.longest(5),
             [
                 (String::from("macro of 0x8 written=0x80"), 1, ms(9)),
                 (String::from("guest of 0x1000 written=0x40"), 2, ms(5)),
+                (
+                    String::from("guest of 0x1000 written=0x40 reports"),
+                    1,
+                    ms(4)
+                ),
             ]
         );
-        for written in 0..300 {
-            landings.record("guest", &[(0, 4)], written, ms(1));
+        for bytes in 0..300 {
+            landings.record("guest", &[(0, 4)], written(bytes, false), ms(1));
         }
         assert_eq!(landings.longest(1)[0].0, "guest others");
     }

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::dirty_records::{DirtyRecords, DirtySsboRecord, Segment};
+use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
 use crate::maxwell_3d::is_report_page_id;
 use crate::resident_surfaces::{FxHashMap, FxHashSet, PhysBlockBitmap, normalize_phys_ranges};
@@ -158,10 +159,16 @@ pub(super) struct TakenSsbos {
 }
 
 impl TakenSsbos {
-    /// How much the programs may have written to these buffers, `None` if there is none.
-    pub(super) fn written_bytes(&self) -> Option<u64> {
-        let written = self.records.iter().map(DirtySsboRecord::written_bytes);
-        written.reduce(u64::saturating_add)
+    /// What the GPU may have written to these buffers, `None` if there is none.
+    pub(super) fn written(&self) -> Option<WrittenBytes> {
+        let written = self.records.iter().map(|record| WrittenBytes {
+            bytes: record.written_bytes(),
+            reports: is_report_page_id(record.content_id),
+        });
+        written.reduce(|all, record| WrittenBytes {
+            bytes: all.bytes.saturating_add(record.bytes),
+            reports: all.reports || record.reports,
+        })
     }
 }
 

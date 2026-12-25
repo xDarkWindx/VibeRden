@@ -190,7 +190,9 @@ pub const PAUSE: Test = Test {
                     fail("a paused thread went on", before, after);
                 }
                 let rc = svc::set_thread_activity(handle, 0);
-                if rc != 0 {
+                // At the end the pause can meet a target that is already in its exit, which goes
+                // through, on the console too.
+                if rc != 0 && running() {
                     fail("resume", rc.into(), target as u64);
                 }
                 me.count();

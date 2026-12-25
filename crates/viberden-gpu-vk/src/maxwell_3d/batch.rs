@@ -565,6 +565,7 @@ impl Maxwell3dVkSession {
                     // Known once it is submitted.
                     fence: u64::MAX,
                     staging: stg,
+                    refused: false,
                 };
                 staged_eager.push((cid, early));
             }

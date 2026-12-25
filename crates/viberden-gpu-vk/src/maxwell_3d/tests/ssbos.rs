@@ -8,7 +8,7 @@ use viberden_policy::PolicySet;
 use viberden_shader::{MaxwellHeader, ShaderStage};
 
 use super::super::requests::ResidentSsboUpdate;
-use super::super::ssbos::{EarlyCopy, SsboPart};
+use super::super::ssbos::{EarlyCopy, FinishedEarlyCopy, SsboPart};
 use super::super::vertex::{
     Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
     Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
@@ -982,6 +982,9 @@ fn an_early_copy_has_only_what_is_read_and_serves_each_part_of_it() {
     let first = (PART, 2 * PART);
     assert_eq!(changed(&back(&mut session, 1, &[first])), [first]);
     assert_eq!(session.resident_batch_flushes(), submissions);
+    submit(&mut session);
+    let early = &session.resident_ssbos.eager_readbacks[&1];
+    assert_eq!(early.fence, fence, "it has what is left to read");
 
     // The rest of it lands on its own, and what was not asked for stays.
     session.wait_all_in_flight_batches().unwrap();
@@ -996,6 +999,7 @@ fn an_early_copy_has_only_what_is_read_and_serves_each_part_of_it() {
     });
     drained.unwrap();
     assert_eq!(changed(&landed), [(2 * PART, 3 * PART)]);
+    assert!(session.resident_ssbos.eager_readbacks.is_empty());
     let part = usize::try_from(PART).unwrap();
     assert_eq!(owed(&session), [(0, part), (3 * part, 4 * part)]);
     let rest = back(&mut session, 1, &[(0, 4 * PART)]);
@@ -1022,6 +1026,125 @@ fn an_early_copy_does_not_serve_what_was_written_after_it() {
     let part = (0, PART);
     assert_eq!(changed(&back(&mut session, 1, &[part])), [part]);
     assert_eq!(session.resident_batch_flushes(), submissions + 1);
+
+    // The next batch copies the same bytes again if they were written.
+    let mut fences = Vec::new();
+    for _ in 0..2 {
+        let written = session.resident_ssbos.mark_dirty_range(1, 16, 4);
+        written.unwrap();
+        ask_early(&mut session, part, 6);
+        submit(&mut session);
+        fences.push(session.resident_ssbos.eager_readbacks[&1].fence);
+    }
+    assert!(fences.is_sorted_by(|a, b| a < b), "{fences:?}");
+    session.finish().unwrap();
+}
+
+#[test]
+fn an_early_copy_of_one_part_does_not_stand_for_another() {
+    let mut session = session_with_written_buffer();
+    ask_early(&mut session, (0, PART), 5);
+    submit(&mut session);
+    let second = (PART, 2 * PART);
+    let wait_for = |session: &mut Maxwell3dVkSession, spans: Vec<(u64, u64)>| {
+        let content_id = 1;
+        let parts = vec![SsboPart { content_id, spans }];
+        session.finish_early_copies(parts).unwrap();
+    };
+    wait_for(&mut session, vec![second]);
+    let submissions = session.resident_batch_flushes();
+    wait_for(&mut session, vec![(0, PART), second]);
+    for part in [second, (0, PART)] {
+        assert_eq!(changed(&back(&mut session, 1, &[part])), [part]);
+    }
+    assert_eq!(session.resident_batch_flushes(), submissions);
+    session.finish().unwrap();
+}
+
+#[test]
+fn a_copy_that_memory_refuses_is_offered_once_and_serves_whoever_asks() {
+    let mut session = session_with_written_buffer();
+    // Without the number of the write there is nothing to offer.
+    for write_seq in [5, 0] {
+        ask_early(&mut session, (0, 2 * PART), write_seq);
+        submit(&mut session);
+        assert!(session.has_pending_eager_readbacks());
+        session.wait_all_in_flight_batches().unwrap();
+        let mut offers = 0;
+        for _ in 0..2 {
+            let refuse = |_: &FinishedEarlyCopy<'_>| {
+                offers += 1;
+                false
+            };
+            session.drain_completed_eager_ssbo_readbacks(refuse).unwrap();
+            assert!(!session.has_pending_eager_readbacks());
+        }
+        assert_eq!(offers, u32::from(write_seq > 0));
+        assert!(session.resident_ssbos.eager_readbacks.contains_key(&1));
+        submit(&mut session);
+        let submissions = session.resident_batch_flushes();
+        for part in [(0, PART), (PART, 2 * PART)] {
+            assert_eq!(changed(&back(&mut session, 1, &[part])), [part]);
+        }
+        assert_eq!(session.resident_batch_flushes(), submissions);
+
+        // All of it came to memory, so the next batch that ends lets go of it.
+        submit(&mut session);
+        session.wait_all_in_flight_batches().unwrap();
+        assert!(session.resident_ssbos.eager_readbacks.is_empty());
+        let buffer = session.resident_ssbos.buffers.get_mut(&1).unwrap();
+        buffer.shadow = Some(vec![0; usize::try_from(4 * PART).unwrap()]);
+        buffer.puller_write_seq = 0;
+        let written = session.resident_ssbos.mark_dirty_range(1, 0, 4 * 0x1_0000);
+        written.unwrap();
+    }
+    session.finish().unwrap();
+}
+
+#[test]
+fn a_refused_copy_is_left_alone_while_that_of_another_buffer_comes() {
+    let mut session = session_with_written_buffer();
+    let len = usize::try_from(PART).unwrap();
+    session
+        .upload_resident_ssbos(&[upload_of(3, vec![7; len])])
+        .unwrap();
+    session.submit_pending_batch_async().unwrap();
+    let buffer = session.resident_ssbos.buffers.get_mut(&3).unwrap();
+    buffer.shadow = Some(vec![0; len]);
+    let written = session.resident_ssbos.mark_dirty_range(3, 0, len);
+    written.unwrap();
+    let mut offered = Vec::new();
+    for content_id in [1, 3] {
+        let part = SsboPart {
+            content_id,
+            spans: vec![(0, PART)],
+        };
+        let early = EarlyCopy { part, write_seq: 5 };
+        session.resident_ssbos.ask_early_copies(&[early]);
+        submit(&mut session);
+        session.wait_all_in_flight_batches().unwrap();
+        let refuse = |copy: &FinishedEarlyCopy<'_>| {
+            offered.push(copy.content_id);
+            false
+        };
+        session.drain_completed_eager_ssbo_readbacks(refuse).unwrap();
+    }
+    assert_eq!(offered, [1, 3]);
+    session.finish().unwrap();
+}
+
+#[test]
+fn a_copy_of_a_buffer_that_was_replaced_does_not_serve_the_new_one() {
+    let mut session = session_with_written_buffer();
+    ask_early(&mut session, (0, PART), 5);
+    submit(&mut session);
+    let len = usize::try_from(4 * PART).unwrap();
+    let new = upload_of(1, vec![7; len]);
+    session.upload_resident_ssbos(&[new]).unwrap();
+    // As many writes as the old one had.
+    let written = session.resident_ssbos.mark_dirty_range(1, 0, len);
+    written.unwrap();
+    assert!(changed(&back(&mut session, 1, &[(0, PART)])).is_empty());
     session.finish().unwrap();
 }
 

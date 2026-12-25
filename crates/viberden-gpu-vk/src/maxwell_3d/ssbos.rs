@@ -255,6 +255,8 @@ pub(super) struct PendingEagerSsboReadback {
     pub(super) plan: EarlyCopyPlan,
     pub(super) fence: u64,
     pub(super) staging: VkBufferEntry,
+    /// It was finished and memory did not take it. It stays for whoever asks for the bytes.
+    pub(super) refused: bool,
 }
 
 impl PendingEagerSsboReadback {
@@ -269,6 +271,13 @@ impl PendingEagerSsboReadback {
     /// Whether nobody wrote to `buffer` since.
     const fn is_current(&self, buffer: &ResidentSsboBuffer) -> bool {
         self.plan.write_gen == buffer.write_gen
+    }
+
+    /// Whether another early copy of `buffer` would have nothing that this one lacks.
+    fn is_enough(&self, buffer: &ResidentSsboBuffer) -> bool {
+        let has = |&(start, end): &(usize, usize)| self.place_of(start, end).is_some();
+        self.is_current(buffer)
+            && (self.plan.part == buffer.early_part || buffer.early_spans().iter().all(has))
     }
 }
 
@@ -479,6 +488,7 @@ impl ResidentSsboBuffers {
             match upd {
                 ResidentSsboUpdate::Evict { content_id } => {
                     self.geom_buf_cache.invalidate(*content_id);
+                    self.drop_early_copy(*content_id, transient);
                     if let Some(removed) = self.buffers.remove(content_id) {
                         self.total_bytes =
                             self.total_bytes.saturating_sub(removed.entry.size_bytes);
@@ -491,6 +501,7 @@ impl ResidentSsboBuffers {
                     host_cached,
                 } => {
                     self.geom_buf_cache.invalidate(*content_id);
+                    self.drop_early_copy(*content_id, transient);
                     if let Some(prev) = self.buffers.remove(content_id) {
                         self.total_bytes = self.total_bytes.saturating_sub(prev.entry.size_bytes);
                         transient.owned_buffers.push(prev.entry);
@@ -590,6 +601,14 @@ impl ResidentSsboBuffers {
             }
         }
         Ok(())
+    }
+
+    /// For a buffer that goes away: the next one of that name counts its writes from the start, and
+    /// the copy would pass for one of it.
+    fn drop_early_copy(&mut self, content_id: u64, transient: &mut DrawTransient) {
+        if let Some(early) = self.eager_readbacks.remove(&content_id) {
+            transient.owned_buffers.push(early.staging);
+        }
     }
 
     /// The zeros to bind for a NULL pointer that the shader may write through, `None` for any other.
@@ -780,13 +799,13 @@ impl ResidentSsboBuffers {
         }
     }
 
-    /// The buffers that the GPU wrote since their last early copy, with one to make.
+    /// The buffers with bytes to copy early that no copy has as they are now.
     pub(super) fn without_early_copy(&self) -> impl Iterator<Item = (u64, &ResidentSsboBuffer)> {
         let asked = self.asked_early.iter();
         let asked = asked.filter_map(|&id| Some((id, self.buffers.get(&id)?)));
         asked.filter(|(id, buf)| {
             let there = self.eager_readbacks.get(id);
-            there.is_none_or(|early| !early.is_current(buf)) && buf.wants_early_copy()
+            there.is_none_or(|early| !early.is_enough(buf)) && buf.wants_early_copy()
         })
     }
 
@@ -910,17 +929,19 @@ impl Maxwell3dVkSession {
     /// completion or early host landing.
     #[must_use]
     pub(crate) fn has_pending_eager_readbacks(&self) -> bool {
-        !self.resident_ssbos.eager_readbacks.is_empty()
+        let mut copies = self.resident_ssbos.eager_readbacks.values();
+        copies.any(|early| !early.refused)
     }
 
     /// Polls the timeline semaphore (non-blocking) and invokes `try_land` for any completed fresh
     /// eager SSBO readback so guest CPU reads find the bytes already landed in `HostMemory` without
-    /// faulting or draining the Puller.
+    /// faulting or draining the Puller. Offers each copy once: one that is refused stays, and
+    /// serves [`Self::readback_dirty_resident_ssbos`] until somebody writes to the buffer again.
     pub(crate) fn drain_completed_eager_ssbo_readbacks<F>(&mut self, mut try_land: F) -> Res<()>
     where
         F: FnMut(&FinishedEarlyCopy<'_>) -> bool,
     {
-        if self.resident_ssbos.eager_readbacks.is_empty() {
+        if !self.has_pending_eager_readbacks() {
             return Ok(());
         }
         let completed = {
@@ -935,22 +956,24 @@ impl Maxwell3dVkSession {
             .resident_ssbos
             .eager_readbacks
             .iter()
-            .filter_map(|(&cid, eager)| (eager.fence <= completed).then_some(cid))
+            .filter(|(_, eager)| eager.fence <= completed && !eager.refused)
+            .map(|(&cid, _)| cid)
             .collect();
         if ready_cids.is_empty() {
             return Ok(());
         }
         for cid in ready_cids {
-            let Some(eager) = self.resident_ssbos.eager_readbacks.remove(&cid) else {
+            let Some(mut eager) = self.resident_ssbos.eager_readbacks.remove(&cid) else {
                 continue;
             };
             let is_fresh = self.resident_ssbos.buffers.get(&cid).is_some_and(|buf| {
                 eager.is_current(buf)
                     && buf.shadow.is_some()
                     && !buf.dirty_on(&eager.plan.part).is_empty()
-                    && eager.plan.puller_write_seq > 0
             });
+            let mut is_done = !is_fresh;
             if is_fresh
+                && eager.plan.puller_write_seq > 0
                 && let Ok(total_usize) = usize::try_from(eager.plan.total_bytes)
                 && let Ok(live_all) = eager.staging.mapped_slice(total_usize)
                 && let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid)
@@ -996,9 +1019,13 @@ impl Maxwell3dVkSession {
                         }
                     }
                     buf.landed(part);
+                    is_done = true;
                 }
             }
-            if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
+            if !is_done {
+                eager.refused = true;
+                let _ = self.resident_ssbos.eager_readbacks.insert(cid, eager);
+            } else if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
                 self.resident_ssbos.eager_staging_pool.push(eager.staging);
             } else if let Some(ctx) = self.context.as_ref() {
                 eager.staging.destroy(ctx);

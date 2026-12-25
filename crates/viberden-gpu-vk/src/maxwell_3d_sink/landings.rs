@@ -1,8 +1,9 @@
-//! Why images drawn on the GPU went through guest memory.
+//! Why images and buffers written on the GPU went through guest memory.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use ash::vk;
 use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion};
@@ -110,6 +111,53 @@ impl ImageLandings {
     }
 }
 
+/// Counts the waits for buffers that programs wrote by who read them, how much of them and how much
+/// the programs may have written. Each is a wait for the GPU.
+#[derive(Debug, Default)]
+pub(crate) struct BufferLandings(Mutex<BTreeMap<BufferLanding, (u64, Duration)>>);
+
+/// Who read, how many bytes, and how many were written.
+type BufferLanding = (&'static str, u64, u64);
+
+impl BufferLandings {
+    pub(super) fn record(
+        &self,
+        by: &'static str,
+        phys_ranges: &[(u64, u64)],
+        written: u64,
+        time: Duration,
+    ) {
+        let lens = phys_ranges.iter().map(|&(_, len)| len);
+        let kind = (by, lens.fold(0, u64::saturating_add), written);
+        let mut kinds = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let kind = if kinds.len() < MAX_KINDS || kinds.contains_key(&kind) {
+            kind
+        } else {
+            (by, 0, 0)
+        };
+        let (count, sum) = kinds.entry(kind).or_default();
+        *count = count.saturating_add(1);
+        *sum = sum.saturating_add(time);
+    }
+
+    /// The kinds that took longest, how often each happened and the time of all of them.
+    pub(crate) fn longest(&self, count: usize) -> Vec<(String, u64, Duration)> {
+        let kinds = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kinds: Vec<_> = kinds.iter().map(|(&kind, &sum)| (kind, sum)).collect();
+        kinds.sort_by_key(|&(_, (_, time))| std::cmp::Reverse(time));
+        kinds.truncate(count);
+        let named = kinds.into_iter().map(|((by, read, written), (n, time))| {
+            let kind = if (read, written) == (0, 0) {
+                format!("{by} others")
+            } else {
+                format!("{by} of 0x{read:x} written=0x{written:x}")
+            };
+            (kind, n, time)
+        });
+        named.collect()
+    }
+}
+
 fn drawn_on<'a>(
     surfaces: Surfaces<'a, '_>,
     phys_ranges: &[(u64, u64)],
@@ -202,6 +250,26 @@ mod tests {
             ]
         );
         assert_eq!(landings.most_frequent(1).len(), 1);
+    }
+
+    #[test]
+    fn the_waits_for_buffers_that_took_longest_come_first() {
+        let landings = BufferLandings::default();
+        let ms = Duration::from_millis;
+        landings.record("guest", &[(0x1000, 0x1000)], 0x40, ms(2));
+        landings.record("guest", &[(0x5000, 0x1000)], 0x40, ms(3));
+        landings.record("macro", &[(0x10, 4), (0x20, 4)], 0x80, ms(9));
+        assert_eq!(
+            landings.longest(5),
+            [
+                (String::from("macro of 0x8 written=0x80"), 1, ms(9)),
+                (String::from("guest of 0x1000 written=0x40"), 2, ms(5)),
+            ]
+        );
+        for written in 0..300 {
+            landings.record("guest", &[(0, 4)], written, ms(1));
+        }
+        assert_eq!(landings.longest(1)[0].0, "guest others");
     }
 
     #[test]

@@ -57,6 +57,9 @@ pub struct QueuedFrontDiag {
     pub acquire_wait_equal_op: u64,
     /// Cumulative nanoseconds spent waiting for `GPUBack` progress or batch sends (when timed).
     pub wait_ns: u64,
+    /// The part of `wait_ns` that macros and semaphores waited.
+    pub macro_wait_ns: u64,
+    pub acquire_wait_ns: u64,
 }
 
 impl QueuedFrontDiag {
@@ -83,6 +86,8 @@ impl QueuedFrontDiag {
             .acquire_wait_equal_op
             .saturating_add(other.acquire_wait_equal_op);
         self.wait_ns = self.wait_ns.saturating_add(other.wait_ns);
+        self.macro_wait_ns = self.macro_wait_ns.saturating_add(other.macro_wait_ns);
+        self.acquire_wait_ns = self.acquire_wait_ns.saturating_add(other.acquire_wait_ns);
     }
 }
 
@@ -194,6 +199,29 @@ impl BackStageProgress {
     }
 }
 
+/// What the front stage reads memory for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrontRead {
+    /// Words of a command list.
+    Commands,
+    /// Words that a macro asks for.
+    Macro,
+    /// The word of a semaphore.
+    Semaphore,
+}
+
+impl FrontRead {
+    /// Name for the log.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Commands => "commands",
+            Self::Macro => "macro",
+            Self::Semaphore => "semaphore",
+        }
+    }
+}
+
 /// Transport and read-only coherent guest-memory bridge used by [`QueuedBackOpSink`].
 ///
 /// Enforces the `GPUFront` ownership boundary: `GPUFront` may publish [`BackOp`] batches, wait for
@@ -209,19 +237,19 @@ pub trait FrontReadBridge {
     /// Blocks until `GPUBack` has consumed at least `target_seq` (or errors on disconnect).
     fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError>;
 
-    /// Reads `dst.len()` bytes starting at `gpu_va` after `GPUBack` has consumed at least
-    /// `waited_seq`.
+    /// Reads `dst.len()` bytes starting at `gpu_va`. The caller has waited for `GPUBack` to
+    /// consume every op that these bytes may depend on.
     ///
     /// Implementations must:
     /// 1. Route syncpoint shim reads to `GPUBack` (after flushing/waiting all prior ops).
-    /// 2. Check `DirtySurfaceIndex`/`DirtySsboIndex` (complete up to `waited_seq`); on overlap,
+    /// 2. Check `DirtySurfaceIndex`/`DirtySsboIndex` (complete up to those ops); on overlap,
     ///    request `GPUBack` to land those ranges rather than landing on `GPUFront`.
     /// 3. Read guest RAM and revalidate `invalidation_epoch`, retrying on concurrent unmap/remap.
     fn read_gpu_coherent(
         &mut self,
         gpu_va: GpuVAddr,
         dst: &mut [u8],
-        waited_seq: u64,
+        by: FrontRead,
     ) -> Result<(), GpuExecError>;
 
     /// If `gpu_va` targets this address space's Host1x syncpoint shim, returns
@@ -618,17 +646,22 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
         }
     }
 
-    fn wait_until(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+    fn wait_until(&mut self, target_seq: u64, by: FrontRead) -> Result<(), GpuExecError> {
         if target_seq == 0 || self.bridge.back_consumed_seq() >= target_seq {
             return Ok(());
         }
         let t0 = self.timing_enabled.then(std::time::Instant::now);
         let res = self.bridge.wait_for_back_seq(target_seq);
         if let Some(t) = t0 {
-            self.diag.wait_ns = self
-                .diag
-                .wait_ns
-                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let diag = &mut self.diag;
+            diag.wait_ns = diag.wait_ns.saturating_add(ns);
+            let part = match by {
+                FrontRead::Commands => return res,
+                FrontRead::Macro => &mut diag.macro_wait_ns,
+                FrontRead::Semaphore => &mut diag.acquire_wait_ns,
+            };
+            *part = part.saturating_add(ns);
         }
         res
     }
@@ -702,10 +735,11 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             }
             if self.bridge.back_consumed_seq() < wait_seq {
                 self.diag.sync_pb_waits = self.diag.sync_pb_waits.saturating_add(1);
-                self.wait_until(wait_seq)?;
+                self.wait_until(wait_seq, FrontRead::Commands)?;
             }
         }
-        self.bridge.read_gpu_coherent(gpu_va, dst, wait_seq)
+        self.bridge
+            .read_gpu_coherent(gpu_va, dst, FrontRead::Commands)
     }
 
     fn read_macro(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
@@ -713,9 +747,9 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         let target = *self.seq;
         if target > 0 {
             self.diag.macro_read_waits = self.diag.macro_read_waits.saturating_add(1);
-            self.wait_until(target)?;
+            self.wait_until(target, FrontRead::Macro)?;
         }
-        self.bridge.read_gpu_coherent(gpu_va, dst, target)
+        self.bridge.read_gpu_coherent(gpu_va, dst, FrontRead::Macro)
     }
 
     fn read_acquire_u32(
@@ -727,11 +761,12 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         let target = *self.seq;
         if target > 0 {
             self.diag.acquire_waits = self.diag.acquire_waits.saturating_add(1);
-            self.wait_until(target)?;
+            self.wait_until(target, FrontRead::Semaphore)?;
         }
         watch();
         let mut raw = [0_u8; 4];
-        self.bridge.read_gpu_coherent(gpu_va, &mut raw, target)?;
+        self.bridge
+            .read_gpu_coherent(gpu_va, &mut raw, FrontRead::Semaphore)?;
         Ok(u32::from_le_bytes(raw))
     }
 
@@ -799,7 +834,8 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             if !pending_touches_addr {
                 watch();
                 let mut raw = [0_u8; 4];
-                self.bridge.read_gpu_coherent(gpu_va, &mut raw, consumed)?;
+                self.bridge
+                    .read_gpu_coherent(gpu_va, &mut raw, FrontRead::Semaphore)?;
                 return Ok(AcquireCheck::of(u32::from_le_bytes(raw), payload, op));
             }
         }
@@ -832,7 +868,8 @@ mod tests {
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WordCount, WorkSeq};
 
     use super::{
-        BackReturnItem, BackStageProgress, FrontReadBridge, FrontRecyclePools, QueuedBackOpSink,
+        BackReturnItem, BackStageProgress, FrontRead, FrontReadBridge, FrontRecyclePools,
+        QueuedBackOpSink,
     };
     use crate::maxwell::{
         BackDrawKind, BackOp, BackOpSink, FailClosed3dSink, GpuExecError, GpuExecLimits,
@@ -1007,7 +1044,7 @@ mod tests {
             &mut self,
             gpu_va: GpuVAddr,
             dst: &mut [u8],
-            _waited_seq: u64,
+            _by: FrontRead,
         ) -> Result<(), GpuExecError> {
             let needs_land = self
                 .ram
@@ -2732,7 +2769,7 @@ mod tests {
                 &mut self,
                 _gpu_va: GpuVAddr,
                 _dst: &mut [u8],
-                _waited_seq: u64,
+                _by: FrontRead,
             ) -> Result<(), GpuExecError> {
                 Ok(())
             }
@@ -2784,7 +2821,7 @@ mod tests {
                 &mut self,
                 gpu_va: GpuVAddr,
                 dst: &mut [u8],
-                _waited_seq: u64,
+                _by: FrontRead,
             ) -> Result<(), GpuExecError> {
                 let w = self.ram.get(&gpu_va.get()).copied().unwrap_or(0);
                 dst.copy_from_slice(&w.to_le_bytes());
@@ -2922,7 +2959,7 @@ mod tests {
             &mut self,
             gpu_va: GpuVAddr,
             dst: &mut [u8],
-            _waited_seq: u64,
+            _by: FrontRead,
         ) -> Result<(), GpuExecError> {
             dst.copy_from_slice(&1_u32.to_le_bytes());
             self.waiters.landed(gpu_va, 2);
@@ -3014,7 +3051,7 @@ mod tests {
                 &mut self,
                 gpu_va: GpuVAddr,
                 dst: &mut [u8],
-                _waited_seq: u64,
+                _by: FrontRead,
             ) -> Result<(), GpuExecError> {
                 let ram = self.ram.lock().unwrap();
                 for (i, slot) in dst.iter_mut().enumerate() {
@@ -3204,7 +3241,7 @@ mod tests {
                 &mut self,
                 _gpu_va: GpuVAddr,
                 dst: &mut [u8],
-                _waited_seq: u64,
+                _by: FrontRead,
             ) -> Result<(), GpuExecError> {
                 let bytes = self.ram_word.to_le_bytes();
                 for (d, s) in dst.iter_mut().zip(bytes.iter().cycle()) {

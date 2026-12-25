@@ -413,21 +413,44 @@ impl VkMaxwell3dLandHandle {
     /// commits the changed spans to guest RAM and disarms the producer ownership on `phys_ranges`.
     pub fn readback_overlapping_dirty_ssbos(
         &self,
+        by: &'static str,
         phys_ranges: &[(u64, u64)],
         from_host: bool,
     ) -> Result<LandedSsbos, GpuExecError> {
+        let start = Instant::now();
         let taken = self.dirty_ssbos.take_overlapping_phys(phys_ranges);
-        self.readback_dirty_ssbo_records(taken, from_host)
+        let written = taken.written_bytes();
+        let landed = self.readback_dirty_ssbo_records(taken, from_host);
+        self.count_buffer_landing(by, phys_ranges, written, start);
+        landed
+    }
+
+    fn count_buffer_landing(
+        &self,
+        by: &'static str,
+        phys_ranges: &[(u64, u64)],
+        written: Option<u64>,
+        start: Instant,
+    ) {
+        if let Some(written) = written {
+            let landings = &self.perf.buffer_landings;
+            landings.record(by, phys_ranges, written, start.elapsed());
+        }
     }
 
     /// Lands all GPU-dirty resident SSBOs whose exact compute-written byte spans overlap
     /// `phys_ranges` (read-only bus path).
     pub fn readback_overlapping_dirty_ssbos_exact(
         &self,
+        by: &'static str,
         phys_ranges: &[(u64, u64)],
     ) -> Result<LandedSsbos, GpuExecError> {
+        let start = Instant::now();
         let taken = self.dirty_ssbos.take_overlapping_exact_phys(phys_ranges);
-        self.readback_dirty_ssbo_records(taken, false)
+        let written = taken.written_bytes();
+        let landed = self.readback_dirty_ssbo_records(taken, false);
+        self.count_buffer_landing(by, phys_ranges, written, start);
+        landed
     }
 
     fn readback_dirty_ssbo_records(

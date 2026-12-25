@@ -3486,7 +3486,7 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
             let handle = sink.land_handle();
             assert!(handle.overlaps_dirty_ssbo_exact_phys_ranges(&phys));
             let landed = handle
-                .readback_overlapping_dirty_ssbos_exact(&phys)
+                .readback_overlapping_dirty_ssbos_exact("test", &phys)
                 .unwrap();
             assert_eq!(landed.entries.len(), 1);
             landed

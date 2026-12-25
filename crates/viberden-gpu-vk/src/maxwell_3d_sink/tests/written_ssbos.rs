@@ -321,7 +321,7 @@ fn a_draw_after_a_landing_registers_what_it_writes_again() {
 
         // Another thread takes the bytes, so the sink is not told.
         let landed = handle
-            .readback_overlapping_dirty_ssbos_exact(&at_start)
+            .readback_overlapping_dirty_ssbos_exact("test", &at_start)
             .unwrap();
         assert_eq!(landed.entries.len(), 1);
         landed
@@ -397,7 +397,7 @@ fn a_buffer_whose_window_is_gone_stays_until_every_landing_has_read_it() {
     assert_eq!(held(&sink), (1, vec![]));
 
     let landed = (sink.land_handle())
-        .readback_overlapping_dirty_ssbos_exact(&phys)
+        .readback_overlapping_dirty_ssbos_exact("test", &phys)
         .unwrap();
     // News of a landing before this one, whose bytes are not in memory yet.
     sink.dirty_ssbos.push_host_sync(base, content_id);

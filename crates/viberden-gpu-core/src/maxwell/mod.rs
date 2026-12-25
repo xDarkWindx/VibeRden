@@ -102,7 +102,7 @@ pub use mme_turing::{
     TuringMmeProgramStore, TuringMmeSharedContext,
 };
 pub use pipeline_queue::{
-    BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT, FrontReadBridge,
+    BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT, FrontRead, FrontReadBridge,
     FrontRecyclePools, QueuedBackOpSink, QueuedFrontDiag,
 };
 pub use puller::{

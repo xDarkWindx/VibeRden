@@ -217,6 +217,14 @@ pub(super) struct TakenSsbos {
     pub(super) in_flight: Option<InFlightLand>,
 }
 
+impl TakenSsbos {
+    /// How much the programs may have written to these buffers, `None` if there is none.
+    pub(super) fn written_bytes(&self) -> Option<u64> {
+        let written = self.records.iter().map(DirtySsboRecord::written_bytes);
+        written.reduce(u64::saturating_add)
+    }
+}
+
 pub(super) struct DirtySsboIndex {
     pub(super) count: AtomicU64,
     pub(super) mutation_gen: AtomicU64,

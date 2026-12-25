@@ -104,7 +104,7 @@ pub use handles::{
     CPU_READ, EarlySsboLandCallback, LandedSsbo, LandedSsbos, QueuedFrame, ResidentLandCommitFn,
     ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
-pub(crate) use landings::ImageLandings;
+pub(crate) use landings::{BufferLandings, ImageLandings};
 use mesh_programs::MeshProgramCache;
 use ranges::PhysRangeCache;
 pub(crate) use shader_code::ShaderBytecodeCache;
@@ -840,6 +840,13 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn image_landings(&self, count: usize) -> Vec<(String, u64)> {
         self.perf.image_landings.most_frequent(count)
+    }
+
+    /// The waits for buffers that programs wrote which took longest together: who read them, how
+    /// often, and the time.
+    #[must_use]
+    pub fn buffer_landings(&self, count: usize) -> Vec<(String, u64, Duration)> {
+        self.perf.buffer_landings.longest(count)
     }
 
     /// Copies of images made for the CPU, and its reads that they answered.

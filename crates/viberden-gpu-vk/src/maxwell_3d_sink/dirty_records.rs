@@ -64,6 +64,13 @@ impl DirtySsboRecord {
         record
     }
 
+    pub(super) fn written_bytes(&self) -> u64 {
+        let spans = self.exact_dirty_spans.iter();
+        spans.fold(0, |sum, &(start, end)| {
+            sum.saturating_add(end.saturating_sub(start))
+        })
+    }
+
     fn extend(&mut self, spans: &[(u64, u64)], exact_spans: &[(u64, u64)], segments: &[Segment]) {
         merge_disjoint_dirty_spans(&mut self.dirty_spans, spans);
         merge_disjoint_dirty_spans(&mut self.exact_dirty_spans, exact_spans);

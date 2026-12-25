@@ -25,11 +25,11 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::{
     AcquireWaiters, BackOp, BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT,
-    Fermi2dBlitSink, FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits, GpuMemoryBus,
-    GpuMemoryReader, KeplerComputeDispatchSnapshot, KeplerComputeSink, Maxwell2dBlitOp,
-    Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot, MaxwellBackExecutor,
-    MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler, ParkedAcquire,
-    QueuedBackOpSink, QueuedFrontDiag, SubmitStats, TuringMmeSharedContext,
+    Fermi2dBlitSink, FrontRead, FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits,
+    GpuMemoryBus, GpuMemoryReader, KeplerComputeDispatchSnapshot, KeplerComputeSink,
+    Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
+    MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler,
+    ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag, SubmitStats, TuringMmeSharedContext,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
@@ -447,7 +447,7 @@ impl DynamicGpuProducerLander {
                     && cb_handle.overlaps_dirty_ssbo_phys_ranges(&page_range)
                 {
                     let landed_ssbos = cb_handle
-                        .readback_overlapping_dirty_ssbos(&page_range, true)
+                        .readback_overlapping_dirty_ssbos("guest", &page_range, true)
                         .map_err(|err| fail("ssbo readback", &err))?;
                     landed_ssbos
                         .commit(|(producer_id, _, phys_segments, spans)| {
@@ -2332,6 +2332,7 @@ fn resolve_backing_ranges_into(
 /// Must execute strictly on the write-capable GPU thread (`GPUBack` or synchronous puller), never
 /// on `GPUFront` (`docs/architecture.md` §5.3).
 fn land_phys_ranges_with_guards(
+    by: &'static str,
     guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     handle: &VkMaxwell3dLandHandle,
     phys_ranges: &[(u64, u64)],
@@ -2369,9 +2370,9 @@ fn land_phys_ranges_with_guards(
     }
     if land_ssbos {
         let landed_ssbos = if exact_ssbos {
-            handle.readback_overlapping_dirty_ssbos_exact(phys_ranges)?
+            handle.readback_overlapping_dirty_ssbos_exact(by, phys_ranges)?
         } else {
-            handle.readback_overlapping_dirty_ssbos(phys_ranges, false)?
+            handle.readback_overlapping_dirty_ssbos(by, phys_ranges, false)?
         };
         landed_ssbos.commit(|(producer_id, _, phys_segments, spans)| {
             guards.iter().try_for_each(|guard| {
@@ -2439,6 +2440,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         if let (Some((phys_ranges, land_surfaces, land_ssbos)), Some(handle)) =
             (to_land, self.land_handle)
         {
+            let by = if is_write { "gpu write" } else { "gpu read" };
             if self.guards.is_empty() {
                 if land_surfaces {
                     let landed = handle.land_overlapping_phys_ranges(&phys_ranges, self)?;
@@ -2448,9 +2450,9 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                 }
                 if land_ssbos {
                     let landed_ssbos = if is_write {
-                        handle.readback_overlapping_dirty_ssbos(&phys_ranges, false)?
+                        handle.readback_overlapping_dirty_ssbos(by, &phys_ranges, false)?
                     } else {
-                        handle.readback_overlapping_dirty_ssbos_exact(&phys_ranges)?
+                        handle.readback_overlapping_dirty_ssbos_exact(by, &phys_ranges)?
                     };
                     landed_ssbos.commit(|(_, entry_base, _, spans)| {
                         spans
@@ -2464,6 +2466,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                 }
             } else {
                 land_phys_ranges_with_guards(
+                    by,
                     self.guards,
                     handle,
                     &phys_ranges,
@@ -4062,6 +4065,8 @@ struct CliPerfTiming {
     present_fallback_vram_miss: u64,
     front_ns: u64,
     front_wait_ns: u64,
+    front_macro_wait_ns: u64,
+    front_acquire_wait_ns: u64,
     front_batches: u64,
     front_sync_pb_waits: u64,
     front_macro_read_waits: u64,
@@ -4156,13 +4161,15 @@ impl CliPerfTiming {
         if self.front_batches > 0 {
             let _ = write!(
                 line,
-                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={} acqw={}(p={}/d={}/c={}/o={}/eq={}) acql={} fland={})",
+                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={}/{:.1} acqw={}/{:.1}(p={}/d={}/c={}/o={}/eq={}) acql={} fland={})",
                 Millis(self.front_ns),
                 Millis(self.front_wait_ns),
                 self.front_batches,
                 self.front_sync_pb_waits,
                 self.front_macro_read_waits,
+                Millis(self.front_macro_wait_ns),
                 self.front_acquire_waits,
+                Millis(self.front_acquire_wait_ns),
                 self.front_acquire_wait_prior,
                 self.front_acquire_wait_draw,
                 self.front_acquire_wait_compute,
@@ -4365,6 +4372,8 @@ struct CliGpuExecDiagnostics {
     first_2d_cpu_fallback: Option<String>,
     /// Drawn images that had to go through guest memory to be sampled, the most frequent first.
     image_landings: Vec<(String, u64)>,
+    /// Waits for buffers that programs wrote, those that took longest first.
+    buffer_landings: Vec<(String, u64, Duration)>,
     /// Copies of images made for the CPU, and its reads that they answered.
     cpu_copies: (u64, u64),
     /// Buffer textures: bindings served by a kept buffer, uploads, bytes uploaded.
@@ -4466,6 +4475,7 @@ impl CliGpuExecDiagnostics {
         self.rt_verify_mismatches = sink_3d.rt_verify_mismatches();
         self.rt_verify_skipped = sink_3d.rt_verify_skipped();
         self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
+        self.buffer_landings = sink_3d.buffer_landings(MAX_IMAGE_LANDINGS_IN_LOG);
         self.cpu_copies = sink_3d.cpu_copy_counts();
         self.texel_buffers = sink_3d.texel_buffer_counts();
         self.vk3d_perf = sink_3d.perf_snapshot();
@@ -4608,6 +4618,14 @@ impl CliGpuExecDiagnostics {
         self.perf_timing.front_ns = self.perf_timing.front_ns.saturating_add(front_ns);
         self.perf_timing.front_wait_ns =
             self.perf_timing.front_wait_ns.saturating_add(diag.wait_ns);
+        self.perf_timing.front_macro_wait_ns = self
+            .perf_timing
+            .front_macro_wait_ns
+            .saturating_add(diag.macro_wait_ns);
+        self.perf_timing.front_acquire_wait_ns = self
+            .perf_timing
+            .front_acquire_wait_ns
+            .saturating_add(diag.acquire_wait_ns);
         self.perf_timing.front_batches = self
             .perf_timing
             .front_batches
@@ -6357,6 +6375,7 @@ enum BackStageMsg {
         gpu_ticks: u64,
     },
     GpuVisibleForRange {
+        by: FrontRead,
         phys_ranges: Vec<(u64, u64)>,
         land_surfaces: bool,
         land_ssbos: bool,
@@ -6418,6 +6437,7 @@ struct CliFrontReadBridge<'a, 'h, 'g> {
 impl CliFrontReadBridge<'_, '_, '_> {
     fn request_back_land(
         &mut self,
+        by: FrontRead,
         phys_ranges: Vec<(u64, u64)>,
         land_surfaces: bool,
         land_ssbos: bool,
@@ -6426,6 +6446,7 @@ impl CliFrontReadBridge<'_, '_, '_> {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.back_tx
             .send(BackStageMsg::GpuVisibleForRange {
+                by,
                 phys_ranges,
                 land_surfaces,
                 land_ssbos,
@@ -6463,7 +6484,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
         &mut self,
         gpu_va: GpuVAddr,
         dst: &mut [u8],
-        _waited_seq: u64,
+        by: FrontRead,
     ) -> Result<(), GpuExecError> {
         const MAX_EPOCH_RETRIES: usize = 8;
         if dst.is_empty() {
@@ -6515,7 +6536,12 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                     )
                 });
                 if land_surfaces || land_ssbos {
-                    self.request_back_land(vec![(phys_start, len_u64)], land_surfaces, land_ssbos)?;
+                    self.request_back_land(
+                        by,
+                        vec![(phys_start, len_u64)],
+                        land_surfaces,
+                        land_ssbos,
+                    )?;
                 }
                 if let Some(primary) = self.guards.first()
                     && primary
@@ -6553,7 +6579,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                     && h.overlaps_dirty_ssbo_exact_phys_ranges(&self.scratch.phys_ranges);
                 if land_surfaces || land_ssbos {
                     let ranges = self.scratch.phys_ranges.clone();
-                    self.request_back_land(ranges, land_surfaces, land_ssbos)?;
+                    self.request_back_land(by, ranges, land_surfaces, land_ssbos)?;
                 }
             }
         }
@@ -6924,6 +6950,7 @@ impl AsyncGpuPipelineBackend {
                             back_progress.advance_to(end_seq);
                         }
                         BackStageMsg::GpuVisibleForRange {
+                            by,
                             phys_ranges,
                             land_surfaces,
                             land_ssbos,
@@ -6932,6 +6959,7 @@ impl AsyncGpuPipelineBackend {
                             let res = if let Some(ref handle) = inner.land_handle {
                                 if use_persistent {
                                     land_phys_ranges_with_guards(
+                                        by.name(),
                                         &persistent_guards,
                                         handle,
                                         &phys_ranges,
@@ -6949,6 +6977,7 @@ impl AsyncGpuPipelineBackend {
                                     }
                                     if temp_guards.len() == back_hosts.len() {
                                         land_phys_ranges_with_guards(
+                                            by.name(),
                                             &temp_guards,
                                             handle,
                                             &phys_ranges,
@@ -18125,6 +18154,12 @@ fn finish_run_session_artifacts(
         }
         for (kind, count) in &summary.gpu_exec_diag.image_landings {
             writer.write_config_line(&format!("[Stop] image_landings: count={count} {kind}"))?;
+        }
+        for (kind, count, time) in &summary.gpu_exec_diag.buffer_landings {
+            writer.write_config_line(&format!(
+                "[Stop] buffer_landings: count={count} ms={} {kind}",
+                time.as_millis()
+            ))?;
         }
         let hand_overs = summary.gpu_exec_diag.vk3d_perf.hand_overs;
         if hand_overs != 0 {

@@ -5,12 +5,10 @@
 
 use std::sync::Arc;
 
-use super::dirty_ssbo::{
-    DirtySsboSpanList, DirtySsboSpanPair, clip_segments_to_spans, merge_disjoint_dirty_spans,
-    spans_not_held,
-};
+use super::dirty_ssbo::{DirtySsboSpanList, DirtySsboSpanPair, clip_segments_to_spans};
 use crate::by_address::ByAddress;
 use crate::resident_surfaces::{FxHashMap, normalize_phys_ranges};
+use crate::spans;
 
 /// Offset in the window, physical address and length.
 pub(super) type Segment = (u64, u64, u64);
@@ -72,8 +70,8 @@ impl DirtySsboRecord {
     }
 
     fn extend(&mut self, spans: &[(u64, u64)], exact_spans: &[(u64, u64)], segments: &[Segment]) {
-        merge_disjoint_dirty_spans(&mut self.dirty_spans, spans);
-        merge_disjoint_dirty_spans(&mut self.exact_dirty_spans, exact_spans);
+        spans::merge(&mut self.dirty_spans, spans);
+        spans::merge(&mut self.exact_dirty_spans, exact_spans);
         if !segments.is_empty() {
             let mut all = [&self.phys_segments[..], segments].concat();
             all.sort_unstable();
@@ -246,8 +244,8 @@ impl DirtyRecords {
     ) -> Option<Growth> {
         let place = self.place_of(content_id)?;
         let record = self.list.get_mut(place)?;
-        let new_pages = spans_not_held(spans, &record.dirty_spans);
-        let new_bytes = spans_not_held(exact_spans, &record.exact_dirty_spans);
+        let new_pages = spans::without(spans, &record.dirty_spans);
+        let new_bytes = spans::without(exact_spans, &record.exact_dirty_spans);
         let mut new_segments = segments.to_vec();
         new_segments.sort_unstable();
         new_segments.retain(|segment| record.phys_segments.binary_search(segment).is_err());

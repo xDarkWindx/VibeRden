@@ -9,7 +9,7 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_shader::MAX_SSBO_BIND_RANGE;
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
-use super::dirty_ssbo::{DirtySsboIndex, subtract_dirty_spans};
+use super::dirty_ssbo::DirtySsboIndex;
 use super::left_out::{LeftOutPages, bytes_of, is_asked};
 use super::ranges::{effective_mapping_epochs, find_dirty_pages_in_regions, set_page_stamp};
 use super::ssbos::{
@@ -20,6 +20,7 @@ use super::texture_cache::{ArmedRegionEpochs, RegionEpochs};
 use crate::cache_budget::{CacheBudget, collect_lru};
 use crate::maxwell_3d::{ResidentSsboUpdate, Vk3dPerfAtomics};
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
+use crate::spans;
 
 pub(crate) const SSBO_BIND_RANGE_CAP_LOG: &str =
     "[VkSsboCap] range_clamped_to=16777216 reason=max_ssbo_bind_range_exceeded";
@@ -172,7 +173,7 @@ fn capture_hot_page_region_epochs(
 /// The parts of `bytes` that `written` leaves out.
 fn not_written(bytes: &Range<usize>, written: &[(u64, u64)]) -> Vec<(usize, usize)> {
     let place = |at: u64| usize::try_from(at).unwrap_or(usize::MAX);
-    subtract_dirty_spans(bytes.start as u64, bytes.end as u64, written)
+    spans::without(&[(bytes.start as u64, bytes.end as u64)], written)
         .into_iter()
         .map(|(start, end)| (place(start), place(end)))
         .collect()
@@ -729,7 +730,7 @@ impl SsboContentCache {
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
                     let (start, end) = hot.span();
-                    let beside = subtract_dirty_spans(start, end, &written);
+                    let beside = spans::without(&[(start, end)], &written);
                     if beside.is_empty() {
                         unchecked.push(idx);
                         continue;
@@ -775,7 +776,7 @@ impl SsboContentCache {
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
                     let (start, end) = hot.span();
-                    let beside = subtract_dirty_spans(start, end, &written);
+                    let beside = spans::without(&[(start, end)], &written);
                     if beside.is_empty() {
                         unchecked.push(idx);
                         continue;

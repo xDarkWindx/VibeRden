@@ -22,6 +22,7 @@ use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context_probe::vk_err;
 use crate::resident_surfaces::FxHashMap;
 use crate::resources::{VkBufferEntry, dev_handles};
+use crate::spans;
 use crate::upload_arena::UploadArena;
 use crate::{VkBackendError as E, VkHeadlessContext};
 
@@ -264,35 +265,7 @@ impl ResidentSsboBuffer {
         }
         self.dirty_min = self.dirty_min.min(start);
         self.dirty_max = self.dirty_max.max(end);
-        // Fast path: already contained in an existing interval.
-        if self
-            .dirty_spans
-            .iter()
-            .any(|&(s, e)| start >= s && end <= e)
-        {
-            return;
-        }
-        let pos = self.dirty_spans.partition_point(|&(s, _)| s < start);
-        self.dirty_spans.insert(pos, (start, end));
-        // Merge any touching or overlapping intervals.
-        let mut w = 0usize;
-        for r in 1..self.dirty_spans.len() {
-            if let (Some(&(s, e)), Some(&(_, cur_end))) =
-                (self.dirty_spans.get(r), self.dirty_spans.get(w))
-            {
-                if s <= cur_end {
-                    if let Some(slot) = self.dirty_spans.get_mut(w) {
-                        slot.1 = cur_end.max(e);
-                    }
-                } else {
-                    w = w.saturating_add(1);
-                    if let Some(slot) = self.dirty_spans.get_mut(w) {
-                        *slot = (s, e);
-                    }
-                }
-            }
-        }
-        self.dirty_spans.truncate(w.saturating_add(1));
+        spans::merge(&mut self.dirty_spans, &[(start, end)]);
     }
 }
 

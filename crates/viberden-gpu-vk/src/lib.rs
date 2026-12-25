@@ -30,6 +30,7 @@ pub(crate) mod resources;
 pub mod seams;
 pub mod shaders;
 pub(crate) mod shared_list;
+pub(crate) mod spans;
 pub(crate) mod surface_bytes;
 pub(crate) mod swapchain;
 pub(crate) mod upload_arena;

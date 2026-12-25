@@ -10,7 +10,8 @@ use viberden_policy::ReadbackEagerMode;
 use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
 
 use super::VkMaxwell3dSink;
-use super::dirty_ssbo::{EarlyLandWriteSeqStatus, ssbo_producer_id, subtract_dirty_spans};
+use super::dirty_ssbo::{EarlyLandWriteSeqStatus, ssbo_producer_id};
+use crate::spans;
 
 const PAGE_MASK: u64 = 0xFFF;
 
@@ -203,7 +204,7 @@ impl VkMaxwell3dSink {
             return Unregistered::Bytes(Arc::from([]));
         }
         let (live, _) = self.dirty_ssbos.clone_dirty_and_exact_spans(content_id);
-        let missing = subtract_dirty_spans(pages.0, pages.1, &live);
+        let missing = spans::without(&[pages], &live);
         if !missing.is_empty() {
             return Unregistered::Pages(missing);
         }

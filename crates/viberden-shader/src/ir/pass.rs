@@ -6,6 +6,7 @@ use crate::contract::{
     BindingClass, ShaderCacheKey, ShaderError, array_element_binding, cbuf_descriptor_binding,
     resolve_descriptor_binding,
 };
+use crate::ir::array_reach::array_lens;
 use crate::ir::{
     AttrId, BlockId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, LocalId,
     PointerArray, PointerTable, SsboBinding, SsboWriteExtent, StorageImageBinding,
@@ -351,6 +352,12 @@ fn finalize_collected_resources(
     } else {
         BTreeMap::new()
     };
+    let is_array = |&(_, location): &(u32, u32)| PointerArray::unpack(location).is_some();
+    let array_lens = if ssbo_map.keys().any(is_array) {
+        array_lens(program)
+    } else {
+        BTreeMap::new()
+    };
     let mut ssbos = Vec::with_capacity(ssbo_map.len());
     let mut uses_ssbo_writes = false;
     let mut arrays: Vec<SsboArray> = Vec::new();
@@ -363,7 +370,8 @@ fn finalize_collected_resources(
                 SsboArray {
                     cbuf_binding,
                     array,
-                    len: PointerArray::MAX_LEN,
+                    len: (array_lens.get(&(cbuf_binding, location)).copied())
+                        .unwrap_or(PointerArray::MAX_LEN),
                     writable,
                     min_byte_range,
                 },
@@ -673,9 +681,9 @@ struct SsboArray {
 impl SsboArray {
     /// Adds `new` to the one of `arrays` it shares elements with, or as another one.
     ///
-    /// A constant buffer often holds several arrays one after the other. Since none has a known
-    /// length, each would bind the elements of the next ones again. `new` must not start before an
-    /// earlier array of the same kind.
+    /// A constant buffer often holds several arrays one after the other. Those of a run-time index
+    /// have no known length, so each would bind the elements of the next ones again. `new` must not
+    /// start before an earlier array of the same kind.
     fn add(arrays: &mut Vec<Self>, new: Self) {
         for old in arrays.iter_mut() {
             if old.cbuf_binding == new.cbuf_binding
@@ -1046,7 +1054,7 @@ impl ReachingDefs {
     }
 }
 
-struct LocalStoreIndex {
+pub(super) struct LocalStoreIndex {
     same_block_store: BTreeMap<ValueId, ValueId>,
     /// Exact CFG-reaching `StoreLocal` values for each cross-block `LoadLocal` instruction.
     reaching_at_load: BTreeMap<ValueId, Vec<ValueId>>,
@@ -1055,7 +1063,15 @@ struct LocalStoreIndex {
 impl LocalStoreIndex {
     const MAX_ITERS: usize = 32;
 
-    fn build(program: &IrProgram) -> Self {
+    /// The values that the load `load` of a local can find there, unless they are not all known.
+    pub(super) fn stores_of(&self, load: ValueId) -> Option<&[ValueId]> {
+        match self.same_block_store.get(&load) {
+            Some(value) => Some(std::slice::from_ref(value)),
+            None => self.reaching_at_load.get(&load).map(Vec::as_slice),
+        }
+    }
+
+    pub(super) fn build(program: &IrProgram) -> Self {
         let n_blocks = program.blocks.len();
         let mut block_idx_by_id: BTreeMap<BlockId, usize> = BTreeMap::new();
         for (idx, block) in program.blocks.iter().enumerate() {

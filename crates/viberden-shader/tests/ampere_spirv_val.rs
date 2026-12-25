@@ -2943,8 +2943,8 @@ fn ampere_pointer_chosen_by_a_condition_binds_both_buffers() {
         let config = descriptor_indexing_config();
         let result = translate_ampere_compute_to_spirv(&code, 0, &config).expect(label);
         assert_spirv_val_passes(label, &result.spirv);
-        let offsets = read_only_offsets(&result);
-        assert_eq!(offsets.get(..2), Some(&[0x80, 0xB0][..]), "{label}");
+        // Those two and nothing else of the constant buffer.
+        assert_eq!(read_only_offsets(&result), [0x80, 0xB0], "{label}");
     }
 
     // Without the second write the register may hold anything: only one buffer is known.

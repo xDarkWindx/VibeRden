@@ -1,5 +1,6 @@
 //! Ampere-superset pure SSA IR (`docs/architecture.md` §8.3).
 
+mod array_reach;
 pub mod pass;
 mod pointer_table;
 
@@ -1161,8 +1162,8 @@ pub struct PointerArray {
 }
 
 impl PointerArray {
-    /// Elements a shader can reach. The real bound is not in the shader; an index past this one
-    /// reads zero, as it does past the end of the constant buffer.
+    /// Elements a shader can reach with an index of the run time. The real bound is not in the
+    /// shader; an index past this one reads zero, as it does past the end of the constant buffer.
     pub const MAX_LEN: u32 = 16;
 
     /// Where the pointer of each of the first `len` elements is, as in

@@ -1825,6 +1825,7 @@ fn execute_draw_fused_produces_exact_color_depth_stencil_readback() {
             shared_ssbos: &[],
             storage_images: &[],
             kind: DrawKind::Arrays {
+                indirect_slot: None,
                 vertex_count: 3,
                 instance_count: 1,
                 first_vertex: 0,
@@ -1899,6 +1900,7 @@ fn lone_green_draw(session: &mut Maxwell3dVkSession) -> Vec<u8> {
             shared_ssbos: &[],
             storage_images: &[],
             kind: DrawKind::Arrays {
+                indirect_slot: None,
                 vertex_count: 3,
                 instance_count: 1,
                 first_vertex: 0,
@@ -2033,6 +2035,7 @@ fn fused_draw_failure_does_not_mark_unsubmitted_texture_as_cached() {
         shared_ssbos: &[],
         storage_images: &[],
         kind: DrawKind::Arrays {
+            indirect_slot: None,
             vertex_count: 3,
             instance_count: 1,
             first_vertex: 0,
@@ -2068,6 +2071,7 @@ fn fused_draw_failure_does_not_mark_unsubmitted_texture_as_cached() {
             shared_ssbos: &[],
             storage_images: &[],
             kind: DrawKind::Arrays {
+                indirect_slot: None,
                 vertex_count: 3,
                 instance_count: 1,
                 first_vertex: 0,
@@ -2262,6 +2266,7 @@ fn fused_draw_deduplicates_pending_textures_on_two_slots() {
             shared_ssbos: &[],
             storage_images: &[],
             kind: DrawKind::Arrays {
+                indirect_slot: None,
                 vertex_count: 3,
                 instance_count: 1,
                 first_vertex: 0,
@@ -2379,6 +2384,7 @@ fn fused_draw_content_id_zero_uses_transient_without_evicting_lru() {
             shared_ssbos: &[],
             storage_images: &[],
             kind: DrawKind::Arrays {
+                indirect_slot: None,
                 vertex_count: 3,
                 instance_count: 1,
                 first_vertex: 0,

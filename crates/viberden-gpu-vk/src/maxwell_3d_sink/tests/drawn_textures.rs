@@ -775,6 +775,8 @@ fn scene_with_pools() -> Scene {
 /// Whether a draw with the texture before takes what the last one found, after `change`.
 fn is_kept(scene: &mut Scene, change: impl FnOnce(&mut ResidentTestBus)) -> bool {
     const MARK: u64 = 1000;
+    // What a draw finds is kept from the second time on.
+    show_again(scene);
     show_again(scene);
     let found = &mut scene.sink.stage_tex_bank_memo[1];
     assert!(!found.is_empty());
@@ -1269,42 +1271,44 @@ fn a_chain_with_depth_and_color_levels_goes_through_memory() {
 }
 
 #[test]
-fn the_image_of_a_chain_whose_surfaces_are_gone_serves_the_next_one() {
+fn the_image_of_a_chain_serves_the_next_surfaces_on_the_same_memory() {
     const LEVELS: u32 = 2;
     const ROUNDS: u64 = 4;
     let (levels, _, _) =
         compute_block_linear_mip_layout_stack(64, 64, 1, 1, 1, 4, 3, 0, 0, false, false, LEVELS)
             .unwrap();
     let mut scene = Scene::with_policy(GpuResidencyMode::Resident, "image_alias=gpu");
-    let paint_levels = |scene: &mut Scene, texture: u64| {
-        for (level, color) in levels.iter().zip([GREEN, BLUE]) {
+    let paint_levels = |scene: &mut Scene, texture: u64, colors: [[f32; 4]; 2]| {
+        for (level, color) in levels.iter().zip(colors) {
             let at = texture + level.offset;
             let target = block_surface(at, level.width, level.height, level.height_log2);
             scene.paint(target, 0, color);
         }
     };
-    let show = |scene: &mut Scene, texture: u64| {
+    let show = |scene: &mut Scene, texture: u64, colors: [[f32; 4]; 2]| {
         let mut header = header_of(texture, (64, 64), 3, 0x08, 2);
         header[3] |= (LEVELS - 1) << 28;
         header[7] = (LEVELS - 1) << 4;
-        assert_eq!(scene.sample(header, 0).0, bytes_of(GREEN));
-        assert_eq!(scene.sample(header, 1).0, bytes_of(BLUE));
+        for (level, color) in (0..).zip(colors) {
+            assert_eq!(scene.sample(header, level).0, bytes_of(color));
+        }
     };
     let stays = TEXTURE + 0x2_0000;
     scene.bus.inner.map_zero(stays, 0x1_0000);
-    paint_levels(&mut scene, stays);
-    show(&mut scene, stays);
-    for _ in 0..ROUNDS {
+    paint_levels(&mut scene, stays, [GREEN, BLUE]);
+    show(&mut scene, stays, [GREEN, BLUE]);
+    for round in 0..ROUNDS {
+        let colors = if round % 2 == 0 { [BLUE, RED] } else { [RED, GREEN] };
         // The other surface on the same memory takes the place of those of the levels.
         scene.paint(block_surface(TEXTURE, 256, 64, 0), 0, RED);
-        paint_levels(&mut scene, TEXTURE);
-        show(&mut scene, TEXTURE);
-        show(&mut scene, stays);
+        paint_levels(&mut scene, TEXTURE, colors);
+        show(&mut scene, TEXTURE, colors);
+        show(&mut scene, stays, [GREEN, BLUE]);
     }
     let perf = &scene.sink.perf;
     assert_eq!(perf.wk_copy_images_made.load(Ordering::Relaxed), 2);
-    // One chain in each round, and the one that stays once.
-    assert_eq!(perf.wk_mc_misses.load(Ordering::Relaxed), ROUNDS + 1);
+    // One for each texture, whatever the surfaces under it are.
+    assert_eq!(perf.wk_mc_misses.load(Ordering::Relaxed), 2);
     scene.finish();
 }
 

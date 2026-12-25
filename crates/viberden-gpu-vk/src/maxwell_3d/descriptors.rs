@@ -36,7 +36,7 @@ use crate::resources::{VkBufferEntry, dev_handles};
 use crate::upload_arena::UploadArena;
 use crate::{VkBackendError as E, VkHeadlessContext};
 
-const UNIFORM_KEEP_DIRECT_SLOTS: usize = 64;
+const UNIFORM_KEEP_DIRECT_SLOTS: usize = 1024;
 const UNIFORM_KEEP_DIRECT_MASK: usize = UNIFORM_KEEP_DIRECT_SLOTS - 1;
 
 type UniformKeepDirectSlot = (u64, u64, vk::Buffer, u64, u32);
@@ -88,7 +88,7 @@ impl UniformKeepCache {
 
     #[inline]
     pub(super) fn insert(&mut self, cbuf_id: u64, upload_u64: u64, pair: (vk::Buffer, u64)) {
-        if self.map.len() < 2048 {
+        if self.map.len() < 4096 {
             self.map.insert((cbuf_id, upload_u64), pair);
             let idx = Self::direct_idx(cbuf_id, upload_u64);
             if let Some(slot) = self.direct.get_mut(idx) {
@@ -388,10 +388,13 @@ pub(super) fn validate_cbuf_upload_range(
     Ok((min_bytes, min_usize))
 }
 
-/// Compact bitmask + 1-byte index lookup table for a draw's constant buffers (`156` bytes total
-/// instead of a 3 KiB `Option<(&[u8], u64)>` stack table or O(N^2) linear validation).
+/// Compact bitmask + optional 1-byte index lookup table for a draw's constant buffers.
+///
+/// For typical draws (`cbufs.len() <= 8`), skips initializing the 126-byte `indices` array and
+/// performs a cache-hot linear scan over the 2–8 entries.
 struct CbufIndexTable {
     seen_mask: [u32; 7],
+    indexed: bool,
     indices: [[u8; 18]; 7],
 }
 
@@ -409,10 +412,15 @@ const fn graphics_stage_index(stage: ShaderStage) -> Option<usize> {
     }
 }
 
+#[inline]
 fn validate_cbufs_compact(cbufs: &[(ShaderStage, u32, &[u8])]) -> Res<CbufIndexTable> {
-    let mut table = CbufIndexTable {
-        seen_mask: [0u32; 7],
-        indices: [[u8::MAX; 18]; 7],
+    let mut seen_mask = [0u32; 7];
+    let use_indices = cbufs.len() > 8;
+    let mut indices = if use_indices {
+        [[u8::MAX; 18]; 7]
+    } else {
+        // Zero-initialized only when not used (or elided entirely by the optimizer on `indexed == false`).
+        [[0u8; 18]; 7]
     };
     for (idx, &(stage, slot, _)) in cbufs.iter().enumerate() {
         let Some(stage_idx) = graphics_stage_index(stage) else {
@@ -422,16 +430,16 @@ fn validate_cbufs_compact(cbufs: &[(ShaderStage, u32, &[u8])]) -> Res<CbufIndexT
             .map_err(|_| E::RecorderStateViolation("unsupported_cbuf_slot"))?;
         if slot_idx < 18 {
             let bit = 1u32 << slot_idx;
-            if let Some(mask) = table.seen_mask.get_mut(stage_idx) {
+            if let Some(mask) = seen_mask.get_mut(stage_idx) {
                 if (*mask & bit) != 0 {
                     return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
                 }
                 *mask |= bit;
             }
-            if let Some(cell) = table
-                .indices
-                .get_mut(stage_idx)
-                .and_then(|slots| slots.get_mut(slot_idx))
+            if use_indices
+                && let Some(cell) = indices
+                    .get_mut(stage_idx)
+                    .and_then(|slots| slots.get_mut(slot_idx))
                 && let Ok(idx_u8) = u8::try_from(idx)
                 && idx_u8 != u8::MAX
             {
@@ -446,7 +454,11 @@ fn validate_cbufs_compact(cbufs: &[(ShaderStage, u32, &[u8])]) -> Res<CbufIndexT
             }
         }
     }
-    Ok(table)
+    Ok(CbufIndexTable {
+        seen_mask,
+        indexed: use_indices,
+        indices,
+    })
 }
 
 #[inline]
@@ -465,16 +477,18 @@ fn lookup_cbuf_compact<'a>(
         if (table.seen_mask.get(stage_idx).copied().unwrap_or(0) & bit) == 0 {
             return None;
         }
-        let idx_u8 = table
-            .indices
-            .get(stage_idx)
-            .and_then(|slots| slots.get(slot_idx))
-            .copied()
-            .unwrap_or(u8::MAX);
-        if idx_u8 != u8::MAX {
-            let idx = usize::from(idx_u8);
-            let &(_, _, bytes) = cbufs.get(idx)?;
-            return Some((bytes, cbuf_ids.get(idx).copied().unwrap_or(0)));
+        if table.indexed {
+            let idx_u8 = table
+                .indices
+                .get(stage_idx)
+                .and_then(|slots| slots.get(slot_idx))
+                .copied()
+                .unwrap_or(u8::MAX);
+            if idx_u8 != u8::MAX {
+                let idx = usize::from(idx_u8);
+                let &(_, _, bytes) = cbufs.get(idx)?;
+                return Some((bytes, cbuf_ids.get(idx).copied().unwrap_or(0)));
+            }
         }
     }
     cbufs
@@ -1471,6 +1485,7 @@ pub(super) fn prepare_descriptors(
         }
         Ok(pair)
     };
+    let has_resident_ubos = resident_ssbos.has_resident_ubos();
     let mut resolve_cbuf_desc = |spec: &CbufBindingSpec,
                                  transient: &mut DrawTransient,
                                  resident_ssbos: &mut ResidentSsboBuffers,
@@ -1478,8 +1493,9 @@ pub(super) fn prepare_descriptors(
         &mut Vec<(vk::Buffer, u64, vk::Buffer, u64)>,
     >|
      -> Res<(vk::Buffer, u64, u64)> {
-        if let Some((cid, buf_offset, len)) =
-            resident_ssbos.resident_ubo_binding(spec.stage, spec.slot)
+        if has_resident_ubos
+            && let Some((cid, buf_offset, len)) =
+                resident_ssbos.resident_ubo_binding(spec.stage, spec.slot)
         {
             let (upload_u64, _) =
                 validate_cbuf_upload_range(len, spec.bound_bytes(len), max_uniform_buffer_range)?;

@@ -24,7 +24,7 @@ use super::bindless_heap::{
     BatchTexPrepare, BindlessHeapFetch, CachedBindlessHeapState, CachedHeapCandidateSlot,
     CachedHeapMipChainCandidate, CachedHeapMipChainSlot, CachedHeapResidentSlot,
     HEAP_SLOT_BITSET_WORDS, HeapCacheOutcome, HeapMissReason, PendingHeapTexItem,
-    change_pool_words, fetch_bindless_heap, finalize_heap_decoded_tex, flush_heap_decode_batch,
+    fetch_bindless_heap, finalize_heap_decoded_tex, flush_heap_decode_batch,
     heap_tic_target, try_build_heap_mip_chain_candidate,
 };
 use super::cbufs::stage_const_buffers;
@@ -51,7 +51,7 @@ use super::storage_images::{
 use super::surface_io::{decode_supported_zeta_format, map_zeta_host_depth};
 use super::target_layers::{DrawnLayers, read_rt_layers, read_zeta_layers};
 use super::texture_cache::{
-    ArmedRegionEpochs, RegionEpochs, TextureDecodeCache, read_armed_region_epoch,
+    ArmedRegionEpochs, RegionEpochs, TextureDecodeCache, WritesSeen, read_armed_region_epoch,
 };
 use super::textures::{
     ResidentTexLookupCtx, StageWatchedEpochs, WatchedDescWord, common_sample_grid,
@@ -111,6 +111,29 @@ type DrawStageRefs<'a> = (
     Option<&'a [u64; 32]>,
 );
 
+fn hash_rt_zeta_key(
+    rts: &[Option<Maxwell3dRenderTarget>],
+    formats: &[MaxwellRtFormat],
+    zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+    depth_format: Option<MaxwellDepthFormat>,
+    zeta_writes: bool,
+    drawn_layers: DrawnLayers,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::resident_surfaces::FxHasher::default();
+    rts.len().hash(&mut h);
+    formats.len().hash(&mut h);
+    rts.hash(&mut h);
+    for &f in formats {
+        (f as u8).hash(&mut h);
+    }
+    zeta.hash(&mut h);
+    depth_format.map(|d| d as u8).hash(&mut h);
+    zeta_writes.hash(&mut h);
+    (drawn_layers as u8).hash(&mut h);
+    h.finish()
+}
+
 pub(super) struct RtZetaMemo {
     rts: [Option<Maxwell3dRenderTarget>; MAX_COLOR_ATTACHMENTS],
     rt_len: usize,
@@ -124,6 +147,8 @@ pub(super) struct RtZetaMemo {
     host_epoch: Option<u64>,
     topology_epoch: u64,
     land_epoch: u64,
+    seen_changes: Option<u64>,
+    target_bounds: (u64, u64),
     cached_reqs: Arc<CachedRtZetaReqs>,
     hit_count: u64,
     active_write_ranges: Vec<(u64, u64)>,
@@ -218,6 +243,9 @@ pub(super) struct StageTexBankMemo {
     all_static_tex_armed: bool,
     /// Combined 2 MiB physical region epochs covering all TIC/TSC pages and static textures.
     watched_region_epochs: RegionEpochs,
+    /// Lock-free 2 MiB physical region armed-invalidation epochs covering all watched pages when
+    /// `armed_invalidation_epoch.is_some()` (immune to inline cbufs and dynamic buffers in the same slab).
+    watched_armed_region_epochs: ArmedRegionEpochs,
     /// Exact 4 KiB RO-armed page stamps covering TIC/TSC pages and static textures (used when an
     /// unrelated write inside the same 2 MiB region bumps `watched_region_epochs`).
     watched_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
@@ -226,6 +254,9 @@ pub(super) struct StageTexBankMemo {
     tex_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
     /// Lock-free 2 MiB physical region epochs covering ONLY static texture pixels (`tex_page_stamps`).
     tex_region_epochs: RegionEpochs,
+    /// Lock-free 2 MiB physical region armed-invalidation epochs covering ONLY RO-armed static
+    /// texture pixels, immune to inline cbufs and dynamic UBO/TIC writes in the same 2 MiB slab.
+    tex_armed_region_epochs: ArmedRegionEpochs,
     /// Lock-free 2 MiB physical region epochs covering ONLY TIC/TSC descriptor pages, so
     /// `desc_pages_volatile` entries skip `validate_desc_words` when unrelated 2 MiB regions write.
     desc_region_epochs: RegionEpochs,
@@ -255,6 +286,8 @@ pub(super) struct StageTexBankMemo {
     /// True when `normal_tex_phys_ranges` covers every non-null texture in `normal_textures`.
     normal_tex_phys_valid: bool,
     global_write_epoch: u64,
+    non_inline_write_epoch: Option<u64>,
+    inline_page_seq: u64,
     submit_seq: u64,
     normal_textures: Arc<[DecodedTexture2d]>,
     unnorm_mask: u128,
@@ -270,6 +303,7 @@ pub(super) struct StageTexBankMemo {
     resident_guest_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     pub(super) as_tex_hits: u64,
     fb_copies: u64,
+    last_used_draw: u64,
 }
 
 impl VkMaxwell3dSink {
@@ -387,35 +421,73 @@ impl VkMaxwell3dSink {
         let mut zeta_key_info: Option<(TargetSurface, viberden_gpu_core::Maxwell3dZetaTarget)> =
             None;
 
-        if !is_verify_mode
-            && let Some(gmmu_gen) = cur_gmmu_for_memo
+        let zeta_opt = if need_ds { cmd.zeta } else { None };
+        let depth_fmt_opt = if need_ds { Some(depth_format) } else { None };
+        let rt_zeta_memo_key = if !is_verify_mode
+            && cur_gmmu_for_memo.is_some()
             && cur_mirror_for_memo != 0
             && ctx.rts.len() <= MAX_COLOR_ATTACHMENTS
             && ctx.formats.len() <= MAX_COLOR_ATTACHMENTS
-            && let Some(pos) = self.rt_zeta_memo.iter().position(|m| {
-                m.gmmu_gen == gmmu_gen
-                    && m.host_epoch == cur_host_for_memo
-                    && m.topology_epoch == cur_topology_for_memo
-                    && m.land_epoch == cur_land_for_memo
-                    && m.rt_len == ctx.rts.len()
-                    && m.fmt_len == ctx.formats.len()
-                    && m.zeta == (if need_ds { cmd.zeta } else { None })
-                    && m.depth_format == (if need_ds { Some(depth_format) } else { None })
-                    && m.zeta_writes == zeta_writes
-                    && m.drawn_layers == drawn_layers
-                    && m.formats.get(..m.fmt_len) == Some(&ctx.formats[..])
-                    && m.rts.get(..m.rt_len) == Some(&ctx.rts[..])
-            })
         {
-            if pos > 0 {
-                let entry = self.rt_zeta_memo.remove(pos);
-                self.rt_zeta_memo.insert(0, entry);
-            }
-            if let Some(m) = self.rt_zeta_memo.first() {
+            Some(hash_rt_zeta_key(
+                &ctx.rts,
+                &ctx.formats,
+                zeta_opt,
+                depth_fmt_opt,
+                zeta_writes,
+                drawn_layers,
+            ))
+        } else {
+            None
+        };
+        let rt_zeta_matches = |m: &RtZetaMemo, gmmu_gen: u64| -> bool {
+            m.gmmu_gen == gmmu_gen
+                && m.host_epoch == cur_host_for_memo
+                && m.land_epoch == cur_land_for_memo
+                && m.rt_len == ctx.rts.len()
+                && m.fmt_len == ctx.formats.len()
+                && m.zeta == zeta_opt
+                && m.depth_format == depth_fmt_opt
+                && m.zeta_writes == zeta_writes
+                && m.drawn_layers == drawn_layers
+                && m.formats.get(..m.fmt_len) == Some(&ctx.formats[..])
+                && m.rts.get(..m.rt_len) == Some(&ctx.rts[..])
+                && (m.topology_epoch == cur_topology_for_memo
+                    || m.seen_changes
+                        .is_some_and(|seen| !self.mirror.changes().any_since(seen, m.target_bounds)))
+        };
+        if let (Some(gmmu_gen), Some(key_hash)) = (cur_gmmu_for_memo, rt_zeta_memo_key) {
+            let hit_last = self
+                .last_rt_zeta
+                .as_ref()
+                .is_some_and(|(h, m)| *h == key_hash && rt_zeta_matches(m, gmmu_gen));
+            if hit_last {
+                if let Some((_, ref mut m)) = self.last_rt_zeta {
+                    if m.topology_epoch != cur_topology_for_memo {
+                        m.topology_epoch = cur_topology_for_memo;
+                        m.seen_changes = Some(self.mirror.changes().now());
+                    }
+                    active_write_ranges.extend_from_slice(&m.active_write_ranges);
+                    cached_rt_zeta_hit = Some((Arc::clone(&m.cached_reqs), m.hit_count, m.zeta));
+                }
+            } else if self
+                .rt_zeta_memo
+                .get(&key_hash)
+                .is_some_and(|m| rt_zeta_matches(m, gmmu_gen))
+                && let Some(mut m) = self.rt_zeta_memo.remove(&key_hash)
+            {
+                if m.topology_epoch != cur_topology_for_memo {
+                    m.topology_epoch = cur_topology_for_memo;
+                    m.seen_changes = Some(self.mirror.changes().now());
+                }
                 active_write_ranges.extend_from_slice(&m.active_write_ranges);
                 cached_rt_zeta_hit = Some((Arc::clone(&m.cached_reqs), m.hit_count, m.zeta));
+                if let Some((prev_h, prev_m)) = self.last_rt_zeta.replace((key_hash, m)) {
+                    self.rt_zeta_memo.insert(prev_h, prev_m);
+                }
             }
-        } else {
+        }
+        if cached_rt_zeta_hit.is_none() {
             for (opt_rt, fmt) in ctx.rts.iter().zip(ctx.formats.iter().copied()) {
                 if let Some(rt) = opt_rt {
                     let surface = build_rt_resident_key(
@@ -557,13 +629,15 @@ impl VkMaxwell3dSink {
 
         let opt_heap_bindings =
             opt_stages_ref.map_or(0, OptionalDrawStages::bindless_heap_bindings);
-        let heap_preload_tx = (self.config.residency_mode == GpuResidencyMode::Resident
-            && (vs_tr_ref.resources.bindless_heap_bindings
-                | fs_tr_ref.resources.bindless_heap_bindings
-                | opt_heap_bindings)
-                != 0)
-            .then(|| self.ensure_worker().ok().cloned())
-            .flatten();
+        let uses_bindless_heap = (vs_tr_ref.resources.bindless_heap_bindings
+            | fs_tr_ref.resources.bindless_heap_bindings
+            | opt_heap_bindings)
+            != 0;
+        let can_preload_heap =
+            self.config.residency_mode == GpuResidencyMode::Resident && uses_bindless_heap;
+        if can_preload_heap && self.worker.is_none() {
+            let _ = self.ensure_worker();
+        }
         let land_handle = &self.cached_land_handle;
         let surfaces = self.mirror.surfaces(&snapshots);
         let mut res_tex_ctx = ResidentTexLookupCtx {
@@ -605,12 +679,17 @@ impl VkMaxwell3dSink {
         let t_tex = self.perf.start_timer();
         let root_tables = cmd.native_root_tables.as_deref();
         let cur_global_tex = bus.global_write_epoch();
+        let cur_non_inline_tex = bus.non_inline_write_epoch();
+        let cur_inline_seq_tex = self.cbuf_read_cache.inline_page_epochs.seq();
         let cur_armed_tex = bus.armed_invalidation_epoch();
         let cur_evict_gen = self.texture_cache.eviction_gen;
+        self.draw_seq = self.draw_seq.wrapping_add(1);
+        let cur_draw_seq = self.draw_seq;
         let mut normal_textures = std::mem::take(&mut self.scratch_normal_textures);
         normal_textures.clear();
         let [mut vs_bank, mut fs_bank] = [StageTexBank::default(), StageTexBank::default()];
         let [vs_bank_memo, fs_bank_memo] = &mut self.stage_tex_bank_memo;
+        let [vs_bank_seen, fs_bank_seen] = &mut self.stage_tex_bank_seen;
         let allow_bank_arc = !is_verify_mode && storage_img_ranges.is_empty();
         let mut stage_handles = std::mem::take(&mut self.scratch_tex_handles);
         let mut raw_watched = std::mem::take(&mut self.scratch_raw_watched);
@@ -626,10 +705,11 @@ impl VkMaxwell3dSink {
             0
         };
         let use_snap_map_tex = self.cached_mirror_epoch != 0 && surfaces.are_current();
-        for (bank, bank_memo, stage, bindings, shader_key_opt, stage_cbufs) in [
+        for (bank, bank_memo, bank_seen, stage, bindings, shader_key_opt, stage_cbufs) in [
             (
                 &mut vs_bank,
                 vs_bank_memo,
+                vs_bank_seen,
                 first_stage(cmd),
                 &vs_tr_ref.resources.textures_2d,
                 vs_key_ref,
@@ -638,6 +718,7 @@ impl VkMaxwell3dSink {
             (
                 &mut fs_bank,
                 fs_bank_memo,
+                fs_bank_seen,
                 ShaderStage::Fragment,
                 &fs_tr_ref.resources.textures_2d,
                 fs_key_ref,
@@ -655,6 +736,7 @@ impl VkMaxwell3dSink {
                 root_tables,
                 cmd.bindless_texture_cb_slot,
                 ctx.via_header_index,
+                Some(&mut self.cbuf_read_cache),
                 bus,
                 &mut stage_handles,
             )?;
@@ -717,9 +799,16 @@ impl VkMaxwell3dSink {
                         )
                 };
                 let normal_ok = if m.normal_tex_phys_valid {
-                    let (min, max) = (m.normal_tex_phys_min, m.normal_tex_phys_max);
-                    untouched((min, max))
-                        || !self.mirror.covers_any(&m.normal_tex_phys_ranges, min, max)
+                    if m.normal_tex_phys_ranges.is_empty() {
+                        true
+                    } else {
+                        let (min, max) = (m.normal_tex_phys_min, m.normal_tex_phys_max);
+                        let exact_untouched = m.seen_changes.is_some_and(|seen| {
+                            !changes.any_since_ranges(seen, &m.normal_tex_phys_ranges)
+                        });
+                        exact_untouched
+                            || !self.mirror.covers_any(&m.normal_tex_phys_ranges, min, max)
+                    }
                 } else {
                     untouched((0, u64::MAX))
                 };
@@ -740,6 +829,7 @@ impl VkMaxwell3dSink {
                 } else {
                     let pre_res_armed = bus.armed_invalidation_epoch();
                     let mut clean_res_stamps: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
+                    let mut clean_res_ids: Vec<(u64, &[(PageIndex, ContentEpoch)])> = Vec::new();
                     let mut all_dirty_now = true;
                     let rbs_lookup_ok = m.resident_bindings.iter_mut().all(|(rb, _)| match &mut rb
                         .source
@@ -763,6 +853,7 @@ impl VkMaxwell3dSink {
                                 false
                             } else {
                                 clean_res_stamps.push(&s.page_stamps);
+                                clean_res_ids.push((s.image_id, &s.page_stamps));
                                 *handle = s.handle;
                                 true
                             }
@@ -780,23 +871,68 @@ impl VkMaxwell3dSink {
                                             false
                                         } else {
                                             clean_res_stamps.push(&s.page_stamps);
+                                            clean_res_ids.push((s.image_id, &s.page_stamps));
                                             true
                                         }
                                     }
                                 })
                             }),
                     });
-                    // Capture lock-free region epochs BEFORE `validate_gpu_page_epochs` so any
+                    // Capture lock-free region epochs BEFORE validating clean surfaces so any
                     // concurrent CPU write either fails validation or bumps the epoch after.
-                    let pre_res_regions = if rbs_lookup_ok && !clean_res_stamps.is_empty() {
-                        ArmedRegionEpochs::capture_from_slices(bus, &clean_res_stamps)
+                    let writes_seen = WritesSeen::now(bus);
+                    let mut rbs_still_valid = rbs_lookup_ok;
+                    let mut any_slow_validated = false;
+                    if rbs_still_valid && !clean_res_ids.is_empty() {
+                        if let Some(armed) = pre_res_armed {
+                            if self.validated_clean_surfaces.len() > 1024 {
+                                self.validated_clean_surfaces.clear();
+                            }
+                            for &(img_id, stamps) in &clean_res_ids {
+                                let ptr = stamps.as_ptr() as usize;
+                                if let Some((c_ptr, c_armed, c_regs)) =
+                                    self.validated_clean_surfaces.get_mut(&img_id)
+                                    && *c_ptr == ptr
+                                {
+                                    if *c_armed == armed {
+                                        continue;
+                                    }
+                                    if !c_regs.is_empty() && c_regs.is_valid(bus) {
+                                        *c_armed = armed;
+                                        continue;
+                                    }
+                                }
+                                any_slow_validated = true;
+                                let pre_surf_armed = bus.armed_invalidation_epoch();
+                                let pre_surf_regs = ArmedRegionEpochs::capture(bus, stamps);
+                                if !bus.validate_gpu_page_epochs(stamps) {
+                                    rbs_still_valid = false;
+                                    break;
+                                }
+                                if let Some(a) = pre_surf_armed {
+                                    self.validated_clean_surfaces
+                                        .insert(img_id, (ptr, a, pre_surf_regs));
+                                }
+                            }
+                        } else {
+                            any_slow_validated = true;
+                            rbs_still_valid = clean_res_stamps
+                                .iter()
+                                .all(|stamps| bus.validate_gpu_page_epochs(stamps));
+                        }
+                    }
+                    let pre_res_regions = if rbs_still_valid && !clean_res_stamps.is_empty() {
+                        if !any_slow_validated && !m.res_region_epochs.is_empty() {
+                            let mut regions = m.res_region_epochs.clone();
+                            regions.follow(writes_seen, bus);
+                            regions
+                        } else {
+                            ArmedRegionEpochs::capture_from_slices(bus, &clean_res_stamps)
+                                .read_since(writes_seen, bus)
+                        }
                     } else {
                         ArmedRegionEpochs::NONE
                     };
-                    let rbs_still_valid = rbs_lookup_ok
-                        && clean_res_stamps
-                            .iter()
-                            .all(|stamps| bus.validate_gpu_page_epochs(stamps));
                     if rbs_still_valid {
                         m.all_resident_dirty = all_dirty_now;
                         m.res_armed_epoch = (!all_dirty_now && !pre_res_regions.is_empty())
@@ -844,27 +980,46 @@ impl VkMaxwell3dSink {
                 }
                 let coherent = if ssbo_clean {
                     let validate_tex_ok = |m: &mut StageTexBankMemo,
-                                           texture_cache: &TextureDecodeCache,
+                                           texture_cache: &mut TextureDecodeCache,
                                            bus: &dyn GpuMemoryBus|
                      -> bool {
-                        if (m.tex_region_epochs.is_empty() && m.tex_page_stamps.is_empty())
+                        if (m.tex_region_epochs.is_empty()
+                            && m.tex_armed_region_epochs.is_empty()
+                            && m.tex_page_stamps.is_empty())
                             || (m.tex_armed_invalidation_epoch.is_some()
                                 && cur_armed_tex == m.tex_armed_invalidation_epoch)
                         {
                             return true;
                         }
-                        if !m.tex_region_epochs.is_empty() && m.tex_region_epochs.is_valid(bus) {
-                            if m.tex_armed_invalidation_epoch.is_some() {
+                        if !m.tex_armed_region_epochs.is_empty()
+                            && m.tex_armed_region_epochs.is_valid(bus)
+                        {
+                            if cur_armed_tex.is_some() && m.all_static_tex_armed {
                                 m.tex_armed_invalidation_epoch = cur_armed_tex;
                             }
                             return true;
                         }
+                        if !m.tex_region_epochs.is_empty() && m.tex_region_epochs.is_valid(bus) {
+                            if cur_armed_tex.is_some() && m.all_static_tex_armed {
+                                m.tex_armed_invalidation_epoch = cur_armed_tex;
+                            }
+                            return true;
+                        }
+                        let writes_seen = WritesSeen::now(bus);
+                        let pre_val_armed = bus.armed_invalidation_epoch();
                         if !m.tex_page_stamps.is_empty()
                             && bus.validate_gpu_page_epochs(&m.tex_page_stamps)
                         {
-                            let _ = m.tex_region_epochs.refresh_in_place(bus);
-                            if m.tex_armed_invalidation_epoch.is_some() {
-                                m.tex_armed_invalidation_epoch = cur_armed_tex;
+                            if m.tex_armed_region_epochs.is_empty() && m.all_static_tex_armed {
+                                m.tex_armed_region_epochs =
+                                    ArmedRegionEpochs::capture(bus, &m.tex_page_stamps)
+                                        .read_since(writes_seen, bus);
+                            } else {
+                                m.tex_armed_region_epochs.follow(writes_seen, bus);
+                            }
+                            m.tex_region_epochs.follow(writes_seen, bus);
+                            if pre_val_armed.is_some() && m.all_static_tex_armed {
+                                m.tex_armed_invalidation_epoch = pre_val_armed;
                             }
                             return true;
                         }
@@ -874,43 +1029,71 @@ impl VkMaxwell3dSink {
                                     || texture_cache.validate_content_id_pages(t.content_id, bus)
                             })
                         {
-                            let _ = m.tex_region_epochs.refresh_in_place(bus);
-                            if m.tex_armed_invalidation_epoch.is_some() {
-                                m.tex_armed_invalidation_epoch = cur_armed_tex;
+                            m.tex_armed_region_epochs.follow(writes_seen, bus);
+                            m.tex_region_epochs.follow(writes_seen, bus);
+                            if pre_val_armed.is_some() {
+                                m.tex_armed_invalidation_epoch = pre_val_armed;
                             }
                             return true;
                         }
                         false
                     };
-                    let all_armed = m.armed_invalidation_epoch.is_some() || cur_armed_tex.is_none();
+                    let writes_seen = WritesSeen::now(bus);
+                    let all_armed = !m.desc_pages_volatile
+                        && (m.armed_invalidation_epoch.is_some() || cur_armed_tex.is_none());
                     let same_submit = m.submit_seq == self.submit_seq;
                     let can_trust_epochs = all_armed || same_submit;
+                    let non_inline_same =
+                        cur_non_inline_tex.is_some() && cur_non_inline_tex == m.non_inline_write_epoch;
                     if m.watched_ranges.is_empty()
                         || (m.armed_invalidation_epoch.is_some()
                             && cur_armed_tex == m.armed_invalidation_epoch)
                         || (can_trust_epochs && cg == m.global_write_epoch)
+                        || (can_trust_epochs
+                            && non_inline_same
+                            && (cur_inline_seq_tex == m.inline_page_seq
+                                || m.watched_region_epochs.inline_clean_since(
+                                    &self.cbuf_read_cache.inline_page_epochs,
+                                    m.inline_page_seq,
+                                )))
                     {
+                        m.global_write_epoch = cg;
+                        m.non_inline_write_epoch = cur_non_inline_tex;
+                        m.inline_page_seq = cur_inline_seq_tex;
                         m.submit_seq = self.submit_seq;
                         true
                     } else if m.desc_pages_volatile {
-                        let tex_ok = validate_tex_ok(m, &self.texture_cache, bus);
+                        let tex_ok = validate_tex_ok(m, &mut self.texture_cache, bus);
                         let desc_ok = m.desc_words_valid
                             && (((same_submit || cur_armed_tex.is_none())
                                 && !m.desc_region_epochs.is_empty()
-                                && m.desc_region_epochs.is_valid(bus))
+                                && ((non_inline_same
+                                    && m.desc_region_epochs.inline_clean_since(
+                                        &self.cbuf_read_cache.inline_page_epochs,
+                                        m.inline_page_seq,
+                                    ))
+                                    || m.desc_region_epochs.is_valid(bus)))
                                 || (validate_desc_words(&m.desc_words, bus) && {
-                                    let _ = m.desc_region_epochs.refresh_in_place(bus);
+                                    m.desc_region_epochs.follow(writes_seen, bus);
                                     true
                                 }));
                         if tex_ok && desc_ok {
                             m.global_write_epoch = cg;
+                            m.non_inline_write_epoch = cur_non_inline_tex;
+                            m.inline_page_seq = cur_inline_seq_tex;
                             m.submit_seq = self.submit_seq;
                             true
                         } else {
                             false
                         }
-                    } else if can_trust_epochs && m.watched_region_epochs.is_valid(bus) {
+                    } else if (m.armed_invalidation_epoch.is_some()
+                        && !m.watched_armed_region_epochs.is_empty()
+                        && m.watched_armed_region_epochs.is_valid(bus))
+                        || (can_trust_epochs && m.watched_region_epochs.is_valid(bus))
+                    {
                         m.global_write_epoch = cg;
+                        m.non_inline_write_epoch = cur_non_inline_tex;
+                        m.inline_page_seq = cur_inline_seq_tex;
                         m.submit_seq = self.submit_seq;
                         if m.armed_invalidation_epoch.is_some() {
                             m.armed_invalidation_epoch = cur_armed_tex;
@@ -923,8 +1106,11 @@ impl VkMaxwell3dSink {
                         && all_armed
                         && bus.validate_gpu_page_epochs(&m.watched_page_stamps)
                     {
-                        let _ = m.watched_region_epochs.refresh_in_place(bus);
+                        m.watched_armed_region_epochs.follow(writes_seen, bus);
+                        m.watched_region_epochs.follow(writes_seen, bus);
                         m.global_write_epoch = cg;
+                        m.non_inline_write_epoch = cur_non_inline_tex;
+                        m.inline_page_seq = cur_inline_seq_tex;
                         m.submit_seq = self.submit_seq;
                         if m.armed_invalidation_epoch.is_some() {
                             m.armed_invalidation_epoch = cur_armed_tex;
@@ -933,7 +1119,7 @@ impl VkMaxwell3dSink {
                             m.tex_armed_invalidation_epoch = cur_armed_tex;
                         }
                         true
-                    } else if m.desc_words_valid && validate_tex_ok(m, &self.texture_cache, bus) {
+                    } else if m.desc_words_valid && validate_tex_ok(m, &mut self.texture_cache, bus) {
                         if can_trust_epochs
                             && !m.desc_region_epochs.is_empty()
                             && m.desc_region_epochs.is_valid(bus)
@@ -941,17 +1127,22 @@ impl VkMaxwell3dSink {
                             // Only a large (>64 page) static texture's 2 MiB region saw an
                             // unrelated write; descriptor pages were untouched. Refresh epochs
                             // without latching `desc_pages_volatile`.
-                            let _ = m.watched_region_epochs.refresh_in_place(bus);
+                            m.watched_region_epochs.follow(writes_seen, bus);
                             m.global_write_epoch = cg;
+                            m.non_inline_write_epoch = cur_non_inline_tex;
+                            m.inline_page_seq = cur_inline_seq_tex;
                             m.submit_seq = self.submit_seq;
                             if m.armed_invalidation_epoch.is_some() {
                                 m.armed_invalidation_epoch = cur_armed_tex;
                             }
                             true
                         } else if validate_desc_words(&m.desc_words, bus) {
-                            let _ = m.desc_region_epochs.refresh_in_place(bus);
+                            m.desc_region_epochs.follow(writes_seen, bus);
                             m.desc_pages_volatile = true;
+                            m.armed_invalidation_epoch = None;
                             m.global_write_epoch = cg;
+                            m.non_inline_write_epoch = cur_non_inline_tex;
+                            m.inline_page_seq = cur_inline_seq_tex;
                             m.submit_seq = self.submit_seq;
                             true
                         } else {
@@ -964,6 +1155,7 @@ impl VkMaxwell3dSink {
                     false
                 };
                 if coherent {
+                    m.last_used_draw = cur_draw_seq;
                     if allow_bank_arc && m.all_uploaded {
                         if !m.normal_textures.is_empty() {
                             *bank = StageTexBank {
@@ -1030,7 +1222,31 @@ impl VkMaxwell3dSink {
                 memory: &mut raw_memory,
                 all_memory_ok: true,
             };
-            let capture_memo = !is_verify_mode && shader_key_opt.is_some();
+            // 2-strike admission filter: only capture & allocate a `StageTexBankMemo` entry once a
+            // `(shader_key, stage_handles)` pair has been seen at least twice, preventing one-shot
+            // per-frame dynamic descriptor-ring handles from building unused memos and evicting
+            // static entries.
+            let admit_memo = if let Some(mh) = stage_memo_hash {
+                if bank_memo.contains_key(&mh) {
+                    true
+                } else {
+                    let tag = mh.max(1);
+                    let idx = (mh as usize) & 1023;
+                    if let Some(slot) = bank_seen.get_mut(idx) {
+                        if *slot == tag {
+                            true
+                        } else {
+                            *slot = tag;
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                }
+            } else {
+                false
+            };
+            let capture_memo = !is_verify_mode && shader_key_opt.is_some() && admit_memo;
             let pre_stage_armed = bus.armed_invalidation_epoch();
             let fetched_stage = fetch_maxwell_textures_2d_inner_diag(
                 stage,
@@ -1063,14 +1279,33 @@ impl VkMaxwell3dSink {
             let mut all_pages_covered = watched_epochs.all_pages_ok;
             let mut all_tex_pages_covered = watched_epochs.all_tex_pages_ok;
             let all_desc_words_covered = watched_epochs.all_desc_words_ok;
-            if !is_verify_mode
+            let has_converted_from_memory = res_tex_ctx
+                .out_bindings
+                .get(res_bind_base..)
+                .unwrap_or_default()
+                .iter()
+                .any(|(rb, _)| {
+                    matches!(
+                        &rb.source,
+                        ResidentTexSource::MipChainAssemble { mips, .. }
+                            if mips.iter().any(|s| {
+                                s.converted
+                                    .as_ref()
+                                    .is_some_and(|c| !c.from_memory.is_empty())
+                            })
+                    )
+                });
+            let memo_textures_ok = fetched_stage
+                .iter()
+                .all(|t| t.texel_window.is_none() && (t.content_id != 0 || t.pixels.len() <= 24));
+            if capture_memo
+                && !is_verify_mode
                 && !skipped_now
+                && !has_converted_from_memory
                 && all_regions_covered
                 && let (Some(sk), Some(mapping_counts), Some(cg)) =
                     (shader_key_opt, mapping_counts, cur_global_tex)
-                && fetched_stage.iter().all(|t| {
-                    t.texel_window.is_none() && (t.content_id != 0 || t.pixels.len() <= 24)
-                })
+                && memo_textures_ok
             {
                 let desc_region_epochs = RegionEpochs::from_pairs(watched_epochs.regions);
                 let mut tex_only_regions: Vec<(usize, u64)> = Vec::new();
@@ -1358,6 +1593,41 @@ impl VkMaxwell3dSink {
                     } else {
                         None
                     };
+                    let watched_armed_region_epochs = if watched_epochs.all_pages_armed
+                        && all_regions_covered
+                        && !watched_epochs.regions.is_empty()
+                        && pre_stage_armed.is_some()
+                    {
+                        let regs = ArmedRegionEpochs::from_region_indices(
+                            bus,
+                            watched_epochs.regions.iter().map(|&(r, _)| r),
+                        );
+                        if bus.armed_invalidation_epoch() == pre_stage_armed {
+                            regs
+                        } else {
+                            ArmedRegionEpochs::NONE
+                        }
+                    } else {
+                        ArmedRegionEpochs::NONE
+                    };
+                    let tex_armed_region_epochs = if has_any_static_tex
+                        && all_static_tex_armed
+                        && all_tex_regions_ok
+                        && !tex_only_regions.is_empty()
+                        && pre_stage_armed.is_some()
+                    {
+                        let regs = ArmedRegionEpochs::from_region_indices(
+                            bus,
+                            tex_only_regions.iter().map(|&(r, _)| r),
+                        );
+                        if bus.armed_invalidation_epoch() == pre_stage_armed {
+                            regs
+                        } else {
+                            ArmedRegionEpochs::NONE
+                        }
+                    } else {
+                        ArmedRegionEpochs::NONE
+                    };
                     let memo_entry = StageTexBankMemo {
                         shader_key: *sk,
                         tic_pool: cmd.tic_pool,
@@ -1376,9 +1646,11 @@ impl VkMaxwell3dSink {
                         tex_armed_invalidation_epoch,
                         all_static_tex_armed,
                         watched_region_epochs,
+                        watched_armed_region_epochs,
                         watched_page_stamps,
                         tex_page_stamps,
                         tex_region_epochs,
+                        tex_armed_region_epochs,
                         desc_region_epochs,
                         desc_words,
                         desc_words_valid,
@@ -1392,6 +1664,8 @@ impl VkMaxwell3dSink {
                         normal_tex_phys_max,
                         normal_tex_phys_valid,
                         global_write_epoch: cg,
+                        non_inline_write_epoch: cur_non_inline_tex,
+                        inline_page_seq: cur_inline_seq_tex,
                         submit_seq: self.submit_seq,
                         normal_textures: stripped_norm,
                         unnorm_mask,
@@ -1409,12 +1683,23 @@ impl VkMaxwell3dSink {
                             .to_vec(),
                         as_tex_hits,
                         fb_copies,
+                        last_used_draw: cur_draw_seq,
                     };
                     if let Some(mh) = stage_memo_hash
                         && !has_guest_levels
                     {
-                        if bank_memo.len() >= 16_384 && !bank_memo.contains_key(&mh) {
-                            bank_memo.clear();
+                        if bank_memo.len() >= 32_768 && !bank_memo.contains_key(&mh) {
+                            bank_memo.retain(|_, v| {
+                                cur_draw_seq.saturating_sub(v.last_used_draw) < 16_384
+                            });
+                            if bank_memo.len() >= 24_576 {
+                                bank_memo.retain(|_, v| {
+                                    cur_draw_seq.saturating_sub(v.last_used_draw) < 4_096
+                                });
+                            }
+                            if bank_memo.len() >= 28_672 {
+                                bank_memo.clear();
+                            }
                         }
                         bank_memo.insert(mh, memo_entry);
                     }
@@ -1465,29 +1750,35 @@ impl VkMaxwell3dSink {
         let listed = self.listed;
         let general_feedback = self.config.residency_mode == GpuResidencyMode::Resident
             && self.config.policies.feedback_barrier_mode() == FeedbackBarrierMode::General;
-        let heap_fetch = if (vs_tr_ref.resources.bindless_heap_bindings
-            | fs_tr_ref.resources.bindless_heap_bindings
-            | opt_heap_bindings)
-            != 0
-        {
+        let heap_fetch = if uses_bindless_heap {
             let t_heap = self.perf.start_timer();
             if std::mem::replace(&mut self.heap_unsent, true) {
                 self.cached_bindless_heap = None;
             }
             let outcome = match self.cached_bindless_heap.as_mut() {
-                Some(cached) => cached.check_cache(
-                    cmd.tic_pool,
-                    cmd.tsc_pool,
-                    ctx.via_header_index,
-                    listed.mirror,
-                    listed.topology,
-                    listed.land,
-                    &snapshots,
-                    &active_write_ranges,
-                    general_feedback,
-                    self.submit_seq,
-                    bus,
-                ),
+                Some(cached) => {
+                    cached.maybe_advance_clean_mirror(
+                        listed.mirror,
+                        listed.topology,
+                        listed.land,
+                        |key| res_tex_ctx.surfaces.get(key).is_some_and(|s| !s.dirty_on_gpu),
+                        bus,
+                    );
+                    cached.check_cache_with_inline(
+                        cmd.tic_pool,
+                        cmd.tsc_pool,
+                        ctx.via_header_index,
+                        listed.mirror,
+                        listed.topology,
+                        listed.land,
+                        &snapshots,
+                        &active_write_ranges,
+                        general_feedback,
+                        self.submit_seq,
+                        Some(&self.cbuf_read_cache.inline_page_epochs),
+                        bus,
+                    )
+                }
                 None => HeapCacheOutcome::Miss(HeapMissReason::Other),
             };
             if general_feedback {
@@ -1532,7 +1823,7 @@ impl VkMaxwell3dSink {
                     let mut cleared_tics: Vec<u32> = Vec::new();
                     let mut patch_ok = true;
                     let mut patch_unmapped_slots: Vec<u32> = Vec::new();
-                    let tic_pool_changed = patch.new_tic_words.is_some();
+                    let tic_pool_changed = !patch.patched_tic_slots.is_empty();
                     let refresh_candidates = tic_pool_changed || patch.reprobed_unmapped;
                     let res_base = res_tex_ctx.out_bindings.len();
                     res_tex_ctx.any_clean_resident_hit = false;
@@ -1969,12 +2260,13 @@ impl VkMaxwell3dSink {
                                 .page_stamps_for_content_id(tex.content_id);
                             cached.watch((tex.slot, r.gpu_va(), r.len(), ep, stamps), bus);
                         }
-                        if let Some(changes) = patch.new_tic_words {
-                            let (words, raw) = (&mut cached.tic_words, &mut cached.tic_raw_bytes);
-                            change_pool_words(&changes, words, raw);
-                            cached.tic_phys_addr = None;
+                        if !patch.patched_tic_slots.is_empty() {
+                            cached.patch_tic_slots_in_place(&patch.patched_tic_slots);
                             cached.tic_checked_submit_seq = self.submit_seq;
                             cached.tic_checked_global = patch.new_global_epoch;
+                            cached.tic_checked_non_inline = bus.non_inline_write_epoch();
+                            cached.tic_checked_inline_seq =
+                                self.cbuf_read_cache.inline_page_epochs.seq();
                             let tic_bytes = u64::from(
                                 cmd.tic_pool
                                     .limit
@@ -1985,27 +2277,44 @@ impl VkMaxwell3dSink {
                             if let Some(ep) = patch.new_tic_epoch {
                                 cached.tic_epoch = ep;
                             }
-                            let pre_tic_arm = bus.armed_invalidation_epoch();
-                            cached.tic_page_stamps = bus
-                                .arm_ro_gpu_range(cmd.tic_pool.address, ByteLen::new(tic_bytes))
-                                .ok()
-                                .flatten()
-                                .map_or_else(|| Arc::from([]), Arc::from);
-                            if cached.tic_page_stamps.is_empty() {
-                                cached.tic_arm_retry_submit = self.submit_seq.saturating_add(64);
+                            if self.submit_seq == 0 || self.submit_seq >= cached.tic_arm_retry_submit
+                            {
+                                let pre_tic_arm = bus.armed_invalidation_epoch();
+                                cached.tic_page_stamps = bus
+                                    .arm_ro_gpu_range(cmd.tic_pool.address, ByteLen::new(tic_bytes))
+                                    .ok()
+                                    .flatten()
+                                    .map_or_else(|| Arc::from([]), Arc::from);
+                                if cached.tic_page_stamps.is_empty() {
+                                    cached.tic_arm_retry_submit =
+                                        self.submit_seq.saturating_add(64);
+                                }
+                                cached.tic_region_epochs =
+                                    ArmedRegionEpochs::capture(bus, &cached.tic_page_stamps);
+                                cached.tic_armed_epoch = (!cached.tic_page_stamps.is_empty())
+                                    .then_some(pre_tic_arm)
+                                    .flatten();
                             }
-                            cached.tic_region_epochs =
-                                ArmedRegionEpochs::capture(bus, &cached.tic_page_stamps);
-                            cached.tic_armed_epoch = (!cached.tic_page_stamps.is_empty())
-                                .then_some(pre_tic_arm)
-                                .flatten();
+                            if cached.tic_page_stamps.is_empty()
+                                && cached.tic_phys_addr.is_none()
+                                && cached.tic_phys_region_epochs.is_empty()
+                            {
+                                cached.capture_tic_phys_tracking(
+                                    cmd.tic_pool.address,
+                                    tic_bytes,
+                                    bus,
+                                );
+                            } else {
+                                let _ = cached.tic_phys_region_epochs.refresh_in_place(bus);
+                            }
                         }
-                        if let Some(changes) = patch.new_tsc_words {
-                            let (words, raw) = (&mut cached.tsc_words, &mut cached.tsc_raw_bytes);
-                            change_pool_words(&changes, words, raw);
-                            cached.tsc_phys_addr = None;
+                        if !patch.patched_tsc_slots.is_empty() {
+                            cached.patch_tsc_slots_in_place(&patch.patched_tsc_slots);
                             cached.tsc_checked_submit_seq = self.submit_seq;
                             cached.tsc_checked_global = patch.new_global_epoch;
+                            cached.tsc_checked_non_inline = bus.non_inline_write_epoch();
+                            cached.tsc_checked_inline_seq =
+                                self.cbuf_read_cache.inline_page_epochs.seq();
                             let sampler_limit = if ctx.via_header_index {
                                 cmd.tic_pool.limit
                             } else {
@@ -2020,22 +2329,40 @@ impl VkMaxwell3dSink {
                             if let Some(ep) = patch.new_tsc_epoch {
                                 cached.tsc_epoch = ep;
                             }
-                            let pre_tsc_arm = bus.armed_invalidation_epoch();
-                            cached.tsc_page_stamps = bus
-                                .arm_ro_gpu_range(cmd.tsc_pool.address, ByteLen::new(tsc_bytes))
-                                .ok()
-                                .flatten()
-                                .map_or_else(|| Arc::from([]), Arc::from);
-                            if cached.tsc_page_stamps.is_empty() {
-                                cached.tsc_arm_retry_submit = self.submit_seq.saturating_add(64);
+                            if self.submit_seq == 0 || self.submit_seq >= cached.tsc_arm_retry_submit
+                            {
+                                let pre_tsc_arm = bus.armed_invalidation_epoch();
+                                cached.tsc_page_stamps = bus
+                                    .arm_ro_gpu_range(cmd.tsc_pool.address, ByteLen::new(tsc_bytes))
+                                    .ok()
+                                    .flatten()
+                                    .map_or_else(|| Arc::from([]), Arc::from);
+                                if cached.tsc_page_stamps.is_empty() {
+                                    cached.tsc_arm_retry_submit =
+                                        self.submit_seq.saturating_add(64);
+                                }
+                                cached.tsc_region_epochs =
+                                    ArmedRegionEpochs::capture(bus, &cached.tsc_page_stamps);
+                                cached.tsc_armed_epoch = (!cached.tsc_page_stamps.is_empty())
+                                    .then_some(pre_tsc_arm)
+                                    .flatten();
                             }
-                            cached.tsc_region_epochs =
-                                ArmedRegionEpochs::capture(bus, &cached.tsc_page_stamps);
-                            cached.tsc_armed_epoch = (!cached.tsc_page_stamps.is_empty())
-                                .then_some(pre_tsc_arm)
-                                .flatten();
+                            if cached.tsc_page_stamps.is_empty()
+                                && cached.tsc_phys_addr.is_none()
+                                && cached.tsc_phys_region_epochs.is_empty()
+                            {
+                                cached.capture_tsc_phys_tracking(
+                                    cmd.tsc_pool.address,
+                                    tsc_bytes,
+                                    bus,
+                                );
+                            } else {
+                                let _ = cached.tsc_phys_region_epochs.refresh_in_place(bus);
+                            }
                         }
                         cached.global_write_epoch = patch.new_global_epoch;
+                        cached.non_inline_write_epoch = bus.non_inline_write_epoch();
+                        cached.inline_page_seq = self.cbuf_read_cache.inline_page_epochs.seq();
                         cached.watched_armed_epoch = patch.new_armed_epoch;
                         if cached.unarmed_watch_indices.is_empty()
                             && (cmd.tic_pool.address.get() == 0
@@ -2048,6 +2375,7 @@ impl VkMaxwell3dSink {
                             cached.armed_invalidation_epoch = None;
                         }
                         if res_tex_ctx.any_clean_resident_hit {
+                            cached.refresh_followed_clean_keys(&snapshots);
                             cached.follows_mirror = true;
                         }
                         cached.unmapped_tic_slots.retain(|s| !slot_was_changed(*s));
@@ -2084,7 +2412,9 @@ impl VkMaxwell3dSink {
                         // Fall back to full bindless heap rebuild.
                         self.cached_bindless_heap = None;
                         self.perf.heap_misses_tic.fetch_add(1, Ordering::Relaxed);
-                        if let Some(ref tx) = heap_preload_tx {
+                        let heap_preload_tx =
+                            can_preload_heap.then(|| self.worker.as_ref().map(|w| &w.tx)).flatten();
+                        if let Some(tx) = heap_preload_tx {
                             self.pending_async.flush_with_tx(tx)?;
                         }
                         let fetch = fetch_bindless_heap(
@@ -2096,7 +2426,7 @@ impl VkMaxwell3dSink {
                             Some(&mut self.texture_cache),
                             Some(&mut self.scratch_buffers),
                             Some(&mut res_tex_ctx),
-                            heap_preload_tx.as_ref().map(|tx| (tx, &target)),
+                            heap_preload_tx.map(|tx| (tx, &target)),
                         )?;
                         let tex_count = u64::try_from(
                             fetch.textures.len().saturating_add(fetch.resident.len()),
@@ -2156,6 +2486,8 @@ impl VkMaxwell3dSink {
                     let pre_raw_gmmu = bus.gmmu_mapping_generation();
                     let pre_raw_host = bus.host_mapping_epoch();
                     let pre_global = bus.global_write_epoch();
+                    let pre_non_inline = bus.non_inline_write_epoch();
+                    let pre_inline_seq = self.cbuf_read_cache.inline_page_epochs.seq();
                     let pre_armed = bus.armed_invalidation_epoch();
                     let (pre_tic_ep, tic_page_stamps) = if cmd.tic_pool.address.get() != 0 {
                         let ep = bus.region_write_epoch_for_gpu_range(
@@ -2185,7 +2517,9 @@ impl VkMaxwell3dSink {
                     } else {
                         (Some(0), Arc::from([]))
                     };
-                    if let Some(ref tx) = heap_preload_tx {
+                    let heap_preload_tx =
+                        can_preload_heap.then(|| self.worker.as_ref().map(|w| &w.tx)).flatten();
+                    if let Some(tx) = heap_preload_tx {
                         self.pending_async.flush_with_tx(tx)?;
                     }
                     let mut fetch = fetch_bindless_heap(
@@ -2197,7 +2531,7 @@ impl VkMaxwell3dSink {
                         Some(&mut self.texture_cache),
                         Some(&mut self.scratch_buffers),
                         Some(&mut res_tex_ctx),
-                        heap_preload_tx.as_ref().map(|tx| (tx, &target)),
+                        heap_preload_tx.map(|tx| (tx, &target)),
                     )?;
                     let tex_count =
                         u64::try_from(fetch.textures.len().saturating_add(fetch.resident.len()))
@@ -2404,14 +2738,20 @@ impl VkMaxwell3dSink {
                                 land_epoch: listed.land,
                                 follows_mirror: res_tex_ctx.any_clean_resident_hit
                                     || res_tex_ctx.skipped_stale_resident,
+                                followed_clean_keys: Vec::new(),
                                 seen_surfaces,
                                 last_drawn: Vec::new(),
+                                deferred_dirty_writes: Vec::new(),
                                 tic_epoch,
                                 tic_region_epochs,
                                 tic_page_stamps,
                                 tic_armed_epoch,
                                 tic_checked_submit_seq: self.submit_seq,
                                 tic_checked_global: pre_global,
+                                tic_checked_non_inline: pre_non_inline,
+                                tic_checked_inline_seq: pre_inline_seq,
+                                tic_phys_span: None,
+                                tic_phys_region_epochs: RegionEpochs::None,
                                 tic_arm_retry_submit: if tic_armed_epoch.is_none() {
                                     self.submit_seq.saturating_add(64)
                                 } else {
@@ -2425,6 +2765,10 @@ impl VkMaxwell3dSink {
                                 tsc_armed_epoch,
                                 tsc_checked_submit_seq: self.submit_seq,
                                 tsc_checked_global: pre_global,
+                                tsc_checked_non_inline: pre_non_inline,
+                                tsc_checked_inline_seq: pre_inline_seq,
+                                tsc_phys_span: None,
+                                tsc_phys_region_epochs: RegionEpochs::None,
                                 tsc_arm_retry_submit: if tsc_armed_epoch.is_none() {
                                     self.submit_seq.saturating_add(64)
                                 } else {
@@ -2433,6 +2777,8 @@ impl VkMaxwell3dSink {
                                 tsc_raw_bytes: Vec::new(),
                                 tsc_phys_addr: None,
                                 global_write_epoch: pre_global,
+                                non_inline_write_epoch: pre_non_inline,
+                                inline_page_seq: pre_inline_seq,
                                 armed_invalidation_epoch,
                                 watched_armed_epoch,
                                 watch_of_slot: watched_ranges
@@ -2442,6 +2788,8 @@ impl VkMaxwell3dSink {
                                     .collect(),
                                 watched_ranges,
                                 unarmed_watch_indices,
+                                unarmed_watch_regions: RegionEpochs::None,
+                                unarmed_watch_regions_dirty: false,
                                 watched_regions,
                                 watched_region_map,
                                 resident_slots,
@@ -2463,6 +2811,33 @@ impl VkMaxwell3dSink {
                                 ),
                                 scratch_pool_bytes: Vec::new(),
                             };
+                            if cached_state.follows_mirror {
+                                cached_state.refresh_followed_clean_keys(&snapshots);
+                                cached_state.follows_mirror = true;
+                            }
+                            if !cached_state.unarmed_watch_indices.is_empty() {
+                                cached_state.refresh_unarmed_watch_regions(bus);
+                            }
+                            if cached_state.tic_page_stamps.is_empty()
+                                && cmd.tic_pool.address.get() != 0
+                            {
+                                cached_state.ensure_tic_raw_bytes();
+                                cached_state.capture_tic_phys_tracking(
+                                    cmd.tic_pool.address,
+                                    tic_bytes,
+                                    bus,
+                                );
+                            }
+                            if cached_state.tsc_page_stamps.is_empty()
+                                && cmd.tsc_pool.address.get() != 0
+                            {
+                                cached_state.ensure_tsc_raw_bytes();
+                                cached_state.capture_tsc_phys_tracking(
+                                    cmd.tsc_pool.address,
+                                    tsc_bytes,
+                                    bus,
+                                );
+                            }
                             cached_state.refresh_has_crop_slots();
                             self.perf.heap_mc_slots.store(
                                 u64::try_from(cached_state.mip_chain_slots.len())
@@ -2499,27 +2874,44 @@ impl VkMaxwell3dSink {
             .and_then(|(_, _, z)| *z)
             .or_else(|| zeta_key_info.as_ref().map(|&(_, z)| z));
         if !fetched_ssbos.ranges.is_empty() {
-            let non_ssbo_ranges = &mut self.scratch_non_ssbo_ranges;
-            non_ssbo_ranges.clear();
-            non_ssbo_ranges.extend(storage_img_ranges.iter().map(|&(r, _)| r));
-            for tex in [&vs_bank.textures, &fs_bank.textures]
-                .into_iter()
-                .flatten()
-                .flat_map(|b| b.iter())
-                .chain(normal_textures.iter())
-            {
-                if !tex.guest_ranges.is_empty() {
-                    non_ssbo_ranges.extend(tex.guest_ranges.iter().copied());
-                } else if let Some(r) = tex.guest_range {
-                    non_ssbo_ranges.push(r);
+            let any_greedy = fetched_ssbos
+                .ranges
+                .iter()
+                .enumerate()
+                .any(|(i, (r, _))| {
+                    fetched_ssbos
+                        .range_min_ends
+                        .get(i)
+                        .copied()
+                        .unwrap_or(u64::MAX)
+                        < r.gpu_va().get().saturating_add(r.len().get())
+                });
+            if any_greedy {
+                let any_writable_ssbo = fetched_ssbos.ranges.iter().any(|&(_, w)| w);
+                let non_ssbo_ranges = &mut self.scratch_non_ssbo_ranges;
+                non_ssbo_ranges.clear();
+                non_ssbo_ranges.extend(storage_img_ranges.iter().map(|&(r, _)| r));
+                if any_writable_ssbo || !storage_img_ranges.is_empty() {
+                    for tex in [&vs_bank.textures, &fs_bank.textures]
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|b| b.iter())
+                        .chain(normal_textures.iter())
+                    {
+                        if !tex.guest_ranges.is_empty() {
+                            non_ssbo_ranges.extend(tex.guest_ranges.iter().copied());
+                        } else if let Some(r) = tex.guest_range {
+                            non_ssbo_ranges.push(r);
+                        }
+                    }
+                    non_ssbo_ranges.extend(resident_tex_ranges.iter().copied());
                 }
+                non_ssbo_ranges.extend(ctx.rts.iter().flatten().map(|rt| rt.range));
+                if let Some(z) = active_zeta_target {
+                    non_ssbo_ranges.push(z.range);
+                }
+                trim_greedy_draw_ssbos_against_non_ssbos(&mut fetched_ssbos, non_ssbo_ranges);
             }
-            non_ssbo_ranges.extend(resident_tex_ranges.iter().copied());
-            non_ssbo_ranges.extend(ctx.rts.iter().flatten().map(|rt| rt.range));
-            if let Some(z) = active_zeta_target {
-                non_ssbo_ranges.push(z.range);
-            }
-            trim_greedy_draw_ssbos_against_non_ssbos(&mut fetched_ssbos, non_ssbo_ranges);
         }
 
         if !storage_img_ranges.is_empty() {
@@ -2956,41 +3348,75 @@ impl VkMaxwell3dSink {
                         rts: memo_rts,
                         zeta: memo_zeta,
                     });
-                    self.rt_zeta_memo.insert(
-                        0,
-                        RtZetaMemo {
-                            rts: rts_arr,
-                            rt_len: ctx.rts.len(),
-                            formats: fmts_arr,
-                            fmt_len: ctx.formats.len(),
-                            zeta: if need_ds { cmd.zeta } else { None },
-                            depth_format: if need_ds { Some(depth_format) } else { None },
-                            zeta_writes,
-                            drawn_layers,
-                            gmmu_gen,
-                            host_epoch: cur_host_for_memo,
-                            topology_epoch: cur_topology_for_memo,
-                            land_epoch: cur_land_for_memo,
-                            cached_reqs,
-                            hit_count,
-                            active_write_ranges: if zeta_writes
-                                || rt_keys.iter().any(Option::is_some)
-                            {
-                                let mut r = Vec::new();
-                                for target in rt_keys.iter().flatten() {
-                                    r.extend_from_slice(&target.surface.key.phys_ranges);
-                                }
-                                if zeta_writes && let Some((ref zeta, _)) = zeta_key_info {
-                                    r.extend_from_slice(&zeta.key.phys_ranges);
-                                }
-                                r
-                            } else {
-                                Vec::new()
-                            },
+                    let mut target_min = u64::MAX;
+                    let mut target_max = 0u64;
+                    for target in rt_keys.iter().flatten() {
+                        for &(s, l) in target.surface.key.phys_ranges.iter() {
+                            if l > 0 {
+                                target_min = target_min.min(s);
+                                target_max = target_max.max(s.saturating_add(l));
+                            }
+                        }
+                    }
+                    if let Some((ref zeta, _)) = zeta_key_info {
+                        for &(s, l) in zeta.key.phys_ranges.iter() {
+                            if l > 0 {
+                                target_min = target_min.min(s);
+                                target_max = target_max.max(s.saturating_add(l));
+                            }
+                        }
+                    }
+                    let target_bounds = if target_min < target_max {
+                        (target_min, target_max)
+                    } else {
+                        (0, 0)
+                    };
+                    let new_memo = RtZetaMemo {
+                        rts: rts_arr,
+                        rt_len: ctx.rts.len(),
+                        formats: fmts_arr,
+                        fmt_len: ctx.formats.len(),
+                        zeta: zeta_opt,
+                        depth_format: depth_fmt_opt,
+                        zeta_writes,
+                        drawn_layers,
+                        gmmu_gen,
+                        host_epoch: cur_host_for_memo,
+                        topology_epoch: cur_topology_for_memo,
+                        land_epoch: cur_land_for_memo,
+                        seen_changes: (cur_mirror_for_memo != 0)
+                            .then(|| self.mirror.changes().now()),
+                        target_bounds,
+                        cached_reqs,
+                        hit_count,
+                        active_write_ranges: if zeta_writes
+                            || rt_keys.iter().any(Option::is_some)
+                        {
+                            let mut r = Vec::new();
+                            for target in rt_keys.iter().flatten() {
+                                r.extend_from_slice(&target.surface.key.phys_ranges);
+                            }
+                            if zeta_writes && let Some((ref zeta, _)) = zeta_key_info {
+                                r.extend_from_slice(&zeta.key.phys_ranges);
+                            }
+                            r
+                        } else {
+                            Vec::new()
                         },
-                    );
-                    if self.rt_zeta_memo.len() > 16 {
-                        self.rt_zeta_memo.truncate(16);
+                    };
+                    if let Some(key_hash) = rt_zeta_memo_key {
+                        if let Some((prev_h, prev_m)) =
+                            self.last_rt_zeta.replace((key_hash, new_memo))
+                        {
+                            if prev_h != key_hash {
+                                if self.rt_zeta_memo.len() >= 64
+                                    && !self.rt_zeta_memo.contains_key(&prev_h)
+                                {
+                                    self.rt_zeta_memo.clear();
+                                }
+                                self.rt_zeta_memo.insert(prev_h, prev_m);
+                            }
+                        }
                     }
                 }
                 (None, z_req, false)
@@ -3092,21 +3518,42 @@ impl VkMaxwell3dSink {
         for target in xfb_targets {
             target.add_written(&mut written);
         }
+        let is_indirect_draw = matches!(
+            &kind,
+            WorkerDrawKind::Arrays {
+                indirect_slot: Some(_),
+                ..
+            }
+        );
+        if is_indirect_draw {
+            self.list_slots
+                .indirect_draws
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let zero_draw = cmd.instance_count == 0
             || match &kind {
-                WorkerDrawKind::Arrays { vertex_count, .. } => *vertex_count == 0,
+                WorkerDrawKind::Arrays {
+                    vertex_count,
+                    indirect_slot,
+                    ..
+                } => indirect_slot.is_none() && *vertex_count == 0,
                 WorkerDrawKind::Indexed { index_count, .. } => *index_count == 0,
             };
         if zero_draw {
             written.clear();
         }
-        let mut early_copies = Vec::new();
-        self.register_written_ssbos(&written, &mut early_copies, bus)?;
-        self.eager_ssbo_written_in_submit |= early_copies.iter().any(EarlyCopy::has_bytes);
-        let written_ssbos: Vec<(u64, u64, u64)> = written
-            .iter()
-            .map(|r| (r.content_id, r.start, r.end))
-            .collect();
+        let mut early_copies = std::mem::take(&mut self.scratch_early_copies);
+        early_copies.clear();
+        let written_ssbos: Vec<(u64, u64, u64)> = if written.is_empty() {
+            Vec::new()
+        } else {
+            self.register_written_ssbos(&written, &mut early_copies, bus)?;
+            self.eager_ssbo_written_in_submit |= early_copies.iter().any(EarlyCopy::has_bytes);
+            written
+                .iter()
+                .map(|r| (r.content_id, r.start, r.end))
+                .collect()
+        };
         self.scratch_written_ranges = written;
 
         let mut worker_ssbos = std::mem::take(&mut self.scratch_worker_ssbos);
@@ -3142,7 +3589,8 @@ impl VkMaxwell3dSink {
                         .get(&r.key)
                         .is_some_and(|s| s.dirty_on_gpu)
                 });
-        let mut uploaded_draw_textures: Vec<(u64, bool)> = Vec::new();
+        let mut uploaded_draw_textures = std::mem::take(&mut self.scratch_uploaded_draw_textures);
+        uploaded_draw_textures.clear();
         for t in &normal_textures {
             if t.content_id != 0 && !t.is_texel_buffer && !t.pixels.is_empty() {
                 uploaded_draw_textures.push((t.content_id, false));
@@ -3249,7 +3697,8 @@ impl VkMaxwell3dSink {
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
             self.scratch_worker_ssbos = worker_ssbos;
             req.written_ssbos = written_ssbos;
-            req.early_copies = early_copies;
+            std::mem::swap(&mut req.early_copies, &mut early_copies);
+            self.scratch_early_copies = early_copies;
             req.shared_ssbo_groups = std::mem::take(&mut fetched_ssbos.shared_groups);
             req.storage_images = storage_images;
             req.resident_storage_images = resident_storage_images;
@@ -3401,23 +3850,25 @@ impl VkMaxwell3dSink {
             }
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_rt_ns, t_rt_prep);
-        let remembered_targets = req.cached_rt_zeta.as_deref();
-        self.mark_written_again(
-            rt_keys
-                .iter()
-                .flatten()
-                .map(|target| &target.surface.key)
-                .chain(zeta_key_info.iter().map(|(zeta, _)| &zeta.key))
-                .chain(
-                    req.resident_storage_images
-                        .iter()
-                        .filter(|image| image.writable)
-                        .map(|image| &image.key),
-                )
-                .chain(remembered_targets.iter().flat_map(|targets| targets.keys())),
-            &snapshots,
-            bus,
-        )?;
+        if !self.drawn_for_cpu.copied.is_empty() {
+            let remembered_targets = req.cached_rt_zeta.as_deref();
+            self.mark_written_again(
+                rt_keys
+                    .iter()
+                    .flatten()
+                    .map(|target| &target.surface.key)
+                    .chain(zeta_key_info.iter().map(|(zeta, _)| &zeta.key))
+                    .chain(
+                        req.resident_storage_images
+                            .iter()
+                            .filter(|image| image.writable)
+                            .map(|image| &image.key),
+                    )
+                    .chain(remembered_targets.iter().flat_map(|targets| targets.keys())),
+                &snapshots,
+                bus,
+            )?;
+        }
         let can_try_async_draw = !is_verify
             && fetched_ssbos.writebacks.is_empty()
             && storage_img_writebacks.is_empty()
@@ -3439,12 +3890,13 @@ impl VkMaxwell3dSink {
             })?;
             self.heap_unsent &= !sends_heap;
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
-            for (cid, is_heap) in uploaded_draw_textures {
+            for &(cid, is_heap) in &uploaded_draw_textures {
                 self.texture_cache.mark_uploaded(cid);
                 if is_heap {
                     self.texture_cache.pin_content_id(cid);
                 }
             }
+            self.scratch_uploaded_draw_textures = uploaded_draw_textures;
             if has_any_resident_write {
                 self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             }

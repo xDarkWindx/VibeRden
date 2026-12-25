@@ -356,14 +356,14 @@ impl Maxwell3dVkSession {
         if retired.is_empty() {
             return Ok(());
         }
-        // Nobody finds the copies of an image that is gone again.
+        // Feedback copies are keyed by ephemeral `ImageHandle` so retired sources cannot be found
+        // again. `mip_chain_cache` owns its own `PooledFeedbackImage` keyed by physical backing
+        // span and validates per-slice `(image_id, producer_gen)` + `RecentChanges`, so keeping it
+        // alive across hand-overs avoids redundant mip re-copies and `BindlessHeap` view churn.
         let copies = (self.feedback_copy_cache)
             .remove_all(|&(source, ..)| retired.iter().any(|r| r.handle == Some(source)));
-        let chains =
-            (self.mip_chain_cache).remove_all(|key| retired.iter().any(|r| r.image_id == key.0));
-        let evicted_fb: Vec<PooledFeedbackImage> = (copies.into_iter().map(|copy| copy.fb))
-            .chain(chains.into_iter().map(|chain| chain.fb))
-            .collect();
+        let evicted_fb: Vec<PooledFeedbackImage> =
+            copies.into_iter().map(|copy| copy.fb).collect();
         self.note_kept_copies();
         let hits_last_presented = matches!(
             &self.last_presented,

@@ -11,6 +11,7 @@ use std::sync::{Condvar, Mutex};
 
 use viberden_types::GpuVAddr;
 
+use super::list_indirect::ListEntryProbe;
 use super::{
     AcquireCheck, BackDrawDelta, BackOp, BackOpSink, Fermi2dEngine, GpuExecError, InlineCbufBatch,
     Maxwell3dDrawState, MaxwellComputeEngine, SemaphoreAcquireOp,
@@ -60,6 +61,16 @@ pub struct QueuedFrontDiag {
     /// The part of `wait_ns` that macros and semaphores waited.
     pub macro_wait_ns: u64,
     pub acquire_wait_ns: u64,
+    /// Front-side QMD release tracking outcomes (noted vs miss reasons).
+    pub qmd_noted: u64,
+    pub qmd_miss_macro: u64,
+    pub qmd_miss_read: u64,
+    pub qmd_miss_sched: u64,
+    pub qmd_miss_other: u64,
+    /// Front-side acquire fast-path hits (queued release / published / clean RAM).
+    pub acq_fast_rel: u64,
+    pub acq_fast_pub: u64,
+    pub acq_fast_mem: u64,
 }
 
 impl QueuedFrontDiag {
@@ -88,6 +99,14 @@ impl QueuedFrontDiag {
         self.wait_ns = self.wait_ns.saturating_add(other.wait_ns);
         self.macro_wait_ns = self.macro_wait_ns.saturating_add(other.macro_wait_ns);
         self.acquire_wait_ns = self.acquire_wait_ns.saturating_add(other.acquire_wait_ns);
+        self.qmd_noted = self.qmd_noted.saturating_add(other.qmd_noted);
+        self.qmd_miss_macro = self.qmd_miss_macro.saturating_add(other.qmd_miss_macro);
+        self.qmd_miss_read = self.qmd_miss_read.saturating_add(other.qmd_miss_read);
+        self.qmd_miss_sched = self.qmd_miss_sched.saturating_add(other.qmd_miss_sched);
+        self.qmd_miss_other = self.qmd_miss_other.saturating_add(other.qmd_miss_other);
+        self.acq_fast_rel = self.acq_fast_rel.saturating_add(other.acq_fast_rel);
+        self.acq_fast_pub = self.acq_fast_pub.saturating_add(other.acq_fast_pub);
+        self.acq_fast_mem = self.acq_fast_mem.saturating_add(other.acq_fast_mem);
     }
 }
 
@@ -289,6 +308,140 @@ pub trait FrontReadBridge {
     fn try_recv_recycled(&mut self) -> Option<BackReturnItem> {
         None
     }
+
+    /// Non-blockingly reads clean guest memory at `gpu_va` into `dst` without contacting `GPUBack`
+    /// or landing dirty GPU buffers/surfaces. Returns `false` if any dirty surface/SSBO overlaps
+    /// the range, if the address targets a syncpoint shim, or if translation misses the fast path.
+    fn try_read_gpu_clean_nonblocking(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> bool {
+        false
+    }
+
+    /// Stable identity of the channel's GPU address space so persistent front-side release
+    /// tracking never aliases virtual addresses across different address spaces.
+    fn address_space_id(&self) -> u64 {
+        0
+    }
+
+    /// SL-5: probes whether `[gpu_va, gpu_va + byte_len)` is contiguously mapped (`Some(dirty_now)`)
+    /// or unmapped / non-contiguous / unsupported (`None`).
+    fn probe_list_entry_nonblocking(&mut self, _gpu_va: GpuVAddr, _byte_len: u64) -> Option<bool> {
+        None
+    }
+
+    /// SL-5: asks `GPUBack` / Vulkan worker to download raw 3-word payloads for `slots`.
+    fn read_list_slots(
+        &mut self,
+        _slots: &[u32],
+        _out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "list_indirect_read_slots",
+        })
+    }
+}
+
+/// Persistent front-side semaphore release and inline-write tracker retained across GPFIFO submits
+/// on `GPUFront` (keyed by address-space identity) so cross-submit acquires avoid draining `GPUBack`.
+#[derive(Debug)]
+struct FrontAcquireState {
+    initialized: bool,
+    last_as_id: u64,
+    last_unknown_mem_write_seq: u64,
+    last_unknown_sem_write_seq: u64,
+    last_dma_write_seq: u64,
+    pending_compute_unhandled_seq: u64,
+    last_unknown_write_origin: UnknownWriteOrigin,
+    recent_inline_runs: std::collections::VecDeque<(u64, u64, u64)>,
+    inline_runs_overflow_seq: u64,
+    pending_releases: [(u64, u32, u64, bool); 64],
+    pending_releases_len: usize,
+}
+
+impl Default for FrontAcquireState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            last_as_id: 0,
+            last_unknown_mem_write_seq: 0,
+            last_unknown_sem_write_seq: 0,
+            last_dma_write_seq: 0,
+            pending_compute_unhandled_seq: 0,
+            last_unknown_write_origin: UnknownWriteOrigin::PriorSubmit,
+            recent_inline_runs: std::collections::VecDeque::new(),
+            inline_runs_overflow_seq: 0,
+            pending_releases: [(0, 0, 0, false); 64],
+            pending_releases_len: 0,
+        }
+    }
+}
+
+impl FrontAcquireState {
+    const MAX_INLINE_RUNS: usize = 256;
+
+    fn reset_for(&mut self, as_id: u64, base_seq: u64) {
+        self.initialized = true;
+        self.last_as_id = as_id;
+        self.last_unknown_mem_write_seq = base_seq;
+        self.last_unknown_sem_write_seq = base_seq;
+        self.last_dma_write_seq = base_seq;
+        self.pending_compute_unhandled_seq = 0;
+        self.last_unknown_write_origin = UnknownWriteOrigin::PriorSubmit;
+        self.recent_inline_runs.clear();
+        self.inline_runs_overflow_seq = base_seq;
+        self.pending_releases_len = 0;
+    }
+
+    fn record_inline_run(&mut self, start: u64, len: u64, op_seq: u64, consumed: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = start.saturating_add(len);
+        while let Some(&(_, _, front_seq)) = self.recent_inline_runs.front() {
+            if front_seq <= consumed {
+                let _ = self.recent_inline_runs.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Some(back) = self.recent_inline_runs.back_mut()
+            && back.0 == start
+            && back.1 == end
+        {
+            back.2 = op_seq;
+            return;
+        }
+        if self.recent_inline_runs.len() >= Self::MAX_INLINE_RUNS
+            && let Some((_, _, evicted_seq)) = self.recent_inline_runs.pop_front()
+        {
+            self.inline_runs_overflow_seq = self.inline_runs_overflow_seq.max(evicted_seq);
+        }
+        self.recent_inline_runs.push_back((start, end, op_seq));
+    }
+
+    fn inline_overlaps_unconsumed(&self, start: u64, len: u64, consumed: u64) -> bool {
+        if consumed < self.inline_runs_overflow_seq {
+            return true;
+        }
+        let end = start.saturating_add(len);
+        self.recent_inline_runs
+            .iter()
+            .rev()
+            .take_while(|&&(_, _, seq)| seq > consumed)
+            .any(|&(rs, re, _)| rs < end && start < re)
+    }
+
+    fn latest_inline_overlap_seq(&self, start: u64, len: u64, consumed: u64) -> u64 {
+        if consumed < self.inline_runs_overflow_seq || consumed < self.last_dma_write_seq {
+            return u64::MAX;
+        }
+        let end = start.saturating_add(len);
+        for &(rs, re, seq) in self.recent_inline_runs.iter().rev() {
+            if rs < end && start < re {
+                return seq;
+            }
+        }
+        0
+    }
 }
 
 /// Reusable allocation pools retained on `GPUFront` across submits/channels.
@@ -310,6 +463,7 @@ pub struct FrontRecyclePools {
         reason = "recycled inline cbuf batches keep runs/bytes capacities intact across draws"
     )]
     cbuf_batches: Vec<Box<InlineCbufBatch>>,
+    acquire: FrontAcquireState,
 }
 
 impl FrontRecyclePools {
@@ -320,13 +474,8 @@ impl FrontRecyclePools {
 
     /// Creates empty pools.
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            op_batches: Vec::new(),
-            draw_states: Vec::new(),
-            draw_deltas: Vec::new(),
-            cbuf_batches: Vec::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Drains all currently queued recycled items from `bridge` into local pools without blocking.
@@ -398,11 +547,6 @@ pub struct QueuedBackOpSink<'a, B: FrontReadBridge> {
     seq: &'a mut u64,
     last_flushed_seq: u64,
     last_primer_seq: u64,
-    last_unknown_mem_write_seq: u64,
-    last_unknown_write_origin: UnknownWriteOrigin,
-    last_inline_cbuf_seq: u64,
-    pending_releases: [(u64, u32, u64); 8],
-    pending_releases_len: usize,
     pending_syncpoint_deltas: [(u32, u32); 8],
     pending_syncpoint_deltas_len: usize,
     syncpoint_deltas_overflowed: bool,
@@ -437,17 +581,16 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
         let cap = batch_limit.max(1);
         let pending_ops = pools.take_op_batch(cap);
         let last_flushed_seq = *seq;
+        let as_id = bridge.address_space_id();
+        if !pools.acquire.initialized || pools.acquire.last_as_id != as_id {
+            pools.acquire.reset_for(as_id, last_flushed_seq);
+        }
         Self {
             bridge,
             pools,
             seq,
             last_flushed_seq,
             last_primer_seq: u64::MAX,
-            last_unknown_mem_write_seq: last_flushed_seq,
-            last_unknown_write_origin: UnknownWriteOrigin::PriorSubmit,
-            last_inline_cbuf_seq: last_flushed_seq,
-            pending_releases: [(0, 0, 0); 8],
-            pending_releases_len: 0,
             pending_syncpoint_deltas: [(0, 0); 8],
             pending_syncpoint_deltas_len: 0,
             syncpoint_deltas_overflowed: false,
@@ -536,45 +679,55 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
     }
 
     fn invalidate_pending_releases_in_range(&mut self, start: u64, len: u64) {
-        if self.pending_releases_len == 0 || len == 0 {
+        let acq = &mut self.pools.acquire;
+        if acq.pending_releases_len == 0 || len == 0 {
             return;
         }
         let end = start.saturating_add(len);
         let mut w = 0_usize;
-        for r in 0..self.pending_releases_len {
-            if let Some(&(rel_addr, rel_payload, rel_seq)) = self.pending_releases.get(r) {
+        for r in 0..acq.pending_releases_len {
+            if let Some(&(rel_addr, rel_payload, rel_seq, is_known)) = acq.pending_releases.get(r)
+            {
                 let rel_end = rel_addr.saturating_add(4);
                 let overlaps = rel_addr < end && start < rel_end;
                 if !overlaps {
-                    if let Some(dst) = self.pending_releases.get_mut(w) {
-                        *dst = (rel_addr, rel_payload, rel_seq);
+                    if let Some(dst) = acq.pending_releases.get_mut(w) {
+                        *dst = (rel_addr, rel_payload, rel_seq, is_known);
                     }
                     w = w.saturating_add(1);
                 }
             }
         }
-        self.pending_releases_len = w;
+        acq.pending_releases_len = w;
     }
 
-    fn record_pending_release(&mut self, addr: u64, payload: u32, byte_len: u8, op_seq: u64) {
+    fn record_pending_release(
+        &mut self,
+        addr: u64,
+        payload: u32,
+        byte_len: u8,
+        op_seq: u64,
+        is_known: bool,
+    ) {
         let span = u64::from(byte_len).max(4);
         self.invalidate_pending_releases_in_range(addr, span);
-        if byte_len != 4 && byte_len != 16 {
+        if is_known && byte_len != 4 && byte_len != 16 {
             return;
         }
-        if self.pending_releases_len >= self.pending_releases.len() {
+        let acq = &mut self.pools.acquire;
+        if acq.pending_releases_len >= acq.pending_releases.len() {
             // Evict oldest entry (slot 0) to preserve recency order. Its address is no longer
-            // known, so a later acquire must wait until the back has run it. An unknown write
-            // clears the entries, so this one is newer than the last of them.
-            let (_, _, evicted_seq) = self.pending_releases[0];
-            self.last_unknown_mem_write_seq = evicted_seq;
-            self.last_unknown_write_origin = UnknownWriteOrigin::Other;
-            self.pending_releases.copy_within(1.., 0);
-            self.pending_releases_len = self.pending_releases.len().saturating_sub(1);
+            // known, so a later acquire must wait until the back has run it.
+            let (_, _, evicted_seq, _) = acq.pending_releases[0];
+            acq.last_unknown_mem_write_seq = acq.last_unknown_mem_write_seq.max(evicted_seq);
+            acq.last_unknown_sem_write_seq = acq.last_unknown_sem_write_seq.max(evicted_seq);
+            acq.last_unknown_write_origin = UnknownWriteOrigin::Other;
+            acq.pending_releases.copy_within(1.., 0);
+            acq.pending_releases_len = acq.pending_releases.len().saturating_sub(1);
         }
-        if let Some(slot) = self.pending_releases.get_mut(self.pending_releases_len) {
-            *slot = (addr, payload, op_seq);
-            self.pending_releases_len = self.pending_releases_len.saturating_add(1);
+        if let Some(slot) = acq.pending_releases.get_mut(acq.pending_releases_len) {
+            *slot = (addr, payload, op_seq, is_known);
+            acq.pending_releases_len = acq.pending_releases_len.saturating_add(1);
         }
     }
 
@@ -597,50 +750,85 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
                 payload,
                 byte_len,
             } => {
-                self.record_pending_release(addr.get(), *payload, *byte_len, op_seq);
+                self.record_pending_release(addr.get(), *payload, *byte_len, op_seq, true);
             }
             BackOp::DmaQueryReport(report) => {
                 let len_u8 = u8::try_from(report.byte_len.get()).unwrap_or(0);
-                self.record_pending_release(report.addr.get(), report.payload, len_u8, op_seq);
+                self.record_pending_release(report.addr.get(), report.payload, len_u8, op_seq, true);
             }
             BackOp::InlineCbufBatch(batch) => {
-                self.last_inline_cbuf_seq = op_seq;
-                if self.pending_releases_len > 0 {
-                    for &(va, _, run_len) in &batch.runs {
-                        if let Ok(len_u64) = u64::try_from(run_len) {
-                            self.invalidate_pending_releases_in_range(va, len_u64);
-                        }
+                let consumed = self.bridge.back_consumed_seq();
+                for &(va, _, run_len) in &batch.runs {
+                    if let Ok(len_u64) = u64::try_from(run_len) {
+                        self.pools
+                            .acquire
+                            .record_inline_run(va, len_u64, op_seq, consumed);
+                        self.invalidate_pending_releases_in_range(va, len_u64);
                     }
                 }
             }
             BackOp::DrawBase(_) | BackOp::DrawDelta(_) => {
-                self.pending_releases_len = 0;
-                self.last_unknown_mem_write_seq = op_seq;
-                self.last_unknown_write_origin = UnknownWriteOrigin::Draw3d;
+                // 3D draws write render targets/SSBOs, not semaphore words; keep tracked
+                // semaphore releases intact and guard clean reads via the dirty-GPU check.
+                let acq = &mut self.pools.acquire;
+                acq.last_unknown_mem_write_seq = op_seq;
+                acq.last_unknown_write_origin = UnknownWriteOrigin::Draw3d;
             }
-            BackOp::ClearSurface { .. }
-            | BackOp::CounterReport { .. }
-            | BackOp::I2mUpload { .. }
+            BackOp::ClearSurface { .. } => {
+                let acq = &mut self.pools.acquire;
+                acq.last_unknown_mem_write_seq = op_seq;
+                acq.last_unknown_write_origin = UnknownWriteOrigin::Other;
+            }
+            BackOp::CounterReport { addr, byte_len, .. } => {
+                // Counter reports (e.g. ZPass occlusion queries) only write `byte_len` bytes at
+                // `addr`; keep unrelated pending releases and QMD tracking intact.
+                let consumed = self.bridge.back_consumed_seq();
+                let len_u64 = u64::from(*byte_len).max(4);
+                self.pools
+                    .acquire
+                    .record_inline_run(addr.get(), len_u64, op_seq, consumed);
+                self.record_pending_release(addr.get(), 0, *byte_len, op_seq, false);
+            }
+            BackOp::I2mUpload { .. }
             | BackOp::DmaCopy { .. }
             | BackOp::DmaClear { .. } => {
-                self.pending_releases_len = 0;
-                self.last_unknown_mem_write_seq = op_seq;
-                self.last_unknown_write_origin = UnknownWriteOrigin::Other;
+                let acq = &mut self.pools.acquire;
+                acq.pending_releases_len = 0;
+                acq.last_unknown_mem_write_seq = op_seq;
+                acq.last_unknown_sem_write_seq = op_seq;
+                acq.last_dma_write_seq = op_seq;
+                acq.last_unknown_write_origin = UnknownWriteOrigin::Other;
             }
             BackOp::Fermi2dMethod { dispatch, .. } => {
                 if Fermi2dEngine::method_triggers_blit(dispatch.method) {
-                    self.pending_releases_len = 0;
-                    self.last_unknown_mem_write_seq = op_seq;
-                    self.last_unknown_write_origin = UnknownWriteOrigin::Other;
+                    let acq = &mut self.pools.acquire;
+                    acq.pending_releases_len = 0;
+                    acq.last_unknown_mem_write_seq = op_seq;
+                    acq.last_unknown_sem_write_seq = op_seq;
+                    acq.last_dma_write_seq = op_seq;
+                    acq.last_unknown_write_origin = UnknownWriteOrigin::Other;
                 }
             }
             BackOp::ComputeMethod { dispatch, .. } => {
                 if MaxwellComputeEngine::method_may_write_memory(*dispatch) {
-                    self.pending_releases_len = 0;
-                    self.last_unknown_mem_write_seq = op_seq;
-                    self.last_unknown_write_origin = UnknownWriteOrigin::Compute;
+                    let acq = &mut self.pools.acquire;
+                    acq.last_unknown_mem_write_seq = op_seq;
+                    // Remain conservative until `finish_compute_release_tracking` confirms that
+                    // all QMD semaphore releases for this op were noted.
+                    acq.pending_compute_unhandled_seq = op_seq;
+                    acq.last_unknown_write_origin = UnknownWriteOrigin::Compute;
                 }
             }
+            BackOp::LandListWord { dst_va, .. } => {
+                let consumed = self.bridge.back_consumed_seq();
+                self.pools
+                    .acquire
+                    .record_inline_run(dst_va.get(), 4, op_seq, consumed);
+                self.invalidate_pending_releases_in_range(dst_va.get(), 4);
+            }
+            BackOp::SnapshotListWords { .. }
+            | BackOp::ReleaseListSlot { .. }
+            | BackOp::PatchComputeListState(_) => {}
         }
     }
 
@@ -648,8 +836,9 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
         if op == SemaphoreAcquireOp::Equal {
             self.diag.acquire_wait_equal_op = self.diag.acquire_wait_equal_op.saturating_add(1);
         }
-        if consumed < self.last_unknown_mem_write_seq {
-            match self.last_unknown_write_origin {
+        let acq = &self.pools.acquire;
+        if consumed < acq.last_unknown_mem_write_seq {
+            match acq.last_unknown_write_origin {
                 UnknownWriteOrigin::PriorSubmit => {
                     self.diag.acquire_wait_prior_submit =
                         self.diag.acquire_wait_prior_submit.saturating_add(1);
@@ -704,19 +893,18 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         // One-shot adaptive primer batch: when `GPUBack` has drained everything published so far,
         // flush ONE small primer batch (up to 4 ops) to wake `GPUBack` immediately, then coalesce
         // a full `batch_limit` batch even if `GPUBack` finishes the primer quickly (preventing
-        // back-to-back micro-batch ping-pong on lightweight register streams).
-        let back_idle = self.bridge.back_consumed_seq() >= self.last_flushed_seq;
-        let primer_allowed = back_idle && self.last_flushed_seq != self.last_primer_seq;
-        let effective_limit = if primer_allowed {
-            (self.batch_limit / 16).clamp(1, 4)
-        } else {
-            self.batch_limit
-        };
-        if self.pending_ops.len() >= effective_limit {
+        // back-to-back micro-batch ping-pong on lightweight register streams). Check the local
+        // queue length and `last_primer_seq` BEFORE reading the cross-thread `back_consumed_seq`
+        // atomic to avoid constant cache-line bouncing on `GPUFront`.
+        let pending_len = self.pending_ops.len();
+        if pending_len >= self.batch_limit {
             self.flush_pending()?;
-            if primer_allowed {
-                self.last_primer_seq = self.last_flushed_seq;
-            }
+        } else if self.last_flushed_seq != self.last_primer_seq
+            && pending_len >= (self.batch_limit / 16).clamp(1, 4)
+            && self.bridge.back_consumed_seq() >= self.last_flushed_seq
+        {
+            self.flush_pending()?;
+            self.last_primer_seq = self.last_flushed_seq;
         }
         Ok(op_seq)
     }
@@ -767,6 +955,23 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         }
         self.bridge
             .read_gpu_coherent(gpu_va, dst, FrontRead::Commands)
+    }
+
+    fn read_pushbuffer_entry(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+        wait_seq: u64,
+        between_methods: bool,
+    ) -> Result<(), GpuExecError> {
+        // Between-methods GPFIFO entries (`puller.in_method() == false`) are CPU-written command
+        // lists unless an unconsumed inline/I2M/DMA write overlaps or a GPU producer owns the
+        // backing page. Mid-method entries (GPU-written indirect arguments) always wait on
+        // `wait_seq` so `GPUBack` lands the producer before `GPUFront` reads the arguments.
+        if wait_seq > 0 && between_methods && self.try_read_qmd_nonblocking(gpu_va, dst) {
+            return Ok(());
+        }
+        self.read_pushbuffer(gpu_va, dst, wait_seq)
     }
 
     fn read_macro(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
@@ -821,6 +1026,17 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         op: SemaphoreAcquireOp,
         watch: &dyn Fn(),
     ) -> Result<AcquireCheck, GpuExecError> {
+        self.check_acquire_with_published(gpu_va, payload, op, None, watch)
+    }
+
+    fn check_acquire_with_published(
+        &mut self,
+        gpu_va: GpuVAddr,
+        payload: u32,
+        op: SemaphoreAcquireOp,
+        published_word: Option<u32>,
+        watch: &dyn Fn(),
+    ) -> Result<AcquireCheck, GpuExecError> {
         // Fast path 1: Host1x syncpoint shim `Gequal`. Syncpoints are strictly monotonically
         // non-decreasing, so `global_published + local_submit_increments` is a sound lower bound
         // on the shim value at this point in the stream (zero GPUBack stall or shim round-trip).
@@ -829,6 +1045,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                 let est = published.wrapping_add(self.pending_syncpoint_delta(sp_id));
                 let check = AcquireCheck::of(est, payload, op);
                 if check.met {
+                    self.diag.acq_fast_pub = self.diag.acq_fast_pub.saturating_add(1);
                     return Ok(check);
                 }
             }
@@ -837,56 +1054,236 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         }
 
         // Fast path 2: Same-channel pending `SemaphoreRelease` / `SemaphoreReportRelease` /
-        // `DmaQueryReport` writing to `gpu_va` with no intervening memory-writing op. For
-        // monotonic `Gequal`, a latest release of `rel_payload >= payload` guarantees satisfaction
-        // once `GPUBack` executes in stream order.
+        // `DmaQueryReport` / noted QMD release targeting `gpu_va` with no intervening unknown
+        // semaphore writer. Both `Gequal` and `Equal` resolve directly against the latest queued
+        // known payload; an unknown-value release forces a drain.
         let target_va = gpu_va.get();
-        if op == SemaphoreAcquireOp::Gequal {
-            for &(rel_addr, rel_payload, _) in self
+        let consumed = self.bridge.back_consumed_seq();
+        let acq = &self.pools.acquire;
+        let effective_sem_seq = acq
+            .last_unknown_sem_write_seq
+            .max(acq.pending_compute_unhandled_seq);
+        let mut target_has_pending_release = false;
+        if acq.pending_compute_unhandled_seq == 0
+            && matches!(op, SemaphoreAcquireOp::Gequal | SemaphoreAcquireOp::Equal)
+        {
+            for &(rel_addr, rel_payload, rel_seq, is_known) in acq
                 .pending_releases
-                .get(..self.pending_releases_len)
+                .get(..acq.pending_releases_len)
                 .unwrap_or(&[])
                 .iter()
                 .rev()
             {
                 if rel_addr == target_va {
-                    let check = AcquireCheck::of(rel_payload, payload, op);
-                    if check.met {
-                        return Ok(check);
+                    target_has_pending_release = rel_seq > consumed;
+                    if is_known && (rel_seq > consumed || op == SemaphoreAcquireOp::Gequal) {
+                        let check = AcquireCheck::of(rel_payload, payload, op);
+                        if check.met {
+                            self.diag.acq_fast_rel = self.diag.acq_fast_rel.saturating_add(1);
+                            return Ok(check);
+                        }
                     }
                     break;
                 }
             }
         }
 
-        // Fast path 3: Clean unconsumed prefix — `GPUBack` has already consumed every unknown-addr
-        // memory write and inline cbuf batch, and no unconsumed tracked release targets `gpu_va`.
-        // Reading guest RAM directly is observationally identical to waiting on `GPUBack`.
-        let consumed = self.bridge.back_consumed_seq();
-        if consumed >= self.last_unknown_mem_write_seq && consumed >= self.last_inline_cbuf_seq {
+        // Fast path 3: Clean unconsumed prefix — `GPUBack` has already consumed every unknown
+        // semaphore write, no unconsumed inline/I2M run overlaps `[target_va, target_va + 4)`,
+        // and no unconsumed tracked release touches `gpu_va`.
+        if !target_has_pending_release
+            && consumed >= effective_sem_seq
+            && !acq.inline_overlaps_unconsumed(target_va, 4, consumed)
+        {
             let target_end = target_va.saturating_add(4);
-            let pending_touches_addr = self
+            let pending_touches_addr = acq
                 .pending_releases
-                .get(..self.pending_releases_len)
+                .get(..acq.pending_releases_len)
                 .unwrap_or(&[])
                 .iter()
-                .any(|&(rel_addr, _, rel_seq)| {
+                .any(|&(rel_addr, _, rel_seq, _)| {
                     rel_seq > consumed
                         && rel_addr < target_end
                         && target_va < rel_addr.saturating_add(16)
                 });
+            let mem_clean = consumed >= acq.last_unknown_mem_write_seq;
             if !pending_touches_addr {
-                watch();
+                if mem_clean {
+                    watch();
+                    let mut raw = [0_u8; 4];
+                    self.bridge
+                        .read_gpu_coherent(gpu_va, &mut raw, FrontRead::Semaphore)?;
+                    self.diag.acq_fast_mem = self.diag.acq_fast_mem.saturating_add(1);
+                    return Ok(AcquireCheck::of(u32::from_le_bytes(raw), payload, op));
+                }
                 let mut raw = [0_u8; 4];
-                self.bridge
-                    .read_gpu_coherent(gpu_va, &mut raw, FrontRead::Semaphore)?;
-                return Ok(AcquireCheck::of(u32::from_le_bytes(raw), payload, op));
+                if self.bridge.try_read_gpu_clean_nonblocking(gpu_va, &mut raw) {
+                    let check = AcquireCheck::of(u32::from_le_bytes(raw), payload, op);
+                    if check.met {
+                        self.diag.acq_fast_mem = self.diag.acq_fast_mem.saturating_add(1);
+                        return Ok(check);
+                    }
+                } else if let Some(pub_word) = published_word
+                    && op == SemaphoreAcquireOp::Gequal
+                {
+                    let check = AcquireCheck::of(pub_word, payload, op);
+                    if check.met {
+                        self.diag.acq_fast_pub = self.diag.acq_fast_pub.saturating_add(1);
+                        return Ok(check);
+                    }
+                }
             }
         }
 
         self.record_acquire_wait_reason(op, consumed);
         let word = self.read_acquire_u32(gpu_va, watch)?;
         Ok(AcquireCheck::of(word, payload, op))
+    }
+
+    fn back_consumed_seq(&self) -> u64 {
+        self.bridge.back_consumed_seq()
+    }
+
+    fn try_read_qmd_nonblocking(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> bool {
+        let consumed = self.bridge.back_consumed_seq();
+        let acq = &self.pools.acquire;
+        let len_u64 = u64::try_from(dst.len()).unwrap_or(u64::MAX);
+        if consumed < acq.last_dma_write_seq
+            || acq.inline_overlaps_unconsumed(gpu_va.get(), len_u64, consumed)
+        {
+            return false;
+        }
+        self.bridge.try_read_gpu_clean_nonblocking(gpu_va, dst)
+    }
+
+    fn try_read_u32_nonblocking(&mut self, gpu_va: GpuVAddr) -> Option<u32> {
+        let consumed = self.bridge.back_consumed_seq();
+        let acq = &self.pools.acquire;
+        if consumed < acq.last_unknown_sem_write_seq
+            || acq.inline_overlaps_unconsumed(gpu_va.get(), 4, consumed)
+        {
+            return None;
+        }
+        let mut raw = [0_u8; 4];
+        self.bridge
+            .try_read_gpu_clean_nonblocking(gpu_va, &mut raw)
+            .then(|| u32::from_le_bytes(raw))
+    }
+
+    fn record_front_write_range(&mut self, addr: GpuVAddr, len: u64, op_seq: u64) {
+        let consumed = self.bridge.back_consumed_seq();
+        self.pools
+            .acquire
+            .record_inline_run(addr.get(), len, op_seq, consumed);
+        self.invalidate_pending_releases_in_range(addr.get(), len);
+    }
+
+    fn latest_inline_overlap_seq(&self, addr: GpuVAddr, len: u64) -> u64 {
+        let consumed = self.bridge.back_consumed_seq();
+        self.pools
+            .acquire
+            .latest_inline_overlap_seq(addr.get(), len, consumed)
+    }
+
+    fn latest_known_release_payload(&self, addr: GpuVAddr) -> Option<u32> {
+        let target_va = addr.get();
+        let acq = &self.pools.acquire;
+        for &(rel_addr, rel_payload, _, is_known) in acq
+            .pending_releases
+            .get(..acq.pending_releases_len)
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+        {
+            if rel_addr == target_va {
+                return is_known.then_some(rel_payload);
+            }
+        }
+        None
+    }
+
+    fn is_semaphore_prefix_clean(&self, addr: GpuVAddr) -> bool {
+        let consumed = self.bridge.back_consumed_seq();
+        let acq = &self.pools.acquire;
+        let target_va = addr.get();
+        if consumed < acq.last_unknown_sem_write_seq
+            || acq.inline_overlaps_unconsumed(target_va, 4, consumed)
+        {
+            return false;
+        }
+        !acq.pending_releases
+            .get(..acq.pending_releases_len)
+            .unwrap_or(&[])
+            .iter()
+            .any(|&(rel_addr, _, rel_seq, _)| rel_seq > consumed && rel_addr == target_va)
+    }
+
+    fn note_known_release(&mut self, addr: GpuVAddr, payload: u32, op_seq: u64) {
+        self.record_pending_release(addr.get(), payload, 4, op_seq, true);
+    }
+
+    fn note_unknown_release(&mut self, addr: GpuVAddr, op_seq: u64) {
+        self.record_pending_release(addr.get(), 0, 4, op_seq, false);
+    }
+
+    fn finish_compute_release_tracking(&mut self, op_seq: u64, all_releases_noted: bool) {
+        let acq = &mut self.pools.acquire;
+        if acq.pending_compute_unhandled_seq == op_seq {
+            acq.pending_compute_unhandled_seq = 0;
+        }
+        if !all_releases_noted {
+            acq.pending_releases_len = 0;
+            acq.last_unknown_sem_write_seq = acq.last_unknown_sem_write_seq.max(op_seq);
+            acq.last_unknown_write_origin = UnknownWriteOrigin::Compute;
+        }
+    }
+
+    fn note_qmd_diag(&mut self, kind: u8) {
+        match kind {
+            0 => self.diag.qmd_noted = self.diag.qmd_noted.saturating_add(1),
+            1 => self.diag.qmd_miss_macro = self.diag.qmd_miss_macro.saturating_add(1),
+            2 => self.diag.qmd_miss_read = self.diag.qmd_miss_read.saturating_add(1),
+            3 => self.diag.qmd_miss_sched = self.diag.qmd_miss_sched.saturating_add(1),
+            _ => self.diag.qmd_miss_other = self.diag.qmd_miss_other.saturating_add(1),
+        }
+    }
+
+    fn probe_list_entry(
+        &mut self,
+        gpu_va: GpuVAddr,
+        byte_len: u64,
+        wait_seq: u64,
+    ) -> ListEntryProbe {
+        let Some(dirty_now) = self.bridge.probe_list_entry_nonblocking(gpu_va, byte_len) else {
+            return ListEntryProbe::Fallback;
+        };
+        if dirty_now {
+            return ListEntryProbe::CarryCandidate;
+        }
+        let consumed = self.bridge.back_consumed_seq();
+        let acq = &self.pools.acquire;
+        if (wait_seq > 0 && consumed < wait_seq)
+            || consumed < acq.last_unknown_mem_write_seq
+            || consumed < acq.last_dma_write_seq
+            || acq.inline_overlaps_unconsumed(gpu_va.get(), byte_len, consumed)
+        {
+            ListEntryProbe::CarryCandidate
+        } else {
+            ListEntryProbe::Clean
+        }
+    }
+
+    fn read_list_slots(
+        &mut self,
+        slots: &[u32],
+        out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        self.flush_pending()?;
+        let target = *self.seq;
+        if target > 0 {
+            self.wait_until(target, FrontRead::Macro)?;
+        }
+        self.bridge.read_list_slots(slots, out_words)
     }
 }
 
@@ -911,7 +1308,7 @@ mod tests {
     };
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WordCount, WorkSeq};
 
-    use super::{
+use super::{
         BackReturnItem, BackStageProgress, FrontRead, FrontReadBridge, FrontRecyclePools,
         QueuedBackOpSink,
     };

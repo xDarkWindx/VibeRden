@@ -45,6 +45,9 @@ pub(crate) struct HandOverReq {
     /// The bytes of [`HandOver::from_memory`], one after the other.
     pub(crate) from_memory: Vec<u8>,
     pub(crate) turing_gob_swap: bool,
+    /// When `true`, the upcoming op overwrites 100% of `plan.target` (e.g. full clear), so skip
+    /// unpacking guest bytes into `plan.target` and only populate `plan.rest`.
+    pub(crate) skip_target_fill: bool,
 }
 
 /// A level of a texture that surfaces hold with another layout or format.
@@ -259,6 +262,23 @@ impl BytesRun {
         sources: &[SourceImage],
         target: Conventions,
     ) -> Res<()> {
+        self.record_inner(dev, cb, plan, upload, sources, target, true)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Vulkan command recording helper passes device, command buffer, plan, optional upload, sources, conventions, and target-fill flag"
+    )]
+    pub(super) fn record_inner(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        plan: &HandOver,
+        upload: Option<vk::Buffer>,
+        sources: &[SourceImage],
+        target: Conventions,
+        fill_target: bool,
+    ) -> Res<()> {
         let buffer = self.buffer;
         // The bytes that no texel has are zero, as in a surface that goes to guest memory.
         cmd_buffer_step(dev, cb, ANY_STEP, COPY_WRITE);
@@ -306,13 +326,19 @@ impl BytesRun {
                 }
             }
         }
-        let mut from_guest = Vec::with_capacity(plan.target.layers.len());
-        for layer in &plan.target.layers {
-            let no_place = E::RecorderStateViolation("hand_over_target_has_no_place");
-            let guest_at = layer.guest_at.ok_or(no_place)?;
-            if let Some(texels) = &layer.texels {
-                let job = plan.target.bytes.job_from_guest(texels, guest_at, target);
-                from_guest.push(job.ok_or(E::RecorderStateViolation("hand_over_job"))?);
+        let mut from_guest = Vec::with_capacity(if fill_target {
+            plan.target.layers.len()
+        } else {
+            0
+        });
+        if fill_target {
+            for layer in &plan.target.layers {
+                let no_place = E::RecorderStateViolation("hand_over_target_has_no_place");
+                let guest_at = layer.guest_at.ok_or(no_place)?;
+                if let Some(texels) = &layer.texels {
+                    let job = plan.target.bytes.job_from_guest(texels, guest_at, target);
+                    from_guest.push(job.ok_or(E::RecorderStateViolation("hand_over_job"))?);
+                }
             }
         }
         if !(to_guest.is_empty() && from_guest.is_empty()) {
@@ -339,28 +365,30 @@ impl BytesRun {
             }
             last = (last.0 | SHADER_WRITE.0, last.1 | SHADER_WRITE.1);
         }
-        let gathered: Vec<vk::BufferCopy> = plan
-            .gathered()
-            .into_iter()
-            .map(|(src_offset, dst_offset, size)| vk::BufferCopy {
-                src_offset,
-                dst_offset,
-                size,
-            })
-            .collect();
-        if !gathered.is_empty() {
-            cmd_buffer_step(dev, cb, last, COPY_READ_WRITE);
-            // SAFETY: the plan puts the pieces after the bytes that they are copied from.
-            unsafe { dev.cmd_copy_buffer(cb, buffer, buffer, &gathered) };
-            last = (last.0 | COPY_WRITE.0, last.1 | COPY_WRITE.1);
-        }
-        if !from_guest.is_empty() {
-            cmd_buffer_step(dev, cb, last, SHADER_READ_WRITE);
-            // Each of them writes the texels of its own layer.
-            for job in &from_guest {
-                self.dispatch(dev, cb, job);
+        if fill_target {
+            let gathered: Vec<vk::BufferCopy> = plan
+                .gathered()
+                .into_iter()
+                .map(|(src_offset, dst_offset, size)| vk::BufferCopy {
+                    src_offset,
+                    dst_offset,
+                    size,
+                })
+                .collect();
+            if !gathered.is_empty() {
+                cmd_buffer_step(dev, cb, last, COPY_READ_WRITE);
+                // SAFETY: the plan puts the pieces after the bytes that they are copied from.
+                unsafe { dev.cmd_copy_buffer(cb, buffer, buffer, &gathered) };
+                last = (last.0 | COPY_WRITE.0, last.1 | COPY_WRITE.1);
             }
-            last = (last.0 | SHADER_WRITE.0, last.1 | SHADER_WRITE.1);
+            if !from_guest.is_empty() {
+                cmd_buffer_step(dev, cb, last, SHADER_READ_WRITE);
+                // Each of them writes the texels of its own layer.
+                for job in &from_guest {
+                    self.dispatch(dev, cb, job);
+                }
+                last = (last.0 | SHADER_WRITE.0, last.1 | SHADER_WRITE.1);
+            }
         }
         cmd_buffer_step(dev, cb, last, COPY_READ);
         Ok(())
@@ -567,6 +595,9 @@ impl Maxwell3dVkSession {
     ) -> Res<()> {
         let plan = &req.plan;
         self.make_hand_over_images(req)?;
+        if req.skip_target_fill && plan.rest.is_empty() {
+            return Ok(());
+        }
         let cb = self.acquire_batched_command_buffer()?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let dev = dev_handles(ctx)?.1.clone();
@@ -606,7 +637,7 @@ impl Maxwell3dVkSession {
             .get(&plan.target.key)
             .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?
             .base_format;
-        run.record(
+        run.record_inner(
             &dev,
             cb,
             plan,
@@ -616,9 +647,12 @@ impl Maxwell3dVkSession {
                 turing_gob_swap: req.turing_gob_swap,
                 host_depth_is_24_bits: target_format == vk::Format::D24_UNORM_S8_UINT,
             },
+            !req.skip_target_fill,
         )?;
 
-        let target = std::iter::once((&plan.target.key, copies_of(&plan.target)));
+        let target = (!req.skip_target_fill)
+            .then(|| (&plan.target.key, copies_of(&plan.target)))
+            .into_iter();
         let rest = plan.rest.iter().map(|key| {
             let start = key.phys_ranges.first().map_or(0, |&(start, _)| start);
             let copy = vk::BufferImageCopy::default()

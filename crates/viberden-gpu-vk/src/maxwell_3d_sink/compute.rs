@@ -467,7 +467,10 @@ impl VkMaxwell3dSink {
             texel_align: limits.texel_buffer_offset_align,
             cbufs: &cbufs,
             cta_thread_dim: snapshot.qmd.cta_thread_dim.map(u32::from),
-            cta_raster_dim: snapshot.qmd.cta_raster_dim,
+            cta_raster_dim: snapshot
+                .indirect_list_slot
+                .is_none()
+                .then_some(snapshot.qmd.cta_raster_dim),
             align: self
                 .translate_config
                 .device_caps
@@ -1018,6 +1021,7 @@ impl VkMaxwell3dSink {
                     spirv: Arc::clone(&tr.spirv),
                     spirv_hash: tr.spirv_hash,
                     grid: snapshot.qmd.cta_raster_dim,
+                    indirect_list_slot: None,
                     uses_bindless_heap: false,
                     ubos: Vec::new(),
                     ssbos: Vec::new(),
@@ -1034,6 +1038,7 @@ impl VkMaxwell3dSink {
                 spirv: Arc::clone(&tr.spirv),
                 spirv_hash: tr.spirv_hash,
                 grid: snapshot.qmd.cta_raster_dim,
+                indirect_list_slot: None,
                 uses_bindless_heap: false,
                 ubos: Vec::new(),
                 ssbos: Vec::new(),
@@ -1205,6 +1210,12 @@ impl VkMaxwell3dSink {
         req.spirv = tr.spirv;
         req.spirv_hash = tr.spirv_hash;
         req.grid = snapshot.qmd.cta_raster_dim;
+        req.indirect_list_slot = snapshot.indirect_list_slot;
+        if req.indirect_list_slot.is_some() {
+            self.list_slots
+                .indirect_dispatches
+                .fetch_add(1, Ordering::Relaxed);
+        }
         req.uses_bindless_heap = tr.resources.bindless_heap_bindings != 0;
         req.shared_ssbos = fetched_ssbos.shared_groups;
         let writable_simg_phys: Vec<Arc<[(u64, u64)]>> =

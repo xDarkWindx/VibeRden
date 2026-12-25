@@ -23,6 +23,7 @@ pub mod engine_3d;
 pub mod engine_compute;
 pub mod exec;
 pub mod exec_3d;
+pub mod list_indirect;
 pub mod mme;
 pub mod mme_turing;
 mod mme_turing_hle;
@@ -89,6 +90,12 @@ pub use exec_3d::{
     Maxwell3dShaderProgramSnapshot, Maxwell3dViewportSnapshot, counter_report_bytes,
     fetch_draw_arrays_indirect_command, fetch_draw_elements_indirect_command,
     resolve_optional_stage_programs,
+};
+pub use list_indirect::{
+    ComputeListFront, ComputeListPatches, DRAW_CALL_WORDS, DrawListFront, ListDrawWords,
+    ListEntryKind, ListEntryProbe, ListSlotStatsSnapshot, ListSlotTable, PLACEHOLDER_MAGIC,
+    SLOT_COUNT, SLOT_WORDS, any_placeholder, classify_entry, draw_slot, grid_slot, is_placeholder,
+    placeholder, placeholder_slot, placeholder_word,
 };
 pub use mme::{
     LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,

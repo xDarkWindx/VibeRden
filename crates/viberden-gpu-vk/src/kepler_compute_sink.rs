@@ -194,22 +194,33 @@ impl ComputeDeviceLimits {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_compute_dispatch_limits(
     qmd: &QmdDescriptor,
     limits: &ComputeDeviceLimits,
 ) -> Result<(), GpuExecError> {
+    validate_compute_dispatch_limits_with_indirect(qmd, limits, false)
+}
+
+pub(crate) fn validate_compute_dispatch_limits_with_indirect(
+    qmd: &QmdDescriptor,
+    limits: &ComputeDeviceLimits,
+    is_indirect: bool,
+) -> Result<(), GpuExecError> {
     let grid = qmd.cta_raster_dim;
     let block = qmd.cta_thread_dim;
-    if grid.contains(&0) || block.contains(&0) {
+    if (!is_indirect && grid.contains(&0)) || block.contains(&0) {
         return Err(GpuExecError::InvalidSurface(
             "kepler_compute_zero_dispatch_dim",
         ));
     }
-    for (&g, &max_g) in grid.iter().zip(limits.work_group_count.iter()) {
-        if g > max_g {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "kepler_compute_grid_exceeds_device_limit",
-            });
+    if !is_indirect {
+        for (&g, &max_g) in grid.iter().zip(limits.work_group_count.iter()) {
+            if g > max_g {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_grid_exceeds_device_limit",
+                });
+            }
         }
     }
     let mut invocations = 1u32;
@@ -4981,7 +4992,11 @@ error={err_msg}
         bus: &mut dyn GpuMemoryBus,
         timers_enabled: bool,
     ) -> Result<ResidentComputeShader, GpuExecError> {
-        validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
+        validate_compute_dispatch_limits_with_indirect(
+            &snapshot.qmd,
+            &self.compute_limits,
+            snapshot.indirect_list_slot.is_some(),
+        )?;
         let isa = if snapshot.is_ampere_shader {
             ShaderIsa::Ampere
         } else {
@@ -5472,7 +5487,11 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let _ = self.ensure_worker()?;
-        validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
+        validate_compute_dispatch_limits_with_indirect(
+            &snapshot.qmd,
+            &self.compute_limits,
+            snapshot.indirect_list_slot.is_some(),
+        )?;
         let isa = if snapshot.is_ampere_shader {
             ShaderIsa::Ampere
         } else {
@@ -6045,6 +6064,7 @@ pub(crate) mod tests {
             bus.write_bytes(offset, &entry.to_le_bytes());
         }
         let mut snapshot = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x3_0000),
             qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
@@ -6101,6 +6121,7 @@ pub(crate) mod tests {
 
         let mut bus = SparseBus::default();
         let snap_unmapped = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
@@ -6147,6 +6168,7 @@ pub(crate) mod tests {
             valid: true,
         };
         let snap_alias = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(prog_va),
             qmd,
@@ -6230,6 +6252,7 @@ pub(crate) mod tests {
             valid: true,
         };
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(prog_va),
             qmd,
@@ -6378,6 +6401,7 @@ pub(crate) mod tests {
             bus.write_bytes(header_va + 4 * i as u64, &w.to_le_bytes());
         }
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
@@ -6423,6 +6447,7 @@ pub(crate) mod tests {
         let qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
         let cb_handle0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
         let mut snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd,
@@ -6757,6 +6782,7 @@ pub(crate) mod tests {
             bus.write_bytes(0x2_1000 + (idx as u64) * 32, &buf);
         }
         let mut snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd,
@@ -6962,6 +6988,7 @@ pub(crate) mod tests {
             valid: true,
         };
         let mut snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(prog_a),
             qmd,
@@ -7390,6 +7417,7 @@ pub(crate) mod tests {
         let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
         qmd.sampler_index = QmdSamplerIndex::Independently;
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd,
@@ -7518,6 +7546,7 @@ pub(crate) mod tests {
         bus.write_bytes(0x2_1000, &sampler_bytes);
 
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
@@ -7586,6 +7615,7 @@ pub(crate) mod tests {
         }
         bus.write_bytes(sampler_va, &sampler_bytes);
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
@@ -7751,6 +7781,7 @@ pub(crate) mod tests {
             valid: true,
         };
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(prog_va),
             qmd,
@@ -8063,6 +8094,7 @@ pub(crate) mod tests {
             valid: true,
         };
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(prog_va),
             qmd,
@@ -8226,6 +8258,7 @@ pub(crate) mod tests {
         };
 
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x05_0000),
             qmd,
             program_address: GpuVAddr::new(prog_va),
@@ -8330,6 +8363,7 @@ pub(crate) mod tests {
         write_tic(&mut bus, 3, tic3);
 
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
@@ -8764,6 +8798,7 @@ pub(crate) mod tests {
         write_pitch_tic(&mut bus, 6, 0x1B, 4, false, 2, 2, 32);
 
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
@@ -8977,6 +9012,7 @@ pub(crate) mod tests {
         write_tic(&mut bus, 7, make_mip_tic(32, 32, 1, 3, 3, 2, 2, 0));
 
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
@@ -9131,6 +9167,7 @@ pub(crate) mod tests {
         bus.write_bytes(header_va, &raw);
 
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(0x2000),
             qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
@@ -9304,6 +9341,7 @@ pub(crate) mod tests {
             size: 0x100,
         };
         let snap = KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(prog_va),
             qmd,

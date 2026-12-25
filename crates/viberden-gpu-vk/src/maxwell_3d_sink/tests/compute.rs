@@ -78,6 +78,7 @@ impl Computer {
             limit: 0,
         };
         KeplerComputeDispatchSnapshot {
+            indirect_list_slot: None,
             launch_desc_address: GpuVAddr::new(0x1000),
             program_address: GpuVAddr::new(PROGRAM),
             qmd,

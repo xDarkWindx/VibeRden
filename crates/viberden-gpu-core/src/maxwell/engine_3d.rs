@@ -17,6 +17,9 @@ use crate::pipeline::{
     AttachmentUse, GpuVAddrRange, PassHazardDecision, PassTracker, PipelineError,
 };
 
+use super::list_indirect::{
+    DrawListFront, ListDrawWords, ListSlotTable, SLOT_WORDS, TaggedWrite, draw_slot,
+};
 use super::{
     BackDrawBase, BackDrawDelta, BackDrawKind, BlockLinearRuns, DrawStateGens,
     EngineMethodDispatch, GpuMemoryReader, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM,
@@ -2004,6 +2007,7 @@ trait Op3dOut {
     ) -> Result<Self::CapturedDraw, MaxwellFrontError>;
     fn push_captured_draw(&mut self, draw: Self::CapturedDraw);
     fn last_draw_coalesce_target(&mut self) -> Option<DrawCoalesceTarget<'_>>;
+    fn push_release_list_slot(&mut self, _slot: u16) {}
 }
 
 impl Op3dOut for Vec<Maxwell3dOp> {
@@ -2451,6 +2455,10 @@ impl Op3dOut for Vec<Front3dOp> {
         self.push(draw);
     }
 
+    fn push_release_list_slot(&mut self, slot: u16) {
+        self.push(Front3dOp::ReleaseListSlot { slot });
+    }
+
     fn last_draw_coalesce_target(&mut self) -> Option<DrawCoalesceTarget<'_>> {
         match self.last_mut()? {
             Front3dOp::DrawBase(base) => match base.kind {
@@ -2576,6 +2584,10 @@ pub struct Maxwell3dEngine {
     const_buffers_gen: u64,
     const_buffers:
         [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
+    list_slots: Option<Arc<ListSlotTable>>,
+    list_draw_front: DrawListFront,
+    list_emits_scratch: Vec<TaggedWrite>,
+    list_releases_scratch: Vec<u16>,
 }
 
 impl Maxwell3dEngine {
@@ -2715,6 +2727,10 @@ impl Maxwell3dEngine {
             fast_draw_capture: false,
             const_buffers_gen: 1,
             const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
+            list_slots: None,
+            list_draw_front: DrawListFront::default(),
+            list_emits_scratch: Vec::new(),
+            list_releases_scratch: Vec::new(),
         })
     }
 
@@ -2757,6 +2773,124 @@ impl Maxwell3dEngine {
         self.turing_shared = ctx;
         self.turing_version = ver;
         self.turing_snapshot_cache = None;
+    }
+
+    /// Attaches the shared SL-5 indirect list slot table for carried 3D array draws.
+    pub fn set_list_slots(&mut self, table: Arc<ListSlotTable>) {
+        self.list_slots = Some(table);
+    }
+
+    #[inline]
+    pub(crate) fn can_prepare_list_draw(&self) -> bool {
+        self.list_slots.is_some()
+            && self.pending_macro.is_none()
+            && self.macro_params.is_empty()
+            && self.regs.shadow_control() != ShadowRamControl::Replay
+    }
+
+    /// Dry-runs an upcoming 2-word Ampere 3D macro call with placeholders from `slot`.
+    pub(crate) fn prepare_list_draw(
+        &mut self,
+        macro_method: u16,
+        slot: u32,
+        releases: &mut Vec<u16>,
+    ) -> Result<Option<ListDrawWords>, MaxwellFrontError> {
+        let Some(ref table) = self.list_slots else {
+            return Ok(None);
+        };
+        self.ampere_mode = true;
+        let cur_ver = self.turing_version.load(Ordering::Acquire);
+        let cache_stale = !matches!(
+            self.turing_snapshot_cache,
+            Some((cached_ver, _)) if cached_ver == cur_ver
+        );
+        if cache_stale {
+            let mut ctx = self.turing_shared.lock().map_err(|_| {
+                MaxwellFrontError::InvalidEngineConfig(
+                    "Turing MME64 shared context lock poisoned",
+                )
+            })?;
+            let (ver, s) = ctx.graphics_snapshot();
+            drop(ctx);
+            self.turing_snapshot_cache = Some((ver, s));
+        }
+        let Some((_, ref snap)) = self.turing_snapshot_cache else {
+            return Ok(None);
+        };
+        let offset = usize::from(macro_method.wrapping_sub(maxwell3d_reg::MACRO_REGISTERS_START));
+        let macro_index = offset.wrapping_shr(1) % MME_MACRO_COUNT;
+        let regs = &self.regs;
+        Ok(self.list_draw_front.prepare_call(
+            snap,
+            macro_index,
+            slot,
+            self.turing_mme.data_ram(),
+            |m| regs.read(m),
+            table,
+            releases,
+        ))
+    }
+
+    fn prune_list_draw_front<O: Op3dOut>(&mut self, out: &mut O) {
+        if !self.list_draw_front.busy() {
+            return;
+        }
+        let Some(ref table) = self.list_slots else {
+            return;
+        };
+        let regs = &self.regs;
+        self.list_releases_scratch.clear();
+        self.list_draw_front
+            .prune(|m| regs.read(m), table, &mut self.list_releases_scratch);
+        for &slot in &self.list_releases_scratch {
+            out.push_release_list_slot(slot);
+        }
+        self.list_releases_scratch.clear();
+    }
+
+    fn settle_list_draw_regs<O: Op3dOut>(
+        &mut self,
+        bus: Option<&mut (dyn GpuMemoryReader + '_)>,
+        params: &mut [u32],
+        out: &mut O,
+    ) -> Result<(), MaxwellFrontError> {
+        if !self.list_draw_front.busy() {
+            return Ok(());
+        }
+        let Some(table) = self.list_slots.clone() else {
+            return Ok(());
+        };
+        let slots = self.list_draw_front.collect_concretize_slots();
+        let mut words = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+        if !slots.is_empty() {
+            let Some(bus) = bus else {
+                return Err(MaxwellFrontError::InvalidEngineConfig(
+                    "list indirect draw slot read requires bus",
+                ));
+            };
+            bus.read_list_slots(&slots, &mut words).map_err(|_| {
+                MaxwellFrontError::InvalidEngineConfig("list indirect draw slot read failed")
+            })?;
+        }
+        self.list_releases_scratch.clear();
+        let updates = self.list_draw_front.apply_concretized(
+            &slots,
+            &words,
+            params,
+            &table,
+            &mut self.list_releases_scratch,
+        );
+        for (method, val) in updates {
+            let _ = self.regs.write_direct(method, val);
+            if self.regs.shadow_control() == ShadowRamControl::Passthrough {
+                self.regs.write_shadow_direct(method, val);
+            }
+        }
+        for &slot in &self.list_releases_scratch {
+            out.push_release_list_slot(slot);
+        }
+        self.list_releases_scratch.clear();
+        Ok(())
     }
 
     /// Returns the currently bound per-stage constant buffer slots (`[stage][0..18]`).
@@ -3091,12 +3225,24 @@ impl Maxwell3dEngine {
                 {
                     return false;
                 }
+                if self.list_draw_front.busy()
+                    && start <= usize::from(maxwell3d_reg::VERTEX_BUFFER_COUNT)
+                    && end >= usize::from(maxwell3d_reg::VERTEX_BUFFER_FIRST)
+                {
+                    return false;
+                }
                 self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
                 self.regs.write_increasing_plain_slice(start, words);
                 true
             }
             SubmissionMode::NonIncreasing | SubmissionMode::NonIncreasingOld => {
                 if start >= MAXWELL_3D_REG_COUNT || is_special_3d_method(method) {
+                    return false;
+                }
+                if self.list_draw_front.busy()
+                    && (method == maxwell3d_reg::VERTEX_BUFFER_FIRST
+                        || method == maxwell3d_reg::VERTEX_BUFFER_COUNT)
+                {
                     return false;
                 }
                 self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
@@ -3219,10 +3365,19 @@ impl Maxwell3dEngine {
     ) -> Result<(), MaxwellFrontError> {
         if !is_special_3d_method(method) {
             let _ = self.regs.write(method, argument)?;
+            if self.list_draw_front.busy()
+                && (method == maxwell3d_reg::VERTEX_BUFFER_FIRST
+                    || method == maxwell3d_reg::VERTEX_BUFFER_COUNT)
+            {
+                self.prune_list_draw_front(out);
+            }
             return Ok(());
         }
         let mut bus = bus;
         let next_shadow_control = next_shadow_control(method, argument)?;
+        if next_shadow_control == Some(ShadowRamControl::Replay) && self.list_draw_front.busy() {
+            self.settle_list_draw_regs(bus.as_deref_mut(), &mut [], out)?;
+        }
         if method == maxwell3d_reg::RENDER_ENABLE_MODE {
             self.settle_before_mode(argument, bus.as_deref_mut())?;
         }
@@ -3329,20 +3484,35 @@ impl Maxwell3dEngine {
     /// Most macros that read registers read other ones than the render mode, and to know that one
     /// takes a wait for all that was sent. So only a macro that comes to read it is held up, and
     /// starts again.
-    fn run_turing_macro(
+    fn run_turing_macro<O: Op3dOut>(
         &mut self,
         program: &TuringMmeProgramSnapshot,
         macro_index: usize,
         params: &[u32],
         mut bus: Option<&mut (dyn GpuMemoryReader + '_)>,
         emitted: &mut Vec<MmeEmittedMethod>,
+        out: &mut O,
     ) -> Result<(), MaxwellFrontError> {
         loop {
-            let unknown =
+            let u0 =
                 (self.render_mode_stand_ins.any()).then_some(maxwell3d_reg::RENDER_ENABLE_MODE);
+            let (u1, u2) = if self.list_draw_front.busy() {
+                let first_m = maxwell3d_reg::VERTEX_BUFFER_FIRST;
+                let count_m = maxwell3d_reg::VERTEX_BUFFER_COUNT;
+                (
+                    self.list_draw_front
+                        .holds(first_m, self.regs.read(first_m))
+                        .then_some(first_m),
+                    self.list_draw_front
+                        .holds(count_m, self.regs.read(count_m))
+                        .then_some(count_m),
+                )
+            } else {
+                (None, None)
+            };
             let mut view =
                 FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch)
-                    .without(unknown);
+                    .without_many([u0, u1, u2]);
             let bus = &mut bus;
             let run = (self.turing_mme).execute_snapshot(
                 program,
@@ -3353,8 +3523,12 @@ impl Maxwell3dEngine {
                 emitted,
             );
             match run {
-                Err(TuringMmeError::ValueNotKnown { .. }) => {
-                    self.settle_render_mode(bus.as_deref_mut())?;
+                Err(TuringMmeError::ValueNotKnown { method }) => {
+                    if method == maxwell3d_reg::RENDER_ENABLE_MODE {
+                        self.settle_render_mode(bus.as_deref_mut())?;
+                    } else {
+                        self.settle_list_draw_regs(bus.as_deref_mut(), &mut [], out)?;
+                    }
                 }
                 run => return Ok(run.map(|_| ())?),
             }
@@ -3487,6 +3661,10 @@ impl Maxwell3dEngine {
         let macro_index = offset.wrapping_shr(1) % MME_MACRO_COUNT;
 
         let mut bus = bus;
+        let mut concrete_params: Option<Vec<u32>> = None;
+        let mut carried_emitted = false;
+        let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
+        emitted.clear();
         if self.ampere_mode {
             let cur_ver = self.turing_version.load(Ordering::Acquire);
             let cache_stale = !matches!(
@@ -3503,7 +3681,59 @@ impl Maxwell3dEngine {
                 drop(ctx);
                 self.turing_snapshot_cache = Some((ver, s));
             }
-            if let Some((_, ref snap)) = self.turing_snapshot_cache {
+            if self.list_draw_front.pending() {
+                if let Some(table) = self.list_slots.clone() {
+                    let run_res = if let Some((_, ref snap)) = self.turing_snapshot_cache {
+                        let regs = &self.regs;
+                        self.list_emits_scratch.clear();
+                        self.list_releases_scratch.clear();
+                        self.list_draw_front.run_prepared(
+                            snap,
+                            macro_index,
+                            params,
+                            self.turing_mme.data_ram(),
+                            |m| regs.read(m),
+                            &table,
+                            &mut self.list_emits_scratch,
+                            &mut self.list_releases_scratch,
+                        )
+                    } else {
+                        Err(self.list_draw_front.collect_concretize_slots())
+                    };
+                    match run_res {
+                        Ok(()) => {
+                            for &tw in &self.list_emits_scratch {
+                                emitted.push(MmeEmittedMethod {
+                                    method: tw.address,
+                                    arg: tw.value,
+                                });
+                            }
+                            self.list_emits_scratch.clear();
+                            for &slot in &self.list_releases_scratch {
+                                out.push_release_list_slot(slot);
+                            }
+                            self.list_releases_scratch.clear();
+                            carried_emitted = true;
+                        }
+                        Err(_) => {
+                            let mut patched_params = params.to_vec();
+                            if let Err(err) = self.settle_list_draw_regs(
+                                bus.as_deref_mut(),
+                                &mut patched_params,
+                                out,
+                            ) {
+                                self.macro_emitted_scratch = emitted;
+                                return Err(err);
+                            }
+                            concrete_params = Some(patched_params);
+                        }
+                    }
+                }
+            }
+            let effective_params = concrete_params.as_deref().unwrap_or(params);
+            if !carried_emitted
+                && let Some((_, ref snap)) = self.turing_snapshot_cache
+            {
                 let hle_id = snap.macro_hle(macro_index);
                 if hle_id != NativeMacroHleId::None
                     && self.regs.shadow_control() != ShadowRamControl::Replay
@@ -3511,11 +3741,15 @@ impl Maxwell3dEngine {
                         hle_id,
                         pos,
                         channel,
-                        params,
+                        effective_params,
                         bus.as_deref_mut(),
                         out,
                     )
                 {
+                    if self.list_draw_front.busy() {
+                        self.prune_list_draw_front(out);
+                    }
+                    self.macro_emitted_scratch = emitted;
                     return Ok(());
                 }
             }
@@ -3523,20 +3757,25 @@ impl Maxwell3dEngine {
 
         // Such a program tells only by running that it reads the mode, and may not be run again.
         if !self.ampere_mode {
-            self.settle_render_mode(bus.as_deref_mut())?;
+            if let Err(err) = self.settle_render_mode(bus.as_deref_mut()) {
+                self.macro_emitted_scratch = emitted;
+                return Err(err);
+            }
         }
 
-        let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
-        emitted.clear();
-        let exec_res = if self.ampere_mode {
+        let effective_params = concrete_params.as_deref().unwrap_or(params);
+        let exec_res = if carried_emitted {
+            Ok(())
+        } else if self.ampere_mode {
             let cache = self.turing_snapshot_cache.take();
             let result = match &cache {
                 Some((_, snap)) => self.run_turing_macro(
                     snap,
                     macro_index,
-                    params,
+                    effective_params,
                     bus.as_deref_mut(),
                     &mut emitted,
+                    out,
                 ),
                 None => Err(MaxwellFrontError::InvalidEngineConfig(
                     "Turing MME64 snapshot missing",
@@ -3548,7 +3787,7 @@ impl Maxwell3dEngine {
             self.mme
                 .execute_macro_for_engine(
                     macro_index,
-                    params,
+                    effective_params,
                     &self.regs,
                     &mut self.provisional_scratch,
                     &mut emitted,
@@ -3573,6 +3812,9 @@ impl Maxwell3dEngine {
         if all_infallible_plain_regs {
             for item in &emitted {
                 let _ = self.regs.write(item.method, item.arg);
+            }
+            if !carried_emitted && self.list_draw_front.busy() {
+                self.prune_list_draw_front(out);
             }
             self.macro_emitted_scratch = emitted;
             return Ok(());
@@ -3729,6 +3971,9 @@ impl Maxwell3dEngine {
         self.macro_reg_undo_scratch = reg_undo;
         self.macro_cb_undo_scratch = cb_undo;
         self.macro_rt_undo_scratch = rt_undo;
+        if !carried_emitted && self.list_draw_front.busy() {
+            self.prune_list_draw_front(out);
+        }
         Ok(())
     }
 
@@ -4977,7 +5222,8 @@ impl Maxwell3dEngine {
                 topology,
                 base_instance,
                 instance_count,
-            } if trigger_method == maxwell3d_reg::DRAW_END => {
+            } if trigger_method == maxwell3d_reg::DRAW_END
+                && draw_slot(vertex_count, first_vertex).is_none() => {
                 let expected_topo = topology;
                 let expected_first = first_vertex;
                 let expected_count = vertex_count;
@@ -7306,7 +7552,7 @@ mod tests {
     use viberden_memory_model::WritePos;
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle, WorkSeq};
 
-    use super::{
+use super::{
         DrawArraysIndirectCommand, DrawElementsIndirectCommand, DrawStateNumbers, Maxwell3dEngine,
         Maxwell3dOp, Maxwell3dOpKind, Maxwell3dShaderSlot, Maxwell3dStencilFaceState,
         Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dTessDomain,

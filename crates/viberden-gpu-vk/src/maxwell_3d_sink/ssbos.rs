@@ -752,16 +752,26 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
     let align_u64 = u64::from(effective_align.max(16));
     let align_mask = align_u64.saturating_sub(1);
     let mut tables = TableMemories::default();
+    let mut cached_rt_bank: u32 = u32::MAX;
+    let mut cached_rt_bytes = [0u8; NativeRootTables::SIZE_BYTES];
+    let mut cached_cb_slot: Option<(u32, &[u8])> = None;
     for ssbo in ssbos {
         let mut locate =
             |cbuf: &[u8]| locate_ssbo(ssbo, ssbos, cbuf, align_u64, &mut tables, &mut *bus);
         let located = if NativeRootTables::is_bank(ssbo.cbuf_binding) {
             if let Some(words) = native_root_tables.and_then(|rt| rt.data(ssbo.cbuf_binding)) {
-                let mut rt_bytes = [0u8; NativeRootTables::SIZE_BYTES];
-                for (dst, &w) in rt_bytes.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
-                    *dst = w.to_le_bytes();
+                if cached_rt_bank != ssbo.cbuf_binding {
+                    for (dst, &w) in cached_rt_bytes
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(words.iter())
+                    {
+                        *dst = w.to_le_bytes();
+                    }
+                    cached_rt_bank = ssbo.cbuf_binding;
                 }
-                locate(&rt_bytes)?
+                locate(&cached_rt_bytes)?
             } else if let Some(cbuf_bytes) = cbufs
                 .iter()
                 .find(|(st, slot, _)| *st == stage && *slot == ssbo.cbuf_binding)
@@ -772,11 +782,18 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
                 LocatedSsbo::Null
             }
         } else {
-            let cbuf_bytes = cbufs
-                .iter()
-                .find(|(st, slot, _)| *st == stage && *slot == ssbo.cbuf_binding)
-                .map(|(_, _, data)| data.as_ref())
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
+            let cbuf_bytes = match cached_cb_slot {
+                Some((s, bytes)) if s == ssbo.cbuf_binding => bytes,
+                _ => {
+                    let found = cbufs
+                        .iter()
+                        .find(|(st, slot, _)| *st == stage && *slot == ssbo.cbuf_binding)
+                        .map(|(_, _, data)| data.as_ref())
+                        .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
+                    cached_cb_slot = Some((ssbo.cbuf_binding, found));
+                    found
+                }
+            };
             locate(cbuf_bytes)?
         };
         let buffer = match located {

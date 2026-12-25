@@ -1,0 +1,608 @@
+//! Device-local Vulkan indirect-argument slot buffer for SL-5 GPU-written command lists.
+//!
+//! Each of the `4096` slots occupies `64` bytes (256 KiB total `DEVICE_LOCAL` buffer) with
+//! disjoint sub-regions so compute `DispatchIndirect`, 3D `DrawIndirect`, and mesh
+//! `DrawMeshTasksIndirectEXT` never clobber one another's zeroed upper 16-bit halves:
+//! - `[0..12)`: raw 32-bit words `[w0, w1, w2]` (used for rare CPU readback & `LandListWord`).
+//! - `[16..28)`: `VkDispatchIndirectCommand { x = w0, y = w1 & 0xFFFF, z = w2 & 0xFFFF }`.
+//! - `[32..48)`: `VkDrawIndirectCommand { vertexCount = w[count], instanceCount = 1, firstVertex = w[first], firstInstance = 0 }`.
+//! - `[48..60)`: `VkDrawMeshTasksIndirectCommandEXT { groupCountX = w[count], groupCountY = 1, groupCountZ = 1 }`.
+//!
+//! Verified against `Vibeden/src/video_core/renderer_vulkan/vk_list_slots.cpp`.
+
+use std::ops::BitOr;
+
+use ash::vk;
+use ash::vk::{
+    AccessFlags as Acc, BufferUsageFlags as BufUse, MemoryPropertyFlags as Mpf,
+    PipelineStageFlags as Stg,
+};
+use viberden_gpu_core::maxwell::list_indirect::{
+    DRAW_CALL_WORDS, ListDrawWords, SLOT_COUNT, SLOT_WORDS,
+};
+
+use super::requests::ResidentSsboUpdate;
+use super::ssbos::EarlyCopy;
+use super::{Maxwell3dVkSession, Res, finished_err};
+use crate::resources::{VkBufferEntry, dev_handles};
+use crate::{VkBackendError as E, VkHeadlessContext};
+
+/// Stride in bytes of one slot in [`ListSlotBuffer`] (cache-line aligned, disjoint sub-regions).
+pub(super) const SLOT_BYTES: u64 = 64;
+const RAW_WORD_BYTES: u64 = (SLOT_WORDS as u64) * 4;
+const DISPATCH_OFFSET: u64 = 16;
+const DRAW_OFFSET: u64 = 32;
+const MESH_DRAW_OFFSET: u64 = 48;
+const READBACK_CHUNK_SLOTS: usize = 16;
+
+/// Source payload for [`Maxwell3dVkSession::snapshot_list_words`].
+pub(crate) enum ListSnapshotSrc {
+    /// GPU-to-GPU copy from a live resident SSBO buffer (`content_id`, byte `offset`).
+    ResidentSsbo { content_id: u64, offset: u64 },
+    /// Fallback CPU-read words (when the entry was already landed or CPU-written).
+    InlineWords([u32; SLOT_WORDS as usize]),
+}
+
+/// Device-local Vulkan buffer storing indirect dispatch/draw arguments for carried SL-5 slots.
+#[derive(Default)]
+pub(super) struct ListSlotBuffer {
+    buffer: Option<VkBufferEntry>,
+    readback: Option<VkBufferEntry>,
+}
+
+fn barrier_before_write(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    src: Option<(vk::Buffer, u64, u64)>,
+    dst: vk::Buffer,
+    dst_offset: u64,
+    dst_size: u64,
+) {
+    let mut barriers = [vk::BufferMemoryBarrier::default(); 2];
+    let mut count = 0_usize;
+    if let Some((src_buf, src_off, src_size)) = src {
+        barriers[count] = vk::BufferMemoryBarrier::default()
+            .src_access_mask(Acc::MEMORY_WRITE)
+            .dst_access_mask(Acc::TRANSFER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(src_buf)
+            .offset(src_off)
+            .size(src_size);
+        count += 1;
+    }
+    barriers[count] = vk::BufferMemoryBarrier::default()
+        .src_access_mask(
+            Acc::INDIRECT_COMMAND_READ
+                .bitor(Acc::SHADER_READ)
+                .bitor(Acc::TRANSFER_READ)
+                .bitor(Acc::TRANSFER_WRITE),
+        )
+        .dst_access_mask(Acc::TRANSFER_WRITE)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .buffer(dst)
+        .offset(dst_offset)
+        .size(dst_size);
+    count += 1;
+    let src_stage = if src.is_some() {
+        Stg::ALL_GRAPHICS
+            .bitor(Stg::COMPUTE_SHADER)
+            .bitor(Stg::TRANSFER)
+            .bitor(Stg::DRAW_INDIRECT)
+    } else {
+        Stg::DRAW_INDIRECT
+            .bitor(Stg::COMPUTE_SHADER)
+            .bitor(Stg::TRANSFER)
+    };
+    // SAFETY: `cb` is recording outside any render pass; buffer handles and ranges are valid.
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cb,
+            src_stage,
+            Stg::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &barriers[..count],
+            &[],
+        );
+    }
+}
+
+fn barrier_after_write(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    dst: vk::Buffer,
+    dst_offset: u64,
+    dst_size: u64,
+) {
+    let barrier = vk::BufferMemoryBarrier::default()
+        .src_access_mask(Acc::TRANSFER_WRITE)
+        .dst_access_mask(
+            Acc::INDIRECT_COMMAND_READ
+                .bitor(Acc::SHADER_READ)
+                .bitor(Acc::TRANSFER_READ),
+        )
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .buffer(dst)
+        .offset(dst_offset)
+        .size(dst_size);
+    // SAFETY: `cb` is recording outside any render pass; `dst` covers `[dst_offset..+dst_size]`.
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cb,
+            Stg::TRANSFER,
+            Stg::DRAW_INDIRECT
+                .bitor(Stg::COMPUTE_SHADER)
+                .bitor(Stg::TRANSFER),
+            vk::DependencyFlags::empty(),
+            &[],
+            std::slice::from_ref(&barrier),
+            &[],
+        );
+    }
+}
+
+impl ListSlotBuffer {
+    fn ensure_buffer(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+    ) -> Res<vk::Buffer> {
+        if let Some(ref entry) = self.buffer {
+            return Ok(entry.buffer);
+        }
+        let total_size = u64::from(SLOT_COUNT).saturating_mul(SLOT_BYTES);
+        let usage = BufUse::TRANSFER_SRC
+            .bitor(BufUse::TRANSFER_DST)
+            .bitor(BufUse::INDIRECT_BUFFER);
+        let entry = VkBufferEntry::create(ctx, total_size, usage, Mpf::DEVICE_LOCAL, true)?;
+        let buf = entry.buffer;
+        // Zero-fill once so upper 16-bit halves of `DISPATCH_OFFSET + {4, 8}` stay 0 forever.
+        // SAFETY: `cb` is recording outside any render pass; `buf` is 4-byte aligned and valid.
+        unsafe { dev.cmd_fill_buffer(cb, buf, 0, vk::WHOLE_SIZE, 0) };
+        barrier_after_write(dev, cb, buf, 0, vk::WHOLE_SIZE);
+        self.buffer = Some(entry);
+        Ok(buf)
+    }
+
+    pub(super) fn dispatch_arguments(&self, slot: u32) -> Option<(vk::Buffer, u64)> {
+        if slot >= SLOT_COUNT {
+            return None;
+        }
+        let buf = self.buffer.as_ref()?.buffer;
+        Some((
+            buf,
+            u64::from(slot)
+                .saturating_mul(SLOT_BYTES)
+                .saturating_add(DISPATCH_OFFSET),
+        ))
+    }
+
+    pub(super) fn draw_arguments(&self, slot: u32) -> Option<(vk::Buffer, u64)> {
+        if slot >= SLOT_COUNT {
+            return None;
+        }
+        let buf = self.buffer.as_ref()?.buffer;
+        Some((
+            buf,
+            u64::from(slot)
+                .saturating_mul(SLOT_BYTES)
+                .saturating_add(DRAW_OFFSET),
+        ))
+    }
+
+    pub(super) fn mesh_draw_arguments(&self, slot: u32) -> Option<(vk::Buffer, u64)> {
+        if slot >= SLOT_COUNT {
+            return None;
+        }
+        let buf = self.buffer.as_ref()?.buffer;
+        Some((
+            buf,
+            u64::from(slot)
+                .saturating_mul(SLOT_BYTES)
+                .saturating_add(MESH_DRAW_OFFSET),
+        ))
+    }
+
+    pub(super) fn destroy(&mut self, ctx: &VkHeadlessContext) {
+        if let Some(entry) = self.buffer.take() {
+            entry.destroy(ctx);
+        }
+        if let Some(entry) = self.readback.take() {
+            entry.destroy(ctx);
+        }
+    }
+}
+
+impl Maxwell3dVkSession {
+    /// Records an SL-5 snapshot copying `count` 32-bit words into `slot` (outside any render pass).
+    pub(crate) fn snapshot_list_words(
+        &mut self,
+        slot: u32,
+        src: &ListSnapshotSrc,
+        count: u8,
+        draw_words: Option<ListDrawWords>,
+        ssbo_updates: &[ResidentSsboUpdate],
+    ) -> Res<()> {
+        if slot >= SLOT_COUNT || count == 0 || u32::from(count) > SLOT_WORDS {
+            return Ok(());
+        }
+        if !ssbo_updates.is_empty() {
+            self.upload_resident_ssbos(ssbo_updates)?;
+        }
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            dev.clone()
+        };
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+
+        let dst = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            self.list_slots.ensure_buffer(ctx, &dev, cb)?
+        };
+        let base = u64::from(slot).saturating_mul(SLOT_BYTES);
+        let word_bytes = u64::from(count).saturating_mul(4);
+
+        match *src {
+            ListSnapshotSrc::ResidentSsbo { content_id, offset } => {
+                let Some((src_buf, src_size)) = self.resident_ssbos.buffer_for_content_id(content_id)
+                else {
+                    return Err(E::RecorderStateViolation("list_snapshot_missing_ssbo"));
+                };
+                if offset.saturating_add(word_bytes) > src_size {
+                    return Err(E::RecorderStateViolation("list_snapshot_ssbo_oob"));
+                }
+                barrier_before_write(
+                    &dev,
+                    cb,
+                    Some((src_buf, offset, word_bytes)),
+                    dst,
+                    base,
+                    SLOT_BYTES,
+                );
+                if let Some(dw) = draw_words {
+                    let count_off = offset.saturating_add(u64::from(dw.count).saturating_mul(4));
+                    let first_off = offset.saturating_add(u64::from(dw.first).saturating_mul(4));
+                    let copies = [
+                        vk::BufferCopy {
+                            src_offset: offset,
+                            dst_offset: base,
+                            size: u64::from(DRAW_CALL_WORDS).saturating_mul(4),
+                        },
+                        vk::BufferCopy {
+                            src_offset: count_off,
+                            dst_offset: base.saturating_add(DRAW_OFFSET),
+                            size: 4,
+                        },
+                        vk::BufferCopy {
+                            src_offset: first_off,
+                            dst_offset: base.saturating_add(DRAW_OFFSET).saturating_add(8),
+                            size: 4,
+                        },
+                        vk::BufferCopy {
+                            src_offset: count_off,
+                            dst_offset: base.saturating_add(MESH_DRAW_OFFSET),
+                            size: 4,
+                        },
+                    ];
+                    // SAFETY: `cb` is outside any render pass; `src_buf` and `dst` ranges are validated.
+                    unsafe { dev.cmd_copy_buffer(cb, src_buf, dst, &copies) };
+                    // SAFETY: 4-byte aligned offsets within `dst` slot `[base..base + 64)`.
+                    unsafe {
+                        dev.cmd_fill_buffer(cb, dst, base.saturating_add(DRAW_OFFSET + 4), 4, 1);
+                    }
+                    // SAFETY: 4-byte aligned offsets within `dst` slot `[base..base + 64)`.
+                    unsafe {
+                        dev.cmd_fill_buffer(cb, dst, base.saturating_add(DRAW_OFFSET + 12), 4, 0);
+                    }
+                    // SAFETY: 4-byte aligned offsets within `dst` slot `[base..base + 64)`.
+                    unsafe {
+                        dev.cmd_fill_buffer(
+                            cb,
+                            dst,
+                            base.saturating_add(MESH_DRAW_OFFSET + 4),
+                            8,
+                            1,
+                        );
+                    }
+                } else {
+                    let mut copies = [vk::BufferCopy::default(); 4];
+                    let mut n = 0_usize;
+                    copies[n] = vk::BufferCopy {
+                        src_offset: offset,
+                        dst_offset: base,
+                        size: word_bytes,
+                    };
+                    n += 1;
+                    if u32::from(count) == SLOT_WORDS {
+                        copies[n] = vk::BufferCopy {
+                            src_offset: offset,
+                            dst_offset: base.saturating_add(DISPATCH_OFFSET),
+                            size: 4,
+                        };
+                        n += 1;
+                        copies[n] = vk::BufferCopy {
+                            src_offset: offset.saturating_add(4),
+                            dst_offset: base.saturating_add(DISPATCH_OFFSET + 4),
+                            size: 2,
+                        };
+                        n += 1;
+                        copies[n] = vk::BufferCopy {
+                            src_offset: offset.saturating_add(8),
+                            dst_offset: base.saturating_add(DISPATCH_OFFSET + 8),
+                            size: 2,
+                        };
+                        n += 1;
+                    }
+                    // SAFETY: `cb` is outside any render pass; `src_buf` and `dst` ranges are validated.
+                    unsafe { dev.cmd_copy_buffer(cb, src_buf, dst, &copies[..n]) };
+                }
+                barrier_after_write(&dev, cb, dst, base, SLOT_BYTES);
+            }
+            ListSnapshotSrc::InlineWords(raw) => {
+                barrier_before_write(&dev, cb, None, dst, base, SLOT_BYTES);
+                for k in 0..usize::from(count) {
+                    let off = base.saturating_add((k as u64).saturating_mul(4));
+                    // SAFETY: `off` is 4-byte aligned inside `dst` slot.
+                    unsafe { dev.cmd_fill_buffer(cb, dst, off, 4, raw[k]) };
+                }
+                if let Some(dw) = draw_words {
+                    let vc = raw[usize::from(dw.count & 1)];
+                    let fv = raw[usize::from(dw.first & 1)];
+                    let draw_vals = [vc, 1_u32, fv, 0_u32];
+                    for (k, &v) in draw_vals.iter().enumerate() {
+                        let off = base
+                            .saturating_add(DRAW_OFFSET)
+                            .saturating_add((k as u64).saturating_mul(4));
+                        // SAFETY: `off` is 4-byte aligned inside `dst` slot.
+                        unsafe { dev.cmd_fill_buffer(cb, dst, off, 4, v) };
+                    }
+                    // SAFETY: 4-byte aligned offsets within `dst` slot.
+                    unsafe {
+                        dev.cmd_fill_buffer(cb, dst, base.saturating_add(MESH_DRAW_OFFSET), 4, vc);
+                    }
+                    // SAFETY: 4-byte aligned offsets within `dst` slot.
+                    unsafe {
+                        dev.cmd_fill_buffer(
+                            cb,
+                            dst,
+                            base.saturating_add(MESH_DRAW_OFFSET + 4),
+                            8,
+                            1,
+                        );
+                    }
+                } else if u32::from(count) == SLOT_WORDS {
+                    let disp_vals = [raw[0], raw[1] & 0xFFFF, raw[2] & 0xFFFF];
+                    for (k, &v) in disp_vals.iter().enumerate() {
+                        let off = base
+                            .saturating_add(DISPATCH_OFFSET)
+                            .saturating_add((k as u64).saturating_mul(4));
+                        // SAFETY: `off` is 4-byte aligned inside `dst` slot.
+                        unsafe { dev.cmd_fill_buffer(cb, dst, off, 4, v) };
+                    }
+                }
+                barrier_after_write(&dev, cb, dst, base, SLOT_BYTES);
+            }
+        }
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        Ok(())
+    }
+
+    /// Copies one 32-bit carried word from `slot[word]` into a resident SSBO buffer on GPU.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "SL-5 owed-word landing needs slot/word, destination SSBO slice, pending uploads, and early copy hints"
+    )]
+    pub(crate) fn copy_list_word_to_ssbo(
+        &mut self,
+        slot: u32,
+        word: u8,
+        dst_content_id: u64,
+        dst_offset: u64,
+        ssbo_updates: &[ResidentSsboUpdate],
+        early_copies: &[EarlyCopy],
+    ) -> Res<()> {
+        if slot >= SLOT_COUNT || u32::from(word) >= SLOT_WORDS {
+            return Ok(());
+        }
+        if !ssbo_updates.is_empty() {
+            self.upload_resident_ssbos(ssbo_updates)?;
+        }
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            dev.clone()
+        };
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+
+        let src = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            self.list_slots.ensure_buffer(ctx, &dev, cb)?
+        };
+        let Some((dst_buf, dst_size)) = self.resident_ssbos.buffer_for_content_id(dst_content_id)
+        else {
+            return Err(E::RecorderStateViolation("list_land_word_missing_ssbo"));
+        };
+        if dst_offset.saturating_add(4) > dst_size {
+            return Err(E::RecorderStateViolation("list_land_word_ssbo_oob"));
+        }
+        let copy = vk::BufferCopy {
+            src_offset: u64::from(slot)
+                .saturating_mul(SLOT_BYTES)
+                .saturating_add(u64::from(word).saturating_mul(4)),
+            dst_offset,
+            size: 4,
+        };
+        let before = vk::BufferMemoryBarrier::default()
+            .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+            .dst_access_mask(Acc::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(dst_buf)
+            .offset(dst_offset)
+            .size(4);
+        // SAFETY: `cb` is recording outside any render pass; `dst_buf` covers `[dst_offset..+4)`.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::ALL_GRAPHICS
+                    .bitor(Stg::COMPUTE_SHADER)
+                    .bitor(Stg::TRANSFER)
+                    .bitor(Stg::DRAW_INDIRECT),
+                Stg::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&before),
+                &[],
+            );
+        }
+        // SAFETY: `src` and `dst_buf` are valid and bounds-checked.
+        unsafe { dev.cmd_copy_buffer(cb, src, dst_buf, std::slice::from_ref(&copy)) };
+        let after = vk::BufferMemoryBarrier::default()
+            .src_access_mask(Acc::TRANSFER_WRITE)
+            .dst_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(dst_buf)
+            .offset(dst_offset)
+            .size(4);
+        // SAFETY: `cb` is recording outside any render pass; publishes 4-byte copy to all stages.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::TRANSFER,
+                Stg::ALL_GRAPHICS
+                    .bitor(Stg::COMPUTE_SHADER)
+                    .bitor(Stg::TRANSFER)
+                    .bitor(Stg::DRAW_INDIRECT),
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&after),
+                &[],
+            );
+        }
+        if let Ok(off_u) = usize::try_from(dst_offset) {
+            self.resident_ssbos.mark_dirty_span_for_content_id(
+                dst_content_id,
+                off_u,
+                off_u.saturating_add(4),
+            );
+        }
+        if !early_copies.is_empty() {
+            self.resident_ssbos.ask_early_copies(early_copies);
+        }
+        self.cp_dirty_ssbos.insert(dst_content_id);
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        Ok(())
+    }
+
+    /// Downloads the raw 3-word payloads for `slots` to host memory (rare fallback/concretization).
+    pub(crate) fn read_list_slots(&mut self, slots: &[u32]) -> Res<Vec<u32>> {
+        let mut out = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+        if slots.is_empty() {
+            return Ok(out);
+        }
+        let Some(src_buf) = self.list_slots.buffer.as_ref().map(|e| e.buffer) else {
+            return Ok(out);
+        };
+        if self.list_slots.readback.is_none() {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let stg_bytes = (READBACK_CHUNK_SLOTS as u64).saturating_mul(RAW_WORD_BYTES);
+            let stg = VkBufferEntry::create_readback(ctx, stg_bytes, BufUse::TRANSFER_DST)?;
+            self.list_slots.readback = Some(stg);
+        }
+        let dst_buf = self
+            .list_slots
+            .readback
+            .as_ref()
+            .ok_or_else(finished_err)?
+            .buffer;
+
+        for (chunk_idx, chunk) in slots.chunks(READBACK_CHUNK_SLOTS).enumerate() {
+            let cb = self.acquire_batched_command_buffer()?;
+            let dev = {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                dev.clone()
+            };
+            self.end_active_render_pass(&dev, cb);
+            let mut copies = [vk::BufferCopy::default(); READBACK_CHUNK_SLOTS];
+            for (i, &s) in chunk.iter().enumerate() {
+                let slot = s.min(SLOT_COUNT.saturating_sub(1));
+                copies[i] = vk::BufferCopy {
+                    src_offset: u64::from(slot).saturating_mul(SLOT_BYTES),
+                    dst_offset: (i as u64).saturating_mul(RAW_WORD_BYTES),
+                    size: RAW_WORD_BYTES,
+                };
+            }
+            let pre = vk::BufferMemoryBarrier::default()
+                .src_access_mask(Acc::TRANSFER_WRITE)
+                .dst_access_mask(Acc::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(src_buf)
+                .offset(0)
+                .size(vk::WHOLE_SIZE);
+            // SAFETY: `cb` is recording outside any render pass.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    Stg::TRANSFER,
+                    Stg::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    std::slice::from_ref(&pre),
+                    &[],
+                );
+            }
+            // SAFETY: `src_buf` and `dst_buf` cover all `chunk.len()` copy regions.
+            unsafe { dev.cmd_copy_buffer(cb, src_buf, dst_buf, &copies[..chunk.len()]) };
+            let post = vk::BufferMemoryBarrier::default()
+                .src_access_mask(Acc::TRANSFER_WRITE)
+                .dst_access_mask(Acc::HOST_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(dst_buf)
+                .offset(0)
+                .size(vk::WHOLE_SIZE);
+            // SAFETY: `cb` is recording outside any render pass; makes readback visible to host.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    Stg::TRANSFER,
+                    Stg::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    std::slice::from_ref(&post),
+                    &[],
+                );
+            }
+            self.submit_pending_batch_async()?;
+            self.wait_all_in_flight_batches()?;
+            let bytes_len = chunk.len().saturating_mul(RAW_WORD_BYTES as usize);
+            let mapped = self
+                .list_slots
+                .readback
+                .as_ref()
+                .ok_or_else(finished_err)?
+                .mapped_slice(bytes_len)?;
+            let base_word = chunk_idx
+                .saturating_mul(READBACK_CHUNK_SLOTS)
+                .saturating_mul(SLOT_WORDS as usize);
+            for (k, c4) in mapped.as_chunks::<4>().0.iter().enumerate() {
+                if let Some(slot_out) = out.get_mut(base_word.saturating_add(k)) {
+                    *slot_out = u32::from_le_bytes(*c4);
+                }
+            }
+        }
+        Ok(out)
+    }
+}

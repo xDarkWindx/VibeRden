@@ -77,6 +77,8 @@ pub(crate) type ReportRun = (usize, Vec<u8>);
 struct ReportPage {
     bytes: Box<[u8; PAGE_BYTES]>,
     written: [u64; PAGE_MASK_WORDS],
+    /// Bitmask of which 64-byte words in `written` are non-zero.
+    written_word_mask: u64,
     /// Reports whose value is not known yet.
     waiting: u32,
     /// Number of the last report.
@@ -90,6 +92,7 @@ impl ReportPage {
         Self {
             bytes: Box::new([0; PAGE_BYTES]),
             written: [0; PAGE_MASK_WORDS],
+            written_word_mask: 0,
             waiting: 0,
             write_seq: 0,
             is_news: false,
@@ -103,29 +106,74 @@ impl ReportPage {
         };
         dst.copy_from_slice(report);
         for byte in offset..end {
-            if let Some(word) = self.written.get_mut(byte / 64) {
+            let word_idx = byte / 64;
+            if let Some(word) = self.written.get_mut(word_idx) {
                 *word |= 1 << (byte % 64);
+                self.written_word_mask |= 1_u64 << word_idx;
             }
         }
-    }
-
-    fn is_written(&self, byte: usize) -> bool {
-        self.written
-            .get(byte / 64)
-            .is_some_and(|word| word >> (byte % 64) & 1 != 0)
     }
 
     /// The written bytes as `(offset, bytes)` runs.
     fn written_runs(&self) -> Vec<(usize, Vec<u8>)> {
         let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
-        for (byte, &value) in self.bytes.iter().enumerate() {
-            if !self.is_written(byte) {
+        if self.written_word_mask == 0 {
+            return runs;
+        }
+        let first_word = self.written_word_mask.trailing_zeros() as usize;
+        let last_word = 64usize.saturating_sub(self.written_word_mask.leading_zeros() as usize);
+        let mut run_start: Option<usize> = None;
+        for word_idx in first_word..last_word {
+            let Some(&word_raw) = self.written.get(word_idx) else {
+                break;
+            };
+            let base = word_idx.saturating_mul(64);
+            if word_raw == 0 {
+                if let Some(start) = run_start.take() {
+                    if let Some(slice) = self.bytes.get(start..base) {
+                        runs.push((start, slice.to_vec()));
+                    }
+                }
                 continue;
             }
-            match runs.last_mut() {
-                Some((start, run)) if start.saturating_add(run.len()) == byte => run.push(value),
-                _ => runs.push((byte, vec![value])),
+            if word_raw == u64::MAX {
+                if run_start.is_none() {
+                    run_start = Some(base);
+                }
+                continue;
             }
+            let mut word = word_raw;
+            let mut bit = 0usize;
+            while bit < 64 {
+                if let Some(start) = run_start {
+                    let ones = (!word).trailing_zeros() as usize;
+                    let take = ones.min(64usize.saturating_sub(bit));
+                    bit = bit.saturating_add(take);
+                    if bit < 64 {
+                        let end = base.saturating_add(bit);
+                        if let Some(slice) = self.bytes.get(start..end) {
+                            runs.push((start, slice.to_vec()));
+                        }
+                        run_start = None;
+                        word >>= take;
+                    }
+                } else {
+                    let zeros = word.trailing_zeros() as usize;
+                    let skip = zeros.min(64usize.saturating_sub(bit));
+                    bit = bit.saturating_add(skip);
+                    if bit < 64 {
+                        run_start = Some(base.saturating_add(bit));
+                        word >>= skip;
+                    }
+                }
+            }
+        }
+        if let Some(start) = run_start
+            && let Some(slice) = self
+                .bytes
+                .get(start..last_word.saturating_mul(64).min(PAGE_BYTES))
+        {
+            runs.push((start, slice.to_vec()));
         }
         runs
     }
@@ -133,6 +181,7 @@ impl ReportPage {
     fn take_written(&mut self) -> Vec<(usize, Vec<u8>)> {
         let runs = self.written_runs();
         self.written = [0; PAGE_MASK_WORDS];
+        self.written_word_mask = 0;
         runs
     }
 }
@@ -148,6 +197,8 @@ pub(crate) struct ZPassLedger {
     submitted: VecDeque<(u64, Vec<CounterEvent>)>,
     totals: FxHashMap<ChannelHandle, u64>,
     pages: FxHashMap<u64, ReportPage>,
+    /// Page IDs whose `is_news` became `true` since the last `land_known_pages` call.
+    news_pages: Vec<u64>,
     /// Reports of all pages whose value is not known yet.
     waiting: u64,
     /// Whether a page has news.
@@ -225,8 +276,11 @@ impl ZPassLedger {
                         self.waiting = self.waiting.saturating_sub(1);
                         if let Some(page) = self.pages.get_mut(&target.page) {
                             page.waiting = page.waiting.saturating_sub(1);
-                            page.is_news |= page.waiting == 0;
-                            self.has_news |= page.is_news;
+                            if page.waiting == 0 && !page.is_news {
+                                page.is_news = true;
+                                self.has_news = true;
+                                self.news_pages.push(target.page);
+                            }
                             let bytes = report
                                 .get(..usize::from(target.byte_len))
                                 .unwrap_or(&report);
@@ -276,13 +330,23 @@ impl ZPassLedger {
         if !std::mem::take(&mut self.has_news) {
             return;
         }
-        self.pages.retain(|&id, page| {
-            if !std::mem::take(&mut page.is_news) || page.waiting > 0 {
-                return true;
+        let mut news = std::mem::take(&mut self.news_pages);
+        for id in news.drain(..) {
+            let remove = if let Some(page) = self.pages.get_mut(&id) {
+                if !std::mem::take(&mut page.is_news) || page.waiting > 0 {
+                    false
+                } else {
+                    let runs = page.written_runs();
+                    runs.is_empty() || try_land(id, page.write_seq, &runs)
+                }
+            } else {
+                false
+            };
+            if remove {
+                let _ = self.pages.remove(&id);
             }
-            let runs = page.written_runs();
-            !runs.is_empty() && !try_land(id, page.write_seq, &runs)
-        });
+        }
+        self.news_pages = news;
     }
 
     /// Takes the known report bytes of these pages (all of them without `ids`).
@@ -544,6 +608,10 @@ impl Maxwell3dVkSession {
 
     pub(crate) const fn has_zpass_reports_coming(&self) -> bool {
         self.zpass.ledger.has_reports_coming()
+    }
+
+    pub(crate) fn has_zpass_work_to_land(&self) -> bool {
+        self.zpass.ledger.has_news || !self.zpass.ledger.submitted.is_empty()
     }
 
     /// Submits what a report still waits for, which nobody else may do before the guest looks.

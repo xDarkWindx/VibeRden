@@ -131,26 +131,35 @@ impl VkMaxwell3dSink {
 
     /// The pieces of `range` that were read while only the GPU had them, as spans of the window.
     pub(super) fn usually_read(&self, range: &WrittenRange) -> Vec<(u64, u64)> {
+        let sorted = &self.local_read_pieces;
+        if sorted.is_empty() {
+            return Vec::new();
+        }
         let base = range.entry_base;
         let first = base.saturating_add(range.start) / PIECE_BYTES;
         let last = base.saturating_add(range.end.saturating_sub(1)) / PIECE_BYTES;
-        let place = |piece: u64| piece.saturating_mul(PIECE_BYTES).saturating_sub(base);
-        let read = &self.local_read_pieces;
-        let mut found: Vec<u64> = if read.len() as u64 <= last.saturating_sub(first) {
-            let within = |piece: &&u64| (first..=last).contains(*piece);
-            read.iter().filter(within).copied().collect()
-        } else {
-            (first..=last)
-                .filter(|piece| read.contains(piece))
-                .collect()
+        let lo = sorted.partition_point(|&piece| piece < first);
+        let Some(&first_hit) = sorted.get(lo) else {
+            return Vec::new();
         };
-        found.sort_unstable();
-        let mut spans = Vec::new();
-        for piece in found {
-            spans::merge(
-                &mut spans,
-                &[(place(piece), place(piece.saturating_add(1)))],
-            );
+        if first_hit > last {
+            return Vec::new();
+        }
+        let place = |piece: u64| piece.saturating_mul(PIECE_BYTES).saturating_sub(base);
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for &piece in sorted.get(lo..).unwrap_or_default() {
+            if piece > last {
+                break;
+            }
+            let start = place(piece);
+            let end = place(piece.saturating_add(1));
+            if let Some(prev) = spans.last_mut()
+                && start <= prev.1
+            {
+                prev.1 = prev.1.max(end);
+            } else {
+                spans.push((start, end));
+            }
         }
         spans
     }

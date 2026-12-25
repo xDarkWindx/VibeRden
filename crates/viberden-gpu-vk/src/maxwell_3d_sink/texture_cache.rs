@@ -45,34 +45,159 @@ pub(super) fn read_armed_region_epoch(bus: &dyn GpuMemoryBus, reg: usize) -> Opt
 #[derive(Clone, Default)]
 pub(super) struct ArmedRegionEpochs(RegionEpochs);
 
+/// How far the writes were when a check of pages began.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WritesSeen {
+    armed: Option<u64>,
+    global: Option<u64>,
+}
+
+impl WritesSeen {
+    pub(super) fn now(bus: &dyn GpuMemoryBus) -> Self {
+        Self {
+            armed: bus.armed_invalidation_epoch(),
+            global: bus.global_write_epoch(),
+        }
+    }
+}
+
 impl ArmedRegionEpochs {
+    /// The numbers of now, for pages that a check begun at `seen` found unchanged. After a write
+    /// since then nobody knows whether the check saw it, so the next one looks at the pages again.
+    pub(super) fn follow(&mut self, seen: WritesSeen, bus: &dyn GpuMemoryBus) {
+        if !self.refresh_in_place(bus) || bus.armed_invalidation_epoch() != seen.armed {
+            self.0.expire();
+        }
+    }
+
+    /// The same for numbers that were just read.
+    pub(super) fn read_since(mut self, seen: WritesSeen, bus: &dyn GpuMemoryBus) -> Self {
+        if bus.armed_invalidation_epoch() != seen.armed {
+            self.0.expire();
+        }
+        self
+    }
+
     pub(super) const NONE: Self = Self(RegionEpochs::None);
 
     pub(super) fn capture(bus: &dyn GpuMemoryBus, stamps: &[(PageIndex, ContentEpoch)]) -> Self {
         Self::capture_from_slices(bus, &[stamps])
     }
 
+    pub(super) fn from_region_indices(
+        bus: &dyn GpuMemoryBus,
+        regions: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        let mut regs = [0usize; 64];
+        let mut len = 0usize;
+        let mut overflow: Vec<usize> = Vec::new();
+        for reg in regions {
+            if !overflow.is_empty() {
+                if overflow.last() != Some(&reg) {
+                    overflow.push(reg);
+                }
+                continue;
+            }
+            let tracked = regs.get(..len).unwrap_or(&regs);
+            if tracked.last() == Some(&reg) || tracked.contains(&reg) {
+                continue;
+            }
+            if let Some(slot) = regs.get_mut(len) {
+                *slot = reg;
+                len = len.saturating_add(1);
+            } else {
+                overflow.reserve(128);
+                overflow.extend_from_slice(&regs);
+                overflow.push(reg);
+            }
+        }
+        if !overflow.is_empty() {
+            overflow.sort_unstable();
+            overflow.dedup();
+            let mut pairs = Vec::with_capacity(overflow.len());
+            for reg in overflow {
+                let Some(ep) = read_armed_region_epoch(bus, reg) else {
+                    return Self::NONE;
+                };
+                pairs.push((reg, ep));
+            }
+            return Self(RegionEpochs::Many(pairs.into_boxed_slice()));
+        }
+        match len {
+            0 => Self::NONE,
+            1 => read_armed_region_epoch(bus, regs[0])
+                .map_or(Self::NONE, |ep| Self(RegionEpochs::One(regs[0], ep))),
+            _ => {
+                let mut pairs = Vec::with_capacity(len);
+                for &reg in regs.iter().take(len) {
+                    let Some(ep) = read_armed_region_epoch(bus, reg) else {
+                        return Self::NONE;
+                    };
+                    pairs.push((reg, ep));
+                }
+                Self(RegionEpochs::Many(pairs.into_boxed_slice()))
+            }
+        }
+    }
+
     pub(super) fn capture_from_slices(
         bus: &dyn GpuMemoryBus,
         stamp_slices: &[&[(PageIndex, ContentEpoch)]],
     ) -> Self {
-        let mut regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
+        let mut regs = [0usize; 64];
         let mut len = 0usize;
+        let mut is_sorted = true;
+        let mut overflow: Vec<usize> = Vec::new();
         for &stamps in stamp_slices {
             for &(page, _) in stamps {
                 let Ok(reg) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
                     return Self::NONE;
                 };
-                let tracked = regs.get(..len).unwrap_or(&regs);
-                if tracked.last() == Some(&reg) || tracked.contains(&reg) {
+                if !overflow.is_empty() {
+                    if overflow.last() != Some(&reg) {
+                        overflow.push(reg);
+                    }
                     continue;
                 }
-                let Some(slot) = regs.get_mut(len) else {
+                if len > 0 {
+                    let last = regs[len.saturating_sub(1)];
+                    if reg == last {
+                        continue;
+                    }
+                    if reg < last {
+                        is_sorted = false;
+                        let tracked = regs.get(..len).unwrap_or(&regs);
+                        if tracked.contains(&reg) {
+                            continue;
+                        }
+                    } else if !is_sorted {
+                        let tracked = regs.get(..len).unwrap_or(&regs);
+                        if tracked.contains(&reg) {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(slot) = regs.get_mut(len) {
+                    *slot = reg;
+                    len = len.saturating_add(1);
+                } else {
+                    overflow.reserve(256);
+                    overflow.extend_from_slice(&regs);
+                    overflow.push(reg);
+                }
+            }
+        }
+        if !overflow.is_empty() {
+            overflow.sort_unstable();
+            overflow.dedup();
+            let mut pairs = Vec::with_capacity(overflow.len());
+            for reg in overflow {
+                let Some(ep) = read_armed_region_epoch(bus, reg) else {
                     return Self::NONE;
                 };
-                *slot = reg;
-                len = len.saturating_add(1);
+                pairs.push((reg, ep));
             }
+            return Self(RegionEpochs::Many(pairs.into_boxed_slice()));
         }
         match len {
             0 => Self::NONE,
@@ -130,32 +255,95 @@ impl ArmedRegionEpochs {
         }
     }
 
-    pub(super) fn collect_dirty_regions(
+    pub(super) fn collect_dirty_regions_with_updates(
         &self,
         bus: &dyn GpuMemoryBus,
-        out: &mut [usize; RegionEpochs::MAX_TRACKED_REGIONS],
-    ) -> Option<usize> {
+        out_regs: &mut Vec<usize>,
+        out_updates: &mut Vec<(usize, u64)>,
+    ) -> bool {
+        out_regs.clear();
+        out_updates.clear();
         match &self.0 {
-            RegionEpochs::None => None,
+            RegionEpochs::None => false,
             RegionEpochs::One(reg, ep) => {
-                let cur = read_armed_region_epoch(bus, *reg)?;
-                if cur == *ep {
-                    Some(0)
-                } else {
-                    out[0] = *reg;
-                    Some(1)
+                let Some(cur) = read_armed_region_epoch(bus, *reg) else {
+                    return false;
+                };
+                if cur != *ep {
+                    out_regs.push(*reg);
+                    out_updates.push((0, cur));
+                }
+                true
+            }
+            RegionEpochs::Many(pairs) => {
+                for (pair_idx, &(reg, ep)) in pairs.iter().enumerate() {
+                    let Some(cur) = read_armed_region_epoch(bus, reg) else {
+                        out_regs.clear();
+                        out_updates.clear();
+                        return false;
+                    };
+                    if cur != ep {
+                        out_regs.push(reg);
+                        out_updates.push((pair_idx, cur));
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub(super) fn apply_dirty_updates(&mut self, updates: &[(usize, u64)]) {
+        match &mut self.0 {
+            RegionEpochs::None => {}
+            RegionEpochs::One(_, ep) => {
+                if let Some(&(_, cur)) = updates.first() {
+                    *ep = cur;
                 }
             }
             RegionEpochs::Many(pairs) => {
-                let mut n = 0usize;
-                for &(reg, ep) in pairs {
-                    let cur = read_armed_region_epoch(bus, reg)?;
-                    if cur != ep {
-                        *out.get_mut(n)? = reg;
-                        n = n.saturating_add(1);
+                for &(pair_idx, cur) in updates {
+                    if let Some((_, ep)) = pairs.get_mut(pair_idx) {
+                        *ep = cur;
                     }
                 }
-                Some(n)
+            }
+        }
+    }
+
+    /// Takes the epochs from before the search that just looked at the pages: those `captured` when
+    /// there were none, or the `updates` of the regions that it `searched`.
+    pub(super) fn settle(
+        &mut self,
+        captured: Option<Self>,
+        searched: bool,
+        updates: &[(usize, u64)],
+    ) {
+        match captured {
+            Some(captured) => *self = captured,
+            None if searched => self.apply_dirty_updates(updates),
+            None => *self = Self::NONE,
+        }
+    }
+
+    /// Forces the next region scan to inspect `regions` without discarding tracked epochs for
+    /// all other untouched regions of a large SSBO window.
+    pub(super) fn invalidate_regions(&mut self, regions: &[usize]) {
+        if regions.is_empty() {
+            return;
+        }
+        match &mut self.0 {
+            RegionEpochs::None => {}
+            RegionEpochs::One(reg, ep) => {
+                if regions.contains(reg) {
+                    *ep = u64::MAX;
+                }
+            }
+            RegionEpochs::Many(pairs) => {
+                for (reg, ep) in pairs.iter_mut() {
+                    if regions.contains(reg) {
+                        *ep = u64::MAX;
+                    }
+                }
             }
         }
     }
@@ -170,25 +358,77 @@ pub(super) enum RegionEpochs {
 }
 
 impl RegionEpochs {
-    pub(super) const MAX_TRACKED_REGIONS: usize = 128;
+    /// Like [`ArmedRegionEpochs::follow`].
+    pub(super) fn follow(&mut self, seen: WritesSeen, bus: &dyn GpuMemoryBus) {
+        if !self.refresh_in_place(bus) || bus.global_write_epoch() != seen.global {
+            self.expire();
+        }
+    }
+
+    /// No region is as these numbers say from now on.
+    fn expire(&mut self) {
+        match self {
+            Self::None => {}
+            Self::One(_, epoch) => *epoch = u64::MAX,
+            Self::Many(pairs) => pairs.iter_mut().for_each(|(_, epoch)| *epoch = u64::MAX),
+        }
+    }
+
+    pub(super) const MAX_TRACKED_REGIONS: usize = 512;
 
     pub(super) fn capture(bus: &dyn GpuMemoryBus, stamps: &[(PageIndex, ContentEpoch)]) -> Self {
-        let mut regs = [0usize; Self::MAX_TRACKED_REGIONS];
+        let mut regs = [0usize; 64];
         let mut len = 0usize;
+        let mut is_sorted = true;
+        let mut overflow: Vec<usize> = Vec::new();
         for &(page, _) in stamps {
             let Ok(reg) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
                 return Self::None;
             };
-            let tracked = regs.get(..len).unwrap_or(&regs);
-            // Neighbouring pages usually share a region, so the last one is checked first.
-            if tracked.last() == Some(&reg) || tracked.contains(&reg) {
+            if !overflow.is_empty() {
+                if overflow.last() != Some(&reg) {
+                    overflow.push(reg);
+                }
                 continue;
             }
-            let Some(slot) = regs.get_mut(len) else {
-                return Self::None;
-            };
-            *slot = reg;
-            len = len.saturating_add(1);
+            if len > 0 {
+                let last = regs[len.saturating_sub(1)];
+                if reg == last {
+                    continue;
+                }
+                if reg < last {
+                    is_sorted = false;
+                    let tracked = regs.get(..len).unwrap_or(&regs);
+                    if tracked.contains(&reg) {
+                        continue;
+                    }
+                } else if !is_sorted {
+                    let tracked = regs.get(..len).unwrap_or(&regs);
+                    if tracked.contains(&reg) {
+                        continue;
+                    }
+                }
+            }
+            if let Some(slot) = regs.get_mut(len) {
+                *slot = reg;
+                len = len.saturating_add(1);
+            } else {
+                overflow.reserve(256);
+                overflow.extend_from_slice(&regs);
+                overflow.push(reg);
+            }
+        }
+        if !overflow.is_empty() {
+            overflow.sort_unstable();
+            overflow.dedup();
+            let mut pairs = Vec::with_capacity(overflow.len());
+            for reg in overflow {
+                let Some(ep) = bus.physical_region_write_epoch(reg) else {
+                    return Self::None;
+                };
+                pairs.push((reg, ep));
+            }
+            return Self::Many(pairs.into_boxed_slice());
         }
         match len {
             0 => Self::None,
@@ -276,6 +516,23 @@ impl RegionEpochs {
             Self::Many(pairs) => pairs
                 .iter()
                 .all(|&(reg, ep)| bus.physical_region_write_epoch(reg) == Some(ep)),
+        }
+    }
+
+    /// Returns `true` when every tracked 2 MiB region was untouched by tracked inline constant
+    /// buffer writes since `since_seq`.
+    #[inline]
+    pub(super) fn inline_clean_since(
+        &self,
+        inline: &super::cbufs::InlinePageEpochTable,
+        since_seq: u64,
+    ) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(reg, _) => !inline.region_touched_since(*reg, since_seq),
+            Self::Many(pairs) => pairs
+                .iter()
+                .all(|&(reg, _)| !inline.region_touched_since(reg, since_seq)),
         }
     }
 
@@ -497,6 +754,9 @@ pub(super) struct TextureDecodeCache {
     /// worker is told to drop them only with the message after that draw.
     evict_after_next_draw: Vec<u64>,
     content_stamps: ContentStamps,
+    /// Per-`content_id` memo of `(validated_armed_epoch, ArmedRegionEpochs)` so multiple
+    /// `StageTexBankMemo` entries sharing a static texture validate its `PageLedger` stamps once.
+    validated_content_epochs: FxHashMap<u64, (u64, ArmedRegionEpochs)>,
     pub(super) eviction_gen: u64,
     pub(super) total_bytes: usize,
     pub(super) budget: CacheBudget,
@@ -553,6 +813,7 @@ impl TextureDecodeCache {
             pending_evictions: Vec::new(),
             evict_after_next_draw: Vec::new(),
             content_stamps: FxHashMap::default(),
+            validated_content_epochs: FxHashMap::default(),
             eviction_gen: 0,
             total_bytes: 0,
             budget: CacheBudget::from_device_local(0),
@@ -683,6 +944,8 @@ impl TextureDecodeCache {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
                 self.content_id_to_key.remove(&removed.decoded.content_id);
                 self.content_stamps.remove(&removed.decoded.content_id);
+                self.validated_content_epochs
+                    .remove(&removed.decoded.content_id);
                 self.eviction_gen = self.eviction_gen.wrapping_add(1);
                 self.release_uploaded(&removed);
             }
@@ -709,13 +972,43 @@ impl TextureDecodeCache {
 
     #[inline]
     pub(super) fn validate_content_id_pages(
-        &self,
+        &mut self,
         content_id: u64,
         bus: &dyn GpuMemoryBus,
     ) -> bool {
-        self.content_stamps
-            .get(&content_id)
-            .is_some_and(|stamps| !stamps.is_empty() && bus.validate_gpu_page_epochs(stamps))
+        let Some(stamps) = self.content_stamps.get(&content_id) else {
+            return false;
+        };
+        if stamps.is_empty() {
+            return false;
+        }
+        let cur_armed = bus.armed_invalidation_epoch();
+        if let Some(armed) = cur_armed
+            && let Some((cached_armed, cached_regs)) =
+                self.validated_content_epochs.get_mut(&content_id)
+        {
+            if *cached_armed == armed {
+                return true;
+            }
+            if !cached_regs.is_empty() && cached_regs.is_valid(bus) {
+                *cached_armed = armed;
+                return true;
+            }
+        }
+        let pre_armed = bus.armed_invalidation_epoch();
+        let pre_regs = ArmedRegionEpochs::capture(bus, stamps);
+        if !bus.validate_gpu_page_epochs(stamps) {
+            self.validated_content_epochs.remove(&content_id);
+            return false;
+        }
+        if let Some(armed) = pre_armed {
+            if self.validated_content_epochs.len() > 4096 {
+                self.validated_content_epochs.clear();
+            }
+            self.validated_content_epochs
+                .insert(content_id, (armed, pre_regs));
+        }
+        true
     }
 
     pub(super) fn region_epochs_for_content_id(&self, content_id: u64) -> RegionEpochs {
@@ -791,6 +1084,8 @@ impl TextureDecodeCache {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
                 self.content_id_to_key.remove(&removed.decoded.content_id);
                 self.content_stamps.remove(&removed.decoded.content_id);
+                self.validated_content_epochs
+                    .remove(&removed.decoded.content_id);
                 self.eviction_gen = self.eviction_gen.wrapping_add(1);
                 self.release_uploaded(&removed);
             }

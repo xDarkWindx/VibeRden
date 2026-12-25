@@ -838,7 +838,7 @@ fn pieces_that_are_read_are_found_from_either_side() {
     let mut sink = sink(GpuResidencyMode::Resident);
     let entry_base = 7 * PIECE_BYTES + 0x4000;
     let mut found = |start, end, others: u64| {
-        sink.local_read_pieces = [6, 7, 9, 10, 12].into_iter().collect();
+        sink.local_read_pieces = vec![6, 7, 9, 10, 12];
         sink.local_read_pieces
             .extend((0..others).map(|i| 1_000 + i));
         sink.usually_read(&WrittenRange {

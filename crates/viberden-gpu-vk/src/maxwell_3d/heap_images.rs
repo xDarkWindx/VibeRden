@@ -26,6 +26,15 @@ impl HeapImages {
     /// Takes the images that `heap` names out of `gone`, and puts those in that it no longer names.
     /// The work that used `gone` has ended.
     fn exchange(&mut self, heap: &mut BindlessHeap, dev: &ash::Device, gone: &mut DrawTransient) {
+        if self.textures.is_empty()
+            && self.surfaces.is_empty()
+            && self.copies.is_empty()
+            && gone.retired_textures.is_empty()
+            && gone.retired_surfaces.is_empty()
+            && gone.pooled_feedback_images.is_empty()
+        {
+            return;
+        }
         self.textures.append(&mut gone.retired_textures);
         self.surfaces.append(&mut gone.retired_surfaces);
         self.copies.append(&mut gone.pooled_feedback_images);
@@ -36,6 +45,12 @@ impl HeapImages {
             .copied()
             .filter(|&view| heap.any_slot_contains_view(view))
             .collect();
+        if views.is_empty() {
+            gone.retired_textures.append(&mut self.textures);
+            gone.retired_surfaces.append(&mut self.surfaces);
+            gone.pooled_feedback_images.append(&mut self.copies);
+            return;
+        }
         heap.forget_in_idle_slots(dev, &views);
         let free =
             |view: &vk::ImageView| !views.contains(view) || !heap.any_slot_contains_view(*view);

@@ -272,8 +272,14 @@ pub(super) fn check_mesh_groups(
     kind: DrawKind<'_>,
     max_groups: u32,
 ) -> Res<()> {
-    let too_many =
-        matches!(kind, DrawKind::Arrays { vertex_count, .. } if vertex_count > max_groups);
+    let too_many = matches!(
+        kind,
+        DrawKind::Arrays {
+            vertex_count,
+            indirect_slot: None,
+            ..
+        } if vertex_count > max_groups
+    );
     if pipe.is_mesh && too_many {
         return Err(E::UnsupportedDeviceFeature(
             "maxwell3d_mesh_draw_exceeds_device_groups",
@@ -291,10 +297,14 @@ fn record_draw_invocation(
     mesh_dev: Option<&ash::ext::mesh_shader::Device>,
 ) -> Res<()> {
     record_counted(dev, cb, transient.zpass_query, || {
-        record_draw_invocation_cached(dev, cb, pipe, kind, transient, None, mesh_dev)
+        record_draw_invocation_cached(dev, cb, pipe, kind, transient, None, mesh_dev, None)
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "draws direct, indexed, mesh, or SL-5 indirect from bound pipeline state"
+)]
 pub(super) fn record_draw_invocation_cached(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
@@ -303,12 +313,27 @@ pub(super) fn record_draw_invocation_cached(
     transient: &DrawTransient,
     bound_ib: Option<&mut Option<(vk::Buffer, u64, vk::IndexType)>>,
     mesh_dev: Option<&ash::ext::mesh_shader::Device>,
+    list_slots: Option<&super::list_slots::ListSlotBuffer>,
 ) -> Res<()> {
     if pipe.is_mesh {
         let mesh_dev = mesh_dev.ok_or(E::UnsupportedDeviceFeature("VK_EXT_mesh_shader"))?;
-        let DrawKind::Arrays { vertex_count, .. } = kind else {
+        let DrawKind::Arrays {
+            vertex_count,
+            indirect_slot,
+            ..
+        } = kind
+        else {
             return Err(E::RecorderStateViolation("mesh_draw_with_index_buffer"));
         };
+        if let Some(slot) = indirect_slot {
+            let (buf, off) = list_slots
+                .and_then(|ls| ls.mesh_draw_arguments(slot))
+                .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
+            // SAFETY: `VK_EXT_mesh_shader` is enabled, `buf` holds valid
+            // `VkDrawMeshTasksIndirectCommandEXT` at `off`, and pipeline/descriptors are bound.
+            unsafe { mesh_dev.cmd_draw_mesh_tasks_indirect(cb, buf, off, 1, 12) };
+            return Ok(());
+        }
         // SAFETY: `VK_EXT_mesh_shader` is enabled, the mesh pipeline, viewport, scissor and
         // descriptors are bound inside rendering, and `check_mesh_groups` accepted the group count.
         unsafe { mesh_dev.cmd_draw_mesh_tasks(cb, vertex_count, 1, 1) };
@@ -338,17 +363,27 @@ pub(super) fn record_draw_invocation_cached(
             instance_count,
             first_vertex,
             first_instance,
+            indirect_slot,
             ..
         } => {
-            // SAFETY: Pipeline, viewport, scissor, descriptors, and VB are bound inside rendering.
-            unsafe {
-                dev.cmd_draw(
-                    cb,
-                    vertex_count,
-                    instance_count,
-                    first_vertex,
-                    first_instance,
-                );
+            if let Some(slot) = indirect_slot {
+                let (buf, off) = list_slots
+                    .and_then(|ls| ls.draw_arguments(slot))
+                    .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
+                // SAFETY: `buf` holds a valid `VkDrawIndirectCommand` at `off` synchronized by
+                // `barrier_after_write`, and pipeline/viewport/scissor/descriptors/VB are bound.
+                unsafe { dev.cmd_draw_indirect(cb, buf, off, 1, 16) };
+            } else {
+                // SAFETY: Pipeline, viewport, scissor, descriptors, and VB are bound inside rendering.
+                unsafe {
+                    dev.cmd_draw(
+                        cb,
+                        vertex_count,
+                        instance_count,
+                        first_vertex,
+                        first_instance,
+                    );
+                }
             }
         }
         DrawKind::Indexed {
@@ -605,6 +640,7 @@ impl Maxwell3dVkSession {
                 first_vertex,
                 first_instance,
                 instance_id_offset: 0,
+                indirect_slot: None,
             },
         )
     }
@@ -1393,8 +1429,12 @@ impl Maxwell3dVkSession {
                 instance_count,
                 first_vertex,
                 first_instance,
+                indirect_slot,
                 ..
             } => {
+                if indirect_slot.is_some() {
+                    return Ok((None, false));
+                }
                 if vertex_count == 0 || instance_count == 0 {
                     return Ok((None, true));
                 }

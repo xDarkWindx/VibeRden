@@ -964,7 +964,7 @@ impl ProvisionalRegScratch {
 pub(crate) struct FastMaxwell3dProvisionalView<'a> {
     bank: &'a RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
     scratch: &'a mut ProvisionalRegScratch,
-    unknown: Option<u16>,
+    unknown: [Option<u16>; 3],
 }
 
 impl<'a> FastMaxwell3dProvisionalView<'a> {
@@ -977,13 +977,13 @@ impl<'a> FastMaxwell3dProvisionalView<'a> {
         Self {
             bank,
             scratch,
-            unknown: None,
+            unknown: [None; 3],
         }
     }
 
-    /// The view while something stands in for the value of `unknown`.
+    /// The view while up to three registers hold deferred/placeholder values.
     #[must_use]
-    pub(crate) fn without(mut self, unknown: Option<u16>) -> Self {
+    pub(crate) fn without_many(mut self, unknown: [Option<u16>; 3]) -> Self {
         self.unknown = unknown;
         self
     }
@@ -994,7 +994,8 @@ impl MmeRegisterFile for FastMaxwell3dProvisionalView<'_> {
 
     #[inline]
     fn is_known(&self, method: u16) -> bool {
-        self.unknown != Some(method)
+        let m = Some(method);
+        self.unknown[0] != m && self.unknown[1] != m && self.unknown[2] != m
     }
 
     #[inline]

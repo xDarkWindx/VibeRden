@@ -76,6 +76,15 @@ impl<T: Copy + Ord> ByAddress<T> {
     /// Takes `id`, which was on `ranges`, away.
     pub(crate) fn remove(&mut self, id: T, ranges: &Ranges) {
         for (start, end) in stretches(ranges) {
+            // Fast path when a single sole-owner stretch matches `[start, end)` exactly.
+            if self
+                .0
+                .get(&start)
+                .is_some_and(|s| s.end == end && s.there.as_slice() == [id])
+            {
+                self.0.remove(&start);
+                continue;
+            }
             self.split_at(start);
             self.split_at(end);
             let mut left = Vec::new();
@@ -112,6 +121,14 @@ impl<T: Copy + Ord> ByAddress<T> {
 
     pub(crate) fn any_on(&self, ranges: &Ranges) -> bool {
         stretches(ranges).any(|(start, end)| self.between(start, end).next().is_some())
+    }
+
+    /// Whether any id other than `exclude` occupies a byte of `ranges` (zero allocation).
+    pub(crate) fn any_other_on(&self, ranges: &Ranges, exclude: T) -> bool {
+        stretches(ranges).any(|(start, end)| {
+            self.between(start, end)
+                .any(|stretch| stretch.there.iter().any(|&id| id != exclude))
+        })
     }
 
     fn between(&self, start: u64, end: u64) -> impl Iterator<Item = &Stretch<T>> {
@@ -242,6 +259,28 @@ impl RecentChanges {
                 .rev()
                 .take_while(|&&(number, _)| number > then)
                 .any(|&(_, (start, end))| start < bounds.1 && bounds.0 < end)
+    }
+
+    /// Whether anything overlapping any `(start, len)` span in `ranges` may have changed after
+    /// [`Self::now`] was `then`, avoiding false positives from wide bounding boxes.
+    pub(crate) fn any_since_ranges(&self, then: u64, ranges: &Ranges) -> bool {
+        if ranges.is_empty() || self.count == then {
+            return false;
+        }
+        if self.forgotten > then {
+            return true;
+        }
+        for &(number, (start, end)) in self.last.iter().rev() {
+            if number <= then {
+                break;
+            }
+            for &(rs, rl) in ranges {
+                if rl > 0 && start < rs.saturating_add(rl) && rs < end {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 

@@ -130,7 +130,7 @@ impl VkMaxwell3dSink {
             return Ok(HandedOver::Refused("in_use"));
         }
         let sources: Vec<&ResidentSurfaceKey> = drawn.iter().map(|&(_, key, _)| key).collect();
-        let plan = match HandOver::plan(next.key, &sources) {
+        let mut plan = match HandOver::plan(next.key, &sources) {
             Ok(plan) => plan,
             Err(why) => return Ok(HandedOver::Refused(why)),
         };
@@ -143,6 +143,10 @@ impl VkMaxwell3dSink {
         let owed = |&(start, len): &(u64, u64)| bus.owes_physical_range(start, len);
         if plan.from_memory.iter().any(owed) {
             return Ok(HandedOver::Refused("memory_is_owed"));
+        }
+        let takes_from_memory = !plan.from_memory.is_empty();
+        if next.full_overwrite {
+            plan = plan.without_target_bytes();
         }
 
         self.check_async_error()?;
@@ -189,7 +193,7 @@ impl VkMaxwell3dSink {
             .pre_mark(pre_mark_seq, Arc::from(owed.as_slice()));
         let work_seq = self.next_work_seq();
         let new_ids: Vec<u64> = added.iter().map(|snap| snap.image_id).collect();
-        let taken = take_memory(&added, &plan.from_memory, work_seq, bus);
+        let taken = take_memory(&added, takes_from_memory, &plan.from_memory, work_seq, bus);
         let from_memory = match taken {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -212,6 +216,7 @@ impl VkMaxwell3dSink {
                 rest,
                 from_memory,
                 turing_gob_swap: self.config.turing_gob_swap,
+                skip_target_fill: next.full_overwrite,
             }),
             optimistic_sync: OptimisticSurfaceSync {
                 pre_mark_seq,
@@ -257,14 +262,23 @@ impl VkMaxwell3dSink {
 /// Makes the images of `added` the owners of their bytes, and gives what guest memory has of them
 /// in `ranges`, one after the other. The mark comes first: a write of the guest is either in the
 /// bytes that are read or waits for the new image.
+///
+/// `takes_from_memory` says whether they take bytes that guest memory had, also when nobody reads
+/// them. Otherwise the pages stay with the GPU, and what others read from memory stays as it was.
 fn take_memory(
     added: &[ResidentSurfaceSnapshot],
+    takes_from_memory: bool,
     ranges: &[(u64, u64)],
     work_seq: WorkSeq,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<u8>, GpuExecError> {
     for snap in added {
-        bus.mark_gpu_image_producer_ranges(snap.image_id, &snap.key.phys_ranges, work_seq)?;
+        let (image, ranges) = (snap.image_id, &snap.key.phys_ranges);
+        if takes_from_memory {
+            bus.mark_gpu_image_producer_ranges(image, ranges, work_seq)?;
+        } else {
+            bus.advance_gpu_image_producer_work_seq(image, ranges, work_seq)?;
+        }
     }
     let len = ranges
         .iter()

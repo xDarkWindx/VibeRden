@@ -792,7 +792,7 @@ impl GpuMemoryBus for ResidentTestBus {
         Ok(())
     }
 
-    /// It tells nobody to look again, so all these bytes must have a mark already.
+    /// It tells nobody to look again, so all these bytes must have a mark already, of any image.
     fn advance_gpu_image_producer_work_seq(
         &mut self,
         image_id: u64,
@@ -800,11 +800,11 @@ impl GpuMemoryBus for ResidentTestBus {
         work_seq: WorkSeq,
     ) -> Result<(), GpuExecError> {
         for &(start, len) in phys_ranges {
-            let marked = &self.producer_ranges[&image_id].0;
+            let marked = || self.producer_ranges.values().flat_map(|(held, _)| held);
             let mut at = start;
             while at < start + len {
                 let covers = |&&(from, len): &&(u64, u64)| (from..from + len).contains(&at);
-                let range = marked.iter().find(covers);
+                let range = marked().find(covers);
                 let &(from, len) = range.unwrap_or_else(|| panic!("{at:#x} has no mark"));
                 at = from + len;
             }

@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ash::vk;
+use viberden_gpu_core::maxwell::list_indirect::ListDrawWords;
 use viberden_gpu_core::maxwell::{GpuExecError, Maxwell3dReportValue};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
@@ -34,7 +35,7 @@ use super::{
 };
 use crate::maxwell_3d::{
     DirtySurfaceReadback, DrawKind, FusedDrawRequest, HandOverReq, HeapDrawInput,
-    MAX_COLOR_ATTACHMENTS, MaxIndexScan, Maxwell3dClearColor, Maxwell3dDrawDesc,
+    ListSnapshotSrc, MAX_COLOR_ATTACHMENTS, MaxIndexScan, Maxwell3dClearColor, Maxwell3dDrawDesc,
     Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup,
     Maxwell3dStorageImageInput, Maxwell3dTessellationStages, Maxwell3dTopology,
     Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCacheIdentity,
@@ -144,6 +145,7 @@ pub(super) enum WorkerDrawKind {
     Arrays {
         vertex_count: u32,
         first_vertex: u32,
+        indirect_slot: Option<u32>,
     },
     Indexed {
         indices: Vec<u8>,
@@ -213,12 +215,14 @@ fn make_draw_kind(
         WorkerDrawKind::Arrays {
             vertex_count,
             first_vertex,
+            indirect_slot,
         } => DrawKind::Arrays {
             vertex_count: *vertex_count,
             instance_count,
             first_vertex: *first_vertex,
             first_instance,
             instance_id_offset,
+            indirect_slot: *indirect_slot,
         },
         WorkerDrawKind::Indexed {
             indices,
@@ -760,6 +764,30 @@ pub(super) enum WorkerMsg {
     /// Guest 3D engine synchronization barrier (`WAIT_FOR_IDLE` / `FRAGMENT_BARRIER` /
     /// `TILED_CACHE_BARRIER`) — closes any active render pass so subsequent draws see writes.
     GraphicsBarrier,
+    /// SL-5: snapshot `count` indirect list words into device-local slot `slot`.
+    SnapshotListWordsAsync {
+        target: ActiveSessionKey,
+        slot: u32,
+        src: ListSnapshotSrc,
+        count: u8,
+        draw_words: Option<ListDrawWords>,
+        ssbo_updates: Vec<ResidentSsboUpdate>,
+    },
+    /// SL-5: copy one carried 32-bit word from `slot[word]` into a resident SSBO on GPU.
+    LandListWordAsync {
+        target: ActiveSessionKey,
+        slot: u32,
+        word: u8,
+        dst_content_id: u64,
+        dst_offset: u64,
+        ssbo_updates: Vec<ResidentSsboUpdate>,
+        early_copies: Vec<EarlyCopy>,
+    },
+    /// SL-5: download raw 3-word payloads for `slots` to host memory.
+    ReadListSlots {
+        slots: Vec<u32>,
+        reply: SyncSender<Result<Vec<u32>, VkBackendError>>,
+    },
     ZPass(ZPassMsg),
     FlushPendingBatch {
         reply: SyncSender<Result<(), VkBackendError>>,
@@ -894,6 +922,7 @@ fn reset_compute_req_for_pool(req: &mut ResidentComputeReq, local_cbuf_arcs: &mu
     req.storage_images.clear();
     req.sampled_textures.clear();
     req.evict_texture_content_ids.clear();
+    req.indirect_list_slot = None;
     req.early_copies.clear();
 }
 
@@ -1078,6 +1107,12 @@ pub(super) struct WorkerState {
     /// Armed at `EndSubmitEagerLand` so completed eager SSBO copies early-land at submit end
     /// rather than ping-ponging `HostMemory` protections mid-submit.
     pub(super) eager_land_armed: bool,
+}
+
+/// TRIAL: whether early copies and reports go to the card at once.
+fn submits_early() -> bool {
+    static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EARLY.get_or_init(|| std::env::var("VIBERDEN_SUBMITS").as_deref() != Ok("late"))
 }
 
 pub(super) fn session_needs_recreate_for_samples(
@@ -1881,46 +1916,49 @@ impl WorkerState {
         session.set_depth_bias(req.depth_bias);
         let (vs_pre, fs_pre) = if let Some(ref p) = req.cached_preamble {
             (
-                p.vs_key.as_ref().map(|k| (*k, Arc::clone(&p.vs_tr))),
-                p.fs_key.as_ref().map(|k| (*k, Arc::clone(&p.fs_tr))),
+                p.vs_key.as_ref().map(|k| (k, &p.vs_tr)),
+                p.fs_key.as_ref().map(|k| (k, &p.fs_tr)),
             )
         } else {
-            (req.vs_pretranslated.take(), req.fs_pretranslated.take())
+            (
+                req.vs_pretranslated.as_ref().map(|(k, tr)| (k, tr)),
+                req.fs_pretranslated.as_ref().map(|(k, tr)| (k, tr)),
+            )
         };
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
-        let out = crate::maxwell_3d::with_pretranslated_draw_stages(vs_pre, fs_pre, || {
-            session.execute_resident_draw(
-                &ResidentDrawRequest {
-                    rts: req_rts,
-                    zeta: req_zeta,
-                    fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
-                    resident_textures: &req.resident_textures,
-                    normal_textures: textures,
-                    evict_texture_content_ids: &req.evict_texture_content_ids,
-                    heap,
-                    desc: &desc,
-                    cbuf_ids: &req.cbuf_ids,
-                    vs_digest: vs_digest_val,
-                    fs_digest: fs_digest_val,
-                    tessellation: tess,
-                    extra_blend_states: extra_blends,
-                    ssbos: ssbo_refs,
-                    ssbo_updates: &req.ssbo_updates,
-                    written_ssbos: &req.written_ssbos,
-                    early_copies: &req.early_copies,
-                    shared_ssbos: &shared_ssbo_refs,
-                    storage_images: &si_refs,
-                    resident_storage_images: &req.resident_storage_images,
-                    resident_vbs: &req.resident_vbs,
-                    resident_ib: req.resident_ib,
-                    cached_max_index: req.cached_max_index,
-                    xfb_config: req.xfb_config.clone(),
-                    xfb_buffers: &req.xfb_buffers,
-                    kind,
-                },
-                force_flush,
-            )
-        })?;
+        let out = session.execute_resident_draw(
+            &ResidentDrawRequest {
+                rts: req_rts,
+                zeta: req_zeta,
+                fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
+                resident_textures: &req.resident_textures,
+                normal_textures: textures,
+                evict_texture_content_ids: &req.evict_texture_content_ids,
+                heap,
+                desc: &desc,
+                cbuf_ids: &req.cbuf_ids,
+                vs_digest: vs_digest_val,
+                fs_digest: fs_digest_val,
+                vs_pretranslated: vs_pre,
+                fs_pretranslated: fs_pre,
+                tessellation: tess,
+                extra_blend_states: extra_blends,
+                ssbos: ssbo_refs,
+                ssbo_updates: &req.ssbo_updates,
+                written_ssbos: &req.written_ssbos,
+                early_copies: &req.early_copies,
+                shared_ssbos: &shared_ssbo_refs,
+                storage_images: &si_refs,
+                resident_storage_images: &req.resident_storage_images,
+                resident_vbs: &req.resident_vbs,
+                resident_ib: req.resident_ib,
+                cached_max_index: req.cached_max_index,
+                xfb_config: req.xfb_config.as_ref(),
+                xfb_buffers: &req.xfb_buffers,
+                kind,
+            },
+            force_flush,
+        )?;
         let pipelines_evicted = session.pipelines_evicted();
         let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
         let oob_draws = session.oob_vertex_index_draws();
@@ -2096,6 +2134,10 @@ impl WorkerState {
         let mut shot = None;
         let shot_out = (!self.waiting_captures.is_empty()).then_some(&mut shot);
         let res = session.try_present_resident(phys_ranges, width, height, crop, flip_v, shot_out);
+        if submits_early() {
+            let done = session.submit_recorded_reports();
+            self.note_async_error(done);
+        }
         self.sync_resident_batch_flushes();
         self.sync_swapchain_stats();
         self.answer_waiting_capture(shot);
@@ -2392,6 +2434,9 @@ impl WorkerState {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        if !session.has_zpass_work_to_land() {
+            return;
+        }
         let lander = self
             .early_ssbo_lander
             .lock()
@@ -2709,9 +2754,19 @@ impl WorkerState {
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self
                     .ensure_session_resident(&target)
-                    .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                    .and_then(|session| {
+                        let r = session.execute_resident_compute_dispatch(&req);
+                        if r.is_ok() && mark_eager && submits_early() {
+                            // Kick off history-predicted compute readback asynchronously right
+                            // away so mid-submit `FrontRead::Commands` / GPU reads do not stall
+                            // waiting for `EndSubmitEagerLand`.
+                            session.submit_if_eager_ssbo_pending()?;
+                        }
+                        r
+                    });
                 if res.is_ok() && mark_eager {
-                    self.has_eager_ssbo_pending = true;
+                    self.has_eager_ssbo_pending = !submits_early();
+                    self.eager_land_armed |= submits_early();
                 }
                 self.finish_resident_op(
                     before_rev,
@@ -2734,10 +2789,17 @@ impl WorkerState {
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self
                     .ensure_session_resident(&target)
-                    .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                    .and_then(|session| {
+                        let r = session.execute_resident_compute_dispatch(&req);
+                        if r.is_ok() && mark_eager && submits_early() {
+                            session.submit_if_eager_ssbo_pending()?;
+                        }
+                        r
+                    });
                 let is_err = res.is_err();
                 if !is_err && mark_eager {
-                    self.has_eager_ssbo_pending = true;
+                    self.has_eager_ssbo_pending = !submits_early();
+                    self.eager_land_armed |= submits_early();
                 } else if let Err(err) = res {
                     let mut slot = self
                         .async_error
@@ -2807,6 +2869,55 @@ impl WorkerState {
                 }
             }
             WorkerMsg::ZPass(msg) => self.handle_zpass(msg),
+            WorkerMsg::SnapshotListWordsAsync {
+                target,
+                slot,
+                src,
+                count,
+                draw_words,
+                ssbo_updates,
+            } => {
+                let res = self
+                    .ensure_session_resident(&target)
+                    .and_then(|session| {
+                        session.snapshot_list_words(slot, &src, count, draw_words, &ssbo_updates)
+                    });
+                self.note_async_error(res);
+            }
+            WorkerMsg::LandListWordAsync {
+                target,
+                slot,
+                word,
+                dst_content_id,
+                dst_offset,
+                ssbo_updates,
+                early_copies,
+            } => {
+                let res = self
+                    .ensure_session_resident(&target)
+                    .and_then(|session| {
+                        session.copy_list_word_to_ssbo(
+                            slot,
+                            word,
+                            dst_content_id,
+                            dst_offset,
+                            &ssbo_updates,
+                            &early_copies,
+                        )
+                    });
+                self.note_async_error(res);
+            }
+            WorkerMsg::ReadListSlots { slots, reply } => {
+                let res = match self.session.as_mut() {
+                    Some(session) => {
+                        let out = session.read_list_slots(&slots);
+                        self.sync_resident_batch_flushes();
+                        out
+                    }
+                    None => Ok(vec![0_u32; slots.len().saturating_mul(3)]),
+                };
+                let _ = reply.send(res);
+            }
             WorkerMsg::GraphicsBarrier => {
                 if let Some(session) = self.session.as_mut()
                     && let Err(err) = session.record_graphics_barrier()
@@ -2937,6 +3048,13 @@ impl WorkerState {
                         if slot.is_none() {
                             *slot = Some(err.to_string());
                         }
+                    }
+                    // Proactively submit recorded ZPass reports at submit end so the GPU finishes
+                    // them asynchronously before guest CPU threads fault on report pages (avoids
+                    // 250us idle-timer flush storms and CPU read-trap stalls).
+                    if submits_early() {
+                        let done = session.submit_recorded_reports();
+                        self.note_async_error(done);
                     }
                     self.sync_resident_batch_flushes();
                 }

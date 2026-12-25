@@ -1,6 +1,5 @@
 //! Draws on resident surfaces.
 
-use std::collections::HashSet;
 use std::ops::BitOr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -48,7 +47,7 @@ use crate::maxwell_3d_state::{
     BlendState, BoundTextureSlot, DEPTH_LAYERS, DepthBiasMode, MaxwellDepthFormat, STENCIL_LAYERS,
     cmd_depth_barrier_to_attachment, resolve_host_depth_vk_format,
 };
-use crate::resident_surfaces::{IDENTITY_SWIZZLE, ResidentSurfaceKey};
+use crate::resident_surfaces::{FxHashSet, IDENTITY_SWIZZLE, ResidentSurfaceKey};
 use crate::resources::{VkBufferEntry, copy_format_for_view, dev_handles};
 
 /// Resident depth surface, its depth and stencil upload buffers, and its extent.
@@ -215,7 +214,7 @@ impl Maxwell3dVkSession {
             self.retire(std::mem::replace(&mut transient, DrawTransient::empty()));
             self.batch_retained_pipelines.clear();
             let t_ret = self.perf.start_timer();
-            let live: HashSet<vk::Image> = self
+            let live: FxHashSet<vk::Image> = self
                 .resident_textures
                 .values()
                 .map(|r| r.image.image)
@@ -763,17 +762,19 @@ impl Maxwell3dVkSession {
                 emulated_d24,
                 req.desc.vs_bytecode,
                 req.vs_digest,
+                req.vs_pretranslated,
                 req.tessellation,
                 req.desc.gs_bytecode,
                 req.desc.fs_bytecode,
                 req.fs_digest,
+                req.fs_pretranslated,
                 req.desc.topology,
                 req.desc.vertex_layout,
                 req.desc.depth_state,
                 req.desc.stencil_state,
                 blend_states,
                 &req.desc.rasterizer_state,
-                req.xfb_config.as_ref(),
+                req.xfb_config,
             )?;
             let eff_vp = effective_vk_viewport_for_depth_clamp(
                 vk_vp,
@@ -1836,6 +1837,7 @@ impl Maxwell3dVkSession {
                     transient,
                     Some(&mut self.bound_ib),
                     mesh_dev.as_ref(),
+                    Some(&self.list_slots),
                 );
                 if let Some(ref xfb) = transient.xfb {
                     let tfb = tfb_dev

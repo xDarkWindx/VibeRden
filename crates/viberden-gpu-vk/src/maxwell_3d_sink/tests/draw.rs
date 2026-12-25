@@ -1328,6 +1328,7 @@ fn edge_cases_cover_draw_base_vertex_instance_rt_and_finish() {
             WorkerDrawKind::Arrays {
                 vertex_count,
                 first_vertex,
+                ..
             } => {
                 assert_eq!(vertex_count, 6);
                 assert_eq!(first_vertex, 2);

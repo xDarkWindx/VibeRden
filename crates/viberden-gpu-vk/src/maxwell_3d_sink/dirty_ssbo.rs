@@ -220,8 +220,9 @@ pub(super) struct DirtySsboIndex {
     records: Mutex<DirtyRecords>,
     /// Records taken by a landing that has not written guest RAM yet.
     in_flight: Arc<LandsInFlight>,
-    /// Start and buffer of the windows whose writes came to memory.
-    pending_host_syncs: Mutex<Vec<(u64, u64)>>,
+    /// Start, buffer, and landed 2 MiB physical regions (empty = full reset) of windows whose
+    /// writes came to memory.
+    pending_host_syncs: Mutex<Vec<(u64, u64, Vec<usize>)>>,
     /// By the number of the piece (`PIECE_BYTES`), in the memory of the GPU.
     read_history_leases: Mutex<FxHashMap<u64, ReadHistoryLease>>,
 }
@@ -437,21 +438,18 @@ impl DirtySsboIndex {
         }
     }
 
-    pub(super) fn snapshot_active_read_history(&self, out: &mut FxHashSet<u64>) -> u64 {
+    pub(super) fn snapshot_active_read_history(&self, out: &mut Vec<u64>) -> u64 {
+        out.clear();
         if !self.has_read_history.load(Ordering::Acquire) {
-            out.clear();
             return self.read_history_gen.load(Ordering::Acquire);
         }
         let leases = self
             .read_history_leases
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        out.clear();
-        for (&piece, lease) in leases.iter() {
-            if lease.probe_started_at == 0 {
-                out.insert(piece);
-            }
-        }
+        let active = leases.iter().filter(|(_, lease)| lease.probe_started_at == 0);
+        out.extend(active.map(|(&piece, _)| piece));
+        out.sort_unstable();
         self.read_history_gen.load(Ordering::Acquire)
     }
 
@@ -720,22 +718,25 @@ impl DirtySsboIndex {
         part: &[(u64, u64)],
         landed: bool,
     ) {
-        let mut landed_base: Option<u64> = None;
+        let mut landed_sync: Option<(u64, Vec<usize>)> = None;
         {
             let mut guard = self.records();
             guard.set_lands_early(content_id, false);
             if let Some(rec) = guard.get(content_id) {
                 if landed && rec.write_seq == expected_write_seq {
-                    landed_base = guard.take_part(content_id, part).map(|r| r.entry_base);
+                    if let Some(taken) = guard.take_part(content_id, part) {
+                        let regions = regions_from_segments(taken.phys_segments());
+                        landed_sync = Some((taken.entry_base, regions));
+                    }
                     self.publish(&guard);
                 }
             }
         }
         // A page of reports has no storage buffer of its own, only maybe one at the same address.
-        if let Some(entry_base) = landed_base
+        if let Some((entry_base, regions)) = landed_sync
             && !is_report_page_id(content_id)
         {
-            self.push_host_sync(entry_base, content_id);
+            self.push_host_sync_regions(entry_base, content_id, regions);
         }
     }
 
@@ -800,15 +801,36 @@ impl DirtySsboIndex {
     }
 
     /// Whether bytes on the page at `pa` belong to a record other than `content_id`.
+    #[cfg(test)]
     pub(super) fn page_has_other_record(&self, content_id: u64, pa: u64) -> bool {
         let page = [(pa, REPORT_PAGE_BYTES)];
         if !self.overlaps_record_pages(&page) {
             return false;
         }
         let guard = self.records();
-        guard.pages().on(&page).iter().any(|&id| id != content_id)
+        guard.pages().any_other_on(&page, content_id)
     }
 
+    /// Single-lock report precheck: verifies that `content_id` exists (when `require_existing` is
+    /// true) and that no other record owns bytes on the 4 KiB physical page `pa`.
+    pub(super) fn check_report_page(
+        &self,
+        content_id: u64,
+        pa: u64,
+        require_existing: bool,
+    ) -> bool {
+        let page = [(pa, REPORT_PAGE_BYTES)];
+        if !require_existing && !self.overlaps_record_pages(&page) {
+            return true;
+        }
+        let guard = self.records();
+        if require_existing && guard.get(content_id).is_none() {
+            return false;
+        }
+        !guard.pages().any_other_on(&page, content_id)
+    }
+
+    #[cfg(test)]
     pub(super) fn has_record(&self, content_id: u64) -> bool {
         let guard = self.records();
         guard.get(content_id).is_some()
@@ -1112,15 +1134,24 @@ impl DirtySsboIndex {
     }
 
     pub(super) fn push_host_sync(&self, entry_base: u64, content_id: u64) {
+        self.push_host_sync_regions(entry_base, content_id, Vec::new());
+    }
+
+    pub(super) fn push_host_sync_regions(
+        &self,
+        entry_base: u64,
+        content_id: u64,
+        regions: Vec<usize>,
+    ) {
         let mut guard = self
             .pending_host_syncs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.push((entry_base, content_id));
+        guard.push((entry_base, content_id, regions));
         self.has_pending_syncs.store(true, Ordering::Release);
     }
 
-    pub(super) fn take_host_syncs(&self) -> Vec<(u64, u64)> {
+    pub(super) fn take_host_syncs(&self) -> Vec<(u64, u64, Vec<usize>)> {
         if !self.has_pending_syncs.load(Ordering::Acquire) {
             return Vec::new();
         }
@@ -1131,6 +1162,28 @@ impl DirtySsboIndex {
         self.has_pending_syncs.store(false, Ordering::Release);
         std::mem::take(&mut *guard)
     }
+}
+
+fn regions_from_segments(segments: &[(u64, u64, u64)]) -> Vec<usize> {
+    let mut regions = Vec::new();
+    for &(_, pa, len) in segments {
+        if len == 0 {
+            continue;
+        }
+        let first = usize::try_from(pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT).ok();
+        let last = usize::try_from(
+            pa.saturating_add(len).saturating_sub(1) >> viberden_types::REGION_WRITE_EPOCH_SHIFT,
+        )
+        .ok();
+        if let (Some(lo), Some(hi)) = (first, last) {
+            for r in lo..=hi {
+                if regions.last() != Some(&r) && !regions.contains(&r) {
+                    regions.push(r);
+                }
+            }
+        }
+    }
+    regions
 }
 
 #[cfg(test)]
@@ -1170,7 +1223,7 @@ mod tests {
         assert_eq!(begin(3), there);
         index.finish_early_land(id, 3, &whole, true);
         assert!(index.records().get(id).is_none());
-        assert_eq!(index.take_host_syncs(), [], "no storage buffer landed");
+        assert!(index.take_host_syncs().is_empty(), "no storage buffer landed");
     }
 
     #[test]
@@ -1504,7 +1557,7 @@ mod tests {
         idx.on_submit_boundary(10);
         idx.record_read_history(0x1000_0000);
         idx.record_read_history(0x2000_0000);
-        let mut active = crate::resident_surfaces::FxHashSet::default();
+        let mut active = Vec::new();
         let g1 = idx.snapshot_active_read_history(&mut active);
         assert!(active.contains(&0x1000_0000));
         assert!(active.contains(&0x2000_0000));

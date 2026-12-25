@@ -62,6 +62,7 @@ const EMPTY_PROGRAM: [u32; 35] = [
 
 fn dispatch(sampled_textures: Vec<ComputeSampledTextureReq>) -> ResidentComputeReq {
     ResidentComputeReq {
+        indirect_list_slot: None,
         spirv: Arc::from(EMPTY_PROGRAM),
         spirv_hash: [1; 32],
         grid: [1; 3],

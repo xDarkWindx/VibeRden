@@ -11,7 +11,7 @@ use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::{effective_mapping_epochs, set_page_stamp};
 use super::ssbo_cache::SsboContentCache;
 use super::state::{draw_rewrites_indices, restart_marker};
-use super::texture_cache::{ArmedRegionEpochs, RegionEpochs};
+use super::texture_cache::{ArmedRegionEpochs, RegionEpochs, WritesSeen};
 use super::tic::check_surface_limit;
 use super::worker::{WorkerDrawKind, compute_stream_attr_ends};
 use crate::cache_budget::CacheBudget;
@@ -628,6 +628,7 @@ impl GeomBufferCache {
                 entry.volatile_strikes = 0;
             }
             if !valid && same_map {
+                let writes_seen = WritesSeen::now(bus);
                 let cur_reg = bus
                     .region_write_epoch_for_gpu_range(
                         GpuVAddr::new(entry_base),
@@ -639,7 +640,7 @@ impl GeomBufferCache {
                     if entry.armed_invalidation_epoch.is_some() {
                         entry.armed_invalidation_epoch = cur_armed;
                     }
-                    let _ = entry.region_epochs.refresh_in_place(bus);
+                    entry.region_epochs.follow(writes_seen, bus);
                     entry.volatile_strikes = 0;
                     valid = true;
                 } else if !entry.page_stamps.is_empty() {
@@ -651,9 +652,12 @@ impl GeomBufferCache {
                             if entry.armed_invalidation_epoch.is_some() {
                                 entry.armed_invalidation_epoch = cur_armed;
                             }
-                            if !entry.region_epochs.refresh_in_place(bus) {
+                            if entry.region_epochs.is_empty() {
                                 entry.region_epochs =
-                                    ArmedRegionEpochs::capture(bus, &entry.page_stamps);
+                                    ArmedRegionEpochs::capture(bus, &entry.page_stamps)
+                                        .read_since(writes_seen, bus);
+                            } else {
+                                entry.region_epochs.follow(writes_seen, bus);
                             }
                             entry.volatile_strikes = 0;
                             valid = true;
@@ -1309,7 +1313,14 @@ fn draw_vertex_end(kind: &WorkerDrawKind, restart: bool) -> u64 {
         WorkerDrawKind::Arrays {
             vertex_count,
             first_vertex,
-        } => u64::from(*first_vertex).saturating_add(u64::from(*vertex_count)),
+            indirect_slot,
+        } => {
+            if indirect_slot.is_some() {
+                u64::MAX
+            } else {
+                u64::from(*first_vertex).saturating_add(u64::from(*vertex_count))
+            }
+        }
         WorkerDrawKind::Indexed {
             indices,
             index_type,
@@ -1698,6 +1709,7 @@ fn expand_emulated_topology_draw_kind(
             WorkerDrawKind::Arrays {
                 vertex_count: 0,
                 first_vertex: 0,
+                indirect_slot: None,
             },
             None,
             vertex_end,
@@ -1741,11 +1753,26 @@ pub(super) fn resolve_worker_draw_kind_cached(
         return Ok((kind, None, max_idx, vertex_end));
     }
     let Some(ib) = cmd.index_buffer else {
+        if let Some(slot) =
+            viberden_gpu_core::maxwell::list_indirect::draw_slot(cmd.vertex_count, cmd.vertex_first)
+        {
+            return Ok((
+                WorkerDrawKind::Arrays {
+                    vertex_count: cmd.vertex_count,
+                    first_vertex: cmd.vertex_first,
+                    indirect_slot: Some(slot),
+                },
+                None,
+                None,
+                u64::MAX,
+            ));
+        }
         let vertex_end = u64::from(cmd.vertex_first).saturating_add(u64::from(cmd.vertex_count));
         return Ok((
             WorkerDrawKind::Arrays {
                 vertex_count: cmd.vertex_count,
                 first_vertex: cmd.vertex_first,
+                indirect_slot: None,
             },
             None,
             None,
@@ -1975,6 +2002,7 @@ pub(super) fn resolve_worker_draw_kind(
         Ok(WorkerDrawKind::Arrays {
             vertex_count: cmd.vertex_count,
             first_vertex: cmd.vertex_first,
+            indirect_slot: None,
         })
     }
 }

@@ -18,6 +18,7 @@ mod fused_draw;
 mod hand_over;
 mod heap_images;
 mod limits;
+mod list_slots;
 mod pending_reads;
 mod perf;
 mod pipeline;
@@ -96,6 +97,8 @@ use hand_over::SurfaceBytesPass;
 pub(crate) use hand_over::{ConvertedLevel, HandOverReq, LevelTexels, TargetFormat};
 use heap_images::HeapImages;
 pub use limits::Maxwell3dDeviceLimits;
+pub(crate) use list_slots::ListSnapshotSrc;
+use list_slots::ListSlotBuffer;
 use pending_reads::PendingReads;
 pub(crate) use perf::Vk3dPerfAtomics;
 pub use perf::Vk3dPerfSnapshot;
@@ -374,8 +377,12 @@ struct LocalPipelineCacheEntry {
 
 /// Source surface, width, height and format of a copy.
 type FeedbackCopyKey = (ImageHandle, u32, u32, vk::Format);
+/// Keyed by the first slice's physical backing span `(start, len)` rather than ephemeral `image_id`
+/// so hand-overs at the same physical texture address reuse the existing `vk::Image`/`vk::ImageView`
+/// (avoiding redundant copies and `BindlessHeap` churn); per-slice `(image_id, producer_gen)` checks
+/// inside `CachedMipChainImage::holds` still guarantee exact invalidation of changed levels.
 type MipChainCacheKey = (
-    u64,
+    (u64, u64),
     u32,
     u32,
     u32,
@@ -488,7 +495,7 @@ pub struct Maxwell3dVkSession {
     /// with precomputed digests (cleared before `pool.destroy_cached_pipelines` and on eviction).
     local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
     local_pipeline_cache: FxHashMap<u64, Vec<usize>>,
-    last_local_pipeline: Option<usize>,
+    last_local_pipelines: [usize; 4],
     local_pipe_count: usize,
     local_pipe_hits: u64,
     local_pipe_evicted_seen: u64,
@@ -501,6 +508,7 @@ pub struct Maxwell3dVkSession {
     ssbo_conservative_dirty_bytes: u64,
     depth_fallback_logs: Vec<String>,
     resident_draw_scratch: ResidentDrawScratch,
+    list_slots: ListSlotBuffer,
     blend_constants: [f32; 4],
     depth_bias: DepthBiasParams,
     perf: Arc<Vk3dPerfAtomics>,
@@ -706,7 +714,7 @@ impl Maxwell3dVkSession {
             shader_builds: Arc::clone(&config.shader_builds),
             local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
-            last_local_pipeline: None,
+            last_local_pipelines: [usize::MAX; 4],
             local_pipe_count: 0,
             local_pipe_hits: 0,
             local_pipe_evicted_seen: 0,
@@ -719,6 +727,7 @@ impl Maxwell3dVkSession {
             ssbo_conservative_dirty_bytes: 0,
             depth_fallback_logs,
             resident_draw_scratch: ResidentDrawScratch::default(),
+            list_slots: ListSlotBuffer::default(),
             blend_constants: [0.0; 4],
             depth_bias: DepthBiasParams::default(),
             perf: Arc::new(Vk3dPerfAtomics::default()),
@@ -967,7 +976,7 @@ impl Maxwell3dVkSession {
         }
         self.local_pipeline_cache.clear();
         self.local_pipeline_slab.clear();
-        self.last_local_pipeline = None;
+        self.last_local_pipelines = [usize::MAX; 4];
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
         self.zpass.destroy(dev);
@@ -1022,6 +1031,7 @@ impl Maxwell3dVkSession {
         }
         self.gpu_profiler.destroy(dev);
         self.resident_ssbos.destroy(ctx);
+        self.list_slots.destroy(ctx);
         self.cpu_copies.destroy(ctx);
         self.texel_buffers.destroy(ctx);
         self.compute_state.destroy(ctx, dev);

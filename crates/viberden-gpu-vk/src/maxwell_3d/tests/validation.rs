@@ -210,6 +210,7 @@ fn a_mesh_draw_with_more_workgroups_than_the_device_starts_is_refused() {
         reads_instance_id: false,
     };
     let draw = |vertex_count| DrawKind::Arrays {
+        indirect_slot: None,
         vertex_count,
         instance_count: 1,
         first_vertex: 0,

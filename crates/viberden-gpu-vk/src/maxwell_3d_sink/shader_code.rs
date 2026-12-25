@@ -431,10 +431,62 @@ struct CachedBrxVariant {
     gmmu_gen: u64,
     host_epoch: Option<u64>,
     global_write_epoch: Option<u64>,
-    /// `(bank, bound_cbuf, read_va, read_len, region_write_epoch)`.
-    cbuf_deps: Vec<(u32, Maxwell3dConstBufferBinding, GpuVAddr, ByteLen, u64)>,
+    /// `(bank, bound_cbuf, read_va, read_len, region_write_epoch)`. `None` if nobody tells when the
+    /// memory of the words changes.
+    cbuf_deps: Option<Vec<(u32, Maxwell3dConstBufferBinding, GpuVAddr, ByteLen, u64)>>,
     /// `(root_bank, byte_offset, word_value)`.
     root_deps: Vec<(u32, u32, u32)>,
+    table_words: Vec<TableWords>,
+}
+
+/// Words of a jump table that follow each other in a constant buffer.
+struct TableWords {
+    bank: u32,
+    offset: u32,
+    bytes: Vec<u8>,
+}
+
+impl TableWords {
+    /// Adds the next word that was read.
+    fn note(tables: &mut Vec<Self>, bank: u32, offset: u32, word: u32) {
+        let end = |t: &Self| u32::try_from(t.bytes.len()).ok()?.checked_add(t.offset);
+        match tables.last_mut() {
+            Some(last) if last.bank == bank && end(last) == Some(offset) => {
+                last.bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            _ => tables.push(Self {
+                bank,
+                offset,
+                bytes: word.to_le_bytes().to_vec(),
+            }),
+        }
+    }
+
+    /// Whether the constant buffers that are bound now have the same words there.
+    fn are_bound(
+        &self,
+        stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+        scratch: &mut Vec<u8>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> bool {
+        let len = self.bytes.len();
+        let start = usize::try_from(self.bank)
+            .ok()
+            .and_then(|bank| stage_cbufs.get(bank).copied().flatten())
+            .filter(|cb| {
+                u32::try_from(len)
+                    .ok()
+                    .and_then(|len| self.offset.checked_add(len))
+                    .is_some_and(|end| end <= cb.size)
+            })
+            .and_then(|cb| (cb.address).checked_add(ByteLen::new(u64::from(self.offset))));
+        let Some(start) = start else {
+            return false;
+        };
+        scratch.clear();
+        scratch.resize(len, 0);
+        bus.read_gpu(start, scratch).is_ok() && *scratch == self.bytes
+    }
 }
 
 struct CachedShaderBytecode {
@@ -483,6 +535,7 @@ fn maxwell_code_has_brx(code: &[u8]) -> bool {
 #[derive(Default)]
 pub(crate) struct ShaderBytecodeCache {
     entries: FxHashMap<ShaderBytecodeCacheKey, CachedShaderBytecode>,
+    scratch: Vec<u8>,
 }
 
 impl ShaderBytecodeCache {
@@ -675,6 +728,9 @@ impl ShaderBytecodeCache {
         if let (Some(gmmu_gen), Some(entry)) = (cur_gmmu, self.entries.get_mut(&key)) {
             let mut hit_idx = None;
             for (vi, v) in entry.brx_variants.iter_mut().enumerate() {
+                let Some(cbuf_deps) = &v.cbuf_deps else {
+                    continue;
+                };
                 if v.gmmu_gen != gmmu_gen || v.host_epoch != cur_host {
                     continue;
                 }
@@ -684,7 +740,7 @@ impl ShaderBytecodeCache {
                 if !roots_ok {
                     continue;
                 }
-                let bindings_ok = v.cbuf_deps.iter().all(|&(bank, expected, _, _, _)| {
+                let bindings_ok = cbuf_deps.iter().all(|&(bank, expected, _, _, _)| {
                     usize::try_from(bank)
                         .ok()
                         .and_then(|i| stage_cbufs.get(i).copied().flatten())
@@ -693,19 +749,18 @@ impl ShaderBytecodeCache {
                 if !bindings_ok {
                     continue;
                 }
-                let any_dirty_ssbo = v
-                    .cbuf_deps
+                let any_dirty_ssbo = cbuf_deps
                     .iter()
                     .any(|&(_, _, va, len, _)| dirty_ssbos.overlaps_va(va.get(), len.get()));
                 if any_dirty_ssbo {
                     continue;
                 }
-                let mem_ok = if v.cbuf_deps.is_empty()
+                let mem_ok = if cbuf_deps.is_empty()
                     || (v.global_write_epoch.is_some() && v.global_write_epoch == cur_global)
                 {
                     true
                 } else {
-                    let ok = v.cbuf_deps.iter().all(|&(_, _, va, len, ep)| {
+                    let ok = cbuf_deps.iter().all(|&(_, _, va, len, ep)| {
                         bus.region_write_epoch_for_gpu_range(va, len) == Some(ep)
                     });
                     if ok {
@@ -727,12 +782,25 @@ impl ShaderBytecodeCache {
                     return Ok((Arc::clone(&v.bytecode), v.digest));
                 }
             }
+            // The games put the constants of each draw somewhere else, but the tables stay the same.
+            for v in &entry.brx_variants {
+                let same_roots = v.root_deps.iter().all(|&(bank, off, expected)| {
+                    root_tables.map_or(0, |rt| rt.read(bank, off)) == expected
+                });
+                if same_roots
+                    && (v.table_words.iter())
+                        .all(|words| words.are_bound(stage_cbufs, &mut self.scratch, bus))
+                {
+                    return Ok((Arc::clone(&v.bytecode), v.digest));
+                }
+            }
         }
 
         // Miss: attach jump tables once while recording exact cbuf/root-table dependencies.
         let mut buf = base_arc.to_vec();
         let mut raw_cbuf_spans: Vec<(u32, Maxwell3dConstBufferBinding, u64, u64)> = Vec::new();
         let mut root_deps: Vec<(u32, u32, u32)> = Vec::new();
+        let mut table_words = Vec::new();
         {
             let mut read_word = |bank: u32, offset: u32| -> Result<u32, GpuExecError> {
                 if is_ampere && NativeRootTables::is_bank(bank) {
@@ -765,6 +833,7 @@ impl ShaderBytecodeCache {
                 } else {
                     raw_cbuf_spans.push((bank, cb, va_start, va_end));
                 }
+                TableWords::note(&mut table_words, bank, offset, w);
                 Ok(w)
             };
             if is_ampere {
@@ -815,23 +884,20 @@ impl ShaderBytecodeCache {
                     break;
                 }
             }
-            if deps_ok {
-                entry.brx_variants.insert(
-                    0,
-                    CachedBrxVariant {
-                        bytecode: Arc::clone(&arc),
-                        digest,
-                        gmmu_gen,
-                        host_epoch: cur_host,
-                        global_write_epoch: bus.global_write_epoch(),
-                        cbuf_deps,
-                        root_deps,
-                    },
-                );
-                if entry.brx_variants.len() > 8 {
-                    entry.brx_variants.truncate(8);
-                }
-            }
+            entry.brx_variants.insert(
+                0,
+                CachedBrxVariant {
+                    bytecode: Arc::clone(&arc),
+                    digest,
+                    gmmu_gen,
+                    host_epoch: cur_host,
+                    global_write_epoch: bus.global_write_epoch(),
+                    cbuf_deps: deps_ok.then_some(cbuf_deps),
+                    root_deps,
+                    table_words,
+                },
+            );
+            entry.brx_variants.truncate(8);
         }
         Ok((arc, digest))
     }

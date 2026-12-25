@@ -2,17 +2,23 @@
 
 use std::sync::atomic::Ordering;
 
+use viberden_gpu_core::Maxwell3dConstBufferBinding;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, GpuMemoryReader};
 use viberden_shader::frontend::ampere::pack_instructions;
 use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_shader::{MaxwellHeader, ShaderStage};
 use viberden_types::{ByteLen, GpuVAddr};
 
+use super::super::dirty_ssbo::DirtySsboIndex;
 use super::super::shader_code::{
-    MAX_SHADER_CODE_BYTES, fetch_ampere_sass_instructions, fetch_maxwell_shader_bytecode,
+    MAX_SHADER_CODE_BYTES, ShaderBytecodeCache, fetch_ampere_sass_instructions,
+    fetch_maxwell_shader_bytecode,
 };
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
-use super::{PRED_PT, SparseBus, build_shader_stream, enc_bra, enc_exit, enc_mov32i, enc_nop};
+use super::{
+    PRED_PT, ResidentTestBus, SparseBus, build_shader_stream, enc_bra, enc_exit, enc_mov32i,
+    enc_nop,
+};
 
 /// Memory whose bytes from `owed` on are still in the GPU.
 struct OwingBus {
@@ -370,4 +376,77 @@ fn failed_shader_dump_writes_bin_and_err_txt_on_translate_failure() {
             .is_some_and(|e| e.contains("failed shader error report"))
     );
     let _ = std::fs::remove_dir_all(&err_dir);
+}
+
+/// Games put the constants of each draw somewhere else. A shader with a jump table in them is the
+/// same one as long as the table is.
+#[test]
+fn a_shader_is_the_same_while_the_words_of_its_jump_table_are() {
+    const CODE: u64 = 0x3_0000;
+    let mut bus = ResidentTestBus::new(0x10_0000);
+    let code = build_shader_stream(
+        MaxwellHeader::synthetic_vertex(&[], 0xF, &[]),
+        &[
+            (0x3820u64 << 48) | (3u64 << 20) | PRED_PT | (9u64 << 8) | 8, // IMNMX R8, R9, 3
+            (0x3848u64 << 48) | (2u64 << 20) | PRED_PT | (8u64 << 8) | 8, // SHL R8, R8, 2
+            // LDC R8, c[2][R8 + 0x10]
+            (0xEF94u64 << 48) | (2u64 << 36) | (0x10u64 << 20) | PRED_PT | (8u64 << 8) | 8,
+            (0xE250u64 << 48) | PRED_PT | (8u64 << 8) | 0xF, // BRX R8
+            enc_exit(),
+        ],
+    );
+    bus.inner.write_bytes(CODE, &code);
+    let table = [0u32, 8, 16, 24];
+    let places = [0x4_0000u64, 0x5_0100, 0x6_0200];
+    for at in places {
+        bus.inner.map_zero(at, 0x20);
+        bus.inner.write_words(at + 0x10, &table);
+    }
+    let mut cache = ShaderBytecodeCache::default();
+    let dirty = DirtySsboIndex::default();
+    let mut fetch = |bus: &mut ResidentTestBus, at: u64, size: u32| {
+        let mut cbufs = [None; 18];
+        cbufs[2] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(at),
+            size,
+        });
+        cache.fetch_graphics_with_jump_tables(
+            GpuVAddr::new(CODE),
+            ShaderStage::Vertex,
+            false,
+            &cbufs,
+            None,
+            &dirty,
+            bus,
+        )
+    };
+    let words = |shader: &[u8]| -> Vec<u32> {
+        let tail = &shader[code.len()..][..16];
+        let words = tail.as_chunks::<4>().0.iter();
+        words.map(|word| u32::from_le_bytes(*word)).collect()
+    };
+
+    let (first, digest) = fetch(&mut bus, places[0], 0x20).unwrap();
+    assert_eq!(words(&first), table);
+    assert!(digest.is_some());
+    for at in places {
+        let (again, same) = fetch(&mut bus, at, 0x20).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        assert!(same == digest);
+    }
+    assert!(matches!(
+        fetch(&mut bus, places[1], 0x1F),
+        Err(GpuExecError::InvalidSurface("maxwell3d_jump_table_oob"))
+    ));
+
+    bus.cpu_write(places[2] + 0x1C, &40u32.to_le_bytes());
+    let (other, other_digest) = fetch(&mut bus, places[2], 0x20).unwrap();
+    assert_eq!(words(&other), [0, 8, 16, 40]);
+    assert!(other_digest != digest);
+    // Both tables are known now, wherever they are.
+    bus.cpu_write(places[0] + 0x1C, &40u32.to_le_bytes());
+    for (at, want) in places.into_iter().zip([&other, &first, &other]) {
+        let (found, _) = fetch(&mut bus, at, 0x20).unwrap();
+        assert!(std::sync::Arc::ptr_eq(want, &found));
+    }
 }

@@ -95,8 +95,8 @@ pub use exec_3d::{
 pub use list_indirect::{
     ComputeListFront, ComputeListPatches, DRAW_CALL_WORDS, DrawListFront, ListDrawWords,
     ListEntryKind, ListEntryProbe, ListSlotStatsSnapshot, ListSlotTable, PLACEHOLDER_MAGIC,
-    SLOT_COUNT, SLOT_WORDS, any_placeholder, classify_entry, draw_slot, grid_slot, is_placeholder,
-    placeholder, placeholder_slot, placeholder_word,
+    SLOT_COUNT, SLOT_WORDS, classify_entry, grid_slot, is_placeholder, placeholder,
+    placeholder_slot, placeholder_word,
 };
 pub use mme::{
     LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,

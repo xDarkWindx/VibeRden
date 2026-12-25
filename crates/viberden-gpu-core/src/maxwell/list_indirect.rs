@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use viberden_hw_spec::maxwell::MaxwellEngineClass;
 
@@ -100,26 +100,6 @@ pub const fn grid_slot(x: u32, y: u32, z: u32) -> Option<u32> {
     let slot = placeholder_slot(x);
     if x == placeholder(slot, 0) && y == placeholder(slot, 1) && z == placeholder(slot, 2) {
         Some(slot)
-    } else {
-        None
-    }
-}
-
-/// Returns `true` if any of `(x, y, z)` is an SL-5 placeholder word.
-#[inline]
-#[must_use]
-pub const fn any_placeholder(x: u32, y: u32, z: u32) -> bool {
-    is_placeholder(x) || is_placeholder(y) || is_placeholder(z)
-}
-
-/// Returns `Some(slot)` if either non-indexed draw parameter is an SL-5 placeholder.
-#[inline]
-#[must_use]
-pub const fn draw_slot(vertex_count: u32, first_vertex: u32) -> Option<u32> {
-    if is_placeholder(vertex_count) {
-        Some(placeholder_slot(vertex_count))
-    } else if is_placeholder(first_vertex) {
-        Some(placeholder_slot(first_vertex))
     } else {
         None
     }
@@ -232,6 +212,9 @@ pub struct ListSlotTable {
     refs: Box<[AtomicU32]>,
     /// Encoded `Option<ListDrawWords>` written on `GPUBack` when snapshotting a 3D draw slot.
     draw_words: Box<[AtomicU8]>,
+    /// Whether a slot was ever taken. Until then a word that looks like a placeholder is one of the
+    /// guest's own.
+    is_used: AtomicBool,
     /// Rolling search cursor minimizing slot reuse stalls on the host GPU.
     cursor: AtomicU32,
     /// Fast-path count of active QMD addresses holding a slot in `qmd_holds`.
@@ -270,6 +253,7 @@ impl ListSlotTable {
         Self {
             refs: refs.into_boxed_slice(),
             draw_words: draw_words.into_boxed_slice(),
+            is_used: AtomicBool::new(false),
             cursor: AtomicU32::new(0),
             qmd_hold_count: AtomicU32::new(0),
             qmd_holds: Mutex::new(HashMap::new()),
@@ -287,8 +271,27 @@ impl ListSlotTable {
         }
     }
 
+    /// Whether `words` hold a placeholder of this table.
+    #[must_use]
+    pub fn stands_in(&self, words: &[u32]) -> bool {
+        self.is_used.load(Ordering::Relaxed) && words.iter().any(|&word| is_placeholder(word))
+    }
+
+    /// The slot that one of the parameters of a draw without indices stands for.
+    #[must_use]
+    pub fn draw_slot(&self, vertex_count: u32, first_vertex: u32) -> Option<u32> {
+        if !self.is_used.load(Ordering::Relaxed) {
+            return None;
+        }
+        let words = [vertex_count, first_vertex];
+        let word = words.into_iter().find(|&word| is_placeholder(word))?;
+        Some(placeholder_slot(word))
+    }
+
     /// Acquires a free slot with initial `(front_refs = 1, back_refs = 1)`.
     pub fn acquire(&self) -> Option<u32> {
+        // Whoever meets a placeholder got it through a queue after this.
+        self.is_used.store(true, Ordering::Relaxed);
         let start = self.cursor.fetch_add(1, Ordering::Relaxed) % SLOT_COUNT;
         for step in 0..SLOT_COUNT {
             let slot = (start.wrapping_add(step)) % SLOT_COUNT;
@@ -1783,5 +1786,24 @@ impl DrawListFront {
                 releases.push(u16::try_from(slot).unwrap_or(0));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_of_the_guest_is_no_placeholder_before_a_slot_was_taken() {
+        let table = ListSlotTable::new();
+        let (count, first) = (placeholder(7, 0), placeholder(7, 1));
+        assert!(!table.stands_in(&[count]));
+        assert_eq!(table.draw_slot(count, first), None);
+        assert!(table.acquire().is_some());
+        assert!(table.stands_in(&[3, count]));
+        assert!(!table.stands_in(&[3, 4]));
+        assert_eq!(table.draw_slot(count, first), Some(7));
+        assert_eq!(table.draw_slot(3, first), Some(7));
+        assert_eq!(table.draw_slot(3, 4), None);
     }
 }

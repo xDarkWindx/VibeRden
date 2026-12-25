@@ -5,8 +5,7 @@ use std::sync::{Arc, mpsc};
 
 use viberden_gpu_core::Maxwell3dReportWrite;
 use viberden_gpu_core::maxwell::list_indirect::{
-    ListDrawWords, SLOT_WORDS, draw_slot, is_placeholder, placeholder, placeholder_slot,
-    placeholder_word,
+    ListDrawWords, SLOT_WORDS, is_placeholder, placeholder, placeholder_slot, placeholder_word,
 };
 use viberden_gpu_core::maxwell::{
     BlockLinearRuns, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
@@ -627,7 +626,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         // or mixed/unheld slot), read the slot(s) back once and substitute concrete values.
         let concretized_cmd;
         let cmd = if cmd.index_buffer.is_none()
-            && let Some(slot) = draw_slot(cmd.vertex_count, cmd.vertex_first)
+            && let Some(slot) = (self.list_slots).draw_slot(cmd.vertex_count, cmd.vertex_first)
         {
             let is_mesh = cmd.mesh.is_some();
             let can_indirect = self.config.residency_mode == GpuResidencyMode::Resident
@@ -1765,7 +1764,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let exact_concretized_cmd;
         let cmd = if cmd.index_buffer.is_none()
-            && let Some(slot) = draw_slot(cmd.vertex_count, cmd.vertex_first)
+            && let Some(slot) = (self.list_slots).draw_slot(cmd.vertex_count, cmd.vertex_first)
         {
             let mut raw = [0_u32; SLOT_WORDS as usize];
             self.read_list_slots_inner(&[slot], &mut raw)?;

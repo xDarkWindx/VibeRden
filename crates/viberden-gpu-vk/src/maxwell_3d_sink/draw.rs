@@ -2907,15 +2907,27 @@ impl VkMaxwell3dSink {
         };
         let geom_epochs = GeomEpochSnapshot::capture(bus, &self.dirty_ssbos);
         let has_dirty_ssbos_geom = self.dirty_ssbos.count() > 0;
-        let (kind, resident_ib, cached_max_index, vertex_end) = resolve_worker_draw_kind_cached(
-            cmd,
-            geom_epochs,
-            has_dirty_ssbos_geom,
-            &mut self.geom_buffer_cache,
-            allow_resident_geom,
-            host_restart,
-            bus,
-        )?;
+        let (mut kind, resident_ib, cached_max_index, mut vertex_end) =
+            resolve_worker_draw_kind_cached(
+                cmd,
+                geom_epochs,
+                has_dirty_ssbos_geom,
+                &mut self.geom_buffer_cache,
+                allow_resident_geom,
+                host_restart,
+                bus,
+            )?;
+        // Only the GPU knows how many vertices a list that it wrote draws.
+        if let WorkerDrawKind::Arrays {
+            vertex_count,
+            first_vertex,
+            indirect_slot,
+        } = &mut kind
+            && let Some(slot) = self.list_slots.draw_slot(*vertex_count, *first_vertex)
+        {
+            *indirect_slot = Some(slot);
+            vertex_end = u64::MAX;
+        }
         let mut vertex_buffers = std::mem::take(&mut self.scratch_vertex_buffers);
         let mut resident_vbs = std::mem::take(&mut self.scratch_resident_vbs);
         fetch_draw_vertex_buffers_cached_into(

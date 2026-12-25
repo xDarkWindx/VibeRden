@@ -17,9 +17,7 @@ use crate::pipeline::{
     AttachmentUse, GpuVAddrRange, PassHazardDecision, PassTracker, PipelineError,
 };
 
-use super::list_indirect::{
-    DrawListFront, ListDrawWords, ListSlotTable, SLOT_WORDS, TaggedWrite, draw_slot,
-};
+use super::list_indirect::{DrawListFront, ListDrawWords, ListSlotTable, SLOT_WORDS, TaggedWrite};
 use super::{
     BackDrawBase, BackDrawDelta, BackDrawKind, BlockLinearRuns, DrawStateGens,
     EngineMethodDispatch, GpuMemoryReader, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM,
@@ -5214,7 +5212,8 @@ impl Maxwell3dEngine {
                 base_instance,
                 instance_count,
             } if trigger_method == maxwell3d_reg::DRAW_END
-                && draw_slot(vertex_count, first_vertex).is_none() =>
+                && (self.list_slots.as_ref())
+                    .is_none_or(|table| table.draw_slot(vertex_count, first_vertex).is_none()) =>
             {
                 let expected_topo = topology;
                 let expected_first = first_vertex;

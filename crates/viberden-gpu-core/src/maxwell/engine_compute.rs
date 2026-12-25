@@ -13,8 +13,8 @@ use viberden_hw_spec::maxwell::{MaxwellEngineClass, ampere_compute_reg, i2m_reg}
 use viberden_types::GpuVAddr;
 
 use super::list_indirect::{
-    ComputeListPatches, ListSlotTable, SLOT_WORDS, any_placeholder, grid_slot, is_placeholder,
-    placeholder_slot, placeholder_word,
+    ComputeListPatches, ListSlotTable, SLOT_WORDS, grid_slot, is_placeholder, placeholder_slot,
+    placeholder_word,
 };
 use super::{
     AcquireWaiters, EngineMethodDispatch, GpuExecError, GpuExecLimits, GpuMemoryBus, I2mUploadOp,
@@ -1674,56 +1674,56 @@ impl MaxwellComputeEngine {
                 true
             },
             |(bus_ref, sink_ref, fatal_err), desc_addr, qmd_words| {
-                let (indirect_slot, concrete_words) =
-                    if any_placeholder(qmd_words[12], qmd_words[13], qmd_words[14]) {
-                        let valid_slot = grid_slot(qmd_words[12], qmd_words[13], qmd_words[14])
-                            .filter(|&s| self.list_slots.as_ref().is_some_and(|t| t.is_held(s)));
-                        if let Some(slot) = valid_slot {
-                            (Some(slot), None)
-                        } else {
-                            let mut slots = Vec::with_capacity(3);
-                            for &w in &qmd_words[12..=14] {
-                                if is_placeholder(w) {
-                                    let s = placeholder_slot(w);
-                                    if !slots.contains(&s) {
-                                        slots.push(s);
-                                    }
-                                }
-                            }
-                            let mut raw =
-                                vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
-                            if let Err(err) = sink_ref.read_list_slots(&slots, &mut raw) {
-                                if !sink_ref.skip_failed(&err) && fatal_err.is_none() {
-                                    *fatal_err = Some(err);
-                                }
-                                return false;
-                            }
-                            if let Some(ref table) = self.list_slots {
-                                table.readbacks_back.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let mut patched = *qmd_words;
-                            // The grid of the dispatch.
-                            for patch in patched.iter_mut().skip(12).take(3) {
-                                let w = *patch;
-                                if is_placeholder(w) {
-                                    let s = placeholder_slot(w);
-                                    let wi = placeholder_word(w) as usize;
-                                    if let Some(pos) = slots.iter().position(|&x| x == s) {
-                                        *patch = raw
-                                            .get(
-                                                pos.saturating_mul(SLOT_WORDS as usize)
-                                                    .saturating_add(wi),
-                                            )
-                                            .copied()
-                                            .unwrap_or(0);
-                                    }
-                                }
-                            }
-                            (None, Some(patched))
-                        }
+                let (indirect_slot, concrete_words) = if (self.list_slots.as_ref())
+                    .is_some_and(|t| t.stands_in(&qmd_words[12..=14]))
+                {
+                    let valid_slot = grid_slot(qmd_words[12], qmd_words[13], qmd_words[14])
+                        .filter(|&s| self.list_slots.as_ref().is_some_and(|t| t.is_held(s)));
+                    if let Some(slot) = valid_slot {
+                        (Some(slot), None)
                     } else {
-                        (None, None)
-                    };
+                        let mut slots = Vec::with_capacity(3);
+                        for &w in &qmd_words[12..=14] {
+                            if is_placeholder(w) {
+                                let s = placeholder_slot(w);
+                                if !slots.contains(&s) {
+                                    slots.push(s);
+                                }
+                            }
+                        }
+                        let mut raw = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+                        if let Err(err) = sink_ref.read_list_slots(&slots, &mut raw) {
+                            if !sink_ref.skip_failed(&err) && fatal_err.is_none() {
+                                *fatal_err = Some(err);
+                            }
+                            return false;
+                        }
+                        if let Some(ref table) = self.list_slots {
+                            table.readbacks_back.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let mut patched = *qmd_words;
+                        // The grid of the dispatch.
+                        for patch in patched.iter_mut().skip(12).take(3) {
+                            let w = *patch;
+                            if is_placeholder(w) {
+                                let s = placeholder_slot(w);
+                                let wi = placeholder_word(w) as usize;
+                                if let Some(pos) = slots.iter().position(|&x| x == s) {
+                                    *patch = raw
+                                        .get(
+                                            pos.saturating_mul(SLOT_WORDS as usize)
+                                                .saturating_add(wi),
+                                        )
+                                        .copied()
+                                        .unwrap_or(0);
+                                }
+                            }
+                        }
+                        (None, Some(patched))
+                    }
+                } else {
+                    (None, None)
+                };
                 let words_ref = concrete_words.as_ref().unwrap_or(qmd_words);
                 let built = self
                     .build_dispatch_snapshot_from_words(

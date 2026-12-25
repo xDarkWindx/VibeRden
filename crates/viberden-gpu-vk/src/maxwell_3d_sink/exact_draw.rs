@@ -661,7 +661,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             } else {
                 false
             };
-            if mem_ok && let Some(payload_arc) = cached.payload.as_ref().map(Arc::clone) {
+            if mem_ok
+                && self.has_jump_tables(cmd, &cached.with_tables, bus)
+                && let Some(payload_arc) = cached.payload.as_ref().map(Arc::clone)
+            {
                 let mut blend_override: Option<Vec<BlendState>> = None;
                 let mut blend_compatible = true;
                 if cmd.blend_states != cached.base_guest_blends {
@@ -1034,9 +1037,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     false
                 }
             };
-            if mem_ok {
+            let (vs, fs, with_tables) = (m.vs.clone(), m.fs.clone(), m.with_tables.clone());
+            if mem_ok && self.has_jump_tables(cmd, &with_tables, bus) {
                 self.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
-                Some((m.vs.clone(), m.fs.clone()))
+                Some((vs, fs))
             } else {
                 None
             }
@@ -1125,7 +1129,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     && let Some(gmmu_gen) = cur_sh_gmmu
                     && ctx.formats.len() <= MAX_COLOR_ATTACHMENTS
                     && let Ok(fmt_len) = u8::try_from(ctx.formats.len())
-                    && let Some((vs_len, vs_reg_ep, false)) =
+                    && let Some((vs_len, vs_reg_ep, vs_has_tables)) =
                         self.shader_bytecode_cache.cached_meta(
                             cmd.vertex_program.gpu_va,
                             ShaderStage::Vertex,
@@ -1138,13 +1142,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             ShaderStage::Fragment,
                             cmd.is_ampere_shader,
                         ) {
-                            Some((fl, fep, false)) => Some((fl, fep)),
+                            Some(meta) => Some(meta),
                             _ => None,
                         }
                     } else {
-                        Some((0, 0))
+                        Some((0, 0, false))
                     };
-                    if let Some((fs_len, fs_reg_ep)) = fs_meta_ok {
+                    if let Some((fs_len, fs_reg_ep, fs_has_tables)) = fs_meta_ok {
                         let vs_stamps = bus
                             .arm_ro_gpu_range(cmd.vertex_program.gpu_va, ByteLen::new(vs_len))
                             .ok()
@@ -1210,6 +1214,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                                 device_caps_synced: self.device_caps_synced,
                                 vertex_input_types,
                                 xfb_config: xfb_config.clone(),
+                                with_tables: [
+                                    vs_has_tables.then(|| Arc::clone(&vs_bc)),
+                                    fs_has_tables.then(|| Arc::clone(&fs_bc)),
+                                ],
                                 vs: translated.0.clone(),
                                 fs: translated.1.clone(),
                             },
@@ -1403,6 +1411,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 let sh_device_caps_synced = sh_mru.device_caps_synced;
                 let sh_demote = sh_mru.demote;
                 let sh_dual_src_supported = sh_mru.dual_src_supported;
+                let with_tables = sh_mru.with_tables.clone();
                 let stream_attr_ends = compute_stream_attr_ends(&vertex_layout)?;
                 let payload = if let Some(mut arc) = self.take_recycled_preamble_arc()
                     && let Some(p) = Arc::get_mut(&mut arc)
@@ -1456,6 +1465,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     device_caps_synced: sh_device_caps_synced,
                     demote: sh_demote,
                     dual_src_supported: sh_dual_src_supported,
+                    with_tables,
                     wants_dual_src,
                     base_guest_blends: cmd.blend_states,
                     last_guest_blends: cmd.blend_states,

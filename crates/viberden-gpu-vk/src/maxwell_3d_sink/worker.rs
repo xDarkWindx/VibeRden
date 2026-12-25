@@ -24,6 +24,7 @@ use super::dirty_ssbo::{DirtySsboIndex, ssbo_producer_id};
 use super::exact_draw::ValidatedDrawContext;
 use super::handles::{EarlySsboLandCallback, QueuedFrames};
 use super::residency::SurfaceEpochs;
+use super::shader_code::ShadersWithTables;
 use super::ssbos::{SsboBytes, merge_depth_fallback_logs};
 use super::texture_cache::ArmedRegionEpochs;
 use super::tic::DecodedTexture2d;
@@ -573,6 +574,7 @@ pub(super) struct LastDrawPreambleCache {
     pub(super) device_caps_synced: bool,
     pub(super) demote: bool,
     pub(super) dual_src_supported: bool,
+    pub(super) with_tables: ShadersWithTables,
     pub(super) wants_dual_src: bool,
     pub(super) base_guest_blends:
         [viberden_gpu_core::Maxwell3dBlendState; viberden_gpu_core::maxwell::NUM_RENDER_TARGETS],

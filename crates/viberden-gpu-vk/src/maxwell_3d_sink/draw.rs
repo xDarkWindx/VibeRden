@@ -38,6 +38,7 @@ use super::heap_surfaces::SeenSurfaces;
 use super::ranges::effective_mapping_epochs;
 use super::residency::{TargetSurface, build_rt_resident_key, build_zeta_resident_key};
 use super::resident_textures::try_resolve_resident_tex_binding;
+use super::shader_code::ShadersWithTables;
 use super::ssbos::{
     FetchedDrawSsbos, for_each_changed_byte_span, trim_greedy_draw_ssbos_against_non_ssbos,
 };
@@ -162,6 +163,7 @@ pub(super) struct LastDrawShadersCache {
     pub(super) device_caps_synced: bool,
     pub(super) vertex_input_types: [viberden_shader::VertexInputType; 32],
     pub(super) xfb_config: Option<Arc<XfbConfig>>,
+    pub(super) with_tables: ShadersWithTables,
     pub(super) vs: CachedStageTranslation,
     pub(super) fs: CachedStageTranslation,
 }

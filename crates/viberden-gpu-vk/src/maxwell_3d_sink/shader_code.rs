@@ -538,6 +538,10 @@ pub(crate) struct ShaderBytecodeCache {
     scratch: Vec<u8>,
 }
 
+/// The vertex and the fragment shader of a draw with the jump tables they were translated with. The
+/// one that has none is `None`.
+pub(super) type ShadersWithTables = [Option<Arc<[u8]>>; 2];
+
 impl ShaderBytecodeCache {
     fn stage_tag(stage: ShaderStage) -> u8 {
         match stage {

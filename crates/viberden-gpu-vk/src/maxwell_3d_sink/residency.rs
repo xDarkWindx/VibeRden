@@ -6,21 +6,23 @@ use std::sync::{Arc, mpsc};
 use ash::vk;
 use viberden_gpu_core::maxwell::{
     BlockLinearRuns, Fermi2dSurface, Fermi2dSurfaceLayout, GpuExecError, GpuMemoryBus,
-    Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
+    Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
+use viberden_shader::ShaderStage;
 use viberden_types::ByteLen;
 
-use super::VkMaxwell3dSink;
 use super::hand_over::{HandedOver, NextSurface};
 use super::ranges::PhysRangeCache;
+use super::shader_code::ShadersWithTables;
 use super::surface_io::{rt_pixel_width_and_format, validate_zeta_surface};
 use super::target_layers::{DrawnLayers, array_ranges};
 use super::worker::{
     ActiveSessionKey, CachedDrawPreamblePayload, LastDrawPreambleCache, MAX_RECYCLED_PREAMBLE_ARCS,
     WorkerMsg, empty_bytes_arc,
 };
+use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
 use crate::cache_budget::CacheBudget;
 use crate::fermi_2d_sink::map_fermi2d_format_to_vk;
 use crate::maxwell_3d::{
@@ -638,6 +640,44 @@ impl VkMaxwell3dSink {
         for unused in self.draw_preambles.keep(cached.state_epoch, cached) {
             self.recycle_missed_preamble(unused);
         }
+    }
+
+    /// Whether the shaders of `cmd` that branch through tables in constant buffers find the same
+    /// ones there as when they were translated.
+    pub(super) fn has_jump_tables(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        shaders: &ShadersWithTables,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> bool {
+        let programs = [
+            (
+                cmd.vertex_program.gpu_va,
+                ShaderStage::Vertex,
+                BIND_GROUP_STAGE_VERTEX,
+            ),
+            (
+                cmd.fragment_program.gpu_va,
+                ShaderStage::Fragment,
+                BIND_GROUP_STAGE_FRAGMENT,
+            ),
+        ];
+        let mut both = shaders.iter().zip(programs);
+        both.all(|(shader, (gpu_va, stage, group))| {
+            let Some(shader) = shader else {
+                return true;
+            };
+            let now = self.shader_bytecode_cache.fetch_graphics_with_jump_tables(
+                gpu_va,
+                stage,
+                cmd.is_ampere_shader,
+                &cmd.const_buffers[group],
+                cmd.native_root_tables.as_deref(),
+                &self.dirty_ssbos,
+                bus,
+            );
+            now.is_ok_and(|(now, _)| Arc::ptr_eq(&now, shader))
+        })
     }
 
     pub(super) fn recycle_missed_preamble(&mut self, mut cached: Box<LastDrawPreambleCache>) {

@@ -2,8 +2,12 @@
 
 use std::sync::atomic::Ordering;
 
-use viberden_gpu_core::Maxwell3dConstBufferBinding;
-use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, GpuMemoryReader};
+use viberden_gpu_core::maxwell::{
+    GpuExecError, GpuMemoryBus, GpuMemoryReader, Maxwell3dDrawSink, Maxwell3dRenderTarget,
+    Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceLayout,
+};
+use viberden_gpu_core::{GpuVAddrRange, Maxwell3dConstBufferBinding};
+use viberden_policy::GpuResidencyMode;
 use viberden_shader::frontend::ampere::pack_instructions;
 use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_shader::{MaxwellHeader, ShaderStage};
@@ -17,7 +21,7 @@ use super::super::shader_code::{
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use super::{
     PRED_PT, ResidentTestBus, SparseBus, build_shader_stream, enc_bra, enc_exit, enc_mov32i,
-    enc_nop,
+    enc_nop, sample_draw_snapshot,
 };
 
 /// Memory whose bytes from `owed` on are still in the GPU.
@@ -378,17 +382,25 @@ fn failed_shader_dump_writes_bin_and_err_txt_on_translate_failure() {
     let _ = std::fs::remove_dir_all(&err_dir);
 }
 
-/// Vertex shader that sets `R0` and branches through the four words at `c[2][0x10]`.
+/// Vertex shader that branches through the first of the four words at `c[2][0x10]`. It writes
+/// `value` to the address at `c[0][0]` if the word is 0, and the next number if it is 32.
 fn shader_with_jump_table(value: u32) -> Vec<u8> {
+    let store_r4 = (0xEEDCu64 << 48) | (1u64 << 45) | PRED_PT | 4; // STG.E.U32 [R0], R4
     build_shader_stream(
         MaxwellHeader::synthetic_vertex(&[], 0xF, &[]),
         &[
-            enc_mov32i(0, value),
-            (0x3820u64 << 48) | (3u64 << 20) | PRED_PT | (9u64 << 8) | 8, // IMNMX R8, R9, 3
+            (0xEF95u64 << 48) | PRED_PT | (255u64 << 8), // LDC.64 R0, c[0][0]
+            // IMNMX R8, R9, 3, PT
+            (0x3820u64 << 48) | (7u64 << 39) | (3u64 << 20) | PRED_PT | (9u64 << 8) | 8,
             (0x3848u64 << 48) | (2u64 << 20) | PRED_PT | (8u64 << 8) | 8, // SHL R8, R8, 2
             // LDC R8, c[2][R8 + 0x10]
             (0xEF94u64 << 48) | (2u64 << 36) | (0x10u64 << 20) | PRED_PT | (8u64 << 8) | 8,
             (0xE250u64 << 48) | PRED_PT | (8u64 << 8) | 0xF, // BRX R8
+            enc_mov32i(4, value),
+            store_r4,
+            enc_exit(),
+            enc_mov32i(4, value + 1),
+            store_r4,
             enc_exit(),
         ],
     )
@@ -500,4 +512,124 @@ fn a_shader_that_cannot_be_kept_does_not_get_the_code_of_the_one_before() {
         assert_eq!(&fetch(&mut bus)[..code.len()], code);
         bus.untold = CODE..CODE + 1;
     }
+}
+
+/// What was worked out for a draw is used again when its state comes back. The programs and their
+/// jump tables are no part of the state, so they may be others by then.
+#[test]
+fn a_draw_state_that_comes_back_is_drawn_with_the_programs_and_tables_of_now() {
+    const PROGRAMS: [u64; 2] = [0x3_0000, 0x3_4000];
+    const FRAGMENT: u64 = 0x3_8000;
+    const ROOT: u64 = 0x4_0000;
+    const TABLES: [u64; 2] = [0x4_4000, 0x4_8000];
+    const OUT: u64 = 0x5_0000;
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    for (at, value) in PROGRAMS.into_iter().zip([10, 20]) {
+        bus.inner.write_bytes(at, &shader_with_jump_table(value));
+    }
+    let header = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let fragment = build_shader_stream(header, &[enc_exit()]);
+    bus.inner.write_bytes(FRAGMENT, &fragment);
+    bus.inner
+        .write_bytes(ROOT, &[OUT.to_le_bytes(), [0; 8]].concat());
+    for (at, first) in TABLES.into_iter().zip([0, 32]) {
+        bus.inner.map_zero(at, 0x20);
+        bus.inner.write_words(at + 0x10, &[first, 32, 32, 32]);
+    }
+    bus.inner.map_zero(OUT, 64);
+
+    let program = |at: u64| Maxwell3dShaderProgramSnapshot {
+        enabled: true,
+        offset: 0,
+        gpu_va: GpuVAddr::new(at),
+    };
+    let buffer = |at: u64, size: u32| {
+        let address = GpuVAddr::new(at);
+        Some(Maxwell3dConstBufferBinding { address, size })
+    };
+    let mut cmd = sample_draw_snapshot(Maxwell3dRenderTarget {
+        layer_stride: 0,
+        is_volume: false,
+        slot: 0,
+        address: GpuVAddr::new(0x20_0000),
+        width: 16,
+        height: 4,
+        depth: 1,
+        format: 0xD5,
+        layout: Maxwell3dSurfaceLayout::Linear,
+        range: GpuVAddrRange::new(GpuVAddr::new(0x20_0000), ByteLen::new(64)).unwrap(),
+    });
+    cmd.rt0 = None;
+    cmd.render_targets.clear();
+    cmd.zeta = None;
+    cmd.rasterize_enable = false;
+    cmd.fragment_program = program(FRAGMENT);
+    cmd.const_buffers[0][0] = buffer(ROOT, 16);
+    cmd.vertex_streams = Vec::new();
+    cmd.vertex_attribs = Vec::new();
+    cmd.vertex_count = 3;
+
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        residency_mode: GpuResidencyMode::Resident,
+        validation: true,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    let mut draw = |sink: &mut VkMaxwell3dSink, bus: &mut ResidentTestBus, state, which, table| {
+        cmd.vertex_program = program(PROGRAMS[which]);
+        cmd.const_buffers[0][2] = buffer(TABLES[table], 0x20);
+        sink.draw_with_state_epoch(&cmd, state, bus).unwrap();
+    };
+    let written = |sink: &mut VkMaxwell3dSink, bus: &mut ResidentTestBus| {
+        sink.flush_dirty_ssbos(bus).unwrap();
+        u32::from_le_bytes(bus.inner.read_bytes(OUT, 4).try_into().unwrap())
+    };
+    let worked_out = |sink: &mut VkMaxwell3dSink, state| {
+        let kept = sink.draw_preambles.take(state).unwrap();
+        let payload = kept.payload.clone().unwrap();
+        sink.keep_draw_preamble(kept);
+        payload
+    };
+
+    // What the card can do is known after the first draw, and changes the shaders. The first one
+    // that writes the buffer after it was read also counts as a write to memory.
+    draw(&mut sink, &mut bus, 9, 0, 0);
+    draw(&mut sink, &mut bus, 9, 0, 0);
+    draw(&mut sink, &mut bus, 1, 0, 0);
+    let first = worked_out(&mut sink, 1);
+    draw(&mut sink, &mut bus, 2, 1, 0);
+    draw(&mut sink, &mut bus, 1, 0, 0);
+    let again = worked_out(&mut sink, 1);
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
+    assert_eq!(written(&mut sink, &mut bus), 10);
+
+    // Another table is another shader, for a state that was there and for new ones.
+    for (state, which, table, want) in [
+        (2, 1, 0, 20),
+        (2, 1, 1, 21),
+        (2, 1, 0, 20),
+        (3, 1, 1, 21),
+        (4, 1, 0, 20),
+    ] {
+        draw(&mut sink, &mut bus, state, which, table);
+        assert_eq!(
+            written(&mut sink, &mut bus),
+            want,
+            "state {state}, table {table}"
+        );
+    }
+    // Nothing is written between these two. The shader of the second table does not know where the
+    // first one goes.
+    for (before, state) in [(5, 5), (6, 7)] {
+        draw(&mut sink, &mut bus, 9, 1, 0);
+        draw(&mut sink, &mut bus, before, 0, 1);
+        draw(&mut sink, &mut bus, state, 0, 0);
+        assert_eq!(written(&mut sink, &mut bus), 10, "state {state}");
+    }
+
+    bus.cpu_write(PROGRAMS[0], &shader_with_jump_table(30));
+    draw(&mut sink, &mut bus, 1, 0, 0);
+    assert_eq!(written(&mut sink, &mut bus), 30);
+    let report = sink.finish().unwrap();
+    assert_eq!(report.error_count, 0, "{:?}", report.messages);
+    assert_eq!(report.warning_count, 0, "{:?}", report.messages);
 }

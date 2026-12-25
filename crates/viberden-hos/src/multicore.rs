@@ -145,7 +145,7 @@ pub trait MultiCoreCpuEnv: CpuEnv {
 
     /// Gives the interrupts of the core that runs here. An `IC *` has to request
     /// [`InterruptMask::BREAK_LOOP`] with them: the guest may tell another core about the new code
-    /// with its next instructions, and the machine has to have told that core before.
+    /// with its next instructions, and that core has to have left the old code before.
     fn set_core_interrupts(&mut self, own: CpuInterruptHandle);
 
     /// Optional hook invoked once at the start of the OS worker thread running `core_id`
@@ -175,10 +175,8 @@ impl PendingCoreIcache {
         }
     }
 
-    fn push_range(&mut self, addr: GuestVAddr, len: ByteLen) {
-        if !self.clear_all {
-            self.ranges.push((addr, len));
-        }
+    const fn is_empty(&self) -> bool {
+        !self.clear_all && self.ranges.is_empty()
     }
 
     fn take(&mut self) -> IcacheDrain {
@@ -191,6 +189,73 @@ impl PendingCoreIcache {
             return IcacheDrain::None;
         }
         IcacheDrain::Ranges(std::mem::take(&mut self.ranges))
+    }
+}
+
+/// Which cores run code of the guest right now, and the changed code that each has yet to forget.
+#[derive(Debug, Default)]
+struct CoresInGuest {
+    cores: Vec<(bool, PendingCoreIcache)>,
+}
+
+impl CoresInGuest {
+    fn new(cores: usize) -> Self {
+        Self {
+            cores: std::iter::repeat_with(Default::default)
+                .take(cores)
+                .collect(),
+        }
+    }
+
+    fn enter(&mut self, core_idx: usize) {
+        if let Some((inside, _)) = self.cores.get_mut(core_idx) {
+            *inside = true;
+        }
+    }
+
+    /// Returns whether another core may have waited for it, see [`Self::old_code_runs`].
+    fn leave(&mut self, core_idx: usize) -> bool {
+        self.cores.get_mut(core_idx).is_some_and(|(inside, old)| {
+            *inside = false;
+            !old.is_empty()
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cores.iter().all(|&(inside, _)| !inside)
+    }
+
+    /// Calls every core but `changed_by` out to forget the code in `drain`.
+    fn code_changed(
+        &mut self,
+        drain: &IcacheDrain,
+        changed_by: usize,
+        interrupts: &[CpuInterruptHandle],
+    ) {
+        if matches!(drain, IcacheDrain::None) {
+            return;
+        }
+        for (idx, (_, old)) in self.cores.iter_mut().enumerate() {
+            if idx == changed_by {
+                continue;
+            }
+            old.push_drain(drain);
+            if let Some(ih) = interrupts.get(idx) {
+                ih.request(InterruptMask::BREAK_LOOP);
+            }
+        }
+    }
+
+    /// What the core has to forget before it enters.
+    fn take_changes(&mut self, core_idx: usize) -> IcacheDrain {
+        (self.cores.get_mut(core_idx)).map_or(IcacheDrain::None, |(_, old)| old.take())
+    }
+
+    /// Whether a core in the guest may still run code that changed. Nobody enters meanwhile: with
+    /// its next instruction it could tell that core about the new code. The console waits as well:
+    /// its kernel for an answer of every core, a program for the end of its `DSB`.
+    fn old_code_runs(&self) -> bool {
+        (self.cores.iter()).any(|(inside, old)| *inside && !old.is_empty())
     }
 }
 
@@ -207,8 +272,7 @@ struct SharedMultiCoreState<P, I, H> {
     config: RunnerConfig,
     core_count: u8,
     in_flight_thread: Vec<Option<KernelObjectHandle>>,
-    active_running_cores: usize,
-    pending_icache: Vec<PendingCoreIcache>,
+    in_guest: CoresInGuest,
     faulting_thread: Option<KernelObjectHandle>,
     snapshot_request: bool,
     stop_reason: Option<StopReason>,
@@ -330,26 +394,6 @@ where
         any_changed
     }
 
-    fn broadcast_icache_drain(
-        &mut self,
-        drain: &IcacheDrain,
-        skip_core: usize,
-        interrupts: &[CpuInterruptHandle],
-    ) {
-        if matches!(drain, IcacheDrain::None) {
-            return;
-        }
-        for (idx, slot) in self.pending_icache.iter_mut().enumerate() {
-            if idx == skip_core {
-                continue;
-            }
-            slot.push_drain(drain);
-            if let Some(ih) = interrupts.get(idx) {
-                ih.request(InterruptMask::BREAK_LOOP);
-            }
-        }
-    }
-
     /// Runs the cheats if they are due; every core drops the code they overwrote.
     fn poll_cheats(&mut self, now_tick: u64, interrupts: &[CpuInterruptHandle]) {
         let Some(cheats) = self.cheats.as_mut() else {
@@ -362,7 +406,8 @@ where
             &mut self.publisher,
         );
         if !code_writes.is_empty() {
-            self.broadcast_icache_drain(&IcacheDrain::Ranges(code_writes), usize::MAX, interrupts);
+            self.in_guest
+                .code_changed(&IcacheDrain::Ranges(code_writes), usize::MAX, interrupts);
         }
     }
 
@@ -427,7 +472,7 @@ where
 struct MultiCoreSvcHost<'a, C, E, P> {
     core: &'a mut C,
     publisher: &'a mut P,
-    pending_icache: &'a mut [PendingCoreIcache],
+    in_guest: &'a mut CoresInGuest,
     interrupts: &'a [CpuInterruptHandle],
     own_core: usize,
     _env: std::marker::PhantomData<fn(&E)>,
@@ -479,15 +524,8 @@ where
         self.core
             .invalidate_cache_range(addr, len)
             .map_err(RunnerError::CpuControl)?;
-        for (idx, slot) in self.pending_icache.iter_mut().enumerate() {
-            if idx == self.own_core {
-                continue;
-            }
-            slot.push_range(addr, len);
-            if let Some(ih) = self.interrupts.get(idx) {
-                ih.request(InterruptMask::BREAK_LOOP);
-            }
-        }
+        let changed = IcacheDrain::Ranges(vec![(addr, len)]);
+        (self.in_guest).code_changed(&changed, self.own_core, self.interrupts);
         Ok(())
     }
 }
@@ -594,10 +632,7 @@ where
         );
 
         let n = usize::from(core_count);
-        let mut pending_icache = Vec::with_capacity(n);
-        for _ in 0..n {
-            pending_icache.push(PendingCoreIcache::default());
-        }
+        for _ in 0..n {}
 
         Ok(Self {
             cores,
@@ -615,8 +650,7 @@ where
                 config,
                 core_count,
                 in_flight_thread: vec![None; n],
-                active_running_cores: 0,
-                pending_icache,
+                in_guest: CoresInGuest::new(n),
                 faulting_thread: None,
                 snapshot_request: false,
                 stop_reason: None,
@@ -898,10 +932,7 @@ fn run_core_worker<C, E, P, I, H>(
                 }
 
                 // Drain any pending cross-core icache invalidations targeted at this core.
-                let pending_ic = st
-                    .pending_icache
-                    .get_mut(core_idx)
-                    .map_or(IcacheDrain::None, PendingCoreIcache::take);
+                let pending_ic = st.in_guest.take_changes(core_idx);
                 if let Err(err) = apply_icache_to_core(core, &pending_ic) {
                     st.set_fatal(err, interrupts);
                     sched_cv.notify_all();
@@ -955,7 +986,7 @@ fn run_core_worker<C, E, P, I, H>(
 
                 let Some(next_handle) = scheduled else {
                     // Core has no runnable thread. If ALL cores are idle, advance timers / wait GPU.
-                    if st.active_running_cores == 0 && !st.any_core_runnable() {
+                    if st.in_guest.is_empty() && !st.any_core_runnable() {
                         if handle_all_cores_idle(&mut st, clock, interrupts) {
                             sched_cv.notify_all();
                             continue;
@@ -1083,10 +1114,18 @@ fn run_core_worker<C, E, P, I, H>(
                     loaded_thread = Some(next_handle);
                 }
 
+                if st.in_guest.old_code_runs() {
+                    let (guard, _) = sched_cv
+                        .wait_timeout(st, Duration::from_micros(200))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st = guard;
+                    continue;
+                }
+
                 if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
                     *slot = Some(next_handle);
                 }
-                st.active_running_cores = st.active_running_cores.saturating_add(1);
+                st.in_guest.enter(core_idx);
                 // Consume any stale BREAK_LOOP raised before this lock acquisition — every
                 // scheduler/icache/checkpoint condition that raised it was handled above.
                 let _ = core.take_interrupt(InterruptMask::BREAK_LOOP);
@@ -1109,7 +1148,7 @@ fn run_core_worker<C, E, P, I, H>(
 
         if let Err(err) = apply_icache_to_core(core, &local_icache) {
             let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            st.active_running_cores = st.active_running_cores.saturating_sub(1);
+            st.in_guest.leave(core_idx);
             st.set_fatal(err, interrupts);
             sched_cv.notify_all();
             return;
@@ -1117,9 +1156,11 @@ fn run_core_worker<C, E, P, I, H>(
 
         // Re-acquire kernel lock to dispatch halt / SVC / cross-core wakeups.
         let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        st.active_running_cores = st.active_running_cores.saturating_sub(1);
+        if st.in_guest.leave(core_idx) {
+            sched_cv.notify_all();
+        }
         st.total_steps = st.total_steps.saturating_add(executed);
-        st.broadcast_icache_drain(&local_icache, core_idx, interrupts);
+        (st.in_guest).code_changed(&local_icache, core_idx, interrupts);
 
         let now_tick = clock.now_ticks();
         let before_tick = st.snapshot_running_cores();
@@ -1206,7 +1247,7 @@ fn run_core_worker<C, E, P, I, H>(
                     let mut host = MultiCoreSvcHost {
                         core: &mut *core,
                         publisher: &mut state.publisher,
-                        pending_icache: &mut state.pending_icache,
+                        in_guest: &mut state.in_guest,
                         interrupts,
                         own_core: core_idx,
                         _env: std::marker::PhantomData,
@@ -1475,7 +1516,7 @@ where
     false
 }
 
-/// Runs coordinated idle advancement when ALL virtual cores are idle (`active_running_cores == 0`).
+/// Runs coordinated idle advancement when ALL virtual cores are idle (none is `in_guest`).
 /// Returns `true` if any core became runnable or GPU work made progress and callers should retry.
 fn handle_all_cores_idle<P, I, H>(
     st: &mut SharedMultiCoreState<P, I, H>,
@@ -1626,6 +1667,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_code_runs_as_long_as_a_core_inside_has_not_left() {
+        let range = IcacheDrain::Ranges(vec![(GuestVAddr::new(0x1000), ByteLen::new(64))]);
+        for change in [range, IcacheDrain::ClearAll] {
+            let mut cores = CoresInGuest::new(3);
+            assert!(cores.is_empty());
+            cores.enter(1);
+            assert!(!cores.is_empty());
+            cores.code_changed(&IcacheDrain::None, 0, &[]);
+            assert!(!cores.old_code_runs());
+            assert!(!cores.leave(1), "nobody waits for it");
+
+            cores.enter(1);
+            cores.code_changed(&change, 0, &[]);
+            assert!(cores.old_code_runs());
+            assert!(cores.leave(1));
+            // It and the one that never was inside have to forget the code before they enter, and
+            // nobody waits for that.
+            assert!(!cores.old_code_runs());
+            assert_eq!(cores.take_changes(0), IcacheDrain::None);
+            for core in [1, 2] {
+                assert_eq!(cores.take_changes(core), change);
+                assert_eq!(cores.take_changes(core), IcacheDrain::None);
+                cores.enter(core);
+            }
+            assert!(!cores.old_code_runs());
+        }
+    }
 
     #[test]
     fn shared_guest_clock_pacing_scales_effective_rate_and_flags_mode() {

@@ -1569,7 +1569,7 @@ mod tests {
     const OP_NEXT_ARGS: u32 = 0xDEAD_0007; // once [COUNTER_VA] != 0: X0, X1 = X20, X21 = X22, X23
     const OP_NEW_CODE: u32 = 0xDEAD_0008; // IC IVAU, X0
     const OP_TELL: u32 = 0xDEAD_0009; // [COUNTER_VA] = 1
-    const OP_WHEN_TOLD: u32 = 0xDEAD_000A; // once [COUNTER_VA] != 0: this core must know of new code
+    const OP_WHEN_TOLD: u32 = 0xDEAD_000A; // once [COUNTER_VA] != 0 this core must know of new code
     const COUNTER_VA: u64 = 0x4000_0004;
     const SPIN_LOCK_VA: u64 = 0x4000_0000;
     const CONTEXT_VA: u64 = 0x4000_1000;
@@ -1981,13 +1981,26 @@ mod tests {
                             env.instruction_cache_op(InstructionCacheOp::InvalidateByVaToPoU, addr);
                         }
                         OP_TELL => env.map_ram(told, &1_u32.to_le_bytes()),
-                        _ if env.read_ram_u32(told) == 0 || self.interrupts.active().is_some() => {
-                            return HaltReason::StepComplete;
+                        _ => {
+                            // Reads on for a while after it was called out, as translated code does
+                            // up to the next place where it looks.
+                            let mut called_out = None;
+                            while env.read_ram_u32(told) == 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                if self.interrupts.active().is_some()
+                                    && called_out
+                                        .get_or_insert_with(std::time::Instant::now)
+                                        .elapsed()
+                                        .as_millis()
+                                        >= 20
+                                {
+                                    return HaltReason::StepComplete;
+                                }
+                            }
+                            if self.icache_ranges.is_empty() {
+                                return HaltReason::UndefinedInstruction { pc, opcode: word };
+                            }
                         }
-                        _ if self.icache_ranges.is_empty() => {
-                            return HaltReason::UndefinedInstruction { pc, opcode: word };
-                        }
-                        _ => {}
                     }
                     self.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
                     env.add_ticks(1);
@@ -4057,10 +4070,10 @@ mod tests {
     fn a_core_hears_of_new_code_before_the_guest_can_tell_it() {
         let (mut m, main_h, _) = two_thread_machine(
             &[
-                op_svc(0x09), // StartThread
+                op_svc(0x09),         // StartThread
+                OP_FAULT_IF_COUNTING, // takes 20 ms, and the other one reads by then
                 OP_NEW_CODE,
                 OP_TELL,
-                OP_FAULT_IF_COUNTING, // takes 20 ms
                 OP_B_SELF,
             ],
             &[OP_WHEN_TOLD, op_svc(0x07)], // ExitProcess
@@ -4074,6 +4087,29 @@ mod tests {
         let table = machine.kernel_mut().published_page_table_mut();
         assert_eq!(table.take_code_changes(), []);
         let report = run_for_ten_seconds_at_most(machine);
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+    }
+
+    #[test]
+    fn time_jumps_to_the_next_deadline_when_every_core_sleeps() {
+        let (mut m, main_h, _) = two_thread_machine(
+            &[op_svc(0x0B), op_svc(0x07)], // SleepThread, ExitProcess
+            &[],
+            1,
+            1_000,
+        );
+        set_gprs(&mut m, main_h, &[(0, 3_600_000_000_000)]);
+        let report = run_on_parallel_cores(m, main_h);
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+    }
+
+    #[test]
+    fn cores_that_change_code_at_once_do_not_wait_for_each_other_forever() {
+        let changes = [OP_NEW_CODE; 60];
+        let main = [&[op_svc(0x09)][..], &changes, &[op_svc(0x07)]].concat(); // Start, ExitProcess
+        let worker = [&changes[..], &[OP_B_SELF]].concat();
+        let (m, main_h, _) = two_thread_machine(&main, &worker, 1, 1_000);
+        let report = run_on_parallel_cores(m, main_h);
         assert_eq!(report.stop_reason, StopReason::ProcessExited);
     }
 

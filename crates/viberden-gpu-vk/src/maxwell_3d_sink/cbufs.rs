@@ -1920,6 +1920,31 @@ pub(super) fn read_cbuf_word(
     Ok(u32::from_le_bytes(word))
 }
 
+fn draw_stage_cpu_read_cbuf_mask(
+    resources: &viberden_shader::ResourceInfo,
+    bindless_cb_slot: u32,
+) -> u32 {
+    let mut mask = 0u32;
+    for ssbo in &resources.ssbos {
+        if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
+            mask |= bit;
+        }
+    }
+    for tex in &resources.textures_2d {
+        let slot = tex.cbuf_binding.unwrap_or(bindless_cb_slot);
+        if let Some(bit) = 1u32.checked_shl(slot) {
+            mask |= bit;
+        }
+    }
+    for img in &resources.storage_images {
+        let slot = img.handle.cbuf_binding.unwrap_or(bindless_cb_slot);
+        if let Some(bit) = 1u32.checked_shl(slot) {
+            mask |= bit;
+        }
+    }
+    mask
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "fetches VS and FS constant buffers with optional zero-readback resident SSBO UBO binding"
@@ -1941,18 +1966,10 @@ pub(super) fn fetch_all_draw_cbufs_cached(
     if let Some((_, _, out_res_ubos)) = resident_ubo_ctx.as_mut() {
         out_res_ubos.clear();
     }
-    let mut vs_cpu_read_mask = 0u32;
-    for ssbo in &vs_tr.resources.ssbos {
-        if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
-            vs_cpu_read_mask |= bit;
-        }
-    }
-    let mut fs_cpu_read_mask = 0u32;
-    for ssbo in &fs_tr.resources.ssbos {
-        if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
-            fs_cpu_read_mask |= bit;
-        }
-    }
+    let vs_cpu_read_mask =
+        draw_stage_cpu_read_cbuf_mask(&vs_tr.resources, cmd.bindless_texture_cb_slot);
+    let fs_cpu_read_mask =
+        draw_stage_cpu_read_cbuf_mask(&fs_tr.resources, cmd.bindless_texture_cb_slot);
     let root_tables = cmd.native_root_tables.as_deref();
     let epochs = CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos);
     fetch_stage_cbufs_cached(
@@ -1974,12 +1991,8 @@ pub(super) fn fetch_all_draw_cbufs_cached(
     )?;
     if let Some(opt) = opt_stages {
         opt.try_for_each_stage(|stage, bg_stage, tr| {
-            let mut stage_cpu_mask = 0u32;
-            for ssbo in &tr.resources.ssbos {
-                if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
-                    stage_cpu_mask |= bit;
-                }
-            }
+            let stage_cpu_mask =
+                draw_stage_cpu_read_cbuf_mask(&tr.resources, cmd.bindless_texture_cb_slot);
             fetch_stage_cbufs_cached(
                 stage,
                 &tr.resources.cbufs,
@@ -3179,5 +3192,49 @@ mod inline_coherence_tests {
         assert!(!was_hit3 && id3 != id0);
         assert_eq!(data3.as_slice(), &[0xC3; 16]);
         assert_eq!(bus.validate_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn draw_stage_cpu_read_cbuf_mask_includes_textures_and_storage_images() {
+        let mut resources = viberden_shader::ResourceInfo::default();
+        resources.ssbos.push(viberden_shader::SsboBinding {
+            binding: 0,
+            cbuf_binding: 1,
+            cbuf_byte_offset: 0,
+            writable: false,
+            min_byte_range: 16,
+            write_extent: viberden_shader::SsboWriteExtent::default(),
+            array: None,
+            size_follows: false,
+        });
+        resources.textures_2d.push(viberden_shader::Texture2dBinding {
+            binding: 0,
+            cbuf_binding: Some(3),
+            cbuf_byte_offset: 0,
+            target: viberden_shader::TexTarget::Color2D,
+            query_only: false,
+        });
+        resources.textures_2d.push(viberden_shader::Texture2dBinding {
+            binding: 1,
+            cbuf_binding: None,
+            cbuf_byte_offset: 4,
+            target: viberden_shader::TexTarget::Color2D,
+            query_only: false,
+        });
+        resources
+            .storage_images
+            .push(viberden_shader::ir::StorageImageBinding {
+                binding: 0,
+                handle: viberden_shader::ir::StorageImageHandle {
+                    cbuf_binding: Some(5),
+                    cbuf_byte_offset: 0,
+                },
+                dim: viberden_shader::ir::StorageImageDim::Dim2D,
+                format: viberden_shader::ir::StorageImageFormat::Unknown,
+                readable: false,
+                writable: true,
+            });
+        let mask = draw_stage_cpu_read_cbuf_mask(&resources, 2);
+        assert_eq!(mask, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5));
     }
 }

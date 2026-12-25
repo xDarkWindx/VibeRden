@@ -2822,6 +2822,7 @@ impl Maxwell3dEngine {
             slot,
             self.turing_mme.data_ram(),
             |m| regs.read(m),
+            |m| regs.read_shadow(m),
             table,
             releases,
         ))
@@ -2836,8 +2837,12 @@ impl Maxwell3dEngine {
         };
         let regs = &self.regs;
         self.list_releases_scratch.clear();
-        self.list_draw_front
-            .prune(|m| regs.read(m), table, &mut self.list_releases_scratch);
+        self.list_draw_front.prune(
+            |m| regs.read(m),
+            |m| regs.read_shadow(m),
+            table,
+            &mut self.list_releases_scratch,
+        );
         for &slot in &self.list_releases_scratch {
             out.push_release_list_slot(slot);
         }
@@ -2869,18 +2874,18 @@ impl Maxwell3dEngine {
             })?;
         }
         self.list_releases_scratch.clear();
-        let updates = self.list_draw_front.apply_concretized(
+        let (reg_updates, shadow_updates) = self.list_draw_front.apply_concretized(
             &slots,
             &words,
             params,
             &table,
             &mut self.list_releases_scratch,
         );
-        for (method, val) in updates {
+        for (method, val) in reg_updates {
             let _ = self.regs.write_direct(method, val);
-            if self.regs.shadow_control() == ShadowRamControl::Passthrough {
-                self.regs.write_shadow_direct(method, val);
-            }
+        }
+        for (method, val) in shadow_updates {
+            self.regs.write_shadow_direct(method, val);
         }
         for &slot in &self.list_releases_scratch {
             out.push_release_list_slot(slot);
@@ -3371,9 +3376,6 @@ impl Maxwell3dEngine {
         }
         let mut bus = bus;
         let next_shadow_control = next_shadow_control(method, argument)?;
-        if next_shadow_control == Some(ShadowRamControl::Replay) && self.list_draw_front.busy() {
-            self.settle_list_draw_regs(bus.as_deref_mut(), &mut [], out)?;
-        }
         if method == maxwell3d_reg::RENDER_ENABLE_MODE {
             self.settle_before_mode(argument, bus.as_deref_mut())?;
         }
@@ -3495,13 +3497,20 @@ impl Maxwell3dEngine {
             let (u1, u2) = if self.list_draw_front.busy() {
                 let first_m = maxwell3d_reg::VERTEX_BUFFER_FIRST;
                 let count_m = maxwell3d_reg::VERTEX_BUFFER_COUNT;
+                let is_replay = self.regs.shadow_control() == ShadowRamControl::Replay;
                 (
-                    self.list_draw_front
-                        .holds(first_m, self.regs.read(first_m))
-                        .then_some(first_m),
-                    self.list_draw_front
-                        .holds(count_m, self.regs.read(count_m))
-                        .then_some(count_m),
+                    (self.list_draw_front.holds(first_m, self.regs.read(first_m))
+                        || (is_replay
+                            && self
+                                .list_draw_front
+                                .holds_shadow(first_m, self.regs.read_shadow(first_m))))
+                    .then_some(first_m),
+                    (self.list_draw_front.holds(count_m, self.regs.read(count_m))
+                        || (is_replay
+                            && self
+                                .list_draw_front
+                                .holds_shadow(count_m, self.regs.read_shadow(count_m))))
+                    .then_some(count_m),
                 )
             } else {
                 (None, None)
@@ -3690,6 +3699,7 @@ impl Maxwell3dEngine {
                         params,
                         self.turing_mme.data_ram(),
                         |m| regs.read(m),
+                        regs.shadow_control(),
                         &table,
                         &mut self.list_emits_scratch,
                         &mut self.list_releases_scratch,
@@ -3942,6 +3952,9 @@ impl Maxwell3dEngine {
                     }
                 }
                 out.truncate(start_out);
+                if self.list_draw_front.busy() {
+                    self.prune_list_draw_front(out);
+                }
                 self.macro_emitted_scratch = emitted;
                 self.macro_reg_undo_scratch = reg_undo;
                 self.macro_cb_undo_scratch = cb_undo;

@@ -18,6 +18,7 @@ use viberden_hw_spec::maxwell::MaxwellEngineClass;
 use super::mme_turing::{
     TURING_MME_DRAM_WORDS, TURING_MME_GPR_COUNT, TuringMmeInstruction, TuringMmeProgramSnapshot,
 };
+use super::reg_file::ShadowRamControl;
 
 /// Number of device-local indirect list slots managed by [`ListSlotTable`].
 pub const SLOT_COUNT: u32 = 4096;
@@ -1519,6 +1520,7 @@ impl ComputeListFront {
 #[derive(Debug, Default, Clone)]
 pub struct DrawListFront {
     registers: Vec<Holder>,
+    shadow: Vec<Holder>,
     pending: Option<u32>,
     run: TaggedRun,
     committing: Vec<u32>,
@@ -1528,7 +1530,7 @@ impl DrawListFront {
     #[inline]
     #[must_use]
     pub fn busy(&self) -> bool {
-        self.pending.is_some() || !self.registers.is_empty()
+        self.pending.is_some() || !self.registers.is_empty() || !self.shadow.is_empty()
     }
 
     #[inline]
@@ -1545,16 +1547,55 @@ impl DrawListFront {
             .any(|h| h.address == address && h.value == value)
     }
 
-    /// Prunes held registers that were overwritten by an untagged write.
-    pub fn prune<F: Fn(u16) -> u32>(
-        &mut self,
-        read_reg: F,
+    #[inline]
+    #[must_use]
+    pub fn holds_shadow(&self, address: u16, value: u32) -> bool {
+        self.shadow
+            .iter()
+            .any(|h| h.address == address && h.value == value)
+    }
+
+    fn update_holder(
+        holders: &mut Vec<Holder>,
+        address: u16,
+        value: u32,
+        tagged: bool,
         table: &ListSlotTable,
         releases: &mut Vec<u16>,
     ) {
-        if self.registers.is_empty() {
+        if tagged {
+            table.front_hold(placeholder_slot(value));
+        }
+        if let Some(pos) = holders.iter().position(|h| h.address == address) {
+            let old_slot = placeholder_slot(holders.swap_remove(pos).value);
+            if table.front_drop(old_slot) {
+                releases.push(u16::try_from(old_slot).unwrap_or(0));
+            }
+        }
+        if tagged {
+            holders.push(Holder { address, value });
+        }
+    }
+
+    /// Prunes held registers and shadow entries overwritten by untagged writes, and promotes any
+    /// live shadow placeholder replayed into registers without a GPU readback.
+    pub fn prune<F: Fn(u16) -> u32, G: Fn(u16) -> u32>(
+        &mut self,
+        read_reg: F,
+        read_shadow: G,
+        table: &ListSlotTable,
+        releases: &mut Vec<u16>,
+    ) {
+        if self.registers.is_empty() && self.shadow.is_empty() {
             return;
         }
+        self.shadow.retain(|h| {
+            let still = read_shadow(h.address) == h.value;
+            if !still && table.front_drop(placeholder_slot(h.value)) {
+                releases.push(u16::try_from(placeholder_slot(h.value)).unwrap_or(0));
+            }
+            still
+        });
         self.registers.retain(|h| {
             let still = read_reg(h.address) == h.value;
             if !still && table.front_drop(placeholder_slot(h.value)) {
@@ -1562,6 +1603,17 @@ impl DrawListFront {
             }
             still
         });
+        for &h in &self.shadow {
+            if read_reg(h.address) == h.value
+                && !self
+                    .registers
+                    .iter()
+                    .any(|r| r.address == h.address && r.value == h.value)
+            {
+                table.front_hold(placeholder_slot(h.value));
+                self.registers.push(h);
+            }
+        }
     }
 
     /// Dry-runs the upcoming 2-word 3D draw macro with placeholders from `slot`.
@@ -1569,17 +1621,18 @@ impl DrawListFront {
         clippy::too_many_arguments,
         reason = "the parts of the engine that the call reads are borrowed one by one"
     )]
-    pub fn prepare_call<F: Fn(u16) -> u32>(
+    pub fn prepare_call<F: Fn(u16) -> u32, G: Fn(u16) -> u32>(
         &mut self,
         snap: &TuringMmeProgramSnapshot,
         macro_index: usize,
         slot: u32,
         dram: &[u32],
         read_reg: F,
+        read_shadow: G,
         table: &ListSlotTable,
         releases: &mut Vec<u16>,
     ) -> Option<ListDrawWords> {
-        self.prune(&read_reg, table, releases);
+        self.prune(&read_reg, &read_shadow, table, releases);
         let start_pc = snap.macro_start_pc(macro_index)?;
         let params = [placeholder(slot, 0), placeholder(slot, 1)];
         self.dry_run(
@@ -1616,6 +1669,7 @@ impl DrawListFront {
         params: &[u32],
         dram: &[u32],
         read_reg: F,
+        shadow_ctrl: ShadowRamControl,
         table: &ListSlotTable,
         out_emits: &mut Vec<TaggedWrite>,
         releases: &mut Vec<u16>,
@@ -1638,7 +1692,7 @@ impl DrawListFront {
                 && draw_places_ok(&self.run)
                 && prepared_draw_words(&self.run, slot).is_some()
             {
-                self.commit(table, out_emits, releases);
+                self.commit(shadow_ctrl, table, out_emits, releases);
                 if let Some(s) = self.pending.take()
                     && table.front_drop(s)
                 {
@@ -1654,7 +1708,7 @@ impl DrawListFront {
     #[must_use]
     pub fn collect_concretize_slots(&self) -> Vec<u32> {
         let mut slots = Vec::new();
-        for h in &self.registers {
+        for h in self.registers.iter().chain(self.shadow.iter()) {
             let s = placeholder_slot(h.value);
             if !slots.contains(&s) {
                 slots.push(s);
@@ -1668,8 +1722,8 @@ impl DrawListFront {
         slots
     }
 
-    /// Replaces held draw registers and any pending call parameters with concrete slot words.
-    /// Returns `(method, concrete_value)` pairs for registers that must be updated in `regs`.
+    /// Replaces held draw registers, shadow entries, and pending call parameters with concrete
+    /// slot words. Returns `(reg_updates, shadow_updates)` pairs to write directly into `regs`.
     pub fn apply_concretized(
         &mut self,
         slots: &[u32],
@@ -1677,7 +1731,7 @@ impl DrawListFront {
         params: &mut [u32],
         table: &ListSlotTable,
         releases: &mut Vec<u16>,
-    ) -> Vec<(u16, u32)> {
+    ) -> (Vec<(u16, u32)>, Vec<(u16, u32)>) {
         let lookup = |ph: u32| -> u32 {
             let s = placeholder_slot(ph);
             let w = placeholder_word(ph) as usize;
@@ -1698,6 +1752,14 @@ impl DrawListFront {
                 releases.push(u16::try_from(s).unwrap_or(0));
             }
         }
+        let mut shadow_updates = Vec::with_capacity(self.shadow.len());
+        for h in self.shadow.drain(..) {
+            shadow_updates.push((h.address, lookup(h.value)));
+            let s = placeholder_slot(h.value);
+            if table.front_drop(s) {
+                releases.push(u16::try_from(s).unwrap_or(0));
+            }
+        }
         if let Some(slot) = self.pending.take() {
             for p in params.iter_mut() {
                 if is_placeholder(*p)
@@ -1712,7 +1774,7 @@ impl DrawListFront {
             }
         }
         table.readbacks_front.fetch_add(1, Ordering::Relaxed);
-        reg_updates
+        (reg_updates, shadow_updates)
     }
 
     fn dry_run<F: Fn(u16) -> u32>(
@@ -1742,6 +1804,7 @@ impl DrawListFront {
 
     fn commit(
         &mut self,
+        shadow_ctrl: ShadowRamControl,
         table: &ListSlotTable,
         out_emits: &mut Vec<TaggedWrite>,
         releases: &mut Vec<u16>,
@@ -1758,26 +1821,56 @@ impl DrawListFront {
         }
         out_emits.clear();
         out_emits.extend_from_slice(&self.run.emits);
+        let tracks_shadow = matches!(
+            shadow_ctrl,
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
+        );
         for emit in &self.run.emits {
-            if emit.tagged || !self.registers.is_empty() {
-                if emit.tagged {
-                    table.front_hold(placeholder_slot(emit.value));
-                }
-                if let Some(pos) = self
-                    .registers
+            if shadow_ctrl == ShadowRamControl::Replay {
+                if let Some(sh) = self
+                    .shadow
                     .iter()
-                    .position(|h| h.address == emit.address)
+                    .find(|h| h.address == emit.address)
+                    .copied()
                 {
-                    let old_slot = placeholder_slot(self.registers.swap_remove(pos).value);
-                    if table.front_drop(old_slot) {
-                        releases.push(u16::try_from(old_slot).unwrap_or(0));
-                    }
+                    Self::update_holder(
+                        &mut self.registers,
+                        sh.address,
+                        sh.value,
+                        true,
+                        table,
+                        releases,
+                    );
+                } else if !self.registers.is_empty() {
+                    Self::update_holder(
+                        &mut self.registers,
+                        emit.address,
+                        0,
+                        false,
+                        table,
+                        releases,
+                    );
                 }
-                if emit.tagged {
-                    self.registers.push(Holder {
-                        address: emit.address,
-                        value: emit.value,
-                    });
+            } else {
+                if emit.tagged || !self.registers.is_empty() {
+                    Self::update_holder(
+                        &mut self.registers,
+                        emit.address,
+                        emit.value,
+                        emit.tagged,
+                        table,
+                        releases,
+                    );
+                }
+                if tracks_shadow && (emit.tagged || !self.shadow.is_empty()) {
+                    Self::update_holder(
+                        &mut self.shadow,
+                        emit.address,
+                        emit.value,
+                        emit.tagged,
+                        table,
+                        releases,
+                    );
                 }
             }
         }
@@ -1805,5 +1898,171 @@ mod tests {
         assert_eq!(table.draw_slot(count, first), Some(7));
         assert_eq!(table.draw_slot(3, first), Some(7));
         assert_eq!(table.draw_slot(3, 4), None);
+    }
+
+    fn seed_draw_commit(
+        front: &mut DrawListFront,
+        slot: u32,
+        shadow_ctrl: ShadowRamControl,
+        table: &ListSlotTable,
+        releases: &mut Vec<u16>,
+    ) {
+        front.run.emits.clear();
+        front.run.emits.push(TaggedWrite {
+            address: DRAW_COUNT_REGISTER,
+            value: placeholder(slot, 0),
+            tagged: true,
+        });
+        front.run.emits.push(TaggedWrite {
+            address: DRAW_FIRST_REGISTER,
+            value: placeholder(slot, 1),
+            tagged: true,
+        });
+        let mut out_emits = Vec::new();
+        front.commit(shadow_ctrl, table, &mut out_emits, releases);
+        // Simulate `run_prepared` dropping the pending hold.
+        if table.front_drop(slot) {
+            releases.push(u16::try_from(slot).unwrap_or(0));
+        }
+    }
+
+    #[test]
+    fn draw_list_front_track_settle_concretizes_regs_and_shadow() {
+        let table = ListSlotTable::new();
+        let slot = table.acquire().unwrap();
+        let mut front = DrawListFront::default();
+        let mut releases = Vec::new();
+        seed_draw_commit(&mut front, slot, ShadowRamControl::Track, &table, &mut releases);
+        assert!(releases.is_empty());
+        assert!(front.holds(DRAW_COUNT_REGISTER, placeholder(slot, 0)));
+        assert!(front.holds_shadow(DRAW_COUNT_REGISTER, placeholder(slot, 0)));
+
+        let slots = front.collect_concretize_slots();
+        assert_eq!(slots, vec![slot]);
+        let words = [42_u32, 7_u32, 0_u32];
+        let (reg_updates, shadow_updates) =
+            front.apply_concretized(&slots, &words, &mut [], &table, &mut releases);
+        assert_eq!(
+            reg_updates,
+            vec![(DRAW_COUNT_REGISTER, 42), (DRAW_FIRST_REGISTER, 7)]
+        );
+        assert_eq!(
+            shadow_updates,
+            vec![(DRAW_COUNT_REGISTER, 42), (DRAW_FIRST_REGISTER, 7)]
+        );
+        assert_eq!(releases, vec![u16::try_from(slot).unwrap()]);
+        assert!(!front.busy());
+    }
+
+    #[test]
+    fn draw_list_front_track_then_passthrough_keeps_shadow_alive_and_replay_promotes_without_readback()
+    {
+        let table = ListSlotTable::new();
+        let slot_a = table.acquire().unwrap();
+        let mut front = DrawListFront::default();
+        let mut releases = Vec::new();
+        seed_draw_commit(&mut front, slot_a, ShadowRamControl::Track, &table, &mut releases);
+        assert!(releases.is_empty());
+
+        // Untagged Passthrough write overwrites regs, while shadow retains slot_a.
+        let mut regs_val = (100_u32, 200_u32);
+        let shadow_val = (placeholder(slot_a, 0), placeholder(slot_a, 1));
+        front.prune(
+            |m| if m == DRAW_COUNT_REGISTER { regs_val.0 } else { regs_val.1 },
+            |m| if m == DRAW_COUNT_REGISTER { shadow_val.0 } else { shadow_val.1 },
+            &table,
+            &mut releases,
+        );
+        assert!(releases.is_empty(), "slot_a must stay held by shadow");
+        assert!(front.busy());
+        assert!(!front.holds(DRAW_COUNT_REGISTER, placeholder(slot_a, 0)));
+        assert!(front.holds_shadow(DRAW_COUNT_REGISTER, placeholder(slot_a, 0)));
+
+        // Replay copies shadow back into regs; prune promotes slot_a into registers with 0 readbacks.
+        regs_val = shadow_val;
+        front.prune(
+            |m| if m == DRAW_COUNT_REGISTER { regs_val.0 } else { regs_val.1 },
+            |m| if m == DRAW_COUNT_REGISTER { shadow_val.0 } else { shadow_val.1 },
+            &table,
+            &mut releases,
+        );
+        assert!(releases.is_empty());
+        assert!(front.holds(DRAW_COUNT_REGISTER, placeholder(slot_a, 0)));
+        assert!(front.holds(DRAW_FIRST_REGISTER, placeholder(slot_a, 1)));
+        assert_eq!(table.stats().readbacks_front, 0);
+    }
+
+    #[test]
+    fn draw_list_front_track_a_then_passthrough_b_settles_independently() {
+        let table = ListSlotTable::new();
+        let slot_a = table.acquire().unwrap();
+        let slot_b = table.acquire().unwrap();
+        let mut front = DrawListFront::default();
+        let mut releases = Vec::new();
+        seed_draw_commit(&mut front, slot_a, ShadowRamControl::Track, &table, &mut releases);
+        seed_draw_commit(
+            &mut front,
+            slot_b,
+            ShadowRamControl::Passthrough,
+            &table,
+            &mut releases,
+        );
+        assert!(releases.is_empty(), "slot_a is still held in shadow");
+
+        let slots = front.collect_concretize_slots();
+        assert!(slots.contains(&slot_a) && slots.contains(&slot_b));
+        let mut words = vec![0_u32; slots.len() * (SLOT_WORDS as usize)];
+        for (idx, &s) in slots.iter().enumerate() {
+            let base = idx * (SLOT_WORDS as usize);
+            if s == slot_a {
+                words[base] = 11;
+                words[base + 1] = 12;
+            } else {
+                words[base] = 21;
+                words[base + 1] = 22;
+            }
+        }
+        let (reg_updates, shadow_updates) =
+            front.apply_concretized(&slots, &words, &mut [], &table, &mut releases);
+        assert_eq!(
+            reg_updates,
+            vec![(DRAW_COUNT_REGISTER, 21), (DRAW_FIRST_REGISTER, 22)]
+        );
+        assert_eq!(
+            shadow_updates,
+            vec![(DRAW_COUNT_REGISTER, 11), (DRAW_FIRST_REGISTER, 12)]
+        );
+        assert!(releases.contains(&u16::try_from(slot_a).unwrap()));
+        assert!(releases.contains(&u16::try_from(slot_b).unwrap()));
+        assert!(!front.busy());
+    }
+
+    #[test]
+    fn draw_list_front_track_passthrough_then_track_overwrite_releases_shadow_slot() {
+        let table = ListSlotTable::new();
+        let slot_a = table.acquire().unwrap();
+        let mut front = DrawListFront::default();
+        let mut releases = Vec::new();
+        seed_draw_commit(&mut front, slot_a, ShadowRamControl::Track, &table, &mut releases);
+
+        // Passthrough overwrite: shadow still holds slot_a.
+        front.prune(
+            |_| 999,
+            |m| {
+                if m == DRAW_COUNT_REGISTER {
+                    placeholder(slot_a, 0)
+                } else {
+                    placeholder(slot_a, 1)
+                }
+            },
+            &table,
+            &mut releases,
+        );
+        assert!(releases.is_empty());
+
+        // Subsequent Track untagged overwrite clears both regs and shadow -> releases slot_a.
+        front.prune(|_| 555, |_| 555, &table, &mut releases);
+        assert_eq!(releases, vec![u16::try_from(slot_a).unwrap()]);
+        assert!(!front.busy());
     }
 }

@@ -3278,6 +3278,7 @@ impl MaxwellBackExecutor {
                         );
                     }
                 }
+                stats.draw_deltas = stats.draw_deltas.saturating_add(1);
                 if delta.conditional && !self.render_condition {
                     self.recycle_draw_delta_box(delta);
                     stats.draws_culled = stats.draws_culled.saturating_add(1);
@@ -3288,7 +3289,6 @@ impl MaxwellBackExecutor {
                     .select_zpass_counter(self.zpass_counter)
                     .and_then(|()| sink_3d.draw_with_state_epoch(snap, state_epoch, bus));
                 self.recycle_draw_delta_box(delta);
-                stats.draw_deltas = stats.draw_deltas.saturating_add(1);
                 let res = count_or_skip(done, sink_3d, &mut stats.draws_3d);
                 if let Some(t) = t_3o {
                     stats.m3d_op_ns = stats

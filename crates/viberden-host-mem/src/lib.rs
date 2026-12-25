@@ -16,6 +16,7 @@ pub mod os_vm;
 mod prepare;
 pub(crate) mod run_map;
 pub mod scratch;
+pub mod thread_times;
 
 pub use admission::AdmissionState;
 pub use coherence::{
@@ -48,6 +49,7 @@ pub use os_vm::{
 };
 pub use prepare::PreparedMemory;
 pub use scratch::{ProducerScratchPool, ProducerScratchSlot};
+pub use thread_times::{ThreadCpuTime, thread_cpu_times};
 
 #[cfg(test)]
 mod tests;

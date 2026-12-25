@@ -21,6 +21,8 @@ use viberden_policy::{
     parse_stats_spec,
 };
 
+use crate::window_report::FrameTimes;
+
 /// Maximum number of recent log lines kept in the in-memory ring buffer for `log_tail`.
 pub(crate) const MAX_TAIL_LINES: usize = 512;
 /// Maximum number of distinct error categories tracked in per-session [`LogBudget`] map.
@@ -165,6 +167,8 @@ pub(crate) struct SessionLogWriter {
     overflow_budget: CategoryBudget,
     tail: VecDeque<String>,
     deferred_io_error: Option<String>,
+    /// Frames that ended since the last periodic report.
+    frames: FrameTimes,
 }
 
 impl SessionLogWriter {
@@ -201,6 +205,7 @@ impl SessionLogWriter {
             overflow_budget: CategoryBudget::new(),
             tail: VecDeque::with_capacity(64),
             deferred_io_error: None,
+            frames: FrameTimes::default(),
         })
     }
 
@@ -354,12 +359,18 @@ impl SessionLogWriter {
         Ok(true)
     }
 
-    /// Appends one row to `.frametimes.csv` when a CSV sink is configured and periodic stats are
-    /// enabled (`selection.is_enabled()`).
+    /// Takes the frames that ended since the last call.
+    pub(crate) fn take_frames(&mut self) -> FrameTimes {
+        std::mem::take(&mut self.frames)
+    }
+
+    /// Keeps the frame for the periodic report and appends one row to `.frametimes.csv` when a CSV
+    /// sink is configured, both only when periodic stats are enabled (`selection.is_enabled()`).
     pub(crate) fn record_frametime(&mut self, sample: FrametimeSample) -> Result<bool, String> {
         if !self.selection.is_enabled() {
             return Ok(false);
         }
+        self.frames.add(sample.frametime_ms);
         let Some(writer) = self.csv_file.as_mut() else {
             return Ok(false);
         };
@@ -940,6 +951,11 @@ mod tests {
         assert_eq!(lines[0], "timestamp_s,frametime_ms,draws_3d,clears_3d");
         assert_eq!(lines[1], "0.016667,16.667,3,1");
         assert_eq!(lines[2], "0.033333,16.666,4,1");
+
+        let frames = writer.take_frames();
+        assert_eq!(frames.count(), 2);
+        assert!(frames.line().contains("max_ms=16.7"));
+        assert_eq!(writer.take_frames().count(), 0);
     }
 
     #[test]

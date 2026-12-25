@@ -145,6 +145,7 @@ use crate::session_log::{
     write_service_gaps_json,
 };
 use crate::submit_gate::SubmitGate;
+use crate::window_report::{CountsPerFrame, FrameTimes, ThreadWork};
 
 /// Maximum `.nro` file size accepted by `viberden-cli run` (`256 MiB`).
 const MAX_NRO_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -16938,6 +16939,10 @@ struct PeriodicStatsState {
     interval: std::time::Duration,
     selection: viberden_policy::LogSelection,
     quanta: u32,
+    threads: ThreadWork,
+    counts: CountsPerFrame<12>,
+    /// How long the last report took to make and write.
+    last_cost: std::time::Duration,
 }
 
 impl PeriodicStatsState {
@@ -16950,7 +16955,55 @@ impl PeriodicStatsState {
             interval: std::time::Duration::from_secs(u64::from(selection.window_s())),
             selection,
             quanta: 0,
+            threads: ThreadWork::default(),
+            counts: CountsPerFrame::default(),
+            last_cost: std::time::Duration::ZERO,
         }
+    }
+
+    /// What the frames of the window that ends now were like, one line each.
+    fn window_lines(
+        &mut self,
+        now: Instant,
+        frames: FrameTimes,
+        threads: &[viberden_host_mem::ThreadCpuTime],
+        diag: &CliGpuExecDiagnostics,
+    ) -> impl Iterator<Item = (viberden_policy::StatsLevel, String)> + use<> {
+        use viberden_policy::StatsLevel::{Basic, Medium};
+
+        let count = frames.count();
+        let window = now.saturating_duration_since(self.last_emit);
+        let vk = &diag.vk3d_perf;
+        let counts = [
+            ("draws", diag.draws_3d),
+            ("clears", diag.clears_3d),
+            ("dispatches", diag.compute_dispatches),
+            ("dma", diag.dma_ops),
+            ("guest_submits", diag.submits_ok),
+            ("vk_submits", vk.vk_submits),
+            ("readbacks", vk.vk_land_calls),
+            ("report_pages", vk.report_pages_landed_early),
+            ("report_pages_left", vk.report_pages_left),
+            ("hand_overs", vk.hand_overs),
+            ("images_made", vk.wk_copy_images_made),
+            ("shaders_translated", vk.shader_tr_misses),
+        ];
+        [
+            Some((
+                Basic,
+                format!(
+                    "{} last_report_ms={:.1}",
+                    frames.line(),
+                    self.last_cost.as_secs_f64() * 1000.0
+                ),
+            )),
+            self.threads
+                .line(window, count, threads)
+                .map(|line| (Basic, line)),
+            self.counts.line(count, counts).map(|line| (Medium, line)),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     fn maybe_emit(
@@ -16980,10 +17033,21 @@ impl PeriodicStatsState {
         if !self.selection.is_enabled() || now.duration_since(self.last_emit) < self.interval {
             return false;
         }
+        let began = Instant::now();
         // Snapshot `gpu_diag` and drop its lock BEFORE acquiring `session_log` (acyclic order).
         let diag = snapshot_gpu_exec_diag(gpu_diag);
         let elapsed_ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+        // Asked before the lock is taken, as frames end meanwhile.
+        let threads = viberden_host_mem::thread_cpu_times();
         if let Ok(mut writer) = session_log.lock() {
+            let frames = writer.take_frames();
+            for (level, line) in self.window_lines(now, frames, &threads, &diag) {
+                if let Err(err) =
+                    writer.emit_stats_line(viberden_policy::LogGroup::Perf, level, false, &line)
+                {
+                    writer.record_deferred_error(err);
+                }
+            }
             if let Err(err) = writer.emit_stats_line(
                 viberden_policy::LogGroup::Perf,
                 viberden_policy::StatsLevel::Basic,
@@ -17043,6 +17107,7 @@ impl PeriodicStatsState {
             }
         }
         self.last_emit = now;
+        self.last_cost = began.elapsed();
         true
     }
 }
@@ -27920,6 +27985,22 @@ mod tests {
             crate::session_log::SessionLogWriter::create(sel_med, None, None).unwrap(),
         ));
         let mut p_med = super::PeriodicStatsState::new(t0, sel_med);
+        // Two frames and 30 draws end in the first window, four frames and 20 draws in the second.
+        let end_frames =
+            |count: u32, millis: f64, draws: u64| {
+                for _ in 0..count {
+                    let _ = log_med.lock().unwrap().record_frametime(
+                        crate::session_log::FrametimeSample {
+                            timestamp_s: 0.0,
+                            frametime_ms: millis,
+                            draws_3d: 0,
+                            clears_3d: 0,
+                        },
+                    );
+                }
+                gpu_diag.lock().unwrap().draws_3d += draws;
+            };
+        end_frames(2, 20.0, 30);
         assert!(!p_med.maybe_emit_at(
             t0 + std::time::Duration::from_millis(1999),
             prog,
@@ -27932,6 +28013,7 @@ mod tests {
             &gpu_diag,
             &log_med
         ));
+        end_frames(4, 10.0, 20);
         assert!(!p_med.maybe_emit_at(
             t0 + std::time::Duration::from_secs(3),
             prog,
@@ -27953,6 +28035,23 @@ mod tests {
         );
         assert!(tail.iter().any(|l| l.contains("elapsed_ms=2000.000")));
         assert!(tail.iter().any(|l| l.contains("elapsed_ms=4000.000")));
+        // Each window tells of its own frames, while the lines above count from the start.
+        let begun_with = |text: &str| {
+            tail.iter()
+                .filter(|l| l.starts_with(text))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let windows = begun_with("[Stats][perf] window: ");
+        assert_eq!(windows.len(), 2);
+        assert!(windows[0].contains("frames=2 fps=50.00 median_ms=20.0"));
+        assert!(windows[1].contains("frames=4 fps=100.00 median_ms=10.0"));
+        let per_frame = begun_with("[Stats][perf] per_frame: ");
+        assert_eq!(per_frame.len(), 2);
+        assert!(per_frame[0].contains(" draws=15.0 "));
+        assert!(per_frame[1].contains(" draws=5.0 "));
+        // The first times of the threads have nothing to be compared with.
+        assert_eq!(begun_with("[Stats][perf] threads: ").len(), 1);
         assert_eq!(
             tail.iter().filter(|l| l.contains("[Stats][gpu]")).count(),
             2

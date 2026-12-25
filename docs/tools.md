@@ -298,7 +298,11 @@ entram no git nem na pasta de distribuição: `cargo xtask check` reprova `.nca`
 (`dist/profiles/` no repositório); o arquivo de mesmo nome em `<user_root>/config/profiles` toma o lugar dele. Hoje: *Mario Strikers*, com
 `storage_speed=card` (leitura no ritmo de um cartão; o jogo só cabe na memória assim).
 
-**Jogo lento, primeira olhada:** no resumo do log, `[Stop] image_landings:` lista as imagens que voltaram à RAM do
+**Jogo lento, primeira olhada:** cada relatório periódico traz três linhas só dos quadros daquela janela
+(`--stats-window`, ou "Janela de agregação" na GUI); as outras linhas `[Stats]` somam desde o início da partida.
+`window:` dá FPS, mediana, p99 e 1% low; `threads:` dá a thread mais ocupada de cada tipo, em % do tempo e em ms de CPU
+por quadro, e `held_back_by=` diz qual passou de 85% (o jogo nunca é citado: o tempo dele conta as próprias esperas
+ativas); `per_frame:` dá desenhos, envios e pousos de um quadro. No resumo do log, `[Stop] image_landings:` lista as imagens que voltaram à RAM do
 guest e quem pediu. Dezenas por quadro explicam a lentidão sozinhas. `[Stop] image_hand_overs:` conta as que passaram
 de uma imagem a outra dentro da placa, com `image_alias=gpu` (architecture §7.4.3).
 `[Stop] buffer_landings:` faz o mesmo para os buffers que a placa escreveu. Com `--stats perf`, em `timing_ms: gpfifo(...)`,

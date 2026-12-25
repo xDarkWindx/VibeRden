@@ -24,6 +24,7 @@ mod shader_cmd;
 mod submit_gate;
 mod title_profile;
 mod user_config;
+mod window_report;
 
 use std::env;
 use std::io::{self, Write};

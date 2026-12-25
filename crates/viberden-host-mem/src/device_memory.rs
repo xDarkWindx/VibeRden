@@ -564,6 +564,7 @@ impl DeviceMemory {
                     reason = "the first arm took the addresses that are not aligned, and the backing is page aligned"
                 )]
                 let typed = cell_ptr.cast::<u16>().cast_mut();
+                debug_assert!(typed.is_aligned());
                 // SAFETY: `cell_ptr` is 2-byte aligned, as the first arm took the others, and valid
                 // for 2 bytes; `DeviceMemory` never creates `&mut` references over its backing.
                 let atomic = unsafe { AtomicU16::from_ptr(typed) };
@@ -587,6 +588,7 @@ impl DeviceMemory {
                     reason = "the first arm took the addresses that are not aligned, and the backing is page aligned"
                 )]
                 let typed = cell_ptr.cast::<u32>().cast_mut();
+                debug_assert!(typed.is_aligned());
                 // SAFETY: `cell_ptr` is 4-byte aligned, as the first arm took the others, and valid
                 // for 4 bytes; `DeviceMemory` never creates `&mut` references over its backing.
                 let atomic = unsafe { AtomicU32::from_ptr(typed) };
@@ -610,6 +612,7 @@ impl DeviceMemory {
                     reason = "the first arm took the addresses that are not aligned, and the backing is page aligned"
                 )]
                 let typed = cell_ptr.cast::<u64>().cast_mut();
+                debug_assert!(typed.is_aligned());
                 // SAFETY: `cell_ptr` is 8-byte aligned, as the first arm took the others, and valid
                 // for 8 bytes; `DeviceMemory` never creates `&mut` references over its backing.
                 let atomic = unsafe { AtomicU64::from_ptr(typed) };
@@ -912,7 +915,9 @@ unsafe fn compare_exchange_unaligned(
     }
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     {
-        // As for 16 bytes: without generated code there is nobody to be in step with.
+        /// Without generated code only these exchanges have to be in step with each other.
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = (ONE_AT_A_TIME.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: the caller promises valid bytes.
         let cells = unsafe { slice::from_raw_parts(cell, desired.len()) };
         let equal = (cells.iter().zip(expected)).all(|(c, &e)| c.load(Ordering::SeqCst) == e);

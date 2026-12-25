@@ -11,10 +11,9 @@ use viberden_types::{GpuVAddr, WorkSeq};
 use super::VkMaxwell3dSink;
 use super::residency::TargetSurface;
 use super::worker::{ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg};
-use crate::maxwell_3d::{HandOverReq, ResidentSurfaceSnapshot, TargetFormat};
+use crate::maxwell_3d::{HandOverReq, ResidentSurfaceSnapshot, TargetFormat, surface_bytes};
 use crate::resident_surfaces::{
-    RESIDENT_SURFACE_MAX_ENTRIES, ResidentSurfaceKey, ResidentSurfaceLayout,
-    ResidentSurfacePackingMeta,
+    ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
 };
 use crate::surface_bytes::HandOver;
 
@@ -76,10 +75,6 @@ pub(super) fn drawn_snapshot(
     base_format: ash::vk::Format,
     supports_storage: bool,
 ) -> ResidentSurfaceSnapshot {
-    let bytes = u64::from(key.width)
-        .saturating_mul(u64::from(key.height))
-        .saturating_mul(u64::from(key.array_layers.max(1)))
-        .saturating_mul(u64::from(key.bpp_bytes));
     ResidentSurfaceSnapshot {
         handle: None,
         key: key.clone(),
@@ -89,7 +84,7 @@ pub(super) fn drawn_snapshot(
         dirty_on_gpu: true,
         region_write_epoch: None,
         page_stamps: Arc::from([]),
-        footprint_bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
+        footprint_bytes: surface_bytes(key),
         last_used_seq: 0,
     }
 }
@@ -118,9 +113,6 @@ impl VkMaxwell3dSink {
         if !self.device_caps_synced || self.worker.is_none() || self.cached_mirror_epoch == 0 {
             return Ok(HandedOver::Refused("no_session"));
         }
-        if self.mirror.len() >= RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64) {
-            return Ok(HandedOver::Refused("too_many_surfaces"));
-        }
         if self.mirror.get(next.key).is_some() {
             return Ok(HandedOver::Refused("already_there"));
         }
@@ -142,6 +134,9 @@ impl VkMaxwell3dSink {
             Ok(plan) => plan,
             Err(why) => return Ok(HandedOver::Refused(why)),
         };
+        if !self.has_room_for(plan.rest.iter().chain([next.key])) {
+            return Ok(HandedOver::Refused("too_many_surfaces"));
+        }
         if plan.rest.iter().any(|key| self.mirror.get(key).is_some()) {
             return Ok(HandedOver::Refused("rest_is_there"));
         }

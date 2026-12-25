@@ -25,12 +25,12 @@ use crate::cache_budget::CacheBudget;
 use crate::fermi_2d_sink::map_fermi2d_format_to_vk;
 use crate::maxwell_3d::{
     ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, SurfaceList, TargetFormat,
-    Vk3dPerfAtomics, map_rt_format_to_vk,
+    Vk3dPerfAtomics, map_rt_format_to_vk, surface_bytes,
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, MaxwellDepthFormat};
 use crate::resident_surfaces::{
-    ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
-    canonical_resident_color_format, normalize_phys_ranges,
+    RESIDENT_SURFACE_MAX_ENTRIES, ResidentSurfaceKey, ResidentSurfaceLayout,
+    ResidentSurfacePackingMeta, canonical_resident_color_format, normalize_phys_ranges,
 };
 
 /// What it took to have the surfaces of an operation ready.
@@ -162,7 +162,7 @@ impl VkMaxwell3dSink {
         let budget = CacheBudget::surfaces_from_device_local(
             self.device_local_bytes.load(Ordering::Acquire),
         );
-        let high_count = crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64);
+        let high_count = RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64);
         let low_count = (high_count / 4).saturating_mul(3);
         if rem_count >= high_count || rem_bytes >= budget.expected {
             let mut candidates: Vec<&ResidentSurfaceSnapshot> = snapshots
@@ -259,8 +259,7 @@ impl VkMaxwell3dSink {
             land,
         };
         if self.cached_mirror_epoch == cur_epoch
-            && self.mirror.len()
-                < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
+            && self.mirror.len() < RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
         {
             return Ok(self.mirror.list());
         }
@@ -289,6 +288,19 @@ impl VkMaxwell3dSink {
         self.has_optimistic_snapshots = false;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
         Ok(self.mirror.list())
+    }
+
+    /// Whether the worker can make the images of `keys` without taking others away for them.
+    pub(super) fn has_room_for<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k ResidentSurfaceKey>,
+    ) -> bool {
+        let budget = CacheBudget::surfaces_from_device_local(
+            self.device_local_bytes.load(Ordering::Acquire),
+        );
+        let bytes = keys.into_iter().map(|key| surface_bytes(key) as u64);
+        self.mirror.len() < RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
+            && bytes.fold(self.mirror.total_bytes(), u64::saturating_add) < budget.expected
     }
 
     /// Applies an optimistic sink-side resident surface table update matching an in-flight async

@@ -34,8 +34,8 @@ use crate::maxwell_3d::{
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig};
 use crate::resident_surfaces::{
-    RESIDENT_SURFACE_MAX_ENTRIES, ResidentSurfaceKey, ResidentSurfaceLayout,
-    ResidentSurfacePackingMeta, canonical_resident_color_format, join_phys_ranges, ranges_overlap,
+    ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
+    canonical_resident_color_format, join_phys_ranges, ranges_overlap,
 };
 
 /// The textures of a dispatch: the surfaces that the GPU drew, then guest memory.
@@ -230,13 +230,14 @@ fn drawn_texture(binding: ResidentTexBinding, ranges: Vec<GpuVAddrRange>) -> Opt
 }
 
 impl VkMaxwell3dSink {
-    /// Whether the mirror can tell what a dispatch does to the images before the worker runs it.
-    fn can_own_images(&self, snapshots: &SurfaceList) -> bool {
+    /// Whether the mirror can tell what a dispatch does to its `images` before the worker runs it.
+    fn can_own_images(&self, images: &[ComputeStorageImageReq], snapshots: &SurfaceList) -> bool {
+        let made = images.iter().filter_map(|image| image.promote.as_ref());
         self.device_caps_synced
             && self.worker.is_some()
             && self.cached_mirror_epoch != 0
             && self.mirror.surfaces(snapshots).are_current()
-            && snapshots.len() < RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
+            && self.has_room_for(made.map(|promote| &promote.key))
     }
 
     /// Adds to the mirror what a dispatch does to its `images`, and makes those that it writes the
@@ -1145,9 +1146,10 @@ impl VkMaxwell3dSink {
                 .shared_groups
                 .iter()
                 .any(|g| g.writable && g.resident.is_none());
+        let can_own_images = self.can_own_images(&storage_images, &snapshots);
         let can_async = image_writebacks.is_empty()
             && !has_inline_wr_ssbo
-            && (self.can_own_images(&snapshots)
+            && (can_own_images
                 || storage_images.iter().all(|img| {
                     in_buffers.contains(&img.binding) || (img.promote.is_none() && !img.writable)
                 }));

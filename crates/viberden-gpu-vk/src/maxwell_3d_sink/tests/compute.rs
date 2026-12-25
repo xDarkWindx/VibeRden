@@ -14,6 +14,7 @@ use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_types::GpuVAddr;
 
 use super::super::VkMaxwell3dSink;
+use super::super::hand_over::drawn_snapshot;
 use super::super::texel_windows::WrittenBuffers;
 use super::super::worker::WorkerMsg;
 use super::drawn_textures::{
@@ -561,6 +562,25 @@ fn an_image_that_a_program_reads_stays_while_the_others_of_it_are_made() {
         assert_eq!([0, 6].map(|r| u32::from_le_bytes(words[r])), [first, red]);
         computer.finish();
     }
+}
+
+#[test]
+fn a_program_waits_for_an_image_that_takes_the_place_of_others() {
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    scene.paint(block_surface(TEXTURE, SIDE, SIDE, 0), 0, RED);
+    let sink = &scene.sink;
+    let there = sink.mirror.list();
+    let small = &there.iter().next().unwrap().key;
+    let mut large = small.clone();
+    assert!(sink.has_room_for([small]));
+    (large.width, large.height, large.depth) = (0x1000, 0x1000, 0x1000);
+    assert!(!sink.has_room_for([&large]));
+    let format = ash::vk::Format::R8G8B8A8_UNORM;
+    assert_eq!(
+        drawn_snapshot(&large, 1, format, true).footprint_bytes,
+        4 << 36
+    );
+    scene.finish();
 }
 
 #[test]

@@ -13,7 +13,7 @@ use crate::resources::{
 };
 
 /// Bytes of the image of `key`.
-pub(super) fn surface_bytes(key: &ResidentSurfaceKey) -> usize {
+pub(crate) fn surface_bytes(key: &ResidentSurfaceKey) -> usize {
     [
         key.height,
         key.depth.max(1),

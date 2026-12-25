@@ -9,6 +9,7 @@ use ash::vk::{
     AccessFlags as Acc, BufferUsageFlags as BufUse, ImageLayout as Lay, MemoryPropertyFlags as Mpf,
     PipelineStageFlags as Stg,
 };
+use viberden_types::ImageHandle;
 
 use super::barriers::{cmd_resident_surface_barrier_layers, graphics_shader_stages};
 use super::batch::{MAX_BATCHED_RESIDENT_OPS, SOFT_BATCHED_RESIDENT_OPS};
@@ -323,21 +324,26 @@ impl Maxwell3dVkSession {
                 }
             }
         }
+        let mut protected: Vec<ImageHandle> = protected_keys
+            .iter()
+            .filter_map(|key| self.resident_surfaces.find(key, None))
+            .collect();
         let mut rsi_upload_bufs: Vec<(ResidentSurfaceKey, vk::Buffer, u32, u32, u32, u32)> =
             Vec::new();
         for img in &req.storage_images {
             let Some(ref promo) = img.promote else {
                 continue;
             };
-            self.ensure_resident_storage_image_entry(
+            let made = self.ensure_resident_storage_image_entry(
                 None,
                 &promo.key,
                 promo.vk_format,
                 promo.packing_meta.clone(),
                 promo.initial_pixels.is_some(),
-                &[],
+                &protected,
                 promo.image_id,
             )?;
+            protected.extend(made);
             if let Some(ref pixels) = promo.initial_pixels {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let len = u64::try_from(pixels.len())

@@ -1849,6 +1849,15 @@ fn image_handle_from_id(image_id: u64) -> Option<ImageHandle> {
     ImageHandle::from_raw_parts(index, generation)
 }
 
+/// The number of any producer, `0` without one. Images without a generation get the first one.
+fn producer_number(owner: Option<ProducerOwner>) -> u64 {
+    let Some(ProducerOwner::Image(handle)) = owner else {
+        return 0;
+    };
+    let generation = Some(handle.generation()).filter(|&generation| generation != 1);
+    (u64::from(generation.unwrap_or(0)) << 32) | u64::from(handle.index())
+}
+
 /// Why the pages of a write by `writer` at `position` could not be registered.
 fn write_not_registered(err: &HostMemoryError, writer: u64, position: WorkSeq) -> GpuExecError {
     let (why, paddr, other) = match err {
@@ -1857,6 +1866,16 @@ fn write_not_registered(err: &HostMemoryError, writer: u64, position: WorkSeq) -
             paddr,
             ..
         }) => ("this position is in memory already", paddr.get(), None),
+        HostMemoryError::Ledger(PageLedgerError::AmbiguousWriteOrder {
+            owner,
+            conflicting_owner: Some(same),
+            paddr,
+            ..
+        }) if owner == same => (
+            "its writer has this position there already",
+            paddr.get(),
+            Some(*same),
+        ),
         HostMemoryError::Ledger(PageLedgerError::AmbiguousWriteOrder {
             conflicting_owner,
             paddr,
@@ -1880,12 +1899,7 @@ fn write_not_registered(err: &HostMemoryError, writer: u64, position: WorkSeq) -
         paddr,
         writer,
         position: position.get(),
-        other: match other {
-            Some(ProducerOwner::Image(handle)) => {
-                (u64::from(handle.generation()) << 32) | u64::from(handle.index())
-            }
-            _ => 0,
-        },
+        other: producer_number(other),
     }
 }
 
@@ -37685,7 +37699,8 @@ mod tests {
         for (err, paddr, over) in [
             (ambiguous(None).into(), 0x5000, 0),
             (ambiguous(Some(owner(old))).into(), 0x5000, old),
-            (regressed.into(), 0x5000, (1 << 32) | new),
+            (ambiguous(Some(owner(new))).into(), 0x5000, new),
+            (regressed.into(), 0x5000, new),
             (PageLedgerError::EpochExhausted.into(), 0, 0),
             (HostMemoryError::SessionClosing, 0, 0),
             (HostMemoryError::GatePoisoned, 0, 0),

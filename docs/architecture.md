@@ -519,9 +519,16 @@ os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `fa
     relatórios que a GPU ainda deve, e o `Front` esperaria por eles em cada um (~1100 por quadro no
     Ocarina). Ele emite `BackOp::RenderCondition` (endereço e teste) e marca `conditional` os draws e
     clears seguintes; o `Back` lê os relatórios na ordem do stream e pula o que a condição reprova, com
-    o mesmo resultado de `exact`. O que o `Front` tem no registrador enquanto isso é só um substituto:
-    um programa que lê estado (`macro_reads_state`) ou uma troca do `SHADOW_RAM_CONTROL` pede antes o
-    valor real (`settle_render_mode`), então o substituto nunca é repetido da shadow RAM. Custo no resumo: `rc=N/ms` (condições e tempo) e `cull=N`.
+    o mesmo resultado de `exact`. O que o `Front` tem no registrador e na shadow RAM enquanto isso é só
+    um substituto (`StandIns`), e o valor real é pedido (`settle_render_mode`) quando alguém o lê: uma
+    macro que lê o modo recomeça com ele (`TuringMmeError::ValueNotKnown`), uma escrita repetida da
+    shadow RAM o pede antes, e outra condição só é enviada depois que a shadow deixa de representar a
+    anterior. Ler outro registrador não espera. Custo no resumo: `rc=N/ms` (condições e tempo) e `cull=N`.
+  - **Quadro que espera um fence só desiste com a GPU parada (`SyncpointWaitLimit::Idle`).** O prazo conta
+    o tempo em que nenhuma thread executa comando de GPU (`gpu_at_work`), e não o que está em voo: o
+    próprio quadro que espera está em voo, e um canal estacionado é revisitado a cada chamada do guest.
+    Ao fechar a sessão (`SyncpointNotify::close`) o prazo cai para 100 ms, então trabalho estacionado
+    não segura o encerramento.
   - **Acquire cumprido continua cumprido (`AcquireWaiters`).** O canal estacionado só relê o
     semáforo de tempos em tempos; um contador que vai de `N` a `N+1` entre duas leituras passaria
     pelo alvo de um `AcquireEqual` sem ser visto, e o canal pararia para sempre (medido no Ocarina

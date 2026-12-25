@@ -338,6 +338,10 @@ pub struct VkMaxwell3dSink {
     last_pre_land_mirror_epoch: u64,
     pre_land_under_budget: bool,
     pre_land_clean_keys: FxHashSet<ResidentSurfaceKey>,
+    /// Per-`image_id` memo of validated clean resident surfaces: `(stamps_ptr, armed_epoch, regions)`.
+    /// Eliminates repeated `PageLedger::all_page_epochs_clean` walks across draws sampling the same
+    /// clean resident texture (shadow atlas, env map) within a frame.
+    validated_clean_surfaces: FxHashMap<u64, (usize, u64, texture_cache::ArmedRegionEpochs)>,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     queued_frames: Arc<QueuedFrames>,
     perf: Arc<Vk3dPerfAtomics>,
@@ -591,6 +595,7 @@ impl VkMaxwell3dSink {
             last_pre_land_mirror_epoch: 0,
             pre_land_under_budget: false,
             pre_land_clean_keys: FxHashSet::default(),
+            validated_clean_surfaces: FxHashMap::default(),
             swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
             queued_frames: Arc::default(),
             perf,

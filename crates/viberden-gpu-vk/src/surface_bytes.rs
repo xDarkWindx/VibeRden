@@ -519,6 +519,14 @@ impl HandOver {
         self
     }
 
+    /// The plan for a target whose entire image is about to be overwritten (e.g. full clear):
+    /// only `rest` surfaces need bytes from `sources`; nothing needs to be read from guest memory
+    /// or unpacked into `target`.
+    pub(crate) fn skip_target_fill(mut self) -> Self {
+        self.from_memory.clear();
+        self
+    }
+
     /// Gives the texels of `layer` a place in the buffer when its guest `bytes` cannot be them.
     fn place(&mut self, bytes: &SurfaceBytes, layer: &mut Layer) {
         // An image takes its texels from a multiple of their size.

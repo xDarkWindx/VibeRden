@@ -726,6 +726,7 @@ impl VkMaxwell3dSink {
                 } else {
                     let pre_res_armed = bus.armed_invalidation_epoch();
                     let mut clean_res_stamps: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
+                    let mut clean_res_ids: Vec<(u64, &[(PageIndex, ContentEpoch)])> = Vec::new();
                     let mut all_dirty_now = true;
                     let rbs_lookup_ok = m.resident_bindings.iter_mut().all(|(rb, _)| match &mut rb
                         .source
@@ -749,6 +750,7 @@ impl VkMaxwell3dSink {
                                 false
                             } else {
                                 clean_res_stamps.push(&s.page_stamps);
+                                clean_res_ids.push((s.image_id, &s.page_stamps));
                                 *handle = s.handle;
                                 true
                             }
@@ -772,6 +774,7 @@ impl VkMaxwell3dSink {
                                                 false
                                             } else {
                                                 clean_res_stamps.push(&s.page_stamps);
+                                                clean_res_ids.push((s.image_id, &s.page_stamps));
                                                 true
                                             }
                                         }
@@ -780,17 +783,59 @@ impl VkMaxwell3dSink {
                             },
                         ),
                     });
-                    // Capture lock-free region epochs BEFORE `validate_gpu_page_epochs` so any
+                    // Capture lock-free region epochs BEFORE validating clean surfaces so any
                     // concurrent CPU write either fails validation or bumps the epoch after.
-                    let pre_res_regions = if rbs_lookup_ok && !clean_res_stamps.is_empty() {
-                        ArmedRegionEpochs::capture_from_slices(bus, &clean_res_stamps)
+                    let mut rbs_still_valid = rbs_lookup_ok;
+                    let mut any_slow_validated = false;
+                    if rbs_still_valid && !clean_res_ids.is_empty() {
+                        if let Some(armed) = pre_res_armed {
+                            if self.validated_clean_surfaces.len() > 1024 {
+                                self.validated_clean_surfaces.clear();
+                            }
+                            for &(img_id, stamps) in &clean_res_ids {
+                                let ptr = stamps.as_ptr() as usize;
+                                if let Some((c_ptr, c_armed, c_regs)) =
+                                    self.validated_clean_surfaces.get_mut(&img_id)
+                                    && *c_ptr == ptr
+                                {
+                                    if *c_armed == armed {
+                                        continue;
+                                    }
+                                    if !c_regs.is_empty() && c_regs.is_valid(bus) {
+                                        *c_armed = armed;
+                                        continue;
+                                    }
+                                }
+                                any_slow_validated = true;
+                                let pre_surf_armed = bus.armed_invalidation_epoch();
+                                let pre_surf_regs = ArmedRegionEpochs::capture(bus, stamps);
+                                if !bus.validate_gpu_page_epochs(stamps) {
+                                    rbs_still_valid = false;
+                                    break;
+                                }
+                                if let Some(a) = pre_surf_armed {
+                                    self.validated_clean_surfaces
+                                        .insert(img_id, (ptr, a, pre_surf_regs));
+                                }
+                            }
+                        } else {
+                            any_slow_validated = true;
+                            rbs_still_valid = clean_res_stamps
+                                .iter()
+                                .all(|stamps| bus.validate_gpu_page_epochs(stamps));
+                        }
+                    }
+                    let pre_res_regions = if rbs_still_valid && !clean_res_stamps.is_empty() {
+                        if !any_slow_validated && !m.res_region_epochs.is_empty() {
+                            let mut r = m.res_region_epochs.clone();
+                            let _ = r.refresh_in_place(bus);
+                            r
+                        } else {
+                            ArmedRegionEpochs::capture_from_slices(bus, &clean_res_stamps)
+                        }
                     } else {
                         ArmedRegionEpochs::NONE
                     };
-                    let rbs_still_valid = rbs_lookup_ok
-                        && clean_res_stamps
-                            .iter()
-                            .all(|stamps| bus.validate_gpu_page_epochs(stamps));
                     if rbs_still_valid {
                         m.all_resident_dirty = all_dirty_now;
                         m.res_armed_epoch = (!all_dirty_now && !pre_res_regions.is_empty())

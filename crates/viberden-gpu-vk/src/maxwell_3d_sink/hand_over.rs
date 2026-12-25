@@ -131,7 +131,13 @@ impl VkMaxwell3dSink {
         }
         let sources: Vec<&ResidentSurfaceKey> = drawn.iter().map(|&(_, key, _)| key).collect();
         let plan = match HandOver::plan(next.key, &sources) {
-            Ok(plan) => plan,
+            Ok(plan) => {
+                if next.full_overwrite {
+                    plan.skip_target_fill()
+                } else {
+                    plan
+                }
+            }
             Err(why) => return Ok(HandedOver::Refused(why)),
         };
         if !self.has_room_for(plan.rest.iter().chain([next.key])) {
@@ -212,6 +218,7 @@ impl VkMaxwell3dSink {
                 rest,
                 from_memory,
                 turing_gob_swap: self.config.turing_gob_swap,
+                skip_target_fill: next.full_overwrite,
             }),
             optimistic_sync: OptimisticSurfaceSync {
                 pre_mark_seq,

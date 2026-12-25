@@ -656,6 +656,8 @@ const EXT_DEPTH_BIAS_CONTROL: &str = "VK_EXT_depth_bias_control";
 const EXT_TRANSFORM_FEEDBACK: &str = "VK_EXT_transform_feedback";
 const EXT_MESH_SHADER: &str = "VK_EXT_mesh_shader";
 const EXT_LIST_RESTART: &str = "VK_EXT_primitive_topology_list_restart";
+/// Lets a pass leave out a target that the pipeline has a format for.
+const EXT_UNUSED_ATTACHMENTS: &str = "VK_EXT_dynamic_rendering_unused_attachments";
 
 const fn select_optional_ssbo_atomic_features(
     has_robust2_ext: bool,
@@ -716,6 +718,7 @@ struct ProbedOptionalFeatures {
     storage_buffer_array_indexing: bool,
     list_restart: bool,
     patch_list_restart: bool,
+    unused_attachments: bool,
     max_compute_workgroup_subgroups: u32,
 }
 
@@ -768,6 +771,9 @@ fn probe_optional_ssbo_atomic_features(
     let has_list_restart_ext = raw_exts
         .iter()
         .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_LIST_RESTART);
+    let has_unused_attachments_ext = raw_exts
+        .iter()
+        .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_UNUSED_ATTACHMENTS);
 
     let mut vk11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -778,6 +784,7 @@ fn probe_optional_ssbo_atomic_features(
     let mut transform_fb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
     let mut mesh_feat = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
     let mut restart_feat = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
+    let mut unused_feat = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
     let mut feats2 = vk::PhysicalDeviceFeatures2::default()
         .push_next(&mut vk11)
         .push_next(&mut vk12)
@@ -799,6 +806,9 @@ fn probe_optional_ssbo_atomic_features(
     }
     if has_list_restart_ext {
         feats2 = feats2.push_next(&mut restart_feat);
+    }
+    if has_unused_attachments_ext {
+        feats2 = feats2.push_next(&mut unused_feat);
     }
     // SAFETY: `pdev` reports Vulkan >= 1.3; chained feature structs stay alive across the call.
     unsafe { instance.get_physical_device_features2(pdev, &mut feats2) };
@@ -891,6 +901,7 @@ fn probe_optional_ssbo_atomic_features(
             && restart_feat.primitive_topology_patch_list_restart == vk::TRUE
             && allow_features.contains(LogicalDeviceFeatureFlags::TESSELLATION_SHADER)
             && allow_features.contains(LogicalDeviceFeatureFlags::PATCH_LIST_RESTART),
+        unused_attachments: unused_feat.dynamic_rendering_unused_attachments == vk::TRUE,
         max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
 }
@@ -937,6 +948,9 @@ fn init_logical_device(
     }
     if opt.list_restart {
         append_unique_ext(&mut final_exts, EXT_LIST_RESTART);
+    }
+    if opt.unused_attachments {
+        append_unique_ext(&mut final_exts, EXT_UNUSED_ATTACHMENTS);
     }
     let e_cs = to_cstrings(&final_exts)?;
     let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
@@ -1042,6 +1056,9 @@ fn init_logical_device(
     let mut en_restart_feat = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default()
         .primitive_topology_list_restart(true)
         .primitive_topology_patch_list_restart(opt.patch_list_restart);
+    let mut en_unused_feat =
+        vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default()
+            .dynamic_rendering_unused_attachments(true);
     let mut dev_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&q_info))
         .enabled_extension_names(&e_ptrs)
@@ -1069,6 +1086,9 @@ fn init_logical_device(
     }
     if opt.list_restart {
         dev_info = dev_info.push_next(&mut en_restart_feat);
+    }
+    if opt.unused_attachments {
+        dev_info = dev_info.push_next(&mut en_unused_feat);
     }
     // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en11`, `en12`, `en13`, and optional feature structs live across the call.
     let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }

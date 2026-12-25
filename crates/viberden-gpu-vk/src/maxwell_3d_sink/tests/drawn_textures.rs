@@ -783,6 +783,26 @@ fn a_texture_that_a_draw_writes_to_is_copied_first() {
 }
 
 #[test]
+fn a_draw_may_leave_out_a_target_between_others() {
+    let first = block_surface(TEXTURE, SIDE, SIDE, 0);
+    let last = Maxwell3dRenderTarget {
+        slot: 2,
+        ..block_surface(TEXTURE + 0x10_0000, SIDE, SIDE, 0)
+    };
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    scene.paint(first, 0, RED);
+    let elsewhere = scene.show.clone();
+    scene.show.rt0 = Some(first);
+    scene.show.render_targets = vec![Some(first), None, Some(last)];
+    for _ in 0..2 {
+        scene.sink.draw(&scene.show, &mut scene.bus).unwrap();
+    }
+    scene.show = elsewhere;
+    // The validation layer has nothing to say about the pass.
+    scene.finish();
+}
+
+#[test]
 fn a_texture_reads_the_bytes_of_a_surface_with_the_channels_in_another_order() {
     let header = make_tic_a8b8g8r8(TEXTURE, 16, 16, true, 1, 1);
     for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {

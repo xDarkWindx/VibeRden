@@ -3066,6 +3066,7 @@ impl MaxwellBackExecutor {
         self.maxwell_compute.set_shared_qmd_scheduler(qmd_sched);
         self.cached_draw_snap = None;
         self.zpass_counter = None;
+        self.render_condition = true;
     }
 
     fn recycle_draw_state_box(&mut self, state: Box<Maxwell3dDrawState>) {

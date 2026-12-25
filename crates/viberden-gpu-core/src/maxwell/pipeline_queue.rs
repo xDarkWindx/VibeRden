@@ -902,7 +902,7 @@ mod tests {
         LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
         LOAD_MME_START_ADDRESS_RAM_POINTER, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
         Maxwell3dDrawSnapshot, MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor,
-        NativeQmdScheduler, SubmitStats, TuringMmeSharedContext, maxwell_compute_reg,
+        NativeQmdScheduler, RenderTest, SubmitStats, TuringMmeSharedContext, maxwell_compute_reg,
         maxwell3d_reg,
     };
 
@@ -2186,6 +2186,43 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(queued.painted, expected);
         assert_eq!((stats.render_conditions, stats.draws_culled), (4, 6));
+    }
+
+    #[test]
+    fn a_channel_that_starts_again_paints() {
+        let contexts = || {
+            (
+                TuringMmeSharedContext::new_shared(),
+                Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            )
+        };
+        let (programs, work) = contexts();
+        let limits = GpuExecLimits::default();
+        let mut back =
+            MaxwellBackExecutor::with_shared_contexts(limits, programs, work, false).unwrap();
+        let mut ram = SharedTestRam::default();
+        ram.write_words_va(0x5000, &[0; 6]);
+        let mut bus = SharedRamBus {
+            ram: Arc::new(Mutex::new(ram)),
+        };
+        let condition = BackOp::RenderCondition {
+            addr: GpuVAddr::new(0x5000),
+            test: RenderTest::Differ,
+        };
+        let mut stats = SubmitStats::default();
+        back.execute_op(
+            condition,
+            &mut bus,
+            &mut FailClosed3dSink,
+            None,
+            None,
+            &mut stats,
+        )
+        .unwrap();
+        assert!(!back.render_condition());
+        let (programs, work) = contexts();
+        back.reset_with_contexts(programs, work);
+        assert!(back.render_condition());
     }
 
     /// Contract Test #5: Two channels alternating draws with identical numeric `draw_state_gen`

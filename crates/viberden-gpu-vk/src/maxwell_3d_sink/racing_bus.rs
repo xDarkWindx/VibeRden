@@ -209,6 +209,16 @@ impl RacingBus {
         memory.lock();
     }
 
+    /// The store of a CPU core, which nobody hears of where the page is not watched.
+    pub(super) fn store(&mut self, at: usize, value: u8) {
+        let memory = self.0.get_mut();
+        memory.lock();
+        memory.steps.push(Step::Store(at, value));
+        while let Some(step) = memory.steps.pop() {
+            memory.run(step);
+        }
+    }
+
     /// Constants that the GPU writes from its own commands, on the thread that reads, too.
     pub(super) fn write_inline(&mut self, at: usize, bytes: &[u8]) {
         let memory = self.0.get_mut();

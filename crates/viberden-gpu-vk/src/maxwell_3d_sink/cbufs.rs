@@ -505,6 +505,25 @@ impl CbufCacheEntry {
         }
     }
 
+    /// Whether the inline writes since the last check changed nothing that this check relies on: the
+    /// bytes, and the watch of their pages, which a write anywhere in a page ends.
+    #[inline]
+    fn is_away_from_inline_writes(&self, inline: &InlinePageEpochTable) -> bool {
+        if self.phys_line_count > 0 && self.page_stamps.is_none() {
+            inline.line_span_clean(
+                self.phys_start_line,
+                self.phys_line_count,
+                self.inline_page_seq,
+            )
+        } else {
+            inline.span_clean(
+                self.phys_start_pg,
+                self.phys_page_count,
+                self.inline_page_seq,
+            )
+        }
+    }
+
     /// Takes over the number of the region after inline writes to other bytes of it. `epochs` tell
     /// that nobody else wrote.
     fn follow_inline_writes(
@@ -685,10 +704,6 @@ impl CbufReadCache {
     }
 
     #[inline]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one chain of shortcuts, each of which needs what the one before found out"
-    )]
     fn read_cached_tracked_with_epochs(
         &mut self,
         address: GpuVAddr,
@@ -763,19 +778,7 @@ impl CbufReadCache {
                             ));
                         }
                         if epochs.non_inline == Some(entry.non_inline_write_epoch)
-                            && ((entry.phys_line_count > 0
-                                && self.inline_page_epochs.line_span_clean(
-                                    entry.phys_start_line,
-                                    entry.phys_line_count,
-                                    entry.inline_page_seq,
-                                ))
-                                || (entry.phys_line_count == 0
-                                    && entry.phys_page_count > 0
-                                    && self.inline_page_epochs.span_clean(
-                                        entry.phys_start_pg,
-                                        entry.phys_page_count,
-                                        entry.inline_page_seq,
-                                    )))
+                            && entry.is_away_from_inline_writes(&self.inline_page_epochs)
                         {
                             entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
                             entry.global_write_epoch = global_ep;
@@ -954,19 +957,7 @@ impl CbufReadCache {
                     ));
                 }
                 if cur_non_inline == Some(entry.non_inline_write_epoch)
-                    && ((entry.phys_line_count > 0
-                        && self.inline_page_epochs.line_span_clean(
-                            entry.phys_start_line,
-                            entry.phys_line_count,
-                            entry.inline_page_seq,
-                        ))
-                        || (entry.phys_line_count == 0
-                            && entry.phys_page_count > 0
-                            && self.inline_page_epochs.span_clean(
-                                entry.phys_start_pg,
-                                entry.phys_page_count,
-                                entry.inline_page_seq,
-                            )))
+                    && entry.is_away_from_inline_writes(&self.inline_page_epochs)
                 {
                     entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
                     entry.global_write_epoch = global_ep;
@@ -2201,7 +2192,8 @@ mod inline_coherence_tests {
                     cache.on_submit_boundary();
                 }
                 if bus.roll(3) == 0 {
-                    let at = usize::try_from(bus.roll(PAGES as u64)).unwrap() * PAGE + 0x40;
+                    let place = usize::try_from(bus.roll(2)).unwrap() * 0x100 + 0x40;
+                    let at = usize::try_from(bus.roll(PAGES as u64)).unwrap() * PAGE + place;
                     let bytes = [u8::try_from(bus.roll(256)).unwrap(); 16];
                     bus.write_inline(at, &bytes);
                     cache.on_inline_cbuf_writes(&[(VA + at as u64, &bytes)]);
@@ -2211,6 +2203,13 @@ mod inline_coherence_tests {
                     let address = GpuVAddr::new(VA + at as u64);
                     cache.read_cached_span_fast(address, len, bus).unwrap()
                 };
+                if bus.roll(8) == 0 {
+                    // Long enough without a write for its pages to be watched.
+                    for _ in 0..10 {
+                        cache.on_submit_boundary();
+                        let _ = read(&mut cache, &mut bus);
+                    }
+                }
                 bus.race();
                 for _ in 0..=bus.roll(2) {
                     let _ = read(&mut cache, &mut bus);
@@ -2224,6 +2223,39 @@ mod inline_coherence_tests {
                     "{seed} {round}"
                 );
             }
+        }
+    }
+
+    /// An inline write ends the watch of the page, also for the constants next to its own.
+    #[test]
+    fn a_store_after_inline_constants_in_the_same_page_is_seen() {
+        use crate::maxwell_3d_sink::racing_bus::{RacingBus, VA};
+        // The write comes before the first and before the second cache is asked.
+        for is_direct in [true, false] {
+            let mut bus = RacingBus::new(0);
+            let mut cache = CbufReadCache::default();
+            let next_submission = |cache: &mut CbufReadCache, bus: &mut RacingBus| {
+                cache.on_submit_boundary();
+                let address = GpuVAddr::new(VA);
+                cache.read_cached_span_fast(address, 64, bus).unwrap()
+            };
+            for _ in 0..12 {
+                let _ = next_submission(&mut cache, &mut bus);
+            }
+            let looks = bus.looks();
+            let _ = next_submission(&mut cache, &mut bus);
+            assert_eq!(bus.looks(), looks, "the page is watched");
+
+            bus.write_inline(0x100, &[1; 16]);
+            cache.on_inline_cbuf_writes(&[(VA + 0x100, &[1; 16])]);
+            if !is_direct {
+                cache.direct_cache.fill(CbufDirectSlot::default());
+            }
+            let _ = next_submission(&mut cache, &mut bus);
+
+            bus.store(0, 9);
+            let seen = next_submission(&mut cache, &mut bus);
+            assert_eq!(seen.as_slice()[0], 9, "direct: {is_direct}");
         }
     }
 

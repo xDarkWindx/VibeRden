@@ -1946,13 +1946,14 @@ impl Maxwell3dVkSession {
             } else {
                 Ok(())
             };
-            let is_done = submit_res.is_ok() && self.wait_all_in_flight_batches().is_ok();
             if submit_res.is_ok() {
                 self.pending_coherence_commits.clear();
             } else {
                 self.rollback_pending_coherence();
             }
-            let readbacks = submit_res.and_then(|()| {
+            let done = submit_res.and_then(|()| self.wait_all_in_flight_batches());
+            let is_done = done.is_ok();
+            let readbacks = done.and_then(|()| {
                 if zero_draw {
                     Ok((Vec::new(), Vec::new(), Vec::new()))
                 } else {

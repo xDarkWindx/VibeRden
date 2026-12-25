@@ -59,8 +59,8 @@ struct DispatchObjects {
     texel_buffers: Vec<TransientTexelBuffer>,
     sampled_images: Vec<TransientImage>,
     descriptors: vk::DescriptorPool,
-    /// Content of the textures in the cache whose texels are not in a command buffer yet.
-    unsent_textures: Vec<u64>,
+    /// Textures in the cache whose texels are not in a command buffer yet.
+    unsent_textures: Vec<ResidentTextureKey>,
 }
 
 impl DispatchObjects {
@@ -153,7 +153,7 @@ impl Maxwell3dVkSession {
             // Commands that name them may be in the open batch already.
             let unsent = std::mem::take(&mut objects.unsent_textures);
             let retired = &mut objects.transient.retired_textures;
-            self.evict_resident_textures_by_content_ids(&unsent, retired);
+            self.evict_resident_textures(&unsent, retired);
             self.retire(objects.into_transient());
         }
         output
@@ -525,7 +525,7 @@ impl Maxwell3dVkSession {
                     astc_gpu_block_dims: None,
                 });
                 let _ = img.image;
-                unsent_textures.push(res_key.content_id);
+                unsent_textures.push(res_key);
                 self.insert_resident_texture(res_key, img, &mut transient.retired_textures);
                 resident_static_sampled_views.push((tex.binding, view, sampler));
             }

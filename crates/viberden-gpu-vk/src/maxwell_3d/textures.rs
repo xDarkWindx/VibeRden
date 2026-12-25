@@ -346,6 +346,15 @@ impl Maxwell3dVkSession {
             .filter(|(k, _)| id_set.contains(&k.content_id))
             .map(|(k, _)| *k)
             .collect();
+        self.evict_resident_textures(&keys, retired);
+    }
+
+    /// Takes the images of `keys` out of the cache and out of the slots that they are bound to.
+    pub(super) fn evict_resident_textures(
+        &mut self,
+        keys: &[ResidentTextureKey],
+        retired: &mut Vec<ResidentTextureImage>,
+    ) {
         if keys.is_empty() {
             return;
         }
@@ -356,7 +365,7 @@ impl Maxwell3dVkSession {
         // and invalidate cached descriptor sets referencing retired views.
         let mut retired_images: HashSet<vk::Image> = HashSet::with_capacity(keys.len());
         for key in keys {
-            if let Some(removed) = self.resident_textures.remove(&key) {
+            if let Some(removed) = self.resident_textures.remove(key) {
                 self.resident_texture_bytes = self
                     .resident_texture_bytes
                     .saturating_sub(removed.image.byte_size);

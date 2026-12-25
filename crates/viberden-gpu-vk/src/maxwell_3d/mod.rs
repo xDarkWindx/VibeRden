@@ -23,6 +23,7 @@ mod pipeline;
 mod pipeline_cache_saver;
 mod pipeline_disk_cache;
 mod present;
+mod recent_pool;
 mod requests;
 mod resident_draw;
 mod ssbos;
@@ -113,6 +114,7 @@ pub use pipeline_disk_cache::{
 };
 pub(crate) use pipeline_disk_cache::{fnv1a_64, fnv1a_128_fast};
 use present::LastPresentedSource;
+use recent_pool::RecentPool;
 pub(crate) use requests::{
     DirtySurfaceReadback, DrawKind, FusedDrawRequest, GuestLevel, HeapDrawInput, ResidentBlit2dReq,
     ResidentBlit2dResult, ResidentClearColorReq, ResidentClearResult, ResidentClearZetaReq,
@@ -184,6 +186,10 @@ pub type Maxwell3dResourceReadbacks = (Vec<(u32, Vec<u8>)>, Vec<(u32, Vec<u8>)>)
 
 /// Maximum simultaneous color attachments supported in Maxwell 3D MRT (`RT0..RT7`).
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
+
+/// Free images of copies to keep: more than a frame takes, with those that the card still reads.
+const MAX_FREE_COPY_IMAGES: usize = 256;
+const MAX_FREE_COPY_BYTES: usize = 256 << 20;
 
 const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -433,7 +439,8 @@ pub struct Maxwell3dVkSession {
     pending_ops: u32,
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
     free_batch_slots: Vec<FreeBatchSlot>,
-    feedback_image_pool: Vec<PooledFeedbackImage>,
+    /// Images of copies that nobody uses.
+    feedback_image_pool: RecentPool<PooledFeedbackImage>,
     surface_image_pool: SurfaceImagePool,
     heap_images: HeapImages,
     feedback_copy_cache: FxHashMap<FeedbackCopyKey, CachedFeedbackImage>,
@@ -654,7 +661,7 @@ impl Maxwell3dVkSession {
             pending_ops: 0,
             in_flight_batches: std::collections::VecDeque::new(),
             free_batch_slots: Vec::new(),
-            feedback_image_pool: Vec::new(),
+            feedback_image_pool: RecentPool::new(MAX_FREE_COPY_IMAGES, MAX_FREE_COPY_BYTES),
             surface_image_pool: SurfaceImagePool::default(),
             heap_images: HeapImages::default(),
             feedback_copy_cache: FxHashMap::default(),
@@ -1002,7 +1009,7 @@ impl Maxwell3dVkSession {
         for (_, cached) in std::mem::take(&mut self.mip_chain_cache) {
             cached.fb.destroy(dev);
         }
-        for fb in std::mem::take(&mut self.feedback_image_pool) {
+        for fb in self.feedback_image_pool.take_all() {
             fb.destroy(dev);
         }
         self.surface_image_pool.destroy(dev);

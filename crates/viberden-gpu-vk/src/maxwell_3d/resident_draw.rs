@@ -585,8 +585,8 @@ impl Maxwell3dVkSession {
                     let cache_key = (resolved_h, shape.width, shape.height, shape.format);
                     let shape_mismatch =
                         self.feedback_copy_cache.get(&cache_key).is_some_and(|c| {
-                            c.fb.array_layers != shape.array_layers
-                                || c.fb.sample_count != shape.sample_count
+                            c.fb.shape.array_layers != shape.array_layers
+                                || c.fb.shape.sample_count != shape.sample_count
                         });
                     if shape_mismatch && let Some(old) = self.feedback_copy_cache.remove(&cache_key)
                     {

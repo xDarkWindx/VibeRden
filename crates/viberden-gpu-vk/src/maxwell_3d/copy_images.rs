@@ -160,19 +160,12 @@ impl MipChainCopy {
 impl Maxwell3dVkSession {
     /// An image of copies of `shape`, one that is no longer used if there is any.
     pub(super) fn take_copy_image(&mut self, shape: CopyImageShape) -> Res<PooledFeedbackImage> {
-        if let Some(pos) = self.feedback_image_pool.iter().position(|p| {
-            CopyImageShape {
-                width: p.width,
-                height: p.height,
-                mip_levels: p.mip_levels,
-                array_layers: p.array_layers,
-                kind: p.kind,
-                format: p.base_format,
-                sample_count: p.sample_count,
-            } == shape
-        }) {
-            return Ok(self.feedback_image_pool.swap_remove(pos));
+        if let Some(kept) = self.feedback_image_pool.take(&shape) {
+            return Ok(kept);
         }
+        self.perf
+            .wk_copy_images_made
+            .fetch_add(1, Ordering::Relaxed);
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let usage = vk::ImageUsageFlags::TRANSFER_DST
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
@@ -206,14 +199,12 @@ impl Maxwell3dVkSession {
                 flags,
             )?
         };
+        let (_, dev) = dev_handles(ctx)?;
+        // SAFETY: `image` was made on `dev` just now.
+        let size = unsafe { dev.get_image_memory_requirements(image) }.size;
         Ok(PooledFeedbackImage {
-            width: shape.width,
-            height: shape.height,
-            mip_levels: shape.mip_levels,
-            array_layers: shape.array_layers,
-            kind: shape.kind,
-            base_format: shape.format,
-            sample_count: shape.sample_count,
+            shape,
+            bytes: usize::try_from(size).unwrap_or(usize::MAX),
             image,
             memory,
             views: FxHashMap::default(),

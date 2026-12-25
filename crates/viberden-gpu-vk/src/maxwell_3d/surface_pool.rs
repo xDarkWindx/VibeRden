@@ -1,10 +1,9 @@
 //! Images of render targets that are gone, kept for the next target of the same shape. Games lay
 //! several targets over the same memory, so the same few are replaced in every frame.
 
-use std::collections::VecDeque;
-
 use ash::vk;
 
+use super::recent_pool::{Kept, RecentPool};
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{
     FxHashMap, ResidentSurfaceEntry, ResidentSurfacePackingMeta, ResidentSurfaceViewKey,
@@ -49,20 +48,30 @@ impl PooledSurfaceImage {
     }
 }
 
-/// The images, the one that came first in front.
-#[derive(Default)]
-pub(super) struct SurfaceImagePool {
-    images: VecDeque<PooledSurfaceImage>,
-    bytes: usize,
+impl Kept for PooledSurfaceImage {
+    type Shape = SurfaceImageShape;
+
+    fn shape(&self) -> &SurfaceImageShape {
+        &self.shape
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+pub(super) struct SurfaceImagePool(RecentPool<PooledSurfaceImage>);
+
+impl Default for SurfaceImagePool {
+    fn default() -> Self {
+        Self(RecentPool::new(MAX_IMAGES, MAX_BYTES))
+    }
 }
 
 impl SurfaceImagePool {
     /// Takes out an image of `shape`.
     pub(super) fn take(&mut self, shape: &SurfaceImageShape) -> Option<PooledSurfaceImage> {
-        let newest = self.images.iter().rposition(|kept| kept.shape == *shape)?;
-        let kept = self.images.remove(newest)?;
-        self.bytes = self.bytes.saturating_sub(kept.bytes);
-        Some(kept)
+        self.0.take(shape)
     }
 
     /// Keeps the image of `surface`, which no GPU work refers to any more, and adds those that
@@ -82,8 +91,7 @@ impl SurfaceImagePool {
         if !fits {
             return Some(surface);
         }
-        self.bytes = self.bytes.saturating_add(surface.footprint_bytes);
-        self.images.push_back(PooledSurfaceImage {
+        let image = PooledSurfaceImage {
             shape: SurfaceImageShape {
                 width: surface.key.width,
                 height: surface.key.height,
@@ -97,22 +105,15 @@ impl SurfaceImagePool {
             image: surface.image,
             memory: surface.memory,
             views: surface.views,
-        });
-        while self.images.len() > MAX_IMAGES || self.bytes > MAX_BYTES {
-            let Some(oldest) = self.images.pop_front() else {
-                break;
-            };
-            self.bytes = self.bytes.saturating_sub(oldest.bytes);
-            dropped.push(oldest);
-        }
+        };
+        self.0.put(image, dropped);
         None
     }
 
     pub(super) fn destroy(&mut self, dev: &ash::Device) {
-        for kept in self.images.drain(..) {
+        for kept in self.0.take_all() {
             kept.destroy(dev);
         }
-        self.bytes = 0;
     }
 }
 
@@ -184,31 +185,17 @@ mod tests {
     }
 
     #[test]
-    fn a_full_pool_lets_the_oldest_images_go() {
+    fn the_image_of_a_target_that_is_gone_serves_one_of_its_shape() {
         let mut pool = SurfaceImagePool::default();
         let mut dropped = Vec::new();
-        // Images that nobody asks for again fill the pool.
-        for image in 1..=128 {
-            assert!(pool.put(surface(16, 1024, image), &mut dropped).is_none());
-        }
-        assert!(dropped.is_empty());
-        assert!(pool.put(surface(64, 1024, 500), &mut dropped).is_none());
-        let gone = |dropped: &[PooledSurfaceImage]| -> Vec<u64> {
-            dropped.iter().map(|kept| kept.image.as_raw()).collect()
-        };
-        assert_eq!(gone(&dropped), [1]);
-        assert_eq!(pool.take(&shape(64)).unwrap().image.as_raw(), 500);
-        assert!(pool.take(&shape(64)).is_none());
-        // One large image takes the room of many.
-        let large = MAX_BYTES - 1024;
-        assert!(pool.put(surface(64, large, 501), &mut dropped).is_none());
-        assert_eq!((pool.images.len(), pool.bytes), (2, MAX_BYTES));
-        assert_eq!(pool.take(&shape(16)).unwrap().image.as_raw(), 128);
-        assert_eq!(pool.bytes, large);
+        assert!(pool.put(surface(16, 1024, 1), &mut dropped).is_none());
+        assert!(pool.put(surface(64, 1024, 2), &mut dropped).is_none());
+        assert_eq!(pool.take(&shape(16)).unwrap().image.as_raw(), 1);
+        assert!(pool.take(&shape(16)).is_none());
         // What can never fit is given back.
-        assert!(
-            pool.put(surface(64, MAX_BYTES + 1, 502), &mut dropped)
-                .is_some()
-        );
+        let too_large = surface(64, MAX_BYTES + 1, 3);
+        assert!(pool.put(too_large, &mut dropped).is_some());
+        assert!(dropped.is_empty());
+        assert_eq!(pool.take(&shape(64)).unwrap().image.as_raw(), 2);
     }
 }

@@ -4276,7 +4276,7 @@ impl CliPerfTiming {
 
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
-            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} fb={:.1} n={} mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1}",
+            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} fb={:.1} n={} made={} mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1}",
             Millis(p.draw_ns),
             Millis(p.draw_pre_ns),
             Millis(p.draw_sh_ns),
@@ -4340,6 +4340,7 @@ impl CliPerfTiming {
             p.wk_overlap_evicts,
             Millis(p.wk_fb_ns),
             p.wk_fb_copies,
+            p.wk_copy_images_made,
             p.wk_mc_copies,
             p.wk_mc_misses,
             p.wk_mc_evicts,

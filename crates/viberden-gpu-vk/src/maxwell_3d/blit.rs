@@ -6,15 +6,14 @@ use ash::vk;
 use ash::vk::{BufferUsageFlags as BufUse, ImageLayout as Lay, MemoryPropertyFlags as Mpf};
 
 use super::barriers::cmd_resident_surface_barrier;
-use super::copy_images::CopyImageKind;
+use super::copy_images::{CopyImageKind, CopyImageShape};
 use super::fused_draw::DrawTransient;
 use super::perf::Vk3dPerfAtomics;
 use super::requests::{ResidentBlit2dReq, ResidentBlit2dResult};
-use super::targets::PooledFeedbackImage;
 use super::{COLOR_LAYERS, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::maxwell_3d_state::MaxwellDepthFormat;
-use crate::resident_surfaces::{FxHashMap, ranges_overlap};
+use crate::resident_surfaces::ranges_overlap;
 use crate::resources::{
     VkBufferEntry, compatible_formats_for, create_2d_image_mutable_with_formats, dev_handles,
 };
@@ -228,42 +227,15 @@ impl Maxwell3dVkSession {
 
         let depth_to_r32_blit_img = if is_depth_to_color_blit {
             let (w, h) = (req.src_key.width, req.src_key.height);
-            let pooled = if let Some(pos) = self.feedback_image_pool.iter().position(|p| {
-                p.width == w
-                    && p.height == h
-                    && p.mip_levels == 1
-                    && p.array_layers == 1
-                    && p.kind == CopyImageKind::Flat
-                    && p.base_format == vk::Format::R32_SFLOAT
-                    && p.sample_count == vk::SampleCountFlags::TYPE_1
-            }) {
-                self.feedback_image_pool.swap_remove(pos)
-            } else {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let (img, mem) = create_2d_image_mutable_with_formats(
-                    ctx,
-                    w,
-                    h,
-                    vk::Format::R32_SFLOAT,
-                    &[],
-                    vk::SampleCountFlags::TYPE_1,
-                    vk::ImageUsageFlags::TRANSFER_DST
-                        .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
-                        .bitor(vk::ImageUsageFlags::SAMPLED),
-                )?;
-                PooledFeedbackImage {
-                    width: w,
-                    height: h,
-                    mip_levels: 1,
-                    array_layers: 1,
-                    kind: CopyImageKind::Flat,
-                    base_format: vk::Format::R32_SFLOAT,
-                    sample_count: vk::SampleCountFlags::TYPE_1,
-                    image: img,
-                    memory: mem,
-                    views: FxHashMap::default(),
-                }
-            };
+            let pooled = self.take_copy_image(CopyImageShape {
+                width: w,
+                height: h,
+                mip_levels: 1,
+                array_layers: 1,
+                kind: CopyImageKind::Flat,
+                format: vk::Format::R32_SFLOAT,
+                sample_count: vk::SampleCountFlags::TYPE_1,
+            })?;
             let vk_img = pooled.image;
             transient.pooled_feedback_images.push(pooled);
             Some(vk_img)

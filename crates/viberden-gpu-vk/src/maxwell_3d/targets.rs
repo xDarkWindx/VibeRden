@@ -8,9 +8,10 @@ use ash::vk::ImageLayout as Lay;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 
 use super::compute::ResidentComputeState;
-use super::copy_images::CopyImageKind;
+use super::copy_images::CopyImageShape;
 use super::formats::map_rt_format_to_vk;
 use super::fused_draw::DrawTransient;
+use super::recent_pool::{Kept, RecentPool};
 use super::surface_pool::SurfaceImagePool;
 use super::target_io::record_depth_fallback_if_emulated;
 use super::viewport::scale_session_extent;
@@ -271,13 +272,9 @@ impl TransientGraphicsStorageImage {
 }
 
 pub(super) struct PooledFeedbackImage {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) mip_levels: u32,
-    pub(super) array_layers: u32,
-    pub(super) kind: CopyImageKind,
-    pub(super) base_format: vk::Format,
-    pub(super) sample_count: vk::SampleCountFlags,
+    pub(super) shape: CopyImageShape,
+    /// Device memory that it takes.
+    pub(super) bytes: usize,
     pub(super) image: vk::Image,
     pub(super) memory: vk::DeviceMemory,
     pub(super) views: FxHashMap<ResidentSurfaceViewKey, vk::ImageView>,
@@ -383,11 +380,11 @@ impl PooledFeedbackImage {
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: aspect,
                 base_mip_level: 0,
-                level_count: self.mip_levels.max(1),
+                level_count: self.shape.mip_levels.max(1),
                 base_array_layer: 0,
-                layer_count: self.array_layers.max(1),
+                layer_count: self.shape.array_layers.max(1),
             });
-        // SAFETY: `dev` and `self.image` are live; `vk_format` is compatible with `self.base_format`.
+        // SAFETY: `dev` and `self.image` are live; `vk_format` is compatible with its format.
         let view = unsafe { dev.create_image_view(&view_info, None) }
             .map_err(|e| vk_err("vkCreateImageView", e))?;
         self.views.insert(view_key, view);
@@ -412,14 +409,25 @@ impl PooledFeedbackImage {
     }
 }
 
+impl Kept for PooledFeedbackImage {
+    type Shape = CopyImageShape;
+
+    fn shape(&self) -> &CopyImageShape {
+        &self.shape
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 pub(super) fn reclaim_transient_pools(
-    feedback_image_pool: &mut Vec<PooledFeedbackImage>,
+    feedback_image_pool: &mut RecentPool<PooledFeedbackImage>,
     depth_to_r32_pool: &mut Vec<VkBufferEntry>,
     surface_image_pool: &mut SurfaceImagePool,
     compute_state: &mut ResidentComputeState,
     transient: &mut DrawTransient,
 ) {
-    const MAX_POOLED_FEEDBACK_IMAGES: usize = 64;
     const MAX_POOLED_DEPTH_R32_BUFS: usize = 8;
     const MAX_COMPUTE_BUF_POOL: usize = 512;
     const MAX_COMPUTE_IMG_POOL: usize = 256;
@@ -428,13 +436,8 @@ pub(super) fn reclaim_transient_pools(
         .into_iter()
         .filter_map(|surface| surface_image_pool.put(surface, &mut transient.dropped_images))
         .collect();
-    while let Some(fb) = transient.pooled_feedback_images.pop() {
-        if feedback_image_pool.len() < MAX_POOLED_FEEDBACK_IMAGES {
-            feedback_image_pool.push(fb);
-        } else {
-            transient.pooled_feedback_images.push(fb);
-            break;
-        }
+    for copy in std::mem::take(&mut transient.pooled_feedback_images) {
+        feedback_image_pool.put(copy, &mut transient.pooled_feedback_images);
     }
     while let Some(buf) = transient.pooled_depth_to_r32_bufs.pop() {
         if depth_to_r32_pool.len() < MAX_POOLED_DEPTH_R32_BUFS {

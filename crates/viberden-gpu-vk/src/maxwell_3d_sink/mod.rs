@@ -383,6 +383,8 @@ pub struct VkMaxwell3dSink {
     scratch_raw_watched_desc_words: Vec<(GpuVAddr, [u32; 8])>,
     scratch_compute_rw_meta: Vec<compute_ssbos::WrittenWindow>,
     scratch_written_ranges: Vec<written_ssbos::WrittenRange>,
+    scratch_early_copies: Vec<crate::maxwell_3d::EarlyCopy>,
+    scratch_uploaded_draw_textures: Vec<(u64, bool)>,
     scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     scratch_ctx_rts: Vec<Option<Maxwell3dRenderTarget>>,
     scratch_ctx_formats: Vec<MaxwellRtFormat>,
@@ -392,8 +394,11 @@ pub struct VkMaxwell3dSink {
     scratch_res_tex_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     scratch_ssbo_acc: StageSsboAcc,
     scratch_ssbo_owners: Vec<SsboRangeOwner>,
-    rt_zeta_memo: Vec<RtZetaMemo>,
+    last_rt_zeta: Option<(u64, RtZetaMemo)>,
+    rt_zeta_memo: FxHashMap<u64, RtZetaMemo>,
+    draw_seq: u64,
     stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
+    stage_tex_bank_seen: [Box<[u64; 1024]>; 2],
     draw_shaders_cache: FxHashMap<(u64, u64, u64), LastDrawShadersCache>,
     draw_preambles: ByDrawState<Box<LastDrawPreambleCache>>,
     local_dirty_ssbo_spans: FxHashMap<u64, dirty_ssbo::DirtySsboSpanPair>,
@@ -643,6 +648,8 @@ impl VkMaxwell3dSink {
             scratch_raw_watched_desc_words: Vec::new(),
             scratch_compute_rw_meta: Vec::new(),
             scratch_written_ranges: Vec::new(),
+            scratch_early_copies: Vec::new(),
+            scratch_uploaded_draw_textures: Vec::new(),
             scratch_worker_ssbos: Vec::new(),
             scratch_ctx_rts: Vec::new(),
             scratch_ctx_formats: Vec::new(),
@@ -652,8 +659,11 @@ impl VkMaxwell3dSink {
             scratch_res_tex_ranges: Vec::new(),
             scratch_ssbo_acc: StageSsboAcc::default(),
             scratch_ssbo_owners: Vec::new(),
-            rt_zeta_memo: Vec::new(),
+            last_rt_zeta: None,
+            rt_zeta_memo: FxHashMap::default(),
+            draw_seq: 0,
             stage_tex_bank_memo: [FxHashMap::default(), FxHashMap::default()],
+            stage_tex_bank_seen: [Box::new([0u64; 1024]), Box::new([0u64; 1024])],
             draw_shaders_cache: FxHashMap::default(),
             draw_preambles: ByDrawState::default(),
             local_dirty_ssbo_spans: FxHashMap::default(),
@@ -708,8 +718,13 @@ impl VkMaxwell3dSink {
         if self.pending_async.count.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
-        let tx = self.ensure_worker()?.clone();
-        self.pending_async.flush_with_tx(&tx).inspect_err(|_| {
+        if self.worker.is_none() {
+            let _ = self.ensure_worker()?;
+        }
+        let Some(ref w) = self.worker else {
+            return Err(GpuExecError::InvalidSurface("vk_worker_unavailable"));
+        };
+        self.pending_async.flush_with_tx(&w.tx).inspect_err(|_| {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
         })
     }
@@ -770,8 +785,13 @@ impl VkMaxwell3dSink {
     }
 
     fn send_async_worker_msg(&mut self, msg: WorkerMsg) -> Result<(), GpuExecError> {
-        let tx = self.ensure_worker()?.clone();
-        self.pending_async.push(msg, &tx).inspect_err(|_| {
+        if self.worker.is_none() {
+            let _ = self.ensure_worker()?;
+        }
+        let Some(ref w) = self.worker else {
+            return Err(GpuExecError::InvalidSurface("vk_worker_unavailable"));
+        };
+        self.pending_async.push(msg, &w.tx).inspect_err(|_| {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
         })
     }
@@ -1118,6 +1138,7 @@ impl VkMaxwell3dSink {
         self.has_optimistic_snapshots = false;
         self.mirror = SurfaceMirror::default();
         self.cached_bindless_heap = None;
+        self.last_rt_zeta = None;
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();
         self.stage_tex_bank_memo[1].clear();
@@ -1356,6 +1377,7 @@ impl VkMaxwell3dSink {
     fn on_worker_error(&mut self, msg: String) {
         self.last_vk_error = Some(msg);
         self.cached_bindless_heap = None;
+        self.last_rt_zeta = None;
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();
         self.stage_tex_bank_memo[1].clear();
@@ -1621,6 +1643,7 @@ impl VkMaxwell3dSink {
         self.has_optimistic_snapshots = false;
         self.mirror = SurfaceMirror::default();
         self.cached_bindless_heap = None;
+        self.last_rt_zeta = None;
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();
         self.stage_tex_bank_memo[1].clear();

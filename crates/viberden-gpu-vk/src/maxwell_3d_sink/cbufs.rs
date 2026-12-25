@@ -141,22 +141,20 @@ fn alloc_shared_cbuf_arc_cold(
 
 const INLINE_PAGE_EPOCH_SLOTS: usize = 1024;
 const INLINE_PAGE_EPOCH_MASK_U64: u64 = (INLINE_PAGE_EPOCH_SLOTS as u64) - 1;
+const INLINE_LINE_EPOCH_SLOTS: usize = 4096;
+const INLINE_LINE_EPOCH_MASK_U64: u64 = (INLINE_LINE_EPOCH_SLOTS as u64) - 1;
 const INLINE_REGION_EPOCH_SLOTS: usize = 256;
 const INLINE_REGION_EPOCH_MASK_USIZE: usize = INLINE_REGION_EPOCH_SLOTS - 1;
 const MAX_INLINE_TRACKED_PAGES: u64 = 16;
+const MAX_INLINE_TRACKED_LINES: u64 = 32;
 
 /// L1-resident direct-mapped table recording the latest monotonic sequence number of tracked
-/// `BackOp::InlineCbufBatch` writes touching each 4 KiB physical page bucket (`(pa >> 12) & 1023`)
-/// and each 2 MiB physical region bucket (`(pa >> 21) & 255`).
-///
-/// Recording an inline write performs one L1 store per touched 4 KiB page and 2 MiB region (`O(1)`,
-/// zero `HashMap` probes or allocations). Cache readers combine `bus.non_inline_write_epoch()` with
-/// [`Self::span_clean`] to validate untouched entries in O(pages) even when inline constant-buffer
-/// updates share the same 2 MiB physical region, and use [`Self::region_touched_since`] to skip
-/// refreshing `physical_region_write_epoch` when inline writes only touched other 2 MiB regions.
-/// Hash collisions are strictly conservative (fall through to normal revalidation, never false hits).
+/// `BackOp::InlineCbufBatch` writes touching each 256-byte physical line (`(pa >> 8) & 4095`),
+/// each 4 KiB physical page bucket (`(pa >> 12) & 1023`), and each 2 MiB physical region bucket
+/// (`(pa >> 21) & 255`).
 pub(crate) struct InlinePageEpochTable {
     seq: u64,
+    line_slots: Box<[u64; INLINE_LINE_EPOCH_SLOTS]>,
     slots: Box<[u64; INLINE_PAGE_EPOCH_SLOTS]>,
     region_slots: Box<[u64; INLINE_REGION_EPOCH_SLOTS]>,
 }
@@ -165,6 +163,7 @@ impl Default for InlinePageEpochTable {
     fn default() -> Self {
         Self {
             seq: 0,
+            line_slots: Box::new([0u64; INLINE_LINE_EPOCH_SLOTS]),
             slots: Box::new([0u64; INLINE_PAGE_EPOCH_SLOTS]),
             region_slots: Box::new([0u64; INLINE_REGION_EPOCH_SLOTS]),
         }
@@ -175,6 +174,11 @@ impl InlinePageEpochTable {
     #[inline]
     pub(crate) const fn seq(&self) -> u64 {
         self.seq
+    }
+
+    #[inline]
+    fn line_slot_index(line: u64) -> usize {
+        usize::try_from(line & INLINE_LINE_EPOCH_MASK_U64).unwrap_or(0)
     }
 
     #[inline]
@@ -199,6 +203,13 @@ impl InlinePageEpochTable {
                 continue;
             }
             let end_incl = pa.saturating_add(slice.len() as u64).saturating_sub(1);
+            let start_line = pa >> 8;
+            let end_line = end_incl >> 8;
+            for line in start_line..=end_line {
+                if let Some(lslot) = self.line_slots.get_mut(Self::line_slot_index(line)) {
+                    *lslot = next;
+                }
+            }
             let start_pg = pa >> 12;
             let end_pg = end_incl >> 12;
             for pg in start_pg..=end_pg {
@@ -215,6 +226,23 @@ impl InlinePageEpochTable {
                 }
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn line_span_clean(&self, start_line: u64, line_count: u8, since_seq: u64) -> bool {
+        if line_count == 0 {
+            return false;
+        }
+        if self.seq == since_seq {
+            return true;
+        }
+        for i in 0..u64::from(line_count) {
+            let idx = Self::line_slot_index(start_line.wrapping_add(i));
+            if self.line_slots.get(idx).copied().unwrap_or(u64::MAX) > since_seq {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -292,33 +320,33 @@ fn resolve_cbuf_phys_span(
     address: GpuVAddr,
     read_usize: usize,
     zeroed_any: bool,
-) -> (Option<u64>, usize, u64, u8, Option<usize>) {
+) -> (Option<u64>, usize, u64, u8, u64, u8, Option<usize>) {
     if read_usize == 0 {
-        return (None, 0, 0, 0, None);
+        return (None, 0, 0, 0, 0, 0, None);
     }
     if !zeroed_any {
         let phys = bus.resolve_single_span_phys(address, ByteLen::new(read_usize as u64));
         let phys_len = if phys.is_some() { read_usize } else { 0 };
-        let (spg, pcnt, ridx) = phys_span_meta(phys, phys_len);
-        return (phys, phys_len, spg, pcnt, ridx);
+        let (spg, pcnt, sln, lcnt, ridx) = phys_span_meta(phys, phys_len);
+        return (phys, phys_len, spg, pcnt, sln, lcnt, ridx);
     }
     match bus.resolve_single_span_phys_mapped_prefix(address, ByteLen::new(read_usize as u64)) {
-        Some((0, 0)) => (Some(0), 0, 0, 0, None),
+        Some((0, 0)) => (Some(0), 0, 0, 0, 0, 0, None),
         Some((pa, plen)) if plen > 0 && plen <= read_usize => {
-            let (spg, pcnt, ridx) = phys_span_meta(Some(pa), plen);
-            (Some(pa), plen, spg, pcnt, ridx)
+            let (spg, pcnt, sln, lcnt, ridx) = phys_span_meta(Some(pa), plen);
+            (Some(pa), plen, spg, pcnt, sln, lcnt, ridx)
         }
-        _ => (None, 0, 0, 0, None),
+        _ => (None, 0, 0, 0, 0, 0, None),
     }
 }
 
 #[inline]
-fn phys_span_meta(phys_start: Option<u64>, read_usize: usize) -> (u64, u8, Option<usize>) {
+fn phys_span_meta(phys_start: Option<u64>, read_usize: usize) -> (u64, u8, u64, u8, Option<usize>) {
     let Some(pa) = phys_start else {
-        return (0, 0, None);
+        return (0, 0, 0, 0, None);
     };
     if read_usize == 0 {
-        return (0, 0, None);
+        return (0, 0, 0, 0, None);
     }
     let end_incl = pa.saturating_add(read_usize as u64).saturating_sub(1);
     let start_pg = pa >> 12;
@@ -329,6 +357,14 @@ fn phys_span_meta(phys_start: Option<u64>, read_usize: usize) -> (u64, u8, Optio
     } else {
         0
     };
+    let start_line = pa >> 8;
+    let end_line = end_incl >> 8;
+    let lcount = end_line.saturating_sub(start_line).saturating_add(1);
+    let line_count = if lcount <= MAX_INLINE_TRACKED_LINES {
+        u8::try_from(lcount).unwrap_or(0)
+    } else {
+        0
+    };
     let start_reg = pa >> 21;
     let end_reg = end_incl >> 21;
     let region_idx = if start_reg == end_reg {
@@ -336,10 +372,10 @@ fn phys_span_meta(phys_start: Option<u64>, read_usize: usize) -> (u64, u8, Optio
     } else {
         None
     };
-    (start_pg, page_count, region_idx)
+    (start_pg, page_count, start_line, line_count, region_idx)
 }
 
-const CBUF_DIRECT_SLOTS: usize = 2048;
+const CBUF_DIRECT_SLOTS: usize = 8192;
 /// Largest `robustUniformBufferAccessSizeAlignment` that Vulkan allows.
 const UBO_RANGE_ROUNDING: u64 = 256;
 const CBUF_DIRECT_MASK: usize = CBUF_DIRECT_SLOTS - 1;
@@ -433,6 +469,8 @@ pub(super) struct CbufCacheEntry {
     phys_len: usize,
     phys_start_pg: u64,
     phys_page_count: u8,
+    phys_start_line: u64,
+    phys_line_count: u8,
     phys_region_idx: Option<usize>,
     region_write_epoch: Option<u64>,
     armed_invalidation_epoch: Option<u64>,
@@ -561,6 +599,20 @@ impl CbufReadCache {
     }
 
     #[inline]
+    pub(super) fn read_cached_span_fast(
+        &mut self,
+        address: GpuVAddr,
+        len_usize: usize,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<CbufData> {
+        let epochs = CbufEpochSnapshot::capture(bus, &self.dirty_ssbos);
+        self.read_cached_with_epochs(address, len_usize, len_usize, epochs, None, bus)
+            .ok()
+            .filter(|&(_, _, zeroed_any)| !zeroed_any)
+            .map(|(data, _, _)| data)
+    }
+
+    #[inline]
     fn read_cached_with_epochs(
         &mut self,
         address: GpuVAddr,
@@ -609,85 +661,130 @@ impl CbufReadCache {
         {
             let slot_idx = ds.slab_idx as usize;
             l1_slot = Some(slot_idx);
-            if let Some(entry) = self.slab.get_mut(slot_idx)
-                && !entry.zeroed_any
-                && entry.gmmu_mapping_gen == inval_gmmu
-                && entry.host_mapping_epoch == epochs.host
-            {
+            if let Some(entry) = self.slab.get_mut(slot_idx) {
                 let cur_submit_seq = self.submit_seq;
-                let is_armed = entry.page_stamps.is_some();
-                if epochs.armed.is_none() || is_armed || entry.submit_seq == cur_submit_seq {
-                    let cur_inline_seq = self.inline_page_epochs.seq();
-                    if entry.global_write_epoch == global_ep
-                        || (is_armed
-                            && entry.armed_invalidation_epoch.is_some()
-                            && entry.armed_invalidation_epoch == epochs.armed)
-                    {
-                        entry.global_write_epoch = global_ep;
-                        if let Some(ni) = epochs.non_inline {
-                            entry.non_inline_write_epoch = ni;
-                        }
-                        entry.inline_page_seq = cur_inline_seq;
-                        entry.submit_seq = cur_submit_seq;
-                        entry.consecutive_misses = 0;
-                        return Ok((entry.bytes.clone(), entry.cbuf_id, false, true, false));
+                let map_ok = if entry.zeroed_any {
+                    bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen)
+                        && bus.host_mapping_epoch() == entry.host_mapping_epoch
+                } else {
+                    entry.gmmu_mapping_gen == inval_gmmu && entry.host_mapping_epoch == epochs.host
+                };
+                if map_ok && entry.zeroed_any && entry.phys_addr == Some(0) && entry.phys_len == 0 {
+                    entry.global_write_epoch = global_ep;
+                    if let Some(ni) = epochs.non_inline {
+                        entry.non_inline_write_epoch = ni;
                     }
-                    if entry.phys_page_count > 0
-                        && epochs.non_inline == Some(entry.non_inline_write_epoch)
-                        && self.inline_page_epochs.span_clean(
-                            entry.phys_start_pg,
-                            entry.phys_page_count,
-                            entry.inline_page_seq,
-                        )
-                    {
-                        let prev_inline_seq = entry.inline_page_seq;
-                        entry.global_write_epoch = global_ep;
-                        entry.inline_page_seq = cur_inline_seq;
-                        entry.submit_seq = cur_submit_seq;
-                        entry.consecutive_misses = 0;
-                        if let Some(reg_idx) = entry.phys_region_idx
-                            && self
-                                .inline_page_epochs
-                                .region_touched_since(reg_idx, prev_inline_seq)
+                    entry.inline_page_seq = self.inline_page_epochs.seq();
+                    entry.submit_seq = cur_submit_seq;
+                    entry.consecutive_misses = 0;
+                    return Ok((entry.bytes.clone(), entry.cbuf_id, true, true, false));
+                }
+                if map_ok {
+                    let is_armed = entry.page_stamps.is_some();
+                    if epochs.armed.is_none() || is_armed || entry.submit_seq == cur_submit_seq {
+                        let cur_inline_seq = self.inline_page_epochs.seq();
+                        if entry.global_write_epoch == global_ep
+                            || (is_armed
+                                && entry.armed_invalidation_epoch.is_some()
+                                && entry.armed_invalidation_epoch == epochs.armed)
                         {
-                            entry.region_write_epoch = bus.physical_region_write_epoch(reg_idx);
+                            entry.global_write_epoch = global_ep;
+                            if let Some(ni) = epochs.non_inline {
+                                entry.non_inline_write_epoch = ni;
+                            }
+                            entry.inline_page_seq = cur_inline_seq;
+                            entry.submit_seq = cur_submit_seq;
+                            entry.consecutive_misses = 0;
+                            return Ok((
+                                entry.bytes.clone(),
+                                entry.cbuf_id,
+                                entry.zeroed_any,
+                                true,
+                                false,
+                            ));
                         }
-                        return Ok((entry.bytes.clone(), entry.cbuf_id, false, true, false));
-                    }
-                    if is_armed
-                        && let (Some(reg_idx), Some(saved_reg_armed)) =
-                            (entry.phys_region_idx, entry.armed_region_epoch)
-                        && bus.physical_region_armed_invalidation_epoch(reg_idx)
-                            == Some(saved_reg_armed)
-                    {
-                        entry.global_write_epoch = global_ep;
-                        if let Some(ni) = epochs.non_inline {
-                            entry.non_inline_write_epoch = ni;
+                        if epochs.non_inline == Some(entry.non_inline_write_epoch)
+                            && ((entry.phys_line_count > 0
+                                && self.inline_page_epochs.line_span_clean(
+                                    entry.phys_start_line,
+                                    entry.phys_line_count,
+                                    entry.inline_page_seq,
+                                ))
+                                || (entry.phys_line_count == 0
+                                    && entry.phys_page_count > 0
+                                    && self.inline_page_epochs.span_clean(
+                                        entry.phys_start_pg,
+                                        entry.phys_page_count,
+                                        entry.inline_page_seq,
+                                    )))
+                        {
+                            let prev_inline_seq = entry.inline_page_seq;
+                            entry.global_write_epoch = global_ep;
+                            entry.inline_page_seq = cur_inline_seq;
+                            entry.submit_seq = cur_submit_seq;
+                            entry.consecutive_misses = 0;
+                            if let Some(reg_idx) = entry.phys_region_idx
+                                && self
+                                    .inline_page_epochs
+                                    .region_touched_since(reg_idx, prev_inline_seq)
+                            {
+                                entry.region_write_epoch = bus.physical_region_write_epoch(reg_idx);
+                            }
+                            return Ok((
+                                entry.bytes.clone(),
+                                entry.cbuf_id,
+                                entry.zeroed_any,
+                                true,
+                                false,
+                            ));
                         }
-                        entry.inline_page_seq = cur_inline_seq;
-                        entry.armed_invalidation_epoch = epochs.armed;
-                        entry.submit_seq = cur_submit_seq;
-                        entry.consecutive_misses = 0;
-                        return Ok((entry.bytes.clone(), entry.cbuf_id, false, true, false));
-                    }
-                    if read_usize > 0
-                        && let (Some(reg_idx), Some(reg_ep)) =
-                            (entry.phys_region_idx, entry.region_write_epoch)
-                        && bus.physical_region_write_epoch(reg_idx) == Some(reg_ep)
-                    {
-                        entry.global_write_epoch = global_ep;
-                        if let Some(ni) = epochs.non_inline {
-                            entry.non_inline_write_epoch = ni;
-                        }
-                        entry.inline_page_seq = cur_inline_seq;
-                        entry.submit_seq = cur_submit_seq;
-                        if is_armed {
+                        if is_armed
+                            && let (Some(reg_idx), Some(saved_reg_armed)) =
+                                (entry.phys_region_idx, entry.armed_region_epoch)
+                            && bus.physical_region_armed_invalidation_epoch(reg_idx)
+                                == Some(saved_reg_armed)
+                        {
+                            entry.global_write_epoch = global_ep;
+                            if let Some(ni) = epochs.non_inline {
+                                entry.non_inline_write_epoch = ni;
+                            }
+                            entry.inline_page_seq = cur_inline_seq;
                             entry.armed_invalidation_epoch = epochs.armed;
-                            entry.armed_region_epoch =
-                                bus.physical_region_armed_invalidation_epoch(reg_idx);
+                            entry.submit_seq = cur_submit_seq;
+                            entry.consecutive_misses = 0;
+                            return Ok((
+                                entry.bytes.clone(),
+                                entry.cbuf_id,
+                                entry.zeroed_any,
+                                true,
+                                false,
+                            ));
                         }
-                        entry.consecutive_misses = 0;
-                        return Ok((entry.bytes.clone(), entry.cbuf_id, false, true, false));
+                        if read_usize > 0
+                            && let (Some(reg_idx), Some(reg_ep)) =
+                                (entry.phys_region_idx, entry.region_write_epoch)
+                            && bus.physical_region_write_epoch(reg_idx) == Some(reg_ep)
+                        {
+                            entry.global_write_epoch = global_ep;
+                            if let Some(ni) = epochs.non_inline {
+                                entry.non_inline_write_epoch = ni;
+                            }
+                            entry.inline_page_seq = cur_inline_seq;
+                            entry.submit_seq = cur_submit_seq;
+                            if is_armed {
+                                entry.armed_invalidation_epoch = epochs.armed;
+                                entry.armed_region_epoch =
+                                    bus.physical_region_armed_invalidation_epoch(reg_idx);
+                            }
+                            entry.consecutive_misses = 0;
+                            return Ok((
+                                entry.bytes.clone(),
+                                entry.cbuf_id,
+                                entry.zeroed_any,
+                                true,
+                                false,
+                            ));
+                        }
                     }
                 }
             }
@@ -803,13 +900,20 @@ impl CbufReadCache {
                         false,
                     ));
                 }
-                if entry.phys_page_count > 0
-                    && cur_non_inline == Some(entry.non_inline_write_epoch)
-                    && self.inline_page_epochs.span_clean(
-                        entry.phys_start_pg,
-                        entry.phys_page_count,
-                        entry.inline_page_seq,
-                    )
+                if cur_non_inline == Some(entry.non_inline_write_epoch)
+                    && ((entry.phys_line_count > 0
+                        && self.inline_page_epochs.line_span_clean(
+                            entry.phys_start_line,
+                            entry.phys_line_count,
+                            entry.inline_page_seq,
+                        ))
+                        || (entry.phys_line_count == 0
+                            && entry.phys_page_count > 0
+                            && self.inline_page_epochs.span_clean(
+                                entry.phys_start_pg,
+                                entry.phys_page_count,
+                                entry.inline_page_seq,
+                            )))
                 {
                     let prev_inline_seq = entry.inline_page_seq;
                     entry.global_write_epoch = global_ep;
@@ -967,7 +1071,7 @@ impl CbufReadCache {
                 && cur_armed.is_some()
                 && !same_submit
                 && read_usize >= 16
-                && entry.clean_submits >= 16
+                && entry.clean_submits >= 8
                 && entry.consecutive_misses == 0
             {
                 let pre_arm_armed = bus.armed_invalidation_epoch();
@@ -1112,12 +1216,14 @@ impl CbufReadCache {
                 || entry.zeroed_any != zeroed_any
                 || (entry.phys_addr.is_none() && read_usize > 0)
             {
-                let (phys, plen, spg, pcnt, ridx) =
+                let (phys, plen, spg, pcnt, sln, lcnt, ridx) =
                     resolve_cbuf_phys_span(bus, address, read_usize, zeroed_any);
                 entry.phys_addr = phys;
                 entry.phys_len = plen;
                 entry.phys_start_pg = spg;
                 entry.phys_page_count = pcnt;
+                entry.phys_start_line = sln;
+                entry.phys_line_count = lcnt;
                 entry.phys_region_idx = ridx;
             }
             if let Some(gmmu) = store_gmmu {
@@ -1287,8 +1393,15 @@ impl CbufReadCache {
         };
         let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global) {
             let cid = self.alloc_id();
-            let (phys_start, phys_len, phys_start_pg, phys_page_count, phys_region_idx) =
-                resolve_cbuf_phys_span(bus, address, read_usize, zeroed_any);
+            let (
+                phys_start,
+                phys_len,
+                phys_start_pg,
+                phys_page_count,
+                phys_start_line,
+                phys_line_count,
+                phys_region_idx,
+            ) = resolve_cbuf_phys_span(bus, address, read_usize, zeroed_any);
             // Capture `region_write_epoch` immediately via a single O(1) atomic load whenever the
             // cbuf lies within one 2 MiB region, avoiding GMMU walks on subsequent validations.
             let region_write_epoch = if read_usize == 0
@@ -1321,6 +1434,8 @@ impl CbufReadCache {
                 phys_len,
                 phys_start_pg,
                 phys_page_count,
+                phys_start_line,
+                phys_line_count,
                 phys_region_idx,
                 region_write_epoch,
                 armed_invalidation_epoch: None,

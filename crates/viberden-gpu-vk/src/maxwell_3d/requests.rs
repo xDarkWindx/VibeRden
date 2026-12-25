@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use ash::vk;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
-use viberden_shader::{ShaderBytecodeDigest, ShaderStage, XfbConfig};
+use viberden_shader::{
+    ShaderBytecodeDigest, ShaderCacheKey, ShaderStage, TranslateResult, XfbConfig,
+};
 use viberden_types::{ContentEpoch, ImageHandle, PageIndex};
 
 use super::copy_images::TexelsBeside;
@@ -338,6 +340,8 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) cbuf_ids: &'a [u64],
     pub(crate) vs_digest: Option<ShaderBytecodeDigest>,
     pub(crate) fs_digest: Option<ShaderBytecodeDigest>,
+    pub(crate) vs_pretranslated: Option<(&'a ShaderCacheKey, &'a Arc<TranslateResult>)>,
+    pub(crate) fs_pretranslated: Option<(&'a ShaderCacheKey, &'a Arc<TranslateResult>)>,
     pub(crate) tessellation: Option<Maxwell3dTessellationStages<'a>>,
     pub(crate) extra_blend_states: &'a [BlendState],
     pub(crate) ssbos: &'a [(ShaderStage, u32, &'a [u8])],
@@ -357,7 +361,7 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) resident_ib: Option<(u64, u64, u64)>,
     /// Precomputed maximum non-restart index for indexed draws so the worker skips rescanning.
     pub(crate) cached_max_index: MaxIndexScan,
-    pub(crate) xfb_config: Option<Arc<XfbConfig>>,
+    pub(crate) xfb_config: Option<&'a Arc<XfbConfig>>,
     pub(crate) xfb_buffers: &'a [XfbBufferTarget],
     pub(crate) kind: DrawKind<'a>,
 }

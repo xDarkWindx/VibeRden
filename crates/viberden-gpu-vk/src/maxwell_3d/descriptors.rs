@@ -388,10 +388,13 @@ pub(super) fn validate_cbuf_upload_range(
     Ok((min_bytes, min_usize))
 }
 
-/// Compact bitmask + 1-byte index lookup table for a draw's constant buffers (`156` bytes total
-/// instead of a 3 KiB `Option<(&[u8], u64)>` stack table or O(N^2) linear validation).
+/// Compact bitmask + optional 1-byte index lookup table for a draw's constant buffers.
+///
+/// For typical draws (`cbufs.len() <= 8`), skips initializing the 126-byte `indices` array and
+/// performs a cache-hot linear scan over the 2–8 entries.
 struct CbufIndexTable {
     seen_mask: [u32; 7],
+    indexed: bool,
     indices: [[u8; 18]; 7],
 }
 
@@ -409,10 +412,15 @@ const fn graphics_stage_index(stage: ShaderStage) -> Option<usize> {
     }
 }
 
+#[inline]
 fn validate_cbufs_compact(cbufs: &[(ShaderStage, u32, &[u8])]) -> Res<CbufIndexTable> {
-    let mut table = CbufIndexTable {
-        seen_mask: [0u32; 7],
-        indices: [[u8::MAX; 18]; 7],
+    let mut seen_mask = [0u32; 7];
+    let use_indices = cbufs.len() > 8;
+    let mut indices = if use_indices {
+        [[u8::MAX; 18]; 7]
+    } else {
+        // Zero-initialized only when not used (or elided entirely by the optimizer on `indexed == false`).
+        [[0u8; 18]; 7]
     };
     for (idx, &(stage, slot, _)) in cbufs.iter().enumerate() {
         let Some(stage_idx) = graphics_stage_index(stage) else {
@@ -422,16 +430,16 @@ fn validate_cbufs_compact(cbufs: &[(ShaderStage, u32, &[u8])]) -> Res<CbufIndexT
             .map_err(|_| E::RecorderStateViolation("unsupported_cbuf_slot"))?;
         if slot_idx < 18 {
             let bit = 1u32 << slot_idx;
-            if let Some(mask) = table.seen_mask.get_mut(stage_idx) {
+            if let Some(mask) = seen_mask.get_mut(stage_idx) {
                 if (*mask & bit) != 0 {
                     return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
                 }
                 *mask |= bit;
             }
-            if let Some(cell) = table
-                .indices
-                .get_mut(stage_idx)
-                .and_then(|slots| slots.get_mut(slot_idx))
+            if use_indices
+                && let Some(cell) = indices
+                    .get_mut(stage_idx)
+                    .and_then(|slots| slots.get_mut(slot_idx))
                 && let Ok(idx_u8) = u8::try_from(idx)
                 && idx_u8 != u8::MAX
             {
@@ -446,7 +454,11 @@ fn validate_cbufs_compact(cbufs: &[(ShaderStage, u32, &[u8])]) -> Res<CbufIndexT
             }
         }
     }
-    Ok(table)
+    Ok(CbufIndexTable {
+        seen_mask,
+        indexed: use_indices,
+        indices,
+    })
 }
 
 #[inline]
@@ -465,16 +477,18 @@ fn lookup_cbuf_compact<'a>(
         if (table.seen_mask.get(stage_idx).copied().unwrap_or(0) & bit) == 0 {
             return None;
         }
-        let idx_u8 = table
-            .indices
-            .get(stage_idx)
-            .and_then(|slots| slots.get(slot_idx))
-            .copied()
-            .unwrap_or(u8::MAX);
-        if idx_u8 != u8::MAX {
-            let idx = usize::from(idx_u8);
-            let &(_, _, bytes) = cbufs.get(idx)?;
-            return Some((bytes, cbuf_ids.get(idx).copied().unwrap_or(0)));
+        if table.indexed {
+            let idx_u8 = table
+                .indices
+                .get(stage_idx)
+                .and_then(|slots| slots.get(slot_idx))
+                .copied()
+                .unwrap_or(u8::MAX);
+            if idx_u8 != u8::MAX {
+                let idx = usize::from(idx_u8);
+                let &(_, _, bytes) = cbufs.get(idx)?;
+                return Some((bytes, cbuf_ids.get(idx).copied().unwrap_or(0)));
+            }
         }
     }
     cbufs

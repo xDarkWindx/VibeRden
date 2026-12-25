@@ -286,6 +286,28 @@ impl RecentChanges {
                 .take_while(|&&(number, _)| number > then)
                 .any(|&(_, (start, end))| start < bounds.1 && bounds.0 < end)
     }
+
+    /// Whether anything overlapping any `(start, len)` span in `ranges` may have changed after
+    /// [`Self::now`] was `then`, avoiding false positives from wide bounding boxes.
+    pub(crate) fn any_since_ranges(&self, then: u64, ranges: &Ranges) -> bool {
+        if ranges.is_empty() || self.count == then {
+            return false;
+        }
+        if self.forgotten > then {
+            return true;
+        }
+        for &(number, (start, end)) in self.last.iter().rev() {
+            if number <= then {
+                break;
+            }
+            for &(rs, rl) in ranges {
+                if rl > 0 && start < rs.saturating_add(rl) && rs < end {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]

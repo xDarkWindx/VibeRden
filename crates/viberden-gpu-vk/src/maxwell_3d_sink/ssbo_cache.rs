@@ -46,9 +46,9 @@ pub(super) fn record_ssbo_bind_range_cap_hit(
 /// probes up to [`MAX_SSBO_BIND_RANGE`] of guest memory; a game rebinding the same few pointers
 /// read that much per draw. An entry is reused while the guest wrote nothing in the range and the
 /// GMMU mapping is unchanged (the same epoch checks as [`TextureDecodeCache`]).
-const SSBO_HOT_PAGE_STRIKE_THRESHOLD: u8 = 4;
+const SSBO_HOT_PAGE_STRIKE_THRESHOLD: u8 = 2;
 const SSBO_MAX_HOT_PAGES_PER_ENTRY: usize = 2048;
-const SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS: u16 = 64;
+const SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS: u16 = 1024;
 const SSBO_MRU_SLOTS: usize = 4;
 /// Longest window that joining may create. Its pages stay far below what `ArmedRegionEpochs` can
 /// track, so a joined window is still validated by region and not page by page.
@@ -788,6 +788,7 @@ impl SsboContentCache {
         } else {
             Vec::new()
         };
+        let mut written_covered_unchecked: Vec<usize> = Vec::new();
         let mut unchecked: Vec<usize> = Vec::new();
         let mut tmp = [0u8; 4096];
         let mut need_rebuild_regions = false;
@@ -805,7 +806,7 @@ impl SsboContentCache {
                     if spans_overlap_interval(&written, start, end) {
                         let beside = spans::without(&[(start, end)], &written);
                         if beside.is_empty() {
-                            unchecked.push(idx);
+                            written_covered_unchecked.push(idx);
                             continue;
                         }
                         if beside != [(start, end)] {
@@ -853,7 +854,7 @@ impl SsboContentCache {
                     if spans_overlap_interval(&written, start, end) {
                         let beside = spans::without(&[(start, end)], &written);
                         if beside.is_empty() {
-                            unchecked.push(idx);
+                            written_covered_unchecked.push(idx);
                             continue;
                         }
                         if beside != [(start, end)] {
@@ -908,7 +909,7 @@ impl SsboContentCache {
             // The buffer of this window has newer bytes than memory in the other pages. The stamps
             // above already count what was written there as seen, so take that back: the next draw
             // looks again.
-            for &idx in &unchecked {
+            for &idx in written_covered_unchecked.iter().chain(unchecked.iter()) {
                 if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
                     stamp.1 = ContentEpoch::ZERO;
                 }
@@ -955,7 +956,11 @@ impl SsboContentCache {
                     }
                 }
                 entry.armed_invalidation_epoch = None;
-                entry.region_epochs = ArmedRegionEpochs::NONE;
+                if let Ok(reg) = usize::try_from(hot.page.get() >> 9) {
+                    entry.region_epochs.invalidate_regions(&[reg]);
+                } else {
+                    entry.region_epochs = ArmedRegionEpochs::NONE;
+                }
                 need_rebuild_regions = true;
             }
             entry.patch_host_bytes(&patches);
@@ -1424,6 +1429,9 @@ impl SsboContentCache {
                 patches.push((cs as u64, patch_buf));
             }
             if ok && !promote_pages.is_empty() {
+                let pre_promo_global = bus.global_write_epoch();
+                let pre_promo_non_inline = bus.non_inline_write_epoch();
+                let had_hot_before = !entry.hot_pages.is_empty();
                 for (pg, phys_addr, s, e) in promote_pages {
                     let span_va = GpuVAddr::new(entry_base.saturating_add(s as u64));
                     let len_u = e.saturating_sub(s);
@@ -1448,7 +1456,27 @@ impl SsboContentCache {
                     );
                     promoted_bloom_pages.push(pg);
                 }
-                entry.forget_hot_page_regions();
+                if ok
+                    && pre_promo_global.is_some()
+                    && bus.global_write_epoch() == pre_promo_global
+                    && (!had_hot_before || entry.hot_checked_submit_seq == self.submit_seq)
+                {
+                    let _ = capture_hot_page_region_epochs(
+                        &entry.hot_pages,
+                        bus,
+                        &mut entry.hot_region_epochs,
+                    );
+                    entry.hot_checked_submit_seq = self.submit_seq;
+                    if let Some(g) = pre_promo_global {
+                        entry.hot_global_write_epoch = g;
+                    }
+                    if let Some(ni) = pre_promo_non_inline {
+                        entry.hot_non_inline_write_epoch = ni;
+                    }
+                    entry.hot_inline_hit_gen = self.hot_inline_hit_gen;
+                } else {
+                    entry.forget_hot_page_regions();
+                }
             }
         }
         for pg in promoted_bloom_pages {
@@ -1573,7 +1601,16 @@ impl SsboContentCache {
                     entry.region_epochs.invalidate_regions(&landed_regions);
                 }
                 entry.armed_invalidation_epoch = None;
-                entry.hot_checked_submit_seq = 0;
+                if !entry.hot_pages.is_empty()
+                    && (landed_regions.is_empty()
+                        || entry.hot_region_epochs.is_empty()
+                        || entry
+                            .hot_region_epochs
+                            .iter()
+                            .any(|&(r, _)| landed_regions.contains(&r)))
+                {
+                    entry.hot_checked_submit_seq = 0;
+                }
             }
             self.release_landed(content_id);
         }
@@ -1892,6 +1929,42 @@ impl SsboContentCache {
                 same_host = true;
             }
             if entry.gpu_dirty && same_gmmu && same_host {
+                // Inline O(1) fast path: keep the borrowed `&mut SsboContentEntry` alive and
+                // avoid 4 extra BTreeMap lookups when clean pages, hot pages, and CPU overlays
+                // are all already synchronized.
+                let has_all = !entry.left_out.overlaps(&asked);
+                let cur_armed = bus.armed_invalidation_epoch();
+                let armed_clean = entry.armed_invalidation_epoch.is_some()
+                    && cur_armed == entry.armed_invalidation_epoch;
+                let clean_ok = has_all
+                    && (armed_clean
+                        || (!entry.region_epochs.is_empty() && entry.region_epochs.is_valid(bus)));
+                if clean_ok {
+                    if !armed_clean && cur_armed.is_some() && !entry.page_stamps.is_empty() {
+                        entry.armed_invalidation_epoch = cur_armed;
+                    }
+                    let hot_ok = entry.hot_pages.is_empty() || {
+                        let cur_global = bus.global_write_epoch();
+                        (entry.hot_checked_submit_seq == self.submit_seq
+                            && cur_global == Some(entry.hot_global_write_epoch))
+                            || entry.hot_pages_are_as_checked(
+                                self.submit_seq,
+                                cur_global,
+                                self.hot_inline_hit_gen,
+                                bus,
+                            )
+                    };
+                    if hot_ok && !self.dirty_ssbos.has_pending_overlays() {
+                        entry.last_used = seq;
+                        let sb = entry.to_ssbo_bytes(rel_off, avail_len);
+                        let cap = entry.cap_hit;
+                        self.hits = self.hits.saturating_add(1);
+                        if let Some(p) = perf {
+                            p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Ok((sb, cap));
+                    }
+                }
                 // Latest GPU-written bytes live on the GPU from a deferred compute write:
                 // incrementally patch any CPU-modified non-dirty pages in this shared window
                 // (O(1) fast path when clean) and flush pending CPU overlays before binding.
@@ -1954,7 +2027,17 @@ impl SsboContentCache {
                 if let Some(p) = perf {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                let need_hot = !entry.hot_pages.is_empty();
+                let need_hot = !entry.hot_pages.is_empty() && {
+                    let cur_global = bus.global_write_epoch();
+                    !((entry.hot_checked_submit_seq == self.submit_seq
+                        && cur_global == Some(entry.hot_global_write_epoch))
+                        || entry.hot_pages_are_as_checked(
+                            self.submit_seq,
+                            cur_global,
+                            self.hot_inline_hit_gen,
+                            bus,
+                        ))
+                };
                 let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
                 let out_cap = entry.cap_hit;
                 if need_hot {
@@ -2221,6 +2304,9 @@ impl SsboContentCache {
                                     }
                                     let mut promoted_bloom: Vec<PageIndex> = Vec::new();
                                     if ok && !promote_pages.is_empty() {
+                                        let pre_promo_global = bus.global_write_epoch();
+                                        let pre_promo_non_inline = bus.non_inline_write_epoch();
+                                        let had_hot_before = !entry.hot_pages.is_empty();
                                         for (pg, phys_addr, s, e) in promote_pages {
                                             let span_va =
                                                 GpuVAddr::new(entry_base.saturating_add(s as u64));
@@ -2246,7 +2332,28 @@ impl SsboContentCache {
                                             );
                                             promoted_bloom.push(pg);
                                         }
-                                        entry.forget_hot_page_regions();
+                                        if ok
+                                            && pre_promo_global.is_some()
+                                            && bus.global_write_epoch() == pre_promo_global
+                                            && (!had_hot_before
+                                                || entry.hot_checked_submit_seq == self.submit_seq)
+                                        {
+                                            let _ = capture_hot_page_region_epochs(
+                                                &entry.hot_pages,
+                                                bus,
+                                                &mut entry.hot_region_epochs,
+                                            );
+                                            entry.hot_checked_submit_seq = self.submit_seq;
+                                            if let Some(g) = pre_promo_global {
+                                                entry.hot_global_write_epoch = g;
+                                            }
+                                            if let Some(ni) = pre_promo_non_inline {
+                                                entry.hot_non_inline_write_epoch = ni;
+                                            }
+                                            entry.hot_inline_hit_gen = self.hot_inline_hit_gen;
+                                        } else {
+                                            entry.forget_hot_page_regions();
+                                        }
                                     }
                                     for pg in promoted_bloom {
                                         let ((w1, b1), (w2, b2)) = bloom_bits(pg.get());

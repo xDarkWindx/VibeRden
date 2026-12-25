@@ -286,6 +286,109 @@ fn words_to_le_bytes(words: &[[u32; 8]], out: &mut Vec<u8>) {
     }
 }
 
+/// Compares `old_raw` against `new_raw` in 4 KiB SIMD-friendly chunks and decodes only the
+/// differing 32-byte descriptors into `out`. Returns `false` if changes exceed `max_changes` or
+/// (when `reject_nonzero_to_zero` is set) a non-zero slot became all-zero.
+fn diff_pool_bytes_chunked(
+    old_raw: &[u8],
+    new_raw: &[u8],
+    max_changes: usize,
+    reject_nonzero_to_zero: bool,
+    out: &mut Vec<(u32, [u32; 8])>,
+) -> bool {
+    const CHUNK_BYTES: usize = 4096;
+    const SLOTS_PER_CHUNK: usize = CHUNK_BYTES / 32;
+    if old_raw.len() != new_raw.len() {
+        return false;
+    }
+    let mut base_slot = 0usize;
+    let mut old_chunks = old_raw.chunks_exact(CHUNK_BYTES);
+    let mut new_chunks = new_raw.chunks_exact(CHUNK_BYTES);
+    for (oc, nc) in (&mut old_chunks).zip(&mut new_chunks) {
+        if oc != nc {
+            for (rel, (os, ns)) in oc
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(nc.as_chunks::<32>().0.iter())
+                .enumerate()
+            {
+                if os != ns {
+                    if reject_nonzero_to_zero && *ns == [0u8; 32] && *os != [0u8; 32] {
+                        return false;
+                    }
+                    let mut new_w = [0u32; 8];
+                    for (dst, c4) in new_w.iter_mut().zip(ns.as_chunks::<4>().0) {
+                        *dst = u32::from_le_bytes(*c4);
+                    }
+                    if let Ok(slot) = u32::try_from(base_slot.saturating_add(rel)) {
+                        out.push((slot, new_w));
+                    }
+                    if out.len() > max_changes {
+                        return false;
+                    }
+                }
+            }
+        }
+        base_slot = base_slot.saturating_add(SLOTS_PER_CHUNK);
+    }
+    let old_rem = old_chunks.remainder();
+    let new_rem = new_chunks.remainder();
+    if old_rem != new_rem {
+        for (rel, (os, ns)) in old_rem
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(new_rem.as_chunks::<32>().0.iter())
+            .enumerate()
+        {
+            if os != ns {
+                if reject_nonzero_to_zero && *ns == [0u8; 32] && *os != [0u8; 32] {
+                    return false;
+                }
+                let mut new_w = [0u32; 8];
+                for (dst, c4) in new_w.iter_mut().zip(ns.as_chunks::<4>().0) {
+                    *dst = u32::from_le_bytes(*c4);
+                }
+                if let Ok(slot) = u32::try_from(base_slot.saturating_add(rel)) {
+                    out.push((slot, new_w));
+                }
+                if out.len() > max_changes {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Reads `expected_bytes` from `pool`, preferring a single-span physical `memcpy` (zero GMMU walk)
+/// when `phys_addr` is valid and mappings are unchanged.
+fn read_descriptor_pool_fast_into(
+    pool: Maxwell3dDescriptorPool,
+    count: u32,
+    expected_bytes: usize,
+    phys_addr: Option<u64>,
+    mapping_changed: bool,
+    bus: &mut dyn GpuMemoryBus,
+    raw: &mut Vec<u8>,
+) -> Result<usize, GpuExecError> {
+    if !mapping_changed
+        && let Some(pa) = phys_addr
+        && expected_bytes > 0
+    {
+        if raw.len() < expected_bytes {
+            raw.resize(expected_bytes, 0);
+        }
+        if let Some(dst) = raw.get_mut(..expected_bytes)
+            && bus.read_physical_bytes(pa, dst)
+        {
+            return Ok(expected_bytes);
+        }
+    }
+    read_descriptor_pool_into(pool, count, bus, raw)
+}
+
 fn decode_pool_words_from_bytes(raw: &[u8]) -> Vec<[u32; 8]> {
     raw.as_chunks::<32>()
         .0
@@ -1046,8 +1149,10 @@ pub(super) struct HeapIncrementalPatch {
     pub(super) places: Vec<(u32, u32)>,
     pub(super) changed_tics: Vec<(u32, [u32; 8])>,
     pub(super) changed_tscs: Vec<(u32, [u32; 8])>,
-    pub(super) new_tic_words: Option<Vec<[u32; 8]>>,
-    pub(super) new_tsc_words: Option<Vec<[u32; 8]>>,
+    /// Sparse `(pool_slot, words)` updates patched in-place into `tic_words` / `tic_raw_bytes`.
+    pub(super) patched_tic_slots: Vec<(u32, [u32; 8])>,
+    /// Sparse `(pool_slot, words)` updates patched in-place into `tsc_words` / `tsc_raw_bytes`.
+    pub(super) patched_tsc_slots: Vec<(u32, [u32; 8])>,
     pub(super) new_tic_epoch: Option<u64>,
     pub(super) new_tsc_epoch: Option<u64>,
     pub(super) new_global_epoch: Option<u64>,
@@ -1169,6 +1274,10 @@ pub(super) struct CachedBindlessHeapState {
     /// Indices into `watched_ranges` whose `page_stamps` are empty (unarmed/volatile), checked
     /// separately without wiping `watched_regions` for all other RO-armed textures.
     pub(super) unarmed_watch_indices: Vec<usize>,
+    /// Lock-free 2 MiB physical region epochs covering all `unarmed_watch_indices`, allowing O(1)
+    /// fast-path skips when inline cbuf writes touch unrelated 2 MiB regions.
+    pub(super) unarmed_watch_regions: RegionEpochs,
+    pub(super) unarmed_watch_regions_dirty: bool,
     /// 2 MiB physical region index (`page_idx >> 9`) -> `(last_epoch, watched_ranges indices)`
     /// for `O(unique_2mib_regions)` validation instead of `O(num_textures)` VA walks.
     pub(super) watched_regions: Vec<(usize, u64, Vec<usize>)>,
@@ -1347,6 +1456,7 @@ impl CachedBindlessHeapState {
         }
         if stamps.is_empty() {
             self.unarmed_watch_indices.push(at);
+            self.unarmed_watch_regions_dirty = true;
             self.armed_invalidation_epoch = None;
         }
         let mut last_region = None;
@@ -1380,8 +1490,45 @@ impl CachedBindlessHeapState {
             if let Some(watched) = self.watched_ranges.get_mut(at) {
                 watched.0 = u32::MAX;
             }
+            let before = self.unarmed_watch_indices.len();
             self.unarmed_watch_indices.retain(|&unarmed| unarmed != at);
+            if self.unarmed_watch_indices.len() != before {
+                self.unarmed_watch_regions_dirty = true;
+            }
         }
+    }
+
+    pub(super) fn refresh_unarmed_watch_regions(&mut self, bus: &dyn GpuMemoryBus) {
+        self.unarmed_watch_regions_dirty = false;
+        if self.unarmed_watch_indices.is_empty() {
+            self.unarmed_watch_regions = RegionEpochs::None;
+            return;
+        }
+        let mut all_spans: Vec<(u64, u64)> = Vec::new();
+        let mut scratch: Vec<(u64, u64)> = Vec::new();
+        for &w_idx in &self.unarmed_watch_indices {
+            let Some(&(slot, va, len, _, _)) = self.watched_ranges.get(w_idx) else {
+                continue;
+            };
+            if slot == u32::MAX || len.get() == 0 {
+                continue;
+            }
+            if let Some(pa) = bus.resolve_single_span_phys(va, len) {
+                all_spans.push((pa, len.get()));
+            } else {
+                scratch.clear();
+                if bus.resolve_gpu_physical_ranges(va, len, &mut scratch).is_ok()
+                    && !scratch.is_empty()
+                {
+                    all_spans.extend_from_slice(&scratch);
+                } else {
+                    self.unarmed_watch_regions = RegionEpochs::None;
+                    return;
+                }
+            }
+        }
+        self.unarmed_watch_regions =
+            RegionEpochs::capture_from_phys_spans(bus, all_spans.iter().copied());
     }
 
     /// The GPU wrote `written`: the textures that are copies of it are old now.
@@ -1610,9 +1757,15 @@ impl CachedBindlessHeapState {
             // disjoint inline cbuf writes) plus armed watches are unchanged, nothing static changed.
             let unarmed_watches_ok = self.unarmed_watch_indices.is_empty()
                 || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch)
-                || (self.non_inline_write_epoch.is_some()
-                    && cur_non_inline == self.non_inline_write_epoch
-                    && inline_epochs.is_some_and(|t| t.seq() == self.inline_page_seq));
+                || (!self.unarmed_watch_regions_dirty
+                    && !self.unarmed_watch_regions.is_empty()
+                    && ((self.non_inline_write_epoch.is_some()
+                        && cur_non_inline == self.non_inline_write_epoch
+                        && inline_epochs.is_some_and(|t| {
+                            self.unarmed_watch_regions
+                                .inline_clean_since(t, self.inline_page_seq)
+                        }))
+                        || self.unarmed_watch_regions.is_valid(bus)));
             unarmed_watches_ok
                 && (self.watched_ranges.is_empty()
                     || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch))
@@ -1673,8 +1826,8 @@ impl CachedBindlessHeapState {
         let mut changed_tics: Vec<(u32, [u32; 8])> = Vec::new();
         let mut changed_tscs: Vec<(u32, [u32; 8])> = Vec::new();
         let mut moved_slots: Vec<(u32, u32)> = Vec::new();
-        let mut new_tic_words: Option<Vec<[u32; 8]>> = None;
-        let mut new_tsc_words: Option<Vec<[u32; 8]>> = None;
+        let mut patched_tic_slots: Vec<(u32, [u32; 8])> = Vec::new();
+        let mut patched_tsc_slots: Vec<(u32, [u32; 8])> = Vec::new();
         let mut new_tic_epoch: Option<u64> = None;
         let mut new_tsc_epoch: Option<u64> = None;
         let clear_slot_bits_from_tics =
@@ -1806,39 +1959,29 @@ impl CachedBindlessHeapState {
                                         self.tic_armed_epoch = pre_tic_arm;
                                     }
                                 }
-                            } else if let Ok(raw_len) = read_descriptor_pool_into(
+                            } else if let Ok(raw_len) = read_descriptor_pool_fast_into(
                                 header_pool,
                                 tic_count,
+                                expected_bytes,
+                                self.tic_phys_addr,
+                                tic_mapping_changed,
                                 bus,
                                 &mut self.scratch_pool_bytes,
                             ) && raw_len == expected_bytes
                             {
+                                if self.tic_raw_bytes.len() != expected_bytes {
+                                    words_to_le_bytes(&self.tic_words, &mut self.tic_raw_bytes);
+                                }
                                 let raw_slice =
                                     self.scratch_pool_bytes.get(..raw_len).unwrap_or(&[]);
-                                let mut can_patch = true;
                                 let mut pool_changes: Vec<(u32, [u32; 8])> = Vec::new();
-                                for (idx, (&old_w, chunk32)) in self
-                                    .tic_words
-                                    .iter()
-                                    .zip(raw_slice.as_chunks::<32>().0.iter())
-                                    .enumerate()
-                                {
-                                    let mut new_w = [0u32; 8];
-                                    for (dst, c4) in
-                                        new_w.iter_mut().zip(chunk32.as_chunks::<4>().0)
-                                    {
-                                        *dst = u32::from_le_bytes(*c4);
-                                    }
-                                    if old_w != new_w {
-                                        if let Ok(slot) = u32::try_from(idx) {
-                                            pool_changes.push((slot, new_w));
-                                        }
-                                        if pool_changes.len() > MAX_INCREMENTAL_HEAP_PATCH {
-                                            can_patch = false;
-                                            break;
-                                        }
-                                    }
-                                }
+                                let can_patch = diff_pool_bytes_chunked(
+                                    &self.tic_raw_bytes,
+                                    raw_slice,
+                                    MAX_INCREMENTAL_HEAP_PATCH,
+                                    false,
+                                    &mut pool_changes,
+                                );
                                 if !can_patch {
                                     clear_slot_bits_from_tics(
                                         &mut self.scratch_changed_tic_bits,
@@ -1854,10 +1997,6 @@ impl CachedBindlessHeapState {
                                     self.tic_checked_global = cur_global;
                                     self.tic_checked_non_inline = cur_non_inline;
                                     self.tic_checked_inline_seq = cur_inline_seq;
-                                    if self.tic_raw_bytes.len() != raw_len {
-                                        self.tic_raw_bytes.clear();
-                                        self.tic_raw_bytes.extend_from_slice(raw_slice);
-                                    }
                                     self.capture_tic_phys_tracking(
                                         header_pool.address,
                                         tic_bytes,
@@ -1887,14 +2026,14 @@ impl CachedBindlessHeapState {
                                         self.tic_epoch = ep;
                                     }
                                 } else {
-                                    new_tic_words = Some(decode_pool_words_from_bytes(raw_slice));
                                     new_tic_epoch = cur_tic;
                                     let mut changed_places = Vec::new();
-                                    for (slot, words) in pool_changes {
+                                    for &(slot, words) in &pool_changes {
                                         let place =
                                             self.places.put(slot, words, &mut changed_places);
                                         moved_slots.push((slot, place));
                                     }
+                                    patched_tic_slots = pool_changes;
                                     for place in changed_places {
                                         if mark_slot(&mut self.scratch_changed_tic_bits, place) {
                                             changed_tics.push((place, self.places.words(place)));
@@ -2038,42 +2177,28 @@ impl CachedBindlessHeapState {
                                         self.tsc_armed_epoch = pre_tsc_arm;
                                     }
                                 }
-                            } else if let Ok(raw_len) = read_descriptor_pool_into(
+                            } else if let Ok(raw_len) = read_descriptor_pool_fast_into(
                                 sampler_pool,
                                 tsc_count,
+                                expected_bytes,
+                                self.tsc_phys_addr,
+                                tsc_mapping_changed,
                                 bus,
                                 &mut self.scratch_pool_bytes,
                             ) && raw_len == expected_bytes
                             {
+                                if self.tsc_raw_bytes.len() != expected_bytes {
+                                    words_to_le_bytes(&self.tsc_words, &mut self.tsc_raw_bytes);
+                                }
                                 let raw_slice =
                                     self.scratch_pool_bytes.get(..raw_len).unwrap_or(&[]);
-                                let mut can_patch = true;
-                                for (idx, (&old_w, chunk32)) in self
-                                    .tsc_words
-                                    .iter()
-                                    .zip(raw_slice.as_chunks::<32>().0.iter())
-                                    .enumerate()
-                                {
-                                    let mut new_w = [0u32; 8];
-                                    for (dst, c4) in
-                                        new_w.iter_mut().zip(chunk32.as_chunks::<4>().0)
-                                    {
-                                        *dst = u32::from_le_bytes(*c4);
-                                    }
-                                    if old_w != new_w {
-                                        if new_w == [0u32; 8] && old_w != [0u32; 8] {
-                                            can_patch = false;
-                                            break;
-                                        }
-                                        if let Ok(slot) = u32::try_from(idx) {
-                                            changed_tscs.push((slot, new_w));
-                                        }
-                                        if changed_tscs.len() > MAX_INCREMENTAL_HEAP_PATCH {
-                                            can_patch = false;
-                                            break;
-                                        }
-                                    }
-                                }
+                                let can_patch = diff_pool_bytes_chunked(
+                                    &self.tsc_raw_bytes,
+                                    raw_slice,
+                                    MAX_INCREMENTAL_HEAP_PATCH,
+                                    true,
+                                    &mut changed_tscs,
+                                );
                                 if !can_patch {
                                     clear_slot_bits_from_tics(
                                         &mut self.scratch_changed_tic_bits,
@@ -2086,10 +2211,6 @@ impl CachedBindlessHeapState {
                                     self.tsc_checked_global = cur_global;
                                     self.tsc_checked_non_inline = cur_non_inline;
                                     self.tsc_checked_inline_seq = cur_inline_seq;
-                                    if self.tsc_raw_bytes.len() != raw_len {
-                                        self.tsc_raw_bytes.clear();
-                                        self.tsc_raw_bytes.extend_from_slice(raw_slice);
-                                    }
                                     self.capture_tsc_phys_tracking(
                                         sampler_pool.address,
                                         tsc_bytes,
@@ -2119,7 +2240,7 @@ impl CachedBindlessHeapState {
                                         self.tsc_epoch = ep;
                                     }
                                 } else {
-                                    new_tsc_words = Some(decode_pool_words_from_bytes(raw_slice));
+                                    patched_tsc_slots.clone_from(&changed_tscs);
                                     new_tsc_epoch = cur_tsc;
                                 }
                             } else {
@@ -2283,8 +2404,17 @@ impl CachedBindlessHeapState {
             }
             if !self.unarmed_watch_indices.is_empty()
                 && (mapping_changed
-                    || self.global_write_epoch.is_none()
-                    || cur_global != self.global_write_epoch)
+                    || self.unarmed_watch_regions_dirty
+                    || self.unarmed_watch_regions.is_empty()
+                    || !((self.global_write_epoch.is_some()
+                        && cur_global == self.global_write_epoch)
+                        || (self.non_inline_write_epoch.is_some()
+                            && cur_non_inline == self.non_inline_write_epoch
+                            && inline_epochs.is_some_and(|t| {
+                                self.unarmed_watch_regions
+                                    .inline_clean_since(t, self.inline_page_seq)
+                            }))
+                        || self.unarmed_watch_regions.is_valid(bus)))
             {
                 let mut write_pos = 0usize;
                 let total_unarmed = self.unarmed_watch_indices.len();
@@ -2323,8 +2453,21 @@ impl CachedBindlessHeapState {
                     }
                 }
                 self.unarmed_watch_indices.truncate(write_pos);
+                if mapping_changed
+                    || self.unarmed_watch_regions_dirty
+                    || self.unarmed_watch_regions.is_empty()
+                    || write_pos != total_unarmed
+                {
+                    self.refresh_unarmed_watch_regions(bus);
+                } else {
+                    let _ = self.unarmed_watch_regions.refresh_in_place(bus);
+                }
             }
-            if changed_tics.is_empty() && changed_tscs.is_empty() && new_tic_words.is_none() {
+            if changed_tics.is_empty()
+                && changed_tscs.is_empty()
+                && patched_tic_slots.is_empty()
+                && patched_tsc_slots.is_empty()
+            {
                 self.global_write_epoch = cur_global;
                 self.non_inline_write_epoch = cur_non_inline;
                 self.inline_page_seq = cur_inline_seq;
@@ -2485,13 +2628,17 @@ impl CachedBindlessHeapState {
             self.deferred_dirty_writes.clear();
         }
         clear_slot_bits_from_tics(&mut self.scratch_changed_tic_bits, &changed_tics);
-        if !changed_tics.is_empty() || !changed_tscs.is_empty() || new_tic_words.is_some() {
+        if !changed_tics.is_empty()
+            || !changed_tscs.is_empty()
+            || !patched_tic_slots.is_empty()
+            || !patched_tsc_slots.is_empty()
+        {
             return HeapCacheOutcome::IncrementalPatch(HeapIncrementalPatch {
                 places: moved_slots,
                 changed_tics,
                 changed_tscs,
-                new_tic_words,
-                new_tsc_words,
+                patched_tic_slots,
+                patched_tsc_slots,
                 new_tic_epoch,
                 new_tsc_epoch,
                 new_global_epoch: cur_global,
@@ -2504,6 +2651,56 @@ impl CachedBindlessHeapState {
             return HeapCacheOutcome::HitNone;
         }
         HeapCacheOutcome::HitResidentOnly(bindings)
+    }
+
+    pub(super) fn patch_tic_slots_in_place(&mut self, slots: &[(u32, [u32; 8])]) {
+        let raw_synced = self.tic_raw_bytes.len() == self.tic_words.len().saturating_mul(32);
+        for &(slot, words) in slots {
+            let idx = slot as usize;
+            if let Some(dst) = self.tic_words.get_mut(idx) {
+                *dst = words;
+            }
+            if raw_synced {
+                let off = idx.saturating_mul(32);
+                if let Some(dst32) = self.tic_raw_bytes.get_mut(off..off.saturating_add(32)) {
+                    for (c4, &w) in dst32.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
+                        *c4 = w.to_le_bytes();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn patch_tsc_slots_in_place(&mut self, slots: &[(u32, [u32; 8])]) {
+        let raw_synced = self.tsc_raw_bytes.len() == self.tsc_words.len().saturating_mul(32);
+        for &(slot, words) in slots {
+            let idx = slot as usize;
+            if let Some(dst) = self.tsc_words.get_mut(idx) {
+                *dst = words;
+            }
+            if raw_synced {
+                let off = idx.saturating_mul(32);
+                if let Some(dst32) = self.tsc_raw_bytes.get_mut(off..off.saturating_add(32)) {
+                    for (c4, &w) in dst32.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
+                        *c4 = w.to_le_bytes();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn ensure_tic_raw_bytes(&mut self) {
+        let expected = self.tic_words.len().saturating_mul(32);
+        if self.tic_raw_bytes.len() != expected {
+            words_to_le_bytes(&self.tic_words, &mut self.tic_raw_bytes);
+        }
+    }
+
+    pub(super) fn ensure_tsc_raw_bytes(&mut self) {
+        let expected = self.tsc_words.len().saturating_mul(32);
+        if self.tsc_raw_bytes.len() != expected {
+            words_to_le_bytes(&self.tsc_words, &mut self.tsc_raw_bytes);
+        }
     }
 
     pub(super) fn capture_tic_phys_tracking(
@@ -2680,6 +2877,8 @@ mod tests {
             watched_ranges: Vec::new(),
             watch_of_slot: FxHashMap::default(),
             unarmed_watch_indices: Vec::new(),
+            unarmed_watch_regions: RegionEpochs::None,
+            unarmed_watch_regions_dirty: false,
             watched_regions: Vec::new(),
             watched_region_map: FxHashMap::default(),
             resident_slots,

@@ -490,7 +490,7 @@ pub struct Maxwell3dVkSession {
     /// with precomputed digests (cleared before `pool.destroy_cached_pipelines` and on eviction).
     local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
     local_pipeline_cache: FxHashMap<u64, Vec<usize>>,
-    last_local_pipeline: Option<usize>,
+    last_local_pipelines: [usize; 4],
     local_pipe_count: usize,
     local_pipe_hits: u64,
     local_pipe_evicted_seen: u64,
@@ -707,7 +707,7 @@ impl Maxwell3dVkSession {
             shader_builds: Arc::clone(&config.shader_builds),
             local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
-            last_local_pipeline: None,
+            last_local_pipelines: [usize::MAX; 4],
             local_pipe_count: 0,
             local_pipe_hits: 0,
             local_pipe_evicted_seen: 0,
@@ -968,7 +968,7 @@ impl Maxwell3dVkSession {
         }
         self.local_pipeline_cache.clear();
         self.local_pipeline_slab.clear();
-        self.last_local_pipeline = None;
+        self.last_local_pipelines = [usize::MAX; 4];
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
         self.zpass.destroy(dev);

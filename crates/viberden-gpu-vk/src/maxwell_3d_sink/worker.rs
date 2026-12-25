@@ -1877,46 +1877,49 @@ impl WorkerState {
         session.set_depth_bias(req.depth_bias);
         let (vs_pre, fs_pre) = if let Some(ref p) = req.cached_preamble {
             (
-                p.vs_key.as_ref().map(|k| (*k, Arc::clone(&p.vs_tr))),
-                p.fs_key.as_ref().map(|k| (*k, Arc::clone(&p.fs_tr))),
+                p.vs_key.as_ref().map(|k| (k, &p.vs_tr)),
+                p.fs_key.as_ref().map(|k| (k, &p.fs_tr)),
             )
         } else {
-            (req.vs_pretranslated.take(), req.fs_pretranslated.take())
+            (
+                req.vs_pretranslated.as_ref().map(|(k, tr)| (k, tr)),
+                req.fs_pretranslated.as_ref().map(|(k, tr)| (k, tr)),
+            )
         };
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
-        let out = crate::maxwell_3d::with_pretranslated_draw_stages(vs_pre, fs_pre, || {
-            session.execute_resident_draw(
-                &ResidentDrawRequest {
-                    rts: req_rts,
-                    zeta: req_zeta,
-                    fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
-                    resident_textures: &req.resident_textures,
-                    normal_textures: textures,
-                    evict_texture_content_ids: &req.evict_texture_content_ids,
-                    heap,
-                    desc: &desc,
-                    cbuf_ids: &req.cbuf_ids,
-                    vs_digest: vs_digest_val,
-                    fs_digest: fs_digest_val,
-                    tessellation: tess,
-                    extra_blend_states: extra_blends,
-                    ssbos: ssbo_refs,
-                    ssbo_updates: &req.ssbo_updates,
-                    written_ssbos: &req.written_ssbos,
-                    early_copies: &req.early_copies,
-                    shared_ssbos: &shared_ssbo_refs,
-                    storage_images: &si_refs,
-                    resident_storage_images: &req.resident_storage_images,
-                    resident_vbs: &req.resident_vbs,
-                    resident_ib: req.resident_ib,
-                    cached_max_index: req.cached_max_index,
-                    xfb_config: req.xfb_config.clone(),
-                    xfb_buffers: &req.xfb_buffers,
-                    kind,
-                },
-                force_flush,
-            )
-        })?;
+        let out = session.execute_resident_draw(
+            &ResidentDrawRequest {
+                rts: req_rts,
+                zeta: req_zeta,
+                fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
+                resident_textures: &req.resident_textures,
+                normal_textures: textures,
+                evict_texture_content_ids: &req.evict_texture_content_ids,
+                heap,
+                desc: &desc,
+                cbuf_ids: &req.cbuf_ids,
+                vs_digest: vs_digest_val,
+                fs_digest: fs_digest_val,
+                vs_pretranslated: vs_pre,
+                fs_pretranslated: fs_pre,
+                tessellation: tess,
+                extra_blend_states: extra_blends,
+                ssbos: ssbo_refs,
+                ssbo_updates: &req.ssbo_updates,
+                written_ssbos: &req.written_ssbos,
+                early_copies: &req.early_copies,
+                shared_ssbos: &shared_ssbo_refs,
+                storage_images: &si_refs,
+                resident_storage_images: &req.resident_storage_images,
+                resident_vbs: &req.resident_vbs,
+                resident_ib: req.resident_ib,
+                cached_max_index: req.cached_max_index,
+                xfb_config: req.xfb_config.as_ref(),
+                xfb_buffers: &req.xfb_buffers,
+                kind,
+            },
+            force_flush,
+        )?;
         let pipelines_evicted = session.pipelines_evicted();
         let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
         let oob_draws = session.oob_vertex_index_draws();

@@ -17,7 +17,7 @@ use viberden_shader::{ShaderStage, TexTarget, Texture2dBinding, texture_2d_descr
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::bindless_heap::{CachedHeapCandidateSlot, CachedHeapMipChainCandidate, CoveredTexture};
-use super::cbufs::{read_cbuf_word, read_native_root_table_word, stage_const_buffers};
+use super::cbufs::{CbufReadCache, read_cbuf_word, read_native_root_table_word, stage_const_buffers};
 use super::descriptor_cache::{
     CachedResidentTexFast, CachedResidentTexFastSource, CachedStaticTexFast, CachedTicSlot,
     DescriptorPoolCache, tic_raw_address_is_unmapped,
@@ -211,6 +211,7 @@ pub(super) fn read_stage_tex_handles(
     native_root_tables: Option<&NativeRootTables>,
     tex_cb_index: u32,
     via_header_index: bool,
+    cbuf_cache: Option<&mut CbufReadCache>,
     bus: &mut dyn GpuMemoryBus,
     out_handles: &mut Vec<(u32, u32)>,
 ) -> Result<(), GpuExecError> {
@@ -221,6 +222,10 @@ pub(super) fn read_stage_tex_handles(
     )]
     enum CachedTexCbSlice<'a> {
         Borrowed(&'a [u8]),
+        Cached {
+            base_off: u32,
+            data: CbufData,
+        },
         Stack {
             base_off: u32,
             len: u16,
@@ -228,6 +233,7 @@ pub(super) fn read_stage_tex_handles(
         },
         None,
     }
+    let mut cbuf_cache = cbuf_cache;
     out_handles.clear();
     out_handles.reserve(bindings.len());
     let mut cached_slot: Option<(u32, Maxwell3dConstBufferBinding, CachedTexCbSlice<'_>)> = None;
@@ -294,17 +300,23 @@ pub(super) fn read_stage_tex_handles(
                     && usize::try_from(max_end).is_ok_and(|end| end <= sl.len())
                 {
                     CachedTexCbSlice::Borrowed(sl)
-                } else if word_reads >= 2
-                    && min_off < max_end
+                } else if min_off < max_end
                     && max_end <= tex_cb.size
                     && tex_cb.address.get() != 0
+                    && let Ok(span_usize) = usize::try_from(max_end.saturating_sub(min_off))
+                    && span_usize <= STACK_BATCH_CAP
+                    && let Some(addr) =
+                        tex_cb.address.checked_add(ByteLen::new(u64::from(min_off)))
                 {
-                    let span = max_end.saturating_sub(min_off);
-                    if let Ok(span_usize) = usize::try_from(span)
-                        && span_usize <= STACK_BATCH_CAP
+                    if let Some(cache) = cbuf_cache.as_deref_mut()
+                        && let Some(data) = cache.read_cached_span_fast(addr, span_usize, bus)
+                    {
+                        CachedTexCbSlice::Cached {
+                            base_off: min_off,
+                            data,
+                        }
+                    } else if word_reads >= 2
                         && let Ok(len_u16) = u16::try_from(span_usize)
-                        && let Some(addr) =
-                            tex_cb.address.checked_add(ByteLen::new(u64::from(min_off)))
                     {
                         let mut buf = [0u8; STACK_BATCH_CAP];
                         if let Some(dst) = buf.get_mut(..span_usize)
@@ -345,6 +357,21 @@ pub(super) fn read_stage_tex_handles(
                             if let (Ok(start), Ok(end)) =
                                 (usize::try_from(offset), usize::try_from(end_u64))
                                 && let Some(chunk) = data.get(start..end)
+                            {
+                                let mut raw = [0u8; 4];
+                                raw.copy_from_slice(chunk);
+                                return Ok(u32::from_le_bytes(raw));
+                            }
+                        }
+                        CachedTexCbSlice::Cached { base_off, data } => {
+                            if offset >= *base_off
+                                && let (Ok(start), Ok(end)) = (
+                                    usize::try_from(offset.saturating_sub(*base_off)),
+                                    usize::try_from(
+                                        offset.saturating_sub(*base_off).saturating_add(4),
+                                    ),
+                                )
+                                && let Some(chunk) = data.as_slice().get(start..end)
                             {
                                 let mut raw = [0u8; 4];
                                 raw.copy_from_slice(chunk);

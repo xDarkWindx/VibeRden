@@ -279,13 +279,21 @@ impl CachedBindlessHeapState {
             }
         }
         self.refresh_has_crop_slots();
+        self.refresh_followed_clean_keys(surfaces);
+        Ok(RematchedSlots {
+            first_surface,
+            chains,
+        })
+    }
+
+    pub(super) fn refresh_followed_clean_keys(&mut self, surfaces: &SurfaceList) {
         self.followed_clean_keys.clear();
         let mut follows = false;
         let mut overflow_keys = false;
         for surface in surfaces.iter().filter(|surface| !surface.dirty_on_gpu) {
             if self.is_under_a_texture(surface) {
                 follows = true;
-                if self.followed_clean_keys.len() < 32 {
+                if self.followed_clean_keys.len() < 128 {
                     self.followed_clean_keys.push(surface.key.clone());
                 } else {
                     overflow_keys = true;
@@ -296,10 +304,6 @@ impl CachedBindlessHeapState {
             self.followed_clean_keys.clear();
         }
         self.follows_mirror = follows;
-        Ok(RematchedSlots {
-            first_surface,
-            chains,
-        })
     }
 
     /// Whether what becomes of `surface` may change what a slot is read from.

@@ -80,7 +80,7 @@ use viberden_hos::services::fsp_srv::SaveDataBackend;
 use viberden_hos::services::hid::HID_SHARED_MEMORY_SIZE;
 use viberden_hos::services::nvdrv::{
     NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, PublishedSyncpoints,
-    SyncpointNotify, SyncpointTable,
+    SyncpointNotify, SyncpointTable, SyncpointWaitLimit,
 };
 use viberden_hos::services::pl::{
     FontRegion, PL_BFTTF_MAGIC, PL_SHARED_FONT_COUNT, PL_SHARED_FONT_FILENAMES,
@@ -17618,7 +17618,7 @@ fn execute_vi_present_job(
                 nvdrv_cb,
                 sp_id,
                 threshold,
-                Some(std::time::Duration::from_secs(5)),
+                SyncpointWaitLimit::Idle(std::time::Duration::from_secs(5)),
             );
             // The frame is shown all the same, maybe before it is drawn: say so.
             if result != viberden_hos::services::nvdrv::NvResult::Success

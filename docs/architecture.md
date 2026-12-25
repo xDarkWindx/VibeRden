@@ -1761,8 +1761,9 @@ storage e extensões de amostragem (Wave 22B/22C).
   (aborto pré-submit devolve a reserva; erro pós-submit mantém a retenção até conclusão ou
   recuperação explícita).
 - **O quadro só aparece depois de desenhado.** O guest entrega até quatro fences por quadro e todas são
-  esperadas. Se uma não chega, o quadro aparece mesmo assim, com o erro `present_fence_not_reached` dizendo
-  qual syncpoint, o valor pedido e o alcançado.
+  esperadas enquanto a GPU trabalha, por mais que demore (um quadro com muitos pipelines novos leva
+  segundos). Se uma não chega em 5 s sem trabalho nenhum, o quadro aparece mesmo assim, com o erro
+  `present_fence_not_reached` dizendo qual syncpoint, o valor pedido e o alcançado.
 - **Quem conta um syncpoint são os comandos.** `INCREMENT_VALUE` em `SUBMIT_GPFIFO` só declara quantos
   incrementos os comandos farão: sobe o valor prometido (`max`), nunca o alcançado (`min`). Submissão sem
   comandos entra na fila atrás das anteriores. O driver do Switch 2 é que incrementa por conta própria.

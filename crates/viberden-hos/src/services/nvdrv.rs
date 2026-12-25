@@ -2501,7 +2501,7 @@ impl PendingGpuSubmit {
                 &self.nvdrv_state,
                 wid,
                 wthresh,
-                Some(Duration::from_secs(10)),
+                SyncpointWaitLimit::Whole(Duration::from_secs(10)),
             );
             if wait_res != NvResult::Success {
                 return self.record_failure(wait_res);
@@ -2695,18 +2695,28 @@ pub fn drain_gpu_backend(state_arc: &Arc<Mutex<NvDrvState>>) {
     }
 }
 
+/// When a wait for a syncpoint gives up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncpointWaitLimit {
+    /// After this time, whatever the GPU does. For a wait that is part of its work.
+    Whole(Duration),
+    /// After this time without any work on the GPU. As long as it executes something the value may
+    /// still come, and a frame with many new pipelines takes long.
+    Idle(Duration),
+}
+
 /// Waits outside `Mutex<NvDrvState>` until Host1x syncpoint `fence_id` reaches `threshold`.
 #[must_use]
 pub fn wait_syncpoint_blocking(
     state_arc: &Arc<Mutex<NvDrvState>>,
     fence_id: u32,
     threshold: u32,
-    timeout: Option<Duration>,
+    limit: SyncpointWaitLimit,
 ) -> (NvResult, u32) {
-    let effective_timeout = timeout.unwrap_or(Duration::from_secs(10));
-    let deadline = Instant::now().checked_add(effective_timeout);
+    let mut last_look = Instant::now();
+    let (SyncpointWaitLimit::Whole(mut left) | SyncpointWaitLimit::Idle(mut left)) = limit;
     loop {
-        let (notify, seen_gen, cur_min, has_pending, async_err) = {
+        let (notify, seen_gen, cur_min, pending, async_err) = {
             let Ok(state) = state_arc.lock() else {
                 return (NvResult::InvalidState, 0);
             };
@@ -2718,28 +2728,33 @@ pub fn wait_syncpoint_blocking(
             }
             let notify = Arc::clone(&state.syncpoint_notify);
             let seen_gen = notify.generation();
-            let has_pending = notify.has_in_flight() || state.any_channel_has_owed_fences();
+            let works = notify.has_in_flight();
+            let has_pending = works || state.any_channel_has_owed_fences();
             (
                 notify,
                 seen_gen,
                 slot.min_val,
-                has_pending,
+                (works, has_pending),
                 state.async_gpu_error,
             )
         };
+        let (works, has_pending) = pending;
         if let Some(err) = async_err {
             return (err, cur_min);
         }
         if !has_pending {
             return (NvResult::Timeout, cur_min);
         }
-        let Some(wait_dur) = deadline.map(|dl| dl.saturating_duration_since(Instant::now())) else {
-            return (NvResult::Timeout, cur_min);
-        };
-        if wait_dur.is_zero() {
+        let now = Instant::now();
+        let counts = !works || matches!(limit, SyncpointWaitLimit::Whole(_));
+        if counts {
+            left = left.saturating_sub(now.duration_since(last_look));
+        }
+        last_look = now;
+        if left.is_zero() {
             return (NvResult::Timeout, cur_min);
         }
-        let _ = notify.wait_for_change(seen_gen, Some(wait_dur.min(Duration::from_millis(50))));
+        let _ = notify.wait_for_change(seen_gen, Some(left.min(Duration::from_millis(50))));
     }
 }
 
@@ -8545,6 +8560,40 @@ mod tests {
             let nv_res = u32::from_le_bytes(resp.raw_out[0..4].try_into().expect("nvres"));
             (nv_res, resp.copy_handles)
         }
+    }
+
+    #[test]
+    fn a_wait_for_a_shown_frame_gives_up_only_when_the_gpu_does_nothing() {
+        const LIMIT: Duration = Duration::from_millis(60);
+        let mut nvdrv = NvDrvState::new();
+        let sp = nvdrv.syncpoints_mut().allocate_syncpoint().unwrap();
+        let mut parked = NvHostGpuState::new(sp, false);
+        parked.owed_fences.push_back(1);
+        (nvdrv.open_fds).insert(7, OpenDevice::HostGpu(Box::new(parked)));
+        let notify = nvdrv.syncpoint_notify();
+        let state = Arc::new(Mutex::new(nvdrv));
+
+        // The channel is parked, and nobody comes.
+        let start = Instant::now();
+        let idle = wait_syncpoint_blocking(&state, sp, 1, SyncpointWaitLimit::Idle(LIMIT));
+        assert_eq!(idle, (NvResult::Timeout, 0));
+        assert!(start.elapsed() >= LIMIT);
+
+        // The card draws the frame for much longer than the limit.
+        notify.begin_in_flight();
+        let waiter = std::thread::spawn({
+            let state = Arc::clone(&state);
+            move || wait_syncpoint_blocking(&state, sp, 1, SyncpointWaitLimit::Idle(LIMIT))
+        });
+        // What is part of that work does not wait for itself for ever.
+        let whole = wait_syncpoint_blocking(&state, sp, 1, SyncpointWaitLimit::Whole(LIMIT));
+        assert_eq!(whole, (NvResult::Timeout, 0));
+        std::thread::sleep(4 * LIMIT);
+        assert!(!waiter.is_finished());
+        (state.lock().unwrap().syncpoints_mut()).increment_sync(sp, 1);
+        notify.end_in_flight();
+        notify.bump_and_notify();
+        assert_eq!(waiter.join().unwrap(), (NvResult::Success, 1));
     }
 
     #[test]

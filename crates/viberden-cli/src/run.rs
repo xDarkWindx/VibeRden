@@ -305,12 +305,15 @@ fn rearm_landed_phys_ranges(
     // held), and a sibling surface still producing on a shared 4 KiB page would re-enter the
     // lander and self-deadlock. A deferred rearm leaves empty stamps, so the surface is simply not
     // considered fresh and is re-read from the bytes just landed in guest RAM.
+    //
+    // The number is from before the watch, or it may count a write that ended it already.
+    let epoch = host.region_write_epoch_for_ranges(&phys_ranges);
     let stamps = host
         .try_arm_ro_and_snapshot_physical_pages(&phys_ranges)
         .ok()
         .flatten()
         .unwrap_or_default();
-    let epoch = (!stamps.is_empty()).then(|| host.region_write_epoch_for_ranges(&phys_ranges));
+    let epoch = (!stamps.is_empty()).then_some(epoch);
     (stamps, epoch)
 }
 
@@ -36564,6 +36567,49 @@ mod tests {
             drop(access);
             assert_eq!(submit.join().unwrap(), NvResult::Success);
         });
+    }
+
+    /// Who finds the number of writes as it was takes the pages for unwritten without a look.
+    #[test]
+    fn a_write_while_landed_pages_are_watched_again_moves_the_number_that_is_kept() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use viberden_types::{ByteLen, GuestPAddr};
+
+        const PAGE: (u64, u64) = (0x3000, 0x1000);
+        let host = super::create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let is_done = AtomicBool::new(false);
+        let mut written_since = 0;
+        std::thread::scope(|scope| {
+            let _ = scope.spawn(|| {
+                let mut value = 0_u8;
+                while !is_done.load(Ordering::Relaxed) {
+                    value = value.wrapping_add(1);
+                    host.write_physical_bytes(
+                        GuestPAddr::new(PAGE.0),
+                        &[value],
+                        super::WriterId::CpuCore(0),
+                    )
+                    .unwrap();
+                    for _ in 0..u32::from(value) * 4 {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            for _ in 0..100_000 {
+                let (stamps, written) = super::rearm_landed_phys_ranges(&host, &[PAGE]);
+                let is_unwritten = host.validate_physical_page_epochs(&stamps);
+                let page = [(GuestPAddr::new(PAGE.0), ByteLen::new(PAGE.1))];
+                let now = host.region_write_epoch_for_ranges(&page);
+                written_since += u32::from(!is_unwritten);
+                if !is_unwritten && written == Some(now) {
+                    is_done.store(true, Ordering::Relaxed);
+                    panic!("nothing tells of the write");
+                }
+            }
+            is_done.store(true, Ordering::Relaxed);
+        });
+        assert!(written_since > 0, "the writes never came in between");
+        let _ = super::teardown_host_memory(&host);
     }
 
     #[test]

@@ -697,14 +697,15 @@ impl Maxwell3dVkSession {
 
 #[cfg(test)]
 mod tests {
+    use crate::by_address::tests::Dice;
     use ash::vk;
     use ash::vk::Handle;
     use viberden_gpu_core::{Maxwell3dReportValue, counter_report_bytes};
     use viberden_types::ChannelHandle;
 
     use super::{
-        QuerySlot, ZPassLedger, ZPassReportTarget, counted_samples, is_report_page_id,
-        report_page_id, stretches, were_read,
+        PAGE_BYTES, QuerySlot, ReportPage, ZPassLedger, ZPassReportTarget, counted_samples,
+        is_report_page_id, report_page_id, stretches, were_read,
     };
     use crate::maxwell_3d::{NULL_SSBO_CONTENT_ID, SCRATCH_SSBO_CONTENT_ID};
 
@@ -736,6 +737,36 @@ mod tests {
 
     fn report(value: u64, offset: u16) -> Vec<u8> {
         counter_report_bytes(value, u64::from(offset)).to_vec()
+    }
+
+    #[test]
+    fn the_runs_of_a_page_are_the_bytes_that_were_written() {
+        let mut dice = Dice(7);
+        // What a round takes is not there in the next one.
+        let mut page = ReportPage::new();
+        for round in 0..500 {
+            let mut wanted = [None; PAGE_BYTES];
+            // Full words of the mask, empty ones and halves, one beside the other.
+            for _ in 0..dice.roll(60) {
+                let len = [4, 16, 64, 128][usize::try_from(dice.roll(4)).unwrap()];
+                let at = usize::try_from(dice.roll(256)).unwrap() * 16;
+                let at = at.min(PAGE_BYTES - len);
+                let value = u8::try_from(dice.roll(256)).unwrap();
+                page.write(at, &vec![value; len]);
+                wanted[at..at + len].fill(Some(value));
+            }
+            let mut found = [None; PAGE_BYTES];
+            let mut last_end = None;
+            for (at, bytes) in page.take_written() {
+                assert!(last_end.is_none_or(|end| end < at), "round {round}");
+                last_end = Some(at + bytes.len());
+                for (slot, byte) in found[at..].iter_mut().zip(bytes) {
+                    *slot = Some(byte);
+                }
+            }
+            assert!(found == wanted, "round {round}");
+            assert_eq!(page.take_written(), []);
+        }
     }
 
     #[test]

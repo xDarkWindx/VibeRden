@@ -581,14 +581,18 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         Ok(())
     }
 
-    /// Puts `value` where the register, and its shadow if it was tracked, hold what stood in for it.
+    /// Puts `value` where the last write of the register went, if the shadow control did not change
+    /// since then.
     pub(crate) fn replace_value(&mut self, method: u16, value: u32) {
         let idx = usize::from(method);
-        let Some(slot) = self.regs.get_mut(idx) else {
-            return;
-        };
-        let stood_in = std::mem::replace(slot, value);
-        if let Some(shadow) = self.shadow.get_mut(idx).filter(|s| **s == stood_in) {
+        if let Some(slot) = self.regs.get_mut(idx) {
+            *slot = value;
+        }
+        let tracked = matches!(
+            self.shadow_control,
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
+        );
+        if let Some(shadow) = self.shadow.get_mut(idx).filter(|_| tracked) {
             *shadow = value;
         }
         self.dirty.mark(idx);

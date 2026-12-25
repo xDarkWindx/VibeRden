@@ -520,8 +520,8 @@ os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `fa
     Ocarina). Ele emite `BackOp::RenderCondition` (endereço e teste) e marca `conditional` os draws e
     clears seguintes; o `Back` lê os relatórios na ordem do stream e pula o que a condição reprova, com
     o mesmo resultado de `exact`. O que o `Front` tem no registrador enquanto isso é só um substituto:
-    um programa que lê estado (`macro_reads_state`) ou uma leitura do registrador pede antes o valor
-    real (`settle_render_mode`). Custo no resumo: `rc=N/ms` (condições e tempo) e `cull=N`.
+    um programa que lê estado (`macro_reads_state`) ou uma troca do `SHADOW_RAM_CONTROL` pede antes o
+    valor real (`settle_render_mode`), então o substituto nunca é repetido da shadow RAM. Custo no resumo: `rc=N/ms` (condições e tempo) e `cull=N`.
   - **Acquire cumprido continua cumprido (`AcquireWaiters`).** O canal estacionado só relê o
     semáforo de tempos em tempos; um contador que vai de `N` a `N+1` entre duas leituras passaria
     pelo alvo de um `AcquireEqual` sem ser visto, e o canal pararia para sempre (medido no Ocarina

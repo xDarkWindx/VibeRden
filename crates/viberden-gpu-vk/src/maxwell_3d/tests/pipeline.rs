@@ -347,7 +347,7 @@ fn d1_d2_pipeline_key_normalizes_color_mask_and_device_limits_cap_textures() {
     let key_rgba = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -365,7 +365,7 @@ fn d1_d2_pipeline_key_normalizes_color_mask_and_device_limits_cap_textures() {
     let key_all_bits = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -383,7 +383,7 @@ fn d1_d2_pipeline_key_normalizes_color_mask_and_device_limits_cap_textures() {
     let key_rgb_only = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -446,7 +446,7 @@ fn compute_pipeline_key_rejects_dst_alpha_on_ignored_alpha_rt() {
             compute_pipeline_key(
                 &vs,
                 &fs,
-                &[MaxwellRtFormat::X8B8G8R8Unorm],
+                &[Some(MaxwellRtFormat::X8B8G8R8Unorm)],
                 MaxwellDepthFormat::D32SfloatS8Uint,
                 Maxwell3dTopology::TriangleList,
                 &layout,
@@ -467,7 +467,7 @@ fn compute_pipeline_key_rejects_dst_alpha_on_ignored_alpha_rt() {
         compute_pipeline_key(
             &vs,
             &fs,
-            &[MaxwellRtFormat::X8B8G8R8Unorm],
+            &[Some(MaxwellRtFormat::X8B8G8R8Unorm)],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
@@ -595,8 +595,8 @@ fn independent_blend_gating_enforces_identical_mrt_blends_when_disabled() {
     let limits_indep = test_device_limits();
 
     let fmts = [
-        MaxwellRtFormat::A8B8G8R8Unorm,
-        MaxwellRtFormat::A8B8G8R8Unorm,
+        Some(MaxwellRtFormat::A8B8G8R8Unorm),
+        Some(MaxwellRtFormat::A8B8G8R8Unorm),
     ];
     // 1) independent_blend = false ACCEPTS identical normalized blends, including disabled blends
     //    whose disabled-only fields differ (canonicalized identically).
@@ -1065,7 +1065,7 @@ fn compute_pipeline_key_distinguishes_emulated_d24_and_fallback_log_dedups() {
         compute_pipeline_key(
             &vs,
             &fs,
-            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
             fmt,
             Maxwell3dTopology::TriangleList,
             &layout,
@@ -1404,7 +1404,7 @@ fn w19_restart_bounds_and_swizzle_pipeline_key() {
     let k_base = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -1419,7 +1419,7 @@ fn w19_restart_bounds_and_swizzle_pipeline_key() {
     let k_swiz = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -1437,7 +1437,7 @@ fn w19_restart_bounds_and_swizzle_pipeline_key() {
     let k_depth = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -1474,7 +1474,7 @@ fn w19_non_polygon_topology_canonicalizes_polygon_mode_in_pipeline_key() {
     let k_pt_fill = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::PointList,
         &layout,
@@ -1489,7 +1489,7 @@ fn w19_non_polygon_topology_canonicalizes_polygon_mode_in_pipeline_key() {
     let k_pt_line = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::PointList,
         &layout,
@@ -1534,7 +1534,7 @@ fn w20a_depth_clamp_feature_gate_lower_left_key_and_depth_bounds_normalization()
         compute_pipeline_key(
             &vs,
             &fs,
-            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
@@ -1553,7 +1553,7 @@ fn w20a_depth_clamp_feature_gate_lower_left_key_and_depth_bounds_normalization()
     let k_base = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -1568,7 +1568,7 @@ fn w20a_depth_clamp_feature_gate_lower_left_key_and_depth_bounds_normalization()
     let k_clamp = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -1586,7 +1586,7 @@ fn w20a_depth_clamp_feature_gate_lower_left_key_and_depth_bounds_normalization()
     let k_ll = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -1613,7 +1613,7 @@ fn w20a_depth_clamp_feature_gate_lower_left_key_and_depth_bounds_normalization()
     let k_stale = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -1664,7 +1664,7 @@ fn w22c_b7_pipeline_key_unnormalized_masks() {
     let base_key = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::default(),
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -1679,7 +1679,7 @@ fn w22c_b7_pipeline_key_unnormalized_masks() {
     let vs_unnorm_key = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::default(),
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -1697,7 +1697,7 @@ fn w22c_b7_pipeline_key_unnormalized_masks() {
     let fs_unnorm_key = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::default(),
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -1739,7 +1739,7 @@ fn w25_delta1_pipeline_key_vs_cache_key_tracks_user_clip_enable() {
         compute_pipeline_key(
             &vs,
             &fs,
-            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
@@ -2037,7 +2037,7 @@ fn switch2_pipeline_key_distinguishes_shader_isa_and_normalizes_alpha_test_ref()
     let lim = test_device_limits();
     let tc = viberden_shader::TranslateConfig::default();
     let vl = pos_only_layout();
-    let fmts = [MaxwellRtFormat::A8B8G8R8Unorm];
+    let fmts = [Some(MaxwellRtFormat::A8B8G8R8Unorm)];
     let blends = [BlendState::default()];
 
     // 1. ShaderIsa::Maxwell vs ShaderIsa::Ampere must never collide in Maxwell3dPipelineKey.

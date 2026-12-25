@@ -104,7 +104,7 @@ fn rt_format_vk_mapping_color_output_type_and_pixel_format_conversions() {
     let k_f = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -119,7 +119,7 @@ fn rt_format_vk_mapping_color_output_type_and_pixel_format_conversions() {
     let k_u = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::R32Uint],
+        &[Some(MaxwellRtFormat::R32Uint)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -134,7 +134,7 @@ fn rt_format_vk_mapping_color_output_type_and_pixel_format_conversions() {
     let k_s = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::R32Sint],
+        &[Some(MaxwellRtFormat::R32Sint)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -152,7 +152,7 @@ fn rt_format_vk_mapping_color_output_type_and_pixel_format_conversions() {
         compute_pipeline_key(
             &vs,
             &fs,
-            &[MaxwellRtFormat::R32Uint],
+            &[Some(MaxwellRtFormat::R32Uint)],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,

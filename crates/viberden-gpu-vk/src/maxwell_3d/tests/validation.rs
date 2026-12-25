@@ -811,7 +811,7 @@ fn validate_fixed_point_size_checks_range_and_large_points_feature() {
     let k_none = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::PointList,
         &layout,
@@ -826,7 +826,7 @@ fn validate_fixed_point_size_checks_range_and_large_points_feature() {
     let k_ps3 = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::PointList,
         &layout,
@@ -845,7 +845,7 @@ fn validate_fixed_point_size_checks_range_and_large_points_feature() {
     let k_at = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::PointList,
         &layout,

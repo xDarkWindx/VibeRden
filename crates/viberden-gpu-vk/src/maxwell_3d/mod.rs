@@ -326,7 +326,7 @@ const fn finished_err() -> E {
 struct LocalPipelineCacheEntry {
     vs_digest: ShaderBytecodeDigest,
     fs_digest: ShaderBytecodeDigest,
-    target_formats: [MaxwellRtFormat; MAX_COLOR_ATTACHMENTS],
+    target_formats: [Option<MaxwellRtFormat>; MAX_COLOR_ATTACHMENTS],
     target_format_len: u8,
     depth_format: MaxwellDepthFormat,
     emulated_d24: bool,

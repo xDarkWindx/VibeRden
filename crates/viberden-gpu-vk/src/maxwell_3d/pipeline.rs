@@ -81,7 +81,8 @@ pub struct Maxwell3dPipelineKey {
     pub tes_cache_key: Option<ShaderCacheKey>,
     pub gs_cache_key: Option<ShaderCacheKey>,
     pub fs_cache_key: ShaderCacheKey,
-    pub target_formats: Vec<MaxwellRtFormat>,
+    /// `None` for a target that the draw leaves out.
+    pub target_formats: Vec<Option<MaxwellRtFormat>>,
     pub depth_format: MaxwellDepthFormat,
     /// `true` when `depth_format == D24UnormS8Uint` is emulated on `VK_FORMAT_D32_SFLOAT_S8_UINT`.
     pub depth_emulated_via_d32: bool,
@@ -184,12 +185,12 @@ pub(super) fn validate_vs_inputs_against_layout(
 
 pub(crate) fn translate_config_for_rts(
     base: &TranslateConfig,
-    target_formats: &[MaxwellRtFormat],
+    target_formats: impl IntoIterator<Item = Option<MaxwellRtFormat>>,
 ) -> TranslateConfig {
     let mut cfg = base.clone();
-    for (idx, &fmt) in target_formats.iter().enumerate() {
-        if let Some(slot) = cfg.color_output_types.get_mut(idx) {
-            *slot = color_output_type_for_rt(fmt);
+    for (slot, format) in cfg.color_output_types.iter_mut().zip(target_formats) {
+        if let Some(format) = format {
+            *slot = color_output_type_for_rt(format);
         }
     }
     cfg
@@ -240,7 +241,7 @@ const fn canonical_blend_state(b: BlendState) -> BlendState {
 }
 
 fn validate_mrt_blend_attachments(
-    target_formats: &[MaxwellRtFormat],
+    target_formats: &[Option<MaxwellRtFormat>],
     blend_states: &[BlendState],
     device_limits: &Maxwell3dDeviceLimits,
 ) -> Res<()> {
@@ -279,6 +280,9 @@ fn validate_mrt_blend_attachments(
         }
     }
     for (&fmt, &blend) in target_formats.iter().zip(blend_states) {
+        let Some(fmt) = fmt else {
+            continue;
+        };
         if blend.enable && fmt.numeric().is_integer() {
             return Err(E::UnsupportedPacket("blend_on_integer_rt"));
         }
@@ -507,7 +511,7 @@ pub(super) fn cmd_set_depth_bias_with_repr(
 pub(crate) fn compute_pipeline_key(
     vs_bytecode: &[u8],
     fs_bytecode: &[u8],
-    target_formats: &[MaxwellRtFormat],
+    target_formats: &[Option<MaxwellRtFormat>],
     depth_format: MaxwellDepthFormat,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
@@ -785,7 +789,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     eval_bytecode: Option<&[u8]>,
     gs_bytecode: Option<&[u8]>,
     fs_bytecode: &[u8],
-    target_formats: &[MaxwellRtFormat],
+    target_formats: &[Option<MaxwellRtFormat>],
     depth_format: MaxwellDepthFormat,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
@@ -834,7 +838,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     gs_bytecode: Option<&[u8]>,
     fs_bytecode: &[u8],
     fs_digest: Option<ShaderBytecodeDigest>,
-    target_formats: &[MaxwellRtFormat],
+    target_formats: &[Option<MaxwellRtFormat>],
     depth_format: MaxwellDepthFormat,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
@@ -941,7 +945,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
         None => None,
     };
     let canonical_at = canonical_alpha_test(rasterizer_state.alpha_test);
-    let mut fs_cfg = translate_config_for_rts(translate_config, target_formats);
+    let mut fs_cfg = translate_config_for_rts(translate_config, target_formats.iter().copied());
     fs_cfg.isa = rasterizer_state.shader_isa;
     fs_cfg.invert_point_coord_y = rasterizer_state.invert_point_coord_y;
     fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
@@ -1012,7 +1016,7 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) tes_bytecode: Option<&'a [u8]>,
     pub(crate) gs_bytecode: Option<&'a [u8]>,
     pub(crate) fs_bytecode: &'a [u8],
-    pub(crate) target_formats: &'a [MaxwellRtFormat],
+    pub(crate) target_formats: &'a [Option<MaxwellRtFormat>],
     pub(crate) depth_format: MaxwellDepthFormat,
     pub(crate) topology: Maxwell3dTopology,
     pub(crate) vertex_layout: &'a Maxwell3dVertexLayout,
@@ -1555,7 +1559,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     let vk_formats: Vec<vk::Format> = inputs
         .target_formats
         .iter()
-        .map(|&f| map_rt_format_to_vk(f))
+        .map(|&f| f.map_or(vk::Format::UNDEFINED, map_rt_format_to_vk))
         .collect();
     inputs
         .vertex_layout
@@ -1568,7 +1572,10 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     );
     let pre = translate_pre_frag_stages(inputs, last_geo)?;
 
-    let mut fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
+    let mut fs_cfg = translate_config_for_rts(
+        inputs.translate_config,
+        inputs.target_formats.iter().copied(),
+    );
     fs_cfg.isa = inputs.isa;
     fs_cfg.unnormalized_tex_mask = inputs.rasterizer_state.fs_unnormalized_tex_mask;
     fs_cfg.uint_tex_mask = inputs.rasterizer_state.fs_uint_tex_mask;
@@ -1988,7 +1995,7 @@ impl Maxwell3dVkSession {
     )]
     pub(super) fn get_or_compile_pipeline_for_formats(
         &mut self,
-        target_formats: &[(MaxwellRtFormat, bool)],
+        target_formats: &[Option<(MaxwellRtFormat, bool)>],
         depth_format: MaxwellDepthFormat,
         emulated_d24: bool,
         vs_bytecode: &[u8],
@@ -2022,15 +2029,15 @@ impl Maxwell3dVkSession {
         }
         // The limits are not in the key, so a pipeline already built says nothing about them.
         validate_depth_bounds(depth_state, &self.device_limits)?;
-        let mut formats_arr = [MaxwellRtFormat::A8B8G8R8Unorm; MAX_COLOR_ATTACHMENTS];
+        let mut formats_arr = [None; MAX_COLOR_ATTACHMENTS];
         let mut norm_blends_arr = [BlendState::default(); MAX_COLOR_ATTACHMENTS];
         let fmt_len = target_formats.len();
-        for (idx, (&(rt_format, supports_blend), &blend)) in
-            target_formats.iter().zip(blend_states.iter()).enumerate()
-        {
-            validate_rt_blend_support(blend.enable, rt_format, supports_blend)?;
+        for (idx, (&target, &blend)) in target_formats.iter().zip(blend_states.iter()).enumerate() {
+            if let Some((rt_format, supports_blend)) = target {
+                validate_rt_blend_support(blend.enable, rt_format, supports_blend)?;
+            }
             if let Some(slot) = formats_arr.get_mut(idx) {
-                *slot = rt_format;
+                *slot = target.map(|(rt_format, _)| rt_format);
             }
             if let Some(slot) = norm_blends_arr.get_mut(idx) {
                 *slot = blend.normalized_for_key();
@@ -2257,10 +2264,10 @@ impl Maxwell3dVkSession {
         if self.targets.is_empty() {
             return Err(finished_err());
         }
-        let target_formats: Vec<(MaxwellRtFormat, bool)> = self
+        let target_formats: Vec<Option<(MaxwellRtFormat, bool)>> = self
             .targets
             .iter()
-            .map(|t| (t.rt_format, t.supports_blend))
+            .map(|t| Some((t.rt_format, t.supports_blend)))
             .collect();
         let (depth_format, emulated_d24) = {
             let depth_ref = self.depth_target.as_ref().ok_or_else(finished_err)?;

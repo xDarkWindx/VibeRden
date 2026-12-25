@@ -10,7 +10,6 @@ use ash::vk::{
     AccessFlags as Acc, BufferUsageFlags as BufUse, ImageLayout as Lay, MemoryPropertyFlags as Mpf,
     PipelineStageFlags as Stg,
 };
-use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_shader::ShaderStage;
 use viberden_types::ImageHandle;
 
@@ -738,37 +737,21 @@ impl Maxwell3dVkSession {
             if req.zeta.is_none() {
                 self.ensure_stand_in_depth(render_w, render_h, pass_layers)?;
             }
-            let mut target_formats_stack =
-                [(MaxwellRtFormat::A8B8G8R8Unorm, false); MAX_COLOR_ATTACHMENTS];
-            let mut target_formats_heap: Vec<(MaxwellRtFormat, bool)>;
-            let target_formats: &[(MaxwellRtFormat, bool)] = if req.rts.is_empty() {
+            let mut target_formats = [None; MAX_COLOR_ATTACHMENTS];
+            let targets = target_formats.get_mut(..req.rts.len().max(1)).ok_or(
+                E::UnsupportedDeviceFeature("maxwell3d_max_color_attachments_exceeded"),
+            )?;
+            if req.rts.is_empty() {
                 let t0 = self.targets.first().ok_or_else(finished_err)?;
-                target_formats_stack[0] = (t0.rt_format, t0.supports_blend);
-                &target_formats_stack[..1]
-            } else if req.rts.len() <= MAX_COLOR_ATTACHMENTS {
-                for (slot, opt_rt) in target_formats_stack.iter_mut().zip(req.rts) {
-                    *slot = if let Some(rt) = opt_rt {
-                        let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
-                        (rt.rt_format, supports_blend)
-                    } else {
-                        (MaxwellRtFormat::A8B8G8R8Unorm, true)
-                    };
+                targets.fill(Some((t0.rt_format, t0.supports_blend)));
+            }
+            for (slot, rt) in targets.iter_mut().zip(req.rts) {
+                if let Some(rt) = rt {
+                    let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
+                    *slot = Some((rt.rt_format, supports_blend));
                 }
-                target_formats_stack
-                    .get(..req.rts.len())
-                    .unwrap_or(&target_formats_stack)
-            } else {
-                target_formats_heap = Vec::with_capacity(req.rts.len());
-                for opt_rt in req.rts {
-                    if let Some(rt) = opt_rt {
-                        let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
-                        target_formats_heap.push((rt.rt_format, supports_blend));
-                    } else {
-                        target_formats_heap.push((MaxwellRtFormat::A8B8G8R8Unorm, true));
-                    }
-                }
-                &target_formats_heap
-            };
+            }
+            let target_formats: &[_] = targets;
             let (depth_format, emulated_d24) = if let Some(z) = req.zeta {
                 let (_, emu) = resolve_host_depth_vk_format(
                     z.depth_format,

@@ -773,7 +773,7 @@ fn rtx_w14_delta_depth_format_pipeline_key_and_upload_readback_guards() {
     let k32 = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D32SfloatS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -788,7 +788,7 @@ fn rtx_w14_delta_depth_format_pipeline_key_and_upload_readback_guards() {
     let k24 = compute_pipeline_key(
         &vs,
         &fs,
-        &[MaxwellRtFormat::A8B8G8R8Unorm],
+        &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
         MaxwellDepthFormat::D24UnormS8Uint,
         Maxwell3dTopology::TriangleList,
         &layout,
@@ -892,7 +892,7 @@ fn rtx_w15_mrt_reconfigure_and_pipeline_key_bounds() {
         compute_pipeline_key(
             &vs,
             &fs,
-            &[MaxwellRtFormat::A8B8G8R8Unorm; 9],
+            &[Some(MaxwellRtFormat::A8B8G8R8Unorm); 9],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
@@ -911,7 +911,7 @@ fn rtx_w15_mrt_reconfigure_and_pipeline_key_bounds() {
         compute_pipeline_key(
             &vs,
             &fs,
-            &[MaxwellRtFormat::A8B8G8R8Unorm; 2],
+            &[Some(MaxwellRtFormat::A8B8G8R8Unorm); 2],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
@@ -930,7 +930,7 @@ fn rtx_w15_mrt_reconfigure_and_pipeline_key_bounds() {
         compute_pipeline_key(
             &vs,
             &fs,
-            &[MaxwellRtFormat::A8B8G8R8Unorm; 8],
+            &[Some(MaxwellRtFormat::A8B8G8R8Unorm); 8],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,

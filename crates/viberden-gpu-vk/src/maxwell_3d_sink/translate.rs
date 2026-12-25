@@ -365,7 +365,7 @@ impl VkMaxwell3dSink {
             ctx,
             "maxwell3d_fs_translate_failed",
             |base| {
-                let mut c = translate_config_for_rts(base, &ctx.formats);
+                let mut c = translate_config_for_rts(base, ctx.formats.iter().copied().map(Some));
                 c.isa = shader_isa;
                 c.invert_point_coord_y = invert_point_coord_y;
                 c.y_negate = y_negate;

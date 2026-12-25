@@ -2228,6 +2228,25 @@ mod inline_coherence_tests {
     }
 
     #[test]
+    fn new_constants_are_not_read_again_for_a_write_to_another_region() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        let mut bus = RacingBus::new(0);
+        let mut cache = CbufReadCache::default();
+        let address = GpuVAddr::new(VA);
+        let _ = cache.read_cached_span_fast(address, 64, &mut bus).unwrap();
+        let looks = bus.looks();
+        assert!(looks > 0);
+
+        bus.write((PAGES - 1) * PAGE, 7);
+        let _ = cache.read_cached_span_fast(address, 64, &mut bus).unwrap();
+        assert_eq!(bus.looks(), looks);
+
+        bus.write(0, 7);
+        let seen = cache.read_cached_span_fast(address, 64, &mut bus).unwrap();
+        assert_eq!(seen.as_slice()[0], 7);
+    }
+
+    #[test]
     fn inline_cbuf_write_invalidates_aliases_and_keeps_unrelated_same_region_entries_o1_hit() {
         let mut bus = AliasedInlineBus::new();
         let mut cache = CbufReadCache::default();

@@ -49,6 +49,8 @@ struct Memory {
     odds: u64,
     /// Whether a store left no trace since the last look at this.
     is_silent: bool,
+    /// How often bytes were read or compared.
+    looks: usize,
     is_armed: [bool; PAGES],
     pages: [u64; PAGES],
     regions: [u64; 2],
@@ -157,6 +159,7 @@ impl RacingBus {
             steps: Vec::new(),
             odds: 0,
             is_silent: false,
+            looks: 0,
             is_armed: [false; PAGES],
             pages: [1; PAGES],
             regions: [1; 2],
@@ -194,6 +197,18 @@ impl RacingBus {
         &self.0.get_mut().ram
     }
 
+    pub(super) fn looks(&mut self) -> usize {
+        self.0.get_mut().looks
+    }
+
+    /// A write that is told of everywhere before anybody asks.
+    pub(super) fn write(&mut self, at: usize, value: u8) {
+        let memory = self.0.get_mut();
+        memory.lock();
+        memory.publish(at / PAGE, Some((at, value)));
+        memory.lock();
+    }
+
     /// Constants that the GPU writes from its own commands, on the thread that reads, too.
     pub(super) fn write_inline(&mut self, at: usize, bytes: &[u8]) {
         let memory = self.0.get_mut();
@@ -211,6 +226,13 @@ impl RacingBus {
         let mut memory = self.0.borrow_mut();
         memory.pass();
         read(&mut memory)
+    }
+
+    fn look<T>(&self, read: impl FnOnce(&[u8]) -> T) -> T {
+        self.now(|memory| {
+            memory.looks += 1;
+            read(&memory.ram)
+        })
     }
 
     fn locked<T>(&self, read: impl FnOnce(&mut Memory) -> T) -> T {
@@ -235,7 +257,7 @@ impl GpuMemoryReader for RacingBus {
         // The guest writes in the middle of long reads, too.
         for (part, bytes) in dst.chunks_mut(PAGE).enumerate() {
             let at = at + part * PAGE;
-            self.now(|memory| bytes.copy_from_slice(&memory.ram[at..at + bytes.len()]));
+            self.look(|ram| bytes.copy_from_slice(&ram[at..at + bytes.len()]));
         }
         Ok(())
     }
@@ -315,12 +337,12 @@ impl GpuMemoryBus for RacingBus {
 
     fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
         let at = usize::try_from(phys - VA).unwrap();
-        Some(self.now(|memory| memory.ram[at..at + expected.len()] == *expected))
+        Some(self.look(|ram| ram[at..at + expected.len()] == *expected))
     }
 
     fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
         let at = usize::try_from(phys - VA).unwrap();
-        self.now(|memory| dst.copy_from_slice(&memory.ram[at..at + dst.len()]));
+        self.look(|ram| dst.copy_from_slice(&ram[at..at + dst.len()]));
         true
     }
 

@@ -809,6 +809,12 @@ pub struct SubmitStats {
 }
 
 impl SubmitStats {
+    /// Whether a channel that was resumed stopped at the acquire it was parked on.
+    #[must_use]
+    pub const fn stayed_parked(&self) -> bool {
+        self.semaphore_acquires == 1 && self.acquire_suspensions == 1
+    }
+
     /// Accumulates all counters and timing buckets from `other` into `self` with saturating
     /// addition.
     pub fn merge_from(&mut self, other: &Self) {

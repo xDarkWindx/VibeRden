@@ -5228,6 +5228,8 @@ struct CliMaxwellGpuBackend {
     nvdrv_state_weak: Option<std::sync::Weak<Mutex<NvDrvState>>>,
     published_syncpoints: Option<Arc<PublishedSyncpoints>>,
     next_work_seq: u64,
+    /// Whether the last channel that was resumed got past the acquire it was parked on.
+    resume_went_on: bool,
     perf_timing_enabled: bool,
     bus_scratch: CliBusScratch,
 }
@@ -5521,6 +5523,7 @@ impl CliMaxwellGpuBackend {
             nvdrv_state_weak: None,
             published_syncpoints: None,
             next_work_seq: 0,
+            resume_went_on: false,
             perf_timing_enabled,
             bus_scratch: CliBusScratch::default(),
         })
@@ -5735,6 +5738,7 @@ impl CliMaxwellGpuBackend {
         });
         match outcome {
             Ok((stats, completed)) => {
+                self.resume_went_on = !stats.stayed_parked();
                 if let Err(err) = flush_res {
                     let label = format_gpu_exec_error_label(
                         &err,
@@ -5858,6 +5862,7 @@ impl CliMaxwellGpuBackend {
         gpu_ticks: u64,
         guards: &mut [HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     ) -> Result<usize, NvResult> {
+        self.resume_went_on = false;
         if !self.channel_parked(channel_fd) {
             return Ok(0);
         }
@@ -5939,6 +5944,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
         syncpoints: &mut SyncpointTable,
         gpu_ticks: u64,
     ) -> Result<usize, NvResult> {
+        self.resume_went_on = false;
         if !self.channel_parked(channel_fd) {
             return Ok(0);
         }
@@ -6138,7 +6144,7 @@ impl AsyncGpuPullerBackend {
                         } else {
                             inner.resume_channel(*fd, view, &mut local, *time)
                         };
-                        if matches!(outcome, Ok(0)) {
+                        if matches!(outcome, Ok(0)) && !inner.resume_went_on {
                             at_work.nothing_done();
                         }
                         progress.push((*fd, local, outcome));
@@ -7070,6 +7076,8 @@ impl AsyncGpuPipelineBackend {
                             land_ssbos,
                             reply,
                         } => {
+                            // The draws before it may still wait for their pipelines.
+                            let _at_work = back_notify.gpu_at_work();
                             let res = if let Some(ref handle) = inner.land_handle {
                                 if use_persistent {
                                     land_phys_ranges_with_guards(
@@ -37596,6 +37604,80 @@ mod tests {
             "drain_pending must drain pending_resume and release its in_flight token"
         );
         let _ = async_backend.resume_queue_full_retries();
+    }
+
+    /// A channel that gets past its acquire and stops at the next one executed commands, although no
+    /// submit of it is done.
+    #[test]
+    fn a_resumed_channel_tells_whether_it_got_past_its_acquire() {
+        use std::sync::Arc;
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{
+            NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, SyncpointTable,
+        };
+        use viberden_hw_spec::maxwell::puller_method;
+        use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, WriterId};
+
+        const PHYSICAL: u64 = 0x0010_0000;
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let guest_va = GuestVAddr::new(0x0040_0000);
+        let mut memory = super::HostMappingPublisher::new(host.as_ref());
+        memory
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: guest_va,
+                    len: ByteLen::new(0x2000),
+                    paddr: GuestPAddr::new(PHYSICAL),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+        let view = OwnedNvGpuAsView::from_mappings(vec![(PHYSICAL, guest_va.get(), 0x2000)], None);
+        let mut write = |at: u64, words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let at = GuestPAddr::new(PHYSICAL + at);
+            memory
+                .write_physical(at, &bytes, WriterId::CpuCore(0))
+                .unwrap();
+        };
+        let mut words = Vec::new();
+        for semaphore in [0x0010_1000, 0x0010_1010] {
+            push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_ADDRESS_HIGH, 0);
+            push_maxwell_one(
+                &mut words,
+                0,
+                puller_method::SEMAPHORE_ADDRESS_LOW,
+                semaphore,
+            );
+            push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_SEQUENCE, 1);
+            push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_TRIGGER, 1);
+        }
+        write(0, &words);
+        let entry = make_gpfifo_word(PHYSICAL, words.len());
+        let mut backend =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], PolicySet::default())
+                .unwrap();
+        let mut local = SyncpointTable::new();
+        assert_eq!(
+            backend.submit_gpfifo(1, &[entry], &view, &mut local, 0),
+            NvResult::Success
+        );
+        let mut resume = || {
+            let done = backend.resume_channel(1, &view, &mut local, 0).unwrap();
+            (done, backend.resume_went_on)
+        };
+        assert_eq!(resume(), (0, false));
+        write(0x1000, &[1]);
+        assert_eq!(resume(), (0, true));
+        assert_eq!(resume(), (0, false));
+        write(0x1010, &[1]);
+        assert_eq!(resume(), (1, true));
+        assert_eq!(resume(), (0, false), "it is not parked any more");
     }
 
     #[test]

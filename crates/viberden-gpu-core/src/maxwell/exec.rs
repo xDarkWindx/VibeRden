@@ -98,6 +98,19 @@ pub enum GpuExecError {
         /// QMD word 18 (version byte in bits `0..8`).
         w18: u32,
     },
+    /// The pages of a write of the GPU could not be registered as its own.
+    WriteNotRegistered {
+        /// The rule that it broke.
+        why: &'static str,
+        /// First physical byte in question.
+        paddr: u64,
+        /// Who writes, as the backend knows it.
+        writer: u64,
+        /// Position of the write in the stream.
+        position: u64,
+        /// The writer that was there already, `0` without one.
+        other: u64,
+    },
     /// Execution resource ceiling exceeded.
     LimitExceeded {
         /// Static name of the exceeded limit.
@@ -127,6 +140,17 @@ impl fmt::Display for GpuExecError {
             ),
             Self::UnsupportedOp { op } => write!(f, "unsupported Maxwell GPU operation: {op}"),
             Self::InvalidSurface(msg) => write!(f, "invalid Maxwell surface configuration: {msg}"),
+            // 16 digits each: the log counts errors that differ only there as one kind.
+            Self::WriteNotRegistered {
+                why,
+                paddr,
+                writer,
+                position,
+                other,
+            } => write!(
+                f,
+                "write of the GPU not registered: {why}, at 0x{paddr:016x} by 0x{writer:016x} position 0x{position:016x} over 0x{other:016x}"
+            ),
             Self::InvalidQmd {
                 va,
                 action,

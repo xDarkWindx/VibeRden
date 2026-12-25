@@ -106,7 +106,7 @@ use viberden_host_mem::{
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
     CoherenceFaultKind, DecisionReason, GuestAccessError, GuestMemoryAccess, KernelZeroKind,
-    MappingEpochClock, PageRewatchConfig, ProducerOwner, ReadTrapMode,
+    MappingEpochClock, PageLedgerError, PageRewatchConfig, ProducerOwner, ReadTrapMode,
 };
 use viberden_policy::{
     CpuAccuracyMode, CpuColdCodeMode, GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicyOrigin,
@@ -1828,7 +1828,8 @@ const fn map_gpu_exec_error(err: GpuExecError) -> NvResult {
         GpuExecError::LimitExceeded { .. } => NvResult::InsufficientMemory,
         GpuExecError::Front(_)
         | GpuExecError::InvalidSurface(_)
-        | GpuExecError::InvalidQmd { .. } => NvResult::BadValue,
+        | GpuExecError::InvalidQmd { .. }
+        | GpuExecError::WriteNotRegistered { .. } => NvResult::BadValue,
     }
 }
 
@@ -1846,6 +1847,46 @@ fn image_handle_from_id(image_id: u64) -> Option<ImageHandle> {
     let index = u32::try_from(image_id & u64::from(u32::MAX)).ok()?;
     let generation = u32::try_from(image_id >> 32).ok()?.max(1);
     ImageHandle::from_raw_parts(index, generation)
+}
+
+/// Why the pages of a write by `writer` at `position` could not be registered.
+fn write_not_registered(err: &HostMemoryError, writer: u64, position: WorkSeq) -> GpuExecError {
+    let (why, paddr, other) = match err {
+        HostMemoryError::Ledger(PageLedgerError::AmbiguousWriteOrder {
+            conflicting_owner: None,
+            paddr,
+            ..
+        }) => ("this position is in memory already", paddr.get(), None),
+        HostMemoryError::Ledger(PageLedgerError::AmbiguousWriteOrder {
+            conflicting_owner,
+            paddr,
+            ..
+        }) => (
+            "two writers at one position",
+            paddr.get(),
+            *conflicting_owner,
+        ),
+        HostMemoryError::Ledger(PageLedgerError::RegressedWritePos { owner, paddr, .. }) => (
+            "older than what its writer has there",
+            paddr.get(),
+            Some(*owner),
+        ),
+        HostMemoryError::Ledger(_) => ("refused by the page ledger", 0, None),
+        HostMemoryError::SessionClosing => ("the session is closing", 0, None),
+        _ => ("refused by host memory", 0, None),
+    };
+    GpuExecError::WriteNotRegistered {
+        why,
+        paddr,
+        writer,
+        position: position.get(),
+        other: match other {
+            Some(ProducerOwner::Image(handle)) => {
+                (u64::from(handle.generation()) << 32) | u64::from(handle.index())
+            }
+            _ => 0,
+        },
+    }
 }
 
 /// Maps a [`GuestAccessError`] from [`HostMemoryAccessGuard`] to [`GpuExecError`], preserving
@@ -2573,9 +2614,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                         work_seq,
                     )
                 };
-                res.map_err(|_| {
-                    GpuExecError::InvalidSurface("mark_image_producer_physical_ranges_failed")
-                })?;
+                res.map_err(|err| write_not_registered(&err, image_id, work_seq))?;
             }
             return Ok(());
         }
@@ -2593,9 +2632,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     .host()
                     .mark_image_producer_physical_ranges(handle, &ranges, fence_seq, work_seq)
             };
-            res.map_err(|_| {
-                GpuExecError::InvalidSurface("mark_image_producer_physical_ranges_failed")
-            })?;
+            res.map_err(|err| write_not_registered(&err, image_id, work_seq))?;
         }
         Ok(())
     }
@@ -37544,6 +37581,70 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("non-GPU thread must wake once drain_pending finishes");
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn a_write_that_is_not_registered_says_which_rule_it_broke() {
+        use super::{
+            GpuExecError, GuestPAddr, HostMemoryError, PageLedgerError, ProducerOwner, WorkSeq,
+            gpu_exec_error_kind, image_handle_from_id, write_not_registered,
+        };
+        let (old, new) = ((0x8000_0000_u64 << 32) | 7, 9_u64);
+        let at = GuestPAddr::new(0x5000);
+        let position = |seq| viberden_memory_model::WritePos::new(WorkSeq::new(seq), 0);
+        let owner = |id| ProducerOwner::Image(image_handle_from_id(id).unwrap());
+        let ambiguous = |conflicting_owner| PageLedgerError::AmbiguousWriteOrder {
+            owner: owner(new),
+            conflicting_owner,
+            write_pos: position(5),
+            paddr: at,
+        };
+        let regressed = PageLedgerError::RegressedWritePos {
+            owner: owner(new),
+            existing_pos: position(6),
+            attempted_pos: position(5),
+            paddr: at,
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for (err, paddr, over) in [
+            (ambiguous(None).into(), 0x5000, 0),
+            (ambiguous(Some(owner(old))).into(), 0x5000, old),
+            (regressed.into(), 0x5000, (1 << 32) | new),
+            (PageLedgerError::EpochExhausted.into(), 0, 0),
+            (HostMemoryError::SessionClosing, 0, 0),
+            (HostMemoryError::GatePoisoned, 0, 0),
+        ] {
+            let got = write_not_registered(&err, new, WorkSeq::new(5));
+            let GpuExecError::WriteNotRegistered {
+                why,
+                paddr: p,
+                writer,
+                position,
+                other,
+            } = got
+            else {
+                panic!("{got:?}");
+            };
+            assert_eq!((p, writer, position, other), (paddr, new, 5, over), "{why}");
+            assert!(seen.insert(why), "{why} says two things");
+        }
+        // The log counts them as one kind, whatever the page.
+        let label = |paddr| {
+            let why = "two writers at one position";
+            let (writer, position, other) = (paddr, paddr + 1, 3);
+            GpuExecError::WriteNotRegistered {
+                why,
+                paddr,
+                writer,
+                position,
+                other,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            gpu_exec_error_kind(&label(1)),
+            gpu_exec_error_kind(&label(0xAB_CDEF))
+        );
     }
 
     #[test]

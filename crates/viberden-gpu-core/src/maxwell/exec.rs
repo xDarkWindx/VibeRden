@@ -3447,6 +3447,7 @@ impl MaxwellFrontExecutor {
         }
     }
 
+    /// Only before the next operation is pushed: with it, the state of `GPUBack` may have it, too.
     fn try_retake_front_qmd_scheduler(&mut self) {
         if let Some(back) = &self.back_qmd_sched
             && let Ok(guard) = back.lock()
@@ -3481,20 +3482,17 @@ impl MaxwellFrontExecutor {
         }
     }
 
-    fn lookup_front_qmd_overlay(
-        &self,
+    /// The description of a dispatch that an upload in the queue leaves at `aligned_va`. Once
+    /// `GPUBack` ran the upload, memory has it, and the guest may write another one there.
+    pub(super) fn queued_front_qmd(
+        overlays: &[(u64, [u32; QMD_WORDS], u64)],
         aligned_va: u64,
         sink: &dyn BackOpSink,
-    ) -> Option<[u32; super::engine_compute::QMD_WORDS]> {
-        use super::engine_compute::QMD_BYTE_SIZE;
-        let overlap_seq =
+    ) -> Option<[u32; QMD_WORDS]> {
+        let &(_, words, seq) = overlays.iter().find(|&&(va, _, _)| va == aligned_va)?;
+        let last_write =
             sink.latest_inline_overlap_seq(GpuVAddr::new(aligned_va), QMD_BYTE_SIZE as u64);
-        for &(va, words, seq) in &self.front_qmd_overlays {
-            if va == aligned_va && seq >= overlap_seq {
-                return Some(words);
-            }
-        }
-        None
+        (seq > sink.back_consumed_seq() && seq >= last_write).then_some(words)
     }
 
     fn patch_front_qmd_overlay_bytes(
@@ -3525,7 +3523,8 @@ impl MaxwellFrontExecutor {
                 }
                 self.store_front_qmd_overlay(gran_va, words, op_seq);
             } else {
-                let base_words = self.lookup_front_qmd_overlay(gran_va, sink).or_else(|| {
+                let queued = Self::queued_front_qmd(&self.front_qmd_overlays, gran_va, sink);
+                let base_words = queued.or_else(|| {
                     let mut raw = [0_u8; QMD_BYTE_SIZE];
                     if !sink.try_read_qmd_nonblocking(GpuVAddr::new(gran_va), &mut raw) {
                         return None;
@@ -3579,9 +3578,6 @@ impl MaxwellFrontExecutor {
             }
         }
 
-        if !self.front_qmd_current && sink.back_consumed_seq() >= sink.current_seq() {
-            self.try_retake_front_qmd_scheduler();
-        }
         let mut params = std::mem::take(&mut self.front_compute_macro_params);
         let offset =
             usize::from(macro_method.wrapping_sub(maxwell_compute_reg::MACRO_REGISTERS_START));
@@ -3776,9 +3772,6 @@ impl MaxwellFrontExecutor {
         sink: &mut dyn BackOpSink,
     ) -> bool {
         const MAX_CAPTURED_RELEASES: usize = 32;
-        if !self.front_qmd_current && sink.back_consumed_seq() >= sink.current_seq() {
-            self.try_retake_front_qmd_scheduler();
-        }
         if !self.front_qmd_current {
             sink.note_qmd_diag(3);
             return false;
@@ -3803,13 +3796,9 @@ impl MaxwellFrontExecutor {
                 signal_va,
                 signal_arg,
                 |(sink_ref, _, _, rf, _), addr, dst_words| {
-                    let overlap_seq = sink_ref
-                        .latest_inline_overlap_seq(GpuVAddr::new(addr), QMD_BYTE_SIZE as u64);
-                    for &(ova, owords, oseq) in overlays {
-                        if ova == addr && oseq >= overlap_seq {
-                            *dst_words = owords;
-                            return true;
-                        }
+                    if let Some(words) = Self::queued_front_qmd(overlays, addr, &**sink_ref) {
+                        *dst_words = words;
+                        return true;
                     }
                     let mut raw = [0_u8; QMD_BYTE_SIZE];
                     if !sink_ref.try_read_qmd_nonblocking(GpuVAddr::new(addr), &mut raw) {

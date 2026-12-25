@@ -3678,6 +3678,46 @@ mod tests {
     }
 
     #[test]
+    fn the_description_of_a_dispatch_comes_from_the_queue_until_memory_has_it() {
+        use crate::maxwell::QMD_WORDS;
+        let at = 0x5523_8000;
+        let uploads = [(at - 256, [1; QMD_WORDS], 3), (at, [7; QMD_WORDS], 3)];
+        // How far the back is, what else is written and when, whether the upload counts.
+        for (consumed, other, expected) in [
+            (2, None, true),
+            (3, None, false),
+            (50, None, false),
+            (2, Some((at + 8, 4)), false),
+            (2, Some((at + 256, 4)), true),
+            (2, Some((at, 2)), true),
+        ] {
+            let mut pools = FrontRecyclePools::new();
+            let mut seq = 2_u64;
+            // The writes enter one after the other.
+            let mut bridge = IdleBridge {
+                space: 7,
+                consumed: 0,
+                word: 0,
+                resumes: true,
+                is_clean: true,
+            };
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            sink.record_front_write_range(GpuVAddr::new(at), 256, 3);
+            if let Some((at, seq)) = other {
+                sink.record_front_write_range(GpuVAddr::new(at), 4, seq);
+            }
+            sink.bridge.wait_for_back_seq(consumed).unwrap();
+            let found = MaxwellFrontExecutor::queued_front_qmd(&uploads, at, &sink);
+            let wanted = expected.then_some([7; QMD_WORDS]);
+            assert_eq!(found, wanted, "{consumed} {other:?}");
+            assert_eq!(
+                MaxwellFrontExecutor::queued_front_qmd(&uploads, at + 256, &sink),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn releases_of_dispatches_meet_acquires_while_they_are_in_the_queue() {
         use crate::maxwell::SemaphoreAcquireOp::Equal;
         let (semaphore, other) = (GpuVAddr::new(0x5523_8000), GpuVAddr::new(0x5523_9000));

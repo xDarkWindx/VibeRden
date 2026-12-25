@@ -3,6 +3,7 @@
 //! Register word offsets verified against `Vibeden/src/video_core/engines/maxwell_3d.h` and
 //! `NVIDIA/open-gpu-doc/classes/3d/clb197.h`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +32,7 @@ use super::{
     make_gpu_range,
     mme_turing::TURING_MME_DRAM_WORDS,
     mme_turing_hle::NativeMacroHleId,
-    reg_file::{FastMaxwell3dProvisionalView, ProvisionalRegScratch},
+    reg_file::{FastMaxwell3dProvisionalView, ProvisionalRegScratch, hash_of_register},
     render_condition::{Painting, RENDER_REPORT_BYTES, RenderCondition, StandIns},
     render_target_format_bpp,
 };
@@ -1836,7 +1837,10 @@ struct CachedDrawState {
 /// without ever lending tagged boxes to `GPUBack`.
 #[derive(Debug, Clone)]
 struct LastFrontDrawState {
+    /// Of the base that the back has.
     draw_state_gen: u64,
+    draw_state_hash: u128,
+    state_epoch: u64,
     const_buffers_gen: u64,
     vertex_stream_range_gen: u64,
     blend_state_gen: u64,
@@ -1846,6 +1850,44 @@ struct LastFrontDrawState {
     const_buffers:
         [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
     root_table_gens: [u64; NativeRootTables::COUNT],
+}
+
+/// Numbers draw states by what is in them, so that whoever prepared one knows it when it comes back.
+/// No number is used again for another state.
+#[derive(Debug, Clone, Default)]
+struct DrawStateNumbers {
+    known: HashMap<u128, u64>,
+    last: u64,
+}
+
+impl DrawStateNumbers {
+    const MAX_KNOWN: usize = 4096;
+
+    fn of(&mut self, state: u128) -> u64 {
+        if let Some(&number) = self.known.get(&state) {
+            return number;
+        }
+        if self.known.len() >= Self::MAX_KNOWN {
+            self.known.clear();
+        }
+        self.last = self.last.saturating_add(1);
+        self.known.insert(state, self.last);
+        self.last
+    }
+}
+
+/// What tells apart the draw states whose registers have the same values: the vertex streams that
+/// have memory, and the class of the engine.
+fn hash_of_layout(streams: &[(u8, u16, bool, u32)], ampere_mode: bool) -> u128 {
+    let class = hash_of_register(MAXWELL_3D_REG_COUNT, u32::from(ampere_mode));
+    let streams = streams
+        .iter()
+        .zip((MAXWELL_3D_REG_COUNT..).skip(1).step_by(2));
+    streams.fold(class, |all, (&(index, stride, instanced, divisor), at)| {
+        let layout = u32::from_le_bytes([index, u8::from(instanced), 0, 0]);
+        let layout = layout | u32::from(stride).wrapping_shl(16);
+        all ^ hash_of_register(at, layout) ^ hash_of_register(at.wrapping_add(1), divisor)
+    })
 }
 
 enum DrawCoalesceTarget<'a> {
@@ -2524,6 +2566,7 @@ pub struct Maxwell3dEngine {
     draw_delta_pool: Vec<Box<BackDrawDelta>>,
     cached_draw_state: Option<CachedDrawState>,
     last_front_draw: Option<LastFrontDrawState>,
+    draw_state_numbers: DrawStateNumbers,
     front_vs_scratch: Vec<Maxwell3dVertexStream>,
     exec_id: u64,
     in_flight_fast_draw: Option<DrawStateGens>,
@@ -2663,6 +2706,7 @@ impl Maxwell3dEngine {
             draw_delta_pool: Vec::new(),
             cached_draw_state: None,
             last_front_draw: None,
+            draw_state_numbers: DrawStateNumbers::default(),
             front_vs_scratch: Vec::new(),
             exec_id: 0,
             in_flight_fast_draw: None,
@@ -2834,9 +2878,9 @@ impl Maxwell3dEngine {
     }
 
     #[inline]
-    const fn state_epoch_for(&self, draw_state_gen: u64) -> u64 {
-        if draw_state_gen < (1_u64 << 40) && self.exec_id < (1_u64 << 24) {
-            self.exec_id.wrapping_shl(40) | draw_state_gen
+    const fn state_epoch_for(&self, number: u64) -> u64 {
+        if number < (1_u64 << 40) && self.exec_id < (1_u64 << 24) {
+            self.exec_id.wrapping_shl(40) | number
         } else {
             0
         }
@@ -5765,12 +5809,12 @@ impl Maxwell3dEngine {
         instance_count: u32,
     ) -> Result<Front3dOp, MaxwellFrontError> {
         let conditional = self.painting() == Painting::OnCondition;
-        let cur_draw_gen = self.regs.draw_state_gen();
         let cur_vs_gen = self.regs.vertex_stream_range_gen();
         let cur_blend_gen = self.regs.blend_state_gen();
+        let cur_draw_hash = self.regs.draw_state_hash();
 
         let try_delta = self.last_front_draw.as_ref().is_some_and(|last| {
-            last.draw_state_gen == cur_draw_gen && last.ampere_mode == self.ampere_mode
+            last.draw_state_hash == cur_draw_hash && last.ampere_mode == self.ampere_mode
         });
         if try_delta {
             let base_vertex = self
@@ -5839,18 +5883,13 @@ impl Maxwell3dEngine {
                     .pop()
                     .unwrap_or_else(|| Box::new(BackDrawDelta::empty()));
                 delta.gens = DrawStateGens {
-                    draw_state_gen: cur_draw_gen,
+                    draw_state_gen: last.draw_state_gen,
                     const_buffers_gen: self.const_buffers_gen,
                     vertex_stream_range_gen: cur_vs_gen,
                     blend_state_gen: cur_blend_gen,
                     ampere_mode: self.ampere_mode,
                 };
-                delta.state_epoch = if cur_draw_gen < (1_u64 << 40) && self.exec_id < (1_u64 << 24)
-                {
-                    self.exec_id.wrapping_shl(40) | cur_draw_gen
-                } else {
-                    0
-                };
+                delta.state_epoch = last.state_epoch;
                 delta.kind = kind;
                 delta.conditional = conditional;
                 delta.topology = topology;
@@ -5936,8 +5975,6 @@ impl Maxwell3dEngine {
             blend_state_gen: cur_blend_gen,
             ampere_mode: self.ampere_mode,
         };
-        let state_epoch = self.state_epoch_for(final_draw_gen);
-
         let mut vs_meta = [(0_u8, 0_u16, false, 0_u32); NUM_VERTEX_STREAMS];
         let vs_meta_len = state.vertex_streams.len().min(NUM_VERTEX_STREAMS);
         for (dst, s) in vs_meta
@@ -5946,6 +5983,10 @@ impl Maxwell3dEngine {
         {
             *dst = (s.index, s.stride, s.instanced, s.divisor);
         }
+        let layout = vs_meta.get(..vs_meta_len).unwrap_or(&vs_meta);
+        let content = cur_draw_hash ^ hash_of_layout(layout, self.ampere_mode);
+        let number = self.draw_state_numbers.of(content);
+        let state_epoch = self.state_epoch_for(number);
         let root_table_gens = if self.ampere_mode {
             *self.native_root_tables.generations()
         } else {
@@ -5953,6 +5994,8 @@ impl Maxwell3dEngine {
         };
         self.last_front_draw = Some(LastFrontDrawState {
             draw_state_gen: final_draw_gen,
+            draw_state_hash: cur_draw_hash,
+            state_epoch,
             const_buffers_gen: self.const_buffers_gen,
             vertex_stream_range_gen: cur_vs_gen,
             blend_state_gen: cur_blend_gen,
@@ -7264,11 +7307,12 @@ mod tests {
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle, WorkSeq};
 
     use super::{
-        DrawArraysIndirectCommand, DrawElementsIndirectCommand, Maxwell3dEngine, Maxwell3dOp,
-        Maxwell3dOpKind, Maxwell3dShaderSlot, Maxwell3dStencilFaceState, Maxwell3dSurfaceClip,
-        Maxwell3dSurfaceLayout, Maxwell3dTessDomain, Maxwell3dTessOutputPrimitives,
-        Maxwell3dTessSpacing, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, Undrawn,
-        ampere_3d_reg, low_u16, maxwell3d_reg, validate_indirect_draw_range,
+        DrawArraysIndirectCommand, DrawElementsIndirectCommand, DrawStateNumbers, Maxwell3dEngine,
+        Maxwell3dOp, Maxwell3dOpKind, Maxwell3dShaderSlot, Maxwell3dStencilFaceState,
+        Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dTessDomain,
+        Maxwell3dTessOutputPrimitives, Maxwell3dTessSpacing, Maxwell3dWindowOrigin,
+        Maxwell3dWindowOriginMode, Undrawn, ampere_3d_reg, low_u16, maxwell3d_reg,
+        validate_indirect_draw_range,
     };
     use crate::{
         maxwell::{
@@ -9454,6 +9498,94 @@ mod tests {
         assert!(run(&mut eng, 3, (3 << 26) | 4, 6).is_err());
         assert!(!eng.rendering_enabled(), "the failed program is undone");
         Ok(())
+    }
+
+    /// A state is known when all of it is back, whatever was drawn in between.
+    #[test]
+    fn a_draw_state_that_comes_back_has_the_same_number() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::maxwell::back_op::Front3dOp;
+        const SIZE: u16 = maxwell3d_reg::POINT_SIZE;
+        const STREAM: u16 = maxwell3d_reg::VERTEX_STREAMS_BASE;
+        const LIMIT: u16 = maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE;
+        const START: u16 = STREAM + 2;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Sent {
+            Base(u64),
+            Delta(u64),
+        }
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut none = Vec::new();
+        setup_rt0(&mut eng, 0x0010_0000, 16, 4, &mut none)?;
+        let mut base_gen = None;
+        let mut draw = |writes: &[(u16, u32)]| {
+            let mut out = Vec::new();
+            let draw = [
+                (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+                (maxwell3d_reg::DRAW_BEGIN, 4),
+                (maxwell3d_reg::DRAW_END, 0),
+            ];
+            for &(m, v) in writes.iter().chain(&draw) {
+                let write = dispatch(m, v, true);
+                eng.call_method_with_bus_fast(pos(0), ch()?, write, None, &mut out)?;
+            }
+            Ok::<_, MaxwellFrontError>(match out.as_slice() {
+                [Front3dOp::DrawBase(base)] => {
+                    base_gen = Some(base.gens.draw_state_gen);
+                    Sent::Base(base.state_epoch)
+                }
+                [Front3dOp::DrawDelta(delta)] => {
+                    assert_eq!(Some(delta.gens.draw_state_gen), base_gen);
+                    Sent::Delta(delta.state_epoch)
+                }
+                other => panic!("{other:?}"),
+            })
+        };
+
+        let Sent::Base(first) = draw(&[(SIZE, 1)])? else {
+            panic!("the back has nothing yet");
+        };
+        assert_ne!(first, 0);
+        let Sent::Base(second) = draw(&[(SIZE, 2)])? else {
+            panic!("another state");
+        };
+        assert_ne!(first, second);
+        assert_eq!(draw(&[])?, Sent::Delta(second));
+        assert_eq!(draw(&[(SIZE, 1)])?, Sent::Base(first));
+        assert_eq!(draw(&[(SIZE, 2), (SIZE, 1)])?, Sent::Delta(first));
+
+        // A stream without memory is none, although the registers that count are the same.
+        let stream = [
+            (STREAM, (1 << 12) | 16),
+            (START, 0x1000),
+            (LIMIT + 1, 0x1FFF),
+        ];
+        let Sent::Base(with) = draw(&stream)? else {
+            panic!("another state");
+        };
+        assert_eq!(draw(&[(START, 0x1800)])?, Sent::Delta(with));
+        let Sent::Base(without) = draw(&[(START, 0)])? else {
+            panic!("another layout");
+        };
+        assert!(![first, second, with].contains(&without));
+        assert_eq!(draw(&[(START, 0x1000)])?, Sent::Base(with));
+        Ok(())
+    }
+
+    #[test]
+    fn a_number_never_stands_for_two_draw_states() {
+        let mut numbers = DrawStateNumbers::default();
+        let many = 3 * DrawStateNumbers::MAX_KNOWN as u64;
+        let mut before = 0;
+        for state in 0..many {
+            let number = numbers.of(u128::from(state));
+            assert!(number > before);
+            assert_eq!(numbers.of(u128::from(state)), number);
+            before = number;
+        }
+        assert!(numbers.known.len() <= DrawStateNumbers::MAX_KNOWN);
+        assert!(numbers.of(0) > before, "forgotten, so it gets another one");
     }
 
     /// A reader ahead of the back: it cannot read a report, only ask what the back decided.

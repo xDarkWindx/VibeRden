@@ -281,11 +281,58 @@ pub struct RegisterBank<const N: usize, const DIRTY_WORDS: usize> {
     regs: [u32; N],
     shadow: [u32; N],
     shadow_control: ShadowRamControl,
+    changes: Changes<DIRTY_WORDS>,
+}
+
+/// What changed in a [`RegisterBank`], by what the registers are for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Changes<const DIRTY_WORDS: usize> {
     generation: u64,
     draw_state_gen: u64,
     vertex_stream_range_gen: u64,
     blend_state_gen: u64,
+    draw_state_hash: u128,
     dirty: DirtyMask<DIRTY_WORDS>,
+}
+
+impl<const DIRTY_WORDS: usize> Changes<DIRTY_WORDS> {
+    /// Takes note of another value in a register.
+    #[inline]
+    fn note(&mut self, idx: usize, old: u32, new: u32) {
+        self.dirty.mark(idx);
+        self.generation = self.generation.saturating_add(1);
+        self.note_meaning(idx, old, new);
+    }
+
+    #[inline]
+    fn note_meaning(&mut self, idx: usize, old: u32, new: u32) {
+        if !is_draw_volatile_reg(idx) {
+            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+            self.draw_state_hash ^= hash_of_register(idx, old) ^ hash_of_register(idx, new);
+        } else if is_vertex_stream_range_reg(idx) {
+            self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
+        } else if is_blend_state_reg(idx) {
+            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
+        }
+    }
+}
+
+/// 128 bits that stand for `value` in the register `idx`. Those of several registers are combined
+/// with an exclusive or, so that one of them can be replaced without reading the others.
+#[inline]
+pub(super) fn hash_of_register(idx: usize, value: u32) -> u128 {
+    const KEYS: [u64; 4] = [
+        0x9E37_79B9_7F4A_7C15,
+        0xE703_7ED1_A0B4_28DB,
+        0x8EBC_6AF0_9C88_C6E3,
+        0x5899_65CC_7537_4CC3,
+    ];
+    let wide = |a: u64, b: u64| u128::from(a).wrapping_mul(u128::from(b));
+    let word = (idx as u64).wrapping_shl(32) | u64::from(value);
+    let first = wide(word ^ KEYS[0], word.rotate_left(32) ^ KEYS[1]);
+    let turned = first.rotate_left(64);
+    let [low, high] = [first, turned].map(|half| (half & u128::from(u64::MAX)) as u64);
+    wide(low ^ KEYS[2], high ^ KEYS[3]) ^ turned
 }
 
 impl<const N: usize, const DIRTY_WORDS: usize> Default for RegisterBank<N, DIRTY_WORDS> {
@@ -305,11 +352,14 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             regs: [0; N],
             shadow: [0; N],
             shadow_control: ShadowRamControl::Track,
-            generation: 0,
-            draw_state_gen: 1,
-            vertex_stream_range_gen: 1,
-            blend_state_gen: 1,
-            dirty: DirtyMask::new(),
+            changes: Changes {
+                generation: 0,
+                draw_state_gen: 1,
+                vertex_stream_range_gen: 1,
+                blend_state_gen: 1,
+                draw_state_hash: 0,
+                dirty: DirtyMask::new(),
+            },
         }
     }
 
@@ -341,7 +391,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             idx,
             reg,
             shadow,
-            was_dirty: self.dirty.is_dirty(idx),
+            was_dirty: self.changes.dirty.is_dirty(idx),
         })
     }
 
@@ -354,9 +404,9 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         generation: u64,
     ) {
         let next_draw_gen = if entries.is_empty() {
-            self.draw_state_gen
+            self.changes.draw_state_gen
         } else {
-            self.draw_state_gen.wrapping_add(1)
+            self.changes.draw_state_gen.wrapping_add(1)
         };
         self.restore_undo_with_draw_gen(entries, shadow_control, generation, next_draw_gen);
     }
@@ -370,19 +420,23 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     ) {
         for entry in entries.iter().rev() {
             if let Some(r) = self.regs.get_mut(entry.idx) {
+                if *r != entry.reg {
+                    self.changes.note_meaning(entry.idx, *r, entry.reg);
+                }
                 *r = entry.reg;
             }
             if let Some(s) = self.shadow.get_mut(entry.idx) {
                 *s = entry.shadow;
             }
-            self.dirty.set_bit(entry.idx, entry.was_dirty);
+            self.changes.dirty.set_bit(entry.idx, entry.was_dirty);
         }
         self.shadow_control = shadow_control;
-        self.generation = generation;
-        self.draw_state_gen = draw_state_gen;
+        self.changes.generation = generation;
+        self.changes.draw_state_gen = draw_state_gen;
         if !entries.is_empty() {
-            self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
-            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
+            self.changes.vertex_stream_range_gen =
+                self.changes.vertex_stream_range_gen.wrapping_add(1);
+            self.changes.blend_state_gen = self.changes.blend_state_gen.wrapping_add(1);
         }
     }
 
@@ -399,13 +453,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             (self.regs.get_mut(idx), self.shadow.get_mut(idx))
         {
             if *reg_slot != value {
-                if !is_draw_volatile_reg(idx) {
-                    self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-                } else if is_vertex_stream_range_reg(idx) {
-                    self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
-                } else if is_blend_state_reg(idx) {
-                    self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-                }
+                self.changes.note_meaning(idx, *reg_slot, value);
             }
             *reg_slot = value;
             *shadow_slot = value;
@@ -415,44 +463,51 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     /// Returns the monotonic generation counter, incremented only when a register value changes.
     #[must_use]
     pub const fn generation(&self) -> u64 {
-        self.generation
+        self.changes.generation
     }
 
     /// Returns the draw-state generation counter, incremented only when a non-volatile register
     /// value changes.
     #[must_use]
     pub const fn draw_state_gen(&self) -> u64 {
-        self.draw_state_gen
+        self.changes.draw_state_gen
+    }
+
+    /// Stands for the values of all registers that [`Self::draw_state_gen`] counts, and is the same
+    /// again when they are.
+    #[must_use]
+    pub(crate) const fn draw_state_hash(&self) -> u128 {
+        self.changes.draw_state_hash
     }
 
     /// Returns the vertex-stream address/size/limit generation counter.
     #[must_use]
     pub const fn vertex_stream_range_gen(&self) -> u64 {
-        self.vertex_stream_range_gen
+        self.changes.vertex_stream_range_gen
     }
 
     /// Returns the blend/color-mask register generation counter.
     #[must_use]
     pub const fn blend_state_gen(&self) -> u64 {
-        self.blend_state_gen
+        self.changes.blend_state_gen
     }
 
     /// Explicitly advances `draw_state_gen` (e.g. when a volatile stream-range write toggles
     /// whether a vertex stream is null/active, changing vertex layout).
     #[inline]
     pub(crate) fn bump_draw_state_gen(&mut self) {
-        self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+        self.changes.draw_state_gen = self.changes.draw_state_gen.wrapping_add(1);
     }
 
     /// Returns a shared reference to the dirty bitmask.
     #[must_use]
     pub const fn dirty(&self) -> &DirtyMask<DIRTY_WORDS> {
-        &self.dirty
+        &self.changes.dirty
     }
 
     /// Drains and clears all dirty register indices in ascending order.
     pub fn take_dirty_indices(&mut self) -> Vec<usize> {
-        self.dirty.take_dirty_indices()
+        self.changes.dirty.take_dirty_indices()
     }
 
     /// Writes `arg` to `method` applying [`ShadowRamControl`], marking dirty and advancing
@@ -478,16 +533,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         if let Some(reg_slot) = self.regs.get_mut(idx)
             && *reg_slot != resolved
         {
+            self.changes.note(idx, *reg_slot, resolved);
             *reg_slot = resolved;
-            self.dirty.mark(idx);
-            self.generation = self.generation.saturating_add(1);
-            if !is_draw_volatile_reg(idx) {
-                self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-            } else if is_vertex_stream_range_reg(idx) {
-                self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
-            } else if is_blend_state_reg(idx) {
-                self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-            }
         }
         Ok(resolved)
     }
@@ -525,7 +572,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         };
         let prev_reg = *reg_slot;
         let prev_shadow = *shadow_slot;
-        let was_dirty = self.dirty.is_dirty(idx);
+        let was_dirty = self.changes.dirty.is_dirty(idx);
         let resolved = match self.shadow_control {
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
                 *shadow_slot = arg;
@@ -535,16 +582,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             ShadowRamControl::Replay => prev_shadow,
         };
         if prev_reg != resolved {
+            self.changes.note(idx, *reg_slot, resolved);
             *reg_slot = resolved;
-            self.dirty.mark(idx);
-            self.generation = self.generation.saturating_add(1);
-            if !is_draw_volatile_reg(idx) {
-                self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-            } else if is_vertex_stream_range_reg(idx) {
-                self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
-            } else if is_blend_state_reg(idx) {
-                self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-            }
         }
         Ok((
             RegUndoEntry {
@@ -567,16 +606,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             ));
         };
         if *reg_slot != value {
+            self.changes.note(idx, *reg_slot, value);
             *reg_slot = value;
-            self.dirty.mark(idx);
-            self.generation = self.generation.saturating_add(1);
-            if !is_draw_volatile_reg(idx) {
-                self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-            } else if is_vertex_stream_range_reg(idx) {
-                self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
-            } else if is_blend_state_reg(idx) {
-                self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-            }
         }
         Ok(())
     }
@@ -619,17 +650,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                     *shadow_slot = arg;
                     if *reg_slot != arg {
                         let idx = start_idx.wrapping_add(offset);
+                        self.changes.note(idx, *reg_slot, arg);
                         *reg_slot = arg;
-                        self.dirty.mark(idx);
-                        self.generation = self.generation.saturating_add(1);
-                        if !is_draw_volatile_reg(idx) {
-                            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-                        } else if is_vertex_stream_range_reg(idx) {
-                            self.vertex_stream_range_gen =
-                                self.vertex_stream_range_gen.wrapping_add(1);
-                        } else if is_blend_state_reg(idx) {
-                            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-                        }
                     }
                 }
             }
@@ -639,17 +661,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                 {
                     if *reg_slot != arg {
                         let idx = start_idx.wrapping_add(offset);
+                        self.changes.note(idx, *reg_slot, arg);
                         *reg_slot = arg;
-                        self.dirty.mark(idx);
-                        self.generation = self.generation.saturating_add(1);
-                        if !is_draw_volatile_reg(idx) {
-                            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-                        } else if is_vertex_stream_range_reg(idx) {
-                            self.vertex_stream_range_gen =
-                                self.vertex_stream_range_gen.wrapping_add(1);
-                        } else if is_blend_state_reg(idx) {
-                            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-                        }
                     }
                 }
             }
@@ -659,17 +672,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                 {
                     if *reg_slot != shadow_val {
                         let idx = start_idx.wrapping_add(offset);
+                        self.changes.note(idx, *reg_slot, shadow_val);
                         *reg_slot = shadow_val;
-                        self.dirty.mark(idx);
-                        self.generation = self.generation.saturating_add(1);
-                        if !is_draw_volatile_reg(idx) {
-                            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-                        } else if is_vertex_stream_range_reg(idx) {
-                            self.vertex_stream_range_gen =
-                                self.vertex_stream_range_gen.wrapping_add(1);
-                        } else if is_blend_state_reg(idx) {
-                            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-                        }
                     }
                 }
             }
@@ -685,58 +689,29 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         else {
             return;
         };
-        let volatile = is_draw_volatile_reg(idx);
-        let vs_range = volatile && is_vertex_stream_range_reg(idx);
-        let blend_reg = volatile && !vs_range && is_blend_state_reg(idx);
         match self.shadow_control {
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
                 for &arg in words {
                     *shadow_slot = arg;
                     if *reg_slot != arg {
+                        self.changes.note(idx, *reg_slot, arg);
                         *reg_slot = arg;
-                        self.dirty.mark(idx);
-                        self.generation = self.generation.saturating_add(1);
-                        if !volatile {
-                            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-                        } else if vs_range {
-                            self.vertex_stream_range_gen =
-                                self.vertex_stream_range_gen.wrapping_add(1);
-                        } else if blend_reg {
-                            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-                        }
                     }
                 }
             }
             ShadowRamControl::Passthrough => {
                 for &arg in words {
                     if *reg_slot != arg {
+                        self.changes.note(idx, *reg_slot, arg);
                         *reg_slot = arg;
-                        self.dirty.mark(idx);
-                        self.generation = self.generation.saturating_add(1);
-                        if !volatile {
-                            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-                        } else if vs_range {
-                            self.vertex_stream_range_gen =
-                                self.vertex_stream_range_gen.wrapping_add(1);
-                        } else if blend_reg {
-                            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-                        }
                     }
                 }
             }
             ShadowRamControl::Replay => {
                 let shadow_val = *shadow_slot;
                 if *reg_slot != shadow_val {
+                    self.changes.note(idx, *reg_slot, shadow_val);
                     *reg_slot = shadow_val;
-                    self.dirty.mark(idx);
-                    self.generation = self.generation.saturating_add(1);
-                    if !volatile {
-                        self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-                    } else if vs_range {
-                        self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
-                    } else if blend_reg {
-                        self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-                    }
                 }
             }
         }
@@ -1152,7 +1127,8 @@ mod tests {
         CONST_BUFFER_DATA_FIRST, CONST_BUFFER_DATA_LAST, CONST_BUFFER_OFFSET, DirtyMask,
         FALCON_FIRMWARE_CALL4, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT,
         MAXWELL_3D_SHADOW_RAM_CONTROL, Maxwell3dProvisionalView, Maxwell3dRegisterTransaction,
-        RegisterBank, SHADOW_SCRATCH_BASE, ShadowRamControl,
+        RegisterBank, SHADOW_SCRATCH_BASE, ShadowRamControl, hash_of_register,
+        is_draw_volatile_reg,
     };
     use crate::maxwell::{
         LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
@@ -1417,6 +1393,80 @@ mod tests {
         view.rollback();
         assert_eq!(view.read_reg(0x0200), 0x1111);
         Ok(())
+    }
+
+    type Bank = RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>;
+
+    /// The hash that a bank with these values has if nothing was ever written twice.
+    fn hash_of_values(bank: &Bank) -> u128 {
+        let values = bank.regs.iter().copied().enumerate();
+        let state = values.filter(|&(idx, _)| !is_draw_volatile_reg(idx));
+        state.fold(0, |all, (idx, value)| {
+            all ^ hash_of_register(idx, 0) ^ hash_of_register(idx, value)
+        })
+    }
+
+    #[test]
+    fn the_hash_of_the_draw_state_follows_every_writer() -> Result<(), MaxwellFrontError> {
+        // A register that is state, one that is not, and two in a row that are.
+        const STATE: u16 = 0x0546;
+        const VOLATILE: u16 = 0x050D;
+        const ROW: usize = 0x0200;
+        let modes = [
+            ShadowRamControl::Track,
+            ShadowRamControl::Passthrough,
+            ShadowRamControl::Replay,
+        ];
+        let mut bank = Bank::new();
+        let mut seen = vec![bank.draw_state_hash()];
+        let mut check = |bank: &Bank, what: &str| {
+            assert_eq!(bank.draw_state_hash(), hash_of_values(bank), "{what}");
+            assert!(!seen.contains(&bank.draw_state_hash()), "{what} changed it");
+            seen.push(bank.draw_state_hash());
+        };
+        bank.set_reset_default(STATE, 7);
+        check(&bank, "the reset default");
+        for (at, mode) in (1_u32..).zip(modes) {
+            // What the last mode puts back comes from the shadow.
+            for idx in [usize::from(STATE), ROW, ROW + 1, ROW + 2] {
+                bank.write_shadow_direct(u16::try_from(idx).unwrap(), at * 100);
+            }
+            bank.set_shadow_control(mode);
+            bank.write(STATE, at * 10)?;
+            check(&bank, "write");
+            bank.write_direct(STATE, at * 10 + 1)?;
+            check(&bank, "write_direct");
+            let before = (bank.draw_state_hash(), bank.draw_state_gen());
+            let undo = bank.save_undo_and_write(STATE, at * 10 + 2)?;
+            assert_eq!(bank.draw_state_hash(), hash_of_values(&bank));
+            assert_ne!(bank.draw_state_hash(), before.0);
+            bank.restore_undo_with_draw_gen(&[undo], mode, 0, before.1);
+            assert_eq!((bank.draw_state_hash(), bank.draw_state_gen()), before);
+            bank.write_increasing_plain_slice(ROW, &[at, at + 1]);
+            check(&bank, "a row of registers");
+            bank.write_non_increasing_plain_slice(ROW + 2, &[at, at + 1, at + 2]);
+            check(&bank, "one register many times");
+            let before = bank.draw_state_hash();
+            bank.write(VOLATILE, at)?;
+            bank.write_direct(VOLATILE, at + 1)?;
+            assert_eq!(bank.draw_state_hash(), before, "it is no state");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_two_values_of_registers_have_the_same_hash() {
+        let mut halves = std::collections::HashSet::new();
+        for idx in 0..=MAXWELL_3D_REG_COUNT {
+            for value in [0, 1, 2, 3, 0x10, 0x3F80_0000, 0x8000_0000, u32::MAX] {
+                let hash = hash_of_register(idx, value);
+                assert!(halves.insert(hash >> 64), "{idx:#x} {value:#x}");
+                assert!(
+                    halves.insert(hash & u128::from(u64::MAX)),
+                    "{idx:#x} {value:#x}"
+                );
+            }
+        }
     }
 
     #[test]

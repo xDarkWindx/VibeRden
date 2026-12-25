@@ -533,6 +533,7 @@ fn an_image_that_a_program_reads_stays_while_the_others_of_it_are_made() {
     let half = 0.5_f32.to_bits();
     let small = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 0, 1);
     let taller = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE * 2, true, 0, 1);
+    let wide = make_tic_a8b8g8r8(TEXTURE, SIDE * 2, SIDE / 2, true, 0, 1);
     let at = [enc_mov32i(4, 3), enc_mov32i(5, 2)];
     let load = |word, to| [&at[..], &[load_texel(word, to)]].concat();
     let sample = vec![enc_mov32i(4, half), enc_mov32i(5, half), TEX_LZ];
@@ -541,6 +542,8 @@ fn an_image_that_a_program_reads_stays_while_the_others_of_it_are_made() {
     for (reads, headers, first) in [
         ([load(4, 0), load(5, 6)], [small, taller], red),
         ([load(4, 0), load(5, 6)], [taller, small], red),
+        // The same memory, but not the same image.
+        ([load(4, 0), load(5, 6)], [wide, small], red),
         ([sample, load(5, 6)], [small, taller], one),
     ] {
         let mut computer = Computer::new();

@@ -584,7 +584,7 @@ impl VkMaxwell3dSink {
                 let formats = &self.local_format_storage_cache;
                 let mut covered = None;
                 let mut found: Vec<ResidentSurfaceKey> = Vec::new();
-                let mut promoted_phys: Vec<Arc<[(u64, u64)]>> = Vec::new();
+                let mut promoted: Vec<ResidentSurfaceKey> = Vec::new();
                 let mut matcher =
                     |tic: &TicDescriptor,
                      layout: &crate::kepler_compute_sink::ResolvedStorageImageSlice,
@@ -687,9 +687,9 @@ impl VkMaxwell3dSink {
                                 continue;
                             }
                             // Making another image of the dispatch takes this one away.
-                            let leaves = promoted_phys.iter().any(|other| {
-                                *other != snap.key.phys_ranges
-                                    && ranges_overlap(&snap.key.phys_ranges, other)
+                            let leaves = promoted.iter().any(|other| {
+                                *other != snap.key
+                                    && ranges_overlap(&snap.key.phys_ranges, &other.phys_ranges)
                             });
                             if !leaves && is_snap_fresh(snap, bus) {
                                 found.push(snap.key.clone());
@@ -728,9 +728,6 @@ impl VkMaxwell3dSink {
                             canonical_format: canonical_resident_color_format(storage_vk_format),
                             zeta_guest_format: None,
                         };
-                        let overlaps_promoted = promoted_phys
-                            .iter()
-                            .any(|other| ranges_overlap(&key.phys_ranges, other));
                         let overlaps_found = found
                             .iter()
                             .any(|other| ranges_overlap(&key.phys_ranges, &other.phys_ranges));
@@ -749,7 +746,7 @@ impl VkMaxwell3dSink {
                             layer_phys_ranges,
                         };
                         if overlaps_other_dirty
-                            && !overlaps_promoted
+                            && !overlaps_found
                             && can_hand_over
                             && !asked.contains(&key)
                         {
@@ -789,7 +786,7 @@ impl VkMaxwell3dSink {
                             };
                             (true, rwe)
                         };
-                        promoted_phys.push(Arc::clone(&key.phys_ranges));
+                        promoted.push(key.clone());
                         found.push(key.clone());
                         Ok(Some(
                             crate::kepler_compute_sink::ResidentStorageMatch::Promote {

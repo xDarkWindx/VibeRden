@@ -11,11 +11,12 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
-use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
+use viberden_types::{ByteLen, GpuVAddr};
 
 use super::VkMaxwell3dSink;
 use super::hand_over::NextSurface;
 use super::residency::build_fermi2d_resident_key;
+use super::texture_watch::watch_before_read;
 use super::worker::{ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg, WorkerResidentBlit2dReq};
 use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, read_fermi2d_surface_layer,
@@ -227,28 +228,20 @@ impl VkMaxwell3dSink {
                             &s.page_stamps,
                         )))
         });
-        let mut src_page_stamps: Arc<[(PageIndex, ContentEpoch)]> = Arc::from([]);
+        let (mut src_region_write_epoch, mut src_page_stamps) = (None, Arc::from([]));
         let initial_src = if src_hit {
             self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
             None
         } else {
             self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
-            if let Ok(Some(stamps)) =
-                bus.arm_ro_gpu_range(op.src.address, ByteLen::new(src_footprint))
-            {
-                src_page_stamps = Arc::from(stamps);
-            }
+            (src_region_write_epoch, src_page_stamps) =
+                watch_before_read(&[(op.src.address, ByteLen::new(src_footprint))], bus);
             Some(read_fermi2d_surface_layer_with_gob_swap(
                 &op.src,
                 src_bpp,
                 self.config.turing_gob_swap,
                 bus,
             )?)
-        };
-        let src_region_write_epoch = if src_hit {
-            None
-        } else {
-            bus.region_write_epoch_for_gpu_range(op.src.address, ByteLen::new(src_footprint))
         };
 
         let dst_snap = self.mirror.surfaces(&snapshots).get(&dst_key);
@@ -266,7 +259,7 @@ impl VkMaxwell3dSink {
                             &s.page_stamps,
                         )))
         });
-        let mut dst_page_stamps: Arc<[(PageIndex, ContentEpoch)]> = Arc::from([]);
+        let (mut dst_region_write_epoch, mut dst_page_stamps) = (None, Arc::from([]));
         let initial_dst = if dst_hit {
             self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
             None
@@ -278,11 +271,8 @@ impl VkMaxwell3dSink {
                 // surfaces covered by this blit are not needlessly landed to RAM.
                 None
             } else {
-                if let Ok(Some(stamps)) =
-                    bus.arm_ro_gpu_range(op.dst.address, ByteLen::new(dst_footprint))
-                {
-                    dst_page_stamps = Arc::from(stamps);
-                }
+                (dst_region_write_epoch, dst_page_stamps) =
+                    watch_before_read(&[(op.dst.address, ByteLen::new(dst_footprint))], bus);
                 Some(read_fermi2d_surface_layer_with_gob_swap(
                     &op.dst,
                     dst_bpp,
@@ -290,11 +280,6 @@ impl VkMaxwell3dSink {
                     bus,
                 )?)
             }
-        };
-        let dst_region_write_epoch = if dst_hit {
-            None
-        } else {
-            bus.region_write_epoch_for_gpu_range(op.dst.address, ByteLen::new(dst_footprint))
         };
 
         let filter = match op.filter {

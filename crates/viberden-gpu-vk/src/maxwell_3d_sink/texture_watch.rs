@@ -13,6 +13,43 @@ use super::texture_cache::{RegionEpochs, WritesSeen};
 
 type PageStamps = Arc<[(PageIndex, ContentEpoch)]>;
 
+/// Watches the memory that an image is about to be read from. Returns what tells later that nobody
+/// wrote it: the number of writes to its region, if the memory is in one piece, and the pages.
+///
+/// The number is from before the watch: a store to a watched page is told of and ends the watch
+/// before it is done, so that a later number may count a write that the image lacks.
+pub(super) fn watch_before_read(
+    pieces: &[(GpuVAddr, ByteLen)],
+    bus: &mut dyn GpuMemoryBus,
+) -> (Option<u64>, PageStamps) {
+    let region_write_epoch = if let &[(address, len)] = pieces {
+        bus.region_write_epoch_for_gpu_range(address, len)
+    } else {
+        None
+    };
+    let mut stamps = Vec::new();
+    for &(address, len) in pieces {
+        if let Ok(Some(pages)) = bus.arm_ro_gpu_range(address, len) {
+            stamps.extend(pages);
+        }
+    }
+    (region_write_epoch, Arc::from(stamps))
+}
+
+/// Whether nobody wrote the memory of an image since [`watch_before_read`] returned these.
+pub(super) fn is_unwritten(
+    address: GpuVAddr,
+    len: ByteLen,
+    region_write_epoch: Option<u64>,
+    stamps: &[(PageIndex, ContentEpoch)],
+    bus: &dyn GpuMemoryBus,
+) -> bool {
+    !stamps.is_empty()
+        && ((region_write_epoch.is_some()
+            && bus.region_write_epoch_for_gpu_range(address, len) == region_write_epoch)
+            || bus.validate_gpu_page_epochs_for_range(address, len, stamps))
+}
+
 pub(super) struct TextureWatch {
     stamps: PageStamps,
     write_epoch: Option<u64>,
@@ -206,6 +243,54 @@ mod tests {
     use viberden_gpu_core::maxwell::GpuMemoryReader;
 
     use super::*;
+
+    #[test]
+    fn a_write_in_the_middle_of_a_read_of_an_image_is_found_by_the_next_look() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        // In both regions, and in one.
+        for (seed, page) in (0..600).flat_map(|seed| [(seed, PAGES / 2 - 2), (seed, PAGES / 2)]) {
+            let mut bus = RacingBus::new(seed);
+            let (at, len) = (page * PAGE, 3 * PAGE);
+            let (address, bytes) = (GpuVAddr::new(VA + at as u64), ByteLen::new(len as u64));
+            let mut held: Option<(Option<u64>, PageStamps, Vec<u8>)> = None;
+            let mut look = |bus: &mut RacingBus| {
+                if let Some((region, stamps, pixels)) = &held
+                    && is_unwritten(address, bytes, *region, stamps, bus)
+                {
+                    return pixels.clone();
+                }
+                let (region, stamps) = watch_before_read(&[(address, bytes)], bus);
+                let mut pixels = vec![0; len];
+                bus.read_gpu(address, &mut pixels).unwrap();
+                held = Some((region, stamps, pixels.clone()));
+                pixels
+            };
+            for round in 0..80 {
+                bus.race();
+                for _ in 0..=bus.roll(2) {
+                    let _ = look(&mut bus);
+                }
+                bus.settle();
+                let seen = look(&mut bus);
+                assert!(seen == bus.ram()[at..at + len], "{seed} {page} {round}");
+            }
+        }
+    }
+
+    /// Images of several pieces are told of by their pages alone.
+    #[test]
+    fn every_piece_of_an_image_is_watched() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, RacingBus, VA};
+        let mut bus = RacingBus::new(0);
+        let page = |page: usize| {
+            let address = GpuVAddr::new(VA + (page * PAGE) as u64);
+            (address, ByteLen::new(PAGE as u64))
+        };
+        let (region, stamps) = watch_before_read(&[page(0), page(5)], &mut bus);
+        assert_eq!((region, stamps.len()), (None, 2));
+        bus.write(5 * PAGE, 1);
+        assert!(!bus.validate_gpu_page_epochs(&stamps));
+    }
 
     #[test]
     fn a_write_in_the_middle_of_a_look_at_a_texture_is_found_by_the_next_one() {

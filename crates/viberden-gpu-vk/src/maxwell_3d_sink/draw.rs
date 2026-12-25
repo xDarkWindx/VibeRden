@@ -53,6 +53,7 @@ use super::target_layers::{DrawnLayers, read_rt_layers, read_zeta_layers};
 use super::texture_cache::{
     ArmedRegionEpochs, RegionEpochs, TextureDecodeCache, WritesSeen, read_armed_region_epoch,
 };
+use super::texture_watch::watch_before_read;
 use super::textures::{
     ResidentTexLookupCtx, StageWatchedEpochs, WatchedDescWord, common_sample_grid,
     compute_integer_tex_masks, compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
@@ -3077,7 +3078,7 @@ impl VkMaxwell3dSink {
                     } else {
                         all_rt_dirty_handles = None;
                     }
-                    let mut page_stamps = Vec::new();
+                    let (mut region_write_epoch, mut page_stamps) = (None, Arc::from([]));
                     let initial_pixels = if is_hit {
                         self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
                         if is_verify {
@@ -3089,11 +3090,8 @@ impl VkMaxwell3dSink {
                         None
                     } else {
                         self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
-                        if let Ok(Some(stamps)) =
-                            bus.arm_ro_gpu_range(rt.address, ByteLen::new(*footprint))
-                        {
-                            page_stamps = stamps;
-                        }
+                        (region_write_epoch, page_stamps) =
+                            watch_before_read(&[(rt.address, ByteLen::new(*footprint))], bus);
                         let px = read_rt_layers(
                             rt,
                             key.target_layers(),
@@ -3106,11 +3104,6 @@ impl VkMaxwell3dSink {
                         Some(px)
                     };
                     let vk_format = map_rt_format_to_vk(*fmt);
-                    let region_write_epoch = if is_hit {
-                        None
-                    } else {
-                        bus.region_write_epoch_for_gpu_range(rt.address, ByteLen::new(*footprint))
-                    };
                     resident_rts.push(Some(ResidentRtAttachmentReq {
                         handle: snap_handle,
                         key: key.clone(),
@@ -3119,7 +3112,7 @@ impl VkMaxwell3dSink {
                         initial_pixels,
                         packing_meta: packing.clone(),
                         region_write_epoch,
-                        page_stamps: Arc::from(page_stamps),
+                        page_stamps,
                     }));
                 }
 
@@ -3155,7 +3148,7 @@ impl VkMaxwell3dSink {
                     } else {
                         all_rt_dirty_handles = None;
                     }
-                    let mut page_stamps = Vec::new();
+                    let (mut region_write_epoch, mut page_stamps) = (None, Arc::from([]));
                     let (initial_depth, initial_stencil) = if is_hit {
                         self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
                         if is_verify
@@ -3167,11 +3160,8 @@ impl VkMaxwell3dSink {
                         (None, None)
                     } else {
                         self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
-                        if let Ok(Some(stamps)) =
-                            bus.arm_ro_gpu_range(zeta.address, ByteLen::new(footprint))
-                        {
-                            page_stamps = stamps;
-                        }
+                        (region_write_epoch, page_stamps) =
+                            watch_before_read(&[(zeta.address, ByteLen::new(footprint))], bus);
                         let (d, s) = read_zeta_layers(
                             &zeta,
                             key.target_layers(),
@@ -3185,11 +3175,6 @@ impl VkMaxwell3dSink {
                         }
                         (d, s)
                     };
-                    let region_write_epoch = if is_hit {
-                        None
-                    } else {
-                        bus.region_write_epoch_for_gpu_range(zeta.address, ByteLen::new(footprint))
-                    };
                     Some(ResidentZetaAttachmentReq {
                         handle: snap_handle,
                         key: key.clone(),
@@ -3198,7 +3183,7 @@ impl VkMaxwell3dSink {
                         initial_stencil,
                         packing_meta: packing.clone(),
                         region_write_epoch,
-                        page_stamps: Arc::from(page_stamps),
+                        page_stamps,
                     })
                 } else {
                     None

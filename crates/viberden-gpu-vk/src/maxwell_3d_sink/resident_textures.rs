@@ -14,6 +14,7 @@ use viberden_types::{ByteLen, GpuVAddr};
 
 use super::ranges::PhysRangeList;
 use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
+use super::texture_watch::is_unwritten;
 use super::textures::{ResidentTexLookupCtx, tex_sample_grid};
 use super::tic::{
     BlockLinearMipLayout, compute_block_linear_mip_layout_stack, compute_tic_cache_footprint,
@@ -211,11 +212,13 @@ fn is_current(
     bus: &dyn GpuMemoryBus,
 ) -> bool {
     surface.dirty_on_gpu
-        || (!surface.page_stamps.is_empty()
-            && ((surface.region_write_epoch.is_some()
-                && bus.region_write_epoch_for_gpu_range(address, len)
-                    == surface.region_write_epoch)
-                || bus.validate_gpu_page_epochs_for_range(address, len, &surface.page_stamps)))
+        || is_unwritten(
+            address,
+            len,
+            surface.region_write_epoch,
+            &surface.page_stamps,
+            bus,
+        )
 }
 
 /// A texture of the kinds that surfaces can stand for.

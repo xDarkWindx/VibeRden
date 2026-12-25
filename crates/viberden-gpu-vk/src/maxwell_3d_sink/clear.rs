@@ -23,6 +23,7 @@ use super::surface_io::{
     write_zeta_raw_slice_gob_swap,
 };
 use super::target_layers::DrawnLayers;
+use super::texture_watch::watch_before_read;
 use super::worker::{
     ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg, WorkerResidentClearColorReq,
     WorkerResidentClearZetaReq,
@@ -230,7 +231,7 @@ impl VkMaxwell3dSink {
                                     &s.page_stamps,
                                 )))
                 });
-                let mut page_stamps = Vec::new();
+                let (mut region_write_epoch, mut page_stamps) = (None, Arc::from([]));
                 let initial_pixels = if is_hit {
                     self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
                     None
@@ -241,11 +242,8 @@ impl VkMaxwell3dSink {
                         // GPU; skip `arm_ro_gpu_range` so covered dirty aliases are not landed.
                         None
                     } else {
-                        if let Ok(Some(stamps)) =
-                            bus.arm_ro_gpu_range(rt.address, ByteLen::new(footprint))
-                        {
-                            page_stamps = stamps;
-                        }
+                        (region_write_epoch, page_stamps) =
+                            watch_before_read(&[(rt.address, ByteLen::new(footprint))], bus);
                         Some(read_rt_pixels_from_bus_gob_swap(
                             &rt,
                             self.config.turing_gob_swap,
@@ -254,11 +252,6 @@ impl VkMaxwell3dSink {
                     }
                 };
                 let vk_format = map_rt_format_to_vk(fmt);
-                let region_write_epoch = if is_hit {
-                    None
-                } else {
-                    bus.region_write_epoch_for_gpu_range(rt.address, ByteLen::new(footprint))
-                };
                 if self.config.residency_mode == GpuResidencyMode::Verify && is_full_rect {
                     color_key_for_verify = Some((key.clone(), clear_color));
                 }
@@ -271,7 +264,7 @@ impl VkMaxwell3dSink {
                     clear_rect: (!is_full_rect).then_some(rect),
                     packing_meta: packing,
                     region_write_epoch,
-                    page_stamps: Arc::from(page_stamps),
+                    page_stamps,
                     pre_assigned_image_id: None,
                 }));
             }
@@ -305,7 +298,7 @@ impl VkMaxwell3dSink {
                                 &s.page_stamps,
                             )))
             });
-            let mut page_stamps = Vec::new();
+            let (mut region_write_epoch, mut page_stamps) = (None, Arc::from([]));
             let (initial_depth, initial_stencil) = if is_hit {
                 self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
                 (None, None)
@@ -316,11 +309,8 @@ impl VkMaxwell3dSink {
                     // dirty on GPU; skip `arm_ro_gpu_range` so covered dirty aliases are not landed.
                     (None, None)
                 } else {
-                    if let Ok(Some(stamps)) =
-                        bus.arm_ro_gpu_range(zeta.address, ByteLen::new(footprint))
-                    {
-                        page_stamps = stamps;
-                    }
+                    (region_write_epoch, page_stamps) =
+                        watch_before_read(&[(zeta.address, ByteLen::new(footprint))], bus);
                     let (zeta_fmt, raw_zeta, _) = read_zeta_raw_with_swizzled_gob_swap(
                         &zeta,
                         bus,
@@ -333,11 +323,6 @@ impl VkMaxwell3dSink {
                     (d, s)
                 }
             };
-            let region_write_epoch = if is_hit {
-                None
-            } else {
-                bus.region_write_epoch_for_gpu_range(zeta.address, ByteLen::new(footprint))
-            };
             zeta_req = Some(Box::new(WorkerResidentClearZetaReq {
                 key,
                 depth_format: host_depth_fmt,
@@ -348,7 +333,7 @@ impl VkMaxwell3dSink {
                 clear_rect: (!is_full_rect).then_some(rect),
                 packing_meta: packing,
                 region_write_epoch,
-                page_stamps: Arc::from(page_stamps),
+                page_stamps,
                 pre_assigned_image_id: None,
             }));
         }

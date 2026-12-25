@@ -19,6 +19,7 @@ use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_reside
 use super::ssbos::{StageSsboAcc, find_overlapping_writable_alias_pair_with_scratch};
 use super::texel_windows::{WrittenBuffers, buffer_images, kept_bindings};
 use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
+use super::texture_watch::watch_before_read;
 use super::textures::{ResidentTexLookupCtx, tic_dirty_overlap_phys_ranges};
 use super::tic::TicDecodedData;
 use super::worker::{ActiveSessionKey, COMPUTE_REQ_BATCH_XFER, OptimisticSurfaceSync, WorkerMsg};
@@ -766,7 +767,7 @@ impl VkMaxwell3dSink {
                             return Ok(None);
                         }
                         let exact_fresh = there.is_some_and(|s| is_snap_fresh(s, bus));
-                        let mut page_stamps_vec = Vec::new();
+                        let mut page_stamps = Arc::from([]);
                         let (need_initial_pixels, region_write_epoch) = if exact_fresh {
                             (false, None)
                         } else if writable {
@@ -775,19 +776,11 @@ impl VkMaxwell3dSink {
                             // sharing a 4 KiB page (e.g. cubemap mip 2 & mip 3) are not falsely landed!
                             (true, None)
                         } else {
-                            for &sr in &layout.slice_ranges {
-                                if let Ok(Some(stamps)) =
-                                    bus.arm_ro_gpu_range(sr.gpu_va(), sr.len())
-                                {
-                                    page_stamps_vec.extend_from_slice(&stamps);
-                                }
-                            }
-                            let rwe = if let [slice] = layout.slice_ranges.as_slice() {
-                                bus.region_write_epoch_for_gpu_range(slice.gpu_va(), slice.len())
-                            } else {
-                                None
-                            };
-                            (true, rwe)
+                            let slices = layout.slice_ranges.iter();
+                            let slices: Vec<_> = slices.map(|s| (s.gpu_va(), s.len())).collect();
+                            let region_write_epoch;
+                            (region_write_epoch, page_stamps) = watch_before_read(&slices, bus);
+                            (true, region_write_epoch)
                         };
                         promoted.push(key.clone());
                         found.push(key.clone());
@@ -797,7 +790,7 @@ impl VkMaxwell3dSink {
                                 packing_meta,
                                 need_initial_pixels,
                                 region_write_epoch,
-                                page_stamps: Arc::from(page_stamps_vec),
+                                page_stamps,
                             },
                         ))
                     };

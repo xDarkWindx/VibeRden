@@ -14,6 +14,7 @@ use super::ranges::{PhysRangeCache, gpu_ranges_alias};
 use super::ssbos::{record_ssbo_alias_reject, reject_overlapping_writable_ssbos_diag};
 use super::state::first_stage;
 use super::surface_mirror::Surfaces;
+use super::texture_watch::watch_before_read;
 use super::tic::{
     DESCRIPTOR_BYTES, DecodedTexture2d, decode_tic_metadata_with_format,
     format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag, tic_format_info,
@@ -480,25 +481,18 @@ pub(super) fn fetch_stage_graphics_storage_images_resident(
                                         )
                                     })))
                     });
-                    let mut page_stamps_vec = Vec::new();
+                    let mut page_stamps = Arc::from([]);
                     let (initial_pixels, region_write_epoch) = if is_hit {
                         (None, None)
                     } else {
                         let rwe = if img.writable {
                             None
                         } else {
-                            for &sr in &layout.slice_ranges {
-                                if let Ok(Some(stamps)) =
-                                    bus.arm_ro_gpu_range(sr.gpu_va(), sr.len())
-                                {
-                                    page_stamps_vec.extend_from_slice(&stamps);
-                                }
-                            }
-                            if let [slice] = layout.slice_ranges.as_slice() {
-                                bus.region_write_epoch_for_gpu_range(slice.gpu_va(), slice.len())
-                            } else {
-                                None
-                            }
+                            let slices = layout.slice_ranges.iter();
+                            let slices: Vec<_> = slices.map(|s| (s.gpu_va(), s.len())).collect();
+                            let region_write_epoch;
+                            (region_write_epoch, page_stamps) = watch_before_read(&slices, bus);
+                            region_write_epoch
                         };
                         let decoded = read_tic_texture_data_with_gob_swap_diag(
                             &slice_tic,
@@ -545,7 +539,7 @@ pub(super) fn fetch_stage_graphics_storage_images_resident(
                         initial_pixels,
                         packing_meta,
                         region_write_epoch,
-                        page_stamps: Arc::from(page_stamps_vec),
+                        page_stamps,
                     });
                     continue;
                 }

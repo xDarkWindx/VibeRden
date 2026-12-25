@@ -2069,16 +2069,17 @@ impl PageLedger {
 
         self.end_stamps_reached_by_producer(owner, start_page, end_page, range_start, range_end);
         let extents = self.producer_extents.entry(owner).or_default();
-        subtract_extent_range(extents, range_start, range_end, |_| true);
-        extents.push(ProducerExtent {
-            owner,
-            paddr,
-            len,
-            write_pos,
-            fence_seq,
-            arm_gen,
-        });
-        extents.sort_by_key(|ext| ext.paddr.get());
+        put_extent(
+            extents,
+            ProducerExtent {
+                owner,
+                paddr,
+                len,
+                write_pos,
+                fence_seq,
+                arm_gen,
+            },
+        );
         let single_extent = extents.len() == 1;
         let fast_slot = ProducerSlotSnapshot {
             active_count: 1,
@@ -2162,16 +2163,17 @@ impl PageLedger {
 
         self.end_stamps_reached_by_producer(owner, start_page, end_page, range_start, range_end);
         let extents = self.producer_extents.entry(owner).or_default();
-        subtract_extent_range(extents, range_start, range_end, |_| true);
-        extents.push(ProducerExtent {
-            owner,
-            paddr,
-            len,
-            write_pos,
-            fence_seq,
-            arm_gen,
-        });
-        extents.sort_by_key(|ext| ext.paddr.get());
+        put_extent(
+            extents,
+            ProducerExtent {
+                owner,
+                paddr,
+                len,
+                write_pos,
+                fence_seq,
+                arm_gen,
+            },
+        );
         let single_extent = extents.len() == 1;
         let fast_slot = ProducerSlotSnapshot {
             active_count: 1,
@@ -2208,30 +2210,27 @@ impl PageLedger {
     ) -> Result<(), PageLedgerError> {
         let owners = self.collect_owners_in_page_range(start_page, end_page);
         for other_owner in owners {
-            if let Some(extents) = self.producer_extents.get(&other_owner) {
-                for ext in extents {
-                    if ext.paddr.get() < range_end && ext.end_paddr() > range_start {
-                        let paddr = GuestPAddr::new(ext.paddr.get().max(range_start));
-                        match ext.write_pos.cmp(&write_pos) {
-                            std::cmp::Ordering::Equal => {
-                                return Err(PageLedgerError::AmbiguousWriteOrder {
-                                    owner,
-                                    conflicting_owner: Some(other_owner),
-                                    write_pos,
-                                    paddr,
-                                });
-                            }
-                            std::cmp::Ordering::Greater if other_owner == owner => {
-                                return Err(PageLedgerError::RegressedWritePos {
-                                    owner,
-                                    existing_pos: ext.write_pos,
-                                    attempted_pos: write_pos,
-                                    paddr,
-                                });
-                            }
-                            std::cmp::Ordering::Greater | std::cmp::Ordering::Less => {}
-                        }
+            let extents = self.producer_extents.get(&other_owner);
+            for ext in extents.map_or(&[][..], |all| extents_on(all, range_start, range_end)) {
+                let paddr = GuestPAddr::new(ext.paddr.get().max(range_start));
+                match ext.write_pos.cmp(&write_pos) {
+                    std::cmp::Ordering::Equal => {
+                        return Err(PageLedgerError::AmbiguousWriteOrder {
+                            owner,
+                            conflicting_owner: Some(other_owner),
+                            write_pos,
+                            paddr,
+                        });
                     }
+                    std::cmp::Ordering::Greater if other_owner == owner => {
+                        return Err(PageLedgerError::RegressedWritePos {
+                            owner,
+                            existing_pos: ext.write_pos,
+                            attempted_pos: write_pos,
+                            paddr,
+                        });
+                    }
+                    std::cmp::Ordering::Greater | std::cmp::Ordering::Less => {}
                 }
             }
         }
@@ -3852,6 +3851,7 @@ impl PageLedger {
     }
 
     fn read_producer_slots(&self, page: PageIndex, owners: &[ProducerOwner]) -> ProducerSlots {
+        let (page_start, _) = page_byte_bounds(page);
         let mut slots = ProducerSlots {
             owners: owners.to_vec(),
             until: PageIndex::new(u64::MAX),
@@ -3869,16 +3869,17 @@ impl PageLedger {
                 ProducerDomain::QueryProducer => &mut slots.query,
             };
             let mut touched = false;
-            for ext in extents {
+            for ext in extents
+                .get(first_ending_after(extents, page_start)..)
+                .unwrap_or_default()
+            {
                 let start = ext.paddr.page_index();
-                let end = PageIndex::new(ext.end_paddr().div_ceil(GUEST_PAGE_SIZE));
-                if end <= page {
-                    continue;
-                }
                 if page < start {
+                    // Those after it start even later.
                     slots.until = slots.until.min(start);
-                    continue;
+                    break;
                 }
+                let end = PageIndex::new(ext.end_paddr().div_ceil(GUEST_PAGE_SIZE));
                 slots.until = slots.until.min(end);
                 touched = true;
                 slot.arm_gen = slot.arm_gen.max(ext.arm_gen);
@@ -3968,6 +3969,45 @@ const fn page_byte_bounds(page: PageIndex) -> (u64, u64) {
     (start, end)
 }
 
+/// Where the first of `extents`, in ascending order and apart from each other, is that ends after
+/// `start`. A page of small writes has hundreds of them, and one more must not look at them all.
+fn first_ending_after(extents: &[ProducerExtent], start: u64) -> usize {
+    extents.partition_point(|ext| ext.end_paddr() <= start)
+}
+
+/// Those of `extents` that have a byte of `[start, end)`.
+fn extents_on(extents: &[ProducerExtent], start: u64, end: u64) -> &[ProducerExtent] {
+    let first = first_ending_after(extents, start);
+    let rest = extents.get(first..).unwrap_or_default();
+    let count = rest.partition_point(|ext| ext.paddr.get() < end);
+    rest.get(..count).unwrap_or_default()
+}
+
+/// Puts `new` in its place of `extents`. The others lose the bytes that it has.
+fn put_extent(extents: &mut Vec<ProducerExtent>, new: ProducerExtent) {
+    let (start, end) = (new.paddr.get(), new.end_paddr());
+    let first = first_ending_after(extents, start);
+    let under = extents_on(extents, start, end);
+    let after_last = first.saturating_add(under.len());
+    let left = under
+        .first()
+        .filter(|ext| ext.paddr.get() < start)
+        .map(|ext| ProducerExtent {
+            len: ByteLen::new(start.saturating_sub(ext.paddr.get())),
+            ..*ext
+        });
+    let right = under
+        .last()
+        .filter(|ext| ext.end_paddr() > end)
+        .map(|ext| ProducerExtent {
+            paddr: GuestPAddr::new(end),
+            len: ByteLen::new(ext.end_paddr().saturating_sub(end)),
+            ..*ext
+        });
+    let parts = left.into_iter().chain([new]).chain(right);
+    let _ = extents.splice(first..after_last, parts);
+}
+
 fn subtract_extent_range(
     extents: &mut Vec<ProducerExtent>,
     cut_start: u64,
@@ -4010,7 +4050,8 @@ fn stamp_watch_owner(page: PageIndex) -> Option<ResourceOwner> {
 /// `true` when `extents`, sorted by address, hold every byte of `[start, end)`.
 fn extent_slice_covers_range(extents: &[ProducerExtent], start: u64, end: u64) -> bool {
     let mut held_to = start;
-    for ext in extents {
+    let rest = extents.get(first_ending_after(extents, start)..);
+    for ext in rest.unwrap_or_default() {
         if held_to >= end || ext.paddr.get() > held_to {
             break;
         }
@@ -4020,9 +4061,7 @@ fn extent_slice_covers_range(extents: &[ProducerExtent], start: u64, end: u64) -
 }
 
 fn extent_slice_intersects_range(extents: &[ProducerExtent], start: u64, end: u64) -> bool {
-    extents
-        .iter()
-        .any(|ext| ext.paddr.get() < end && ext.end_paddr() > start)
+    !extents_on(extents, start, end).is_empty()
 }
 
 fn extent_matches_token(ext: &ProducerExtent, token: ProducerArmToken) -> bool {
@@ -4184,7 +4223,7 @@ mod tests {
         PageLedgerError, PageProtectionState, PageRewatchConfig, PageSnapshot,
         ProducerDiscardReason, ProducerDiscardRecord, ProducerExtent, ProducerOwner,
         ProducerSlotSnapshot, ProtectionBatch, ProtectionTransition, ResourceDomain, ResourceOwner,
-        WritePos,
+        WritePos, extent_slice_covers_range, extents_on, put_extent,
     };
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
@@ -6165,6 +6204,64 @@ mod tests {
                 .has_foreign_producer_in_range(buf_a, GuestPAddr::ZERO, ByteLen::new(0x800))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn a_new_extent_takes_only_the_bytes_that_it_has_from_the_others() {
+        const LEN: u64 = 48;
+        let extent = |paddr, len, work_seq| ProducerExtent {
+            owner: test_buf_prod(3),
+            paddr: GuestPAddr::new(paddr),
+            len: ByteLen::new(len),
+            write_pos: WritePos::new(WorkSeq::new(work_seq), 0),
+            fence_seq: GpuFenceSeq::new(work_seq),
+            arm_gen: work_seq,
+        };
+        // Any numbers do, as long as they are the same each time.
+        let mut state = 7_u64;
+        let mut roll = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % below
+        };
+        let mut extents = Vec::new();
+        let mut by_byte = [0_u64; 48];
+        for work_seq in 1..4_000 {
+            if roll(40) == 0 {
+                extents.clear();
+                by_byte.fill(0);
+            }
+            let start = roll(LEN);
+            let len = 1 + roll((LEN - start).min(9));
+            put_extent(&mut extents, extent(start, len, work_seq));
+            for byte in start..start + len {
+                by_byte[usize::try_from(byte).unwrap()] = work_seq;
+            }
+            assert!(extents.is_sorted_by(|a, b| a.end_paddr() <= b.paddr.get()));
+            assert!(extents.iter().all(|ext| ext.len.get() > 0));
+            let mut there = [0_u64; 48];
+            for ext in &extents {
+                for byte in ext.paddr.get()..ext.end_paddr() {
+                    there[usize::try_from(byte).unwrap()] = ext.arm_gen;
+                }
+            }
+            assert_eq!(there, by_byte);
+
+            let from = roll(LEN);
+            let to = from + 1 + roll(LEN - from);
+            let asked = &by_byte[usize::try_from(from).unwrap()..usize::try_from(to).unwrap()];
+            let mut found: Vec<u64> = (asked.iter().copied()).filter(|&seq| seq > 0).collect();
+            found.dedup();
+            let on: Vec<u64> = (extents_on(&extents, from, to).iter())
+                .map(|ext| ext.arm_gen)
+                .collect();
+            assert_eq!(on, found);
+            assert_eq!(
+                extent_slice_covers_range(&extents, from, to),
+                asked.iter().all(|&seq| seq > 0)
+            );
+        }
     }
 
     #[test]

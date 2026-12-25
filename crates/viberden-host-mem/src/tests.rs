@@ -6698,14 +6698,24 @@ fn an_image_may_have_written_ranges_that_overlap() {
     // In no order, one of them within another, one that goes on where that ends, and one alone.
     host.mark_image_producer_physical_ranges(
         make_image_handle(3),
-        &[range(10, 1), range(2, 1), range(4, 2), range(1, 4), range(3, 0)],
+        &[
+            range(10, 1),
+            range(2, 1),
+            range(4, 2),
+            range(1, 4),
+            range(3, 0),
+        ],
         GpuFenceSeq::new(5),
         WorkSeq::new(1),
     )
     .unwrap();
     let state_of = |page| {
-        host.with_ledger_mut(|l| l.page_snapshot(PageIndex::new(page)).unwrap().protection_state)
-            .unwrap()
+        host.with_ledger_mut(|l| {
+            l.page_snapshot(PageIndex::new(page))
+                .unwrap()
+                .protection_state
+        })
+        .unwrap()
     };
     let written: Vec<u64> = (0..12)
         .filter(|&page| state_of(page) == PageProtectionState::Producer)

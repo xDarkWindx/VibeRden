@@ -144,8 +144,6 @@ impl VkMaxwell3dSink {
             write_seq: work_seq.get(),
             gpu_ticks: bus.gpu_ticks(),
         };
-        // The worker must know the report before anyone can find the page and ask for it.
-        self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(report.value, target)))?;
         let added =
             self.dirty_ssbos
                 .insert_report(page, (page_va, frame), (start, end), work_seq.get());
@@ -159,6 +157,9 @@ impl VkMaxwell3dSink {
             let others = others(all, &added.new_phys);
             bus.advance_gpu_image_producer_work_seq(producer, &others, work_seq)?;
         }
+        // The worker may bring it to memory at once, which must know by then whose bytes these are.
+        // Whoever finds the page and asks for it waits until these commands are over.
+        self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(report.value, target)))?;
         Ok(true)
     }
 }

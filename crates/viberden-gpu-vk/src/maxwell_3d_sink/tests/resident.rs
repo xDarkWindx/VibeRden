@@ -12,6 +12,7 @@ use viberden_gpu_core::maxwell::{
     MaxwellChannelExecutor, maxwell3d_reg,
 };
 use viberden_gpu_core::pipeline::GpuVAddrRange;
+use viberden_gpu_core::{Maxwell3dReportValue, Maxwell3dReportWrite};
 use viberden_hw_spec::maxwell::{MaxwellRtFormat, TicDescriptor};
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::{MaxwellHeader, ShaderStage, TexTarget, texture_2d_descriptor_binding};
@@ -3583,4 +3584,32 @@ fn rtx_finished_reports_reach_memory_before_somebody_asks() {
         (0, 0),
         "{report:?}"
     );
+}
+
+/// The worker may bring a report to memory as soon as it has it. Memory gave those bytes to the page
+/// after that, and nobody was left who could give them back.
+#[test]
+fn a_report_goes_to_the_worker_after_memory_knows_whose_bytes_it_has() {
+    const REPORTS: u64 = 0x30_0000;
+    let mut bus = ResidentTestBus::new(0xE_0000_0000);
+    bus.inner.map_zero(REPORTS, 0x1000);
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        residency_mode: GpuResidencyMode::Resident,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    let counter = ChannelHandle::from_raw_parts(1, 32).unwrap();
+    let mut report = |bus: &mut ResidentTestBus, slot: u64| {
+        let report = Maxwell3dReportWrite {
+            value: Maxwell3dReportValue::ZPass(counter),
+            addr: GpuVAddr::new(REPORTS + slot * 16),
+            byte_len: 16,
+        };
+        let before = sink.pending_async.count.load(Ordering::Relaxed);
+        let done = sink.write_report_in_order(&report, bus);
+        let after = sink.pending_async.count.load(Ordering::Relaxed);
+        (done.is_ok(), after - before)
+    };
+    assert_eq!(report(&mut bus, 0), (true, 1));
+    bus.failing_mark = Some(bus.mark_calls + 1);
+    assert_eq!(report(&mut bus, 1), (false, 0));
 }

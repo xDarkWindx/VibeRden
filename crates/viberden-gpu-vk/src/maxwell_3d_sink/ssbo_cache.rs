@@ -297,6 +297,35 @@ pub(super) struct SsboContentEntry {
 }
 
 impl SsboContentEntry {
+    /// Whether nothing can have written the hot pages since this submission looked at them.
+    fn hot_pages_are_as_checked(
+        &mut self,
+        submit_seq: u64,
+        inline_hit_gen: u64,
+        bus: &dyn GpuMemoryBus,
+    ) -> bool {
+        if self.hot_checked_submit_seq != submit_seq {
+            return false;
+        }
+        let non_inline = bus.non_inline_write_epoch();
+        let no_write = inline_hit_gen == self.hot_inline_hit_gen
+            && non_inline.is_some_and(|ni| ni == self.hot_non_inline_write_epoch);
+        let mut regions = self.hot_region_epochs.iter();
+        let untouched = no_write
+            || (!self.hot_region_epochs.is_empty()
+                && regions.all(|&(r, ep)| bus.physical_region_write_epoch(r) == Some(ep)));
+        if untouched {
+            if let Some(global) = bus.global_write_epoch() {
+                self.hot_global_write_epoch = global;
+            }
+            if let Some(ni) = non_inline {
+                self.hot_non_inline_write_epoch = ni;
+            }
+            self.hot_inline_hit_gen = inline_hit_gen;
+        }
+        untouched
+    }
+
     fn to_ssbo_bytes(&self, rel_off: usize, avail_len: usize) -> SsboBytes {
         if let Some(ref arc) = self.bytes {
             SsboBytes::shared_subrange(Arc::clone(arc), rel_off, avail_len, self.content_id)
@@ -583,19 +612,21 @@ impl SsboContentCache {
     ) {
         let cur_submit_seq = self.submit_seq;
         let cur_global = bus.global_write_epoch();
-        let was_checked = self.entries.get(&entry_base).is_none_or(|entry| {
+        let cur_inline_gen = self.hot_inline_hit_gen;
+        let was_checked = self.entries.get_mut(&entry_base).is_none_or(|entry| {
             entry.hot_pages.is_empty()
                 || (entry.hot_checked_submit_seq == cur_submit_seq
                     && cur_global == Some(entry.hot_global_write_epoch))
+                || entry.hot_pages_are_as_checked(cur_submit_seq, cur_inline_gen, bus)
         });
         if was_checked {
             return;
         }
+        // Only now: the list of the pages is work for each draw, and matters if they are read.
         if let Some(surfaces) = surfaces {
             self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus);
         }
         let cur_non_inline = bus.non_inline_write_epoch();
-        let cur_inline_gen = self.hot_inline_hit_gen;
         let (is_new_submit, content_id, dirty_hot_only) = {
             let Some(entry) = self.entries.get_mut(&entry_base) else {
                 return;
@@ -605,29 +636,6 @@ impl SsboContentCache {
             }
             let same_submit = entry.hot_checked_submit_seq == cur_submit_seq;
             if same_submit {
-                if cur_non_inline.is_some_and(|ni| ni == entry.hot_non_inline_write_epoch)
-                    && cur_inline_gen == entry.hot_inline_hit_gen
-                {
-                    if let Some(g) = cur_global {
-                        entry.hot_global_write_epoch = g;
-                    }
-                    return;
-                }
-                if !entry.hot_region_epochs.is_empty()
-                    && entry
-                        .hot_region_epochs
-                        .iter()
-                        .all(|&(r, ep)| bus.physical_region_write_epoch(r) == Some(ep))
-                {
-                    if let Some(g) = cur_global {
-                        entry.hot_global_write_epoch = g;
-                    }
-                    if let Some(ni) = cur_non_inline {
-                        entry.hot_non_inline_write_epoch = ni;
-                    }
-                    entry.hot_inline_hit_gen = cur_inline_gen;
-                    return;
-                }
                 // One or more 2 MiB regions containing hot pages changed mid-submit (typically an
                 // unrelated inline CB write in the same 2 MiB region): check exact 4 KiB epochs
                 // ONLY for hot pages inside the changed region(s).

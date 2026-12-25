@@ -4,9 +4,8 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-25 · branch `dev` · último `cargo xtask check` GREEN completo: `fa8ebc23` (Windows, RX 9070 XT). **O lote de
-2026-12-25 entrou sem ele**, a pedido do usuário: rodaram os testes de `gpu-vk`, `gpu-core`, `memory-model`, `host-mem` e `hos`, os da
-CLI, o `clippy` do workspace (0 achados), Ocarina e FE. Falta rodar o comando completo e a porta NVIDIA.
+Atualizado: 2026-12-25 · branch `dev` · `cargo xtask check` GREEN no Windows com a RX 9070 XT em `f31857f7`: `3576` testes em
+`57` suítes, com tela virtual ParsecVDD. Ainda não rodaram neste lote: a porta NVIDIA e a biblioteca de Switch 1 inteira.
 
 ---
 
@@ -26,7 +25,7 @@ CLI, o `clippy` do workspace (0 achados), Ocarina e FE. Falta rodar o comando co
   da placa vive na política `image_alias=gpu`; o padrão segue `land` até o A/B nos dois fabricantes. O A/B está pendente.
 - **Caches conferidos contra escritas no meio da conferência** (architecture §7.2): `racing_bus.rs` publica cada escrita um
   passo por vez dentro das chamadas de constantes, vértices, janelas, heap, descritores, texturas e programas.
-- **Travas e threads:** `cargo xtask stress` (tools.md §1.2) passou, antes deste lote, com 40% do processador ocupado, nos três motores e como
+- **Travas e threads:** `cargo xtask stress` (tools.md §1.2) passa no check (26 casos em release). Antes deste lote passou também com 40% do processador ocupado, nos três motores e como
   Switch 2.
 
 **Falta para jogos específicos:**

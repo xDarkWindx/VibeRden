@@ -64,7 +64,7 @@ enum Unregistered {
 }
 
 /// Those of the bytes at `all` that are not at `new`, both as places in memory with a length.
-fn others(all: &[(u64, u64)], new: &[(u64, u64)]) -> Vec<(u64, u64)> {
+pub(super) fn others(all: &[(u64, u64)], new: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let ends = |ranges: &[(u64, u64)]| -> Vec<(u64, u64)> {
         let end = |&(at, len): &(u64, u64)| (at, at.saturating_add(len));
         ranges.iter().map(end).collect()

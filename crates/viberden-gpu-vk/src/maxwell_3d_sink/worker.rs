@@ -20,7 +20,7 @@ use viberden_types::{ChannelHandle, ContentEpoch, PageIndex, WorkSeq};
 
 use super::bindless_heap::{BindlessHeapFetch, heap_texture_uploads};
 use super::cpu_copies::CpuCopies;
-use super::dirty_ssbo::{DirtySsboIndex, ssbo_producer_id};
+use super::dirty_ssbo::{DirtySsboIndex, REPORT_PAGE_BYTES, ssbo_producer_id};
 use super::exact_draw::ValidatedDrawContext;
 use super::handles::{EarlySsboLandCallback, QueuedFrames};
 use super::residency::SurfaceEpochs;
@@ -2278,6 +2278,10 @@ impl WorkerState {
                 Ok(())
             }
         };
+        self.note_async_error(done);
+    }
+
+    fn note_async_error(&self, done: Result<(), VkBackendError>) {
         if let Err(err) = done {
             self.async_error
                 .lock()
@@ -2329,12 +2333,74 @@ impl WorkerState {
 
     /// Whether the GPU is making copies that somebody waits for.
     fn has_copies_coming(&self) -> bool {
-        self.has_unlanded_eager_ssbos() || self.has_cpu_copies_coming()
+        self.has_unlanded_eager_ssbos() || self.has_reports_coming() || self.has_cpu_copies_coming()
     }
 
     fn finish_copies(&mut self) {
         self.drain_completed_eager_ssbos();
+        self.land_known_reports();
         self.finish_cpu_copies();
+    }
+
+    /// Nothing came for a while, so that no later work carries the recorded one to the GPU.
+    fn finish_copies_in_quiet(&mut self) {
+        if self.has_reports_coming()
+            && let Some(session) = self.session.as_mut()
+        {
+            let done = session.submit_recorded_reports();
+            self.note_async_error(done);
+            self.sync_resident_batch_flushes();
+        }
+        self.finish_copies();
+    }
+
+    fn has_reports_coming(&self) -> bool {
+        self.has_early_ssbo_lander.load(Ordering::Relaxed)
+            && (self.session.as_ref()).is_some_and(Maxwell3dVkSession::has_zpass_reports_coming)
+    }
+
+    /// Brings the reports that the GPU finished to memory: whoever reads them there, the guest or a
+    /// condition of the stream, does not come here for them.
+    fn land_known_reports(&mut self) {
+        if !self.has_early_ssbo_lander.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let lander = self
+            .early_ssbo_lander
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(lander) = lander else {
+            return;
+        };
+        let dirty_ssbos = Arc::clone(&self.dirty_ssbos);
+        let perf = Arc::clone(&self.perf);
+        let done = session.land_known_reports(|id, number, runs| {
+            let written: Vec<(u64, u64)> = runs
+                .iter()
+                .map(|(at, bytes)| (*at as u64, at.saturating_add(bytes.len()) as u64))
+                .collect();
+            let page = [(0, REPORT_PAGE_BYTES)];
+            let landed = dirty_ssbos
+                .begin_early_land(id, number, &page, &written)
+                .is_some_and(|(_, segments)| {
+                    let landed =
+                        lander(ssbo_producer_id(id), &segments, runs, number).unwrap_or(false);
+                    dirty_ssbos.finish_early_land(id, number, &page, landed);
+                    landed
+                });
+            let count = if landed {
+                &perf.report_pages_landed_early
+            } else {
+                &perf.report_pages_left
+            };
+            count.fetch_add(1, Ordering::Relaxed);
+            landed
+        });
+        self.note_async_error(done);
     }
 
     fn drain_completed_eager_ssbos(&mut self) {
@@ -2390,8 +2456,7 @@ impl WorkerState {
             }
             self.sync_resident_batch_flushes();
         }
-        self.drain_completed_eager_ssbos();
-        self.finish_cpu_copies();
+        self.finish_copies();
         self.save_new_pipelines();
     }
 
@@ -2848,6 +2913,7 @@ impl WorkerState {
                 }
                 self.eager_land_armed = true;
                 self.drain_completed_eager_ssbos();
+                self.land_known_reports();
             }
             WorkerMsg::CopyForCpu(images) => self.copy_for_cpu(&images),
             WorkerMsg::Batch(mut msgs) => {
@@ -2931,7 +2997,7 @@ impl WorkerState {
                     },
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if eager_waiting {
-                            self.finish_copies();
+                            self.finish_copies_in_quiet();
                         } else {
                             self.poll_idle_window_repaint();
                         }
@@ -2946,7 +3012,7 @@ impl WorkerState {
                     match rx.recv_timeout(EAGER_RETIRE_POLL) {
                         Ok(m) => m,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            self.finish_copies();
+                            self.finish_copies_in_quiet();
                             continue 'hl_loop;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break 'hl_loop,

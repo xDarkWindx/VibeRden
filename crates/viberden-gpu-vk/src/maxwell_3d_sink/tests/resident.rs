@@ -1,6 +1,8 @@
 //! Resident surfaces against the exact path.
 
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use viberden_gpu_core::maxwell::{
     BlockLinearRuns, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, Maxwell3dClearSnapshot,
@@ -3372,15 +3374,12 @@ fn push_counted_draws(pb: &mut Vec<u32>, reports_va: u32) {
     counter_report(pb, 6, 0);
 }
 
-#[test]
-fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
-    const REPORTS: u32 = 0x0030_0F90;
-    let (rt_va, vb_va, prog_va, cmd_va) = (
-        0x0010_0000u32,
-        0x0014_0000u32,
-        0x0018_0000u32,
-        0x0020_0000u64,
-    );
+const SCENE_COMMANDS_VA: u64 = 0x0020_0000;
+
+/// Maps a scene with one target, its two shaders and a triangle. Returns the commands that set it
+/// up and those of [`push_counted_draws`], with the reports at that address.
+fn counted_scene(bus: &mut ResidentTestBus, reports_va: u32) -> (Vec<u32>, Vec<u32>) {
+    let (rt_va, vb_va, prog_va) = (0x0010_0000u32, 0x0014_0000u32, 0x0018_0000u32);
     let vs = build_shader_stream(
         MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
         &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
@@ -3397,47 +3396,58 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
     );
     let setup = build_user_clip_test_pb([rt_va, vb_va, prog_va], (4, 4), 0, 0, true);
     let mut counted = Vec::new();
-    push_counted_draws(&mut counted, REPORTS);
+    push_counted_draws(&mut counted, reports_va);
 
+    bus.inner.map_zero(u64::from(rt_va), 0x1000);
+    bus.inner.map_zero(u64::from(vb_va), 0x1000);
+    bus.inner.map_zero(u64::from(prog_va), 0x3000);
+    bus.inner.map_zero(SCENE_COMMANDS_VA, 0x2000);
+    bus.inner.map_zero(0x0030_0000, 0x1000);
+    bus.inner.write_bytes(
+        u64::from(vb_va),
+        &encode_f32s(&[
+            -1.0, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0,
+        ]),
+    );
+    bus.inner.write_bytes(u64::from(prog_va), &vs);
+    bus.inner.write_bytes(u64::from(prog_va + 0x1000), &fs);
+    (setup, counted)
+}
+
+fn scene_submitter() -> impl FnMut(&mut ResidentTestBus, &mut VkMaxwell3dSink, &[u32]) {
+    let mut exec = MaxwellChannelExecutor::new(
+        ChannelHandle::from_raw_parts(1, 32).unwrap(),
+        GpuExecLimits::default(),
+    )
+    .unwrap();
+    move |bus, sink, pb| {
+        bus.inner.write_words(SCENE_COMMANDS_VA, pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(SCENE_COMMANDS_VA, pb.len())],
+            bus,
+            sink,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
+    const REPORTS: u32 = 0x0030_0F90;
     for mode in [
         GpuResidencyMode::Exact,
         GpuResidencyMode::Verify,
         GpuResidencyMode::Resident,
     ] {
         let mut bus = ResidentTestBus::new(0xE_0000_0000);
-        bus.inner.map_zero(u64::from(rt_va), 0x1000);
-        bus.inner.map_zero(u64::from(vb_va), 0x1000);
-        bus.inner.map_zero(u64::from(prog_va), 0x3000);
-        bus.inner.map_zero(cmd_va, 0x2000);
-        bus.inner.map_zero(0x0030_0000, 0x1000);
-        bus.inner.write_bytes(
-            u64::from(vb_va),
-            &encode_f32s(&[
-                -1.0, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0,
-            ]),
-        );
-        bus.inner.write_bytes(u64::from(prog_va), &vs);
-        bus.inner.write_bytes(u64::from(prog_va + 0x1000), &fs);
+        let (setup, counted) = counted_scene(&mut bus, REPORTS);
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
             validation: true,
             residency_mode: mode,
             ..VkMaxwell3dSinkConfig::default()
         });
-        let mut exec = MaxwellChannelExecutor::new(
-            ChannelHandle::from_raw_parts(1, 32).unwrap(),
-            GpuExecLimits::default(),
-        )
-        .unwrap();
-        let mut submit = |bus: &mut ResidentTestBus, sink: &mut VkMaxwell3dSink, pb: &[u32]| {
-            bus.inner.write_words(cmd_va, pb);
-            exec.submit_gpfifo_with_3d_sink(
-                WorkSeq::new(1),
-                &[make_gpfifo_entry(cmd_va, pb.len())],
-                bus,
-                sink,
-            )
-            .unwrap();
-        };
+        let mut submit = scene_submitter();
         let reports = |bus: &ResidentTestBus| {
             [0u64, 1, 2, 3, 4, 5, 6].map(|slot| {
                 let at = u64::from(REPORTS) + slot * 16;
@@ -3518,4 +3528,59 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
             "{report:?}"
         );
     }
+}
+
+/// Counts reach memory by themselves, so that whoever reads them there has nothing to wait for.
+#[test]
+fn rtx_finished_reports_reach_memory_before_somebody_asks() {
+    const REPORTS: u32 = 0x0030_0F90;
+    let mut bus = ResidentTestBus::new(0xE_0000_0000);
+    let (setup, counted) = counted_scene(&mut bus, REPORTS);
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        validation: true,
+        residency_mode: GpuResidencyMode::Resident,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    let landed = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&landed);
+    sink.land_handle().attach_early_ssbo_lander(Arc::new(
+        move |_, segments: &[(u64, u64, u64)], runs: &[(usize, Vec<u8>)], number| {
+            let mut seen = seen.lock().unwrap();
+            seen.push((segments.to_vec(), runs.to_vec(), number));
+            Ok(true)
+        },
+    ));
+    let mut submit = scene_submitter();
+    submit(&mut bus, &mut sink, &setup);
+    submit(&mut bus, &mut sink, &counted);
+    sink.flush_pending_async_msgs().unwrap();
+    let waited = std::time::Instant::now();
+    while sink.land_handle().dirty_ssbo_count() > 0 {
+        assert!(
+            waited.elapsed() < Duration::from_secs(10),
+            "nobody brought them"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let landed = std::mem::take(&mut *landed.lock().unwrap());
+    let last = bus.producer_ranges.values().map(|(_, last)| *last).max();
+    let [(segments, runs, number)] = &landed[..] else {
+        panic!("{landed:?}");
+    };
+    assert_eq!(segments[..], [(0, bus.phys_offset + 0x0030_0000, 0x1000)]);
+    assert_eq!(Some(*number), last, "older than what memory knows of");
+    for (at, bytes) in runs {
+        bus.inner.write_bytes(0x0030_0000 + *at as u64, bytes);
+    }
+    let count = |slot: u64| {
+        let at = u64::from(REPORTS) + slot * 16;
+        u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7].map(|byte| bus.inner.mem[&(at + byte)]))
+    };
+    assert_eq!([0, 1, 2, 3, 4, 5, 6].map(count), [0, 18, 21, 1, 0, 0, 0x77]);
+    let report = sink.finish().unwrap();
+    assert_eq!(
+        (report.error_count, report.warning_count),
+        (0, 0),
+        "{report:?}"
+    );
 }

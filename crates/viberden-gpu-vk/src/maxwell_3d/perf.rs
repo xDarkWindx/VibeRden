@@ -59,6 +59,10 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) land_pre_calls: AtomicU64,
     /// Images that took their bytes from others on the GPU.
     pub(crate) hand_overs: AtomicU64,
+    /// Pages of reports that reached memory before somebody asked, and offers that came too late or
+    /// had something in the way.
+    pub(crate) report_pages_landed_early: AtomicU64,
+    pub(crate) report_pages_left: AtomicU64,
     pub(crate) land_tic_calls: AtomicU64,
     pub(crate) image_landings: ImageLandings,
     pub(crate) buffer_landings: BufferLandings,
@@ -181,6 +185,8 @@ impl Vk3dPerfAtomics {
             ssbo_rw_count: self.ssbo_rw_count.load(Ordering::Relaxed),
             land_pre_calls: self.land_pre_calls.load(Ordering::Relaxed),
             hand_overs: self.hand_overs.load(Ordering::Relaxed),
+            report_pages_landed_early: self.report_pages_landed_early.load(Ordering::Relaxed),
+            report_pages_left: self.report_pages_left.load(Ordering::Relaxed),
             land_tic_calls: self.land_tic_calls.load(Ordering::Relaxed),
             land_rblit_calls: self.land_rblit_calls.load(Ordering::Relaxed),
             land_bus_calls: self.land_bus_calls.load(Ordering::Relaxed),
@@ -272,6 +278,8 @@ pub struct Vk3dPerfSnapshot {
     pub ssbo_rw_count: u64,
     pub land_pre_calls: u64,
     pub hand_overs: u64,
+    pub report_pages_landed_early: u64,
+    pub report_pages_left: u64,
     pub land_tic_calls: u64,
     pub land_rblit_calls: u64,
     pub land_bus_calls: u64,

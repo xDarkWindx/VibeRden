@@ -15,6 +15,7 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 use super::VkMaxwell3dSink;
 use super::dirty_ssbo::ssbo_producer_id;
 use super::worker::{WorkerMsg, ZPassMsg};
+use super::written_ssbos::others;
 use crate::maxwell_3d::{ZPassReportTarget, report_page_id};
 use crate::resident_surfaces::FxHashMap;
 
@@ -135,22 +136,28 @@ impl VkMaxwell3dSink {
         let Ok(offset) = u16::try_from(start) else {
             return Ok(false);
         };
+        let work_seq = self.next_work_seq();
         let target = ZPassReportTarget {
             page,
             offset,
             byte_len: report.byte_len,
+            write_seq: work_seq.get(),
             gpu_ticks: bus.gpu_ticks(),
         };
         // The worker must know the report before anyone can find the page and ask for it.
         self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(report.value, target)))?;
-        let work_seq = self.next_work_seq();
-        let (new_phys, _) =
+        let added =
             self.dirty_ssbos
                 .insert_report(page, (page_va, frame), (start, end), work_seq.get());
         let producer = ssbo_producer_id(page);
         // Whoever read these bytes from their page must look again.
-        if !new_phys.is_empty() {
-            bus.mark_gpu_image_producer_ranges(producer, &new_phys, work_seq)?;
+        if !added.new_phys.is_empty() {
+            bus.mark_gpu_image_producer_ranges(producer, &added.new_phys, work_seq)?;
+        }
+        if let Some(all) = &added.landing {
+            // The reports from before this one may be on their way to memory.
+            let others = others(all, &added.new_phys);
+            bus.advance_gpu_image_producer_work_seq(producer, &others, work_seq)?;
         }
         Ok(true)
     }

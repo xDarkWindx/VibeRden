@@ -55,6 +55,8 @@ pub(crate) struct ZPassReportTarget {
     pub(crate) offset: u16,
     /// `4` or `16`.
     pub(crate) byte_len: u8,
+    /// Number of the write, for whoever brings the page to memory before it is asked for.
+    pub(crate) write_seq: u64,
     pub(crate) gpu_ticks: u64,
 }
 
@@ -68,12 +70,19 @@ enum CounterEvent {
     Report(Maxwell3dReportValue, ZPassReportTarget),
 }
 
+/// Bytes of a page that reports wrote, from an offset in it.
+pub(crate) type ReportRun = (usize, Vec<u8>);
+
 /// Report bytes of one guest page that did not reach guest memory yet.
 struct ReportPage {
     bytes: Box<[u8; PAGE_BYTES]>,
     written: [u64; PAGE_MASK_WORDS],
     /// Reports whose value is not known yet.
     waiting: u32,
+    /// Number of the last report.
+    write_seq: u64,
+    /// Whether the last value became known since somebody offered the page to memory.
+    is_news: bool,
 }
 
 impl ReportPage {
@@ -82,6 +91,8 @@ impl ReportPage {
             bytes: Box::new([0; PAGE_BYTES]),
             written: [0; PAGE_MASK_WORDS],
             waiting: 0,
+            write_seq: 0,
+            is_news: false,
         }
     }
 
@@ -104,8 +115,8 @@ impl ReportPage {
             .is_some_and(|word| word >> (byte % 64) & 1 != 0)
     }
 
-    /// Takes the written bytes as `(offset, bytes)` runs.
-    fn take_written(&mut self) -> Vec<(usize, Vec<u8>)> {
+    /// The written bytes as `(offset, bytes)` runs.
+    fn written_runs(&self) -> Vec<(usize, Vec<u8>)> {
         let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
         for (byte, &value) in self.bytes.iter().enumerate() {
             if !self.is_written(byte) {
@@ -116,6 +127,11 @@ impl ReportPage {
                 _ => runs.push((byte, vec![value])),
             }
         }
+        runs
+    }
+
+    fn take_written(&mut self) -> Vec<(usize, Vec<u8>)> {
+        let runs = self.written_runs();
         self.written = [0; PAGE_MASK_WORDS];
         runs
     }
@@ -132,6 +148,10 @@ pub(crate) struct ZPassLedger {
     submitted: VecDeque<(u64, Vec<CounterEvent>)>,
     totals: FxHashMap<ChannelHandle, u64>,
     pages: FxHashMap<u64, ReportPage>,
+    /// Reports of all pages whose value is not known yet.
+    waiting: u64,
+    /// Whether a page has news.
+    has_news: bool,
 }
 
 impl ZPassLedger {
@@ -149,6 +169,8 @@ impl ZPassLedger {
             .entry(target.page)
             .or_insert_with(ReportPage::new);
         page.waiting = page.waiting.saturating_add(1);
+        page.write_seq = target.write_seq;
+        self.waiting = self.waiting.saturating_add(1);
         self.recording.push(CounterEvent::Report(value, target));
     }
 
@@ -189,8 +211,11 @@ impl ZPassLedger {
                             Maxwell3dReportValue::Known(value) => u64::from(value),
                         };
                         let report = counter_report_bytes(value, target.gpu_ticks);
+                        self.waiting = self.waiting.saturating_sub(1);
                         if let Some(page) = self.pages.get_mut(&target.page) {
                             page.waiting = page.waiting.saturating_sub(1);
+                            page.is_news |= page.waiting == 0;
+                            self.has_news |= page.is_news;
                             let bytes = report
                                 .get(..usize::from(target.byte_len))
                                 .unwrap_or(&report);
@@ -227,6 +252,26 @@ impl ZPassLedger {
             matches!(event, CounterEvent::Report(_, target)
                 if ids.is_none_or(|ids| ids.contains(&target.page)))
         })
+    }
+
+    /// Whether draws, submitted or not, are to make reports known.
+    const fn has_reports_coming(&self) -> bool {
+        self.waiting > 0
+    }
+
+    /// Offers each page whose reports are all known to `try_land`, once: its id, the number of its
+    /// last report and its bytes. Forgets those that it takes.
+    fn land_known_pages(&mut self, mut try_land: impl FnMut(u64, u64, &[ReportRun]) -> bool) {
+        if !std::mem::take(&mut self.has_news) {
+            return;
+        }
+        self.pages.retain(|&id, page| {
+            if !std::mem::take(&mut page.is_news) || page.waiting > 0 {
+                return true;
+            }
+            let runs = page.written_runs();
+            !runs.is_empty() && !try_land(id, page.write_seq, &runs)
+        });
     }
 
     /// Takes the known report bytes of these pages (all of them without `ids`).
@@ -470,6 +515,38 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
+    pub(crate) const fn has_zpass_reports_coming(&self) -> bool {
+        self.zpass.ledger.has_reports_coming()
+    }
+
+    /// Submits what a report still waits for, which nobody else may do before the guest looks.
+    pub(crate) fn submit_recorded_reports(&mut self) -> Res<()> {
+        if self.zpass.ledger.records_report_of(None) {
+            self.submit_pending_batch_async()?;
+            self.seal_zpass_without_batch();
+        }
+        Ok(())
+    }
+
+    /// Offers the pages whose reports are all known to `try_land`, without a wait for the others.
+    pub(crate) fn land_known_reports(
+        &mut self,
+        try_land: impl FnMut(u64, u64, &[ReportRun]) -> bool,
+    ) -> Res<()> {
+        if let Some(&(fence, _)) = self.zpass.ledger.submitted.front() {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (h, dev) = dev_handles(ctx)?;
+            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+            let completed = unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
+                .map_err(|e| vk_err("vkGetSemaphoreCounterValue", e))?;
+            if fence <= completed {
+                self.zpass.settle(dev, completed)?;
+            }
+        }
+        self.zpass.ledger.land_known_pages(try_land);
+        Ok(())
+    }
+
     fn wait_and_settle_zpass(&mut self, fence: u64) -> Res<()> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
@@ -546,6 +623,7 @@ mod tests {
             page: report_page_id(page),
             offset,
             byte_len,
+            write_seq: u64::from(offset),
             gpu_ticks: u64::from(offset),
         }
     }
@@ -563,6 +641,43 @@ mod tests {
         assert_eq!(counted_samples(Ok(()), 7).unwrap(), 7);
         assert_eq!(counted_samples(Err(vk::Result::NOT_READY), 7).unwrap(), 0);
         assert!(counted_samples(Err(vk::Result::ERROR_DEVICE_LOST), 7).is_err());
+    }
+
+    #[test]
+    fn a_page_is_offered_to_memory_once_when_all_its_reports_are_known() {
+        fn offers(ledger: &mut ZPassLedger, takes: bool) -> Vec<(u64, u64, usize)> {
+            let mut offered = Vec::new();
+            ledger.land_known_pages(|id, number, runs| {
+                offered.push((id, number, runs.iter().map(|(_, bytes)| bytes.len()).sum()));
+                takes
+            });
+            offered
+        }
+        let mut ledger = ZPassLedger::default();
+        let (a, page) = (counter(1), report_page_id(0));
+        ledger.samples(a, query(10));
+        ledger.report(Maxwell3dReportValue::ZPass(a), target(0, 16, 16));
+        assert!(ledger.has_reports_coming(), "also those not submitted yet");
+        ledger.seal(1);
+        ledger.samples(a, query(5));
+        ledger.report(Maxwell3dReportValue::ZPass(a), target(0, 64, 16));
+        ledger.seal(2);
+        assert!(ledger.has_reports_coming());
+        settle(&mut ledger, 1);
+        assert_eq!(offers(&mut ledger, true), [], "one report is still to come");
+        assert!(ledger.has_reports_coming());
+        settle(&mut ledger, 2);
+        assert!(!ledger.has_reports_coming());
+        // Who does not take them now asks for them later, and is not offered them all the time.
+        assert_eq!(offers(&mut ledger, false), [(page, 64, 32)]);
+        assert_eq!(offers(&mut ledger, true), []);
+
+        ledger.samples(a, query(1));
+        ledger.report(Maxwell3dReportValue::ZPass(a), target(0, 128, 4));
+        ledger.seal(3);
+        settle(&mut ledger, 3);
+        assert_eq!(offers(&mut ledger, true), [(page, 128, 36)]);
+        assert!(ledger.take_pages(None).is_empty(), "memory has them");
     }
 
     #[test]

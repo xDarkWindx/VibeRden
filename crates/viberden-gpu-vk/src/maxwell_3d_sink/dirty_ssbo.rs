@@ -106,7 +106,7 @@ fn cut_overlays(overlays: &mut Vec<(u64, Vec<u8>)>, (start, end): (u64, u64)) {
 }
 
 /// Guest pages are tracked in this size.
-const REPORT_PAGE_BYTES: u64 = 0x1000;
+pub(super) const REPORT_PAGE_BYTES: u64 = 0x1000;
 
 const MAX_PENDING_SSBO_OVERLAYS: usize = 16_384;
 const MAX_COALESCED_SSBO_OVERLAY_BYTES: usize = 65_536;
@@ -560,17 +560,31 @@ impl DirtySsboIndex {
             .map_or_else(Default::default, DirtySsboRecord::held)
     }
 
-    /// Adds bytes on `pages`, which the record holds already. Returns `None` when they landed.
+    /// Adds bytes on `pages`, which the record holds already. Returns `None` when they landed. The
+    /// caller tells the number of the write.
     pub(super) fn add_exact_dirty_span(
         &self,
         content_id: u64,
         pages: (u64, u64),
         exact_span: (u64, u64),
     ) -> Option<AddedSpans> {
+        self.add_exact_dirty_span_of(content_id, pages, exact_span, None)
+    }
+
+    fn add_exact_dirty_span_of(
+        &self,
+        content_id: u64,
+        pages: (u64, u64),
+        exact_span: (u64, u64),
+        write_seq: Option<u64>,
+    ) -> Option<AddedSpans> {
         let mut guard = self.records();
-        let held = guard.get(content_id)?.dirty_spans();
-        if !spans::covers(held, pages) {
+        let record = guard.get_mut(content_id)?;
+        if !spans::covers(record.dirty_spans(), pages) {
             return None;
+        }
+        if let Some(write_seq) = write_seq {
+            record.written_again(write_seq);
         }
         self.add_to_record(&mut guard, content_id, &[], &[exact_span], &[])
     }
@@ -676,7 +690,10 @@ impl DirtySsboIndex {
                 }
             }
         }
-        if let Some(entry_base) = landed_base {
+        // A page of reports has no storage buffer of its own, only maybe one at the same address.
+        if let Some(entry_base) = landed_base
+            && !is_report_page_id(content_id)
+        {
             self.push_host_sync(entry_base, content_id);
         }
     }
@@ -764,32 +781,31 @@ impl DirtySsboIndex {
         guard.get(content_id).is_some() || self.in_flight.holds(content_id)
     }
 
-    /// Registers the bytes of a report on the page `(virtual, physical)`. Returns where those that
-    /// were not registered yet are in memory, and whether the page had a record before.
+    /// Registers the bytes of a report on the page `(virtual, physical)`.
     pub(super) fn insert_report(
         &self,
         content_id: u64,
         (page, frame): (u64, u64),
         span: (u64, u64),
         write_seq: u64,
-    ) -> (Arc<[(u64, u64)]>, bool) {
+    ) -> AddedSpans {
         self.drop_overlays_under(content_id, span);
         let whole = (0, REPORT_PAGE_BYTES);
-        if let Some(added) = self.add_exact_dirty_span(content_id, whole, span) {
-            return (added.new_phys, true);
+        let added = self.add_exact_dirty_span_of(content_id, whole, span, Some(write_seq));
+        if let Some(added) = added {
+            return added;
         }
         // The end of a landing frees the page from its producer, which must not undo this report.
         self.in_flight
             .wait_for_other_threads(&[(frame, REPORT_PAGE_BYTES)], false);
-        let added = self.insert_dirty_spans(
+        self.insert_dirty_spans(
             page,
             content_id,
             write_seq,
             &[whole],
             &[span],
             &[(0, frame, REPORT_PAGE_BYTES)],
-        );
-        (added.new_phys, false)
+        )
     }
 
     /// Forgets what the CPU wrote under `span`, because the GPU writes there after it.
@@ -987,7 +1003,7 @@ impl DirtySsboIndex {
         let mut records = Vec::with_capacity(there.len());
         for id in there {
             if let Some((record, pieces)) = guard.take_for(id, phys_ranges) {
-                // Pages of reports come back on their own.
+                // Pages of reports come back early without anybody having asked for them.
                 if !is_report_page_id(id) {
                     asked.extend(pieces);
                 }
@@ -1077,7 +1093,41 @@ impl DirtySsboIndex {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{DirtySsboIndex, EarlyLandWriteSeqStatus};
+    use super::{DirtySsboIndex, EarlyLandWriteSeqStatus, REPORT_PAGE_BYTES};
+    use crate::maxwell_3d::report_page_id;
+
+    #[test]
+    fn a_report_during_the_landing_of_its_page_is_not_lost() {
+        const VA: u64 = 0x5000;
+        const FRAME: u64 = 0x50_0000;
+        let index = DirtySsboIndex::default();
+        let id = report_page_id(5);
+        let whole = [(0, REPORT_PAGE_BYTES)];
+        let copied = [(0x10, 0x20)];
+        let report = |span, number| index.insert_report(id, (VA, FRAME), span, number);
+        let begin = |number| {
+            let target = index.begin_early_land(id, number, &whole, &copied);
+            target.map(|(base, segments)| (base, segments.to_vec()))
+        };
+        let there = Some((VA, vec![(0, FRAME, REPORT_PAGE_BYTES)]));
+
+        assert_eq!(report((0x10, 0x20), 1).landing, None);
+        assert_eq!(report((0x10, 0x20), 2).landing, None);
+        assert_eq!(begin(1), None, "older than the last report");
+        assert_eq!(begin(2), there);
+        let during = report((0x10, 0x14), 3);
+        assert!(during.new_phys.is_empty(), "{:?}", during.new_phys);
+        assert_eq!(during.landing.as_deref(), Some(&[(FRAME + 0x10, 0x10)][..]));
+        index.finish_early_land(id, 2, &whole, true);
+        assert!(
+            index.records().get(id).is_some(),
+            "memory has the report before"
+        );
+        assert_eq!(begin(3), there);
+        index.finish_early_land(id, 3, &whole, true);
+        assert!(index.records().get(id).is_none());
+        assert_eq!(index.take_host_syncs(), [], "no storage buffer landed");
+    }
 
     #[test]
     fn set_write_seq_if_early_landing_skips_host_sync_unless_early_land_active() {

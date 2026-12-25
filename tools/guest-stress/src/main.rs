@@ -3,7 +3,7 @@
 //! no order broken) and has a time limit, so a freeze is reported with what every thread was doing.
 //!
 //! `cargo xtask stress` builds it and runs it. Arguments: `seed=<n>` `ms=<per test>`
-//! `only=<name,name>` `lse=1` (Switch 2 instructions).
+//! `only=<name,name>` `not=<name,name>` `lse=1` (Switch 2 instructions).
 #![no_std]
 #![no_main]
 // The C functions of `runtime` must not become calls of themselves.
@@ -366,10 +366,15 @@ const KEY_ARGV: u32 = 5;
 struct Arguments {
     ms: u64,
     only: &'static str,
+    not: &'static str,
 }
 
 fn read_arguments(mut entry: *const ConfigEntry) -> Arguments {
-    let mut out = Arguments { ms: 1500, only: "" };
+    let mut out = Arguments {
+        ms: 1500,
+        only: "",
+        not: "",
+    };
     if entry.is_null() {
         return out;
     }
@@ -385,6 +390,7 @@ fn read_arguments(mut entry: *const ConfigEntry) -> Arguments {
                         "ms" => out.ms = value.parse().unwrap_or(out.ms),
                         "seed" => SEED.store(value.parse().unwrap_or(1), Relaxed),
                         "only" => out.only = value,
+                        "not" => out.not = value,
                         "lse" => USE_LSE.store(value == "1", Relaxed),
                         _ => {}
                     }
@@ -415,7 +421,8 @@ extern "C" fn main(config: *const ConfigEntry, _main_thread: u64) -> ! {
     let mut passed = 0;
     let mut failed = 0;
     for test in TESTS {
-        if !arguments.only.is_empty() && !arguments.only.split(',').any(|n| n == test.name) {
+        let is_in = |names: &str| names.split(',').any(|n| n == test.name);
+        if is_in(arguments.not) || (!arguments.only.is_empty() && !is_in(arguments.only)) {
             continue;
         }
         if run(test, arguments.ms) {

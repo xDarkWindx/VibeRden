@@ -417,22 +417,32 @@ fn run_cross_check_non_pure(
     )
 }
 
-/// Replays a trace, then runs the guest stress program in the same build.
-fn run_replay_stage(root: &Path, cargo: &str) -> Result<(ReplayStageSummary, u64), String> {
+/// Tests of the stress program that fail when new code of the guest takes too long.
+const STRESS_WITH_DEADLINES: &str = "cold,farewell";
+
+/// Replays a trace, then runs the guest stress program.
+///
+/// The stress runs in the debug build for its assertions and in the release build for its deadlines:
+/// the console has long finished a job of microseconds at the next tick, which only code that is
+/// optimized can do, too.
+fn run_replay_stage(root: &Path, cargo: &str) -> Result<(ReplayStageSummary, [u64; 2]), String> {
     let tmp = TempDirGuard::new(root)?;
-    let bin_dir = tmp.0.join("cli-bin");
-    let cli_bin = build_controlled_cli(
-        root,
-        cargo,
-        &BuildCliOptions {
-            release: false,
-            target: None,
-            out_dir: Some(bin_dir.to_string_lossy().into_owned()),
-            target_dir: None,
-            workspace_root: None,
-            rustc_args: Vec::new(),
-        },
-    )?;
+    let build = |release: bool, dir: &str| {
+        let out_dir = tmp.0.join(dir).to_string_lossy().into_owned();
+        build_controlled_cli(
+            root,
+            cargo,
+            &BuildCliOptions {
+                release,
+                target: None,
+                out_dir: Some(out_dir),
+                target_dir: None,
+                workspace_root: None,
+                rustc_args: Vec::new(),
+            },
+        )
+    };
+    let cli_bin = build(false, "cli-bin")?;
     let (recorded, out_dir) = (tmp.0.join("recorded.vrtrace"), tmp.0.join("out"));
     let mut cmd = ProcessCommand::new(&cli_bin);
     cmd.args([
@@ -473,13 +483,16 @@ fn run_replay_stage(root: &Path, cargo: &str) -> Result<(ReplayStageSummary, u64
             "replay artifact check failed (summary_eq={sum_ok}, hashes_nonempty={hash_ok}, trace_nonempty={trace_ok})"
         ));
     }
-    let short = StressOptions {
-        guest_args: String::from("ms=100"),
-        ..StressOptions::default()
+    let stress = |cli: &Path, guest_args: &str| {
+        let short = StressOptions {
+            guest_args: guest_args.to_owned(),
+            ..StressOptions::default()
+        };
+        run_stress(root, cli, &short).map_err(|err| format!("guest stress program failed: {err}"))
     };
-    let stress_passed = run_stress(root, &cli_bin, &short)
-        .map_err(|err| format!("guest stress program failed: {err}"))?;
-    Ok((summary, stress_passed))
+    let in_debug = stress(&cli_bin, &format!("ms=100 not={STRESS_WITH_DEADLINES}"))?;
+    let in_release = stress(&build(true, "cli-release")?, "ms=100")?;
+    Ok((summary, [in_debug, in_release]))
 }
 
 fn emit_bridge_status(has_dynarmic: bool, windows_only: bool) {
@@ -706,12 +719,14 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     out_line(
         "[6/7] replay: running headless synthetic .vrtrace replay + round-trip, guest stress...",
     );
-    let (r, stress_passed) = run_replay_stage(&root, &cargo)?;
+    let (r, [in_debug, in_release]) = run_replay_stage(&root, &cargo)?;
     out_line(&format!(
         "      replay ok: device=\"{}\", surface={}, validation=true, frames={}, round_trip=ok compared={}",
         r.device_name, r.surface, r.frames, r.round_trip_compared
     ));
-    out_line(&format!("      guest stress ok: {stress_passed} passed"));
+    out_line(&format!(
+        "      guest stress ok: {in_debug} passed in debug, {in_release} in release"
+    ));
 
     let has_shader = members.iter().any(|m| m.manifest.name == "viberden-shader");
     let shader_passed = if has_shader {

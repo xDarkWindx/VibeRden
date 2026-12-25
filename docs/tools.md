@@ -51,7 +51,8 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
    (`VkValidationFeaturesEXT`) e round-trip `--record-from 2` (exigindo identidade binária
    confirmada, referência pré-WSI declarada, zero erros de validação, igualdade de dimensões e hash
    `XXH3-128` da saída apresentada normalizada para RGBA8, e > 0 quadros), depois o programa de estresse
-   (§1.2) no mesmo binário, com `ms=100` por teste, seguido por
+   (§1.2) com `ms=100` por teste: no mesmo binário sem `cold` e `farewell`, cujos prazos são de tempo real e
+   só valem para código otimizado, e inteiro numa build de release. Seguido por
    `viberden-shader` (`spirv-val` + testes estruturais do emissor + corpus golden).
 6. Verificação dos hashes de referência citados nos documentos (pendente após criação dos estágios).
 

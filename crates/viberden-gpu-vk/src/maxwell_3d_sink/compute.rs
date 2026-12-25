@@ -13,6 +13,7 @@ use viberden_shader::{ShaderStage, TexTarget};
 use super::VkMaxwell3dSink;
 use super::cbufs::fetch_compute_cbufs_cached_into;
 use super::compute_ssbos::{DispatchSsbos, SsboLookup};
+use super::hand_over::{HandedOver, NextSurface};
 use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_resident_tex_binding};
 use super::ssbos::{StageSsboAcc, find_overlapping_writable_alias_pair_with_scratch};
 use super::texel_windows::{WrittenBuffers, buffer_images, kept_bindings};
@@ -27,7 +28,7 @@ use crate::kepler_compute_sink::{
 use crate::maxwell_3d::{
     MipChainSlice, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
     ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, SCRATCH_SSBO_CONTENT_ID,
-    SurfaceList, TexelWindow,
+    SurfaceList, TargetFormat, TexelWindow,
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig};
 use crate::resident_surfaces::{
@@ -431,7 +432,7 @@ impl VkMaxwell3dSink {
         if need_simg && self.has_optimistic_snapshots {
             self.cached_mirror_epoch = 0;
         }
-        let snapshots = if need_simg || need_tex {
+        let mut snapshots = if need_simg || need_tex {
             self.query_resident_surfaces(&target)?
         } else {
             SurfaceList::default()
@@ -439,206 +440,251 @@ impl VkMaxwell3dSink {
         let (storage_images, image_writebacks, storage_img_ranges) = if need_simg {
             let t_simg = timers_enabled.then(Instant::now);
             let ext_formats = compute_sink.compute_limits().storage_image_extended_formats;
-            let mut phys_cache = std::mem::take(&mut self.phys_range_cache);
-            let surfaces = self.mirror.surfaces(&snapshots);
-            let mut promoted_phys: Vec<Arc<[(u64, u64)]>> = Vec::new();
-            let mut matcher = |tic: &TicDescriptor,
-                               layout: &crate::kepler_compute_sink::ResolvedStorageImageSlice,
-                               bpp: u32,
-                               storage_vk_format: vk::Format,
-                               writable: bool,
-                               bus: &mut dyn GpuMemoryBus|
-             -> Result<
-                Option<crate::kepler_compute_sink::ResidentStorageMatch>,
-                GpuExecError,
-            > {
-                let mut layer_phys_ranges: Vec<Vec<(u64, u64)>> =
-                    Vec::with_capacity(layout.slice_ranges.len());
-                let mut all_phys: Vec<(u64, u64)> = Vec::new();
-                if layout.slice_ranges.is_empty() {
-                    return Ok(None);
-                }
-                for &sr in &layout.slice_ranges {
-                    match phys_cache.resolve(sr.gpu_va(), sr.len(), bus) {
-                        Ok(pr) if !pr.is_empty() => {
-                            all_phys.extend_from_slice(&pr);
-                            layer_phys_ranges.push(pr.to_vec());
+            let mut asked: Vec<ResidentSurfaceKey> = Vec::new();
+            let (storage_images, image_writebacks, storage_img_ranges) = loop {
+                let mut phys_cache = std::mem::take(&mut self.phys_range_cache);
+                let surfaces = self.mirror.surfaces(&snapshots);
+                let can_hand_over = self.image_alias_on_gpu
+                    && self.cached_mirror_epoch != 0
+                    && surfaces.are_current();
+                let mut covered = None;
+                let mut promoted_phys: Vec<Arc<[(u64, u64)]>> = Vec::new();
+                let mut matcher =
+                    |tic: &TicDescriptor,
+                     layout: &crate::kepler_compute_sink::ResolvedStorageImageSlice,
+                     bpp: u32,
+                     storage_vk_format: vk::Format,
+                     writable: bool,
+                     bus: &mut dyn GpuMemoryBus|
+                     -> Result<
+                        Option<crate::kepler_compute_sink::ResidentStorageMatch>,
+                        GpuExecError,
+                    > {
+                        let mut layer_phys_ranges: Vec<Vec<(u64, u64)>> =
+                            Vec::with_capacity(layout.slice_ranges.len());
+                        let mut all_phys: Vec<(u64, u64)> = Vec::new();
+                        if layout.slice_ranges.is_empty() {
+                            return Ok(None);
                         }
-                        _ => return Ok(None),
-                    }
-                }
-                if all_phys.is_empty() {
-                    return Ok(None);
-                }
-                join_phys_ranges(&mut all_phys);
-                let is_snap_fresh =
-                    |snap: &ResidentSurfaceSnapshot, bus: &mut dyn GpuMemoryBus| -> bool {
-                        snap.dirty_on_gpu
-                            || (!snap.page_stamps.is_empty()
-                                && (matches!(layout.slice_ranges.as_slice(), [slice]
+                        for &sr in &layout.slice_ranges {
+                            match phys_cache.resolve(sr.gpu_va(), sr.len(), bus) {
+                                Ok(pr) if !pr.is_empty() => {
+                                    all_phys.extend_from_slice(&pr);
+                                    layer_phys_ranges.push(pr.to_vec());
+                                }
+                                _ => return Ok(None),
+                            }
+                        }
+                        if all_phys.is_empty() {
+                            return Ok(None);
+                        }
+                        join_phys_ranges(&mut all_phys);
+                        let is_snap_fresh =
+                            |snap: &ResidentSurfaceSnapshot, bus: &mut dyn GpuMemoryBus| -> bool {
+                                snap.dirty_on_gpu
+                                    || (!snap.page_stamps.is_empty()
+                                        && (matches!(layout.slice_ranges.as_slice(), [slice]
                                     if snap.region_write_epoch.is_some()
                                         && bus.region_write_epoch_for_gpu_range(
                                             slice.gpu_va(),
                                             slice.len(),
                                         ) == snap.region_write_epoch)
-                                    || layout.slice_ranges.iter().all(|sr| {
-                                        bus.validate_gpu_page_epochs_for_range(
-                                            sr.gpu_va(),
-                                            sr.len(),
-                                            &snap.page_stamps,
-                                        )
-                                    })))
-                    };
-                let is_3d = layout.target == viberden_shader::TexTarget::Color3D;
-                let first_phys = all_phys.first().map_or(0, |&(start, _)| start);
-                for snap in surfaces.starting_at(first_phys) {
-                    if !snap.supports_storage
-                        || snap.key.is_depth_stencil
-                        || snap.key.is_3d != is_3d
-                        || snap.key.depth != layout.depth.max(1)
-                        || snap.key.array_layers != layout.array_layers
-                        || snap.key.height != layout.height
-                    {
-                        continue;
-                    }
-                    let width_ok = if snap.key.width == layout.width {
-                        true
-                    } else if layout.array_layers == 1
-                        && layout.width < snap.key.width
-                        && tic.header_version == TicHeaderVersion::BlockLinear
-                        && matches!(snap.key.layout, ResidentSurfaceLayout::BlockLinear { .. })
-                    {
-                        // Block-linear render targets on Tegra pad width to a 64-byte GOB multiple
-                        // while TIC descriptors carry the logical unpadded width (`width < snap.key.width`).
-                        let tic_row =
-                            u64::from(layout.width).saturating_mul(u64::from(snap.key.bpp_bytes));
-                        let snap_row =
-                            u64::from(snap.key.width).saturating_mul(u64::from(snap.key.bpp_bytes));
-                        tic_row.div_ceil(64) == snap_row.div_ceil(64)
-                    } else {
-                        false
-                    };
-                    if !width_ok {
-                        continue;
-                    }
-                    let fmt_ok = snap.base_format == storage_vk_format
-                        || crate::resources::compatible_formats_for(snap.base_format)
-                            .contains(&storage_vk_format);
-                    if !fmt_ok {
-                        continue;
-                    }
-                    let phys_ok = snap.key.phys_ranges.as_ref() == all_phys.as_slice()
-                        || (snap.key.phys_ranges.first().map(|&(s, _)| s)
-                            == all_phys.first().map(|&(s, _)| s)
-                            && crate::resident_surfaces::ranges_cover(
-                                &snap.key.phys_ranges,
-                                &all_phys,
-                            ));
-                    if !phys_ok {
-                        continue;
-                    }
-                    if is_snap_fresh(snap, bus) {
-                        return Ok(Some(
-                            crate::kepler_compute_sink::ResidentStorageMatch::Existing(
-                                snap.key.clone(),
-                            ),
-                        ));
-                    }
-                }
-
-                // No existing fresh resident match: promote this 2D / 2DArray storage image into
-                // `ResidentSurfaceTable` unless it overlaps another promoted storage image or a
-                // different dirty resident surface.
-                let surf_layout = if tic.header_version == TicHeaderVersion::Pitch {
-                    ResidentSurfaceLayout::Linear {
-                        pitch_bytes: tic.pitch_bytes,
-                    }
-                } else {
-                    ResidentSurfaceLayout::BlockLinear {
-                        block_height_log2: layout.block_height_log2,
-                        block_depth_log2: layout.block_depth_log2,
-                    }
-                };
-                let key = ResidentSurfaceKey {
-                    phys_ranges: Arc::from(all_phys),
-                    width: layout.width,
-                    height: layout.height,
-                    depth: layout.depth.max(1),
-                    is_3d,
-                    array_layers: layout.array_layers,
-                    bpp_bytes: bpp,
-                    layout: surf_layout,
-                    sample_count: Maxwell3dSampleCount::S1,
-                    is_depth_stencil: false,
-                    canonical_format: canonical_resident_color_format(storage_vk_format),
-                    zeta_guest_format: None,
-                };
-                let overlaps_promoted = promoted_phys
-                    .iter()
-                    .any(|other| ranges_overlap(&key.phys_ranges, other));
-                let overlaps_other_dirty =
-                    surfaces.drawn_on(&key.phys_ranges).any(|s| s.key != key);
-                if overlaps_promoted || overlaps_other_dirty {
-                    return Ok(None);
-                }
-                let exact_fresh = surfaces.get(&key).is_some_and(|s| is_snap_fresh(s, bus));
-                let mut page_stamps_vec = Vec::new();
-                let (need_initial_pixels, region_write_epoch) = if exact_fresh {
-                    (false, None)
-                } else if writable {
-                    // Writable storage images immediately become GPU producers (`dirty_on_gpu = true`)
-                    // on this dispatch; skip `arm_ro_gpu_range` so sibling sub-page dirty surfaces
-                    // sharing a 4 KiB page (e.g. cubemap mip 2 & mip 3) are not falsely landed!
-                    (true, None)
-                } else {
-                    for &sr in &layout.slice_ranges {
-                        if let Ok(Some(stamps)) = bus.arm_ro_gpu_range(sr.gpu_va(), sr.len()) {
-                            page_stamps_vec.extend_from_slice(&stamps);
+                                            || layout.slice_ranges.iter().all(|sr| {
+                                                bus.validate_gpu_page_epochs_for_range(
+                                                    sr.gpu_va(),
+                                                    sr.len(),
+                                                    &snap.page_stamps,
+                                                )
+                                            })))
+                            };
+                        let is_3d = layout.target == viberden_shader::TexTarget::Color3D;
+                        let first_phys = all_phys.first().map_or(0, |&(start, _)| start);
+                        for snap in surfaces.starting_at(first_phys) {
+                            if !snap.supports_storage
+                                || snap.key.is_depth_stencil
+                                || snap.key.is_3d != is_3d
+                                || snap.key.depth != layout.depth.max(1)
+                                || snap.key.array_layers != layout.array_layers
+                                || snap.key.height != layout.height
+                            {
+                                continue;
+                            }
+                            let width_ok = if snap.key.width == layout.width {
+                                true
+                            } else if layout.array_layers == 1
+                                && layout.width < snap.key.width
+                                && tic.header_version == TicHeaderVersion::BlockLinear
+                                && matches!(
+                                    snap.key.layout,
+                                    ResidentSurfaceLayout::BlockLinear { .. }
+                                )
+                            {
+                                // Block-linear render targets on Tegra pad width to a 64-byte GOB multiple
+                                // while TIC descriptors carry the logical unpadded width (`width < snap.key.width`).
+                                let tic_row = u64::from(layout.width)
+                                    .saturating_mul(u64::from(snap.key.bpp_bytes));
+                                let snap_row = u64::from(snap.key.width)
+                                    .saturating_mul(u64::from(snap.key.bpp_bytes));
+                                tic_row.div_ceil(64) == snap_row.div_ceil(64)
+                            } else {
+                                false
+                            };
+                            if !width_ok {
+                                continue;
+                            }
+                            let fmt_ok = snap.base_format == storage_vk_format
+                                || crate::resources::compatible_formats_for(snap.base_format)
+                                    .contains(&storage_vk_format);
+                            if !fmt_ok {
+                                continue;
+                            }
+                            let phys_ok = snap.key.phys_ranges.as_ref() == all_phys.as_slice()
+                                || (snap.key.phys_ranges.first().map(|&(s, _)| s)
+                                    == all_phys.first().map(|&(s, _)| s)
+                                    && crate::resident_surfaces::ranges_cover(
+                                        &snap.key.phys_ranges,
+                                        &all_phys,
+                                    ));
+                            if !phys_ok {
+                                continue;
+                            }
+                            if is_snap_fresh(snap, bus) {
+                                return Ok(Some(
+                                    crate::kepler_compute_sink::ResidentStorageMatch::Existing(
+                                        snap.key.clone(),
+                                    ),
+                                ));
+                            }
                         }
-                    }
-                    let rwe = if let [slice] = layout.slice_ranges.as_slice() {
-                        bus.region_write_epoch_for_gpu_range(slice.gpu_va(), slice.len())
-                    } else {
-                        None
+
+                        // No existing fresh resident match: promote this 2D / 2DArray storage image into
+                        // `ResidentSurfaceTable` unless it overlaps another promoted storage image or a
+                        // different dirty resident surface.
+                        let surf_layout = if tic.header_version == TicHeaderVersion::Pitch {
+                            ResidentSurfaceLayout::Linear {
+                                pitch_bytes: tic.pitch_bytes,
+                            }
+                        } else {
+                            ResidentSurfaceLayout::BlockLinear {
+                                block_height_log2: layout.block_height_log2,
+                                block_depth_log2: layout.block_depth_log2,
+                            }
+                        };
+                        let key = ResidentSurfaceKey {
+                            phys_ranges: Arc::from(all_phys),
+                            width: layout.width,
+                            height: layout.height,
+                            depth: layout.depth.max(1),
+                            is_3d,
+                            array_layers: layout.array_layers,
+                            bpp_bytes: bpp,
+                            layout: surf_layout,
+                            sample_count: Maxwell3dSampleCount::S1,
+                            is_depth_stencil: false,
+                            canonical_format: canonical_resident_color_format(storage_vk_format),
+                            zeta_guest_format: None,
+                        };
+                        let overlaps_promoted = promoted_phys
+                            .iter()
+                            .any(|other| ranges_overlap(&key.phys_ranges, other));
+                        let overlaps_other_dirty =
+                            surfaces.drawn_on(&key.phys_ranges).any(|s| s.key != key);
+                        let packing_meta = ResidentSurfacePackingMeta::Layers {
+                            width: layout.width,
+                            height: layout.height,
+                            depth: layout.depth.max(1),
+                            array_layers: layout.array_layers,
+                            bpp_bytes: bpp,
+                            is_pitch: tic.header_version == TicHeaderVersion::Pitch,
+                            pitch_bytes: tic.pitch_bytes,
+                            block_height_log2: layout.block_height_log2,
+                            block_depth_log2: layout.block_depth_log2,
+                            layer_phys_ranges,
+                        };
+                        if overlaps_other_dirty
+                            && !overlaps_promoted
+                            && can_hand_over
+                            && !asked.contains(&key)
+                        {
+                            covered = Some((key, packing_meta, storage_vk_format));
+                            return Ok(Some(
+                                crate::kepler_compute_sink::ResidentStorageMatch::AfterHandOver,
+                            ));
+                        }
+                        if overlaps_promoted || overlaps_other_dirty {
+                            return Ok(None);
+                        }
+                        let exact_fresh = surfaces.get(&key).is_some_and(|s| is_snap_fresh(s, bus));
+                        let mut page_stamps_vec = Vec::new();
+                        let (need_initial_pixels, region_write_epoch) = if exact_fresh {
+                            (false, None)
+                        } else if writable {
+                            // Writable storage images immediately become GPU producers (`dirty_on_gpu = true`)
+                            // on this dispatch; skip `arm_ro_gpu_range` so sibling sub-page dirty surfaces
+                            // sharing a 4 KiB page (e.g. cubemap mip 2 & mip 3) are not falsely landed!
+                            (true, None)
+                        } else {
+                            for &sr in &layout.slice_ranges {
+                                if let Ok(Some(stamps)) =
+                                    bus.arm_ro_gpu_range(sr.gpu_va(), sr.len())
+                                {
+                                    page_stamps_vec.extend_from_slice(&stamps);
+                                }
+                            }
+                            let rwe = if let [slice] = layout.slice_ranges.as_slice() {
+                                bus.region_write_epoch_for_gpu_range(slice.gpu_va(), slice.len())
+                            } else {
+                                None
+                            };
+                            (true, rwe)
+                        };
+                        promoted_phys.push(Arc::clone(&key.phys_ranges));
+                        Ok(Some(
+                            crate::kepler_compute_sink::ResidentStorageMatch::Promote {
+                                key,
+                                packing_meta,
+                                need_initial_pixels,
+                                region_write_epoch,
+                                page_stamps: Arc::from(page_stamps_vec),
+                            },
+                        ))
                     };
-                    (true, rwe)
+                let simg_res = fetch_compute_storage_images_with_resident(
+                    &tr.resources.storage_images,
+                    &cbufs,
+                    snapshot,
+                    ext_formats,
+                    bus,
+                    Some(compute_sink.last_vk_error_mut()),
+                    None,
+                    Some(&mut matcher),
+                    &in_buffers,
+                );
+                self.phys_range_cache = phys_cache;
+                if let Some(images) = simg_res? {
+                    break images;
+                }
+                let Some((key, packing, format)) = covered else {
+                    return Err(GpuExecError::InvalidSurface(
+                        "compute_image_without_hand_over",
+                    ));
                 };
-                let packing_meta = ResidentSurfacePackingMeta::Layers {
-                    width: layout.width,
-                    height: layout.height,
-                    depth: layout.depth.max(1),
-                    array_layers: layout.array_layers,
-                    bpp_bytes: bpp,
-                    is_pitch: tic.header_version == TicHeaderVersion::Pitch,
-                    pitch_bytes: tic.pitch_bytes,
-                    block_height_log2: layout.block_height_log2,
-                    block_depth_log2: layout.block_depth_log2,
-                    layer_phys_ranges,
+                // An image that has to go through guest memory all the same is not asked about twice.
+                let next = NextSurface {
+                    key: &key,
+                    full_overwrite: false,
+                    image: Some((TargetFormat::Color(format), &packing)),
                 };
-                promoted_phys.push(Arc::clone(&key.phys_ranges));
-                Ok(Some(
-                    crate::kepler_compute_sink::ResidentStorageMatch::Promote {
-                        key,
-                        packing_meta,
-                        need_initial_pixels,
-                        region_write_epoch,
-                        page_stamps: Arc::from(page_stamps_vec),
-                    },
-                ))
+                match self.try_hand_over(&next, &[], &[], &target, bus)? {
+                    HandedOver::Done => snapshots = self.mirror.list(),
+                    HandedOver::Refused(why) => {
+                        let surfaces = self.mirror.surfaces(&snapshots);
+                        self.cached_land_handle
+                            .count_target_landing(&key, surfaces, why);
+                    }
+                }
+                asked.push(key);
             };
-            let simg_res = fetch_compute_storage_images_with_resident(
-                &tr.resources.storage_images,
-                &cbufs,
-                snapshot,
-                ext_formats,
-                bus,
-                Some(compute_sink.last_vk_error_mut()),
-                None,
-                Some(&mut matcher),
-                &in_buffers,
-            );
-            self.phys_range_cache = phys_cache;
-            let (storage_images, image_writebacks, storage_img_ranges) = simg_res?;
             {
                 let cp = compute_sink.perf_mut();
                 for si in &storage_images {

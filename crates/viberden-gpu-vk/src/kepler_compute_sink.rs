@@ -1141,6 +1141,8 @@ pub(crate) enum ResidentStorageMatch {
         region_write_epoch: Option<u64>,
         page_stamps: Arc<[(viberden_types::PageIndex, viberden_types::ContentEpoch)]>,
     },
+    /// Other images have its bytes, and the caller gives them to it before it asks again.
+    AfterHandOver,
 }
 
 pub(crate) type ResidentStorageMatcher<'a> = dyn FnMut(
@@ -1173,6 +1175,7 @@ fn fetch_compute_storage_images_inner(
         None,
         &[],
     )
+    .map(Option::unwrap_or_default)
 }
 
 #[expect(
@@ -1183,6 +1186,7 @@ fn fetch_compute_storage_images_inner(
     clippy::too_many_lines,
     reason = "one pass per storage image from TIC to resident surface or upload"
 )]
+/// `None` when `resident_matcher` wants to be asked again.
 pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
     bindings: &[StorageImageBinding],
     cbufs: &[(ShaderStage, u32, B)],
@@ -1193,7 +1197,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
     mut origins: Option<&mut Vec<ComputeRangeOrigin>>,
     mut resident_matcher: Option<&mut ResidentStorageMatcher<'_>>,
     in_buffers: &[u32],
-) -> Result<ComputeStorageImageFetchResult, GpuExecError> {
+) -> Result<Option<ComputeStorageImageFetchResult>, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut writebacks = Vec::new();
     let mut ranges: Vec<(GpuVAddrRange, bool)> = Vec::with_capacity(bindings.len());
@@ -1418,6 +1422,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
                 matcher(&tic, &layout, bpp, storage_vk_format, img.writable, bus)?
         {
             let (surface_key, promote) = match matched {
+                ResidentStorageMatch::AfterHandOver => return Ok(None),
                 ResidentStorageMatch::Existing(key) => (key, None),
                 ResidentStorageMatch::Promote {
                     key,
@@ -1610,7 +1615,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
             promote: None,
         });
     }
-    Ok((reqs, writebacks, ranges))
+    Ok(Some((reqs, writebacks, ranges)))
 }
 
 type ComputeSampledTextureFetchResult = (Vec<ComputeSampledTextureReq>, Vec<(GpuVAddrRange, bool)>);

@@ -14,8 +14,8 @@ use viberden_types::GpuVAddr;
 use super::super::VkMaxwell3dSink;
 use super::super::texel_windows::WrittenBuffers;
 use super::drawn_textures::{
-    ARRAY, BLUE, CUBE, GREEN, HEADERS, PLAIN, RED, SAMPLERS, SIDE, SIDES, Scene, TEXTURE, bytes_of,
-    faces,
+    ARRAY, BLUE, CUBE, GREEN, HEADERS, PLAIN, RED, SAMPLERS, SIDE, SIDES, Scene, TEXTURE,
+    block_surface, bytes_of, faces,
 };
 use super::written_ssbos::draw_without_targets;
 use super::{PRED_PT, ResidentTestBus, enc_ast, enc_exit, enc_mov32i, make_tic_a8b8g8r8, make_tsc};
@@ -293,6 +293,52 @@ fn a_program_waits_for_the_draws_and_the_programs_that_still_read_what_it_writes
     sink.draw(&reads, bus).unwrap();
     sink.flush_dirty_ssbos(bus).unwrap();
     computer.finish();
+}
+
+/// A program writes one texel of an image over what others drew on the same memory, and the rest of
+/// it stays what they drew, without a stop at guest memory.
+#[test]
+fn an_image_that_a_program_writes_takes_what_was_drawn_on_its_memory() {
+    const LEN: usize = 0x2000;
+    let taller = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE * 2, true, 0, 1);
+    let [through_memory, on_the_card] = ["land", "gpu"].map(|alias| {
+        let policy = format!("image_alias={alias}");
+        let scene = Scene::with_policy(GpuResidencyMode::Resident, &policy);
+        let mut computer = Computer::beside(scene);
+        let half = u64::from(SIDE * SIDE * 4);
+        for (at, color) in [(TEXTURE, RED), (TEXTURE + half, GREEN)] {
+            let surface = block_surface(at, SIDE, SIDE, 0);
+            computer.scene.paint(surface, 0, color);
+        }
+        if alias == "land" {
+            // This bus leaves to the test what a read of guest memory lands.
+            let Scene { sink, bus, .. } = &mut computer.scene;
+            sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
+        }
+        let before = computer.scene.bus.land_calls;
+        for coordinates in [[3, 2], [5, SIDE + 1]] {
+            computer.store(taller, coordinates, BLUE);
+        }
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        let landings = bus.land_calls - before;
+        let handed_over = sink.perf.hand_overs.load(Ordering::Relaxed);
+        sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
+        let mut bytes = vec![0; LEN];
+        bus.read_gpu(GpuVAddr::new(TEXTURE), &mut bytes).unwrap();
+        computer.finish();
+        (bytes, landings, handed_over)
+    });
+    assert!(through_memory.0 == on_the_card.0, "guest memory");
+    let texels = on_the_card.0.as_chunks::<4>().0;
+    let count = |color: [f32; 4]| {
+        texels
+            .iter()
+            .filter(|&&texel| texel == bytes_of(color))
+            .count()
+    };
+    let half = usize::try_from(SIDE * SIDE).unwrap();
+    assert_eq!([RED, GREEN, BLUE].map(count), [half - 1, half - 1, 2]);
+    assert_eq!((on_the_card.1, on_the_card.2), (0, 1));
 }
 
 /// The header of a buffer texture of `texels` texels at `address`.

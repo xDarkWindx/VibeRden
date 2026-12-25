@@ -378,15 +378,12 @@ fn failed_shader_dump_writes_bin_and_err_txt_on_translate_failure() {
     let _ = std::fs::remove_dir_all(&err_dir);
 }
 
-/// Games put the constants of each draw somewhere else. A shader with a jump table in them is the
-/// same one as long as the table is.
-#[test]
-fn a_shader_is_the_same_while_the_words_of_its_jump_table_are() {
-    const CODE: u64 = 0x3_0000;
-    let mut bus = ResidentTestBus::new(0x10_0000);
-    let code = build_shader_stream(
+/// Vertex shader that sets `R0` and branches through the four words at `c[2][0x10]`.
+fn shader_with_jump_table(value: u32) -> Vec<u8> {
+    build_shader_stream(
         MaxwellHeader::synthetic_vertex(&[], 0xF, &[]),
         &[
+            enc_mov32i(0, value),
             (0x3820u64 << 48) | (3u64 << 20) | PRED_PT | (9u64 << 8) | 8, // IMNMX R8, R9, 3
             (0x3848u64 << 48) | (2u64 << 20) | PRED_PT | (8u64 << 8) | 8, // SHL R8, R8, 2
             // LDC R8, c[2][R8 + 0x10]
@@ -394,7 +391,16 @@ fn a_shader_is_the_same_while_the_words_of_its_jump_table_are() {
             (0xE250u64 << 48) | PRED_PT | (8u64 << 8) | 0xF, // BRX R8
             enc_exit(),
         ],
-    );
+    )
+}
+
+/// Games put the constants of each draw somewhere else. A shader with a jump table in them is the
+/// same one as long as the table is.
+#[test]
+fn a_shader_is_the_same_while_the_words_of_its_jump_table_are() {
+    const CODE: u64 = 0x3_0000;
+    let mut bus = ResidentTestBus::new(0x10_0000);
+    let code = shader_with_jump_table(1);
     bus.inner.write_bytes(CODE, &code);
     let table = [0u32, 8, 16, 24];
     let places = [0x4_0000u64, 0x5_0100, 0x6_0200];
@@ -448,5 +454,50 @@ fn a_shader_is_the_same_while_the_words_of_its_jump_table_are() {
     for (at, want) in places.into_iter().zip([&other, &first, &other]) {
         let (found, _) = fetch(&mut bus, at, 0x20).unwrap();
         assert!(std::sync::Arc::ptr_eq(want, &found));
+    }
+    // The one in use stays, however many tables others have.
+    for word in 0..12u32 {
+        bus.cpu_write(places[1] + 0x1C, &(48 + word * 8).to_le_bytes());
+        fetch(&mut bus, places[1], 0x20).unwrap();
+        let (found, _) = fetch(&mut bus, places[0], 0x20).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&other, &found));
+    }
+}
+
+/// The shader that takes the place of another in memory that nobody watches cannot be kept, and the
+/// one before it is not in memory any more.
+#[test]
+fn a_shader_that_cannot_be_kept_does_not_get_the_code_of_the_one_before() {
+    const CODE: u64 = 0x3_0000;
+    const TABLE: u64 = 0x4_0000;
+    let mut bus = ResidentTestBus::new(0x10_0000);
+    bus.inner.write_bytes(CODE, &shader_with_jump_table(1));
+    bus.inner.map_zero(TABLE, 0x20);
+    bus.inner.write_words(TABLE + 0x10, &[0, 8, 16, 24]);
+    let mut cache = ShaderBytecodeCache::default();
+    let mut cbufs = [None; 18];
+    cbufs[2] = Some(Maxwell3dConstBufferBinding {
+        address: GpuVAddr::new(TABLE),
+        size: 0x20,
+    });
+    let mut fetch = |bus: &mut ResidentTestBus| {
+        let (shader, _) = cache
+            .fetch_graphics_with_jump_tables(
+                GpuVAddr::new(CODE),
+                ShaderStage::Vertex,
+                false,
+                &cbufs,
+                None,
+                &DirtySsboIndex::default(),
+                bus,
+            )
+            .unwrap();
+        shader
+    };
+    for value in [1, 2, 3] {
+        let code = shader_with_jump_table(value);
+        bus.cpu_write(CODE, &code);
+        assert_eq!(&fetch(&mut bus)[..code.len()], code);
+        bus.untold = CODE..CODE + 1;
     }
 }

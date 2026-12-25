@@ -585,6 +585,8 @@ struct ResidentTestBus {
     counted: std::ops::Range<u64>,
     counted_reads: u64,
     arm_calls: u64,
+    /// Virtual addresses that nobody tells about when they are written.
+    untold: std::ops::Range<u64>,
     /// Pages written through `cpu_write`; every other page is still at epoch 1.
     page_epochs: std::collections::HashMap<u64, u64>,
 }
@@ -611,6 +613,7 @@ impl ResidentTestBus {
             counted: 0..0,
             counted_reads: 0,
             arm_calls: 0,
+            untold: 0..0,
             page_epochs: std::collections::HashMap::new(),
         }
     }
@@ -895,7 +898,8 @@ impl GpuMemoryBus for ResidentTestBus {
 
     fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
         let resolved = self.resolve_gpu_physical_ranges(gpu_va, len, &mut Vec::new());
-        resolved.ok().map(|()| self.write_epoch)
+        let told = !self.untold.contains(&gpu_va.get());
+        resolved.ok().filter(|()| told).map(|()| self.write_epoch)
     }
 
     /// All memory is one region, so the sink has to ask for the pages after any write.

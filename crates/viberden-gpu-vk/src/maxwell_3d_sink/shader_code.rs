@@ -571,7 +571,22 @@ impl ShaderBytecodeCache {
         ))
     }
 
+    /// The shader that is still in memory. One that may not be is forgotten, with its variants:
+    /// what replaces it may be impossible to keep, and would not take its place.
     fn lookup_valid(
+        &mut self,
+        key: ShaderBytecodeCacheKey,
+        gpu_va: GpuVAddr,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<VerifiedShaderBytecode> {
+        let found = self.find_valid(key, gpu_va, bus);
+        if found.is_none() {
+            self.entries.remove(&key);
+        }
+        found
+    }
+
+    fn find_valid(
         &mut self,
         key: ShaderBytecodeCacheKey,
         gpu_va: GpuVAddr,
@@ -773,24 +788,23 @@ impl ShaderBytecodeCache {
                     break;
                 }
             }
+            // The games put the constants of each draw somewhere else, but the tables stay the same.
+            let hit_idx = hit_idx.or_else(|| {
+                entry.brx_variants.iter().position(|v| {
+                    let same_roots = v.root_deps.iter().all(|&(bank, off, expected)| {
+                        root_tables.map_or(0, |rt| rt.read(bank, off)) == expected
+                    });
+                    same_roots
+                        && (v.table_words.iter())
+                            .all(|words| words.are_bound(stage_cbufs, &mut self.scratch, bus))
+                })
+            });
             if let Some(vi) = hit_idx {
                 if vi > 0 {
                     let v = entry.brx_variants.remove(vi);
                     entry.brx_variants.insert(0, v);
                 }
                 if let Some(v) = entry.brx_variants.first() {
-                    return Ok((Arc::clone(&v.bytecode), v.digest));
-                }
-            }
-            // The games put the constants of each draw somewhere else, but the tables stay the same.
-            for v in &entry.brx_variants {
-                let same_roots = v.root_deps.iter().all(|&(bank, off, expected)| {
-                    root_tables.map_or(0, |rt| rt.read(bank, off)) == expected
-                });
-                if same_roots
-                    && (v.table_words.iter())
-                        .all(|words| words.are_bound(stage_cbufs, &mut self.scratch, bus))
-                {
                     return Ok((Arc::clone(&v.bytecode), v.digest));
                 }
             }

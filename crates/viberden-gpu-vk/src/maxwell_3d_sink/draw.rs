@@ -1824,6 +1824,7 @@ impl VkMaxwell3dSink {
                     let refresh_candidates = tic_pool_changed || patch.reprobed_unmapped;
                     let res_base = res_tex_ctx.out_bindings.len();
                     res_tex_ctx.any_clean_resident_hit = false;
+                    res_tex_ctx.skipped_stale_resident = false;
                     let mut new_candidates: Vec<CachedHeapCandidateSlot> = Vec::new();
                     let mut new_mip_candidates: Vec<CachedHeapMipChainCandidate> = Vec::new();
                     let mut patch_decode_batch: Vec<PendingHeapTexItem> = Vec::new();
@@ -2264,7 +2265,8 @@ impl VkMaxwell3dSink {
                             self.cbuf_read_cache.inline_page_epochs.seq(),
                             bus,
                         );
-                        if res_tex_ctx.any_clean_resident_hit {
+                        if res_tex_ctx.any_clean_resident_hit || res_tex_ctx.skipped_stale_resident
+                        {
                             cached.refresh_followed_clean_keys(&snapshots);
                             cached.follows_mirror = true;
                         }

@@ -305,6 +305,25 @@ fn a_surface_shows_through_every_slot_over_its_memory_for_as_long_as_it_holds_th
     heap.finish();
 }
 
+/// A slot that gets a descriptor over an old surface shows memory until the surface is drawn again.
+#[test]
+fn a_new_slot_over_an_old_surface_shows_what_is_drawn_there_later() {
+    const DRAWN: u64 = TEXTURE + 0x8000;
+    let mut heap = Heap::new(16);
+    let surface = block_surface(DRAWN, SIDE, SIDE, 0);
+    heap.put(1, header(1));
+    heap.scene.paint(surface, 0, RED);
+    heap.land(DRAWN);
+    heap.scene.bus.cpu_write(DRAWN, &[0x77; 0x1000]);
+    assert_eq!(heap.show(1), color(1));
+    heap.put(3, make_tic_a8b8g8r8(DRAWN, SIDE, SIDE, true, 0, 1));
+    assert_eq!(heap.show(3), [0x77; 4]);
+    heap.scene.paint(surface, 0, GREEN);
+    assert_eq!(heap.show(3), bytes_of(GREEN));
+    assert_eq!(heap.full_walks(), 1);
+    heap.finish();
+}
+
 #[test]
 fn a_line_over_a_surface_shows_its_latest_first_row_without_a_trip_through_memory() {
     const DRAWN: u64 = TEXTURE + 0x8000;

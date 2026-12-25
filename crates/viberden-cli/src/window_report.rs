@@ -7,6 +7,11 @@ use std::time::Duration;
 
 use viberden_host_mem::ThreadCpuTime;
 
+/// A count as a number to divide by or into. No window has more than fit in it.
+fn real(count: u64) -> f64 {
+    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
 /// Frames of one window that are kept. Those past it are only counted.
 const MAX_FRAMES: usize = 0x1_0000;
 /// Work of a thread, as a share of the time, from which it holds the frame back.
@@ -43,7 +48,7 @@ impl FrameTimes {
         let fps = |millis: &[f64]| {
             let sum: f64 = millis.iter().sum();
             if sum > 0.0 {
-                millis.len() as f64 * 1000.0 / sum
+                real(millis.len() as u64) * 1000.0 / sum
             } else {
                 0.0
             }
@@ -103,9 +108,14 @@ impl ThreadWork {
         frames: u64,
         times: &[ThreadCpuTime],
     ) -> Option<String> {
+        if times.is_empty() {
+            // Nobody knows what the next times add to.
+            self.before = None;
+            return None;
+        }
         let now = times.iter().map(|time| (time.id, time.used)).collect();
         let before = self.before.replace(now)?;
-        if window.is_zero() || times.is_empty() {
+        if window.is_zero() {
             return None;
         }
         let mut groups: [Option<Busiest<'_>>; GROUPS.len()] = [None; GROUPS.len()];
@@ -132,7 +142,7 @@ impl ThreadWork {
         let mut add = |label: &str, busiest: &Busiest<'_>| {
             let _ = write!(line, " {label}={:.0}%", share(busiest) * 100.0);
             if frames != 0 {
-                let millis = busiest.work.as_secs_f64() * 1000.0 / frames as f64;
+                let millis = busiest.work.as_secs_f64() * 1000.0 / real(frames);
                 let _ = write!(line, "/{millis:.1}ms");
             }
         };
@@ -188,7 +198,7 @@ impl<const N: usize> CountsPerFrame<N> {
         }
         let mut line = String::from("per_frame:");
         for ((name, count), before) in now.iter().zip(before) {
-            let each = count.saturating_sub(before) as f64 / frames as f64;
+            let each = real(count.saturating_sub(before)) / real(frames);
             let _ = write!(line, " {name}={each:.1}");
         }
         Some(line)
@@ -268,7 +278,10 @@ mod tests {
             work.line(window, 0, &second).unwrap(),
             "threads: front=0% back=0% worker=0% game=0% other=0%(unnamed) held_back_by=none"
         );
+        // The host did not tell the times once: the next ones are the first again.
         assert_eq!(work.line(window, 10, &[]), None);
+        assert_eq!(work.line(window, 10, &second), None);
+        assert!(work.line(window, 10, &second).is_some());
     }
 
     #[test]

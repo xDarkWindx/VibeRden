@@ -486,7 +486,8 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
   trocas de contexto do mesmo `.etl` (`--frames N` também mostra CPU/espera em `ms/quadro`).
 - [`tools/windows/sample_profile.py`](../tools/windows/sample_profile.py): amostrador de pilhas em
   user-mode sem elevação (`OpenThread`/`GetThreadContext` + `dbghelp.dll`), útil para perfil rápido
-  de CPU ao vivo quando não é necessário o rastreio de kernel do WPR.
+  de CPU ao vivo quando não é necessário o rastreio de kernel do WPR. `--tree 1` mostra o custo de cada
+  função com o que ela chama (total e próprio), até 1% das amostras.
 - [`tools/windows/host_stacks.py`](../tools/windows/host_stacks.py): pilha nativa de cada thread de
   um processo vivo (`python -I tools/windows/host_stacks.py viberden-cli.exe`), com símbolos do PDB
   ao lado do executável e o `dbghelp.dll` do Windows SDK. É o primeiro passo em travamento do host

@@ -110,11 +110,11 @@ use viberden_memory_model::{
     MappingEpochClock, PageLedgerError, PageRewatchConfig, ProducerOwner, ReadTrapMode,
 };
 use viberden_policy::{
-    CpuAccuracyMode, CpuColdCodeMode, GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicyOrigin,
-    PolicyProblem, PolicySet, ProducerCpuWriteMode,
+    CpuAccuracyMode, CpuColdCodeMode, CpuThreadingMode, GpuResidencyMode, MemoryLayoutMode,
+    PolicyId, PolicyOrigin, PolicyProblem, PolicySet, ProducerCpuWriteMode,
 };
 #[cfg(feature = "dynarmic")]
-use viberden_policy::{CpuThreadingMode, GuestMemoryMode, PageRewatchMode};
+use viberden_policy::{GuestMemoryMode, PageRewatchMode};
 #[cfg(feature = "dynarmic")]
 use viberden_types::CpuInterruptHandle;
 use viberden_types::{

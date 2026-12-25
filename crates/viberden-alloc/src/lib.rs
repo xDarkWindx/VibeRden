@@ -218,6 +218,14 @@ fn new_batch(size: usize) -> Option<(*mut Free, usize)> {
     Some((next, batch))
 }
 
+/// Has the lists of this thread go to the shelves when it ends. It may allocate, so it comes before
+/// anything is done to a list.
+#[cold]
+fn leave_later(leaves: &Cell<bool>) {
+    leaves.set(true);
+    let _ = LEAVER.try_with(|_| ());
+}
+
 impl List {
     fn pop(&self) -> *mut Free {
         let head = self.head.get();
@@ -245,9 +253,9 @@ impl List {
     /// Fills the empty list and takes a block from it, or returns null if there is no memory.
     #[cold]
     fn refill(&self, class: usize, size: usize, leaves: &Cell<bool>) -> *mut Free {
-        // This may allocate, and comes here again.
-        if !leaves.replace(true) {
-            let _ = LEAVER.try_with(|_| ());
+        if !leaves.get() {
+            leave_later(leaves);
+            // That may have filled the list.
             let head = self.pop();
             if !head.is_null() {
                 return head;
@@ -328,6 +336,10 @@ unsafe impl GlobalAlloc for ByThread {
             return unsafe { System.dealloc(block, layout) };
         };
         OWN.with(|own| {
+            // A thread may only ever free what others made.
+            if !own.leaves.get() {
+                leave_later(&own.leaves);
+            }
             if let Some(list) = own.lists.get(class) {
                 // SAFETY: `alloc` got it from a list of this size, and the caller gives it back.
                 let count = unsafe { list.push(block.cast()) };

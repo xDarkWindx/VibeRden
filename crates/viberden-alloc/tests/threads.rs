@@ -42,6 +42,27 @@ fn the_blocks_of_a_thread_that_ended_go_to_another() {
 }
 
 #[test]
+fn a_thread_that_only_drops_blocks_leaves_them_to_others() {
+    let layout = Layout::from_size_align(LARGEST / 2, 16).unwrap();
+    let sent: Vec<usize> = (0..4).map(|_| take(layout)).collect();
+    // Too few for a thread to give any away while it runs. The second leaves its blocks where those
+    // of the first already are.
+    for blocks in sent.chunks(2) {
+        let blocks = blocks.to_vec();
+        let dropper = std::thread::spawn(move || {
+            for block in blocks {
+                // SAFETY: each block is sent once.
+                unsafe { give_back(block, layout) };
+            }
+        });
+        dropper.join().unwrap();
+    }
+    let sent = BTreeSet::from_iter(sent);
+    let mine: BTreeSet<usize> = (0..32).map(|_| take(layout)).collect();
+    assert!(mine.is_superset(&sent));
+}
+
+#[test]
 fn blocks_that_one_thread_makes_and_another_drops_are_used_again() {
     let layout = Layout::from_size_align(LARGEST / 4, 16).unwrap();
     let (send, inbox) = mpsc::sync_channel::<usize>(4);
@@ -62,4 +83,16 @@ fn blocks_that_one_thread_makes_and_another_drops_are_used_again() {
     });
     // Those on the way, and a few batches in the lists of both threads and on the shelf.
     assert!(places.len() < 60, "{}", places.len());
+}
+
+#[test]
+fn a_block_that_moved_to_another_size_leaves_its_place() {
+    let small = Layout::from_size_align(LARGEST / 16, 16).unwrap();
+    let first = take(small);
+    // SAFETY: `first` came with this layout, and the new size is not zero.
+    let moved = unsafe { ByThread.realloc(first as *mut u8, small, LARGEST / 8) };
+    assert!(!moved.is_null());
+    assert_ne!(moved as usize, first);
+    // This thread gets back what it gave last.
+    assert_eq!(take(small), first);
 }

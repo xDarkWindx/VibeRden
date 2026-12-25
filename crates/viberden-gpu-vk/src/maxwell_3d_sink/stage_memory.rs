@@ -117,3 +117,75 @@ fn overlap(sorted: &[(u64, u64)], changed: &[(u64, u64)]) -> bool {
         sorted.get(first).is_some_and(|&(s, _)| s < end)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryReader};
+
+    use super::*;
+
+    /// There is memory up to `END`. The mappings that were replaced and all are counted apart.
+    struct Mappings;
+
+    const END: u64 = 0x3_0000;
+
+    impl GpuMemoryReader for Mappings {
+        fn read_gpu(&mut self, _: GpuVAddr, _: &mut [u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for Mappings {
+        fn write_gpu(&mut self, _: GpuVAddr, _: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn gpu_ticks(&self) -> u64 {
+            0
+        }
+        fn gmmu_mapping_generation(&self) -> Option<u64> {
+            Some(9)
+        }
+        fn host_mapping_epoch(&self) -> Option<u64> {
+            Some(8)
+        }
+        fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+            Some((2, 1))
+        }
+        fn resolve_gpu_physical_ranges(
+            &self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+            out: &mut Vec<(u64, u64)>,
+        ) -> Result<(), GpuExecError> {
+            if gpu_va.get().saturating_add(len.get()) > END {
+                return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+            }
+            out.push((gpu_va.get() | 0x10_0000, len.get()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_stage_that_lacks_memory_hears_of_new_memory() {
+        let find = |parts: &[(u64, u64)]| {
+            let parts: Vec<_> = (parts.iter())
+                .map(|&(at, len)| (GpuVAddr::new(at), ByteLen::new(len)))
+                .collect();
+            MappedMemory::find(&parts, &mut PhysRangeCache::default(), &Mappings)
+        };
+        let counts = MappingCounts::now(&Mappings).unwrap();
+        let there = find(&[(0x1_0000, 0x1000), (0x2_0000, 0x1000)]).unwrap();
+        assert_eq!(
+            *there.physical,
+            [(0x11_0000, 0x11_1000), (0x12_0000, 0x12_1000)]
+        );
+        assert_eq!(counts.that_concern(Some(&there)), (2, Some(1)));
+
+        let lacking = find(&[(0x1_0000, 0x1000), (END - 0x1000, 0x2000)]);
+        assert!(lacking.is_none());
+        assert_eq!(counts.that_concern(lacking.as_ref()), (9, Some(8)));
+    }
+}

@@ -6126,6 +6126,7 @@ impl AsyncGpuPullerBackend {
                     let mut progress = Vec::with_capacity(channels.len());
                     for (fd, view, time) in channels {
                         let mut local = SyncpointTable::new();
+                        let at_work = syncpoint_notify.gpu_at_work();
                         let outcome = if use_persistent {
                             inner.resume_channel_with_guards(
                                 *fd,
@@ -6137,6 +6138,9 @@ impl AsyncGpuPullerBackend {
                         } else {
                             inner.resume_channel(*fd, view, &mut local, *time)
                         };
+                        if matches!(outcome, Ok(0)) {
+                            at_work.nothing_done();
+                        }
                         progress.push((*fd, local, outcome));
                     }
                     if let Some(nv_arc) = inner
@@ -6186,6 +6190,7 @@ impl AsyncGpuPullerBackend {
                     match msg {
                         PullerMsg::Submit(job) => {
                             let mut local = SyncpointTable::new();
+                            let at_work = syncpoint_notify.gpu_at_work();
                             let res = if use_persistent {
                                 inner.submit_gpfifo_with_guards(
                                     job.channel_fd,
@@ -6204,6 +6209,7 @@ impl AsyncGpuPullerBackend {
                                     job.gpu_ticks,
                                 )
                             };
+                            drop(at_work);
                             let parked =
                                 res == NvResult::Success && inner.channel_parked(job.channel_fd);
                             if let Ok(mut st) = job.nvdrv_state.lock() {
@@ -6863,6 +6869,7 @@ impl AsyncGpuPipelineBackend {
                 let mut current_local = SyncpointTable::new();
                 let mut current_stats = SubmitStats::default();
                 let mut current_error: Option<(GpuExecError, &'static str)> = None;
+                let mut executed_ops = false;
                 let mut current_back_ns = 0_u64;
                 let mut current_submit_start: Option<Instant> = None;
                 let mut current_sink3d_ns = 0_u64;
@@ -6916,6 +6923,8 @@ impl AsyncGpuPipelineBackend {
                             if !back_batch_delay.is_zero() {
                                 std::thread::sleep(back_batch_delay);
                             }
+                            executed_ops |= !ops.is_empty();
+                            let _at_work = (!ops.is_empty()).then(|| back_notify.gpu_at_work());
                             if current_error.is_none() {
                                 if let Some(back_exec) = back_executors.get_mut(&channel_fd) {
                                     let t_batch = inner.perf_timing_enabled.then(Instant::now);
@@ -7120,6 +7129,9 @@ impl AsyncGpuPipelineBackend {
                             let _ = reply.send(paints);
                         }
                         BackStageMsg::SubmitEnd(end) => {
+                            // The last draws may still wait for their pipelines.
+                            let _at_work = std::mem::take(&mut executed_ops)
+                                .then(|| back_notify.gpu_at_work());
                             if let Ok(mut d) = inner.diag.lock() {
                                 d.record_parked(end.channel_fd, end.parked_on, Instant::now());
                             }
@@ -7243,6 +7255,8 @@ impl AsyncGpuPipelineBackend {
                             back_notify.bump_and_notify();
                         }
                         BackStageMsg::ResumeChannelEnd(end) => {
+                            let _at_work = std::mem::take(&mut executed_ops)
+                                .then(|| back_notify.gpu_at_work());
                             if let Ok(mut d) = inner.diag.lock() {
                                 d.record_parked(end.channel_fd, end.parked_on, Instant::now());
                             }
@@ -17543,6 +17557,7 @@ fn log_vi_present_outcome(
 
 struct ViPresentQueueGuard {
     vi_state: Option<Arc<Mutex<viberden_hos::services::vi::ViState>>>,
+    notify: Option<Arc<SyncpointNotify>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -17550,6 +17565,7 @@ impl ViPresentQueueGuard {
     fn inactive() -> Self {
         Self {
             vi_state: None,
+            notify: None,
             join: None,
         }
     }
@@ -17566,6 +17582,9 @@ impl ViPresentQueueGuard {
                 // Clearing the callback drops the `PresentQueue` sender so the worker drains all
                 // remaining queued frames and exits cleanly.
                 guard.set_frame_present_info_callback(None);
+            }
+            if let Some(notify) = &self.notify {
+                notify.close();
             }
             let _ = join.join();
             if let Some(vi) = self.vi_state.take()
@@ -17622,10 +17641,18 @@ fn execute_vi_present_job(
                 threshold,
                 SyncpointWaitLimit::Idle(std::time::Duration::from_secs(5)),
             );
-            // The frame is shown all the same, maybe before it is drawn: say so.
-            if result != viberden_hos::services::nvdrv::NvResult::Success
-                && let Ok(mut diag) = diag_cb.lock()
+            if result == viberden_hos::services::nvdrv::NvResult::Success {
+                continue;
+            }
+            // Nobody draws the last frames of a session that ends, or sees them.
+            if nvdrv_cb
+                .lock()
+                .is_ok_and(|nv| nv.syncpoint_notify().is_closing())
             {
+                return;
+            }
+            // The frame is shown all the same, maybe before it is drawn: say so.
+            if let Ok(mut diag) = diag_cb.lock() {
                 diag.record_err(format!(
                     "present_fence_not_reached: {result:?} frame={} syncpoint={sp_id} \
                      threshold={threshold} reached={reached}",
@@ -17882,6 +17909,7 @@ fn install_vi_present_hook(
                 });
             if let Ok(join) = spawn_res {
                 let tx_lock = Mutex::new(tx);
+                let guard_notify = syncpoint_notify.clone();
                 vi_guard.set_frame_present_info_callback(Some(Arc::new(move |info| {
                     let steps = live_cb.as_ref().map_or(0, |live| {
                         live.frames_presented
@@ -17907,6 +17935,7 @@ fn install_vi_present_hook(
                 })));
                 return ViPresentQueueGuard {
                     vi_state: Some(Arc::clone(vi_state)),
+                    notify: guard_notify,
                     join: Some(join),
                 };
             }

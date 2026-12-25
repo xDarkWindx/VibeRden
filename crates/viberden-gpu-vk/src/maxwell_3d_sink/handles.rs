@@ -505,7 +505,7 @@ impl VkMaxwell3dLandHandle {
             out.push((
                 ssbo_producer_id(rec.content_id),
                 rec.entry_base,
-                Arc::clone(&rec.phys_segments),
+                Arc::clone(rec.phys_segments()),
                 spans,
             ));
         }

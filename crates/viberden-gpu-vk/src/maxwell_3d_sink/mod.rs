@@ -16,6 +16,7 @@ mod compute;
 mod compute_ssbos;
 mod cpu_copies;
 mod descriptor_cache;
+mod dirty_records;
 mod dirty_ssbo;
 mod draw;
 mod exact_draw;

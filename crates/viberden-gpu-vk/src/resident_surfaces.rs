@@ -490,12 +490,6 @@ impl PhysBlockBitmap {
         }
     }
 
-    pub(crate) fn clear_all(&self) {
-        for dst in &self.words {
-            dst.store(0, Ordering::Release);
-        }
-    }
-
     #[inline]
     pub(crate) fn may_overlap_range(&self, start: u64, len: u64) -> bool {
         if len == 0 {

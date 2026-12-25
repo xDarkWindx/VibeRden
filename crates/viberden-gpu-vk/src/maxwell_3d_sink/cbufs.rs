@@ -354,8 +354,6 @@ pub(crate) struct CbufReadCache {
     pub(super) zero_cbuf_16_id: u64,
     pub(super) submit_seq: u64,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
-    pub(super) local_dirty_va_spans: Vec<(u64, u64)>,
-    pub(super) local_dirty_va_gen: u64,
     pub(super) shared_arc_pool: Option<CbufArcPool>,
     pub(super) local_arc_pool: FxHashMap<usize, Vec<Arc<[u8]>>>,
     pub(super) local_arc_count: usize,
@@ -378,8 +376,6 @@ impl Default for CbufReadCache {
             zero_cbuf_16_id: 0,
             submit_seq: 0,
             dirty_ssbos: Arc::default(),
-            local_dirty_va_spans: Vec::new(),
-            local_dirty_va_gen: 0,
             shared_arc_pool: None,
             local_arc_pool: FxHashMap::default(),
             local_arc_count: 0,
@@ -521,32 +517,8 @@ impl CbufReadCache {
     }
 
     #[inline]
-    pub(super) fn overlaps_dirty_va(&mut self, va: u64, len: u64) -> bool {
-        if len == 0 || self.dirty_ssbos.count.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let end = va.saturating_add(len);
-        let lo = self.dirty_ssbos.va_bbox_min.load(Ordering::Acquire);
-        let hi = self.dirty_ssbos.va_bbox_max.load(Ordering::Acquire);
-        if lo >= hi
-            || end <= lo
-            || va >= hi
-            || !self.dirty_ssbos.va_bitmap.may_overlap_range(va, len)
-        {
-            return false;
-        }
-        let cur_gen = self.dirty_ssbos.mutation_gen();
-        if self.local_dirty_va_gen != cur_gen {
-            self.local_dirty_va_gen = self
-                .dirty_ssbos
-                .snapshot_exact_va_spans(&mut self.local_dirty_va_spans);
-        }
-        let idx = self
-            .local_dirty_va_spans
-            .partition_point(|&(_, r_end)| r_end <= va);
-        self.local_dirty_va_spans
-            .get(idx)
-            .is_some_and(|&(r_start, _)| r_start < end)
+    pub(super) fn overlaps_dirty_va(&self, va: u64, len: u64) -> bool {
+        self.dirty_ssbos.overlaps_exact_va(va, len)
     }
 
     #[inline]

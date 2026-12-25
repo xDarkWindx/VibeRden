@@ -2604,6 +2604,7 @@ impl VkMaxwell3dSink {
                                 watch_of_slot: FxHashMap::default(),
                                 watched_ranges: Vec::with_capacity(watched_ranges.len()),
                                 unarmed_watch_indices: Vec::new(),
+                                unarmed_checked_submit: self.submit_seq,
                                 unarmed_watch_regions: RegionEpochs::None,
                                 unarmed_watch_regions_dirty: false,
                                 watched_regions: Vec::new(),

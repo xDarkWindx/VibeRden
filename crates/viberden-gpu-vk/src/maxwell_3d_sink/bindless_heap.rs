@@ -1353,6 +1353,9 @@ pub(super) struct CachedBindlessHeapState {
     /// Indices into `watched_ranges` whose `page_stamps` are empty (unarmed/volatile), checked
     /// separately without wiping `watched_regions` for all other RO-armed textures.
     pub(super) unarmed_watch_indices: Vec<usize>,
+    /// The submission in which those were looked at last. A CPU core that writes to a page that is
+    /// not watched tells nobody, so that each submission has to look again.
+    pub(super) unarmed_checked_submit: u64,
     /// Lock-free 2 MiB physical region epochs covering all `unarmed_watch_indices`, allowing O(1)
     /// fast-path skips when inline cbuf writes touch unrelated 2 MiB regions.
     pub(super) unarmed_watch_regions: RegionEpochs,
@@ -1812,6 +1815,7 @@ impl CachedBindlessHeapState {
         let cur_inline_seq = inline_epochs.map_or(0, InlinePageEpochTable::seq);
         let cur_armed = bus.armed_invalidation_epoch();
         let all_heap_armed = self.armed_invalidation_epoch.is_some() || cur_armed.is_none();
+        let is_unarmed_known = cur_armed.is_none() || self.unarmed_checked_submit == submit_seq;
         let (cur_raw_gmmu, cur_raw_host) = if self.unmapped_tic_slots.is_empty() {
             (self.raw_gmmu_gen, self.raw_host_epoch)
         } else {
@@ -1857,8 +1861,11 @@ impl CachedBindlessHeapState {
             // Even if the TIC/TSC pool or a watched slot is unarmed, when write epochs (ignoring
             // disjoint inline cbuf writes) plus armed watches are unchanged, nothing static changed.
             let unarmed_watches_ok = self.unarmed_watch_indices.is_empty()
-                || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch)
-                || (!self.unarmed_watch_regions_dirty
+                || (is_unarmed_known
+                    && self.global_write_epoch.is_some()
+                    && cur_global == self.global_write_epoch)
+                || (is_unarmed_known
+                    && !self.unarmed_watch_regions_dirty
                     && !self.unarmed_watch_regions.is_empty()
                     && ((self.non_inline_write_epoch.is_some()
                         && cur_non_inline == self.non_inline_write_epoch
@@ -2463,6 +2470,7 @@ impl CachedBindlessHeapState {
             }
             if !self.unarmed_watch_indices.is_empty()
                 && (mapping_changed
+                    || !is_unarmed_known
                     || self.unarmed_watch_regions_dirty
                     || self.unarmed_watch_regions.is_empty()
                     || !((self.global_write_epoch.is_some()
@@ -2490,7 +2498,7 @@ impl CachedBindlessHeapState {
                         continue;
                     }
                     let cur_ep = bus.region_write_epoch_for_gpu_range(*va, *len);
-                    if !mapping_changed && cur_ep == Some(*expected_epoch) {
+                    if !mapping_changed && is_unarmed_known && cur_ep == Some(*expected_epoch) {
                         if let Some(dst) = self.unarmed_watch_indices.get_mut(write_pos) {
                             *dst = w_idx;
                         }
@@ -2522,6 +2530,7 @@ impl CachedBindlessHeapState {
                     self.unarmed_watch_regions.follow(writes_seen, bus);
                 }
             }
+            self.unarmed_checked_submit = submit_seq;
             if changed_tics.is_empty()
                 && changed_tscs.is_empty()
                 && patched_tic_slots.is_empty()
@@ -3076,6 +3085,7 @@ mod tests {
             watched_ranges: Vec::new(),
             watch_of_slot: FxHashMap::default(),
             unarmed_watch_indices: Vec::new(),
+            unarmed_checked_submit: 0,
             unarmed_watch_regions: RegionEpochs::None,
             unarmed_watch_regions_dirty: false,
             watched_regions: Vec::new(),
@@ -3857,10 +3867,23 @@ mod tests {
                 for &slot in slots {
                     let address = GpuVAddr::new(VA + PLACES[slot] as u64);
                     let len = ByteLen::new(PAGE as u64);
-                    let stamps = bus.arm_ro_gpu_range(address, len).unwrap().unwrap();
+                    let count =
+                        |bus: &RacingBus| bus.region_write_epoch_for_gpu_range(address, len);
+                    // One that changes too often is not watched.
+                    let is_watched = slot == 0 || seed % 3 == 0;
+                    let before = count(bus).unwrap();
+                    let stamps = if is_watched {
+                        bus.arm_ro_gpu_range(address, len).unwrap().unwrap()
+                    } else {
+                        Vec::new()
+                    };
                     texels[slot] = vec![0; PAGE];
                     bus.read_gpu(address, &mut texels[slot]).unwrap();
-                    let written = bus.region_write_epoch_for_gpu_range(address, len).unwrap();
+                    let written = if is_watched {
+                        count(bus).unwrap()
+                    } else {
+                        before
+                    };
                     let slot = u32::try_from(slot).unwrap();
                     heap.watch((slot, address, len, written, Arc::from(stamps)), seen, bus);
                 }

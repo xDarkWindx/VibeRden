@@ -178,7 +178,6 @@ pub(super) struct DirtySsboIndex {
     pub(super) host_lands: AtomicU64,
     pub(super) has_pending_syncs: AtomicBool,
     pub(super) has_pending_overlays: AtomicBool,
-    early_landing_active: AtomicBool,
     has_read_history: AtomicBool,
     read_history_gen: AtomicU64,
     current_submit_seq: AtomicU64,
@@ -209,7 +208,6 @@ impl Default for DirtySsboIndex {
             host_lands: AtomicU64::new(0),
             has_pending_syncs: AtomicBool::new(false),
             has_pending_overlays: AtomicBool::new(false),
-            early_landing_active: AtomicBool::new(false),
             has_read_history: AtomicBool::new(false),
             read_history_gen: AtomicU64::new(1),
             current_submit_seq: AtomicU64::new(0),
@@ -221,6 +219,13 @@ impl Default for DirtySsboIndex {
             pending_host_syncs: Mutex::new(Vec::new()),
             read_history_leases: Mutex::new(FxHashMap::default()),
         }
+    }
+}
+
+#[cfg(test)]
+impl DirtySsboIndex {
+    pub(super) fn lands_early(&self, content_id: u64) -> bool {
+        (self.records().get(content_id)).is_some_and(DirtySsboRecord::lands_early)
     }
 }
 
@@ -258,8 +263,6 @@ impl DirtySsboIndex {
         }
         self.count.store(records.len() as u64, Ordering::Release);
         self.publish_overlays(records);
-        self.early_landing_active
-            .store(records.any_landing_early(), Ordering::Release);
     }
 
     /// After overlays were taken. Those that are added set the flag on their own.
@@ -303,10 +306,6 @@ impl DirtySsboIndex {
 
     pub(super) fn has_pending_overlays(&self) -> bool {
         self.has_pending_overlays.load(Ordering::Acquire)
-    }
-
-    pub(super) fn early_landing_active(&self) -> bool {
-        self.early_landing_active.load(Ordering::Acquire)
     }
 
     pub(super) fn read_history_gen(&self) -> u64 {
@@ -554,13 +553,18 @@ impl DirtySsboIndex {
             .map_or_else(Default::default, DirtySsboRecord::held)
     }
 
-    /// Adds bytes on pages that the record holds already. Returns `None` when the record landed.
+    /// Adds bytes on `pages`, which the record holds already. Returns `None` when they landed.
     pub(super) fn add_exact_dirty_span(
         &self,
         content_id: u64,
+        pages: (u64, u64),
         exact_span: (u64, u64),
     ) -> Option<AddedSpans> {
         let mut guard = self.records();
+        let held = guard.get(content_id)?.dirty_spans();
+        if !spans::covers(held, pages) {
+            return None;
+        }
         self.add_to_record(&mut guard, content_id, &[], &[exact_span], &[])
     }
 
@@ -623,23 +627,27 @@ impl DirtySsboIndex {
     }
 
     /// Where the pages on `part` of a window go, if no write came after the one of that number.
+    /// `copied` are the bytes there that the GPU wrote and that the copy has. A landing that
+    /// somebody asked for may have taken some of them: then it brings them, and the copy is of no
+    /// use.
     pub(super) fn begin_early_land(
         &self,
         content_id: u64,
         expected_write_seq: u64,
         part: &[(u64, u64)],
+        copied: &[(u64, u64)],
     ) -> Option<EarlyLandTarget> {
         let mut guard = self.records();
         let rec = guard.get(content_id)?;
         if rec.write_seq != expected_write_seq
             || !rec.pending_overlays.is_empty()
             || rec.lands_early()
+            || !spans::without(copied, rec.dirty_spans()).is_empty()
         {
             return None;
         }
         let target = (rec.entry_base, rec.segments_of(part)?);
         guard.set_lands_early(content_id, true);
-        self.early_landing_active.store(true, Ordering::Release);
         Some(target)
     }
 
@@ -658,9 +666,6 @@ impl DirtySsboIndex {
                 if landed && rec.write_seq == expected_write_seq {
                     landed_base = guard.take_part(content_id, part).map(|r| r.entry_base);
                     self.publish(&guard);
-                } else {
-                    self.early_landing_active
-                        .store(guard.any_landing_early(), Ordering::Release);
                 }
             }
         }
@@ -762,7 +767,8 @@ impl DirtySsboIndex {
         write_seq: u64,
     ) -> (Arc<[(u64, u64)]>, bool) {
         self.drop_overlays_under(content_id, span);
-        if let Some(added) = self.add_exact_dirty_span(content_id, span) {
+        let whole = (0, REPORT_PAGE_BYTES);
+        if let Some(added) = self.add_exact_dirty_span(content_id, whole, span) {
             return (added.new_phys, true);
         }
         // The end of a landing frees the page from its producer, which must not undo this report.
@@ -772,7 +778,7 @@ impl DirtySsboIndex {
             page,
             content_id,
             write_seq,
-            &[(0, REPORT_PAGE_BYTES)],
+            &[whole],
             &[span],
             &[(0, frame, REPORT_PAGE_BYTES)],
         );
@@ -1085,10 +1091,10 @@ mod tests {
             Some(EarlyLandWriteSeqStatus::Updated)
         ));
         // Stale early land (expected=1 vs current=2) is rejected in O(1).
-        assert!(idx.begin_early_land(42, 1, &PAGE).is_none());
+        assert!(idx.begin_early_land(42, 1, &PAGE, &PAGE).is_none());
 
         // Matching early land sets `block_overlays = true`.
-        assert!(idx.begin_early_land(42, 2, &PAGE).is_some());
+        assert!(idx.begin_early_land(42, 2, &PAGE, &PAGE).is_some());
         // Concurrent dispatch arriving mid-early-land MUST receive phys ranges to synchronize HostMemory.
         match idx.set_write_seq_if_early_landing(42, PAGE[0], 3) {
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(ranges)) => {
@@ -1304,12 +1310,16 @@ mod tests {
 
         // A second compute dispatch writes a disjoint sub-page range [0xE00..0xF00) on the same
         // already-dirty page; `add_exact_dirty_span` must expose it to exact queries immediately.
-        let second = idx.add_exact_dirty_span(48, (0xE00, 0xF00)).unwrap();
+        let second = idx
+            .add_exact_dirty_span(48, (0, 0x1000), (0xE00, 0xF00))
+            .unwrap();
         assert_eq!(second.index_gens.0, first.index_gens.1);
         assert!(second.index_gens.1 > first.index_gens.1);
         assert_eq!(second.held.1, vec![(0, 0x2D0), (0xE00, 0xF00)]);
         assert_eq!(&*second.new_phys, &[(0x50_0E00, 0x100)]);
-        let known = idx.add_exact_dirty_span(48, (0xE10, 0xF00)).unwrap();
+        let known = idx
+            .add_exact_dirty_span(48, (0, 0x1000), (0xE10, 0xF00))
+            .unwrap();
         assert_eq!(known.index_gens, (second.index_gens.1, second.index_gens.1));
         assert!(known.new_phys.is_empty());
         assert!(idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
@@ -1347,11 +1357,11 @@ mod tests {
         assert!(!idx.can_bypass_exact_read(&[(0x50_0E30, 4)]));
         assert!(!idx.can_bypass_exact_read(&[(0x50_0100, 4)]));
         assert!(!idx.can_bypass_exact_read(&[(0x60_0000, 4)]));
-        assert!(idx.begin_early_land(48, 1, &[(0, 0x2000)]).is_some());
-        assert!(idx.early_landing_active());
+        assert!(idx.begin_early_land(48, 1, &[(0, 0x2000)], &[]).is_some());
+        assert!(idx.lands_early(48));
         assert!(!idx.can_bypass_exact_read(&[(0x50_0D30, 4)]));
         idx.finish_early_land(48, 1, &[(0, 0x2000)], false);
-        assert!(!idx.early_landing_active());
+        assert!(!idx.lands_early(48));
         assert!(idx.can_bypass_exact_read(&[(0x50_0D30, 4)]));
     }
 
@@ -1373,7 +1383,9 @@ mod tests {
             assert!(index.try_record_overlays(&[(FRAME + 0x7F0, &[0x11; 0x20])]));
             if case == "known page" {
                 insert(2, (0x400, 0x410), FRAME);
-                index.add_exact_dirty_span(2, (0x800, 0x808)).unwrap();
+                index
+                    .add_exact_dirty_span(2, (0, 0x1000), (0x800, 0x808))
+                    .unwrap();
             } else {
                 let segment = (0x2000, FRAME, 0x1000);
                 let bytes = (0x2800, 0x2808);

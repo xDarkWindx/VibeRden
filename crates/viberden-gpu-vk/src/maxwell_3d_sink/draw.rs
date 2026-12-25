@@ -69,7 +69,7 @@ use super::worker::{
 };
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
 use crate::maxwell_3d::{
-    MAX_COLOR_ATTACHMENTS, Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexLayout,
+    EarlyCopy, MAX_COLOR_ATTACHMENTS, Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexLayout,
     Maxwell3dViewport, MipChainSlice, ResidentRtAttachmentReq, ResidentSurfaceSnapshot,
     ResidentTexBinding, ResidentTexSource, ResidentZetaAttachmentReq, Vk3dPerfAtomics,
     XfbBufferTarget, is_bc_vk_format, map_rt_format_to_vk, map_tic_format_to_vk,
@@ -3077,7 +3077,7 @@ impl VkMaxwell3dSink {
         }
         let mut early_copies = Vec::new();
         self.register_written_ssbos(&written, &mut early_copies, bus)?;
-        self.eager_ssbo_written_in_submit |= !early_copies.is_empty();
+        self.eager_ssbo_written_in_submit |= early_copies.iter().any(EarlyCopy::has_bytes);
         let written_ssbos: Vec<(u64, u64, u64)> = written
             .iter()
             .map(|r| (r.content_id, r.start, r.end))

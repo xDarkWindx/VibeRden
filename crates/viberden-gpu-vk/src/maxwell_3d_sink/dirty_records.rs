@@ -269,7 +269,6 @@ pub(super) struct DirtyRecords {
     bytes: ByAddress<u64>,
     pages_va: ByAddress<u64>,
     bytes_va: ByAddress<u64>,
-    landing_early: usize,
 }
 
 impl DirtyRecords {
@@ -281,19 +280,10 @@ impl DirtyRecords {
         self.list.len()
     }
 
-    pub(super) const fn any_landing_early(&self) -> bool {
-        self.landing_early != 0
-    }
-
     pub(super) fn set_lands_early(&mut self, content_id: u64, lands: bool) {
-        let Some(record) = self.get_mut(content_id) else {
-            return;
-        };
-        let before = std::mem::replace(&mut record.block_overlays, lands);
-        self.landing_early = self
-            .landing_early
-            .saturating_add(usize::from(lands))
-            .saturating_sub(usize::from(before));
+        if let Some(record) = self.get_mut(content_id) {
+            record.block_overlays = lands;
+        }
     }
 
     fn place_of(&self, content_id: u64) -> Option<usize> {
@@ -317,9 +307,6 @@ impl DirtyRecords {
         self.pages_va.add(id, &record.placed(&record.dirty_spans));
         self.bytes_va
             .add(id, &record.placed(&record.exact_dirty_spans));
-        self.landing_early = self
-            .landing_early
-            .saturating_add(usize::from(record.block_overlays));
         self.places.insert(id, self.list.len());
         self.list.push(record);
     }
@@ -330,9 +317,6 @@ impl DirtyRecords {
         if let Some(moved) = self.list.get(place) {
             self.places.insert(moved.content_id, place);
         }
-        self.landing_early = self
-            .landing_early
-            .saturating_sub(usize::from(record.block_overlays));
         self.pages.remove(content_id, &record.phys_ranges);
         self.bytes.remove(content_id, &record.exact_phys_ranges);
         self.pages_va
@@ -420,13 +404,17 @@ impl DirtyRecords {
             return Some(Growth::default());
         }
         record.extend(&new_pages, &new_bytes, &new_segments);
-        let new_phys = clip_segments_to_spans(&record.phys_segments, &new_bytes);
+        let mut new_phys = clip_segments_to_spans(&record.phys_segments, &new_bytes).to_vec();
+        // Bytes that were there may have had no memory until now.
+        new_phys.extend_from_slice(&clip_segments_to_spans(
+            &new_segments,
+            &record.exact_dirty_spans,
+        ));
+        normalize_phys_ranges(&mut new_phys);
+        let new_phys = Arc::from(new_phys);
         let ranges: Vec<_> = new_segments.iter().map(|&(_, pa, len)| (pa, len)).collect();
         self.pages.add(content_id, &ranges);
         self.bytes.add(content_id, &new_phys);
-        // Bytes that were there may have had no memory until now.
-        let placed = clip_segments_to_spans(&new_segments, &record.exact_dirty_spans);
-        self.bytes.add(content_id, &placed);
         self.pages_va.add(content_id, &record.placed(&new_pages));
         self.bytes_va.add(content_id, &record.placed(&new_bytes));
         Some(Growth {
@@ -742,13 +730,13 @@ mod tests {
         };
         let index = write(&[(0, 5 * LARGE, LARGE), (LARGE, 9 * LARGE, 2 * LARGE)]);
         let part = [(LARGE, 2 * LARGE)];
-        let (base, segments) = index.begin_early_land(7, 1, &part).unwrap();
+        let (base, segments) = index.begin_early_land(7, 1, &part, &part).unwrap();
         assert_eq!(
             (base, &segments[..]),
             (0x10_0000, &[(LARGE, 9 * LARGE, LARGE)][..])
         );
         index.finish_early_land(7, 1, &part, true);
-        assert!(!index.early_landing_active());
+        assert!(!index.lands_early(7));
         assert!(!index.overlaps_phys(&[(9 * LARGE, LARGE)]));
         assert!(!index.overlaps_va(0x10_0000 + LARGE, LARGE));
         assert!(!index.overlaps_exact_va(0x10_0000 + LARGE, LARGE));
@@ -760,16 +748,62 @@ mod tests {
         let written_on = |pages| index.set_write_seq_if_early_landing(7, pages, 2).is_some();
         assert!(!written_on(part[0]));
         assert!(!written_on((0, 2 * LARGE)), "one of them is gone");
-        assert!(index.begin_early_land(7, 1, &[(0, LARGE)]).is_some());
+        assert!(index.begin_early_land(7, 1, &[(0, LARGE)], &[]).is_some());
         index.finish_early_land(7, 1, &[(0, LARGE)], false);
         assert!(written_on((0, LARGE)));
-        assert!(index.begin_early_land(7, 1, &[(0, LARGE)]).is_none());
+        assert!(index.begin_early_land(7, 1, &[(0, LARGE)], &[]).is_none());
 
         // Memory that is in the window twice lands as a whole, which an early copy does not have.
         let index = write(&[(0, 9 * LARGE, LARGE), (LARGE, 9 * LARGE, 2 * LARGE)]);
-        assert!(index.begin_early_land(7, 1, &part).is_none());
-        assert!(!index.early_landing_active());
-        assert!(index.begin_early_land(7, 1, &[(0, 3 * LARGE)]).is_some());
+        assert!(index.begin_early_land(7, 1, &part, &part).is_none());
+        assert!(!index.lands_early(7));
+        assert!(
+            index
+                .begin_early_land(7, 1, &[(0, 3 * LARGE)], &[])
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_early_copy_does_not_land_what_somebody_else_took() {
+        let index = DirtySsboIndex::default();
+        let size = 2 * PIECE_BYTES;
+        let all = [(0, size)];
+        index.insert_dirty_spans(0, 7, 1, &all, &all, &[(0, 0, size)]);
+        let taken = index.take_overlapping_phys(&[(0, 4)]);
+        assert_eq!(taken.records[0].dirty_spans(), [(0, PIECE_BYTES)]);
+        // The copy has the first piece as well, which the other landing brings.
+        assert!(index.begin_early_land(7, 1, &all, &all).is_none());
+        let rest = [(PIECE_BYTES, size)];
+        assert!(index.begin_early_land(7, 1, &all, &rest).is_some());
+    }
+
+    #[test]
+    fn bytes_whose_pages_landed_are_new_to_memory_again() {
+        let index = DirtySsboIndex::default();
+        let all = [(0, 3 * LARGE)];
+        let segments = [(0, 5 * LARGE, 3 * LARGE)];
+        index.insert_dirty_spans(0, 7, 1, &all, &[(0, 4)], &segments);
+        let first = [(0, LARGE)];
+        index.begin_early_land(7, 1, &first, &first).unwrap();
+        index.finish_early_land(7, 1, &first, true);
+        // The pages of these bytes are not there, so they do not go in without them.
+        assert!(index.add_exact_dirty_span(7, first[0], (0, 8)).is_none());
+        let page = [(0, 5 * LARGE, LARGE)];
+        let added = index.insert_dirty_spans(0, 7, 2, &first, &[(0, 8)], &page);
+        assert_eq!(&*added.new_phys, [(5 * LARGE, 8)]);
+        // Bytes that were in the record before the memory for them count as new too.
+        let grown = {
+            let mut records = index.records();
+            records
+                .extend(7, &[], &[(4 * LARGE, 4 * LARGE + 4)], &[])
+                .unwrap();
+            let late = [(4 * LARGE, 20 * LARGE, LARGE)];
+            records
+                .extend(7, &[(4 * LARGE, 5 * LARGE)], &[], &late)
+                .unwrap()
+        };
+        assert_eq!(&*grown.new_phys, [(20 * LARGE, 4)]);
     }
 
     #[test]

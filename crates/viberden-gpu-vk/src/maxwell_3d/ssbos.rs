@@ -101,11 +101,19 @@ pub(crate) struct SsboPart {
     pub(crate) spans: Vec<(u64, u64)>,
 }
 
-/// What the worker copies back without being asked, as of the write numbered `write_seq`.
+/// What the worker copies back without being asked, as of the write numbered `write_seq`. Without
+/// spans it only tells that number, for the copies that were asked for before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EarlyCopy {
     pub(crate) part: SsboPart,
     pub(crate) write_seq: u64,
+}
+
+impl EarlyCopy {
+    /// Whether it asks for bytes, and not only tells the number of a write.
+    pub(crate) const fn has_bytes(&self) -> bool {
+        !self.part.spans.is_empty()
+    }
 }
 
 /// Sparse changed-byte readback for a writable resident compute SSBO.
@@ -217,6 +225,19 @@ impl GeomBufDirectCache {
     fn clear(&mut self) {
         self.slots.fill((0, vk::Buffer::null(), 0));
     }
+}
+
+/// An early copy that the GPU finished and that no later write made stale.
+pub(crate) struct FinishedEarlyCopy<'a> {
+    pub(crate) content_id: u64,
+    /// Number of the last write that it has.
+    pub(crate) write_seq: u64,
+    /// The part of the window that was asked for.
+    pub(crate) part: &'a [(u64, u64)],
+    /// The bytes there that the GPU wrote.
+    pub(crate) copied: &'a [(u64, u64)],
+    /// Those of them that are not as before, by offset.
+    pub(crate) changes: &'a [(usize, Vec<u8>)],
 }
 
 /// Which bytes of a buffer an early copy takes, and as of which write.
@@ -868,12 +889,12 @@ impl Maxwell3dVkSession {
         !self.resident_ssbos.eager_readbacks.is_empty()
     }
 
-    /// Polls the timeline semaphore (non-blocking) and invokes `try_land(cid, puller_write_seq,
-    /// diff_spans)` for any completed fresh eager SSBO readback so guest CPU reads find the bytes
-    /// already landed in `HostMemory` without faulting or draining the Puller.
+    /// Polls the timeline semaphore (non-blocking) and invokes `try_land` for any completed fresh
+    /// eager SSBO readback so guest CPU reads find the bytes already landed in `HostMemory` without
+    /// faulting or draining the Puller.
     pub(crate) fn drain_completed_eager_ssbo_readbacks<F>(&mut self, mut try_land: F) -> Res<()>
     where
-        F: FnMut(u64, u64, &[(u64, u64)], &[(usize, Vec<u8>)]) -> bool,
+        F: FnMut(&FinishedEarlyCopy<'_>) -> bool,
     {
         if self.resident_ssbos.eager_readbacks.is_empty() {
             return Ok(());
@@ -931,8 +952,16 @@ impl Maxwell3dVkSession {
                         shifted.push((start.saturating_add(rel), bytes));
                     }
                 }
-                let (seq, part) = (eager.plan.puller_write_seq, &eager.plan.part);
-                if spans_ok && try_land(cid, seq, part, &shifted) {
+                let place = |&(start, end): &(usize, usize)| (start as u64, end as u64);
+                let part = &eager.plan.part;
+                let copy = FinishedEarlyCopy {
+                    content_id: cid,
+                    write_seq: eager.plan.puller_write_seq,
+                    part,
+                    copied: &due.iter().map(place).collect::<Vec<_>>(),
+                    changes: &shifted,
+                };
+                if spans_ok && try_land(&copy) {
                     // Only copy the sparse changed spans into `shadow`: every untouched byte in
                     // `eager.spans` already matches `live`, avoiding 20+ MiB full-buffer memcpys.
                     for (abs_off, bytes) in &shifted {

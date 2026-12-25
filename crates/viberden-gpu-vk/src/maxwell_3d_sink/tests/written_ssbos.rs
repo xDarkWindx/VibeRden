@@ -484,41 +484,43 @@ fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
     });
     sink.dirty_ssbos
         .record_read_history(COUNTERS_VA / PIECE_BYTES);
-    let number = |sink: &VkMaxwell3dSink| {
-        let numbers: Vec<(u64, (u64, u64))> = sink
-            .local_eager_submit_ws
-            .iter()
-            .map(|(id, number)| (*id, *number))
-            .collect();
-        assert_eq!(numbers.len(), 1);
-        (numbers[0].0, numbers[0].1.1)
+    // The number of the last write, as the index and as memory have it.
+    let number = |sink: &VkMaxwell3dSink, bus: &ResidentTestBus| {
+        let window = sink.ssbo_content_cache.entries.values().next().unwrap();
+        let id = window.content_id;
+        let records = sink.dirty_ssbos.records();
+        let last = records.get(id).unwrap().write_seq;
+        (id, last, bus.producer_ranges[&ssbo_producer_id(id)].1)
     };
-    sink.draw(&cmd, &mut bus).unwrap();
-    let (id, first) = number(&sink);
     let all = [(0, u64::MAX)];
     sink.draw(&cmd, &mut bus).unwrap();
-    assert_eq!(number(&sink), (id, first), "one submission");
-    // An early copy is not taken when memory knows of a later write than the one it stands for.
+    let (id, first, marked) = number(&sink, &bus);
+    assert_eq!(first, marked);
+    // The copy may be made between two writes of one submission, so that they need two numbers.
+    // Memory asks for the last write only when it has to know of bytes, or while a copy lands.
+    sink.draw(&cmd, &mut bus).unwrap();
+    let (_, second, marked) = number(&sink, &bus);
+    assert!(second > first);
+    assert_eq!(marked, first);
+    let copy_of =
+        |sink: &VkMaxwell3dSink, number| (sink.dirty_ssbos).begin_early_land(id, number, &all, &[]);
+    assert_eq!(copy_of(&sink, first), None);
     sink.draw(&beside, &mut bus).unwrap();
-    assert_eq!(number(&sink), (id, first), "one submission");
-    assert_eq!(bus.producer_ranges[&ssbo_producer_id(id)].1, first);
+    let (_, last, marked) = number(&sink, &bus);
+    assert!(last > second);
+    assert_eq!(marked, last, "bytes that memory did not know of");
     assert!(sink.eager_ssbo_written_in_submit);
     sink.flush_pending_async_msgs().unwrap();
     assert!(!sink.eager_ssbo_written_in_submit);
-    sink.draw(&cmd, &mut bus).unwrap();
-    assert!(number(&sink).1 > first);
-    assert_eq!(sink.dirty_ssbos.begin_early_land(id, first, &all), None);
 
-    // While one comes back, every write counts for itself.
-    let (_, last) = number(&sink);
-    sink.dirty_ssbos.begin_early_land(id, last, &all).unwrap();
+    copy_of(&sink, last).unwrap();
     sink.draw(&cmd, &mut bus).unwrap();
-    let (_, during) = number(&sink);
+    let (_, during, marked) = number(&sink, &bus);
     assert!(during > last);
-    assert_eq!(bus.producer_ranges[&ssbo_producer_id(id)].1, during);
+    assert_eq!(marked, during);
     sink.dirty_ssbos.finish_early_land(id, last, &all, true);
     sink.flush_dirty_ssbos(&mut bus).unwrap();
-    assert_eq!(counter(&bus, COUNTERS_VA), 4 * VERTICES);
+    assert_eq!(counter(&bus, COUNTERS_VA), 3 * VERTICES);
     assert_eq!(counter(&bus, COUNTERS_VA + 0x800), VERTICES);
     assert_clean(sink);
 }
@@ -533,6 +535,60 @@ fn sink_that_copies_early(copies: bool) -> VkMaxwell3dSink {
         validation: true,
         ..VkMaxwell3dSinkConfig::default()
     })
+}
+
+#[test]
+fn a_write_on_pages_that_land_meanwhile_registers_them_again() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    let (cmd, _) = two_on_a_page(&mut bus);
+    let mut sink = sink_that_copies_early(true);
+    sink.draw(&cmd, &mut bus).unwrap();
+    let window = sink.ssbo_content_cache.entries.values().next().unwrap();
+    let id = window.content_id;
+    let last = sink.dirty_ssbos.records().get(id).unwrap().write_seq;
+    let all = [(0, u64::MAX)];
+    // The copy lands without the sink taking notice, like one that ends between two of its looks.
+    (sink.dirty_ssbos)
+        .begin_early_land(id, last, &all, &[])
+        .unwrap();
+    bus.inner.write_bytes(COUNTERS_VA, &VERTICES.to_le_bytes());
+    sink.dirty_ssbos.finish_early_land(id, last, &all, true);
+    bus.producer_ranges.clear();
+    sink.local_dirty_ssbo_gen = sink.dirty_ssbos.mutation_gen();
+    assert!(!sink.local_dirty_ssbo_spans.is_empty());
+    sink.draw(&cmd, &mut bus).unwrap();
+    assert!(sink.dirty_ssbos.records().get(id).is_some());
+    assert!(!bus.producer_ranges[&ssbo_producer_id(id)].0.is_empty());
+    sink.flush_dirty_ssbos(&mut bus).unwrap();
+    assert_eq!(counter(&bus, COUNTERS_VA), 2 * VERTICES);
+    assert_clean(sink);
+}
+
+#[test]
+fn a_write_without_usual_readers_tells_its_number_and_asks_for_no_copy() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    let (cmd, _) = two_on_a_page(&mut bus);
+    let mut sink = sink_that_copies_early(true);
+    sink.draw(&cmd, &mut bus).unwrap();
+    assert!(!sink.eager_ssbo_written_in_submit);
+    let (&entry_base, window) = (sink.ssbo_content_cache.entries.iter().next()).unwrap();
+    let start = COUNTERS_VA - entry_base;
+    let written = [WrittenRange {
+        entry_base,
+        content_id: window.content_id,
+        start,
+        end: start + 4,
+    }];
+    let mut copies = Vec::new();
+    sink.register_written_ssbos(&written, &mut copies, &mut bus)
+        .unwrap();
+    let last = (sink.dirty_ssbos.records())
+        .get(written[0].content_id)
+        .unwrap()
+        .write_seq;
+    assert_eq!(copies.len(), 1);
+    assert_eq!((copies[0].write_seq, copies[0].has_bytes()), (last, false));
+    assert_clean(sink);
 }
 
 #[test]
@@ -568,17 +624,24 @@ fn a_write_while_an_early_copy_lands_gives_each_byte_its_number_once() {
     // Bytes on a page that is registered.
     sink.flush_pending_async_msgs().unwrap();
     let first = number(&bus);
-    sink.dirty_ssbos.begin_early_land(id, first, &all).unwrap();
+    sink.dirty_ssbos
+        .begin_early_land(id, first, &all, &[])
+        .unwrap();
     sink.draw(&beside, &mut bus).unwrap();
     let second = number(&bus);
     assert!(second > first);
     assert!(marked(&bus, 0) && marked(&bus, 0x800) && !marked(&bus, 0x400));
     sink.dirty_ssbos.finish_early_land(id, first, &all, true);
-    assert_eq!(sink.dirty_ssbos.begin_early_land(id, first, &all), None);
+    assert_eq!(
+        sink.dirty_ssbos.begin_early_land(id, first, &all, &[]),
+        None
+    );
 
     // And on a page that is not.
     sink.flush_pending_async_msgs().unwrap();
-    sink.dirty_ssbos.begin_early_land(id, second, &all).unwrap();
+    sink.dirty_ssbos
+        .begin_early_land(id, second, &all, &[])
+        .unwrap();
     let written = [WrittenRange {
         entry_base,
         content_id: id,
@@ -610,7 +673,7 @@ fn a_write_that_nobody_copies_early_still_ends_the_copies_of_those_before() {
         sink.draw(&cmd, &mut bus).unwrap();
         let copy = sink
             .dirty_ssbos
-            .begin_early_land(id, first, &[(0, u64::MAX)]);
+            .begin_early_land(id, first, &[(0, u64::MAX)], &[]);
         assert_eq!(
             copy.is_none(),
             copies,

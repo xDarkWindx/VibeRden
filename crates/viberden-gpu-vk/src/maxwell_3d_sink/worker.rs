@@ -2349,15 +2349,16 @@ impl WorkerState {
         };
         let dirty_ssbos = Arc::clone(&self.dirty_ssbos);
         if let Some(session) = self.session.as_mut() {
-            let _ = session.drain_completed_eager_ssbo_readbacks(|cid, puller_ws, part, spans| {
+            let _ = session.drain_completed_eager_ssbo_readbacks(|copy| {
+                let (id, number, part) = (copy.content_id, copy.write_seq, copy.part);
                 let Some((_entry_base, phys_segments)) =
-                    dirty_ssbos.begin_early_land(cid, puller_ws, part)
+                    dirty_ssbos.begin_early_land(id, number, part, copy.copied)
                 else {
                     return false;
                 };
                 let ok =
-                    cb(ssbo_producer_id(cid), &phys_segments, spans, puller_ws).unwrap_or(false);
-                dirty_ssbos.finish_early_land(cid, puller_ws, part, ok);
+                    cb(ssbo_producer_id(id), &phys_segments, copy.changes, number).unwrap_or(false);
+                dirty_ssbos.finish_early_land(id, number, part, ok);
                 ok
             });
             if !session.has_pending_eager_readbacks() {
@@ -2611,7 +2612,7 @@ impl WorkerState {
                 );
             }
             WorkerMsg::ResidentCompute { target, req, reply } => {
-                let mark_eager = !req.early_copies.is_empty();
+                let mark_eager = req.early_copies.iter().any(EarlyCopy::has_bytes);
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2636,7 +2637,7 @@ impl WorkerState {
                 req,
                 optimistic_sync,
             } => {
-                let mark_eager = !req.early_copies.is_empty();
+                let mark_eager = req.early_copies.iter().any(EarlyCopy::has_bytes);
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);

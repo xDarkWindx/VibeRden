@@ -986,9 +986,12 @@ fn an_early_copy_has_only_what_is_read_and_serves_each_part_of_it() {
     // The rest of it lands on its own, and what was not asked for stays.
     session.wait_all_in_flight_batches().unwrap();
     let mut landed = Vec::new();
-    let drained = session.drain_completed_eager_ssbo_readbacks(|id, write_seq, part, bytes| {
-        assert_eq!((id, write_seq, part), (1, 5, &[(PART, 3 * PART)][..]));
-        landed.push((id, bytes.to_vec()));
+    let drained = session.drain_completed_eager_ssbo_readbacks(|copy| {
+        let (id, number, part) = (copy.content_id, copy.write_seq, copy.part);
+        assert_eq!((id, number, part), (1, 5, &[(PART, 3 * PART)][..]));
+        // Somebody took the first half of it.
+        assert_eq!(copy.copied, [(2 * PART, 3 * PART)]);
+        landed.push((id, copy.changes.to_vec()));
         true
     });
     drained.unwrap();

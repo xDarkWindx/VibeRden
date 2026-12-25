@@ -28,7 +28,7 @@ use crate::kepler_compute_sink::{
     DrawnTextureImage,
 };
 use crate::maxwell_3d::{
-    MipChainSlice, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
+    EarlyCopy, MipChainSlice, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
     ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, SCRATCH_SSBO_CONTENT_ID,
     SurfaceList, TargetFormat, TexelWindow,
 };
@@ -1192,7 +1192,7 @@ impl VkMaxwell3dSink {
         }
         let t_wb_pre = (can_async && timers_enabled).then(Instant::now);
         self.register_written_ssbos(&dirty_rw_targets, &mut req.early_copies, bus)?;
-        if !req.early_copies.is_empty() && can_async {
+        if can_async && req.early_copies.iter().any(EarlyCopy::has_bytes) {
             self.eager_ssbo_written_in_submit = true;
         }
         if let Some(t) = t_wb_pre {

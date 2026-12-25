@@ -1115,7 +1115,9 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   que a CPU leu em quadros anteriores tem a cópia de volta emitida junto com o trabalho que a
   produz, e essa submissão não fica retida em lote. A entrada é pelo histórico de leitura da faixa,
   nunca por tamanho ou jogo; `exact` = `off` (os bytes entregues são os mesmos, muda quando a cópia
-  sai); (c) contadores por leitura que esperou, com fila e GPU separados.
+  sai); (c) contadores por leitura que esperou, com fila e GPU separados; (d) a cópia pousa enquanto
+  o `Back` escreve: cada escrita tem número próprio, que o índice conhece antes de o comando sair, e a
+  cópia só pousa com o último número e se ninguém pousou antes algo do que ela traz.
 - Aliasing (múltiplos `GpuVAddr` ou views de formatos/dimensões diferentes sobre o mesmo
   `GuestPAddr`) resolve sempre via verdade em `GuestPAddr` no modo `exact`.
 

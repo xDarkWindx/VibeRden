@@ -298,9 +298,11 @@ pub(super) struct SsboContentEntry {
 
 impl SsboContentEntry {
     /// Whether nothing can have written the hot pages since this submission looked at them.
+    /// `global_write_epoch` was read before: a write while this looks must not pass for seen.
     fn hot_pages_are_as_checked(
         &mut self,
         submit_seq: u64,
+        global_write_epoch: Option<u64>,
         inline_hit_gen: u64,
         bus: &dyn GpuMemoryBus,
     ) -> bool {
@@ -315,7 +317,7 @@ impl SsboContentEntry {
             || (!self.hot_region_epochs.is_empty()
                 && regions.all(|&(r, ep)| bus.physical_region_write_epoch(r) == Some(ep)));
         if untouched {
-            if let Some(global) = bus.global_write_epoch() {
+            if let Some(global) = global_write_epoch {
                 self.hot_global_write_epoch = global;
             }
             if let Some(ni) = non_inline {
@@ -617,7 +619,7 @@ impl SsboContentCache {
             entry.hot_pages.is_empty()
                 || (entry.hot_checked_submit_seq == cur_submit_seq
                     && cur_global == Some(entry.hot_global_write_epoch))
-                || entry.hot_pages_are_as_checked(cur_submit_seq, cur_inline_gen, bus)
+                || entry.hot_pages_are_as_checked(cur_submit_seq, cur_global, cur_inline_gen, bus)
         });
         if was_checked {
             return;
@@ -3203,6 +3205,8 @@ mod joined_window_tests {
     reason = "test offsets are small constants"
 )]
 mod hot_page_tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::by_address::tests::Dice;
     use viberden_gpu_core::maxwell::GpuMemoryReader;
@@ -3262,6 +3266,9 @@ mod hot_page_tests {
         reads: [u32; PAGES],
         /// A page that cannot be read.
         unreadable: Option<usize>,
+        /// Whether another thread writes as soon as somebody asked for the writes that are not
+        /// inline, as the check of the hot pages does, and whether it did.
+        overtaken: Option<Cell<bool>>,
     }
 
     impl TrackedBus {
@@ -3303,6 +3310,12 @@ mod hot_page_tests {
             self.epochs[page] = self.writes_seen;
         }
 
+        /// A copy of the GPU, which is no inline write.
+        fn copy(&mut self, page: usize, value: u8) {
+            self.gpu_inline_write(page, value);
+            self.inline_writes -= 1;
+        }
+
         fn epoch(&self, page: PageIndex) -> ContentEpoch {
             ContentEpoch::new(self.epochs[usize::try_from(page.get() - (VA >> 12)).unwrap()])
         }
@@ -3341,9 +3354,13 @@ mod hot_page_tests {
             0
         }
         fn global_write_epoch(&self) -> Option<u64> {
-            Some(self.writes_seen)
+            let overtaken = self.overtaken.as_ref().is_some_and(Cell::get);
+            Some(self.writes_seen + u64::from(overtaken))
         }
         fn non_inline_write_epoch(&self) -> Option<u64> {
+            if let Some(overtaken) = &self.overtaken {
+                overtaken.set(true);
+            }
             Some(self.writes_seen - self.inline_writes)
         }
         fn armed_invalidation_epoch(&self) -> Option<u64> {
@@ -3457,6 +3474,7 @@ mod hot_page_tests {
                     beside: [false; PAGES],
                     reads: [0; PAGES],
                     unreadable: None,
+                    overtaken: None,
                 },
                 cache: SsboContentCache {
                     hot_page_cooldown_enabled: true,
@@ -4252,6 +4270,29 @@ mod hot_page_tests {
     }
 
     /// Nothing reports CPU writes to a page that could not be armed again, so it has to stay hot.
+    /// The write is only known to come after the check when the number of writes was read before it.
+    #[test]
+    fn a_write_that_overtakes_the_check_of_the_hot_pages_is_found_by_the_next_one() {
+        for elsewhere_inline in [0, 1] {
+            let mut window = Window::new(false);
+            for step in 1..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+                window.submit(&[(3, step)]);
+            }
+            assert_eq!(window.hot_pages(), 1);
+            window.draw();
+            // Somebody wrote to other memory, so this draw has to look.
+            window.bus.writes_seen += 1;
+            window.bus.inline_writes += elsewhere_inline;
+            window.bus.overtaken = Some(Cell::new(false));
+            window.draw();
+            assert!(window.bus.overtaken.take().unwrap().get());
+            // It was this one, of the same submission.
+            window.bus.copy(3, 0xA1);
+            window.draw();
+            assert_eq!(window.on_gpu[3 * PAGE], 0xA1, "{elsewhere_inline}");
+        }
+    }
+
     #[test]
     fn a_quiet_hot_page_stays_hot_until_its_writes_are_tracked_again() {
         let mut window = Window::new(false);

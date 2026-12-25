@@ -45,7 +45,7 @@ pub(super) fn read_armed_region_epoch(bus: &dyn GpuMemoryBus, reg: usize) -> Opt
 #[derive(Clone, Default)]
 pub(super) struct ArmedRegionEpochs(RegionEpochs);
 
-/// How far the writes were when a check of pages began.
+/// How many writes had begun when a check of pages did.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WritesSeen {
     armed: Option<u64>,
@@ -54,10 +54,22 @@ pub(super) struct WritesSeen {
 
 impl WritesSeen {
     pub(super) fn now(bus: &dyn GpuMemoryBus) -> Self {
+        let global = bus.begun_write_epoch();
         Self {
-            armed: bus.armed_invalidation_epoch(),
-            global: bus.global_write_epoch(),
+            // The same choice as in `read_armed_region_epoch`.
+            armed: bus.begun_armed_invalidation_epoch().or(global),
+            global,
         }
+    }
+
+    /// Whether no write began since then to a page that was watched.
+    pub(super) fn nobody_wrote_watched_pages(self, bus: &dyn GpuMemoryBus) -> bool {
+        Self::now(bus).armed == self.armed
+    }
+
+    /// Whether no write that is told of began since then.
+    pub(super) fn nobody_wrote(self, bus: &dyn GpuMemoryBus) -> bool {
+        Self::now(bus).global == self.global
     }
 }
 
@@ -65,14 +77,14 @@ impl ArmedRegionEpochs {
     /// The numbers of now, for pages that a check begun at `seen` found unchanged. After a write
     /// since then nobody knows whether the check saw it, so the next one looks at the pages again.
     pub(super) fn follow(&mut self, seen: WritesSeen, bus: &dyn GpuMemoryBus) {
-        if !self.refresh_in_place(bus) || bus.armed_invalidation_epoch() != seen.armed {
+        if !self.refresh_in_place(bus) || !seen.nobody_wrote_watched_pages(bus) {
             self.0.expire();
         }
     }
 
     /// The same for numbers that were just read.
     pub(super) fn read_since(mut self, seen: WritesSeen, bus: &dyn GpuMemoryBus) -> Self {
-        if bus.armed_invalidation_epoch() != seen.armed {
+        if !seen.nobody_wrote_watched_pages(bus) {
             self.0.expire();
         }
         self
@@ -359,9 +371,17 @@ pub(super) enum RegionEpochs {
 impl RegionEpochs {
     /// Like [`ArmedRegionEpochs::follow`].
     pub(super) fn follow(&mut self, seen: WritesSeen, bus: &dyn GpuMemoryBus) {
-        if !self.refresh_in_place(bus) || bus.global_write_epoch() != seen.global {
+        if !self.refresh_in_place(bus) || !seen.nobody_wrote(bus) {
             self.expire();
         }
+    }
+
+    /// Like [`ArmedRegionEpochs::read_since`].
+    pub(super) fn read_since(mut self, seen: WritesSeen, bus: &dyn GpuMemoryBus) -> Self {
+        if !seen.nobody_wrote(bus) {
+            self.expire();
+        }
+        self
     }
 
     /// No region is as these numbers say from now on.
@@ -1392,6 +1412,8 @@ mod armed_region_epochs_tests {
 
     struct RegEpochBus {
         armed_eps: [u64; 4],
+        /// Whether pages are watched. All writes are told of otherwise.
+        is_watched: bool,
     }
     impl GpuMemoryReader for RegEpochBus {
         fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
@@ -1409,16 +1431,17 @@ mod armed_region_epochs_tests {
             0
         }
         fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
-            self.armed_eps.get(region_idx).copied()
+            let epoch = self.armed_eps.get(region_idx).copied();
+            epoch.filter(|_| self.is_watched)
         }
         fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
             self.armed_eps.get(region_idx).copied()
         }
         fn armed_invalidation_epoch(&self) -> Option<u64> {
-            Some(self.armed_eps.iter().sum())
+            self.global_write_epoch().filter(|_| self.is_watched)
         }
         fn global_write_epoch(&self) -> Option<u64> {
-            self.armed_invalidation_epoch()
+            Some(self.armed_eps.iter().sum())
         }
     }
 
@@ -1437,6 +1460,7 @@ mod armed_region_epochs_tests {
             for written in [None, Some(2), Some(3)] {
                 let mut bus = RegEpochBus {
                     armed_eps: [10, 20, 30, 40],
+                    is_watched: true,
                 };
                 let stamps = stamps(regions);
                 let mut armed = ArmedRegionEpochs::capture(&bus, &stamps);
@@ -1467,9 +1491,29 @@ mod armed_region_epochs_tests {
     }
 
     #[test]
+    fn epochs_that_were_read_after_a_write_are_not_kept() {
+        for is_watched in [false, true] {
+            let mut bus = RegEpochBus {
+                armed_eps: [10, 20, 30, 40],
+                is_watched,
+            };
+            let stamps = stamps(&[0, 2]);
+            for is_late in [false, true] {
+                let seen = WritesSeen::now(&bus);
+                bus.armed_eps[2] += u64::from(is_late);
+                let armed = ArmedRegionEpochs::capture(&bus, &stamps).read_since(seen, &bus);
+                let all = RegionEpochs::capture(&bus, &stamps).read_since(seen, &bus);
+                let kept = [armed.is_valid(&bus), all.is_valid(&bus)];
+                assert_eq!(kept, [!is_late; 2], "{is_watched}");
+            }
+        }
+    }
+
+    #[test]
     fn a_search_leaves_the_epochs_from_before_it() {
         let mut bus = RegEpochBus {
             armed_eps: [10, 20, 30, 40],
+            is_watched: true,
         };
         let stamps = stamps(&[0, 2]);
         let before = ArmedRegionEpochs::capture(&bus, &stamps);
@@ -1497,6 +1541,7 @@ mod armed_region_epochs_tests {
     fn capture_from_slices_deduplicates_regions_and_detects_targeted_armed_bump() {
         let mut bus = RegEpochBus {
             armed_eps: [10, 20, 30, 40],
+            is_watched: true,
         };
         let p_reg0 = (PageIndex::new(1), ContentEpoch::new(1));
         let p_reg0_b = (PageIndex::new(5), ContentEpoch::new(1));

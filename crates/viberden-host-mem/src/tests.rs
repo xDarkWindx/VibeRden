@@ -6854,6 +6854,62 @@ fn small_images_of_one_page_do_not_land_each_other() {
     assert_eq!(land_calls.load(Ordering::SeqCst), 1);
 }
 
+/// Whoever reads the number of a region and then how many writes began must not find a write in the
+/// first that is not in the second: it would take that one for older than its own look at memory.
+#[test]
+fn a_region_never_counts_a_write_that_did_not_begin() {
+    let host = HostMemory::new(
+        HostMemoryConfig {
+            dram_bytes: ByteLen::new(2 * 1024 * 1024),
+            host_page_size: probe_host_page_size().unwrap(),
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::Owner,
+            write_log_max_writers: 4,
+            write_log_capacity_per_writer: 64,
+            max_land_revalidation_retries: 4,
+        },
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let writer = WriterId::CpuCore(0);
+    host.register_writer(writer).unwrap();
+    let page = GuestPAddr::new(0);
+    let number = |epoch: Option<u64>| epoch.unwrap();
+    let first = number(host.physical_region_write_epoch(0)) - host.begun_write_epoch();
+    let since = [host.non_inline_write_epoch(), host.global_write_epoch()];
+    let settled_first = host.settled_write_epoch();
+    host.set_write_log_discard(true);
+    std::thread::scope(|scope| {
+        let guest = scope.spawn(|| {
+            for round in 0..20_000_u32 {
+                // Watched, so that the write moves the numbers of the watched pages, too.
+                host.arm_ro_and_snapshot_physical_pages(&[(page, ByteLen::new(GUEST_PAGE_SIZE))])
+                    .unwrap();
+                host.write_physical_bytes(page, &round.to_le_bytes(), writer)
+                    .unwrap();
+            }
+        });
+        let mut last = 0;
+        while !guest.is_finished() {
+            let written = number(host.physical_region_write_epoch(0));
+            assert!(written - first <= host.begun_write_epoch());
+            let armed = number(host.physical_region_armed_invalidation_epoch(0));
+            assert!(armed <= host.begun_armed_invalidation_epoch());
+            // Each number that is read here moves after those that are read later.
+            let settled = host.settled_write_epoch() - settled_first;
+            let all = host.global_write_epoch() - since[1];
+            let not_inline = host.non_inline_write_epoch() - since[0];
+            let begun = host.begun_write_epoch() - settled_first;
+            assert!(settled <= all && all <= not_inline && not_inline <= begun);
+            assert!(armed >= last);
+            last = armed;
+        }
+        assert!(last > 0);
+        assert_eq!(host.settled_write_epoch(), host.begun_write_epoch());
+    });
+}
+
 #[test]
 fn o1_region_write_epoch_tracks_2mib_regions_independently() {
     let hp = probe_host_page_size().unwrap();

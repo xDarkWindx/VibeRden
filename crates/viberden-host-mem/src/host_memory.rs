@@ -1231,6 +1231,11 @@ pub struct HostMemory<T, L> {
     /// `CbufReadCache` to stay O(1) coherent across unrelated inline cbuf updates while still
     /// observing CPU/HLE/DMA/I2M/landing writes and physical aliases.
     non_inline_write_epoch: AtomicU64,
+    /// Moves before the number of a region does, while `write_epoch` moves after.
+    begun_write_epoch: AtomicU64,
+    settled_write_epoch: AtomicU64,
+    /// The same for the numbers of regions whose armed pages are invalidated.
+    begun_armed_invalidation_epoch: AtomicU64,
     /// Monotonic mirror of [`PageLedger::armed_invalidation_epoch`], bumped only when a
     /// `PageProtectionState::Armed` page is written, unwatched, or marked GPU producer.
     armed_invalidation_epoch: AtomicU64,
@@ -1408,6 +1413,9 @@ impl<T, L> HostMemory<T, L> {
             producer_overlay_fallbacks: AtomicU64::new(0),
             write_epoch: AtomicU64::new(0),
             non_inline_write_epoch: AtomicU64::new(0),
+            begun_write_epoch: AtomicU64::new(0),
+            settled_write_epoch: AtomicU64::new(0),
+            begun_armed_invalidation_epoch: AtomicU64::new(0),
             armed_invalidation_epoch: AtomicU64::new(0),
             region_write_epochs,
             region_armed_invalidation_epochs,
@@ -1654,10 +1662,41 @@ impl<T, L> HostMemory<T, L> {
         self.non_inline_write_epoch.load(Ordering::Acquire)
     }
 
+    /// Counts writes before the number of any region moves for them. Whoever read the numbers of
+    /// regions knows from it whether they count a write that began since an earlier look: the
+    /// epochs of whole memory only move after the regions.
+    #[must_use]
+    pub fn begun_write_epoch(&self) -> u64 {
+        self.begun_write_epoch.load(Ordering::Acquire)
+    }
+
+    /// How many of the writes of [`Self::begun_write_epoch`] all epochs tell of.
+    #[must_use]
+    pub fn settled_write_epoch(&self) -> u64 {
+        self.settled_write_epoch.load(Ordering::Acquire)
+    }
+
+    /// Like [`Self::begun_write_epoch`], for
+    /// [`Self::physical_region_armed_invalidation_epoch`].
+    #[must_use]
+    pub fn begun_armed_invalidation_epoch(&self) -> u64 {
+        self.begun_armed_invalidation_epoch.load(Ordering::Acquire)
+    }
+
     #[inline]
     fn bump_all_write_epochs(&self) {
-        self.write_epoch.fetch_add(1, Ordering::Release);
+        // The epoch of all writes is the last one that a write moves: whoever read it before the
+        // others and finds one of them as it was may take it over.
         self.non_inline_write_epoch.fetch_add(1, Ordering::Release);
+        self.bump_write_epoch();
+    }
+
+    #[inline]
+    fn bump_write_epoch(&self) {
+        self.write_epoch.fetch_add(1, Ordering::Release);
+        // The gate is held from the begin of a write on, so that these are all told of.
+        let begun = self.begun_write_epoch.load(Ordering::Relaxed);
+        self.settled_write_epoch.store(begun, Ordering::Release);
     }
 
     /// Enables or disables discarding per-writer `CpuWriteLogBank` entries for single-host
@@ -1677,6 +1716,7 @@ impl<T, L> HostMemory<T, L> {
     fn sync_armed_invalidation_epoch(&self, ledger: &mut PageLedger) {
         let next = ledger.armed_invalidation_epoch();
         if self.armed_invalidation_epoch.load(Ordering::Relaxed) != next {
+            (self.begun_armed_invalidation_epoch).store(next, Ordering::Release);
             for (reg, ep) in ledger.drain_dirty_armed_regions() {
                 if let Some(slot) = self.region_armed_invalidation_epochs.get(reg) {
                     slot.store(ep, Ordering::Release);
@@ -1826,6 +1866,7 @@ impl<T, L> HostMemory<T, L> {
         let end_region = usize::try_from(end >> REGION_WRITE_EPOCH_SHIFT)
             .unwrap_or(max_idx)
             .min(max_idx);
+        self.begun_write_epoch.fetch_add(1, Ordering::Release);
         for idx in start_region..=end_region {
             if let Some(slot) = self.region_write_epochs.get(idx) {
                 slot.fetch_add(1, Ordering::Release);
@@ -2987,7 +3028,7 @@ impl<T, L> HostMemory<T, L> {
         if bump_non_inline {
             self.bump_all_write_epochs();
         } else {
-            self.write_epoch.fetch_add(1, Ordering::Release);
+            self.bump_write_epoch();
         }
         if !discard_log {
             let _ = state
@@ -3225,7 +3266,7 @@ impl<T, L> HostMemory<T, L> {
         if bump_non_inline {
             self.bump_all_write_epochs();
         } else {
-            self.write_epoch.fetch_add(1, Ordering::Release);
+            self.bump_write_epoch();
         }
         Ok(Some(dirty_count))
     }

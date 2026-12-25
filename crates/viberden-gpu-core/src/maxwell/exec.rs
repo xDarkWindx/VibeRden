@@ -449,6 +449,25 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         self.global_write_epoch()
     }
 
+    /// Moves for a write before [`Self::physical_region_write_epoch`] does, while
+    /// [`Self::global_write_epoch`] moves after it.
+    fn begun_write_epoch(&self) -> Option<u64> {
+        self.global_write_epoch()
+    }
+
+    /// How many of the writes of [`Self::begun_write_epoch`] all epochs tell of. Whoever read this
+    /// before the epochs, and finds that no more writes began once the number of a region is read,
+    /// knows that the epochs tell of every write that the region counts.
+    fn settled_write_epoch(&self) -> Option<u64> {
+        self.begun_write_epoch()
+    }
+
+    /// The same for [`Self::physical_region_armed_invalidation_epoch`] and
+    /// [`Self::armed_invalidation_epoch`].
+    fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
+        self.armed_invalidation_epoch()
+    }
+
     /// Fast O(1) lookup returning the physical start address when `[gpu_va, gpu_va + len)` is
     /// covered by a single readable contiguous physical span, or `None` otherwise.
     fn resolve_single_span_phys(&self, _gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {

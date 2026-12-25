@@ -3270,6 +3270,21 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .map(|primary| primary.host().global_write_epoch())
     }
 
+    fn begun_write_epoch(&self) -> Option<u64> {
+        let primary = self.guards.first()?;
+        Some(primary.host().begun_write_epoch())
+    }
+
+    fn settled_write_epoch(&self) -> Option<u64> {
+        let primary = self.guards.first()?;
+        Some(primary.host().settled_write_epoch())
+    }
+
+    fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
+        let primary = self.guards.first()?;
+        Some(primary.host().begun_armed_invalidation_epoch())
+    }
+
     fn non_inline_write_epoch(&self) -> Option<u64> {
         self.guards
             .first()
@@ -3900,6 +3915,18 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn global_write_epoch(&self) -> Option<u64> {
         self.inner.global_write_epoch()
+    }
+
+    fn begun_write_epoch(&self) -> Option<u64> {
+        self.inner.begun_write_epoch()
+    }
+
+    fn settled_write_epoch(&self) -> Option<u64> {
+        self.inner.settled_write_epoch()
+    }
+
+    fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
+        self.inner.begun_armed_invalidation_epoch()
     }
 
     fn non_inline_write_epoch(&self) -> Option<u64> {

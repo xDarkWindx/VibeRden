@@ -32,6 +32,8 @@ mod lands_in_flight;
 mod left_out;
 mod mesh_programs;
 mod pointer_tables;
+#[cfg(test)]
+mod racing_bus;
 mod ranges;
 mod residency;
 mod resident_textures;

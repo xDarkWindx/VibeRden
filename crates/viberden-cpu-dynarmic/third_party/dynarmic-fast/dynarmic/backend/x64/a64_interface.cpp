@@ -778,16 +778,9 @@ public:
         *GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id) = value;
     }
 
-    std::optional<Vector> TakeExclusive(u64 vaddr) {
-        if (std::exchange(jit_state.exclusive_state, u8(0)) == 0) {
-            return std::nullopt;
-        }
-        std::optional<Vector> kept;
-        static_cast<void>(conf.global_monitor->DoExclusiveOperation<Vector>(conf.processor_id, vaddr, [&kept](Vector value) {
-            kept = value;
-            return true;
-        }));
-        return kept;
+    bool StoreExclusive(u64 vaddr, const std::function<bool(Vector)>& store) {
+        return std::exchange(jit_state.exclusive_state, u8(0)) != 0
+            && conf.global_monitor->DoExclusiveOperation<Vector>(conf.processor_id, vaddr, store);
     }
 
     bool EnterColdBlock(u64 pc, u32 fpcr, bool translate) {
@@ -1785,8 +1778,8 @@ void Jit::KeepExclusiveValue(Vector value) {
     impl->KeepExclusiveValue(value);
 }
 
-std::optional<Vector> Jit::TakeExclusive(VAddr vaddr) {
-    return impl->TakeExclusive(vaddr);
+bool Jit::StoreExclusive(VAddr vaddr, const std::function<bool(Vector)>& store) {
+    return impl->StoreExclusive(vaddr, store);
 }
 
 Jit::CodeStats Jit::GetCodeStats() const {

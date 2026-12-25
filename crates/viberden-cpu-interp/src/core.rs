@@ -8,7 +8,7 @@ use viberden_types::cpu::{
 };
 
 use crate::decode::{self, BranchSysInst, DecodeOutcome, DecodedInst};
-use crate::exec_atomic::ExclusiveUse;
+use crate::exec_atomic::{OwnReservation, OwnersReservation};
 use crate::{
     exec_atomic, exec_branch_sys, exec_dp_imm, exec_dp_reg, exec_fp_simd, exec_ldst, exec_neon,
 };
@@ -45,8 +45,10 @@ pub trait BlockOwner {
     fn mark_exclusive(&mut self, addr: GuestVAddr);
     /// Keeps the value of that load.
     fn keep_exclusive(&mut self, value: u128);
-    /// Ends the reservation for a store to `addr`. The value of the load, if it still held.
-    fn take_exclusive(&mut self, addr: GuestVAddr) -> Option<u128>;
+    /// Uses the reservation up for a store to `addr`. If it was there and still held, those of all
+    /// cores on `addr` end, and `store` gets the value that memory has to have for the store, which
+    /// it makes and says whether it did. No core reserves anything until it returns.
+    fn store_exclusive(&mut self, addr: GuestVAddr, store: impl FnMut(u128) -> bool);
     /// Ends the reservation.
     fn clear_exclusive(&mut self);
 }
@@ -130,12 +132,9 @@ impl InterpA64 {
         &mut self.ctx
     }
 
+    #[cfg(test)]
     pub(crate) const fn exclusive(&self) -> Option<ExclusiveReservation> {
         self.exclusive
-    }
-
-    pub(crate) const fn set_exclusive(&mut self, res: ExclusiveReservation) {
-        self.exclusive = Some(res);
     }
 
     pub(crate) const fn clear_local_exclusive(&mut self) {
@@ -254,40 +253,15 @@ impl InterpA64 {
         pc: GuestVAddr,
         inst: DecodedInst,
     ) -> Result<ExecStep, HaltReason> {
-        let exclusive = match inst {
-            DecodedInst::Atomic(atomic) => atomic.exclusive_use(),
-            _ => None,
-        };
-        match exclusive {
-            Some(ExclusiveUse::Load { rn }) => {
-                owner.mark_exclusive(GuestVAddr::new(self.read_gpr_or_sp(rn)));
-                let step = self.execute_inst(env, pc, inst);
-                match self.exclusive.take() {
-                    Some(made) => owner.keep_exclusive(made.expected),
-                    // The load faulted.
-                    None => owner.clear_exclusive(),
-                }
-                step
+        match inst {
+            DecodedInst::Atomic(atomic) => {
+                exec_atomic::execute(self, &mut OwnersReservation { env, owner }, pc, atomic)
             }
-            Some(ExclusiveUse::Store { rn, size }) => {
-                let addr = GuestVAddr::new(self.read_gpr_or_sp(rn));
-                self.exclusive = owner
-                    .take_exclusive(addr)
-                    .map(|expected| ExclusiveReservation {
-                        addr,
-                        size,
-                        expected,
-                    });
-                let step = self.execute_inst(env, pc, inst);
-                self.exclusive = None;
-                step
-            }
-            None => {
-                if inst == DecodedInst::BranchSys(BranchSysInst::Clrex) {
-                    owner.clear_exclusive();
-                }
+            DecodedInst::BranchSys(BranchSysInst::Clrex) => {
+                owner.clear_exclusive();
                 self.execute_inst(env, pc, inst)
             }
+            _ => self.execute_inst(env, pc, inst),
         }
     }
 
@@ -347,7 +321,15 @@ impl InterpA64 {
             DecodedInst::DpReg(dp) => exec_dp_reg::execute(self, pc, dp),
             DecodedInst::LdSt(ls) => exec_ldst::execute(self, env, pc, ls)
                 .map_err(|fault| HaltReason::MemoryFault { pc, fault })?,
-            DecodedInst::Atomic(at) => exec_atomic::execute(self, env, pc, at)?,
+            DecodedInst::Atomic(at) => {
+                let mut mem = OwnReservation {
+                    env,
+                    reservation: self.exclusive,
+                };
+                let step = exec_atomic::execute(self, &mut mem, pc, at);
+                self.exclusive = mem.reservation;
+                step?
+            }
             DecodedInst::FpSimd(fp) => exec_fp_simd::execute(self, pc, fp),
             DecodedInst::Neon(neon) => exec_neon::execute(self, pc, neon),
         })
@@ -1286,9 +1268,7 @@ mod tests {
         }
         fn mark_exclusive(&mut self, _addr: GuestVAddr) {}
         fn keep_exclusive(&mut self, _value: u128) {}
-        fn take_exclusive(&mut self, _addr: GuestVAddr) -> Option<u128> {
-            None
-        }
+        fn store_exclusive(&mut self, _addr: GuestVAddr, _store: impl FnMut(u128) -> bool) {}
         fn clear_exclusive(&mut self) {
             self.cleared = self.cleared.strict_add(1);
         }

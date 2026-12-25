@@ -1,5 +1,7 @@
 //! The fast image with blocks that run in the interpreter the first times.
 
+#[cfg(windows)]
+use super::guest_ram::{GuestRam, RamEnv};
 use super::*;
 use crate::abi::{CONFIG_FLAG_DEFINE_UNPREDICTABLE_BEHAVIOUR, CONFIG_FLAG_INTERPRET_COLD_BLOCKS};
 
@@ -397,91 +399,293 @@ fn a_reservation_of_two_registers_holds_the_whole_value() {
     assert_eq!(m.env.read_raw_u64(DATA + 8), 18);
 }
 
-/// As the games run: the generated code does its exclusives without a call, and the monitor that the
-/// cores share holds the reservations.
+/// Cores on the memory of the host. With `inline` as the games run: the generated code does its
+/// exclusives without a call, and the monitor that the cores share holds the reservations.
+#[cfg(windows)]
+struct Cores<'a>(Vec<(DynarmicA64<RamEnv<'a>>, RamEnv<'a>)>);
+
+#[cfg(windows)]
+impl<'a> Cores<'a> {
+    fn new(ram: &'a GuestRam, inline: bool) -> Self {
+        ram.host.set_fastmem_inline_exclusives(inline);
+        let mut flags = CONFIG_FLAG_INTERPRET_COLD_BLOCKS;
+        if inline {
+            flags |= CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
+        }
+        let image = load_real_fast_image();
+        let monitor = ExclusiveMonitor::new(image.clone(), 2).unwrap();
+        let core = |core: u8| {
+            let config = fast_config(&monitor, u32::from(core), flags);
+            let mode = CoreExecutionMode::Fast;
+            (ram.core(&image, &monitor, &config, mode), ram.env(core))
+        };
+        Self(vec![core(0), core(1)])
+    }
+
+    /// Runs the code at `pc` on `core` with the registers `x`, and as often before as it takes for a
+    /// translation if it shall be `warm`.
+    fn run(&mut self, core: usize, pc: u64, x: &[(usize, u64)]) -> CpuContext {
+        let (core, env) = &mut self.0[core];
+        let mut ctx = core.context().unwrap();
+        ctx.pc = GuestVAddr::new(pc);
+        for &(register, value) in x {
+            ctx.x[register] = value;
+        }
+        core.set_context(&ctx).unwrap();
+        let halt = core.run(env);
+        let ended = matches!(halt, HaltReason::Svc { .. } | HaltReason::Breakpoint { .. });
+        assert!(ended, "{pc:#x}: {halt:?}");
+        core.context().unwrap()
+    }
+
+    fn warm(&mut self, core: usize, pc: u64, x: &[(usize, u64)]) {
+        for _ in 0..=RUNS {
+            self.run(core, pc, x);
+        }
+    }
+
+    fn translations(&self) -> u64 {
+        (self.0.iter())
+            .map(|(core, _)| core.code_stats().translations)
+            .sum()
+    }
+}
+
+const BRK: u32 = 0xD420_0020;
+
+/// Programs that put `x2` at `[x1]` in one step, whatever is there.
+#[cfg(windows)]
+const EXCHANGES: [(&str, &[&[u32]]); 4] = [
+    ("ldxr, stxr", &[&LOAD, &[STORE[0], BRK]]),
+    ("swp x2, x0, [x1]", &[&[0xF822_8020, BRK]]),
+    // ldr x0, [x1]
+    ("cas x0, x2, [x1]", &[&[0xF940_0020, 0xC8A0_7C22, BRK]]),
+    (
+        // ldr x0, [x1]; sub x5, x2, x0
+        "ldadd x5, x0, [x1]",
+        &[&[0xF940_0020, 0xCB00_0045, 0xF825_0020, BRK]],
+    ),
+];
+
+/// Every way to have some of `N` things translated and some not.
+fn some_translated<const N: usize>() -> impl Iterator<Item = [bool; N]> {
+    (0..1_usize << N).map(|case| std::array::from_fn(|i| case >> i & 1 != 0))
+}
+
 #[cfg(windows)]
 #[test]
-fn a_store_of_another_core_ends_the_reservation_of_either_engine() {
-    use super::guest_ram::GuestRam;
-    use crate::abi::CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
-
+fn an_atomic_ends_the_reservations_of_either_engine() {
     let ram = GuestRam::new(2);
-    ram.host.set_fastmem_inline_exclusives(true);
-    let (load, store, data) = (ram.code(), ram.code() + 0x100, ram.data());
+    let (load, store, other, data) = (
+        ram.code(),
+        ram.code() + 0x100,
+        ram.code() + 0x200,
+        ram.data(),
+    );
     ram.write_code(load, &LOAD);
     ram.write_code(store, &STORE);
-    let image = load_real_fast_image();
-    let either = [false, true];
-    let cases = either.into_iter().flat_map(|load_warm| {
-        either.into_iter().flat_map(move |store_warm| {
-            either
-                .into_iter()
-                .map(move |other_warm| (load_warm, store_warm, other_warm))
-        })
-    });
-    for (load_warm, store_warm, other_warm) in cases {
-        let case = format!(
-            "translated: load {load_warm}, store {store_warm}, the other core {other_warm}"
-        );
-        let monitor = ExclusiveMonitor::new(image.clone(), 2).unwrap();
-        let mut cores = [0_u8, 1].map(|core| {
-            let flags = CONFIG_FLAG_INTERPRET_COLD_BLOCKS | CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
-            let config = fast_config(&monitor, u32::from(core), flags);
-            (
-                ram.core(&image, &monitor, &config, CoreExecutionMode::Fast),
-                ram.env(core),
-            )
-        });
-        // Runs one of the two blocks with `value` to store. Returns x0 and x4.
-        let mut run = |core: usize, pc: u64, value: u64| {
-            let (core, env) = &mut cores[core];
-            let mut ctx = core.context().unwrap();
-            ctx.pc = GuestVAddr::new(pc);
-            (ctx.x[1], ctx.x[2]) = (data, value);
-            core.set_context(&ctx).unwrap();
-            assert!(matches!(
-                core.run(env),
-                HaltReason::Svc { .. } | HaltReason::Breakpoint { .. }
-            ));
-            let ctx = core.context().unwrap();
-            (ctx.x[0], ctx.x[4])
-        };
-        for (core, pc, warm) in [
-            (0, load, load_warm),
-            (0, store, store_warm),
-            (1, load, other_warm),
-            (1, store, other_warm),
-        ] {
-            for _ in 0..=RUNS {
-                if warm {
-                    run(core, pc, 0);
+    for (name, programs) in EXCHANGES {
+        let parts: Vec<u64> = (other..).step_by(0x40).take(programs.len()).collect();
+        for (&at, program) in parts.iter().zip(programs) {
+            ram.write_code(at, program);
+        }
+        for ([load_warm, store_warm, other_warm], inline) in
+            some_translated().flat_map(|case| [(case, false), (case, true)])
+        {
+            let case = format!(
+                "{name}, inline {inline}, translated: load {load_warm}, store {store_warm}, other {other_warm}"
+            );
+            let mut cores = Cores::new(&ram, inline);
+            let x1 = (1, data);
+            if load_warm {
+                cores.warm(0, load, &[x1]);
+            }
+            if store_warm {
+                cores.warm(0, store, &[x1]);
+            }
+            if other_warm {
+                for (core, &at) in [0, 1]
+                    .into_iter()
+                    .flat_map(|core| parts.iter().map(move |at| (core, at)))
+                {
+                    cores.warm(core, at, &[x1]);
                 }
             }
-        }
-        ram.write(data, &10_u64.to_le_bytes());
-        assert_eq!(run(0, load, 0).0, 10, "{case}");
-        // The page stays open to the stores of generated code.
-        assert_eq!(
-            ram.arena.write_committed(data + 256, &[1]),
-            Ok(()),
-            "{case}"
-        );
-        assert_eq!(run(0, store, 11).1, 0, "{case}: nobody in between");
-        assert_eq!(ram.read(data), 11_u64.to_le_bytes(), "{case}");
-        assert_eq!(run(0, store, 12).1, 1, "{case}: it was used up");
+            let exchange = |cores: &mut Cores<'_>, core: usize, address: u64, value: u64| {
+                for &at in &parts {
+                    cores.run(core, at, &[(1, address), (2, value)]);
+                }
+                assert_eq!(ram.read(address), value.to_le_bytes(), "{case}");
+            };
+            ram.write(data, &10_u64.to_le_bytes());
+            assert_eq!(cores.run(0, load, &[x1]).x[0], 10, "{case}");
+            if inline {
+                // The page stays open to the stores of generated code.
+                let open = ram.arena.write_committed(data + 512, &[1]);
+                assert_eq!(open, Ok(()), "{case}");
+            }
+            let status =
+                |cores: &mut Cores<'_>, value: u64| cores.run(0, store, &[x1, (2, value)]).x[4];
+            assert_eq!(status(&mut cores, 11), 0, "{case}: nobody in between");
+            assert_eq!(ram.read(data), 11_u64.to_le_bytes(), "{case}");
+            assert_eq!(status(&mut cores, 12), 1, "{case}: it was used up");
 
-        assert_eq!(run(0, load, 0).0, 11, "{case}");
-        // Another value and the old one back, so that the value alone does not tell.
-        for value in [20, 11] {
-            run(1, load, 0);
-            assert_eq!(run(1, store, value).1, 0, "{case}: the other core");
+            // Another value and the old one back, so that the value alone does not tell.
+            assert_eq!(cores.run(0, load, &[x1]).x[0], 11, "{case}");
+            exchange(&mut cores, 1, data, 20);
+            exchange(&mut cores, 1, data, 11);
+            assert_eq!(status(&mut cores, 13), 1, "{case}: another core");
+            // The core itself, somewhere else.
+            assert_eq!(cores.run(0, load, &[x1]).x[0], 11, "{case}");
+            exchange(&mut cores, 0, data + 256, 20);
+            assert_eq!(status(&mut cores, 14), 1, "{case}: the same core");
+            assert_eq!(ram.read(data), 11_u64.to_le_bytes(), "{case}");
+
+            let warm = [load_warm, store_warm].map(u64::from).iter().sum::<u64>();
+            let others = if other_warm {
+                2 * parts.len() as u64
+            } else {
+                0
+            };
+            // Three stores and as many loads are not enough for a translation.
+            assert_eq!(cores.translations(), warm + others, "{case}");
         }
-        assert_eq!(run(0, store, 13).1, 1, "{case}");
-        assert_eq!(ram.read(data), 11_u64.to_le_bytes(), "{case}");
-        let translations = cores.iter().map(|(core, _)| core.code_stats().translations);
-        let warm = u64::from(load_warm) + u64::from(store_warm) + 2 * u64::from(other_warm);
-        assert_eq!(translations.sum::<u64>(), warm, "{case}");
     }
+    ram.close();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_pair_of_any_width_goes_from_one_engine_to_the_other() {
+    use viberden_host_mem::VmProtect;
+
+    let ram = GuestRam::new(2);
+    let data = ram.data();
+    let (ones, clear, call) = (ram.code() + 0x800, ram.code() + 0x840, ram.code() + 0x880);
+    ram.write_code(ones, &LOAD);
+    ram.write_code(clear, &[0xD503_3F5F, BRK]);
+    ram.write_code(call, &[0xD400_0021]); // svc #1
+    // Load to x0 (and x3), store of x2 (and x5) with the status in w4; bytes of a register, and how
+    // many registers.
+    let widths = [
+        (0x085F_7C20, 0x0804_7C22, 1, 1),
+        (0x485F_7C20, 0x4804_7C22, 2, 1),
+        (0x885F_7C20, 0x8804_7C22, 4, 1),
+        (0xC85F_7C20, 0xC804_7C22, 8, 1),
+        (0x887F_0C20, 0x8824_1422, 4, 2),
+        (0xC87F_0C20, 0xC824_1422, 8, 2),
+    ];
+    let places = || (ram.code()..).step_by(0x80).zip(widths);
+    for (at, (load, store, ..)) in places() {
+        ram.write_code(at, &[load, BRK]);
+        ram.write_code(at + 0x40, &[store, STORE[1]]);
+    }
+    let x = [
+        (1, data),
+        (2, 0x1111_1111_1111_1111),
+        (5, 0x2222_2222_2222_2222),
+    ];
+    for ([load_warm, store_warm, between_warm], inline) in
+        some_translated().flat_map(|case| [(case, false), (case, true)])
+    {
+        let mut cores = Cores::new(&ram, inline);
+        if between_warm {
+            cores.warm(0, clear, &[]);
+            cores.warm(0, call, &[]);
+        }
+        for (at, (_, _, each, registers)) in places() {
+            let size = each * registers;
+            let case = format!(
+                "{registers} of {each} bytes at {at:#x}, inline {inline}, translated: load {load_warm}, store {store_warm}, between {between_warm}"
+            );
+            if load_warm {
+                cores.warm(0, at, &x);
+            }
+            if store_warm {
+                cores.warm(0, at + 0x40, &x);
+            }
+            let before = 0x908F_8E8D_8C8B_8A89_8887_8685_8483_8281_u128.to_le_bytes();
+            for (between, protect) in [
+                (None, VmProtect::ReadWrite),
+                (None, VmProtect::ReadOnly),
+                (Some(clear), VmProtect::ReadWrite),
+                (Some(call), VmProtect::ReadWrite),
+            ] {
+                let case = format!("{case}, {between:x?}, {protect:?}");
+                ram.write(data, &before);
+                ram.write(data + 64, &[0xFF; 8]);
+                // What a wider load left behind does not matter.
+                cores.run(0, ones, &[(1, data + 64)]);
+                let loaded = cores.run(0, at, &x);
+                let value = [loaded.x[0], loaded.x[3]].map(|x| x.to_le_bytes()[..each].to_vec());
+                assert_eq!(value[..registers].concat(), before[..size], "{case}");
+                if let Some(between) = between {
+                    cores.run(0, between, &[]);
+                }
+                // As for a page whose writes the memory model wants to see.
+                ram.arena.protect_range(data, ram.part, protect).unwrap();
+                let status = cores.run(0, at + 0x40, &x).x[4];
+                ram.arena
+                    .protect_range(data, ram.part, VmProtect::ReadWrite)
+                    .unwrap();
+                assert_eq!(status, u64::from(between.is_some()), "{case}");
+                let after: [u8; 16] = ram.read(data);
+                let written = if between.is_some() { 0 } else { size };
+                assert!(
+                    after[..written].iter().all(|b| matches!(b, 0x11 | 0x22)),
+                    "{case}"
+                );
+                assert_eq!(after[written..], before[written..], "{case}");
+            }
+        }
+    }
+    ram.close();
+}
+
+/// Otherwise another core could reserve the value that is about to go.
+#[cfg(windows)]
+#[test]
+fn nobody_reserves_anything_while_the_interpreter_stores() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let ram = GuestRam::new(2);
+    let data = ram.data();
+    let cores = Cores::new(&ram, true);
+    let [first, second] = [0, 1].map(|core| cores.0[core].0.wake_state.raw_handle());
+    let functions = load_real_fast_image().vtable().cold_blocks.unwrap();
+    // SAFETY: the core lives until the end of the test, does not run, and this thread owns it.
+    unsafe { (functions.mark_exclusive)(first, data) };
+    // SAFETY: as above.
+    unsafe { (functions.keep_exclusive)(first, 7, 0) };
+    let reserved = AtomicBool::new(false);
+    let second = second.expose_provenance();
+    let mut calls = 0;
+    std::thread::scope(|scope| {
+        let reserve = || {
+            // SAFETY: as above, and only this thread uses the second core.
+            unsafe {
+                (functions.mark_exclusive)(std::ptr::with_exposed_provenance_mut(second), data)
+            };
+            reserved.store(true, Ordering::Release);
+        };
+        let store = |expected| {
+            assert_eq!(expected, 7);
+            calls += 1;
+            scope.spawn(reserve);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!reserved.load(Ordering::Acquire));
+            true
+        };
+        crate::with_store_callback(store, |callback, store| {
+            // SAFETY: as above; `store` lives until the call returns.
+            let stored = unsafe { (functions.store_exclusive)(first, data, callback, store) };
+            assert_eq!(stored, 1);
+        });
+    });
+    assert_eq!(calls, 1);
+    assert!(reserved.into_inner());
+    drop(cores);
     ram.close();
 }
 

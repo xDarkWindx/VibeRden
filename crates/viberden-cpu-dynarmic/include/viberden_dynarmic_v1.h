@@ -365,11 +365,15 @@ uint32_t viberden_dynarmic_enter_cold_block(ViberdenDynarmicHandle* handle,
 /* An exclusive load by the caller: `mark` before the load, `keep` with its value after it. */
 uint32_t viberden_dynarmic_mark_exclusive(ViberdenDynarmicHandle* handle, uint64_t vaddr);
 uint32_t viberden_dynarmic_keep_exclusive(ViberdenDynarmicHandle* handle, uint64_t lo, uint64_t hi);
-/* An exclusive store by the caller. 1: the reservation held, and `out_expected` (2 words) is what
-   memory must still hold. 0: the store fails. */
-uint32_t viberden_dynarmic_take_exclusive(ViberdenDynarmicHandle* handle,
-                                          uint64_t vaddr,
-                                          uint64_t* out_expected);
+/* An exclusive store by the caller, which uses the reservation up. If it was on `vaddr` and still
+   held, those of all cores there end, and `store` is called with what memory must still hold. It
+   makes the store and says whether it did. No core reserves anything until it returns, and it must
+   not call back into the library. Returns what `store` returned, or 0 without a call. */
+typedef uint32_t (*ViberdenExclusiveStoreFn)(void* store_data, uint64_t expected_lo, uint64_t expected_hi);
+uint32_t viberden_dynarmic_store_exclusive(ViberdenDynarmicHandle* handle,
+                                           uint64_t vaddr,
+                                           ViberdenExclusiveStoreFn store,
+                                           void* store_data);
 uint32_t viberden_dynarmic_code_stats(const ViberdenDynarmicHandle* handle, ViberdenCodeStats* out_stats);
 
 /* Optional additive A32 C ABI v1 functions (13 symbols; discovered lazily via query_abi) */

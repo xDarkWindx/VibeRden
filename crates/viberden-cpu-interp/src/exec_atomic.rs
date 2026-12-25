@@ -5,7 +5,7 @@ use std::sync::atomic::{Ordering, fence};
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{CpuEnv, CpuMemoryFault, HaltReason, MemoryAccessKind, MemoryFaultKind};
 
-use crate::core::{ExclusiveReservation, ExecStep, InterpA64};
+use crate::core::{BlockOwner, ExclusiveReservation, ExecStep, InterpA64};
 use crate::decode::{DecodeOutcome, DecodedInst, low_u8};
 use crate::exec_ldst::MemWidth;
 
@@ -86,34 +86,6 @@ pub(crate) enum AtomicInst {
         rn: u8,
         rt: u8,
     },
-}
-
-/// What an instruction does with the reservation of its core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExclusiveUse {
-    /// Makes one at the address in `rn`.
-    Load { rn: u8 },
-    /// Uses it up, for `size` bytes at the address in `rn`.
-    Store { rn: u8, size: u8 },
-}
-
-impl AtomicInst {
-    pub(crate) const fn exclusive_use(self) -> Option<ExclusiveUse> {
-        match self {
-            Self::LoadExcl { rn, .. } | Self::LoadExclPair { rn, .. } => {
-                Some(ExclusiveUse::Load { rn })
-            }
-            Self::StoreExcl { width, rn, .. } => Some(ExclusiveUse::Store {
-                rn,
-                size: width_bytes(width),
-            }),
-            Self::StoreExclPair { width, rn, .. } => Some(ExclusiveUse::Store {
-                rn,
-                size: pair_bytes(width),
-            }),
-            _ => None,
-        }
-    }
 }
 
 const fn width_from_size(size: u32) -> MemWidth {
@@ -356,31 +328,144 @@ fn check_align(
     Ok(())
 }
 
-fn read_excl_width<E: CpuEnv>(
-    env: &mut E,
-    addr: GuestVAddr,
-    width: MemWidth,
-) -> Result<u64, CpuMemoryFault> {
-    match width {
-        MemWidth::B => env.read_exclusive_u8(addr).map(u64::from),
-        MemWidth::H => env.read_exclusive_u16(addr).map(u64::from),
-        MemWidth::W => env.read_exclusive_u32(addr).map(u64::from),
-        MemWidth::X => env.read_exclusive_u64(addr),
+/// Memory as the atomic instructions use it, with the reservation of the core that they run for.
+pub(crate) trait ExclusiveMemory {
+    type Env: CpuEnv;
+    /// Memory for everything that is not exclusive.
+    fn env(&mut self) -> &mut Self::Env;
+    /// Reserves the `size` bytes at `addr` and reads them.
+    fn load(&mut self, addr: GuestVAddr, size: u8) -> Result<u128, CpuMemoryFault>;
+    /// Writes `value` if the reservation is on these bytes and they still are what was read, and
+    /// says whether it did. The reservation is used up either way.
+    fn store(&mut self, addr: GuestVAddr, size: u8, value: u128) -> Result<bool, CpuMemoryFault>;
+    /// Ends the reservation.
+    fn clear(&mut self);
+}
+
+/// With a reservation of the interpreter.
+pub(crate) struct OwnReservation<'a, E> {
+    pub(crate) env: &'a mut E,
+    pub(crate) reservation: Option<ExclusiveReservation>,
+}
+
+impl<E: CpuEnv> ExclusiveMemory for OwnReservation<'_, E> {
+    type Env = E;
+
+    fn env(&mut self) -> &mut E {
+        self.env
+    }
+
+    fn load(&mut self, addr: GuestVAddr, size: u8) -> Result<u128, CpuMemoryFault> {
+        let expected = read_exclusive(self.env, addr, size)?;
+        self.reservation = Some(ExclusiveReservation {
+            addr,
+            size,
+            expected,
+        });
+        Ok(expected)
+    }
+
+    fn store(&mut self, addr: GuestVAddr, size: u8, value: u128) -> Result<bool, CpuMemoryFault> {
+        let Some(held) = self.reservation else {
+            return Ok(false);
+        };
+        if (held.addr, held.size) != (addr, size) {
+            self.clear();
+            return Ok(false);
+        }
+        let stored = write_exclusive(self.env, addr, size, value, held.expected)?;
+        self.reservation = None;
+        Ok(stored)
+    }
+
+    fn clear(&mut self) {
+        self.reservation = None;
+        self.env.clear_exclusive();
     }
 }
 
-fn write_excl_width<E: CpuEnv>(
+/// With the reservation of the core that [`InterpA64::run_blocks`] runs for.
+pub(crate) struct OwnersReservation<'a, E, O> {
+    pub(crate) env: &'a mut E,
+    pub(crate) owner: &'a mut O,
+}
+
+impl<E: CpuEnv, O: BlockOwner> ExclusiveMemory for OwnersReservation<'_, E, O> {
+    type Env = E;
+
+    fn env(&mut self) -> &mut E {
+        self.env
+    }
+
+    fn load(&mut self, addr: GuestVAddr, size: u8) -> Result<u128, CpuMemoryFault> {
+        self.owner.mark_exclusive(addr);
+        let value = read_exclusive(self.env, addr, size);
+        match value {
+            Ok(value) => self.owner.keep_exclusive(value),
+            Err(_) => self.owner.clear_exclusive(),
+        }
+        value
+    }
+
+    fn store(&mut self, addr: GuestVAddr, size: u8, value: u128) -> Result<bool, CpuMemoryFault> {
+        let mut stored = Ok(false);
+        self.owner.store_exclusive(addr, |expected| {
+            stored = write_exclusive(self.env, addr, size, value, expected);
+            stored == Ok(true)
+        });
+        stored
+    }
+
+    fn clear(&mut self) {
+        self.owner.clear_exclusive();
+        self.env.clear_exclusive();
+    }
+}
+
+fn read_exclusive<E: CpuEnv>(
     env: &mut E,
     addr: GuestVAddr,
-    width: MemWidth,
-    value: u64,
-    expected: u64,
+    size: u8,
+) -> Result<u128, CpuMemoryFault> {
+    match size {
+        1 => env.read_exclusive_u8(addr).map(u128::from),
+        2 => env.read_exclusive_u16(addr).map(u128::from),
+        4 => env.read_exclusive_u32(addr).map(u128::from),
+        8 => env.read_exclusive_u64(addr).map(u128::from),
+        _ => env.read_exclusive_u128(addr),
+    }
+}
+
+fn write_exclusive<E: CpuEnv>(
+    env: &mut E,
+    addr: GuestVAddr,
+    size: u8,
+    value: u128,
+    expected: u128,
 ) -> Result<bool, CpuMemoryFault> {
+    let ((new, _), (old, _)) = (split_u128(value), split_u128(expected));
+    match size {
+        1 => env.write_exclusive_u8(addr, low_u8_64(new), low_u8_64(old)),
+        2 => env.write_exclusive_u16(addr, low_u16_64(new), low_u16_64(old)),
+        4 => env.write_exclusive_u32(addr, low_u32_64(new), low_u32_64(old)),
+        8 => env.write_exclusive_u64(addr, new, old),
+        _ => env.write_exclusive_u128(addr, value, expected),
+    }
+}
+
+/// The bytes of a pair of registers in memory.
+const fn join_pair(width: PairWidth, first: u64, second: u64) -> u128 {
     match width {
-        MemWidth::B => env.write_exclusive_u8(addr, low_u8_64(value), low_u8_64(expected)),
-        MemWidth::H => env.write_exclusive_u16(addr, low_u16_64(value), low_u16_64(expected)),
-        MemWidth::W => env.write_exclusive_u32(addr, low_u32_64(value), low_u32_64(expected)),
-        MemWidth::X => env.write_exclusive_u64(addr, value, expected),
+        PairWidth::W64 => join_u128(join_u64(low_u32_64(first), low_u32_64(second)), 0),
+        PairWidth::X128 => join_u128(first, second),
+    }
+}
+
+const fn split_pair(width: PairWidth, value: u128) -> (u64, u64) {
+    let (lo, hi) = split_u128(value);
+    match width {
+        PairWidth::W64 => (lo & 0xFFFF_FFFF, lo >> 32),
+        PairWidth::X128 => (lo, hi),
     }
 }
 
@@ -436,20 +521,28 @@ fn signed_cmp_select(width: MemWidth, obs: u64, opnd: u64, take_max: bool) -> u6
 }
 
 /// Executes a decoded Exclusive, Ordered, or LSE Atomic instruction.
-pub(crate) fn execute<E: CpuEnv>(
+pub(crate) fn execute<M: ExclusiveMemory>(
     core: &mut InterpA64,
-    env: &mut E,
+    mem: &mut M,
     pc: GuestVAddr,
     inst: AtomicInst,
 ) -> Result<ExecStep, HaltReason> {
+    let faulted = |fault| HaltReason::MemoryFault { pc, fault };
     let next_seq = GuestVAddr::new(pc.get().wrapping_add(4));
     match inst {
-        AtomicInst::LoadExcl { width, rn, rt } => exec_load_excl(core, env, pc, width, rn, rt)?,
-        AtomicInst::StoreExcl { width, rs, rn, rt } => {
-            exec_store_excl(core, env, pc, width, rs, rn, rt)?;
+        AtomicInst::LoadExcl { width, rn, rt } => {
+            let value = load_exclusive(core, mem, pc, rn, width_bytes(width))?;
+            core.write_gpr_or_zr(rt, split_u128(value).0);
         }
         AtomicInst::LoadExclPair { width, rn, rt, rt2 } => {
-            exec_load_excl_pair(core, env, pc, width, rn, rt, rt2)?;
+            let value = load_exclusive(core, mem, pc, rn, pair_bytes(width))?;
+            let (first, second) = split_pair(width, value);
+            core.write_gpr_or_zr(rt, first);
+            core.write_gpr_or_zr(rt2, second);
+        }
+        AtomicInst::StoreExcl { width, rs, rn, rt } => {
+            let value = u128::from(core.read_gpr_or_zr(rt));
+            store_exclusive(core, mem, pc, (rs, rn), width_bytes(width), value)?;
         }
         AtomicInst::StoreExclPair {
             width,
@@ -457,17 +550,21 @@ pub(crate) fn execute<E: CpuEnv>(
             rn,
             rt,
             rt2,
-        } => exec_store_excl_pair(core, env, pc, width, rs, rn, (rt, rt2))?,
+        } => {
+            let value = join_pair(width, core.read_gpr_or_zr(rt), core.read_gpr_or_zr(rt2));
+            store_exclusive(core, mem, pc, (rs, rn), pair_bytes(width), value)?;
+        }
         AtomicInst::LoadOrdered { width, rn, rt } => {
             let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
             check_align(pc, addr, width_bytes(width), MemoryAccessKind::Read)?;
+            let env = mem.env();
             let val = match width {
                 MemWidth::B => env.read_u8(addr).map(u64::from),
                 MemWidth::H => env.read_u16(addr).map(u64::from),
                 MemWidth::W => env.read_u32(addr).map(u64::from),
                 MemWidth::X => env.read_u64(addr),
             }
-            .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+            .map_err(faulted)?;
             fence(Ordering::Acquire);
             core.write_gpr_or_zr(rt, val);
         }
@@ -475,6 +572,7 @@ pub(crate) fn execute<E: CpuEnv>(
             let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
             check_align(pc, addr, width_bytes(width), MemoryAccessKind::Write)?;
             let val = core.read_gpr_or_zr(rt);
+            let env = mem.env();
             fence(Ordering::Release);
             match width {
                 MemWidth::B => env.write_u8(addr, low_u8_64(val)),
@@ -482,322 +580,116 @@ pub(crate) fn execute<E: CpuEnv>(
                 MemWidth::W => env.write_u32(addr, low_u32_64(val)),
                 MemWidth::X => env.write_u64(addr, val),
             }
-            .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+            .map_err(faulted)?;
             // A later ordered load may not be seen before this store.
             fence(Ordering::SeqCst);
         }
-        AtomicInst::Cas { width, rs, rn, rt } => exec_cas(core, env, pc, width, rs, rn, rt)?,
-        AtomicInst::Casp { width, rs, rn, rt } => exec_casp(core, env, pc, width, rs, rn, rt)?,
+        AtomicInst::Cas { width, rs, rn, rt } => {
+            let expected = mask_width(core.read_gpr_or_zr(rs), width).into();
+            let desired = mask_width(core.read_gpr_or_zr(rt), width).into();
+            let observed = exchange(core, mem, pc, rn, width_bytes(width), |observed| {
+                if observed == expected {
+                    desired
+                } else {
+                    observed
+                }
+            })?;
+            core.write_gpr_or_zr(rs, split_u128(observed).0);
+        }
+        AtomicInst::Casp { width, rs, rn, rt } => {
+            let pair = |core: &InterpA64, first: u8| {
+                let second = core.read_gpr_or_zr(first.wrapping_add(1));
+                join_pair(width, core.read_gpr_or_zr(first), second)
+            };
+            let (expected, desired) = (pair(core, rs), pair(core, rt));
+            let observed = exchange(core, mem, pc, rn, pair_bytes(width), |observed| {
+                if observed == expected {
+                    desired
+                } else {
+                    observed
+                }
+            })?;
+            let (first, second) = split_pair(width, observed);
+            core.write_gpr_or_zr(rs, first);
+            core.write_gpr_or_zr(rs.wrapping_add(1), second);
+        }
         AtomicInst::LseRmw {
             op,
             width,
             rs,
             rn,
             rt,
-        } => exec_lse_rmw(core, env, pc, op, width, (rs, rn, rt))?,
+        } => {
+            let operand = core.read_gpr_or_zr(rs);
+            let observed = exchange(core, mem, pc, rn, width_bytes(width), |observed| {
+                apply_lse_op(op, width, split_u128(observed).0, operand).into()
+            })?;
+            core.write_gpr_or_zr(rt, split_u128(observed).0);
+        }
     }
     Ok(ExecStep::NextPc(next_seq))
 }
 
-fn exec_load_excl<E: CpuEnv>(
-    core: &mut InterpA64,
-    env: &mut E,
+fn load_exclusive<M: ExclusiveMemory>(
+    core: &InterpA64,
+    mem: &mut M,
     pc: GuestVAddr,
-    width: MemWidth,
     rn: u8,
-    rt: u8,
-) -> Result<(), HaltReason> {
+    size: u8,
+) -> Result<u128, HaltReason> {
     let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
-    let size = width_bytes(width);
     check_align(pc, addr, size, MemoryAccessKind::Read)?;
-    let val =
-        read_excl_width(env, addr, width).map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+    let value = (mem.load(addr, size)).map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
     // As `LDAXR`: more order than `LDXR` asks for, which costs nothing on this host.
     fence(Ordering::Acquire);
-    core.set_exclusive(ExclusiveReservation {
-        addr,
-        size,
-        expected: u128::from(val),
-    });
-    core.write_gpr_or_zr(rt, val);
-    Ok(())
+    Ok(value)
 }
 
-fn exec_store_excl<E: CpuEnv>(
+fn store_exclusive<M: ExclusiveMemory>(
     core: &mut InterpA64,
-    env: &mut E,
+    mem: &mut M,
     pc: GuestVAddr,
-    width: MemWidth,
-    rs: u8,
-    rn: u8,
-    rt: u8,
+    (rs, rn): (u8, u8),
+    size: u8,
+    value: u128,
 ) -> Result<(), HaltReason> {
     let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
-    let size = width_bytes(width);
     check_align(pc, addr, size, MemoryAccessKind::Write)?;
-    let Some(res) = core.exclusive() else {
-        core.write_gpr_or_zr(rs, 1);
-        return Ok(());
-    };
-    if res.addr != addr || res.size != size {
-        core.clear_local_exclusive();
-        env.clear_exclusive();
-        core.write_gpr_or_zr(rs, 1);
-        return Ok(());
-    }
-    let val = core.read_gpr_or_zr(rt);
-    let (expected_lo, _) = split_u128(res.expected);
     fence(Ordering::Release);
-    let committed = write_excl_width(env, addr, width, val, expected_lo)
-        .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
-    core.clear_local_exclusive();
-    core.write_gpr_or_zr(rs, u64::from(!committed));
+    let stored =
+        (mem.store(addr, size, value)).map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+    core.write_gpr_or_zr(rs, u64::from(!stored));
     Ok(())
 }
 
-fn exec_load_excl_pair<E: CpuEnv>(
-    core: &mut InterpA64,
-    env: &mut E,
+/// Puts what `replace` makes of the value in memory in its place, in one step for all cores, and
+/// returns the old one. As an exclusive load and store that try again: the reservations of other
+/// cores on these bytes end, and so does the one that this core had.
+fn exchange<M: ExclusiveMemory>(
+    core: &InterpA64,
+    mem: &mut M,
     pc: GuestVAddr,
-    width: PairWidth,
     rn: u8,
-    rt: u8,
-    rt2: u8,
-) -> Result<(), HaltReason> {
+    size: u8,
+    replace: impl Fn(u128) -> u128,
+) -> Result<u128, HaltReason> {
     let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
-    let size = pair_bytes(width);
+    // The read comes first, so a fault is one of a read (as in DynarmicA64).
     check_align(pc, addr, size, MemoryAccessKind::Read)?;
-    let (lo, hi, expected) = match width {
-        PairWidth::W64 => {
-            let raw = env
-                .read_exclusive_u64(addr)
-                .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
-            (raw & 0xFFFF_FFFF, raw >> 32, u128::from(raw))
+    let result = loop {
+        let attempt = (mem.load(addr, size))
+            .and_then(|observed| Ok((observed, mem.store(addr, size, replace(observed))?)));
+        match attempt {
+            Ok((observed, true)) => break Ok(observed),
+            Ok((_, false)) => {}
+            Err(fault) => break Err(HaltReason::MemoryFault { pc, fault }),
         }
-        PairWidth::X128 => {
-            let raw = env
-                .read_exclusive_u128(addr)
-                .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
-            let (lo, hi) = split_u128(raw);
-            (lo, hi, raw)
+        if let Some(active) = core.active_interrupt() {
+            break Err(HaltReason::Interrupt(active));
         }
     };
-    fence(Ordering::Acquire);
-    core.set_exclusive(ExclusiveReservation {
-        addr,
-        size,
-        expected,
-    });
-    core.write_gpr_or_zr(rt, lo);
-    core.write_gpr_or_zr(rt2, hi);
-    Ok(())
-}
-
-fn exec_store_excl_pair<E: CpuEnv>(
-    core: &mut InterpA64,
-    env: &mut E,
-    pc: GuestVAddr,
-    width: PairWidth,
-    rs: u8,
-    rn: u8,
-    (rt, rt2): (u8, u8),
-) -> Result<(), HaltReason> {
-    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
-    let size = pair_bytes(width);
-    check_align(pc, addr, size, MemoryAccessKind::Write)?;
-    let Some(res) = core.exclusive() else {
-        core.write_gpr_or_zr(rs, 1);
-        return Ok(());
-    };
-    if res.addr != addr || res.size != size {
-        core.clear_local_exclusive();
-        env.clear_exclusive();
-        core.write_gpr_or_zr(rs, 1);
-        return Ok(());
-    }
-    let v1 = core.read_gpr_or_zr(rt);
-    let v2 = core.read_gpr_or_zr(rt2);
-    fence(Ordering::Release);
-    let committed = match width {
-        PairWidth::W64 => {
-            let packed = join_u64(low_u32_64(v1), low_u32_64(v2));
-            let (expected_lo, _) = split_u128(res.expected);
-            env.write_exclusive_u64(addr, packed, expected_lo)
-        }
-        PairWidth::X128 => {
-            let packed = join_u128(v1, v2);
-            env.write_exclusive_u128(addr, packed, res.expected)
-        }
-    }
-    .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
-    core.clear_local_exclusive();
-    core.write_gpr_or_zr(rs, u64::from(!committed));
-    Ok(())
-}
-
-fn exec_cas<E: CpuEnv>(
-    core: &mut InterpA64,
-    env: &mut E,
-    pc: GuestVAddr,
-    width: MemWidth,
-    rs: u8,
-    rn: u8,
-    rt: u8,
-) -> Result<(), HaltReason> {
-    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
-    // First architectural phase of atomic RMW/CAS is the exclusive read
-    // (aligned with CpuEnv::read_exclusive_* and DynarmicA64).
-    check_align(pc, addr, width_bytes(width), MemoryAccessKind::Read)?;
-    let expected = mask_width(core.read_gpr_or_zr(rs), width);
-    let desired = mask_width(core.read_gpr_or_zr(rt), width);
-    loop {
-        let observed = read_excl_width(env, addr, width).map_err(|fault| {
-            core.clear_local_exclusive();
-            HaltReason::MemoryFault { pc, fault }
-        })?;
-        let replacement = if observed == expected {
-            desired
-        } else {
-            observed
-        };
-        let committed =
-            write_excl_width(env, addr, width, replacement, observed).map_err(|fault| {
-                core.clear_local_exclusive();
-                env.clear_exclusive();
-                HaltReason::MemoryFault { pc, fault }
-            })?;
-        if committed {
-            core.clear_local_exclusive();
-            env.clear_exclusive();
-            core.write_gpr_or_zr(rs, observed);
-            return Ok(());
-        }
-        if let Some(active) = core.active_interrupt() {
-            core.clear_local_exclusive();
-            env.clear_exclusive();
-            return Err(HaltReason::Interrupt(active));
-        }
-    }
-}
-
-fn exec_casp<E: CpuEnv>(
-    core: &mut InterpA64,
-    env: &mut E,
-    pc: GuestVAddr,
-    width: PairWidth,
-    rs: u8,
-    rn: u8,
-    rt: u8,
-) -> Result<(), HaltReason> {
-    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
-    // First architectural phase of atomic RMW/CAS is the exclusive read
-    // (aligned with CpuEnv::read_exclusive_* and DynarmicA64).
-    check_align(pc, addr, pair_bytes(width), MemoryAccessKind::Read)?;
-    let rs2 = rs.wrapping_add(1);
-    let rt2 = rt.wrapping_add(1);
-    let exp_lo = core.read_gpr_or_zr(rs);
-    let exp_hi = core.read_gpr_or_zr(rs2);
-    let des_lo = core.read_gpr_or_zr(rt);
-    let des_hi = core.read_gpr_or_zr(rt2);
-
-    loop {
-        let (committed, obs_lo, obs_hi) = match width {
-            PairWidth::W64 => {
-                let expected = join_u64(low_u32_64(exp_lo), low_u32_64(exp_hi));
-                let desired = join_u64(low_u32_64(des_lo), low_u32_64(des_hi));
-                let observed = env.read_exclusive_u64(addr).map_err(|fault| {
-                    core.clear_local_exclusive();
-                    HaltReason::MemoryFault { pc, fault }
-                })?;
-                let replacement = if observed == expected {
-                    desired
-                } else {
-                    observed
-                };
-                let ok = env
-                    .write_exclusive_u64(addr, replacement, observed)
-                    .map_err(|fault| {
-                        core.clear_local_exclusive();
-                        env.clear_exclusive();
-                        HaltReason::MemoryFault { pc, fault }
-                    })?;
-                (ok, observed & 0xFFFF_FFFF, observed >> 32)
-            }
-            PairWidth::X128 => {
-                let expected = join_u128(exp_lo, exp_hi);
-                let desired = join_u128(des_lo, des_hi);
-                let observed = env.read_exclusive_u128(addr).map_err(|fault| {
-                    core.clear_local_exclusive();
-                    HaltReason::MemoryFault { pc, fault }
-                })?;
-                let replacement = if observed == expected {
-                    desired
-                } else {
-                    observed
-                };
-                let ok = env
-                    .write_exclusive_u128(addr, replacement, observed)
-                    .map_err(|fault| {
-                        core.clear_local_exclusive();
-                        env.clear_exclusive();
-                        HaltReason::MemoryFault { pc, fault }
-                    })?;
-                let (lo, hi) = split_u128(observed);
-                (ok, lo, hi)
-            }
-        };
-        if committed {
-            core.clear_local_exclusive();
-            env.clear_exclusive();
-            core.write_gpr_or_zr(rs, obs_lo);
-            core.write_gpr_or_zr(rs2, obs_hi);
-            return Ok(());
-        }
-        if let Some(active) = core.active_interrupt() {
-            core.clear_local_exclusive();
-            env.clear_exclusive();
-            return Err(HaltReason::Interrupt(active));
-        }
-    }
-}
-
-fn exec_lse_rmw<E: CpuEnv>(
-    core: &mut InterpA64,
-    env: &mut E,
-    pc: GuestVAddr,
-    op: LseOp,
-    width: MemWidth,
-    (rs, rn, rt): (u8, u8, u8),
-) -> Result<(), HaltReason> {
-    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
-    // First architectural phase of atomic RMW/CAS is the exclusive read
-    // (aligned with CpuEnv::read_exclusive_* and DynarmicA64).
-    check_align(pc, addr, width_bytes(width), MemoryAccessKind::Read)?;
-    let operand = core.read_gpr_or_zr(rs);
-    loop {
-        let observed = read_excl_width(env, addr, width).map_err(|fault| {
-            core.clear_local_exclusive();
-            HaltReason::MemoryFault { pc, fault }
-        })?;
-        let replacement = apply_lse_op(op, width, observed, operand);
-        let committed =
-            write_excl_width(env, addr, width, replacement, observed).map_err(|fault| {
-                core.clear_local_exclusive();
-                env.clear_exclusive();
-                HaltReason::MemoryFault { pc, fault }
-            })?;
-        if committed {
-            core.clear_local_exclusive();
-            env.clear_exclusive();
-            core.write_gpr_or_zr(rt, observed);
-            return Ok(());
-        }
-        if let Some(active) = core.active_interrupt() {
-            core.clear_local_exclusive();
-            env.clear_exclusive();
-            return Err(HaltReason::Interrupt(active));
-        }
-    }
+    mem.clear();
+    result
 }
 
 #[cfg(test)]
@@ -2009,6 +1901,8 @@ mod tests {
     struct Holder {
         held: Option<u128>,
         calls: Vec<(&'static str, u128)>,
+        /// Reservations that somebody else's store ends at once.
+        losses: u32,
     }
 
     impl BlockOwner for Holder {
@@ -2020,11 +1914,19 @@ mod tests {
         }
         fn keep_exclusive(&mut self, value: u128) {
             self.calls.push(("keep", value));
-            self.held = Some(value);
+            self.held = match self.losses.checked_sub(1) {
+                Some(left) => {
+                    self.losses = left;
+                    None
+                }
+                None => Some(value),
+            };
         }
-        fn take_exclusive(&mut self, addr: GuestVAddr) -> Option<u128> {
-            self.calls.push(("take", addr.get().into()));
-            self.held.take()
+        fn store_exclusive(&mut self, addr: GuestVAddr, mut store: impl FnMut(u128) -> bool) {
+            self.calls.push(("store", addr.get().into()));
+            if let Some(expected) = self.held.take() {
+                store(expected);
+            }
         }
         fn clear_exclusive(&mut self) {
             self.calls.push(("clear", 0));
@@ -2096,7 +1998,7 @@ mod tests {
                 (5, 0x2222_2222_2222_2222),
             ];
             let ctx = run_for(&mut owner, &mut env, &[store], &words);
-            assert_eq!(owner.calls[0], ("take", data), "{size} bytes");
+            assert_eq!(owner.calls[0], ("store", data), "{size} bytes");
             assert_eq!(ctx.x[4], 0, "{size} bytes: the store goes through");
             let after: [u8; 16] = env.read_bytes(GuestVAddr::new(DATA_BASE)).unwrap();
             assert!(after[..size].iter().all(|b| matches!(b, 0x11 | 0x22)));
@@ -2107,11 +2009,40 @@ mod tests {
             let ctx = run_for(&mut owner, &mut env, &[load, 0xD503_3F5F, store], &words);
             assert_eq!(ctx.x[4], 1, "{size} bytes: CLREX in between");
             let calls: Vec<&str> = owner.calls.iter().map(|call| call.0).collect();
-            assert_eq!(calls, ["mark", "keep", "clear", "take", "clear"]);
+            assert_eq!(calls, ["mark", "keep", "clear", "store", "clear"]);
             // The owner lost it, although this environment still has its own.
             env.phys_res = Some((GuestVAddr::new(DATA_BASE), u8::try_from(size).unwrap()));
             let ctx = run_for(&mut owner, &mut env, &[store], &words);
             assert_eq!(ctx.x[4], 1, "{size} bytes: no reservation");
+        }
+    }
+
+    #[test]
+    fn an_atomic_uses_the_reservation_of_the_owner() {
+        let data = u128::from(DATA_BASE);
+        for (name, code, expected) in [
+            ("ldadd x2, x0, [x1]", 0xF822_0020, (15, 5)),
+            ("swp x2, x0, [x1]", 0xF822_8020, (10, 5)),
+            ("cas x3, x2, [x1]", 0xC8A3_7C22, (10, 0)),
+            ("cas x4, x2, [x1], another value", 0xC8A4_7C22, (5, 0)),
+            ("casp x6, x7, x2, x3, [x1]", 0x4826_7C22, (5, 0)),
+            ("casp w8, w9, w2, w3, [x1]", 0x0828_7C22, (0x5_0000_000A, 0)),
+        ] {
+            let mut env = AtomicEnv::new();
+            env.put_bytes(DATA_BASE, &5_u128.to_le_bytes());
+            let mut owner = Holder {
+                losses: 1,
+                ..Holder::default()
+            };
+            let x = [(2, 10), (3, 5), (4, 6), (6, 5), (7, 1), (8, 5)];
+            let ctx = run_for(&mut owner, &mut env, &[code], &x);
+            let after = u64::from_le_bytes(env.read_bytes(GuestVAddr::new(DATA_BASE)).unwrap());
+            assert_eq!((after, ctx.x[0]), expected, "{name}");
+            let attempt = [("mark", data), ("keep", 5), ("store", data)];
+            // The first attempt loses it. The last two are of the instruction and of the SVC.
+            let calls = [&attempt[..], &attempt, &[("clear", 0), ("clear", 0)]].concat();
+            assert_eq!(owner.calls, calls, "{name}");
+            assert_eq!(env.write_excl_calls, 1, "{name}");
         }
     }
 

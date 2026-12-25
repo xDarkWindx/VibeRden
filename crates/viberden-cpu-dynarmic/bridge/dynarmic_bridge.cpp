@@ -25,7 +25,7 @@
 #pragma comment(linker, "/export:viberden_dynarmic_enter_cold_block")
 #pragma comment(linker, "/export:viberden_dynarmic_mark_exclusive")
 #pragma comment(linker, "/export:viberden_dynarmic_keep_exclusive")
-#pragma comment(linker, "/export:viberden_dynarmic_take_exclusive")
+#pragma comment(linker, "/export:viberden_dynarmic_store_exclusive")
 #pragma comment(linker, "/export:viberden_dynarmic_code_stats")
 #endif
 #pragma comment(linker, "/export:viberden_dynarmic_a32_query_abi")
@@ -1424,27 +1424,26 @@ VIBERDEN_API uint32_t viberden_dynarmic_keep_exclusive(ViberdenDynarmicHandle* h
     return VIBERDEN_STATUS_OK;
 }
 
-VIBERDEN_API uint32_t viberden_dynarmic_take_exclusive(
+VIBERDEN_API uint32_t viberden_dynarmic_store_exclusive(
     ViberdenDynarmicHandle* handle,
     uint64_t vaddr,
-    uint64_t* out_expected) {
-    if (handle == nullptr || out_expected == nullptr || !handle->jit) {
+    ViberdenExclusiveStoreFn store,
+    void* store_data) {
+    if (handle == nullptr || store == nullptr || !handle->jit) {
         return 0;
     }
     if (!handle->inline_exclusives) {
+        // The callbacks hold the reservations of all cores, and `store` goes through them.
         const bool held = handle->exclusive_armed;
-        out_expected[0] = handle->exclusive_expected[0];
-        out_expected[1] = handle->exclusive_expected[1];
+        const uint64_t lo = handle->exclusive_expected[0];
+        const uint64_t hi = handle->exclusive_expected[1];
         handle->ClearLocalExclusive();
-        return held ? 1 : 0;
+        return held && store(store_data, lo, hi) != 0 ? 1 : 0;
     }
-    const auto kept = handle->jit->TakeExclusive(vaddr);
-    if (!kept) {
-        return 0;
-    }
-    out_expected[0] = (*kept)[0];
-    out_expected[1] = (*kept)[1];
-    return 1;
+    const bool stored = handle->jit->StoreExclusive(vaddr, [&](Dynarmic::A64::Vector expected) {
+        return store(store_data, expected[0], expected[1]) != 0;
+    });
+    return stored ? 1 : 0;
 }
 
 VIBERDEN_API uint32_t viberden_dynarmic_code_stats(

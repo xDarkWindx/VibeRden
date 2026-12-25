@@ -909,6 +909,10 @@ pub struct ViberdenCodeStats {
 
 const _: () = assert!(size_of::<ViberdenCodeStats>() == 40);
 
+/// `ViberdenExclusiveStoreFn(store_data, expected_lo, expected_hi)`: makes the store and returns 1 if
+/// memory held that value.
+pub type ExclusiveStoreFn = unsafe extern "C" fn(*mut c_void, u64, u64) -> u32;
+
 /// The functions of an image that leaves cold blocks to the caller
 /// ([`CONFIG_FLAG_INTERPRET_COLD_BLOCKS`]).
 #[derive(Debug, Clone, Copy)]
@@ -919,8 +923,13 @@ pub struct ColdBlockVtable {
     pub mark_exclusive: unsafe extern "C" fn(*mut ViberdenDynarmicHandle, u64) -> u32,
     /// `viberden_dynarmic_keep_exclusive(handle, lo, hi)`.
     pub keep_exclusive: unsafe extern "C" fn(*mut ViberdenDynarmicHandle, u64, u64) -> u32,
-    /// `viberden_dynarmic_take_exclusive(handle, vaddr, out_expected)`.
-    pub take_exclusive: unsafe extern "C" fn(*mut ViberdenDynarmicHandle, u64, *mut u64) -> u32,
+    /// `viberden_dynarmic_store_exclusive(handle, vaddr, store, store_data)`.
+    pub store_exclusive: unsafe extern "C" fn(
+        *mut ViberdenDynarmicHandle,
+        u64,
+        ExclusiveStoreFn,
+        *mut c_void,
+    ) -> u32,
     /// `viberden_dynarmic_code_stats(handle, out_stats)`.
     pub code_stats:
         unsafe extern "C" fn(*const ViberdenDynarmicHandle, *mut ViberdenCodeStats) -> u32,

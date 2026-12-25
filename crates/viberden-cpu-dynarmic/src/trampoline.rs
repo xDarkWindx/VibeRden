@@ -7,15 +7,16 @@
 //! and explicitly zero-initializes all out-parameters via `ptr::write` on `VIBERDEN_CB_FAULT` and
 //! `VIBERDEN_CB_PANIC` (`[B5]`, `[D3]`).
 
+use std::any::Any;
 use std::ffi::c_void;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use viberden_types::addr::GuestVAddr;
 use viberden_types::cpu::{CpuEnv, CpuMemoryFault, u128_from_le_u64_pair, u128_to_le_u64_pair};
 
 use crate::abi::{
-    VIBERDEN_CB_FAULT, VIBERDEN_CB_OK, VIBERDEN_CB_PANIC, VIBERDEN_DYNARMIC_ABI_VERSION,
-    ViberdenDynarmicCallbacks, ViberdenMemoryFaultOut,
+    ExclusiveStoreFn, VIBERDEN_CB_FAULT, VIBERDEN_CB_OK, VIBERDEN_CB_PANIC,
+    VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenDynarmicCallbacks, ViberdenMemoryFaultOut,
 };
 use crate::convert::{data_cache_op_from_raw, instruction_cache_op_from_raw};
 
@@ -30,6 +31,39 @@ unsafe fn write_if_non_null<T: Copy>(ptr: *mut T, value: T) {
         unsafe {
             ptr.write(value);
         }
+    }
+}
+
+/// Calls `call` with `store` as a callback for the exclusive store of a block that the interpreter
+/// runs. A panic of `store` goes on once `call` has returned: the library holds a lock around it.
+pub(crate) fn with_store_callback<F: FnMut(u128) -> bool>(
+    store: F,
+    call: impl FnOnce(ExclusiveStoreFn, *mut c_void),
+) {
+    struct Store<F> {
+        store: F,
+        panic: Option<Box<dyn Any + Send>>,
+    }
+
+    unsafe extern "C" fn callback<F: FnMut(u128) -> bool>(
+        data: *mut c_void,
+        expected_lo: u64,
+        expected_hi: u64,
+    ) -> u32 {
+        // SAFETY: `data` is the `Store<F>` below, which nobody else uses until `call` returns.
+        let store = unsafe { &mut *data.cast::<Store<F>>() };
+        let expected = u128_from_le_u64_pair([expected_lo, expected_hi]);
+        let stored = catch_unwind(AssertUnwindSafe(|| (store.store)(expected)));
+        u32::from(stored.unwrap_or_else(|panic| {
+            store.panic = Some(panic);
+            false
+        }))
+    }
+
+    let mut store = Store { store, panic: None };
+    call(callback::<F>, (&raw mut store).cast());
+    if let Some(panic) = store.panic {
+        resume_unwind(panic);
     }
 }
 

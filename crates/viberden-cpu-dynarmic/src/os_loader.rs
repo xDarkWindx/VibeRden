@@ -63,7 +63,7 @@ const SYM_CLEAR_EXCLUSIVE_STATE: &CStr = c"viberden_dynarmic_clear_exclusive_sta
 const SYM_ENTER_COLD_BLOCK: &CStr = c"viberden_dynarmic_enter_cold_block";
 const SYM_MARK_EXCLUSIVE: &CStr = c"viberden_dynarmic_mark_exclusive";
 const SYM_KEEP_EXCLUSIVE: &CStr = c"viberden_dynarmic_keep_exclusive";
-const SYM_TAKE_EXCLUSIVE: &CStr = c"viberden_dynarmic_take_exclusive";
+const SYM_STORE_EXCLUSIVE: &CStr = c"viberden_dynarmic_store_exclusive";
 const SYM_CODE_STATS: &CStr = c"viberden_dynarmic_code_stats";
 
 const SYM_A32_QUERY_ABI: &CStr = c"viberden_dynarmic_a32_query_abi";
@@ -179,7 +179,7 @@ unsafe fn resolve_cold_blocks<R: SymbolResolver>(
         // SAFETY: Same invariant.
         keep_exclusive: unsafe { resolve_typed(resolver, SYM_KEEP_EXCLUSIVE) }?,
         // SAFETY: Same invariant.
-        take_exclusive: unsafe { resolve_typed(resolver, SYM_TAKE_EXCLUSIVE) }?,
+        store_exclusive: unsafe { resolve_typed(resolver, SYM_STORE_EXCLUSIVE) }?,
         // SAFETY: Same invariant.
         code_stats: unsafe { resolve_typed(resolver, SYM_CODE_STATS) }?,
     }))

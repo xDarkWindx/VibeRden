@@ -29,7 +29,7 @@ use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
     CodeStats, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuInterruptController,
     CpuInterruptHandle, CpuStateError, HaltReason, InternalFaultKind, InterruptControlError,
-    InterruptMask, InterruptWake, u128_from_le_u64_pair, u128_to_le_u64_pair,
+    InterruptMask, InterruptWake, u128_to_le_u64_pair,
 };
 
 pub use a32::DynarmicA32;
@@ -53,6 +53,7 @@ pub use library::{
 };
 pub use os_loader::library_close_failures;
 pub use trampoline::build_callbacks;
+use trampoline::with_store_callback;
 
 use abi::{
     CONFIG_FLAG_INTERPRET_COLD_BLOCKS, ColdBlockVtable, CoreClearExclusiveStateFn,
@@ -596,13 +597,12 @@ impl BlockOwner for ColdBlockOwner<'_> {
         unsafe { (self.functions.keep_exclusive)(self.handle, lo, hi) };
     }
 
-    fn take_exclusive(&mut self, addr: GuestVAddr) -> Option<u128> {
-        let mut expected = [0_u64; 2];
-        // SAFETY: see `handle`; `expected` has room for the two words.
-        let held = unsafe {
-            (self.functions.take_exclusive)(self.handle, addr.get(), expected.as_mut_ptr())
-        };
-        (held != 0).then(|| u128_from_le_u64_pair(expected))
+    fn store_exclusive(&mut self, addr: GuestVAddr, store: impl FnMut(u128) -> bool) {
+        let (function, data) = (self.functions.store_exclusive, addr.get());
+        // SAFETY: see `handle`; the call returns before `with_store_callback` does.
+        with_store_callback(store, |callback, store| unsafe {
+            function(self.handle, data, callback, store);
+        });
     }
 
     fn clear_exclusive(&mut self) {

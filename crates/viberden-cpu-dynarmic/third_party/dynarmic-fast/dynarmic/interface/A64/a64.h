@@ -11,8 +11,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -73,8 +73,9 @@ public:
     void MarkExclusive(VAddr vaddr);
     void KeepExclusiveValue(Vector value);
     /// An exclusive store that the owner does for this core: ends its reservation, and if it was on
-    /// `vaddr` and still held, those of all cores there, and returns the value to compare with.
-    std::optional<Vector> TakeExclusive(VAddr vaddr);
+    /// `vaddr` and still held, those of all cores there. Then `store` gets the value to compare with
+    /// and says whether it made the store. The monitor stays locked meanwhile, as for generated code.
+    bool StoreExclusive(VAddr vaddr, const std::function<bool(Vector expected)>& store);
 
     /// What the core did instead of running generated code.
     struct CodeStats {

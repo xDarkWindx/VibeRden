@@ -6,7 +6,7 @@
 //! and in the 3-stage `viberden-gpu-front || viberden-gpu-back || viberden-vk-worker` runtime.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use viberden_types::GpuVAddr;
@@ -93,16 +93,26 @@ impl QueuedFrontDiag {
 
 /// Shared monotonic completion progress published by `GPUBack` and waited on by `GPUFront`.
 ///
-/// Uses a lock-free fast path (`consumed_seq >= target_seq` and `waiter_count == 0`) with a
-/// Dekker-ordered `SeqCst` handshake so `advance_to` never locks when nobody is waiting and
-/// `wait_for` can never miss a wakeup or hang after `mark_disconnected`.
-#[derive(Debug, Default)]
+/// Uses a lock-free fast path (`consumed_seq >= target_seq`, and nobody waits for a sequence that
+/// was reached) with a Dekker-ordered `SeqCst` handshake so `advance_to` never locks before it is
+/// far enough for somebody and `wait_for` can never miss a wakeup or hang after
+/// `mark_disconnected`.
+#[derive(Debug)]
 pub struct BackStageProgress {
     consumed_seq: AtomicU64,
-    waiter_count: AtomicUsize,
+    /// The lowest sequence that somebody waits for, [`NOBODY_WAITS`] without one.
+    wanted_seq: AtomicU64,
     disconnected: AtomicBool,
     wait_mu: Mutex<()>,
     wait_cv: Condvar,
+}
+
+const NOBODY_WAITS: u64 = u64::MAX;
+
+impl Default for BackStageProgress {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BackStageProgress {
@@ -111,7 +121,7 @@ impl BackStageProgress {
     pub const fn new() -> Self {
         Self {
             consumed_seq: AtomicU64::new(0),
-            waiter_count: AtomicUsize::new(0),
+            wanted_seq: AtomicU64::new(NOBODY_WAITS),
             disconnected: AtomicBool::new(false),
             wait_mu: Mutex::new(()),
             wait_cv: Condvar::new(),
@@ -132,18 +142,22 @@ impl BackStageProgress {
         self.disconnected.load(Ordering::Acquire)
     }
 
-    /// Advances `consumed_seq` monotonically to at least `seq` and wakes any waiting `GPUFront`
-    /// thread. Lock-free when no waiter is parked.
+    /// Advances `consumed_seq` monotonically to at least `seq` and wakes a `GPUFront` thread that
+    /// waits for no more than that. Returns whether there was one.
     #[inline]
-    pub fn advance_to(&self, seq: u64) {
-        self.consumed_seq.fetch_max(seq, Ordering::SeqCst);
-        if self.waiter_count.load(Ordering::SeqCst) > 0 {
+    pub fn advance_to(&self, seq: u64) -> bool {
+        let consumed = self.consumed_seq.fetch_max(seq, Ordering::SeqCst).max(seq);
+        let is_wanted = self.wanted_seq.load(Ordering::SeqCst) <= consumed;
+        if is_wanted {
             let _guard = self
                 .wait_mu
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Whoever waits for more says so again.
+            self.wanted_seq.store(NOBODY_WAITS, Ordering::SeqCst);
             self.wait_cv.notify_all();
         }
+        is_wanted
     }
 
     /// Marks `GPUBack` as disconnected and wakes every waiter immediately so `GPUFront` returns an
@@ -180,9 +194,15 @@ impl BackStageProgress {
             .wait_mu
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.waiter_count.fetch_add(1, Ordering::SeqCst);
+        let is_reached = || self.consumed_seq.load(Ordering::SeqCst) >= target_seq;
         let res = loop {
-            if self.consumed_seq.load(Ordering::SeqCst) >= target_seq {
+            // Whoever is there already wants nothing more. The second look is for a batch that
+            // ended before it could see who waits for it.
+            if is_reached() {
+                break Ok(());
+            }
+            self.wanted_seq.fetch_min(target_seq, Ordering::SeqCst);
+            if is_reached() {
                 break Ok(());
             }
             if self.disconnected.load(Ordering::SeqCst) {
@@ -193,7 +213,6 @@ impl BackStageProgress {
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         };
-        self.waiter_count.fetch_sub(1, Ordering::Release);
         drop(guard);
         res
     }
@@ -884,7 +903,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::mpsc::{self, Receiver, SyncSender};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use viberden_hw_spec::maxwell::{
         GpfifoEntry, MaxwellEngineClass, MethodHeader, SubmissionMode, ampere_compute_reg, dma_reg,
@@ -2442,6 +2461,43 @@ mod tests {
             Err(GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn only_the_batch_that_somebody_waits_for_wakes_them() {
+        use std::sync::atomic::Ordering;
+
+        let progress = Arc::new(BackStageProgress::new());
+        let until_wanted = |seq: u64| {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while progress.wanted_seq.load(Ordering::SeqCst) != seq {
+                assert!(Instant::now() < limit, "nobody waits for {seq}");
+                std::thread::yield_now();
+            }
+        };
+        assert!(!progress.advance_to(1));
+        let wait_for = |seq: u64| {
+            let waiter = Arc::clone(&progress);
+            let handle = std::thread::spawn(move || {
+                waiter.wait_for(seq).unwrap();
+                waiter.consumed_seq()
+            });
+            until_wanted(seq);
+            handle
+        };
+        let last = wait_for(20);
+        let first = wait_for(10);
+        assert!((2..10).all(|seq| !progress.advance_to(seq)));
+        assert!(progress.advance_to(10));
+        assert_eq!(first.join().unwrap(), 10);
+        // The other one goes on waiting for its own.
+        until_wanted(20);
+        assert!((11..20).all(|seq| !progress.advance_to(seq)));
+        assert!(!last.is_finished());
+        // More than what somebody waits for is enough.
+        assert!(progress.advance_to(25));
+        assert_eq!(last.join().unwrap(), 25);
+        assert!(!progress.advance_to(26));
     }
 
     /// Contract Test #9: Queue capacity = 1 with `batch_limit = 64` proves partial flush executes

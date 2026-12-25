@@ -298,8 +298,8 @@ impl DescriptorPoolCache {
                     (GpuVAddr::new(desc_va), words),
                 )));
             }
-            page.dirty_mask &= !slot_bit;
             let words = read_descriptor_words(pool, sampler_id, bus)?;
+            page.dirty_mask &= !slot_bit;
             if let Some((cfg, prev_words)) = *sampler
                 && prev_words == words
             {
@@ -310,6 +310,8 @@ impl DescriptorPoolCache {
                     (GpuVAddr::new(desc_va), words),
                 )));
             }
+            // Those that make no sampler must not leave the last one in their place.
+            *sampler = None;
             let cfg = if words == [0u32; 8] {
                 Maxwell3dSamplerConfig::default()
             } else {
@@ -462,7 +464,6 @@ impl DescriptorPoolCache {
         };
         let mut fresh_words: Option<[u32; 8]> = None;
         if (page.dirty_mask & slot_bit) != 0 {
-            page.dirty_mask &= !slot_bit;
             if let Some(existing) = slot.as_ref() {
                 let words = read_descriptor_words(pool, header_id, bus)?;
                 let unchanged = match existing {
@@ -475,6 +476,7 @@ impl DescriptorPoolCache {
                     fresh_words = Some(words);
                 }
             }
+            page.dirty_mask &= !slot_bit;
         }
         if slot.is_none() {
             let words = match fresh_words {

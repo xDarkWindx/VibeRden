@@ -465,6 +465,22 @@ pub trait BackOpSink {
         Ok(AcquireCheck::of(word, payload, op))
     }
 
+    /// Attempts a non-blocking read of clean (non-GPU-dirty) guest memory at `gpu_va` without
+    /// draining `GPUBack`. Returns `true` when `dst` was populated cleanly.
+    fn try_read_qmd_nonblocking(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> bool {
+        false
+    }
+
+    /// Notes a known semaphore payload release emitted by a compute QMD at `op_seq`.
+    fn note_known_release(&mut self, _addr: GpuVAddr, _payload: u32, _op_seq: u64) {}
+
+    /// Notes an unknown-value semaphore release (e.g. QMD reduction-add) targeting `addr`.
+    fn note_unknown_release(&mut self, _addr: GpuVAddr, _op_seq: u64) {}
+
+    /// Finalizes semaphore-release tracking for a `BackOp::ComputeMethod` pushed at `op_seq`.
+    /// When `all_releases_noted` is `true`, no untracked semaphore writes occurred in that op.
+    fn finish_compute_release_tracking(&mut self, _op_seq: u64, _all_releases_noted: bool) {}
+
     /// Cumulative wall-clock nanoseconds spent synchronously inside `GPUBack` on the calling
     /// thread (`0` for asynchronous queued sinks). Used so `exact` mode excludes synchronous Back
     /// execution time from `m3d_front_ns`.

@@ -6788,6 +6788,45 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
     fn try_recv_recycled(&mut self) -> Option<BackReturnItem> {
         self.ret_rx.try_recv().ok()
     }
+
+    fn try_read_gpu_clean_nonblocking(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        if dst.len() == 4
+            && let Some(shim) = self.as_view.syncpoint_shim_va()
+            && gpu_va.get() >= shim
+            && gpu_va.get().wrapping_sub(shim).trailing_zeros() >= 2
+        {
+            return false;
+        }
+        let Ok(len_u64) = u64::try_from(dst.len()) else {
+            return false;
+        };
+        let Some((phys_start, true, _, host_inval)) = lookup_or_fill_span_tlb(
+            self.guards,
+            self.as_view,
+            gpu_va.get(),
+            len_u64,
+            &mut self.scratch.span,
+        ) else {
+            return false;
+        };
+        if let Some(h) = self.land_handle {
+            let single = [(phys_start, len_u64)];
+            if (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
+            {
+                return false;
+            }
+        }
+        self.guards.first().is_some_and(|primary| {
+            primary
+                .read_physical_bytes(GuestPAddr::new(phys_start), dst)
+                .is_ok()
+                && primary.host().translator().invalidation_epoch() == host_inval
+        })
+    }
 }
 
 /// 3-stage asynchronous GPU pipeline backend (`P16`):

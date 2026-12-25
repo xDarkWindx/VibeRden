@@ -1864,6 +1864,9 @@ pub struct MaxwellFrontExecutor {
     turing_version: Arc<AtomicU64>,
     compute_turing_snapshot_cache: Option<(u64, Arc<TuringMmeProgramSnapshot>)>,
     compute_in_macro: bool,
+    front_qmd_launch_addr: u32,
+    front_inline_qmd_ctrl: u32,
+    front_inline_qmd_words: [u32; super::engine_compute::QMD_WORDS],
     native_ampere_seen: bool,
     last_sync_seq: u64,
     last_op_tag: &'static str,
@@ -1922,6 +1925,9 @@ impl MaxwellFrontExecutor {
             turing_version,
             compute_turing_snapshot_cache: None,
             compute_in_macro: false,
+            front_qmd_launch_addr: 0,
+            front_inline_qmd_ctrl: 0,
+            front_inline_qmd_words: [0_u32; super::engine_compute::QMD_WORDS],
             native_ampere_seen: false,
             last_sync_seq: 0,
             last_op_tag: "init",
@@ -2898,14 +2904,34 @@ impl MaxwellFrontExecutor {
                             ctx.write_compute_upload_method(dispatch.method, dispatch.argument)
                                 .map_err(MaxwellFrontError::from)?;
                             front_applied_mme_upload = true;
+                        } else if dispatch.method == maxwell_compute_reg::LAUNCH_DESC_ADDRESS {
+                            self.front_qmd_launch_addr = dispatch.argument;
+                        } else if dispatch.method == maxwell_compute_reg::INLINE_QMD_CONTROL {
+                            self.front_inline_qmd_ctrl = dispatch.argument;
+                        } else if (maxwell_compute_reg::LOAD_INLINE_QMD_DATA_FIRST
+                            ..=maxwell_compute_reg::LOAD_INLINE_QMD_DATA_LAST)
+                            .contains(&dispatch.method)
+                        {
+                            let idx = usize::from(
+                                dispatch
+                                    .method
+                                    .saturating_sub(maxwell_compute_reg::LOAD_INLINE_QMD_DATA_FIRST),
+                            );
+                            if let Some(slot) = self.front_inline_qmd_words.get_mut(idx) {
+                                *slot = dispatch.argument;
+                            }
                         }
                     }
-                    let _ = sink.push_op(BackOp::ComputeMethod {
+                    let op_seq = sink.push_op(BackOp::ComputeMethod {
                         dispatch,
                         mme_snapshot,
                         front_applied_mme_upload,
                         turing_gob_swap: native_ampere_mode,
                     })?;
+                    if MaxwellComputeEngine::method_may_write_memory(dispatch) {
+                        let noted = self.try_note_ampere_qmd_releases(dispatch, op_seq, sink);
+                        sink.finish_compute_release_tracking(op_seq, noted);
+                    }
                     Ok(())
                 }
                 MaxwellEngineClass::Nv01Timer | MaxwellEngineClass::AmpereChannelGpfifo => Ok(()),
@@ -2914,6 +2940,86 @@ impl MaxwellFrontExecutor {
                 }),
             },
         }
+    }
+    /// Decodes Ampere QMD v3.0 semaphore release slots for a direct (non-macro) compute launch so
+    /// `GPUFront` can resolve subsequent acquires without draining `GPUBack`. Returns `true` only
+    /// when every semaphore write of `dispatch` is accounted for in `sink`.
+    fn try_note_ampere_qmd_releases(
+        &self,
+        dispatch: super::EngineMethodDispatch,
+        op_seq: u64,
+        sink: &mut dyn BackOpSink,
+    ) -> bool {
+        use super::engine_compute::{QMD_BYTE_SIZE, QMD_WORDS, QMD3_RELEASE_WORDS};
+        if dispatch.class != MaxwellEngineClass::AmpereCompute
+            || dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START
+            || dispatch.method == viberden_hw_spec::maxwell::i2m_reg::LOAD_INLINE_DATA
+        {
+            return false;
+        }
+        let words: [u32; QMD_WORDS] = match dispatch.method {
+            maxwell_compute_reg::LOAD_INLINE_QMD_DATA_LAST => {
+                let w4 = self.front_inline_qmd_words[4];
+                let immediate =
+                    (self.front_inline_qmd_ctrl & (1_u32 << 24)) != 0 || (w4 & (1_u32 << 12)) == 0;
+                if !immediate {
+                    // Only wrote QMD bytes to guest memory; conservative drain if anything reads it.
+                    return false;
+                }
+                self.front_inline_qmd_words
+            }
+            maxwell_compute_reg::SEND_SIGNALING_PCAS_B
+            | maxwell_compute_reg::SEND_SIGNALING_PCAS2_B => {
+                let action = dispatch.argument & 15;
+                if !matches!(action, 2 | 3) {
+                    return false;
+                }
+                let qmd_va = u64::from(self.front_qmd_launch_addr).wrapping_shl(8);
+                let mut raw = [0_u8; QMD_BYTE_SIZE];
+                if !sink.try_read_qmd_nonblocking(GpuVAddr::new(qmd_va), &mut raw) {
+                    return false;
+                }
+                let mut parsed = [0_u32; QMD_WORDS];
+                let (chunks, _) = raw.as_chunks::<4>();
+                for (slot, &chunk) in parsed.iter_mut().zip(chunks) {
+                    *slot = u32::from_le_bytes(chunk);
+                }
+                parsed
+            }
+            _ => return false,
+        };
+        // Only handle standalone QMD v3.0 with zero initial dependencies and no dependent QMD chain.
+        if (words[18] & 0xFF) != 0x30
+            || (words[4] & 0x100) != 0
+            || ((words[4].wrapping_shr(14)) & 0xFFFF) != 0
+            || (words[16] & 1) != 0
+        {
+            return false;
+        }
+        for base in QMD3_RELEASE_WORDS {
+            let flags = words.get(base.wrapping_add(1)).copied().unwrap_or(0);
+            if (flags & (1_u32 << 23)) == 0 {
+                continue;
+            }
+            let is_add = (flags & (1_u32 << 26)) != 0;
+            if (flags & (0x3B_u32 << 24)) != 0
+                || flags.wrapping_shr(30) != 1
+                || (is_add && (flags & (7_u32 << 20)) != 0)
+            {
+                return false;
+            }
+            let lo = words.get(base).copied().unwrap_or(0);
+            let dest = u64::from(flags & 0xFF)
+                .wrapping_shl(32)
+                .wrapping_add(u64::from(lo));
+            let payload = words.get(base.wrapping_add(2)).copied().unwrap_or(0);
+            if is_add {
+                sink.note_unknown_release(GpuVAddr::new(dest), op_seq);
+            } else {
+                sink.note_known_release(GpuVAddr::new(dest), payload, op_seq);
+            }
+        }
+        true
     }
 }
 

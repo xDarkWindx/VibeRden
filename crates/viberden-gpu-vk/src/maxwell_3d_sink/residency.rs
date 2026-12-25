@@ -278,11 +278,14 @@ impl VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        // Work that was on its way may have moved the counter since it was read above.
-        let (surfaces, epoch) = self.finish_worker_reply(reply_rx.recv())?;
-        self.listed.mirror = epoch.wrapping_add(self.local_mirror_bumps);
+        // Work that was on its way may have moved the counters since they were read above.
+        let (surfaces, epochs) = self.finish_worker_reply(reply_rx.recv())?;
+        self.listed = SurfaceEpochs {
+            mirror: epochs.mirror.wrapping_add(self.local_mirror_bumps),
+            ..epochs
+        };
         self.mirror.replace(&surfaces);
-        self.cached_mirror_epoch = epoch;
+        self.cached_mirror_epoch = epochs.mirror;
         self.has_optimistic_snapshots = false;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
         Ok(self.mirror.list())

@@ -23,6 +23,7 @@ use super::cpu_copies::CpuCopies;
 use super::dirty_ssbo::{DirtySsboIndex, ssbo_producer_id};
 use super::exact_draw::ValidatedDrawContext;
 use super::handles::{EarlySsboLandCallback, QueuedFrames};
+use super::residency::SurfaceEpochs;
 use super::ssbos::{SsboBytes, merge_depth_fallback_logs};
 use super::texture_cache::ArmedRegionEpochs;
 use super::tic::DecodedTexture2d;
@@ -697,9 +698,9 @@ pub(super) enum WorkerMsg {
         reply: SyncSender<WorkerDrawReply>,
     },
     RdcCapture(Arc<RdcCapture>, RdcCaptureStep),
-    /// The surfaces, and the counter of the mirror that goes with them.
+    /// The surfaces, and the counters that go with them.
     QueryResidentSurfaces {
-        reply: SyncSender<Result<(SurfaceList, u64), VkBackendError>>,
+        reply: SyncSender<Result<(SurfaceList, SurfaceEpochs), VkBackendError>>,
     },
     ResidentClear {
         target: ActiveSessionKey,
@@ -2424,9 +2425,13 @@ impl WorkerState {
                     SurfaceList::default,
                     Maxwell3dVkSession::resident_surface_snapshots,
                 );
-                // Only this thread moves the counter, so it is that of the list.
-                let epoch = self.mirror_epoch.load(Ordering::Relaxed);
-                let _ = reply.send(Ok((surfaces, epoch)));
+                // Nobody else moves the counters while the sink waits for the answer.
+                let epochs = SurfaceEpochs {
+                    mirror: self.mirror_epoch.load(Ordering::Relaxed),
+                    topology: self.topology_epoch.load(Ordering::Relaxed),
+                    land: self.land_epoch.load(Ordering::Relaxed),
+                };
+                let _ = reply.send(Ok((surfaces, epochs)));
             }
             WorkerMsg::ResidentClear {
                 target,

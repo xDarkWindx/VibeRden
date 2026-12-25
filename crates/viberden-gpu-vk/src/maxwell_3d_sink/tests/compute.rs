@@ -496,16 +496,18 @@ fn a_list_of_surfaces_is_current_also_with_work_on_its_way() {
     let target = scene.sink.compute_dummy_target;
     let Scene { sink, bus, .. } = &mut scene;
     sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
-    let known = scene.sink.query_resident_surfaces(&target).unwrap();
-    // The next clear finds another number of surfaces than this mirror has.
-    let mut wrong = known.iter().next().unwrap().clone();
-    wrong.key.phys_ranges = Arc::from([(0x7000_0000, 0x1000)]);
-    wrong.image_id = u64::MAX;
-    let sink = &mut scene.sink;
-    sink.apply_optimistic_surface_updates(vec![wrong], &[], false);
+    let known = sink.query_resident_surfaces(&target).unwrap();
     let go_on = stop_worker(sink, Duration::from_millis(50));
-    scene.paint(surface, 0, GREEN);
-    let sink = &mut scene.sink;
+    // A landing of another thread ends before the worker gives the list.
+    let (reply, _answer) = mpsc::sync_channel(1);
+    let landing = WorkerMsg::MarkSurfaceClean {
+        image_id: known.iter().next().unwrap().image_id,
+        expected_producer_gen: 0,
+        fresh_page_stamps: Arc::from([]),
+        fresh_region_write_epoch: None,
+        reply,
+    };
+    sink.ensure_worker_flushed().unwrap().send(landing).unwrap();
     sink.cached_mirror_epoch = 0;
     let before = sink.mirror_epoch.load(Ordering::Acquire);
     let list = sink.query_resident_surfaces(&target).unwrap();
@@ -514,6 +516,8 @@ fn a_list_of_surfaces_is_current_also_with_work_on_its_way() {
     assert_ne!(epoch, before);
     assert_eq!(sink.cached_mirror_epoch, epoch);
     assert!(sink.mirror.surfaces(&list).are_current());
+    let now = [&sink.topology_epoch, &sink.land_epoch].map(|epoch| epoch.load(Ordering::Acquire));
+    assert_eq!([sink.listed.topology, sink.listed.land], now);
     assert_eq!(list.len(), 1);
     scene.finish();
 }

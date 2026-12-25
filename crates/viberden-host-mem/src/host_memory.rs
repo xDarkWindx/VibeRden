@@ -3022,7 +3022,7 @@ impl<T, L> HostMemory<T, L> {
         skip_if_equal: bool,
         verify_mapping: F,
     ) -> Result<bool, HostMemoryError> {
-        self.try_write_physical_gpu_inline_batch_inner(
+        self.try_write_physical_gpu_inline_batch_inner::<64, _>(
             writes,
             origin,
             skip_if_equal,
@@ -3037,12 +3037,14 @@ impl<T, L> HostMemory<T, L> {
     /// batches whose dirty physical writes are explicitly forwarded to `CbufReadCache`: leaves
     /// `non_inline_write_epoch` unchanged on success and fills `out_dirty_indices[..count]` with
     /// the indices in `writes` that actually modified guest DRAM.
-    pub fn try_write_physical_gpu_inline_cbuf_batch<F: FnMut() -> bool>(
+    ///
+    /// A batch of more than `MAX` writes is for the caller to write one by one.
+    pub fn try_write_physical_gpu_inline_cbuf_batch<const MAX: usize, F: FnMut() -> bool>(
         &self,
         writes: &[(GuestPAddr, &[u8])],
         origin: WriterId,
         skip_if_equal: bool,
-        out_dirty_indices: &mut [usize; 64],
+        out_dirty_indices: &mut [usize; MAX],
         verify_mapping: F,
     ) -> Result<Option<usize>, HostMemoryError> {
         self.try_write_physical_gpu_inline_batch_inner(
@@ -3059,18 +3061,20 @@ impl<T, L> HostMemory<T, L> {
         clippy::too_many_lines,
         reason = "shared fast-path batch commit keeps equal-skip, gate validation, and ledger updates atomic in one function"
     )]
-    fn try_write_physical_gpu_inline_batch_inner<F: FnMut() -> bool>(
+    fn try_write_physical_gpu_inline_batch_inner<const MAX: usize, F: FnMut() -> bool>(
         &self,
         writes: &[(GuestPAddr, &[u8])],
         origin: WriterId,
         skip_if_equal: bool,
         bump_non_inline: bool,
-        mut out_dirty_indices: Option<&mut [usize; 64]>,
+        mut out_dirty_indices: Option<&mut [usize; MAX]>,
         mut verify_mapping: F,
     ) -> Result<Option<usize>, HostMemoryError> {
-        const MAX_BATCH: usize = 64;
         if writes.is_empty() {
             return Ok(Some(0));
+        }
+        if writes.len() > MAX {
+            return Ok(None);
         }
         if let &[(paddr, src)] = writes {
             return match self.try_write_physical_gpu_inline_inner(
@@ -3084,25 +3088,24 @@ impl<T, L> HostMemory<T, L> {
                 None => Ok(None),
                 Some(false) => Ok(Some(0)),
                 Some(true) => {
-                    if let Some(out) = out_dirty_indices.as_deref_mut() {
-                        out[0] = 0;
+                    if let Some(out) = out_dirty_indices.as_deref_mut()
+                        && let Some(first) = out.first_mut()
+                    {
+                        *first = 0;
                     }
                     Ok(Some(1))
                 }
             };
-        }
-        if writes.len() > MAX_BATCH {
-            return Ok(None);
         }
         let Some(_admission) = self.admission.try_enter() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::SessionClosing);
         };
 
-        let mut seen_phys = [(0_u64, 0_u64); MAX_BATCH];
+        let mut seen_phys = [(0_u64, 0_u64); MAX];
         let mut seen_count = 0_usize;
-        let mut dirty_entries: [(GuestPAddr, ByteLen, u64, u64, usize); MAX_BATCH] =
-            [(GuestPAddr::new(0), ByteLen::new(0), 0, 0, 0); MAX_BATCH];
+        let mut dirty_entries: [(GuestPAddr, ByteLen, u64, u64, usize); MAX] =
+            [(GuestPAddr::new(0), ByteLen::new(0), 0, 0, 0); MAX];
         let mut dirty_count = 0_usize;
 
         for (idx, &(paddr, src)) in writes.iter().enumerate() {
@@ -4808,11 +4811,11 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
     /// Batched direct-physical GPU inline constant-buffer writes reporting exact dirty indices
     /// while preserving `non_inline_write_epoch` (see
     /// [`HostMemory::try_write_physical_gpu_inline_cbuf_batch`]).
-    pub fn try_write_physical_gpu_inline_cbuf_batch<F: FnMut() -> bool>(
+    pub fn try_write_physical_gpu_inline_cbuf_batch<const MAX: usize, F: FnMut() -> bool>(
         &self,
         writes: &[(GuestPAddr, &[u8])],
         skip_if_equal: bool,
-        out_dirty_indices: &mut [usize; 64],
+        out_dirty_indices: &mut [usize; MAX],
         verify_mapping: F,
     ) -> Result<Option<usize>, HostMemoryError> {
         self.host.try_write_physical_gpu_inline_cbuf_batch(

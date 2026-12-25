@@ -7719,3 +7719,36 @@ fn the_mode_that_checks_every_read_uses_no_copies() {
     assert_eq!(memory.read(0x10, 1), None);
     assert_eq!(memory.pieces_read(), 0);
 }
+
+#[test]
+fn a_batch_of_more_constants_than_there_is_room_for_is_left_to_the_caller() {
+    fn write<const MAX: usize>(count: usize) -> (Option<usize>, [usize; MAX], Vec<u8>) {
+        let config = small_config(8, 4, 16, 2);
+        let host = HostMemory::new(config, FlatGuestMap::new(), NoopProducerLander).unwrap();
+        let writer = WriterId::HleService(1);
+        host.register_writer(writer).unwrap();
+        let writes = [(0, [1_u8; 4]), (8, [2; 4]), (16, [3; 4])];
+        let writes = writes
+            .each_ref()
+            .map(|(at, src)| (GuestPAddr::new(PAGE + at), &src[..]));
+        let mut dirty = [usize::MAX; MAX];
+        let done = host.try_write_physical_gpu_inline_cbuf_batch(
+            &writes[..count],
+            writer,
+            true,
+            &mut dirty,
+            || true,
+        );
+        let bytes = read_phys_vec(host.device_memory(), GuestPAddr::new(PAGE), 20);
+        (done.unwrap(), dirty, bytes)
+    }
+    let untouched = vec![0; 20];
+    assert_eq!(write::<0>(1), (None, [], untouched.clone()));
+    assert_eq!(write::<1>(2), (None, [usize::MAX], untouched.clone()));
+    assert_eq!(write::<2>(3), (None, [usize::MAX; 2], untouched));
+    let (done, dirty, bytes) = write::<1>(1);
+    assert_eq!((done, dirty, bytes[0]), (Some(1), [0], 1));
+    let (done, dirty, bytes) = write::<3>(3);
+    assert_eq!((done, dirty), (Some(3), [0, 1, 2]));
+    assert_eq!((bytes[0], bytes[8], bytes[16]), (1, 2, 3));
+}

@@ -1045,11 +1045,22 @@ fn flush_cbuf_batch_to_bus(
     bus: &mut dyn GpuMemoryBus,
     sink_3d: &mut dyn Maxwell3dDrawSink,
 ) -> Result<(), GpuExecError> {
-    let count = batch.runs.len();
-    if count == 0 {
-        return Ok(());
+    // Most batches have a few runs, and clearing room for all of them costs more than those.
+    match batch.runs.len() {
+        0 => Ok(()),
+        1..=4 => write_cbuf_runs::<4>(batch, bus, sink_3d),
+        5..=16 => write_cbuf_runs::<16>(batch, bus, sink_3d),
+        _ => write_cbuf_runs::<MAX_PENDING_CBUF_RUNS>(batch, bus, sink_3d),
     }
-    let mut writes = [(GpuVAddr::new(0), &[][..]); MAX_PENDING_CBUF_RUNS];
+}
+
+/// Writes the first `MAX` runs of a batch.
+fn write_cbuf_runs<const MAX: usize>(
+    batch: &InlineCbufBatch,
+    bus: &mut dyn GpuMemoryBus,
+    sink_3d: &mut dyn Maxwell3dDrawSink,
+) -> Result<(), GpuExecError> {
+    let mut writes = [(GpuVAddr::new(0), &[][..]); MAX];
     let mut n = 0_usize;
     for &(va, off, len) in &batch.runs {
         if let Some(slice) = batch.bytes.get(off..off.saturating_add(len))
@@ -1060,7 +1071,7 @@ fn flush_cbuf_batch_to_bus(
         }
     }
     let slice = writes.get(..n).unwrap_or(&[]);
-    let mut dirty_phys = [(0_u64, &[][..]); MAX_PENDING_CBUF_RUNS];
+    let mut dirty_phys = [(0_u64, &[][..]); MAX];
     if let Some(written) = bus.write_inline_cbuf_batch(slice, &mut dirty_phys)?
         && written > 0
         && let Some(dirty_slice) = dirty_phys.get(..written)
@@ -6287,8 +6298,8 @@ mod tests {
         swizzle_subrect, unswizzle_subrect,
     };
     use crate::maxwell::{
-        Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, block_linear_footprint_bytes,
-        fermi2d_reg, maxwell3d_reg,
+        Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, InlineCbufBatch,
+        block_linear_footprint_bytes, fermi2d_reg, maxwell3d_reg,
     };
 
     struct MockGpuBus {
@@ -6324,6 +6335,27 @@ mod tests {
             let mut out = vec![0u8; len];
             self.read_gpu(GpuVAddr::new(base), &mut out).unwrap();
             out
+        }
+    }
+
+    #[test]
+    fn a_constant_batch_of_any_size_is_written_whole() {
+        use super::{MAX_PENDING_CBUF_RUNS, flush_cbuf_batch_to_bus};
+        let mut sink = crate::maxwell::FailClosed3dSink;
+        for count in 0..=MAX_PENDING_CBUF_RUNS {
+            let mut bus = MockGpuBus::new(0);
+            bus.map_region(0x1000, 0x1000);
+            let mut batch = InlineCbufBatch::default();
+            for run in 0..count {
+                batch.runs.push((0x1000 + run as u64 * 8, run * 4, 4));
+                batch.bytes.extend_from_slice(&[run as u8 + 1; 4]);
+            }
+            flush_cbuf_batch_to_bus(&batch, &mut bus, &mut sink).unwrap();
+            let written = bus.read_vec(0x1000, MAX_PENDING_CBUF_RUNS * 8);
+            for (run, bytes) in written.chunks(8).enumerate() {
+                let value = if run < count { run as u8 + 1 } else { 0 };
+                assert_eq!(bytes, [value, value, value, value, 0, 0, 0, 0]);
+            }
         }
     }
 

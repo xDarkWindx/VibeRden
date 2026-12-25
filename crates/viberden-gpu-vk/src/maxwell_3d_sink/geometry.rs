@@ -1309,7 +1309,14 @@ fn draw_vertex_end(kind: &WorkerDrawKind, restart: bool) -> u64 {
         WorkerDrawKind::Arrays {
             vertex_count,
             first_vertex,
-        } => u64::from(*first_vertex).saturating_add(u64::from(*vertex_count)),
+            indirect_slot,
+        } => {
+            if indirect_slot.is_some() {
+                u64::MAX
+            } else {
+                u64::from(*first_vertex).saturating_add(u64::from(*vertex_count))
+            }
+        }
         WorkerDrawKind::Indexed {
             indices,
             index_type,
@@ -1698,6 +1705,7 @@ fn expand_emulated_topology_draw_kind(
             WorkerDrawKind::Arrays {
                 vertex_count: 0,
                 first_vertex: 0,
+                indirect_slot: None,
             },
             None,
             vertex_end,
@@ -1741,11 +1749,26 @@ pub(super) fn resolve_worker_draw_kind_cached(
         return Ok((kind, None, max_idx, vertex_end));
     }
     let Some(ib) = cmd.index_buffer else {
+        if let Some(slot) =
+            viberden_gpu_core::maxwell::list_indirect::draw_slot(cmd.vertex_count, cmd.vertex_first)
+        {
+            return Ok((
+                WorkerDrawKind::Arrays {
+                    vertex_count: cmd.vertex_count,
+                    first_vertex: cmd.vertex_first,
+                    indirect_slot: Some(slot),
+                },
+                None,
+                None,
+                u64::MAX,
+            ));
+        }
         let vertex_end = u64::from(cmd.vertex_first).saturating_add(u64::from(cmd.vertex_count));
         return Ok((
             WorkerDrawKind::Arrays {
                 vertex_count: cmd.vertex_count,
                 first_vertex: cmd.vertex_first,
+                indirect_slot: None,
             },
             None,
             None,
@@ -1975,6 +1998,7 @@ pub(super) fn resolve_worker_draw_kind(
         Ok(WorkerDrawKind::Arrays {
             vertex_count: cmd.vertex_count,
             first_vertex: cmd.vertex_first,
+            indirect_slot: None,
         })
     }
 }

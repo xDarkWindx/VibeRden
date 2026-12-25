@@ -41,7 +41,7 @@ pub(super) struct DispatchSsbos<'a, C> {
     pub(super) texel_align: u64,
     pub(super) cbufs: &'a [(ShaderStage, u32, C)],
     pub(super) cta_thread_dim: [u32; 3],
-    pub(super) cta_raster_dim: [u32; 3],
+    pub(super) cta_raster_dim: Option<[u32; 3]>,
     pub(super) align: u32,
 }
 
@@ -165,7 +165,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 let logical_avail = phys_len.saturating_sub(sub_offset);
                 let proven_len = ssbo
                     .write_extent
-                    .resolve_bytes(self.cta_thread_dim, Some(self.cta_raster_dim))
+                    .resolve_bytes(self.cta_thread_dim, self.cta_raster_dim)
                     .map_or(logical_avail, |reach| reach.min(logical_avail));
                 acc.dirty_spans
                     .push((guest_va, guest_va.saturating_add(proven_len)));

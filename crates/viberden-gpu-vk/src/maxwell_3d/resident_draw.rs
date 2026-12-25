@@ -1846,6 +1846,7 @@ impl Maxwell3dVkSession {
                     transient,
                     Some(&mut self.bound_ib),
                     mesh_dev.as_ref(),
+                    Some(&self.list_slots),
                 );
                 if let Some(ref xfb) = transient.xfb {
                     let tfb = tfb_dev

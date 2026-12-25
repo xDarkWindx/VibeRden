@@ -36,6 +36,8 @@ pub(crate) enum DrawKind<'a> {
         first_instance: u32,
         /// Guest instance ID of `first_instance`.
         instance_id_offset: u32,
+        /// SL-5: device-local indirect slot holding `VkDrawIndirectCommand` / mesh args.
+        indirect_slot: Option<u32>,
     },
     Indexed {
         indices: &'a [u8],
@@ -449,6 +451,7 @@ pub(crate) struct ResidentComputeReq {
     pub(crate) spirv: Arc<[u32]>,
     pub(crate) spirv_hash: [u8; 32],
     pub(crate) grid: [u32; 3],
+    pub(crate) indirect_list_slot: Option<u32>,
     pub(crate) uses_bindless_heap: bool,
     pub(crate) ubos: Vec<(u32, ResidentComputeUbo)>,
     pub(crate) ssbos: Vec<(u32, ResidentComputeSsboSlice, bool)>,

@@ -60,6 +60,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
+use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotTable, SLOT_WORDS};
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dRenderTarget, NativeRootTables,
 };
@@ -79,9 +80,9 @@ use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, validate_fermi2d_format_class_pair,
 };
 use crate::maxwell_3d::{
-    Maxwell3dClearColor, Maxwell3dScissor, Maxwell3dVertexLayout, ResidentComputeReq,
-    ResidentRtAttachmentReq, ResidentTexBinding, Vk3dPerfAtomics, Vk3dPerfSnapshot, ZPassLedger,
-    is_report_page_id,
+    ListSnapshotSrc, Maxwell3dClearColor, Maxwell3dScissor, Maxwell3dVertexLayout,
+    ResidentComputeReq, ResidentRtAttachmentReq, ResidentTexBinding, Vk3dPerfAtomics,
+    Vk3dPerfSnapshot, ZPassLedger, is_report_page_id,
 };
 use crate::maxwell_3d_pool::ShaderBuildCounters;
 use crate::maxwell_3d_state::{BlendState, ListRestart, Maxwell3dSampleCount, MaxwellDepthFormat};
@@ -419,6 +420,7 @@ pub struct VkMaxwell3dSink {
     heap_unsent: bool,
     cached_land_handle: VkMaxwell3dLandHandle,
     zpass_reports: ZPassReports,
+    list_slots: Arc<ListSlotTable>,
 }
 
 impl fmt::Debug for VkMaxwell3dSink {
@@ -682,6 +684,7 @@ impl VkMaxwell3dSink {
             heap_unsent: false,
             cached_land_handle,
             zpass_reports: ZPassReports::default(),
+            list_slots: Arc::new(ListSlotTable::new()),
         };
         if has_window_present {
             // Spawn the worker immediately so CPU-fallback presents and screenshots work even
@@ -899,6 +902,187 @@ impl VkMaxwell3dSink {
             perf: Arc::clone(&self.perf),
             cpu_copies: Arc::clone(&self.cpu_copies),
         }
+    }
+
+    /// Returns the shared SL-5 indirect command-list slot table owned by this sink.
+    #[must_use]
+    pub fn list_slots(&self) -> Arc<ListSlotTable> {
+        Arc::clone(&self.list_slots)
+    }
+
+    /// Snapshots `count` 32-bit indirect-list words from `gpu_va` into device-local slot `slot`.
+    pub(super) fn snapshot_list_words_inner(
+        &mut self,
+        slot: u32,
+        gpu_va: GpuVAddr,
+        count: u8,
+        draw_words: Option<ListDrawWords>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if count == 0 || u32::from(count) > SLOT_WORDS {
+            return Err(GpuExecError::InvalidSurface(
+                "invalid_list_slot_word_count",
+            ));
+        }
+        let byte_len = u64::from(count).saturating_mul(4);
+        if self.config.residency_mode != GpuResidencyMode::Exact {
+            self.ssbo_content_cache.sync_landed_ssbos(bus);
+            if let Some((content_id, offset)) = self.ssbo_content_cache.try_bind_dirty_ssbo_as_vb(
+                gpu_va.get(),
+                byte_len,
+                Some(&self.dirty_surfaces),
+                bus,
+            ) {
+                let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
+                self.send_async_worker_msg(WorkerMsg::SnapshotListWordsAsync {
+                    target: self.compute_dummy_target.clone(),
+                    slot,
+                    src: ListSnapshotSrc::ResidentSsbo { content_id, offset },
+                    count,
+                    draw_words,
+                    ssbo_updates,
+                })?;
+                self.list_slots
+                    .snapshots_gpu
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        let mut raw_bytes = [0_u8; (SLOT_WORDS as usize) * 4];
+        let byte_usize = usize::from(count).saturating_mul(4);
+        bus.read_gpu(gpu_va, &mut raw_bytes[..byte_usize])?;
+        let mut words = [0_u32; SLOT_WORDS as usize];
+        for (k, dst) in words.iter_mut().take(usize::from(count)).enumerate() {
+            let off = k * 4;
+            *dst = u32::from_le_bytes([
+                raw_bytes[off],
+                raw_bytes[off + 1],
+                raw_bytes[off + 2],
+                raw_bytes[off + 3],
+            ]);
+        }
+        self.send_async_worker_msg(WorkerMsg::SnapshotListWordsAsync {
+            target: self.compute_dummy_target.clone(),
+            slot,
+            src: ListSnapshotSrc::InlineWords(words),
+            count,
+            draw_words,
+            ssbo_updates: Vec::new(),
+        })?;
+        self.list_slots
+            .snapshots_cpu
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Copies one carried 32-bit word from `slot[word]` into guest memory at `dst_va` on GPU
+    /// (staying resident inside an SSBO window whenever possible; synchronous fallback otherwise).
+    pub(super) fn land_list_word_inner(
+        &mut self,
+        dst_va: GpuVAddr,
+        slot: u32,
+        word: u8,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if u32::from(word) >= SLOT_WORDS {
+            return Err(GpuExecError::InvalidSurface(
+                "invalid_list_slot_word_index",
+            ));
+        }
+        if self.config.residency_mode != GpuResidencyMode::Exact {
+            let align = u64::from(
+                self.translate_config
+                    .device_caps
+                    .effective_ssbo_offset_align(),
+            )
+            .max(16);
+            let aligned_base = dst_va.get() & !(align.saturating_sub(1));
+            let req_len = dst_va.get().saturating_sub(aligned_base).saturating_add(4);
+            if let Ok((bytes, _)) = self.ssbo_content_cache.get_or_probe_for_access(
+                aligned_base,
+                BindingReach::exactly(req_len),
+                align,
+                true,
+                Some(&self.dirty_surfaces),
+                Some(&self.perf),
+                bus,
+            ) && bytes.content_id != 0
+            {
+                let entry_base = aligned_base.saturating_sub(bytes.offset as u64);
+                let dst_offset = dst_va.get().saturating_sub(entry_base);
+                let mut early_copies = Vec::new();
+                self.register_written_ssbos(
+                    &[written_ssbos::WrittenRange {
+                        entry_base,
+                        content_id: bytes.content_id,
+                        start: dst_offset,
+                        end: dst_offset.saturating_add(4),
+                    }],
+                    &mut early_copies,
+                    bus,
+                )?;
+                self.eager_ssbo_written_in_submit |=
+                    early_copies.iter().any(crate::maxwell_3d::EarlyCopy::has_bytes);
+                let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
+                self.send_async_worker_msg(WorkerMsg::LandListWordAsync {
+                    target: self.compute_dummy_target.clone(),
+                    slot,
+                    word,
+                    dst_content_id: bytes.content_id,
+                    dst_offset,
+                    ssbo_updates,
+                    early_copies,
+                })?;
+                self.list_slots
+                    .owed_words_landed
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        let mut raw = [0_u32; SLOT_WORDS as usize];
+        self.read_list_slots_inner(&[slot], &mut raw)?;
+        self.list_slots
+            .readbacks_back
+            .fetch_add(1, Ordering::Relaxed);
+        bus.write_gpu(dst_va, &raw[usize::from(word)].to_le_bytes())?;
+        self.list_slots
+            .owed_words_landed
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Synchronously downloads the raw 3-word payloads for `slots` into `out_words`.
+    pub fn read_list_slots_inner(
+        &mut self,
+        slots: &[u32],
+        out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        let need = slots.len().saturating_mul(SLOT_WORDS as usize);
+        if out_words.len() < need {
+            return Err(GpuExecError::InvalidSurface(
+                "list_slot_readback_buffer_too_small",
+            ));
+        }
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self
+            .ensure_worker_flushed()?
+            .send(WorkerMsg::ReadListSlots {
+                slots: slots.to_vec(),
+                reply: reply_tx,
+            });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        let words = self.finish_worker_reply(reply_rx.recv())?;
+        if words.len() < need {
+            return Err(GpuExecError::InvalidSurface("list_slot_readback_short"));
+        }
+        out_words[..need].copy_from_slice(&words[..need]);
+        Ok(())
     }
 
     /// Flushes all deferred GPU-dirty writable resident SSBOs back to guest RAM (called at the end

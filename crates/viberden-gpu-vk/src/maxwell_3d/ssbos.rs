@@ -451,6 +451,25 @@ impl ResidentSsboBuffers {
         self.draw_resident_ubos.get(&(stage.as_u8(), slot)).copied()
     }
 
+    #[inline]
+    pub(super) fn buffer_for_content_id(&self, content_id: u64) -> Option<(vk::Buffer, u64)> {
+        let buf = self.buffers.get(&content_id)?;
+        Some((buf.entry.buffer, buf.entry.size_bytes))
+    }
+
+    #[inline]
+    pub(super) fn mark_dirty_span_for_content_id(
+        &mut self,
+        content_id: u64,
+        start: usize,
+        end: usize,
+    ) {
+        if let Some(buf) = self.buffers.get_mut(&content_id) {
+            buf.insert_dirty_span(start, end);
+            buf.write_gen = buf.write_gen.wrapping_add(1);
+        }
+    }
+
     /// Stages the bytes of `updates` in `arena` and lists the copies that move them.
     ///
     /// Only [`Maxwell3dVkSession::upload_resident_ssbos`] calls it: the copies have to be recorded

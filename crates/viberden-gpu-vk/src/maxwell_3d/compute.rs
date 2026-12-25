@@ -1657,8 +1657,18 @@ impl Maxwell3dVkSession {
                     );
             }
 
-            // SAFETY: Grid dimensions were validated against compute limits.
-            unsafe { dev.cmd_dispatch(cb, req.grid[0], req.grid[1], req.grid[2]) };
+            if let Some(slot) = req.indirect_list_slot {
+                let (buf, off) = self
+                    .list_slots
+                    .dispatch_arguments(slot)
+                    .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
+                // SAFETY: `buf` holds a valid `VkDispatchIndirectCommand` at `off` synchronized
+                // by `barrier_after_write`, and compute pipeline/descriptors are bound.
+                unsafe { dev.cmd_dispatch_indirect(cb, buf, off) };
+            } else {
+                // SAFETY: Grid dimensions were validated against compute limits.
+                unsafe { dev.cmd_dispatch(cb, req.grid[0], req.grid[1], req.grid[2]) };
+            }
 
             if let Some(span) = prof_span {
                 self.gpu_profiler.end(dev, cb, span);

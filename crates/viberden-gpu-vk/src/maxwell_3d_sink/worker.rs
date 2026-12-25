@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ash::vk;
+use viberden_gpu_core::maxwell::list_indirect::ListDrawWords;
 use viberden_gpu_core::maxwell::{GpuExecError, Maxwell3dReportValue};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
@@ -34,7 +35,7 @@ use super::{
 };
 use crate::maxwell_3d::{
     DirtySurfaceReadback, DrawKind, FusedDrawRequest, HandOverReq, HeapDrawInput,
-    MAX_COLOR_ATTACHMENTS, MaxIndexScan, Maxwell3dClearColor, Maxwell3dDrawDesc,
+    ListSnapshotSrc, MAX_COLOR_ATTACHMENTS, MaxIndexScan, Maxwell3dClearColor, Maxwell3dDrawDesc,
     Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup,
     Maxwell3dStorageImageInput, Maxwell3dTessellationStages, Maxwell3dTopology,
     Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCacheIdentity,
@@ -144,6 +145,7 @@ pub(super) enum WorkerDrawKind {
     Arrays {
         vertex_count: u32,
         first_vertex: u32,
+        indirect_slot: Option<u32>,
     },
     Indexed {
         indices: Vec<u8>,
@@ -213,12 +215,14 @@ fn make_draw_kind(
         WorkerDrawKind::Arrays {
             vertex_count,
             first_vertex,
+            indirect_slot,
         } => DrawKind::Arrays {
             vertex_count: *vertex_count,
             instance_count,
             first_vertex: *first_vertex,
             first_instance,
             instance_id_offset,
+            indirect_slot: *indirect_slot,
         },
         WorkerDrawKind::Indexed {
             indices,
@@ -760,6 +764,30 @@ pub(super) enum WorkerMsg {
     /// Guest 3D engine synchronization barrier (`WAIT_FOR_IDLE` / `FRAGMENT_BARRIER` /
     /// `TILED_CACHE_BARRIER`) — closes any active render pass so subsequent draws see writes.
     GraphicsBarrier,
+    /// SL-5: snapshot `count` indirect list words into device-local slot `slot`.
+    SnapshotListWordsAsync {
+        target: ActiveSessionKey,
+        slot: u32,
+        src: ListSnapshotSrc,
+        count: u8,
+        draw_words: Option<ListDrawWords>,
+        ssbo_updates: Vec<ResidentSsboUpdate>,
+    },
+    /// SL-5: copy one carried 32-bit word from `slot[word]` into a resident SSBO on GPU.
+    LandListWordAsync {
+        target: ActiveSessionKey,
+        slot: u32,
+        word: u8,
+        dst_content_id: u64,
+        dst_offset: u64,
+        ssbo_updates: Vec<ResidentSsboUpdate>,
+        early_copies: Vec<EarlyCopy>,
+    },
+    /// SL-5: download raw 3-word payloads for `slots` to host memory.
+    ReadListSlots {
+        slots: Vec<u32>,
+        reply: SyncSender<Result<Vec<u32>, VkBackendError>>,
+    },
     ZPass(ZPassMsg),
     FlushPendingBatch {
         reply: SyncSender<Result<(), VkBackendError>>,
@@ -888,6 +916,7 @@ fn reset_compute_req_for_pool(req: &mut ResidentComputeReq, local_cbuf_arcs: &mu
     req.storage_images.clear();
     req.sampled_textures.clear();
     req.evict_texture_content_ids.clear();
+    req.indirect_list_slot = None;
     req.early_copies.clear();
 }
 
@@ -2810,6 +2839,55 @@ impl WorkerState {
                 }
             }
             WorkerMsg::ZPass(msg) => self.handle_zpass(msg),
+            WorkerMsg::SnapshotListWordsAsync {
+                target,
+                slot,
+                src,
+                count,
+                draw_words,
+                ssbo_updates,
+            } => {
+                let res = self
+                    .ensure_session_resident(&target)
+                    .and_then(|session| {
+                        session.snapshot_list_words(slot, &src, count, draw_words, &ssbo_updates)
+                    });
+                self.note_async_error(res);
+            }
+            WorkerMsg::LandListWordAsync {
+                target,
+                slot,
+                word,
+                dst_content_id,
+                dst_offset,
+                ssbo_updates,
+                early_copies,
+            } => {
+                let res = self
+                    .ensure_session_resident(&target)
+                    .and_then(|session| {
+                        session.copy_list_word_to_ssbo(
+                            slot,
+                            word,
+                            dst_content_id,
+                            dst_offset,
+                            &ssbo_updates,
+                            &early_copies,
+                        )
+                    });
+                self.note_async_error(res);
+            }
+            WorkerMsg::ReadListSlots { slots, reply } => {
+                let res = match self.session.as_mut() {
+                    Some(session) => {
+                        let out = session.read_list_slots(&slots);
+                        self.sync_resident_batch_flushes();
+                        out
+                    }
+                    None => Ok(vec![0_u32; slots.len().saturating_mul(3)]),
+                };
+                let _ = reply.send(res);
+            }
             WorkerMsg::GraphicsBarrier => {
                 if let Some(session) = self.session.as_mut()
                     && let Err(err) = session.record_graphics_barrier()

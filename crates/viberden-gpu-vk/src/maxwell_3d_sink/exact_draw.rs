@@ -4,6 +4,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
 use viberden_gpu_core::Maxwell3dReportWrite;
+use viberden_gpu_core::maxwell::list_indirect::{
+    ListDrawWords, SLOT_WORDS, draw_slot, is_placeholder, placeholder, placeholder_slot,
+    placeholder_word,
+};
 use viberden_gpu_core::maxwell::{
     BlockLinearRuns, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
     Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
@@ -33,7 +37,8 @@ use super::shader_code::{empty_ampere_fragment_shader, empty_fragment_shader};
 use super::ssbo_cache::record_ssbo_bind_range_cap_hit;
 use super::ssbos::trim_greedy_draw_ssbos_against_non_ssbos;
 use super::state::{
-    DEPTH_ONLY_COLOR_FORMAT, draw_topology, first_stage, is_emulated_topology, map_draw_alpha_test,
+    DEPTH_ONLY_COLOR_FORMAT, draw_rewrites_indices, draw_topology, first_stage,
+    is_emulated_topology, map_draw_alpha_test,
     map_draw_blend_states_into, map_draw_depth_state, map_draw_rasterizer_state, map_draw_scissor,
     map_draw_stencil_state, map_maxwell_rt_format, map_maxwell_vertex_format,
     map_maxwell_vertex_layout_for_inputs_into, mesh_draw_command, resolve_draw_primitive_restart,
@@ -551,6 +556,35 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         self.ssbo_content_cache.on_inline_cbuf_writes(writes);
     }
 
+    fn snapshot_list_words(
+        &mut self,
+        slot: u32,
+        gpu_va: GpuVAddr,
+        count: u8,
+        draw_words: Option<ListDrawWords>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.snapshot_list_words_inner(slot, gpu_va, count, draw_words, bus)
+    }
+
+    fn land_list_word(
+        &mut self,
+        dst_va: GpuVAddr,
+        slot: u32,
+        word: u8,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.land_list_word_inner(dst_va, slot, word, bus)
+    }
+
+    fn read_list_slots(
+        &mut self,
+        slots: &[u32],
+        out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        self.read_list_slots_inner(slots, out_words)
+    }
+
     fn draw(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
@@ -587,6 +621,68 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         if !self.device_caps_synced {
             self.try_pull_cached_device_caps();
         }
+        // SL-5: check indirect draw eligibility on the raw snapshot *before* `mesh_draw_command`
+        // zeroes `vertex_first`. If non-indexed draw parameters carry placeholders that cannot
+        // draw indirectly (non-mesh instanced, quads/emulated topology, XFB, non-resident mode,
+        // or mixed/unheld slot), read the slot(s) back once and substitute concrete values.
+        let concretized_cmd;
+        let cmd = if cmd.index_buffer.is_none()
+            && let Some(slot) = draw_slot(cmd.vertex_count, cmd.vertex_first)
+        {
+            let is_mesh = cmd.mesh.is_some();
+            let can_indirect = self.config.residency_mode == GpuResidencyMode::Resident
+                && self.list_slots.is_held(slot)
+                && self.list_slots.draw_words(slot).is_some_and(|dw| {
+                    cmd.vertex_count == placeholder(slot, u32::from(dw.count))
+                        && cmd.vertex_first == placeholder(slot, u32::from(dw.first))
+                })
+                && cmd.transform_feedback.is_none()
+                && (is_mesh
+                    || (cmd.instance_count == 1
+                        && cmd.base_instance == 0
+                        && !draw_rewrites_indices(cmd, self.host_list_restart())));
+            if can_indirect {
+                cmd
+            } else {
+                let mut slots = Vec::with_capacity(2);
+                if is_placeholder(cmd.vertex_count) {
+                    slots.push(placeholder_slot(cmd.vertex_count));
+                }
+                if is_placeholder(cmd.vertex_first) {
+                    let s = placeholder_slot(cmd.vertex_first);
+                    if !slots.contains(&s) {
+                        slots.push(s);
+                    }
+                }
+                let mut raw = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+                self.read_list_slots_inner(&slots, &mut raw)?;
+                self.list_slots
+                    .readbacks_back
+                    .fetch_add(1, Ordering::Relaxed);
+                let resolve = |val: u32| -> u32 {
+                    if !is_placeholder(val) {
+                        return val;
+                    }
+                    let s = placeholder_slot(val);
+                    let w = placeholder_word(val) as usize;
+                    slots
+                        .iter()
+                        .position(|&id| id == s)
+                        .and_then(|i| {
+                            raw.get(i.saturating_mul(SLOT_WORDS as usize).saturating_add(w))
+                        })
+                        .copied()
+                        .unwrap_or(0)
+                };
+                let mut cloned = cmd.clone();
+                cloned.vertex_count = resolve(cmd.vertex_count);
+                cloned.vertex_first = resolve(cmd.vertex_first);
+                concretized_cmd = cloned;
+                &concretized_cmd
+            }
+        } else {
+            cmd
+        };
         let mesh_cmd;
         let cmd = if cmd.mesh.is_some() {
             if cmd.transform_feedback.is_some() {
@@ -1670,6 +1766,27 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             fetched_ssbos.writebacks,
         );
 
+        let exact_concretized_cmd;
+        let cmd = if cmd.index_buffer.is_none()
+            && let Some(slot) = draw_slot(cmd.vertex_count, cmd.vertex_first)
+        {
+            let mut raw = [0_u32; SLOT_WORDS as usize];
+            self.read_list_slots_inner(&[slot], &mut raw)?;
+            self.list_slots
+                .readbacks_back
+                .fetch_add(1, Ordering::Relaxed);
+            let mut cloned = cmd.clone();
+            if is_placeholder(cloned.vertex_count) {
+                cloned.vertex_count = raw[placeholder_word(cloned.vertex_count) as usize];
+            }
+            if is_placeholder(cloned.vertex_first) {
+                cloned.vertex_first = raw[placeholder_word(cloned.vertex_first) as usize];
+            }
+            exact_concretized_cmd = cloned;
+            &exact_concretized_cmd
+        } else {
+            cmd
+        };
         let host_restart = self.host_list_restart();
         let kind = resolve_worker_draw_kind(cmd, host_restart, bus)?;
         let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, cmd, &kind, bus)?;

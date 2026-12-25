@@ -3497,9 +3497,25 @@ impl VkMaxwell3dSink {
         for target in xfb_targets {
             target.add_written(&mut written);
         }
+        let is_indirect_draw = matches!(
+            &kind,
+            WorkerDrawKind::Arrays {
+                indirect_slot: Some(_),
+                ..
+            }
+        );
+        if is_indirect_draw {
+            self.list_slots
+                .indirect_draws
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let zero_draw = cmd.instance_count == 0
             || match &kind {
-                WorkerDrawKind::Arrays { vertex_count, .. } => *vertex_count == 0,
+                WorkerDrawKind::Arrays {
+                    vertex_count,
+                    indirect_slot,
+                    ..
+                } => indirect_slot.is_none() && *vertex_count == 0,
                 WorkerDrawKind::Indexed { index_count, .. } => *index_count == 0,
             };
         if zero_draw {

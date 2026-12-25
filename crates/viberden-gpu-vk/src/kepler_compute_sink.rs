@@ -194,22 +194,33 @@ impl ComputeDeviceLimits {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_compute_dispatch_limits(
     qmd: &QmdDescriptor,
     limits: &ComputeDeviceLimits,
 ) -> Result<(), GpuExecError> {
+    validate_compute_dispatch_limits_with_indirect(qmd, limits, false)
+}
+
+pub(crate) fn validate_compute_dispatch_limits_with_indirect(
+    qmd: &QmdDescriptor,
+    limits: &ComputeDeviceLimits,
+    is_indirect: bool,
+) -> Result<(), GpuExecError> {
     let grid = qmd.cta_raster_dim;
     let block = qmd.cta_thread_dim;
-    if grid.contains(&0) || block.contains(&0) {
+    if (!is_indirect && grid.contains(&0)) || block.contains(&0) {
         return Err(GpuExecError::InvalidSurface(
             "kepler_compute_zero_dispatch_dim",
         ));
     }
-    for (&g, &max_g) in grid.iter().zip(limits.work_group_count.iter()) {
-        if g > max_g {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "kepler_compute_grid_exceeds_device_limit",
-            });
+    if !is_indirect {
+        for (&g, &max_g) in grid.iter().zip(limits.work_group_count.iter()) {
+            if g > max_g {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_grid_exceeds_device_limit",
+                });
+            }
         }
     }
     let mut invocations = 1u32;
@@ -4981,7 +4992,11 @@ error={err_msg}
         bus: &mut dyn GpuMemoryBus,
         timers_enabled: bool,
     ) -> Result<ResidentComputeShader, GpuExecError> {
-        validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
+        validate_compute_dispatch_limits_with_indirect(
+            &snapshot.qmd,
+            &self.compute_limits,
+            snapshot.indirect_list_slot.is_some(),
+        )?;
         let isa = if snapshot.is_ampere_shader {
             ShaderIsa::Ampere
         } else {
@@ -5472,7 +5487,11 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let _ = self.ensure_worker()?;
-        validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
+        validate_compute_dispatch_limits_with_indirect(
+            &snapshot.qmd,
+            &self.compute_limits,
+            snapshot.indirect_list_slot.is_some(),
+        )?;
         let isa = if snapshot.is_ampere_shader {
             ShaderIsa::Ampere
         } else {

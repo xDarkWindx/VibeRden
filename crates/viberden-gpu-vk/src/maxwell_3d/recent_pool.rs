@@ -110,9 +110,10 @@ mod tests {
         for name in 1..=4 {
             pool.put(Thing(16, 10, name), &mut dropped);
         }
-        assert!(dropped.is_empty());
+        assert_eq!(dropped, []);
         pool.put(Thing(64, 10, 500), &mut dropped);
-        assert_eq!(dropped.drain(..).map(|thing| thing.2).last(), Some(1));
+        assert_eq!(dropped.last().map(|thing| thing.2), Some(1));
+        dropped.clear();
         assert_eq!(pool.take(&64), Some(Thing(64, 10, 500)));
         assert_eq!(pool.take(&64), None);
         // A large one takes the room of many.
@@ -122,7 +123,7 @@ mod tests {
         // What was taken makes room.
         dropped.clear();
         pool.put(Thing(16, 10, 5), &mut dropped);
-        assert!(dropped.is_empty());
+        assert_eq!(dropped, []);
         // What can never fit takes nobody's place.
         pool.put(Thing(64, 1_001, 502), &mut dropped);
         assert_eq!(dropped, [Thing(64, 1_001, 502)]);

@@ -305,8 +305,7 @@ impl ListSlotTable {
                 .is_ok()
             {
                 if step > 0 {
-                    let _ = self
-                        .cursor
+                    self.cursor
                         .store(slot.wrapping_add(1) % SLOT_COUNT, Ordering::Relaxed);
                 }
                 return Some(slot);
@@ -466,7 +465,13 @@ pub struct TaggedRun {
 /// tagged word immediately terminates with [`TaggedRunOutcome::Escaped`].
 #[expect(
     clippy::too_many_lines,
+    clippy::similar_names,
     reason = "self-contained TU104 VLIW tagged dry-run interpreter mirroring execute_program"
+)]
+#[expect(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "a lane is 0 or 1, and what it indexes has two elements"
 )]
 pub fn run_tagged<RD, RR>(
     code: &[TuringMmeInstruction],
@@ -717,7 +722,7 @@ pub fn run_tagged<RD, RR>(
                 }
                 9..=11 => {
                     if any_tagged {
-                        if tx && !ty && (y & 31) == 0 {
+                        if tx && !ty && y.trailing_zeros() >= 5 {
                             (x, true)
                         } else {
                             run.consumed = consumed;
@@ -1184,6 +1189,10 @@ impl ComputeListFront {
 
     /// Dry-runs the upcoming compute macro call with `count` placeholders from `slot`.
     /// Returns `true` if the call is accepted (and holds `slot` in `pending`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of the engine that the call reads are borrowed one by one"
+    )]
     pub fn prepare_call(
         &mut self,
         snap: &TuringMmeProgramSnapshot,
@@ -1207,7 +1216,7 @@ impl ComputeListFront {
         self.dry_run(
             snap.decoded_instructions(),
             start_pc,
-            &params[..cnt],
+            params.get(..cnt).unwrap_or(&params),
             true,
             dram,
             regs,
@@ -1319,6 +1328,10 @@ impl ComputeListFront {
     }
 
     /// Replaces all held placeholders with the concrete words read back from `GPUBack`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of the engine that the call reads are borrowed one by one"
+    )]
     pub fn apply_concretized(
         &mut self,
         slots: &[u32],
@@ -1549,6 +1562,10 @@ impl DrawListFront {
     }
 
     /// Dry-runs the upcoming 2-word 3D draw macro with placeholders from `slot`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of the engine that the call reads are borrowed one by one"
+    )]
     pub fn prepare_call<F: Fn(u16) -> u32>(
         &mut self,
         snap: &TuringMmeProgramSnapshot,
@@ -1603,9 +1620,8 @@ impl DrawListFront {
         let Some(slot) = self.pending else {
             return Err(Vec::new());
         };
-        if params.len() == DRAW_CALL_WORDS as usize
-            && params[0] == placeholder(slot, 0)
-            && params[1] == placeholder(slot, 1)
+        const { assert!(DRAW_CALL_WORDS == 2) };
+        if params == [placeholder(slot, 0), placeholder(slot, 1)]
             && let Some(start_pc) = snap.macro_start_pc(macro_index)
         {
             self.dry_run(
@@ -1704,13 +1720,13 @@ impl DrawListFront {
         dram: &[u32],
         read_reg: &F,
     ) {
-        const TAGGED_2: [bool; 2] = [true, true];
         let holders = &self.registers;
         run_tagged(
             code,
             start_pc,
             params,
-            &TAGGED_2[..params.len().min(2)],
+            // Both words of the call.
+            &[true; 2],
             |addr| (dram.get(usize::from(addr)).copied().unwrap_or(0), false),
             |addr| {
                 let v = read_reg(addr);

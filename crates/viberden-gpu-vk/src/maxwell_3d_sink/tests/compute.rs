@@ -839,7 +839,7 @@ fn a_view_of_written_texels_starts_where_the_device_can_start_one() {
 #[test]
 fn a_program_reads_a_texture_that_surfaces_and_memory_have_in_pieces() {
     // In the first surface, in memory, in the second surface and in memory again.
-    const PLACES: [[u32; 2]; 4] = [[3, 9], [40, 18], [70, 40], [70, 50]];
+    const PLACES: [[u16; 2]; 4] = [[3, 9], [40, 18], [70, 40], [70, 50]];
     let pieces = [
         block_surface(TEXTURE, 64, 16, 1),
         block_surface(TEXTURE + 0x3000, 128, 16, 0),
@@ -860,7 +860,7 @@ fn a_program_reads_a_texture_that_surfaces_and_memory_have_in_pieces() {
             }
             let before = computer.scene.bus.land_calls;
             for [x, y] in PLACES {
-                let at = [x as f32 / 100.0, y as f32 / 60.0].map(f32::to_bits);
+                let at = [(x, 100.0), (y, 60.0)].map(|(at, size)| (f32::from(at) / size).to_bits());
                 let dispatch = computer.reader(header, PLAIN, &at);
                 read.push(computer.result_beside(&dispatch));
             }

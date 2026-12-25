@@ -89,6 +89,10 @@ pub struct RootTableBankUpdate {
 /// Compact per-draw delta emitted by `GPUFront` when `draw_state_gen` and `ampere_mode` match the
 /// previous draw on this channel.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one says whether a part of the delta is there or changed"
+)]
 pub struct BackDrawDelta {
     /// Generation tuple at draw capture time.
     pub gens: DrawStateGens,
@@ -546,8 +550,8 @@ pub trait BackOpSink {
     /// When `all_releases_noted` is `true`, no untracked semaphore writes occurred in that op.
     fn finish_compute_release_tracking(&mut self, _op_seq: u64, _all_releases_noted: bool) {}
 
-    /// Records a diagnostic outcome for front-side compute QMD release tracking (`0`=noted,
-    /// `1`=macro, `2`=read_fail, `3`=sched_fail, `4`=other_fail).
+    /// Records a diagnostic outcome for front-side compute QMD release tracking: 0 noted, 1 a macro,
+    /// 2 a failed read, 3 a scheduler that is not known, 4 anything else.
     fn note_qmd_diag(&mut self, _kind: u8) {}
 
     /// Cumulative wall-clock nanoseconds spent synchronously inside `GPUBack` on the calling

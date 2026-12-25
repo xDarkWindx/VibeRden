@@ -891,7 +891,7 @@ const PART: u64 = 0x1_0000;
 
 /// What the buffer of [`session_with_written_buffer`] has at `offset`, never zero.
 fn written_byte(offset: usize) -> u8 {
-    u8::try_from(offset % 251).unwrap() + 1
+    u8::try_from(offset % 251).unwrap().saturating_add(1)
 }
 
 /// A session with a buffer of four parts that the GPU wrote over zeros.
@@ -921,7 +921,10 @@ fn changed(readbacks: &[SsboReadback]) -> Vec<(u64, u64)> {
                     .all(|(at, &byte)| byte == written_byte(at))
             );
             let start = *start as u64;
-            crate::spans::merge(&mut found, &[(start, start + bytes.len() as u64)]);
+            crate::spans::merge(
+                &mut found,
+                &[(start, start.saturating_add(bytes.len() as u64))],
+            );
         }
     }
     found
@@ -957,11 +960,11 @@ fn only_the_part_of_a_buffer_that_was_asked_for_comes_back() {
     assert_eq!(changed(&back(&mut session, 1, &[middle])), [middle]);
     let part = usize::try_from(PART).unwrap();
     assert_eq!(owed(&session), [(0, part), (2 * part, 4 * part)]);
-    assert!(changed(&back(&mut session, 1, &[middle])).is_empty());
+    assert_eq!(changed(&back(&mut session, 1, &[middle])), []);
     let rest = back(&mut session, 1, &[(0, 4 * PART)]);
     assert_eq!(changed(&rest), [(0, PART), (2 * PART, 4 * PART)]);
-    assert!(owed(&session).is_empty());
-    assert!(changed(&back(&mut session, 1, &[(0, 4 * PART)])).is_empty());
+    assert_eq!(owed(&session), []);
+    assert_eq!(changed(&back(&mut session, 1, &[(0, 4 * PART)])), []);
     session.finish().unwrap();
 }
 
@@ -1148,7 +1151,7 @@ fn a_copy_of_a_buffer_that_was_replaced_does_not_serve_the_new_one() {
     // As many writes as the old one had.
     let written = session.resident_ssbos.mark_dirty_range(1, 0, len);
     written.unwrap();
-    assert!(changed(&back(&mut session, 1, &[(0, PART)])).is_empty());
+    assert_eq!(changed(&back(&mut session, 1, &[(0, PART)])), []);
     session.finish().unwrap();
 }
 

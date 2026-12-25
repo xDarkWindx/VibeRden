@@ -114,7 +114,7 @@ mod tests {
     fn the_copy_that_nobody_used_the_longest_goes_first() {
         let mut cache = CopyCache::new(3, 100);
         for key in 1..=3 {
-            assert!(cache.insert(key, Copy(key, 10), none).is_empty());
+            assert_eq!(cache.insert(key, Copy(key, 10), none), []);
         }
         assert_eq!(cache.use_of(&1), Some(&mut Copy(1, 10)));
         assert_eq!(cache.use_of(&9), None);
@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn the_next_copy_of_a_key_hands_the_one_before_back() {
         let mut cache = CopyCache::new(8, 30);
-        assert!(cache.insert(1, Copy(1, 10), none).is_empty());
+        assert_eq!(cache.insert(1, Copy(1, 10), none), []);
         assert_eq!(cache.insert(1, Copy(2, 20), none), [Copy(1, 10)]);
         assert_eq!(cache.size(), (1, 20));
         assert_eq!(cache.use_of(&1), Some(&mut Copy(2, 20)));
@@ -151,12 +151,12 @@ mod tests {
     fn a_copy_that_is_taken_out_leaves_its_room() {
         let mut cache = CopyCache::new(8, 30);
         for key in 1..=3 {
-            assert!(cache.insert(key, Copy(key, 10), none).is_empty());
+            assert_eq!(cache.insert(key, Copy(key, 10), none), []);
         }
         assert_eq!(cache.remove(&2), Some(Copy(2, 10)));
         assert_eq!(cache.remove(&2), None);
         assert_eq!(cache.size(), (2, 20));
-        assert!(cache.insert(4, Copy(4, 10), none).is_empty());
+        assert_eq!(cache.insert(4, Copy(4, 10), none), []);
         let mut gone = cache.remove_all(|&key| key != 3);
         gone.sort_by_key(|copy| copy.0);
         assert_eq!(gone, [Copy(1, 10), Copy(4, 10)]);

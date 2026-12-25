@@ -321,9 +321,9 @@ fn diff_pool_bytes_chunked(
         return false;
     }
     let mut base_slot = 0usize;
-    let mut old_chunks = old_raw.chunks_exact(CHUNK_BYTES);
-    let mut new_chunks = new_raw.chunks_exact(CHUNK_BYTES);
-    for (oc, nc) in (&mut old_chunks).zip(&mut new_chunks) {
+    let (old_chunks, old_rem) = old_raw.as_chunks::<CHUNK_BYTES>();
+    let (new_chunks, new_rem) = new_raw.as_chunks::<CHUNK_BYTES>();
+    for (oc, nc) in old_chunks.iter().zip(new_chunks) {
         if oc != nc {
             for (rel, (os, ns)) in oc
                 .as_chunks::<32>()
@@ -351,8 +351,6 @@ fn diff_pool_bytes_chunked(
         }
         base_slot = base_slot.saturating_add(SLOTS_PER_CHUNK);
     }
-    let old_rem = old_chunks.remainder();
-    let new_rem = new_chunks.remainder();
     if old_rem != new_rem {
         for (rel, (os, ns)) in old_rem
             .as_chunks::<32>()
@@ -1227,6 +1225,10 @@ pub(super) struct HeapIncrementalPatch {
     pub(super) reprobed_unmapped: bool,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is one at a time, and it is taken apart where it was made"
+)]
 pub(super) enum HeapCacheOutcome {
     HitNone,
     HitResidentOnly(Vec<ResidentTexBinding>),
@@ -3524,9 +3526,9 @@ mod tests {
 
     impl viberden_gpu_core::maxwell::GpuMemoryReader for WatchedPoolBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
-            self.reads.set(self.reads.get() + 1);
-            let at = usize::try_from(gpu_va.get() - Self::POOL).unwrap();
-            dst.copy_from_slice(&self.ram[at..at + dst.len()]);
+            self.reads.set(self.reads.get().saturating_add(1));
+            let at = usize::try_from(gpu_va.get().strict_sub(Self::POOL)).unwrap();
+            dst.copy_from_slice(&self.ram[at..][..dst.len()]);
             Ok(())
         }
     }
@@ -3555,7 +3557,7 @@ mod tests {
             _gpu_va: GpuVAddr,
             _len: ByteLen,
         ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
-            self.watches += 1;
+            self.watches = self.watches.saturating_add(1);
             if let Some((at, byte)) = self.late_write.take() {
                 self.ram[at] = byte;
             }
@@ -3568,7 +3570,7 @@ mod tests {
             self.has_one_span.then_some(0)
         }
         fn bytes_equal_physical(&self, _phys: u64, expected: &[u8]) -> Option<bool> {
-            self.reads.set(self.reads.get() + 1);
+            self.reads.set(self.reads.get().saturating_add(1));
             Some(self.ram[..] == *expected)
         }
         fn gmmu_mapping_generation(&self) -> Option<u64> {

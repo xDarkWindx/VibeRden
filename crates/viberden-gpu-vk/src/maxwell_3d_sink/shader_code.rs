@@ -425,15 +425,17 @@ struct ShaderBytecodeCacheKey {
     is_ampere: bool,
 }
 
+/// `(bank, bound_cbuf, read_va, read_len, region_write_epoch)`.
+type CbufDependency = (u32, Maxwell3dConstBufferBinding, GpuVAddr, ByteLen, u64);
+
 struct CachedBrxVariant {
     bytecode: Arc<[u8]>,
     digest: Option<ShaderBytecodeDigest>,
     gmmu_gen: u64,
     host_epoch: Option<u64>,
     global_write_epoch: Option<u64>,
-    /// `(bank, bound_cbuf, read_va, read_len, region_write_epoch)`. `None` if nobody tells when the
-    /// memory of the words changes.
-    cbuf_deps: Option<Vec<(u32, Maxwell3dConstBufferBinding, GpuVAddr, ByteLen, u64)>>,
+    /// `None` if nobody tells when the memory of the words changes.
+    cbuf_deps: Option<Vec<CbufDependency>>,
     /// `(root_bank, byte_offset, word_value)`.
     root_deps: Vec<(u32, u32, u32)>,
     table_words: Vec<TableWords>,

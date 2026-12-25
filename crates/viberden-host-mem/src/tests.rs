@@ -4544,7 +4544,7 @@ impl ProducerLander for BusyGpu {
         host.commit_readback_landing(&ticket.unwrap().unwrap(), req.fence_seq, &[], &staging)
             .unwrap();
         if self.away.load(Ordering::SeqCst) == 0 {
-            Self::take_page(&host, req.page, req.work_seq.get() + 1);
+            Self::take_page(&host, req.page, req.work_seq.get().saturating_add(1));
         }
         Ok(LandOutcome::Landed)
     }
@@ -7775,13 +7775,13 @@ fn a_batch_of_more_constants_than_there_is_room_for_is_left_to_the_caller() {
         let host = HostMemory::new(config, FlatGuestMap::new(), NoopProducerLander).unwrap();
         let writer = WriterId::HleService(1);
         host.register_writer(writer).unwrap();
-        let writes = [(0, [1_u8; 4]), (8, [2; 4]), (16, [3; 4])];
-        let writes = writes
+        let batch = [(0, [1_u8; 4]), (8, [2; 4]), (16, [3; 4])];
+        let batch = batch
             .each_ref()
             .map(|(at, src)| (GuestPAddr::new(PAGE + at), &src[..]));
         let mut dirty = [usize::MAX; MAX];
         let done = host.try_write_physical_gpu_inline_cbuf_batch(
-            &writes[..count],
+            &batch[..count],
             writer,
             true,
             &mut dirty,

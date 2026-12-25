@@ -941,7 +941,7 @@ impl VkMaxwell3dSink {
             ) {
                 let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
                 self.send_async_worker_msg(WorkerMsg::SnapshotListWordsAsync {
-                    target: self.compute_dummy_target.clone(),
+                    target: self.compute_dummy_target,
                     slot,
                     src: ListSnapshotSrc::ResidentSsbo { content_id, offset },
                     count,
@@ -955,20 +955,17 @@ impl VkMaxwell3dSink {
             }
         }
         let mut raw_bytes = [0_u8; (SLOT_WORDS as usize) * 4];
-        let byte_usize = usize::from(count).saturating_mul(4);
-        bus.read_gpu(gpu_va, &mut raw_bytes[..byte_usize])?;
+        let there = raw_bytes.get_mut(..usize::from(count).saturating_mul(4));
+        bus.read_gpu(
+            gpu_va,
+            there.ok_or(GpuExecError::InvalidSurface("list_slot_words"))?,
+        )?;
         let mut words = [0_u32; SLOT_WORDS as usize];
-        for (k, dst) in words.iter_mut().take(usize::from(count)).enumerate() {
-            let off = k * 4;
-            *dst = u32::from_le_bytes([
-                raw_bytes[off],
-                raw_bytes[off + 1],
-                raw_bytes[off + 2],
-                raw_bytes[off + 3],
-            ]);
+        for (word, bytes) in words.iter_mut().zip(raw_bytes.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
         }
         self.send_async_worker_msg(WorkerMsg::SnapshotListWordsAsync {
-            target: self.compute_dummy_target.clone(),
+            target: self.compute_dummy_target,
             slot,
             src: ListSnapshotSrc::InlineWords(words),
             count,
@@ -1030,7 +1027,7 @@ impl VkMaxwell3dSink {
                     .any(crate::maxwell_3d::EarlyCopy::has_bytes);
                 let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
                 self.send_async_worker_msg(WorkerMsg::LandListWordAsync {
-                    target: self.compute_dummy_target.clone(),
+                    target: self.compute_dummy_target,
                     slot,
                     word,
                     dst_content_id: bytes.content_id,
@@ -1049,7 +1046,9 @@ impl VkMaxwell3dSink {
         self.list_slots
             .readbacks_back
             .fetch_add(1, Ordering::Relaxed);
-        bus.write_gpu(dst_va, &raw[usize::from(word)].to_le_bytes())?;
+        let value = raw.get(usize::from(word));
+        let value = value.ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
+        bus.write_gpu(dst_va, &value.to_le_bytes())?;
         self.list_slots
             .owed_words_landed
             .fetch_add(1, Ordering::Relaxed);
@@ -1083,10 +1082,10 @@ impl VkMaxwell3dSink {
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
         let words = self.finish_worker_reply(reply_rx.recv())?;
-        if words.len() < need {
+        let (Some(out), Some(words)) = (out_words.get_mut(..need), words.get(..need)) else {
             return Err(GpuExecError::InvalidSurface("list_slot_readback_short"));
-        }
-        out_words[..need].copy_from_slice(&words[..need]);
+        };
+        out.copy_from_slice(words);
         Ok(())
     }
 

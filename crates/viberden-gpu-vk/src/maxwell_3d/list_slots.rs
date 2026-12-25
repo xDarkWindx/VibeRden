@@ -58,20 +58,17 @@ fn barrier_before_write(
     dst_offset: u64,
     dst_size: u64,
 ) {
-    let mut barriers = [vk::BufferMemoryBarrier::default(); 2];
-    let mut count = 0_usize;
-    if let Some((src_buf, src_off, src_size)) = src {
-        barriers[count] = vk::BufferMemoryBarrier::default()
+    let from = src.map(|(src_buf, src_off, src_size)| {
+        vk::BufferMemoryBarrier::default()
             .src_access_mask(Acc::MEMORY_WRITE)
             .dst_access_mask(Acc::TRANSFER_READ)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .buffer(src_buf)
             .offset(src_off)
-            .size(src_size);
-        count += 1;
-    }
-    barriers[count] = vk::BufferMemoryBarrier::default()
+            .size(src_size)
+    });
+    let to = vk::BufferMemoryBarrier::default()
         .src_access_mask(
             Acc::INDIRECT_COMMAND_READ
                 .bitor(Acc::SHADER_READ)
@@ -84,7 +81,12 @@ fn barrier_before_write(
         .buffer(dst)
         .offset(dst_offset)
         .size(dst_size);
-    count += 1;
+    let both = [from.unwrap_or_default(), to];
+    let barriers: &[vk::BufferMemoryBarrier<'_>] = if from.is_some() {
+        &both
+    } else {
+        std::slice::from_ref(&to)
+    };
     let src_stage = if src.is_some() {
         Stg::ALL_GRAPHICS
             .bitor(Stg::COMPUTE_SHADER)
@@ -103,7 +105,7 @@ fn barrier_before_write(
             Stg::TRANSFER,
             vk::DependencyFlags::empty(),
             &[],
-            &barriers[..count],
+            barriers,
             &[],
         );
     }
@@ -313,49 +315,37 @@ impl Maxwell3dVkSession {
                         );
                     }
                 } else {
-                    let mut copies = [vk::BufferCopy::default(); 4];
-                    let mut n = 0_usize;
-                    copies[n] = vk::BufferCopy {
-                        src_offset: offset,
-                        dst_offset: base,
-                        size: word_bytes,
+                    let copy = |from: u64, to: u64, size: u64| vk::BufferCopy {
+                        src_offset: offset.saturating_add(from),
+                        dst_offset: base.saturating_add(to),
+                        size,
                     };
-                    n += 1;
-                    if u32::from(count) == SLOT_WORDS {
-                        copies[n] = vk::BufferCopy {
-                            src_offset: offset,
-                            dst_offset: base.saturating_add(DISPATCH_OFFSET),
-                            size: 4,
-                        };
-                        n += 1;
-                        copies[n] = vk::BufferCopy {
-                            src_offset: offset.saturating_add(4),
-                            dst_offset: base.saturating_add(DISPATCH_OFFSET + 4),
-                            size: 2,
-                        };
-                        n += 1;
-                        copies[n] = vk::BufferCopy {
-                            src_offset: offset.saturating_add(8),
-                            dst_offset: base.saturating_add(DISPATCH_OFFSET + 8),
-                            size: 2,
-                        };
-                        n += 1;
-                    }
+                    let words = [copy(0, 0, word_bytes)];
+                    let with_grid = [
+                        words[0],
+                        copy(0, DISPATCH_OFFSET, 4),
+                        copy(4, DISPATCH_OFFSET + 4, 2),
+                        copy(8, DISPATCH_OFFSET + 8, 2),
+                    ];
+                    let copies: &[vk::BufferCopy] = if u32::from(count) == SLOT_WORDS {
+                        &with_grid
+                    } else {
+                        &words
+                    };
                     // SAFETY: `cb` is outside any render pass; `src_buf` and `dst` ranges are validated.
-                    unsafe { dev.cmd_copy_buffer(cb, src_buf, dst, &copies[..n]) };
+                    unsafe { dev.cmd_copy_buffer(cb, src_buf, dst, copies) };
                 }
                 barrier_after_write(&dev, cb, dst, base, SLOT_BYTES);
             }
             ListSnapshotSrc::InlineWords(raw) => {
                 barrier_before_write(&dev, cb, None, dst, base, SLOT_BYTES);
-                for k in 0..usize::from(count) {
-                    let off = base.saturating_add((k as u64).saturating_mul(4));
+                for (off, &word) in (base..).step_by(4).zip(raw.iter().take(usize::from(count))) {
                     // SAFETY: `off` is 4-byte aligned inside `dst` slot.
-                    unsafe { dev.cmd_fill_buffer(cb, dst, off, 4, raw[k]) };
+                    unsafe { dev.cmd_fill_buffer(cb, dst, off, 4, word) };
                 }
                 if let Some(dw) = draw_words {
-                    let vc = raw[usize::from(dw.count & 1)];
-                    let fv = raw[usize::from(dw.first & 1)];
+                    let word = |at: u8| raw.get(usize::from(at & 1)).copied().unwrap_or(0);
+                    let [vc, fv] = [dw.count, dw.first].map(word);
                     let draw_vals = [vc, 1_u32, fv, 0_u32];
                     for (k, &v) in draw_vals.iter().enumerate() {
                         let off = base
@@ -396,10 +386,6 @@ impl Maxwell3dVkSession {
     }
 
     /// Copies one 32-bit carried word from `slot[word]` into a resident SSBO buffer on GPU.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "SL-5 owed-word landing needs slot/word, destination SSBO slice, pending uploads, and early copy hints"
-    )]
     pub(crate) fn copy_list_word_to_ssbo(
         &mut self,
         slot: u32,
@@ -535,15 +521,14 @@ impl Maxwell3dVkSession {
                 dev.clone()
             };
             self.end_active_render_pass(&dev, cb);
-            let mut copies = [vk::BufferCopy::default(); READBACK_CHUNK_SLOTS];
-            for (i, &s) in chunk.iter().enumerate() {
-                let slot = s.min(SLOT_COUNT.saturating_sub(1));
-                copies[i] = vk::BufferCopy {
-                    src_offset: u64::from(slot).saturating_mul(SLOT_BYTES),
-                    dst_offset: (i as u64).saturating_mul(RAW_WORD_BYTES),
+            let copies: Vec<vk::BufferCopy> = (chunk.iter().zip(0_u64..))
+                .map(|(&s, i)| vk::BufferCopy {
+                    src_offset: u64::from(s.min(SLOT_COUNT.saturating_sub(1)))
+                        .saturating_mul(SLOT_BYTES),
+                    dst_offset: i.saturating_mul(RAW_WORD_BYTES),
                     size: RAW_WORD_BYTES,
-                };
-            }
+                })
+                .collect();
             let pre = vk::BufferMemoryBarrier::default()
                 .src_access_mask(Acc::TRANSFER_WRITE)
                 .dst_access_mask(Acc::TRANSFER_READ)
@@ -565,7 +550,7 @@ impl Maxwell3dVkSession {
                 );
             }
             // SAFETY: `src_buf` and `dst_buf` cover all `chunk.len()` copy regions.
-            unsafe { dev.cmd_copy_buffer(cb, src_buf, dst_buf, &copies[..chunk.len()]) };
+            unsafe { dev.cmd_copy_buffer(cb, src_buf, dst_buf, &copies) };
             let post = vk::BufferMemoryBarrier::default()
                 .src_access_mask(Acc::TRANSFER_WRITE)
                 .dst_access_mask(Acc::HOST_READ)
@@ -588,7 +573,9 @@ impl Maxwell3dVkSession {
             }
             self.submit_pending_batch_async()?;
             self.wait_all_in_flight_batches()?;
-            let bytes_len = chunk.len().saturating_mul(RAW_WORD_BYTES as usize);
+            let bytes_len = chunk
+                .len()
+                .saturating_mul(size_of::<[u32; SLOT_WORDS as usize]>());
             let mapped = self
                 .list_slots
                 .readback

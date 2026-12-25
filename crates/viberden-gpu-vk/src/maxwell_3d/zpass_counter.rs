@@ -129,10 +129,10 @@ impl ReportPage {
             };
             let base = word_idx.saturating_mul(64);
             if word_raw == 0 {
-                if let Some(start) = run_start.take() {
-                    if let Some(slice) = self.bytes.get(start..base) {
-                        runs.push((start, slice.to_vec()));
-                    }
+                if let Some(start) = run_start.take()
+                    && let Some(slice) = self.bytes.get(start..base)
+                {
+                    runs.push((start, slice.to_vec()));
                 }
                 continue;
             }

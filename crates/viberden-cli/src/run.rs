@@ -6985,10 +6985,10 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
         let words = reply_rx
             .recv()
             .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))??;
-        if words.len() < need {
+        let (Some(out), Some(words)) = (out_words.get_mut(..need), words.get(..need)) else {
             return Err(GpuExecError::InvalidSurface("list_slot_readback_short"));
-        }
-        out_words[..need].copy_from_slice(&words[..need]);
+        };
+        out.copy_from_slice(words);
         Ok(())
     }
 }
@@ -18652,6 +18652,7 @@ fn write_unclean_crash_diagnostics(
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "one line of the log after another")]
 fn finish_run_session_artifacts(
     args: &RunArgs,
     session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
@@ -38224,7 +38225,7 @@ mod tests {
             .map(|(why, site)| Some((GpuExecError::InvalidSurface(why), site)))
             .into();
         for (front, back, site) in [
-            (front.clone(), back.clone(), Some("copy")),
+            (front, back, Some("copy")),
             (front, None, Some("3d")),
             (None, back, Some("copy")),
             (None, None, None),

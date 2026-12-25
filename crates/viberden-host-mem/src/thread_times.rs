@@ -194,8 +194,10 @@ fn win_thread_name(thread: *mut std::ffi::c_void) -> String {
     }
     let mut units = Vec::new();
     while units.len() < MAX_UNITS {
-        // SAFETY: the host ends the text with a zero, and nothing past that zero is read.
-        let unit = unsafe { text.add(units.len()).read() };
+        // SAFETY: the host ends the text with a zero, and nothing past that zero is looked at.
+        let at = unsafe { text.add(units.len()) };
+        // SAFETY: as above, `at` is in the text or on its zero.
+        let unit = unsafe { at.read() };
         if unit == 0 {
             break;
         }

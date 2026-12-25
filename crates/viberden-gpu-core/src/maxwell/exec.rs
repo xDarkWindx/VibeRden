@@ -1888,6 +1888,10 @@ static NEXT_CHANNEL_EXEC_ID: AtomicU64 = AtomicU64::new(1);
 /// semaphore-acquire parking. Reads guest GPU memory exclusively through [`BackOpSink`] and never
 /// writes guest RAM, lands surfaces, or increments Host1x syncpoints directly.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "facts of the channel that have nothing to do with each other"
+)]
 pub struct MaxwellFrontExecutor {
     exec_id: u64,
     channel: ChannelHandle,
@@ -2095,23 +2099,23 @@ impl MaxwellFrontExecutor {
         self.parked.as_ref()?.unseen_seq
     }
 
-    /// Parks the channel on the first of the `work`, up to the command `queued`. The word was read
-    /// when the back had `consumed` that much of the queue. What comes after this look is only seen
-    /// when a release meets the acquire, or with the next request of the guest.
+    /// Parks the channel on the first of the `work`, up to the command `queued`. The word was
+    /// `found` when the back had `consumed` that much of the queue. What comes after this look is
+    /// only seen when a release meets the acquire, or with the next request of the guest.
     fn park(
         &mut self,
         mut work: ParkedWork,
-        (word, consumed): (u32, u64),
+        (found, consumed): (u32, u64),
         queued: u64,
         stats: &mut SubmitStats,
     ) {
-        let until = if std::mem::take(&mut work.is_retry) {
+        let last = if std::mem::take(&mut work.is_retry) {
             work.unseen_seq
         } else {
             Some(queued)
         };
-        work.unseen_seq = until.filter(|&seq| consumed < seq);
-        work.word = word;
+        work.unseen_seq = last.filter(|&seq| consumed < seq);
+        work.word = found;
         stats.acquire_suspensions = stats.acquire_suspensions.saturating_add(1);
         self.parked = Some(work);
     }
@@ -3272,12 +3276,10 @@ impl MaxwellFrontExecutor {
                                     &table,
                                     &mut carried_releases,
                                 );
-                                if self.front_compute_macro_params.len() > 1 {
-                                    let prefix_len =
-                                        self.front_compute_macro_params.len().saturating_sub(1);
-                                    patches.macro_params_prefix.extend_from_slice(
-                                        &self.front_compute_macro_params[..prefix_len],
-                                    );
+                                if let Some((_, before)) =
+                                    self.front_compute_macro_params.split_last()
+                                {
+                                    patches.macro_params_prefix.extend_from_slice(before);
                                 }
                                 if !patches.dram.is_empty()
                                     || !patches.regs.is_empty()
@@ -3323,14 +3325,15 @@ impl MaxwellFrontExecutor {
                                         sink.push_op(BackOp::LandListWord { dst_va, slot, word })?;
                                 }
                             }
-                            if tw.tagged && tw.address == UPLOAD_DATA {
-                                if let Some(dst_va) = self.front_compute_i2m.next_linear_word_va() {
-                                    owed_lands.push((
-                                        dst_va,
-                                        u16::try_from(placeholder_slot(tw.value)).unwrap_or(0),
-                                        u8::try_from(placeholder_word(tw.value)).unwrap_or(0),
-                                    ));
-                                }
+                            if tw.tagged
+                                && tw.address == UPLOAD_DATA
+                                && let Some(dst_va) = self.front_compute_i2m.next_linear_word_va()
+                            {
+                                owed_lands.push((
+                                    dst_va,
+                                    u16::try_from(placeholder_slot(tw.value)).unwrap_or(0),
+                                    u8::try_from(placeholder_word(tw.value)).unwrap_or(0),
+                                ));
                             }
                             last_op_seq = sink.push_op(BackOp::ComputeMethod {
                                 dispatch: super::puller::EngineMethodDispatch {
@@ -3536,10 +3539,8 @@ impl MaxwellFrontExecutor {
                 });
                 if let Some(mut words) = base_words {
                     let mut raw = [0_u8; QMD_BYTE_SIZE];
-                    for (i, &w) in words.iter().enumerate() {
-                        if let Some(dst4) = raw.get_mut(i * 4..i * 4 + 4) {
-                            dst4.copy_from_slice(&w.to_le_bytes());
-                        }
+                    for (dst4, word) in raw.as_chunks_mut::<4>().0.iter_mut().zip(&words) {
+                        *dst4 = word.to_le_bytes();
                     }
                     if let Some(dst_patch) = raw.get_mut(in_gran..in_gran.saturating_add(chunk)) {
                         dst_patch.copy_from_slice(src_slice);
@@ -3774,6 +3775,7 @@ impl MaxwellFrontExecutor {
         op_seq: u64,
         sink: &mut dyn BackOpSink,
     ) -> bool {
+        const MAX_CAPTURED_RELEASES: usize = 32;
         if !self.front_qmd_current && sink.back_consumed_seq() >= sink.current_seq() {
             self.try_retake_front_qmd_scheduler();
         }
@@ -3782,7 +3784,6 @@ impl MaxwellFrontExecutor {
             return false;
         }
 
-        const MAX_CAPTURED_RELEASES: usize = 32;
         let mut captured = [(0_u64, 0_u32, false); MAX_CAPTURED_RELEASES];
         let mut captured_len = 0_usize;
         let mut read_failed = false;

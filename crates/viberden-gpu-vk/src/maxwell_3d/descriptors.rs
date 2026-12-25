@@ -43,7 +43,7 @@ type UniformKeepDirectSlot = (u64, u64, vk::Buffer, u64, u32);
 
 /// Uploaded constant buffers by content id and size, fronted by an L1 direct-mapped cache.
 pub(super) struct UniformKeepCache {
-    direct: Box<[UniformKeepDirectSlot; UNIFORM_KEEP_DIRECT_SLOTS]>,
+    direct: Box<[UniformKeepDirectSlot]>,
     clear_gen: u32,
     map: FxHashMap<(u64, u64), (vk::Buffer, u64)>,
 }
@@ -57,7 +57,8 @@ impl Default for UniformKeepCache {
 impl UniformKeepCache {
     pub(super) fn new() -> Self {
         Self {
-            direct: Box::new([(0, 0, vk::Buffer::null(), 0, 0); UNIFORM_KEEP_DIRECT_SLOTS]),
+            direct: vec![(0, 0, vk::Buffer::null(), 0, 0); UNIFORM_KEEP_DIRECT_SLOTS]
+                .into_boxed_slice(),
             clear_gen: 1,
             map: FxHashMap::default(),
         }

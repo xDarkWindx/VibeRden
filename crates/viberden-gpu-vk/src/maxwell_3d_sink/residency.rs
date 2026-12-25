@@ -667,11 +667,14 @@ impl VkMaxwell3dSink {
             let Some(shader) = shader else {
                 return true;
             };
+            let Some(const_buffers) = cmd.const_buffers.get(group) else {
+                return false;
+            };
             let now = self.shader_bytecode_cache.fetch_graphics_with_jump_tables(
                 gpu_va,
                 stage,
                 cmd.is_ampere_shader,
-                &cmd.const_buffers[group],
+                const_buffers,
                 cmd.native_root_tables.as_deref(),
                 &self.dirty_ssbos,
                 bus,

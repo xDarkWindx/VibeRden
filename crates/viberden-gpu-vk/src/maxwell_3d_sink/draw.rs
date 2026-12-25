@@ -830,8 +830,7 @@ impl VkMaxwell3dSink {
                 } else {
                     let pre_res_armed = bus.armed_invalidation_epoch();
                     let mut clean_res_stamps: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
-                    let mut clean_res_ids: Vec<(u64, &Arc<[(PageIndex, ContentEpoch)]>)> =
-                        Vec::new();
+                    let mut clean_res_ids: Vec<(u64, &Arc<[_]>)> = Vec::new();
                     let mut all_dirty_now = true;
                     let rbs_lookup_ok = m.resident_bindings.iter_mut().all(|(rb, _)| match &mut rb
                         .source
@@ -1233,7 +1232,7 @@ impl VkMaxwell3dSink {
                     true
                 } else {
                     let tag = mh.max(1);
-                    let idx = (mh as usize) & 1023;
+                    let idx = usize::try_from(mh & 1023).unwrap_or(0);
                     if let Some(slot) = bank_seen.get_mut(idx) {
                         if *slot == tag {
                             true
@@ -3373,19 +3372,16 @@ impl VkMaxwell3dSink {
                             Vec::new()
                         },
                     };
-                    if let Some(key_hash) = rt_zeta_memo_key {
-                        if let Some((prev_h, prev_m)) =
+                    if let Some(key_hash) = rt_zeta_memo_key
+                        && let Some((prev_h, prev_m)) =
                             self.last_rt_zeta.replace((key_hash, new_memo))
+                        && prev_h != key_hash
+                    {
+                        if self.rt_zeta_memo.len() >= 64 && !self.rt_zeta_memo.contains_key(&prev_h)
                         {
-                            if prev_h != key_hash {
-                                if self.rt_zeta_memo.len() >= 64
-                                    && !self.rt_zeta_memo.contains_key(&prev_h)
-                                {
-                                    self.rt_zeta_memo.clear();
-                                }
-                                self.rt_zeta_memo.insert(prev_h, prev_m);
-                            }
+                            self.rt_zeta_memo.clear();
                         }
+                        self.rt_zeta_memo.insert(prev_h, prev_m);
                     }
                 }
                 (None, z_req, false)

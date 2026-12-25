@@ -371,7 +371,7 @@ pub trait FrontReadBridge {
 
 /// What the queue writes into one address space, for reads of commands and of what dispatches are
 /// described by. Kept from one submit to the next.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct QueuedWrites {
     initialized: bool,
     last_as_id: u64,
@@ -380,20 +380,6 @@ struct QueuedWrites {
     last_dma_write_seq: u64,
     recent_inline_runs: std::collections::VecDeque<(u64, u64, u64)>,
     inline_runs_overflow_seq: u64,
-}
-
-impl Default for QueuedWrites {
-    fn default() -> Self {
-        Self {
-            initialized: false,
-            last_as_id: 0,
-            last_unknown_mem_write_seq: 0,
-            last_unknown_sem_write_seq: 0,
-            last_dma_write_seq: 0,
-            recent_inline_runs: std::collections::VecDeque::new(),
-            inline_runs_overflow_seq: 0,
-        }
-    }
 }
 
 impl QueuedWrites {
@@ -2757,10 +2743,10 @@ mod tests {
         progress.advance_to(4);
         assert!(!progress.take_told(), "nobody asked");
         assert!(progress.is_reached_or_tell(4) && !progress.take_told());
-        assert!(!progress.is_reached_or_tell(9) && !progress.is_reached_or_tell(6));
+        assert!(!progress.is_reached_or_tell(6) && !progress.is_reached_or_tell(9));
         progress.advance_to(5);
         assert!(!progress.take_told());
-        progress.advance_to(7);
+        progress.advance_to(6);
         assert!(progress.take_told() && !progress.take_told());
         // The later one asks again.
         assert!(progress.is_reached_or_tell(6) && !progress.is_reached_or_tell(9));
@@ -3807,6 +3793,37 @@ mod tests {
             let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
             assert!(!sink.check_acquire(semaphore, 5, op, &|| {}).unwrap().met);
             sink.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_release_of_less_than_a_word_leaves_the_word_unknown() {
+        use crate::maxwell::SemaphoreAcquireOp::Equal;
+        let semaphore = GpuVAddr::new(0x5523_8000);
+        for (byte_len, waits) in [(2, 1), (4, 0)] {
+            let mut pools = FrontRecyclePools::new();
+            let mut seq = 0_u64;
+            let mut bridge = IdleBridge {
+                space: 7,
+                consumed: 0,
+                word: 0x0001_0005,
+                resumes: true,
+                is_clean: true,
+            };
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            for (payload, byte_len) in [(0x0001_0000, 4), (5, byte_len)] {
+                let addr = semaphore;
+                let release = BackOp::SemaphoreRelease {
+                    addr,
+                    payload,
+                    byte_len,
+                };
+                sink.push_op(release).unwrap();
+            }
+            let check = sink.check_acquire(semaphore, 5, Equal, &|| {}).unwrap();
+            // The upper half is what the longer one left there.
+            assert_eq!(check.met, waits == 0);
+            assert_eq!(sink.finish().unwrap().acquire_waits, waits);
         }
     }
 

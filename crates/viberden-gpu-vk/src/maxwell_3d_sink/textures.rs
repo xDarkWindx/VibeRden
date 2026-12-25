@@ -221,10 +221,6 @@ pub(super) fn read_stage_tex_handles(
     out_handles: &mut Vec<(u32, u32)>,
 ) -> Result<(), GpuExecError> {
     const STACK_BATCH_CAP: usize = 256;
-    #[expect(
-        clippy::large_enum_variant,
-        reason = "the stack buffer avoids an allocation per draw"
-    )]
     enum CachedTexCbSlice<'a> {
         Borrowed(&'a [u8]),
         Cached {

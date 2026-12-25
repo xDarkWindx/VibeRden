@@ -159,8 +159,7 @@ impl ArmedRegionEpochs {
                     }
                     continue;
                 }
-                if len > 0 {
-                    let last = regs[len.saturating_sub(1)];
+                if let Some(&last) = regs.get(..len).and_then(<[usize]>::last) {
                     if reg == last {
                         continue;
                     }
@@ -391,8 +390,7 @@ impl RegionEpochs {
                 }
                 continue;
             }
-            if len > 0 {
-                let last = regs[len.saturating_sub(1)];
+            if let Some(&last) = regs.get(..len).and_then(<[usize]>::last) {
                 if reg == last {
                     continue;
                 }

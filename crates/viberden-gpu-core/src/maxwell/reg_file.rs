@@ -331,7 +331,8 @@ pub(super) fn hash_of_register(idx: usize, value: u32) -> u128 {
     let word = (idx as u64).wrapping_shl(32) | u64::from(value);
     let first = wide(word ^ KEYS[0], word.rotate_left(32) ^ KEYS[1]);
     let turned = first.rotate_left(64);
-    let [low, high] = [first, turned].map(|half| (half & u128::from(u64::MAX)) as u64);
+    let half = |of: u128| u64::try_from(of & u128::from(u64::MAX)).unwrap_or(0);
+    let [low, high] = [half(first), half(turned)];
     wide(low ^ KEYS[2], high ^ KEYS[3]) ^ turned
 }
 

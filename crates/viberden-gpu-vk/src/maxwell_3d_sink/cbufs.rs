@@ -154,18 +154,18 @@ const MAX_INLINE_TRACKED_LINES: u64 = 32;
 /// (`(pa >> 21) & 255`).
 pub(crate) struct InlinePageEpochTable {
     seq: u64,
-    line_slots: Box<[u64; INLINE_LINE_EPOCH_SLOTS]>,
-    slots: Box<[u64; INLINE_PAGE_EPOCH_SLOTS]>,
-    region_slots: Box<[u64; INLINE_REGION_EPOCH_SLOTS]>,
+    line_slots: Box<[u64]>,
+    slots: Box<[u64]>,
+    region_slots: Box<[u64]>,
 }
 
 impl Default for InlinePageEpochTable {
     fn default() -> Self {
         Self {
             seq: 0,
-            line_slots: Box::new([0u64; INLINE_LINE_EPOCH_SLOTS]),
-            slots: Box::new([0u64; INLINE_PAGE_EPOCH_SLOTS]),
-            region_slots: Box::new([0u64; INLINE_REGION_EPOCH_SLOTS]),
+            line_slots: vec![0; INLINE_LINE_EPOCH_SLOTS].into_boxed_slice(),
+            slots: vec![0; INLINE_PAGE_EPOCH_SLOTS].into_boxed_slice(),
+            region_slots: vec![0; INLINE_REGION_EPOCH_SLOTS].into_boxed_slice(),
         }
     }
 }
@@ -634,6 +634,10 @@ impl CbufReadCache {
     }
 
     #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one chain of shortcuts, each of which needs what the one before found out"
+    )]
     fn read_cached_tracked_with_epochs(
         &mut self,
         address: GpuVAddr,

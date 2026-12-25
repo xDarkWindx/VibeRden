@@ -1255,10 +1255,6 @@ impl Maxwell3dVkSession {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers the eager and the flushing readback paths"
-    )]
     pub(crate) fn readback_dirty_resident_ssbos(
         &mut self,
         parts: Option<&[SsboPart]>,

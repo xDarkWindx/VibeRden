@@ -2762,7 +2762,13 @@ impl PageLedger {
                 discarded_bytes: ByteLen::new(discarded_bytes),
             });
         }
-        let protection_batch = if !any_prot_change {
+        let protection_batch = if any_prot_change {
+            let page_ranges: Vec<(PageIndex, PageIndex)> = page_intervals
+                .iter()
+                .map(|&(s, e)| (PageIndex::new(s), PageIndex::new(e)))
+                .collect();
+            self.recompute_host_page_ranges(&page_ranges)
+        } else {
             self.counters.noop_protection_skips = self
                 .counters
                 .noop_protection_skips
@@ -2771,12 +2777,6 @@ impl PageLedger {
                 transitions: Vec::new(),
                 skipped_noop_host_pages: total_pages,
             }
-        } else {
-            let page_ranges: Vec<(PageIndex, PageIndex)> = page_intervals
-                .iter()
-                .map(|&(s, e)| (PageIndex::new(s), PageIndex::new(e)))
-                .collect();
-            self.recompute_host_page_ranges(&page_ranges)
         };
         ProducerDiscardOutcome {
             discarded_bytes: ByteLen::new(discarded_bytes),
@@ -4063,14 +4063,11 @@ impl PageLedger {
         let slots = self.producer_slots(page, last);
         let (buf, img, qry) = (slots.buffer, slots.image, slots.query);
 
-        let landing_fence = if !check_landings {
-            None
-        } else {
-            self.page_landings
-                .get(&page)
-                .and_then(|landings| landings.values().map(|f| f.get()).max())
-                .map(GpuFenceSeq::new)
-        };
+        let landing_fence = (check_landings
+            .then(|| self.page_landings.get(&page))
+            .flatten())
+        .and_then(|landings| landings.values().map(|f| f.get()).max())
+        .map(GpuFenceSeq::new);
         let mut clear_landings = false;
         let mut invalidated_armed = false;
         let mut left_volatile = false;

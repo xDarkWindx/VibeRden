@@ -87,7 +87,9 @@ mod tests {
 
     fn sized_in(mut program: IrProgram, places: &[(u32, u32)], read: &[(u32, u32)]) -> Vec<bool> {
         let block = program.new_block();
-        let words = places.iter().flat_map(|&(b, at)| [(b, at), (b, at + 4)]);
+        let words = places
+            .iter()
+            .flat_map(|&(b, at)| [(b, at), (b, at.saturating_add(4))]);
         for (binding, byte_offset) in words.chain(read.iter().copied()) {
             let load = Inst::LoadCbuf {
                 binding,

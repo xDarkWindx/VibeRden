@@ -1702,13 +1702,14 @@ impl MaxwellComputeEngine {
                                 table.readbacks_back.fetch_add(1, Ordering::Relaxed);
                             }
                             let mut patched = *qmd_words;
-                            for idx in 12..=14 {
-                                let w = patched[idx];
+                            // The grid of the dispatch.
+                            for patch in patched.iter_mut().skip(12).take(3) {
+                                let w = *patch;
                                 if is_placeholder(w) {
                                     let s = placeholder_slot(w);
                                     let wi = placeholder_word(w) as usize;
                                     if let Some(pos) = slots.iter().position(|&x| x == s) {
-                                        patched[idx] = raw
+                                        *patch = raw
                                             .get(
                                                 pos.saturating_mul(SLOT_WORDS as usize)
                                                     .saturating_add(wi),

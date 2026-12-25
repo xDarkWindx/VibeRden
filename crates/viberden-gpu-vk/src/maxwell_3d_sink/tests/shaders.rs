@@ -450,7 +450,7 @@ fn a_shader_is_the_same_while_the_words_of_its_jump_table_are() {
     for at in places {
         let (again, same) = fetch(&mut bus, at, 0x20).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &again));
-        assert!(same == digest);
+        assert_eq!(same, digest);
     }
     assert!(matches!(
         fetch(&mut bus, places[1], 0x1F),
@@ -460,7 +460,7 @@ fn a_shader_is_the_same_while_the_words_of_its_jump_table_are() {
     bus.cpu_write(places[2] + 0x1C, &40u32.to_le_bytes());
     let (other, other_digest) = fetch(&mut bus, places[2], 0x20).unwrap();
     assert_eq!(words(&other), [0, 8, 16, 40]);
-    assert!(other_digest != digest);
+    assert_ne!(other_digest, digest);
     // Both tables are known now, wherever they are.
     bus.cpu_write(places[0] + 0x1C, &40u32.to_le_bytes());
     for (at, want) in places.into_iter().zip([&other, &first, &other]) {

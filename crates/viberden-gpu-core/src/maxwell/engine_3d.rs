@@ -3679,53 +3679,48 @@ impl Maxwell3dEngine {
                 drop(ctx);
                 self.turing_snapshot_cache = Some((ver, s));
             }
-            if self.list_draw_front.pending() {
-                if let Some(table) = self.list_slots.clone() {
-                    let run_res = if let Some((_, ref snap)) = self.turing_snapshot_cache {
-                        let regs = &self.regs;
-                        self.list_emits_scratch.clear();
-                        self.list_releases_scratch.clear();
-                        self.list_draw_front.run_prepared(
-                            snap,
-                            macro_index,
-                            params,
-                            self.turing_mme.data_ram(),
-                            |m| regs.read(m),
-                            &table,
-                            &mut self.list_emits_scratch,
-                            &mut self.list_releases_scratch,
-                        )
-                    } else {
-                        Err(self.list_draw_front.collect_concretize_slots())
-                    };
-                    match run_res {
-                        Ok(()) => {
-                            for &tw in &self.list_emits_scratch {
-                                emitted.push(MmeEmittedMethod {
-                                    method: tw.address,
-                                    arg: tw.value,
-                                });
-                            }
-                            self.list_emits_scratch.clear();
-                            for &slot in &self.list_releases_scratch {
-                                out.push_release_list_slot(slot);
-                            }
-                            self.list_releases_scratch.clear();
-                            carried_emitted = true;
-                        }
-                        Err(_) => {
-                            let mut patched_params = params.to_vec();
-                            if let Err(err) = self.settle_list_draw_regs(
-                                bus.as_deref_mut(),
-                                &mut patched_params,
-                                out,
-                            ) {
-                                self.macro_emitted_scratch = emitted;
-                                return Err(err);
-                            }
-                            concrete_params = Some(patched_params);
-                        }
+            if self.list_draw_front.pending()
+                && let Some(table) = self.list_slots.clone()
+            {
+                let run_res = if let Some((_, ref snap)) = self.turing_snapshot_cache {
+                    let regs = &self.regs;
+                    self.list_emits_scratch.clear();
+                    self.list_releases_scratch.clear();
+                    self.list_draw_front.run_prepared(
+                        snap,
+                        macro_index,
+                        params,
+                        self.turing_mme.data_ram(),
+                        |m| regs.read(m),
+                        &table,
+                        &mut self.list_emits_scratch,
+                        &mut self.list_releases_scratch,
+                    )
+                } else {
+                    Err(self.list_draw_front.collect_concretize_slots())
+                };
+                if run_res.is_ok() {
+                    for &tw in &self.list_emits_scratch {
+                        emitted.push(MmeEmittedMethod {
+                            method: tw.address,
+                            arg: tw.value,
+                        });
                     }
+                    self.list_emits_scratch.clear();
+                    for &slot in &self.list_releases_scratch {
+                        out.push_release_list_slot(slot);
+                    }
+                    self.list_releases_scratch.clear();
+                    carried_emitted = true;
+                } else {
+                    let mut patched_params = params.to_vec();
+                    if let Err(err) =
+                        self.settle_list_draw_regs(bus.as_deref_mut(), &mut patched_params, out)
+                    {
+                        self.macro_emitted_scratch = emitted;
+                        return Err(err);
+                    }
+                    concrete_params = Some(patched_params);
                 }
             }
             let effective_params = concrete_params.as_deref().unwrap_or(params);
@@ -3752,11 +3747,11 @@ impl Maxwell3dEngine {
         }
 
         // Such a program tells only by running that it reads the mode, and may not be run again.
-        if !self.ampere_mode {
-            if let Err(err) = self.settle_render_mode(bus.as_deref_mut()) {
-                self.macro_emitted_scratch = emitted;
-                return Err(err);
-            }
+        if !self.ampere_mode
+            && let Err(err) = self.settle_render_mode(bus.as_deref_mut())
+        {
+            self.macro_emitted_scratch = emitted;
+            return Err(err);
         }
 
         let effective_params = concrete_params.as_deref().unwrap_or(params);
@@ -9859,6 +9854,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one engine goes through every way to ask for a render mode"
+    )]
     fn a_front_ahead_of_the_back_marks_the_draws_under_a_condition()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::maxwell::RenderTest;
@@ -9941,11 +9940,11 @@ mod tests {
         write(&mut eng, &mut bus, maxwell3d_reg::RENDER_ENABLE_OVERRIDE, 1)?;
         assert_eq!(paint(&mut eng, &mut bus)?, [false, false]);
         write(&mut eng, &mut bus, maxwell3d_reg::RENDER_ENABLE_OVERRIDE, 2)?;
-        assert!(paint(&mut eng, &mut bus)?.is_empty());
+        assert_eq!(paint(&mut eng, &mut bus)?, [] as [bool; 0]);
         write(&mut eng, &mut bus, maxwell3d_reg::RENDER_ENABLE_OVERRIDE, 0)?;
         assert_eq!(paint(&mut eng, &mut bus)?, [true, true]);
         write(&mut eng, &mut bus, MODE, 0)?;
-        assert!(paint(&mut eng, &mut bus)?.is_empty());
+        assert_eq!(paint(&mut eng, &mut bus)?, [] as [bool; 0]);
 
         // The macro writes 0 or 1 according to the reports, so nobody knows the register yet.
         for (p0, test) in [(0, RenderTest::Differ), (1, RenderTest::Equal)] {

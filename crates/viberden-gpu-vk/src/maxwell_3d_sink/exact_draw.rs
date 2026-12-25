@@ -1237,14 +1237,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         )
                 {
                     let fs_meta_ok = if cmd.fragment_program.enabled {
-                        match self.shader_bytecode_cache.cached_meta(
+                        self.shader_bytecode_cache.cached_meta(
                             cmd.fragment_program.gpu_va,
                             ShaderStage::Fragment,
                             cmd.is_ampere_shader,
-                        ) {
-                            Some(meta) => Some(meta),
-                            _ => None,
-                        }
+                        )
                     } else {
                         Some((0, 0, false))
                     };
@@ -1776,11 +1773,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 .readbacks_back
                 .fetch_add(1, Ordering::Relaxed);
             let mut cloned = cmd.clone();
-            if is_placeholder(cloned.vertex_count) {
-                cloned.vertex_count = raw[placeholder_word(cloned.vertex_count) as usize];
-            }
-            if is_placeholder(cloned.vertex_first) {
-                cloned.vertex_first = raw[placeholder_word(cloned.vertex_first) as usize];
+            for word in [&mut cloned.vertex_count, &mut cloned.vertex_first] {
+                if is_placeholder(*word) {
+                    let value = raw.get(placeholder_word(*word) as usize);
+                    *word = *value.ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
+                }
             }
             exact_concretized_cmd = cloned;
             &exact_concretized_cmd

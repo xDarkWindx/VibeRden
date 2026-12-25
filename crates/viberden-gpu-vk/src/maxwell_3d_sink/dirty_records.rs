@@ -643,10 +643,13 @@ mod tests {
     /// A page of memory; a piece has two of them.
     const LARGE: u64 = PIECE_BYTES / 2;
 
+    /// Where a page is, its exact bytes, and those that the CPU wrote over them.
+    type PageOfRecord = (u64, BTreeSet<(u64, u64)>, BTreeSet<(u64, u8)>);
+
     /// What `records` hold of each page of their windows, with the exact bytes and the CPU's.
     fn contents<'a>(
         records: impl IntoIterator<Item = &'a DirtySsboRecord>,
-    ) -> BTreeMap<u64, (u64, BTreeSet<(u64, u64)>, BTreeSet<(u64, u8)>)> {
+    ) -> BTreeMap<u64, PageOfRecord> {
         let mut pages = BTreeMap::new();
         for record in records {
             for &(offset, address, len) in record.phys_segments.iter() {
@@ -667,8 +670,8 @@ mod tests {
             let held: Vec<_> = (record.phys_segments.iter())
                 .map(|&(offset, _, len)| (offset, offset + len))
                 .collect();
-            assert!(spans::without(&record.dirty_spans, &held).is_empty());
-            assert!(spans::without(&held, &record.dirty_spans).is_empty());
+            assert_eq!(spans::without(&record.dirty_spans, &held), []);
+            assert_eq!(spans::without(&held, &record.dirty_spans), []);
         }
         pages
     }

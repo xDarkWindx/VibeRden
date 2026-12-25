@@ -353,26 +353,23 @@ impl Maxwell3dVkSession {
             Ok((entry.image_id, entry.content.producer_gen()))
         };
         for slice in slices {
-            let content = match &slice.converted {
-                Some(level) => {
-                    let sources = level.plan.sources.iter();
-                    let key = &level.plan.target.key;
-                    LevelContent::Converted {
-                        sources: sources
-                            .map(|part| version_of(&part.key, None))
-                            .collect::<Res<_>>()?,
-                        from_memory: Arc::clone(&level.from_memory),
-                        phys_ranges: Arc::clone(&key.phys_ranges),
-                        layout: key.layout,
-                        zeta_guest_format: key.zeta_guest_format,
-                    }
+            let content = if let Some(level) = &slice.converted {
+                let sources = level.plan.sources.iter();
+                let key = &level.plan.target.key;
+                LevelContent::Converted {
+                    sources: sources
+                        .map(|part| version_of(&part.key, None))
+                        .collect::<Res<_>>()?,
+                    from_memory: Arc::clone(&level.from_memory),
+                    phys_ranges: Arc::clone(&key.phys_ranges),
+                    layout: key.layout,
+                    zeta_guest_format: key.zeta_guest_format,
                 }
-                None => {
-                    let (image_id, producer_gen) = version_of(&slice.surface, slice.handle)?;
-                    LevelContent::Surface {
-                        image_id,
-                        producer_gen,
-                    }
+            } else {
+                let (image_id, producer_gen) = version_of(&slice.surface, slice.handle)?;
+                LevelContent::Surface {
+                    image_id,
+                    producer_gen,
                 }
             };
             if !cached.holds(slice.layer, slice.mip, &content) {

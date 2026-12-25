@@ -559,7 +559,7 @@ fn a_write_on_pages_that_land_meanwhile_registers_them_again() {
     assert!(!sink.local_dirty_ssbo_spans.is_empty());
     sink.draw(&cmd, &mut bus).unwrap();
     assert!(sink.dirty_ssbos.records().get(id).is_some());
-    assert!(!bus.producer_ranges[&ssbo_producer_id(id)].0.is_empty());
+    assert_ne!(bus.producer_ranges[&ssbo_producer_id(id)].0, []);
     sink.flush_dirty_ssbos(&mut bus).unwrap();
     assert_eq!(counter(&bus, COUNTERS_VA), 2 * VERTICES);
     assert_clean(sink);
@@ -860,7 +860,7 @@ fn pieces_that_are_read_are_found_from_either_side() {
         );
         let last_is_not_in = found(piece(8), piece(12), others);
         assert_eq!(last_is_not_in, [(piece(9), piece(11))]);
-        assert!(found(piece(8), piece(9), others).is_empty());
+        assert_eq!(found(piece(8), piece(9), others), []);
     }
     assert_clean(sink);
 }

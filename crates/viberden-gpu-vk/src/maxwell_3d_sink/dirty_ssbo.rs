@@ -724,14 +724,14 @@ impl DirtySsboIndex {
         {
             let mut guard = self.records();
             guard.set_lands_early(content_id, false);
-            if let Some(rec) = guard.get(content_id) {
-                if landed && rec.write_seq == expected_write_seq {
-                    if let Some(taken) = guard.take_part(content_id, part) {
-                        let regions = regions_from_segments(taken.phys_segments());
-                        landed_sync = Some((taken.entry_base, regions));
-                    }
-                    self.publish(&guard);
+            if landed
+                && (guard.get(content_id)).is_some_and(|rec| rec.write_seq == expected_write_seq)
+            {
+                if let Some(taken) = guard.take_part(content_id, part) {
+                    let regions = regions_from_segments(taken.phys_segments());
+                    landed_sync = Some((taken.entry_base, regions));
                 }
+                self.publish(&guard);
             }
         }
         // A page of reports has no storage buffer of its own, only maybe one at the same address.
@@ -1561,7 +1561,7 @@ mod tests {
         idx.on_submit_boundary(74);
         let g2 = idx.snapshot_active_read_history(&mut active);
         assert!(g2 > g1);
-        assert!(active.is_empty());
+        assert_eq!(active, []);
 
         // Base 0x1000_0000 is confirmed read during probe -> immediately reactivated with 128-submit lease!
         idx.on_submit_boundary(76);

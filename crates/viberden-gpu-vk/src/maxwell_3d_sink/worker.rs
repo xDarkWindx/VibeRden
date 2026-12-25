@@ -2443,21 +2443,21 @@ impl WorkerState {
                 .map(|(at, bytes)| (*at as u64, at.saturating_add(bytes.len()) as u64))
                 .collect();
             let page = [(0, REPORT_PAGE_BYTES)];
-            let landed = dirty_ssbos
+            let is_there = dirty_ssbos
                 .begin_early_land(id, number, &page, &written)
                 .is_some_and(|(_, segments)| {
-                    let landed =
+                    let is_there =
                         lander(ssbo_producer_id(id), &segments, runs, number).unwrap_or(false);
-                    dirty_ssbos.finish_early_land(id, number, &page, landed);
-                    landed
+                    dirty_ssbos.finish_early_land(id, number, &page, is_there);
+                    is_there
                 });
-            let count = if landed {
+            let count = if is_there {
                 &perf.report_pages_landed_early
             } else {
                 &perf.report_pages_left
             };
             count.fetch_add(1, Ordering::Relaxed);
-            landed
+            is_there
         });
         self.note_async_error(done);
     }

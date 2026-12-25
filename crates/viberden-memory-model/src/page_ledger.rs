@@ -2208,30 +2208,14 @@ impl PageLedger {
         range_end: u64,
         write_pos: WritePos,
     ) -> Result<(), PageLedgerError> {
-        let owners = self.collect_owners_in_page_range(start_page, end_page);
-        for other_owner in owners {
-            let extents = self.producer_extents.get(&other_owner);
-            for ext in extents.map_or(&[][..], |all| extents_on(all, range_start, range_end)) {
-                let paddr = GuestPAddr::new(ext.paddr.get().max(range_start));
-                match ext.write_pos.cmp(&write_pos) {
-                    std::cmp::Ordering::Equal => {
-                        return Err(PageLedgerError::AmbiguousWriteOrder {
-                            owner,
-                            conflicting_owner: Some(other_owner),
-                            write_pos,
-                            paddr,
-                        });
-                    }
-                    std::cmp::Ordering::Greater if other_owner == owner => {
-                        return Err(PageLedgerError::RegressedWritePos {
-                            owner,
-                            existing_pos: ext.write_pos,
-                            attempted_pos: write_pos,
-                            paddr,
-                        });
-                    }
-                    std::cmp::Ordering::Greater | std::cmp::Ordering::Less => {}
-                }
+        let range = (range_start, range_end);
+        if end_page.get().saturating_sub(start_page.get()) == 1 {
+            for &other in self.page_producers.of(start_page) {
+                self.check_write_order_after(other, owner, range, write_pos)?;
+            }
+        } else {
+            for other in self.collect_owners_in_page_range(start_page, end_page) {
+                self.check_write_order_after(other, owner, range, write_pos)?;
             }
         }
         for (&start, &(end, landed_pos)) in self.landed_work_seq.range(..range_end).rev() {
@@ -2245,6 +2229,40 @@ impl PageLedger {
                     write_pos,
                     paddr: GuestPAddr::new(start.max(range_start)),
                 });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `owner` may write `range` at `write_pos` after what `other` wrote there.
+    fn check_write_order_after(
+        &self,
+        other: ProducerOwner,
+        owner: ProducerOwner,
+        (range_start, range_end): (u64, u64),
+        write_pos: WritePos,
+    ) -> Result<(), PageLedgerError> {
+        let extents = self.producer_extents.get(&other);
+        for ext in extents.map_or(&[][..], |all| extents_on(all, range_start, range_end)) {
+            let paddr = GuestPAddr::new(ext.paddr.get().max(range_start));
+            match ext.write_pos.cmp(&write_pos) {
+                std::cmp::Ordering::Equal => {
+                    return Err(PageLedgerError::AmbiguousWriteOrder {
+                        owner,
+                        conflicting_owner: Some(other),
+                        write_pos,
+                        paddr,
+                    });
+                }
+                std::cmp::Ordering::Greater if other == owner => {
+                    return Err(PageLedgerError::RegressedWritePos {
+                        owner,
+                        existing_pos: ext.write_pos,
+                        attempted_pos: write_pos,
+                        paddr,
+                    });
+                }
+                std::cmp::Ordering::Greater | std::cmp::Ordering::Less => {}
             }
         }
         Ok(())

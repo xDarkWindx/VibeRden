@@ -811,6 +811,23 @@ fn a_surface_that_landed_is_watched_by_every_draw_that_shows_it() {
     scene.finish();
 }
 
+/// A header whose first level lies behind its last one shows the last. Its size is not known
+/// beforehand, so that the decode cache does not keep it.
+#[test]
+fn a_small_texture_that_is_not_kept_is_read_again_in_the_next_submission() {
+    let mut scene = scene_with_pools();
+    let mut header = make_tic_a8b8g8r8(TEXTURE, 2, 2, true, 0, 1);
+    header[7] |= 1;
+    scene.sample(header, 0);
+    for shade in [0x55, 0x66, 0x77] {
+        scene.bus.cpu_write(TEXTURE, &[shade; 512]);
+        for _ in 0..3 {
+            assert_eq!(show_again(&mut scene), [shade; 4]);
+        }
+    }
+    scene.finish();
+}
+
 /// A scene whose headers and samplers have the whole of their pages, which can be watched then.
 fn scene_with_pools() -> Scene {
     let mut scene = Scene::new(GpuResidencyMode::Resident);

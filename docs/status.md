@@ -67,8 +67,7 @@ conversor de vídeo dividido entre threads (`4,6 ms` por quadro Full HD).
   só relê de tempos em tempos); limite de invocações por grupo de malha não conferido (o de grupos é); sobreposição RT/ZETA
   conferida pela faixa inteira; o primeiro erro do Vulkan sai no log sem o detalhe (`maxwell_3d_sink/handles.rs`).
 
-**Pendências abertas para o próximo lote:** `StageTexBankMemo` (`draw.rs`, `memo_textures_ok`) guarda entre submissões uma textura
-pequena sem `content_id` que tem memória do guest: se a CPU muda os pixels, ninguém avisa (achado na revisão, por leitura); `#348 [D1]` (`LDC.IS` declara 18 UBOs e `fetch_stage_cbufs` ainda rejeita slot vazio
+**Pendências abertas para o próximo lote:** `#348 [D1]` (`LDC.IS` declara 18 UBOs e `fetch_stage_cbufs` ainda rejeita slot vazio
 com `maxwell3d_missing_cbuf`), `#348 [D2]` (preencher `demote_to_helper_invocation`, `dual_source_blend`, `vertex_input_types`,
 `uint`/`sint`/`sampled_buffer_tex_mask` em `viberden-gpu-vk`), `#330 [D1]`, `#325 [D1]`/`[D2]`,
 `#323 [D2]/[D3]/[D4]/[D6]/[D7]`, `#304 [D1]/[D2]` e `D-A32W1-1`.

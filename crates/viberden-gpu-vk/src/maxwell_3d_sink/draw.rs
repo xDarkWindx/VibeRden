@@ -235,7 +235,7 @@ pub(super) struct StageTexBankMemo {
     /// scanning 2 MiB region epochs or page stamps.
     tex_armed_invalidation_epoch: Option<u64>,
     /// True when every static texture in `normal_textures` has exact RO-armed page stamps in
-    /// `TextureDecodeCache::content_stamps` (and no uncached `content_id == 0` guest ranges exist),
+    /// `TextureDecodeCache::content_stamps`,
     /// enabling exact per-page revalidation even for >64-page textures sharing a noisy 2 MiB slab.
     all_static_tex_armed: bool,
     /// Combined 2 MiB physical region epochs covering all TIC/TSC pages and static textures.
@@ -1302,9 +1302,11 @@ impl VkMaxwell3dSink {
                             })
                     )
                 });
-            let memo_textures_ok = fetched_stage
-                .iter()
-                .all(|t| t.texel_window.is_none() && (t.content_id != 0 || t.pixels.len() <= 24));
+            // Nobody watches the memory of a texture that the decode cache does not hold.
+            let memo_textures_ok = fetched_stage.iter().all(|t| {
+                t.texel_window.is_none()
+                    && (t.content_id != 0 || (t.guest_range.is_none() && t.guest_ranges.is_empty()))
+            });
             if capture_memo
                 && !is_verify_mode
                 && !skipped_now
@@ -1328,10 +1330,6 @@ impl VkMaxwell3dSink {
                 }
                 for t in &fetched_stage {
                     if t.content_id == 0 {
-                        if !t.guest_ranges.is_empty() || t.guest_range.is_some() {
-                            watched_epochs.all_pages_armed = false;
-                            all_static_tex_armed = false;
-                        }
                         continue;
                     }
                     has_any_static_tex = true;

@@ -2364,21 +2364,17 @@ impl<T, L> HostMemory<T, L> {
         if work_seq == WorkSeq::ZERO {
             return Err(PageLedgerError::InvalidWritePos.into());
         }
-        let mut intervals: Vec<(u64, u64)> = Vec::new();
-        let mut unique_pages: Vec<PageIndex> = Vec::new();
+        let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
         for &(paddr, len) in ranges {
             if len.is_zero() {
                 continue;
             }
             let _ = self.device_memory.validate_physical_range(paddr, len)?;
-            let (start_page, end_page) = page_span_for_range(paddr, len)
+            let _ = page_span_for_range(paddr, len)
                 .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
             let start = paddr.get();
             let end = start.saturating_add(len.get());
             intervals.push((start, end));
-            for page_idx in start_page..end_page {
-                unique_pages.push(PageIndex::new(page_idx));
-            }
         }
         if intervals.is_empty() {
             return Ok(());
@@ -2394,8 +2390,6 @@ impl<T, L> HostMemory<T, L> {
                 merged.push((start, end));
             }
         }
-        unique_pages.sort_unstable();
-        unique_pages.dedup();
 
         let mut state = self.lock_gate()?;
         let owner = ProducerOwner::Image(image_handle);

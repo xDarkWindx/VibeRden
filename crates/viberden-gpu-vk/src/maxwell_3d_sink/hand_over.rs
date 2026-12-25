@@ -271,7 +271,18 @@ fn take_memory(
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<u8>, GpuExecError> {
     for snap in added {
-        bus.mark_gpu_image_producer_ranges(snap.image_id, &snap.key.phys_ranges, work_seq)?;
+        // When `ranges` is empty, every byte of `added` comes from already-GPU-produced surfaces:
+        // avoid bumping global/region write epochs when every covered page is already `NoAccess`
+        // with no ended stamps, preventing an epoch storm across cbuf/SSBO/texture caches.
+        if ranges.is_empty() {
+            bus.advance_gpu_image_producer_work_seq(
+                snap.image_id,
+                &snap.key.phys_ranges,
+                work_seq,
+            )?;
+        } else {
+            bus.mark_gpu_image_producer_ranges(snap.image_id, &snap.key.phys_ranges, work_seq)?;
+        }
     }
     let len = ranges
         .iter()

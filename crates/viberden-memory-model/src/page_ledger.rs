@@ -2197,10 +2197,7 @@ impl PageLedger {
             if sole_owner && single_extent && range_no_landings {
                 self.apply_single_owner_producer_page(page, owner.domain(), fast_slot);
             } else {
-                if let Some(rec) = self.ensure_record_mut(page) {
-                    rec.reset_volatile_streaks();
-                }
-                self.sync_page_after_opt(page, &mut slots, !range_no_landings);
+                self.sync_page_after_opt(page, &mut slots, !range_no_landings, true);
             }
         }
 
@@ -2664,7 +2661,7 @@ impl PageLedger {
                 if emptied && range_no_landings {
                     self.clear_producer_state_on_empty_page(page);
                 } else {
-                    self.sync_page_after_opt(page, &mut slots, !range_no_landings);
+                    self.sync_page_after_opt(page, &mut slots, !range_no_landings, false);
                 }
             }
         }
@@ -3915,7 +3912,7 @@ impl PageLedger {
     /// Like [`Self::sync_page_producer_state`] for one of many pages, see [`Self::producer_slots`].
     fn sync_page_after(&mut self, page: PageIndex, last: &mut Option<ProducerSlots>) {
         let check_landings = !self.page_landings.is_empty();
-        self.sync_page_after_opt(page, last, check_landings);
+        self.sync_page_after_opt(page, last, check_landings, false);
     }
 
     fn sync_page_after_opt(
@@ -3923,6 +3920,7 @@ impl PageLedger {
         page: PageIndex,
         last: &mut Option<ProducerSlots>,
         check_landings: bool,
+        reset_volatile: bool,
     ) {
         let slots = self.producer_slots(page, last);
         let (buf, img, qry) = (slots.buffer, slots.image, slots.query);
@@ -3939,6 +3937,9 @@ impl PageLedger {
         let mut invalidated_armed = false;
         let mut left_volatile = false;
         if let Some(rec) = self.ensure_record_mut(page) {
+            if reset_volatile {
+                rec.reset_volatile_streaks();
+            }
             let was_armed = rec.protection_state == PageProtectionState::Armed;
             let was_volatile = rec.protection_state == PageProtectionState::Volatile;
             rec.buffer_producer = buf;

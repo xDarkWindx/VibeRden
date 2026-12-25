@@ -1084,6 +1084,23 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   das escritas dela; a cópia do host recebe sempre os bytes novos, mesmo se um draw anterior ainda a
   divide (ela é clonada); e a página pulada porque a GPU tem bytes mais novos dela volta a contar como
   não vista, para o primeiro draw depois do pouso comparar de novo.
+- **Ordem em que uma escrita aparece nos contadores (`host_memory.rs`).** Sob a trava do ledger: bytes,
+  época da página (que perde a proteção), `begun_write_epoch`, região de 2 MiB,
+  `begun_armed_invalidation_epoch`, região armada, armada global, `non_inline`, a global e, por fim,
+  `settled_write_epoch`. O contador da região anda **antes** do global, então "li a região depois dos
+  bytes e o global não mudou" não prova nada: a escrita pode estar no meio. O store de um núcleo numa
+  página vigiada é o caso pior: ele é anunciado, tira a proteção e só **depois** grava. Três regras para
+  todo cache:
+  1. armar a página primeiro, ler ou comparar os bytes depois;
+  2. o número guardado para a próxima conferência é lido **antes** de armar a página e de ler os bytes. Se
+     só dá para ler depois, passa por `WritesSeen` (`read_since`/`follow`), que o descarta quando alguma escrita
+     *começou* desde então;
+  3. quando um número confere, só se atualiza outro que é publicado **depois** dele e foi lido **antes**
+     dele. A global pode acompanhar qualquer um; a armada não acompanha a global. O número da região só
+     acompanha escritas inline enquanto `begun` é igual ao `settled` lido antes de todos.
+
+  O barramento de teste `maxwell_3d_sink/racing_bus.rs` publica cada escrita nessa ordem, um passo por vez,
+  no meio de qualquer chamada do cache. Cache novo com contadores entra nele.
 
 ### 7.3 Comportamento no modo `exact` (oráculo) e contrato de Readback/Landing
 - Antes de cada operação GPU que lê faixas de memória, o estágio `Back` drena o `CpuWriteLog`

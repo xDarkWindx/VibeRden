@@ -4,42 +4,80 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-23 · branch `dev` (pós-Wave 29; Waves 1–29 + Delta-1/2 + A32 + GUI integradas; `cargo xtask check` GREEN em `c2e0627` no Linux com llvmpipe: `2867` testes em 52 suítes; GREEN também no Windows com a RX 9070 XT, código de `fa8ebc23`: `3073` testes em 52 suítes, com tela virtual ParsecVDD)
+Atualizado: 2026-12-25 · branch `dev` · último `cargo xtask check` GREEN completo: `fa8ebc23` (Windows, RX 9070 XT). **O lote de
+2026-12-25 entrou sem ele**, a pedido do usuário: rodaram os testes de `gpu-vk`, `gpu-core`, `memory-model`, `host-mem` e `hos`, os da
+CLI, o `clippy` do workspace (0 achados), Ocarina e FE. Falta rodar o comando completo e a porta NVIDIA.
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual (Wave 29 integrada, `cargo xtask check` GREEN: `2867` testes em 52 suítes, `61/61` `viberden-shader` `spirv-val` + golden corpus):**
-- **Base Switch 1 madura (Waves 1–27 + Delta-1/2 + A32 + GUI, unanimidade AMD + NVIDIA em `f57597f`, `#325`/`#327`/`#329`/`#330`, `0 [B]`):**
-  - CPU A64 + A32 (`Interp` + `dynarmic-base` + `verify-base`), `viberden-shader` (`TRANSLATOR_REVISION 42`, `spirv-val` + corpus golden), `VkMaxwell3dSink` + `VkKeplerComputeSink` + `VkFermi2dSink` + `PresentPassExecutor` (filtros `nearest|bilinear|bicubic|lanczos|gaussian|scaleforce|fsr1` e AA `none|fxaa|smaa`), `VkPipelineCache` privado em disco, `TextureDecodeCache` + ASTC 2D LDR puro em Rust, VIC/NVDEC contratos + compositor VIC, `.vrtrace` round-trip validado, SaveData persistente, `NSP`/`XCI`/`--update`/`--mod-dir` e GUI nativa (`viberden-theme` + `viberden-gui` + `viberden.ps1 gui`).
-- **Bring-up comercial Switch 1 + diagnósticos e caminhos (`03e2ba5..e835a65`):**
-  - DRAM comercial 4–12 GiB via `DramLayout` para `Nsp`/`Xci`/`Exefs` (`6568ce3`).
-  - Cabeçalho `[Host]` (OS, CPU, núcleos, RAM, GPU/driver/API/VRAM, caminhos de exe/ROM/update/RomFS) + `[Stop]` gravado e descarregado **antes** do teardown de GPU/memória + `[Crash]`/`[Process]`/`[Panic]` garantidos no `.log` único (`03e2ba5`, `84f750a`, `d7f62a6`, `bb4a045..007e6c3`).
-  - Teardown `fastmem` em `HostMemory::drain_and_close` sem custo quadrático (range-scan em `BTreeMap` + desmapeamento por faixa contígua: saída do *Broforce* caiu de `>400 s` para `0,9 s`).
-  - HOS desbloqueado no bring-up inicial: 17 comandos `ICommonStateGetter` (incl. `cmd 900` / `0x384`, `9e4ec78`) e 10 serviços de telemetria (`ectx:aw/w/r`, `erpt:c/r`, `prepo:a/a2/u/m/s`, `8731789`).
-  - Fonte única de diretórios GUI ↔ CLI em `viberden-session::paths` (`VIBERDEN_USER_DIR` → `<exe>/user` portátil → `%APPDATA%\VibeRden`, migração retrocompatível de `.cfg`, caminhos resolvidos reais no lugar de `(padrão)` e `.set_directory(...)` nos pickers, `e715c2a..e835a65`).
-- **Em andamento / fila imediata:**
-  - **Bring-up comercial Switch 1 ao vivo:**
-    - *Capcom Arcade 2nd Stadium*: passou de `DRAM pool`, `appletOE cmd=0x384` e `ectx:aw` (`101,5 M` passos); aguarda próximo `.log` pós-`e835a65`.
-    - *Broforce* (`010060A00B53C000`): sai em `0,9 s` no `quit` com `[Stop]`/`[Health]`/`[Exit]`; executa `~239 M` passos com `submits_ok=1`, `draws_3d=0`, `vi_queued=0`, `0` faults e `0` `svc_break` — causa de não apresentar o 1º quadro em investigação (alinhar posse com `claudao-viberden`).
-  - **Wave 28A (Joy-Cons / 8 jogadores / TouchScreen / SixAxis):** `28A1` + `28A2` (`ef9d4cb`, `--controller` na CLI + seletor Controles na GUI) integradas na `dev`.
-  - **Wave 29 (Porte Vibeden → VibeRden: SVCs + Serviços HOS + Shaders Maxwell, `#340`/`#346`/`#348`):**
-    - 15 SVCs Switch 1 + 8 `InfoType` (`GetThreadContext3` ao vivo, `Map/UnmapPhysicalMemory` por buracos + NPDM `system_resource_size`, `WaitForAddress`/`SignalToAddress` com fila dedicada, `AliasRegionExtraSize = 28`).
-    - 13 novos serviços HOS (`ro`, `ptm`, `mm`, `fatal:u`/`p`, `spl`, `ngc`, `mii`, `nfp`/`nfc`, `bcat`, `caps`, `ldn`, `olsc`, `hwopus` com TOC RFC 6716) + 10 serviços expandidos (`fsp-srv`, `acc`, `set`, `time`, `aoc`, `pl`, `nvdrv`, `applet`, `hid`, `audio`/`audin:u`) = 97 serviços e 127 tabelas em `hos_catalog`.
-    - `viberden-shader`: 40 opcodes Switch 1 (FP64→FP32, `TMML`, `AL2P`, `PIXLD`, `CSET`/`CSETP`, `SURED`, `VMAD`/`VMNMX`/`VSETP`, `DEPBAR`, `CAL`), `NaN`/`NUM`, sub-32-bit, `compute_local_size` do QMD, `y_negate` de `window_origin`, `INC`/`DEC` CAS e `ColorArray2DMs`.
-  - **Switch 2 adiantado (RX 9070 XT, `dynarmic`):**
-    - *Ocarina* (`0400486024DEC000`): `40` aberturas seguidas sem trava (antes, cerca de 1 em 4) e mais `10/10` na build final, `13/13` e `5/5` carregamentos do save, mundo igual à referência da NVIDIA e HUD estável. Falta velocidade no mundo.
-    - `amberlith-ounce-1.31.0` (`quick`, sem `nvn2`, que exige o NVN em alto nível): `1046` passam, `11` falham, `0` quebram. Falham `ldn` (6) e um caso cada de tamanho de save, foto de perfil e `mii`, mais dois que contam com o contador a 19,2 MHz do Switch 1 (`cntfrq_el0` e a data de um arquivo novo).
-    - Opcodes Ampere sem tradução (param com erro claro): `double`, atômicos em memória compartilhada, formas *bindless* de textura e imagem, `ULDCG`, `AL2P` e `UBRA`, entre outros.
-    - Lacunas conhecidas, sem travamento nem corrupção observados: contador de pixels não acorda quem espera pelo valor dele (o canal só relê de tempos em tempos); limite de invocações por grupo de malha não conferido (o de grupos é); sobreposição RT/ZETA conferida pela faixa inteira; a primeira escrita numa janela de SSBO guardada só para leitura não junta as vizinhas (custa pousos).
-  - **Pendências abertas para próximo lote:** `#348 [D1]` (`LDC.IS` declara 18 UBOs e `fetch_stage_cbufs` ainda rejeita slot vazio com `maxwell3d_missing_cbuf`), `#348 [D2]` (preencher `demote_to_helper_invocation`, `dual_source_blend`, `vertex_input_types`, `uint`/`sint`/`sampled_buffer_tex_mask` em `viberden-gpu-vk`), `#330 [D1]`, `#325 [D1]`/`[D2]`, `#323 [D2]/[D3]/[D4]/[D6]/[D7]`, `#304 [D1]/[D2]` e `D-A32W1-1`.
+**Marco atual:** Fire Emblem e Ocarina (Switch 2) rodam com imagem certa e estão na fila de desempenho.
+
+- **Base Switch 1 madura (Waves 1–29):** CPU A64 + A32 (`Interp`, `dynarmic-base`, `dynarmic-fast`, oráculos nas duas
+  bibliotecas), `viberden-shader` (`TRANSLATOR_REVISION 51`), 3D + compute + 2D + apresentação em Vulkan, VIC/NVDEC com
+  vídeo, HOS com 97 serviços, `.vrtrace`, saves, atualizações, DLC, mods, cheats, perfis por jogo e GUI.
+- **Biblioteca comercial Switch 1 (RX 9070 XT):** rodada em partes em 23 e 24/12, antes deste lote. A rodada inteira no código
+  atual está pendente.
+- **`amberlith` 1.31.0** (`quick`, `dynarmic`, políticas padrão, medido antes das últimas correções de coerência): CPU e kernel `928` passam, `0` falham; gráficos `1600` passam, `88`
+  falham (`1569`/`118` antes do lote), e a suíte termina em `svcBreak` na cópia temporizada; arquivos, áudio, vídeo, rede e
+  *framework* `923` passam, `48` falham, as mesmas de antes. A suíte `queue`, que tinha regredido, passa `5/5`.
+- **Imagens que usam a mesma memória** (architecture §7.4.3 e §7.4.4) eram a causa dos jogos abaixo de 10 FPS. A troca dentro
+  da placa vive na política `image_alias=gpu`; o padrão segue `land` até o A/B nos dois fabricantes. O A/B está pendente.
+- **Caches conferidos contra escritas no meio da conferência** (architecture §7.2): `racing_bus.rs` publica cada escrita um
+  passo por vez dentro das chamadas de constantes, vértices, janelas, heap, descritores, texturas e programas.
+- **Travas e threads:** `cargo xtask stress` (tools.md §1.2) passou, antes deste lote, com 40% do processador ocupado, nos três motores e como
+  Switch 2.
+
+**Falta para jogos específicos:**
+
+- *Eiyuden Chronicle* pede a atualização do jogo. *New Super Mario Bros. U* cai sem o firmware (ponteiro nulo em
+  `pc=0x1218578`). *Capcom Arcade 2nd Stadium* tem duas texturas *bindless* cujo índice o tradutor não rastreia.
+- *Switch Sports*: o vídeo é copiado por cima de uma profundidade desenhada (~26 esperas de 14 ms por segundo). Caminhos:
+  escrever só os bytes da cópia em `MaxwellBackExecutor::write_dma_operand`, ou um gancho no `Maxwell3dDrawSink` com
+  `image_alias=gpu`.
+- *Little Nightmares*: a janela de 64 KiB da constante 1 cai em cima do mapa de sombras; só some com conversão na placa.
+
+**Esperas que ainda sobram:** draws indiretos lidos na CPU (*Rune Factory Guardians*, 27 por segundo; *Switch Sports*, 60 por
+segundo); imagem recusada pelo casador de *storage* quando outra superfície suja a cobre; primeira escrita de uma imagem por
+compute espera o worker; textura do banco com só parte dos níveis desenhados mostra zero no resto; trava do kernel segurada
+por até `2,8 ms` em `nvhost-nvdec`/`nvhost-vic`.
+
+**Fila de desempenho do Switch 2** (a parede é a thread `GPUBack`; por quadro do mundo salvo do Ocarina):
+
+1. Pousos que o `GPUBack` espera (~23 leituras de volta, `11 ms`) e um pouso de imagem (`6,7 ms`).
+2. Envios à placa: ~50 por quadro contra `21,7` do Vibeden; hipótese: consultas de oclusão.
+3. Relatórios de contador de pixels: 2.300 por quadro.
+4. `list_indirect` (listas de comandos escritas pela placa, architecture §5): desligado, porque a folhagem pisca depois de
+   ~10 s.
+5. Dividir o `GPUBack` em conferência e gravação (architecture §5.4).
+
+**Próximas ideias para o Switch 1 (hipóteses):** lista de blocos traduzidos guardada entre partidas (`PrecompileShared` já
+existe na biblioteca rápida); ler o código do guest em pedaços na tradução; submissões de Host1x fora da trava do kernel;
+conversor de vídeo dividido entre threads (`4,6 ms` por quadro Full HD).
+
+**Switch 2 adiantado (RX 9070 XT):**
+
+- *Ocarina* (`0400486024DEC000`): `40` aberturas seguidas sem trava, save carrega, mundo igual à referência e HUD estável.
+- `amberlith-ounce-1.31.0` (`quick`, sem `nvn2`, que exige o NVN em alto nível): gráficos `860` passam,
+  `0` falham; CPU e kernel `927` passam, `1` falha (`cntfrq_el0`); tela e serviços `987` passam, `1` falha (data de arquivo).
+- Opcodes Ampere sem tradução (param com erro claro): `double`, atômicos em memória compartilhada, formas *bindless* de textura
+  e imagem, `ULDCG`, `AL2P` e `UBRA`, entre outros. O predicado de `BAR` é ignorado (`ampere/lower_mem.rs`).
+- Lacunas conhecidas, sem travamento nem corrupção observados: contador de pixels não acorda quem espera pelo valor dele (o canal
+  só relê de tempos em tempos); limite de invocações por grupo de malha não conferido (o de grupos é); sobreposição RT/ZETA
+  conferida pela faixa inteira; o primeiro erro do Vulkan sai no log sem o detalhe (`maxwell_3d_sink/handles.rs`).
+
+**Pendências abertas para o próximo lote:** `StageTexBankMemo` (`draw.rs`, `memo_textures_ok`) guarda entre submissões uma textura
+pequena sem `content_id` que tem memória do guest: se a CPU muda os pixels, ninguém avisa (achado na revisão, por leitura); `#348 [D1]` (`LDC.IS` declara 18 UBOs e `fetch_stage_cbufs` ainda rejeita slot vazio
+com `maxwell3d_missing_cbuf`), `#348 [D2]` (preencher `demote_to_helper_invocation`, `dual_source_blend`, `vertex_input_types`,
+`uint`/`sint`/`sampled_buffer_tex_mask` em `viberden-gpu-vk`), `#330 [D1]`, `#325 [D1]`/`[D2]`,
+`#323 [D2]/[D3]/[D4]/[D6]/[D7]`, `#304 [D1]/[D2]` e `D-A32W1-1`.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Bring-up comercial Switch 1 (`amberlith` + catálogo Switch 1)** | **Ativo pós-Wave 29** (97 serviços HOS, 53 SVCs, 40 novos opcodes Maxwell) | Validar `amberlith-1.31.0.nro`, destravar jogos Switch 1 e fechar `#348 [D1]` (`LDC.IS` slots vazios) + `#348 [D2]` (`gpu-vk` shader config) |
+| **1** | **Ocarina e FE a 60 FPS** | **Ativo** (seção 3) | Fila de desempenho acima, um corte por vez, medido em turnos |
 | **2** | **Porta física AMD + NVIDIA e promoção `dev` → `main`** | **PASS nos dois fabricantes (`f57597f`, `380/380` NVIDIA RTX 5060 Ti `610.88` + `382/382` AMD RX 9070 XT `26.11.2`)** | Fechar lote de deixas (`#330 [D1]` etc.) e manter porta AMD + NVIDIA verde antes de promover `dev` → `main` |
-| **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1). *Refs `Vibeden` (8 GB VRAM / `dynarmic-fast`): `8f45ec86`, `77d67f89`, `eab623bb`, `5531e8c5`.* |
+| **3** | **Bring-up comercial Switch 1 e Switch 2** | Biblioteca de Switch 1 rodada em partes; NX2 com FE e Ocarina | Lacunas por jogo acima, `#348 [D1]`/`[D2]`, depois Pokopia e Bananza |
 
 **Decisões em aberto:**
 
@@ -87,8 +125,8 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Jogo | Cena de referência | Âncora | Meta inicial |
 | --- | --- | --- | --- |
 | **Pokopia** (`0400A3A01EE4C000`) | Cena leve (primeiro alvo NX2) | A fixar após abrir em `exact` | 60 FPS estáveis, imagem certa |
-| **Ocarina** (`0400486024DEC000`) | Embaixo da sacada, pelo save | Mundo: imagem certa, `0,3–2,3 FPS`. Cutscene inicial: `44,0–44,7 FPS`, contra `~48–51` do Vibeden ([medidas](tasks/vibeden-parity.md)) | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
-| **FE** (`04007EF01F8AE000`) | Praça | `26,5–27,5 FPS` (era `33,7–34,4` em `bd5eb8bd`, antes das correções de imagem; [causa](tasks/vibeden-parity.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; `72 FPS` (20% acima do Vibeden) |
+| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `15,1 FPS` (uma rodada; `12–15` nas builds vizinhas) com `gpu_threading=split`, `image_alias=gpu` e `gpu_front_back=on` (era `0,3–2,3`; `16,5` numa RTX 5060 Ti), contra `49,6` do Vibeden na RTX. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
+| **FE** (`04007EF01F8AE000`) | Praça | `43,8 FPS` (uma rodada) com as mesmas políticas (era `26,5–27,5`; [histórico](tasks/vibeden-parity.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; 60 FPS |
 | **Bananza** (`040074A01BF12000`) | Caverna | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 
 ---

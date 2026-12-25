@@ -309,7 +309,13 @@ de uma imagem a outra dentro da placa, com `image_alias=gpu` (architecture §7.4
 `rc=N/ms` é o que custou decidir draws condicionais e `cull=N` quantos eles pularam; em `p16=`, `mrdw=N/ms` e `acqw=N/ms`
 são as esperas da frente por leituras de macro e por semáforos (`unknown=` as por um valor que ninguém sabe ainda),
 `acqm=(queue=/memory=)` os semáforos que não esperaram (um valor na fila ou na memória já servia) e `acqp=` os que
-estacionaram o canal; em `mem_diag`, `kept_away` conta acessos do jogo que precisaram segurar a vez da GPU.
+estacionaram o canal; `qmd=(ok=…)` são os dispatches cujos semáforos a frente soube prever, e as outras letras o motivo
+de cada um que não (`mac` macro, `rd` leitura, `sch` agendador, `oth` outro). Em `vk3d_ms`, `reports=(early= left=)` são
+as páginas de relatórios que chegaram à memória antes de alguém pedir e as que ficaram para depois; `surf_made=` e
+`made=` contam imagens criadas porque nenhuma guardada servia (alvos e cópias), e `kept=N/M` as cópias guardadas agora e a
+memória delas: `made` que não para de subir com a cena parada é defeito. Em `[Stop] buffer_landings:`, `guest wait` é um
+núcleo do jogo parado até a placa devolver os bytes. Em `mem_diag`, `kept_away` conta acessos do jogo que precisaram
+segurar a vez da GPU e `small_blocks_mib` é a memória que o alocador do emulador pediu ao Windows para blocos pequenos.
 
 **Desenho ainda não implementado:** índice mandado dentro dos comandos e `DRAW_TEXTURE` não são desenhados e
 aparecem como `maxwell3d_draw_not_implemented: inline_index` ou `: texture` nos erros do resumo.

@@ -16,9 +16,7 @@ use viberden_hw_spec::maxwell::{
 };
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
 use viberden_shader::{ShaderCacheKey, ShaderStage, TexTarget, TranslateResult, XfbConfig};
-use viberden_types::{
-    ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
-};
+use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex};
 
 use super::bindless_heap::{
     BatchTexPrepare, BindlessHeapFetch, CachedBindlessHeapState, CachedHeapCandidateSlot,
@@ -50,9 +48,7 @@ use super::storage_images::{
 };
 use super::surface_io::{decode_supported_zeta_format, map_zeta_host_depth};
 use super::target_layers::{DrawnLayers, read_rt_layers, read_zeta_layers};
-use super::texture_cache::{
-    ArmedRegionEpochs, RegionEpochs, TextureDecodeCache, WritesSeen, read_armed_region_epoch,
-};
+use super::texture_cache::{ArmedRegionEpochs, RegionEpochs, TextureDecodeCache, WritesSeen};
 use super::texture_watch::watch_before_read;
 use super::textures::{
     ResidentTexLookupCtx, StageWatchedEpochs, WatchedDescWord, common_sample_grid,
@@ -2257,7 +2253,8 @@ impl VkMaxwell3dSink {
                             let stamps = self
                                 .texture_cache
                                 .page_stamps_for_content_id(tex.content_id);
-                            cached.watch((tex.slot, r.gpu_va(), r.len(), ep, stamps), bus);
+                            let texture = (tex.slot, r.gpu_va(), r.len(), ep, stamps);
+                            cached.watch(texture, patch.writes_seen, bus);
                         }
                         cached.take_over_pools(
                             &patch,
@@ -2546,65 +2543,6 @@ impl VkMaxwell3dSink {
                             let mip_chain_candidates = HeapCandidates::new(std::mem::take(
                                 &mut res_tex_ctx.out_heap_mip_candidates,
                             ));
-                            let mut watched_regions: Vec<(usize, u64, Vec<usize>)> = Vec::new();
-                            let mut watched_region_map: FxHashMap<usize, usize> =
-                                FxHashMap::default();
-                            let mut unarmed_watch_indices: Vec<usize> = Vec::new();
-                            let mut all_regions_trackable =
-                                read_armed_region_epoch(bus, 0).is_some();
-                            if all_regions_trackable {
-                                for (w_idx, (_, _, _, _, stamps)) in
-                                    watched_ranges.iter().enumerate()
-                                {
-                                    if stamps.is_empty() {
-                                        unarmed_watch_indices.push(w_idx);
-                                        continue;
-                                    }
-                                    let mut prev_reg = usize::MAX;
-                                    for &(page, _) in stamps.iter() {
-                                        let reg_idx = usize::try_from(
-                                            page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT,
-                                        )
-                                        .unwrap_or(usize::MAX);
-                                        if reg_idx == prev_reg {
-                                            continue;
-                                        }
-                                        prev_reg = reg_idx;
-                                        let Some(reg_ep) = read_armed_region_epoch(bus, reg_idx)
-                                        else {
-                                            all_regions_trackable = false;
-                                            break;
-                                        };
-                                        if let Some(&pos) = watched_region_map.get(&reg_idx) {
-                                            if let Some(entry) = watched_regions.get_mut(pos)
-                                                && entry.2.last().copied() != Some(w_idx)
-                                                && !entry.2.contains(&w_idx)
-                                            {
-                                                entry.2.push(w_idx);
-                                            }
-                                        } else {
-                                            let pos = watched_regions.len();
-                                            watched_region_map.insert(reg_idx, pos);
-                                            watched_regions.push((reg_idx, reg_ep, vec![w_idx]));
-                                        }
-                                    }
-                                    if !all_regions_trackable {
-                                        break;
-                                    }
-                                }
-                            } else {
-                                for (w_idx, (_, _, _, _, stamps)) in
-                                    watched_ranges.iter().enumerate()
-                                {
-                                    if stamps.is_empty() {
-                                        unarmed_watch_indices.push(w_idx);
-                                    }
-                                }
-                            }
-                            if !all_regions_trackable {
-                                watched_regions.clear();
-                                watched_region_map.clear();
-                            }
                             let tic_region_epochs =
                                 ArmedRegionEpochs::capture(bus, &tic_page_stamps)
                                     .read_since(pre_writes, bus);
@@ -2618,8 +2556,7 @@ impl VkMaxwell3dSink {
                             let watched_armed_epoch = pre_armed;
                             let all_armed = (cmd.tic_pool.address.get() == 0
                                 || !tic_page_stamps.is_empty())
-                                && (cmd.tsc_pool.address.get() == 0 || !tsc_page_stamps.is_empty())
-                                && unarmed_watch_indices.is_empty();
+                                && (cmd.tsc_pool.address.get() == 0 || !tsc_page_stamps.is_empty());
                             let armed_invalidation_epoch = all_armed.then_some(pre_armed).flatten();
                             let mut cached_state = CachedBindlessHeapState {
                                 header_pool: cmd.tic_pool,
@@ -2679,17 +2616,13 @@ impl VkMaxwell3dSink {
                                 inline_page_seq: pre_inline_seq,
                                 armed_invalidation_epoch,
                                 watched_armed_epoch,
-                                watch_of_slot: watched_ranges
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(at, watched)| (watched.0, at))
-                                    .collect(),
-                                watched_ranges,
-                                unarmed_watch_indices,
+                                watch_of_slot: FxHashMap::default(),
+                                watched_ranges: Vec::with_capacity(watched_ranges.len()),
+                                unarmed_watch_indices: Vec::new(),
                                 unarmed_watch_regions: RegionEpochs::None,
                                 unarmed_watch_regions_dirty: false,
-                                watched_regions,
-                                watched_region_map,
+                                watched_regions: Vec::new(),
+                                watched_region_map: FxHashMap::default(),
                                 resident_slots,
                                 mip_chain_slots,
                                 crop_slot_indices: Vec::new(),
@@ -2712,6 +2645,9 @@ impl VkMaxwell3dSink {
                             if cached_state.follows_mirror {
                                 cached_state.refresh_followed_clean_keys(&snapshots);
                                 cached_state.follows_mirror = true;
+                            }
+                            for texture in watched_ranges {
+                                cached_state.watch(texture, pre_writes, bus);
                             }
                             if !cached_state.unarmed_watch_indices.is_empty() {
                                 cached_state.refresh_unarmed_watch_regions(pre_writes, bus);

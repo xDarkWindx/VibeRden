@@ -1519,10 +1519,20 @@ impl CachedBindlessHeapState {
         }
     }
 
-    /// Follows the guest memory of a texture, in place of the one that its slot had.
-    pub(super) fn watch(&mut self, texture: WatchedHeapRange, bus: &dyn GpuMemoryBus) {
+    /// Follows the guest memory of a texture that was read after `seen`, in place of the one that
+    /// its slot had.
+    pub(super) fn watch(
+        &mut self,
+        mut texture: WatchedHeapRange,
+        seen: WritesSeen,
+        bus: &dyn GpuMemoryBus,
+    ) {
         let slot = texture.0;
         let stamps = Arc::clone(&texture.4);
+        // After a write since then nobody knows whether the texture has it. Its pages tell.
+        if !stamps.is_empty() && !seen.nobody_wrote(bus) {
+            texture.3 = u64::MAX;
+        }
         self.unwatch(slot);
         let at = *self
             .watch_of_slot
@@ -1557,6 +1567,8 @@ impl CachedBindlessHeapState {
                     textures.push(at);
                 }
             } else {
+                let is_known = seen.nobody_wrote_watched_pages(bus);
+                let epoch = if is_known { epoch } else { u64::MAX };
                 self.watched_region_map
                     .insert(region, self.watched_regions.len());
                 self.watched_regions.push((region, epoch, vec![at]));
@@ -2364,8 +2376,10 @@ impl CachedBindlessHeapState {
                         {
                             continue;
                         }
+                        // Before the look at the pages, or it may count a write that this lacks.
+                        let cur_ep = bus.region_write_epoch_for_gpu_range(*va, *len);
                         if bus.validate_gpu_page_epochs_for_range(*va, *len, page_stamps) {
-                            if let Some(ep) = bus.region_write_epoch_for_gpu_range(*va, *len) {
+                            if let Some(ep) = cur_ep {
                                 *expected_epoch = ep;
                             }
                         } else {
@@ -3164,11 +3178,11 @@ mod tests {
             (slot, GpuVAddr::new(at), ByteLen::new(0x1000), 1, stamps)
         };
         let mut heap = make_test_heap(Vec::new(), Vec::new());
-        heap.watch(watched(3, 0x3000, &[3]), &bus);
-        heap.watch(watched(4, 0x4000, &[4, 600]), &bus);
+        heap.watch(watched(3, 0x3000, &[3]), WritesSeen::now(&bus), &bus);
+        heap.watch(watched(4, 0x4000, &[4, 600]), WritesSeen::now(&bus), &bus);
         bus.region_epoch = 8;
         for at in 5..100 {
-            heap.watch(watched(3, at << 12, &[at]), &bus);
+            heap.watch(watched(3, at << 12, &[at]), WritesSeen::now(&bus), &bus);
         }
         assert_eq!(heap.watched_ranges.len(), 2);
         assert_eq!(heap.watched_ranges[0].1.get(), 99 << 12);
@@ -3176,11 +3190,11 @@ mod tests {
         assert_eq!(heap.watched_regions, [(0, 7, vec![0, 1]), (1, 7, vec![1])]);
 
         // One whose pages could not be armed is asked for by its range, for as long as it is so.
-        heap.watch(watched(4, 0x5000, &[]), &bus);
-        heap.watch(watched(4, 0x6000, &[]), &bus);
+        heap.watch(watched(4, 0x5000, &[]), WritesSeen::now(&bus), &bus);
+        heap.watch(watched(4, 0x6000, &[]), WritesSeen::now(&bus), &bus);
         assert_eq!(heap.unarmed_watch_indices, [1]);
         assert_eq!(heap.armed_invalidation_epoch, None);
-        heap.watch(watched(4, 0x6000, &[6]), &bus);
+        heap.watch(watched(4, 0x6000, &[6]), WritesSeen::now(&bus), &bus);
         assert_eq!(heap.unarmed_watch_indices, Vec::<usize>::new());
         assert_eq!(heap.watched_ranges[1].0, 4);
         heap.unwatch(4);
@@ -3819,6 +3833,104 @@ mod tests {
                 std::array::from_fn(|word| u32::from_le_bytes(words[word]))
             })
             .collect()
+    }
+
+    #[test]
+    fn a_write_in_the_middle_of_a_read_of_textures_is_found_by_the_next_look() {
+        use viberden_gpu_core::maxwell::GpuMemoryReader;
+
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        // One texture in each region, away from the pools.
+        const PLACES: [usize; 2] = [PAGE, (PAGES / 2 + 1) * PAGE];
+        let pool = |page: usize| Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(VA + (page * PAGE) as u64),
+            limit: u32::try_from(PAGE / 32 - 1).unwrap(),
+        };
+        let (headers, samplers) = (pool(0), pool(PAGES - 1));
+        for seed in 0..600 {
+            let mut bus = RacingBus::new(seed);
+            let mut texels = [const { Vec::new() }; 2];
+            let mut draw = |heap: &mut CachedBindlessHeapState,
+                            slots: &[usize],
+                            seen: WritesSeen,
+                            bus: &mut RacingBus| {
+                for &slot in slots {
+                    let address = GpuVAddr::new(VA + PLACES[slot] as u64);
+                    let len = ByteLen::new(PAGE as u64);
+                    let stamps = bus.arm_ro_gpu_range(address, len).unwrap().unwrap();
+                    texels[slot] = vec![0; PAGE];
+                    bus.read_gpu(address, &mut texels[slot]).unwrap();
+                    let written = bus.region_write_epoch_for_gpu_range(address, len).unwrap();
+                    let slot = u32::try_from(slot).unwrap();
+                    heap.watch((slot, address, len, written, Arc::from(stamps)), seen, bus);
+                }
+                texels.clone()
+            };
+            // Of the pools no number is known.
+            let new_heap = |bus: &mut RacingBus| {
+                let mut heap = make_test_heap(Vec::new(), Vec::new());
+                (heap.header_pool, heap.sampler_pool) = (headers, samplers);
+                (heap.global_write_epoch, heap.watched_armed_epoch) = (None, None);
+                heap.armed_invalidation_epoch = None;
+                (heap.tic_epoch, heap.tsc_epoch) = (u64::MAX, u64::MAX);
+                heap.tic_words = read_pool_words(headers, bus);
+                heap.tsc_words = read_pool_words(samplers, bus);
+                heap.places = HeapPlaces::new(&heap.tic_words);
+                heap
+            };
+            bus.race();
+            let seen = WritesSeen::now(&bus);
+            let mut heap = new_heap(&mut bus);
+            draw(&mut heap, &[0, 1], seen, &mut bus);
+            let mut submit = 1;
+            for round in 0..40 {
+                let mut look = |submit: u64, bus: &mut RacingBus| {
+                    let none = SurfaceList::default();
+                    let outcome = heap.check_cache_with_inline(
+                        headers,
+                        samplers,
+                        false,
+                        1,
+                        1,
+                        1,
+                        &none,
+                        &[],
+                        true,
+                        submit,
+                        None,
+                        bus,
+                    );
+                    match outcome {
+                        HeapCacheOutcome::IncrementalPatch(patch) => {
+                            let slots = patch.changed_tics.iter();
+                            let slots = slots.filter_map(|(slot, _)| usize::try_from(*slot).ok());
+                            let slots: Vec<_> = slots.filter(|&slot| slot < 2).collect();
+                            draw(&mut heap, &slots, patch.writes_seen, bus);
+                            heap.take_over_pools(&patch, (headers, samplers), submit, 0, bus);
+                        }
+                        // A sampler that is gone.
+                        HeapCacheOutcome::Miss(HeapMissReason::TicTsc) => {
+                            let seen = WritesSeen::now(bus);
+                            heap = new_heap(bus);
+                            draw(&mut heap, &[0, 1], seen, bus);
+                        }
+                        HeapCacheOutcome::HitNone => {}
+                        _ => panic!("{seed} {round}: there is no picture in the heap"),
+                    }
+                    draw(&mut heap, &[], WritesSeen::now(bus), bus)
+                };
+                bus.race();
+                for _ in 0..=bus.roll(2) {
+                    look(submit, &mut bus);
+                }
+                bus.settle();
+                submit += 1;
+                let seen = look(submit, &mut bus);
+                for (at, texels) in PLACES.into_iter().zip(seen) {
+                    assert!(texels == bus.ram()[at..at + PAGE], "{seed} {round} {at:#x}");
+                }
+            }
+        }
     }
 
     #[test]

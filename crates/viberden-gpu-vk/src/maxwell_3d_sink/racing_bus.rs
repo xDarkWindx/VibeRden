@@ -315,6 +315,17 @@ impl GpuMemoryBus for RacingBus {
         self.now(|memory| memory.regions.get(region).copied())
     }
 
+    /// One region after the other, as `HostMemory` reads them. The numbers only grow, so a sum
+    /// tells of each change.
+    fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+        let last = gpu_va.get() + len.get() - 1;
+        let regions =
+            usize::try_from(gpu_va.get() >> 21).ok()?..=usize::try_from(last >> 21).ok()?;
+        regions
+            .map(|region| self.physical_region_write_epoch(region))
+            .sum()
+    }
+
     fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
         let region = Self::region_of(region_idx)?;
         self.now(|memory| memory.armed_regions.get(region).copied())

@@ -30,6 +30,50 @@ impl<T: Copy + Ord> ByAddress<T> {
     /// Puts `id`, which was not there, on `ranges`.
     pub(crate) fn add(&mut self, id: T, ranges: &Ranges) {
         for (start, end) in stretches(ranges) {
+            // Fast path when `[start, end)` overlaps no existing stretch (the common case for
+            // report spans and non-aliased buffers): avoids `split_at`, `join_at`, and temp `Vec`s.
+            let prev_info = self
+                .0
+                .range(..end)
+                .next_back()
+                .map(|(&from, s)| (from, s.end));
+            if prev_info.is_none_or(|(_, prev_end)| prev_end <= start) {
+                let merged_prev = if let Some((pf, pe)) = prev_info
+                    && pe == start
+                    && let Some(prev) = self.0.get_mut(&pf)
+                    && prev.there.as_slice() == [id]
+                {
+                    prev.end = end;
+                    Some(pf)
+                } else {
+                    None
+                };
+                let next_same = self
+                    .0
+                    .get(&end)
+                    .is_some_and(|next| next.there.as_slice() == [id]);
+                if let Some(pf) = merged_prev {
+                    if next_same
+                        && let Some(next) = self.0.remove(&end)
+                        && let Some(prev) = self.0.get_mut(&pf)
+                    {
+                        prev.end = next.end;
+                    }
+                    continue;
+                }
+                if next_same && let Some(next) = self.0.remove(&end) {
+                    self.0.insert(start, next);
+                    continue;
+                }
+                self.0.insert(
+                    start,
+                    Stretch {
+                        end,
+                        there: vec![id],
+                    },
+                );
+                continue;
+            }
             self.split_at(start);
             self.split_at(end);
             let mut uncovered = Vec::new();
@@ -58,6 +102,15 @@ impl<T: Copy + Ord> ByAddress<T> {
     /// Takes `id`, which was on `ranges`, away.
     pub(crate) fn remove(&mut self, id: T, ranges: &Ranges) {
         for (start, end) in stretches(ranges) {
+            // Fast path when a single sole-owner stretch matches `[start, end)` exactly.
+            if self
+                .0
+                .get(&start)
+                .is_some_and(|s| s.end == end && s.there.as_slice() == [id])
+            {
+                self.0.remove(&start);
+                continue;
+            }
             self.split_at(start);
             self.split_at(end);
             let mut left = Vec::new();

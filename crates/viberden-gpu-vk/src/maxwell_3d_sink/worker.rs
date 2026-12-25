@@ -2685,9 +2685,19 @@ impl WorkerState {
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self
                     .ensure_session_resident(&target)
-                    .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                    .and_then(|session| {
+                        let r = session.execute_resident_compute_dispatch(&req);
+                        if r.is_ok() && mark_eager {
+                            // Kick off history-predicted compute readback asynchronously right
+                            // away so mid-submit `FrontRead::Commands` / GPU reads do not stall
+                            // waiting for `EndSubmitEagerLand`.
+                            session.submit_if_eager_ssbo_pending()?;
+                        }
+                        r
+                    });
                 if res.is_ok() && mark_eager {
-                    self.has_eager_ssbo_pending = true;
+                    self.has_eager_ssbo_pending = false;
+                    self.eager_land_armed = true;
                 }
                 self.finish_resident_op(
                     before_rev,
@@ -2710,10 +2720,17 @@ impl WorkerState {
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self
                     .ensure_session_resident(&target)
-                    .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                    .and_then(|session| {
+                        let r = session.execute_resident_compute_dispatch(&req);
+                        if r.is_ok() && mark_eager {
+                            session.submit_if_eager_ssbo_pending()?;
+                        }
+                        r
+                    });
                 let is_err = res.is_err();
                 if !is_err && mark_eager {
-                    self.has_eager_ssbo_pending = true;
+                    self.has_eager_ssbo_pending = false;
+                    self.eager_land_armed = true;
                 } else if let Err(err) = res {
                     let mut slot = self
                         .async_error
@@ -2909,6 +2926,10 @@ impl WorkerState {
                             *slot = Some(err.to_string());
                         }
                     }
+                    // Proactively submit recorded ZPass reports at submit end so the GPU finishes
+                    // them asynchronously before guest CPU threads fault on report pages.
+                    let done = session.submit_recorded_reports();
+                    self.note_async_error(done);
                     self.sync_resident_batch_flushes();
                 }
                 self.eager_land_armed = true;

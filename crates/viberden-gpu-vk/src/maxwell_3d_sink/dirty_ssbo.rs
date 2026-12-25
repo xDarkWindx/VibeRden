@@ -619,7 +619,7 @@ impl DirtySsboIndex {
         let held = record.held();
         let landing = record
             .lands_early()
-            .then(|| Arc::clone(record.exact_phys_ranges()));
+            .then(|| Arc::from(record.exact_phys_ranges()));
         // Whoever changes it holds the lock on the records, as here.
         let before = self.mutation_gen();
         let after = if grown.any {
@@ -655,7 +655,7 @@ impl DirtySsboIndex {
         }
         rec.written_again(write_seq);
         if rec.lands_early() {
-            Some(EarlyLandWriteSeqStatus::EarlyLandingActive(Arc::clone(
+            Some(EarlyLandWriteSeqStatus::EarlyLandingActive(Arc::from(
                 rec.exact_phys_ranges(),
             )))
         } else {
@@ -755,7 +755,7 @@ impl DirtySsboIndex {
         let buffer = (entry_base, content_id, write_seq);
         let record = DirtySsboRecord::new(buffer, add_spans, add_exact_spans, add_segments);
         let held = record.held();
-        let new_phys = Arc::clone(record.exact_phys_ranges());
+        let new_phys = Arc::from(record.exact_phys_ranges());
         guard.insert(record);
         self.count.store(guard.len() as u64, Ordering::Release);
         self.drop_overlays_of_others(&mut guard, content_id, &new_phys);
@@ -1081,7 +1081,7 @@ impl DirtySsboIndex {
                 .map(|r| TakenBuffer {
                     content_id: r.content_id,
                     pages: Arc::clone(r.phys_ranges()),
-                    bytes: Arc::clone(r.exact_phys_ranges()),
+                    bytes: Arc::from(r.exact_phys_ranges()),
                 })
                 .collect(),
         )

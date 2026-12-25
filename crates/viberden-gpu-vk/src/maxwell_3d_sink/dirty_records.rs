@@ -41,7 +41,7 @@ pub(super) struct DirtySsboRecord {
     phys_ranges: Arc<[(u64, u64)]>,
     /// Normalized physical `(paddr, len)` projection of `phys_segments` clipped to
     /// `exact_dirty_spans` for sub-page exact read overlap checks.
-    exact_phys_ranges: Arc<[(u64, u64)]>,
+    exact_phys_ranges: Vec<(u64, u64)>,
     pub(super) pending_overlays: Vec<(u64, Vec<u8>)>,
     /// Landings that took a part of it since the last write.
     parts_taken: u32,
@@ -77,7 +77,7 @@ impl DirtySsboRecord {
             block_overlays: false,
             phys_segments: Arc::from([]),
             phys_ranges: Arc::from([]),
-            exact_phys_ranges: Arc::from([]),
+            exact_phys_ranges: Vec::new(),
             pending_overlays: Vec::new(),
             parts_taken: 0,
         };
@@ -192,7 +192,7 @@ impl DirtySsboRecord {
             self.phys_ranges = Arc::from(ranges);
         }
         self.exact_phys_ranges =
-            clip_segments_to_spans(&self.phys_segments, &self.exact_dirty_spans);
+            clip_segments_to_spans(&self.phys_segments, &self.exact_dirty_spans).to_vec();
     }
 
     /// All pages and all bytes that it holds, in its window.
@@ -238,7 +238,7 @@ impl DirtySsboRecord {
         &self.phys_ranges
     }
 
-    pub(super) const fn exact_phys_ranges(&self) -> &Arc<[(u64, u64)]> {
+    pub(super) fn exact_phys_ranges(&self) -> &[(u64, u64)] {
         &self.exact_phys_ranges
     }
 
@@ -408,29 +408,53 @@ impl DirtyRecords {
         if spans::covers(&record.exact_dirty_spans, span) {
             return Some((false, lands_early));
         }
+        // Monotonic append fast path (the common sequential-report case): O(1) with zero heap
+        // allocations instead of rebuilding `exact_phys_ranges` and temp `Vec`s per report.
+        let last_end = record.exact_dirty_spans.last().map_or(0, |&(_, e)| e);
+        if span.0 >= last_end && span.1 > span.0 {
+            let len = span.1.saturating_sub(span.0);
+            if span.0 == last_end
+                && let Some(last_span) = record.exact_dirty_spans.last_mut()
+                && let Some(last_phys) = record.exact_phys_ranges.last_mut()
+            {
+                last_span.1 = span.1;
+                last_phys.1 = last_phys.1.saturating_add(len);
+            } else {
+                record.exact_dirty_spans.push(span);
+                record
+                    .exact_phys_ranges
+                    .push((frame.saturating_add(span.0), len));
+            }
+            self.bytes
+                .add(content_id, &[(frame.saturating_add(span.0), len)]);
+            self.bytes_va
+                .add(content_id, &[(page_va.saturating_add(span.0), len)]);
+            return Some((true, lands_early));
+        }
         let new_bytes = spans::without(&[span], &record.exact_dirty_spans);
         if new_bytes.is_empty() {
             return Some((false, lands_early));
         }
         spans::merge(&mut record.exact_dirty_spans, &new_bytes);
-        let mut phys_exact: Vec<(u64, u64)> = Vec::with_capacity(record.exact_dirty_spans.len());
+        record.exact_phys_ranges.clear();
+        record
+            .exact_phys_ranges
+            .reserve(record.exact_dirty_spans.len());
         for &(s, e) in &record.exact_dirty_spans {
             if e > s {
-                phys_exact.push((frame.saturating_add(s), e.saturating_sub(s)));
+                record
+                    .exact_phys_ranges
+                    .push((frame.saturating_add(s), e.saturating_sub(s)));
             }
         }
-        record.exact_phys_ranges = Arc::from(phys_exact);
-        let mut add_phys: Vec<(u64, u64)> = Vec::with_capacity(new_bytes.len());
-        let mut add_va: Vec<(u64, u64)> = Vec::with_capacity(new_bytes.len());
         for &(s, e) in &new_bytes {
             let len = e.saturating_sub(s);
             if len > 0 {
-                add_phys.push((frame.saturating_add(s), len));
-                add_va.push((page_va.saturating_add(s), len));
+                self.bytes.add(content_id, &[(frame.saturating_add(s), len)]);
+                self.bytes_va
+                    .add(content_id, &[(page_va.saturating_add(s), len)]);
             }
         }
-        self.bytes.add(content_id, &add_phys);
-        self.bytes_va.add(content_id, &add_va);
         Some((true, lands_early))
     }
 

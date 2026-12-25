@@ -229,6 +229,9 @@ impl Maxwell3dVkSession {
                 .use_again(h, packing_meta, clear_coherence);
             return Ok(Some(h));
         }
+        if !self.surface_supports_storage(vk_format)? {
+            return Err(E::UnsupportedDeviceFeature("storage_image_format"));
+        }
         let t_surf = Instant::now();
         let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
         if !overlap_retired.is_empty() {
@@ -238,9 +241,6 @@ impl Maxwell3dVkSession {
             self.retire_resident_surfaces(overlap_retired)?;
         }
         let footprint_bytes = surface_bytes(key);
-        if !self.surface_supports_storage(vk_format)? {
-            return Err(E::UnsupportedDeviceFeature("storage_image_format"));
-        }
         let (image, memory) = self.create_color_surface_image(key, vk_format)?;
         let image_id = image_id.unwrap_or_else(|| self.resident_surfaces.allocate_image_id());
         let entry = ResidentSurfaceEntry {

@@ -1623,6 +1623,11 @@ impl IpcRouter {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn attach_nvdrv_state(&mut self, state: Arc<Mutex<NvDrvState>>) {
+        self.nvdrv_state = Some(state);
+    }
+
     /// Attaches shared `vi` and `nvdrv` state handles from `set` so [`IpcBridge::gpu_counters`]
     /// snapshots live headless GPU/display counters into [`crate::runner::RunReport`].
     pub fn attach_service_set(&mut self, set: &ServiceSet) {

@@ -3971,8 +3971,7 @@ impl NvDrvState {
         } else if timeout == 0 {
             NvResult::Timeout
         } else {
-            // Blocking waits on unsatisfied syncpoints have no async GPU executor in Phase 1;
-            // fail closed so the caller records an `UnknownNvdrvIoctl` gap instead of faking completion.
+            // The caller waits, or records an `UnknownNvdrvIoctl` gap when nothing would end that.
             NvResult::NotImplemented
         }
     }
@@ -7549,7 +7548,15 @@ impl NvDrvService {
         }
 
         let native_abi = self.uses_native_abi(ctx.as_deref());
-        let (mut nv_res, dev_path, pending_submit, zero_fill, tsg_notify, backend_arc, is_async) = {
+        let (
+            mut nv_res,
+            dev_path,
+            pending_submit,
+            zero_fill,
+            tsg_notify,
+            backend_arc,
+            wait_may_end,
+        ) = {
             let mut state = self.lock_state();
             let (r, p, ps, zf, tn) = state.dispatch_ioctl1_with_abi(
                 &self.state,
@@ -7565,7 +7572,10 @@ impl NvDrvService {
             } else {
                 None
             };
-            (r, p, ps, zf, tn, backend, state.gpu_backend_is_async)
+            // What is not parked is done at once without a thread of the GPU, so that nothing would
+            // end a wait for more.
+            let may_end = state.gpu_backend_is_async || state.any_channel_has_owed_fences();
+            (r, p, ps, zf, tn, backend, may_end)
         };
         let mut ctx = ctx;
         if dev_path == Some("/dev/nvhost-ctrl")
@@ -7588,14 +7598,14 @@ impl NvDrvService {
             if let Some(ev) = ev_to_clear {
                 let _ = ctx_ref.clear_event(ev);
             }
-        } else if is_async
+        } else if wait_may_end
             && dev_path == Some("/dev/nvhost-ctrl")
             && ioctl.group == 0x00
             && matches!(ioctl.cmd, 0x1D | 0x1E)
             && nv_res == NvResult::NotImplemented
             && let Some(ctx_ref) = ctx.as_deref_mut()
         {
-            nv_res = self.handle_async_host_ctrl_event_wait(
+            nv_res = self.handle_host_ctrl_event_wait(
                 ctx_ref,
                 fd,
                 ioctl.cmd == 0x1D,
@@ -7839,7 +7849,7 @@ impl NvDrvService {
         nv_response(NvResult::Success)
     }
 
-    fn handle_async_host_ctrl_event_wait(
+    fn handle_host_ctrl_event_wait(
         &mut self,
         ctx: &mut IpcContext<'_>,
         fd: i32,
@@ -10996,6 +11006,84 @@ mod tests {
             .expect("blocking event_wait must record UnknownNvdrvIoctl gap");
         assert_eq!(wait_gap.hit_count, 1);
         assert!(wait_gap.triggered_fault_or_break);
+    }
+
+    /// Without a thread of the GPU, too, work that is parked goes on once the guest wrote what it
+    /// waits for.
+    #[test]
+    fn a_wait_for_parked_work_lasts_until_that_is_done_without_a_thread_of_the_gpu() {
+        struct ParkedBackend(Arc<AtomicBool>);
+
+        impl NvGpuChannelBackend for ParkedBackend {
+            fn channel_parked(&self, _: i32) -> bool {
+                true
+            }
+
+            fn resume_channel(
+                &mut self,
+                _: i32,
+                _: &OwnedNvGpuAsView,
+                _: &mut SyncpointTable,
+                _: u64,
+            ) -> Result<usize, NvResult> {
+                Ok(usize::from(self.0.load(Ordering::SeqCst)))
+            }
+
+            fn submit_gpfifo(
+                &mut self,
+                _: i32,
+                _: &[u64],
+                _: &OwnedNvGpuAsView,
+                _: &mut SyncpointTable,
+                _: u64,
+            ) -> NvResult {
+                NvResult::Success
+            }
+
+            fn read_guest_bytes(&mut self, _: GuestVAddr, _: &mut [u8]) -> Result<(), NvResult> {
+                Ok(())
+            }
+        }
+
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (ctrl_fd, _) = env.open("/dev/nvhost-ctrl");
+        env.router.attach_nvdrv_state(Arc::clone(&env.state));
+        let is_released = Arc::new(AtomicBool::new(false));
+        let syncpoint = {
+            let mut state = env.state.lock().unwrap();
+            let syncpoint = state.syncpoints_mut().allocate_syncpoint().unwrap();
+            let mut parked = NvHostGpuState::new(syncpoint, false);
+            parked.owed_fences.push_back(1);
+            (state.open_fds).insert(77, OpenDevice::HostGpu(Box::new(parked)));
+            state.attach_gpu_backend(Box::new(ParkedBackend(Arc::clone(&is_released))));
+            syncpoint
+        };
+        let mut input = [0_u8; 16];
+        put_u32_le(&mut input, 0, syncpoint);
+        put_u32_le(&mut input, 4, 1);
+        put_i32_le(&mut input, 8, -1);
+        let wait = |env: &mut NvTestEnv| {
+            let (result, _) =
+                env.ioctl1(ctrl_fd, make_ioctl(0x00, 0x1D, 16, true, true), &input, 16);
+            result
+        };
+        let is_signaled = |env: &NvTestEnv| {
+            let state = env.state.lock().unwrap();
+            let Some(OpenDevice::HostCtrl(ctrl)) = state.open_fds.get(&ctrl_fd) else {
+                panic!("the device is open");
+            };
+            let event = ctrl.slots.iter().find_map(|slot| slot.kevent).unwrap();
+            env.kernel.objects().get(event).unwrap().is_signaled() == Some(true)
+        };
+        assert_eq!(wait(&mut env), NvResult::Timeout.as_u32());
+        assert!(!is_signaled(&env));
+
+        is_released.store(true, Ordering::SeqCst);
+        // Any request lets the work go on.
+        let _ = env.open("/dev/nvmap");
+        assert!(is_signaled(&env));
+        assert_eq!(wait(&mut env), NvResult::Success.as_u32());
     }
 
     fn make_remap_entry(

@@ -3,8 +3,6 @@
 //! The heap keeps its content from one draw to the next, so a texture that no cache has any more may
 //! be read by all draws that follow. It lives until no set of the heap names it.
 
-use std::collections::HashSet;
-
 use ash::vk;
 
 use super::Maxwell3dVkSession;
@@ -13,7 +11,7 @@ use super::targets::{PooledFeedbackImage, reclaim_transient_pools};
 use crate::VkHeadlessContext;
 use crate::bindless_heap::BindlessHeap;
 use crate::maxwell_3d_state::ResidentTextureImage;
-use crate::resident_surfaces::ResidentSurfaceEntry;
+use crate::resident_surfaces::{FxHashSet, ResidentSurfaceEntry};
 use crate::resources::dev_handles;
 
 /// Images that no cache has, that no recorded or running work uses, and that the heap names.
@@ -31,7 +29,7 @@ impl HeapImages {
         self.textures.append(&mut gone.retired_textures);
         self.surfaces.append(&mut gone.retired_surfaces);
         self.copies.append(&mut gone.pooled_feedback_images);
-        let views: HashSet<vk::ImageView> = (self.textures.iter())
+        let views: FxHashSet<vk::ImageView> = (self.textures.iter())
             .flat_map(|texture| texture.views.values())
             .chain(self.surfaces.iter().flat_map(|s| s.views.values()))
             .chain(self.copies.iter().flat_map(|copy| copy.views.values()))

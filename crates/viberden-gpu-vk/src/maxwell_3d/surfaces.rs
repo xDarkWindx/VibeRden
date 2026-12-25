@@ -206,6 +206,10 @@ impl Maxwell3dVkSession {
         Ok(new_handle)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one property of the image it creates"
+    )]
     pub(super) fn ensure_resident_storage_image_entry(
         &mut self,
         handle: Option<ImageHandle>,
@@ -214,17 +218,18 @@ impl Maxwell3dVkSession {
         packing_meta: ResidentSurfacePackingMeta,
         clear_coherence: bool,
         protected_handles: &[ImageHandle],
+        image_id: Option<u64>,
     ) -> Res<Option<ImageHandle>> {
         let existing_h = self.resident_surfaces.find(key, handle);
         if let Some(h) = existing_h {
+            if (self.resident_surfaces.get_by_handle(h)).is_some_and(|s| !s.supports_storage) {
+                return Err(E::UnsupportedDeviceFeature("storage_image_format"));
+            }
             self.resident_surfaces
                 .use_again(h, packing_meta, clear_coherence);
             return Ok(Some(h));
         }
         let t_surf = Instant::now();
-            if (self.resident_surfaces.get_by_handle(h)).is_some_and(|s| !s.supports_storage) {
-                return Err(E::UnsupportedDeviceFeature("storage_image_format"));
-            }
         let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
         if !overlap_retired.is_empty() {
             self.perf
@@ -234,7 +239,7 @@ impl Maxwell3dVkSession {
         }
         let footprint_bytes = surface_bytes(key);
         let (image, memory) = self.create_color_surface_image(key, vk_format)?;
-        let image_id = self.resident_surfaces.allocate_image_id();
+        let image_id = image_id.unwrap_or_else(|| self.resident_surfaces.allocate_image_id());
         let entry = ResidentSurfaceEntry {
             handle: None,
             key: key.clone(),

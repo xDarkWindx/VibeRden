@@ -70,7 +70,7 @@ fn plain_packing(key: &ResidentSurfaceKey) -> ResidentSurfacePackingMeta {
     }
 }
 
-fn drawn_snapshot(
+pub(super) fn drawn_snapshot(
     key: &ResidentSurfaceKey,
     image_id: u64,
     base_format: ash::vk::Format,

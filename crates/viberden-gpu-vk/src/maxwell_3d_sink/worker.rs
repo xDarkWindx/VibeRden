@@ -745,6 +745,7 @@ pub(super) enum WorkerMsg {
     ResidentComputeAsync {
         target: ActiveSessionKey,
         req: Box<ResidentComputeReq>,
+        optimistic_sync: Option<OptimisticSurfaceSync>,
     },
     PreloadTexturesAsync {
         target: ActiveSessionKey,
@@ -2622,7 +2623,11 @@ impl WorkerState {
                 self.recycle_compute_req_local(req, true);
                 let _ = reply.send(res);
             }
-            WorkerMsg::ResidentComputeAsync { target, req } => {
+            WorkerMsg::ResidentComputeAsync {
+                target,
+                req,
+                optimistic_sync,
+            } => {
                 let mark_eager = !req.eager_readback_ids.is_empty();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
@@ -2642,7 +2647,13 @@ impl WorkerState {
                         *slot = Some(err.to_string());
                     }
                 }
-                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err, None);
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    is_err,
+                    optimistic_sync,
+                );
                 self.recycle_compute_req_local(req, false);
             }
             WorkerMsg::PreloadTexturesAsync {

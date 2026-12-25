@@ -824,6 +824,7 @@ impl Maxwell3dVkSession {
                 rsi.packing_meta.clone(),
                 rsi.initial_pixels.is_some(),
                 protected_handles,
+                None,
             )?;
             let h = h_opt.ok_or_else(finished_err)?;
             rsi_handles.push(h);

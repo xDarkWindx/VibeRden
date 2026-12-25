@@ -1,6 +1,8 @@
 //! Compute programs that run beside the draws, on what those left on the card.
 
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use viberden_gpu_core::maxwell::{
     GpuMemoryReader, Maxwell3dDescriptorPool, Maxwell3dDrawSink as _,
@@ -13,6 +15,7 @@ use viberden_types::GpuVAddr;
 
 use super::super::VkMaxwell3dSink;
 use super::super::texel_windows::WrittenBuffers;
+use super::super::worker::WorkerMsg;
 use super::drawn_textures::{
     ARRAY, BLUE, CUBE, GREEN, HEADERS, PLAIN, RED, SAMPLERS, SIDE, SIDES, Scene, TEXTURE,
     block_surface, bytes_of, faces,
@@ -339,6 +342,180 @@ fn an_image_that_a_program_writes_takes_what_was_drawn_on_its_memory() {
     let half = usize::try_from(SIDE * SIDE).unwrap();
     assert_eq!([RED, GREEN, BLUE].map(count), [half - 1, half - 1, 2]);
     assert_eq!((on_the_card.1, on_the_card.2), (0, 1));
+}
+
+fn hand_overs(sink: &VkMaxwell3dSink) -> u64 {
+    sink.perf.hand_overs.load(Ordering::Relaxed)
+}
+
+/// Guest memory with one or two images of [`SIDE`] texels at [`TEXTURE`], once the card owes none.
+fn landed(scene: &mut Scene, images: u32) -> Vec<[u8; 4]> {
+    let Scene { sink, bus, .. } = scene;
+    sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
+    let len = usize::try_from(SIDE * SIDE * images).unwrap() * 4;
+    let bytes = bus.inner.read_bytes(TEXTURE, len);
+    bytes.as_chunks::<4>().0.to_vec()
+}
+
+/// Stops the worker until the time is up or the result is dropped.
+fn stop_worker(sink: &mut VkMaxwell3dSink, time: Duration) -> mpsc::Sender<()> {
+    let (reply, answer) = mpsc::sync_channel(0);
+    let worker = sink.ensure_worker_flushed().unwrap();
+    worker
+        .send(WorkerMsg::QueryResidentSurfaces { reply })
+        .unwrap();
+    let (go_on, wait) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = wait.recv_timeout(time);
+        let _ = answer.recv();
+    });
+    go_on
+}
+
+#[test]
+fn nobody_waits_for_the_first_write_of_a_program_to_an_image() {
+    let mut computer = Computer::new();
+    let image = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 0, 1);
+    let texels = usize::try_from(SIDE * SIDE).unwrap();
+    let red = bytes_of(RED).repeat(texels);
+    computer.scene.bus.cpu_write(TEXTURE, &red);
+    let count =
+        |texels: &[[u8; 4]], color| texels.iter().filter(|t| **t == bytes_of(color)).count();
+
+    // The card does not have it, then has it, then has what is also in guest memory.
+    for (written, x) in (1..).zip([3, 5, 6]) {
+        let sink = &mut computer.scene.sink;
+        let target = sink.compute_dummy_target;
+        sink.query_resident_surfaces(&target).unwrap();
+        let stopped = Duration::from_secs(5);
+        let go_on = stop_worker(sink, stopped);
+        let start = Instant::now();
+        computer.store(image, [x, 2], BLUE);
+        assert!(start.elapsed() < stopped / 2);
+        drop(go_on);
+        assert_eq!(computer.scene.sink.land_handle().dirty_surface_count(), 1);
+        if written > 1 {
+            let texels = landed(&mut computer.scene, 1);
+            assert_eq!(count(&texels, BLUE), written);
+        }
+    }
+    // The CPU wrote it in between.
+    computer.scene.bus.cpu_write(TEXTURE, &red);
+    computer.store(image, [1, 1], GREEN);
+    let now = landed(&mut computer.scene, 1);
+    let counts = [RED, GREEN, BLUE].map(|color| count(&now, color));
+    assert_eq!(counts, [texels - 1, 1, 0]);
+    computer.finish();
+}
+
+#[test]
+fn an_image_of_a_format_that_programs_cannot_write_goes_through_memory() {
+    let scene = Scene::with_policy(GpuResidencyMode::Resident, "image_alias=gpu");
+    let mut computer = Computer::beside(scene);
+    for (at, color) in [(TEXTURE, RED), (TEXTURE + 0x1000, GREEN)] {
+        let surface = block_surface(at, SIDE, SIDE, 0);
+        computer.scene.paint(surface, 0, color);
+    }
+    let Scene { sink, bus, .. } = &mut computer.scene;
+    // This bus leaves to the test what a read of guest memory lands.
+    sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
+    let format = ash::vk::Format::R8G8B8A8_UNORM;
+    assert_eq!(sink.lookup_color_supports_storage(format), Some(true));
+    sink.local_format_storage_cache.insert(format, false);
+    let taller = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE * 2, true, 0, 1);
+    computer.store(taller, [3, 2], BLUE);
+    let sink = &computer.scene.sink;
+    assert_eq!(hand_overs(sink), 0);
+    assert_eq!(sink.land_handle().dirty_surface_count(), 0);
+    let texels = landed(&mut computer.scene, 1);
+    let blue = texels.iter().filter(|texel| **texel == bytes_of(BLUE));
+    assert_eq!(blue.count(), 1);
+    computer.finish();
+}
+
+#[test]
+fn an_image_does_not_take_the_place_of_another_one_of_the_same_program() {
+    // The texel at the registers four and five, of the header that a word of the arguments names.
+    let load = |word: u64, to: u64| {
+        (0xEB00 << 48)
+            | (1 << 52)
+            | (1 << 51)
+            | (word << 36)
+            | (3 << 33)
+            | (4 << 20)
+            | PRED_PT
+            | (4 << 8)
+            | to
+    };
+    let store_at_r8 =
+        |from: u64| (0xEEDC << 48) | (1 << 45) | PRED_PT | (from * 4) << 20 | (8 << 8) | from;
+    let scene = Scene::with_policy(GpuResidencyMode::Resident, "image_alias=gpu");
+    let mut computer = Computer::beside(scene);
+    for (at, color) in [(TEXTURE, RED), (TEXTURE + 0x1000, GREEN)] {
+        let surface = block_surface(at, SIDE, SIDE, 0);
+        computer.scene.paint(surface, 0, color);
+    }
+    let program = [
+        enc_mov32i(4, 3),
+        enc_mov32i(5, 2),
+        load(4, 0),
+        load(5, 1),
+        (0xEF95 << 48) | PRED_PT | (255 << 8) | 8, // ldc.b64 r8, c0[0]
+        store_at_r8(0),
+        store_at_r8(1),
+        enc_exit(),
+    ];
+    let first = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 0, 1);
+    let taller = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE * 2, true, 0, 1);
+    let mut dispatch = computer.program(&program, first);
+    dispatch.tex_header_pool.limit = 1;
+    let Scene { sink, bus, .. } = &mut computer.scene;
+    bus.cpu_write(HEADERS + 32, &taller.map(u32::to_le_bytes).concat());
+    bus.cpu_write(ARGUMENTS + 5 * 4, &1_u32.to_le_bytes());
+    // The second image is read from guest memory, which this bus does not land.
+    sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
+    computer
+        .scene
+        .paint(block_surface(TEXTURE, SIDE, SIDE, 0), 0, RED);
+    let Scene { sink, bus, .. } = &mut computer.scene;
+    let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
+    assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+    // The first image takes the texels, which it sees as integers. The other one leaves it there.
+    assert_eq!(hand_overs(sink), 1);
+    sink.flush_dirty_ssbos(bus).unwrap();
+    let red = bytes_of(RED);
+    assert_eq!(bus.inner.read_bytes(RESULT, 8), [red, red].concat());
+    computer.finish();
+}
+
+#[test]
+fn a_list_of_surfaces_is_current_also_with_work_on_its_way() {
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    let surface = block_surface(TEXTURE, SIDE, SIDE, 0);
+    scene.paint(surface, 0, RED);
+    let target = scene.sink.compute_dummy_target;
+    let Scene { sink, bus, .. } = &mut scene;
+    sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
+    let known = scene.sink.query_resident_surfaces(&target).unwrap();
+    // The next clear finds another number of surfaces than this mirror has.
+    let mut wrong = known.iter().next().unwrap().clone();
+    wrong.key.phys_ranges = Arc::from([(0x7000_0000, 0x1000)]);
+    wrong.image_id = u64::MAX;
+    let sink = &mut scene.sink;
+    sink.apply_optimistic_surface_updates(vec![wrong], &[], false);
+    let go_on = stop_worker(sink, Duration::from_millis(50));
+    scene.paint(surface, 0, GREEN);
+    let sink = &mut scene.sink;
+    sink.cached_mirror_epoch = 0;
+    let before = sink.mirror_epoch.load(Ordering::Acquire);
+    let list = sink.query_resident_surfaces(&target).unwrap();
+    drop(go_on);
+    let epoch = sink.mirror_epoch.load(Ordering::Acquire);
+    assert_ne!(epoch, before);
+    assert_eq!(sink.cached_mirror_epoch, epoch);
+    assert!(sink.mirror.surfaces(&list).are_current());
+    assert_eq!(list.len(), 1);
+    scene.finish();
 }
 
 /// The header of a buffer texture of `texels` texels at `address`.

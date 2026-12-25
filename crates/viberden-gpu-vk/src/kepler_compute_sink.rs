@@ -944,6 +944,8 @@ pub(crate) fn read_pool_descriptor_words(
 #[derive(Debug, Clone)]
 pub(crate) struct ResidentStorageImagePromote {
     pub(crate) key: crate::resident_surfaces::ResidentSurfaceKey,
+    /// Of the image that is made for it, if the sender knows that there is none.
+    pub(crate) image_id: Option<u64>,
     pub(crate) vk_format: vk::Format,
     pub(crate) packing_meta: crate::resident_surfaces::ResidentSurfacePackingMeta,
     pub(crate) initial_pixels: Option<Vec<u8>>,
@@ -1467,6 +1469,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
                     };
                     let promo = ResidentStorageImagePromote {
                         key: key.clone(),
+                        image_id: None,
                         vk_format: storage_vk_format,
                         packing_meta,
                         initial_pixels,

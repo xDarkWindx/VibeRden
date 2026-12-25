@@ -336,6 +336,7 @@ impl Maxwell3dVkSession {
                 promo.packing_meta.clone(),
                 promo.initial_pixels.is_some(),
                 &[],
+                promo.image_id,
             )?;
             if let Some(ref pixels) = promo.initial_pixels {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;

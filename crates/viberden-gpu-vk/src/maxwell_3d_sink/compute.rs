@@ -1,5 +1,6 @@
 //! Compute dispatches on resident resources.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, mpsc};
 use std::time::Instant;
 
@@ -13,17 +14,18 @@ use viberden_shader::{ShaderStage, TexTarget};
 use super::VkMaxwell3dSink;
 use super::cbufs::fetch_compute_cbufs_cached_into;
 use super::compute_ssbos::{DispatchSsbos, SsboLookup};
-use super::hand_over::{HandedOver, NextSurface};
+use super::hand_over::{HandedOver, NextSurface, drawn_snapshot};
 use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_resident_tex_binding};
 use super::ssbos::{StageSsboAcc, find_overlapping_writable_alias_pair_with_scratch};
 use super::texel_windows::{WrittenBuffers, buffer_images, kept_bindings};
 use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
 use super::textures::{ResidentTexLookupCtx, tic_dirty_overlap_phys_ranges};
 use super::tic::TicDecodedData;
-use super::worker::{COMPUTE_REQ_BATCH_XFER, WorkerMsg};
+use super::worker::{COMPUTE_REQ_BATCH_XFER, OptimisticSurfaceSync, WorkerMsg};
 use super::written_ssbos::add_written_range;
 use crate::kepler_compute_sink::{
-    ComputeMipAssembleReq, ComputeTextureSource, DrawnTexture, DrawnTextureImage,
+    ComputeMipAssembleReq, ComputeStorageImageReq, ComputeTextureSource, DrawnTexture,
+    DrawnTextureImage,
 };
 use crate::maxwell_3d::{
     MipChainSlice, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
@@ -32,8 +34,8 @@ use crate::maxwell_3d::{
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig};
 use crate::resident_surfaces::{
-    ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
-    canonical_resident_color_format, join_phys_ranges, ranges_overlap,
+    RESIDENT_SURFACE_MAX_ENTRIES, ResidentSurfaceKey, ResidentSurfaceLayout,
+    ResidentSurfacePackingMeta, canonical_resident_color_format, join_phys_ranges, ranges_overlap,
 };
 
 /// The textures of a dispatch: the surfaces that the GPU drew, then guest memory.
@@ -211,6 +213,92 @@ fn drawn_texture(binding: ResidentTexBinding, ranges: Vec<GpuVAddrRange>) -> Opt
 }
 
 impl VkMaxwell3dSink {
+    /// Whether the mirror can tell what a dispatch does to the images before the worker runs it.
+    fn can_own_images(&self, snapshots: &SurfaceList) -> bool {
+        self.device_caps_synced
+            && self.worker.is_some()
+            && self.cached_mirror_epoch != 0
+            && self.mirror.surfaces(snapshots).are_current()
+            && snapshots.len() < RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
+    }
+
+    /// Adds to the mirror what a dispatch does to its `images`, and makes those that it writes the
+    /// owners of their bytes, so nobody waits until the worker has run it.
+    fn own_images_of_dispatch(
+        &mut self,
+        images: &mut [ComputeStorageImageReq],
+        snapshots: &SurfaceList,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<Option<OptimisticSurfaceSync>, GpuExecError> {
+        let mut changed: Vec<ResidentSurfaceSnapshot> = Vec::new();
+        let mut removed = Vec::new();
+        let mut drawn = Vec::new();
+        // An image that was landed since the list was made owes its bytes to nobody any more.
+        let is_landed = self.land_epoch.load(Ordering::Acquire) != self.listed.land;
+        for image in images {
+            let Some(key) = &image.resident_surface else {
+                continue;
+            };
+            let surfaces = self.mirror.surfaces(snapshots);
+            let at = changed.iter().position(|snap| snap.key == *key);
+            let known = match at.and_then(|at| changed.get(at)) {
+                Some(snap) => Some(snap.clone()),
+                None => surfaces.get(key).cloned(),
+            };
+            let is_new = known.is_none();
+            let mut snap = match (known, &mut image.promote) {
+                (Some(snap), _) => snap,
+                (None, Some(promote)) => {
+                    removed.extend(surfaces.replaced_by(key));
+                    let id = self.alloc_image_id();
+                    promote.image_id = Some(id);
+                    let mut snap = drawn_snapshot(key, id, promote.vk_format, true);
+                    snap.dirty_on_gpu = false;
+                    snap
+                }
+                (None, None) => return Err(GpuExecError::InvalidSurface("compute_image_is_gone")),
+            };
+            let from_memory = (image.promote.as_ref()).filter(|p| p.initial_pixels.is_some());
+            if let Some(promote) = from_memory {
+                snap.region_write_epoch = promote.region_write_epoch;
+                snap.page_stamps = Arc::clone(&promote.page_stamps);
+            }
+            let is_drawn = image.writable && !snap.dirty_on_gpu;
+            if is_drawn || (image.writable && is_landed) {
+                drawn.push((snap.image_id, Arc::clone(&key.phys_ranges)));
+            }
+            if !is_drawn && !is_new && from_memory.is_none() {
+                continue;
+            }
+            snap.dirty_on_gpu |= image.writable;
+            match at.and_then(|at| changed.get_mut(at)) {
+                Some(slot) => *slot = snap,
+                None => changed.push(snap),
+            }
+        }
+        if changed.is_empty() && drawn.is_empty() {
+            return Ok(None);
+        }
+        let ranges = drawn.iter().flat_map(|(_, ranges)| ranges.iter().copied());
+        let pre_mark_seq = self.next_pre_mark_seq();
+        self.dirty_surfaces.pre_mark(pre_mark_seq, ranges.collect());
+        let work_seq = self.next_work_seq();
+        for (image_id, ranges) in &drawn {
+            if let Err(err) = self.mark_written(*image_id, ranges, work_seq, bus) {
+                self.dirty_surfaces.cancel_pre_mark(pre_mark_seq);
+                self.cached_mirror_epoch = 0;
+                return Err(err);
+            }
+        }
+        let (expected_surface_count, expected_dirty_count) =
+            self.apply_optimistic_surface_updates(changed, &removed, false);
+        Ok(Some(OptimisticSurfaceSync {
+            pre_mark_seq,
+            expected_surface_count,
+            expected_dirty_count,
+        }))
+    }
+
     /// Executes a compute dispatch directly on the 3D Vulkan device and queue so resident Color
     /// RTs (read/written as storage images) and cached SSBOs stay in VRAM with sparse diff readbacks.
     #[expect(
@@ -437,17 +525,21 @@ impl VkMaxwell3dSink {
         } else {
             SurfaceList::default()
         };
-        let (storage_images, image_writebacks, storage_img_ranges) = if need_simg {
+        let (mut storage_images, image_writebacks, storage_img_ranges) = if need_simg {
             let t_simg = timers_enabled.then(Instant::now);
             let ext_formats = compute_sink.compute_limits().storage_image_extended_formats;
             let mut asked: Vec<ResidentSurfaceKey> = Vec::new();
+            // Copies what the worker knows of the formats, if that was not done yet.
+            let _ = self.lookup_color_supports_storage(vk::Format::R8G8B8A8_UNORM);
             let (storage_images, image_writebacks, storage_img_ranges) = loop {
                 let mut phys_cache = std::mem::take(&mut self.phys_range_cache);
                 let surfaces = self.mirror.surfaces(&snapshots);
                 let can_hand_over = self.image_alias_on_gpu
                     && self.cached_mirror_epoch != 0
                     && surfaces.are_current();
+                let formats = &self.local_format_storage_cache;
                 let mut covered = None;
+                let mut found: Vec<ResidentSurfaceKey> = Vec::new();
                 let mut promoted_phys: Vec<Arc<[(u64, u64)]>> = Vec::new();
                 let mut matcher =
                     |tic: &TicDescriptor,
@@ -531,17 +623,13 @@ impl VkMaxwell3dSink {
                             } else {
                                 false
                             };
-            // Copies what the worker knows of the formats, if that was not done yet.
-            let _ = self.lookup_color_supports_storage(vk::Format::R8G8B8A8_UNORM);
                             if !width_ok {
                                 continue;
                             }
                             let fmt_ok = snap.base_format == storage_vk_format
                                 || crate::resources::compatible_formats_for(snap.base_format)
                                     .contains(&storage_vk_format);
-                let formats = &self.local_format_storage_cache;
                             if !fmt_ok {
-                let mut found: Vec<ResidentSurfaceKey> = Vec::new();
                                 continue;
                             }
                             let phys_ok = snap.key.phys_ranges.as_ref() == all_phys.as_slice()
@@ -555,6 +643,7 @@ impl VkMaxwell3dSink {
                                 continue;
                             }
                             if is_snap_fresh(snap, bus) {
+                                found.push(snap.key.clone());
                                 return Ok(Some(
                                     crate::kepler_compute_sink::ResidentStorageMatch::Existing(
                                         snap.key.clone(),
@@ -647,9 +736,9 @@ impl VkMaxwell3dSink {
                                 None
                             };
                             (true, rwe)
-                                found.push(snap.key.clone());
                         };
                         promoted_phys.push(Arc::clone(&key.phys_ranges));
+                        found.push(key.clone());
                         Ok(Some(
                             crate::kepler_compute_sink::ResidentStorageMatch::Promote {
                                 key,
@@ -745,7 +834,6 @@ impl VkMaxwell3dSink {
                     as_tex_hits: &self.resident_rt_as_tex_hits,
                     feedback_copies: &self.resident_rt_feedback_copies,
                     skipped_stale_resident: false,
-                        found.push(key.clone());
                     any_clean_resident_hit: false,
                     converts_with_gob_swap: self
                         .image_alias_on_gpu
@@ -1029,18 +1117,12 @@ impl VkMaxwell3dSink {
                 .shared_groups
                 .iter()
                 .any(|g| g.writable && g.resident.is_none());
-        let all_simgs_already_dirty = storage_images.iter().all(|img| {
-            !img.writable
-                || in_buffers.contains(&img.binding)
-                || (img.promote.is_none()
-                    && img
-                        .resident_surface
-                        .as_ref()
-                        .and_then(|key| self.mirror.surfaces(&snapshots).get(key))
-                        .is_some_and(|s| s.dirty_on_gpu))
-        });
-        let can_async =
-            image_writebacks.is_empty() && !has_inline_wr_ssbo && all_simgs_already_dirty;
+        let can_async = image_writebacks.is_empty()
+            && !has_inline_wr_ssbo
+            && (self.can_own_images(&snapshots)
+                || storage_images.iter().all(|img| {
+                    in_buffers.contains(&img.binding) || (img.promote.is_none() && !img.writable)
+                }));
         self.mark_written_again(
             storage_images
                 .iter()
@@ -1085,6 +1167,11 @@ impl VkMaxwell3dSink {
             } else {
                 Vec::new()
             };
+        let optimistic_sync = if can_async {
+            self.own_images_of_dispatch(&mut storage_images, &snapshots, bus)?
+        } else {
+            None
+        };
         req.storage_images = storage_images;
         req.sampled_textures = sampled_textures;
 
@@ -1093,7 +1180,18 @@ impl VkMaxwell3dSink {
             // Send the prepared message (carrying drained SSBO updates and texture evictions)
             // before surfacing any prior async worker error so Puller/Worker caches stay in sync.
             self.load_dispatch_updates(&mut req);
-            self.send_async_worker_msg(WorkerMsg::ResidentComputeAsync { target, req })?;
+            let sent = self.send_async_worker_msg(WorkerMsg::ResidentComputeAsync {
+                target,
+                req,
+                optimistic_sync,
+            });
+            if let Err(err) = sent {
+                if let Some(sync) = optimistic_sync {
+                    self.dirty_surfaces.cancel_pre_mark(sync.pre_mark_seq);
+                    self.cached_mirror_epoch = 0;
+                }
+                return Err(err);
+            }
             for cid in uploaded_cp_textures {
                 self.texture_cache.mark_uploaded(cid);
             }

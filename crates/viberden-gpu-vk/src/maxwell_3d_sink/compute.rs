@@ -41,6 +41,8 @@ use crate::resident_surfaces::{
 /// The textures of a dispatch: the surfaces that the GPU drew, then guest memory.
 struct DispatchTextures<'a> {
     lookup: ResidentTexLookupCtx<'a>,
+    /// Memory of the images that the dispatch makes. Those that were there leave for them.
+    made: Vec<ResidentSurfaceKey>,
     cache: &'a mut TextureDecodeCache,
     scratch: &'a mut DrawScratchBuffers,
 }
@@ -54,6 +56,20 @@ impl DispatchTextures<'_> {
     ) -> Option<Vec<(u64, u64)>> {
         tic_dirty_overlap_phys_ranges(tic, None, Some(&mut self.lookup), bus)
             .filter(|ranges| !ranges.is_empty())
+    }
+
+    /// Whether `image` is still there once the images of the dispatch are made.
+    fn stays(&self, image: &DrawnTextureImage) -> bool {
+        let leaves = |key: &ResidentSurfaceKey| {
+            let mut others = self.made.iter().filter(|made| *made != key);
+            others.any(|made| ranges_overlap(&made.phys_ranges, &key.phys_ranges))
+        };
+        match image {
+            DrawnTextureImage::Surface(key) => !leaves(key),
+            DrawnTextureImage::Assembled(req) => {
+                !req.slices.iter().any(|slice| leaves(&slice.surface))
+            }
+        }
     }
 }
 
@@ -92,7 +108,8 @@ impl ComputeTextureSource for DispatchTextures<'_> {
         }
         let ranges = std::mem::take(&mut self.lookup.out_guest_ranges);
         let binding = self.lookup.out_bindings.pop().filter(|_| bound);
-        Ok(binding.and_then(|(binding, _)| drawn_texture(binding, ranges)))
+        let drawn = binding.and_then(|(binding, _)| drawn_texture(binding, ranges));
+        Ok(drawn.filter(|drawn| self.stays(&drawn.image)))
     }
 
     fn written_texels(
@@ -642,7 +659,12 @@ impl VkMaxwell3dSink {
                             if !phys_ok {
                                 continue;
                             }
-                            if is_snap_fresh(snap, bus) {
+                            // Making another image of the dispatch takes this one away.
+                            let leaves = promoted_phys.iter().any(|other| {
+                                *other != snap.key.phys_ranges
+                                    && ranges_overlap(&snap.key.phys_ranges, other)
+                            });
+                            if !leaves && is_snap_fresh(snap, bus) {
                                 found.push(snap.key.clone());
                                 return Ok(Some(
                                     crate::kepler_compute_sink::ResidentStorageMatch::Existing(
@@ -682,6 +704,9 @@ impl VkMaxwell3dSink {
                         let overlaps_promoted = promoted_phys
                             .iter()
                             .any(|other| ranges_overlap(&key.phys_ranges, other));
+                        let overlaps_found = found
+                            .iter()
+                            .any(|other| ranges_overlap(&key.phys_ranges, &other.phys_ranges));
                         let overlaps_other_dirty =
                             surfaces.drawn_on(&key.phys_ranges).any(|s| s.key != key);
                         let packing_meta = ResidentSurfacePackingMeta::Layers {
@@ -707,7 +732,7 @@ impl VkMaxwell3dSink {
                             ));
                         }
                         let there = surfaces.get(&key);
-                        if overlaps_promoted
+                        if overlaps_found
                             || overlaps_other_dirty
                             || there.is_some_and(|s| !s.supports_storage)
                         {
@@ -843,6 +868,9 @@ impl VkMaxwell3dSink {
                     out_heap_mip_candidates: Vec::new(),
                     out_covered: Vec::new(),
                 },
+                made: (storage_images.iter())
+                    .filter_map(|image| Some(image.promote.as_ref()?.key.clone()))
+                    .collect(),
                 cache: &mut self.texture_cache,
                 scratch: &mut scratch_for_cp,
             };

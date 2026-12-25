@@ -88,16 +88,42 @@ impl Computer {
         }
     }
 
+    /// A run of `program`, which finds the number of each of `headers` in the words of its arguments
+    /// from the fourth on.
+    fn program_with(
+        &mut self,
+        program: &[u64],
+        headers: &[[u32; 8]],
+    ) -> KeplerComputeDispatchSnapshot {
+        let mut dispatch = self.program(program, headers[0]);
+        dispatch.tex_header_pool.limit = u32::try_from(headers.len() - 1).unwrap();
+        for (number, header) in (0_u32..).zip(headers) {
+            let bus = &mut self.scene.bus;
+            let bytes = header.map(u32::to_le_bytes).concat();
+            bus.cpu_write(HEADERS + 32 * u64::from(number), &bytes);
+            let word = ARGUMENTS + 4 * u64::from(4 + number);
+            bus.cpu_write(word, &number.to_le_bytes());
+        }
+        dispatch
+    }
+
+    /// Runs `dispatch` beside the draws, to the end.
+    fn run_beside(&mut self, dispatch: &KeplerComputeDispatchSnapshot) {
+        let Scene { sink, bus, .. } = &mut self.scene;
+        let done = sink.try_resident_compute_dispatch(dispatch, &mut self.dispatches, bus);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        sink.flush_dirty_ssbos(bus).unwrap();
+        sink.check_async_error().unwrap();
+    }
+
     /// Stores `color` at `coordinates` of the image of `header`, beside the draws.
     pub(super) fn store(&mut self, header: [u32; 8], coordinates: [u32; 2], color: [f32; 4]) {
-        const SUST_2D: u64 =
-            (0xEB20 << 48) | (1 << 51) | (4 << 36) | (3 << 33) | (0xF << 20) | PRED_PT | (4 << 8);
         let registers = color.map(f32::to_bits).into_iter().chain(coordinates);
         let mut program: Vec<u64> = (0..)
             .zip(registers)
             .map(|(register, value)| enc_mov32i(register, value))
             .collect();
-        program.extend([SUST_2D, enc_exit()]);
+        program.extend([store_color(4), enc_exit()]);
         let dispatch = self.program(&program, header);
         let Scene { sink, bus, .. } = &mut self.scene;
         let done = sink.try_resident_compute_dispatch(&dispatch, &mut self.dispatches, bus);
@@ -155,6 +181,27 @@ impl Computer {
         assert_eq!((report.error_count, report.warning_count), (0, 0));
         self.scene.finish();
     }
+}
+
+/// Stores the color in the first four registers at registers four and five of the image whose header
+/// `word` of the arguments names.
+fn store_color(word: u64) -> u64 {
+    (0xEB20 << 48) | (1 << 51) | (word << 36) | (3 << 33) | (0xF << 20) | PRED_PT | (4 << 8)
+}
+
+/// Loads the texel at registers four and five of the image whose header `word` of the arguments
+/// names, as an integer.
+fn load_texel(word: u64, to: u64) -> u64 {
+    let of_image = (0xEB00 << 48) | (1 << 52) | (1 << 51) | (word << 36) | (3 << 33);
+    of_image | (4 << 20) | PRED_PT | (4 << 8) | to
+}
+
+/// Loads the address of the result into register eight.
+const LOAD_R8: u64 = (0xEF95 << 48) | PRED_PT | (255 << 8) | 8;
+
+/// Stores a register at its own place in the result.
+fn store_at_r8(from: u64) -> u64 {
+    (0xEEDC << 48) | (1 << 45) | PRED_PT | (from * 4) << 20 | (8 << 8) | from
 }
 
 fn result(bus: &mut ResidentTestBus) -> [f32; 4] {
@@ -435,20 +482,6 @@ fn an_image_of_a_format_that_programs_cannot_write_goes_through_memory() {
 
 #[test]
 fn an_image_does_not_take_the_place_of_another_one_of_the_same_program() {
-    // The texel at the registers four and five, of the header that a word of the arguments names.
-    let load = |word: u64, to: u64| {
-        (0xEB00 << 48)
-            | (1 << 52)
-            | (1 << 51)
-            | (word << 36)
-            | (3 << 33)
-            | (4 << 20)
-            | PRED_PT
-            | (4 << 8)
-            | to
-    };
-    let store_at_r8 =
-        |from: u64| (0xEEDC << 48) | (1 << 45) | PRED_PT | (from * 4) << 20 | (8 << 8) | from;
     let scene = Scene::with_policy(GpuResidencyMode::Resident, "image_alias=gpu");
     let mut computer = Computer::beside(scene);
     for (at, color) in [(TEXTURE, RED), (TEXTURE + 0x1000, GREEN)] {
@@ -458,20 +491,17 @@ fn an_image_does_not_take_the_place_of_another_one_of_the_same_program() {
     let program = [
         enc_mov32i(4, 3),
         enc_mov32i(5, 2),
-        load(4, 0),
-        load(5, 1),
-        (0xEF95 << 48) | PRED_PT | (255 << 8) | 8, // ldc.b64 r8, c0[0]
+        load_texel(4, 0),
+        load_texel(5, 1),
+        LOAD_R8,
         store_at_r8(0),
         store_at_r8(1),
         enc_exit(),
     ];
     let first = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 0, 1);
     let taller = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE * 2, true, 0, 1);
-    let mut dispatch = computer.program(&program, first);
-    dispatch.tex_header_pool.limit = 1;
+    let dispatch = computer.program_with(&program, &[first, taller]);
     let Scene { sink, bus, .. } = &mut computer.scene;
-    bus.cpu_write(HEADERS + 32, &taller.map(u32::to_le_bytes).concat());
-    bus.cpu_write(ARGUMENTS + 5 * 4, &1_u32.to_le_bytes());
     // The second image is read from guest memory, which this bus does not land.
     sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
     computer
@@ -486,6 +516,51 @@ fn an_image_does_not_take_the_place_of_another_one_of_the_same_program() {
     let red = bytes_of(RED);
     assert_eq!(bus.inner.read_bytes(RESULT, 8), [red, red].concat());
     computer.finish();
+}
+
+/// Making the image of one header takes another one that covers a part of it away, unless the same
+/// program uses that one.
+#[test]
+fn an_image_that_a_program_reads_stays_while_the_others_of_it_are_made() {
+    const TEX_LZ: u64 = (0xC0B8 << 48)
+        | (4 << 36)
+        | (0xF << 31)
+        | (PLAIN << 28)
+        | (0xFF << 20)
+        | PRED_PT
+        | (4 << 8);
+    let half = 0.5_f32.to_bits();
+    let small = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 0, 1);
+    let taller = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE * 2, true, 0, 1);
+    let at = [enc_mov32i(4, 3), enc_mov32i(5, 2)];
+    let load = |word, to| [&at[..], &[load_texel(word, to)]].concat();
+    let sample = vec![enc_mov32i(4, half), enc_mov32i(5, half), TEX_LZ];
+    let red = u32::from_le_bytes(bytes_of(RED));
+    let one = 1.0_f32.to_bits();
+    for (reads, headers, first) in [
+        ([load(4, 0), load(5, 6)], [small, taller], red),
+        ([load(4, 0), load(5, 6)], [taller, small], red),
+        ([sample, load(5, 6)], [small, taller], one),
+    ] {
+        let mut computer = Computer::new();
+        let texels = usize::try_from(SIDE * SIDE * 2).unwrap();
+        let bytes = bytes_of(RED).repeat(texels);
+        computer.scene.bus.cpu_write(TEXTURE, &bytes);
+        let end = [LOAD_R8, store_at_r8(0), store_at_r8(6), enc_exit()];
+        // The small one gets its image first.
+        let program = [&load(4, 0)[..], &load(4, 6), &end].concat();
+        let dispatch = computer.program_with(&program, &[small]);
+        computer.run_beside(&dispatch);
+        assert_eq!(computer.scene.sink.mirror.len(), 1);
+
+        let program = [&reads.concat()[..], &end].concat();
+        let dispatch = computer.program_with(&program, &headers);
+        computer.run_beside(&dispatch);
+        let result = computer.scene.bus.inner.read_bytes(RESULT, 28);
+        let words = result.as_chunks::<4>().0;
+        assert_eq!([0, 6].map(|r| u32::from_le_bytes(words[r])), [first, red]);
+        computer.finish();
+    }
 }
 
 #[test]

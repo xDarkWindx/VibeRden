@@ -11,8 +11,6 @@
 //! submissions of work that bound the heap (the caller flushes first), so update-after-bind only
 //! serves to lift the descriptor count limits.
 
-use std::collections::{HashMap, HashSet};
-
 use ash::vk;
 use viberden_shader::{
     BINDLESS_HEAP_PLACES_BINDING, BINDLESS_HEAP_SAMPLER_BINDING, BINDLESS_HEAP_SAMPLER_COUNT,
@@ -22,6 +20,7 @@ use viberden_shader::{
 use crate::VkBackendError as E;
 use crate::context::VkHeadlessContext;
 use crate::context_probe::vk_err;
+use crate::resident_surfaces::{FxHashMap, FxHashSet};
 use crate::resources::{VkBufferEntry, dev_handles};
 
 type Res<T> = Result<T, E>;
@@ -131,7 +130,7 @@ struct HeapRingSlot {
     /// Populated image slots, sorted by TIC index.
     images: Vec<HeapImageSlot>,
     /// Reference counts of live `vk::ImageView`s in `images` for O(1) compute hazard queries.
-    view_counts: HashMap<vk::ImageView, u32>,
+    view_counts: FxHashMap<vk::ImageView, u32>,
     /// Populated sampler slots, sorted by TSC index.
     samplers: Vec<(u32, vk::Sampler)>,
     /// True while the currently open (not yet submitted) command buffer bound this set.
@@ -156,7 +155,7 @@ pub(crate) struct BindlessHeap {
     pub(crate) used_in_pending: bool,
 }
 
-fn add_view(counts: &mut HashMap<vk::ImageView, u32>, view: vk::ImageView) {
+fn add_view(counts: &mut FxHashMap<vk::ImageView, u32>, view: vk::ImageView) {
     let count = counts.entry(view).or_insert(0);
     *count = count.saturating_add(1);
 }
@@ -231,7 +230,7 @@ impl BindlessHeap {
                 places: None,
                 owed_places: OwedPlaces::All,
                 images: Vec::new(),
-                view_counts: HashMap::new(),
+                view_counts: FxHashMap::default(),
                 samplers: Vec::new(),
                 used_in_pending: false,
                 last_fence_seq: 0,
@@ -381,7 +380,7 @@ impl BindlessHeap {
     pub(crate) fn forget_in_idle_slots(
         &mut self,
         dev: &ash::Device,
-        views: &HashSet<vk::ImageView>,
+        views: &FxHashSet<vk::ImageView>,
     ) {
         if views.is_empty() {
             return;
@@ -398,10 +397,15 @@ impl BindlessHeap {
             .enumerate()
             .filter(|&(at, _)| at != active)
         {
-            if slot.used_in_pending || slot.last_fence_seq != 0 {
+            if slot.used_in_pending || slot.last_fence_seq != 0 || slot.view_counts.is_empty() {
                 continue;
             }
-            if !views.iter().any(|view| slot.view_counts.contains_key(view)) {
+            let any_hit = if views.len() <= slot.view_counts.len() {
+                views.iter().any(|view| slot.view_counts.contains_key(view))
+            } else {
+                slot.view_counts.keys().any(|view| views.contains(view))
+            };
+            if !any_hit {
                 continue;
             }
             slot.view_counts.retain(|view, _| !views.contains(view));
@@ -813,7 +817,7 @@ impl BindlessHeap {
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
         }
         if let Some(cur) = self.slots.get_mut(self.active) {
-            let dec_view = |counts: &mut HashMap<vk::ImageView, u32>, v: vk::ImageView| {
+            let dec_view = |counts: &mut FxHashMap<vk::ImageView, u32>, v: vk::ImageView| {
                 if let Some(c) = counts.get_mut(&v) {
                     if *c <= 1 {
                         counts.remove(&v);
@@ -911,7 +915,7 @@ mod tests {
                 set: vk::DescriptorSet::null(),
                 places: None,
                 owed_places: OwedPlaces::All,
-                view_counts: images.iter().fold(HashMap::new(), |mut m, s| {
+                view_counts: images.iter().fold(FxHashMap::default(), |mut m, s| {
                     super::add_view(&mut m, s.view);
                     m
                 }),

@@ -13,9 +13,8 @@ use viberden_policy::GpuResidencyMode;
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
 use super::VkMaxwell3dSink;
-use super::dirty_ssbo::ssbo_producer_id;
+use super::dirty_ssbo::{ReportInsertStatus, ssbo_producer_id};
 use super::worker::{WorkerMsg, ZPassMsg};
-use super::written_ssbos::others;
 use crate::maxwell_3d::{ZPassReportTarget, report_page_id};
 use crate::resident_surfaces::FxHashMap;
 
@@ -146,18 +145,22 @@ impl VkMaxwell3dSink {
         };
         // The worker must know the report before anyone can find the page and ask for it.
         self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(report.value, target)))?;
-        let added =
+        let status =
             self.dirty_ssbos
-                .insert_report(page, (page_va, frame), (start, end), work_seq.get());
+                .insert_report_fast(page, (page_va, frame), (start, end), work_seq.get());
         let producer = ssbo_producer_id(page);
-        // Whoever read these bytes from their page must look again.
-        if !added.new_phys.is_empty() {
-            bus.mark_gpu_image_producer_ranges(producer, &added.new_phys, work_seq)?;
-        }
-        if let Some(all) = &added.landing {
-            // The reports from before this one may be on their way to memory.
-            let others = others(all, &added.new_phys);
-            bus.advance_gpu_image_producer_work_seq(producer, &others, work_seq)?;
+        let whole_page = [(frame, PAGE_BYTES)];
+        match status {
+            ReportInsertStatus::Created => {
+                // Arm the whole 4 KiB physical page once when the first report lands on it;
+                // subsequent reports on the same page inherit the page-level NoAccess guard.
+                bus.mark_gpu_image_producer_ranges(producer, &whole_page, work_seq)?;
+            }
+            ReportInsertStatus::ExistingEarlyLanding => {
+                // Advance work_seq so any concurrent early landing observes the newer report.
+                bus.advance_gpu_image_producer_work_seq(producer, &whole_page, work_seq)?;
+            }
+            ReportInsertStatus::Existing => {}
         }
         Ok(true)
     }

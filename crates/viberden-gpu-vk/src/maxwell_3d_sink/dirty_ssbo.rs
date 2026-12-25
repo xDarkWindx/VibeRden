@@ -31,6 +31,17 @@ pub(super) struct AddedSpans {
     pub(super) index_gens: (u64, u64),
 }
 
+/// Outcome of [`DirtySsboIndex::insert_report_fast`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReportInsertStatus {
+    /// New page record created: caller must arm the whole physical page as GPU producer.
+    Created,
+    /// Page record already existed and has no early landing in flight: page is already armed.
+    Existing,
+    /// Page record already existed and has an active early landing: caller must advance `work_seq`.
+    ExistingEarlyLanding,
+}
+
 /// Result of advancing a dirty SSBO record's `write_seq`.
 pub(super) enum EarlyLandWriteSeqStatus {
     /// No early landing is in flight; `HostMemory` pages are already armed.
@@ -82,6 +93,11 @@ pub(super) fn clip_segments_to_spans(
     }
     normalize_phys_ranges(&mut out);
     Arc::from(out)
+}
+
+/// Takes the bytes from `start` to `end` out of `overlays`.
+pub(super) fn cut_overlays_pub(overlays: &mut Vec<(u64, Vec<u8>)>, range: (u64, u64)) {
+    cut_overlays(overlays, range);
 }
 
 /// Takes the bytes from `start` to `end` out of `overlays`.
@@ -781,7 +797,46 @@ impl DirtySsboIndex {
         guard.get(content_id).is_some() || self.in_flight.holds(content_id)
     }
 
+    /// Result of inserting a report span on a single guest page.
+    pub(super) fn insert_report_fast(
+        &self,
+        content_id: u64,
+        (page, frame): (u64, u64),
+        span: (u64, u64),
+        write_seq: u64,
+    ) -> ReportInsertStatus {
+        {
+            let mut guard = self.records();
+            if let Some((grew, lands_early)) =
+                guard.extend_report_span(content_id, (page, frame), span, write_seq)
+            {
+                if grew {
+                    let _ = self.next_mutation_gen();
+                }
+                return if lands_early {
+                    ReportInsertStatus::ExistingEarlyLanding
+                } else {
+                    ReportInsertStatus::Existing
+                };
+            }
+        }
+        // The end of a landing frees the page from its producer, which must not undo this report.
+        self.in_flight
+            .wait_for_other_threads(&[(frame, REPORT_PAGE_BYTES)], false);
+        let whole = (0, REPORT_PAGE_BYTES);
+        let _ = self.insert_dirty_spans(
+            page,
+            content_id,
+            write_seq,
+            &[whole],
+            &[span],
+            &[(0, frame, REPORT_PAGE_BYTES)],
+        );
+        ReportInsertStatus::Created
+    }
+
     /// Registers the bytes of a report on the page `(virtual, physical)`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "kept for unit tests"))]
     pub(super) fn insert_report(
         &self,
         content_id: u64,

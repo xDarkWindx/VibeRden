@@ -388,6 +388,52 @@ impl DirtyRecords {
         }
     }
 
+    /// Fast-path for adding a single report span `(start, end)` within an existing single-page
+    /// report record `(page_va, frame)`. Returns `Some((grew, lands_early))` when the record
+    /// already exists, avoiding intermediate `Vec`/`Arc` allocations and whole-segment clips.
+    pub(super) fn extend_report_span(
+        &mut self,
+        content_id: u64,
+        (page_va, frame): (u64, u64),
+        span: (u64, u64),
+        write_seq: u64,
+    ) -> Option<(bool, bool)> {
+        let place = self.place_of(content_id)?;
+        let record = self.list.get_mut(place)?;
+        record.written_again(write_seq);
+        if !record.pending_overlays.is_empty() {
+            super::dirty_ssbo::cut_overlays_pub(&mut record.pending_overlays, span);
+        }
+        let lands_early = record.lands_early();
+        if spans::covers(&record.exact_dirty_spans, span) {
+            return Some((false, lands_early));
+        }
+        let new_bytes = spans::without(&[span], &record.exact_dirty_spans);
+        if new_bytes.is_empty() {
+            return Some((false, lands_early));
+        }
+        spans::merge(&mut record.exact_dirty_spans, &new_bytes);
+        let mut phys_exact: Vec<(u64, u64)> = Vec::with_capacity(record.exact_dirty_spans.len());
+        for &(s, e) in &record.exact_dirty_spans {
+            if e > s {
+                phys_exact.push((frame.saturating_add(s), e.saturating_sub(s)));
+            }
+        }
+        record.exact_phys_ranges = Arc::from(phys_exact);
+        let mut add_phys: Vec<(u64, u64)> = Vec::with_capacity(new_bytes.len());
+        let mut add_va: Vec<(u64, u64)> = Vec::with_capacity(new_bytes.len());
+        for &(s, e) in &new_bytes {
+            let len = e.saturating_sub(s);
+            if len > 0 {
+                add_phys.push((frame.saturating_add(s), len));
+                add_va.push((page_va.saturating_add(s), len));
+            }
+        }
+        self.bytes.add(content_id, &add_phys);
+        self.bytes_va.add(content_id, &add_va);
+        Some((true, lands_early))
+    }
+
     /// Adds to the record of `content_id`. Returns `None` without one.
     pub(super) fn extend(
         &mut self,

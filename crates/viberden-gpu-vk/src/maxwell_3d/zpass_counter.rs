@@ -109,23 +109,56 @@ impl ReportPage {
         }
     }
 
-    fn is_written(&self, byte: usize) -> bool {
-        self.written
-            .get(byte / 64)
-            .is_some_and(|word| word >> (byte % 64) & 1 != 0)
-    }
-
     /// The written bytes as `(offset, bytes)` runs.
     fn written_runs(&self) -> Vec<(usize, Vec<u8>)> {
         let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
-        for (byte, &value) in self.bytes.iter().enumerate() {
-            if !self.is_written(byte) {
+        let mut run_start: Option<usize> = None;
+        for (word_idx, &word_raw) in self.written.iter().enumerate() {
+            let base = word_idx.saturating_mul(64);
+            if word_raw == 0 {
+                if let Some(start) = run_start.take() {
+                    if let Some(slice) = self.bytes.get(start..base) {
+                        runs.push((start, slice.to_vec()));
+                    }
+                }
                 continue;
             }
-            match runs.last_mut() {
-                Some((start, run)) if start.saturating_add(run.len()) == byte => run.push(value),
-                _ => runs.push((byte, vec![value])),
+            if word_raw == u64::MAX {
+                if run_start.is_none() {
+                    run_start = Some(base);
+                }
+                continue;
             }
+            let mut word = word_raw;
+            let mut bit = 0usize;
+            while bit < 64 {
+                if let Some(start) = run_start {
+                    let ones = (!word).trailing_zeros() as usize;
+                    let take = ones.min(64usize.saturating_sub(bit));
+                    bit = bit.saturating_add(take);
+                    if bit < 64 {
+                        let end = base.saturating_add(bit);
+                        if let Some(slice) = self.bytes.get(start..end) {
+                            runs.push((start, slice.to_vec()));
+                        }
+                        run_start = None;
+                        word >>= take;
+                    }
+                } else {
+                    let zeros = word.trailing_zeros() as usize;
+                    let skip = zeros.min(64usize.saturating_sub(bit));
+                    bit = bit.saturating_add(skip);
+                    if bit < 64 {
+                        run_start = Some(base.saturating_add(bit));
+                        word >>= skip;
+                    }
+                }
+            }
+        }
+        if let Some(start) = run_start
+            && let Some(slice) = self.bytes.get(start..PAGE_BYTES)
+        {
+            runs.push((start, slice.to_vec()));
         }
         runs
     }
@@ -335,28 +368,102 @@ impl ZPassCounters {
     }
 
     pub(super) fn settle(&mut self, dev: &ash::Device, completed: u64) -> Res<()> {
-        let free = &mut self.free;
-        let mut outcome = Ok(());
-        self.ledger.settle(completed, |slot| {
-            let mut samples = [0u64; 1];
-            // SAFETY: the submission that used the query finished and `samples` holds one value.
-            let read = unsafe {
-                dev.get_query_pool_results(
-                    slot.pool,
-                    slot.index,
-                    &mut samples,
-                    vk::QueryResultFlags::TYPE_64,
-                )
-            };
-            // SAFETY: `hostQueryReset` is enabled and the GPU no longer uses the query.
-            unsafe { dev.reset_query_pool(slot.pool, slot.index, 1) };
-            free.push(slot);
-            counted_samples(read, samples[0]).unwrap_or_else(|e| {
-                if outcome.is_ok() {
-                    outcome = Err(e);
+        if !self
+            .ledger
+            .submitted
+            .front()
+            .is_some_and(|&(fence, _)| fence <= completed)
+        {
+            return Ok(());
+        }
+        // Batch contiguous occlusion query reads and host resets per pool across all finished
+        // submissions instead of issuing two Vulkan calls per query.
+        let mut slots: Vec<QuerySlot> = Vec::new();
+        for &(fence, ref events) in &self.ledger.submitted {
+            if fence > completed {
+                break;
+            }
+            for event in events {
+                if let CounterEvent::Samples(_, slot) = *event {
+                    slots.push(slot);
                 }
-                0
-            })
+            }
+        }
+        let mut values: Vec<u64> = vec![0u64; slots.len()];
+        let mut outcome = Ok(());
+        let mut i = 0usize;
+        while i < slots.len() {
+            let Some(&first) = slots.get(i) else {
+                break;
+            };
+            let mut end = i.saturating_add(1);
+            while let Some(&next) = slots.get(end) {
+                let expected = first
+                    .index
+                    .wrapping_add(u32::try_from(end.saturating_sub(i)).unwrap_or(0));
+                if next.pool == first.pool && next.index == expected {
+                    end = end.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            let count = end.saturating_sub(i);
+            let count_u32 = u32::try_from(count).unwrap_or(1);
+            if let Some(dst) = values.get_mut(i..end) {
+                // SAFETY: all submissions using `first.pool[first.index..+count]` completed and
+                // `dst.len() == count`.
+                let read = unsafe {
+                    dev.get_query_pool_results(
+                        first.pool,
+                        first.index,
+                        dst,
+                        vk::QueryResultFlags::TYPE_64,
+                    )
+                };
+                match read {
+                    Ok(()) => {}
+                    Err(vk::Result::NOT_READY) => {
+                        // Fall back per-query when a sub-range contains a query whose draw was
+                        // skipped so valid sibling queries still report their exact counts.
+                        for (off, val) in dst.iter_mut().enumerate() {
+                            let idx = first.index.saturating_add(u32::try_from(off).unwrap_or(0));
+                            let mut single = [0u64; 1];
+                            // SAFETY: submission finished; `single` holds one 64-bit result.
+                            let r = unsafe {
+                                dev.get_query_pool_results(
+                                    first.pool,
+                                    idx,
+                                    &mut single,
+                                    vk::QueryResultFlags::TYPE_64,
+                                )
+                            };
+                            *val = counted_samples(r, single[0]).unwrap_or_else(|e| {
+                                if outcome.is_ok() {
+                                    outcome = Err(e);
+                                }
+                                0
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if outcome.is_ok() {
+                            outcome = Err(vk_err("vkGetQueryPoolResults", e));
+                        }
+                    }
+                }
+            }
+            // SAFETY: `hostQueryReset` is enabled and the GPU no longer uses these queries.
+            unsafe { dev.reset_query_pool(first.pool, first.index, count_u32) };
+            for slot in slots.get(i..end).into_iter().flatten().rev() {
+                self.free.push(*slot);
+            }
+            i = end;
+        }
+        let mut cursor = 0usize;
+        self.ledger.settle(completed, |_slot| {
+            let val = values.get(cursor).copied().unwrap_or(0);
+            cursor = cursor.saturating_add(1);
+            val
         });
         outcome
     }

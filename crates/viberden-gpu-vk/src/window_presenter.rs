@@ -404,6 +404,7 @@ pub(crate) struct WindowSwapchainCore {
     completed_fence_raw: u64,
     cached_src: Option<CachedSourceSurface>,
     cached_crop: Option<(ScratchImage, u32, u32, vk::Format)>,
+    cached_window_params: Option<((u32, u32), viberden_session::VSyncMode, WindowSwapchainParams)>,
     needs_recreate: bool,
     /// The presentation config changed since the last present, so a still image is stale too.
     display_changed: bool,
@@ -493,6 +494,7 @@ impl WindowSwapchainCore {
             completed_fence_raw: 0,
             cached_src: None,
             cached_crop: None,
+            cached_window_params: None,
             needs_recreate: false,
             display_changed: false,
             stats: SwapchainPresentStats::initial(display.vsync),
@@ -749,13 +751,28 @@ impl WindowSwapchainCore {
         let queried_extent = (0_u32, 0_u32);
 
         if queried_extent.0 == 0 || queried_extent.1 == 0 {
+            self.cached_window_params = None;
             return Ok(None);
+        }
+        if self.swapchain.is_some()
+            && !self.needs_recreate
+            && !self.display_changed
+            && let Some((ext, vsync, params)) = self.cached_window_params
+            && ext == queried_extent
+            && vsync == self.display.vsync
+        {
+            return Ok(Some(params));
         }
         let (h, _) = dev_handles(ctx)?;
         let max_dim = ctx.policy().caps.max_image_dimension_2d;
         match query_window_surface_params(h, queried_extent, max_dim, self.display.vsync) {
-            Ok(opt) => Ok(opt),
+            Ok(opt) => {
+                self.cached_window_params =
+                    opt.map(|params| (queried_extent, self.display.vsync, params));
+                Ok(opt)
+            }
             Err(err) => {
+                self.cached_window_params = None;
                 self.record_error(&err);
                 Err(err)
             }

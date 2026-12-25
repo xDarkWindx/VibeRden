@@ -814,7 +814,7 @@ mod tests {
     use viberden_memory_model::WritePos;
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle, WorkSeq};
 
-use super::{
+    use super::{
         FailClosed3dSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
         Maxwell3dDrawSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite,
         execute_const_buffer_update,

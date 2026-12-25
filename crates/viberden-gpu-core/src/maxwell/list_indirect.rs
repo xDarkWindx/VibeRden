@@ -296,14 +296,18 @@ impl ListSlotTable {
                 continue;
             };
             if cell
-                .compare_exchange(0, (1_u32 << 16) | 1_u32, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange(
+                    0,
+                    (1_u32 << 16) | 1_u32,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
                 .is_ok()
             {
                 if step > 0 {
-                    let _ = self.cursor.store(
-                        slot.wrapping_add(1) % SLOT_COUNT,
-                        Ordering::Relaxed,
-                    );
+                    let _ = self
+                        .cursor
+                        .store(slot.wrapping_add(1) % SLOT_COUNT, Ordering::Relaxed);
                 }
                 return Some(slot);
             }
@@ -1076,9 +1080,7 @@ fn draw_places_ok(run: &TaggedRun) -> bool {
         {
             return false;
         }
-        if emit.tagged
-            && emit.address != DRAW_FIRST_REGISTER
-            && emit.address != DRAW_COUNT_REGISTER
+        if emit.tagged && emit.address != DRAW_FIRST_REGISTER && emit.address != DRAW_COUNT_REGISTER
         {
             return false;
         }
@@ -1202,10 +1204,15 @@ impl ComputeListFront {
         for (k, p) in params.iter_mut().take(cnt).enumerate() {
             *p = placeholder(slot, u32::try_from(k).unwrap_or(0));
         }
-        self.dry_run(snap.decoded_instructions(), start_pc, &params[..cnt], true, dram, regs);
-        if self.run.status != Some(TaggedRunOutcome::Done)
-            || !compute_places_ok(&self.run, regs)
-        {
+        self.dry_run(
+            snap.decoded_instructions(),
+            start_pc,
+            &params[..cnt],
+            true,
+            dram,
+            regs,
+        );
+        if self.run.status != Some(TaggedRunOutcome::Done) || !compute_places_ok(&self.run, regs) {
             table.refused_dry_run.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -1269,7 +1276,14 @@ impl ComputeListFront {
         let Some(start_pc) = snap.macro_start_pc(macro_index) else {
             return Err(self.collect_concretize_slots());
         };
-        self.dry_run(snap.decoded_instructions(), start_pc, params, takes, dram, regs);
+        self.dry_run(
+            snap.decoded_instructions(),
+            start_pc,
+            params,
+            takes,
+            dram,
+            regs,
+        );
         if self.run.status == Some(TaggedRunOutcome::Done) && compute_places_ok(&self.run, regs) {
             self.commit(dram, table, out_emits, releases);
             if takes
@@ -1321,7 +1335,9 @@ impl ComputeListFront {
             slots
                 .iter()
                 .position(|&id| id == s)
-                .and_then(|idx| words.get(idx.saturating_mul(SLOT_WORDS as usize).saturating_add(w)))
+                .and_then(|idx| {
+                    words.get(idx.saturating_mul(SLOT_WORDS as usize).saturating_add(w))
+                })
                 .copied()
                 .unwrap_or(0)
         };
@@ -1546,7 +1562,13 @@ impl DrawListFront {
         self.prune(&read_reg, table, releases);
         let start_pc = snap.macro_start_pc(macro_index)?;
         let params = [placeholder(slot, 0), placeholder(slot, 1)];
-        self.dry_run(snap.decoded_instructions(), start_pc, &params, dram, &read_reg);
+        self.dry_run(
+            snap.decoded_instructions(),
+            start_pc,
+            &params,
+            dram,
+            &read_reg,
+        );
         if self.run.status != Some(TaggedRunOutcome::Done) || !draw_places_ok(&self.run) {
             table.refused_dry_run.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -1586,7 +1608,13 @@ impl DrawListFront {
             && params[1] == placeholder(slot, 1)
             && let Some(start_pc) = snap.macro_start_pc(macro_index)
         {
-            self.dry_run(snap.decoded_instructions(), start_pc, params, dram, &read_reg);
+            self.dry_run(
+                snap.decoded_instructions(),
+                start_pc,
+                params,
+                dram,
+                &read_reg,
+            );
             if self.run.status == Some(TaggedRunOutcome::Done)
                 && draw_places_ok(&self.run)
                 && prepared_draw_words(&self.run, slot).is_some()
@@ -1637,7 +1665,9 @@ impl DrawListFront {
             slots
                 .iter()
                 .position(|&id| id == s)
-                .and_then(|idx| words.get(idx.saturating_mul(SLOT_WORDS as usize).saturating_add(w)))
+                .and_then(|idx| {
+                    words.get(idx.saturating_mul(SLOT_WORDS as usize).saturating_add(w))
+                })
                 .copied()
                 .unwrap_or(0)
         };

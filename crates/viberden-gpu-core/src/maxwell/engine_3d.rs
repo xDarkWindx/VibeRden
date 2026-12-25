@@ -2806,9 +2806,7 @@ impl Maxwell3dEngine {
         );
         if cache_stale {
             let mut ctx = self.turing_shared.lock().map_err(|_| {
-                MaxwellFrontError::InvalidEngineConfig(
-                    "Turing MME64 shared context lock poisoned",
-                )
+                MaxwellFrontError::InvalidEngineConfig("Turing MME64 shared context lock poisoned")
             })?;
             let (ver, s) = ctx.graphics_snapshot();
             drop(ctx);
@@ -3731,9 +3729,7 @@ impl Maxwell3dEngine {
                 }
             }
             let effective_params = concrete_params.as_deref().unwrap_or(params);
-            if !carried_emitted
-                && let Some((_, ref snap)) = self.turing_snapshot_cache
-            {
+            if !carried_emitted && let Some((_, ref snap)) = self.turing_snapshot_cache {
                 let hle_id = snap.macro_hle(macro_index);
                 if hle_id != NativeMacroHleId::None
                     && self.regs.shadow_control() != ShadowRamControl::Replay
@@ -5223,7 +5219,8 @@ impl Maxwell3dEngine {
                 base_instance,
                 instance_count,
             } if trigger_method == maxwell3d_reg::DRAW_END
-                && draw_slot(vertex_count, first_vertex).is_none() => {
+                && draw_slot(vertex_count, first_vertex).is_none() =>
+            {
                 let expected_topo = topology;
                 let expected_first = first_vertex;
                 let expected_count = vertex_count;
@@ -7552,7 +7549,7 @@ mod tests {
     use viberden_memory_model::WritePos;
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle, WorkSeq};
 
-use super::{
+    use super::{
         DrawArraysIndirectCommand, DrawElementsIndirectCommand, DrawStateNumbers, Maxwell3dEngine,
         Maxwell3dOp, Maxwell3dOpKind, Maxwell3dShaderSlot, Maxwell3dStencilFaceState,
         Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dTessDomain,

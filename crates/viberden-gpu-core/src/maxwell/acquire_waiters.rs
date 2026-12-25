@@ -11,138 +11,13 @@
 //! waits, so a release is either in the word the front reads or finds the wait. Values that the
 //! guest CPU writes are not seen here: the retries of the parked channel read them from memory.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use viberden_types::{ChannelHandle, GpuVAddr};
 
 use super::SemaphoreAcquireOp;
 use super::exec::evaluate_acquire_word;
-
-const PUBLISHED_SLOTS: usize = 4096;
-const PUBLISHED_MASK: usize = PUBLISHED_SLOTS - 1;
-
-#[derive(Debug, Default)]
-struct PublishedCell {
-    /// Even = stable, odd = writer updating.
-    seq: AtomicU32,
-    /// `(space_hash << 40) | (addr & 0xFF_FFFF_FFFF)` (0 = empty/invalidated).
-    key: AtomicU64,
-    value: AtomicU32,
-}
-
-#[derive(Debug)]
-struct PublishedSemaphores {
-    cells: Box<[PublishedCell]>,
-}
-
-impl Default for PublishedSemaphores {
-    fn default() -> Self {
-        let mut cells = Vec::with_capacity(PUBLISHED_SLOTS);
-        for _ in 0..PUBLISHED_SLOTS {
-            cells.push(PublishedCell::default());
-        }
-        Self {
-            cells: cells.into_boxed_slice(),
-        }
-    }
-}
-
-impl PublishedSemaphores {
-    #[inline]
-    fn make_key(space: u64, addr: GpuVAddr) -> Option<(usize, u64)> {
-        let raw = addr.get();
-        if (raw & 3) != 0 || raw == 0 {
-            return None;
-        }
-        let low40 = raw & 0x00FF_FFFF_FFFF;
-        // Fold `space` into the top 24 bits (non-zero tag bit avoids colliding with empty key 0).
-        let sp = (space ^ space.wrapping_shr(24) ^ space.wrapping_shr(48)) & 0x007F_FFFF;
-        let key = (1_u64 << 63) | (sp << 40) | low40;
-        let word = raw.wrapping_shr(2);
-        let h = word ^ word.wrapping_shr(12) ^ space;
-        let slot = usize::try_from(h & (PUBLISHED_MASK as u64)).unwrap_or(0);
-        Some((slot, key))
-    }
-
-    fn publish(&self, space: u64, addr: GpuVAddr, value: u32) {
-        let Some((slot, key)) = Self::make_key(space, addr) else {
-            return;
-        };
-        let Some(cell) = self.cells.get(slot) else {
-            return;
-        };
-        let mut s = cell.seq.load(Ordering::Relaxed);
-        loop {
-            if (s & 1) == 0 {
-                match cell.seq.compare_exchange_weak(
-                    s,
-                    s.wrapping_add(1),
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(cur) => s = cur,
-                }
-            } else {
-                std::hint::spin_loop();
-                s = cell.seq.load(Ordering::Relaxed);
-            }
-        }
-        cell.key.store(key, Ordering::Release);
-        cell.value.store(value, Ordering::Release);
-        cell.seq.store(s.wrapping_add(2), Ordering::Release);
-    }
-
-    fn forget(&self, space: u64, addr: GpuVAddr) {
-        let Some((slot, key)) = Self::make_key(space, addr) else {
-            return;
-        };
-        let Some(cell) = self.cells.get(slot) else {
-            return;
-        };
-        let mut s = cell.seq.load(Ordering::Relaxed);
-        loop {
-            if (s & 1) == 0 {
-                match cell.seq.compare_exchange_weak(
-                    s,
-                    s.wrapping_add(1),
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(cur) => s = cur,
-                }
-            } else {
-                std::hint::spin_loop();
-                s = cell.seq.load(Ordering::Relaxed);
-            }
-        }
-        if cell.key.load(Ordering::Relaxed) == key {
-            cell.key.store(0, Ordering::Release);
-        }
-        cell.seq.store(s.wrapping_add(2), Ordering::Release);
-    }
-
-    fn get(&self, space: u64, addr: GpuVAddr) -> Option<u32> {
-        let (slot, key) = Self::make_key(space, addr)?;
-        let cell = self.cells.get(slot)?;
-        for _ in 0..8 {
-            let before = cell.seq.load(Ordering::Acquire);
-            if (before & 1) != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let seen_key = cell.key.load(Ordering::Acquire);
-            let seen_val = cell.value.load(Ordering::Acquire);
-            if cell.seq.load(Ordering::Acquire) != before {
-                continue;
-            }
-            return (seen_key == key).then_some(seen_val);
-        }
-        None
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Condition {
@@ -159,12 +34,23 @@ struct Wait {
     met: bool,
 }
 
-#[derive(Debug, Default)]
+type Wake = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
 struct Shared {
     /// Length of `waits`, so that a release takes no lock while nothing waits.
     len: AtomicUsize,
     waits: Mutex<Vec<Wait>>,
-    published: PublishedSemaphores,
+    /// Called when a release has met a wait.
+    wake: OnceLock<Wake>,
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared")
+            .field("waits", &self.waits)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Waits of every channel of a session, seen from one GPU address space.
@@ -183,6 +69,18 @@ impl AcquireWaiters {
             shared: Arc::clone(&self.shared),
             space,
         }
+    }
+
+    /// Has `wake` called whenever a release meets a wait, by the thread that wrote the release. The
+    /// first one stays.
+    pub fn wake_with(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.wake.set(Box::new(wake));
+    }
+
+    /// Whether a release met the wait of `channel`, which has not seen it yet.
+    pub(super) fn is_met(&self, channel: ChannelHandle) -> bool {
+        self.shared.len.load(Ordering::Acquire) != 0
+            && (self.lock().iter()).any(|wait| wait.channel == channel && wait.met)
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Wait>> {
@@ -259,38 +157,31 @@ impl AcquireWaiters {
         self.publish_len(&waits);
     }
 
-    /// Marks the waits that `word`, just released at `addr`, meets, and publishes `word` for
-    /// lock-free front-side acquire/QMD-add resolution.
+    /// Marks the waits that `word`, just released at `addr`, meets.
     pub(super) fn landed(&self, addr: GpuVAddr, word: u32) {
-        self.shared.published.publish(self.space, addr, word);
         // Pairs with the fence in `wait`: the word is visible before this looks for waits.
         fence(Ordering::SeqCst);
         if self.shared.len.load(Ordering::Acquire) == 0 {
             return;
         }
+        let mut meets_one = false;
         for wait in self.lock().iter_mut() {
-            if wait.on.space == self.space && wait.on.addr == addr {
-                wait.met |= evaluate_acquire_word(word, wait.on.payload, wait.on.op);
+            if wait.on.space == self.space && wait.on.addr == addr && !wait.met {
+                wait.met = evaluate_acquire_word(word, wait.on.payload, wait.on.op);
+                meets_one |= wait.met;
             }
         }
-    }
-
-    /// Invalidates any published value at `addr` (used when an unpredicted value such as a
-    /// counter report overwrites the word).
-    pub(super) fn forget_published(&self, addr: GpuVAddr) {
-        self.shared.published.forget(self.space, addr);
-    }
-
-    /// Returns the most recent word published by `GPUBack` at `addr` in this address space,
-    /// without blocking or locking.
-    #[must_use]
-    pub(super) fn published_word(&self, addr: GpuVAddr) -> Option<u32> {
-        self.shared.published.get(self.space, addr)
+        if let Some(wake) = self.shared.wake.get().filter(|_| meets_one) {
+            wake();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::{AcquireWaiters, SemaphoreAcquireOp};
     use viberden_types::{ChannelHandle, GpuVAddr};
 
@@ -328,6 +219,34 @@ mod tests {
         assert!(!here.wait(channel(1), ADDR, 7, EQUAL));
         here.landed(ADDR, 7);
         assert!(here.wait(channel(1), ADDR, 7, EQUAL));
+    }
+
+    #[test]
+    fn a_release_wakes_once_for_the_waits_that_it_meets() {
+        let session = AcquireWaiters::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        session.wake_with(move || {
+            let _ = counted.fetch_add(1, Ordering::Relaxed);
+        });
+        let (here, there) = (session.in_space(1), session.in_space(2));
+        here.landed(ADDR, 7);
+        assert!(!here.wait(channel(1), ADDR, 7, EQUAL));
+        assert!(!here.wait(channel(2), ADDR, 7, EQUAL));
+        assert!(!here.wait(channel(3), ADDR, 9, EQUAL));
+        here.landed(ADDR, 6);
+        there.landed(ADDR, 7);
+        assert!(!here.is_met(channel(1)));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        here.landed(ADDR, 7);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(here.is_met(channel(1)) && here.is_met(channel(2)));
+        assert!(!here.is_met(channel(3)));
+        // Both are known to be met.
+        here.landed(ADDR, 7);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(here.wait(channel(1), ADDR, 7, EQUAL));
+        assert!(!here.is_met(channel(1)) && here.is_met(channel(2)));
     }
 
     #[test]

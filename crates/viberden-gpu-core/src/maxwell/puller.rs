@@ -167,7 +167,11 @@ impl Puller {
     #[must_use]
     pub fn pending_method_shape(&self) -> Option<(MaxwellEngineClass, u16, u16, bool)> {
         let p = self.pending?;
-        let class = self.subchannels.get(usize::from(p.subchannel)).copied().flatten()?;
+        let class = self
+            .subchannels
+            .get(usize::from(p.subchannel))
+            .copied()
+            .flatten()?;
         Some((class, p.method, p.remaining_words, p.incremented_once))
     }
 

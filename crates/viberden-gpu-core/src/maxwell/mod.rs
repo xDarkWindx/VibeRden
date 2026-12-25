@@ -29,6 +29,7 @@ pub mod mme_turing;
 mod mme_turing_hle;
 pub mod pipeline_queue;
 pub mod puller;
+mod queued_releases;
 pub mod reg_file;
 mod render_condition;
 

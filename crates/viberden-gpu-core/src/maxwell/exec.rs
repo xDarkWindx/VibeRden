@@ -27,14 +27,13 @@ use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex, 
 use super::{
     AcquireWaiters, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DmaClearOp, DmaCopyOp,
     DmaOperandLayout, DmaRemapPayload, DrawStateGens, FailClosed3dSink, Fermi2dEngine,
-    Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp,
-    InlineCbufBatch, KeplerComputeSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dCounter,
+    Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, InlineCbufBatch,
+    KeplerComputeSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dCounter,
     Maxwell3dDrawSink, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dReport, Maxwell3dReportValue,
     Maxwell3dReportWrite, Maxwell3dZPassCounterOp, MaxwellComputeEngine, MaxwellFrontError,
     MaxwellI2mState, MaxwellOp, MaxwellOpKind, MmeEmittedMethod, MmeLimits, NativeQmdScheduler,
     NativeRootTables, Puller, PullerLimits, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
-    TURING_MME_MACRO_COUNT, TuringMmeInterpreter, TuringMmeProgramSnapshot,
-    TuringMmeSharedContext,
+    TURING_MME_MACRO_COUNT, TuringMmeInterpreter, TuringMmeProgramSnapshot, TuringMmeSharedContext,
     back_op::Front3dOp,
     block_linear_footprint_bytes,
     engine_2d::sample_coord_fixed_2x,
@@ -2039,8 +2038,7 @@ impl MaxwellFrontExecutor {
                 met_late.set(self.waiters.wait(self.channel, addr, payload, op));
             }
         };
-        let published = self.waiters.published_word(addr);
-        let check = sink.check_acquire_with_published(addr, payload, op, published, &watch);
+        let check = sink.check_acquire(addr, payload, op, &watch);
         if !matches!(check, Ok(check) if !check.met) {
             self.waiters.forget(self.channel);
             return check.map(|_| None);
@@ -2077,6 +2075,12 @@ impl MaxwellFrontExecutor {
     #[must_use]
     pub const fn is_parked(&self) -> bool {
         self.parked.is_some()
+    }
+
+    /// Whether a release met the acquire that this channel is parked on, so that it can go on.
+    #[must_use]
+    pub fn is_released(&self) -> bool {
+        self.parked.is_some() && self.waiters.is_met(self.channel)
     }
 
     /// Returns the acquire this channel is parked on.
@@ -3015,11 +3019,7 @@ impl MaxwellFrontExecutor {
                 SemaphoreAction::Acquire { addr, payload, op } => {
                     self.last_op_tag = "puller_semaphore_acquire";
                     stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
-                    let published = self.waiters.published_word(addr);
-                    if sink
-                        .check_acquire_with_published(addr, payload, op, published, &|| {})?
-                        .met
-                    {
+                    if sink.check_acquire(addr, payload, op, &|| {})?.met {
                         Ok(())
                     } else {
                         Err(GpuExecError::UnsupportedOp {
@@ -3200,8 +3200,7 @@ impl MaxwellFrontExecutor {
                             (macro_ready, front_snap.as_ref(), self.list_slots.clone())
                     {
                         let offset = usize::from(
-                            macro_method
-                                .wrapping_sub(maxwell_compute_reg::MACRO_REGISTERS_START),
+                            macro_method.wrapping_sub(maxwell_compute_reg::MACRO_REGISTERS_START),
                         );
                         let macro_index = offset.wrapping_shr(1) % TURING_MME_MACRO_COUNT;
                         let mut emits_buf = std::mem::take(&mut self.list_emits_scratch);
@@ -3289,17 +3288,12 @@ impl MaxwellFrontExecutor {
                             }
                             if tw.address != UPLOAD_DATA && !owed_lands.is_empty() {
                                 for (dst_va, slot, word) in owed_lands.drain(..) {
-                                    let _ = sink.push_op(BackOp::LandListWord {
-                                        dst_va,
-                                        slot,
-                                        word,
-                                    })?;
+                                    let _ =
+                                        sink.push_op(BackOp::LandListWord { dst_va, slot, word })?;
                                 }
                             }
                             if tw.tagged && tw.address == UPLOAD_DATA {
-                                if let Some(dst_va) =
-                                    self.front_compute_i2m.next_linear_word_va()
-                                {
+                                if let Some(dst_va) = self.front_compute_i2m.next_linear_word_va() {
                                     owed_lands.push((
                                         dst_va,
                                         u16::try_from(placeholder_slot(tw.value)).unwrap_or(0),
@@ -3332,11 +3326,8 @@ impl MaxwellFrontExecutor {
                         emits_buf.clear();
                         self.list_emits_scratch = emits_buf;
                         for (dst_va, slot, word) in owed_lands {
-                            last_op_seq = sink.push_op(BackOp::LandListWord {
-                                dst_va,
-                                slot,
-                                word,
-                            })?;
+                            last_op_seq =
+                                sink.push_op(BackOp::LandListWord { dst_va, slot, word })?;
                         }
                         for rel_slot in carried_releases.drain(..) {
                             let _ = sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
@@ -3487,7 +3478,8 @@ impl MaxwellFrontExecutor {
             let cur_va = dst_va.saturating_add(u64::try_from(off).unwrap_or(0));
             let gran_va = cur_va & GRANULE_MASK;
             let in_gran = usize::try_from(cur_va.saturating_sub(gran_va)).unwrap_or(0);
-            let chunk = (bytes.len().saturating_sub(off)).min(QMD_BYTE_SIZE.saturating_sub(in_gran));
+            let chunk =
+                (bytes.len().saturating_sub(off)).min(QMD_BYTE_SIZE.saturating_sub(in_gran));
             let Some(src_slice) = bytes.get(off..off.saturating_add(chunk)) else {
                 break;
             };
@@ -3645,20 +3637,16 @@ impl MaxwellFrontExecutor {
             ) {
                 Ok(None) => true,
                 Ok(Some((upload, range))) => {
-                    let is_packed_linear = matches!(
-                        upload.layout,
-                        I2mLayout::Linear {
-                            line_count: 1,
-                            ..
-                        }
-                    ) || matches!(
-                        upload.layout,
-                        I2mLayout::Linear {
-                            pitch,
-                            line_length,
-                            ..
-                        } if pitch == line_length
-                    );
+                    let is_packed_linear =
+                        matches!(upload.layout, I2mLayout::Linear { line_count: 1, .. })
+                            || matches!(
+                                upload.layout,
+                                I2mLayout::Linear {
+                                    pitch,
+                                    line_length,
+                                    ..
+                                } if pitch == line_length
+                            );
                     if is_packed_linear && upload.bytes.len() <= 4096 {
                         self.patch_front_qmd_overlay_bytes(
                             upload.dst_va.get(),
@@ -3823,20 +3811,7 @@ impl MaxwellFrontExecutor {
         }
 
         for &(dest, payload, is_add) in captured.get(..captured_len).unwrap_or(&[]) {
-            let va = GpuVAddr::new(dest);
-            if !is_add {
-                sink.note_known_release(va, payload, op_seq);
-            } else if let Some(base) = sink.latest_known_release_payload(va) {
-                sink.note_known_release(va, base.wrapping_add(payload), op_seq);
-            } else if sink.is_semaphore_prefix_clean(va)
-                && let Some(base) = self.waiters.published_word(va)
-            {
-                sink.note_known_release(va, base.wrapping_add(payload), op_seq);
-            } else if let Some(base) = sink.try_read_u32_nonblocking(va) {
-                sink.note_known_release(va, base.wrapping_add(payload), op_seq);
-            } else {
-                sink.note_unknown_release(va, op_seq);
-            }
+            sink.note_dispatch_release(GpuVAddr::new(dest), payload, is_add, op_seq);
         }
         true
     }
@@ -3944,22 +3919,6 @@ impl MaxwellBackExecutor {
         sink_3d.write_report(report, bus)?;
         if let Maxwell3dReportValue::Known(value) = report.value {
             self.waiters.landed(report.addr, value);
-            if report.byte_len > 4 {
-                self.waiters
-                    .forget_published(GpuVAddr::new(report.addr.get().wrapping_add(8)));
-                self.waiters
-                    .forget_published(GpuVAddr::new(report.addr.get().wrapping_add(12)));
-            }
-        } else {
-            self.waiters.forget_published(report.addr);
-            if report.byte_len > 4 {
-                self.waiters
-                    .forget_published(GpuVAddr::new(report.addr.get().wrapping_add(4)));
-                self.waiters
-                    .forget_published(GpuVAddr::new(report.addr.get().wrapping_add(8)));
-                self.waiters
-                    .forget_published(GpuVAddr::new(report.addr.get().wrapping_add(12)));
-            }
         }
         Ok(())
     }

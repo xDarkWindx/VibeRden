@@ -23,9 +23,7 @@ use viberden_cpu_interp::{InterpA32, InterpA64};
 use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
-use viberden_gpu_core::maxwell::list_indirect::{
-    ListDrawWords, ListSlotStatsSnapshot, SLOT_WORDS,
-};
+use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotStatsSnapshot, SLOT_WORDS};
 use viberden_gpu_core::maxwell::{
     AcquireWaiters, BackOp, BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT,
     Fermi2dBlitSink, FrontRead, FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits,
@@ -4148,19 +4146,16 @@ struct CliPerfTiming {
     front_sync_pb_waits: u64,
     front_macro_read_waits: u64,
     front_acquire_waits: u64,
-    front_acquire_wait_prior: u64,
-    front_acquire_wait_draw: u64,
-    front_acquire_wait_compute: u64,
-    front_acquire_wait_other: u64,
-    front_acquire_wait_equal: u64,
+    front_acquire_waits_other: u64,
+    front_acquire_waits_unknown: u64,
+    front_acquires_in_queue: u64,
+    front_acquires_in_memory: u64,
+    front_acquires_parked: u64,
     front_qmd_noted: u64,
     front_qmd_miss_macro: u64,
     front_qmd_miss_read: u64,
     front_qmd_miss_sched: u64,
     front_qmd_miss_other: u64,
-    front_acq_fast_rel: u64,
-    front_acq_fast_pub: u64,
-    front_acq_fast_mem: u64,
     /// Acquires passed after their value was already replaced (`SubmitStats::acquires_met_late`).
     acquires_met_late: u64,
     front_land_requests: u64,
@@ -4249,7 +4244,7 @@ impl CliPerfTiming {
         if self.front_batches > 0 {
             let _ = write!(
                 line,
-                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={}/{:.1} acqw={}/{:.1}(p={}/d={}/c={}/o={}/eq={}) acqf=(r={}/p={}/m={}) qmd=(ok={}/mac={}/rd={}/sch={}/oth={}) acql={} fland={})",
+                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={}/{:.1} acqw={}/{:.1}(other={}/unknown={}) acqm=(queue={}/memory={}) acqp={} qmd=(ok={}/mac={}/rd={}/sch={}/oth={}) acql={} fland={})",
                 Millis(self.front_ns),
                 Millis(self.front_wait_ns),
                 self.front_batches,
@@ -4258,14 +4253,11 @@ impl CliPerfTiming {
                 Millis(self.front_macro_wait_ns),
                 self.front_acquire_waits,
                 Millis(self.front_acquire_wait_ns),
-                self.front_acquire_wait_prior,
-                self.front_acquire_wait_draw,
-                self.front_acquire_wait_compute,
-                self.front_acquire_wait_other,
-                self.front_acquire_wait_equal,
-                self.front_acq_fast_rel,
-                self.front_acq_fast_pub,
-                self.front_acq_fast_mem,
+                self.front_acquire_waits_other,
+                self.front_acquire_waits_unknown,
+                self.front_acquires_in_queue,
+                self.front_acquires_in_memory,
+                self.front_acquires_parked,
                 self.front_qmd_noted,
                 self.front_qmd_miss_macro,
                 self.front_qmd_miss_read,
@@ -4759,26 +4751,26 @@ impl CliGpuExecDiagnostics {
             .perf_timing
             .front_acquire_waits
             .saturating_add(diag.acquire_waits);
-        self.perf_timing.front_acquire_wait_prior = self
+        self.perf_timing.front_acquire_waits_other = self
             .perf_timing
-            .front_acquire_wait_prior
-            .saturating_add(diag.acquire_wait_prior_submit);
-        self.perf_timing.front_acquire_wait_draw = self
+            .front_acquire_waits_other
+            .saturating_add(diag.acquire_waits_other_value);
+        self.perf_timing.front_acquire_waits_unknown = self
             .perf_timing
-            .front_acquire_wait_draw
-            .saturating_add(diag.acquire_wait_after_draw);
-        self.perf_timing.front_acquire_wait_compute = self
+            .front_acquire_waits_unknown
+            .saturating_add(diag.acquire_waits_unknown_value);
+        self.perf_timing.front_acquires_in_queue = self
             .perf_timing
-            .front_acquire_wait_compute
-            .saturating_add(diag.acquire_wait_after_compute);
-        self.perf_timing.front_acquire_wait_other = self
+            .front_acquires_in_queue
+            .saturating_add(diag.acquires_met_in_queue);
+        self.perf_timing.front_acquires_in_memory = self
             .perf_timing
-            .front_acquire_wait_other
-            .saturating_add(diag.acquire_wait_after_other);
-        self.perf_timing.front_acquire_wait_equal = self
+            .front_acquires_in_memory
+            .saturating_add(diag.acquires_met_in_memory);
+        self.perf_timing.front_acquires_parked = self
             .perf_timing
-            .front_acquire_wait_equal
-            .saturating_add(diag.acquire_wait_equal_op);
+            .front_acquires_parked
+            .saturating_add(diag.acquires_parked_at_once);
         self.perf_timing.front_qmd_noted = self
             .perf_timing
             .front_qmd_noted
@@ -4799,18 +4791,6 @@ impl CliGpuExecDiagnostics {
             .perf_timing
             .front_qmd_miss_other
             .saturating_add(diag.qmd_miss_other);
-        self.perf_timing.front_acq_fast_rel = self
-            .perf_timing
-            .front_acq_fast_rel
-            .saturating_add(diag.acq_fast_rel);
-        self.perf_timing.front_acq_fast_pub = self
-            .perf_timing
-            .front_acq_fast_pub
-            .saturating_add(diag.acq_fast_pub);
-        self.perf_timing.front_acq_fast_mem = self
-            .perf_timing
-            .front_acq_fast_mem
-            .saturating_add(diag.acq_fast_mem);
         self.perf_timing.front_land_requests = self
             .perf_timing
             .front_land_requests
@@ -6127,6 +6107,8 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
 enum PullerMsg {
     Submit(Box<viberden_hos::services::nvdrv::AsyncGpuSubmitJob>),
     ResumeParked(Vec<(i32, OwnedNvGpuAsView, u64)>),
+    /// A release of the GPU met the acquire of a parked channel.
+    ResumeReleased,
     KickPendingResume,
     BindTsg {
         channel_fd: i32,
@@ -6142,6 +6124,9 @@ enum PullerMsg {
     },
     Shutdown,
 }
+
+/// How often the front looks for channels that went on after each other between two messages.
+const MAX_RESUME_ROUNDS: usize = 64;
 
 #[derive(Default)]
 struct PendingResumeQueue {
@@ -6361,6 +6346,8 @@ impl AsyncGpuPullerBackend {
                             run_resume_batch(&mut inner, &mut persistent_guards, &channels, 1);
                             drain_pending_resumes(&mut inner, &mut persistent_guards);
                         }
+                        // Its acquires are looked at again with each request of the guest.
+                        PullerMsg::ResumeReleased => {}
                         PullerMsg::KickPendingResume => {
                             drain_pending_resumes(&mut inner, &mut persistent_guards);
                         }
@@ -6689,6 +6676,10 @@ impl CliFrontReadBridge<'_, '_, '_> {
 }
 
 impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
+    fn resumes_released_channels(&self) -> bool {
+        true
+    }
+
     fn send_batch(&mut self, ops: Vec<BackOp>, end_seq: u64) -> Result<(), GpuExecError> {
         self.back_tx
             .send(BackStageMsg::OpBatch {
@@ -6942,7 +6933,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
     }
 
     fn address_space_id(&self) -> u64 {
-        Arc::as_ptr(self.as_view) as usize as u64
+        self.as_view.address_space()
     }
 
     fn probe_list_entry_nonblocking(&mut self, gpu_va: GpuVAddr, byte_len: u64) -> Option<bool> {
@@ -7083,6 +7074,13 @@ impl AsyncGpuPipelineBackend {
             std::sync::mpsc::sync_channel::<BackStageMsg>(back_queue_capacity.max(1));
         let (ret_tx, ret_rx) =
             std::sync::mpsc::sync_channel::<BackReturnItem>(Self::DEFAULT_RETURN_QUEUE_CAP);
+
+        // A full queue needs no wake: the front looks for released channels after each message.
+        let waiters = AcquireWaiters::default();
+        let wake_tx = front_tx.clone();
+        waiters.wake_with(move || {
+            let _ = wake_tx.try_send(PullerMsg::ResumeReleased);
+        });
 
         let placement = HostThreadPlacement::current_host();
         let back_thread = std::thread::Builder::new()
@@ -7376,7 +7374,8 @@ impl AsyncGpuPipelineBackend {
                         }
                         BackStageMsg::ReadListSlots { slots, reply } => {
                             let _at_work = back_notify.gpu_at_work();
-                            let mut words = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+                            let mut words =
+                                vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
                             let res = inner
                                 .sink_3d
                                 .read_list_slots_inner(&slots, &mut words)
@@ -7697,8 +7696,9 @@ impl AsyncGpuPipelineBackend {
                 let mut channel_qmd_sched: BTreeMap<i32, Arc<Mutex<NativeQmdScheduler>>> =
                     BTreeMap::new();
                 let mut tsg_shared: BTreeMap<u32, SharedTsgContexts> = BTreeMap::new();
-                let waiters = AcquireWaiters::default();
                 let mut pools = FrontRecyclePools::new();
+                // Memory of each parked channel as its last submission or request of the guest saw it.
+                let mut parked_views: BTreeMap<i32, (Arc<OwnedNvGpuAsView>, u64)> = BTreeMap::new();
                 let mut seq = 0_u64;
                 let mut next_work_seq = 0_u64;
                 let mut bus_scratch = CliBusScratch::default();
@@ -7715,7 +7715,7 @@ impl AsyncGpuPipelineBackend {
                                         pools: &mut FrontRecyclePools,
                                         seq: &mut u64,
                                         bus_scratch: &mut CliBusScratch,
-                                        channels: &[(i32, OwnedNvGpuAsView, u64)],
+                                        channels: &[(i32, Arc<OwnedNvGpuAsView>, u64)],
                                         tokens: usize| {
                     for (fd, view, time) in channels {
                         let Some(front_exec) = front_executors.get_mut(fd) else {
@@ -7724,7 +7724,7 @@ impl AsyncGpuPipelineBackend {
                         if !front_exec.is_parked() {
                             continue;
                         }
-                        let view_arc = Arc::new(view.clone());
+                        let view_arc = Arc::clone(view);
                         let mut run_with_guards =
                             |active_guards: &mut [HostMemoryAccessGuard<
                                 '_,
@@ -7839,6 +7839,7 @@ impl AsyncGpuPipelineBackend {
                         DynamicGpuProducerLander,
                     >],
                      pools: &mut FrontRecyclePools,
+                     parked_views: &mut BTreeMap<i32, (Arc<OwnedNvGpuAsView>, u64)>,
                      seq: &mut u64,
                      bus_scratch: &mut CliBusScratch| {
                         loop {
@@ -7851,13 +7852,18 @@ impl AsyncGpuPipelineBackend {
                                 }
                                 let tokens = pending.in_flight_tokens;
                                 pending.in_flight_tokens = 0;
-                                let channels: Vec<(i32, OwnedNvGpuAsView, u64)> =
+                                let channels: Vec<(i32, Arc<OwnedNvGpuAsView>, u64)> =
                                     std::mem::take(&mut pending.channels)
                                         .into_iter()
-                                        .map(|(fd, (view, time))| (fd, view, time))
+                                        .map(|(fd, (view, time))| (fd, Arc::new(view), time))
                                         .collect();
                                 (channels, tokens)
                             };
+                            for (fd, view, time) in &channels {
+                                if let Some(parked) = parked_views.get_mut(fd) {
+                                    *parked = (Arc::clone(view), *time);
+                                }
+                            }
                             run_resume_batch(
                                 front_executors,
                                 persistent_guards,
@@ -8048,6 +8054,10 @@ impl AsyncGpuPipelineBackend {
                                         }
                                     };
                                     let parked = front_error.is_none() && front_exec.is_parked();
+                                    if parked {
+                                        let last = (Arc::clone(&view_arc), job.gpu_ticks);
+                                        let _ = parked_views.insert(job.channel_fd, last);
+                                    }
                                     let front_ns = u64::try_from(t_front.elapsed().as_nanos())
                                         .unwrap_or(u64::MAX);
                                     BackSubmitEnd {
@@ -8095,11 +8105,22 @@ impl AsyncGpuPipelineBackend {
                                 &mut front_executors,
                                 &mut persistent_guards,
                                 &mut pools,
+                                &mut parked_views,
                                 &mut seq,
                                 &mut bus_scratch,
                             );
                         }
+                        PullerMsg::ResumeReleased => {}
                         PullerMsg::ResumeParked(channels) => {
+                            let channels: Vec<_> = channels
+                                .into_iter()
+                                .map(|(fd, view, time)| (fd, Arc::new(view), time))
+                                .collect();
+                            for (fd, view, time) in &channels {
+                                if let Some(parked) = parked_views.get_mut(fd) {
+                                    *parked = (Arc::clone(view), *time);
+                                }
+                            }
                             run_resume_batch(
                                 &mut front_executors,
                                 &mut persistent_guards,
@@ -8113,6 +8134,7 @@ impl AsyncGpuPipelineBackend {
                                 &mut front_executors,
                                 &mut persistent_guards,
                                 &mut pools,
+                                &mut parked_views,
                                 &mut seq,
                                 &mut bus_scratch,
                             );
@@ -8122,6 +8144,7 @@ impl AsyncGpuPipelineBackend {
                                 &mut front_executors,
                                 &mut persistent_guards,
                                 &mut pools,
+                                &mut parked_views,
                                 &mut seq,
                                 &mut bus_scratch,
                             );
@@ -8157,12 +8180,14 @@ impl AsyncGpuPipelineBackend {
                                 &mut front_executors,
                                 &mut persistent_guards,
                                 &mut pools,
+                                &mut parked_views,
                                 &mut seq,
                                 &mut bus_scratch,
                             );
                             let _ = front_executors.remove(&channel_fd);
                             let _ = channel_tsgs.remove(&channel_fd);
                             let _ = channel_qmd_sched.remove(&channel_fd);
+                            let _ = parked_views.remove(&channel_fd);
                             if let Err(std::sync::mpsc::SendError(BackStageMsg::CloseChannel {
                                 reply,
                                 ..
@@ -8178,6 +8203,7 @@ impl AsyncGpuPipelineBackend {
                                 &mut front_executors,
                                 &mut persistent_guards,
                                 &mut pools,
+                                &mut parked_views,
                                 &mut seq,
                                 &mut bus_scratch,
                             );
@@ -8192,17 +8218,55 @@ impl AsyncGpuPipelineBackend {
                                 &mut front_executors,
                                 &mut persistent_guards,
                                 &mut pools,
+                                &mut parked_views,
                                 &mut seq,
                                 &mut bus_scratch,
                             );
                             break;
                         }
                     }
+                    // One channel may release the next. What is left over goes on with the next
+                    // message or request of the guest.
+                    for _ in 0..MAX_RESUME_ROUNDS {
+                        parked_views.retain(|fd, _| {
+                            (front_executors.get(fd)).is_some_and(|exec| exec.is_parked())
+                        });
+                        let mut released = Vec::new();
+                        for (fd, (view, time)) in &parked_views {
+                            let is_released = front_executors.get(fd).is_some_and(|exec| {
+                                let consumed = front_progress.consumed_seq();
+                                exec.is_released()
+                                    || exec.parked_acquire().is_some_and(|acquire| {
+                                        pools.release_meets(
+                                            view.address_space(),
+                                            &acquire,
+                                            consumed,
+                                        )
+                                    })
+                            });
+                            if is_released {
+                                released.push((*fd, Arc::clone(view), *time));
+                            }
+                        }
+                        if released.is_empty() {
+                            break;
+                        }
+                        run_resume_batch(
+                            &mut front_executors,
+                            &mut persistent_guards,
+                            &mut pools,
+                            &mut seq,
+                            &mut bus_scratch,
+                            &released,
+                            0,
+                        );
+                    }
                 }
                 drain_pending_resumes(
                     &mut front_executors,
                     &mut persistent_guards,
                     &mut pools,
+                    &mut parked_views,
                     &mut seq,
                     &mut bus_scratch,
                 );

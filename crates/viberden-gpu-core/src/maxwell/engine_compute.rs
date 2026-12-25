@@ -1591,7 +1591,12 @@ impl MaxwellComputeEngine {
         }
         bus.write_gpu(GpuVAddr::new(address), &qmd_bytes)?;
         if let Some(ref table) = self.list_slots {
-            table.note_qmd_grid(address, inline_words[12], inline_words[13], inline_words[14]);
+            table.note_qmd_grid(
+                address,
+                inline_words[12],
+                inline_words[13],
+                inline_words[14],
+            );
         }
 
         let control = self.read_native_reg(maxwell_compute_reg::INLINE_QMD_CONTROL);
@@ -1672,9 +1677,7 @@ impl MaxwellComputeEngine {
                 let (indirect_slot, concrete_words) =
                     if any_placeholder(qmd_words[12], qmd_words[13], qmd_words[14]) {
                         let valid_slot = grid_slot(qmd_words[12], qmd_words[13], qmd_words[14])
-                            .filter(|&s| {
-                                self.list_slots.as_ref().is_some_and(|t| t.is_held(s))
-                            });
+                            .filter(|&s| self.list_slots.as_ref().is_some_and(|t| t.is_held(s)));
                         if let Some(slot) = valid_slot {
                             (Some(slot), None)
                         } else {
@@ -1687,7 +1690,8 @@ impl MaxwellComputeEngine {
                                     }
                                 }
                             }
-                            let mut raw = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+                            let mut raw =
+                                vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
                             if let Err(err) = sink_ref.read_list_slots(&slots, &mut raw) {
                                 if !sink_ref.skip_failed(&err) && fatal_err.is_none() {
                                     *fatal_err = Some(err);
@@ -1705,7 +1709,10 @@ impl MaxwellComputeEngine {
                                     let wi = placeholder_word(w) as usize;
                                     if let Some(pos) = slots.iter().position(|&x| x == s) {
                                         patched[idx] = raw
-                                            .get(pos.saturating_mul(SLOT_WORDS as usize).saturating_add(wi))
+                                            .get(
+                                                pos.saturating_mul(SLOT_WORDS as usize)
+                                                    .saturating_add(wi),
+                                            )
                                             .copied()
                                             .unwrap_or(0);
                                     }
@@ -1944,7 +1951,7 @@ mod tests {
     use viberden_hw_spec::maxwell::MaxwellEngineClass;
     use viberden_types::GpuVAddr;
 
-use super::{
+    use super::{
         ComputeDescriptorPool, FailClosedComputeSink, KeplerComputeDispatchSnapshot,
         KeplerComputeEngine, KeplerComputeSink, NUM_COMPUTE_CONST_BUFFERS, QMD_BYTE_SIZE,
         QMD_WORDS, QmdConstBuffer, QmdDecodeError, QmdProgramLocation, QmdSamplerIndex, QmdVersion,

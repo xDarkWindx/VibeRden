@@ -7,6 +7,11 @@
 //! The channel compares the word itself and does not wait for the draws, dispatches and copies that
 //! it sent to the engines before. Whether one of them writes the word of an acquire first is open on
 //! the console, too, so the front does not wait for them either.
+//!
+//! The release at the end of a dispatch is such a write of an engine. One that the front can read
+//! is in this list because its value spares a wait, not because an acquire has to come after it.
+//! Waiting for one that the front cannot read would be wrong: a word that meets the acquire now may
+//! never do so again once the dispatch is over.
 
 /// Address space of the GPU and address in it.
 pub(super) type Word = (u64, u64);

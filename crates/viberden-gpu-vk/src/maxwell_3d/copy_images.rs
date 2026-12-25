@@ -176,6 +176,12 @@ impl Maxwell3dVkSession {
         (perf.wk_copy_bytes_kept).store(sum(sizes.map(|(_, bytes)| bytes)), Ordering::Relaxed);
     }
 
+    pub(super) fn count_surface_image(&self) {
+        self.perf
+            .wk_surface_images_made
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// An image of copies of `shape`, one that is no longer used if there is any.
     pub(super) fn take_copy_image(&mut self, shape: CopyImageShape) -> Res<PooledFeedbackImage> {
         if let Some(kept) = self.feedback_image_pool.take(&shape) {

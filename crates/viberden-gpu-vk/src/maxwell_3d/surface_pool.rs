@@ -6,13 +6,11 @@ use ash::vk;
 use super::recent_pool::{Kept, RecentPool};
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{
-    FxHashMap, ResidentSurfaceEntry, ResidentSurfacePackingMeta, ResidentSurfaceViewKey,
+    FxHashMap, ResidentSurfaceEntry, ResidentSurfaceViewKey,
 };
 
 /// Images to keep: more than the targets that a frame replaces.
-const MAX_IMAGES: usize = 128;
-/// Device memory to keep.
-const MAX_BYTES: usize = 256 << 20;
+const MAX_IMAGES: usize = 512;
 
 /// What makes the image of one target fit for another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,13 +24,15 @@ pub(super) struct SurfaceImageShape {
     pub(super) is_depth_stencil: bool,
 }
 
+pub(super) type SurfaceViews = FxHashMap<ResidentSurfaceViewKey, vk::ImageView>;
+
 /// The image of a target that is gone, with its views.
 pub(super) struct PooledSurfaceImage {
     shape: SurfaceImageShape,
     bytes: usize,
     pub(super) image: vk::Image,
     pub(super) memory: vk::DeviceMemory,
-    pub(super) views: FxHashMap<ResidentSurfaceViewKey, vk::ImageView>,
+    pub(super) views: SurfaceViews,
 }
 
 impl PooledSurfaceImage {
@@ -62,13 +62,12 @@ impl Kept for PooledSurfaceImage {
 
 pub(super) struct SurfaceImagePool(RecentPool<PooledSurfaceImage>);
 
-impl Default for SurfaceImagePool {
-    fn default() -> Self {
-        Self(RecentPool::new(MAX_IMAGES, MAX_BYTES))
-    }
-}
-
 impl SurfaceImagePool {
+    /// Keeps up to `most_bytes` of device memory.
+    pub(super) const fn new(most_bytes: usize) -> Self {
+        Self(RecentPool::new(MAX_IMAGES, most_bytes))
+    }
+
     /// Takes out an image of `shape`.
     pub(super) fn take(&mut self, shape: &SurfaceImageShape) -> Option<PooledSurfaceImage> {
         self.0.take(shape)
@@ -83,11 +82,7 @@ impl SurfaceImagePool {
     ) -> Option<ResidentSurfaceEntry> {
         let fits = !surface.key.is_3d
             && surface.key.depth <= 1
-            && surface.footprint_bytes <= MAX_BYTES
-            && !matches!(
-                surface.packing_meta,
-                ResidentSurfacePackingMeta::Layers { .. }
-            );
+            && surface.footprint_bytes <= self.0.most_bytes();
         if !fits {
             return Some(surface);
         }
@@ -126,7 +121,9 @@ mod tests {
     use viberden_types::GpuVAddr;
 
     use super::*;
-    use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfaceLayout, SurfaceContent};
+    use crate::resident_surfaces::{
+        ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta, SurfaceContent,
+    };
 
     fn surface(side: u32, bytes: usize, image: u64) -> ResidentSurfaceEntry {
         ResidentSurfaceEntry {
@@ -186,16 +183,44 @@ mod tests {
 
     #[test]
     fn the_image_of_a_target_that_is_gone_serves_one_of_its_shape() {
-        let mut pool = SurfaceImagePool::default();
+        let mut pool = SurfaceImagePool::new(4096);
         let mut dropped = Vec::new();
         assert!(pool.put(surface(16, 1024, 1), &mut dropped).is_none());
         assert!(pool.put(surface(64, 1024, 2), &mut dropped).is_none());
         assert_eq!(pool.take(&shape(16)).unwrap().image.as_raw(), 1);
         assert!(pool.take(&shape(16)).is_none());
         // What can never fit is given back.
-        let too_large = surface(64, MAX_BYTES + 1, 3);
+        let too_large = surface(64, 4097, 3);
         assert!(pool.put(too_large, &mut dropped).is_some());
         assert!(dropped.is_empty());
         assert_eq!(pool.take(&shape(64)).unwrap().image.as_raw(), 2);
+    }
+
+    #[test]
+    fn what_a_shader_stored_to_serves_others_and_a_volume_does_not() {
+        let stored_to = |image: u64| {
+            let mut surface = surface(16, 1024, image);
+            surface.packing_meta = ResidentSurfacePackingMeta::Layers {
+                width: 16,
+                height: 16,
+                depth: 1,
+                array_layers: 1,
+                bpp_bytes: 4,
+                is_pitch: true,
+                pitch_bytes: 256,
+                block_height_log2: 0,
+                block_depth_log2: 0,
+                layer_phys_ranges: vec![vec![(0x1000, 0x1000)]],
+            };
+            surface
+        };
+        let mut pool = SurfaceImagePool::new(4096);
+        assert!(pool.put(stored_to(1), &mut Vec::new()).is_none());
+        assert_eq!(pool.take(&shape(16)).unwrap().image.as_raw(), 1);
+        for (is_3d, depth) in [(true, 1), (false, 2)] {
+            let mut volume = stored_to(2);
+            (volume.key.is_3d, volume.key.depth) = (is_3d, depth);
+            assert!(pool.put(volume, &mut Vec::new()).is_some());
+        }
     }
 }

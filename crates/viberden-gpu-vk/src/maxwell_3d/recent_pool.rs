@@ -15,6 +15,13 @@ pub(super) trait Kept {
     fn bytes(&self) -> usize;
 }
 
+/// How much device memory a pool of images may keep on a card with `device_bytes`: enough for the
+/// targets that a frame at a high resolution replaces, without taking much from a small card.
+pub(super) fn image_bytes_to_keep(device_bytes: u64) -> usize {
+    let share = usize::try_from(device_bytes / 16).unwrap_or(usize::MAX);
+    share.clamp(256 << 20, 1 << 30)
+}
+
 /// The one that came first is in front.
 pub(super) struct RecentPool<T> {
     kept: VecDeque<T>,
@@ -31,6 +38,10 @@ impl<T: Kept> RecentPool<T> {
             most,
             most_bytes,
         }
+    }
+
+    pub(super) const fn most_bytes(&self) -> usize {
+        self.most_bytes
     }
 
     /// Takes out one of `shape`, the last that came.
@@ -67,7 +78,7 @@ impl<T: Kept> RecentPool<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kept, RecentPool};
+    use super::{Kept, RecentPool, image_bytes_to_keep};
 
     /// Shape, size and name.
     #[derive(Debug, PartialEq, Eq)]
@@ -83,6 +94,12 @@ mod tests {
         fn bytes(&self) -> usize {
             self.1
         }
+    }
+
+    #[test]
+    fn a_pool_keeps_a_share_of_the_memory_of_the_card() {
+        let keeps = |gib: u64| image_bytes_to_keep(gib << 30) >> 20;
+        assert_eq!([0, 2, 8, 16, 24].map(keeps), [256, 256, 512, 1024, 1024]);
     }
 
     #[test]

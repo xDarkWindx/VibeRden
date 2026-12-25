@@ -82,6 +82,8 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) wk_tex_ns: AtomicU64,
     pub(crate) wk_surf_ns: AtomicU64,
     pub(crate) wk_overlap_evicts: AtomicU64,
+    /// Images of targets that no free one served.
+    pub(crate) wk_surface_images_made: AtomicU64,
     pub(crate) wk_fb_ns: AtomicU64,
     pub(crate) wk_fb_copies: AtomicU64,
     /// Images of copies that no free one served.
@@ -203,6 +205,7 @@ impl Vk3dPerfAtomics {
             wk_tex_ns: self.wk_tex_ns.load(Ordering::Relaxed),
             wk_surf_ns: self.wk_surf_ns.load(Ordering::Relaxed),
             wk_overlap_evicts: self.wk_overlap_evicts.load(Ordering::Relaxed),
+            wk_surface_images_made: self.wk_surface_images_made.load(Ordering::Relaxed),
             wk_fb_ns: self.wk_fb_ns.load(Ordering::Relaxed),
             wk_fb_copies: self.wk_fb_copies.load(Ordering::Relaxed),
             wk_copy_images_made: self.wk_copy_images_made.load(Ordering::Relaxed),
@@ -296,6 +299,7 @@ pub struct Vk3dPerfSnapshot {
     pub wk_tex_ns: u64,
     pub wk_surf_ns: u64,
     pub wk_overlap_evicts: u64,
+    pub wk_surface_images_made: u64,
     pub wk_fb_ns: u64,
     pub wk_fb_copies: u64,
     pub wk_copy_images_made: u64,

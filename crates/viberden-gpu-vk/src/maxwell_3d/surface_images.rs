@@ -2,6 +2,7 @@
 
 use ash::vk;
 
+use super::surface_pool::{SurfaceImageShape, SurfaceViews};
 use super::targets::MaxwellColorTarget;
 use super::{Maxwell3dVkSession, Res, finished_err};
 use crate::kepler_compute_sink::storage_image_linear_vk_format;
@@ -140,9 +141,37 @@ impl Maxwell3dVkSession {
         self.cached_format_supports_storage(storage_image_linear_vk_format(vk_format))
     }
 
+    /// An image for a target or for what a shader stores to, with the views that it has. Its
+    /// content is undefined.
+    pub(super) fn take_color_surface_image(
+        &mut self,
+        key: &ResidentSurfaceKey,
+        vk_format: vk::Format,
+        supports_storage: bool,
+    ) -> Res<(vk::Image, vk::DeviceMemory, SurfaceViews)> {
+        let shape = SurfaceImageShape {
+            width: key.width,
+            height: key.height,
+            array_layers: key.array_layers.max(1),
+            base_format: vk_format,
+            sample_count: key.sample_count,
+            supports_storage,
+            is_depth_stencil: false,
+        };
+        if !key.is_3d
+            && key.depth <= 1
+            && let Some(pooled) = self.surface_image_pool.take(&shape)
+        {
+            return Ok((pooled.image, pooled.memory, pooled.views));
+        }
+        self.count_surface_image();
+        let (image, memory) = self.create_color_surface_image(key, vk_format)?;
+        Ok((image, memory, SurfaceViews::default()))
+    }
+
     /// Creates the image of a color surface. Draws, dispatches and copies may all write the same
     /// surface, so the image does not depend on who came first.
-    pub(super) fn create_color_surface_image(
+    fn create_color_surface_image(
         &mut self,
         key: &ResidentSurfaceKey,
         vk_format: vk::Format,

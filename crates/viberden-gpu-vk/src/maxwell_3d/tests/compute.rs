@@ -1,6 +1,7 @@
 //! Compute dispatches that the session refuses.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
@@ -175,6 +176,25 @@ fn the_images_of_a_dispatch_do_not_push_each_other_out() {
     both.storage_images = vec![image(1, 0x1_0000), image(2, 0x2_0000)];
     session.execute_resident_compute_dispatch(&both).unwrap();
     assert_eq!(session.resident_surfaces.len(), 2);
+    let report = session.finish().unwrap();
+    assert_eq!(report.error_count, 0, "{:?}", report.messages);
+}
+
+#[test]
+fn the_image_of_a_surface_that_is_gone_serves_the_next_one_of_a_dispatch() {
+    let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);
+    // There is room for one, so each dispatch lets go of the image of the one before.
+    session.resident_surfaces = ResidentSurfaceTable::with_limits(0x1000, 16);
+    for n in 1..=5 {
+        let mut one = dispatch(Vec::new());
+        one.storage_images = vec![image(1, n * 0x1_0000)];
+        session.execute_resident_compute_dispatch(&one).unwrap();
+        session.submit_pending_batch_async().unwrap();
+        session.wait_all_in_flight_batches().unwrap();
+        assert_eq!(session.resident_surfaces.len(), 1);
+    }
+    let made = session.perf.wk_surface_images_made.load(Ordering::Relaxed);
+    assert_eq!(made, 2, "one in use while the next is made");
     let report = session.finish().unwrap();
     assert_eq!(report.error_count, 0, "{:?}", report.messages);
 }

@@ -213,7 +213,6 @@ const MAX_COPY_BYTES: usize = 512 << 20;
 
 /// Free images of copies to keep: more than a frame takes, with those that the card still reads.
 const MAX_FREE_COPY_IMAGES: usize = 256;
-const MAX_FREE_COPY_BYTES: usize = 256 << 20;
 
 const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -616,6 +615,7 @@ impl Maxwell3dVkSession {
         let device_local_bytes = context.handles().map_or(0, |h| {
             crate::context::sum_device_local_vram_bytes(&h.memory_properties)
         });
+        let image_bytes = recent_pool::image_bytes_to_keep(device_local_bytes);
         Ok(Self {
             context: Some(context),
             swapchain: None,
@@ -684,8 +684,8 @@ impl Maxwell3dVkSession {
             pending_ops: 0,
             in_flight_batches: std::collections::VecDeque::new(),
             free_batch_slots: Vec::new(),
-            feedback_image_pool: RecentPool::new(MAX_FREE_COPY_IMAGES, MAX_FREE_COPY_BYTES),
-            surface_image_pool: SurfaceImagePool::default(),
+            feedback_image_pool: RecentPool::new(MAX_FREE_COPY_IMAGES, image_bytes),
+            surface_image_pool: SurfaceImagePool::new(image_bytes),
             heap_images: HeapImages::default(),
             feedback_copy_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),
             mip_chain_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),

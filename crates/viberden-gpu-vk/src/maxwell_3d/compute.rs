@@ -24,7 +24,7 @@ use super::requests::{
     ResidentComputeOutput, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
 };
 use super::texel_buffers::{TexelBufferUse, view_of_texels};
-use super::{DirtySurfaceRanges, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
+use super::{DirtySurfaceRanges, Maxwell3dVkSession, Res, finished_err};
 use crate::context_probe::vk_err;
 use crate::kepler_compute_sink::{TransientImage, TransientTexelBuffer};
 use crate::maxwell_3d_state::{
@@ -319,8 +319,10 @@ impl Maxwell3dVkSession {
                 protected_keys.push(k.clone());
             }
             if let Some(ref asm) = tex.resident_assemble {
-                for MipChainSlice { surface: sk, .. } in asm.slices.iter() {
-                    protected_keys.push(sk.clone());
+                for slice in asm.slices.iter() {
+                    for sk in slice.source_keys() {
+                        protected_keys.push(sk.clone());
+                    }
                 }
             }
         }
@@ -1249,7 +1251,7 @@ impl Maxwell3dVkSession {
             let haz_mip = !self.cp_dirty_surfaces.is_empty()
                 && cp_mip_chain_copies
                     .iter()
-                    .filter_map(MipChainCopy::surface)
+                    .flat_map(MipChainCopy::surfaces)
                     .any(|k| self.cp_dirty_surfaces.contains(k));
             let haz_ssbo = !self.cp_dirty_ssbos.is_empty()
                 && (req.ssbos.iter().any(|(_, s, _)| {

@@ -1,6 +1,5 @@
 //! Draws on resident surfaces.
 
-use std::collections::HashSet;
 use std::ops::BitOr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -48,7 +47,7 @@ use crate::maxwell_3d_state::{
     BlendState, BoundTextureSlot, DEPTH_LAYERS, DepthBiasMode, MaxwellDepthFormat, STENCIL_LAYERS,
     cmd_depth_barrier_to_attachment, resolve_host_depth_vk_format,
 };
-use crate::resident_surfaces::{IDENTITY_SWIZZLE, ResidentSurfaceKey};
+use crate::resident_surfaces::{FxHashSet, IDENTITY_SWIZZLE, ResidentSurfaceKey};
 use crate::resources::{VkBufferEntry, copy_format_for_view, dev_handles};
 
 /// Resident depth surface, its depth and stencil upload buffers, and its extent.
@@ -215,7 +214,7 @@ impl Maxwell3dVkSession {
             self.retire(std::mem::replace(&mut transient, DrawTransient::empty()));
             self.batch_retained_pipelines.clear();
             let t_ret = self.perf.start_timer();
-            let live: HashSet<vk::Image> = self
+            let live: FxHashSet<vk::Image> = self
                 .resident_textures
                 .values()
                 .map(|r| r.image.image)
@@ -337,7 +336,14 @@ impl Maxwell3dVkSession {
                 }
                 ResidentTexSource::MipChainAssemble { mips, .. } => {
                     for slice in mips.iter() {
-                        if let Some(h) = self.resident_surfaces.find(&slice.surface, slice.handle) {
+                        if slice.converted.is_some() {
+                            for key in slice.source_keys() {
+                                if let Some(h) = self.resident_surfaces.find(key, None) {
+                                    protected_handles.push(h);
+                                }
+                            }
+                        } else if let Some(h) = self.resident_surfaces.find(&slice.surface, slice.handle)
+                        {
                             protected_handles.push(h);
                         }
                     }

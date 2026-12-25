@@ -178,6 +178,21 @@ pub(crate) struct MipChainSlice {
     pub(crate) converted: Option<Arc<ConvertedLevel>>,
 }
 
+impl MipChainSlice {
+    /// Every resident surface read by this slice (`surface` for direct copies, or every planned
+    /// source surface for a GPU-converted slice).
+    pub(crate) fn source_keys(&self) -> impl Iterator<Item = &ResidentSurfaceKey> {
+        let (single, converted): (Option<&ResidentSurfaceKey>, &[crate::surface_bytes::Part]) =
+            match &self.converted {
+                Some(level) if !level.plan.sources.is_empty() => (None, &level.plan.sources),
+                _ => (Some(&self.surface), &[]),
+            };
+        single
+            .into_iter()
+            .chain(converted.iter().map(|part| &part.key))
+    }
+}
+
 /// Highest non-restart index of a draw: outer `None` is not scanned, inner `None` is no such index.
 pub(crate) type MaxIndexScan = Option<Option<u32>>;
 
@@ -194,8 +209,8 @@ const MAX_COPIES: usize = 1024;
 const MAX_COPY_BYTES: usize = 512 << 20;
 
 /// Free images of copies to keep: more than a frame takes, with those that the card still reads.
-const MAX_FREE_COPY_IMAGES: usize = 256;
-const MAX_FREE_COPY_BYTES: usize = 256 << 20;
+const MAX_FREE_COPY_IMAGES: usize = 512;
+const MAX_FREE_COPY_BYTES: usize = 512 << 20;
 
 const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,

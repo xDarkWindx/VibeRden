@@ -143,7 +143,7 @@ impl ResidentTexSource {
             Self::MipChainAssemble { mips, .. } => (None, mips.as_ref()),
         };
         one.into_iter()
-            .chain(slices.iter().map(|slice| &slice.surface))
+            .chain(slices.iter().flat_map(MipChainSlice::source_keys))
     }
 
     /// The first byte of those surfaces and the one past the last.

@@ -45,11 +45,13 @@ pub(crate) struct HandOverReq {
     pub(crate) turing_gob_swap: bool,
 }
 
-/// A level of a texture that one surface holds with another layout or format.
+/// A level of a texture that one or more drawn surfaces hold with another layout or format.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ConvertedLevel {
-    /// From the surface, its only source, to the level. The surface keeps its bytes.
+    /// From the overlapping drawn surfaces to the level. The sources keep their bytes.
     pub(crate) plan: HandOver,
+    /// Bytes of [`HandOver::from_memory`], one after the other (empty when sources cover the whole level).
+    pub(crate) from_memory: Vec<u8>,
     pub(crate) texels: LevelTexels,
     pub(crate) turing_gob_swap: bool,
 }

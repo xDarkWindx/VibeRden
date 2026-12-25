@@ -66,9 +66,11 @@ impl DispatchTextures<'_> {
         };
         match image {
             DrawnTextureImage::Surface(key) => !leaves(key),
-            DrawnTextureImage::Assembled(req) => {
-                !req.slices.iter().any(|slice| leaves(&slice.surface))
-            }
+            DrawnTextureImage::Assembled(req) => !req
+                .slices
+                .iter()
+                .flat_map(MipChainSlice::source_keys)
+                .any(leaves),
         }
     }
 }

@@ -304,10 +304,10 @@ pub(super) enum LevelContent {
         image_id: u64,
         producer_gen: u64,
     },
-    /// The bytes of a surface that the level has in `phys_ranges`, in this layout.
+    /// The bytes of one or more surfaces that the level has in `phys_ranges`, in this layout.
     Converted {
-        image_id: u64,
-        producer_gen: u64,
+        sources: Box<[(u64, u64)]>,
+        from_memory_hash: u64,
         phys_ranges: Arc<[(u64, u64)]>,
         layout: ResidentSurfaceLayout,
     },

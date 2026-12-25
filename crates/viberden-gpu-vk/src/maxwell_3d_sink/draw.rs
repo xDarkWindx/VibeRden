@@ -71,7 +71,7 @@ use super::worker::{
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
 use crate::maxwell_3d::{
     EarlyCopy, MAX_COLOR_ATTACHMENTS, Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexLayout,
-    Maxwell3dViewport, MipChainSlice, ResidentRtAttachmentReq, ResidentSurfaceSnapshot,
+    Maxwell3dViewport, ResidentRtAttachmentReq, ResidentSurfaceSnapshot,
     ResidentTexBinding, ResidentTexSource, ResidentZetaAttachmentReq, Vk3dPerfAtomics,
     XfbBufferTarget, is_bc_vk_format, map_rt_format_to_vk, map_tic_format_to_vk,
 };
@@ -754,21 +754,28 @@ impl VkMaxwell3dSink {
                             }
                         }),
                         ResidentTexSource::MipChainAssemble { mips, .. } => mips.iter().all(
-                            |MipChainSlice {
-                                 surface: mip_key, ..
-                             }| {
-                                surfaces.get(mip_key).is_some_and(|s| {
-                                    if s.dirty_on_gpu {
-                                        true
-                                    } else {
-                                        all_dirty_now = false;
-                                        if s.page_stamps.is_empty() {
-                                            false
-                                        } else {
-                                            clean_res_stamps.push(&s.page_stamps);
+                            |slice| {
+                                if slice
+                                    .converted
+                                    .as_ref()
+                                    .is_some_and(|c| !c.from_memory.is_empty())
+                                {
+                                    return false;
+                                }
+                                slice.source_keys().all(|mip_key| {
+                                    surfaces.get(mip_key).is_some_and(|s| {
+                                        if s.dirty_on_gpu {
                                             true
+                                        } else {
+                                            all_dirty_now = false;
+                                            if s.page_stamps.is_empty() {
+                                                false
+                                            } else {
+                                                clean_res_stamps.push(&s.page_stamps);
+                                                true
+                                            }
                                         }
-                                    }
+                                    })
                                 })
                             },
                         ),
@@ -1047,8 +1054,25 @@ impl VkMaxwell3dSink {
             let mut all_pages_covered = watched_epochs.all_pages_ok;
             let mut all_tex_pages_covered = watched_epochs.all_tex_pages_ok;
             let all_desc_words_covered = watched_epochs.all_desc_words_ok;
+            let has_converted_from_memory = res_tex_ctx
+                .out_bindings
+                .get(res_bind_base..)
+                .unwrap_or_default()
+                .iter()
+                .any(|(rb, _)| {
+                    matches!(
+                        &rb.source,
+                        ResidentTexSource::MipChainAssemble { mips, .. }
+                            if mips.iter().any(|s| {
+                                s.converted
+                                    .as_ref()
+                                    .is_some_and(|c| !c.from_memory.is_empty())
+                            })
+                    )
+                });
             if !is_verify_mode
                 && !skipped_now
+                && !has_converted_from_memory
                 && all_regions_covered
                 && let (Some(sk), Some(gmmu_gen), Some(cg)) =
                     (shader_key_opt, cur_gmmu_for_memo, cur_global_tex)

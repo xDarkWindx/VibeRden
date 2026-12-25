@@ -232,6 +232,11 @@ impl Maxwell3dVkSession {
         if slot >= SLOT_COUNT || count == 0 || u32::from(count) > SLOT_WORDS {
             return Ok(());
         }
+        if draw_words.is_some_and(|words| {
+            u32::from(count) < DRAW_CALL_WORDS || words.count.max(words.first) >= count
+        }) {
+            return Err(E::RecorderStateViolation("list_snapshot_draw_word_oob"));
+        }
         if !ssbo_updates.is_empty() {
             self.upload_resident_ssbos(ssbo_updates)?;
         }

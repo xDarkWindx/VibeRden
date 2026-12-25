@@ -61,9 +61,12 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
-use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotTable, SLOT_WORDS};
+use viberden_gpu_core::maxwell::list_indirect::{
+    ListDrawWords, ListSlotTable, SLOT_WORDS, is_placeholder, placeholder_slot, placeholder_word,
+};
 use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dRenderTarget, NativeRootTables,
+    GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget,
+    NativeRootTables,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{
@@ -1053,6 +1056,26 @@ impl VkMaxwell3dSink {
             .owed_words_landed
             .fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The draw with the words that the GPU wrote to the slots of its parameters.
+    fn draw_with_list_words(
+        &mut self,
+        draw: &Maxwell3dDrawSnapshot,
+    ) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
+        let mut draw = draw.clone();
+        for parameter in [&mut draw.vertex_count, &mut draw.vertex_first] {
+            if is_placeholder(*parameter) {
+                let mut words = [0_u32; SLOT_WORDS as usize];
+                self.read_list_slots_inner(&[placeholder_slot(*parameter)], &mut words)?;
+                let word = words.get(placeholder_word(*parameter) as usize);
+                *parameter = *word.ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
+            }
+        }
+        self.list_slots
+            .readbacks_back
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(draw)
     }
 
     /// Synchronously downloads the raw 3-word payloads for `slots` into `out_words`.

@@ -4,9 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
 use viberden_gpu_core::Maxwell3dReportWrite;
-use viberden_gpu_core::maxwell::list_indirect::{
-    ListDrawWords, SLOT_WORDS, is_placeholder, placeholder, placeholder_slot, placeholder_word,
-};
+use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, placeholder};
 use viberden_gpu_core::maxwell::{
     BlockLinearRuns, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
     Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
@@ -643,40 +641,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             if can_indirect {
                 cmd
             } else {
-                let mut slots = Vec::with_capacity(2);
-                if is_placeholder(cmd.vertex_count) {
-                    slots.push(placeholder_slot(cmd.vertex_count));
-                }
-                if is_placeholder(cmd.vertex_first) {
-                    let s = placeholder_slot(cmd.vertex_first);
-                    if !slots.contains(&s) {
-                        slots.push(s);
-                    }
-                }
-                let mut raw = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
-                self.read_list_slots_inner(&slots, &mut raw)?;
-                self.list_slots
-                    .readbacks_back
-                    .fetch_add(1, Ordering::Relaxed);
-                let resolve = |val: u32| -> u32 {
-                    if !is_placeholder(val) {
-                        return val;
-                    }
-                    let s = placeholder_slot(val);
-                    let w = placeholder_word(val) as usize;
-                    slots
-                        .iter()
-                        .position(|&id| id == s)
-                        .and_then(|i| {
-                            raw.get(i.saturating_mul(SLOT_WORDS as usize).saturating_add(w))
-                        })
-                        .copied()
-                        .unwrap_or(0)
-                };
-                let mut cloned = cmd.clone();
-                cloned.vertex_count = resolve(cmd.vertex_count);
-                cloned.vertex_first = resolve(cmd.vertex_first);
-                concretized_cmd = cloned;
+                concretized_cmd = self.draw_with_list_words(cmd)?;
                 &concretized_cmd
             }
         } else {
@@ -1764,21 +1729,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let exact_concretized_cmd;
         let cmd = if cmd.index_buffer.is_none()
-            && let Some(slot) = (self.list_slots).draw_slot(cmd.vertex_count, cmd.vertex_first)
+            && (self.list_slots).stands_in(&[cmd.vertex_count, cmd.vertex_first])
         {
-            let mut raw = [0_u32; SLOT_WORDS as usize];
-            self.read_list_slots_inner(&[slot], &mut raw)?;
-            self.list_slots
-                .readbacks_back
-                .fetch_add(1, Ordering::Relaxed);
-            let mut cloned = cmd.clone();
-            for word in [&mut cloned.vertex_count, &mut cloned.vertex_first] {
-                if is_placeholder(*word) {
-                    let value = raw.get(placeholder_word(*word) as usize);
-                    *word = *value.ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
-                }
-            }
-            exact_concretized_cmd = cloned;
+            exact_concretized_cmd = self.draw_with_list_words(cmd)?;
             &exact_concretized_cmd
         } else {
             cmd

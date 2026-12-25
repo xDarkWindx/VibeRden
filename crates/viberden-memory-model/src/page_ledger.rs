@@ -25,7 +25,7 @@ use viberden_types::{
 };
 
 use crate::address_space::{AddressSpace, StaleSpanError, ValidatedSpan, VirtualAddress};
-use crate::page_owners::OwnersByPage;
+use crate::page_owners::{OwnersByPage, RemoveOutcome};
 
 /// Number of 4 KiB guest pages allocated per demand chunk (4 MiB guest span per chunk).
 pub const PAGE_LEDGER_CHUNK_PAGES: usize = 1024;
@@ -2098,7 +2098,8 @@ impl PageLedger {
             let page = PageIndex::new(idx);
             let sole_owner = self.page_producers.add(page, owner);
             if sole_owner && single_extent && self.page_landings.is_empty() {
-                self.apply_single_owner_producer_page(page, owner.domain(), fast_slot);
+                let _ =
+                    self.apply_single_owner_producer_page(page, owner.domain(), fast_slot, true);
             } else {
                 if let Some(rec) = self.ensure_record_mut(page) {
                     rec.reset_volatile_streaks();
@@ -2191,14 +2192,32 @@ impl PageLedger {
                 .next()
                 .is_none();
         let mut slots = None;
+        let mut any_prot_change = self.host_page_size.get() != GUEST_PAGE_SIZE;
+        let domain = owner.domain();
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
-            let sole_owner = self.page_producers.add(page, owner);
-            if sole_owner && single_extent && range_no_landings {
-                self.apply_single_owner_producer_page(page, owner.domain(), fast_slot);
+            let (sole_owner, added_new) = self.page_producers.add_with_status(page, owner);
+            let stayed_noaccess = if sole_owner && single_extent && range_no_landings {
+                self.apply_single_owner_producer_page(page, domain, fast_slot, true)
+            } else if added_new && single_extent && range_no_landings {
+                match self.apply_added_owner_producer_page(page, domain, fast_slot) {
+                    Some(stayed) => stayed,
+                    None => self.sync_page_after_opt(page, &mut slots, false, true),
+                }
             } else {
-                self.sync_page_after_opt(page, &mut slots, !range_no_landings, true);
-            }
+                self.sync_page_after_opt(page, &mut slots, !range_no_landings, true)
+            };
+            any_prot_change |= !stayed_noaccess;
+        }
+
+        if !any_prot_change {
+            let skipped = end_page.get().saturating_sub(start_page.get());
+            self.counters.noop_protection_skips =
+                self.counters.noop_protection_skips.saturating_add(skipped);
+            return Ok(ProtectionBatch {
+                transitions: Vec::new(),
+                skipped_noop_host_pages: skipped,
+            });
         }
 
         Ok(self.recompute_host_page_range(start_page, end_page))
@@ -2645,7 +2664,11 @@ impl PageLedger {
         merge_u64_intervals(&mut page_intervals);
         let no_landings_global = self.page_landings.is_empty();
         let mut slots = None;
+        let mut last_sole: Option<(ProducerOwner, Option<ProducerSlotSnapshot>)> = None;
+        let mut any_prot_change = self.host_page_size.get() != GUEST_PAGE_SIZE;
+        let mut total_pages = 0_u64;
         for &(start, end) in &page_intervals {
+            total_pages = total_pages.saturating_add(end.saturating_sub(start));
             let range_no_landings = no_landings_global
                 || self
                     .page_landings
@@ -2654,14 +2677,58 @@ impl PageLedger {
                     .is_none();
             for idx in start..end {
                 let page = PageIndex::new(idx);
-                let emptied = self.page_producers.remove(page, owner);
+                let rem = self.page_producers.remove_with_remaining(page, owner);
                 if !range_no_landings {
                     let _ = self.clear_page_landing_for_owner(page, owner, None);
                 }
-                if emptied && range_no_landings {
-                    self.clear_producer_state_on_empty_page(page);
-                } else {
-                    self.sync_page_after_opt(page, &mut slots, !range_no_landings, false);
+                match rem {
+                    RemoveOutcome::Empty => {
+                        any_prot_change = true;
+                        if range_no_landings {
+                            self.clear_producer_state_on_empty_page(page);
+                        } else {
+                            let _ = self.sync_page_after_opt(page, &mut slots, true, false);
+                        }
+                    }
+                    RemoveOutcome::Sole(sole_rem) if range_no_landings => {
+                        // Typical hand-over case: old owner leaves while the single new owner stays.
+                        let fast_slot = match last_sole {
+                            Some((cached_owner, cached_slot)) if cached_owner == sole_rem => {
+                                cached_slot
+                            }
+                            _ => {
+                                let resolved = self.producer_extents.get(&sole_rem).and_then(
+                                    |exts| match exts.as_slice() {
+                                        [ext] => Some(ProducerSlotSnapshot {
+                                            active_count: 1,
+                                            arm_gen: ext.arm_gen,
+                                            latest_work_seq: ext.write_pos.work_seq,
+                                            latest_fence_seq: ext.fence_seq,
+                                        }),
+                                        _ => None,
+                                    },
+                                );
+                                last_sole = Some((sole_rem, resolved));
+                                resolved
+                            }
+                        };
+                        let stayed_noaccess = if let Some(slot) = fast_slot {
+                            self.apply_single_owner_producer_page(
+                                page,
+                                sole_rem.domain(),
+                                slot,
+                                false,
+                            )
+                        } else {
+                            self.sync_page_after_opt(page, &mut slots, false, false)
+                        };
+                        any_prot_change |= !stayed_noaccess;
+                    }
+                    RemoveOutcome::Sole(_) | RemoveOutcome::Many => {
+                        let stayed_noaccess =
+                            self.sync_page_after_opt(page, &mut slots, !range_no_landings, false);
+                        any_prot_change |= !stayed_noaccess;
+                    }
                 }
             }
         }
@@ -2678,13 +2745,25 @@ impl PageLedger {
                 discarded_bytes: ByteLen::new(discarded_bytes),
             });
         }
-        let page_ranges: Vec<(PageIndex, PageIndex)> = page_intervals
-            .iter()
-            .map(|&(s, e)| (PageIndex::new(s), PageIndex::new(e)))
-            .collect();
+        let protection_batch = if !any_prot_change {
+            self.counters.noop_protection_skips = self
+                .counters
+                .noop_protection_skips
+                .saturating_add(total_pages);
+            ProtectionBatch {
+                transitions: Vec::new(),
+                skipped_noop_host_pages: total_pages,
+            }
+        } else {
+            let page_ranges: Vec<(PageIndex, PageIndex)> = page_intervals
+                .iter()
+                .map(|&(s, e)| (PageIndex::new(s), PageIndex::new(e)))
+                .collect();
+            self.recompute_host_page_ranges(&page_ranges)
+        };
         ProducerDiscardOutcome {
             discarded_bytes: ByteLen::new(discarded_bytes),
-            protection_batch: self.recompute_host_page_ranges(&page_ranges),
+            protection_batch,
         }
     }
 
@@ -3739,19 +3818,26 @@ impl PageLedger {
         }
     }
 
+    /// Applies a sole producer snapshot to `page`. Returns `true` when the page already had
+    /// `HostPageAccess::NoAccess` and remains `Producer` (requiring no 4 KiB protection update).
     #[inline]
     fn apply_single_owner_producer_page(
         &mut self,
         page: PageIndex,
         domain: ProducerDomain,
         slot: ProducerSlotSnapshot,
-    ) {
+        reset_volatile: bool,
+    ) -> bool {
         let mut invalidated_armed = false;
         let mut left_volatile = false;
+        let mut stayed_noaccess = false;
         if let Some(rec) = self.ensure_record_mut(page) {
             let was_armed = rec.protection_state == PageProtectionState::Armed;
             let was_volatile = rec.protection_state == PageProtectionState::Volatile;
-            rec.reset_volatile_streaks();
+            stayed_noaccess = rec.host_access == HostPageAccess::NoAccess;
+            if reset_volatile {
+                rec.reset_volatile_streaks();
+            }
             rec.buffer_producer = ProducerSlotSnapshot::default();
             rec.image_producer = ProducerSlotSnapshot::default();
             rec.query_producer = ProducerSlotSnapshot::default();
@@ -3776,6 +3862,37 @@ impl PageLedger {
         if invalidated_armed {
             self.bump_armed_invalidation_for_page(page);
         }
+        stayed_noaccess
+    }
+
+    /// Incremental fast path when adding a new single-extent owner onto a page that is already in
+    /// `PageProtectionState::Producer` with no active landings (typical image hand-over). Returns
+    /// `Some(stayed_noaccess)` on hit, or `None` when the page needs full `sync_page_after_opt`.
+    #[inline]
+    fn apply_added_owner_producer_page(
+        &mut self,
+        page: PageIndex,
+        domain: ProducerDomain,
+        added: ProducerSlotSnapshot,
+    ) -> Option<bool> {
+        let rec = self.ensure_record_mut(page)?;
+        if rec.protection_state != PageProtectionState::Producer {
+            return None;
+        }
+        let stayed_noaccess = rec.host_access == HostPageAccess::NoAccess;
+        rec.reset_volatile_streaks();
+        let slot = match domain {
+            ProducerDomain::BufferProducer => &mut rec.buffer_producer,
+            ProducerDomain::ImageProducer => &mut rec.image_producer,
+            ProducerDomain::QueryProducer => &mut rec.query_producer,
+        };
+        slot.active_count = slot.active_count.saturating_add(1);
+        slot.arm_gen = slot.arm_gen.max(added.arm_gen);
+        slot.latest_work_seq = slot.latest_work_seq.max(added.latest_work_seq);
+        slot.latest_fence_seq = slot.latest_fence_seq.max(added.latest_fence_seq);
+        rec.producers_in_ram = false;
+        rec.visibility = VisibilityState::DeviceDirty;
+        Some(stayed_noaccess)
     }
 
     #[inline]
@@ -3912,16 +4029,18 @@ impl PageLedger {
     /// Like [`Self::sync_page_producer_state`] for one of many pages, see [`Self::producer_slots`].
     fn sync_page_after(&mut self, page: PageIndex, last: &mut Option<ProducerSlots>) {
         let check_landings = !self.page_landings.is_empty();
-        self.sync_page_after_opt(page, last, check_landings, false);
+        let _ = self.sync_page_after_opt(page, last, check_landings, false);
     }
 
+    /// Returns `true` when the page already had `HostPageAccess::NoAccess` and still has an active
+    /// GPU producer (so its 4 KiB host protection stays `NoAccess` without recomputation).
     fn sync_page_after_opt(
         &mut self,
         page: PageIndex,
         last: &mut Option<ProducerSlots>,
         check_landings: bool,
         reset_volatile: bool,
-    ) {
+    ) -> bool {
         let slots = self.producer_slots(page, last);
         let (buf, img, qry) = (slots.buffer, slots.image, slots.query);
 
@@ -3936,17 +4055,20 @@ impl PageLedger {
         let mut clear_landings = false;
         let mut invalidated_armed = false;
         let mut left_volatile = false;
+        let mut stayed_noaccess = false;
         if let Some(rec) = self.ensure_record_mut(page) {
             if reset_volatile {
                 rec.reset_volatile_streaks();
             }
             let was_armed = rec.protection_state == PageProtectionState::Armed;
             let was_volatile = rec.protection_state == PageProtectionState::Volatile;
+            let was_noaccess = rec.host_access == HostPageAccess::NoAccess;
             rec.buffer_producer = buf;
             rec.image_producer = img;
             rec.query_producer = qry;
             rec.producers_in_ram = false;
             if rec.has_any_producer() {
+                stayed_noaccess = was_noaccess;
                 if let Some(fence_seq) = landing_fence {
                     rec.protection_state = PageProtectionState::Landing(fence_seq);
                     rec.visibility = VisibilityState::ReadbackInFlight(fence_seq);
@@ -3980,6 +4102,7 @@ impl PageLedger {
                 let _ = self.page_landings.remove(&page);
             }
         }
+        stayed_noaccess
     }
 
     #[cfg(test)]

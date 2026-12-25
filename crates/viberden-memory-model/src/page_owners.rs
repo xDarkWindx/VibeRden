@@ -18,6 +18,17 @@ enum PageOwners {
     Many(Vec<ProducerOwner>),
 }
 
+/// Result of removing a single owner from one page in [`OwnersByPage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoveOutcome {
+    /// No producers remain on this page.
+    Empty,
+    /// Exactly one producer remains on this page.
+    Sole(ProducerOwner),
+    /// Two or more producers remain on this page.
+    Many,
+}
+
 impl PageOwners {
     fn as_slice(&self) -> &[ProducerOwner] {
         match self {
@@ -28,9 +39,10 @@ impl PageOwners {
         }
     }
 
-    fn add(&mut self, owner: ProducerOwner) {
+    /// Inserts `owner` if absent, returning `true` when it was newly added.
+    fn add(&mut self, owner: ProducerOwner) -> bool {
         let Err(place) = self.as_slice().binary_search(&owner) else {
-            return;
+            return false;
         };
         match self {
             Self::None => *self = Self::One(owner),
@@ -46,6 +58,7 @@ impl PageOwners {
             }
             Self::Many(owners) => owners.insert(place, owner),
         }
+        true
     }
 
     fn remove(&mut self, owner: ProducerOwner) {
@@ -102,8 +115,17 @@ impl OwnersByPage {
     /// Adds `owner` to `page`, which has to be a page of guest memory. Returns whether it is the
     /// only one there.
     pub(crate) fn add(&mut self, page: PageIndex, owner: ProducerOwner) -> bool {
+        self.add_with_status(page, owner).0
+    }
+
+    /// Adds `owner` to `page`, returning `(sole_owner, added_new)`.
+    pub(crate) fn add_with_status(
+        &mut self,
+        page: PageIndex,
+        owner: ProducerOwner,
+    ) -> (bool, bool) {
         let Some((chunk, at)) = place_of(page) else {
-            return false;
+            return (false, false);
         };
         if self.chunks.len() <= chunk {
             self.chunks.resize_with(chunk.saturating_add(1), || None);
@@ -114,28 +136,43 @@ impl OwnersByPage {
                 .get_mut(at)
         });
         let Some(owners) = owners else {
-            return false;
+            return (false, false);
         };
         if *owners == PageOwners::None {
             self.owned_pages = self.owned_pages.saturating_add(1);
         }
-        owners.add(owner);
-        owners.as_slice() == [owner]
+        let added_new = owners.add(owner);
+        (owners.as_slice() == [owner], added_new)
     }
 
     /// Takes `owner` from `page`. Returns whether nobody is left there.
     pub(crate) fn remove(&mut self, page: PageIndex, owner: ProducerOwner) -> bool {
+        matches!(
+            self.remove_with_remaining(page, owner),
+            RemoveOutcome::Empty
+        )
+    }
+
+    /// Takes `owner` from `page` and reports whether none, one specific owner, or many remain.
+    pub(crate) fn remove_with_remaining(
+        &mut self,
+        page: PageIndex,
+        owner: ProducerOwner,
+    ) -> RemoveOutcome {
         let owners = place_of(page)
             .and_then(|(chunk, at)| self.chunks.get_mut(chunk)?.as_mut()?.get_mut(at));
         let Some(owners) = owners.filter(|owners| **owners != PageOwners::None) else {
-            return true;
+            return RemoveOutcome::Empty;
         };
         owners.remove(owner);
-        let nobody = *owners == PageOwners::None;
-        if nobody {
-            self.owned_pages = self.owned_pages.saturating_sub(1);
+        match *owners {
+            PageOwners::None => {
+                self.owned_pages = self.owned_pages.saturating_sub(1);
+                RemoveOutcome::Empty
+            }
+            PageOwners::One(rem) => RemoveOutcome::Sole(rem),
+            PageOwners::Two(_) | PageOwners::Many(_) => RemoveOutcome::Many,
         }
-        nobody
     }
 }
 

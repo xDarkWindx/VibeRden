@@ -245,6 +245,45 @@ impl InlinePageEpochTable {
             .unwrap_or(u64::MAX)
             > since_seq
     }
+
+    /// Checks whether a contiguous physical page span `[start_pg, start_pg + page_count)` was
+    /// untouched by tracked inline writes since `since_seq`. First rejects untouched 2 MiB
+    /// regions in O(regions) before falling back to per-4 KiB-page slots.
+    #[inline]
+    pub(crate) fn span_clean_wide(&self, start_pg: u64, page_count: u32, since_seq: u64) -> bool {
+        if page_count == 0 {
+            return false;
+        }
+        if self.seq == since_seq {
+            return true;
+        }
+        let end_pg_incl = start_pg.saturating_add(u64::from(page_count).saturating_sub(1));
+        let start_reg = start_pg >> 9;
+        let end_reg = end_pg_incl >> 9;
+        let mut any_reg_touched = false;
+        for reg in start_reg..=end_reg {
+            let Ok(reg_usize) = usize::try_from(reg) else {
+                return false;
+            };
+            if self.region_touched_since(reg_usize, since_seq) {
+                any_reg_touched = true;
+                break;
+            }
+        }
+        if !any_reg_touched {
+            return true;
+        }
+        if (page_count as usize) > INLINE_PAGE_EPOCH_SLOTS {
+            return false;
+        }
+        for i in 0..u64::from(page_count) {
+            let idx = Self::slot_index(start_pg.wrapping_add(i));
+            if self.slots.get(idx).copied().unwrap_or(u64::MAX) > since_seq {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[inline]

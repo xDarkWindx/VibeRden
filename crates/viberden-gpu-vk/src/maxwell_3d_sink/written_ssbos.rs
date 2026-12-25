@@ -118,6 +118,10 @@ impl VkMaxwell3dSink {
             self.local_read_history_gen = self
                 .dirty_ssbos
                 .snapshot_active_read_history(&mut self.local_read_pieces);
+            self.local_read_pieces_sorted.clear();
+            self.local_read_pieces_sorted
+                .extend(self.local_read_pieces.iter().copied());
+            self.local_read_pieces_sorted.sort_unstable();
         }
         for range in ranges {
             let early = copies_early.then(|| EarlyPart {
@@ -131,26 +135,35 @@ impl VkMaxwell3dSink {
 
     /// The pieces of `range` that were read while only the GPU had them, as spans of the window.
     pub(super) fn usually_read(&self, range: &WrittenRange) -> Vec<(u64, u64)> {
+        let sorted = &self.local_read_pieces_sorted;
+        if sorted.is_empty() {
+            return Vec::new();
+        }
         let base = range.entry_base;
         let first = base.saturating_add(range.start) / PIECE_BYTES;
         let last = base.saturating_add(range.end.saturating_sub(1)) / PIECE_BYTES;
-        let place = |piece: u64| piece.saturating_mul(PIECE_BYTES).saturating_sub(base);
-        let read = &self.local_read_pieces;
-        let mut found: Vec<u64> = if read.len() as u64 <= last.saturating_sub(first) {
-            let within = |piece: &&u64| (first..=last).contains(*piece);
-            read.iter().filter(within).copied().collect()
-        } else {
-            (first..=last)
-                .filter(|piece| read.contains(piece))
-                .collect()
+        let lo = sorted.partition_point(|&piece| piece < first);
+        let Some(&first_hit) = sorted.get(lo) else {
+            return Vec::new();
         };
-        found.sort_unstable();
-        let mut spans = Vec::new();
-        for piece in found {
-            spans::merge(
-                &mut spans,
-                &[(place(piece), place(piece.saturating_add(1)))],
-            );
+        if first_hit > last {
+            return Vec::new();
+        }
+        let place = |piece: u64| piece.saturating_mul(PIECE_BYTES).saturating_sub(base);
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for &piece in sorted.get(lo..).unwrap_or_default() {
+            if piece > last {
+                break;
+            }
+            let start = place(piece);
+            let end = place(piece.saturating_add(1));
+            if let Some(prev) = spans.last_mut()
+                && start <= prev.1
+            {
+                prev.1 = prev.1.max(end);
+            } else {
+                spans.push((start, end));
+            }
         }
         spans
     }
@@ -183,13 +196,22 @@ impl VkMaxwell3dSink {
         let missing = match self.unregistered(content_id, pages, exact) {
             Unregistered::Pages(missing) => missing,
             Unregistered::Bytes(phys) => {
-                if phys.is_empty() && early.is_none() {
+                let early_empty = early.as_ref().is_none_or(|e| e.spans.is_empty());
+                if phys.is_empty()
+                    && early_empty
+                    && !self.local_early_requested_ids.contains(&content_id)
+                {
+                    // Already registered and no early readback was ever queued for this buffer:
+                    // skip acquiring `dirty_ssbos.records` and skip pushing an empty `EarlyCopy`.
                     (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
                     return Ok(());
                 }
                 let number = self.number_registered_write(content_id, pages, &phys, bus)?;
                 if let Some(number) = number {
                     if let Some(early) = early {
+                        if !early.spans.is_empty() {
+                            self.local_early_requested_ids.insert(content_id);
+                        }
                         early.ask(content_id, number.get());
                     }
                     (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
@@ -246,6 +268,9 @@ impl VkMaxwell3dSink {
         self.follow_dirty_ssbo_gen(added.index_gens);
         self.local_dirty_ssbo_spans.insert(content_id, added.held);
         if let Some(early) = early {
+            if !early.spans.is_empty() {
+                self.local_early_requested_ids.insert(content_id);
+            }
             early.ask(content_id, write_seq.get());
         }
         Ok(())

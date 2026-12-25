@@ -132,6 +132,15 @@ impl SeenSurfaces {
         Stretches::new(changed.iter().flat_map(|ranges| ranges.iter()))
     }
 
+    /// Whether armed/host invalidation epochs match the last `follow()` snapshot.
+    #[inline]
+    pub(super) fn armed_clean(&self, bus: &dyn GpuMemoryBus) -> bool {
+        let cur_armed = bus.armed_invalidation_epoch();
+        cur_armed.is_some()
+            && cur_armed == self.last_armed_epoch
+            && bus.host_mapping_epoch() == self.last_host_epoch
+    }
+
     fn is_usable(&self, surface: &ResidentSurfaceSnapshot) -> bool {
         self.by_image
             .get(&surface.image_id)
@@ -169,6 +178,7 @@ impl CachedBindlessHeapState {
         if !everything && changed.0.is_empty() {
             return Ok(self.no_rematched_slots());
         }
+        self.deferred_dirty_writes.clear();
         let touched = |ranges: &[(u64, u64)]| everything || changed.overlap(ranges);
         let there: Vec<&ResidentSurfaceSnapshot> = surfaces
             .iter()
@@ -269,10 +279,23 @@ impl CachedBindlessHeapState {
             }
         }
         self.refresh_has_crop_slots();
-        self.follows_mirror = surfaces
-            .iter()
-            .filter(|surface| !surface.dirty_on_gpu)
-            .any(|surface| self.is_under_a_texture(surface));
+        self.followed_clean_keys.clear();
+        let mut follows = false;
+        let mut overflow_keys = false;
+        for surface in surfaces.iter().filter(|surface| !surface.dirty_on_gpu) {
+            if self.is_under_a_texture(surface) {
+                follows = true;
+                if self.followed_clean_keys.len() < 32 {
+                    self.followed_clean_keys.push(surface.key.clone());
+                } else {
+                    overflow_keys = true;
+                }
+            }
+        }
+        if overflow_keys {
+            self.followed_clean_keys.clear();
+        }
+        self.follows_mirror = follows;
         Ok(RematchedSlots {
             first_surface,
             chains,

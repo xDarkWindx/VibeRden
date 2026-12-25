@@ -456,6 +456,23 @@ impl RegionEpochs {
         }
     }
 
+    /// Returns `true` when every tracked 2 MiB region was untouched by tracked inline constant
+    /// buffer writes since `since_seq`.
+    #[inline]
+    pub(super) fn inline_clean_since(
+        &self,
+        inline: &super::cbufs::InlinePageEpochTable,
+        since_seq: u64,
+    ) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(reg, _) => !inline.region_touched_since(*reg, since_seq),
+            Self::Many(pairs) => pairs
+                .iter()
+                .all(|&(reg, _)| !inline.region_touched_since(reg, since_seq)),
+        }
+    }
+
     pub(super) fn refresh_in_place(&mut self, bus: &dyn GpuMemoryBus) -> bool {
         match self {
             Self::None => false,

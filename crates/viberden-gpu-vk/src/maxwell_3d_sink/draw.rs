@@ -259,6 +259,8 @@ pub(super) struct StageTexBankMemo {
     /// True when `normal_tex_phys_ranges` covers every non-null texture in `normal_textures`.
     normal_tex_phys_valid: bool,
     global_write_epoch: u64,
+    non_inline_write_epoch: Option<u64>,
+    inline_page_seq: u64,
     submit_seq: u64,
     normal_textures: Arc<[DecodedTexture2d]>,
     unnorm_mask: u128,
@@ -607,6 +609,8 @@ impl VkMaxwell3dSink {
         let t_tex = self.perf.start_timer();
         let root_tables = cmd.native_root_tables.as_deref();
         let cur_global_tex = bus.global_write_epoch();
+        let cur_non_inline_tex = bus.non_inline_write_epoch();
+        let cur_inline_seq_tex = self.cbuf_read_cache.inline_page_epochs.seq();
         let cur_armed_tex = bus.armed_invalidation_epoch();
         let cur_evict_gen = self.texture_cache.eviction_gen;
         let mut normal_textures = std::mem::take(&mut self.scratch_normal_textures);
@@ -945,14 +949,27 @@ impl VkMaxwell3dSink {
                         }
                         false
                     };
-                    let all_armed = m.armed_invalidation_epoch.is_some() || cur_armed_tex.is_none();
+                    let all_armed = !m.desc_pages_volatile
+                        && (m.armed_invalidation_epoch.is_some() || cur_armed_tex.is_none());
                     let same_submit = m.submit_seq == self.submit_seq;
                     let can_trust_epochs = all_armed || same_submit;
+                    let non_inline_same =
+                        cur_non_inline_tex.is_some() && cur_non_inline_tex == m.non_inline_write_epoch;
                     if m.watched_ranges.is_empty()
                         || (m.armed_invalidation_epoch.is_some()
                             && cur_armed_tex == m.armed_invalidation_epoch)
                         || (can_trust_epochs && cg == m.global_write_epoch)
+                        || (can_trust_epochs
+                            && non_inline_same
+                            && (cur_inline_seq_tex == m.inline_page_seq
+                                || m.watched_region_epochs.inline_clean_since(
+                                    &self.cbuf_read_cache.inline_page_epochs,
+                                    m.inline_page_seq,
+                                )))
                     {
+                        m.global_write_epoch = cg;
+                        m.non_inline_write_epoch = cur_non_inline_tex;
+                        m.inline_page_seq = cur_inline_seq_tex;
                         m.submit_seq = self.submit_seq;
                         true
                     } else if m.desc_pages_volatile {
@@ -960,13 +977,20 @@ impl VkMaxwell3dSink {
                         let desc_ok = m.desc_words_valid
                             && (((same_submit || cur_armed_tex.is_none())
                                 && !m.desc_region_epochs.is_empty()
-                                && m.desc_region_epochs.is_valid(bus))
+                                && ((non_inline_same
+                                    && m.desc_region_epochs.inline_clean_since(
+                                        &self.cbuf_read_cache.inline_page_epochs,
+                                        m.inline_page_seq,
+                                    ))
+                                    || m.desc_region_epochs.is_valid(bus)))
                                 || (validate_desc_words(&m.desc_words, bus) && {
                                     let _ = m.desc_region_epochs.refresh_in_place(bus);
                                     true
                                 }));
                         if tex_ok && desc_ok {
                             m.global_write_epoch = cg;
+                            m.non_inline_write_epoch = cur_non_inline_tex;
+                            m.inline_page_seq = cur_inline_seq_tex;
                             m.submit_seq = self.submit_seq;
                             true
                         } else {
@@ -978,6 +1002,8 @@ impl VkMaxwell3dSink {
                         || (can_trust_epochs && m.watched_region_epochs.is_valid(bus))
                     {
                         m.global_write_epoch = cg;
+                        m.non_inline_write_epoch = cur_non_inline_tex;
+                        m.inline_page_seq = cur_inline_seq_tex;
                         m.submit_seq = self.submit_seq;
                         if m.armed_invalidation_epoch.is_some() {
                             m.armed_invalidation_epoch = cur_armed_tex;
@@ -993,6 +1019,8 @@ impl VkMaxwell3dSink {
                         let _ = m.watched_armed_region_epochs.refresh_in_place(bus);
                         let _ = m.watched_region_epochs.refresh_in_place(bus);
                         m.global_write_epoch = cg;
+                        m.non_inline_write_epoch = cur_non_inline_tex;
+                        m.inline_page_seq = cur_inline_seq_tex;
                         m.submit_seq = self.submit_seq;
                         if m.armed_invalidation_epoch.is_some() {
                             m.armed_invalidation_epoch = cur_armed_tex;
@@ -1011,6 +1039,8 @@ impl VkMaxwell3dSink {
                             // without latching `desc_pages_volatile`.
                             let _ = m.watched_region_epochs.refresh_in_place(bus);
                             m.global_write_epoch = cg;
+                            m.non_inline_write_epoch = cur_non_inline_tex;
+                            m.inline_page_seq = cur_inline_seq_tex;
                             m.submit_seq = self.submit_seq;
                             if m.armed_invalidation_epoch.is_some() {
                                 m.armed_invalidation_epoch = cur_armed_tex;
@@ -1019,7 +1049,10 @@ impl VkMaxwell3dSink {
                         } else if validate_desc_words(&m.desc_words, bus) {
                             let _ = m.desc_region_epochs.refresh_in_place(bus);
                             m.desc_pages_volatile = true;
+                            m.armed_invalidation_epoch = None;
                             m.global_write_epoch = cg;
+                            m.non_inline_write_epoch = cur_non_inline_tex;
+                            m.inline_page_seq = cur_inline_seq_tex;
                             m.submit_seq = self.submit_seq;
                             true
                         } else {
@@ -1505,6 +1538,8 @@ impl VkMaxwell3dSink {
                         normal_tex_phys_max,
                         normal_tex_phys_valid,
                         global_write_epoch: cg,
+                        non_inline_write_epoch: cur_non_inline_tex,
+                        inline_page_seq: cur_inline_seq_tex,
                         submit_seq: self.submit_seq,
                         normal_textures: stripped_norm,
                         unnorm_mask,
@@ -1587,19 +1622,29 @@ impl VkMaxwell3dSink {
                 self.cached_bindless_heap = None;
             }
             let outcome = match self.cached_bindless_heap.as_mut() {
-                Some(cached) => cached.check_cache(
-                    cmd.tic_pool,
-                    cmd.tsc_pool,
-                    ctx.via_header_index,
-                    listed.mirror,
-                    listed.topology,
-                    listed.land,
-                    &snapshots,
-                    &active_write_ranges,
-                    general_feedback,
-                    self.submit_seq,
-                    bus,
-                ),
+                Some(cached) => {
+                    cached.maybe_advance_clean_mirror(
+                        listed.mirror,
+                        listed.topology,
+                        listed.land,
+                        |key| res_tex_ctx.surfaces.get(key).is_some_and(|s| !s.dirty_on_gpu),
+                        bus,
+                    );
+                    cached.check_cache_with_inline(
+                        cmd.tic_pool,
+                        cmd.tsc_pool,
+                        ctx.via_header_index,
+                        listed.mirror,
+                        listed.topology,
+                        listed.land,
+                        &snapshots,
+                        &active_write_ranges,
+                        general_feedback,
+                        self.submit_seq,
+                        Some(&self.cbuf_read_cache.inline_page_epochs),
+                        bus,
+                    )
+                }
                 None => HeapCacheOutcome::Miss(HeapMissReason::Other),
             };
             if general_feedback {
@@ -2085,8 +2130,13 @@ impl VkMaxwell3dSink {
                             cached.tic_words = tw;
                             cached.tic_raw_bytes.clear();
                             cached.tic_phys_addr = None;
+                            cached.tic_phys_span = None;
+                            cached.tic_phys_region_epochs = RegionEpochs::None;
                             cached.tic_checked_submit_seq = self.submit_seq;
                             cached.tic_checked_global = patch.new_global_epoch;
+                            cached.tic_checked_non_inline = bus.non_inline_write_epoch();
+                            cached.tic_checked_inline_seq =
+                                self.cbuf_read_cache.inline_page_epochs.seq();
                             let tic_bytes = u64::from(
                                 cmd.tic_pool
                                     .limit
@@ -2105,6 +2155,11 @@ impl VkMaxwell3dSink {
                                 .map_or_else(|| Arc::from([]), Arc::from);
                             if cached.tic_page_stamps.is_empty() {
                                 cached.tic_arm_retry_submit = self.submit_seq.saturating_add(64);
+                                cached.capture_tic_phys_tracking(
+                                    cmd.tic_pool.address,
+                                    tic_bytes,
+                                    bus,
+                                );
                             }
                             cached.tic_region_epochs =
                                 ArmedRegionEpochs::capture(bus, &cached.tic_page_stamps);
@@ -2116,8 +2171,13 @@ impl VkMaxwell3dSink {
                             cached.tsc_words = sw;
                             cached.tsc_raw_bytes.clear();
                             cached.tsc_phys_addr = None;
+                            cached.tsc_phys_span = None;
+                            cached.tsc_phys_region_epochs = RegionEpochs::None;
                             cached.tsc_checked_submit_seq = self.submit_seq;
                             cached.tsc_checked_global = patch.new_global_epoch;
+                            cached.tsc_checked_non_inline = bus.non_inline_write_epoch();
+                            cached.tsc_checked_inline_seq =
+                                self.cbuf_read_cache.inline_page_epochs.seq();
                             let sampler_limit = if ctx.via_header_index {
                                 cmd.tic_pool.limit
                             } else {
@@ -2140,6 +2200,11 @@ impl VkMaxwell3dSink {
                                 .map_or_else(|| Arc::from([]), Arc::from);
                             if cached.tsc_page_stamps.is_empty() {
                                 cached.tsc_arm_retry_submit = self.submit_seq.saturating_add(64);
+                                cached.capture_tsc_phys_tracking(
+                                    cmd.tsc_pool.address,
+                                    tsc_bytes,
+                                    bus,
+                                );
                             }
                             cached.tsc_region_epochs =
                                 ArmedRegionEpochs::capture(bus, &cached.tsc_page_stamps);
@@ -2148,6 +2213,8 @@ impl VkMaxwell3dSink {
                                 .flatten();
                         }
                         cached.global_write_epoch = patch.new_global_epoch;
+                        cached.non_inline_write_epoch = bus.non_inline_write_epoch();
+                        cached.inline_page_seq = self.cbuf_read_cache.inline_page_epochs.seq();
                         cached.watched_armed_epoch = patch.new_armed_epoch;
                         if cached.unarmed_watch_indices.is_empty()
                             && (cmd.tic_pool.address.get() == 0
@@ -2161,6 +2228,7 @@ impl VkMaxwell3dSink {
                         }
                         if res_tex_ctx.any_clean_resident_hit {
                             cached.follows_mirror = true;
+                            cached.followed_clean_keys.clear();
                         }
                         cached.unmapped_tic_slots.retain(|s| !slot_was_changed(*s));
                         if !patch_unmapped_slots.is_empty() {
@@ -2268,6 +2336,8 @@ impl VkMaxwell3dSink {
                     let pre_raw_gmmu = bus.gmmu_mapping_generation();
                     let pre_raw_host = bus.host_mapping_epoch();
                     let pre_global = bus.global_write_epoch();
+                    let pre_non_inline = bus.non_inline_write_epoch();
+                    let pre_inline_seq = self.cbuf_read_cache.inline_page_epochs.seq();
                     let pre_armed = bus.armed_invalidation_epoch();
                     let (pre_tic_ep, tic_page_stamps) = if cmd.tic_pool.address.get() != 0 {
                         let ep = bus.region_write_epoch_for_gpu_range(
@@ -2516,14 +2586,20 @@ impl VkMaxwell3dSink {
                                 land_epoch: listed.land,
                                 follows_mirror: res_tex_ctx.any_clean_resident_hit
                                     || res_tex_ctx.skipped_stale_resident,
+                                followed_clean_keys: Vec::new(),
                                 seen_surfaces,
                                 last_drawn: Vec::new(),
+                                deferred_dirty_writes: Vec::new(),
                                 tic_epoch,
                                 tic_region_epochs,
                                 tic_page_stamps,
                                 tic_armed_epoch,
                                 tic_checked_submit_seq: self.submit_seq,
                                 tic_checked_global: pre_global,
+                                tic_checked_non_inline: pre_non_inline,
+                                tic_checked_inline_seq: pre_inline_seq,
+                                tic_phys_span: None,
+                                tic_phys_region_epochs: RegionEpochs::None,
                                 tic_arm_retry_submit: if tic_armed_epoch.is_none() {
                                     self.submit_seq.saturating_add(64)
                                 } else {
@@ -2537,6 +2613,10 @@ impl VkMaxwell3dSink {
                                 tsc_armed_epoch,
                                 tsc_checked_submit_seq: self.submit_seq,
                                 tsc_checked_global: pre_global,
+                                tsc_checked_non_inline: pre_non_inline,
+                                tsc_checked_inline_seq: pre_inline_seq,
+                                tsc_phys_span: None,
+                                tsc_phys_region_epochs: RegionEpochs::None,
                                 tsc_arm_retry_submit: if tsc_armed_epoch.is_none() {
                                     self.submit_seq.saturating_add(64)
                                 } else {
@@ -2545,6 +2625,8 @@ impl VkMaxwell3dSink {
                                 tsc_raw_bytes: Vec::new(),
                                 tsc_phys_addr: None,
                                 global_write_epoch: pre_global,
+                                non_inline_write_epoch: pre_non_inline,
+                                inline_page_seq: pre_inline_seq,
                                 armed_invalidation_epoch,
                                 watched_armed_epoch,
                                 watch_of_slot: watched_ranges
@@ -2575,6 +2657,24 @@ impl VkMaxwell3dSink {
                                 ),
                                 scratch_pool_bytes: Vec::new(),
                             };
+                            if cached_state.tic_page_stamps.is_empty()
+                                && cmd.tic_pool.address.get() != 0
+                            {
+                                cached_state.capture_tic_phys_tracking(
+                                    cmd.tic_pool.address,
+                                    tic_bytes,
+                                    bus,
+                                );
+                            }
+                            if cached_state.tsc_page_stamps.is_empty()
+                                && cmd.tsc_pool.address.get() != 0
+                            {
+                                cached_state.capture_tsc_phys_tracking(
+                                    cmd.tsc_pool.address,
+                                    tsc_bytes,
+                                    bus,
+                                );
+                            }
                             cached_state.refresh_has_crop_slots();
                             self.perf.heap_mc_slots.store(
                                 u64::try_from(cached_state.mip_chain_slots.len())

@@ -170,6 +170,16 @@ fn capture_hot_page_region_epochs(
     true
 }
 
+/// Returns `true` if any sorted disjoint `[s, e)` interval in `written` overlaps `[start, end)`.
+#[inline]
+fn spans_overlap_interval(written: &[(u64, u64)], start: u64, end: u64) -> bool {
+    if written.is_empty() || start >= end {
+        return false;
+    }
+    let idx = written.partition_point(|&(_, we)| we <= start);
+    written.get(idx).is_some_and(|&(ws, _)| ws < end)
+}
+
 /// The parts of `bytes` that `written` leaves out.
 fn not_written(bytes: &Range<usize>, written: &[(u64, u64)]) -> Vec<(usize, usize)> {
     let place = |at: u64| usize::try_from(at).unwrap_or(usize::MAX);
@@ -792,14 +802,16 @@ impl SsboContentCache {
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
                     let (start, end) = hot.span();
-                    let beside = spans::without(&[(start, end)], &written);
-                    if beside.is_empty() {
-                        unchecked.push(idx);
-                        continue;
-                    }
-                    if beside != [(start, end)] {
-                        cooled.push((idx, beside));
-                        continue;
+                    if spans_overlap_interval(&written, start, end) {
+                        let beside = spans::without(&[(start, end)], &written);
+                        if beside.is_empty() {
+                            unchecked.push(idx);
+                            continue;
+                        }
+                        if beside != [(start, end)] {
+                            cooled.push((idx, beside));
+                            continue;
+                        }
                     }
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
                         continue;
@@ -838,14 +850,16 @@ impl SsboContentCache {
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
                     let (start, end) = hot.span();
-                    let beside = spans::without(&[(start, end)], &written);
-                    if beside.is_empty() {
-                        unchecked.push(idx);
-                        continue;
-                    }
-                    if beside != [(start, end)] {
-                        cooled.push((idx, beside));
-                        continue;
+                    if spans_overlap_interval(&written, start, end) {
+                        let beside = spans::without(&[(start, end)], &written);
+                        if beside.is_empty() {
+                            unchecked.push(idx);
+                            continue;
+                        }
+                        if beside != [(start, end)] {
+                            cooled.push((idx, beside));
+                            continue;
+                        }
                     }
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
                         continue;

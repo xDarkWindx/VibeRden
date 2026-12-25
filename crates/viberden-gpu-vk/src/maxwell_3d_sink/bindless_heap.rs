@@ -15,6 +15,7 @@ use viberden_types::{
     ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
 };
 
+use super::cbufs::InlinePageEpochTable;
 use super::heap_candidates::{HeapCandidates, HeapTexture};
 use super::heap_places::HeapPlaces;
 use super::heap_surfaces::SeenSurfaces;
@@ -24,7 +25,8 @@ use super::ranges::{
 };
 use super::resident_textures::{TextureLevel, starts_with, try_resolve_resident_tex_binding};
 use super::texture_cache::{
-    ArmedRegionEpochs, DrawScratchBuffers, TextureDecodeCache, TextureRead, read_armed_region_epoch,
+    ArmedRegionEpochs, DrawScratchBuffers, RegionEpochs, TextureDecodeCache, TextureRead,
+    read_armed_region_epoch,
 };
 use super::textures::{
     ResidentTexLookupCtx, is_sint_vk_format, is_uint_vk_format, resolve_tic_texture,
@@ -1105,18 +1107,28 @@ pub(super) struct CachedBindlessHeapState {
     /// Guest memory also has the bytes of some surface under a texture, so a change of the mirror
     /// that keeps the set of surfaces may change what the texture is read from.
     pub(super) follows_mirror: bool,
+    /// Exact keys of clean (`!dirty_on_gpu`) surfaces under a texture when `follows_mirror` is
+    /// true (empty if > 32 or unpopulated, falling back to `seen_surfaces.follow`).
+    pub(super) followed_clean_keys: Vec<ResidentSurfaceKey>,
     pub(super) seen_surfaces: SeenSurfaces,
     /// What `mark_crop_dirty_for_ranges` was last told, while nothing that it marked was cleared.
     pub(super) last_drawn: Vec<(u64, u64)>,
+    /// Active write ranges for which all currently dirty crop/mip-chain slots were deferred
+    /// (allowing subsequent draws in the same render pass to take the O(1) fast path).
+    pub(super) deferred_dirty_writes: Vec<(u64, u64)>,
     pub(super) tic_epoch: u64,
     pub(super) tic_region_epochs: ArmedRegionEpochs,
     pub(super) tic_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     /// Independent `armed_invalidation_epoch` snapshot for `tic_page_stamps` so an unarmed
     /// texture or TSC pool never forces per-draw TIC validation.
     pub(super) tic_armed_epoch: Option<u64>,
-    /// Submit sequence and global write epoch at which an unarmed TIC pool was last validated.
+    /// Submit sequence and write epochs at which an unarmed TIC pool was last validated.
     pub(super) tic_checked_submit_seq: u64,
     pub(super) tic_checked_global: Option<u64>,
+    pub(super) tic_checked_non_inline: Option<u64>,
+    pub(super) tic_checked_inline_seq: u64,
+    pub(super) tic_phys_span: Option<(u64, u32)>,
+    pub(super) tic_phys_region_epochs: RegionEpochs,
     /// Submit sequence before which `arm_ro_gpu_range` is skipped on an unarmable TIC pool.
     pub(super) tic_arm_retry_submit: u64,
     /// Cached little-endian byte mirror of `tic_words` and single-span physical base for zero-copy
@@ -1128,9 +1140,13 @@ pub(super) struct CachedBindlessHeapState {
     pub(super) tsc_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     /// Independent `armed_invalidation_epoch` snapshot for `tsc_page_stamps`.
     pub(super) tsc_armed_epoch: Option<u64>,
-    /// Submit sequence and global write epoch at which an unarmed TSC pool was last validated.
+    /// Submit sequence and write epochs at which an unarmed TSC pool was last validated.
     pub(super) tsc_checked_submit_seq: u64,
     pub(super) tsc_checked_global: Option<u64>,
+    pub(super) tsc_checked_non_inline: Option<u64>,
+    pub(super) tsc_checked_inline_seq: u64,
+    pub(super) tsc_phys_span: Option<(u64, u32)>,
+    pub(super) tsc_phys_region_epochs: RegionEpochs,
     /// Submit sequence before which `arm_ro_gpu_range` is skipped on an unarmable TSC pool.
     pub(super) tsc_arm_retry_submit: u64,
     /// Cached little-endian byte mirror of `tsc_words` and single-span physical base for zero-copy
@@ -1138,6 +1154,8 @@ pub(super) struct CachedBindlessHeapState {
     pub(super) tsc_raw_bytes: Vec<u8>,
     pub(super) tsc_phys_addr: Option<u64>,
     pub(super) global_write_epoch: Option<u64>,
+    pub(super) non_inline_write_epoch: Option<u64>,
+    pub(super) inline_page_seq: u64,
     /// Snapshot of `GpuMemoryBus::armed_invalidation_epoch` when every TIC, TSC, and watched
     /// texture page in this heap is RO-armed (`None` if any range lacks RO page stamps).
     pub(super) armed_invalidation_epoch: Option<u64>,
@@ -1259,6 +1277,7 @@ impl CachedBindlessHeapState {
     #[inline]
     pub(super) fn refresh_has_crop_slots(&mut self) {
         self.last_drawn.clear();
+        self.deferred_dirty_writes.clear();
         self.crop_slot_indices.clear();
         self.dirty_crop_slots.clear();
         self.dirty_mip_chain_slots.clear();
@@ -1379,6 +1398,7 @@ impl CachedBindlessHeapState {
         {
             return;
         }
+        let mut marked_any = false;
         for &range in written {
             each_interval_over(&self.crop_mip_intervals, range, |interval| {
                 let at = interval.vec_idx as usize;
@@ -1387,13 +1407,18 @@ impl CachedBindlessHeapState {
                         && !std::mem::replace(&mut chain.dirty, true)
                     {
                         self.dirty_mip_chain_slots.push(at);
+                        marked_any = true;
                     }
                 } else if let Some(slot) = self.resident_slots.get_mut(at)
                     && !std::mem::replace(&mut slot.crop_dirty, true)
                 {
                     self.dirty_crop_slots.push(at);
+                    marked_any = true;
                 }
             });
+        }
+        if marked_any {
+            self.deferred_dirty_writes.clear();
         }
     }
 
@@ -1442,12 +1467,35 @@ impl CachedBindlessHeapState {
         bindings
     }
 
+    /// O(1) check when `follows_mirror` is true and only `mirror_epoch` advanced (same topology
+    /// and land epochs): if all tracked clean surfaces under textures stayed clean and armed/host
+    /// epochs are unchanged, advance `mirror_epoch` without scanning every resident surface.
+    #[inline]
+    pub(super) fn maybe_advance_clean_mirror(
+        &mut self,
+        mirror_epoch: u64,
+        topology_epoch: u64,
+        land_epoch: u64,
+        is_still_clean: impl Fn(&ResidentSurfaceKey) -> bool,
+        bus: &dyn GpuMemoryBus,
+    ) {
+        if self.follows_mirror
+            && self.mirror_epoch != mirror_epoch
+            && self.topology_epoch == topology_epoch
+            && self.land_epoch == land_epoch
+            && !self.followed_clean_keys.is_empty()
+            && self.seen_surfaces.armed_clean(bus)
+            && self.followed_clean_keys.iter().all(is_still_clean)
+        {
+            self.mirror_epoch = mirror_epoch;
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        clippy::similar_names,
-        reason = "checks each dependency of the heap from cheapest to dearest; tic and tsc are the hardware names of the two descriptor pools"
+        reason = "compat wrapper for unit tests without InlinePageEpochTable"
     )]
+    #[cfg(test)]
     pub(super) fn check_cache(
         &mut self,
         header_pool: Maxwell3dDescriptorPool,
@@ -1462,6 +1510,43 @@ impl CachedBindlessHeapState {
         submit_seq: u64,
         bus: &mut dyn GpuMemoryBus,
     ) -> HeapCacheOutcome {
+        self.check_cache_with_inline(
+            header_pool,
+            sampler_pool,
+            via_header_index,
+            mirror_epoch,
+            topology_epoch,
+            land_epoch,
+            snapshots,
+            active_write_ranges,
+            general_feedback,
+            submit_seq,
+            None,
+            bus,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "checks each dependency of the heap from cheapest to dearest; tic and tsc are the hardware names of the two descriptor pools"
+    )]
+    pub(super) fn check_cache_with_inline(
+        &mut self,
+        header_pool: Maxwell3dDescriptorPool,
+        sampler_pool: Maxwell3dDescriptorPool,
+        via_header_index: bool,
+        mirror_epoch: u64,
+        topology_epoch: u64,
+        land_epoch: u64,
+        snapshots: &SurfaceList,
+        active_write_ranges: &[(u64, u64)],
+        general_feedback: bool,
+        submit_seq: u64,
+        inline_epochs: Option<&InlinePageEpochTable>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> HeapCacheOutcome {
         if self.header_pool != header_pool
             || self.sampler_pool != sampler_pool
             || self.via_header_index != via_header_index
@@ -1474,6 +1559,8 @@ impl CachedBindlessHeapState {
         };
         let mapping_changed = cur_gmmu_val != self.gmmu_gen || cur_host != self.host_epoch;
         let cur_global = bus.global_write_epoch();
+        let cur_non_inline = bus.non_inline_write_epoch();
+        let cur_inline_seq = inline_epochs.map_or(0, InlinePageEpochTable::seq);
         let cur_armed = bus.armed_invalidation_epoch();
         let all_heap_armed = self.armed_invalidation_epoch.is_some() || cur_armed.is_none();
         let (cur_raw_gmmu, cur_raw_host) = if self.unmapped_tic_slots.is_empty() {
@@ -1483,34 +1570,83 @@ impl CachedBindlessHeapState {
         };
         let raw_map_changed = !self.unmapped_tic_slots.is_empty()
             && (cur_raw_gmmu != self.raw_gmmu_gen || cur_raw_host != self.raw_host_epoch);
+        let pool_unarmed_fast_ok =
+            |checked_submit: u64,
+             checked_global: Option<u64>,
+             checked_non_inline: Option<u64>,
+             checked_inline_seq: u64,
+             phys_span: Option<(u64, u32)>,
+             phys_regions: &RegionEpochs,
+             bus_ref: &dyn GpuMemoryBus|
+             -> bool {
+                if submit_seq == 0 || checked_submit != submit_seq {
+                    return false;
+                }
+                if cur_global.is_some() && cur_global == checked_global {
+                    return true;
+                }
+                if cur_non_inline.is_some()
+                    && cur_non_inline == checked_non_inline
+                    && let Some(tbl) = inline_epochs
+                {
+                    if let Some((spg, pcnt)) = phys_span
+                        && tbl.span_clean_wide(spg, pcnt, checked_inline_seq)
+                    {
+                        return true;
+                    }
+                    if !phys_regions.is_empty()
+                        && phys_regions.inline_clean_since(tbl, checked_inline_seq)
+                    {
+                        return true;
+                    }
+                }
+                !phys_regions.is_empty() && phys_regions.is_valid(bus_ref)
+            };
         let static_fast_ok = if all_heap_armed {
             (self.armed_invalidation_epoch.is_some() && cur_armed == self.armed_invalidation_epoch)
                 || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch)
         } else {
-            // Even if the TIC/TSC pool or a watched slot is unarmed, when `global_write_epoch`
-            // (and same-submit checks) plus armed watches are unchanged, nothing static changed.
+            // Even if the TIC/TSC pool or a watched slot is unarmed, when write epochs (ignoring
+            // disjoint inline cbuf writes) plus armed watches are unchanged, nothing static changed.
             let unarmed_watches_ok = self.unarmed_watch_indices.is_empty()
-                || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch);
+                || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch)
+                || (self.non_inline_write_epoch.is_some()
+                    && cur_non_inline == self.non_inline_write_epoch
+                    && inline_epochs.is_some_and(|t| t.seq() == self.inline_page_seq));
             unarmed_watches_ok
                 && (self.watched_ranges.is_empty()
                     || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch))
                 && (header_pool.address.get() == 0
                     || (self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
                     || (self.tic_page_stamps.is_empty()
-                        && submit_seq != 0
-                        && self.tic_checked_submit_seq == submit_seq
-                        && cur_global.is_some()
-                        && cur_global == self.tic_checked_global))
+                        && pool_unarmed_fast_ok(
+                            self.tic_checked_submit_seq,
+                            self.tic_checked_global,
+                            self.tic_checked_non_inline,
+                            self.tic_checked_inline_seq,
+                            self.tic_phys_span,
+                            &self.tic_phys_region_epochs,
+                            bus,
+                        )))
                 && (sampler_pool.address.get() == 0
                     || (self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
                     || (self.tsc_page_stamps.is_empty()
-                        && submit_seq != 0
-                        && self.tsc_checked_submit_seq == submit_seq
-                        && cur_global.is_some()
-                        && cur_global == self.tsc_checked_global))
+                        && pool_unarmed_fast_ok(
+                            self.tsc_checked_submit_seq,
+                            self.tsc_checked_global,
+                            self.tsc_checked_non_inline,
+                            self.tsc_checked_inline_seq,
+                            self.tsc_phys_span,
+                            &self.tsc_phys_region_epochs,
+                            bus,
+                        )))
         };
+        let dirty_deferred_ok = (self.dirty_crop_slots.is_empty()
+            && self.dirty_mip_chain_slots.is_empty())
+            || (!self.deferred_dirty_writes.is_empty()
+                && self.deferred_dirty_writes.as_slice() == active_write_ranges);
         // O(1) ultra-fast path: when mappings, unmapped-slot probe gens, static heap epochs, and
-        // surface topology/mirror are all unchanged and no deferred crop/mip-chain copies are
+        // surface topology/mirror are all unchanged and no non-deferred crop/mip-chain copies are
         // queued, skip allocating all scratch Vecs and `owed_bindings` work completely.
         if !mapping_changed
             && !raw_map_changed
@@ -1519,8 +1655,7 @@ impl CachedBindlessHeapState {
             && self.land_epoch == land_epoch
             && (!self.follows_mirror || self.mirror_epoch == mirror_epoch)
             && general_feedback
-            && self.dirty_crop_slots.is_empty()
-            && self.dirty_mip_chain_slots.is_empty()
+            && dirty_deferred_ok
         {
             self.last_drawn.clear();
             return HeapCacheOutcome::HitNone;
@@ -1550,12 +1685,7 @@ impl CachedBindlessHeapState {
                     }
                 }
             };
-        let static_unchanged = if !mapping_changed
-            && all_heap_armed
-            && ((self.armed_invalidation_epoch.is_some()
-                && cur_armed == self.armed_invalidation_epoch)
-                || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch))
-        {
+        let static_unchanged = if !mapping_changed && static_fast_ok {
             true
         } else {
             let tic_count = header_pool
@@ -1571,6 +1701,8 @@ impl CachedBindlessHeapState {
             if header_pool.address.get() != 0 {
                 if tic_mapping_changed {
                     self.tic_phys_addr = None;
+                    self.tic_phys_span = None;
+                    self.tic_phys_region_epochs = RegionEpochs::None;
                 }
                 let tic_same_submit = submit_seq != 0 && self.tic_checked_submit_seq == submit_seq;
                 if !tic_mapping_changed
@@ -1585,15 +1717,27 @@ impl CachedBindlessHeapState {
                 } else if !tic_mapping_changed
                     && !tic_armed
                     && tic_same_submit
-                    && ((cur_global.is_some() && cur_global == self.tic_checked_global)
-                        || bus.region_write_epoch_for_gpu_range(
-                            header_pool.address,
-                            ByteLen::new(tic_bytes),
-                        ) == Some(self.tic_epoch))
+                    && (pool_unarmed_fast_ok(
+                        self.tic_checked_submit_seq,
+                        self.tic_checked_global,
+                        self.tic_checked_non_inline,
+                        self.tic_checked_inline_seq,
+                        self.tic_phys_span,
+                        &self.tic_phys_region_epochs,
+                        bus,
+                    ) || bus.region_write_epoch_for_gpu_range(
+                        header_pool.address,
+                        ByteLen::new(tic_bytes),
+                    ) == Some(self.tic_epoch))
                 {
                     // Unarmed TIC pool already validated in this GPFIFO submit and untouched by
                     // any GPU write since then.
                     self.tic_checked_global = cur_global;
+                    self.tic_checked_non_inline = cur_non_inline;
+                    self.tic_checked_inline_seq = cur_inline_seq;
+                    if self.tic_phys_span.is_none() && self.tic_phys_region_epochs.is_empty() {
+                        self.capture_tic_phys_tracking(header_pool.address, tic_bytes, bus);
+                    }
                 } else {
                     let cur_tic = bus.region_write_epoch_for_gpu_range(
                         header_pool.address,
@@ -1623,9 +1767,10 @@ impl CachedBindlessHeapState {
                                     words_to_le_bytes(&self.tic_words, &mut self.tic_raw_bytes);
                                 }
                                 if self.tic_phys_addr.is_none() {
-                                    self.tic_phys_addr = bus.resolve_single_span_phys(
+                                    self.capture_tic_phys_tracking(
                                         header_pool.address,
-                                        ByteLen::new(tic_bytes),
+                                        tic_bytes,
+                                        bus,
                                     );
                                 }
                             }
@@ -1637,6 +1782,9 @@ impl CachedBindlessHeapState {
                             if phys_unchanged {
                                 self.tic_checked_submit_seq = submit_seq;
                                 self.tic_checked_global = cur_global;
+                                self.tic_checked_non_inline = cur_non_inline;
+                                self.tic_checked_inline_seq = cur_inline_seq;
+                                let _ = self.tic_phys_region_epochs.refresh_in_place(bus);
                                 if let Some(ep) = cur_tic {
                                     self.tic_epoch = ep;
                                 }
@@ -1704,10 +1852,17 @@ impl CachedBindlessHeapState {
                                     // throwing away the whole bindless heap.
                                     self.tic_checked_submit_seq = submit_seq;
                                     self.tic_checked_global = cur_global;
+                                    self.tic_checked_non_inline = cur_non_inline;
+                                    self.tic_checked_inline_seq = cur_inline_seq;
                                     if self.tic_raw_bytes.len() != raw_len {
                                         self.tic_raw_bytes.clear();
                                         self.tic_raw_bytes.extend_from_slice(raw_slice);
                                     }
+                                    self.capture_tic_phys_tracking(
+                                        header_pool.address,
+                                        tic_bytes,
+                                        bus,
+                                    );
                                     if submit_seq == 0 || submit_seq >= self.tic_arm_retry_submit {
                                         let pre_tic_arm = bus.armed_invalidation_epoch();
                                         self.tic_page_stamps = bus
@@ -1778,6 +1933,8 @@ impl CachedBindlessHeapState {
             if sampler_pool.address.get() != 0 {
                 if tsc_mapping_changed {
                     self.tsc_phys_addr = None;
+                    self.tsc_phys_span = None;
+                    self.tsc_phys_region_epochs = RegionEpochs::None;
                 }
                 let tsc_same_submit = submit_seq != 0 && self.tsc_checked_submit_seq == submit_seq;
                 if !tsc_mapping_changed
@@ -1792,15 +1949,27 @@ impl CachedBindlessHeapState {
                 } else if !tsc_mapping_changed
                     && !tsc_armed
                     && tsc_same_submit
-                    && ((cur_global.is_some() && cur_global == self.tsc_checked_global)
-                        || bus.region_write_epoch_for_gpu_range(
-                            sampler_pool.address,
-                            ByteLen::new(tsc_bytes),
-                        ) == Some(self.tsc_epoch))
+                    && (pool_unarmed_fast_ok(
+                        self.tsc_checked_submit_seq,
+                        self.tsc_checked_global,
+                        self.tsc_checked_non_inline,
+                        self.tsc_checked_inline_seq,
+                        self.tsc_phys_span,
+                        &self.tsc_phys_region_epochs,
+                        bus,
+                    ) || bus.region_write_epoch_for_gpu_range(
+                        sampler_pool.address,
+                        ByteLen::new(tsc_bytes),
+                    ) == Some(self.tsc_epoch))
                 {
                     // Unarmed TSC pool already validated in this GPFIFO submit and untouched by
                     // any GPU write since then.
                     self.tsc_checked_global = cur_global;
+                    self.tsc_checked_non_inline = cur_non_inline;
+                    self.tsc_checked_inline_seq = cur_inline_seq;
+                    if self.tsc_phys_span.is_none() && self.tsc_phys_region_epochs.is_empty() {
+                        self.capture_tsc_phys_tracking(sampler_pool.address, tsc_bytes, bus);
+                    }
                 } else {
                     let cur_tsc = bus.region_write_epoch_for_gpu_range(
                         sampler_pool.address,
@@ -1830,9 +1999,10 @@ impl CachedBindlessHeapState {
                                     words_to_le_bytes(&self.tsc_words, &mut self.tsc_raw_bytes);
                                 }
                                 if self.tsc_phys_addr.is_none() {
-                                    self.tsc_phys_addr = bus.resolve_single_span_phys(
+                                    self.capture_tsc_phys_tracking(
                                         sampler_pool.address,
-                                        ByteLen::new(tsc_bytes),
+                                        tsc_bytes,
+                                        bus,
                                     );
                                 }
                             }
@@ -1844,6 +2014,9 @@ impl CachedBindlessHeapState {
                             if phys_unchanged {
                                 self.tsc_checked_submit_seq = submit_seq;
                                 self.tsc_checked_global = cur_global;
+                                self.tsc_checked_non_inline = cur_non_inline;
+                                self.tsc_checked_inline_seq = cur_inline_seq;
+                                let _ = self.tsc_phys_region_epochs.refresh_in_place(bus);
                                 if let Some(ep) = cur_tsc {
                                     self.tsc_epoch = ep;
                                 }
@@ -1911,10 +2084,17 @@ impl CachedBindlessHeapState {
                                 if changed_tscs.is_empty() {
                                     self.tsc_checked_submit_seq = submit_seq;
                                     self.tsc_checked_global = cur_global;
+                                    self.tsc_checked_non_inline = cur_non_inline;
+                                    self.tsc_checked_inline_seq = cur_inline_seq;
                                     if self.tsc_raw_bytes.len() != raw_len {
                                         self.tsc_raw_bytes.clear();
                                         self.tsc_raw_bytes.extend_from_slice(raw_slice);
                                     }
+                                    self.capture_tsc_phys_tracking(
+                                        sampler_pool.address,
+                                        tsc_bytes,
+                                        bus,
+                                    );
                                     if submit_seq == 0 || submit_seq >= self.tsc_arm_retry_submit {
                                         let pre_tsc_arm = bus.armed_invalidation_epoch();
                                         self.tsc_page_stamps = bus
@@ -2146,6 +2326,8 @@ impl CachedBindlessHeapState {
             }
             if changed_tics.is_empty() && changed_tscs.is_empty() && new_tic_words.is_none() {
                 self.global_write_epoch = cur_global;
+                self.non_inline_write_epoch = cur_non_inline;
+                self.inline_page_seq = cur_inline_seq;
                 let all_now_armed = cur_armed.is_some()
                     && self.unarmed_watch_indices.is_empty()
                     && (header_pool.address.get() == 0 || !self.tic_page_stamps.is_empty())
@@ -2292,6 +2474,16 @@ impl CachedBindlessHeapState {
         } else {
             self.all_bindings(active_write_ranges)
         };
+        if general_feedback
+            && bindings.is_empty()
+            && (!self.dirty_crop_slots.is_empty() || !self.dirty_mip_chain_slots.is_empty())
+        {
+            self.deferred_dirty_writes.clear();
+            self.deferred_dirty_writes
+                .extend_from_slice(active_write_ranges);
+        } else {
+            self.deferred_dirty_writes.clear();
+        }
         clear_slot_bits_from_tics(&mut self.scratch_changed_tic_bits, &changed_tics);
         if !changed_tics.is_empty() || !changed_tscs.is_empty() || new_tic_words.is_some() {
             return HeapCacheOutcome::IncrementalPatch(HeapIncrementalPatch {
@@ -2312,6 +2504,78 @@ impl CachedBindlessHeapState {
             return HeapCacheOutcome::HitNone;
         }
         HeapCacheOutcome::HitResidentOnly(bindings)
+    }
+
+    pub(super) fn capture_tic_phys_tracking(
+        &mut self,
+        va: GpuVAddr,
+        bytes: u64,
+        bus: &dyn GpuMemoryBus,
+    ) {
+        if bytes == 0 {
+            self.tic_phys_addr = None;
+            self.tic_phys_span = None;
+            self.tic_phys_region_epochs = RegionEpochs::None;
+            return;
+        }
+        self.tic_phys_addr = bus.resolve_single_span_phys(va, ByteLen::new(bytes));
+        self.tic_phys_span = self.tic_phys_addr.and_then(|pa| {
+            let start_pg = pa >> 12;
+            let end_pg = pa.saturating_add(bytes).saturating_sub(1) >> 12;
+            let cnt = u32::try_from(end_pg.saturating_sub(start_pg).saturating_add(1)).ok()?;
+            Some((start_pg, cnt))
+        });
+        if let Some(pa) = self.tic_phys_addr {
+            self.tic_phys_region_epochs = RegionEpochs::capture_from_phys_spans(bus, [(pa, bytes)]);
+        } else {
+            let mut spans = Vec::new();
+            if bus
+                .resolve_gpu_physical_ranges(va, ByteLen::new(bytes), &mut spans)
+                .is_ok()
+                && !spans.is_empty()
+            {
+                self.tic_phys_region_epochs =
+                    RegionEpochs::capture_from_phys_spans(bus, spans.iter().copied());
+            } else {
+                self.tic_phys_region_epochs = RegionEpochs::None;
+            }
+        }
+    }
+
+    pub(super) fn capture_tsc_phys_tracking(
+        &mut self,
+        va: GpuVAddr,
+        bytes: u64,
+        bus: &dyn GpuMemoryBus,
+    ) {
+        if bytes == 0 {
+            self.tsc_phys_addr = None;
+            self.tsc_phys_span = None;
+            self.tsc_phys_region_epochs = RegionEpochs::None;
+            return;
+        }
+        self.tsc_phys_addr = bus.resolve_single_span_phys(va, ByteLen::new(bytes));
+        self.tsc_phys_span = self.tsc_phys_addr.and_then(|pa| {
+            let start_pg = pa >> 12;
+            let end_pg = pa.saturating_add(bytes).saturating_sub(1) >> 12;
+            let cnt = u32::try_from(end_pg.saturating_sub(start_pg).saturating_add(1)).ok()?;
+            Some((start_pg, cnt))
+        });
+        if let Some(pa) = self.tsc_phys_addr {
+            self.tsc_phys_region_epochs = RegionEpochs::capture_from_phys_spans(bus, [(pa, bytes)]);
+        } else {
+            let mut spans = Vec::new();
+            if bus
+                .resolve_gpu_physical_ranges(va, ByteLen::new(bytes), &mut spans)
+                .is_ok()
+                && !spans.is_empty()
+            {
+                self.tsc_phys_region_epochs =
+                    RegionEpochs::capture_from_phys_spans(bus, spans.iter().copied());
+            } else {
+                self.tsc_phys_region_epochs = RegionEpochs::None;
+            }
+        }
     }
 }
 
@@ -2378,14 +2642,20 @@ mod tests {
             topology_epoch: 1,
             land_epoch: 1,
             follows_mirror: false,
+            followed_clean_keys: Vec::new(),
             seen_surfaces: SeenSurfaces::default(),
             last_drawn: Vec::new(),
+            deferred_dirty_writes: Vec::new(),
             tic_epoch: 1,
             tic_region_epochs: ArmedRegionEpochs::default(),
             tic_page_stamps: Arc::from([]),
             tic_armed_epoch: None,
             tic_checked_submit_seq: 0,
             tic_checked_global: None,
+            tic_checked_non_inline: None,
+            tic_checked_inline_seq: 0,
+            tic_phys_span: None,
+            tic_phys_region_epochs: RegionEpochs::None,
             tic_arm_retry_submit: 0,
             tic_raw_bytes: Vec::new(),
             tic_phys_addr: None,
@@ -2395,10 +2665,16 @@ mod tests {
             tsc_armed_epoch: None,
             tsc_checked_submit_seq: 0,
             tsc_checked_global: None,
+            tsc_checked_non_inline: None,
+            tsc_checked_inline_seq: 0,
+            tsc_phys_span: None,
+            tsc_phys_region_epochs: RegionEpochs::None,
             tsc_arm_retry_submit: 0,
             tsc_raw_bytes: Vec::new(),
             tsc_phys_addr: None,
             global_write_epoch: Some(1),
+            non_inline_write_epoch: None,
+            inline_page_seq: 0,
             armed_invalidation_epoch: Some(1),
             watched_armed_epoch: Some(1),
             watched_ranges: Vec::new(),

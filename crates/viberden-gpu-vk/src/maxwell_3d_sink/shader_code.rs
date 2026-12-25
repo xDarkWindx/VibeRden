@@ -15,6 +15,7 @@ use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 use super::cbufs::{read_cbuf_word, read_native_root_table_word};
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::effective_mapping_epochs;
+use super::texture_cache::WritesSeen;
 use crate::resident_surfaces::FxHashMap;
 
 /// A `ShaderBytecode` and its hash.
@@ -544,6 +545,22 @@ pub(crate) struct ShaderBytecodeCache {
 /// one that has none is `None`.
 pub(super) type ShadersWithTables = [Option<Arc<[u8]>>; 2];
 
+/// The mappings and the writes from before a program is read.
+#[derive(Clone, Copy)]
+struct BeforeRead {
+    mappings: (Option<u64>, Option<u64>),
+    writes: WritesSeen,
+}
+
+impl BeforeRead {
+    fn now(bus: &dyn GpuMemoryBus) -> Self {
+        Self {
+            mappings: effective_mapping_epochs(bus),
+            writes: WritesSeen::now(bus),
+        }
+    }
+}
+
 impl ShaderBytecodeCache {
     fn stage_tag(stage: ShaderStage) -> u8 {
         match stage {
@@ -642,12 +659,14 @@ impl ShaderBytecodeCache {
             }
             return None;
         }
+        // Read before the pages are looked at: a write from then on moves it again.
+        let cur_region = bus.region_write_epoch_for_gpu_range(gpu_va, len);
         if !entry.page_stamps.is_empty()
             && bus.validate_gpu_page_epochs_for_range(gpu_va, len, &entry.page_stamps)
         {
             entry.gmmu_gen = gmmu_gen;
             entry.host_epoch = host_epoch;
-            if let Some(ep) = bus.region_write_epoch_for_gpu_range(gpu_va, len) {
+            if let Some(ep) = cur_region {
                 entry.region_write_epoch = ep;
             }
             entry.global_write_epoch = cur_global;
@@ -661,6 +680,8 @@ impl ShaderBytecodeCache {
         None
     }
 
+    /// Keeps the program that `read` gave, unless memory has another one once its pages are
+    /// watched. The mappings are those of `before` it was read.
     #[expect(
         clippy::too_many_arguments,
         reason = "stores cached shader bytecode, precomputed digest, and page-coherence epochs"
@@ -674,17 +695,20 @@ impl ShaderBytecodeCache {
         digest: Option<ShaderBytecodeDigest>,
         code_hash: u64,
         has_brx: bool,
+        before: BeforeRead,
+        read: impl FnOnce(&mut dyn GpuMemoryBus) -> Result<Vec<u8>, GpuExecError>,
         bus: &mut dyn GpuMemoryBus,
     ) {
-        let (cur_gmmu, host_epoch) = effective_mapping_epochs(bus);
-        let Some(gmmu_gen) = cur_gmmu else {
+        let (Some(gmmu_gen), host_epoch) = before.mappings else {
             return;
         };
         let len = ByteLen::new(guest_byte_len);
+        // Read before the pages are watched: a store is told of and ends the watch before it is
+        // done, so that the program may still look the same below.
+        let global_write_epoch = bus.global_write_epoch();
         let Some(region_write_epoch) = bus.region_write_epoch_for_gpu_range(gpu_va, len) else {
             return;
         };
-        let global_write_epoch = bus.global_write_epoch();
         let page_stamps: Arc<[(PageIndex, ContentEpoch)]> = bus
             .arm_ro_gpu_range(gpu_va, len)
             .ok()
@@ -693,6 +717,9 @@ impl ShaderBytecodeCache {
         // Under fastmem (`armed_invalidation_epoch().is_some()`), CPU writes to unarmed/Volatile
         // pages bypass `write_epoch` and `region_write_epochs`. Never cache an unarmed shader.
         if bus.armed_invalidation_epoch().is_some() && page_stamps.is_empty() {
+            return;
+        }
+        if !before.writes.nobody_wrote(bus) && !read(bus).is_ok_and(|now| *now == *bytecode) {
             return;
         }
         if self.entries.len() >= MAX_SHADER_BYTECODE_CACHE_ENTRIES
@@ -822,6 +849,7 @@ impl ShaderBytecodeCache {
         }
 
         // Miss: attach jump tables once while recording exact cbuf/root-table dependencies.
+        let writes_seen = WritesSeen::now(bus);
         let mut buf = base_arc.to_vec();
         let mut raw_cbuf_spans: Vec<(u32, Maxwell3dConstBufferBinding, u64, u64)> = Vec::new();
         let mut root_deps: Vec<(u32, u32, u32)> = Vec::new();
@@ -883,6 +911,7 @@ impl ShaderBytecodeCache {
         if let (Some(gmmu_gen), Some(entry)) = (cur_gmmu, self.entries.get_mut(&key)) {
             let mut cbuf_deps = Vec::with_capacity(raw_cbuf_spans.len());
             let mut deps_ok = true;
+            let global_write_epoch = bus.global_write_epoch();
             let require_armed = bus.armed_invalidation_epoch().is_some();
             for (bank, cb, va_start, va_end) in raw_cbuf_spans {
                 let va = GpuVAddr::new(va_start);
@@ -891,6 +920,11 @@ impl ShaderBytecodeCache {
                     deps_ok = false;
                     break;
                 }
+                // Read before the pages are watched, like those of a program.
+                let Some(ep) = bus.region_write_epoch_for_gpu_range(va, len) else {
+                    deps_ok = false;
+                    break;
+                };
                 if require_armed {
                     let armed_ok = bus
                         .arm_ro_gpu_range(va, len)
@@ -902,13 +936,13 @@ impl ShaderBytecodeCache {
                         break;
                     }
                 }
-                if let Some(ep) = bus.region_write_epoch_for_gpu_range(va, len) {
-                    cbuf_deps.push((bank, cb, va, len, ep));
-                } else {
-                    deps_ok = false;
-                    break;
-                }
+                cbuf_deps.push((bank, cb, va, len, ep));
             }
+            // The numbers may count a write to a table that came after it was read.
+            deps_ok = deps_ok
+                && (writes_seen.nobody_wrote(bus)
+                    || (table_words.iter())
+                        .all(|words| words.are_bound(stage_cbufs, &mut self.scratch, bus)));
             entry.brx_variants.insert(
                 0,
                 CachedBrxVariant {
@@ -916,7 +950,7 @@ impl ShaderBytecodeCache {
                     digest,
                     gmmu_gen,
                     host_epoch: cur_host,
-                    global_write_epoch: bus.global_write_epoch(),
+                    global_write_epoch,
                     cbuf_deps: deps_ok.then_some(cbuf_deps),
                     root_deps,
                     table_words,
@@ -942,11 +976,15 @@ impl ShaderBytecodeCache {
         if let Some((arc, has_brx, digest, _)) = self.lookup_valid(key, gpu_va, bus) {
             return Ok((arc, has_brx, digest));
         }
-        let raw = if is_ampere {
-            fetch_ampere_shader_bytecode(gpu_va, expected_stage, bus)?
-        } else {
-            fetch_maxwell_shader_bytecode(gpu_va, expected_stage, bus)?
+        let before = BeforeRead::now(bus);
+        let read = |bus: &mut dyn GpuMemoryBus| {
+            if is_ampere {
+                fetch_ampere_shader_bytecode(gpu_va, expected_stage, bus)
+            } else {
+                fetch_maxwell_shader_bytecode(gpu_va, expected_stage, bus)
+            }
         };
+        let raw = read(bus)?;
         let code_slice = raw.get(MAXWELL_HEADER_BYTES..).unwrap_or_default();
         let has_brx = if is_ampere {
             ampere_code_has_brx(code_slice)
@@ -976,6 +1014,8 @@ impl ShaderBytecodeCache {
             digest,
             0,
             has_brx,
+            before,
+            read,
             bus,
         );
         Ok((arc, has_brx, digest))
@@ -995,11 +1035,15 @@ impl ShaderBytecodeCache {
         if let Some((arc, has_brx, _, code_hash)) = self.lookup_valid(key, program_va, bus) {
             return Ok((arc, has_brx, code_hash));
         }
-        let raw = if is_ampere {
-            fetch_ampere_sass_instructions(program_va, bus)?
-        } else {
-            fetch_maxwell_sass_bundles(program_va, bus)?
+        let before = BeforeRead::now(bus);
+        let read = |bus: &mut dyn GpuMemoryBus| {
+            if is_ampere {
+                fetch_ampere_sass_instructions(program_va, bus)
+            } else {
+                fetch_maxwell_sass_bundles(program_va, bus)
+            }
         };
+        let raw = read(bus)?;
         let has_brx = if is_ampere {
             ampere_code_has_brx(&raw)
         } else {
@@ -1016,6 +1060,8 @@ impl ShaderBytecodeCache {
             None,
             code_hash,
             has_brx,
+            before,
+            read,
             bus,
         );
         Ok((arc, has_brx, code_hash))
@@ -1038,4 +1084,51 @@ pub(super) fn empty_ampere_fragment_shader() -> Vec<u8> {
         AMPERE_EXIT,
     ]));
     shader
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_in_the_middle_of_a_look_at_a_program_is_found_by_the_next_one() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        // In both regions, and in one.
+        let places = [(PAGES / 2 * PAGE - 0x80, 0x100), (5 * PAGE, 0x1800)];
+        for (seed, (at, len)) in (0..600).flat_map(|seed| places.map(|place| (seed, place))) {
+            let mut bus = RacingBus::new(seed);
+            let mut cache = ShaderBytecodeCache::default();
+            let address = GpuVAddr::new(VA + at as u64);
+            let key = ShaderBytecodeCacheKey {
+                gpu_va: address.get(),
+                stage_tag: 0,
+                is_ampere: false,
+            };
+            let mut look = |bus: &mut RacingBus| -> Arc<[u8]> {
+                if let Some((program, ..)) = cache.lookup_valid(key, address, bus) {
+                    return program;
+                }
+                let before = BeforeRead::now(bus);
+                let read = |bus: &mut dyn GpuMemoryBus| {
+                    let mut program = vec![0; len];
+                    bus.read_gpu(address, &mut program).map(|()| program)
+                };
+                let program: Arc<[u8]> = Arc::from(read(bus).unwrap());
+                let kept = Arc::clone(&program);
+                cache.store(
+                    key, address, len as u64, kept, None, 0, false, before, read, bus,
+                );
+                program
+            };
+            for round in 0..80 {
+                bus.race();
+                for _ in 0..=bus.roll(2) {
+                    let _ = look(&mut bus);
+                }
+                bus.settle();
+                let seen = look(&mut bus);
+                assert!(*seen == bus.ram()[at..at + len], "{seed} {at:#x} {round}");
+            }
+        }
+    }
 }

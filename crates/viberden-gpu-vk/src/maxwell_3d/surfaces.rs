@@ -222,6 +222,9 @@ impl Maxwell3dVkSession {
             return Ok(Some(h));
         }
         let t_surf = Instant::now();
+            if (self.resident_surfaces.get_by_handle(h)).is_some_and(|s| !s.supports_storage) {
+                return Err(E::UnsupportedDeviceFeature("storage_image_format"));
+            }
         let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
         if !overlap_retired.is_empty() {
             self.perf

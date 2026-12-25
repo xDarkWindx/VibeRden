@@ -463,7 +463,9 @@ impl VkMaxwell3dSink {
                         let mut layer_phys_ranges: Vec<Vec<(u64, u64)>> =
                             Vec::with_capacity(layout.slice_ranges.len());
                         let mut all_phys: Vec<(u64, u64)> = Vec::new();
-                        if layout.slice_ranges.is_empty() {
+                        if layout.slice_ranges.is_empty()
+                            || formats.get(&storage_vk_format) != Some(&true)
+                        {
                             return Ok(None);
                         }
                         for &sr in &layout.slice_ranges {
@@ -529,13 +531,17 @@ impl VkMaxwell3dSink {
                             } else {
                                 false
                             };
+            // Copies what the worker knows of the formats, if that was not done yet.
+            let _ = self.lookup_color_supports_storage(vk::Format::R8G8B8A8_UNORM);
                             if !width_ok {
                                 continue;
                             }
                             let fmt_ok = snap.base_format == storage_vk_format
                                 || crate::resources::compatible_formats_for(snap.base_format)
                                     .contains(&storage_vk_format);
+                let formats = &self.local_format_storage_cache;
                             if !fmt_ok {
+                let mut found: Vec<ResidentSurfaceKey> = Vec::new();
                                 continue;
                             }
                             let phys_ok = snap.key.phys_ranges.as_ref() == all_phys.as_slice()
@@ -611,10 +617,14 @@ impl VkMaxwell3dSink {
                                 crate::kepler_compute_sink::ResidentStorageMatch::AfterHandOver,
                             ));
                         }
-                        if overlaps_promoted || overlaps_other_dirty {
+                        let there = surfaces.get(&key);
+                        if overlaps_promoted
+                            || overlaps_other_dirty
+                            || there.is_some_and(|s| !s.supports_storage)
+                        {
                             return Ok(None);
                         }
-                        let exact_fresh = surfaces.get(&key).is_some_and(|s| is_snap_fresh(s, bus));
+                        let exact_fresh = there.is_some_and(|s| is_snap_fresh(s, bus));
                         let mut page_stamps_vec = Vec::new();
                         let (need_initial_pixels, region_write_epoch) = if exact_fresh {
                             (false, None)
@@ -637,6 +647,7 @@ impl VkMaxwell3dSink {
                                 None
                             };
                             (true, rwe)
+                                found.push(snap.key.clone());
                         };
                         promoted_phys.push(Arc::clone(&key.phys_ranges));
                         Ok(Some(
@@ -675,7 +686,14 @@ impl VkMaxwell3dSink {
                     full_overwrite: false,
                     image: Some((TargetFormat::Color(format), &packing)),
                 };
-                match self.try_hand_over(&next, &[], &[], &target, bus)? {
+                let kept: Vec<NextSurface<'_>> = (found.iter())
+                    .map(|key| NextSurface {
+                        key,
+                        full_overwrite: false,
+                        image: None,
+                    })
+                    .collect();
+                match self.try_hand_over(&next, &kept, &[], &target, bus)? {
                     HandedOver::Done => snapshots = self.mirror.list(),
                     HandedOver::Refused(why) => {
                         let surfaces = self.mirror.surfaces(&snapshots);
@@ -727,6 +745,7 @@ impl VkMaxwell3dSink {
                     as_tex_hits: &self.resident_rt_as_tex_hits,
                     feedback_copies: &self.resident_rt_feedback_copies,
                     skipped_stale_resident: false,
+                        found.push(key.clone());
                     any_clean_resident_hit: false,
                     converts_with_gob_swap: self
                         .image_alias_on_gpu

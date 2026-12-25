@@ -152,6 +152,9 @@ impl DirtySsboRecord {
             let piece = |offset: u64| self.entry_base.saturating_add(offset) / PIECE_BYTES;
             pieces.extend(piece(start)..=piece(end.saturating_sub(1)));
         }
+        // Pages that are apart in memory may be on one piece.
+        pieces.sort_unstable();
+        pieces.dedup();
         let step = PIECE_BYTES << self.parts_taken.min(MAX_PIECES_LOG2);
         let mut part = Vec::new();
         let mut next = asked;
@@ -776,6 +779,25 @@ mod tests {
         assert!(index.begin_early_land(7, 1, &all, &all).is_none());
         let rest = [(PIECE_BYTES, size)];
         assert!(index.begin_early_land(7, 1, &all, &rest).is_some());
+    }
+
+    #[test]
+    fn a_piece_that_is_apart_in_memory_was_read_once() {
+        let index = DirtySsboIndex::default();
+        let all = [(0, 3 * LARGE)];
+        let apart = [(0, 5 * LARGE, LARGE), (LARGE, 9 * LARGE, 2 * LARGE)];
+        index.insert_dirty_spans(0, 7, 1, &all, &all, &apart);
+        let (_, pieces) = (index.records())
+            .take_for(7, &[(5 * LARGE, LARGE), (9 * LARGE, LARGE)])
+            .unwrap();
+        let asked: Vec<u64> = (0..2 * LARGE)
+            .step_by(0x1000)
+            .map(|at| at / PIECE_BYTES)
+            .collect();
+        assert_eq!(
+            pieces,
+            BTreeSet::from_iter(asked).into_iter().collect::<Vec<_>>()
+        );
     }
 
     #[test]

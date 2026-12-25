@@ -6,13 +6,13 @@ use ash::vk;
 use super::recent_pool::{Kept, RecentPool};
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{
-    FxHashMap, ResidentSurfaceEntry, ResidentSurfacePackingMeta, ResidentSurfaceViewKey,
+    FxHashMap, ResidentSurfaceEntry, ResidentSurfaceViewKey,
 };
 
 /// Images to keep: more than the targets that a frame replaces.
-const MAX_IMAGES: usize = 128;
+const MAX_IMAGES: usize = 512;
 /// Device memory to keep.
-const MAX_BYTES: usize = 256 << 20;
+const MAX_BYTES: usize = 512 << 20;
 
 /// What makes the image of one target fit for another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,7 @@ pub(super) struct SurfaceImageShape {
     pub(super) sample_count: Maxwell3dSampleCount,
     pub(super) supports_storage: bool,
     pub(super) is_depth_stencil: bool,
+    pub(super) cube_compatible: bool,
 }
 
 /// The image of a target that is gone, with its views.
@@ -83,11 +84,7 @@ impl SurfaceImagePool {
     ) -> Option<ResidentSurfaceEntry> {
         let fits = !surface.key.is_3d
             && surface.key.depth <= 1
-            && surface.footprint_bytes <= MAX_BYTES
-            && !matches!(
-                surface.packing_meta,
-                ResidentSurfacePackingMeta::Layers { .. }
-            );
+            && surface.footprint_bytes <= MAX_BYTES;
         if !fits {
             return Some(surface);
         }
@@ -100,6 +97,7 @@ impl SurfaceImagePool {
                 sample_count: surface.key.sample_count,
                 supports_storage: surface.supports_storage,
                 is_depth_stencil: surface.key.is_depth_stencil,
+                cube_compatible: surface.key.may_be_cubes(),
             },
             bytes: surface.footprint_bytes,
             image: surface.image,
@@ -181,6 +179,7 @@ mod tests {
             sample_count: Maxwell3dSampleCount::S1,
             supports_storage: true,
             is_depth_stencil: false,
+            cube_compatible: false,
         }
     }
 

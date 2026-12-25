@@ -167,6 +167,7 @@ impl Maxwell3dVkSession {
             sample_count: key.sample_count,
             supports_storage,
             is_depth_stencil: false,
+            cube_compatible: key.may_be_cubes(),
         };
         let pooled = (!key.is_3d)
             .then(|| self.surface_image_pool.take(&shape))
@@ -240,8 +241,26 @@ impl Maxwell3dVkSession {
                 .fetch_add(overlap_retired.len() as u64, Ordering::Relaxed);
             self.retire_resident_surfaces(overlap_retired)?;
         }
-        let footprint_bytes = surface_bytes(key);
-        let (image, memory) = self.create_color_surface_image(key, vk_format)?;
+        let (footprint_bytes, layers) = (surface_bytes(key), key.array_layers.max(1));
+        let shape = SurfaceImageShape {
+            width: key.width,
+            height: key.height,
+            array_layers: layers,
+            base_format: vk_format,
+            sample_count: key.sample_count,
+            supports_storage: true,
+            is_depth_stencil: false,
+            cube_compatible: key.may_be_cubes(),
+        };
+        let pooled = (!key.is_3d)
+            .then(|| self.surface_image_pool.take(&shape))
+            .flatten();
+        let (image, memory, views) = if let Some(pooled) = pooled {
+            (pooled.image, pooled.memory, pooled.views)
+        } else {
+            let (image, memory) = self.create_color_surface_image(key, vk_format)?;
+            (image, memory, FxHashMap::default())
+        };
         let image_id = image_id.unwrap_or_else(|| self.resident_surfaces.allocate_image_id());
         let entry = ResidentSurfaceEntry {
             handle: None,
@@ -251,7 +270,7 @@ impl Maxwell3dVkSession {
             base_format: vk_format,
             supports_storage: true,
             current_layout: Lay::UNDEFINED,
-            views: FxHashMap::default(),
+            views,
             content: SurfaceContent::default(),
             image_id,
             region_write_epoch: None,
@@ -346,6 +365,7 @@ impl Maxwell3dVkSession {
             sample_count: key.sample_count,
             supports_storage: false,
             is_depth_stencil: true,
+            cube_compatible: key.may_be_cubes(),
         };
         let (image, memory, views) = if let Some(pooled) = self.surface_image_pool.take(&shape) {
             (pooled.image, pooled.memory, pooled.views)

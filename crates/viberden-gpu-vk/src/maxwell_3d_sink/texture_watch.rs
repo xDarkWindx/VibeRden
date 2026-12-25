@@ -9,7 +9,7 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::ranges::{MappedPart, all_mapping_epochs, effective_mapping_epochs, mapped_parts};
-use super::texture_cache::RegionEpochs;
+use super::texture_cache::{RegionEpochs, WritesSeen};
 
 type PageStamps = Arc<[(PageIndex, ContentEpoch)]>;
 
@@ -46,17 +46,18 @@ impl TextureWatch {
     ) -> Result<Option<Self>, GpuExecError> {
         let len = ByteLen::new(footprint);
         // A write between these epochs and the watch then shows as one after it.
+        let writes_seen = WritesSeen::now(bus);
         let write_epoch = write_epoch(address, len, bus);
         let (gmmu_epoch, host_epoch) = effective_mapping_epochs(bus);
         let stamps = match bus.arm_ro_gpu_range(address, len) {
             Err(GpuExecError::UnmappedGpuVa { .. }) if is_sparse => {
-                return Self::of_parts(address, footprint, bus);
+                return Self::of_parts(address, footprint, writes_seen, bus);
             }
             Err(GpuExecError::UnmappedGpuVa { .. }) => None,
             stamps => stamps?,
         };
         Ok(stamps.map(|stamps| Self {
-            regions: RegionEpochs::capture(bus, &stamps),
+            regions: RegionEpochs::capture(bus, &stamps).read_since(writes_seen, bus),
             stamps: Arc::from(stamps),
             write_epoch,
             gmmu_epoch,
@@ -68,6 +69,7 @@ impl TextureWatch {
     fn of_parts(
         address: GpuVAddr,
         footprint: u64,
+        writes_seen: WritesSeen,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<Self>, GpuExecError> {
         let (gmmu_epoch, host_epoch) = all_mapping_epochs(bus);
@@ -88,7 +90,7 @@ impl TextureWatch {
             }
         }
         Ok(Some(Self {
-            regions: RegionEpochs::capture(bus, &stamps),
+            regions: RegionEpochs::capture(bus, &stamps).read_since(writes_seen, bus),
             stamps: Arc::from(stamps),
             write_epoch: None,
             gmmu_epoch,
@@ -197,4 +199,47 @@ impl TextureWatch {
 fn write_epoch(address: GpuVAddr, len: ByteLen, bus: &dyn GpuMemoryBus) -> Option<u64> {
     bus.region_write_epoch_for_gpu_range(address, len)
         .or_else(|| bus.global_write_epoch())
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_gpu_core::maxwell::GpuMemoryReader;
+
+    use super::*;
+
+    #[test]
+    fn a_write_in_the_middle_of_a_look_at_a_texture_is_found_by_the_next_one() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        // In both regions, and in one.
+        for (seed, page) in (0..600).flat_map(|seed| [(seed, PAGES / 2 - 2), (seed, PAGES / 2)]) {
+            let mut bus = RacingBus::new(seed);
+            let (at, len) = (page * PAGE, 3 * PAGE);
+            let address = GpuVAddr::new(VA + at as u64);
+            let mut held: Option<(TextureWatch, Vec<u8>)> = None;
+            let mut look = |bus: &mut RacingBus| {
+                if let Some((watch, texels)) = &mut held
+                    && matches!(
+                        watch.check(address, len as u64, bus),
+                        Watched::Untouched | Watched::Unchanged
+                    )
+                {
+                    return texels.clone();
+                }
+                let watch = TextureWatch::new(address, len as u64, false, bus).unwrap();
+                let mut texels = vec![0; len];
+                bus.read_gpu(address, &mut texels).unwrap();
+                held = Some((watch.unwrap(), texels.clone()));
+                texels
+            };
+            for round in 0..80 {
+                bus.race();
+                for _ in 0..=bus.roll(2) {
+                    let _ = look(&mut bus);
+                }
+                bus.settle();
+                let seen = look(&mut bus);
+                assert!(seen == bus.ram()[at..at + len], "{seed} {page} {round}");
+            }
+        }
+    }
 }

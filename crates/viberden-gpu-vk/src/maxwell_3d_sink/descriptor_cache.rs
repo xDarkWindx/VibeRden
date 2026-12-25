@@ -15,7 +15,7 @@ use super::ranges::{
     PhysRangeList, all_mapping_epochs, effective_mapping_epochs, page_stamps_overlap_phys,
     va_range_overlaps_any,
 };
-use super::texture_cache::RegionEpochs;
+use super::texture_cache::{RegionEpochs, WritesSeen};
 use super::tic::{
     DESCRIPTOR_BYTES, DecodedTexture2d, build_sampler_from_tsc, compute_tic_cache_footprint,
     read_descriptor_words,
@@ -216,6 +216,7 @@ impl DescriptorPoolCache {
         if dirty_ssbos.overlaps_va(page_va, 4096) {
             return None;
         }
+        let writes_seen = WritesSeen::now(bus);
         let stamps = bus
             .arm_ro_gpu_range(GpuVAddr::new(page_va), ByteLen::new(4096))
             .ok()??;
@@ -223,7 +224,11 @@ impl DescriptorPoolCache {
             return None;
         };
         let reg_idx = usize::try_from(stamp.0.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT).ok()?;
-        let reg_ep = bus.physical_region_write_epoch(reg_idx)?;
+        let mut reg_ep = bus.physical_region_write_epoch(reg_idx)?;
+        if !writes_seen.nobody_wrote(bus) {
+            // It may count a write to the page since that is watched: the next check looks at it.
+            reg_ep = u64::MAX;
+        }
         Some((reg_idx, reg_ep, stamp))
     }
 
@@ -251,17 +256,17 @@ impl DescriptorPoolCache {
             let need_recheck = page.validated_at_global != cur_global
                 || (page.shared_write_page && page.validated_at_submit != self.submit_seq);
             if need_recheck {
+                // Read before the page is looked at: a write from then on moves it again.
+                let region_epoch = bus.physical_region_write_epoch(page.region_idx);
                 if page.shared_write_page {
                     page.dirty_mask = u128::MAX;
                     page.validated_at_global = cur_global;
                     page.validated_at_submit = self.submit_seq;
-                } else if bus.physical_region_write_epoch(page.region_idx)
-                    == Some(page.region_epoch)
-                {
+                } else if region_epoch == Some(page.region_epoch) {
                     page.validated_at_global = cur_global;
                     page.validated_at_submit = self.submit_seq;
                 } else if bus.validate_gpu_page_epochs(&[page.page_stamp]) {
-                    if let Some(ep) = bus.physical_region_write_epoch(page.region_idx) {
+                    if let Some(ep) = region_epoch {
                         page.region_epoch = ep;
                     }
                     page.validated_at_global = cur_global;
@@ -422,15 +427,17 @@ impl DescriptorPoolCache {
             && (page.validated_at_global != cur_global
                 || (page.shared_write_page && page.validated_at_submit != self.submit_seq))
         {
+            // Read before the page is looked at, like for the samplers.
+            let region_epoch = bus.physical_region_write_epoch(page.region_idx);
             if page.shared_write_page {
                 page.dirty_mask = u128::MAX;
                 page.validated_at_global = cur_global;
                 page.validated_at_submit = self.submit_seq;
-            } else if bus.physical_region_write_epoch(page.region_idx) == Some(page.region_epoch) {
+            } else if region_epoch == Some(page.region_epoch) {
                 page.validated_at_global = cur_global;
                 page.validated_at_submit = self.submit_seq;
             } else if bus.validate_gpu_page_epochs(&[page.page_stamp]) {
-                if let Some(ep) = bus.physical_region_write_epoch(page.region_idx) {
+                if let Some(ep) = region_epoch {
                     page.region_epoch = ep;
                 }
                 page.validated_at_global = cur_global;
@@ -570,4 +577,59 @@ pub(crate) fn tic_raw_address_is_unmapped(words: &[u32; 8], bus: &mut dyn GpuMem
     }
     let mut probe = [0u8; 1];
     bus.read_gpu(addr, &mut probe).is_err()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_in_the_middle_of_a_look_at_a_descriptor_is_found_by_the_next_one() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        let pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(VA),
+            limit: u32::try_from(PAGES * PAGE / 32 - 1).unwrap(),
+        };
+        for seed in 0..2_000 {
+            let mut bus = RacingBus::new(seed);
+            let mut cache = DescriptorPoolCache::default();
+            let nothing = DirtySsboIndex::default();
+            for round in 0..80 {
+                if bus.roll(3) == 0 {
+                    cache.on_submit_boundary();
+                }
+                // Few of them, in pages of both regions, so that they come again.
+                let page = PAGES / 2 - 2 + usize::try_from(bus.roll(4)).unwrap();
+                let slot = page * PAGE / 32 + 2 * usize::try_from(bus.roll(4)).unwrap();
+                let is_sampler = bus.roll(2) == 0;
+                // `None` for one that makes no sampler.
+                let look = |cache: &mut DescriptorPoolCache, bus: &mut RacingBus| {
+                    let global = bus.global_write_epoch().unwrap();
+                    let slot = u32::try_from(slot).unwrap();
+                    if is_sampler {
+                        let found = cache.get_sampler(pool, slot, global, &nothing, bus);
+                        found.ok().map(|found| found.unwrap().3.1)
+                    } else {
+                        let found = cache.get_tic_slot_mut(pool, slot, global, &nothing, bus, None);
+                        found.ok().map(|found| found.unwrap().3.1)
+                    }
+                };
+                bus.race();
+                for _ in 0..=bus.roll(2) {
+                    let _ = look(&mut cache, &mut bus);
+                }
+                if bus.settle() {
+                    cache.on_submit_boundary();
+                }
+                if let Some(seen) = look(&mut cache, &mut bus) {
+                    let words = bus.ram()[slot * 32..][..32].as_chunks::<4>().0;
+                    assert!(
+                        (words.iter().zip(seen))
+                            .all(|(raw, word)| u32::from_le_bytes(*raw) == word),
+                        "{seed} {round}"
+                    );
+                }
+            }
+        }
+    }
 }

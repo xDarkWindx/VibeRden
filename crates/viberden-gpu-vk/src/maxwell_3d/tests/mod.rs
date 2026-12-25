@@ -1,5 +1,6 @@
 //! Session tests by subject, with the shader encoders and layouts they share.
 
+mod compute;
 mod draw;
 mod formats;
 mod pipeline;

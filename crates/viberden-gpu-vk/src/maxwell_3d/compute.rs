@@ -25,6 +25,7 @@ use super::requests::{
 use super::texel_buffers::{TexelBufferUse, view_of_texels};
 use super::{DirtySurfaceRanges, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::context_probe::vk_err;
+use crate::kepler_compute_sink::{TransientImage, TransientTexelBuffer};
 use crate::maxwell_3d_state::{
     Maxwell3dMipCopyRegion, Maxwell3dTextureUpload, ResidentImageViewKey, ResidentTextureImage,
     ResidentTextureKey, tex_target_to_vk_types,
@@ -48,6 +49,46 @@ pub(super) struct ResidentComputeState {
     )>,
     pub(super) img_upload_staging_pool: Vec<VkBufferEntry>,
     pub(super) img_readback_staging_pool: Vec<VkBufferEntry>,
+}
+
+/// What a dispatch made for itself, until the batch or a pool takes it.
+struct DispatchObjects {
+    transient: DrawTransient,
+    ssbos: Vec<(u32, VkBufferEntry, usize, bool)>,
+    storage_images: Vec<TransientImage>,
+    texel_buffers: Vec<TransientTexelBuffer>,
+    sampled_images: Vec<TransientImage>,
+    descriptors: vk::DescriptorPool,
+    /// Content of the textures in the cache whose texels are not in a command buffer yet.
+    unsent_textures: Vec<u64>,
+}
+
+impl DispatchObjects {
+    const fn empty() -> Self {
+        Self {
+            transient: DrawTransient::empty(),
+            ssbos: Vec::new(),
+            storage_images: Vec::new(),
+            texel_buffers: Vec::new(),
+            sampled_images: Vec::new(),
+            descriptors: vk::DescriptorPool::null(),
+            unsent_textures: Vec::new(),
+        }
+    }
+
+    /// Everything, for the end of the batch.
+    fn into_transient(self) -> DrawTransient {
+        let mut transient = self.transient;
+        let ssbos = self.ssbos.into_iter().map(|(_, buffer, ..)| buffer);
+        transient.compute_ssbo_bufs.extend(ssbos);
+        (transient.compute_transient_images).extend(self.storage_images);
+        (transient.compute_transient_images).extend(self.sampled_images);
+        (transient.compute_texel_buffers).extend(self.texel_buffers);
+        if self.descriptors != vk::DescriptorPool::null() {
+            transient.extra_desc_pools.push(self.descriptors);
+        }
+        transient
+    }
 }
 
 impl ResidentComputeState {
@@ -91,23 +132,10 @@ impl Maxwell3dVkSession {
 
     /// Executes a Kepler/Ampere compute dispatch directly on the 3D Vulkan device and queue so
     /// resident Color RTs and cached SSBOs stay in VRAM without CPU landings or unswizzle copies.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "orchestrates resident compute pipeline, VRAM storage image & SSBO binding, and sparse readback"
-    )]
     pub(crate) fn execute_resident_compute_dispatch(
         &mut self,
         req: &ResidentComputeReq,
     ) -> Res<ResidentComputeOutput> {
-        use crate::kepler_compute_sink::{
-            ComputePipelineKey, HOST_VISIBLE_COHERENT, ImageBarrierSpec, SAMPLED_IMG_USAGE,
-            SHADER_READ_WRITE_ACCESS, STORAGE_IMG_USAGE, TransientImage, TransientImageDesc,
-            cmd_image_layout_barrier, create_compute_pipeline, create_transient_image_pooled,
-            take_pooled_buffer,
-        };
-
-        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-        let mut transient = DrawTransient::empty();
         if !req.evict_texture_content_ids.is_empty() {
             let mut retired_textures = Vec::new();
             self.evict_resident_textures_by_content_ids(
@@ -119,6 +147,44 @@ impl Maxwell3dVkSession {
                 ..DrawTransient::empty()
             });
         }
+        let mut objects = DispatchObjects::empty();
+        let output = self.run_resident_compute_dispatch(req, &mut objects);
+        if output.is_err() {
+            // Commands that name them may be in the open batch already.
+            let unsent = std::mem::take(&mut objects.unsent_textures);
+            let retired = &mut objects.transient.retired_textures;
+            self.evict_resident_textures_by_content_ids(&unsent, retired);
+            self.retire(objects.into_transient());
+        }
+        output
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates resident compute pipeline, VRAM storage image & SSBO binding, and sparse readback"
+    )]
+    fn run_resident_compute_dispatch(
+        &mut self,
+        req: &ResidentComputeReq,
+        objects: &mut DispatchObjects,
+    ) -> Res<ResidentComputeOutput> {
+        use crate::kepler_compute_sink::{
+            ComputePipelineKey, HOST_VISIBLE_COHERENT, ImageBarrierSpec, SAMPLED_IMG_USAGE,
+            SHADER_READ_WRITE_ACCESS, STORAGE_IMG_USAGE, TransientImageDesc,
+            cmd_image_layout_barrier, create_compute_pipeline, create_transient_image_pooled,
+            take_pooled_buffer,
+        };
+
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let DispatchObjects {
+            transient,
+            ssbos: inline_ssbo_bufs,
+            storage_images: inline_storage_imgs,
+            texel_buffers: inline_texel_bufs,
+            sampled_images: inline_sampled_imgs,
+            descriptors,
+            unsent_textures,
+        } = objects;
 
         // 1. Apply any pending SSBO uploads/patches/evictions before binding descriptors.
         self.upload_resident_ssbos(&req.ssbo_updates)?;
@@ -202,7 +268,6 @@ impl Maxwell3dVkSession {
 
         // 3. Populate buffers (UBOs via the upload arena), resident VRAM storage images, and inline fallback images.
         let mut ubo_descs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::with_capacity(req.ubos.len());
-        let mut inline_ssbo_bufs: Vec<(u32, VkBufferEntry, usize, bool)> = Vec::new();
         let mut ssbo_descs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::new();
         let mut texels_in_buffers: Vec<(u32, vk::Buffer, u64, u64)> = Vec::new();
         let mut storage_texel_views: Vec<(u32, vk::BufferView)> = Vec::new();
@@ -217,10 +282,6 @@ impl Maxwell3dVkSession {
             vk::ImageLayout,
             vk::ImageAspectFlags,
         )> = Vec::new();
-        let mut inline_storage_imgs: Vec<TransientImage> = Vec::new();
-        let mut inline_texel_bufs: Vec<crate::kepler_compute_sink::TransientTexelBuffer> =
-            Vec::new();
-        let mut inline_sampled_imgs: Vec<TransientImage> = Vec::new();
         let mut uniform_texel_views: Vec<(u32, vk::BufferView)> = Vec::new();
         let mut resident_sampled_samplers: Vec<Option<vk::Sampler>> =
             Vec::with_capacity(req.sampled_textures.len());
@@ -336,7 +397,7 @@ impl Maxwell3dVkSession {
                         swizzle: tex.swizzle,
                         view_type: asm.view_type,
                     },
-                    &mut transient,
+                    transient,
                     &mut cp_mip_chain_copies,
                 )?;
                 resident_static_sampled_views.push((tex.binding, view, sampler));
@@ -464,6 +525,7 @@ impl Maxwell3dVkSession {
                     astc_gpu_block_dims: None,
                 });
                 let _ = img.image;
+                unsent_textures.push(res_key.content_id);
                 self.insert_resident_texture(res_key, img, &mut transient.retired_textures);
                 resident_static_sampled_views.push((tex.binding, view, sampler));
             }
@@ -497,7 +559,7 @@ impl Maxwell3dVkSession {
                                 min_ubo_align,
                                 vk::BufferUsageFlags::UNIFORM_BUFFER,
                                 host_flags,
-                                &mut transient,
+                                transient,
                             )?;
                             ubo_descs.push((*binding, vk_buf, offset, size));
                         }
@@ -967,27 +1029,8 @@ impl Maxwell3dVkSession {
             Ok((desc_pool, set))
         })();
 
-        let (desc_pool, desc_set) = match setup_res {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(ctx) = self.context.as_ref() {
-                    for (_, b, _, _) in inline_ssbo_bufs {
-                        b.destroy(ctx);
-                    }
-                    for img in inline_storage_imgs {
-                        img.destroy(ctx);
-                    }
-                    for tb in inline_texel_bufs {
-                        tb.destroy(ctx);
-                    }
-                    for img in inline_sampled_imgs {
-                        img.destroy(ctx);
-                    }
-                }
-                self.retire(transient);
-                return Err(e);
-            }
-        };
+        let desc_set;
+        (*descriptors, desc_set) = setup_res?;
 
         // 4. Write descriptor set and record compute dispatch into the active 3D command buffer.
         if desc_set != vk::DescriptorSet::null() {
@@ -1027,7 +1070,7 @@ impl Maxwell3dVkSession {
                         .image_layout(Lay::GENERAL),
                 );
             }
-            for img in &inline_storage_imgs {
+            for img in &*inline_storage_imgs {
                 img_infos.push(
                     vk::DescriptorImageInfo::default()
                         .image_view(img.view)
@@ -1050,7 +1093,7 @@ impl Maxwell3dVkSession {
                         .image_layout(Lay::SHADER_READ_ONLY_OPTIMAL),
                 );
             }
-            for img in &inline_sampled_imgs {
+            for img in &*inline_sampled_imgs {
                 img_infos.push(
                     vk::DescriptorImageInfo::default()
                         .sampler(img.sampler.unwrap_or(vk::Sampler::null()))
@@ -1096,7 +1139,7 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
-            for img in &inline_storage_imgs {
+            for img in &*inline_storage_imgs {
                 if let Some(info) = next_img_info.next() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
@@ -1141,7 +1184,7 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
-            for img in &inline_sampled_imgs {
+            for img in &*inline_sampled_imgs {
                 if let Some(info) = next_img_info.next() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
@@ -1398,8 +1441,9 @@ impl Maxwell3dVkSession {
                     dev,
                     cb,
                     &cp_static_tex_uploads,
-                    &mut transient,
+                    transient,
                 )?;
+                unsent_textures.clear();
             }
 
             // Transition resident VRAM sampled textures into their sampled layout (zero landing!).
@@ -1728,22 +1772,8 @@ impl Maxwell3dVkSession {
                     .mark_dirty_range(content_id, dirty_start, dirty_len)?;
             }
             let newly_dirty_surfaces = self.note_written_images(&resident_storage_views);
-            for (_, b, _, _) in inline_ssbo_bufs {
-                self.pending_transient.compute_ssbo_bufs.push(b);
-            }
-            self.pending_transient
-                .compute_transient_images
-                .extend(inline_storage_imgs);
-            self.pending_transient
-                .compute_texel_buffers
-                .extend(inline_texel_bufs);
-            self.pending_transient
-                .compute_transient_images
-                .extend(inline_sampled_imgs);
-            if desc_pool != vk::DescriptorPool::null() {
-                self.pending_transient.extra_desc_pools.push(desc_pool);
-            }
-            self.pending_transient.merge_from(&mut transient);
+            let mut used = std::mem::replace(objects, DispatchObjects::empty()).into_transient();
+            self.pending_transient.merge_from(&mut used);
             self.pending_ops = self.pending_ops.saturating_add(1);
             self.resident_ssbos
                 .ask_early_copies(&req.eager_readback_ids);
@@ -1769,39 +1799,43 @@ impl Maxwell3dVkSession {
         };
         if submit_res.is_ok() {
             self.pending_coherence_commits.clear();
-            let _ = self.wait_all_in_flight_batches();
         } else {
             self.rollback_pending_coherence();
         }
-
+        let done = submit_res.and_then(|()| self.wait_all_in_flight_batches());
         let mut prev = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
-        self.recycle_transient(&mut prev);
-        self.recycle_transient(&mut transient);
-        self.reset_transient_draw_pools();
         self.pending_ops = 0;
+        if let Err(err) = done {
+            self.retire(prev);
+            self.reset_transient_draw_pools();
+            return Err(err);
+        }
+        self.recycle_transient(&mut prev);
+        self.recycle_transient(transient);
+        self.reset_transient_draw_pools();
 
         // Collect readbacks before recycling pooled compute buffers/images.
-        let output_res: Res<ResidentComputeOutput> = submit_res.and_then(|()| {
+        let output_res = (|| -> Res<ResidentComputeOutput> {
             for &(_, content_id, dirty_start, dirty_len) in &resident_writable_ssbos {
                 self.resident_ssbos
                     .mark_dirty_range(content_id, dirty_start, dirty_len)?;
             }
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let mut inline_ssbo_readbacks = Vec::new();
-            for &(binding, ref buf, len, writable) in &inline_ssbo_bufs {
+            for &(binding, ref buf, len, writable) in &*inline_ssbo_bufs {
                 if writable {
                     inline_ssbo_readbacks.push((binding, buf.read_host(ctx, len)?));
                 }
             }
             let mut image_readbacks = Vec::new();
-            for img in &inline_storage_imgs {
+            for img in &*inline_storage_imgs {
                 if img.writable
                     && let Some(staging) = img.staging.as_ref()
                 {
                     image_readbacks.push((img.binding, staging.read_host(ctx, img.byte_len)?));
                 }
             }
-            for tb in &inline_texel_bufs {
+            for tb in &*inline_texel_bufs {
                 if tb.writable {
                     image_readbacks.push((tb.binding, tb.buffer.read_host(ctx, tb.byte_len)?));
                 }
@@ -1813,7 +1847,7 @@ impl Maxwell3dVkSession {
                 newly_dirty_surfaces: Vec::new(),
                 defer_status: sync_reason,
             })
-        });
+        })();
 
         // Mark any writable resident storage images dirty on GPU.
         let newly_dirty_surfaces = if output_res.is_ok() {
@@ -1829,12 +1863,13 @@ impl Maxwell3dVkSession {
         // Recycle pooled compute resources & destroy temporary descriptor pool.
         if let Some(ctx) = self.context.as_ref() {
             if let Ok((_, dev)) = dev_handles(ctx)
-                && desc_pool != vk::DescriptorPool::null()
+                && *descriptors != vk::DescriptorPool::null()
             {
-                // SAFETY: GPU work completed above; `desc_pool` is unreferenced.
-                unsafe { dev.destroy_descriptor_pool(desc_pool, None) };
+                // SAFETY: GPU work completed above, so nothing references the pool.
+                unsafe { dev.destroy_descriptor_pool(*descriptors, None) };
+                *descriptors = vk::DescriptorPool::null();
             }
-            for (_, b, _, writable) in inline_ssbo_bufs {
+            for (_, b, _, writable) in inline_ssbo_bufs.drain(..) {
                 let pool = if writable {
                     &mut self.compute_state.ssbo_readback_pool
                 } else {
@@ -1846,10 +1881,11 @@ impl Maxwell3dVkSession {
                     b.destroy(ctx);
                 }
             }
-            for tb in inline_texel_bufs {
+            for tb in inline_texel_bufs.drain(..) {
                 tb.destroy(ctx);
             }
-            for mut img in inline_storage_imgs.into_iter().chain(inline_sampled_imgs) {
+            let images = inline_storage_imgs.drain(..);
+            for mut img in images.chain(inline_sampled_imgs.drain(..)) {
                 if let Some(staging) = img.staging.take() {
                     let sp = if img.writable {
                         &mut self.compute_state.img_readback_staging_pool

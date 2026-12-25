@@ -900,53 +900,27 @@ impl Maxwell3dVkSession {
         Ok(next_fence)
     }
 
+    /// Runs `cb`, which has all that was recorded: no batch may be open beside it.
     pub(super) fn submit_and_wait(&mut self, cb: vk::CommandBuffer) -> Res<()> {
+        debug_assert!(self.pending_cb.is_none(), "a batch is open");
         let t0 = Instant::now();
+        let sent = self.submit_async(cb);
+        if let Some(heap) = self.bindless_heap.as_mut() {
+            heap.on_batch_submitted(sent.as_ref().map_or(0, |fence| fence.get()));
+        }
+        let fence = sent?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         let dev = dev.clone();
-        let queue = h.queue;
-        let timeline_semaphore = h.timeline_semaphore;
-        self.end_active_render_pass(&dev, cb);
-        self.flush_pending_cp_barriers_all(&dev, cb);
-        self.end_command_buffer_profile(&dev, cb);
-        // SAFETY: `cb` is recording outside any render pass.
-        unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
-        let next_val = self
-            .fence_seq
-            .get()
-            .checked_add(1)
-            .ok_or(E::FenceExhausted)?;
-        let next_fence = GpuFenceSeq::new(next_val);
-        let vals = [next_fence.get()];
-        let sems = [timeline_semaphore];
-        let cbs = [cb];
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
-        let sub = vk::SubmitInfo::default()
-            .command_buffers(&cbs)
-            .signal_semaphores(&sems)
-            .push_next(&mut tl);
-        // SAFETY: `cb` is executable and `timeline_semaphore` belongs to `dev`.
-        unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }
-            .map_err(|e| vk_err("vkQueueSubmit", e))?;
-        self.fence_seq = next_fence;
-        self.seal_zpass_of_submission(cb, next_fence);
-        let res = wait_timeline_semaphore_raw(&dev, timeline_semaphore, next_fence)
+        let done = wait_timeline_semaphore_raw(&dev, h.timeline_semaphore, fence)
             .map_err(|e| vk_err("vkWaitSemaphores", e));
-        self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
         Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
-        if res.is_ok() {
-            // `cb` had all that was recorded, unless a batch is open beside it.
-            if self.pending_cb.is_none()
-                && let Some(heap) = self.bindless_heap.as_mut()
-            {
-                heap.on_batch_submitted(next_fence.get());
-                heap.on_fence_completed(next_fence.get());
-            }
-            let counted = self.zpass.settle(&dev, next_fence.get());
-            self.flush_gpu_prof_timestamps();
-            return counted;
+        done?;
+        if let Some(heap) = self.bindless_heap.as_mut() {
+            heap.on_fence_completed(fence.get());
         }
-        res
+        let counted = self.zpass.settle(&dev, fence.get());
+        self.flush_gpu_prof_timestamps();
+        counted
     }
 }

@@ -152,7 +152,7 @@ impl Maxwell3dVkSession {
             let apply_res = self.upload_resident_ssbos(req.ssbo_updates);
             if let Err(e) = apply_res {
                 let _ = self.flush_pending_batch();
-                self.destroy_transient(&mut transient);
+                self.retire(std::mem::replace(&mut transient, DrawTransient::empty()));
                 self.batch_retained_pipelines.clear();
                 scratch.tex_uploads = tex_uploads;
                 self.resident_draw_scratch = scratch;
@@ -212,7 +212,7 @@ impl Maxwell3dVkSession {
             let _ = self.flush_pending_batch();
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
-            self.destroy_transient(&mut transient);
+            self.retire(std::mem::replace(&mut transient, DrawTransient::empty()));
             self.batch_retained_pipelines.clear();
             let t_ret = self.perf.start_timer();
             let live: HashSet<vk::Image> = self
@@ -1946,9 +1946,9 @@ impl Maxwell3dVkSession {
             } else {
                 Ok(())
             };
+            let is_done = submit_res.is_ok() && self.wait_all_in_flight_batches().is_ok();
             if submit_res.is_ok() {
                 self.pending_coherence_commits.clear();
-                let _ = self.wait_all_in_flight_batches();
             } else {
                 self.rollback_pending_coherence();
             }
@@ -1963,9 +1963,14 @@ impl Maxwell3dVkSession {
                 }
             });
             let mut prev = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
-            self.recycle_transient(&mut prev);
-            self.pending_transient = prev;
-            self.recycle_transient(transient);
+            if is_done {
+                self.recycle_transient(&mut prev);
+                self.pending_transient = prev;
+                self.recycle_transient(transient);
+            } else {
+                self.retire(prev);
+                self.retire(std::mem::replace(transient, DrawTransient::empty()));
+            }
             self.batch_retained_pipelines.clear();
             self.reset_transient_draw_pools();
             self.pending_ops = 0;

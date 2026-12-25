@@ -147,6 +147,10 @@ impl DrawTransient {
             .append(&mut other.retained_pipelines);
         self.retired_samplers.append(&mut other.retired_samplers);
         self.extra_desc_pools.append(&mut other.extra_desc_pools);
+        if other.desc_pool != vk::DescriptorPool::null() {
+            self.extra_desc_pools.push(other.desc_pool);
+            other.desc_pool = vk::DescriptorPool::null();
+        }
         if other.xfb.is_some() {
             self.xfb = other.xfb.take();
         }

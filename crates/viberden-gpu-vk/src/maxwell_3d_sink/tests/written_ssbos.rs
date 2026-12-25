@@ -1,6 +1,7 @@
 //! Storage buffers that draws write and that stay on the GPU.
 
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use viberden_gpu_core::GpuVAddrRange;
 use viberden_gpu_core::maxwell::{
@@ -562,6 +563,69 @@ fn a_write_on_pages_that_land_meanwhile_registers_them_again() {
     sink.flush_dirty_ssbos(&mut bus).unwrap();
     assert_eq!(counter(&bus, COUNTERS_VA), 2 * VERTICES);
     assert_clean(sink);
+}
+
+/// What the worker brought to memory by itself, as physical address and bytes.
+type Brought = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
+
+fn note_early_landings(sink: &VkMaxwell3dSink) -> Brought {
+    let brought = Brought::default();
+    let seen = Arc::clone(&brought);
+    sink.land_handle().attach_early_ssbo_lander(Arc::new(
+        move |_, segments: &[(u64, u64, u64)], runs: &[(usize, Vec<u8>)], _| {
+            for (at, bytes) in runs {
+                let at = *at as u64;
+                let (offset, place, _) = (segments.iter())
+                    .find(|(offset, _, len)| (*offset..offset + len).contains(&at))
+                    .unwrap();
+                (seen.lock().unwrap()).push((place + at - offset, bytes.clone()));
+            }
+            Ok(true)
+        },
+    ));
+    brought
+}
+
+#[test]
+fn whoever_waits_for_a_buffer_finds_it_in_memory_unless_it_was_written_again() {
+    for copies in [true, false] {
+        let mut bus = ResidentTestBus::new(0xF_0000_0000);
+        let (cmd, _) = two_on_a_page(&mut bus);
+        let mut sink = sink_that_copies_early(copies);
+        let brought = note_early_landings(&sink);
+        let handle = sink.land_handle();
+        let mut page = Vec::new();
+        bus.resolve_gpu_physical_ranges(GpuVAddr::new(COUNTERS_VA), ByteLen::new(4), &mut page)
+            .unwrap();
+        let there = |brought: &Brought| {
+            let brought = brought.lock().unwrap();
+            let last = brought.iter().rev().find(|(at, _)| *at == page[0].0);
+            last.map(|(_, bytes)| u32::from_le_bytes(bytes[..4].try_into().unwrap()))
+        };
+        // Nobody read it before, so no copy of it is on the way.
+        sink.draw(&cmd, &mut bus).unwrap();
+        sink.flush_pending_async_msgs().unwrap();
+        handle.wait_for_dirty_ssbos(&[(page[0].0 + 0x1_0000, 4)]);
+        assert_eq!(handle.dirty_ssbo_count(), 1, "another page");
+        handle.wait_for_dirty_ssbos(&page);
+        // Without early copies the worker does not hear of every write, so it brings nothing.
+        assert_eq!(handle.dirty_ssbo_count(), u64::from(!copies));
+        assert_eq!(there(&brought), copies.then_some(VERTICES));
+        if copies {
+            bus.inner.write_bytes(COUNTERS_VA, &VERTICES.to_le_bytes());
+        }
+
+        // The worker does not know of the last write yet.
+        sink.draw(&cmd, &mut bus).unwrap();
+        sink.flush_pending_async_msgs().unwrap();
+        sink.draw(&cmd, &mut bus).unwrap();
+        handle.wait_for_dirty_ssbos(&page);
+        assert_eq!(handle.dirty_ssbo_count(), 1);
+        assert_eq!(there(&brought), copies.then_some(VERTICES));
+        sink.flush_dirty_ssbos(&mut bus).unwrap();
+        assert_eq!(counter(&bus, COUNTERS_VA), 3 * VERTICES);
+        assert_clean(sink);
+    }
 }
 
 #[test]

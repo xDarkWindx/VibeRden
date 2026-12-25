@@ -568,6 +568,12 @@ impl Maxwell3dVkSession {
         &mut self,
         ids: Option<&[u64]>,
     ) -> Res<Vec<SsboReadback>> {
+        self.finish_zpass_reports(ids)?;
+        Ok(self.zpass.ledger.take_pages(ids))
+    }
+
+    /// Waits for the draws that the reports of these pages count.
+    pub(crate) fn finish_zpass_reports(&mut self, ids: Option<&[u64]>) -> Res<()> {
         if self.zpass.ledger.waits_for(ids) {
             if self.zpass.ledger.records_report_of(ids) {
                 self.submit_pending_batch_async()?;
@@ -580,7 +586,7 @@ impl Maxwell3dVkSession {
                 self.wait_and_settle_zpass(fence)?;
             }
         }
-        Ok(self.zpass.ledger.take_pages(ids))
+        Ok(())
     }
 
     /// Takes the counters and the reports that did not land, for the session that replaces this one.

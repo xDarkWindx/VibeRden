@@ -505,7 +505,9 @@ os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `fa
     que estão rodando, e os seguintes esperam os acessos que já pediram a vez. Acessos correm lado a lado,
     e o da própria thread dos comandos passa. Um acesso cuja página volta a ser da GPU logo depois de
     pousar segura a vez até acabar (`keep_producers_away`), senão uma GPU ocupada o faria repetir até o
-    limite; conta em `kept_away`. Vale também em `exact`, que não tem dreno. O resumo mostra as
+    limite; conta em `kept_away`. O acesso da CPU espera a GPU **antes** de pedir a vez
+    (`wait_for_dirty_ssbos`): nada sai do índice, a thread das imagens traz os bytes pelo pouso adiantado e,
+    com a vez, sobra só o que foi escrito de novo. Vale também em `exact`, que não tem dreno. O resumo mostra as
     esperas em `mem_diag` (`command_waits`, `command_waited_ms`).
   - **Leituras do `GpuFront` por posição:** antes de qualquer leitura que possa depender do stream
     anterior, o `Front` despeja `PendingCbufWrite` como `InlineCbufBatch` e publica o lote parcial,

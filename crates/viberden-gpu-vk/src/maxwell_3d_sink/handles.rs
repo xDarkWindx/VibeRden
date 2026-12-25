@@ -12,7 +12,6 @@ use viberden_session::DisplayConfig;
 use viberden_types::{ContentEpoch, PageIndex, WorkSeq};
 
 use super::cpu_copies::CpuCopies;
-use super::dirty_records::DirtySsboRecord;
 use super::dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays, ssbo_producer_id};
 use super::landings::WrittenBytes;
 use super::lands_in_flight::InFlightLand;
@@ -22,7 +21,7 @@ use super::textures::ResidentTexLookupCtx;
 use super::vk_err_to_exec_err;
 use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
 use crate::VkBackendError;
-use crate::maxwell_3d::{SsboPart, Vk3dPerfAtomics, is_report_page_id};
+use crate::maxwell_3d::{Vk3dPerfAtomics, is_report_page_id};
 use crate::maxwell_3d_pool::{ShaderBuildCounters, ShaderBuildSnapshot};
 use crate::resident_surfaces::{DirtySurfaceIndex, ResidentSurfaceKey, join_phys_ranges};
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
@@ -427,6 +426,42 @@ impl VkMaxwell3dLandHandle {
         landed
     }
 
+    /// Waits until the GPU wrote the buffers on these pages, and has the worker bring them to memory
+    /// as far as no command wrote to them again.
+    ///
+    /// For a guest access before its landing, which is still needed. The landing keeps commands from
+    /// running, and would do so for the whole wait. Here nothing leaves the index, so commands may
+    /// run meanwhile.
+    pub fn wait_for_dirty_ssbos(&self, phys_ranges: &[(u64, u64)]) {
+        let start = Instant::now();
+        let there = self.dirty_ssbos.look_at_phys(phys_ranges);
+        if there.records.is_empty() {
+            return;
+        }
+        let worker = self
+            .worker_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let parts = there.parts();
+        let (reply, done) = mpsc::sync_channel(1);
+        if let Some(worker) = worker
+            && worker.send(WorkerMsg::LandSsbosEarly { parts, reply }).is_ok()
+        {
+            // Without a worker the landing fails, and says so.
+            let _ = done.recv();
+        }
+        self.note_reads(&there.asked);
+        self.count_buffer_landing("guest wait", phys_ranges, there.written(), start);
+    }
+
+    /// `readback_eager=history` copies these pieces back early from now on.
+    fn note_reads(&self, pieces: &[u64]) {
+        for &piece in pieces {
+            self.dirty_ssbos.record_read_history(piece);
+        }
+    }
+
     fn count_buffer_landing(
         &self,
         by: &'static str,
@@ -460,6 +495,7 @@ impl VkMaxwell3dLandHandle {
         taken: TakenSsbos,
         from_host: bool,
     ) -> Result<LandedSsbos, GpuExecError> {
+        let parts = taken.parts();
         // On every early return the landing ends after its records are back in the index.
         let TakenSsbos {
             records: matched,
@@ -478,11 +514,6 @@ impl VkMaxwell3dLandHandle {
         } else {
             self.dirty_ssbos.bus_lands.fetch_add(1, Ordering::Relaxed);
         }
-        let part = |record: &DirtySsboRecord| SsboPart {
-            content_id: record.content_id,
-            spans: record.dirty_spans().to_vec(),
-        };
-        let parts: Vec<_> = matched.iter().map(part).collect();
         if let Err(err) = self.pending_async.flush_with_shared_tx(&self.worker_tx) {
             self.dirty_ssbos.restore_records(matched);
             return Err(err);
@@ -520,11 +551,7 @@ impl VkMaxwell3dLandHandle {
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
             }
         };
-        // Reads of the CPU and of the GPU's own commands: `readback_eager=history` copies these pieces
-        // back early from now on.
-        for piece in asked {
-            self.dirty_ssbos.record_read_history(piece);
-        }
+        self.note_reads(&asked);
         let mut out = Vec::with_capacity(matched.len());
         for rec in &matched {
             let gpu_spans = diffs

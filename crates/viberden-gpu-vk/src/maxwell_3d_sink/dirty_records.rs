@@ -331,6 +331,17 @@ impl DirtyRecords {
         Some(record)
     }
 
+    /// A copy of what [`Self::take_for`] would take.
+    pub(super) fn look_for(
+        &self,
+        content_id: u64,
+        ranges: &[(u64, u64)],
+    ) -> Option<(DirtySsboRecord, Vec<u64>)> {
+        let record = self.get(content_id)?;
+        let (part, pieces) = record.part_for(ranges);
+        Some((record.on(&part), pieces))
+    }
+
     /// Takes what a landing for `ranges` of memory brings of `content_id`, with the numbers of the
     /// pieces that were asked for.
     pub(super) fn take_for(

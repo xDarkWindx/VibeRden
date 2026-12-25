@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::dirty_records::{DirtyRecords, DirtySsboRecord, Segment};
 use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
-use crate::maxwell_3d::is_report_page_id;
+use crate::maxwell_3d::{SsboPart, is_report_page_id};
 use crate::resident_surfaces::{FxHashMap, FxHashSet, PhysBlockBitmap, normalize_phys_ranges};
 use crate::spans;
 
@@ -159,6 +159,7 @@ struct ReadHistoryLease {
 
 /// Records taken out of the index, plus the landing that keeps other threads off their bytes.
 /// Keep `in_flight` until the bytes are in guest RAM or the records are restored.
+#[derive(Default)]
 pub(super) struct TakenSsbos {
     pub(super) records: Vec<DirtySsboRecord>,
     /// The numbers of the pieces that somebody asked for, which are fewer than those taken.
@@ -167,6 +168,23 @@ pub(super) struct TakenSsbos {
 }
 
 impl TakenSsbos {
+    fn add(&mut self, record: DirtySsboRecord, pieces: Vec<u64>) {
+        // Pages of reports come back early without anybody having asked for them.
+        if !is_report_page_id(record.content_id) {
+            self.asked.extend(pieces);
+        }
+        self.records.push(record);
+    }
+
+    /// What the worker brings for them.
+    pub(super) fn parts(&self) -> Vec<SsboPart> {
+        let part = |record: &DirtySsboRecord| SsboPart {
+            content_id: record.content_id,
+            spans: record.dirty_spans().to_vec(),
+        };
+        self.records.iter().map(part).collect()
+    }
+
     /// What the GPU may have written to these buffers, `None` if there is none.
     pub(super) fn written(&self) -> Option<WrittenBytes> {
         let written = self.records.iter().map(|record| WrittenBytes {
@@ -992,6 +1010,20 @@ impl DirtySsboIndex {
             .map_or_else(Vec::new, |record| record.exact_dirty_spans().to_vec())
     }
 
+    /// Copies of what [`Self::take_overlapping_phys`] would take, which stays here.
+    pub(super) fn look_at_phys(&self, phys_ranges: &[(u64, u64)]) -> TakenSsbos {
+        let mut there = TakenSsbos::default();
+        if self.may_overlap_phys(phys_ranges) {
+            let guard = self.records();
+            for id in guard.in_order(guard.pages().on(phys_ranges)) {
+                if let Some((record, pieces)) = guard.look_for(id, phys_ranges) {
+                    there.add(record, pieces);
+                }
+            }
+        }
+        there
+    }
+
     /// Takes the parts of the records on these pages. Returns nothing when another thread was already
     /// landing them, and only after that landing reached guest RAM.
     pub(super) fn take_overlapping_phys(&self, phys_ranges: &[(u64, u64)]) -> TakenSsbos {
@@ -1004,13 +1036,8 @@ impl DirtySsboIndex {
     }
 
     fn take_overlapping_phys_inner(&self, phys_ranges: &[(u64, u64)], exact: bool) -> TakenSsbos {
-        let nothing = TakenSsbos {
-            records: Vec::new(),
-            asked: Vec::new(),
-            in_flight: None,
-        };
         if phys_ranges.is_empty() || self.count() == 0 {
-            return nothing;
+            return TakenSsbos::default();
         }
         let mut guard = loop {
             let guard = self.records();
@@ -1023,26 +1050,17 @@ impl DirtySsboIndex {
         let index = if exact { guard.bytes() } else { guard.pages() };
         let there = guard.in_order(index.on(phys_ranges));
         if there.is_empty() {
-            return nothing;
+            return TakenSsbos::default();
         }
-        let mut asked = Vec::new();
-        let mut records = Vec::with_capacity(there.len());
+        let mut taken = TakenSsbos::default();
         for id in there {
             if let Some((record, pieces)) = guard.take_for(id, phys_ranges) {
-                // Pages of reports come back early without anybody having asked for them.
-                if !is_report_page_id(id) {
-                    asked.extend(pieces);
-                }
-                records.push(record);
+                taken.add(record, pieces);
             }
         }
-        let in_flight = Some(self.begin_land(&records));
+        taken.in_flight = Some(self.begin_land(&taken.records));
         self.publish(&guard);
-        TakenSsbos {
-            records,
-            asked,
-            in_flight,
-        }
+        taken
     }
 
     fn begin_land(&self, records: &[DirtySsboRecord]) -> InFlightLand {

@@ -3538,6 +3538,15 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
 /// Counts reach memory by themselves, so that whoever reads them there has nothing to wait for.
 #[test]
 fn rtx_finished_reports_reach_memory_before_somebody_asks() {
+    reports_reach_memory(false);
+}
+
+#[test]
+fn rtx_reports_that_somebody_waits_for_are_in_memory_after_that() {
+    reports_reach_memory(true);
+}
+
+fn reports_reach_memory(somebody_waits: bool) {
     const REPORTS: u32 = 0x0030_0F90;
     let mut bus = ResidentTestBus::new(0xE_0000_0000);
     let (setup, counted) = counted_scene(&mut bus, REPORTS);
@@ -3559,6 +3568,11 @@ fn rtx_finished_reports_reach_memory_before_somebody_asks() {
     submit(&mut bus, &mut sink, &setup);
     submit(&mut bus, &mut sink, &counted);
     sink.flush_pending_async_msgs().unwrap();
+    if somebody_waits {
+        let page = [(bus.phys_offset + 0x0030_0000, 0x1000)];
+        sink.land_handle().wait_for_dirty_ssbos(&page);
+        assert_eq!(sink.land_handle().dirty_ssbo_count(), 0);
+    }
     let waited = std::time::Instant::now();
     while sink.land_handle().dirty_ssbo_count() > 0 {
         assert!(

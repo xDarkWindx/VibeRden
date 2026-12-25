@@ -73,6 +73,11 @@ impl SubmitGate {
         CommandsAway(self.enter_access().then(|| Arc::clone(self)))
     }
 
+    /// Whether this is the thread that runs the commands.
+    pub(crate) fn is_in_commands(&self) -> bool {
+        self.inside().commands == Some(thread::current().id())
+    }
+
     /// Returns `false` for the thread that runs the commands, which does not enter.
     fn enter_access(&self) -> bool {
         let mut inside = self.inside();

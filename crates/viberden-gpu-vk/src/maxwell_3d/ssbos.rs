@@ -1167,6 +1167,41 @@ impl Maxwell3dVkSession {
         barrier(Stg::TRANSFER, Acc::TRANSFER_WRITE, user_stages, user_access);
     }
 
+    fn wait_for_early_copies(&self, fence: u64) -> Res<()> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (h, dev) = dev_handles(ctx)?;
+        // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+        let completed =
+            unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0);
+        if completed < fence {
+            let t0 = Instant::now();
+            let fence = GpuFenceSeq::new(fence);
+            wait_timeline_semaphore_raw(dev, h.timeline_semaphore, fence)
+                .map_err(|e| vk_err("vkWaitSemaphores", e))?;
+            Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+        }
+        Ok(())
+    }
+
+    /// Makes early copies of `parts`, unless there are some, and waits until the GPU made them.
+    pub(crate) fn finish_early_copies(&mut self, parts: Vec<SsboPart>) -> Res<()> {
+        let (jobs, _) = self.resident_ssbos.collect_dirty_copy_jobs(Some(&parts));
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        if self.resident_ssbos.early_copies_of(&jobs).is_none() {
+            let asked = parts.into_iter().map(|part| EarlyCopy { part, write_seq: 0 });
+            let asked: Vec<_> = asked.collect();
+            self.resident_ssbos.ask_early_copies(&asked);
+            let _ = self.acquire_batched_command_buffer()?;
+            self.submit_pending_batch_async()?;
+        }
+        match self.resident_ssbos.early_copies_of(&jobs) {
+            Some(fence) => self.wait_for_early_copies(fence),
+            None => Ok(()),
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "covers the eager and the flushing readback paths"
@@ -1181,18 +1216,7 @@ impl Maxwell3dVkSession {
         }
         if let Some(fence) = self.resident_ssbos.early_copies_of(&jobs) {
             // Every asked byte is on its way: neither a submission nor another copy is needed.
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (h, dev) = dev_handles(ctx)?;
-            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
-            let completed =
-                unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0);
-            if completed < fence {
-                let t0 = Instant::now();
-                let fence = GpuFenceSeq::new(fence);
-                wait_timeline_semaphore_raw(dev, h.timeline_semaphore, fence)
-                    .map_err(|e| vk_err("vkWaitSemaphores", e))?;
-                Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
-            }
+            self.wait_for_early_copies(fence)?;
             let changed = self.resident_ssbos.diff_dirty_from_early_copies(&jobs)?;
             self.resident_ssbos.landed(parts);
             return Ok(changed);

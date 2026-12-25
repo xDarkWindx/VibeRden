@@ -773,6 +773,12 @@ pub(super) enum WorkerMsg {
         parts: Option<Vec<SsboPart>>,
         reply: SyncSender<Result<Vec<SsboReadback>, VkBackendError>>,
     },
+    /// Lands these parts as soon as the GPU wrote them, unless somebody writes to them again. Replies
+    /// after that.
+    LandSsbosEarly {
+        parts: Vec<SsboPart>,
+        reply: SyncSender<()>,
+    },
     CheckProducerGen {
         image_id: u64,
         reply: SyncSender<Option<u64>>,
@@ -2252,6 +2258,24 @@ impl WorkerState {
         Ok(out)
     }
 
+    fn land_ssbos_early(&mut self, parts: Vec<SsboPart>) -> Result<(), VkBackendError> {
+        let is_report = |part: &SsboPart| is_report_page_id(part.content_id);
+        let (reports, ssbos): (Vec<_>, Vec<_>) = parts.into_iter().partition(is_report);
+        if let Some(session) = self.session.as_mut() {
+            if !ssbos.is_empty() {
+                session.finish_early_copies(ssbos)?;
+                self.eager_land_armed = true;
+            }
+            if !reports.is_empty() {
+                let ids: Vec<u64> = reports.iter().map(|part| part.content_id).collect();
+                session.finish_zpass_reports(Some(&ids))?;
+            }
+        }
+        self.sync_resident_batch_flushes();
+        self.finish_copies();
+        Ok(())
+    }
+
     fn handle_zpass(&mut self, msg: ZPassMsg) {
         let Some(session) = self.session.as_mut() else {
             let ledger = &mut self.zpass_without_session;
@@ -2804,6 +2828,11 @@ impl WorkerState {
             }
             WorkerMsg::ReadbackDirtySsbos { parts, reply } => {
                 let _ = reply.send(self.handle_readback_dirty_ssbos(parts));
+            }
+            WorkerMsg::LandSsbosEarly { parts, reply } => {
+                let done = self.land_ssbos_early(parts);
+                self.note_async_error(done);
+                let _ = reply.send(());
             }
             WorkerMsg::CheckProducerGen { image_id, reply } => {
                 let _ = reply.send(

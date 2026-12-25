@@ -425,6 +425,9 @@ impl DynamicGpuProducerLander {
                     return Err(fail("page", &"physical address overflow"));
                 };
                 let page_range = [(paddr.get(), GUEST_PAGE_SIZE)];
+                if !cb_gate.is_in_commands() {
+                    cb_handle.wait_for_dirty_ssbos(&page_range);
+                }
                 let _access = cb_gate.access_results();
                 let surf_n = cb_handle
                     .land_overlapping_phys_ranges_with_rearm(

@@ -21,7 +21,7 @@ use super::texel_windows::{WrittenBuffers, buffer_images, kept_bindings};
 use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
 use super::textures::{ResidentTexLookupCtx, tic_dirty_overlap_phys_ranges};
 use super::tic::TicDecodedData;
-use super::worker::{COMPUTE_REQ_BATCH_XFER, OptimisticSurfaceSync, WorkerMsg};
+use super::worker::{ActiveSessionKey, COMPUTE_REQ_BATCH_XFER, OptimisticSurfaceSync, WorkerMsg};
 use super::written_ssbos::add_written_range;
 use crate::kepler_compute_sink::{
     ComputeMipAssembleReq, ComputeStorageImageReq, ComputeTextureSource, DrawnTexture,
@@ -241,13 +241,17 @@ impl VkMaxwell3dSink {
     }
 
     /// Adds to the mirror what a dispatch does to its `images`, and makes those that it writes the
-    /// owners of their bytes, so nobody waits until the worker has run it.
+    /// owners of their bytes, so nobody waits until the worker has run it. Also returns those owners.
+    ///
+    /// Accesses of the guest wait until the commands have run (`SubmitGate`), so only this thread
+    /// lands images meanwhile.
     fn own_images_of_dispatch(
         &mut self,
         images: &mut [ComputeStorageImageReq],
         snapshots: &SurfaceList,
+        target: &ActiveSessionKey,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<Option<OptimisticSurfaceSync>, GpuExecError> {
+    ) -> Result<Option<(OptimisticSurfaceSync, Vec<u64>)>, GpuExecError> {
         let mut changed: Vec<ResidentSurfaceSnapshot> = Vec::new();
         let mut removed = Vec::new();
         let mut drawn = Vec::new();
@@ -301,20 +305,42 @@ impl VkMaxwell3dSink {
         let pre_mark_seq = self.next_pre_mark_seq();
         self.dirty_surfaces.pre_mark(pre_mark_seq, ranges.collect());
         let work_seq = self.next_work_seq();
+        let owners: Vec<u64> = drawn.iter().map(|&(image_id, _)| image_id).collect();
         for (image_id, ranges) in &drawn {
             if let Err(err) = self.mark_written(*image_id, ranges, work_seq, bus) {
-                self.dirty_surfaces.cancel_pre_mark(pre_mark_seq);
-                self.cached_mirror_epoch = 0;
+                self.disown_images(&owners, pre_mark_seq, target, bus);
                 return Err(err);
             }
         }
         let (expected_surface_count, expected_dirty_count) =
             self.apply_optimistic_surface_updates(changed, &removed, false);
-        Ok(Some(OptimisticSurfaceSync {
+        let sync = OptimisticSurfaceSync {
             pre_mark_seq,
             expected_surface_count,
             expected_dirty_count,
-        }))
+        };
+        Ok(Some((sync, owners)))
+    }
+
+    /// Takes back what [`Self::own_images_of_dispatch`] said of `owners`, as the dispatch does not
+    /// run. Those that the GPU has drawn before still owe their bytes, and only the worker knows
+    /// which they are. The error that led here goes to the caller.
+    fn disown_images(
+        &mut self,
+        owners: &[u64],
+        pre_mark_seq: u64,
+        target: &ActiveSessionKey,
+        bus: &mut dyn GpuMemoryBus,
+    ) {
+        self.dirty_surfaces.cancel_pre_mark(pre_mark_seq);
+        self.cached_mirror_epoch = 0;
+        let there = self.query_resident_surfaces(target).unwrap_or_default();
+        for &image_id in owners {
+            let mut drawn = there.iter().filter(|snap| snap.dirty_on_gpu);
+            if !drawn.any(|snap| snap.image_id == image_id) {
+                self.discard_written(image_id, bus);
+            }
+        }
     }
 
     /// Executes a compute dispatch directly on the 3D Vulkan device and queue so resident Color
@@ -1197,8 +1223,8 @@ impl VkMaxwell3dSink {
             } else {
                 Vec::new()
             };
-        let optimistic_sync = if can_async {
-            self.own_images_of_dispatch(&mut storage_images, &snapshots, bus)?
+        let owned = if can_async && can_own_images {
+            self.own_images_of_dispatch(&mut storage_images, &snapshots, &target, bus)?
         } else {
             None
         };
@@ -1213,12 +1239,11 @@ impl VkMaxwell3dSink {
             let sent = self.send_async_worker_msg(WorkerMsg::ResidentComputeAsync {
                 target,
                 req,
-                optimistic_sync,
+                optimistic_sync: owned.as_ref().map(|&(sync, _)| sync),
             });
             if let Err(err) = sent {
-                if let Some(sync) = optimistic_sync {
-                    self.dirty_surfaces.cancel_pre_mark(sync.pre_mark_seq);
-                    self.cached_mirror_epoch = 0;
+                if let Some((sync, owners)) = owned {
+                    self.disown_images(&owners, sync.pre_mark_seq, &target, bus);
                 }
                 return Err(err);
             }

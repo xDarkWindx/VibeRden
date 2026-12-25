@@ -274,6 +274,13 @@ impl VkMaxwell3dSink {
         }
     }
 
+    /// Takes back [`Self::mark_written`].
+    pub(super) fn discard_written(&mut self, image_id: u64, bus: &mut dyn GpuMemoryBus) {
+        // One that was not marked yet has nothing to discard.
+        let _ = bus.discard_gpu_image_producer(image_id);
+        self.drawn_for_cpu.drawn.retain(|&(id, ..)| id != image_id);
+    }
+
     /// Tells the ledger of a new write to those of `keys` that have a copy, among `surfaces`, which
     /// may be newer than the mirror.
     pub(super) fn mark_written_again<'k>(

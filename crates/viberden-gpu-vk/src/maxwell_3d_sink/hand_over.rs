@@ -247,8 +247,7 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) {
         for &image_id in new_ids {
-            // One that was not marked yet has nothing to discard.
-            let _ = bus.discard_gpu_image_producer(image_id);
+            self.discard_written(image_id, bus);
         }
         self.dirty_surfaces.cancel_pre_mark(pre_mark_seq);
         self.cached_mirror_epoch = 0;

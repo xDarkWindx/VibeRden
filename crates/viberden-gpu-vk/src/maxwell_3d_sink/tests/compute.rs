@@ -565,6 +565,31 @@ fn an_image_that_a_program_reads_stays_while_the_others_of_it_are_made() {
 }
 
 #[test]
+fn a_dispatch_that_does_not_run_leaves_no_owner_behind() {
+    let mut computer = Computer::new();
+    let images = [0, 0x2000].map(|at| make_tic_a8b8g8r8(TEXTURE + at, SIDE, SIDE, true, 0, 1));
+    let program = [
+        enc_mov32i(4, 3),
+        enc_mov32i(5, 2),
+        store_color(4),
+        store_color(5),
+        enc_exit(),
+    ];
+    let dispatch = computer.program_with(&program, &images);
+    let Scene { sink, bus, .. } = &mut computer.scene;
+    // The ledger takes the first image and refuses the second one.
+    bus.failing_mark = Some(bus.mark_calls + 2);
+    let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
+    assert!(done.is_err());
+    assert_eq!(bus.producer_ranges.len(), 0);
+    assert_eq!(sink.land_handle().dirty_surface_count(), 0);
+    computer.run_beside(&dispatch);
+    assert_eq!(computer.scene.bus.producer_ranges.len(), 2);
+    let _ = landed(&mut computer.scene, 1);
+    computer.finish();
+}
+
+#[test]
 fn a_program_waits_for_an_image_that_takes_the_place_of_others() {
     let mut scene = Scene::new(GpuResidencyMode::Resident);
     scene.paint(block_surface(TEXTURE, SIDE, SIDE, 0), 0, RED);

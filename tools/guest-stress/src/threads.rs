@@ -1,6 +1,7 @@
 //! What the scheduler promises: who runs, where, when a paused thread really stopped, and threads
 //! that are born and die by the thousand.
 
+use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
@@ -350,6 +351,93 @@ pub const CORES: Test = Test {
         let _ = write!(line, " worst_wake_us={}", WORST_WAKE_US.load(Relaxed));
     },
 };
+
+const MOVERS: usize = 16;
+static TURNS: [AtomicU64; MOVERS] = [const { AtomicU64::new(0) }; MOVERS];
+
+/// Goes to `core`, sleeps there and starts over, `left` times, with a count in a register and the
+/// same count in `turns`. Returns the count of the register when it is over or they differ.
+fn count_in_a_register(handle: u32, core: u32, sleep: u64, left: u64, turns: &AtomicU64) -> u64 {
+    let mut count = turns.load(Relaxed);
+    // SAFETY: the kernel keeps x19-x30 and sp; everything else is listed.
+    unsafe {
+        asm!(
+            "2:",
+            "  add  x20, x20, #1",
+            "  ldr  x26, [x21]",
+            "  add  x26, x26, #1",
+            "  str  x26, [x21]",
+            "  mov  x0, x22",
+            "  mov  x1, x23",
+            "  mov  x2, x24",
+            "  svc  #0x0F",
+            "  mov  x0, x25",
+            "  svc  #0x0B",
+            "  ldr  x26, [x21]",
+            "  cmp  x26, x20",
+            "  b.ne 3f",
+            "  subs x27, x27, #1",
+            "  b.ne 2b",
+            "3:",
+            inout("x20") count, in("x21") turns.as_ptr(), in("x22") u64::from(handle),
+            in("x23") u64::from(core), in("x24") 1_u64 << core, in("x25") sleep, out("x26") _,
+            inout("x27") left => _, clobber_abi("C"),
+        );
+    }
+    count
+}
+
+/// The registers of a thread go with it from core to core, also while a core cannot take it in yet
+/// because another one has just changed code.
+pub const MOVES: Test = Test {
+    name: "moves",
+    threads: MOVERS + 4,
+    priority: |id| {
+        if id < MOVERS {
+            0x2A + id as u32 % 3
+        } else {
+            0x29
+        }
+    },
+    prepare: || TURNS.iter().for_each(|turns| turns.store(0, Relaxed)),
+    body: |me| {
+        if me.id >= MOVERS {
+            while running() {
+                // Any code does: it need not differ for the cores to have to hear of it.
+                // SAFETY: the function is mapped, and the instruction changes no register.
+                unsafe { asm!("ic ivau, {}", "dsb ish", "isb", in(reg) spin_for as usize) };
+                let other = me.below(MOVERS);
+                let handle = SLOTS[other].handle.load(Relaxed);
+                let core = me.below(cores()) as u64;
+                svc::set_thread_core_mask(handle.into(), core, 1 << core);
+                spin_for(me.below(20) as u64);
+                me.count();
+                me.maybe_rest();
+            }
+            return;
+        }
+        let turns = &TURNS[me.id];
+        while running() {
+            let core = me.below(cores()) as u32;
+            let sleep = me.below(3) as u64 * 1_000;
+            let count = count_in_a_register(me.handle, core, sleep, 16, turns);
+            if count != turns.load(Relaxed) {
+                fail(
+                    "a thread took old registers along",
+                    count,
+                    turns.load(Relaxed),
+                );
+                return;
+            }
+            me.count();
+        }
+    },
+    check: |_| {},
+};
+
+fn spin_for(us: u64) {
+    svc::spin_us(us);
+}
 
 static TIED_EVENT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static TIED_ASKED: AtomicU64 = AtomicU64::new(0);

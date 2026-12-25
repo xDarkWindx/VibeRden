@@ -11,7 +11,7 @@
 //!
 //! Architectural invariant (`docs/architecture.md` §5.1): at most one host thread executes a given
 //! virtual core and at most one virtual core executes a given `KThread` at any instant, enforced
-//! via `in_flight_thread` handoff before cross-core thread migration.
+//! via `loaded_threads` handoff before cross-core thread migration.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -271,7 +271,9 @@ struct SharedMultiCoreState<P, I, H> {
     cheats: Option<CheatEngine>,
     config: RunnerConfig,
     core_count: u8,
-    in_flight_thread: Vec<Option<KernelObjectHandle>>,
+    /// The thread whose registers each core has. They are the ones that count, not those in `threads`,
+    /// and no other core may load that thread until this one let go of it.
+    loaded_threads: Vec<Option<KernelObjectHandle>>,
     in_guest: CoresInGuest,
     faulting_thread: Option<KernelObjectHandle>,
     snapshot_request: bool,
@@ -299,8 +301,23 @@ where
         (0..self.core_count).any(|c| self.kernel.scheduler().running_thread(c).is_some())
     }
 
-    fn find_in_flight_other(&self, handle: KernelObjectHandle, own_core: usize) -> Option<usize> {
-        self.in_flight_thread
+    fn loaded(&self, core: usize) -> Option<KernelObjectHandle> {
+        self.loaded_threads.get(core).copied().flatten()
+    }
+
+    fn load(&mut self, core: usize, handle: KernelObjectHandle) {
+        if let Some(slot) = self.loaded_threads.get_mut(core) {
+            *slot = Some(handle);
+        }
+    }
+
+    fn unload(&mut self, core: usize) -> Option<KernelObjectHandle> {
+        self.loaded_threads.get_mut(core).and_then(Option::take)
+    }
+
+    /// The other core that has the registers of `handle`.
+    fn find_loaded_elsewhere(&self, handle: KernelObjectHandle, own_core: usize) -> Option<usize> {
+        self.loaded_threads
             .iter()
             .enumerate()
             .find_map(|(idx, &slot)| (idx != own_core && slot == Some(handle)).then_some(idx))
@@ -417,7 +434,7 @@ where
         };
         let active_thread = self
             .faulting_thread
-            .or_else(|| self.in_flight_thread.iter().copied().flatten().next());
+            .or_else(|| self.loaded_threads.iter().copied().flatten().next());
         let registers: Vec<ThreadRegisters> = self
             .threads
             .iter()
@@ -632,7 +649,6 @@ where
         );
 
         let n = usize::from(core_count);
-        for _ in 0..n {}
 
         Ok(Self {
             cores,
@@ -649,7 +665,7 @@ where
                 cheats: None,
                 config,
                 core_count,
-                in_flight_thread: vec![None; n],
+                loaded_threads: vec![None; n],
                 in_guest: CoresInGuest::new(n),
                 faulting_thread: None,
                 snapshot_request: false,
@@ -901,7 +917,6 @@ fn run_core_worker<C, E, P, I, H>(
 {
     env.on_worker_thread_start(core_id);
     let core_idx = usize::from(core_id);
-    let mut loaded_thread: Option<KernelObjectHandle> = None;
     // This core runs a thread that only borrows it while the owner's IPC request is served.
     let mut core_is_lent = false;
     // The lock goes from the end of a call straight into going back to the guest. Letting go of it in
@@ -916,16 +931,13 @@ fn run_core_worker<C, E, P, I, H>(
                 .unwrap_or_else(|| shared.lock().unwrap_or_else(PoisonError::into_inner));
             loop {
                 if st.stop_reason.is_some() || st.fatal_error.is_some() {
-                    if let Some(prev) = loaded_thread.take() {
+                    if let Some(prev) = st.unload(core_idx) {
                         if let Ok(ctx) = core.context()
                             && let Some(ts) = st.threads.get_mut(&prev)
                         {
                             ts.ctx = ctx;
                         }
                         let _ = core.clear_exclusive_state(&mut env);
-                    }
-                    if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
-                        *slot = None;
                     }
                     sched_cv.notify_all();
                     return;
@@ -940,7 +952,7 @@ fn run_core_worker<C, E, P, I, H>(
                 }
 
                 let mut scheduled = st.kernel.scheduler().running_thread(core_id);
-                if let Some(prev) = loaded_thread
+                if let Some(prev) = st.loaded(core_idx)
                     && scheduled != Some(prev)
                 {
                     let before = st.snapshot_running_cores();
@@ -954,7 +966,7 @@ fn run_core_worker<C, E, P, I, H>(
                 }
 
                 // Checkpoint or unload previously loaded thread if preempted, migrated, or requested.
-                if let Some(prev) = loaded_thread {
+                if let Some(prev) = st.loaded(core_idx) {
                     let switching_away = scheduled != Some(prev);
                     if switching_away || st.snapshot_request {
                         match core.context() {
@@ -975,10 +987,7 @@ fn run_core_worker<C, E, P, I, H>(
                                 sched_cv.notify_all();
                                 return;
                             }
-                            loaded_thread = None;
-                            if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
-                                *slot = None;
-                            }
+                            st.unload(core_idx);
                             sched_cv.notify_all();
                         }
                     }
@@ -1010,10 +1019,18 @@ fn run_core_worker<C, E, P, I, H>(
                 };
 
                 // Enforce strict single-owner migration: wait until any other core saves `next_handle`.
-                if let Some(other_idx) = st.find_in_flight_other(next_handle, core_idx) {
+                if let Some(other_idx) = st.find_loaded_elsewhere(next_handle, core_idx) {
                     if let Some(ih) = interrupts.get(other_idx) {
                         ih.request(InterruptMask::BREAK_LOOP);
                     }
+                    let (guard, _) = sched_cv
+                        .wait_timeout(st, Duration::from_micros(200))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st = guard;
+                    continue;
+                }
+
+                if st.in_guest.old_code_runs() {
                     let (guard, _) = sched_cv
                         .wait_timeout(st, Duration::from_micros(200))
                         .unwrap_or_else(PoisonError::into_inner);
@@ -1025,7 +1042,7 @@ fn run_core_worker<C, E, P, I, H>(
                 // reads the stack and the registers of what it stopped.
                 if let Some(target) = st.kernel.scheduler().stop_wait(next_handle) {
                     if st.kernel.scheduler().is_paused(target)
-                        && let Some(other_idx) = st.find_in_flight_other(target, core_idx)
+                        && let Some(other_idx) = st.find_loaded_elsewhere(target, core_idx)
                     {
                         if let Some(ih) = interrupts.get(other_idx) {
                             ih.request(InterruptMask::BREAK_LOOP);
@@ -1040,7 +1057,7 @@ fn run_core_worker<C, E, P, I, H>(
                 }
 
                 // Apply any deferred SVC wakeup writeback and load context into core if needed.
-                let switching = loaded_thread != Some(next_handle);
+                let switching = st.loaded(core_idx) != Some(next_handle);
                 let pending_wb = if let Some(ts) = st.threads.get(&next_handle) {
                     ts.pending_writeback
                 } else {
@@ -1111,20 +1128,9 @@ fn run_core_worker<C, E, P, I, H>(
                         sched_cv.notify_all();
                         return;
                     }
-                    loaded_thread = Some(next_handle);
+                    st.load(core_idx, next_handle);
                 }
 
-                if st.in_guest.old_code_runs() {
-                    let (guard, _) = sched_cv
-                        .wait_timeout(st, Duration::from_micros(200))
-                        .unwrap_or_else(PoisonError::into_inner);
-                    st = guard;
-                    continue;
-                }
-
-                if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
-                    *slot = Some(next_handle);
-                }
                 st.in_guest.enter(core_idx);
                 // Consume any stale BREAK_LOOP raised before this lock acquisition — every
                 // scheduler/icache/checkpoint condition that raised it was handled above.
@@ -1181,16 +1187,13 @@ fn run_core_worker<C, E, P, I, H>(
             }
             HaltReason::Interrupt(active) => {
                 if active.contains(InterruptMask::STOP) {
-                    if let Some(prev) = loaded_thread.take() {
+                    if let Some(prev) = st.unload(core_idx) {
                         if let Ok(ctx) = core.context()
                             && let Some(ts) = st.threads.get_mut(&prev)
                         {
                             ts.ctx = ctx;
                         }
                         let _ = core.clear_exclusive_state(&mut env);
-                    }
-                    if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
-                        *slot = None;
                     }
                     sched_cv.notify_all();
                     return;
@@ -1368,10 +1371,7 @@ fn run_core_worker<C, E, P, I, H>(
                         return;
                     }
                 } else {
-                    loaded_thread = None;
-                    if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
-                        *slot = None;
-                    }
+                    st.unload(core_idx);
                     if let Some(ts) = st.threads.get_mut(&run_handle) {
                         ts.pending_writeback = match current_state {
                             Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,

@@ -414,8 +414,17 @@ struct PoolWatch {
     armed: Option<u64>,
 }
 
+/// What came of the wish to watch a pool.
+enum WatchBegun {
+    Watched(PoolWatch),
+    /// Nothing tells about writes to its pages.
+    Unwatchable,
+    /// It does not have the bytes any more that it was thought to have.
+    Written,
+}
+
 impl PoolWatch {
-    /// `None` if the pages of `pool` cannot be watched or do not have the bytes in `held` any more.
+    /// Watches the pages of `pool`, which has the bytes in `held`.
     ///
     /// Whoever calls this has just compared them, but the guest may have written between that and
     /// here, which nothing would tell afterwards. So they are compared again once they are watched.
@@ -425,14 +434,15 @@ impl PoolWatch {
         phys: Option<u64>,
         scratch: &mut Vec<u8>,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Option<Self> {
+    ) -> WatchBegun {
+        let writes_seen = WritesSeen::now(bus);
         let armed = bus.armed_invalidation_epoch();
         let len = ByteLen::new(held.len() as u64);
-        let stamps = bus.arm_ro_gpu_range(pool.address, len).ok().flatten()?;
-        if stamps.is_empty() {
-            return None;
-        }
-        let regions = ArmedRegionEpochs::capture(bus, &stamps);
+        let stamps = match bus.arm_ro_gpu_range(pool.address, len) {
+            Ok(Some(stamps)) if !stamps.is_empty() => stamps,
+            _ => return WatchBegun::Unwatchable,
+        };
+        let regions = ArmedRegionEpochs::capture(bus, &stamps).read_since(writes_seen, bus);
         let is_same = phys
             .and_then(|phys| bus.bytes_equal_physical(phys, held))
             .unwrap_or_else(|| {
@@ -440,7 +450,10 @@ impl PoolWatch {
                 read_descriptor_pool_into(pool, count, bus, scratch)
                     .is_ok_and(|len| scratch.get(..len) == Some(held))
             });
-        is_same.then(|| Self {
+        if !is_same {
+            return WatchBegun::Written;
+        }
+        WatchBegun::Watched(Self {
             stamps: Arc::from(stamps),
             regions,
             armed,
@@ -1564,7 +1577,13 @@ impl CachedBindlessHeapState {
         }
     }
 
-    pub(super) fn refresh_unarmed_watch_regions(&mut self, bus: &dyn GpuMemoryBus) {
+    /// The numbers of the regions under the textures that are not watched, all of which were
+    /// looked at after `seen`.
+    pub(super) fn refresh_unarmed_watch_regions(
+        &mut self,
+        seen: WritesSeen,
+        bus: &dyn GpuMemoryBus,
+    ) {
         self.unarmed_watch_regions_dirty = false;
         if self.unarmed_watch_indices.is_empty() {
             self.unarmed_watch_regions = RegionEpochs::None;
@@ -1596,7 +1615,8 @@ impl CachedBindlessHeapState {
             }
         }
         self.unarmed_watch_regions =
-            RegionEpochs::capture_from_phys_spans(bus, all_spans.iter().copied());
+            RegionEpochs::capture_from_phys_spans(bus, all_spans.iter().copied())
+                .read_since(seen, bus);
     }
 
     /// The GPU wrote `written`: the textures that are copies of it are old now.
@@ -1955,11 +1975,18 @@ impl CachedBindlessHeapState {
                 {
                     // Unarmed TIC pool already validated in this GPFIFO submit and untouched by
                     // any GPU write since then.
-                    self.tic_checked_global = cur_global;
-                    self.tic_checked_non_inline = cur_non_inline;
+                    if self.tic_checked_global != cur_global {
+                        self.tic_checked_global = cur_global;
+                        self.tic_checked_non_inline = cur_non_inline;
+                    }
                     self.tic_checked_inline_seq = cur_inline_seq;
                     if self.tic_phys_span.is_none() && self.tic_phys_region_epochs.is_empty() {
-                        self.capture_tic_phys_tracking(header_pool.address, tic_bytes, bus);
+                        self.capture_tic_phys_tracking(
+                            header_pool.address,
+                            tic_bytes,
+                            writes_seen,
+                            bus,
+                        );
                     }
                 } else {
                     let cur_tic = bus.region_write_epoch_for_gpu_range(
@@ -1978,7 +2005,8 @@ impl CachedBindlessHeapState {
                                 self.tic_epoch = ep;
                             }
                             self.tic_region_epochs =
-                                ArmedRegionEpochs::capture(bus, &self.tic_page_stamps);
+                                ArmedRegionEpochs::capture(bus, &self.tic_page_stamps)
+                                    .read_since(writes_seen, bus);
                             self.tic_armed_epoch = cur_armed;
                         } else {
                             let expected_bytes = self.tic_words.len().saturating_mul(32);
@@ -1993,6 +2021,7 @@ impl CachedBindlessHeapState {
                                     self.capture_tic_phys_tracking(
                                         header_pool.address,
                                         tic_bytes,
+                                        writes_seen,
                                         bus,
                                     );
                                 }
@@ -2053,6 +2082,7 @@ impl CachedBindlessHeapState {
                                     self.capture_tic_phys_tracking(
                                         header_pool.address,
                                         tic_bytes,
+                                        writes_seen,
                                         bus,
                                     );
                                     self.arm_tic_pool(header_pool, submit_seq, bus);
@@ -2080,7 +2110,8 @@ impl CachedBindlessHeapState {
                         }
                     } else if !self.tic_page_stamps.is_empty() {
                         self.tic_region_epochs =
-                            ArmedRegionEpochs::capture(bus, &self.tic_page_stamps);
+                            ArmedRegionEpochs::capture(bus, &self.tic_page_stamps)
+                                .read_since(writes_seen, bus);
                         self.tic_armed_epoch = cur_armed;
                     }
                 }
@@ -2137,11 +2168,18 @@ impl CachedBindlessHeapState {
                 {
                     // Unarmed TSC pool already validated in this GPFIFO submit and untouched by
                     // any GPU write since then.
-                    self.tsc_checked_global = cur_global;
-                    self.tsc_checked_non_inline = cur_non_inline;
+                    if self.tsc_checked_global != cur_global {
+                        self.tsc_checked_global = cur_global;
+                        self.tsc_checked_non_inline = cur_non_inline;
+                    }
                     self.tsc_checked_inline_seq = cur_inline_seq;
                     if self.tsc_phys_span.is_none() && self.tsc_phys_region_epochs.is_empty() {
-                        self.capture_tsc_phys_tracking(sampler_pool.address, tsc_bytes, bus);
+                        self.capture_tsc_phys_tracking(
+                            sampler_pool.address,
+                            tsc_bytes,
+                            writes_seen,
+                            bus,
+                        );
                     }
                 } else {
                     let cur_tsc = bus.region_write_epoch_for_gpu_range(
@@ -2160,7 +2198,8 @@ impl CachedBindlessHeapState {
                                 self.tsc_epoch = ep;
                             }
                             self.tsc_region_epochs =
-                                ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps);
+                                ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps)
+                                    .read_since(writes_seen, bus);
                             self.tsc_armed_epoch = cur_armed;
                         } else {
                             let expected_bytes = self.tsc_words.len().saturating_mul(32);
@@ -2175,6 +2214,7 @@ impl CachedBindlessHeapState {
                                     self.capture_tsc_phys_tracking(
                                         sampler_pool.address,
                                         tsc_bytes,
+                                        writes_seen,
                                         bus,
                                     );
                                 }
@@ -2231,6 +2271,7 @@ impl CachedBindlessHeapState {
                                     self.capture_tsc_phys_tracking(
                                         sampler_pool.address,
                                         tsc_bytes,
+                                        writes_seen,
                                         bus,
                                     );
                                     self.arm_tsc_pool(sampler_pool, submit_seq, bus);
@@ -2247,7 +2288,8 @@ impl CachedBindlessHeapState {
                         }
                     } else if !self.tsc_page_stamps.is_empty() {
                         self.tsc_region_epochs =
-                            ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps);
+                            ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps)
+                                .read_since(writes_seen, bus);
                         self.tsc_armed_epoch = cur_armed;
                     }
                 }
@@ -2394,6 +2436,11 @@ impl CachedBindlessHeapState {
                     if !regions_ok {
                         self.watched_regions.clear();
                         self.watched_region_map.clear();
+                    } else if !writes_seen.nobody_wrote_watched_pages(bus) {
+                        // The numbers may count a write that came after the search above.
+                        for (_, last_epoch, _) in &mut self.watched_regions {
+                            *last_epoch = u64::MAX;
+                        }
                     }
                 }
                 if cur_armed.is_some() {
@@ -2456,7 +2503,7 @@ impl CachedBindlessHeapState {
                     || self.unarmed_watch_regions.is_empty()
                     || write_pos != total_unarmed
                 {
-                    self.refresh_unarmed_watch_regions(bus);
+                    self.refresh_unarmed_watch_regions(writes_seen, bus);
                 } else {
                     self.unarmed_watch_regions.follow(writes_seen, bus);
                 }
@@ -2466,8 +2513,10 @@ impl CachedBindlessHeapState {
                 && patched_tic_slots.is_empty()
                 && patched_tsc_slots.is_empty()
             {
-                self.global_write_epoch = cur_global;
-                self.non_inline_write_epoch = cur_non_inline;
+                if self.global_write_epoch != cur_global {
+                    self.global_write_epoch = cur_global;
+                    self.non_inline_write_epoch = cur_non_inline;
+                }
                 self.inline_page_seq = cur_inline_seq;
                 let all_now_armed = cur_armed.is_some()
                     && self.unarmed_watch_indices.is_empty()
@@ -2626,6 +2675,17 @@ impl CachedBindlessHeapState {
             self.deferred_dirty_writes.clear();
         }
         clear_slot_bits_from_tics(&mut self.scratch_changed_tic_bits, &changed_tics);
+        // While nothing is told of a write, the other numbers may count it already.
+        let new_non_inline_epoch = if self.global_write_epoch == cur_global {
+            self.non_inline_write_epoch
+        } else {
+            cur_non_inline
+        };
+        let new_armed_epoch = if static_fast_ok && all_heap_armed {
+            self.armed_invalidation_epoch
+        } else {
+            cur_armed
+        };
         if !changed_tics.is_empty()
             || !changed_tscs.is_empty()
             || !patched_tic_slots.is_empty()
@@ -2640,8 +2700,8 @@ impl CachedBindlessHeapState {
                 new_tic_epoch,
                 new_tsc_epoch,
                 new_global_epoch: cur_global,
-                new_non_inline_epoch: cur_non_inline,
-                new_armed_epoch: cur_armed,
+                new_non_inline_epoch,
+                new_armed_epoch,
                 writes_seen,
                 resident: bindings,
                 reprobed_unmapped,
@@ -2675,6 +2735,83 @@ impl CachedBindlessHeapState {
         }
     }
 
+    /// Takes over the words of the pools and the epochs from before they were read. `submit_seq`
+    /// and `inline_seq` are those of now.
+    pub(super) fn take_over_pools(
+        &mut self,
+        patch: &HeapIncrementalPatch,
+        (header_pool, sampler_pool): (Maxwell3dDescriptorPool, Maxwell3dDescriptorPool),
+        submit_seq: u64,
+        inline_seq: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) {
+        if !patch.patched_tic_slots.is_empty() {
+            self.patch_tic_slots_in_place(&patch.patched_tic_slots);
+            self.tic_checked_submit_seq = submit_seq;
+            self.tic_checked_global = patch.new_global_epoch;
+            self.tic_checked_non_inline = patch.new_non_inline_epoch;
+            self.tic_checked_inline_seq = inline_seq;
+            if let Some(epoch) = patch.new_tic_epoch {
+                self.tic_epoch = epoch;
+            }
+            self.arm_tic_pool(header_pool, submit_seq, bus);
+            if self.tic_page_stamps.is_empty()
+                && self.tic_phys_addr.is_none()
+                && self.tic_phys_region_epochs.is_empty()
+            {
+                let count =
+                    (header_pool.limit.saturating_add(1)).min(viberden_shader::TEXTURE_POOL_SLOTS);
+                self.capture_tic_phys_tracking(
+                    header_pool.address,
+                    u64::from(count).saturating_mul(32),
+                    patch.writes_seen,
+                    bus,
+                );
+            } else {
+                self.tic_phys_region_epochs.follow(patch.writes_seen, bus);
+            }
+        }
+        if !patch.patched_tsc_slots.is_empty() {
+            self.patch_tsc_slots_in_place(&patch.patched_tsc_slots);
+            self.tsc_checked_submit_seq = submit_seq;
+            self.tsc_checked_global = patch.new_global_epoch;
+            self.tsc_checked_non_inline = patch.new_non_inline_epoch;
+            self.tsc_checked_inline_seq = inline_seq;
+            if let Some(epoch) = patch.new_tsc_epoch {
+                self.tsc_epoch = epoch;
+            }
+            self.arm_tsc_pool(sampler_pool, submit_seq, bus);
+            if self.tsc_page_stamps.is_empty()
+                && self.tsc_phys_addr.is_none()
+                && self.tsc_phys_region_epochs.is_empty()
+            {
+                let limit = if self.via_header_index {
+                    header_pool.limit
+                } else {
+                    sampler_pool.limit
+                };
+                let count =
+                    (limit.saturating_add(1)).min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT);
+                self.capture_tsc_phys_tracking(
+                    sampler_pool.address,
+                    u64::from(count).saturating_mul(32),
+                    patch.writes_seen,
+                    bus,
+                );
+            } else {
+                self.tsc_phys_region_epochs.follow(patch.writes_seen, bus);
+            }
+        }
+        self.global_write_epoch = patch.new_global_epoch;
+        self.non_inline_write_epoch = patch.new_non_inline_epoch;
+        self.inline_page_seq = inline_seq;
+        self.watched_armed_epoch = patch.new_armed_epoch;
+        let is_all_watched = self.unarmed_watch_indices.is_empty()
+            && (header_pool.address.get() == 0 || !self.tic_page_stamps.is_empty())
+            && (sampler_pool.address.get() == 0 || !self.tsc_page_stamps.is_empty());
+        self.armed_invalidation_epoch = is_all_watched.then_some(patch.new_armed_epoch).flatten();
+    }
+
     /// Watches the pages of the header pool from here on, if they still have the words of the heap.
     pub(super) fn arm_tic_pool(
         &mut self,
@@ -2693,10 +2830,17 @@ impl CachedBindlessHeapState {
             &mut self.scratch_pool_bytes,
             bus,
         );
-        if watch.is_none() {
+        if !matches!(watch, WatchBegun::Watched(_)) {
             self.tic_arm_retry_submit = submit_seq.saturating_add(64);
         }
-        let watch = watch.unwrap_or_default();
+        if matches!(watch, WatchBegun::Written) {
+            // The next draw reads it again, even in the same submission.
+            self.tic_checked_submit_seq = 0;
+        }
+        let watch = match watch {
+            WatchBegun::Watched(watch) => watch,
+            WatchBegun::Unwatchable | WatchBegun::Written => PoolWatch::default(),
+        };
         self.tic_page_stamps = watch.stamps;
         self.tic_region_epochs = watch.regions;
         self.tic_armed_epoch = watch.armed;
@@ -2720,19 +2864,28 @@ impl CachedBindlessHeapState {
             &mut self.scratch_pool_bytes,
             bus,
         );
-        if watch.is_none() {
+        if !matches!(watch, WatchBegun::Watched(_)) {
             self.tsc_arm_retry_submit = submit_seq.saturating_add(64);
         }
-        let watch = watch.unwrap_or_default();
+        if matches!(watch, WatchBegun::Written) {
+            // The next draw reads it again, even in the same submission.
+            self.tsc_checked_submit_seq = 0;
+        }
+        let watch = match watch {
+            WatchBegun::Watched(watch) => watch,
+            WatchBegun::Unwatchable | WatchBegun::Written => PoolWatch::default(),
+        };
         self.tsc_page_stamps = watch.stamps;
         self.tsc_region_epochs = watch.regions;
         self.tsc_armed_epoch = watch.armed;
     }
 
+    /// Finds the memory behind the pool, which was read after `seen`.
     pub(super) fn capture_tic_phys_tracking(
         &mut self,
         va: GpuVAddr,
         bytes: u64,
+        seen: WritesSeen,
         bus: &dyn GpuMemoryBus,
     ) {
         if bytes == 0 {
@@ -2749,7 +2902,8 @@ impl CachedBindlessHeapState {
             Some((start_pg, cnt))
         });
         if let Some(pa) = self.tic_phys_addr {
-            self.tic_phys_region_epochs = RegionEpochs::capture_from_phys_spans(bus, [(pa, bytes)]);
+            self.tic_phys_region_epochs =
+                RegionEpochs::capture_from_phys_spans(bus, [(pa, bytes)]).read_since(seen, bus);
         } else {
             let mut spans = Vec::new();
             if bus
@@ -2758,17 +2912,20 @@ impl CachedBindlessHeapState {
                 && !spans.is_empty()
             {
                 self.tic_phys_region_epochs =
-                    RegionEpochs::capture_from_phys_spans(bus, spans.iter().copied());
+                    RegionEpochs::capture_from_phys_spans(bus, spans.iter().copied())
+                        .read_since(seen, bus);
             } else {
                 self.tic_phys_region_epochs = RegionEpochs::None;
             }
         }
     }
 
+    /// Finds the memory behind the pool, which was read after `seen`.
     pub(super) fn capture_tsc_phys_tracking(
         &mut self,
         va: GpuVAddr,
         bytes: u64,
+        seen: WritesSeen,
         bus: &dyn GpuMemoryBus,
     ) {
         if bytes == 0 {
@@ -2785,7 +2942,8 @@ impl CachedBindlessHeapState {
             Some((start_pg, cnt))
         });
         if let Some(pa) = self.tsc_phys_addr {
-            self.tsc_phys_region_epochs = RegionEpochs::capture_from_phys_spans(bus, [(pa, bytes)]);
+            self.tsc_phys_region_epochs =
+                RegionEpochs::capture_from_phys_spans(bus, [(pa, bytes)]).read_since(seen, bus);
         } else {
             let mut spans = Vec::new();
             if bus
@@ -2794,7 +2952,8 @@ impl CachedBindlessHeapState {
                 && !spans.is_empty()
             {
                 self.tsc_phys_region_epochs =
-                    RegionEpochs::capture_from_phys_spans(bus, spans.iter().copied());
+                    RegionEpochs::capture_from_phys_spans(bus, spans.iter().copied())
+                        .read_since(seen, bus);
             } else {
                 self.tsc_phys_region_epochs = RegionEpochs::None;
             }
@@ -3586,8 +3745,8 @@ mod tests {
 
     #[test]
     fn a_pool_that_the_guest_writes_just_before_it_is_watched_is_read_again() {
-        for (is_header, has_one_span, is_late) in
-            (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0))
+        for (is_header, has_one_span, is_late, next_submit) in
+            (0..16).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0, 1 + (i >> 3)))
         {
             let mut bus = WatchedPoolBus {
                 ram: [0; 64],
@@ -3627,14 +3786,14 @@ mod tests {
                     bus,
                 )
             };
-            let case = format!("header {is_header}, one span {has_one_span}, late {is_late}");
+            let case = format!("{is_header}, {has_one_span}, late {is_late}, {next_submit}");
             assert!(
                 matches!(check(1, &mut bus), HeapCacheOutcome::HitNone),
                 "{case}"
             );
             assert_eq!(bus.watches, 1, "{case}");
             bus.reads.set(0);
-            let next = check(2, &mut bus);
+            let next = check(next_submit, &mut bus);
             if let (true, HeapCacheOutcome::IncrementalPatch(patch)) = (is_late, &next) {
                 let slots = [&patch.patched_tic_slots, &patch.patched_tsc_slots]
                     .map(|slots| slots.iter().map(|slot| slot.0).collect::<Vec<_>>());
@@ -3646,6 +3805,98 @@ mod tests {
                     "{case}"
                 );
                 assert_eq!(bus.reads.get(), 0, "it is watched: {case}");
+            }
+        }
+    }
+
+    fn read_pool_words(pool: Maxwell3dDescriptorPool, bus: &mut dyn GpuMemoryBus) -> Vec<[u32; 8]> {
+        let mut raw = vec![0; pool.limit.saturating_add(1).saturating_mul(32) as usize];
+        bus.read_gpu(pool.address, &mut raw).unwrap();
+        let (slots, _) = raw.as_chunks::<32>();
+        (slots.iter())
+            .map(|slot| {
+                let words = slot.as_chunks::<4>().0;
+                std::array::from_fn(|word| u32::from_le_bytes(words[word]))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_write_in_the_middle_of_a_look_at_the_pools_is_found_by_the_next_one() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        // The pools lie in both regions, and the header pool in pages of both.
+        let pool = |page: usize, pages: usize| Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(VA + (page * PAGE) as u64),
+            limit: u32::try_from(pages * PAGE / 32 - 1).unwrap(),
+        };
+        let (headers, samplers) = (pool(PAGES / 2 - 1, 2), pool(PAGES - 2, 1));
+        // One that was read right now, and of which no number is known.
+        let read = |bus: &mut RacingBus| {
+            let mut heap = make_test_heap(Vec::new(), Vec::new());
+            (heap.header_pool, heap.sampler_pool) = (headers, samplers);
+            (heap.armed_invalidation_epoch, heap.global_write_epoch) = (None, None);
+            (heap.tic_epoch, heap.tsc_epoch) = (u64::MAX, u64::MAX);
+            heap.tic_words = read_pool_words(headers, bus);
+            heap.tsc_words = read_pool_words(samplers, bus);
+            heap.places = HeapPlaces::new(&heap.tic_words);
+            heap
+        };
+        for seed in 0..600 {
+            let mut bus = RacingBus::new(seed);
+            let mut heap = read(&mut bus);
+            let mut inline = InlinePageEpochTable::default();
+            let mut submit = 1;
+            for round in 0..80 {
+                if bus.roll(3) == 0 {
+                    submit += [1, 64][usize::try_from(bus.roll(2)).unwrap()];
+                }
+                if bus.roll(3) == 0 {
+                    let at = usize::try_from(bus.roll(PAGES as u64)).unwrap() * PAGE + 0x40;
+                    let bytes = [u8::try_from(bus.roll(256)).unwrap(); 16];
+                    bus.write_inline(at, &bytes);
+                    inline.record_writes(&[(VA + at as u64, &bytes)]);
+                }
+                let mut look = |submit: u64, bus: &mut RacingBus| {
+                    let none = SurfaceList::default();
+                    let outcome = heap.check_cache_with_inline(
+                        headers,
+                        samplers,
+                        false,
+                        1,
+                        1,
+                        1,
+                        &none,
+                        &[],
+                        true,
+                        submit,
+                        Some(&inline),
+                        bus,
+                    );
+                    match outcome {
+                        HeapCacheOutcome::HitNone => {}
+                        HeapCacheOutcome::IncrementalPatch(patch) => {
+                            let pools = (headers, samplers);
+                            heap.take_over_pools(&patch, pools, submit, inline.seq(), bus);
+                        }
+                        // A sampler that is gone.
+                        HeapCacheOutcome::Miss(HeapMissReason::TicTsc) => heap = read(bus),
+                        _ => panic!("{seed} {round}: there is no picture in the heap"),
+                    }
+                };
+                bus.race();
+                for _ in 0..=bus.roll(2) {
+                    look(submit, &mut bus);
+                }
+                if bus.settle() {
+                    submit += 1;
+                }
+                look(submit, &mut bus);
+                for (pool, words) in [(headers, &heap.tic_words), (samplers, &heap.tsc_words)] {
+                    let mut held = Vec::new();
+                    words_to_le_bytes(words, &mut held);
+                    let at = usize::try_from(pool.address.get() - VA).unwrap();
+                    assert!(held == bus.ram()[at..at + held.len()], "{seed} {round}");
+                }
             }
         }
     }

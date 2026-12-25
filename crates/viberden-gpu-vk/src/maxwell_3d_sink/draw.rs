@@ -1813,9 +1813,9 @@ impl VkMaxwell3dSink {
                         ..BindlessHeapFetch::default()
                     })
                 }
-                HeapCacheOutcome::IncrementalPatch(patch) => {
+                HeapCacheOutcome::IncrementalPatch(mut patch) => {
                     let mut patch_textures = Vec::with_capacity(patch.changed_tics.len());
-                    let mut patch_resident = patch.resident;
+                    let mut patch_resident = std::mem::take(&mut patch.resident);
                     let mut patch_samplers = Vec::with_capacity(patch.changed_tscs.len());
                     let mut cleared_tics: Vec<u32> = Vec::new();
                     let mut patch_ok = true;
@@ -2257,86 +2257,13 @@ impl VkMaxwell3dSink {
                                 .page_stamps_for_content_id(tex.content_id);
                             cached.watch((tex.slot, r.gpu_va(), r.len(), ep, stamps), bus);
                         }
-                        if !patch.patched_tic_slots.is_empty() {
-                            cached.patch_tic_slots_in_place(&patch.patched_tic_slots);
-                            cached.tic_checked_submit_seq = self.submit_seq;
-                            cached.tic_checked_global = patch.new_global_epoch;
-                            cached.tic_checked_non_inline = patch.new_non_inline_epoch;
-                            cached.tic_checked_inline_seq =
-                                self.cbuf_read_cache.inline_page_epochs.seq();
-                            let tic_bytes = u64::from(
-                                cmd.tic_pool
-                                    .limit
-                                    .saturating_add(1)
-                                    .min(viberden_shader::TEXTURE_POOL_SLOTS),
-                            )
-                            .saturating_mul(32);
-                            if let Some(ep) = patch.new_tic_epoch {
-                                cached.tic_epoch = ep;
-                            }
-                            cached.arm_tic_pool(cmd.tic_pool, self.submit_seq, bus);
-                            if cached.tic_page_stamps.is_empty()
-                                && cached.tic_phys_addr.is_none()
-                                && cached.tic_phys_region_epochs.is_empty()
-                            {
-                                cached.capture_tic_phys_tracking(
-                                    cmd.tic_pool.address,
-                                    tic_bytes,
-                                    bus,
-                                );
-                            } else {
-                                cached.tic_phys_region_epochs.follow(patch.writes_seen, bus);
-                            }
-                        }
-                        if !patch.patched_tsc_slots.is_empty() {
-                            cached.patch_tsc_slots_in_place(&patch.patched_tsc_slots);
-                            cached.tsc_checked_submit_seq = self.submit_seq;
-                            cached.tsc_checked_global = patch.new_global_epoch;
-                            cached.tsc_checked_non_inline = patch.new_non_inline_epoch;
-                            cached.tsc_checked_inline_seq =
-                                self.cbuf_read_cache.inline_page_epochs.seq();
-                            let sampler_limit = if ctx.via_header_index {
-                                cmd.tic_pool.limit
-                            } else {
-                                cmd.tsc_pool.limit
-                            };
-                            let tsc_bytes = u64::from(
-                                sampler_limit
-                                    .saturating_add(1)
-                                    .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT),
-                            )
-                            .saturating_mul(32);
-                            if let Some(ep) = patch.new_tsc_epoch {
-                                cached.tsc_epoch = ep;
-                            }
-                            cached.arm_tsc_pool(cmd.tsc_pool, self.submit_seq, bus);
-                            if cached.tsc_page_stamps.is_empty()
-                                && cached.tsc_phys_addr.is_none()
-                                && cached.tsc_phys_region_epochs.is_empty()
-                            {
-                                cached.capture_tsc_phys_tracking(
-                                    cmd.tsc_pool.address,
-                                    tsc_bytes,
-                                    bus,
-                                );
-                            } else {
-                                cached.tsc_phys_region_epochs.follow(patch.writes_seen, bus);
-                            }
-                        }
-                        cached.global_write_epoch = patch.new_global_epoch;
-                        cached.non_inline_write_epoch = patch.new_non_inline_epoch;
-                        cached.inline_page_seq = self.cbuf_read_cache.inline_page_epochs.seq();
-                        cached.watched_armed_epoch = patch.new_armed_epoch;
-                        if cached.unarmed_watch_indices.is_empty()
-                            && (cmd.tic_pool.address.get() == 0
-                                || !cached.tic_page_stamps.is_empty())
-                            && (cmd.tsc_pool.address.get() == 0
-                                || !cached.tsc_page_stamps.is_empty())
-                        {
-                            cached.armed_invalidation_epoch = patch.new_armed_epoch;
-                        } else {
-                            cached.armed_invalidation_epoch = None;
-                        }
+                        cached.take_over_pools(
+                            &patch,
+                            (cmd.tic_pool, cmd.tsc_pool),
+                            self.submit_seq,
+                            self.cbuf_read_cache.inline_page_epochs.seq(),
+                            bus,
+                        );
                         if res_tex_ctx.any_clean_resident_hit {
                             cached.refresh_followed_clean_keys(&snapshots);
                             cached.follows_mirror = true;
@@ -2449,6 +2376,7 @@ impl VkMaxwell3dSink {
                     let (pre_inval_gmmu, pre_inval_host) = effective_mapping_epochs(bus);
                     let pre_raw_gmmu = bus.gmmu_mapping_generation();
                     let pre_raw_host = bus.host_mapping_epoch();
+                    let pre_writes = WritesSeen::now(bus);
                     let pre_global = bus.global_write_epoch();
                     let pre_non_inline = bus.non_inline_write_epoch();
                     let pre_inline_seq = self.cbuf_read_cache.inline_page_epochs.seq();
@@ -2675,9 +2603,11 @@ impl VkMaxwell3dSink {
                                 watched_region_map.clear();
                             }
                             let tic_region_epochs =
-                                ArmedRegionEpochs::capture(bus, &tic_page_stamps);
+                                ArmedRegionEpochs::capture(bus, &tic_page_stamps)
+                                    .read_since(pre_writes, bus);
                             let tsc_region_epochs =
-                                ArmedRegionEpochs::capture(bus, &tsc_page_stamps);
+                                ArmedRegionEpochs::capture(bus, &tsc_page_stamps)
+                                    .read_since(pre_writes, bus);
                             let tic_armed_epoch =
                                 (!tic_page_stamps.is_empty()).then_some(pre_armed).flatten();
                             let tsc_armed_epoch =
@@ -2781,7 +2711,7 @@ impl VkMaxwell3dSink {
                                 cached_state.follows_mirror = true;
                             }
                             if !cached_state.unarmed_watch_indices.is_empty() {
-                                cached_state.refresh_unarmed_watch_regions(bus);
+                                cached_state.refresh_unarmed_watch_regions(pre_writes, bus);
                             }
                             if cached_state.tic_page_stamps.is_empty()
                                 && cmd.tic_pool.address.get() != 0
@@ -2790,6 +2720,7 @@ impl VkMaxwell3dSink {
                                 cached_state.capture_tic_phys_tracking(
                                     cmd.tic_pool.address,
                                     tic_bytes,
+                                    pre_writes,
                                     bus,
                                 );
                             }
@@ -2800,6 +2731,7 @@ impl VkMaxwell3dSink {
                                 cached_state.capture_tsc_phys_tracking(
                                     cmd.tsc_pool.address,
                                     tsc_bytes,
+                                    pre_writes,
                                     bus,
                                 );
                             }

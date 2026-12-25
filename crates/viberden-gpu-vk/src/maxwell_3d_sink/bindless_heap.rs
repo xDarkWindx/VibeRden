@@ -2987,6 +2987,7 @@ impl CachedBindlessHeapState {
 #[cfg(test)]
 mod tests {
     use super::super::heap_surfaces::RematchedSlots;
+    use super::super::surface_mirror::tests::surface;
     use super::*;
     use crate::maxwell_3d_state::Maxwell3dSampleCount;
     use crate::resident_surfaces::ResidentSurfaceLayout;
@@ -3857,6 +3858,9 @@ mod tests {
             limit: u32::try_from(PAGE / 32 - 1).unwrap(),
         };
         let (headers, samplers) = (pool(0), pool(PAGES - 1));
+        // A surface elsewhere, over a part of a third texture. The heap is patched whenever it
+        // comes or goes.
+        let drawn: SurfaceList = std::iter::once(surface(1, &[(1 << 40, 0x100)], true)).collect();
         for seed in 0..600 {
             let mut bus = RacingBus::new(seed);
             if seed % 4 == 1 {
@@ -3903,27 +3907,35 @@ mod tests {
                 heap.tic_words = read_pool_words(headers, bus);
                 heap.tsc_words = read_pool_words(samplers, bus);
                 heap.places = HeapPlaces::new(&heap.tic_words);
+                let under = CoveredTexture {
+                    address: headers.address,
+                    len: 0x100,
+                    ranges: Arc::from([(1 << 40, 0x100)]),
+                };
+                heap.covered.insert(2, under);
                 heap
             };
             bus.race();
             let seen = WritesSeen::now(&bus);
             let mut heap = new_heap(&mut bus);
             draw(&mut heap, &[0, 1], seen, &mut bus);
-            let mut submit = 1;
+            let (mut submit, mut times_drawn) = (1, 1);
             for round in 0..40 {
                 if bus.roll(8) == 0 {
                     bus.map_elsewhere();
                 }
                 let mut look = |submit: u64, bus: &mut RacingBus| {
+                    times_drawn += u64::from(bus.roll(4) == 0);
                     let none = SurfaceList::default();
+                    let surfaces = if times_drawn % 2 == 0 { &drawn } else { &none };
                     let outcome = heap.check_cache_with_inline(
                         headers,
                         samplers,
                         false,
-                        1,
-                        1,
-                        1,
-                        &none,
+                        times_drawn,
+                        times_drawn,
+                        times_drawn,
+                        surfaces,
                         &[],
                         true,
                         submit,

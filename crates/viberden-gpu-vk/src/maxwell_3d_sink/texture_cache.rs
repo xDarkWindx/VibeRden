@@ -929,6 +929,12 @@ impl TextureDecodeCache {
         self.forget_uploaded_entries();
     }
 
+    /// Forgets the pages of a texture with all that was found out about them.
+    fn forget_pages(&mut self, content_id: u64) {
+        self.content_stamps.remove(&content_id);
+        self.validated_content_epochs.remove(&content_id);
+    }
+
     fn forget_uploaded_entries(&mut self) {
         self.clear_pinned_content_ids();
         let mut stale_keys = Vec::new();
@@ -941,9 +947,7 @@ impl TextureDecodeCache {
             if let Some(removed) = self.entries.remove(&k) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
                 self.content_id_to_key.remove(&removed.decoded.content_id);
-                self.content_stamps.remove(&removed.decoded.content_id);
-                self.validated_content_epochs
-                    .remove(&removed.decoded.content_id);
+                self.forget_pages(removed.decoded.content_id);
                 self.eviction_gen = self.eviction_gen.wrapping_add(1);
                 self.release_uploaded(&removed);
             }
@@ -1058,7 +1062,7 @@ impl TextureDecodeCache {
             history = (prev.cpu_invalidation_count, prev.volatile);
             self.total_bytes = self.total_bytes.saturating_sub(prev.decoded_bytes);
             self.content_id_to_key.remove(&prev.decoded.content_id);
-            self.content_stamps.remove(&prev.decoded.content_id);
+            self.forget_pages(prev.decoded.content_id);
             self.eviction_gen = self.eviction_gen.wrapping_add(1);
             self.release_uploaded(&prev);
         }
@@ -1081,9 +1085,7 @@ impl TextureDecodeCache {
             if let Some(removed) = self.entries.remove(&evict_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
                 self.content_id_to_key.remove(&removed.decoded.content_id);
-                self.content_stamps.remove(&removed.decoded.content_id);
-                self.validated_content_epochs
-                    .remove(&removed.decoded.content_id);
+                self.forget_pages(removed.decoded.content_id);
                 self.eviction_gen = self.eviction_gen.wrapping_add(1);
                 self.release_uploaded(&removed);
             }
@@ -1138,7 +1140,8 @@ impl TextureDecodeCache {
                     entry.volatile = true;
                     self.volatile_promotions = self.volatile_promotions.saturating_add(1);
                 }
-                self.content_stamps.remove(&entry.decoded.content_id);
+                let content_id = entry.decoded.content_id;
+                self.forget_pages(content_id);
                 return None;
             }
         };
@@ -1174,6 +1177,8 @@ impl TextureDecodeCache {
         let entry = self.entries.get_mut(&read.key).filter(same)?;
         if !entry.volatile && read.watch.as_ref().is_some_and(TextureWatch::is_complete) {
             let content_id = entry.decoded.content_id;
+            // They may be others than before.
+            self.validated_content_epochs.remove(&content_id);
             note_pages(&mut self.content_stamps, content_id, read.watch.as_ref());
             entry.watch = read.watch.take();
         }
@@ -1369,7 +1374,7 @@ impl TextureDecodeCache {
                     if let Some(removed) = self.entries.remove(&key) {
                         self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
                         self.content_id_to_key.remove(&removed.decoded.content_id);
-                        self.content_stamps.remove(&removed.decoded.content_id);
+                        self.forget_pages(removed.decoded.content_id);
                         self.release_uploaded(&removed);
                     }
                     return Ok(exact);

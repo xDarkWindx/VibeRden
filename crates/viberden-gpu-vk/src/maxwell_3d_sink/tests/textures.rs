@@ -1847,6 +1847,97 @@ fn b2_gmmu_remap_invalidates_resident_ro_cache_without_physical_writes() {
     assert_eq!(cache.epoch_fallback_hits, 0);
 }
 
+/// The pages of a texture whose memory moved are others, though it still has the same bytes.
+#[test]
+fn a_texture_is_watched_on_the_pages_that_it_was_moved_to() {
+    use viberden_types::{ContentEpoch, PageIndex};
+
+    /// A texture on the first page of one of two regions of physical memory.
+    struct MovedBus {
+        inner: SparseBus,
+        region: usize,
+        pages: [u64; 2],
+    }
+    impl MovedBus {
+        fn epoch_of(&self, page: PageIndex) -> ContentEpoch {
+            ContentEpoch::new(self.pages[usize::try_from(page.get() >> 9).unwrap()])
+        }
+    }
+    impl GpuMemoryReader for MovedBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            self.inner.read_gpu(gpu_va, dst)
+        }
+    }
+    impl GpuMemoryBus for MovedBus {
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            self.inner.write_gpu(gpu_va, src)
+        }
+        fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+            self.inner.increment_syncpoint(id)
+        }
+        fn gpu_ticks(&self) -> u64 {
+            0
+        }
+        fn gmmu_mapping_generation(&self) -> Option<u64> {
+            Some(self.region as u64)
+        }
+        fn global_write_epoch(&self) -> Option<u64> {
+            self.armed_invalidation_epoch()
+        }
+        fn armed_invalidation_epoch(&self) -> Option<u64> {
+            Some(self.pages.iter().sum())
+        }
+        fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+            self.pages.get(region_idx).copied()
+        }
+        fn arm_ro_gpu_range(
+            &mut self,
+            _gpu_va: GpuVAddr,
+            _len: ByteLen,
+        ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+            let page = PageIndex::new((self.region as u64) << 9);
+            Ok(Some(vec![(page, self.epoch_of(page))]))
+        }
+        fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+            (stamps.iter()).all(|&(page, epoch)| self.epoch_of(page) == epoch)
+        }
+        fn validate_gpu_page_epochs_for_range(
+            &self,
+            _gpu_va: GpuVAddr,
+            _len: ByteLen,
+            stamps: &[(PageIndex, ContentEpoch)],
+        ) -> bool {
+            (stamps.iter()).all(|&(page, _)| page.get() >> 9 == self.region as u64)
+                && self.validate_gpu_page_epochs(stamps)
+        }
+    }
+
+    let address = 0x0040_0000_u64;
+    let mut bus = MovedBus {
+        inner: SparseBus::default(),
+        region: 0,
+        pages: [1; 2],
+    };
+    bus.inner.write_bytes(address, &[0x40; 64]);
+    let words = make_tic_a8b8g8r8(address, 4, 2, false, 32, 1);
+    let tic = TicDescriptor::decode(words).unwrap();
+    let mut cache = super::super::texture_cache::TextureDecodeCache::with_residency_mode(
+        viberden_policy::GpuResidencyMode::Resident,
+    );
+    let mut scratch = DrawScratchBuffers::default();
+    let first = (cache.get_or_decode(&tic, words, &mut bus, &mut scratch)).unwrap();
+    assert!(cache.validate_content_id_pages(first.content_id, &bus));
+
+    bus.region = 1;
+    let moved = (cache.get_or_decode(&tic, words, &mut bus, &mut scratch)).unwrap();
+    assert_eq!(moved.content_id, first.content_id);
+    // A write to the pages that it had changes nothing, one to those that it has does.
+    bus.pages[0] += 1;
+    assert!(cache.validate_content_id_pages(moved.content_id, &bus));
+    bus.pages[1] += 1;
+    assert!(!cache.validate_content_id_pages(moved.content_id, &bus));
+}
+
 #[test]
 fn d1_pitch_texture_unmapped_tail_falls_through_to_read_tic_texture_data() {
     struct UnmappedTailArmBus {

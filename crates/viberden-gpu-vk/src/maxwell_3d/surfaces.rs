@@ -980,7 +980,9 @@ impl Maxwell3dVkSession {
                 }
                 Ok(())
             })();
-            let read_res = match copy_res.and_then(|()| self.submit_and_wait(cb)) {
+            let read_res = match copy_res.and_then(|()| {
+            self.submit_and_wait_with_cause(cb, super::perf::SubmitCause::SurfRb)
+        }) {
                 Ok(()) => {
                     if let Some(entry) = self.resident_surfaces.get_mut(key) {
                         entry.current_layout = if self.use_general_resident_layout {
@@ -1090,7 +1092,9 @@ impl Maxwell3dVkSession {
                 }
                 Ok(())
             })();
-            let read_res = match copy_res.and_then(|()| self.submit_and_wait(cb)) {
+            let read_res = match copy_res.and_then(|()| {
+            self.submit_and_wait_with_cause(cb, super::perf::SubmitCause::SurfRb)
+        }) {
                 Ok(()) => {
                     if let Some(entry) = self.resident_surfaces.get_mut(key) {
                         entry.current_layout = if self.use_general_resident_layout {

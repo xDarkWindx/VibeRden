@@ -2365,7 +2365,9 @@ impl WorkerState {
         }
         self.has_eager_ssbo_pending = false;
         if let Some(session) = self.session.as_mut() {
-            if let Err(err) = session.submit_if_eager_ssbo_pending() {
+            if let Err(err) =
+                session.submit_if_eager_ssbo_pending(crate::maxwell_3d::SubmitCause::EagerPhase)
+            {
                 let mut slot = self
                     .async_error
                     .lock()
@@ -3009,7 +3011,9 @@ impl WorkerState {
             WorkerMsg::EndSubmitEagerLand => {
                 self.has_eager_ssbo_pending = false;
                 if let Some(session) = self.session.as_mut() {
-                    if let Err(err) = session.submit_if_eager_ssbo_pending() {
+                    if let Err(err) = session
+                        .submit_if_eager_ssbo_pending(crate::maxwell_3d::SubmitCause::EagerEnd)
+                    {
                         let mut slot = self
                             .async_error
                             .lock()

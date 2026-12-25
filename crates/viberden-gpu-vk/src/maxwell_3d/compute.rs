@@ -1795,7 +1795,7 @@ impl Maxwell3dVkSession {
                 || (self.pending_ops >= SOFT_BATCHED_RESIDENT_OPS
                     && self.active_render_pass.is_none())
             {
-                self.submit_pending_batch_async()?;
+                self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::BatchCap)?;
             }
             return Ok(ResidentComputeOutput {
                 newly_dirty_surfaces,

@@ -87,7 +87,9 @@ impl Maxwell3dVkSession {
         if recorded.is_empty() {
             return Ok(missing);
         }
-        match self.submit_pending_batch_async_inner(EagerSkip::None) {
+        match self
+            .submit_pending_batch_async_inner(EagerSkip::None, super::perf::SubmitCause::CpuCopy)
+        {
             Ok(Some(fence)) => {
                 self.cpu_copies
                     .copies

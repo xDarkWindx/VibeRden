@@ -598,7 +598,7 @@ impl Maxwell3dVkSession {
     }
 
     fn settle_zpass_counters(&mut self) -> Res<()> {
-        self.submit_pending_batch_async()?;
+        self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::ZpassSync)?;
         self.seal_zpass_without_batch();
         while let Some(&(fence, _)) = self.zpass.ledger.submitted.front() {
             self.wait_and_settle_zpass(fence)?;
@@ -617,7 +617,7 @@ impl Maxwell3dVkSession {
     /// Submits what a report still waits for, which nobody else may do before the guest looks.
     pub(crate) fn submit_recorded_reports(&mut self) -> Res<()> {
         if self.zpass.ledger.records_report_of(None) {
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::QuietRep)?;
             self.seal_zpass_without_batch();
         }
         Ok(())
@@ -671,7 +671,7 @@ impl Maxwell3dVkSession {
     pub(crate) fn finish_zpass_reports(&mut self, ids: Option<&[u64]>) -> Res<()> {
         if self.zpass.ledger.waits_for(ids) {
             if self.zpass.ledger.records_report_of(ids) {
-                self.submit_pending_batch_async()?;
+                self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::ZpassSync)?;
                 self.seal_zpass_without_batch();
             }
             while self.zpass.ledger.waits_for(ids) {

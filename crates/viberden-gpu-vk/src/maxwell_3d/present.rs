@@ -107,9 +107,9 @@ impl Maxwell3dVkSession {
         screenshot_out: Option<&mut Option<PresentedScreenshot>>,
     ) -> Res<bool> {
         if screenshot_out.is_some() {
-            self.flush_pending_batch()?;
+            self.flush_pending_batch_with_cause(super::perf::SubmitCause::Present)?;
         } else {
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::Present)?;
         }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;

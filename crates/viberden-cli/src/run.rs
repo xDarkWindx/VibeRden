@@ -18775,6 +18775,14 @@ fn finish_run_session_artifacts(
                 li.refused_no_slot,
             ))?;
         }
+        let vk_perf = summary.gpu_exec_diag.vk3d_perf;
+        if vk_perf.vk_submits != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] vk_submits_by_cause: total={} {}",
+                vk_perf.vk_submits,
+                vk_perf.format_vk_submits_by_cause(),
+            ))?;
+        }
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Perf,
             viberden_policy::StatsLevel::Basic,

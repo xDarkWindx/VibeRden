@@ -16,7 +16,7 @@ use super::barriers::{
 };
 use super::descriptors::create_reusable_descriptor_pool;
 use super::fused_draw::DrawTransient;
-use super::perf::Vk3dPerfAtomics;
+use super::perf::{SubmitCause, Vk3dPerfAtomics};
 use super::present::LastPresentedSource;
 use super::ssbos::{EagerReadbackJob, EagerSkip, PendingEagerSsboReadback, StagedEagerReadback};
 use super::targets::PooledFeedbackImage;
@@ -445,26 +445,30 @@ impl Maxwell3dVkSession {
         if self.pending_cb.is_none() {
             return Ok(());
         }
-        if self.has_pending_eager_ssbo_readbacks()
-            || (self.pending_ops >= 256 && self.active_render_pass.is_none())
-        {
-            self.submit_pending_batch_async()?;
+        if self.has_pending_eager_ssbo_readbacks() {
+            self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
+        } else if self.pending_ops >= 256 && self.active_render_pass.is_none() {
+            self.submit_pending_batch_async_with_cause(SubmitCause::IdleOps)?;
         }
         Ok(())
     }
 
     /// Submits one coalesced eager DMA readback batch if any history-predicted dirty SSBO is
     /// awaiting copy (called at compute-to-graphics phase boundaries or `EndSubmitEagerLand`).
-    pub(crate) fn submit_if_eager_ssbo_pending(&mut self) -> Res<()> {
+    pub(crate) fn submit_if_eager_ssbo_pending(&mut self, cause: SubmitCause) -> Res<()> {
         if self.has_unsubmitted_eager_ssbo_readbacks() {
             let _ = self.acquire_batched_command_buffer()?;
-            let _ = self.submit_pending_batch_async_inner(EagerSkip::None)?;
+            let _ = self.submit_pending_batch_async_inner(EagerSkip::None, cause)?;
         }
         Ok(())
     }
 
     pub(crate) fn submit_pending_batch_async(&mut self) -> Res<()> {
-        let _ = self.submit_pending_batch_async_inner(EagerSkip::None)?;
+        self.submit_pending_batch_async_with_cause(SubmitCause::Other)
+    }
+
+    pub(crate) fn submit_pending_batch_async_with_cause(&mut self, cause: SubmitCause) -> Res<()> {
+        let _ = self.submit_pending_batch_async_inner(EagerSkip::None, cause)?;
         Ok(())
     }
 
@@ -475,6 +479,7 @@ impl Maxwell3dVkSession {
     pub(super) fn submit_pending_batch_async_inner(
         &mut self,
         skip_eager: EagerSkip<'_>,
+        cause: SubmitCause,
     ) -> Res<Option<GpuFenceSeq>> {
         let Some(cb) = self.pending_cb else {
             return Ok(None);
@@ -590,7 +595,7 @@ impl Maxwell3dVkSession {
         let _ = self.active_batch_cb.take();
         self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
         self.perf.vk_batch_flushes.fetch_add(1, Ordering::Relaxed);
-        let submit_res = self.submit_async(cb);
+        let submit_res = self.submit_async(cb, cause);
         let next_fence = match submit_res {
             Ok(f) => {
                 if let Some(heap) = self.bindless_heap.as_mut() {
@@ -663,8 +668,12 @@ impl Maxwell3dVkSession {
     }
 
     pub(crate) fn flush_pending_batch(&mut self) -> Res<()> {
+        self.flush_pending_batch_with_cause(SubmitCause::Other)
+    }
+
+    pub(crate) fn flush_pending_batch_with_cause(&mut self, cause: SubmitCause) -> Res<()> {
         if self.pending_cb.is_some() {
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(cause)?;
         }
         self.wait_all_in_flight_batches()
     }
@@ -809,7 +818,7 @@ impl Maxwell3dVkSession {
         self.wait_for_writes(dev, cb, pending, (readers, reads));
     }
 
-    fn submit_async(&mut self, cb: vk::CommandBuffer) -> Res<GpuFenceSeq> {
+    fn submit_async(&mut self, cb: vk::CommandBuffer, cause: SubmitCause) -> Res<GpuFenceSeq> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         let dev = dev.clone();
@@ -840,14 +849,23 @@ impl Maxwell3dVkSession {
         self.fence_seq = next_fence;
         self.seal_zpass_of_submission(cb, next_fence);
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
+        self.perf.vk_submits_by_cause[cause as usize].fetch_add(1, Ordering::Relaxed);
         Ok(next_fence)
     }
 
     /// Runs `cb`, which has all that was recorded: no batch may be open beside it.
     pub(super) fn submit_and_wait(&mut self, cb: vk::CommandBuffer) -> Res<()> {
+        self.submit_and_wait_with_cause(cb, SubmitCause::Other)
+    }
+
+    pub(super) fn submit_and_wait_with_cause(
+        &mut self,
+        cb: vk::CommandBuffer,
+        cause: SubmitCause,
+    ) -> Res<()> {
         debug_assert!(self.pending_cb.is_none(), "a batch is open");
         let t0 = Instant::now();
-        let sent = self.submit_async(cb);
+        let sent = self.submit_async(cb, cause);
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_batch_submitted(sent.as_ref().map_or(0, |fence| fence.get()));
         }

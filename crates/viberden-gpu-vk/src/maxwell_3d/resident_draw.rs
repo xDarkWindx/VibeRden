@@ -1920,7 +1920,7 @@ impl Maxwell3dVkSession {
         } else if !has_writable_resources && !force_flush {
             self.pending_transient.merge_from(transient);
             self.pending_ops = self.pending_ops.saturating_add(1);
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::BatchCap)?;
             (Vec::new(), Vec::new(), Vec::new())
         } else {
             let submit_res = if let Some(cb) = self.pending_cb.take() {

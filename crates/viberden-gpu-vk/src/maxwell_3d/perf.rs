@@ -6,6 +6,45 @@ use std::time::Instant;
 use super::texel_buffers::TexelBufferCounts;
 use crate::maxwell_3d_sink::{BufferLandings, ImageLandings};
 
+/// Trigger reason for a Vulkan `vkQueueSubmit` on `Maxwell3dVkSession`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum SubmitCause {
+    EagerPhase = 0,
+    EagerEnd = 1,
+    IdleEager = 2,
+    IdleOps = 3,
+    QuietRep = 4,
+    SsboRb = 5,
+    ZpassSync = 6,
+    SurfRb = 7,
+    CpuCopy = 8,
+    ListSlot = 9,
+    Present = 10,
+    BatchCap = 11,
+    Other = 12,
+}
+
+impl SubmitCause {
+    pub(crate) const COUNT: usize = 13;
+
+    pub(crate) const LABELS: [&'static str; Self::COUNT] = [
+        "eager_phase",
+        "eager_end",
+        "idle_eager",
+        "idle_ops",
+        "quiet_rep",
+        "ssbo_rb",
+        "zpass_sync",
+        "surf_rb",
+        "cpu_copy",
+        "list_slot",
+        "present",
+        "batch_cap",
+        "other",
+    ];
+}
+
 /// Single-owner Vulkan 1.3 Maxwell 3D offscreen rendering session consuming `viberden-shader` SPIR-V.
 /// Zero-allocation atomic performance counters shared across `VkMaxwell3dSink` and its worker.
 #[derive(Debug, Default)]
@@ -32,6 +71,7 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) worker_wait_ns: AtomicU64,
     pub(crate) vk_submit_wait_ns: AtomicU64,
     pub(crate) vk_submits: AtomicU64,
+    pub(crate) vk_submits_by_cause: [AtomicU64; SubmitCause::COUNT],
     pub(crate) vk_batch_flushes: AtomicU64,
     pub(crate) vk_defer_reject_cap: AtomicU64,
     pub(crate) vk_defer_reject_ring: AtomicU64,
@@ -163,6 +203,9 @@ impl Vk3dPerfAtomics {
             worker_wait_ns: self.worker_wait_ns.load(Ordering::Relaxed),
             vk_submit_wait_ns: self.vk_submit_wait_ns.load(Ordering::Relaxed),
             vk_submits: self.vk_submits.load(Ordering::Relaxed),
+            vk_submits_by_cause: std::array::from_fn(|i| {
+                self.vk_submits_by_cause[i].load(Ordering::Relaxed)
+            }),
             vk_batch_flushes: self.vk_batch_flushes.load(Ordering::Relaxed),
             vk_defer_reject_cap: self.vk_defer_reject_cap.load(Ordering::Relaxed),
             vk_defer_reject_ring: self.vk_defer_reject_ring.load(Ordering::Relaxed),
@@ -257,6 +300,7 @@ pub struct Vk3dPerfSnapshot {
     pub worker_wait_ns: u64,
     pub vk_submit_wait_ns: u64,
     pub vk_submits: u64,
+    pub vk_submits_by_cause: [u64; SubmitCause::COUNT],
     pub vk_batch_flushes: u64,
     pub vk_defer_reject_cap: u64,
     pub vk_defer_reject_ring: u64,
@@ -323,4 +367,43 @@ pub struct Vk3dPerfSnapshot {
     pub wk_ssbo_ns: u64,
     pub wk_simg_ns: u64,
     pub wk_dset_ns: u64,
+}
+
+impl Vk3dPerfSnapshot {
+    /// Formats the non-zero `vkQueueSubmit` cause breakdown as `cause=count` tokens.
+    pub fn format_vk_submits_by_cause(&self) -> String {
+        let mut out = String::new();
+        for (idx, label) in SubmitCause::LABELS.iter().enumerate() {
+            let n = self.vk_submits_by_cause[idx];
+            if n != 0 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                use std::fmt::Write as _;
+                let _ = write!(out, "{label}={n}");
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submit_cause_snapshot_and_format_match_labels() {
+        let atomics = Vk3dPerfAtomics::default();
+        atomics.vk_submits.fetch_add(7, Ordering::Relaxed);
+        atomics.vk_submits_by_cause[SubmitCause::EagerPhase as usize]
+            .fetch_add(3, Ordering::Relaxed);
+        atomics.vk_submits_by_cause[SubmitCause::QuietRep as usize].fetch_add(2, Ordering::Relaxed);
+        atomics.vk_submits_by_cause[SubmitCause::Present as usize].fetch_add(2, Ordering::Relaxed);
+        let snap = atomics.snapshot();
+        assert_eq!(snap.vk_submits_by_cause.iter().sum::<u64>(), snap.vk_submits);
+        assert_eq!(
+            snap.format_vk_submits_by_cause(),
+            "eager_phase=3 quiet_rep=2 present=2"
+        );
+    }
 }

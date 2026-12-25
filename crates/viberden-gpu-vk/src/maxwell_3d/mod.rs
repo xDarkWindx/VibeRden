@@ -100,7 +100,7 @@ pub use limits::Maxwell3dDeviceLimits;
 use list_slots::ListSlotBuffer;
 pub(crate) use list_slots::ListSnapshotSrc;
 use pending_reads::PendingReads;
-pub(crate) use perf::Vk3dPerfAtomics;
+pub(crate) use perf::{SubmitCause, Vk3dPerfAtomics};
 pub use perf::Vk3dPerfSnapshot;
 use pipeline::create_vk_pipeline_cache;
 pub use pipeline::{

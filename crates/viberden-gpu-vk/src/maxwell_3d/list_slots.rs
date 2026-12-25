@@ -576,7 +576,7 @@ impl Maxwell3dVkSession {
                     &[],
                 );
             }
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::ListSlot)?;
             self.wait_all_in_flight_batches()?;
             let bytes_len = chunk
                 .len()

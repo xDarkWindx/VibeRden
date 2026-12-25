@@ -1247,7 +1247,7 @@ impl Maxwell3dVkSession {
             let asked: Vec<_> = asked.collect();
             self.resident_ssbos.ask_early_copies(&asked);
             let _ = self.acquire_batched_command_buffer()?;
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::SsboRb)?;
         }
         match self.resident_ssbos.early_copies_of(&jobs) {
             Some(fence) => self.wait_for_early_copies(fence),
@@ -1353,7 +1353,7 @@ impl Maxwell3dVkSession {
             None => EagerSkip::All,
         };
         let target_fence = self
-            .submit_pending_batch_async_inner(skip_eager)?
+            .submit_pending_batch_async_inner(skip_eager, super::perf::SubmitCause::SsboRb)?
             .or_else(|| self.in_flight_batches.back().map(|b| b.fence));
         if let Some(fence) = target_fence {
             {

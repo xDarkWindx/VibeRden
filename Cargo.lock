@@ -3119,6 +3119,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "viberden-alloc"
+version = "0.1.0"
+
+[[package]]
 name = "viberden-audio-host"
 version = "0.1.0"
 dependencies = [
@@ -3134,6 +3138,7 @@ name = "viberden-cli"
 version = "0.1.0"
 dependencies = [
  "ttf-parser",
+ "viberden-alloc",
  "viberden-audio-host",
  "viberden-build-info",
  "viberden-control",

@@ -35,6 +35,9 @@ use viberden_policy::{PolicyProblem, read_env_policy};
 use args::{CliCommand, parse_args, usage};
 use replay::{format_build_info_line, run_replay};
 
+#[global_allocator]
+static MEMORY: viberden_alloc::ByThread = viberden_alloc::ByThread;
+
 #[cfg(test)]
 pub(crate) fn run_cli(
     args: &[String],

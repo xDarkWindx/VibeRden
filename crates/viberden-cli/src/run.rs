@@ -18074,9 +18074,10 @@ fn format_host_memory_diag_line(
     failures: &LandFailures,
     ssbo_waits: u64,
     (command_waits, waited): (u64, Duration),
+    small_block_bytes: usize,
 ) -> String {
     let mut line = format!(
-        "mem_diag: lands={} land_waits={ssbo_waits} command_waits={command_waits} command_waited_ms={} remap_retries={} kept_away={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} land_failures={}",
+        "mem_diag: lands={} land_waits={ssbo_waits} command_waits={command_waits} command_waited_ms={} remap_retries={} kept_away={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} small_blocks_mib={} land_failures={}",
         counters.land_first_retries,
         waited.as_millis(),
         counters.remap_revalidations,
@@ -18085,6 +18086,7 @@ fn format_host_memory_diag_line(
         counters.write_log_full_rejections,
         counters.gate_poison_errors,
         counters.fastmem_vm_failures,
+        small_block_bytes >> 20,
         failures.count,
     );
     if let Some(first) = &failures.first {
@@ -18109,6 +18111,7 @@ fn log_host_memory_stop(session_log: Option<&Arc<Mutex<SessionLogWriter>>>, host
         &host.lander().failures(),
         ssbo_waits,
         command_waits,
+        viberden_alloc::bytes_from_system(),
     );
     if let Err(err) = writer
         .write_config_line(&format!("[Stop] {line}"))
@@ -36002,8 +36005,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            super::format_host_memory_diag_line(&counters, &lander.failures(), 3, waits),
-            "mem_diag: lands=7 land_waits=3 command_waits=5 command_waited_ms=4 remap_retries=0 kept_away=4 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 land_failures=0"
+            super::format_host_memory_diag_line(&counters, &lander.failures(), 3, waits, 9 << 20),
+            "mem_diag: lands=7 land_waits=3 command_waits=5 command_waited_ms=4 remap_retries=0 kept_away=4 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 small_blocks_mib=9 land_failures=0"
         );
         for cause in ["device lost", "later"] {
             assert_eq!(
@@ -36012,7 +36015,7 @@ mod tests {
             );
         }
         assert!(
-            super::format_host_memory_diag_line(&counters, &lander.failures(), 3, waits)
+            super::format_host_memory_diag_line(&counters, &lander.failures(), 3, waits, 0)
                 .ends_with(" land_failures=2 first_land_failure=\"surface: device lost\"")
         );
     }

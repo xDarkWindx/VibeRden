@@ -11,6 +11,7 @@ default = ["dynarmic"]
 dynarmic = ["dep:viberden-cpu-dynarmic"]
 
 [dependencies]
+viberden-alloc = { path = "../viberden-alloc" }
 viberden-audio-host = { path = "../viberden-audio-host" }
 viberden-video-dec = { path = "../viberden-video-dec" }
 viberden-build-info = { path = "../viberden-build-info" }

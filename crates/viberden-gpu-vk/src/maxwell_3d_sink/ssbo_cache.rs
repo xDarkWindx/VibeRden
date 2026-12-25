@@ -1601,8 +1601,9 @@ impl SsboContentCache {
         }
     }
 
-    /// Writes sparse GPU-modified spans of a cached writable SSBO back to guest RAM, keeps the
-    /// cache's host bytes in sync, and re-arms RO protection only on the modified 4 KiB pages.
+    /// Writes sparse GPU-modified spans of a cached writable SSBO back to guest RAM and keeps the
+    /// cache's host bytes in sync. The next look at the window watches those pages and then reads
+    /// them again: the CPU may write other bytes there as soon as they are no longer watched.
     pub(crate) fn apply_gpu_writeback_spans(
         &mut self,
         (aligned_base, content_id): (u64, u64),
@@ -1626,7 +1627,6 @@ impl SsboContentCache {
             return Ok(());
         }
         let mut buf_opt = entry.bytes.as_mut().map(Arc::make_mut);
-        let mut dirty_page_runs: Vec<(u64, u64)> = Vec::new();
         for (off, data) in spans {
             if data.is_empty() {
                 continue;
@@ -1638,44 +1638,6 @@ impl SsboContentCache {
             {
                 dst.copy_from_slice(data);
             }
-            let page_va = va.get() & !0xFFF;
-            let page_end = (va
-                .get()
-                .saturating_add(data.len() as u64)
-                .saturating_add(0xFFF))
-                & !0xFFF;
-            let page_end = page_end.max(page_va.saturating_add(0x1000));
-            if let Some(last) = dirty_page_runs.last_mut()
-                && page_va <= last.1
-            {
-                last.1 = last.1.max(page_end);
-            } else {
-                dirty_page_runs.push((page_va, page_end));
-            }
-        }
-        // Re-arm each merged contiguous 4 KiB page run once instead of per-span.
-        for (run_start, run_end) in dirty_page_runs {
-            let run_len = run_end.saturating_sub(run_start);
-            if run_len == 0 {
-                continue;
-            }
-            if let Ok(Some(new_stamps)) =
-                bus.arm_ro_gpu_range(GpuVAddr::new(run_start), ByteLen::new(run_len))
-            {
-                for (pg, ep) in new_stamps {
-                    set_page_stamp(&mut entry.page_stamps, pg, ep);
-                }
-            }
-        }
-        let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(u64::MAX);
-        if let Some(ep) = bus
-            .region_write_epoch_for_gpu_range(
-                GpuVAddr::new(aligned_base),
-                ByteLen::new(entry_len_u64),
-            )
-            .or_else(|| bus.global_write_epoch())
-        {
-            entry.write_epoch = ep;
         }
         Ok(())
     }
@@ -3474,6 +3436,8 @@ mod hot_page_tests {
         /// Whether another thread writes as soon as somebody asked for the writes that are not
         /// inline, as the check of the hot pages does, and whether it did.
         overtaken: Option<Cell<bool>>,
+        /// What the CPU writes, and in which page, right after the next write of the GPU.
+        late_write: Option<(usize, u8)>,
     }
 
     impl TrackedBus {
@@ -3549,7 +3513,16 @@ mod hot_page_tests {
     }
 
     impl GpuMemoryBus for TrackedBus {
-        fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+        /// Nobody watches a page any more that the GPU wrote.
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            let at = usize::try_from(gpu_va.get() - VA).unwrap();
+            self.ram[at..at + src.len()].copy_from_slice(src);
+            self.armed[at / PAGE] = false;
+            self.writes_seen += 1;
+            self.epochs[at / PAGE] = self.writes_seen;
+            if let Some((page, value)) = self.late_write.take() {
+                self.cpu_write(page, value);
+            }
             Ok(())
         }
         fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
@@ -3680,6 +3653,7 @@ mod hot_page_tests {
                     reads: [0; PAGES],
                     unreadable: None,
                     overtaken: None,
+                    late_write: None,
                 },
                 cache: SsboContentCache {
                     hot_page_cooldown_enabled: true,
@@ -3765,6 +3739,28 @@ mod hot_page_tests {
     }
 
     /// A window the shader writes keeps a host copy that later uploads and other readers use.
+    #[test]
+    fn what_the_cpu_writes_while_a_window_is_brought_back_is_read() {
+        for late_write in [None, Some((3, 7))] {
+            let mut window = Window::new(false);
+            let content_id = window.cache.entries[&VA].content_id;
+            window.cache.mark_entry_gpu_dirty(VA, content_id);
+            window.on_gpu[3 * PAGE + 8] = 9;
+            window.bus.late_write = late_write;
+            let spans = [(3 * PAGE + 8, vec![9])];
+            (window.cache)
+                .apply_gpu_writeback_spans((VA, content_id), &spans, &mut window.bus)
+                .unwrap();
+            window.bus.reads = [0; PAGES];
+            window.draw();
+            assert!(window.on_gpu == window.bus.ram, "{late_write:?}");
+            // Only the page that was written is looked at again.
+            assert!((0..PAGES).all(|page| page == 3 || window.bus.reads[page] == 0));
+            window.submit(&[(3, 8)]);
+            assert!(window.on_gpu == window.bus.ram, "{late_write:?}");
+        }
+    }
+
     #[test]
     fn the_host_copy_of_a_written_window_follows_a_rewrite_of_most_of_its_pages() {
         let mut window = Window::new(false);

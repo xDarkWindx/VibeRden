@@ -40,7 +40,7 @@ pub(crate) const fn is_report_page_id(id: u64) -> bool {
 }
 
 /// Occlusion query of one stretch of draws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct QuerySlot {
     pool: vk::QueryPool,
     index: u32,
@@ -186,6 +186,17 @@ impl ZPassLedger {
         }
     }
 
+    /// The queries of everything finished at `completed`.
+    fn finished_queries(&self, completed: u64) -> impl Iterator<Item = QuerySlot> {
+        (self.submitted.iter())
+            .take_while(move |&&(fence, _)| fence <= completed)
+            .flat_map(|(_, events)| events)
+            .filter_map(|event| match event {
+                CounterEvent::Samples(_, query) => Some(*query),
+                _ => None,
+            })
+    }
+
     /// Adds up everything finished at `completed`. `read` returns the samples of a finished query.
     pub(crate) fn settle(&mut self, completed: u64, mut read: impl FnMut(QuerySlot) -> u64) {
         while self
@@ -291,6 +302,11 @@ impl ZPassLedger {
     }
 }
 
+/// The stretches of queries that follow each other in one pool, from `slots` in their order.
+fn stretches(slots: &[QuerySlot]) -> impl Iterator<Item = &[QuerySlot]> {
+    slots.chunk_by(|a, b| a.pool == b.pool && a.index.checked_add(1) == Some(b.index))
+}
+
 /// The ledger of a session with the Vulkan queries that measure its stretches.
 #[derive(Default)]
 pub(super) struct ZPassCounters {
@@ -335,29 +351,36 @@ impl ZPassCounters {
     }
 
     pub(super) fn settle(&mut self, dev: &ash::Device, completed: u64) -> Res<()> {
-        let free = &mut self.free;
+        let mut slots: Vec<_> = self.ledger.finished_queries(completed).collect();
+        slots.sort_unstable();
+        let mut samples = vec![[0_u64; 2]; slots.len()];
         let mut outcome = Ok(());
-        self.ledger.settle(completed, |slot| {
-            let mut samples = [0u64; 1];
-            // SAFETY: the submission that used the query finished and `samples` holds one value.
-            let read = unsafe {
-                dev.get_query_pool_results(
-                    slot.pool,
-                    slot.index,
-                    &mut samples,
-                    vk::QueryResultFlags::TYPE_64,
-                )
+        let mut rest = samples.as_mut_slice();
+        // The driver maps the memory of a pool for each call.
+        for stretch in stretches(&slots) {
+            let (Some(first), Some((results, others))) =
+                (stretch.first(), rest.split_at_mut_checked(stretch.len()))
+            else {
+                break;
             };
-            // SAFETY: `hostQueryReset` is enabled and the GPU no longer uses the query.
-            unsafe { dev.reset_query_pool(slot.pool, slot.index, 1) };
-            free.push(slot);
-            counted_samples(read, samples[0]).unwrap_or_else(|e| {
-                if outcome.is_ok() {
-                    outcome = Err(e);
-                }
-                0
-            })
+            rest = others;
+            let count = u32::try_from(stretch.len()).unwrap_or(0);
+            let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY;
+            // SAFETY: the submissions that used the queries finished, and `results` holds both
+            // values for each of them.
+            let read =
+                unsafe { dev.get_query_pool_results(first.pool, first.index, results, flags) };
+            // SAFETY: `hostQueryReset` is enabled and the GPU no longer uses the queries.
+            unsafe { dev.reset_query_pool(first.pool, first.index, count) };
+            outcome = outcome.and(were_read(read));
+        }
+        self.ledger.settle(completed, |slot| {
+            let at = slots.binary_search(&slot);
+            let samples = at.ok().and_then(|at| samples.get(at));
+            samples.map_or(0, |&samples| counted_samples(samples))
         });
+        // The last one is taken first, so draws use consecutive queries.
+        self.free.extend(slots.into_iter().rev());
         outcome
     }
 
@@ -371,12 +394,16 @@ impl ZPassCounters {
     }
 }
 
-/// Samples of a query that was read once its submission finished. A query whose draw was never
-/// recorded has no result and counts nothing.
-fn counted_samples(read: Result<(), vk::Result>, samples: u64) -> Res<u64> {
+/// The samples of a query and whether it has a result. One whose draw was never recorded has none
+/// and counts nothing.
+const fn counted_samples([samples, is_there]: [u64; 2]) -> u64 {
+    if is_there == 0 { 0 } else { samples }
+}
+
+/// Whether queries were read once their submissions finished. Some may have no result.
+fn were_read(read: Result<(), vk::Result>) -> Res<()> {
     match read {
-        Ok(()) => Ok(samples),
-        Err(vk::Result::NOT_READY) => Ok(0),
+        Ok(()) | Err(vk::Result::NOT_READY) => Ok(()),
         Err(e) => Err(vk_err("vkGetQueryPoolResults", e)),
     }
 }
@@ -603,12 +630,13 @@ impl Maxwell3dVkSession {
 #[cfg(test)]
 mod tests {
     use ash::vk;
+    use ash::vk::Handle;
     use viberden_gpu_core::{Maxwell3dReportValue, counter_report_bytes};
     use viberden_types::ChannelHandle;
 
     use super::{
         QuerySlot, ZPassLedger, ZPassReportTarget, counted_samples, is_report_page_id,
-        report_page_id,
+        report_page_id, stretches, were_read,
     };
     use crate::maxwell_3d::{NULL_SSBO_CONTENT_ID, SCRATCH_SSBO_CONTENT_ID};
 
@@ -644,9 +672,41 @@ mod tests {
 
     #[test]
     fn only_a_query_without_a_draw_counts_nothing() {
-        assert_eq!(counted_samples(Ok(()), 7).unwrap(), 7);
-        assert_eq!(counted_samples(Err(vk::Result::NOT_READY), 7).unwrap(), 0);
-        assert!(counted_samples(Err(vk::Result::ERROR_DEVICE_LOST), 7).is_err());
+        assert_eq!([[7, 1], [7, 0]].map(counted_samples), [7, 0]);
+        assert!(were_read(Ok(())).is_ok());
+        assert!(were_read(Err(vk::Result::NOT_READY)).is_ok());
+        assert!(were_read(Err(vk::Result::ERROR_DEVICE_LOST)).is_err());
+    }
+
+    #[test]
+    fn queries_that_finished_are_read_in_stretches() {
+        let of_pool = |pool: u64, index: u32| QuerySlot {
+            pool: vk::QueryPool::from_raw(pool),
+            index,
+        };
+        let mut ledger = ZPassLedger::default();
+        let a = counter(1);
+        for (fence, slots) in [
+            (5, vec![of_pool(1, 7), of_pool(1, 6)]),
+            (6, vec![of_pool(2, 10), of_pool(1, 9)]),
+            (7, vec![of_pool(1, 8)]),
+        ] {
+            ledger.clear(a);
+            for slot in slots {
+                ledger.samples(a, slot);
+            }
+            ledger.seal(fence);
+        }
+        let mut finished: Vec<_> = ledger.finished_queries(6).collect();
+        assert_eq!(
+            finished,
+            [of_pool(1, 7), of_pool(1, 6), of_pool(2, 10), of_pool(1, 9)]
+        );
+        finished.sort_unstable();
+        let found: Vec<_> = stretches(&finished).collect();
+        let first = [of_pool(1, 6), of_pool(1, 7)];
+        assert_eq!(found, [&first[..], &[of_pool(1, 9)], &[of_pool(2, 10)]]);
+        assert_eq!(stretches(&[]).count(), 0);
     }
 
     #[test]

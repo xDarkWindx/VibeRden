@@ -283,6 +283,19 @@ pub(crate) mod tests {
                 let ranges = dice.ranges();
                 index.add(id, &ranges);
                 there.push((id, ranges));
+            } else if dice.roll(3) == 0 {
+                // One that is there gets the bytes that it does not have yet, one by one.
+                let at = usize::try_from(dice.roll(there.len() as u64)).unwrap();
+                let (id, ranges) = &mut there[at];
+                for (start, len) in dice.ranges() {
+                    for byte in (start..start + len).rev() {
+                        let has = |&(start, len): &(u64, u64)| (start..start + len).contains(&byte);
+                        if !ranges.iter().any(has) {
+                            index.add(*id, &[(byte, 1)]);
+                            ranges.push((byte, 1));
+                        }
+                    }
+                }
             } else {
                 let at = usize::try_from(dice.roll(there.len() as u64)).unwrap();
                 let (gone, ranges) = there.swap_remove(at);

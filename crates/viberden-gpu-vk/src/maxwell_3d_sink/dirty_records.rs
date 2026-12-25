@@ -3,6 +3,7 @@
 //! A game may leave thousands of written buffers on the card, and every draw asks about the memory
 //! that it reads. What a question costs must not depend on how many there are.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use super::dirty_ssbo::{DirtySsboSpanList, DirtySsboSpanPair, clip_segments_to_spans};
@@ -40,8 +41,9 @@ pub(super) struct DirtySsboRecord {
     /// Flat `(seg_paddr, seg_len)` projection of `phys_segments` for page-level overlap checks.
     phys_ranges: Arc<[(u64, u64)]>,
     /// Normalized physical `(paddr, len)` projection of `phys_segments` clipped to
-    /// `exact_dirty_spans` for sub-page exact read overlap checks.
-    exact_phys_ranges: Arc<[(u64, u64)]>,
+    /// `exact_dirty_spans` for sub-page exact read overlap checks. Made when somebody asks, as a
+    /// record may grow hundreds of times before that.
+    exact_phys_ranges: OnceCell<Arc<[(u64, u64)]>>,
     pub(super) pending_overlays: Vec<(u64, Vec<u8>)>,
     /// Landings that took a part of it since the last write.
     parts_taken: u32,
@@ -77,7 +79,7 @@ impl DirtySsboRecord {
             block_overlays: false,
             phys_segments: Arc::from([]),
             phys_ranges: Arc::from([]),
-            exact_phys_ranges: Arc::from([]),
+            exact_phys_ranges: OnceCell::new(),
             pending_overlays: Vec::new(),
             parts_taken: 0,
         };
@@ -191,8 +193,7 @@ impl DirtySsboRecord {
             self.phys_segments = Arc::from(all);
             self.phys_ranges = Arc::from(ranges);
         }
-        self.exact_phys_ranges =
-            clip_segments_to_spans(&self.phys_segments, &self.exact_dirty_spans);
+        self.exact_phys_ranges = OnceCell::new();
     }
 
     /// All pages and all bytes that it holds, in its window.
@@ -238,8 +239,9 @@ impl DirtySsboRecord {
         &self.phys_ranges
     }
 
-    pub(super) const fn exact_phys_ranges(&self) -> &Arc<[(u64, u64)]> {
-        &self.exact_phys_ranges
+    pub(super) fn exact_phys_ranges(&self) -> &Arc<[(u64, u64)]> {
+        self.exact_phys_ranges
+            .get_or_init(|| clip_segments_to_spans(&self.phys_segments, &self.exact_dirty_spans))
     }
 
     /// `spans` of the window as `(virtual address, length)`.
@@ -306,7 +308,7 @@ impl DirtyRecords {
     pub(super) fn insert(&mut self, record: DirtySsboRecord) {
         let id = record.content_id;
         self.pages.add(id, &record.phys_ranges);
-        self.bytes.add(id, &record.exact_phys_ranges);
+        self.bytes.add(id, record.exact_phys_ranges());
         self.pages_va.add(id, &record.placed(&record.dirty_spans));
         self.bytes_va
             .add(id, &record.placed(&record.exact_dirty_spans));
@@ -321,7 +323,7 @@ impl DirtyRecords {
             self.places.insert(moved.content_id, place);
         }
         self.pages.remove(content_id, &record.phys_ranges);
-        self.bytes.remove(content_id, &record.exact_phys_ranges);
+        self.bytes.remove(content_id, record.exact_phys_ranges());
         self.pages_va
             .remove(content_id, &record.placed(&record.dirty_spans));
         self.bytes_va
@@ -360,7 +362,7 @@ impl DirtyRecords {
         *record = record.on(&stay);
         record.parts_taken = record.parts_taken.saturating_add(1);
         self.pages.remove(content_id, &taken.phys_ranges);
-        self.bytes.remove(content_id, &taken.exact_phys_ranges);
+        self.bytes.remove(content_id, taken.exact_phys_ranges());
         self.pages_va
             .remove(content_id, &taken.placed(&taken.dirty_spans));
         self.bytes_va
@@ -407,14 +409,14 @@ impl DirtyRecords {
             return Some(Growth::default());
         }
         record.extend(&new_pages, &new_bytes, &new_segments);
-        let mut new_phys = clip_segments_to_spans(&record.phys_segments, &new_bytes).to_vec();
-        // Bytes that were there may have had no memory until now.
-        new_phys.extend_from_slice(&clip_segments_to_spans(
-            &new_segments,
-            &record.exact_dirty_spans,
-        ));
-        normalize_phys_ranges(&mut new_phys);
-        let new_phys = Arc::from(new_phys);
+        let mut new_phys = clip_segments_to_spans(&record.phys_segments, &new_bytes);
+        if !new_segments.is_empty() {
+            // Bytes that were there may have had no memory until now.
+            let of_old = clip_segments_to_spans(&new_segments, &record.exact_dirty_spans);
+            let mut all = [&new_phys[..], &of_old].concat();
+            normalize_phys_ranges(&mut all);
+            new_phys = Arc::from(all);
+        }
         let ranges: Vec<_> = new_segments.iter().map(|&(_, pa, len)| (pa, len)).collect();
         self.pages.add(content_id, &ranges);
         self.bytes.add(content_id, &new_phys);

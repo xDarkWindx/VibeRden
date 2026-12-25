@@ -31,6 +31,14 @@ pub(super) struct AddedSpans {
     pub(super) index_gens: (u64, u64),
 }
 
+/// What a report added to the record of its page.
+pub(super) struct AddedReport {
+    /// [`AddedSpans::new_phys`].
+    pub(super) new_phys: Arc<[(u64, u64)]>,
+    /// [`AddedSpans::landing`].
+    pub(super) landing: Option<Arc<[(u64, u64)]>>,
+}
+
 /// Result of advancing a dirty SSBO record's `write_seq`.
 pub(super) enum EarlyLandWriteSeqStatus {
     /// No early landing is in flight; `HostMemory` pages are already armed.
@@ -568,23 +576,9 @@ impl DirtySsboIndex {
         pages: (u64, u64),
         exact_span: (u64, u64),
     ) -> Option<AddedSpans> {
-        self.add_exact_dirty_span_of(content_id, pages, exact_span, None)
-    }
-
-    fn add_exact_dirty_span_of(
-        &self,
-        content_id: u64,
-        pages: (u64, u64),
-        exact_span: (u64, u64),
-        write_seq: Option<u64>,
-    ) -> Option<AddedSpans> {
         let mut guard = self.records();
-        let record = guard.get_mut(content_id)?;
-        if !spans::covers(record.dirty_spans(), pages) {
+        if !spans::covers(guard.get(content_id)?.dirty_spans(), pages) {
             return None;
-        }
-        if let Some(write_seq) = write_seq {
-            record.written_again(write_seq);
         }
         self.add_to_record(&mut guard, content_id, &[], &[exact_span], &[])
     }
@@ -598,9 +592,26 @@ impl DirtySsboIndex {
         exact_spans: &[(u64, u64)],
         segments: &[Segment],
     ) -> Option<AddedSpans> {
+        let (added, index_gens) = self.grow(records, content_id, spans, exact_spans, segments)?;
+        Some(AddedSpans {
+            held: records.get(content_id)?.held(),
+            new_phys: added.new_phys,
+            landing: added.landing,
+            index_gens,
+        })
+    }
+
+    /// Adds to a record, and says what was new and [`AddedSpans::index_gens`].
+    fn grow(
+        &self,
+        records: &mut DirtyRecords,
+        content_id: u64,
+        spans: &[(u64, u64)],
+        exact_spans: &[(u64, u64)],
+        segments: &[Segment],
+    ) -> Option<(AddedReport, (u64, u64))> {
         let grown = records.extend(content_id, spans, exact_spans, segments)?;
         let record = records.get(content_id)?;
-        let held = record.held();
         let landing = record
             .lands_early()
             .then(|| Arc::clone(record.exact_phys_ranges()));
@@ -612,12 +623,24 @@ impl DirtySsboIndex {
             before
         };
         self.drop_overlays_of_others(records, content_id, &grown.new_phys);
-        Some(AddedSpans {
-            held,
+        let added = AddedReport {
             new_phys: grown.new_phys,
             landing,
-            index_gens: (before, after),
-        })
+        };
+        Some((added, (before, after)))
+    }
+
+    /// Adds a report to its page, whose record may be gone.
+    fn grow_by_report(
+        &self,
+        content_id: u64,
+        span: (u64, u64),
+        write_seq: u64,
+    ) -> Option<AddedReport> {
+        let mut guard = self.records();
+        guard.get_mut(content_id)?.written_again(write_seq);
+        let grown = self.grow(&mut guard, content_id, &[], &[span], &[]);
+        grown.map(|(added, _)| added)
     }
 
     /// Advances `rec.write_seq` to at least `write_seq` and returns `EarlyLandingActive(phys)`
@@ -788,24 +811,27 @@ impl DirtySsboIndex {
         (page, frame): (u64, u64),
         span: (u64, u64),
         write_seq: u64,
-    ) -> AddedSpans {
+    ) -> AddedReport {
         self.drop_overlays_under(content_id, span);
-        let whole = (0, REPORT_PAGE_BYTES);
-        let added = self.add_exact_dirty_span_of(content_id, whole, span, Some(write_seq));
-        if let Some(added) = added {
+        if let Some(added) = self.grow_by_report(content_id, span, write_seq) {
             return added;
         }
+        let whole = (0, REPORT_PAGE_BYTES);
         // The end of a landing frees the page from its producer, which must not undo this report.
         self.in_flight
             .wait_for_other_threads(&[(frame, REPORT_PAGE_BYTES)], false);
-        self.insert_dirty_spans(
+        let added = self.insert_dirty_spans(
             page,
             content_id,
             write_seq,
             &[whole],
             &[span],
             &[(0, frame, REPORT_PAGE_BYTES)],
-        )
+        );
+        AddedReport {
+            new_phys: added.new_phys,
+            landing: added.landing,
+        }
     }
 
     /// Forgets what the CPU wrote under `span`, because the GPU writes there after it.

@@ -1955,6 +1955,8 @@ pub struct MaxwellFrontExecutor {
     list_compute_front: ComputeListFront,
     list_emits_scratch: Vec<TaggedWrite>,
     list_releases_scratch: Vec<u16>,
+    pending_compute_owed_lands: Vec<(GpuVAddr, u16, u8)>,
+    pending_compute_owed_releases: Vec<u16>,
 }
 
 impl Drop for MaxwellFrontExecutor {
@@ -2026,6 +2028,8 @@ impl MaxwellFrontExecutor {
             list_compute_front: ComputeListFront::default(),
             list_emits_scratch: Vec::new(),
             list_releases_scratch: Vec::new(),
+            pending_compute_owed_lands: Vec::new(),
+            pending_compute_owed_releases: Vec::new(),
         })
     }
 
@@ -3312,8 +3316,7 @@ impl MaxwellFrontExecutor {
                                     dispatch.argument = last_param;
                                 }
                                 for rel_slot in carried_releases.drain(..) {
-                                    let _ =
-                                        sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                                    self.push_or_defer_compute_release(rel_slot, sink)?;
                                 }
                             }
                         }
@@ -3330,7 +3333,6 @@ impl MaxwellFrontExecutor {
                         )))?;
                         let mut all_ok = true;
                         let mut last_op_seq = sink.current_seq();
-                        let mut owed_lands: Vec<(GpuVAddr, u16, u8)> = Vec::new();
                         for &tw in &emits_buf {
                             if tw.address >= maxwell_compute_reg::MACRO_REGISTERS_START {
                                 self.front_qmd_current = false;
@@ -3338,17 +3340,17 @@ impl MaxwellFrontExecutor {
                                 all_ok = false;
                                 break;
                             }
-                            if tw.address != UPLOAD_DATA && !owed_lands.is_empty() {
-                                for (dst_va, slot, word) in owed_lands.drain(..) {
-                                    let _ =
-                                        sink.push_op(BackOp::LandListWord { dst_va, slot, word })?;
-                                }
+                            if tw.address != UPLOAD_DATA
+                                && !self.pending_compute_owed_lands.is_empty()
+                                && self.front_compute_i2m.next_linear_word_va().is_none()
+                            {
+                                let _ = self.flush_pending_compute_owed_lands(sink)?;
                             }
                             if tw.tagged
                                 && tw.address == UPLOAD_DATA
                                 && let Some(dst_va) = self.front_compute_i2m.next_linear_word_va()
                             {
-                                owed_lands.push((
+                                self.pending_compute_owed_lands.push((
                                     dst_va,
                                     u16::try_from(placeholder_slot(tw.value)).unwrap_or(0),
                                     u8::try_from(placeholder_word(tw.value)).unwrap_or(0),
@@ -3365,6 +3367,9 @@ impl MaxwellFrontExecutor {
                                 front_applied_mme_upload: false,
                                 turing_gob_swap: native_ampere_mode,
                             })?;
+                            // Never `break` when front QMD mirroring misses: `GPUBack` still needs
+                            // every remaining emit in `emits_buf` (including dispatches and QMD
+                            // semaphore releases).
                             if !self.apply_front_ampere_method(
                                 tw.address,
                                 tw.value,
@@ -3373,17 +3378,24 @@ impl MaxwellFrontExecutor {
                                 sink,
                             ) {
                                 all_ok = false;
-                                break;
+                            }
+                            if !self.pending_compute_owed_lands.is_empty()
+                                && self.front_compute_i2m.next_linear_word_va().is_none()
+                                && let Some(seq) = self.flush_pending_compute_owed_lands(sink)?
+                            {
+                                last_op_seq = seq;
                             }
                         }
                         emits_buf.clear();
                         self.list_emits_scratch = emits_buf;
-                        for (dst_va, slot, word) in owed_lands {
-                            last_op_seq =
-                                sink.push_op(BackOp::LandListWord { dst_va, slot, word })?;
+                        if !self.pending_compute_owed_lands.is_empty()
+                            && self.front_compute_i2m.next_linear_word_va().is_none()
+                            && let Some(seq) = self.flush_pending_compute_owed_lands(sink)?
+                        {
+                            last_op_seq = seq;
                         }
                         for rel_slot in carried_releases.drain(..) {
-                            let _ = sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                            self.push_or_defer_compute_release(rel_slot, sink)?;
                         }
                         if all_ok {
                             sink.note_qmd_diag(0);
@@ -3416,9 +3428,13 @@ impl MaxwellFrontExecutor {
                                     sink.note_qmd_diag(1);
                                     false
                                 };
+                                if !self.pending_compute_owed_lands.is_empty()
+                                    && self.front_compute_i2m.next_linear_word_va().is_none()
+                                {
+                                    let _ = self.flush_pending_compute_owed_lands(sink)?;
+                                }
                                 for rel_slot in carried_releases.drain(..) {
-                                    let _ =
-                                        sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                                    self.push_or_defer_compute_release(rel_slot, sink)?;
                                 }
                                 sink.finish_compute_release_tracking(op_seq, noted);
                             }
@@ -3430,6 +3446,11 @@ impl MaxwellFrontExecutor {
                                 op_seq,
                                 sink,
                             );
+                            if !self.pending_compute_owed_lands.is_empty()
+                                && (self.front_compute_i2m.next_linear_word_va().is_none() || !ok)
+                            {
+                                let _ = self.flush_pending_compute_owed_lands(sink)?;
+                            }
                             if self.list_compute_front.busy()
                                 && let Some(table) = self.list_slots.clone()
                             {
@@ -3440,9 +3461,9 @@ impl MaxwellFrontExecutor {
                                     &table,
                                     &mut self.list_releases_scratch,
                                 );
-                                for rel_slot in self.list_releases_scratch.drain(..) {
-                                    let _ =
-                                        sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                                let releases = std::mem::take(&mut self.list_releases_scratch);
+                                for rel_slot in releases {
+                                    self.push_or_defer_compute_release(rel_slot, sink)?;
                                 }
                             }
                             if may_write {
@@ -3662,6 +3683,43 @@ impl MaxwellFrontExecutor {
     /// Mirrors one non-macro Ampere Compute (`0xC7C0`) method on `GPUFront` (register file, I2M
     /// overlay, inline QMD, and QMD v3.0 semaphore release tracking). Returns `true` when every
     /// memory/semaphore write of this method is accounted for in `sink`.
+    fn flush_pending_compute_owed_lands(
+        &mut self,
+        sink: &mut dyn BackOpSink,
+    ) -> Result<Option<u64>, GpuExecError> {
+        if self.pending_compute_owed_lands.is_empty()
+            && self.pending_compute_owed_releases.is_empty()
+        {
+            return Ok(None);
+        }
+        let mut last_seq = None;
+        for (dst_va, slot, word) in self.pending_compute_owed_lands.drain(..) {
+            last_seq = Some(sink.push_op(BackOp::LandListWord { dst_va, slot, word })?);
+        }
+        for slot in self.pending_compute_owed_releases.drain(..) {
+            let _ = sink.push_op(BackOp::ReleaseListSlot { slot })?;
+        }
+        Ok(last_seq)
+    }
+
+    fn push_or_defer_compute_release(
+        &mut self,
+        rel_slot: u16,
+        sink: &mut dyn BackOpSink,
+    ) -> Result<(), GpuExecError> {
+        if self
+            .pending_compute_owed_lands
+            .iter()
+            .any(|&(_, slot, _)| slot == rel_slot)
+        {
+            self.pending_compute_owed_releases.push(rel_slot);
+            Ok(())
+        } else {
+            let _ = sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+            Ok(())
+        }
+    }
+
     fn apply_front_ampere_method(
         &mut self,
         method: u16,
@@ -12477,5 +12535,199 @@ mod tests {
         bus.read_gpu(GpuVAddr::new(dst_lin_va), &mut dst_lin_actual)
             .unwrap();
         assert_eq!(dst_lin_actual, linear_src);
+    }
+
+    #[test]
+    fn carried_compute_macro_keeps_emitting_after_front_qmd_miss() {
+        use std::sync::{Arc, Mutex};
+
+        use super::{
+            BackOp, BackOpSink, MaxwellFrontExecutor, MaxwellOp, MaxwellOpKind, PendingCbufWrite,
+            SubmitStats,
+        };
+        use crate::maxwell::EngineMethodDispatch;
+        use crate::maxwell::list_indirect::{INLINE_QMD_GRID_FIRST, ListSlotTable, placeholder};
+        use crate::maxwell::mme_turing::TuringMmeSharedContext;
+        use crate::maxwell_compute_reg;
+        use super::WritePos;
+        use viberden_hw_spec::maxwell::ampere_compute_reg;
+
+        struct RecordingSink {
+            seq: u64,
+            ops: Vec<BackOp>,
+            release_tracking: Vec<(u64, bool)>,
+        }
+
+        impl BackOpSink for RecordingSink {
+            fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+                self.seq += 1;
+                self.ops.push(op);
+                Ok(self.seq)
+            }
+            fn current_seq(&self) -> u64 {
+                self.seq
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                0
+            }
+            fn read_pushbuffer(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _wait_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_macro(&mut self, _gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_acquire_u32(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _watch: &dyn Fn(),
+            ) -> Result<u32, GpuExecError> {
+                Ok(0)
+            }
+            fn finish_compute_release_tracking(
+                &mut self,
+                op_seq: u64,
+                all_releases_noted: bool,
+            ) {
+                self.release_tracking.push((op_seq, all_releases_noted));
+            }
+        }
+
+        // Encode a 3-instruction Turing MME64 macro at PC 0:
+        //   0: imm=SEND_SIGNALING_PCAS_B (0x00AF) -> mthd, imm=1 -> emit (schedule bit set)
+        //   1: imm=INLINE_QMD_GRID_FIRST (0x00D4) -> mthd, load0 -> emit (tagged param 0)
+        //   2: end_next nop
+        // Instruction layout (3 x u32): see `decode_turing_mme_inst`.
+        let mut ctx = TuringMmeSharedContext::default();
+        let encode_inst = |end_next: bool,
+                           imm0: u16,
+                           imm1: u16,
+                           out_mthd: u8,
+                           out_emit: u8|
+         -> [u32; 3] {
+            let mut bits = [0_u32; 3];
+            let mut put = |low: u32, count: u32, val: u32| {
+                let mask = 1_u64.wrapping_shl(count).wrapping_sub(1);
+                let v = (u64::from(val) & mask).wrapping_shl(low % 32);
+                let word_idx = (low / 32) as usize;
+                let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+                bits[word_idx] |= u32::from_le_bytes([b0, b1, b2, b3]);
+                if word_idx < 2 {
+                    bits[word_idx.wrapping_add(1)] |= u32::from_le_bytes([b4, b5, b6, b7]);
+                }
+            };
+            put(0, 1, u32::from(end_next));
+            // dst/src_a/src_b = 24 (Zero) on both lanes.
+            for lane in 0..2_u32 {
+                let base = lane.wrapping_mul(36);
+                put(15_u32.wrapping_add(base), 5, 24);
+                put(20_u32.wrapping_add(base), 5, 24);
+                put(25_u32.wrapping_add(base), 5, 24);
+            }
+            put(30, 16, u32::from(imm0));
+            put(66, 16, u32::from(imm1));
+            put(82, 3, u32::from(out_mthd));
+            put(85, 4, u32::from(out_emit));
+            [bits[2], bits[1], bits[0]]
+        };
+        // out_mthd=5 (imm0), out_emit=6 (imm1) for PCAS; out_mthd=5 (imm0), out_emit=3 (load0) for grid.
+        let pcas_sched = u16::try_from(maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE).unwrap();
+        let i0 = encode_inst(false, maxwell_compute_reg::SEND_SIGNALING_PCAS_B, pcas_sched, 5, 6);
+        let i1 = encode_inst(true, INLINE_QMD_GRID_FIRST, 0, 5, 3);
+        let i2 = encode_inst(false, 0, 0, 0, 0);
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER, 0)
+            .unwrap();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM, 0)
+            .unwrap();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER, 0)
+            .unwrap();
+        for inst in [i0, i1, i2] {
+            for word in inst {
+                ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM, word)
+                    .unwrap();
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(ctx));
+        let mut front = MaxwellFrontExecutor::with_shared_turing_context(
+            test_channel(),
+            GpuExecLimits::default(),
+            shared,
+        )
+        .unwrap();
+        let table = Arc::new(ListSlotTable::new());
+        front.set_list_slots(Arc::clone(&table));
+        // Force front QMD mirroring to miss on SEND_SIGNALING_PCAS_B.
+        front.front_qmd_current = false;
+
+        let slot = table.acquire().expect("slot");
+        let snap = front.capture_compute_mme_snapshot().unwrap();
+        let mut releases = Vec::new();
+        assert!(front.list_compute_front.prepare_call(
+            &snap,
+            0,
+            slot,
+            1,
+            front.front_compute_turing_mme.data_ram(),
+            &front.front_compute_regs,
+            &table,
+            &mut releases,
+        ));
+
+        let mut sink = RecordingSink {
+            seq: 1,
+            ops: Vec::new(),
+            release_tracking: Vec::new(),
+        };
+        let mut ops_3d = Vec::new();
+        let mut pending_cbuf = PendingCbufWrite::default();
+        let mut stats = SubmitStats::default();
+        let dispatch = EngineMethodDispatch {
+            subchannel: 1,
+            class: MaxwellEngineClass::AmpereCompute,
+            method: maxwell_compute_reg::MACRO_REGISTERS_START,
+            argument: placeholder(slot, 0),
+            is_last_call: true,
+        };
+        front
+            .emit_op(
+                MaxwellOp {
+                    pos: WritePos::new(WorkSeq::new(1), 0),
+                    channel: test_channel(),
+                    reads: Vec::new(),
+                    guest_memory_writes: Vec::new(),
+                    kind: MaxwellOpKind::EngineMethod(dispatch),
+                },
+                true,
+                &mut ops_3d,
+                &mut pending_cbuf,
+                &mut sink,
+                &mut stats,
+            )
+            .unwrap();
+
+        let emitted_methods: Vec<u16> = sink
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                BackOp::ComputeMethod { dispatch, .. } => Some(dispatch.method),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            emitted_methods,
+            vec![
+                maxwell_compute_reg::SEND_SIGNALING_PCAS_B,
+                INLINE_QMD_GRID_FIRST,
+            ],
+            "second emit after front QMD miss must NOT be dropped"
+        );
+        assert_eq!(sink.release_tracking.last().map(|&(_, ok)| ok), Some(false));
     }
 }

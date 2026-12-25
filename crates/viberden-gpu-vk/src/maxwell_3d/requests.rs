@@ -7,6 +7,7 @@ use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_shader::{ShaderBytecodeDigest, ShaderStage, XfbConfig};
 use viberden_types::{ContentEpoch, ImageHandle, PageIndex};
 
+use super::copy_images::TexelsBeside;
 use super::descriptors::Maxwell3dStorageImageInput;
 use super::formats::Maxwell3dClearColor;
 use super::pipeline::Maxwell3dTessellationStages;
@@ -92,6 +93,7 @@ pub(crate) struct GuestLevel {
     /// Changes with the texels.
     pub(crate) content_id: u64,
     pub(crate) pixels: Arc<[u8]>,
+    pub(crate) beside: TexelsBeside,
 }
 
 /// Source for a resident RT/ZETA sampled as a 2D texture in a draw (`Lote 3C-1`).

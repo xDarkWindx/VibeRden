@@ -22,8 +22,7 @@ use super::tic::{
 };
 use crate::maxwell_3d::{
     ConvertedLevel, GuestLevel, LevelTexels, MipChainSlice, ResidentSurfaceSnapshot,
-    ResidentTexBinding, ResidentTexSource, decode_f32_le_to_u24_le, map_tic_format_to_vk,
-    tic_format_aspect,
+    ResidentTexBinding, ResidentTexSource, TexelsBeside, map_tic_format_to_vk, tic_format_aspect,
 };
 use crate::maxwell_3d_state::{Maxwell3dSampleCount, Maxwell3dSamplerConfig, SampleGrid};
 use crate::resident_surfaces::{
@@ -643,7 +642,7 @@ impl<'a> SampledTexture<'a> {
             {
                 return Ok(ctx.goes_through_memory("level_texels"));
             }
-            let Some(pixels) = texels_beside(base, decoded.vk_format, decoded.pixels) else {
+            let Some(beside) = TexelsBeside::new(base, decoded.vk_format) else {
                 return Ok(ctx.goes_through_memory("level_format"));
             };
             chain.guest.push(GuestLevel {
@@ -652,7 +651,8 @@ impl<'a> SampledTexture<'a> {
                 width: level.width,
                 height: level.height,
                 content_id: decoded.content_id,
-                pixels,
+                pixels: decoded.pixels,
+                beside,
             });
         }
         Ok(self.bind_chain(chain, ctx) || ctx.goes_through_memory("level_views"))
@@ -981,32 +981,6 @@ impl Chain {
     }
 }
 
-/// Decoded texels of `format`, as a copy to an image that holds levels of `base` surfaces takes
-/// them. `None` when they cannot share one image.
-fn texels_beside(base: vk::Format, format: vk::Format, texels: Arc<[u8]>) -> Option<Arc<[u8]>> {
-    use vk::Format as F;
-    match (format, base) {
-        (F::D32_SFLOAT, F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT | F::R32_SFLOAT)
-        | (F::D16_UNORM, F::D16_UNORM) => Some(texels),
-        (F::D32_SFLOAT, F::D24_UNORM_S8_UINT) => {
-            let mut words = texels.to_vec();
-            decode_f32_le_to_u24_le(&mut words);
-            Some(Arc::from(words))
-        }
-        (F::D16_UNORM, F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT) => {
-            let depths = texels.as_chunks::<2>().0;
-            Some(
-                depths
-                    .iter()
-                    .flat_map(|&z| (f32::from(u16::from_le_bytes(z)) / 65_535.0).to_le_bytes())
-                    .collect(),
-            )
-        }
-        (F::D32_SFLOAT | F::D16_UNORM, _) => None,
-        _ => Some(texels),
-    }
-}
-
 /// The header of one `level` of `tic` as a texture of its own.
 fn level_header(tic: &TicDescriptor, level: &BlockLinearMipLayout, at: GpuVAddr) -> TicDescriptor {
     TicDescriptor {
@@ -1113,43 +1087,4 @@ pub(super) fn try_bind_partly_drawn_texture(
         return Ok(false);
     };
     texture.bind_partly_drawn_chain(header, ctx, cache, scratch, bus)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decoded_depths_become_what_the_drawn_levels_hold() {
-        let copied = |base, format, texels: &[u8]| texels_beside(base, format, Arc::from(texels));
-        let (half, all) = (0.5f32.to_le_bytes(), 1.0f32.to_le_bytes());
-        let floats = [half, all].concat();
-
-        // An image of 24 bits takes them as whole numbers.
-        let unorm = copied(
-            vk::Format::D24_UNORM_S8_UINT,
-            vk::Format::D32_SFLOAT,
-            &floats,
-        );
-        let words: Vec<u32> = unorm
-            .unwrap()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&word| u32::from_le_bytes(word))
-            .collect();
-        assert_eq!(words, [0x80_0000, 0xFF_FFFF]);
-
-        // One of floats takes 16 bits as floats, and floats as they are.
-        let (z16, float) = (vk::Format::D16_UNORM, vk::Format::D32_SFLOAT_S8_UINT);
-        let widened = copied(float, z16, &[0, 0, 0xFF, 0xFF]).unwrap();
-        assert_eq!(*widened, [0.0f32.to_le_bytes(), all].concat());
-        let kept = copied(float, vk::Format::D32_SFLOAT, &floats).unwrap();
-        assert_eq!(*kept, floats);
-
-        // Depths never go beside colours of another kind, and colours are not touched.
-        let colour = vk::Format::R8G8B8A8_UNORM;
-        assert!(copied(colour, vk::Format::D32_SFLOAT, &floats).is_none());
-        assert_eq!(*copied(colour, colour, &floats).unwrap(), floats);
-    }
 }

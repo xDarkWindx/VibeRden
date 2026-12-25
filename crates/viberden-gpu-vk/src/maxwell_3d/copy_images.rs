@@ -1,6 +1,7 @@
 //! Images that hold copies of what the GPU drew: one surface, or the levels and layers of a
 //! texture that were drawn one by one.
 
+use std::borrow::Cow;
 use std::ops::BitOr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,6 +14,7 @@ use super::fused_draw::DrawTransient;
 use super::hand_over::{BytesRun, SourceImage};
 use super::pending_reads::PendingReads;
 use super::requests::GuestLevel;
+use super::target_io::decode_f32_le_to_u24_le;
 use super::targets::{CachedMipChainImage, CopiedSlices, LevelContent, PooledFeedbackImage};
 use super::{ConvertedLevel, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::VkBackendError as E;
@@ -41,6 +43,51 @@ pub(super) enum CopyImageKind {
 impl CopyImageKind {
     pub(super) const fn flat_or_cube(is_cube: bool) -> Self {
         if is_cube { Self::Cube } else { Self::Flat }
+    }
+}
+
+/// What decoded texels have to become to go beside the levels that surfaces hold. Done when they are
+/// copied: most draws find them in the image already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TexelsBeside {
+    AsTheyAre,
+    FloatsToUnorm24,
+    Unorm16ToFloats,
+}
+
+impl TexelsBeside {
+    /// For texels of `format` in an image that holds levels of `base` surfaces. `None` when they
+    /// cannot share one.
+    pub(crate) const fn new(base: vk::Format, format: vk::Format) -> Option<Self> {
+        use vk::Format as F;
+        Some(match (format, base) {
+            (F::D32_SFLOAT, F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT | F::R32_SFLOAT)
+            | (F::D16_UNORM, F::D16_UNORM) => Self::AsTheyAre,
+            (F::D32_SFLOAT, F::D24_UNORM_S8_UINT) => Self::FloatsToUnorm24,
+            (F::D16_UNORM, F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT) => Self::Unorm16ToFloats,
+            (F::D32_SFLOAT | F::D16_UNORM, _) => return None,
+            _ => Self::AsTheyAre,
+        })
+    }
+
+    fn convert(self, texels: &[u8]) -> Cow<'_, [u8]> {
+        match self {
+            Self::AsTheyAre => Cow::Borrowed(texels),
+            Self::FloatsToUnorm24 => {
+                let mut words = texels.to_vec();
+                decode_f32_le_to_u24_le(&mut words);
+                Cow::Owned(words)
+            }
+            Self::Unorm16ToFloats => {
+                let depths = texels.as_chunks::<2>().0;
+                let mut floats = Vec::with_capacity(texels.len().saturating_mul(2));
+                for &depth in depths {
+                    let depth = f32::from(u16::from_le_bytes(depth)) / 65_535.0;
+                    floats.extend_from_slice(&depth.to_le_bytes());
+                }
+                Cow::Owned(floats)
+            }
+        }
     }
 }
 
@@ -365,7 +412,8 @@ impl Maxwell3dVkSession {
         for level in req.guest_levels {
             let content = LevelContent::Guest(level.content_id);
             if !cached.holds(level.layer, level.mip, &content) {
-                let len = u64::try_from(level.pixels.len())
+                let pixels = level.beside.convert(&level.pixels);
+                let len = u64::try_from(pixels.len())
                     .map_err(|_| E::RecorderStateViolation("mip_chain_level_size_overflow"))?;
                 let buf = VkBufferEntry::create(
                     ctx,
@@ -375,7 +423,7 @@ impl Maxwell3dVkSession {
                     false,
                 )?;
                 let buffer = buf.buffer;
-                let written = buf.write_host(ctx, &level.pixels);
+                let written = buf.write_host(ctx, &pixels);
                 transient.owned_buffers.push(buf);
                 written?;
                 self.perf.wk_mc_copies.fetch_add(1, Ordering::Relaxed);
@@ -526,4 +574,45 @@ pub(super) fn record_mip_chain_copies(
         barrier(Lay::TRANSFER_DST_OPTIMAL, Lay::SHADER_READ_ONLY_OPTIMAL);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_depths_become_what_the_drawn_levels_hold() {
+        let copied = |base, format, texels: &[u8]| {
+            TexelsBeside::new(base, format).map(|beside| beside.convert(texels).into_owned())
+        };
+        let (half, all) = (0.5f32.to_le_bytes(), 1.0f32.to_le_bytes());
+        let floats = [half, all].concat();
+
+        // An image of 24 bits takes them as whole numbers.
+        let unorm = copied(
+            vk::Format::D24_UNORM_S8_UINT,
+            vk::Format::D32_SFLOAT,
+            &floats,
+        );
+        let words: Vec<u32> = unorm
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&word| u32::from_le_bytes(word))
+            .collect();
+        assert_eq!(words, [0x80_0000, 0xFF_FFFF]);
+
+        // One of floats takes 16 bits as floats, and floats as they are.
+        let (z16, float) = (vk::Format::D16_UNORM, vk::Format::D32_SFLOAT_S8_UINT);
+        let widened = copied(float, z16, &[0, 0, 0xFF, 0xFF]).unwrap();
+        assert_eq!(widened, [0.0f32.to_le_bytes(), all].concat());
+        let kept = copied(float, vk::Format::D32_SFLOAT, &floats).unwrap();
+        assert_eq!(kept, floats);
+
+        // Depths never go beside colours of another kind, and colours are not touched.
+        let colour = vk::Format::R8G8B8A8_UNORM;
+        assert!(copied(colour, vk::Format::D32_SFLOAT, &floats).is_none());
+        assert_eq!(copied(colour, colour, &floats).unwrap(), floats);
+    }
 }

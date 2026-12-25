@@ -77,6 +77,7 @@ use batch::{FreeBatchSlot, InFlightBatch, PendingCoherenceCommit};
 pub(crate) use blit::resident_blit_is_raw_alias_copy;
 use compute::ResidentComputeState;
 use copy_images::CopyImageKind;
+pub(crate) use copy_images::TexelsBeside;
 pub use descriptors::Maxwell3dStorageImageInput;
 use descriptors::{DescSetCache, PreparedSet0, UniformKeepCache, create_reusable_descriptor_pool};
 pub(crate) use descriptors::{validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps};
@@ -125,7 +126,6 @@ pub(crate) use ssbos::{
     NULL_SSBO_BYTES, NULL_SSBO_CONTENT_ID, SCRATCH_SSBO_CONTENT_ID, diff_and_update_shadow,
 };
 use surface_pool::SurfaceImagePool;
-pub(crate) use target_io::decode_f32_le_to_u24_le;
 use target_io::record_depth_fallback_if_emulated;
 #[cfg(test)]
 pub(crate) use target_io::{

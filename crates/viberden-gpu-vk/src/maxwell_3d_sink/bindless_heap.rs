@@ -1473,6 +1473,27 @@ impl CachedBindlessHeapState {
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         };
         let mapping_changed = cur_gmmu_val != self.gmmu_gen || cur_host != self.host_epoch;
+        let cur_global = bus.global_write_epoch();
+        let cur_armed = bus.armed_invalidation_epoch();
+        let all_heap_armed = self.armed_invalidation_epoch.is_some() || cur_armed.is_none();
+        // O(1) ultra-fast path: when mappings, static heap epochs, and surface topology/mirror are
+        // all unchanged and no deferred crop/mip-chain copies are queued, skip allocating all
+        // scratch Vecs and `owed_bindings` work completely.
+        if !mapping_changed
+            && self.unmapped_tic_slots.is_empty()
+            && all_heap_armed
+            && ((self.armed_invalidation_epoch.is_some()
+                && cur_armed == self.armed_invalidation_epoch)
+                || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch))
+            && self.topology_epoch == topology_epoch
+            && self.land_epoch == land_epoch
+            && (!self.follows_mirror || self.mirror_epoch == mirror_epoch)
+            && general_feedback
+            && self.dirty_crop_slots.is_empty()
+            && self.dirty_mip_chain_slots.is_empty()
+        {
+            return HeapCacheOutcome::HitNone;
+        }
         let (cur_raw_gmmu, cur_raw_host) = if self.unmapped_tic_slots.is_empty() {
             (self.raw_gmmu_gen, self.raw_host_epoch)
         } else {
@@ -1490,8 +1511,6 @@ impl CachedBindlessHeapState {
                 &mut inval_phys,
             );
         let mut reprobed_unmapped = false;
-        let cur_global = bus.global_write_epoch();
-        let cur_armed = bus.armed_invalidation_epoch();
         let mut changed_tics: Vec<(u32, [u32; 8])> = Vec::new();
         let mut changed_tscs: Vec<(u32, [u32; 8])> = Vec::new();
         let mut moved_slots: Vec<(u32, u32)> = Vec::new();
@@ -1507,7 +1526,6 @@ impl CachedBindlessHeapState {
                     }
                 }
             };
-        let all_heap_armed = self.armed_invalidation_epoch.is_some() || cur_armed.is_none();
         let static_unchanged = if !mapping_changed
             && all_heap_armed
             && ((self.armed_invalidation_epoch.is_some()

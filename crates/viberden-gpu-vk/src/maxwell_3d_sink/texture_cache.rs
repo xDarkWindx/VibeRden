@@ -92,14 +92,29 @@ impl ArmedRegionEpochs {
     ) -> Self {
         let mut regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
         let mut len = 0usize;
+        let mut is_sorted = true;
         for &stamps in stamp_slices {
             for &(page, _) in stamps {
                 let Ok(reg) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
                     return Self::NONE;
                 };
-                let tracked = regs.get(..len).unwrap_or(&regs);
-                if tracked.last() == Some(&reg) || tracked.contains(&reg) {
-                    continue;
+                if len > 0 {
+                    let last = regs[len.saturating_sub(1)];
+                    if reg == last {
+                        continue;
+                    }
+                    if reg < last {
+                        is_sorted = false;
+                        let tracked = regs.get(..len).unwrap_or(&regs);
+                        if tracked.contains(&reg) {
+                            continue;
+                        }
+                    } else if !is_sorted {
+                        let tracked = regs.get(..len).unwrap_or(&regs);
+                        if tracked.contains(&reg) {
+                            continue;
+                        }
+                    }
                 }
                 let Some(slot) = regs.get_mut(len) else {
                     return Self::NONE;
@@ -164,32 +179,57 @@ impl ArmedRegionEpochs {
         }
     }
 
-    pub(super) fn collect_dirty_regions(
+    pub(super) fn collect_dirty_regions_with_updates(
         &self,
         bus: &dyn GpuMemoryBus,
-        out: &mut [usize; RegionEpochs::MAX_TRACKED_REGIONS],
-    ) -> Option<usize> {
+        out_regs: &mut Vec<usize>,
+        out_updates: &mut Vec<(usize, u64)>,
+    ) -> bool {
+        out_regs.clear();
+        out_updates.clear();
         match &self.0 {
-            RegionEpochs::None => None,
+            RegionEpochs::None => false,
             RegionEpochs::One(reg, ep) => {
-                let cur = read_armed_region_epoch(bus, *reg)?;
-                if cur == *ep {
-                    Some(0)
-                } else {
-                    out[0] = *reg;
-                    Some(1)
+                let Some(cur) = read_armed_region_epoch(bus, *reg) else {
+                    return false;
+                };
+                if cur != *ep {
+                    out_regs.push(*reg);
+                    out_updates.push((0, cur));
+                }
+                true
+            }
+            RegionEpochs::Many(pairs) => {
+                for (pair_idx, &(reg, ep)) in pairs.iter().enumerate() {
+                    let Some(cur) = read_armed_region_epoch(bus, reg) else {
+                        out_regs.clear();
+                        out_updates.clear();
+                        return false;
+                    };
+                    if cur != ep {
+                        out_regs.push(reg);
+                        out_updates.push((pair_idx, cur));
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub(super) fn apply_dirty_updates(&mut self, updates: &[(usize, u64)]) {
+        match &mut self.0 {
+            RegionEpochs::None => {}
+            RegionEpochs::One(_, ep) => {
+                if let Some(&(_, cur)) = updates.first() {
+                    *ep = cur;
                 }
             }
             RegionEpochs::Many(pairs) => {
-                let mut n = 0usize;
-                for &(reg, ep) in pairs {
-                    let cur = read_armed_region_epoch(bus, reg)?;
-                    if cur != ep {
-                        *out.get_mut(n)? = reg;
-                        n = n.saturating_add(1);
+                for &(pair_idx, cur) in updates {
+                    if let Some((_, ep)) = pairs.get_mut(pair_idx) {
+                        *ep = cur;
                     }
                 }
-                Some(n)
             }
         }
     }
@@ -204,19 +244,33 @@ pub(super) enum RegionEpochs {
 }
 
 impl RegionEpochs {
-    pub(super) const MAX_TRACKED_REGIONS: usize = 128;
+    pub(super) const MAX_TRACKED_REGIONS: usize = 512;
 
     pub(super) fn capture(bus: &dyn GpuMemoryBus, stamps: &[(PageIndex, ContentEpoch)]) -> Self {
         let mut regs = [0usize; Self::MAX_TRACKED_REGIONS];
         let mut len = 0usize;
+        let mut is_sorted = true;
         for &(page, _) in stamps {
             let Ok(reg) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
                 return Self::None;
             };
-            let tracked = regs.get(..len).unwrap_or(&regs);
-            // Neighbouring pages usually share a region, so the last one is checked first.
-            if tracked.last() == Some(&reg) || tracked.contains(&reg) {
-                continue;
+            if len > 0 {
+                let last = regs[len.saturating_sub(1)];
+                if reg == last {
+                    continue;
+                }
+                if reg < last {
+                    is_sorted = false;
+                    let tracked = regs.get(..len).unwrap_or(&regs);
+                    if tracked.contains(&reg) {
+                        continue;
+                    }
+                } else if !is_sorted {
+                    let tracked = regs.get(..len).unwrap_or(&regs);
+                    if tracked.contains(&reg) {
+                        continue;
+                    }
+                }
             }
             let Some(slot) = regs.get_mut(len) else {
                 return Self::None;

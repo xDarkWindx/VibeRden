@@ -16,7 +16,7 @@ use super::ssbos::{
     SsboBytes, probe_contiguous_mapped_len, probe_contiguous_mapped_ssbo_fallback,
     probe_ssbo_aligned_start, ssbo_tail_extended,
 };
-use super::texture_cache::{ArmedRegionEpochs, RegionEpochs};
+use super::texture_cache::ArmedRegionEpochs;
 use crate::cache_budget::{CacheBudget, collect_lru};
 use crate::maxwell_3d::{ResidentSsboUpdate, Vk3dPerfAtomics};
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
@@ -198,6 +198,9 @@ pub(crate) struct SsboContentCache {
     pub(super) misses: u64,
     pub(super) pending_updates: Vec<ResidentSsboUpdate>,
     pub(super) scratch_dirty_pages: Vec<PageIndex>,
+    pub(super) scratch_dirty_regs: Vec<usize>,
+    pub(super) scratch_dirty_updates: Vec<(usize, u64)>,
+    pub(super) scratch_hot_pages_buf: Vec<PageIndex>,
     pub(super) scratch_spans: Vec<(usize, usize)>,
     pub(super) scratch_new_stamps: Vec<(PageIndex, ContentEpoch)>,
     pub(super) scratch_phys_runs: Vec<(u64, u64)>,
@@ -454,6 +457,9 @@ impl Default for SsboContentCache {
             misses: 0,
             pending_updates: Vec::new(),
             scratch_dirty_pages: Vec::new(),
+            scratch_dirty_regs: Vec::new(),
+            scratch_dirty_updates: Vec::new(),
+            scratch_hot_pages_buf: Vec::new(),
             scratch_spans: Vec::new(),
             scratch_new_stamps: Vec::new(),
             scratch_phys_runs: Vec::new(),
@@ -567,11 +573,20 @@ impl SsboContentCache {
         surfaces: &DirtySurfaceIndex,
         bus: &dyn GpuMemoryBus,
     ) {
+        let mut hot = std::mem::take(&mut self.scratch_hot_pages_buf);
+        hot.clear();
+        {
+            let Some(entry) = self.entries.get(&entry_base) else {
+                self.scratch_hot_pages_buf = hot;
+                return;
+            };
+            hot.extend(entry.hot_pages.iter().map(|h| h.page));
+        }
+        let mut drawn = surfaces.drawn_pages(&hot);
+        self.scratch_hot_pages_buf = hot;
         let Some(entry) = self.entries.get_mut(&entry_base) else {
             return;
         };
-        let hot: Vec<PageIndex> = entry.hot_pages.iter().map(|hot| hot.page).collect();
-        let mut drawn = surfaces.drawn_pages(&hot);
         if drawn.is_empty() || !entry.find_phys_runs(entry_base, &mut self.scratch_phys_runs, bus) {
             return;
         }
@@ -624,11 +639,19 @@ impl SsboContentCache {
         if was_checked {
             return;
         }
-        // Only now: the list of the pages is work for each draw, and matters if they are read.
-        if let Some(surfaces) = surfaces {
+        let cur_non_inline = bus.non_inline_write_epoch();
+        // On a mid-submit wake (`same_submit`), check exact 4 KiB hot-page epochs FIRST: if no hot
+        // page actually changed, return immediately without locking `DirtySurfaceIndex` or scanning
+        // drawn surfaces.
+        let same_submit_check = self
+            .entries
+            .get(&entry_base)
+            .is_some_and(|e| e.hot_checked_submit_seq == cur_submit_seq);
+        if !same_submit_check
+            && let Some(surfaces) = surfaces
+        {
             self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus);
         }
-        let cur_non_inline = bus.non_inline_write_epoch();
         let (is_new_submit, content_id, dirty_hot_only) = {
             let Some(entry) = self.entries.get_mut(&entry_base) else {
                 return;
@@ -721,6 +744,27 @@ impl SsboContentCache {
                 entry.hot_inline_hit_gen = cur_inline_gen;
                 (true, entry.content_id, None)
             }
+        };
+        let dirty_hot_only = if same_submit_check && let Some(surfaces) = surfaces {
+            let had_count = self
+                .entries
+                .get(&entry_base)
+                .map_or(0, |e| e.hot_pages.len());
+            self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus);
+            let now_count = self
+                .entries
+                .get(&entry_base)
+                .map_or(0, |e| e.hot_pages.len());
+            if now_count == had_count {
+                dirty_hot_only
+            } else {
+                if let Some(indices) = dirty_hot_only {
+                    self.scratch_hot_dirty = indices;
+                }
+                None
+            }
+        } else {
+            dirty_hot_only
         };
         let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
         // Pages to track by their stamps again, and the parts of them that memory has.
@@ -1128,15 +1172,14 @@ impl SsboContentCache {
         bus: &mut dyn GpuMemoryBus,
     ) -> bool {
         let cur_armed = bus.armed_invalidation_epoch();
-        let (cid, pre_regions) = {
+        let (cid, armed_clean, captured_empty_regions) = {
             let Some(entry) = self.entries.get_mut(&entry_base) else {
                 return false;
             };
             let has_all = !entry.left_out.overlaps(asked);
-            if has_all
-                && entry.armed_invalidation_epoch.is_some()
-                && cur_armed == entry.armed_invalidation_epoch
-            {
+            let armed_clean =
+                entry.armed_invalidation_epoch.is_some() && cur_armed == entry.armed_invalidation_epoch;
+            if has_all && armed_clean {
                 self.refresh_hot_pages_if_needed(entry_base, asked, surfaces, bus);
                 return true;
             }
@@ -1150,32 +1193,46 @@ impl SsboContentCache {
             if entry.page_stamps.is_empty() {
                 return false;
             }
-            let pre_reg = if entry.region_epochs.is_empty() {
-                ArmedRegionEpochs::capture(bus, &entry.page_stamps)
+            let captured_empty = if entry.region_epochs.is_empty() {
+                Some(ArmedRegionEpochs::capture(bus, &entry.page_stamps))
             } else {
-                let mut r = entry.region_epochs.clone();
-                if r.refresh_in_place(bus) {
-                    r
-                } else {
-                    ArmedRegionEpochs::NONE
-                }
+                None
             };
-            (entry.content_id, pre_reg)
+            (entry.content_id, armed_clean, captured_empty)
         };
         let mut dirty_pages = std::mem::take(&mut self.scratch_dirty_pages);
         dirty_pages.clear();
-        let mut dirty_regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
-        let (found_ok, searched) = {
+        let mut dirty_regs = std::mem::take(&mut self.scratch_dirty_regs);
+        dirty_regs.clear();
+        let mut dirty_updates = std::mem::take(&mut self.scratch_dirty_updates);
+        dirty_updates.clear();
+        let (found_ok, has_searched) = {
             let Some(entry) = self.entries.get_mut(&entry_base) else {
                 self.scratch_dirty_pages = dirty_pages;
+                self.scratch_dirty_regs = dirty_regs;
+                self.scratch_dirty_updates = dirty_updates;
                 return false;
             };
-            let count = entry
-                .region_epochs
-                .collect_dirty_regions(bus, &mut dirty_regs);
-            let searched = count.map(|count| dirty_regs.get(..count).unwrap_or(&dirty_regs));
-            let found = if let Some(regions) = searched {
-                find_dirty_pages_in_regions(&*bus, &entry.page_stamps, regions, &mut dirty_pages)
+            let has_searched = if armed_clean {
+                true
+            } else {
+                entry.region_epochs.collect_dirty_regions_with_updates(
+                    bus,
+                    &mut dirty_regs,
+                    &mut dirty_updates,
+                )
+            };
+            let found = if has_searched {
+                if dirty_regs.is_empty() {
+                    true
+                } else {
+                    find_dirty_pages_in_regions(
+                        &*bus,
+                        &entry.page_stamps,
+                        &dirty_regs,
+                        &mut dirty_pages,
+                    )
+                }
             } else {
                 bus.find_dirty_gpu_pages(&entry.page_stamps, &mut dirty_pages)
             };
@@ -1185,12 +1242,15 @@ impl SsboContentCache {
                 let runs = &entry.phys_runs_by_pa;
                 entry.left_out.bring_back(&mut dirty_pages, asked, runs);
             }
-            (found, searched)
+            (found, has_searched)
         };
         if !found_ok {
             self.scratch_dirty_pages = dirty_pages;
+            self.scratch_dirty_regs = dirty_regs;
+            self.scratch_dirty_updates = dirty_updates;
             return false;
         }
+        let searched = has_searched.then_some(dirty_regs.as_slice());
         // The newest bytes that this window wrote are in its own buffer, so memory must not replace
         // them. What is beside them on their page is in memory. A page that something else wrote
         // (another window, a surface, a report) has them there and nowhere else: `bus.read_gpu`
@@ -1201,11 +1261,6 @@ impl SsboContentCache {
         {
             dirty_pages.retain(|p| !entry.is_hot_page(*p));
         }
-        let written = if dirty_pages.is_empty() {
-            Vec::new()
-        } else {
-            self.dirty_ssbos.written_of(cid)
-        };
         if let Some(entry) = self.entries.get_mut(&entry_base)
             && !entry.phys_runs_by_pa.is_empty()
         {
@@ -1216,15 +1271,23 @@ impl SsboContentCache {
         }
         if dirty_pages.is_empty() {
             if let Some(entry) = self.entries.get_mut(&entry_base) {
-                entry.region_epochs = pre_regions;
+                if let Some(captured) = captured_empty_regions {
+                    entry.region_epochs = captured;
+                } else if has_searched {
+                    entry.region_epochs.apply_dirty_updates(&dirty_updates);
+                }
                 if cur_armed.is_some() {
                     entry.armed_invalidation_epoch = cur_armed;
                 }
             }
             self.scratch_dirty_pages = dirty_pages;
+            self.scratch_dirty_regs = dirty_regs;
+            self.scratch_dirty_updates = dirty_updates;
             self.refresh_hot_pages_if_needed(entry_base, asked, surfaces, bus);
             return true;
         }
+        self.scratch_dirty_regs = dirty_regs;
+        let written = self.dirty_ssbos.written_of(cid);
 
         let mut spans = std::mem::take(&mut self.scratch_spans);
         spans.clear();
@@ -1232,11 +1295,13 @@ impl SsboContentCache {
         {
             let Some(entry) = self.entries.get_mut(&entry_base) else {
                 self.scratch_dirty_pages = dirty_pages;
+                self.scratch_dirty_updates = dirty_updates;
                 self.scratch_spans = spans;
                 return false;
             };
             if entry.phys_runs_by_pa.is_empty() {
                 self.scratch_dirty_pages = dirty_pages;
+                self.scratch_dirty_updates = dirty_updates;
                 self.scratch_spans = spans;
                 return false;
             }
@@ -1295,15 +1360,21 @@ impl SsboContentCache {
         }
         if spans.is_empty() && promote_pages.is_empty() {
             if let Some(entry) = self.entries.get_mut(&entry_base) {
-                entry.region_epochs = pre_regions;
+                if let Some(captured) = captured_empty_regions {
+                    entry.region_epochs = captured;
+                } else if has_searched {
+                    entry.region_epochs.apply_dirty_updates(&dirty_updates);
+                }
                 if cur_armed.is_some() {
                     entry.armed_invalidation_epoch = cur_armed;
                 }
             }
+            self.scratch_dirty_updates = dirty_updates;
             self.scratch_spans = spans;
             self.refresh_hot_pages_if_needed(entry_base, asked, surfaces, bus);
             return true;
         }
+        self.scratch_dirty_updates = dirty_updates;
         let mut new_stamps = std::mem::take(&mut self.scratch_new_stamps);
         new_stamps.clear();
         let pre_arm_armed = bus.armed_invalidation_epoch();
@@ -1318,30 +1389,21 @@ impl SsboContentCache {
                 break;
             }
         }
-        let post_arm_regions = if ok {
-            if !pre_regions.is_empty() {
-                let mut r = pre_regions.clone();
-                if r.refresh_in_place(bus) {
-                    r
-                } else {
-                    ArmedRegionEpochs::NONE
-                }
-            } else if let Some(entry) = self.entries.get(&entry_base) {
-                ArmedRegionEpochs::capture(bus, &entry.page_stamps)
-            } else {
-                ArmedRegionEpochs::NONE
-            }
-        } else {
-            ArmedRegionEpochs::NONE
-        };
         let mut promoted_bloom_pages: Vec<PageIndex> = Vec::new();
         let mut patches: Vec<(u64, Vec<u8>)> =
             Vec::with_capacity(spans.len().saturating_add(promote_pages.len()));
         if ok && let Some(entry) = self.entries.get_mut(&entry_base) {
+            // Snapshot region epochs AFTER arming RO and BEFORE reading guest bytes (`[D3]`).
+            if entry.region_epochs.is_empty() {
+                entry.region_epochs = ArmedRegionEpochs::capture(bus, &entry.page_stamps);
+            } else if !entry.region_epochs.refresh_in_place(bus) {
+                entry.region_epochs = ArmedRegionEpochs::NONE;
+            }
             for &(cs, ce) in &spans {
                 let span_va = GpuVAddr::new(entry_base.saturating_add(cs as u64));
                 let mut patch_buf = vec![0u8; ce.saturating_sub(cs)];
                 if bus.read_gpu(span_va, &mut patch_buf).is_err() {
+                    entry.region_epochs = ArmedRegionEpochs::NONE;
                     ok = false;
                     break;
                 }
@@ -1353,6 +1415,7 @@ impl SsboContentCache {
                     let len_u = e.saturating_sub(s);
                     let mut buf = vec![0u8; len_u];
                     if bus.read_gpu(span_va, &mut buf).is_err() {
+                        entry.region_epochs = ArmedRegionEpochs::NONE;
                         ok = false;
                         break;
                     }
@@ -1389,7 +1452,6 @@ impl SsboContentCache {
                 .left_out
                 .forget(&self.scratch_dirty_pages, &entry.phys_runs_by_pa);
             entry.patch_host_bytes(&patches);
-            entry.region_epochs = post_arm_regions;
             entry.armed_invalidation_epoch = pre_arm_armed;
             if !patches.is_empty() {
                 self.pending_updates.push(ResidentSsboUpdate::Patch {
@@ -1933,31 +1995,40 @@ impl SsboContentCache {
                 return Ok((out_sb, out_cap));
             }
             if same_gmmu && same_host && !entry.page_stamps.is_empty() {
-                let mut dirty_regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
-                let dirty_reg_count = entry
-                    .region_epochs
-                    .collect_dirty_regions(bus, &mut dirty_regs);
-                let pre_regions = if entry.region_epochs.is_empty() {
-                    ArmedRegionEpochs::capture(bus, &entry.page_stamps)
+                let armed_clean = entry.armed_invalidation_epoch.is_some()
+                    && cur_armed == entry.armed_invalidation_epoch;
+                let mut dirty_regs = std::mem::take(&mut self.scratch_dirty_regs);
+                dirty_regs.clear();
+                let mut dirty_updates = std::mem::take(&mut self.scratch_dirty_updates);
+                dirty_updates.clear();
+                let captured_empty_regions = if entry.region_epochs.is_empty() {
+                    Some(ArmedRegionEpochs::capture(bus, &entry.page_stamps))
                 } else {
-                    let mut r = entry.region_epochs.clone();
-                    if r.refresh_in_place(bus) {
-                        r
-                    } else {
-                        ArmedRegionEpochs::NONE
-                    }
+                    None
+                };
+                let has_searched = if armed_clean {
+                    true
+                } else {
+                    entry.region_epochs.collect_dirty_regions_with_updates(
+                        bus,
+                        &mut dirty_regs,
+                        &mut dirty_updates,
+                    )
                 };
                 let mut dirty_pages = std::mem::take(&mut self.scratch_dirty_pages);
                 dirty_pages.clear();
-                let searched =
-                    dirty_reg_count.map(|count| dirty_regs.get(..count).unwrap_or(&dirty_regs));
-                let found_ok = if let Some(regions) = searched {
-                    find_dirty_pages_in_regions(
-                        &*bus,
-                        &entry.page_stamps,
-                        regions,
-                        &mut dirty_pages,
-                    )
+                let searched = has_searched.then_some(dirty_regs.as_slice());
+                let found_ok = if has_searched {
+                    if dirty_regs.is_empty() {
+                        true
+                    } else {
+                        find_dirty_pages_in_regions(
+                            &*bus,
+                            &entry.page_stamps,
+                            &dirty_regs,
+                            &mut dirty_pages,
+                        )
+                    }
                 } else {
                     bus.find_dirty_gpu_pages(&entry.page_stamps, &mut dirty_pages)
                 };
@@ -1998,7 +2069,11 @@ impl SsboContentCache {
                         if let Some(epoch) = cur_epoch {
                             entry.write_epoch = epoch;
                         }
-                        entry.region_epochs = pre_regions;
+                        if let Some(captured) = captured_empty_regions {
+                            entry.region_epochs = captured;
+                        } else if has_searched {
+                            entry.region_epochs.apply_dirty_updates(&dirty_updates);
+                        }
                         if cur_armed.is_some() && !entry.page_stamps.is_empty() {
                             entry.armed_invalidation_epoch = cur_armed;
                         }
@@ -2011,6 +2086,8 @@ impl SsboContentCache {
                         let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
                         let out_cap = entry.cap_hit;
                         self.scratch_dirty_pages = dirty_pages;
+                        self.scratch_dirty_regs = dirty_regs;
+                        self.scratch_dirty_updates = dirty_updates;
                         if need_hot {
                             drop(out_sb);
                             self.refresh_hot_pages_if_needed(
@@ -2101,20 +2178,14 @@ impl SsboContentCache {
                                 }
                                 // Snapshot region epochs AFTER arming RO and BEFORE reading guest
                                 // bytes (`[D3]`) so any concurrent write invalidates the cache.
-                                let pre_patch_regions = if ok {
-                                    if pre_regions.is_empty() {
-                                        ArmedRegionEpochs::capture(bus, &entry.page_stamps)
-                                    } else {
-                                        let mut r = pre_regions.clone();
-                                        if r.refresh_in_place(bus) {
-                                            r
-                                        } else {
-                                            ArmedRegionEpochs::NONE
-                                        }
+                                if ok {
+                                    if entry.region_epochs.is_empty() {
+                                        entry.region_epochs =
+                                            ArmedRegionEpochs::capture(bus, &entry.page_stamps);
+                                    } else if !entry.region_epochs.refresh_in_place(bus) {
+                                        entry.region_epochs = ArmedRegionEpochs::NONE;
                                     }
-                                } else {
-                                    ArmedRegionEpochs::NONE
-                                };
+                                }
                                 let mut patches: Vec<(u64, Vec<u8>)> = Vec::with_capacity(
                                     spans.len().saturating_add(promote_pages.len()),
                                 );
@@ -2124,6 +2195,7 @@ impl SsboContentCache {
                                             GpuVAddr::new(entry_base.saturating_add(s as u64));
                                         let mut patch_buf = vec![0u8; e.saturating_sub(s)];
                                         if bus.read_gpu(span_va, &mut patch_buf).is_err() {
+                                            entry.region_epochs = ArmedRegionEpochs::NONE;
                                             ok = false;
                                             break;
                                         }
@@ -2137,6 +2209,7 @@ impl SsboContentCache {
                                             let len_u = e.saturating_sub(s);
                                             let mut buf = vec![0u8; len_u];
                                             if bus.read_gpu(span_va, &mut buf).is_err() {
+                                                entry.region_epochs = ArmedRegionEpochs::NONE;
                                                 ok = false;
                                                 break;
                                             }
@@ -2179,7 +2252,6 @@ impl SsboContentCache {
                                     }
                                     entry.left_out.forget(&dirty_pages, &entry.phys_runs_by_pa);
                                     entry.patch_host_bytes(&patches);
-                                    entry.region_epochs = pre_patch_regions;
                                     if pre_arm_armed.is_some() && !entry.page_stamps.is_empty() {
                                         entry.armed_invalidation_epoch = pre_arm_armed;
                                     }
@@ -2221,6 +2293,8 @@ impl SsboContentCache {
                                     self.scratch_new_stamps = new_stamps;
                                     self.scratch_spans = spans;
                                     self.scratch_dirty_pages = dirty_pages;
+                                    self.scratch_dirty_regs = dirty_regs;
+                                    self.scratch_dirty_updates = dirty_updates;
                                     if need_hot {
                                         drop(out_sb);
                                         self.refresh_hot_pages_if_needed(
@@ -2320,7 +2394,11 @@ impl SsboContentCache {
                     if let Some(epoch) = cur_epoch {
                         entry.write_epoch = epoch;
                     }
-                    entry.region_epochs = pre_regions;
+                    if let Some(captured) = captured_empty_regions {
+                        entry.region_epochs = captured;
+                    } else if has_searched {
+                        entry.region_epochs.apply_dirty_updates(&dirty_updates);
+                    }
                     if cur_armed.is_some() && !entry.page_stamps.is_empty() {
                         entry.armed_invalidation_epoch = cur_armed;
                     }
@@ -2332,9 +2410,13 @@ impl SsboContentCache {
                     let out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
                     let out_cap = entry.cap_hit;
                     self.scratch_dirty_pages = dirty_pages;
+                    self.scratch_dirty_regs = dirty_regs;
+                    self.scratch_dirty_updates = dirty_updates;
                     return Ok((out_sb, out_cap));
                 }
                 self.scratch_dirty_pages = dirty_pages;
+                self.scratch_dirty_regs = dirty_regs;
+                self.scratch_dirty_updates = dirty_updates;
             }
         }
         self.misses = self.misses.saturating_add(1);

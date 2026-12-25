@@ -6394,6 +6394,15 @@ enum FrontSubmitFailure {
     Setup(NvResult),
 }
 
+/// The error of a submission that came first in the order of its commands. The front stops after
+/// everything that the back got from it, and may only have stopped because the back did.
+fn first_exec_failure(
+    front: Option<(GpuExecError, &'static str)>,
+    back: Option<(GpuExecError, &'static str)>,
+) -> Option<(GpuExecError, &'static str)> {
+    back.or(front)
+}
+
 struct BackSubmitEnd {
     channel_fd: i32,
     channel_syncpoint: u32,
@@ -7120,13 +7129,18 @@ impl AsyncGpuPipelineBackend {
                             let compute_ns = std::mem::take(&mut current_compute_ns);
                             let blit2d_ns = std::mem::take(&mut current_blit2d_ns);
 
+                            let (setup_err, front_err) = match end.front_error {
+                                Some(FrontSubmitFailure::Setup(nv_err)) => (Some(nv_err), None),
+                                Some(FrontSubmitFailure::Exec(err, site)) => {
+                                    (None, Some((err, site)))
+                                }
+                                None => (None, None),
+                            };
+                            let exec_err = first_exec_failure(front_err, back_err);
                             let first_failure: Option<(NvResult, Option<String>)> =
-                                match (end.front_error, back_err, flush_res) {
-                                    (Some(FrontSubmitFailure::Setup(nv_err)), _, _) => {
-                                        Some((nv_err, None))
-                                    }
-                                    (Some(FrontSubmitFailure::Exec(err, site)), _, _)
-                                    | (None, Some((err, site)), _) => {
+                                match (setup_err, exec_err, flush_res) {
+                                    (Some(nv_err), _, _) => Some((nv_err, None)),
+                                    (None, Some((err, site)), _) => {
                                         let label = format!(
                                             "{} [site={site}]",
                                             format_gpu_exec_error_label(
@@ -37626,6 +37640,23 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("non-GPU thread must wake once drain_pending finishes");
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn the_error_of_the_back_is_told_before_the_one_of_the_front() {
+        use super::{GpuExecError, first_exec_failure};
+        let (front, back) = [("a", "3d"), ("b", "copy")]
+            .map(|(why, site)| Some((GpuExecError::InvalidSurface(why), site)))
+            .into();
+        for (front, back, site) in [
+            (front.clone(), back.clone(), Some("copy")),
+            (front, None, Some("3d")),
+            (None, back, Some("copy")),
+            (None, None, None),
+        ] {
+            let first = first_exec_failure(front, back);
+            assert_eq!(first.map(|(_, site)| site), site);
+        }
     }
 
     #[test]

@@ -168,6 +168,13 @@ use zpass_reports::ZPassReports;
 /// Bytecode of a stage and its translation.
 type TranslatedStage = (Arc<[u8]>, Arc<TranslateResult>);
 
+/// The pages are held so that no others can get their address, by which they are told apart.
+type ValidatedSurface = (
+    Arc<[(PageIndex, ContentEpoch)]>,
+    u64,
+    texture_cache::ArmedRegionEpochs,
+);
+
 /// Maxwell 3D `BIND_GROUPS` index for the Vertex stage.
 const BIND_GROUP_STAGE_VERTEX: usize = 0;
 /// Maxwell 3D `BIND_GROUPS` index for the Tessellation Control stage.
@@ -340,10 +347,9 @@ pub struct VkMaxwell3dSink {
     last_pre_land_mirror_epoch: u64,
     pre_land_under_budget: bool,
     pre_land_clean_keys: FxHashSet<ResidentSurfaceKey>,
-    /// Per-`image_id` memo of validated clean resident surfaces: `(stamps_ptr, armed_epoch, regions)`.
-    /// Eliminates repeated `PageLedger::all_page_epochs_clean` walks across draws sampling the same
-    /// clean resident texture (shadow atlas, env map) within a frame.
-    validated_clean_surfaces: FxHashMap<u64, (usize, u64, texture_cache::ArmedRegionEpochs)>,
+    /// By image: its pages, which are as the surface left them, and how far the writes to watched
+    /// pages were when that was found. Many draws of a frame sample the same few surfaces.
+    validated_clean_surfaces: FxHashMap<u64, ValidatedSurface>,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     queued_frames: Arc<QueuedFrames>,
     perf: Arc<Vk3dPerfAtomics>,

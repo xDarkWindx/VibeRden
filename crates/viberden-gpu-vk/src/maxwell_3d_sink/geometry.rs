@@ -1244,6 +1244,14 @@ impl GeomBufferCache {
             return Err(promote_buf);
         }
         let region_epochs = ArmedRegionEpochs::capture(bus, &page_stamps);
+        // The guest may have written between the read and the watch, which nothing would tell
+        // afterwards.
+        if !page_stamps.is_empty()
+            && !read_bounded_gpu_buffer(GpuVAddr::new(gpu_va), promote_len, bus)
+                .is_ok_and(|now| now == promote_buf)
+        {
+            return Err(promote_buf);
+        }
         let armed_invalidation_epoch = (!page_stamps.is_empty()
             && bus.global_write_epoch() == Some(cur_global))
         .then_some(pre_arm_armed)
@@ -2026,6 +2034,8 @@ mod geom_cache_tests {
         arm_calls: AtomicUsize,
         bytes_eq_calls: AtomicUsize,
         read_phys_calls: AtomicUsize,
+        /// The guest writes this byte right before the next pages are watched.
+        late_write: Option<(usize, u8)>,
     }
 
     impl HotGeomBus {
@@ -2042,6 +2052,7 @@ mod geom_cache_tests {
                 arm_calls: AtomicUsize::new(0),
                 bytes_eq_calls: AtomicUsize::new(0),
                 read_phys_calls: AtomicUsize::new(0),
+                late_write: None,
             }
         }
 
@@ -2132,6 +2143,9 @@ mod geom_cache_tests {
             len: ByteLen,
         ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
             self.arm_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some((at, byte)) = self.late_write.take() {
+                self.ram[at] = byte;
+            }
             let off = gpu_va
                 .get()
                 .checked_sub(self.va_base)
@@ -2185,6 +2199,37 @@ mod geom_cache_tests {
             dst.copy_from_slice(src);
             true
         }
+    }
+
+    #[test]
+    fn vertices_that_the_guest_writes_just_before_they_are_watched_are_read_again() {
+        let mut bus = HotGeomBus::new(32 * 1024);
+        let mut cache = GeomBufferCache::default();
+        let va = bus.va_base;
+        let before = bus.ram.clone();
+        assert_eq!(
+            cache.observe_inline(va, before.clone(), None, &mut bus),
+            Err(before.clone())
+        );
+        bus.late_write = Some((20_000, 0x55));
+        // This draw takes what it read.
+        assert_eq!(
+            cache.observe_inline(va, before.clone(), None, &mut bus),
+            Err(before)
+        );
+        assert!(cache.take_pending_updates().is_empty());
+        for is_kept in [false, true] {
+            let now = bus.ram.clone();
+            assert_eq!(
+                cache.observe_inline(va, now, None, &mut bus).is_ok(),
+                is_kept
+            );
+        }
+        let updates = cache.take_pending_updates();
+        let [ResidentSsboUpdate::Upload { bytes, .. }] = &updates[..] else {
+            panic!("{} updates", updates.len());
+        };
+        assert_eq!(**bytes, bus.ram);
     }
 
     #[test]
@@ -2281,13 +2326,14 @@ mod geom_cache_tests {
             ..GeomBufferCache::default()
         };
         let va = bus.va_base;
+        let there = bus.ram[..4096].to_vec();
         assert!(
             cache
-                .observe_inline(va, vec![1u8; 4096], None, &mut bus)
+                .observe_inline(va, there.clone(), None, &mut bus)
                 .is_err()
         );
         let cid1 = cache
-            .observe_inline(va, vec![1u8; 4096], None, &mut bus)
+            .observe_inline(va, there.clone(), None, &mut bus)
             .expect("promote");
         let ep = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         // First lookup populates direct-mapped cache; second lookup hits it.

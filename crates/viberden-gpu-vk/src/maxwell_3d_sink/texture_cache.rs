@@ -1408,6 +1408,86 @@ mod armed_region_epochs_tests {
         fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
             self.armed_eps.get(region_idx).copied()
         }
+        fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+            self.armed_eps.get(region_idx).copied()
+        }
+        fn armed_invalidation_epoch(&self) -> Option<u64> {
+            Some(self.armed_eps.iter().sum())
+        }
+        fn global_write_epoch(&self) -> Option<u64> {
+            self.armed_invalidation_epoch()
+        }
+    }
+
+    fn stamps(regions: &[u64]) -> Vec<(PageIndex, ContentEpoch)> {
+        let page = |region: &u64| PageIndex::new(region << REGION_WRITE_EPOCH_PAGE_SHIFT);
+        (regions
+            .iter()
+            .map(|region| (page(region), ContentEpoch::new(1))))
+        .collect()
+    }
+
+    #[test]
+    fn epochs_after_a_check_count_only_if_nobody_wrote_since_it_began() {
+        for regions in [&[2][..], &[0, 2]] {
+            // A write to another region may have come with one to these: nobody looked.
+            for written in [None, Some(2), Some(3)] {
+                let mut bus = RegEpochBus {
+                    armed_eps: [10, 20, 30, 40],
+                };
+                let stamps = stamps(regions);
+                let mut armed = ArmedRegionEpochs::capture(&bus, &stamps);
+                let mut all = RegionEpochs::capture(&bus, &stamps);
+                // Something is new, so that a check of the pages is due.
+                bus.armed_eps[2] += 1;
+                assert!(!armed.is_valid(&bus) && !all.is_valid(&bus));
+                let seen = WritesSeen::now(&bus);
+                if let Some(region) = written {
+                    bus.armed_eps[region] += 1;
+                }
+                let read = ArmedRegionEpochs::capture(&bus, &stamps).read_since(seen, &bus);
+                armed.follow(seen, &bus);
+                all.follow(seen, &bus);
+                let valid = [
+                    armed.is_valid(&bus),
+                    all.is_valid(&bus),
+                    read.is_valid(&bus),
+                ];
+                assert_eq!(valid, [written.is_none(); 3], "{regions:?} {written:?}");
+                // They are kept, for a later check to follow.
+                let seen = WritesSeen::now(&bus);
+                armed.follow(seen, &bus);
+                all.follow(seen, &bus);
+                assert!(armed.is_valid(&bus) && all.is_valid(&bus));
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_leaves_the_epochs_from_before_it() {
+        let mut bus = RegEpochBus {
+            armed_eps: [10, 20, 30, 40],
+        };
+        let stamps = stamps(&[0, 2]);
+        let before = ArmedRegionEpochs::capture(&bus, &stamps);
+        for late in [false, true] {
+            bus.armed_eps[2] += 1;
+            // One window had none, another one had old ones: then the search looks at the regions
+            // that differ, by their place among those of the window.
+            let mut none = ArmedRegionEpochs::NONE;
+            let mut old = before.clone();
+            let captured = ArmedRegionEpochs::capture(&bus, &stamps);
+            let updates = [(1, bus.armed_eps[2])];
+            if late {
+                bus.armed_eps[2] += 1;
+            }
+            none.settle(Some(captured), true, &[]);
+            old.settle(None, true, &updates);
+            assert_eq!([none.is_valid(&bus), old.is_valid(&bus)], [!late; 2]);
+            // Nobody looked: there is nothing to go by.
+            old.settle(None, false, &updates);
+            assert!(old.is_empty());
+        }
     }
 
     #[test]

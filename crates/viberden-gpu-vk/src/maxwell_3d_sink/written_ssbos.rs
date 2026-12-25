@@ -10,7 +10,9 @@ use viberden_policy::ReadbackEagerMode;
 use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
 
 use super::VkMaxwell3dSink;
+use super::dirty_records::PIECE_BYTES;
 use super::dirty_ssbo::{EarlyLandWriteSeqStatus, ssbo_producer_id};
+use crate::maxwell_3d::{EarlyCopy, SsboPart};
 use crate::spans;
 
 const PAGE_MASK: u64 = 0xFFF;
@@ -61,29 +63,37 @@ enum Unregistered {
     Bytes(Arc<[(u64, u64)]>),
 }
 
-fn covers(spans: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
-    spans.iter().any(|&(s, e)| start >= s && end <= e)
+/// What the worker copies back early of the bytes that a command writes.
+pub(super) struct EarlyPart<'a> {
+    pub(super) copies: &'a mut Vec<EarlyCopy>,
+    pub(super) spans: Vec<(u64, u64)>,
 }
 
-/// Asks for an early copy of `content_id` as of the write numbered `write_seq`.
-fn ask_early_copy(ids: &mut Vec<(u64, u64)>, content_id: u64, write_seq: u64) {
-    if let Some(known) = ids.iter_mut().find(|(id, _)| *id == content_id) {
-        known.1 = known.1.max(write_seq);
-    } else {
-        ids.push((content_id, write_seq));
+impl EarlyPart<'_> {
+    /// Asks for it as of the write numbered `write_seq`.
+    pub(super) fn ask(self, content_id: u64, write_seq: u64) {
+        let mut known = self.copies.iter_mut();
+        if let Some(known) = known.find(|copy| copy.part.content_id == content_id) {
+            known.write_seq = known.write_seq.max(write_seq);
+            spans::merge(&mut known.part.spans, &self.spans);
+        } else {
+            let spans = self.spans;
+            let part = SsboPart { content_id, spans };
+            self.copies.push(EarlyCopy { part, write_seq });
+        }
     }
 }
 
 impl VkMaxwell3dSink {
-    /// Registers `ranges` as bytes that only the GPU has. Lists in `early_copies` the buffers that
-    /// the CPU usually reads, which the worker copies back without being asked.
+    /// Registers `ranges` as bytes that only the GPU has. Lists in `early_copies` the pieces of them
+    /// that are usually read, which the worker copies back without being asked.
     ///
     /// It runs before the command is sent, so a copy that the worker finishes early always meets
     /// the number of the last write.
     pub(super) fn register_written_ssbos(
         &mut self,
         ranges: &[WrittenRange],
-        early_copies: &mut Vec<(u64, u64)>,
+        early_copies: &mut Vec<EarlyCopy>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         early_copies.clear();
@@ -94,19 +104,51 @@ impl VkMaxwell3dSink {
         if copies_early && self.local_read_history_gen != self.dirty_ssbos.read_history_gen() {
             self.local_read_history_gen = self
                 .dirty_ssbos
-                .snapshot_active_read_history(&mut self.local_read_history_bases);
+                .snapshot_active_read_history(&mut self.local_read_pieces);
         }
         for range in ranges {
-            let early = copies_early && self.local_read_history_bases.contains(&range.entry_base);
-            self.register_written_range(*range, early.then_some(&mut *early_copies), bus)?;
+            let spans = if copies_early {
+                self.usually_read(range)
+            } else {
+                Vec::new()
+            };
+            let copies = &mut *early_copies;
+            let early = (!spans.is_empty()).then_some(EarlyPart { copies, spans });
+            self.register_written_range(*range, early, bus)?;
         }
         Ok(())
+    }
+
+    /// The pieces of `range` that were read while only the GPU had them, as spans of the window.
+    pub(super) fn usually_read(&self, range: &WrittenRange) -> Vec<(u64, u64)> {
+        let base = range.entry_base;
+        let first = base.saturating_add(range.start) / PIECE_BYTES;
+        let last = base.saturating_add(range.end.saturating_sub(1)) / PIECE_BYTES;
+        let place = |piece: u64| piece.saturating_mul(PIECE_BYTES).saturating_sub(base);
+        let read = &self.local_read_pieces;
+        let mut found: Vec<u64> = if read.len() as u64 <= last.saturating_sub(first) {
+            let within = |piece: &&u64| (first..=last).contains(*piece);
+            read.iter().filter(within).copied().collect()
+        } else {
+            (first..=last)
+                .filter(|piece| read.contains(piece))
+                .collect()
+        };
+        found.sort_unstable();
+        let mut spans = Vec::new();
+        for piece in found {
+            spans::merge(
+                &mut spans,
+                &[(place(piece), place(piece.saturating_add(1)))],
+            );
+        }
+        spans
     }
 
     fn register_written_range(
         &mut self,
         range: WrittenRange,
-        mut early_copies: Option<&mut Vec<(u64, u64)>>,
+        mut early: Option<EarlyPart<'_>>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let WrittenRange {
@@ -131,9 +173,8 @@ impl VkMaxwell3dSink {
         let missing = match self.unregistered(content_id, pages, exact) {
             Unregistered::Pages(missing) => missing,
             Unregistered::Bytes(phys) => {
-                let copies = early_copies.as_deref_mut();
-                if (phys.is_empty() && copies.is_none())
-                    || self.number_registered_write(content_id, &phys, copies, bus)?
+                if (phys.is_empty() && early.is_none())
+                    || self.number_registered_write(content_id, &phys, &mut early, bus)?
                 {
                     (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
                     return Ok(());
@@ -180,10 +221,10 @@ impl VkMaxwell3dSink {
         )?;
         self.follow_dirty_ssbo_gen(added.index_gen);
         self.local_dirty_ssbo_spans.insert(content_id, added.held);
-        if let Some(copies) = early_copies {
+        if let Some(early) = early {
             self.local_eager_submit_ws
                 .insert(content_id, (self.submit_seq, write_seq.get()));
-            ask_early_copy(copies, content_id, write_seq.get());
+            early.ask(content_id, write_seq.get());
         }
         Ok(())
     }
@@ -198,7 +239,9 @@ impl VkMaxwell3dSink {
             self.forget_dirty_ssbo_copies(self.dirty_ssbos.mutation_gen());
         }
         let known = self.local_dirty_ssbo_spans.get(&content_id).is_some_and(
-            |(known_pages, known_exact)| covers(known_pages, pages) && covers(known_exact, exact),
+            |(known_pages, known_exact)| {
+                spans::covers(known_pages, pages) && spans::covers(known_exact, exact)
+            },
         );
         if known {
             return Unregistered::Bytes(Arc::from([]));
@@ -224,7 +267,7 @@ impl VkMaxwell3dSink {
         &mut self,
         content_id: u64,
         new: &[(u64, u64)],
-        early_copies: Option<&mut Vec<(u64, u64)>>,
+        early: &mut Option<EarlyPart<'_>>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         // Whoever read these bytes from their page must look again.
@@ -234,9 +277,9 @@ impl VkMaxwell3dSink {
             }
             bus.mark_gpu_image_producer_ranges(ssbo_producer_id(content_id), new, write_seq)
         };
-        let ask = |write_seq: WorkSeq| {
-            if let Some(copies) = early_copies {
-                ask_early_copy(copies, content_id, write_seq.get());
+        let ask = |early: &mut Option<EarlyPart<'_>>, write_seq: WorkSeq| {
+            if let Some(early) = early.take() {
+                early.ask(content_id, write_seq.get());
             }
         };
         // Early copies land once every command of the submission was sent, so its writes can share
@@ -247,7 +290,7 @@ impl VkMaxwell3dSink {
         {
             let write_seq = WorkSeq::new(write_seq);
             mark_new(write_seq, bus)?;
-            ask(write_seq);
+            ask(early, write_seq);
             return Ok(true);
         }
         let write_seq = self.next_work_seq();
@@ -269,7 +312,7 @@ impl VkMaxwell3dSink {
         }
         self.local_eager_submit_ws
             .insert(content_id, (self.submit_seq, write_seq.get()));
-        ask(write_seq);
+        ask(early, write_seq);
         Ok(true)
     }
 

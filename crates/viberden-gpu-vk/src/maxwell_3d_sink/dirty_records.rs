@@ -13,6 +13,12 @@ use crate::spans;
 /// Offset in the window, physical address and length.
 pub(super) type Segment = (u64, u64, u64);
 
+/// Buffers come to memory in pieces of this size, counted by address, as programs may be free to
+/// write megabytes of which somebody reads a few bytes.
+pub(super) const PIECE_BYTES: u64 = 0x1_0000;
+/// The largest step of a landing is this power of two of pieces.
+const MAX_PIECES_LOG2: u32 = 16;
+
 #[derive(Debug, Clone)]
 pub(super) struct DirtySsboRecord {
     pub(super) entry_base: u64,
@@ -37,6 +43,22 @@ pub(super) struct DirtySsboRecord {
     /// `exact_dirty_spans` for sub-page exact read overlap checks.
     exact_phys_ranges: Arc<[(u64, u64)]>,
     pub(super) pending_overlays: Vec<(u64, Vec<u8>)>,
+    /// Landings that took a part of it since the last write.
+    parts_taken: u32,
+}
+
+/// The parts of `segments` on `spans` of the window.
+fn segments_on(segments: &[Segment], spans: &[(u64, u64)]) -> Vec<Segment> {
+    segments
+        .iter()
+        .flat_map(|&(offset, address, len)| {
+            let there = spans::within(&[(offset, offset.saturating_add(len))], spans);
+            there.into_iter().map(move |(start, end)| {
+                let address = address.saturating_add(start.saturating_sub(offset));
+                (start, address, end.saturating_sub(start))
+            })
+        })
+        .collect()
 }
 
 impl DirtySsboRecord {
@@ -57,9 +79,94 @@ impl DirtySsboRecord {
             phys_ranges: Arc::from([]),
             exact_phys_ranges: Arc::from([]),
             pending_overlays: Vec::new(),
+            parts_taken: 0,
         };
         record.extend(spans, exact_spans, segments);
         record
+    }
+
+    /// What it holds on `spans` of the window.
+    fn on(&self, spans: &[(u64, u64)]) -> Self {
+        let mut part = Self::new(
+            (self.entry_base, self.content_id, self.write_seq),
+            &spans::within(&self.dirty_spans, spans),
+            &spans::within(&self.exact_dirty_spans, spans),
+            &segments_on(&self.phys_segments, spans),
+        );
+        part.block_overlays = self.block_overlays;
+        part.parts_taken = self.parts_taken;
+        part.pending_overlays = (self.pending_overlays.iter())
+            .flat_map(|(offset, bytes)| {
+                let end = offset.saturating_add(bytes.len() as u64);
+                let there = spans::within(&[(*offset, end)], spans);
+                there.into_iter().filter_map(|(start, end)| {
+                    let from = usize::try_from(start.saturating_sub(*offset)).ok()?;
+                    let to = usize::try_from(end.saturating_sub(*offset)).ok()?;
+                    Some((start, bytes.get(from..to)?.to_vec()))
+                })
+            })
+            .collect();
+        part
+    }
+
+    /// `[start, end)` of the window, widened to whole steps of `bytes` by address.
+    fn in_steps(&self, (start, end): (u64, u64), bytes: u64) -> (u64, u64) {
+        let step = |offset: u64| self.entry_base.saturating_add(offset).div_euclid(bytes);
+        let place = |step: u64| step.saturating_mul(bytes).saturating_sub(self.entry_base);
+        let last = step(end.saturating_sub(1).max(start));
+        (place(step(start)), place(last.saturating_add(1)))
+    }
+
+    /// The spans of the window that are on `ranges` of memory.
+    fn spans_at(&self, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut found = Vec::new();
+        for &(offset, address, len) in self.phys_segments.iter() {
+            for &(start, asked) in ranges {
+                let from = start.max(address);
+                let to = (start.saturating_add(asked)).min(address.saturating_add(len));
+                if from < to {
+                    let place = |at: u64| offset.saturating_add(at.saturating_sub(address));
+                    found.push((place(from), place(to)));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether the window has some of its memory in two places.
+    fn repeats_memory(&self) -> bool {
+        let sum = |lens: &mut dyn Iterator<Item = u64>| lens.fold(0, u64::saturating_add);
+        sum(&mut self.phys_segments.iter().map(|&(_, _, len)| len))
+            != sum(&mut self.phys_ranges.iter().map(|&(_, len)| len))
+    }
+
+    /// The spans of the window that a landing takes for somebody who asks for `ranges` of memory,
+    /// and the numbers of the pieces that were asked for.
+    ///
+    /// Every further landing of the same writes takes twice as much, so reading a whole buffer
+    /// piece by piece needs few of them.
+    fn part_for(&self, ranges: &[(u64, u64)]) -> (Vec<(u64, u64)>, Vec<u64>) {
+        let asked = self.spans_at(ranges);
+        let mut pieces = Vec::new();
+        for &(start, end) in &asked {
+            let piece = |offset: u64| self.entry_base.saturating_add(offset) / PIECE_BYTES;
+            pieces.extend(piece(start)..=piece(end.saturating_sub(1)));
+        }
+        let step = PIECE_BYTES << self.parts_taken.min(MAX_PIECES_LOG2);
+        let mut part = Vec::new();
+        let mut next = asked;
+        loop {
+            let steps: Vec<_> = (next.iter())
+                .map(|&span| self.in_steps(span, step))
+                .collect();
+            let before = part.clone();
+            spans::merge(&mut part, &steps);
+            // Memory belongs to its writer page by page, so all places of a page land together.
+            if part == before || !self.repeats_memory() {
+                return (part, pieces);
+            }
+            next = self.spans_at(&clip_segments_to_spans(&self.phys_segments, &part));
+        }
     }
 
     pub(super) fn written_bytes(&self) -> u64 {
@@ -97,6 +204,27 @@ impl DirtySsboRecord {
 
     pub(super) fn exact_dirty_spans(&self) -> &[(u64, u64)] {
         &self.exact_dirty_spans
+    }
+
+    /// Where the pages of `part` are that can land apart from the others, if they can.
+    pub(super) fn segments_of(&self, part: &[(u64, u64)]) -> Option<Arc<[Segment]>> {
+        if spans::without(&self.dirty_spans, part).is_empty() {
+            return Some(Arc::clone(&self.phys_segments));
+        }
+        let segments = segments_on(&self.phys_segments, part);
+        (!segments.is_empty() && !self.repeats_memory()).then(|| Arc::from(segments))
+    }
+
+    pub(super) fn dirty_spans(&self) -> &[(u64, u64)] {
+        &self.dirty_spans
+    }
+
+    /// The GPU wrote to it again.
+    pub(super) const fn written_again(&mut self, write_seq: u64) {
+        if self.write_seq < write_seq {
+            self.write_seq = write_seq;
+        }
+        self.parts_taken = 0;
     }
 
     pub(super) const fn phys_segments(&self) -> &Arc<[Segment]> {
@@ -214,6 +342,45 @@ impl DirtyRecords {
         Some(record)
     }
 
+    /// Takes what a landing for `ranges` of memory brings of `content_id`, with the numbers of the
+    /// pieces that were asked for.
+    pub(super) fn take_for(
+        &mut self,
+        content_id: u64,
+        ranges: &[(u64, u64)],
+    ) -> Option<(DirtySsboRecord, Vec<u64>)> {
+        let (part, pieces) = self.get(content_id)?.part_for(ranges);
+        Some((self.take_part(content_id, &part)?, pieces))
+    }
+
+    /// Takes the pages on `part` of the window of `content_id`, and all of them if no others stay.
+    /// No page may be in the window a second time outside of `part`.
+    pub(super) fn take_part(
+        &mut self,
+        content_id: u64,
+        part: &[(u64, u64)],
+    ) -> Option<DirtySsboRecord> {
+        let place = self.place_of(content_id)?;
+        let record = self.list.get_mut(place)?;
+        let stay = spans::without(&record.dirty_spans, part);
+        if stay.is_empty() {
+            return self.remove(content_id);
+        }
+        let taken = record.on(part);
+        if taken.dirty_spans.is_empty() {
+            return None;
+        }
+        *record = record.on(&stay);
+        record.parts_taken = record.parts_taken.saturating_add(1);
+        self.pages.remove(content_id, &taken.phys_ranges);
+        self.bytes.remove(content_id, &taken.exact_phys_ranges);
+        self.pages_va
+            .remove(content_id, &taken.placed(&taken.dirty_spans));
+        self.bytes_va
+            .remove(content_id, &taken.placed(&taken.exact_dirty_spans));
+        Some(taken)
+    }
+
     pub(super) fn take(&mut self) -> Vec<DirtySsboRecord> {
         std::mem::take(self).list
     }
@@ -319,10 +486,12 @@ impl DirtyRecords {
     reason = "test offsets are small constants"
 )]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::super::dirty_ssbo::DirtySsboIndex;
+    use super::{DirtySsboRecord, PIECE_BYTES};
     use crate::by_address::tests::Dice;
+    use crate::spans;
 
     const PAGE: u64 = 16;
     const PAGES: u64 = 24;
@@ -465,5 +634,163 @@ mod tests {
         drop(all);
         assert_eq!(index.count(), 0);
         assert!(!index.overlaps_phys(&[(0, 0x10_0000)]));
+    }
+
+    /// A page of memory; a piece has two of them.
+    const LARGE: u64 = PIECE_BYTES / 2;
+
+    /// What `records` hold of each page of their windows, with the exact bytes and the CPU's.
+    fn contents<'a>(
+        records: impl IntoIterator<Item = &'a DirtySsboRecord>,
+    ) -> BTreeMap<u64, (u64, BTreeSet<(u64, u64)>, BTreeSet<(u64, u8)>)> {
+        let mut pages = BTreeMap::new();
+        for record in records {
+            for &(offset, address, len) in record.phys_segments.iter() {
+                for page in (0..len).step_by(usize::try_from(LARGE).unwrap()) {
+                    let place = [(offset + page, offset + page + LARGE)];
+                    let bytes = spans::within(&record.exact_dirty_spans, &place);
+                    let overlays = (record.pending_overlays.iter())
+                        .flat_map(|(at, bytes)| (*at..).zip(bytes.iter().copied()))
+                        .filter(|(at, _)| (place[0].0..place[0].1).contains(at));
+                    let page = (
+                        address + page,
+                        bytes.into_iter().collect(),
+                        overlays.collect(),
+                    );
+                    assert!(pages.insert(place[0].0, page).is_none(), "twice");
+                }
+            }
+            let held: Vec<_> = (record.phys_segments.iter())
+                .map(|&(offset, _, len)| (offset, offset + len))
+                .collect();
+            assert!(spans::without(&record.dirty_spans, &held).is_empty());
+            assert!(spans::without(&held, &record.dirty_spans).is_empty());
+        }
+        pages
+    }
+
+    #[test]
+    fn a_landing_takes_whole_pages_of_what_was_asked_and_leaves_the_rest() {
+        let mut dice = Dice(23);
+        let mut parts = 0;
+        for round in 0..3_000 {
+            let base = 0x10_0000 + dice.roll(4) * LARGE;
+            let frames = if round % 3 == 0 { 6 } else { 1_000 };
+            let mut segments = Vec::new();
+            let mut pages = Vec::new();
+            let mut bytes = Vec::new();
+            for page in 0..12 {
+                if dice.roll(4) > 0 {
+                    let start = page * LARGE;
+                    segments.push((start, dice.roll(frames) * LARGE, LARGE));
+                    pages.push((start, start + LARGE));
+                    let from = start + dice.roll(LARGE - 1);
+                    bytes.push((from, from + 1 + dice.roll(start + LARGE - from)));
+                }
+            }
+            if pages.is_empty() {
+                continue;
+            }
+            let index = DirtySsboIndex::default();
+            index.insert_dirty_spans(base, 7, 1, &pages, &bytes, &segments);
+            let (_, frame, _) = segments[0];
+            index.try_record_overlays(&[(frame + LARGE - 2, &[1, 2])]);
+            let before = contents(index.records().iter());
+
+            let (_, wanted, _) =
+                segments[usize::try_from(dice.roll(segments.len() as u64)).unwrap()];
+            let asked = (wanted + dice.roll(LARGE), 1 + dice.roll(LARGE));
+            let taken = index.take_overlapping_phys(&[asked]).records;
+            let (part, rest) = (contents(&taken), contents(index.records().iter()));
+            let mut both = part.clone();
+            both.extend(rest.clone());
+            assert_eq!(both.len(), part.len() + rest.len());
+            assert_eq!(both, before);
+            let on = |address: u64| address < asked.0 + asked.1 && asked.0 < address + LARGE;
+            assert!(rest.values().all(|&(address, ..)| !on(address)));
+            let shared = |&(address, ..): &(u64, _, _)| rest.values().any(|page| page.0 == address);
+            assert!(!part.values().any(shared), "a page of memory in both");
+            let distinct: BTreeSet<u64> = before.values().map(|page| page.0).collect();
+            if distinct.len() == before.len() {
+                let piece = |offset: &u64| (base + offset) / PIECE_BYTES;
+                let asked: BTreeSet<u64> = (before.iter())
+                    .filter(|(_, page)| on(page.0))
+                    .map(|(offset, _)| piece(offset))
+                    .collect();
+                let there: BTreeSet<u64> = part.keys().map(piece).collect();
+                assert_eq!(there, asked, "nothing that nobody asked for");
+            }
+            parts += u32::from(!rest.is_empty());
+            let left = BTreeSet::from_iter(rest.values().map(|page| page.0));
+            for address in distinct {
+                let there = index.overlaps_phys(&[(address, LARGE)]);
+                assert_eq!(there, left.contains(&address));
+            }
+            index.restore_records(taken);
+            assert_eq!(contents(index.records().iter()), before);
+        }
+        assert!(parts > 1_000, "{parts}");
+    }
+
+    #[test]
+    fn an_early_landing_of_a_part_leaves_the_rest() {
+        let write = |segments: &[(u64, u64, u64)]| {
+            let index = DirtySsboIndex::default();
+            let all = [(0, 3 * LARGE)];
+            index.insert_dirty_spans(0x10_0000, 7, 1, &all, &all, segments);
+            index
+        };
+        let index = write(&[(0, 5 * LARGE, LARGE), (LARGE, 9 * LARGE, 2 * LARGE)]);
+        let part = [(LARGE, 2 * LARGE)];
+        let (base, segments) = index.begin_early_land(7, 1, &part).unwrap();
+        assert_eq!(
+            (base, &segments[..]),
+            (0x10_0000, &[(LARGE, 9 * LARGE, LARGE)][..])
+        );
+        index.finish_early_land(7, 1, &part, true);
+        assert!(!index.early_landing_active());
+        assert!(!index.overlaps_phys(&[(9 * LARGE, LARGE)]));
+        assert!(!index.overlaps_va(0x10_0000 + LARGE, LARGE));
+        assert!(!index.overlaps_exact_va(0x10_0000 + LARGE, LARGE));
+        assert!(!index.overlaps_exact_phys(&[(9 * LARGE, LARGE)]));
+        for page in [5, 10] {
+            assert!(index.overlaps_exact_phys(&[(page * LARGE, LARGE)]));
+        }
+
+        // Memory that is in the window twice lands as a whole, which an early copy does not have.
+        let index = write(&[(0, 9 * LARGE, LARGE), (LARGE, 9 * LARGE, 2 * LARGE)]);
+        assert!(index.begin_early_land(7, 1, &part).is_none());
+        assert!(!index.early_landing_active());
+        assert!(index.begin_early_land(7, 1, &[(0, 3 * LARGE)]).is_some());
+    }
+
+    #[test]
+    fn reading_a_whole_buffer_piece_by_piece_takes_few_landings() {
+        const PIECES: u64 = 256;
+        let index = DirtySsboIndex::default();
+        let size = PIECES * PIECE_BYTES;
+        let write = |seq| {
+            index.insert_dirty_spans(0, 7, seq, &[(0, size)], &[(0, size)], &[(0, 0, size)]);
+        };
+        write(1);
+        let mut landings = Vec::new();
+        for piece in 0..PIECES {
+            let taken = index.take_overlapping_phys(&[(piece * PIECE_BYTES, 4)]);
+            if let [record] = &taken.records[..] {
+                assert_eq!(taken.asked, [piece]);
+                landings.push(record.dirty_spans.clone());
+            }
+        }
+        assert_eq!(index.count(), 0);
+        assert!(landings.len() <= 9, "{}", landings.len());
+        assert_eq!(landings[0], [(0, PIECE_BYTES)]);
+
+        // What the GPU writes later is not a further piece of the same read.
+        write(2);
+        for seq in 3..9 {
+            let taken = index.take_overlapping_phys(&[(0, 4)]);
+            assert_eq!(taken.records[0].dirty_spans, [(0, PIECE_BYTES)]);
+            write(seq);
+        }
     }
 }

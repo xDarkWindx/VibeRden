@@ -72,7 +72,7 @@ fn dispatch(sampled_textures: Vec<ComputeSampledTextureReq>) -> ResidentComputeR
         storage_images: Vec::new(),
         sampled_textures,
         evict_texture_content_ids: Vec::new(),
-        eager_readback_ids: Vec::new(),
+        early_copies: Vec::new(),
     }
 }
 

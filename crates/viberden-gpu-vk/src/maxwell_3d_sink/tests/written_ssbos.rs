@@ -12,6 +12,7 @@ use viberden_shader::{MaxwellHeader, ShaderStage, SsboWriteExtent};
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::super::compute_ssbos::tests::{GrowingBus, MIB, VA, binding};
+use super::super::dirty_records::PIECE_BYTES;
 use super::super::dirty_ssbo::ssbo_producer_id;
 use super::super::ssbo_cache::SsboContentCache;
 use super::super::ssbos::{
@@ -19,12 +20,13 @@ use super::super::ssbos::{
     coalesce_overlapping_va_ssbos, fetch_all_draw_ssbos_recorded_into,
     fetch_stage_ssbos_with_root_tables, trim_greedy_draw_ssbos_against_non_ssbos,
 };
-use super::super::written_ssbos::{WrittenRange, add_written_range};
+use super::super::written_ssbos::{EarlyPart, WrittenRange, add_written_range};
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use super::{
     ResidentTestBus, SparseBus, build_shader_stream, enc_ast, enc_exit, enc_mov32i,
     sample_draw_snapshot,
 };
+use crate::maxwell_3d::EarlyCopy;
 
 const VS_VA: u64 = 0x10_0000;
 const FS_VA: u64 = 0x11_0000;
@@ -480,7 +482,8 @@ fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
         validation: true,
         ..VkMaxwell3dSinkConfig::default()
     });
-    sink.dirty_ssbos.record_read_history(COUNTERS_VA);
+    sink.dirty_ssbos
+        .record_read_history(COUNTERS_VA / PIECE_BYTES);
     let number = |sink: &VkMaxwell3dSink| {
         let numbers: Vec<(u64, (u64, u64))> = sink
             .local_eager_submit_ws
@@ -492,6 +495,7 @@ fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
     };
     sink.draw(&cmd, &mut bus).unwrap();
     let (id, first) = number(&sink);
+    let all = [(0, u64::MAX)];
     sink.draw(&cmd, &mut bus).unwrap();
     assert_eq!(number(&sink), (id, first), "one submission");
     // An early copy is not taken when memory knows of a later write than the one it stands for.
@@ -503,20 +507,133 @@ fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
     assert!(!sink.eager_ssbo_written_in_submit);
     sink.draw(&cmd, &mut bus).unwrap();
     assert!(number(&sink).1 > first);
-    assert_eq!(sink.dirty_ssbos.begin_early_land(id, first), None);
+    assert_eq!(sink.dirty_ssbos.begin_early_land(id, first, &all), None);
 
     // While one comes back, every write counts for itself.
     let (_, last) = number(&sink);
-    sink.dirty_ssbos.begin_early_land(id, last).unwrap();
+    sink.dirty_ssbos.begin_early_land(id, last, &all).unwrap();
     sink.draw(&cmd, &mut bus).unwrap();
     let (_, during) = number(&sink);
     assert!(during > last);
     assert_eq!(bus.producer_ranges[&ssbo_producer_id(id)].1, during);
-    sink.dirty_ssbos.finish_early_land(id, last, true);
+    sink.dirty_ssbos.finish_early_land(id, last, &all, true);
     sink.flush_dirty_ssbos(&mut bus).unwrap();
     assert_eq!(counter(&bus, COUNTERS_VA), 4 * VERTICES);
     assert_eq!(counter(&bus, COUNTERS_VA + 0x800), VERTICES);
     assert_clean(sink);
+}
+
+#[test]
+fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
+    let policies = PolicySet::resolve(&[], Some("readback_eager=history"));
+    let far = COUNTERS_VA + 2 * PIECE_BYTES;
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x4_0000);
+    let cmd = counting_draw(&mut bus, &[COUNTERS_VA, far]);
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        residency_mode: GpuResidencyMode::Resident,
+        policies: policies.effective,
+        validation: true,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    let handle = sink.land_handle();
+    sink.draw(&cmd, &mut bus).unwrap();
+    assert_eq!(handle.dirty_ssbo_count(), 1, "one buffer has both");
+
+    let mut near = Vec::new();
+    bus.resolve_gpu_physical_ranges(GpuVAddr::new(COUNTERS_VA), ByteLen::new(4), &mut near)
+        .unwrap();
+    let landed = handle
+        .readback_overlapping_dirty_ssbos_exact("test", &near)
+        .unwrap();
+    landed
+        .commit(|(producer, base, segments, spans)| {
+            let gone: Vec<_> = (segments.iter())
+                .map(|&(_, address, len)| (address, address + len))
+                .collect();
+            let owed = &mut bus.producer_ranges.get_mut(producer).unwrap().0;
+            let before: Vec<_> = owed.iter().map(|&(at, len)| (at, at + len)).collect();
+            let left = crate::spans::without(&before, &gone);
+            *owed = left.iter().map(|&(at, end)| (at, end - at)).collect();
+            for (offset, bytes) in spans {
+                bus.inner.write_bytes(base + *offset as u64, bytes);
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+    assert_eq!(counter(&bus, COUNTERS_VA), VERTICES);
+    assert_eq!(counter(&bus, far), 0, "nobody read it yet");
+    assert_eq!(handle.dirty_ssbo_count(), 1);
+    let read = |va: u64| sink.dirty_ssbos.is_in_read_history(va / PIECE_BYTES);
+    assert_eq!([read(COUNTERS_VA), read(far)], [true, false]);
+
+    // What the CPU writes to the piece that came back is what the next draw counts from.
+    bus.cpu_write(COUNTERS_VA, &7u32.to_le_bytes());
+    sink.draw(&cmd, &mut bus).unwrap();
+
+    // Only the piece that was read comes back early.
+    let (&entry_base, entry) = sink.ssbo_content_cache.entries.iter().next().unwrap();
+    let start = COUNTERS_VA - entry_base;
+    let written = [WrittenRange {
+        entry_base,
+        content_id: entry.content_id,
+        start,
+        end: start + 0x4_0000,
+    }];
+    let mut copies = Vec::new();
+    sink.register_written_ssbos(&written, &mut copies, &mut bus)
+        .unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].part.spans, [(start, start + PIECE_BYTES)]);
+
+    sink.flush_dirty_ssbos(&mut bus).unwrap();
+    assert_eq!(counter(&bus, COUNTERS_VA), 7 + VERTICES);
+    assert_eq!(counter(&bus, far), 2 * VERTICES);
+    assert_clean(sink);
+}
+
+#[test]
+fn pieces_that_are_read_are_found_from_either_side() {
+    let mut sink = sink(GpuResidencyMode::Resident);
+    let entry_base = 7 * PIECE_BYTES + 0x4000;
+    let mut found = |start, end, others: u64| {
+        sink.local_read_pieces = [6, 7, 9, 10, 12].into_iter().collect();
+        sink.local_read_pieces
+            .extend((0..others).map(|i| 1_000 + i));
+        sink.usually_read(&WrittenRange {
+            entry_base,
+            content_id: 1,
+            start,
+            end,
+        })
+    };
+    for others in [0, 100] {
+        let piece = |piece: u64| piece * PIECE_BYTES - entry_base;
+        let all = found(0, piece(13), others);
+        assert_eq!(
+            all,
+            [(0, piece(8)), (piece(9), piece(11)), (piece(12), piece(13))]
+        );
+        let last_is_not_in = found(piece(8), piece(12), others);
+        assert_eq!(last_is_not_in, [(piece(9), piece(11))]);
+        assert!(found(piece(8), piece(9), others).is_empty());
+    }
+    assert_clean(sink);
+}
+
+#[test]
+fn an_early_copy_is_asked_for_once_with_all_of_its_pieces() {
+    let mut copies = Vec::new();
+    let ask = |copies: &mut Vec<EarlyCopy>, id, write_seq, span| {
+        let spans = vec![span];
+        EarlyPart { copies, spans }.ask(id, write_seq);
+    };
+    ask(&mut copies, 1, 5, (0, 16));
+    ask(&mut copies, 2, 6, (0, 16));
+    ask(&mut copies, 1, 4, (32, 48));
+    assert_eq!(copies.len(), 2);
+    assert_eq!(copies[0].part.spans, [(0, 16), (32, 48)]);
+    assert_eq!(copies[0].write_seq, 5);
 }
 
 /// Buffers at the start and one MiB later, the first one written, as the draw ends up with them.

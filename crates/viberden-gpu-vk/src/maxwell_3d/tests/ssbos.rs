@@ -8,12 +8,13 @@ use viberden_policy::PolicySet;
 use viberden_shader::{MaxwellHeader, ShaderStage};
 
 use super::super::requests::ResidentSsboUpdate;
+use super::super::ssbos::{EarlyCopy, SsboPart};
 use super::super::vertex::{
     Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
     Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
 };
 use super::super::viewport::{Maxwell3dScissor, Maxwell3dViewport};
-use super::super::{Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession};
+use super::super::{Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession, SsboReadback};
 use super::{
     PRED_PT, build_stream, enc_exit, enc_mov32i, fullscreen_triangle_verts, new_async_session,
     pos_only_layout, vs_passthrough_pos,
@@ -819,6 +820,18 @@ fn upload_of(content_id: u64, bytes: Vec<u8>) -> ResidentSsboUpdate {
     }
 }
 
+/// What the GPU changed on `spans` of a buffer that it wrote.
+fn back(
+    session: &mut Maxwell3dVkSession,
+    content_id: u64,
+    spans: &[(u64, u64)],
+) -> Vec<SsboReadback> {
+    let spans = spans.to_vec();
+    session
+        .readback_dirty_resident_ssbos(Some(&[SsboPart { content_id, spans }]))
+        .unwrap()
+}
+
 /// Where the device buffer differs from the bytes the CPU side believes it holds.
 fn gpu_differences(
     session: &mut Maxwell3dVkSession,
@@ -829,9 +842,7 @@ fn gpu_differences(
         .resident_ssbos
         .mark_dirty_range(content_id, 0, len)
         .unwrap();
-    let mut readbacks = session
-        .readback_dirty_resident_ssbos(Some(&[content_id]))
-        .unwrap();
+    let mut readbacks = back(session, content_id, &[(0, len as u64)]);
     assert_eq!(readbacks.len(), 1);
     readbacks.remove(0).1
 }
@@ -873,5 +884,140 @@ fn the_last_of_several_writes_to_the_same_bytes_is_the_one_the_buffer_keeps() {
         ])
         .unwrap();
     assert_eq!(gpu_differences(&mut session, 1, 64), Vec::new());
+    session.finish().unwrap();
+}
+
+const PART: u64 = 0x1_0000;
+
+/// What the buffer of [`session_with_written_buffer`] has at `offset`, never zero.
+fn written_byte(offset: usize) -> u8 {
+    u8::try_from(offset % 251).unwrap() + 1
+}
+
+/// A session with a buffer of four parts that the GPU wrote over zeros.
+fn session_with_written_buffer() -> Maxwell3dVkSession {
+    let mut session = new_async_session(4, 4);
+    let len = usize::try_from(4 * PART).unwrap();
+    session
+        .upload_resident_ssbos(&[upload_of(1, (0..len).map(written_byte).collect())])
+        .unwrap();
+    session.submit_pending_batch_async().unwrap();
+    let buffer = session.resident_ssbos.buffers.get_mut(&1).unwrap();
+    buffer.shadow = Some(vec![0; len]);
+    let written = session.resident_ssbos.mark_dirty_range(1, 0, len);
+    written.unwrap();
+    session
+}
+
+/// The bytes that `readbacks` have of that buffer.
+fn changed(readbacks: &[SsboReadback]) -> Vec<(u64, u64)> {
+    let mut found = Vec::new();
+    for (content_id, bytes) in readbacks {
+        assert_eq!(*content_id, 1);
+        for (start, bytes) in bytes {
+            assert!(
+                (*start..)
+                    .zip(bytes)
+                    .all(|(at, &byte)| byte == written_byte(at))
+            );
+            let start = *start as u64;
+            crate::spans::merge(&mut found, &[(start, start + bytes.len() as u64)]);
+        }
+    }
+    found
+}
+
+/// Submits a batch that has something to do.
+fn submit(session: &mut Maxwell3dVkSession) {
+    session
+        .upload_resident_ssbos(&[upload_of(2, vec![0; 16])])
+        .unwrap();
+    session.submit_pending_batch_async().unwrap();
+}
+
+/// What only the GPU has of that buffer.
+fn owed(session: &Maxwell3dVkSession) -> &[(usize, usize)] {
+    &session.resident_ssbos.buffers[&1].dirty_spans
+}
+
+fn ask_early(session: &mut Maxwell3dVkSession, span: (u64, u64), write_seq: u64) {
+    let part = SsboPart {
+        content_id: 1,
+        spans: vec![span],
+    };
+    session
+        .resident_ssbos
+        .ask_early_copies(&[EarlyCopy { part, write_seq }]);
+}
+
+#[test]
+fn only_the_part_of_a_buffer_that_was_asked_for_comes_back() {
+    let mut session = session_with_written_buffer();
+    let middle = (PART, 2 * PART);
+    assert_eq!(changed(&back(&mut session, 1, &[middle])), [middle]);
+    let part = usize::try_from(PART).unwrap();
+    assert_eq!(owed(&session), [(0, part), (2 * part, 4 * part)]);
+    assert!(changed(&back(&mut session, 1, &[middle])).is_empty());
+    let rest = back(&mut session, 1, &[(0, 4 * PART)]);
+    assert_eq!(changed(&rest), [(0, PART), (2 * PART, 4 * PART)]);
+    assert!(owed(&session).is_empty());
+    assert!(changed(&back(&mut session, 1, &[(0, 4 * PART)])).is_empty());
+    session.finish().unwrap();
+}
+
+#[test]
+fn an_early_copy_has_only_what_is_read_and_serves_each_part_of_it() {
+    let mut session = session_with_written_buffer();
+    ask_early(&mut session, (PART, 3 * PART), 5);
+    submit(&mut session);
+    let early = &session.resident_ssbos.eager_readbacks[&1];
+    assert_eq!(early.plan.total_bytes, 2 * PART);
+    let fence = early.fence;
+    submit(&mut session);
+    let early = &session.resident_ssbos.eager_readbacks[&1];
+    assert_eq!(early.fence, fence, "nothing was written since");
+
+    // Somebody asks for a part of it, which needs no other copy.
+    let submissions = session.resident_batch_flushes();
+    let first = (PART, 2 * PART);
+    assert_eq!(changed(&back(&mut session, 1, &[first])), [first]);
+    assert_eq!(session.resident_batch_flushes(), submissions);
+
+    // The rest of it lands on its own, and what was not asked for stays.
+    session.wait_all_in_flight_batches().unwrap();
+    let mut landed = Vec::new();
+    let drained = session.drain_completed_eager_ssbo_readbacks(|id, write_seq, part, bytes| {
+        assert_eq!((id, write_seq, part), (1, 5, &[(PART, 3 * PART)][..]));
+        landed.push((id, bytes.to_vec()));
+        true
+    });
+    drained.unwrap();
+    assert_eq!(changed(&landed), [(2 * PART, 3 * PART)]);
+    let part = usize::try_from(PART).unwrap();
+    assert_eq!(owed(&session), [(0, part), (3 * part, 4 * part)]);
+    let rest = back(&mut session, 1, &[(0, 4 * PART)]);
+    assert_eq!(changed(&rest), [(0, PART), (3 * PART, 4 * PART)]);
+
+    // Having been read once does not make it come back early for ever.
+    let len = usize::try_from(4 * PART).unwrap();
+    let written = session.resident_ssbos.mark_dirty_range(1, 0, len);
+    written.unwrap();
+    submit(&mut session);
+    assert!(session.resident_ssbos.eager_readbacks.is_empty());
+    session.finish().unwrap();
+}
+
+#[test]
+fn an_early_copy_does_not_serve_what_was_written_after_it() {
+    let mut session = session_with_written_buffer();
+    ask_early(&mut session, (0, PART), 5);
+    submit(&mut session);
+    assert!(session.resident_ssbos.eager_readbacks.contains_key(&1));
+    let written = session.resident_ssbos.mark_dirty_range(1, 16, 4);
+    written.unwrap();
+    let submissions = session.resident_batch_flushes();
+    let part = (0, PART);
+    assert_eq!(changed(&back(&mut session, 1, &[part])), [part]);
+    assert_eq!(session.resident_batch_flushes(), submissions + 1);
     session.finish().unwrap();
 }

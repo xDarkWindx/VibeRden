@@ -12,6 +12,7 @@ use viberden_session::DisplayConfig;
 use viberden_types::{ContentEpoch, PageIndex, WorkSeq};
 
 use super::cpu_copies::CpuCopies;
+use super::dirty_records::DirtySsboRecord;
 use super::dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays, ssbo_producer_id};
 use super::lands_in_flight::InFlightLand;
 use super::surface_mirror::Surfaces;
@@ -20,7 +21,7 @@ use super::textures::ResidentTexLookupCtx;
 use super::vk_err_to_exec_err;
 use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
 use crate::VkBackendError;
-use crate::maxwell_3d::{Vk3dPerfAtomics, is_report_page_id};
+use crate::maxwell_3d::{SsboPart, Vk3dPerfAtomics, is_report_page_id};
 use crate::maxwell_3d_pool::{ShaderBuildCounters, ShaderBuildSnapshot};
 use crate::resident_surfaces::{DirtySurfaceIndex, ResidentSurfaceKey, join_phys_ranges};
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
@@ -461,6 +462,7 @@ impl VkMaxwell3dLandHandle {
         // On every early return the landing ends after its records are back in the index.
         let TakenSsbos {
             records: matched,
+            asked,
             in_flight,
         } = taken;
         if matched.is_empty() {
@@ -475,7 +477,11 @@ impl VkMaxwell3dLandHandle {
         } else {
             self.dirty_ssbos.bus_lands.fetch_add(1, Ordering::Relaxed);
         }
-        let ids: Vec<u64> = matched.iter().map(|r| r.content_id).collect();
+        let part = |record: &DirtySsboRecord| SsboPart {
+            content_id: record.content_id,
+            spans: record.dirty_spans().to_vec(),
+        };
+        let parts: Vec<_> = matched.iter().map(part).collect();
         if let Err(err) = self.pending_async.flush_with_shared_tx(&self.worker_tx) {
             self.dirty_ssbos.restore_records(matched);
             return Err(err);
@@ -494,7 +500,7 @@ impl VkMaxwell3dLandHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if tx
             .send(WorkerMsg::ReadbackDirtySsbos {
-                content_ids: Some(ids),
+                parts: Some(parts),
                 reply: reply_tx,
             })
             .is_err()
@@ -513,13 +519,13 @@ impl VkMaxwell3dLandHandle {
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
             }
         };
+        // Reads of the CPU and of the GPU's own commands: `readback_eager=history` copies these pieces
+        // back early from now on.
+        for piece in asked {
+            self.dirty_ssbos.record_read_history(piece);
+        }
         let mut out = Vec::with_capacity(matched.len());
         for rec in &matched {
-            // Record read history for both CPU host reads (`hl`) and GPU bus reads (`bl`) so
-            // `readback_eager=history` prefetches DMA copies ahead of recurring per-frame lands.
-            if !is_report_page_id(rec.content_id) {
-                self.dirty_ssbos.record_read_history(rec.entry_base);
-            }
             let gpu_spans = diffs
                 .iter()
                 .find(|(cid, _)| *cid == rec.content_id)

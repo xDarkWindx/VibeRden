@@ -1025,7 +1025,7 @@ impl VkMaxwell3dSink {
                     storage_images: Vec::new(),
                     sampled_textures: Vec::new(),
                     evict_texture_content_ids: Vec::new(),
-                    eager_readback_ids: Vec::new(),
+                    early_copies: Vec::new(),
                 })
             })
         } else {
@@ -1041,7 +1041,7 @@ impl VkMaxwell3dSink {
                 storage_images: Vec::new(),
                 sampled_textures: Vec::new(),
                 evict_texture_content_ids: Vec::new(),
-                eager_readback_ids: Vec::new(),
+                early_copies: Vec::new(),
             })
         };
         req.ubos.clear();
@@ -1191,8 +1191,8 @@ impl VkMaxwell3dSink {
             }
         }
         let t_wb_pre = (can_async && timers_enabled).then(Instant::now);
-        self.register_written_ssbos(&dirty_rw_targets, &mut req.eager_readback_ids, bus)?;
-        if !req.eager_readback_ids.is_empty() && can_async {
+        self.register_written_ssbos(&dirty_rw_targets, &mut req.early_copies, bus)?;
+        if !req.early_copies.is_empty() && can_async {
             self.eager_ssbo_written_in_submit = true;
         }
         if let Some(t) = t_wb_pre {

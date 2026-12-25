@@ -3075,9 +3075,9 @@ impl VkMaxwell3dSink {
         if zero_draw {
             written.clear();
         }
-        let mut eager_readback_ids = Vec::new();
-        self.register_written_ssbos(&written, &mut eager_readback_ids, bus)?;
-        self.eager_ssbo_written_in_submit |= !eager_readback_ids.is_empty();
+        let mut early_copies = Vec::new();
+        self.register_written_ssbos(&written, &mut early_copies, bus)?;
+        self.eager_ssbo_written_in_submit |= !early_copies.is_empty();
         let written_ssbos: Vec<(u64, u64, u64)> = written
             .iter()
             .map(|r| (r.content_id, r.start, r.end))
@@ -3224,7 +3224,7 @@ impl VkMaxwell3dSink {
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
             self.scratch_worker_ssbos = worker_ssbos;
             req.written_ssbos = written_ssbos;
-            req.eager_readback_ids = eager_readback_ids;
+            req.early_copies = early_copies;
             req.shared_ssbo_groups = std::mem::take(&mut fetched_ssbos.shared_groups);
             req.storage_images = storage_images;
             req.resident_storage_images = resident_storage_images;
@@ -3333,7 +3333,7 @@ impl VkMaxwell3dSink {
                 ssbos: worker_ssbos,
                 ssbo_updates: Vec::new(),
                 written_ssbos,
-                eager_readback_ids,
+                early_copies,
                 shared_ssbo_groups: std::mem::take(&mut fetched_ssbos.shared_groups),
                 storage_images,
                 resident_storage_images,

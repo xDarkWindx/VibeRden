@@ -27,10 +27,10 @@ use crate::upload_arena::UploadArena;
 use crate::{VkBackendError as E, VkHeadlessContext};
 
 /// An eager SSBO readback once its staging buffer exists.
-pub(super) type StagedEagerReadback = (u64, Vec<(usize, usize, u64)>, u64, u64, u64, VkBufferEntry);
+pub(super) type StagedEagerReadback = (u64, PendingEagerSsboReadback);
 
 /// Content id, source buffer, `(start, end, staging offset)` copies and sizes of an eager SSBO readback.
-pub(super) type EagerReadbackJob = (u64, vk::Buffer, Vec<(usize, usize, u64)>, u64, u64, u64);
+pub(super) type EagerReadbackJob = (u64, vk::Buffer, EarlyCopyPlan);
 
 /// Content id, source buffer, dirty `start..end` and staging offset of one SSBO copy.
 type DirtyCopyJob = (u64, vk::Buffer, usize, usize, u64);
@@ -92,6 +92,20 @@ pub(crate) fn diff_and_update_shadow(shadow: &mut [u8], live: &[u8]) -> Vec<(usi
         }
     }
     spans
+}
+
+/// Stretches of a storage buffer, counted from its first byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SsboPart {
+    pub(crate) content_id: u64,
+    pub(crate) spans: Vec<(u64, u64)>,
+}
+
+/// What the worker copies back without being asked, as of the write numbered `write_seq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EarlyCopy {
+    pub(crate) part: SsboPart,
+    pub(crate) write_seq: u64,
 }
 
 /// Sparse changed-byte readback for a writable resident compute SSBO.
@@ -205,14 +219,36 @@ impl GeomBufDirectCache {
     }
 }
 
-pub(super) struct PendingEagerSsboReadback {
-    /// Sorted disjoint dirty spans `(start, end, stg_off)` copied into `staging`.
+/// Which bytes of a buffer an early copy takes, and as of which write.
+pub(super) struct EarlyCopyPlan {
+    /// What was asked for. The bytes of it that the GPU did not write are in memory already.
+    part: Vec<(u64, u64)>,
+    /// Those that the GPU wrote, as `(start, end, offset in the copy)`.
     pub(super) spans: Vec<(usize, usize, u64)>,
     pub(super) total_bytes: u64,
-    pub(super) write_gen: u64,
-    pub(super) puller_write_seq: u64,
+    write_gen: u64,
+    puller_write_seq: u64,
+}
+
+pub(super) struct PendingEagerSsboReadback {
+    pub(super) plan: EarlyCopyPlan,
     pub(super) fence: u64,
     pub(super) staging: VkBufferEntry,
+}
+
+impl PendingEagerSsboReadback {
+    /// Where the bytes from `start` to `end` of the buffer are in the copy, if it has them.
+    fn place_of(&self, start: usize, end: usize) -> Option<std::ops::Range<usize>> {
+        let holds = |&&(s, e, _): &&(usize, usize, u64)| s <= start && end <= e;
+        let &(s, _, offset) = self.plan.spans.iter().find(holds)?;
+        let from = (usize::try_from(offset).ok()?).checked_add(start.checked_sub(s)?)?;
+        Some(from..from.checked_add(end.checked_sub(start)?)?)
+    }
+
+    /// Whether nobody wrote to `buffer` since.
+    pub(super) const fn is_current(&self, buffer: &ResidentSsboBuffer) -> bool {
+        self.plan.write_gen == buffer.write_gen
+    }
 }
 
 #[derive(Default)]
@@ -242,29 +278,93 @@ pub(crate) struct ResidentSsboBuffers {
 pub(super) struct ResidentSsboBuffer {
     pub(super) entry: VkBufferEntry,
     pub(super) shadow: Option<Vec<u8>>,
-    dirty_min: usize,
-    dirty_max: usize,
     /// Sorted, disjoint, non-adjacent dirty byte intervals `[start, end)` within `entry`.
     pub(super) dirty_spans: Vec<(usize, usize)>,
     pub(super) write_gen: u64,
     pub(super) puller_write_seq: u64,
-    pub(super) eager_history: bool,
+    /// What of it is copied back as soon as the GPU wrote it, because it is read again and again.
+    early_part: Vec<(u64, u64)>,
     last_used: u64,
 }
 
 impl ResidentSsboBuffer {
-    fn clear_dirty(&mut self) {
-        self.dirty_min = usize::MAX;
-        self.dirty_max = 0;
-        self.dirty_spans.clear();
+    /// The bytes on `part` that only the GPU has.
+    fn dirty_on(&self, part: &[(u64, u64)]) -> Vec<(usize, usize)> {
+        let place = |offset: u64| usize::try_from(offset).unwrap_or(usize::MAX);
+        let part: Vec<_> = (part.iter())
+            .map(|&(start, end)| (place(start), place(end)))
+            .collect();
+        spans::within(&self.dirty_spans, &part)
+    }
+
+    /// Those of them that were asked for early.
+    pub(super) fn early_spans(&self) -> Vec<(usize, usize)> {
+        if self.early_part.is_empty() || self.shadow.is_none() {
+            return Vec::new();
+        }
+        self.dirty_on(&self.early_part)
+    }
+
+    /// The next early copy of it, unless none of its bytes were asked for.
+    pub(super) fn plan_early_copy(&self) -> Option<EarlyCopyPlan> {
+        let mut total_bytes = 0_u64;
+        let place = |(start, end): (usize, usize)| {
+            let offset = total_bytes.next_multiple_of(16);
+            total_bytes = offset.saturating_add(end.saturating_sub(start) as u64);
+            (start, end, offset)
+        };
+        let spans: Vec<_> = self.early_spans().into_iter().map(place).collect();
+        (!spans.is_empty()).then(|| EarlyCopyPlan {
+            part: self.early_part.clone(),
+            spans,
+            total_bytes,
+            write_gen: self.write_gen,
+            puller_write_seq: self.puller_write_seq,
+        })
+    }
+
+    pub(super) fn wants_early_copy(&self) -> bool {
+        !self.early_spans().is_empty()
+    }
+
+    /// Adds to `out` what the GPU changed of the bytes from `start` on, which are `live` now.
+    fn changes(
+        &mut self,
+        content_id: u64,
+        start: usize,
+        live: &[u8],
+        out: &mut Vec<SsboReadback>,
+    ) -> Res<()> {
+        let end = start.saturating_add(live.len());
+        let Some(ref mut shadow) = self.shadow else {
+            return Err(E::RecorderStateViolation("missing_resident_ssbo_shadow"));
+        };
+        if shadow.len() < end {
+            shadow.resize(end, 0);
+        }
+        let stale =
+            (shadow.get_mut(start..end)).ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
+        let changed = diff_and_update_shadow(stale, live)
+            .into_iter()
+            .map(|(at, bytes)| (start.saturating_add(at), bytes));
+        if let Some((_, known)) = out.iter_mut().find(|(id, _)| *id == content_id) {
+            known.extend(changed);
+        } else {
+            out.push((content_id, changed.collect()));
+        }
+        Ok(())
+    }
+
+    /// The bytes on `part`, which has whole pages, came to memory.
+    fn landed(&mut self, part: &[(u64, u64)]) {
+        self.dirty_spans = spans::without(&self.dirty_spans, &self.dirty_on(part));
+        self.early_part = spans::without(&self.early_part, part);
     }
 
     fn insert_dirty_span(&mut self, start: usize, end: usize) {
         if start >= end {
             return;
         }
-        self.dirty_min = self.dirty_min.min(start);
-        self.dirty_max = self.dirty_max.max(end);
         spans::merge(&mut self.dirty_spans, &[(start, end)]);
     }
 }
@@ -415,12 +515,10 @@ impl ResidentSsboBuffers {
                         ResidentSsboBuffer {
                             entry,
                             shadow: host_cached.then(|| bytes.as_ref().clone()),
-                            dirty_min: usize::MAX,
-                            dirty_max: 0,
                             dirty_spans: Vec::new(),
                             write_gen: 1,
                             puller_write_seq: 0,
-                            eager_history: false,
+                            early_part: Vec::new(),
                             last_used: seq,
                         },
                     );
@@ -532,12 +630,10 @@ impl ResidentSsboBuffers {
                 ResidentSsboBuffer {
                     entry,
                     shadow: None,
-                    dirty_min: usize::MAX,
-                    dirty_max: 0,
                     dirty_spans: Vec::new(),
                     write_gen: 0,
                     puller_write_seq: 0,
-                    eager_history: false,
+                    early_part: Vec::new(),
                     last_used: seq,
                 },
             );
@@ -605,12 +701,10 @@ impl ResidentSsboBuffers {
                 ResidentSsboBuffer {
                     entry,
                     shadow: None,
-                    dirty_min: usize::MAX,
-                    dirty_max: 0,
                     dirty_spans: Vec::new(),
                     write_gen: 0,
                     puller_write_seq: 0,
-                    eager_history: false,
+                    early_part: Vec::new(),
                     last_used: seq,
                 },
             );
@@ -642,33 +736,31 @@ impl ResidentSsboBuffers {
         Ok(())
     }
 
-    /// Copies `(content_id, write_seq)` back with the batch that writes them, because the CPU reads
-    /// them again and again.
-    pub(super) fn ask_early_copies(&mut self, ids: &[(u64, u64)]) {
-        for (content_id, write_seq) in ids {
-            if let Some(buf) = self.buffers.get_mut(content_id) {
-                buf.eager_history = true;
+    /// Copies these parts back with the batch that writes them.
+    pub(super) fn ask_early_copies(&mut self, copies: &[EarlyCopy]) {
+        for EarlyCopy { part, write_seq } in copies {
+            if let Some(buf) = self.buffers.get_mut(&part.content_id) {
+                spans::merge(&mut buf.early_part, &part.spans);
                 buf.puller_write_seq = buf.puller_write_seq.max(*write_seq);
             }
         }
     }
 
-    fn collect_dirty_copy_jobs(&self, filter_ids: Option<&[u64]>) -> (Vec<DirtyCopyJob>, u64) {
+    /// The copies that bring `parts` back, or all that the GPU wrote.
+    fn collect_dirty_copy_jobs(&self, parts: Option<&[SsboPart]>) -> (Vec<DirtyCopyJob>, u64) {
         let mut jobs = Vec::new();
         let mut cur_off = 0u64;
         for (&content_id, buf) in &self.buffers {
             if buf.dirty_spans.is_empty() {
                 continue;
             }
-            if let Some(ids) = filter_ids
-                && !ids.contains(&content_id)
-            {
-                continue;
-            }
-            for &(start, end) in &buf.dirty_spans {
-                if start >= end {
-                    continue;
-                }
+            let part = parts.map(|parts| parts.iter().find(|part| part.content_id == content_id));
+            let spans = match part {
+                Some(Some(part)) => buf.dirty_on(&part.spans),
+                Some(None) => continue,
+                None => buf.dirty_spans.clone(),
+            };
+            for (start, end) in spans {
                 let len_u64 = end.saturating_sub(start) as u64;
                 let stg_off = (cur_off.saturating_add(15)) & !15;
                 cur_off = stg_off.saturating_add(len_u64);
@@ -690,41 +782,61 @@ impl ResidentSsboBuffers {
         };
         let live_all = staging.mapped_slice(total_usize)?;
         let mut out: Vec<SsboReadback> = Vec::with_capacity(jobs.len());
-        for &(content_id, _, start, end, stg_off) in jobs {
+        for &(content_id, _, start, end, offset) in jobs {
             let Some(buf) = self.buffers.get_mut(&content_id) else {
                 continue;
             };
-            buf.clear_dirty();
-            let Some(ref mut shadow) = buf.shadow else {
-                return Err(E::RecorderStateViolation("missing_resident_ssbo_shadow"));
-            };
-            if shadow.len() < end {
-                shadow.resize(end, 0);
-            }
-            let stg_start = usize::try_from(stg_off)
-                .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
-            let stg_end = stg_start
-                .checked_add(end.saturating_sub(start))
-                .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
+            let from = usize::try_from(offset).unwrap_or(usize::MAX);
             let live = live_all
-                .get(stg_start..stg_end)
+                .get(from..from.saturating_add(end.saturating_sub(start)))
                 .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
-            let stale = shadow
-                .get_mut(start..end)
-                .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
-            let spans = diff_and_update_shadow(stale, live);
-            if let Some((_, existing)) = out.iter_mut().find(|(cid, _)| *cid == content_id) {
-                existing.reserve(spans.len());
-                for (rel, bytes) in spans {
-                    existing.push((start.saturating_add(rel), bytes));
+            buf.changes(content_id, start, live, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Somebody writes these parts to memory now, or all that the GPU wrote.
+    fn landed(&mut self, parts: Option<&[SsboPart]>) {
+        if let Some(parts) = parts {
+            for part in parts {
+                if let Some(buf) = self.buffers.get_mut(&part.content_id) {
+                    buf.landed(&part.spans);
                 }
-            } else {
-                let shifted: Vec<(usize, Vec<u8>)> = spans
-                    .into_iter()
-                    .map(|(rel, bytes)| (start.saturating_add(rel), bytes))
-                    .collect();
-                out.push((content_id, shifted));
             }
+        } else {
+            for buf in self.buffers.values_mut() {
+                buf.dirty_spans.clear();
+                buf.early_part.clear();
+            }
+        }
+    }
+
+    /// The fence after which early copies have all the bytes of `jobs`, if they do.
+    fn early_copies_of(&self, jobs: &[DirtyCopyJob]) -> Option<u64> {
+        jobs.iter()
+            .try_fold(0, |fence, &(content_id, _, start, end, _)| {
+                let early = self.eager_readbacks.get(&content_id)?;
+                let buf = self.buffers.get(&content_id)?;
+                (buf.shadow.is_some() && early.is_current(buf)).then_some(())?;
+                early.place_of(start, end)?;
+                Some(early.fence.max(fence))
+            })
+    }
+
+    /// Like [`Self::diff_dirty_from_staging`], with the bytes of early copies. A copy stays until
+    /// all of it came to memory.
+    fn diff_dirty_from_early_copies(&mut self, jobs: &[DirtyCopyJob]) -> Res<Vec<SsboReadback>> {
+        let overflow = || E::RecorderStateViolation("ssbo_range_overflow");
+        let mut out: Vec<SsboReadback> = Vec::with_capacity(jobs.len());
+        for &(content_id, _, start, end, _) in jobs {
+            let early = self.eager_readbacks.get(&content_id);
+            let (Some(early), Some(buf)) = (early, self.buffers.get_mut(&content_id)) else {
+                continue;
+            };
+            let total = usize::try_from(early.plan.total_bytes).map_err(|_| overflow())?;
+            let live_all = early.staging.mapped_slice(total)?;
+            let live = early.place_of(start, end).and_then(|at| live_all.get(at));
+            buf.changes(content_id, start, live.ok_or_else(overflow)?, &mut out)?;
         }
         Ok(out)
     }
@@ -761,7 +873,7 @@ impl Maxwell3dVkSession {
     /// already landed in `HostMemory` without faulting or draining the Puller.
     pub(crate) fn drain_completed_eager_ssbo_readbacks<F>(&mut self, mut try_land: F) -> Res<()>
     where
-        F: FnMut(u64, u64, &[(usize, Vec<u8>)]) -> bool,
+        F: FnMut(u64, u64, &[(u64, u64)], &[(usize, Vec<u8>)]) -> bool,
     {
         if self.resident_ssbos.eager_readbacks.is_empty() {
             return Ok(());
@@ -788,36 +900,28 @@ impl Maxwell3dVkSession {
                 continue;
             };
             let is_fresh = self.resident_ssbos.buffers.get(&cid).is_some_and(|buf| {
-                buf.write_gen == eager.write_gen
+                eager.is_current(buf)
                     && buf.shadow.is_some()
-                    && !buf.dirty_spans.is_empty()
-                    && eager.puller_write_seq > 0
+                    && !buf.dirty_on(&eager.plan.part).is_empty()
+                    && eager.plan.puller_write_seq > 0
             });
             if is_fresh
-                && let Ok(total_usize) = usize::try_from(eager.total_bytes)
+                && let Ok(total_usize) = usize::try_from(eager.plan.total_bytes)
                 && let Ok(live_all) = eager.staging.mapped_slice(total_usize)
                 && let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid)
+                && let due = buf.dirty_on(&eager.plan.part)
                 && let Some(ref mut shadow) = buf.shadow
             {
-                if let Some(&(_, max_end, _)) = eager.spans.last()
+                if let Some(&(_, max_end)) = due.last()
                     && shadow.len() < max_end
                 {
                     shadow.resize(max_end, 0);
                 }
                 let mut shifted: Vec<(usize, Vec<u8>)> = Vec::new();
                 let mut spans_ok = true;
-                for &(start, end, stg_off) in &eager.spans {
-                    let Ok(stg_start) = usize::try_from(stg_off) else {
-                        spans_ok = false;
-                        break;
-                    };
-                    let Some(stg_end) = stg_start.checked_add(end.saturating_sub(start)) else {
-                        spans_ok = false;
-                        break;
-                    };
-                    let (Some(live), Some(shadow_slice)) =
-                        (live_all.get(stg_start..stg_end), shadow.get(start..end))
-                    else {
+                for &(start, end) in &due {
+                    let live = eager.place_of(start, end).and_then(|at| live_all.get(at));
+                    let (Some(live), Some(shadow_slice)) = (live, shadow.get(start..end)) else {
                         spans_ok = false;
                         break;
                     };
@@ -827,7 +931,8 @@ impl Maxwell3dVkSession {
                         shifted.push((start.saturating_add(rel), bytes));
                     }
                 }
-                if spans_ok && try_land(cid, eager.puller_write_seq, &shifted) {
+                let (seq, part) = (eager.plan.puller_write_seq, &eager.plan.part);
+                if spans_ok && try_land(cid, seq, part, &shifted) {
                     // Only copy the sparse changed spans into `shadow`: every untouched byte in
                     // `eager.spans` already matches `live`, avoiding 20+ MiB full-buffer memcpys.
                     for (abs_off, bytes) in &shifted {
@@ -837,7 +942,7 @@ impl Maxwell3dVkSession {
                             dst.copy_from_slice(bytes);
                         }
                     }
-                    buf.clear_dirty();
+                    buf.landed(part);
                 }
             }
             if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
@@ -859,7 +964,7 @@ impl Maxwell3dVkSession {
             .iter()
             .filter_map(|(&cid, eager)| {
                 let stale = self.resident_ssbos.buffers.get(&cid).is_none_or(|buf| {
-                    buf.write_gen != eager.write_gen || buf.dirty_min >= buf.dirty_max
+                    !eager.is_current(buf) || buf.dirty_on(&eager.plan.part).is_empty()
                 });
                 (eager.fence <= completed_fence && stale).then_some(cid)
             })
@@ -1015,99 +1120,38 @@ impl Maxwell3dVkSession {
     )]
     pub(crate) fn readback_dirty_resident_ssbos(
         &mut self,
-        filter_ids: Option<&[u64]>,
+        parts: Option<&[SsboPart]>,
     ) -> Res<Vec<SsboReadback>> {
-        let (jobs, total_bytes) = self.resident_ssbos.collect_dirty_copy_jobs(filter_ids);
+        let (jobs, total_bytes) = self.resident_ssbos.collect_dirty_copy_jobs(parts);
         if jobs.is_empty() || total_bytes == 0 {
             return Ok(Vec::new());
         }
-        // Fast path: if every requested dirty SSBO already has a fresh eager DMA copy submitted
-        // for the exact current `write_gen`, wait only for that copy's fence (no batch flush or
-        // `wait_all_in_flight_batches`).
-        let all_covered_by_eager = jobs.iter().all(|&(cid, ..)| {
-            self.resident_ssbos
-                .eager_readbacks
-                .get(&cid)
-                .is_some_and(|e| {
-                    self.resident_ssbos
-                        .buffers
-                        .get(&cid)
-                        .is_some_and(|b| b.shadow.is_some() && e.write_gen == b.write_gen)
-                })
-        });
-        if all_covered_by_eager {
-            let mut taken: Vec<(u64, PendingEagerSsboReadback)> = Vec::with_capacity(jobs.len());
-            let mut max_fence = 0u64;
-            for &(cid, ..) in &jobs {
-                if let Some(eager) = self.resident_ssbos.eager_readbacks.remove(&cid) {
-                    max_fence = max_fence.max(eager.fence);
-                    taken.push((cid, eager));
-                }
-            }
-            {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let (h, dev) = dev_handles(ctx)?;
-                // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
-                let completed =
-                    unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0);
-                if completed < max_fence {
-                    let t0 = Instant::now();
-                    wait_timeline_semaphore_raw(
-                        dev,
-                        h.timeline_semaphore,
-                        GpuFenceSeq::new(max_fence),
-                    )
+        if let Some(fence) = self.resident_ssbos.early_copies_of(&jobs) {
+            // Every asked byte is on its way: neither a submission nor another copy is needed.
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (h, dev) = dev_handles(ctx)?;
+            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+            let completed =
+                unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0);
+            if completed < fence {
+                let t0 = Instant::now();
+                let fence = GpuFenceSeq::new(fence);
+                wait_timeline_semaphore_raw(dev, h.timeline_semaphore, fence)
                     .map_err(|e| vk_err("vkWaitSemaphores", e))?;
-                    Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
-                }
+                Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
             }
-            let mut out = Vec::with_capacity(taken.len());
-            for (cid, eager) in taken {
-                let total_usize = usize::try_from(eager.total_bytes)
-                    .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
-                if let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid) {
-                    buf.clear_dirty();
-                    if let Some(ref mut shadow) = buf.shadow {
-                        if let Some(&(_, max_end, _)) = eager.spans.last()
-                            && shadow.len() < max_end
-                        {
-                            shadow.resize(max_end, 0);
-                        }
-                        let live_all = eager.staging.mapped_slice(total_usize)?;
-                        let mut shifted: Vec<(usize, Vec<u8>)> = Vec::new();
-                        for &(start, end, stg_off) in &eager.spans {
-                            let stg_start = usize::try_from(stg_off)
-                                .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
-                            let stg_end = stg_start
-                                .checked_add(end.saturating_sub(start))
-                                .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
-                            let live = live_all
-                                .get(stg_start..stg_end)
-                                .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
-                            let Some(shadow_slice) = shadow.get_mut(start..end) else {
-                                return Err(E::RecorderStateViolation("ssbo_range_overflow"));
-                            };
-                            let spans = diff_and_update_shadow(shadow_slice, live);
-                            shifted.reserve(spans.len());
-                            for (rel, bytes) in spans {
-                                shifted.push((start.saturating_add(rel), bytes));
-                            }
-                        }
-                        out.push((cid, shifted));
-                    }
-                }
-                if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
-                    self.resident_ssbos.eager_staging_pool.push(eager.staging);
-                } else if let Some(ctx) = self.context.as_ref() {
-                    eager.staging.destroy(ctx);
-                }
-            }
-            return Ok(out);
+            let changed = self.resident_ssbos.diff_dirty_from_early_copies(&jobs)?;
+            self.resident_ssbos.landed(parts);
+            return Ok(changed);
         }
-        // Fallback: retire any stale eager staging buffers covering `jobs` after the sync wait.
+        // An early copy that a later write made worthless is not waited for.
         for &(cid, ..) in &jobs {
-            if let Some(stale) = self.resident_ssbos.eager_readbacks.remove(&cid) {
-                self.pending_transient.owned_buffers.push(stale.staging);
+            let ssbos = &mut self.resident_ssbos;
+            let old = (ssbos.eager_readbacks.get(&cid))
+                .zip(ssbos.buffers.get(&cid))
+                .is_some_and(|(early, buf)| !early.is_current(buf));
+            if old && let Some(early) = ssbos.eager_readbacks.remove(&cid) {
+                self.pending_transient.owned_buffers.push(early.staging);
             }
         }
         // Grow the reusable `HOST_CACHED` DMA readback staging buffer if needed.
@@ -1177,8 +1221,9 @@ impl Maxwell3dVkSession {
                 );
             }
         }
-        let skip_eager = match filter_ids {
-            Some(ids) => EagerSkip::Ids(ids),
+        let ids: Vec<u64> = jobs.iter().map(|&(cid, ..)| cid).collect();
+        let skip_eager = match parts {
+            Some(_) => EagerSkip::Ids(&ids),
             None => EagerSkip::All,
         };
         let target_fence = self
@@ -1195,8 +1240,9 @@ impl Maxwell3dVkSession {
             }
             self.recycle_completed_in_flight_batches(false)?;
         }
-        self.resident_ssbos
-            .diff_dirty_from_staging(&jobs, total_bytes)
+        let changed = (self.resident_ssbos).diff_dirty_from_staging(&jobs, total_bytes)?;
+        self.resident_ssbos.landed(parts);
+        Ok(changed)
     }
 }
 

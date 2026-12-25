@@ -393,7 +393,7 @@ pub struct VkMaxwell3dSink {
     local_dirty_ssbo_spans: FxHashMap<u64, dirty_ssbo::DirtySsboSpanPair>,
     local_dirty_ssbo_gen: u64,
     local_eager_submit_ws: FxHashMap<u64, (u64, u64)>,
-    local_read_history_bases: FxHashSet<u64>,
+    local_read_pieces: FxHashSet<u64>,
     cpu_copies: Arc<CpuCopies>,
     drawn_for_cpu: DrawnForCpu,
     local_read_history_gen: u64,
@@ -651,7 +651,7 @@ impl VkMaxwell3dSink {
             local_dirty_ssbo_spans: FxHashMap::default(),
             local_dirty_ssbo_gen: 0,
             local_eager_submit_ws: FxHashMap::default(),
-            local_read_history_bases: FxHashSet::default(),
+            local_read_pieces: FxHashSet::default(),
             cpu_copies,
             drawn_for_cpu: DrawnForCpu::default(),
             local_read_history_gen: 0,
@@ -883,6 +883,7 @@ impl VkMaxwell3dSink {
         let TakenSsbos {
             records: dirty,
             in_flight,
+            ..
         } = self.dirty_ssbos.take_all();
         if dirty.is_empty() {
             return Ok((0, 0));
@@ -906,7 +907,7 @@ impl VkMaxwell3dSink {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if tx
             .send(WorkerMsg::ReadbackDirtySsbos {
-                content_ids: None,
+                parts: None,
                 reply: reply_tx,
             })
             .is_err()

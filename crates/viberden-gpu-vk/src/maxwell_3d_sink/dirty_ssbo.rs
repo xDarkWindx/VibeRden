@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::dirty_records::{DirtyRecords, DirtySsboRecord, Segment};
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
+use crate::maxwell_3d::is_report_page_id;
 use crate::resident_surfaces::{FxHashMap, FxHashSet, PhysBlockBitmap, normalize_phys_ranges};
 
 /// Cache entry and physical segments an SSBO is landed into.
@@ -148,6 +149,8 @@ struct ReadHistoryLease {
 /// Keep `in_flight` until the bytes are in guest RAM or the records are restored.
 pub(super) struct TakenSsbos {
     pub(super) records: Vec<DirtySsboRecord>,
+    /// The numbers of the pieces that somebody asked for, which are fewer than those taken.
+    pub(super) asked: Vec<u64>,
     pub(super) in_flight: Option<InFlightLand>,
 }
 
@@ -184,6 +187,7 @@ pub(super) struct DirtySsboIndex {
     in_flight: Arc<LandsInFlight>,
     /// Start and buffer of the windows whose writes came to memory.
     pending_host_syncs: Mutex<Vec<(u64, u64)>>,
+    /// By the number of the piece (`PIECE_BYTES`), in the memory of the GPU.
     read_history_leases: Mutex<FxHashMap<u64, ReadHistoryLease>>,
 }
 
@@ -218,7 +222,7 @@ impl Default for DirtySsboIndex {
 }
 
 impl DirtySsboIndex {
-    fn records(&self) -> MutexGuard<'_, DirtyRecords> {
+    pub(super) fn records(&self) -> MutexGuard<'_, DirtyRecords> {
         self.records.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -365,13 +369,14 @@ impl DirtySsboIndex {
         }
     }
 
-    pub(super) fn record_read_history(&self, entry_base: u64) {
+    /// Somebody read a piece of a buffer that only the GPU had.
+    pub(super) fn record_read_history(&self, piece: u64) {
         let cur_sub = self.current_submit_seq.load(Ordering::Relaxed);
         let mut leases = self
             .read_history_leases
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let active_changed = if let Some(lease) = leases.get_mut(&entry_base) {
+        let active_changed = if let Some(lease) = leases.get_mut(&piece) {
             let was_probing = lease.probe_started_at != 0;
             lease.lease_submits = lease.lease_submits.saturating_mul(2).clamp(
                 READ_HISTORY_INITIAL_LEASE_SUBMITS,
@@ -382,7 +387,7 @@ impl DirtySsboIndex {
             was_probing
         } else {
             leases.insert(
-                entry_base,
+                piece,
                 ReadHistoryLease {
                     lease_submits: READ_HISTORY_INITIAL_LEASE_SUBMITS,
                     probe_at_submit: cur_sub.saturating_add(READ_HISTORY_INITIAL_LEASE_SUBMITS),
@@ -407,16 +412,16 @@ impl DirtySsboIndex {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         out.clear();
-        for (&base, lease) in leases.iter() {
+        for (&piece, lease) in leases.iter() {
             if lease.probe_started_at == 0 {
-                out.insert(base);
+                out.insert(piece);
             }
         }
         self.read_history_gen.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
-    pub(super) fn is_in_read_history(&self, entry_base: u64) -> bool {
+    pub(super) fn is_in_read_history(&self, piece: u64) -> bool {
         if !self.has_read_history.load(Ordering::Acquire) {
             return false;
         }
@@ -425,7 +430,7 @@ impl DirtySsboIndex {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard
-            .get(&entry_base)
+            .get(&piece)
             .is_some_and(|lease| lease.probe_started_at == 0)
     }
 
@@ -590,7 +595,7 @@ impl DirtySsboIndex {
     ) -> Option<EarlyLandWriteSeqStatus> {
         let mut guard = self.records();
         let rec = guard.get_mut(content_id)?;
-        rec.write_seq = rec.write_seq.max(write_seq);
+        rec.written_again(write_seq);
         if rec.lands_early() {
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(Arc::clone(
                 rec.exact_phys_ranges(),
@@ -600,10 +605,12 @@ impl DirtySsboIndex {
         }
     }
 
+    /// Where the pages on `part` of a window go, if no write came after the one of that number.
     pub(super) fn begin_early_land(
         &self,
         content_id: u64,
         expected_write_seq: u64,
+        part: &[(u64, u64)],
     ) -> Option<EarlyLandTarget> {
         let mut guard = self.records();
         let rec = guard.get(content_id)?;
@@ -613,22 +620,28 @@ impl DirtySsboIndex {
         {
             return None;
         }
-        let target = (rec.entry_base, Arc::clone(rec.phys_segments()));
+        let target = (rec.entry_base, rec.segments_of(part)?);
         guard.set_lands_early(content_id, true);
         self.early_landing_active.store(true, Ordering::Release);
         Some(target)
     }
 
-    pub(super) fn finish_early_land(&self, content_id: u64, expected_write_seq: u64, landed: bool) {
+    pub(super) fn finish_early_land(
+        &self,
+        content_id: u64,
+        expected_write_seq: u64,
+        part: &[(u64, u64)],
+        landed: bool,
+    ) {
         let mut landed_base: Option<u64> = None;
         {
             let mut guard = self.records();
+            guard.set_lands_early(content_id, false);
             if let Some(rec) = guard.get(content_id) {
                 if landed && rec.write_seq == expected_write_seq {
-                    landed_base = guard.remove(content_id).map(|r| r.entry_base);
+                    landed_base = guard.take_part(content_id, part).map(|r| r.entry_base);
                     self.publish(&guard);
                 } else {
-                    guard.set_lands_early(content_id, false);
                     self.early_landing_active
                         .store(guard.any_landing_early(), Ordering::Release);
                 }
@@ -666,7 +679,7 @@ impl DirtySsboIndex {
             }
         }
         if let Some(rec) = guard.get_mut(content_id) {
-            rec.write_seq = rec.write_seq.max(write_seq);
+            rec.written_again(write_seq);
         }
         if let Some(added) = self.add_to_record(
             &mut guard,
@@ -905,8 +918,8 @@ impl DirtySsboIndex {
             .map_or_else(Vec::new, |record| record.exact_dirty_spans().to_vec())
     }
 
-    /// Takes the records on these pages. Returns nothing when another thread was already landing
-    /// them, and only after that landing reached guest RAM.
+    /// Takes the parts of the records on these pages. Returns nothing when another thread was already
+    /// landing them, and only after that landing reached guest RAM.
     pub(super) fn take_overlapping_phys(&self, phys_ranges: &[(u64, u64)]) -> TakenSsbos {
         self.take_overlapping_phys_inner(phys_ranges, false)
     }
@@ -919,6 +932,7 @@ impl DirtySsboIndex {
     fn take_overlapping_phys_inner(&self, phys_ranges: &[(u64, u64)], exact: bool) -> TakenSsbos {
         let nothing = TakenSsbos {
             records: Vec::new(),
+            asked: Vec::new(),
             in_flight: None,
         };
         if phys_ranges.is_empty() || self.count() == 0 {
@@ -937,10 +951,24 @@ impl DirtySsboIndex {
         if there.is_empty() {
             return nothing;
         }
-        let records: Vec<_> = there.iter().filter_map(|&id| guard.remove(id)).collect();
+        let mut asked = Vec::new();
+        let mut records = Vec::with_capacity(there.len());
+        for id in there {
+            if let Some((record, pieces)) = guard.take_for(id, phys_ranges) {
+                // Pages of reports come back on their own.
+                if !is_report_page_id(id) {
+                    asked.extend(pieces);
+                }
+                records.push(record);
+            }
+        }
         let in_flight = Some(self.begin_land(&records));
         self.publish(&guard);
-        TakenSsbos { records, in_flight }
+        TakenSsbos {
+            records,
+            asked,
+            in_flight,
+        }
     }
 
     fn begin_land(&self, records: &[DirtySsboRecord]) -> InFlightLand {
@@ -960,6 +988,7 @@ impl DirtySsboIndex {
         if self.count.load(Ordering::Acquire) == 0 {
             return TakenSsbos {
                 records: Vec::new(),
+                asked: Vec::new(),
                 in_flight: None,
             };
         }
@@ -967,7 +996,11 @@ impl DirtySsboIndex {
         let records = guard.take();
         let in_flight = (!records.is_empty()).then(|| self.begin_land(&records));
         self.publish(&guard);
-        TakenSsbos { records, in_flight }
+        TakenSsbos {
+            records,
+            asked: Vec::new(),
+            in_flight,
+        }
     }
 
     /// Restores dirty SSBO records taken by `take_overlapping_phys` or `take_all` when the
@@ -1016,6 +1049,7 @@ mod tests {
 
     #[test]
     fn set_write_seq_if_early_landing_skips_host_sync_unless_early_land_active() {
+        const PAGE: [(u64, u64); 1] = [(0, 0x1000)];
         let idx = DirtySsboIndex::default();
         let _ = idx.insert_dirty_spans(
             0x10_0000,
@@ -1032,10 +1066,10 @@ mod tests {
             Some(EarlyLandWriteSeqStatus::Updated)
         ));
         // Stale early land (expected=1 vs current=2) is rejected in O(1).
-        assert!(idx.begin_early_land(42, 1).is_none());
+        assert!(idx.begin_early_land(42, 1, &PAGE).is_none());
 
         // Matching early land sets `block_overlays = true`.
-        assert!(idx.begin_early_land(42, 2).is_some());
+        assert!(idx.begin_early_land(42, 2, &PAGE).is_some());
         // Concurrent dispatch arriving mid-early-land MUST receive phys ranges to synchronize HostMemory.
         match idx.set_write_seq_if_early_landing(42, 3) {
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(ranges)) => {
@@ -1044,7 +1078,7 @@ mod tests {
             _ => panic!("expected EarlyLandingActive while begin_early_land is in flight"),
         }
         // Finishing the stale early land (expected=2 != 3) retains the record and clears block_overlays.
-        idx.finish_early_land(42, 2, true);
+        idx.finish_early_land(42, 2, &PAGE, true);
         assert!(matches!(
             idx.set_write_seq_if_early_landing(42, 4),
             Some(EarlyLandWriteSeqStatus::Updated)
@@ -1293,10 +1327,10 @@ mod tests {
         assert!(!idx.can_bypass_exact_read(&[(0x50_0E30, 4)]));
         assert!(!idx.can_bypass_exact_read(&[(0x50_0100, 4)]));
         assert!(!idx.can_bypass_exact_read(&[(0x60_0000, 4)]));
-        assert!(idx.begin_early_land(48, 1).is_some());
+        assert!(idx.begin_early_land(48, 1, &[(0, 0x2000)]).is_some());
         assert!(idx.early_landing_active());
         assert!(!idx.can_bypass_exact_read(&[(0x50_0D30, 4)]));
-        idx.finish_early_land(48, 1, false);
+        idx.finish_early_land(48, 1, &[(0, 0x2000)], false);
         assert!(!idx.early_landing_active());
         assert!(idx.can_bypass_exact_read(&[(0x50_0D30, 4)]));
     }

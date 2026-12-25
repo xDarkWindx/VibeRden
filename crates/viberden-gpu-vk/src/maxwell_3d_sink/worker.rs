@@ -45,6 +45,7 @@ use crate::maxwell_3d::{
     ZPassLedger, ZPassReportTarget, is_report_page_id, load_pipeline_cache_from_disk,
     save_pipeline_cache_to_disk,
 };
+use crate::maxwell_3d::{EarlyCopy, SsboPart};
 use crate::maxwell_3d_state::{
     BlendState, DepthBiasParams, DepthState, Maxwell3dSampleCount, Maxwell3dTextureUpload,
     MaxwellDepthFormat, RasterizerState, StencilState,
@@ -640,7 +641,7 @@ pub(super) struct WorkerResidentDrawReq {
     pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
     /// Bytes `(content_id, start, end)` that the draw may write in buffers that stay on the GPU.
     pub(super) written_ssbos: Vec<(u64, u64, u64)>,
-    pub(super) eager_readback_ids: Vec<(u64, u64)>,
+    pub(super) early_copies: Vec<EarlyCopy>,
     pub(super) shared_ssbo_groups: Vec<OwnedSharedSsboGroup>,
     pub(super) storage_images: Vec<WorkerStorageImage>,
     pub(super) resident_storage_images: Vec<ResidentGraphicsStorageImageReq>,
@@ -766,7 +767,8 @@ pub(super) enum WorkerMsg {
         reply: SyncSender<Result<Vec<DirtySurfaceReadback>, VkBackendError>>,
     },
     ReadbackDirtySsbos {
-        content_ids: Option<Vec<u64>>,
+        /// All that the GPU wrote if there are none.
+        parts: Option<Vec<SsboPart>>,
         reply: SyncSender<Result<Vec<SsboReadback>, VkBackendError>>,
     },
     CheckProducerGen {
@@ -884,7 +886,7 @@ fn reset_compute_req_for_pool(req: &mut ResidentComputeReq, local_cbuf_arcs: &mu
     req.storage_images.clear();
     req.sampled_textures.clear();
     req.evict_texture_content_ids.clear();
-    req.eager_readback_ids.clear();
+    req.early_copies.clear();
 }
 
 fn flush_recycled_cbuf_arcs(pool: &CbufArcPool, local: &mut Vec<Arc<[u8]>>) {
@@ -982,7 +984,7 @@ fn reset_draw_req_for_pool(
     req.storage_images.clear();
     req.xfb_config = None;
     req.written_ssbos.clear();
-    req.eager_readback_ids.clear();
+    req.early_copies.clear();
     req.xfb_buffers.clear();
     req.resident_storage_images.clear();
     req.blend_states.clear();
@@ -1897,7 +1899,7 @@ impl WorkerState {
                     ssbos: ssbo_refs,
                     ssbo_updates: &req.ssbo_updates,
                     written_ssbos: &req.written_ssbos,
-                    eager_readback_ids: &req.eager_readback_ids,
+                    early_copies: &req.early_copies,
                     shared_ssbos: &shared_ssbo_refs,
                     storage_images: &si_refs,
                     resident_storage_images: &req.resident_storage_images,
@@ -2223,21 +2225,22 @@ impl WorkerState {
 
     fn handle_readback_dirty_ssbos(
         &mut self,
-        content_ids: Option<&[u64]>,
+        parts: Option<Vec<SsboPart>>,
     ) -> Result<Vec<SsboReadback>, VkBackendError> {
-        let (reports, ssbos): (Vec<u64>, Vec<u64>) = content_ids
-            .unwrap_or(&[])
-            .iter()
-            .partition(|&&id| is_report_page_id(id));
+        let all = parts.is_none();
+        let is_report = |part: &SsboPart| is_report_page_id(part.content_id);
+        let (reports, ssbos): (Vec<_>, Vec<_>) =
+            parts.unwrap_or_default().into_iter().partition(is_report);
         let mut out = Vec::new();
-        if content_ids.is_none() || !ssbos.is_empty() {
-            let ids = content_ids.map(|_| ssbos.as_slice());
-            if let Some(session) = self.session.as_mut() {
-                out = session.readback_dirty_resident_ssbos(ids)?;
-            }
+        if (all || !ssbos.is_empty())
+            && let Some(session) = self.session.as_mut()
+        {
+            out = session.readback_dirty_resident_ssbos((!all).then_some(ssbos.as_slice()))?;
         }
-        if content_ids.is_none() || !reports.is_empty() {
-            let ids = content_ids.map(|_| reports.as_slice());
+        if all || !reports.is_empty() {
+            // Reports are read back by whole pages.
+            let ids: Vec<u64> = reports.iter().map(|part| part.content_id).collect();
+            let ids = (!all).then_some(ids.as_slice());
             out.extend(match self.session.as_mut() {
                 Some(session) => session.take_zpass_report_pages(ids)?,
                 None => self.zpass_without_session.take_pages(ids),
@@ -2346,15 +2349,15 @@ impl WorkerState {
         };
         let dirty_ssbos = Arc::clone(&self.dirty_ssbos);
         if let Some(session) = self.session.as_mut() {
-            let _ = session.drain_completed_eager_ssbo_readbacks(|cid, puller_ws, spans| {
+            let _ = session.drain_completed_eager_ssbo_readbacks(|cid, puller_ws, part, spans| {
                 let Some((_entry_base, phys_segments)) =
-                    dirty_ssbos.begin_early_land(cid, puller_ws)
+                    dirty_ssbos.begin_early_land(cid, puller_ws, part)
                 else {
                     return false;
                 };
                 let ok =
                     cb(ssbo_producer_id(cid), &phys_segments, spans, puller_ws).unwrap_or(false);
-                dirty_ssbos.finish_early_land(cid, puller_ws, ok);
+                dirty_ssbos.finish_early_land(cid, puller_ws, part, ok);
                 ok
             });
             if !session.has_pending_eager_readbacks() {
@@ -2608,7 +2611,7 @@ impl WorkerState {
                 );
             }
             WorkerMsg::ResidentCompute { target, req, reply } => {
-                let mark_eager = !req.eager_readback_ids.is_empty();
+                let mark_eager = !req.early_copies.is_empty();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2633,7 +2636,7 @@ impl WorkerState {
                 req,
                 optimistic_sync,
             } => {
-                let mark_eager = !req.eager_readback_ids.is_empty();
+                let mark_eager = !req.early_copies.is_empty();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2731,8 +2734,8 @@ impl WorkerState {
             WorkerMsg::ReadbackDirtySurfaces { phys_ranges, reply } => {
                 let _ = reply.send(self.handle_readback_dirty_surfaces(phys_ranges.as_deref()));
             }
-            WorkerMsg::ReadbackDirtySsbos { content_ids, reply } => {
-                let _ = reply.send(self.handle_readback_dirty_ssbos(content_ids.as_deref()));
+            WorkerMsg::ReadbackDirtySsbos { parts, reply } => {
+                let _ = reply.send(self.handle_readback_dirty_ssbos(parts));
             }
             WorkerMsg::CheckProducerGen { image_id, reply } => {
                 let _ = reply.send(

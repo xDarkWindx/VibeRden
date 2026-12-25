@@ -1782,8 +1782,7 @@ impl Maxwell3dVkSession {
             let mut used = std::mem::replace(objects, DispatchObjects::empty()).into_transient();
             self.pending_transient.merge_from(&mut used);
             self.pending_ops = self.pending_ops.saturating_add(1);
-            self.resident_ssbos
-                .ask_early_copies(&req.eager_readback_ids);
+            self.resident_ssbos.ask_early_copies(&req.early_copies);
             if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS
                 || (self.pending_ops >= SOFT_BATCHED_RESIDENT_OPS
                     && self.active_render_pass.is_none())

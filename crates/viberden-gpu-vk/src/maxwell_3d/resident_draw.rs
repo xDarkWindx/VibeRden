@@ -1924,7 +1924,7 @@ impl Maxwell3dVkSession {
                 self.resident_ssbos
                     .mark_dirty_range(content_id, start, len)?;
             }
-            self.resident_ssbos.ask_early_copies(req.eager_readback_ids);
+            self.resident_ssbos.ask_early_copies(req.early_copies);
         }
         let has_writable_resources = transient.ssbos.iter().any(|(_, w, ..)| *w)
             || transient.storage_images.iter().any(|s| s.writable)

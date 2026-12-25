@@ -42,11 +42,24 @@ pub(crate) fn without<T: Copy + Ord>(spans: &[(T, T)], held: &[(T, T)]) -> Vec<(
     left
 }
 
+/// The parts of `spans` that `other` covers.
+pub(crate) fn within<T: Copy + Ord>(spans: &[(T, T)], other: &[(T, T)]) -> Vec<(T, T)> {
+    let cut = |&(start, end): &(T, T)| {
+        on(other, (start, end)).map(move |(s, e)| (start.max(s), end.min(e)))
+    };
+    spans.iter().flat_map(cut).collect()
+}
+
+/// Whether one of `spans` holds all of `[start, end)`.
+pub(crate) fn covers<T: Copy + Ord>(spans: &[(T, T)], (start, end): (T, T)) -> bool {
+    spans.iter().any(|&(s, e)| s <= start && end <= e)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{merge, without};
+    use super::{covers, merge, within, without};
     use crate::by_address::tests::Dice;
 
     fn bytes(spans: &[(u64, u64)]) -> BTreeSet<u64> {
@@ -72,9 +85,13 @@ mod tests {
                 spans
             });
             let (in_a, in_b) = (bytes(&a), bytes(&b));
-            let left = without(&a, &b);
-            assert!(is_tidy(&left), "{left:?}");
+            let (left, shared) = (without(&a, &b), within(&a, &b));
+            assert!(is_tidy(&left) && is_tidy(&shared), "{left:?} {shared:?}");
             assert_eq!(bytes(&left), &in_a - &in_b);
+            assert_eq!(bytes(&shared), &in_a & &in_b);
+            let start = dice.roll(40);
+            let asked = (start, start + 1 + dice.roll(9));
+            assert_eq!(covers(&a, asked), bytes(&[asked]).is_subset(&in_a));
             merge(&mut a, &b);
             assert!(is_tidy(&a), "{a:?}");
             assert_eq!(bytes(&a), &in_a | &in_b);

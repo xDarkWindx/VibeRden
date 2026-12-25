@@ -11,7 +11,7 @@ use super::copy_images::TexelsBeside;
 use super::descriptors::Maxwell3dStorageImageInput;
 use super::formats::Maxwell3dClearColor;
 use super::pipeline::Maxwell3dTessellationStages;
-use super::ssbos::ResidentComputeSsboDiff;
+use super::ssbos::{EarlyCopy, ResidentComputeSsboDiff};
 use super::vertex::Maxwell3dIndexType;
 use super::viewport::Maxwell3dScissor;
 use super::xfb::XfbBufferTarget;
@@ -344,8 +344,8 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) ssbo_updates: &'a [ResidentSsboUpdate],
     /// Bytes `(content_id, start, end)` that the draw may write in buffers that stay on the GPU.
     pub(crate) written_ssbos: &'a [(u64, u64, u64)],
-    /// Written buffers `(content_id, write_seq)` to copy back before anybody asks.
-    pub(crate) eager_readback_ids: &'a [(u64, u64)],
+    /// What to copy back before anybody asks.
+    pub(crate) early_copies: &'a [EarlyCopy],
     pub(crate) shared_ssbos: &'a [Maxwell3dSharedSsboGroup<'a>],
     pub(crate) storage_images: &'a [Maxwell3dStorageImageInput<'a>],
     pub(crate) resident_storage_images: &'a [ResidentGraphicsStorageImageReq],
@@ -453,7 +453,7 @@ pub(crate) struct ResidentComputeReq {
     pub(crate) storage_images: Vec<crate::kepler_compute_sink::ComputeStorageImageReq>,
     pub(crate) sampled_textures: Vec<crate::kepler_compute_sink::ComputeSampledTextureReq>,
     pub(crate) evict_texture_content_ids: Vec<u64>,
-    pub(crate) eager_readback_ids: Vec<(u64, u64)>,
+    pub(crate) early_copies: Vec<EarlyCopy>,
 }
 
 /// Readback result from [`Maxwell3dVkSession::execute_resident_compute_dispatch`].

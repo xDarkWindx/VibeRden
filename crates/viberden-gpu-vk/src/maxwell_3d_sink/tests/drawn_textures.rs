@@ -1,6 +1,7 @@
 //! Textures that the GPU drew, sampled without a trip through guest memory.
 
 use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{
     BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus, GpuMemoryReader, block_linear_byte_offset,
@@ -1092,6 +1093,32 @@ fn a_chain_with_depth_and_color_levels_goes_through_memory() {
     scene.paint(color, 0, [0.75, 0.0, 0.0, 0.0]);
     let levels = [0, 1].map(|level| scene.sample(header, level).0[0]);
     assert_eq!(levels, [64, 191]);
+    scene.finish();
+}
+
+#[test]
+fn the_image_of_a_chain_whose_surfaces_are_gone_serves_the_next_one() {
+    const LEVELS: u32 = 2;
+    let (levels, _, _) =
+        compute_block_linear_mip_layout_stack(64, 64, 1, 1, 1, 4, 3, 0, 0, false, false, LEVELS)
+            .unwrap();
+    let mut header = header_of(TEXTURE, (64, 64), 3, 0x08, 2);
+    header[3] |= (LEVELS - 1) << 28;
+    header[7] = (LEVELS - 1) << 4;
+    let mut scene = Scene::with_policy(GpuResidencyMode::Resident, "image_alias=gpu");
+    for _ in 0..4 {
+        // The other surface on the same memory takes the place of those of the levels.
+        scene.paint(block_surface(TEXTURE, 256, 64, 0), 0, RED);
+        for (level, color) in levels.iter().zip([GREEN, BLUE]) {
+            let at = TEXTURE + level.offset;
+            let target = block_surface(at, level.width, level.height, level.height_log2);
+            scene.paint(target, 0, color);
+        }
+        assert_eq!(scene.sample(header, 0).0, bytes_of(GREEN));
+        assert_eq!(scene.sample(header, 1).0, bytes_of(BLUE));
+    }
+    let made = &scene.sink.perf.wk_copy_images_made;
+    assert_eq!(made.load(Ordering::Relaxed), 1);
     scene.finish();
 }
 

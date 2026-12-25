@@ -20,7 +20,7 @@ use super::perf::Vk3dPerfAtomics;
 use super::present::LastPresentedSource;
 use super::ssbos::{EagerReadbackJob, EagerSkip, PendingEagerSsboReadback, StagedEagerReadback};
 use super::targets::PooledFeedbackImage;
-use super::{FeedbackCopyKey, Maxwell3dVkSession, Res, finished_err};
+use super::{Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context_probe::vk_err;
@@ -356,22 +356,15 @@ impl Maxwell3dVkSession {
         if retired.is_empty() {
             return Ok(());
         }
-        let mut evicted_fb: Vec<PooledFeedbackImage> = Vec::new();
-        for r in &retired {
-            if let Some(h) = r.handle {
-                let stale_keys: Vec<FeedbackCopyKey> = self
-                    .feedback_copy_cache
-                    .keys()
-                    .copied()
-                    .filter(|&(fh, ..)| fh == h)
-                    .collect();
-                for k in stale_keys {
-                    if let Some(old) = self.feedback_copy_cache.remove(&k) {
-                        evicted_fb.push(old.fb);
-                    }
-                }
-            }
-        }
+        // Nobody finds the copies of an image that is gone again.
+        let copies = (self.feedback_copy_cache)
+            .extract_if(|&(source, ..), _| retired.iter().any(|r| r.handle == Some(source)))
+            .map(|(_, copy)| copy.fb);
+        let mut evicted_fb: Vec<PooledFeedbackImage> = copies.collect();
+        let chains = (self.mip_chain_cache)
+            .extract_if(|key, _| retired.iter().any(|r| r.image_id == key.0))
+            .map(|(_, chain)| chain.fb);
+        evicted_fb.extend(chains);
         let hits_last_presented = matches!(
             &self.last_presented,
             LastPresentedSource::Resident { key, .. } if retired.iter().any(|r| r.key == *key)

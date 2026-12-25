@@ -1024,3 +1024,41 @@ fn an_early_copy_does_not_serve_what_was_written_after_it() {
     assert_eq!(session.resident_batch_flushes(), submissions + 1);
     session.finish().unwrap();
 }
+
+#[test]
+fn a_buffer_asked_for_again_is_copied_early_once() {
+    let mut session = session_with_written_buffer();
+    let len = usize::try_from(4 * PART).unwrap();
+    let to_copy = |session: &Maxwell3dVkSession| -> Vec<u64> {
+        let buffers = session.resident_ssbos.without_early_copy();
+        buffers.map(|(id, _)| id).collect()
+    };
+    for write_seq in 5..8 {
+        assert!(to_copy(&session).is_empty(), "nobody asked");
+        ask_early(&mut session, (0, PART), write_seq);
+        ask_early(&mut session, (2 * PART, 3 * PART), write_seq);
+        assert_eq!(to_copy(&session), [1]);
+        submit(&mut session);
+        assert!(to_copy(&session).is_empty(), "the copy is on its way");
+        session.wait_all_in_flight_batches().unwrap();
+        let drained = session.drain_completed_eager_ssbo_readbacks(|_| true);
+        drained.unwrap();
+        let written = session.resident_ssbos.mark_dirty_range(1, 0, len);
+        written.unwrap();
+    }
+
+    let other = upload_of(3, vec![0; len]);
+    session.upload_resident_ssbos(&[other]).unwrap();
+    let written = session.resident_ssbos.mark_dirty_range(3, 0, len);
+    written.unwrap();
+    let part = SsboPart {
+        content_id: 3,
+        spans: vec![(0, PART)],
+    };
+    let write_seq = 8;
+    let copies = [EarlyCopy { part, write_seq }];
+    session.resident_ssbos.ask_early_copies(&copies);
+    ask_early(&mut session, (0, PART), write_seq);
+    assert_eq!(to_copy(&session), [3, 1]);
+    session.finish().unwrap();
+}

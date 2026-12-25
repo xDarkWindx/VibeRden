@@ -267,7 +267,7 @@ impl PendingEagerSsboReadback {
     }
 
     /// Whether nobody wrote to `buffer` since.
-    pub(super) const fn is_current(&self, buffer: &ResidentSsboBuffer) -> bool {
+    const fn is_current(&self, buffer: &ResidentSsboBuffer) -> bool {
         self.plan.write_gen == buffer.write_gen
     }
 }
@@ -290,6 +290,8 @@ pub(crate) struct ResidentSsboBuffers {
     readback_staging: Option<VkBufferEntry>,
     /// Non-blocking eager readback copies already submitted on the GPU for history-predicted SSBOs.
     pub(super) eager_readbacks: FxHashMap<u64, PendingEagerSsboReadback>,
+    /// The buffers with an `early_part`, and some that had one. There are few of them.
+    asked_early: Vec<u64>,
     /// Completed `HOST_CACHED` staging buffers ready to be reused by future eager readbacks.
     pub(super) eager_staging_pool: Vec<VkBufferEntry>,
     total_bytes: u64,
@@ -344,7 +346,7 @@ impl ResidentSsboBuffer {
         })
     }
 
-    pub(super) fn wants_early_copy(&self) -> bool {
+    fn wants_early_copy(&self) -> bool {
         !self.early_spans().is_empty()
     }
 
@@ -759,12 +761,33 @@ impl ResidentSsboBuffers {
 
     /// Copies these parts back with the batch that writes them.
     pub(super) fn ask_early_copies(&mut self, copies: &[EarlyCopy]) {
-        for EarlyCopy { part, write_seq } in copies {
-            if let Some(buf) = self.buffers.get_mut(&part.content_id) {
-                spans::merge(&mut buf.early_part, &part.spans);
-                buf.puller_write_seq = buf.puller_write_seq.max(*write_seq);
+        for copy in copies {
+            let EarlyCopy { part, write_seq } = copy;
+            let Some(buf) = self.buffers.get_mut(&part.content_id) else {
+                continue;
+            };
+            let is_first = buf.early_part.is_empty() && copy.has_bytes();
+            spans::merge(&mut buf.early_part, &part.spans);
+            buf.puller_write_seq = buf.puller_write_seq.max(*write_seq);
+            if is_first {
+                let buffers = &self.buffers;
+                self.asked_early.retain(|id| {
+                    let buf = buffers.get(id).filter(|buf| !buf.early_part.is_empty());
+                    *id != part.content_id && buf.is_some()
+                });
+                self.asked_early.push(part.content_id);
             }
         }
+    }
+
+    /// The buffers that the GPU wrote since their last early copy, with one to make.
+    pub(super) fn without_early_copy(&self) -> impl Iterator<Item = (u64, &ResidentSsboBuffer)> {
+        let asked = self.asked_early.iter();
+        let asked = asked.filter_map(|&id| Some((id, self.buffers.get(&id)?)));
+        asked.filter(|(id, buf)| {
+            let there = self.eager_readbacks.get(id);
+            there.is_none_or(|early| !early.is_current(buf)) && buf.wants_early_copy()
+        })
     }
 
     /// The copies that bring `parts` back, or all that the GPU wrote.
@@ -875,6 +898,7 @@ impl ResidentSsboBuffers {
         for (_, buf) in self.buffers.drain() {
             buf.entry.destroy(ctx);
         }
+        self.asked_early.clear();
         self.geom_buf_cache.clear();
         self.draw_resident_bindings.clear();
         self.total_bytes = 0;

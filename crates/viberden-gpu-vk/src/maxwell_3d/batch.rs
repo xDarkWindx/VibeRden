@@ -431,10 +431,7 @@ impl Maxwell3dVkSession {
     /// `write_gen` submitted with an eager DMA readback copy (regardless of whether `pending_cb`
     /// is currently open).
     pub(crate) fn has_unsubmitted_eager_ssbo_readbacks(&self) -> bool {
-        self.resident_ssbos.buffers.iter().any(|(&cid, buf)| {
-            let there = self.resident_ssbos.eager_readbacks.get(&cid);
-            there.is_none_or(|early| !early.is_current(buf)) && buf.wants_early_copy()
-        })
+        self.resident_ssbos.without_early_copy().next().is_some()
     }
 
     /// Returns `true` when `pending_cb` contains at least one dirty history-predicted SSBO whose
@@ -489,21 +486,10 @@ impl Maxwell3dVkSession {
         let eager_jobs: Vec<EagerReadbackJob> = if matches!(skip_eager, EagerSkip::All) {
             Vec::new()
         } else {
-            self.resident_ssbos
-                .buffers
-                .iter()
-                .filter_map(|(&cid, buf)| {
-                    if let EagerSkip::Ids(ids) = skip_eager
-                        && ids.contains(&cid)
-                    {
-                        return None;
-                    }
-                    let there = self.resident_ssbos.eager_readbacks.get(&cid);
-                    if there.is_some_and(|early| early.is_current(buf)) {
-                        return None;
-                    }
-                    Some((cid, buf.entry.buffer, buf.plan_early_copy()?))
-                })
+            let buffers = self.resident_ssbos.without_early_copy();
+            buffers
+                .filter(|(cid, _)| !matches!(skip_eager, EagerSkip::Ids(ids) if ids.contains(cid)))
+                .filter_map(|(cid, buf)| Some((cid, buf.entry.buffer, buf.plan_early_copy()?)))
                 .collect()
         };
         let mut staged_eager: Vec<StagedEagerReadback> = Vec::new();

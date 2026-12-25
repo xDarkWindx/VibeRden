@@ -2372,6 +2372,9 @@ impl WorkerState {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        if !session.has_zpass_work_to_land() {
+            return;
+        }
         let lander = self
             .early_ssbo_lander
             .lock()

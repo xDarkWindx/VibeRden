@@ -5,7 +5,7 @@
 //! dedicated host thread (`viberden-cpu-N`) inside `std::thread::scope`, sharing:
 //! - One monotonic [`SharedGuestClock`] (wall-clock `CNTPCT_EL0` with coordinated all-idle jumps
 //!   so unthrottled workloads do not stall on `VSync` waits),
-//! - One serialized kernel/scheduler/IPC/HLE state (`Mutex` + `Condvar`),
+//! - One serialized kernel/scheduler/IPC/HLE state (`Mutex`, and a `Condvar` for each core),
 //! - Per-core [`CpuInterruptHandle`] handles for cross-core preemption (`BREAK_LOOP`),
 //!   cross-core instruction-cache invalidation, and clean shutdown (`STOP`).
 //!
@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -259,6 +259,86 @@ impl CoresInGuest {
     }
 }
 
+/// How often a core that waits for another one looks for itself.
+const OTHER_CORE_CHECK: Duration = Duration::from_micros(200);
+
+/// What a core that is not in the guest waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreWait {
+    /// A thread to run.
+    Thread,
+    /// Another core that has yet to let go of a thread or of old code.
+    OtherCore,
+}
+
+/// The cores that wait, each until it is woken once.
+#[derive(Debug, Default)]
+struct CoreWaits(Vec<Option<CoreWait>>);
+
+impl CoreWaits {
+    fn set(&mut self, core: usize, wait: Option<CoreWait>) {
+        if let Some(slot) = self.0.get_mut(core) {
+            *slot = wait;
+        }
+    }
+
+    /// Calls `wake` for each core that may go on: with a thread to run, or because the run `ends`.
+    /// What another core does may concern whoever waits for one.
+    fn end(&mut self, ends: bool, has_thread: impl Fn(usize) -> bool, mut wake: impl FnMut(usize)) {
+        for (core, slot) in self.0.iter_mut().enumerate() {
+            let goes_on = match slot {
+                None => false,
+                Some(CoreWait::OtherCore) => true,
+                Some(CoreWait::Thread) => ends || has_thread(core),
+            };
+            if goes_on {
+                *slot = None;
+                wake(core);
+            }
+        }
+    }
+}
+
+/// Has a condition for each core. With one for all of them every call of the guest woke every idle
+/// core, and the cores at work stood in line for the state behind those that found nothing to do.
+struct CoreWakes(Vec<Condvar>);
+
+impl CoreWakes {
+    fn new(cores: usize) -> Self {
+        Self(std::iter::repeat_with(Condvar::new).take(cores).collect())
+    }
+
+    /// Has `core` wait for `wait`, but not longer than `limit`.
+    fn wait<'a, P, I, H>(
+        &self,
+        mut st: MutexGuard<'a, SharedMultiCoreState<P, I, H>>,
+        core: usize,
+        wait: CoreWait,
+        limit: Duration,
+    ) -> MutexGuard<'a, SharedMultiCoreState<P, I, H>> {
+        let Some(woken) = self.0.get(core) else {
+            return st;
+        };
+        st.waits.set(core, Some(wait));
+        let (mut st, _) = (woken.wait_timeout(st, limit)).unwrap_or_else(PoisonError::into_inner);
+        st.waits.set(core, None);
+        st
+    }
+
+    /// Wakes whoever may go on after a change of `st`.
+    fn wake<P, I, H>(&self, st: &mut SharedMultiCoreState<P, I, H>) {
+        let ends = st.stop_reason.is_some() || st.fatal_error.is_some();
+        let scheduler = st.kernel.scheduler();
+        let has_thread =
+            |core| u8::try_from(core).is_ok_and(|core| scheduler.running_thread(core).is_some());
+        st.waits.end(ends, has_thread, |core| {
+            if let Some(woken) = self.0.get(core) {
+                woken.notify_one();
+            }
+        });
+    }
+}
+
 struct SharedMultiCoreState<P, I, H> {
     kernel: KernelState,
     publisher: P,
@@ -275,6 +355,7 @@ struct SharedMultiCoreState<P, I, H> {
     /// and no other core may load that thread until this one let go of it.
     loaded_threads: Vec<Option<KernelObjectHandle>>,
     in_guest: CoresInGuest,
+    waits: CoreWaits,
     faulting_thread: Option<KernelObjectHandle>,
     snapshot_request: bool,
     stop_reason: Option<StopReason>,
@@ -667,6 +748,7 @@ where
                 core_count,
                 loaded_threads: vec![None; n],
                 in_guest: CoresInGuest::new(n),
+                waits: CoreWaits(vec![None; n]),
                 faulting_thread: None,
                 snapshot_request: false,
                 stop_reason: None,
@@ -732,7 +814,7 @@ where
                 .collect(),
         );
         let shared = Mutex::new(self.shared);
-        let sched_cv = Condvar::new();
+        let wakes = CoreWakes::new(self.cores.len());
         let timer_cv = Arc::new(Condvar::new());
         if let Ok(mut st) = shared.lock() {
             st.ipc
@@ -748,7 +830,7 @@ where
             for (core_idx, (mut core, env)) in cores.into_iter().enumerate() {
                 let core_id = u8::try_from(core_idx).unwrap_or(0);
                 let shared_ref = &shared;
-                let cv_ref = &sched_cv;
+                let wakes_ref = &wakes;
                 let timer_cv_ref = &timer_cv;
                 let clock_ref = Arc::clone(&clock);
                 let interrupts_ref = Arc::clone(&interrupts);
@@ -759,7 +841,7 @@ where
                         &mut core,
                         env,
                         shared_ref,
-                        cv_ref,
+                        wakes_ref,
                         timer_cv_ref,
                         &clock_ref,
                         &interrupts_ref,
@@ -775,15 +857,14 @@ where
                         RunnerError::InvalidConfig("failed to spawn guest CPU worker thread"),
                         &interrupts,
                     );
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     timer_cv.notify_all();
                     break;
                 }
             }
 
             // Host timer & observer loop runs on the calling thread (`viberden-timer` role).
-            // Waits on its own `timer_cv` (signaled only on terminal stop/error) so worker
-            // `sched_cv` wakeups never cause a thundering herd on the timer thread.
+            // Waits on its own `timer_cv` (signaled only on terminal stop/error).
             let tick_interval = Duration::from_millis(1);
             loop {
                 let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -806,7 +887,7 @@ where
                     );
                 }
                 if st.notify_changed_cores(&before, None, &interrupts) {
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                 }
                 st.poll_cheats(now_tick, &interrupts);
 
@@ -816,7 +897,7 @@ where
                         h.request(InterruptMask::BREAK_LOOP);
                     }
                     // Give active cores a brief moment to save live registers if needed.
-                    let (mut st2, _) = sched_cv
+                    let (mut st2, _) = timer_cv
                         .wait_timeout(st, Duration::from_millis(2))
                         .unwrap_or_else(PoisonError::into_inner);
                     st2.snapshot_request = false;
@@ -833,7 +914,7 @@ where
                     && st.total_steps >= limit
                 {
                     st.set_stop(StopReason::StepLimitReached, &interrupts);
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     break;
                 }
                 drop(st);
@@ -842,13 +923,13 @@ where
                     drain_error = Some(err);
                     let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
                     st.set_stop(StopReason::QuitRequested, &interrupts);
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     break;
                 }
                 if on_observer(progress) {
                     let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
                     st.set_stop(StopReason::QuitRequested, &interrupts);
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     break;
                 }
 
@@ -871,8 +952,7 @@ where
                 for h in interrupts.iter() {
                     h.request(InterruptMask::STOP);
                 }
-                drop(st);
-                sched_cv.notify_all();
+                wakes.wake(&mut st);
             }
             for handle in handles {
                 let _ = handle.join();
@@ -904,7 +984,7 @@ fn run_core_worker<C, E, P, I, H>(
     core: &mut C,
     mut env: E,
     shared: &Mutex<SharedMultiCoreState<P, I, H>>,
-    sched_cv: &Condvar,
+    wakes: &CoreWakes,
     timer_cv: &Condvar,
     clock: &SharedGuestClock,
     interrupts: &[CpuInterruptHandle],
@@ -939,7 +1019,7 @@ fn run_core_worker<C, E, P, I, H>(
                         }
                         let _ = core.clear_exclusive_state(&mut env);
                     }
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     return;
                 }
 
@@ -947,7 +1027,7 @@ fn run_core_worker<C, E, P, I, H>(
                 let pending_ic = st.in_guest.take_changes(core_idx);
                 if let Err(err) = apply_icache_to_core(core, &pending_ic) {
                     st.set_fatal(err, interrupts);
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     return;
                 }
 
@@ -961,7 +1041,7 @@ fn run_core_worker<C, E, P, I, H>(
                         core_is_lent = false;
                         scheduled = Some(prev);
                         st.notify_changed_cores(&before, Some(core_idx), interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                     }
                 }
 
@@ -977,18 +1057,18 @@ fn run_core_worker<C, E, P, I, H>(
                             }
                             Err(err) => {
                                 st.set_fatal(RunnerError::CpuState(err), interrupts);
-                                sched_cv.notify_all();
+                                wakes.wake(&mut st);
                                 return;
                             }
                         }
                         if switching_away {
                             if let Err(err) = core.clear_exclusive_state(&mut env) {
                                 st.set_fatal(RunnerError::CpuControl(err), interrupts);
-                                sched_cv.notify_all();
+                                wakes.wake(&mut st);
                                 return;
                             }
                             st.unload(core_idx);
-                            sched_cv.notify_all();
+                            wakes.wake(&mut st);
                         }
                     }
                 }
@@ -997,11 +1077,11 @@ fn run_core_worker<C, E, P, I, H>(
                     // Core has no runnable thread. If ALL cores are idle, advance timers / wait GPU.
                     if st.in_guest.is_empty() && !st.any_core_runnable() {
                         if handle_all_cores_idle(&mut st, clock, interrupts) {
-                            sched_cv.notify_all();
+                            wakes.wake(&mut st);
                             continue;
                         }
                         if st.stop_reason.is_some() || st.fatal_error.is_some() {
-                            sched_cv.notify_all();
+                            wakes.wake(&mut st);
                             timer_cv.notify_all();
                             return;
                         }
@@ -1011,10 +1091,7 @@ fn run_core_worker<C, E, P, I, H>(
                     } else {
                         Duration::from_millis(2)
                     };
-                    let (guard, _) = sched_cv
-                        .wait_timeout(st, wait_dur)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    st = guard;
+                    st = wakes.wait(st, core_idx, CoreWait::Thread, wait_dur);
                     continue;
                 };
 
@@ -1023,18 +1100,12 @@ fn run_core_worker<C, E, P, I, H>(
                     if let Some(ih) = interrupts.get(other_idx) {
                         ih.request(InterruptMask::BREAK_LOOP);
                     }
-                    let (guard, _) = sched_cv
-                        .wait_timeout(st, Duration::from_micros(200))
-                        .unwrap_or_else(PoisonError::into_inner);
-                    st = guard;
+                    st = wakes.wait(st, core_idx, CoreWait::OtherCore, OTHER_CORE_CHECK);
                     continue;
                 }
 
                 if st.in_guest.old_code_runs() {
-                    let (guard, _) = sched_cv
-                        .wait_timeout(st, Duration::from_micros(200))
-                        .unwrap_or_else(PoisonError::into_inner);
-                    st = guard;
+                    st = wakes.wait(st, core_idx, CoreWait::OtherCore, OTHER_CORE_CHECK);
                     continue;
                 }
 
@@ -1047,10 +1118,7 @@ fn run_core_worker<C, E, P, I, H>(
                         if let Some(ih) = interrupts.get(other_idx) {
                             ih.request(InterruptMask::BREAK_LOOP);
                         }
-                        let (guard, _) = sched_cv
-                            .wait_timeout(st, Duration::from_micros(200))
-                            .unwrap_or_else(PoisonError::into_inner);
-                        st = guard;
+                        st = wakes.wait(st, core_idx, CoreWait::OtherCore, OTHER_CORE_CHECK);
                         continue;
                     }
                     st.kernel.scheduler_mut().end_stop_wait(next_handle);
@@ -1062,7 +1130,7 @@ fn run_core_worker<C, E, P, I, H>(
                     ts.pending_writeback
                 } else {
                     st.set_fatal(RunnerError::MissingThread(next_handle), interrupts);
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     return;
                 };
                 let mut need_load_ctx = switching;
@@ -1115,17 +1183,17 @@ fn run_core_worker<C, E, P, I, H>(
                 if need_load_ctx {
                     let Some(ts) = st.threads.get(&next_handle) else {
                         st.set_fatal(RunnerError::MissingThread(next_handle), interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                         return;
                     };
                     if let Err(err) = core.set_context(&ts.ctx) {
                         st.set_fatal(RunnerError::CpuState(err), interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                         return;
                     }
                     if let Err(err) = core.set_tpidrro_el0(ts.tls_va.get()) {
                         st.set_fatal(RunnerError::CpuState(err), interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                         return;
                     }
                     st.load(core_idx, next_handle);
@@ -1156,14 +1224,14 @@ fn run_core_worker<C, E, P, I, H>(
             let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
             st.in_guest.leave(core_idx);
             st.set_fatal(err, interrupts);
-            sched_cv.notify_all();
+            wakes.wake(&mut st);
             return;
         }
 
         // Re-acquire kernel lock to dispatch halt / SVC / cross-core wakeups.
         let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
         if st.in_guest.leave(core_idx) {
-            sched_cv.notify_all();
+            wakes.wake(&mut st);
         }
         st.total_steps = st.total_steps.saturating_add(executed);
         (st.in_guest).code_changed(&local_icache, core_idx, interrupts);
@@ -1172,7 +1240,7 @@ fn run_core_worker<C, E, P, I, H>(
         let before_tick = st.snapshot_running_cores();
         let _ = st.kernel.set_system_tick(now_tick);
         if st.notify_changed_cores(&before_tick, Some(core_idx), interrupts) {
-            sched_cv.notify_all();
+            wakes.wake(&mut st);
         }
 
         match halt {
@@ -1181,7 +1249,7 @@ fn run_core_worker<C, E, P, I, H>(
                     let before = st.snapshot_running_cores();
                     st.kernel.end_core_loan();
                     if st.notify_changed_cores(&before, Some(core_idx), interrupts) {
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                     }
                 }
             }
@@ -1195,7 +1263,7 @@ fn run_core_worker<C, E, P, I, H>(
                         }
                         let _ = core.clear_exclusive_state(&mut env);
                     }
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     return;
                 }
                 let edge = active
@@ -1206,26 +1274,26 @@ fn run_core_worker<C, E, P, I, H>(
                     && let Err(err) = core.take_interrupt(edge)
                 {
                     st.set_fatal(RunnerError::Interrupt(err), interrupts);
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     return;
                 }
                 if active.contains(InterruptMask::PAUSE) {
                     st.set_stop(StopReason::Interrupted(active), interrupts);
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     return;
                 }
             }
             HaltReason::Svc { imm } => {
                 if let Err(err) = core.clear_exclusive_state(&mut env) {
                     st.set_fatal(RunnerError::CpuControl(err), interrupts);
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     return;
                 }
                 let mut ctx = match core.context() {
                     Ok(c) => c,
                     Err(err) => {
                         st.set_fatal(RunnerError::CpuState(err), interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                         return;
                     }
                 };
@@ -1240,7 +1308,7 @@ fn run_core_worker<C, E, P, I, H>(
                 }
                 let Some(tls_va) = st.threads.get(&run_handle).map(|ts| ts.tls_va) else {
                     st.set_fatal(RunnerError::MissingThread(run_handle), interrupts);
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                     return;
                 };
 
@@ -1272,7 +1340,7 @@ fn run_core_worker<C, E, P, I, H>(
                     Ok(o) => o,
                     Err(err) => {
                         st.set_fatal(err, interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                         return;
                     }
                 };
@@ -1284,22 +1352,22 @@ fn run_core_worker<C, E, P, I, H>(
                 match outcome {
                     SvcOutcome::ProcessExited => {
                         st.set_stop(StopReason::ProcessExited, interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                         return;
                     }
                     SvcOutcome::GuestBreak(ev) => {
                         st.set_stop(StopReason::GuestBreak(ev), interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                         return;
                     }
                     SvcOutcome::UnimplementedSvc { imm: raw_imm } => {
                         st.set_stop(StopReason::UnimplementedSvc { imm: raw_imm }, interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                         return;
                     }
                     SvcOutcome::SessionStopped(req) => {
                         st.set_stop(req.into(), interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                         return;
                     }
                     SvcOutcome::ThreadCreated {
@@ -1367,7 +1435,7 @@ fn run_core_worker<C, E, P, I, H>(
                 if still_on_this_core {
                     if let Err(err) = core.set_context(&ctx) {
                         st.set_fatal(RunnerError::CpuState(err), interrupts);
-                        sched_cv.notify_all();
+                        wakes.wake(&mut st);
                         return;
                     }
                 } else {
@@ -1381,11 +1449,11 @@ fn run_core_worker<C, E, P, I, H>(
                             _ => ts.pending_writeback,
                         };
                     }
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                 }
 
                 if st.notify_changed_cores(&before_svc, Some(core_idx), interrupts) {
-                    sched_cv.notify_all();
+                    wakes.wake(&mut st);
                 }
                 if is_yield && still_on_this_core {
                     drop(st);
@@ -1404,7 +1472,7 @@ fn run_core_worker<C, E, P, I, H>(
                 }
                 let _ = st.ipc.gaps_mut().mark_last_causal();
                 st.set_stop(StopReason::Breakpoint { pc, imm }, interrupts);
-                sched_cv.notify_all();
+                wakes.wake(&mut st);
                 return;
             }
             HaltReason::MemoryFault { pc, fault } => {
@@ -1418,7 +1486,7 @@ fn run_core_worker<C, E, P, I, H>(
                 }
                 let _ = st.ipc.gaps_mut().mark_last_causal();
                 st.set_stop(StopReason::MemoryFault { pc, fault }, interrupts);
-                sched_cv.notify_all();
+                wakes.wake(&mut st);
                 return;
             }
             HaltReason::UndefinedInstruction { pc, opcode } => {
@@ -1432,7 +1500,7 @@ fn run_core_worker<C, E, P, I, H>(
                 }
                 let _ = st.ipc.gaps_mut().mark_last_causal();
                 st.set_stop(StopReason::UndefinedInstruction { pc, opcode }, interrupts);
-                sched_cv.notify_all();
+                wakes.wake(&mut st);
                 return;
             }
             HaltReason::UnsupportedInstruction { pc, opcode } => {
@@ -1449,7 +1517,7 @@ fn run_core_worker<C, E, P, I, H>(
                     StopReason::UnsupportedInstruction { pc, opcode },
                     interrupts,
                 );
-                sched_cv.notify_all();
+                wakes.wake(&mut st);
                 return;
             }
             HaltReason::InternalFault(kind) => {
@@ -1463,7 +1531,7 @@ fn run_core_worker<C, E, P, I, H>(
                 }
                 let _ = st.ipc.gaps_mut().mark_last_causal();
                 st.set_stop(StopReason::InternalFault(kind), interrupts);
-                sched_cv.notify_all();
+                wakes.wake(&mut st);
                 return;
             }
         }
@@ -1695,6 +1763,44 @@ mod tests {
             }
             assert!(!cores.old_code_runs());
         }
+    }
+
+    #[test]
+    fn a_core_that_waits_is_woken_once_and_only_when_it_can_go_on() {
+        let mut waits = CoreWaits(vec![None; 4]);
+        let woken = |waits: &mut CoreWaits, ends: bool, with_thread: &[usize]| {
+            let mut woken = Vec::new();
+            waits.end(
+                ends,
+                |core| with_thread.contains(&core),
+                |core| woken.push(core),
+            );
+            woken
+        };
+        assert_eq!(
+            woken(&mut waits, true, &[0, 1, 2, 3]),
+            [0; 0],
+            "nobody waits"
+        );
+        waits.set(0, Some(CoreWait::Thread));
+        waits.set(2, Some(CoreWait::Thread));
+        assert_eq!(
+            woken(&mut waits, false, &[1, 3]),
+            [0; 0],
+            "threads of others"
+        );
+        assert_eq!(woken(&mut waits, false, &[1, 2]), [2]);
+        assert_eq!(
+            woken(&mut waits, false, &[1, 2]),
+            [0; 0],
+            "it is on its way"
+        );
+        waits.set(3, Some(CoreWait::OtherCore));
+        assert_eq!(woken(&mut waits, false, &[]), [3]);
+        assert_eq!(woken(&mut waits, true, &[]), [0], "the end concerns all");
+        waits.set(1, Some(CoreWait::Thread));
+        waits.set(1, None);
+        assert_eq!(woken(&mut waits, true, &[]), [0; 0], "its time was up");
     }
 
     #[test]

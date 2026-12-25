@@ -42,6 +42,7 @@ use super::shader_code::ShadersWithTables;
 use super::ssbos::{
     FetchedDrawSsbos, for_each_changed_byte_span, trim_greedy_draw_ssbos_against_non_ssbos,
 };
+use super::stage_memory::{MappedMemory, MappingEpochs};
 use super::state::{first_stage, resolve_draw_rasterizer_and_bias};
 use super::storage_images::{
     ResidentStorageImageAcc, check_cross_class_storage_image_aliases_with_extra_tex,
@@ -188,8 +189,9 @@ pub(super) struct StageTexBankMemo {
     tic_pool: Maxwell3dDescriptorPool,
     tsc_pool: Maxwell3dDescriptorPool,
     via_header_index: bool,
-    gmmu_gen: u64,
-    host_epoch: Option<u64>,
+    mappings: MappingEpochs,
+    /// What a change of other mappings leaves as it is. `None`: any change counts.
+    memory: Option<MappedMemory>,
     all_resident_dirty: bool,
     /// Snapshot of `GpuMemoryBus::armed_invalidation_epoch` covering clean (`!dirty_on_gpu`)
     /// resident surfaces in `resident_bindings`, avoiding `PageLedger` locks across `mirror_epoch`
@@ -266,7 +268,7 @@ pub(super) struct StageTexBankMemo {
     /// Up to which change of the mirror those surfaces are known. `None`: not at all.
     seen_changes: Option<u64>,
     resident_guest_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
-    as_tex_hits: u64,
+    pub(super) as_tex_hits: u64,
     fb_copies: u64,
 }
 
@@ -615,6 +617,7 @@ impl VkMaxwell3dSink {
         let mut raw_watched_pages = std::mem::take(&mut self.scratch_raw_watched_pages);
         let mut raw_watched_tex_pages = std::mem::take(&mut self.scratch_raw_watched_tex_pages);
         let mut raw_watched_desc_words = std::mem::take(&mut self.scratch_raw_watched_desc_words);
+        let mut raw_memory = std::mem::take(&mut self.scratch_raw_memory);
         let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
         let cur_dirty_ssbo_gen = if has_dirty_ssbos {
             self.dirty_ssbos.mutation_gen()
@@ -677,9 +680,18 @@ impl VkMaxwell3dSink {
                     && m.tic_pool == cmd.tic_pool
                     && m.tsc_pool == cmd.tsc_pool
                     && m.via_header_index == ctx.via_header_index
-                    && m.gmmu_gen == gmmu_gen
-                    && m.host_epoch == cur_host_for_memo
-                    && m.tex_cache_eviction_gen == cur_evict_gen;
+                    && m.tex_cache_eviction_gen == cur_evict_gen
+                    && {
+                        let now = (gmmu_gen, cur_host_for_memo);
+                        let is_mapped = m.mappings == now
+                            || m.memory.as_ref().is_some_and(|memory| {
+                                self.changed_mappings.spare(memory, m.mappings, now, bus)
+                            });
+                        if is_mapped {
+                            m.mappings = now;
+                        }
+                        is_mapped
+                    };
                 let changes = self.mirror.changes();
                 let untouched = |bounds: (u64, u64)| {
                     let since = m.seen_changes;
@@ -1001,6 +1013,7 @@ impl VkMaxwell3dSink {
             raw_watched_pages.clear();
             raw_watched_tex_pages.clear();
             raw_watched_desc_words.clear();
+            raw_memory.clear();
             let mut watched_epochs = StageWatchedEpochs {
                 regions: &mut raw_watched_regs,
                 all_regions_ok: true,
@@ -1013,6 +1026,8 @@ impl VkMaxwell3dSink {
                 all_pages_armed: true,
                 desc_words: &mut raw_watched_desc_words,
                 all_desc_words_ok: true,
+                memory: &mut raw_memory,
+                all_memory_ok: true,
             };
             let capture_memo = !is_verify_mode && shader_key_opt.is_some();
             let pre_stage_armed = bus.armed_invalidation_epoch();
@@ -1336,13 +1351,23 @@ impl VkMaxwell3dSink {
                         .iter()
                         .map(|(binding, _)| binding.source.bounds())
                         .collect();
+                    let memory = if watched_epochs.all_memory_ok {
+                        watched_epochs.memory.extend_from_slice(&watched_ranges);
+                        MappedMemory::find(
+                            watched_epochs.memory,
+                            res_tex_ctx.phys_range_cache,
+                            bus,
+                        )
+                    } else {
+                        None
+                    };
                     let memo_entry = StageTexBankMemo {
                         shader_key: *sk,
                         tic_pool: cmd.tic_pool,
                         tsc_pool: cmd.tsc_pool,
                         via_header_index: ctx.via_header_index,
-                        gmmu_gen,
-                        host_epoch: cur_host_for_memo,
+                        mappings: (gmmu_gen, cur_host_for_memo),
+                        memory,
                         all_resident_dirty,
                         res_armed_epoch,
                         res_region_epochs,
@@ -1437,6 +1462,7 @@ impl VkMaxwell3dSink {
         self.scratch_raw_watched_pages = raw_watched_pages;
         self.scratch_raw_watched_tex_pages = raw_watched_tex_pages;
         self.scratch_raw_watched_desc_words = raw_watched_desc_words;
+        self.scratch_raw_memory = raw_memory;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.tex_fetch_ns, t_tex);
         // `snapshots` is that list. What lands from here on is for the next draw to notice.
         let listed = self.listed;

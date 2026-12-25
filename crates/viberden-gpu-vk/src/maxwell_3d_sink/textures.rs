@@ -447,6 +447,9 @@ pub(super) struct StageWatchedEpochs<'a> {
     pub(super) all_pages_armed: bool,
     pub(super) desc_words: &'a mut Vec<(GpuVAddr, [u32; 8])>,
     pub(super) all_desc_words_ok: bool,
+    /// The memory that the headers name, also when no texture was made of it.
+    pub(super) memory: &'a mut Vec<(GpuVAddr, ByteLen)>,
+    pub(super) all_memory_ok: bool,
 }
 
 impl StageWatchedEpochs<'_> {
@@ -562,7 +565,16 @@ impl StageWatchedEpochs<'_> {
         }
     }
 
+    /// The memory of one header: `None` when that is not known.
+    fn push_memory(&mut self, memory: Option<(GpuVAddr, u64)>) {
+        match memory {
+            Some((address, len)) => self.memory.push((address, ByteLen::new(len))),
+            None => self.all_memory_ok = false,
+        }
+    }
+
     fn mark_uncovered(&mut self) {
+        self.all_memory_ok = false;
         self.all_regions_ok = false;
         self.all_pages_ok = false;
         self.all_tex_pages_ok = false;
@@ -773,9 +785,19 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                 we.push_region(tic_reg_info);
                 we.push_page(tic_page_stamp);
                 we.push_desc_words(tic_desc_entry);
+                match &*tic_slot {
+                    // A header may only seem to name no texture, for lack of memory at its address.
+                    CachedTicSlot::Null { header_words }
+                        if TicDescriptor::is_null_header(header_words) => {}
+                    CachedTicSlot::Null { .. } => we.push_memory(None),
+                    CachedTicSlot::Decoded { tic, .. } if tic.address.get() == 0 => {}
+                    CachedTicSlot::Decoded { tic, footprint, .. } => {
+                        we.push_memory(footprint.map(|len| (tic.address, len)));
+                    }
+                }
             }
             match tic_slot {
-                CachedTicSlot::Null => {
+                CachedTicSlot::Null { .. } => {
                     if let Some(c) = null_tex_counter {
                         c.fetch_add(1, Ordering::Relaxed);
                     }

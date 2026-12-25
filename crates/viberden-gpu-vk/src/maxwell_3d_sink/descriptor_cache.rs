@@ -97,7 +97,8 @@ pub(super) struct CachedResidentTexFast {
 }
 
 pub(super) enum CachedTicSlot {
-    Null,
+    /// Names no texture, or did not when there was no memory at its address.
+    Null { header_words: [u32; 8] },
     Decoded {
         header_words: [u32; 8],
         tic: Box<TicDescriptor>,
@@ -443,7 +444,9 @@ impl DescriptorPoolCache {
             if let Some(existing) = slot.as_ref() {
                 let words = read_descriptor_words(pool, header_id, bus)?;
                 let unchanged = match existing {
-                    CachedTicSlot::Null => TicDescriptor::is_null_header(&words),
+                    CachedTicSlot::Null { header_words } => {
+                        *header_words == words && TicDescriptor::is_null_header(&words)
+                    }
                     CachedTicSlot::Decoded { header_words, .. } => *header_words == words,
                 };
                 if !unchanged {
@@ -457,8 +460,11 @@ impl DescriptorPoolCache {
                 Some(w) => w,
                 None => read_descriptor_words(pool, header_id, bus)?,
             };
+            let nothing = CachedTicSlot::Null {
+                header_words: words,
+            };
             let slot_val = if TicDescriptor::is_null_header(&words) {
-                CachedTicSlot::Null
+                nothing
             } else {
                 match TicDescriptor::decode(words) {
                     Ok(tic) => {
@@ -466,7 +472,7 @@ impl DescriptorPoolCache {
                             || tic.height == 0
                             || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
                         {
-                            CachedTicSlot::Null
+                            nothing
                         } else {
                             let footprint = compute_tic_cache_footprint(&tic);
                             CachedTicSlot::Decoded {
@@ -482,7 +488,7 @@ impl DescriptorPoolCache {
                     }
                     Err(e) if tic_raw_address_is_unmapped(&words, bus) => {
                         let _ = e;
-                        CachedTicSlot::Null
+                        nothing
                     }
                     Err(e) => {
                         if let Some(last_error) = last_vk_error {
@@ -506,8 +512,10 @@ impl DescriptorPoolCache {
             *slot = Some(slot_val);
         }
         let words = match slot.as_ref() {
-            Some(CachedTicSlot::Decoded { header_words, .. }) => *header_words,
-            _ => [0u32; 8],
+            Some(
+                CachedTicSlot::Null { header_words } | CachedTicSlot::Decoded { header_words, .. },
+            ) => *header_words,
+            None => [0u32; 8],
         };
         Ok(slot
             .as_mut()

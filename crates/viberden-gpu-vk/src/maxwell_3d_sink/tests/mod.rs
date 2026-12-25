@@ -579,6 +579,8 @@ struct ResidentTestBus {
     mapping_gen: u64,
     /// Counts mappings that went away or changed.
     moved_mappings: u64,
+    /// Physical memory that has another place since then, as `moved` at the addresses of the GPU.
+    moved_physical: Option<(u64, u64)>,
     /// The only virtual addresses whose mapping moved, for who asks which.
     moved: Option<(u64, u64)>,
     /// Memory whose reads are counted.
@@ -609,6 +611,7 @@ impl ResidentTestBus {
             write_epoch: 1,
             mapping_gen: 1,
             moved_mappings: 1,
+            moved_physical: None,
             moved: None,
             counted: 0..0,
             counted_reads: 0,
@@ -880,10 +883,11 @@ impl GpuMemoryBus for ResidentTestBus {
         _prev_gmmu_inval: u64,
         _prev_host_inval: u64,
         out_gpu_vas: &mut Vec<(u64, u64)>,
-        _out_phys: &mut Vec<(u64, u64)>,
+        out_phys: &mut Vec<(u64, u64)>,
     ) -> bool {
         out_gpu_vas.extend(self.moved);
-        self.moved.is_some()
+        out_phys.extend(self.moved_physical);
+        self.moved.is_some() || self.moved_physical.is_some()
     }
 
     fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {

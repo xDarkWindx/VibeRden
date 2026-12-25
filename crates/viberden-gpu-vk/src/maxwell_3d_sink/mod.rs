@@ -38,6 +38,7 @@ mod resident_textures;
 mod shader_code;
 mod ssbo_cache;
 mod ssbos;
+mod stage_memory;
 mod state;
 mod storage_images;
 mod surface_io;
@@ -377,6 +378,7 @@ pub struct VkMaxwell3dSink {
     scratch_raw_watched_pages: Vec<(PageIndex, ContentEpoch)>,
     scratch_raw_watched_tex_pages: Vec<(PageIndex, ContentEpoch)>,
     scratch_raw_watched_desc_words: Vec<(GpuVAddr, [u32; 8])>,
+    scratch_raw_memory: Vec<(GpuVAddr, ByteLen)>,
     scratch_compute_rw_meta: Vec<compute_ssbos::WrittenWindow>,
     scratch_written_ranges: Vec<written_ssbos::WrittenRange>,
     scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
@@ -390,6 +392,7 @@ pub struct VkMaxwell3dSink {
     scratch_ssbo_owners: Vec<SsboRangeOwner>,
     rt_zeta_memo: Vec<RtZetaMemo>,
     stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
+    changed_mappings: stage_memory::ChangedMappings,
     draw_shaders_cache: FxHashMap<(u64, u64, u64), LastDrawShadersCache>,
     draw_preambles: ByDrawState<Box<LastDrawPreambleCache>>,
     local_dirty_ssbo_spans: FxHashMap<u64, dirty_ssbo::DirtySsboSpanPair>,
@@ -634,6 +637,7 @@ impl VkMaxwell3dSink {
             scratch_raw_watched_pages: Vec::new(),
             scratch_raw_watched_tex_pages: Vec::new(),
             scratch_raw_watched_desc_words: Vec::new(),
+            scratch_raw_memory: Vec::new(),
             scratch_compute_rw_meta: Vec::new(),
             scratch_written_ranges: Vec::new(),
             scratch_worker_ssbos: Vec::new(),
@@ -647,6 +651,7 @@ impl VkMaxwell3dSink {
             scratch_ssbo_owners: Vec::new(),
             rt_zeta_memo: Vec::new(),
             stage_tex_bank_memo: [FxHashMap::default(), FxHashMap::default()],
+            changed_mappings: stage_memory::ChangedMappings::default(),
             draw_shaders_cache: FxHashMap::default(),
             draw_preambles: ByDrawState::default(),
             local_dirty_ssbo_spans: FxHashMap::default(),

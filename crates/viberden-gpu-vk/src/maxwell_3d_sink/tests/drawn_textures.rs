@@ -763,6 +763,99 @@ fn draws_with_the_same_texture_follow_what_happens_to_its_surface() {
     scene.finish();
 }
 
+/// A scene whose headers and samplers have the whole of their pages, which can be watched then.
+fn scene_with_pools() -> Scene {
+    let mut scene = Scene::new(GpuResidencyMode::Resident);
+    for pool in [HEADERS, SAMPLERS] {
+        scene.bus.inner.map_zero(pool, 0x1000);
+    }
+    scene
+}
+
+/// Whether a draw with the texture before takes what the last one found, after `change`.
+fn is_kept(scene: &mut Scene, change: impl FnOnce(&mut ResidentTestBus)) -> bool {
+    const MARK: u64 = 1000;
+    show_again(scene);
+    let found = &mut scene.sink.stage_tex_bank_memo[1];
+    assert!(!found.is_empty());
+    for textures in found.values_mut() {
+        textures.as_tex_hits = MARK;
+    }
+    scene.bus.moved_mappings += 1;
+    (scene.bus.moved, scene.bus.moved_physical) = (None, None);
+    change(&mut scene.bus);
+    let hits = |scene: &Scene| scene.sink.resident_rt_as_tex_hits.load(Ordering::Relaxed);
+    let before = hits(scene);
+    show_again(scene);
+    hits(scene) - before >= MARK
+}
+
+#[test]
+fn textures_are_found_again_only_when_their_own_memory_is_mapped_anew() {
+    const ELSEWHERE: u64 = TEXTURE + 0x4000;
+    let mut scene = scene_with_pools();
+    let header = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 0, 1);
+    for is_drawn in [false, true] {
+        if is_drawn {
+            scene.paint(block_surface(TEXTURE, SIDE, SIDE, 0), 0, RED);
+        }
+        scene.sample(header, 0);
+        let last = TEXTURE + u64::from(SIDE * SIDE * 4);
+        for (start, end, kept) in [
+            (ELSEWHERE, ELSEWHERE + 0x1000, true),
+            (last, last + 1, true),
+            (last - 1, last, false),
+            (TEXTURE - 0x1000, TEXTURE, true),
+            (TEXTURE - 0x1000, TEXTURE + 1, false),
+            (HEADERS, HEADERS + 0x1000, false),
+            (SAMPLERS, SAMPLERS + 0x1000, false),
+        ] {
+            let case = format!("{is_drawn} {start:#x}..{end:#x}");
+            let moved = Some((start, end));
+            assert_eq!(is_kept(&mut scene, |bus| bus.moved = moved), kept, "{case}");
+            let offset = scene.bus.phys_offset;
+            let moved = Some((offset + start, offset + end));
+            let is_kept = is_kept(&mut scene, |bus| bus.moved_physical = moved);
+            assert_eq!(is_kept, kept, "physical {case}");
+        }
+        assert!(!is_kept(&mut scene, |_| ()), "nobody knows what changed");
+    }
+    scene.finish();
+}
+
+#[test]
+fn a_header_that_may_only_lack_memory_is_looked_at_after_any_change() {
+    // Leftovers in a pool: an address without memory and a texture that there is not.
+    for (word, kept) in [(0, true), (0x7FBF_FFFF, false)] {
+        let mut scene = scene_with_pools();
+        assert_eq!(scene.sample([word; 8], 0).0, [0; 4]);
+        let moved = Some((TEXTURE, TEXTURE + 0x1000));
+        let is_kept = is_kept(&mut scene, |bus| bus.moved = moved);
+        assert_eq!(is_kept, kept, "{word:#x}");
+        scene.finish();
+    }
+}
+
+#[test]
+fn a_texture_that_lacks_memory_is_seen_when_it_gets_some() {
+    const NOWHERE: u64 = 0x7000_0000;
+    for moves_others in [true, false] {
+        let mut scene = scene_with_pools();
+        let mut header = make_tic_a8b8g8r8(NOWHERE, SIDE, SIDE, true, 0, 1);
+        header[5] |= 1 << 30; // Sparse.
+        assert_eq!(scene.sample(header, 0).0, [0; 4]);
+        assert_eq!(show_again(&mut scene), [0; 4]);
+        scene.bus.inner.write_bytes(NOWHERE, &[0x55; 0x1000]);
+        scene.bus.mapping_gen += 1;
+        if moves_others {
+            scene.bus.moved_mappings += 1;
+            scene.bus.moved = Some((TEXTURE, TEXTURE + 0x1000));
+        }
+        assert_eq!(show_again(&mut scene), [0x55; 4], "{moves_others}");
+        scene.finish();
+    }
+}
+
 #[test]
 fn a_texture_that_a_draw_writes_to_is_copied_first() {
     let surface = block_surface(TEXTURE, SIDE, SIDE, 0);

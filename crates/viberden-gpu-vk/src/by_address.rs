@@ -30,6 +30,9 @@ impl<T: Copy + Ord> ByAddress<T> {
     /// Puts `id`, which was not there, on `ranges`.
     pub(crate) fn add(&mut self, id: T, ranges: &Ranges) {
         for (start, end) in stretches(ranges) {
+            if self.add_to_gap(id, start, end) {
+                continue;
+            }
             self.split_at(start);
             self.split_at(end);
             let mut uncovered = Vec::new();
@@ -53,6 +56,21 @@ impl<T: Copy + Ord> ByAddress<T> {
             self.join_at(start);
             self.join_at(end);
         }
+    }
+
+    /// Puts `id` on `[start, end)` where nothing is yet. Returns `false` when something is there.
+    fn add_to_gap(&mut self, id: T, start: u64, end: u64) -> bool {
+        match self.0.range_mut(..end).next_back() {
+            Some((_, before)) if before.end > start => return false,
+            // Small writes one after the other are one stretch.
+            Some((_, before)) if before.end == start && before.there == [id] => before.end = end,
+            _ => {
+                let there = vec![id];
+                self.0.insert(start, Stretch { end, there });
+            }
+        }
+        self.join_at(end);
+        true
     }
 
     /// Takes `id`, which was on `ranges`, away.

@@ -3,6 +3,9 @@
 /// Adds `add`, which may be in any order, to `spans`.
 pub(crate) fn merge<T: Copy + Ord>(spans: &mut Vec<(T, T)>, add: &[(T, T)]) {
     let within = |&(start, end): &(T, T)| spans.iter().any(|&(s, e)| s <= start && end <= e);
+    if let &[(start, end)] = add {
+        return merge_one(spans, (start, end));
+    }
     if add.iter().all(within) {
         return;
     }
@@ -15,6 +18,26 @@ pub(crate) fn merge<T: Copy + Ord>(spans: &mut Vec<(T, T)>, add: &[(T, T)]) {
         }
         joined
     });
+}
+
+fn merge_one<T: Copy + Ord>(spans: &mut Vec<(T, T)>, (start, end): (T, T)) {
+    if start >= end {
+        return;
+    }
+    // Those that overlap or touch it become one with it.
+    let first = spans.partition_point(|&(_, e)| e < start);
+    let rest = spans.get(first..).unwrap_or_default();
+    let joined = rest.get(..rest.partition_point(|&(s, _)| s <= end));
+    let joined = joined.unwrap_or_default();
+    let all = match joined {
+        [] => return spans.insert(first, (start, end)),
+        [(s, _), ..] => (
+            start.min(*s),
+            joined.last().map_or(end, |&(_, e)| end.max(e)),
+        ),
+    };
+    let after_last = first.saturating_add(joined.len());
+    let _ = spans.splice(first..after_last, [all]);
 }
 
 /// Those of `spans` that overlap `[start, end)`.
@@ -77,11 +100,15 @@ mod tests {
         for _ in 0..3_000 {
             let [mut a, b] = [(); 2].map(|()| {
                 let mut spans = Vec::new();
+                let mut added = BTreeSet::new();
                 for _ in 0..dice.roll(5) {
                     let start = dice.roll(40);
-                    merge(&mut spans, &[(start, start + dice.roll(9))]);
+                    let end = start + dice.roll(9);
+                    merge(&mut spans, &[(start, end)]);
+                    added.extend(start..end);
                 }
                 assert!(is_tidy(&spans), "{spans:?}");
+                assert_eq!(bytes(&spans), added);
                 spans
             });
             let (in_a, in_b) = (bytes(&a), bytes(&b));

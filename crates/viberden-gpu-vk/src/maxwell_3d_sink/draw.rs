@@ -216,6 +216,9 @@ pub(super) struct StageTexBankMemo {
     all_static_tex_armed: bool,
     /// Combined 2 MiB physical region epochs covering all TIC/TSC pages and static textures.
     watched_region_epochs: RegionEpochs,
+    /// Lock-free 2 MiB physical region armed-invalidation epochs covering all watched pages when
+    /// `armed_invalidation_epoch.is_some()` (immune to inline cbufs and dynamic buffers in the same slab).
+    watched_armed_region_epochs: ArmedRegionEpochs,
     /// Exact 4 KiB RO-armed page stamps covering TIC/TSC pages and static textures (used when an
     /// unrelated write inside the same 2 MiB region bumps `watched_region_epochs`).
     watched_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
@@ -224,6 +227,9 @@ pub(super) struct StageTexBankMemo {
     tex_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
     /// Lock-free 2 MiB physical region epochs covering ONLY static texture pixels (`tex_page_stamps`).
     tex_region_epochs: RegionEpochs,
+    /// Lock-free 2 MiB physical region armed-invalidation epochs covering ONLY RO-armed static
+    /// texture pixels, immune to inline cbufs and dynamic UBO/TIC writes in the same 2 MiB slab.
+    tex_armed_region_epochs: ArmedRegionEpochs,
     /// Lock-free 2 MiB physical region epochs covering ONLY TIC/TSC descriptor pages, so
     /// `desc_pages_volatile` entries skip `validate_desc_words` when unrelated 2 MiB regions write.
     desc_region_epochs: RegionEpochs,
@@ -883,27 +889,44 @@ impl VkMaxwell3dSink {
                 }
                 let coherent = if ssbo_clean {
                     let validate_tex_ok = |m: &mut StageTexBankMemo,
-                                           texture_cache: &TextureDecodeCache,
+                                           texture_cache: &mut TextureDecodeCache,
                                            bus: &dyn GpuMemoryBus|
                      -> bool {
-                        if (m.tex_region_epochs.is_empty() && m.tex_page_stamps.is_empty())
+                        if (m.tex_region_epochs.is_empty()
+                            && m.tex_armed_region_epochs.is_empty()
+                            && m.tex_page_stamps.is_empty())
                             || (m.tex_armed_invalidation_epoch.is_some()
                                 && cur_armed_tex == m.tex_armed_invalidation_epoch)
                         {
                             return true;
                         }
-                        if !m.tex_region_epochs.is_empty() && m.tex_region_epochs.is_valid(bus) {
-                            if m.tex_armed_invalidation_epoch.is_some() {
+                        if !m.tex_armed_region_epochs.is_empty()
+                            && m.tex_armed_region_epochs.is_valid(bus)
+                        {
+                            if cur_armed_tex.is_some() && m.all_static_tex_armed {
                                 m.tex_armed_invalidation_epoch = cur_armed_tex;
                             }
                             return true;
                         }
+                        if !m.tex_region_epochs.is_empty() && m.tex_region_epochs.is_valid(bus) {
+                            if cur_armed_tex.is_some() && m.all_static_tex_armed {
+                                m.tex_armed_invalidation_epoch = cur_armed_tex;
+                            }
+                            return true;
+                        }
+                        let pre_val_armed = bus.armed_invalidation_epoch();
                         if !m.tex_page_stamps.is_empty()
                             && bus.validate_gpu_page_epochs(&m.tex_page_stamps)
                         {
+                            if m.tex_armed_region_epochs.is_empty() && m.all_static_tex_armed {
+                                m.tex_armed_region_epochs =
+                                    ArmedRegionEpochs::capture(bus, &m.tex_page_stamps);
+                            } else {
+                                let _ = m.tex_armed_region_epochs.refresh_in_place(bus);
+                            }
                             let _ = m.tex_region_epochs.refresh_in_place(bus);
-                            if m.tex_armed_invalidation_epoch.is_some() {
-                                m.tex_armed_invalidation_epoch = cur_armed_tex;
+                            if pre_val_armed.is_some() && m.all_static_tex_armed {
+                                m.tex_armed_invalidation_epoch = pre_val_armed;
                             }
                             return true;
                         }
@@ -913,9 +936,10 @@ impl VkMaxwell3dSink {
                                     || texture_cache.validate_content_id_pages(t.content_id, bus)
                             })
                         {
+                            let _ = m.tex_armed_region_epochs.refresh_in_place(bus);
                             let _ = m.tex_region_epochs.refresh_in_place(bus);
-                            if m.tex_armed_invalidation_epoch.is_some() {
-                                m.tex_armed_invalidation_epoch = cur_armed_tex;
+                            if pre_val_armed.is_some() {
+                                m.tex_armed_invalidation_epoch = pre_val_armed;
                             }
                             return true;
                         }
@@ -932,7 +956,7 @@ impl VkMaxwell3dSink {
                         m.submit_seq = self.submit_seq;
                         true
                     } else if m.desc_pages_volatile {
-                        let tex_ok = validate_tex_ok(m, &self.texture_cache, bus);
+                        let tex_ok = validate_tex_ok(m, &mut self.texture_cache, bus);
                         let desc_ok = m.desc_words_valid
                             && (((same_submit || cur_armed_tex.is_none())
                                 && !m.desc_region_epochs.is_empty()
@@ -948,7 +972,11 @@ impl VkMaxwell3dSink {
                         } else {
                             false
                         }
-                    } else if can_trust_epochs && m.watched_region_epochs.is_valid(bus) {
+                    } else if (m.armed_invalidation_epoch.is_some()
+                        && !m.watched_armed_region_epochs.is_empty()
+                        && m.watched_armed_region_epochs.is_valid(bus))
+                        || (can_trust_epochs && m.watched_region_epochs.is_valid(bus))
+                    {
                         m.global_write_epoch = cg;
                         m.submit_seq = self.submit_seq;
                         if m.armed_invalidation_epoch.is_some() {
@@ -962,6 +990,7 @@ impl VkMaxwell3dSink {
                         && all_armed
                         && bus.validate_gpu_page_epochs(&m.watched_page_stamps)
                     {
+                        let _ = m.watched_armed_region_epochs.refresh_in_place(bus);
                         let _ = m.watched_region_epochs.refresh_in_place(bus);
                         m.global_write_epoch = cg;
                         m.submit_seq = self.submit_seq;
@@ -972,7 +1001,7 @@ impl VkMaxwell3dSink {
                             m.tex_armed_invalidation_epoch = cur_armed_tex;
                         }
                         true
-                    } else if m.desc_words_valid && validate_tex_ok(m, &self.texture_cache, bus) {
+                    } else if m.desc_words_valid && validate_tex_ok(m, &mut self.texture_cache, bus) {
                         if can_trust_epochs
                             && !m.desc_region_epochs.is_empty()
                             && m.desc_region_epochs.is_valid(bus)
@@ -1405,6 +1434,41 @@ impl VkMaxwell3dSink {
                         .iter()
                         .map(|(binding, _)| binding.source.bounds())
                         .collect();
+                    let watched_armed_region_epochs = if watched_epochs.all_pages_armed
+                        && all_regions_covered
+                        && !watched_epochs.regions.is_empty()
+                        && pre_stage_armed.is_some()
+                    {
+                        let regs = ArmedRegionEpochs::from_region_indices(
+                            bus,
+                            watched_epochs.regions.iter().map(|&(r, _)| r),
+                        );
+                        if bus.armed_invalidation_epoch() == pre_stage_armed {
+                            regs
+                        } else {
+                            ArmedRegionEpochs::NONE
+                        }
+                    } else {
+                        ArmedRegionEpochs::NONE
+                    };
+                    let tex_armed_region_epochs = if has_any_static_tex
+                        && all_static_tex_armed
+                        && all_tex_regions_ok
+                        && !tex_only_regions.is_empty()
+                        && pre_stage_armed.is_some()
+                    {
+                        let regs = ArmedRegionEpochs::from_region_indices(
+                            bus,
+                            tex_only_regions.iter().map(|&(r, _)| r),
+                        );
+                        if bus.armed_invalidation_epoch() == pre_stage_armed {
+                            regs
+                        } else {
+                            ArmedRegionEpochs::NONE
+                        }
+                    } else {
+                        ArmedRegionEpochs::NONE
+                    };
                     let memo_entry = StageTexBankMemo {
                         shader_key: *sk,
                         tic_pool: cmd.tic_pool,
@@ -1423,9 +1487,11 @@ impl VkMaxwell3dSink {
                         tex_armed_invalidation_epoch,
                         all_static_tex_armed,
                         watched_region_epochs,
+                        watched_armed_region_epochs,
                         watched_page_stamps,
                         tex_page_stamps,
                         tex_region_epochs,
+                        tex_armed_region_epochs,
                         desc_region_epochs,
                         desc_words,
                         desc_words_valid,

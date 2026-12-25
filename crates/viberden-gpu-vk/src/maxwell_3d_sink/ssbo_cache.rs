@@ -725,7 +725,15 @@ impl SsboContentCache {
         let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
         // Pages to track by their stamps again, and the parts of them that memory has.
         let mut cooled: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
-        let written = self.dirty_ssbos.written_of(content_id);
+        let entry_is_gpu_dirty = self
+            .entries
+            .get(&entry_base)
+            .is_some_and(|entry| entry.gpu_dirty);
+        let written = if entry_is_gpu_dirty {
+            self.dirty_ssbos.written_of(content_id)
+        } else {
+            Vec::new()
+        };
         let mut unchecked: Vec<usize> = Vec::new();
         let mut tmp = [0u8; 4096];
         let mut need_rebuild_regions = false;
@@ -1238,6 +1246,12 @@ impl SsboContentCache {
                 let first_span_idx = spans.len();
                 let mut is_whole = true;
                 for bytes in bytes_of(page, &entry.phys_runs_by_pa) {
+                    if !written.is_empty()
+                        && spans::covers(&written, (bytes.start as u64, bytes.end as u64))
+                    {
+                        is_whole = false;
+                        continue;
+                    }
                     let beside = not_written(&bytes, &written);
                     is_whole &= beside == [(bytes.start, bytes.end)];
                     spans.extend(beside);

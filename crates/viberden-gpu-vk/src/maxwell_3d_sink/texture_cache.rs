@@ -52,6 +52,40 @@ impl ArmedRegionEpochs {
         Self::capture_from_slices(bus, &[stamps])
     }
 
+    pub(super) fn from_region_indices(
+        bus: &dyn GpuMemoryBus,
+        regions: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        let mut regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
+        let mut len = 0usize;
+        for reg in regions {
+            let tracked = regs.get(..len).unwrap_or(&regs);
+            if tracked.last() == Some(&reg) || tracked.contains(&reg) {
+                continue;
+            }
+            let Some(slot) = regs.get_mut(len) else {
+                return Self::NONE;
+            };
+            *slot = reg;
+            len = len.saturating_add(1);
+        }
+        match len {
+            0 => Self::NONE,
+            1 => read_armed_region_epoch(bus, regs[0])
+                .map_or(Self::NONE, |ep| Self(RegionEpochs::One(regs[0], ep))),
+            _ => {
+                let mut pairs = Vec::with_capacity(len);
+                for &reg in regs.iter().take(len) {
+                    let Some(ep) = read_armed_region_epoch(bus, reg) else {
+                        return Self::NONE;
+                    };
+                    pairs.push((reg, ep));
+                }
+                Self(RegionEpochs::Many(pairs.into_boxed_slice()))
+            }
+        }
+    }
+
     pub(super) fn capture_from_slices(
         bus: &dyn GpuMemoryBus,
         stamp_slices: &[&[(PageIndex, ContentEpoch)]],
@@ -497,6 +531,9 @@ pub(super) struct TextureDecodeCache {
     /// worker is told to drop them only with the message after that draw.
     evict_after_next_draw: Vec<u64>,
     content_stamps: ContentStamps,
+    /// Per-`content_id` memo of `(validated_armed_epoch, ArmedRegionEpochs)` so multiple
+    /// `StageTexBankMemo` entries sharing a static texture validate its `PageLedger` stamps once.
+    validated_content_epochs: FxHashMap<u64, (u64, ArmedRegionEpochs)>,
     pub(super) eviction_gen: u64,
     pub(super) total_bytes: usize,
     pub(super) budget: CacheBudget,
@@ -553,6 +590,7 @@ impl TextureDecodeCache {
             pending_evictions: Vec::new(),
             evict_after_next_draw: Vec::new(),
             content_stamps: FxHashMap::default(),
+            validated_content_epochs: FxHashMap::default(),
             eviction_gen: 0,
             total_bytes: 0,
             budget: CacheBudget::from_device_local(0),
@@ -683,6 +721,8 @@ impl TextureDecodeCache {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
                 self.content_id_to_key.remove(&removed.decoded.content_id);
                 self.content_stamps.remove(&removed.decoded.content_id);
+                self.validated_content_epochs
+                    .remove(&removed.decoded.content_id);
                 self.eviction_gen = self.eviction_gen.wrapping_add(1);
                 self.release_uploaded(&removed);
             }
@@ -709,13 +749,43 @@ impl TextureDecodeCache {
 
     #[inline]
     pub(super) fn validate_content_id_pages(
-        &self,
+        &mut self,
         content_id: u64,
         bus: &dyn GpuMemoryBus,
     ) -> bool {
-        self.content_stamps
-            .get(&content_id)
-            .is_some_and(|stamps| !stamps.is_empty() && bus.validate_gpu_page_epochs(stamps))
+        let Some(stamps) = self.content_stamps.get(&content_id) else {
+            return false;
+        };
+        if stamps.is_empty() {
+            return false;
+        }
+        let cur_armed = bus.armed_invalidation_epoch();
+        if let Some(armed) = cur_armed
+            && let Some((cached_armed, cached_regs)) =
+                self.validated_content_epochs.get_mut(&content_id)
+        {
+            if *cached_armed == armed {
+                return true;
+            }
+            if !cached_regs.is_empty() && cached_regs.is_valid(bus) {
+                *cached_armed = armed;
+                return true;
+            }
+        }
+        let pre_armed = bus.armed_invalidation_epoch();
+        let pre_regs = ArmedRegionEpochs::capture(bus, stamps);
+        if !bus.validate_gpu_page_epochs(stamps) {
+            self.validated_content_epochs.remove(&content_id);
+            return false;
+        }
+        if let Some(armed) = pre_armed {
+            if self.validated_content_epochs.len() > 4096 {
+                self.validated_content_epochs.clear();
+            }
+            self.validated_content_epochs
+                .insert(content_id, (armed, pre_regs));
+        }
+        true
     }
 
     pub(super) fn region_epochs_for_content_id(&self, content_id: u64) -> RegionEpochs {
@@ -791,6 +861,8 @@ impl TextureDecodeCache {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
                 self.content_id_to_key.remove(&removed.decoded.content_id);
                 self.content_stamps.remove(&removed.decoded.content_id);
+                self.validated_content_epochs
+                    .remove(&removed.decoded.content_id);
                 self.eviction_gen = self.eviction_gen.wrapping_add(1);
                 self.release_uploaded(&removed);
             }

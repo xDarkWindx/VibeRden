@@ -1382,7 +1382,9 @@ impl PageLedger {
                 let in_chunk = usize::try_from(p % CHUNK_PAGES_U64).unwrap_or(usize::MAX);
                 chunk.get(in_chunk).is_some_and(|rec| {
                     rec.content_epoch == expected_epoch
-                        && (!rec.is_gpu_dirty() || self.stamped_beside_producer.contains(&page))
+                        && (!rec.is_gpu_dirty()
+                            || (!self.stamped_beside_producer.is_empty()
+                                && self.stamped_beside_producer.contains(&page)))
                 })
             } else {
                 expected_epoch == ContentEpoch::ZERO
@@ -1421,7 +1423,9 @@ impl PageLedger {
                 let in_chunk = usize::try_from(p % CHUNK_PAGES_U64).unwrap_or(usize::MAX);
                 chunk.get(in_chunk).is_some_and(|rec| {
                     rec.content_epoch == expected_epoch
-                        && (!rec.is_gpu_dirty() || self.stamped_beside_producer.contains(&page))
+                        && (!rec.is_gpu_dirty()
+                            || (!self.stamped_beside_producer.is_empty()
+                                && self.stamped_beside_producer.contains(&page)))
                 })
             } else {
                 expected_epoch == ContentEpoch::ZERO

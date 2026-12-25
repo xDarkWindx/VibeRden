@@ -364,6 +364,7 @@ impl Maxwell3dVkSession {
         let evicted_fb: Vec<PooledFeedbackImage> = (copies.into_iter().map(|copy| copy.fb))
             .chain(chains.into_iter().map(|chain| chain.fb))
             .collect();
+        self.note_kept_copies();
         let hits_last_presented = matches!(
             &self.last_presented,
             LastPresentedSource::Resident { key, .. } if retired.iter().any(|r| r.key == *key)

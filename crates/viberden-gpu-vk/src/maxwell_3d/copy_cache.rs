@@ -45,14 +45,14 @@ impl<K: Clone + Eq + Hash, V: OnCard> CopyCache<K, V> {
         Some(&mut entry.value)
     }
 
-    /// Keeps `value`, for which there was nothing at `key`, and returns those that go for it: the
-    /// ones that nobody used the longest and that need not stay.
+    /// Keeps `value` and returns those that go for it: what `key` had before, and the ones that
+    /// nobody used the longest and that need not stay.
     pub(super) fn insert(&mut self, key: K, value: V, stays: impl Fn(&V) -> bool) -> Vec<V> {
+        let mut gone: Vec<V> = self.remove(&key).into_iter().collect();
         self.uses = self.uses.saturating_add(1);
         self.bytes = self.bytes.saturating_add(value.bytes());
         let last_used = self.uses;
         self.kept.insert(key, Entry { value, last_used });
-        let mut gone = Vec::new();
         while self.kept.len() > self.most || self.bytes > self.most_bytes {
             let oldest = (self.kept.iter())
                 .filter(|(_, kept)| kept.last_used != last_used && !stays(&kept.value))
@@ -136,6 +136,15 @@ mod tests {
         assert_eq!(cache.size(), (1, 200));
         assert_eq!(cache.insert(8, Copy(8, 1), |_| true), []);
         assert_eq!(cache.size(), (2, 201));
+    }
+
+    #[test]
+    fn the_next_copy_of_a_key_hands_the_one_before_back() {
+        let mut cache = CopyCache::new(8, 30);
+        assert!(cache.insert(1, Copy(1, 10), none).is_empty());
+        assert_eq!(cache.insert(1, Copy(2, 20), none), [Copy(1, 10)]);
+        assert_eq!(cache.size(), (1, 20));
+        assert_eq!(cache.use_of(&1), Some(&mut Copy(2, 20)));
     }
 
     #[test]

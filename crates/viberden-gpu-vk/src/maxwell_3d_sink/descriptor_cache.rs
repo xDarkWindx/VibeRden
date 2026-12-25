@@ -615,8 +615,8 @@ mod tests {
                     }
                 };
                 if bus.roll(8) == 0 {
-                    // Long enough without a write to be trusted.
-                    for _ in 0..10 {
+                    // Often long enough without a write to be trusted.
+                    for _ in 0..bus.roll(16) {
                         cache.on_submit_boundary();
                         let _ = look(&mut cache, &mut bus);
                     }

@@ -3696,7 +3696,7 @@ mod hot_page_tests {
 
     #[test]
     fn a_write_in_the_middle_of_a_look_at_a_window_is_found_by_the_next_one() {
-        use crate::maxwell_3d_sink::racing_bus::{RacingBus, VA};
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
         for seed in 0..600 {
             let mut bus = RacingBus::new(seed);
             let mut cache = SsboContentCache {
@@ -3733,10 +3733,17 @@ mod hot_page_tests {
                     cache.on_submit_boundary();
                 }
                 if bus.roll(8) == 0 {
-                    // Long enough without a write to be trusted.
-                    for _ in 0..10 {
+                    // Often long enough without a write to be trusted.
+                    for _ in 0..bus.roll(16) {
                         cache.on_submit_boundary();
                         draw(&mut cache, &mut bus);
+                    }
+                }
+                if bus.roll(8) == 0 {
+                    // Most of it changes at once.
+                    let value = u8::try_from(bus.roll(256)).unwrap();
+                    for page in 0..PAGES {
+                        bus.write(page * PAGE, value);
                     }
                 }
                 bus.race();
@@ -3747,6 +3754,94 @@ mod hot_page_tests {
                     cache.on_submit_boundary();
                 }
                 assert!(draw(&mut cache, &mut bus) == bus.ram(), "{seed} {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_in_the_middle_of_a_look_beside_a_surface_is_found_by_the_next_one() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, RacingBus, VA};
+        // The GPU draws to this page. What the window has there matters only to who asks for it.
+        const DRAWN: usize = 5;
+        for seed in 0..600 {
+            let mut bus = RacingBus::new(seed);
+            bus.lose_reads(if seed % 5 == 0 { 0 } else { 16 });
+            let mut cache = SsboContentCache {
+                hot_page_cooldown_enabled: seed % 2 == 0,
+                ..SsboContentCache::default()
+            };
+            let surfaces = DirtySurfaceIndex::default();
+            surfaces.pre_mark(1, Arc::from([(VA + (DRAWN * PAGE) as u64, PAGE as u64)]));
+            let mut on_gpu = FxHashMap::<u64, Vec<u8>>::default();
+            let mut draw = |cache: &mut SsboContentCache, is_all: bool, bus: &mut RacingBus| {
+                if seed % 3 == 0
+                    && let Some(content_id) = cache.entries.get(&VA).map(|entry| entry.content_id)
+                {
+                    cache.mark_entry_gpu_dirty(VA, content_id);
+                }
+                let reach = if is_all {
+                    BindingReach::declared(4, None)
+                } else {
+                    BindingReach::exactly((DRAWN * PAGE) as u64)
+                };
+                // Memory may be out of reach for a moment. Who asks again gets it.
+                let mut bound = Err(GpuExecError::InvalidSurface("not_asked"));
+                for _ in 0..8 {
+                    let surfaces = Some(&surfaces);
+                    bound =
+                        cache.get_or_probe_for_access(VA, reach, 16, false, surfaces, None, bus);
+                    if bound.is_ok() {
+                        break;
+                    }
+                }
+                let (bound, _) = bound.unwrap();
+                for update in cache.take_pending_updates() {
+                    match update {
+                        ResidentSsboUpdate::Upload {
+                            content_id, bytes, ..
+                        } => {
+                            on_gpu.insert(content_id, bytes.to_vec());
+                        }
+                        ResidentSsboUpdate::Patch {
+                            content_id,
+                            patches,
+                        } => {
+                            let buffer = on_gpu.get_mut(&content_id).unwrap();
+                            for (at, bytes) in patches {
+                                let at = usize::try_from(at).unwrap();
+                                buffer[at..at + bytes.len()].copy_from_slice(&bytes);
+                            }
+                        }
+                        ResidentSsboUpdate::Evict { content_id } => {
+                            on_gpu.remove(&content_id);
+                        }
+                    }
+                }
+                on_gpu[&bound.content_id].clone()
+            };
+            draw(&mut cache, true, &mut bus);
+            for round in 0..60 {
+                if bus.roll(4) == 0 {
+                    cache.on_submit_boundary();
+                }
+                bus.race();
+                for _ in 0..=bus.roll(3) {
+                    let is_all = bus.roll(3) == 0;
+                    draw(&mut cache, is_all, &mut bus);
+                }
+                if bus.settle() {
+                    cache.on_submit_boundary();
+                }
+                let is_all = bus.roll(3) == 0;
+                let seen = draw(&mut cache, is_all, &mut bus);
+                // A new window may end before the surface, and then serves all that ask.
+                for page in (0..seen.len() / PAGE).filter(|&page| is_all || page != DRAWN) {
+                    let bytes = page * PAGE..(page + 1) * PAGE;
+                    assert!(
+                        seen[bytes.clone()] == bus.ram()[bytes],
+                        "{seed} {round} {page}"
+                    );
+                }
             }
         }
     }

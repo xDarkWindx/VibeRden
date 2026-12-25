@@ -2227,11 +2227,12 @@ mod geom_cache_tests {
         const LEN: u64 = (PAGES * PAGE) as u64;
         for seed in 0..600 {
             let mut bus = RacingBus::new(seed);
-            let mut cache = GeomBufferCache {
+            let new_cache = || GeomBufferCache {
                 hot_page_cooldown_enabled: seed % 2 == 0,
                 budget: CacheBudget::buffers_from_device_local(64 * 1024 * 1024),
                 ..GeomBufferCache::default()
             };
+            let mut cache = new_cache();
             let mut on_gpu = FxHashMap::<u64, Vec<u8>>::default();
             let mut draw = |cache: &mut GeomBufferCache, bus: &mut RacingBus| {
                 cache.begin_draw();
@@ -2273,9 +2274,12 @@ mod geom_cache_tests {
                 if bus.roll(4) == 0 {
                     cache.on_submit_boundary();
                 }
+                if bus.roll(16) == 0 {
+                    cache = new_cache();
+                }
                 if bus.roll(8) == 0 {
-                    // Long enough without a write to be trusted.
-                    for _ in 0..10 {
+                    // Often long enough without a write to be trusted.
+                    for _ in 0..bus.roll(16) {
                         cache.on_submit_boundary();
                         draw(&mut cache, &mut bus);
                     }

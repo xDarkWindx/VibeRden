@@ -2204,8 +2204,8 @@ mod inline_coherence_tests {
                     cache.read_cached_span_fast(address, len, bus).unwrap()
                 };
                 if bus.roll(8) == 0 {
-                    // Long enough without a write for its pages to be watched.
-                    for _ in 0..10 {
+                    // Often long enough without a write for its pages to be watched.
+                    for _ in 0..bus.roll(16) {
                         cache.on_submit_boundary();
                         let _ = read(&mut cache, &mut bus);
                     }

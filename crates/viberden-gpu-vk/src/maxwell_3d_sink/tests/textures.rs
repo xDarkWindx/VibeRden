@@ -1912,30 +1912,34 @@ fn a_texture_is_watched_on_the_pages_that_it_was_moved_to() {
         }
     }
 
-    let address = 0x0040_0000_u64;
-    let mut bus = MovedBus {
-        inner: SparseBus::default(),
-        region: 0,
-        pages: [1; 2],
-    };
-    bus.inner.write_bytes(address, &[0x40; 64]);
-    let words = make_tic_a8b8g8r8(address, 4, 2, false, 32, 1);
-    let tic = TicDescriptor::decode(words).unwrap();
-    let mut cache = super::super::texture_cache::TextureDecodeCache::with_residency_mode(
-        viberden_policy::GpuResidencyMode::Resident,
-    );
-    let mut scratch = DrawScratchBuffers::default();
-    let first = (cache.get_or_decode(&tic, words, &mut bus, &mut scratch)).unwrap();
-    assert!(cache.validate_content_id_pages(first.content_id, &bus));
+    for are_old_pages_written in [true, false] {
+        let address = 0x0040_0000_u64;
+        let mut bus = MovedBus {
+            inner: SparseBus::default(),
+            region: 0,
+            pages: [1; 2],
+        };
+        bus.inner.write_bytes(address, &[0x40; 64]);
+        let words = make_tic_a8b8g8r8(address, 4, 2, false, 32, 1);
+        let tic = TicDescriptor::decode(words).unwrap();
+        let mut cache = super::super::texture_cache::TextureDecodeCache::with_residency_mode(
+            viberden_policy::GpuResidencyMode::Resident,
+        );
+        let mut scratch = DrawScratchBuffers::default();
+        let first = (cache.get_or_decode(&tic, words, &mut bus, &mut scratch)).unwrap();
+        assert!(cache.validate_content_id_pages(first.content_id, &bus));
 
-    bus.region = 1;
-    let moved = (cache.get_or_decode(&tic, words, &mut bus, &mut scratch)).unwrap();
-    assert_eq!(moved.content_id, first.content_id);
-    // A write to the pages that it had changes nothing, one to those that it has does.
-    bus.pages[0] += 1;
-    assert!(cache.validate_content_id_pages(moved.content_id, &bus));
-    bus.pages[1] += 1;
-    assert!(!cache.validate_content_id_pages(moved.content_id, &bus));
+        bus.region = 1;
+        let moved = (cache.get_or_decode(&tic, words, &mut bus, &mut scratch)).unwrap();
+        assert_eq!(moved.content_id, first.content_id);
+        // A write to the pages that it had changes nothing, one to those that it has does.
+        if are_old_pages_written {
+            bus.pages[0] += 1;
+            assert!(cache.validate_content_id_pages(moved.content_id, &bus));
+        }
+        bus.pages[1] += 1;
+        assert!(!cache.validate_content_id_pages(moved.content_id, &bus));
+    }
 }
 
 #[test]

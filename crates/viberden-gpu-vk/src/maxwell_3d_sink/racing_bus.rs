@@ -47,6 +47,8 @@ struct Memory {
     steps: Vec<Step>,
     /// One in so many steps of the guest happens at a call. None at 0.
     odds: u64,
+    /// One in so many reads fails while the guest writes. None at 0.
+    lost_reads: u64,
     /// Whether a store left no trace since the last look at this.
     is_silent: bool,
     /// How often bytes were read or compared.
@@ -158,6 +160,7 @@ impl RacingBus {
             dice: Dice(seed),
             steps: Vec::new(),
             odds: 0,
+            lost_reads: 0,
             is_silent: false,
             looks: 0,
             is_armed: [false; PAGES],
@@ -180,6 +183,11 @@ impl RacingBus {
     /// From now on the guest writes while others use the bus.
     pub(super) fn race(&mut self) {
         self.0.get_mut().odds = 3;
+    }
+
+    /// Lets one in `odds` reads fail during a race, as when memory is unmapped for a moment.
+    pub(super) fn lose_reads(&mut self, odds: u64) {
+        self.0.get_mut().lost_reads = odds;
     }
 
     /// Finishes the write under way and lets nobody begin another. `true` if a store left no trace
@@ -264,6 +272,11 @@ impl RacingBus {
 impl GpuMemoryReader for RacingBus {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         let at = usize::try_from(gpu_va.get() - VA).unwrap();
+        let memory = self.0.get_mut();
+        if memory.odds != 0 && memory.lost_reads != 0 && memory.dice.roll(memory.lost_reads) == 0 {
+            let len = ByteLen::new(dst.len() as u64);
+            return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+        }
         // The guest writes in the middle of long reads, too.
         for (part, bytes) in dst.chunks_mut(PAGE).enumerate() {
             let at = at + part * PAGE;

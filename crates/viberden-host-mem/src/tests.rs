@@ -130,6 +130,8 @@ type LandCallback = Box<dyn FnMut(LandRequest) -> Result<LandOutcome, CoherenceF
 
 struct HookLander {
     on_land: Mutex<LandCallback>,
+    /// How often an access waited for the commands in the queue.
+    queue_waits: AtomicUsize,
 }
 
 impl std::fmt::Debug for HookLander {
@@ -145,6 +147,7 @@ impl HookLander {
     {
         Self {
             on_land: Mutex::new(Box::new(f)),
+            queue_waits: AtomicUsize::new(0),
         }
     }
 }
@@ -152,6 +155,10 @@ impl HookLander {
 impl ProducerLander for HookLander {
     fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
         self.on_land.lock().unwrap()(req)
+    }
+
+    fn finish_queued_commands(&self) {
+        self.queue_waits.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -4472,6 +4479,7 @@ fn write_physical_bytes_triggers_gpu_producer_land_first_outside_gate() {
     .unwrap();
     assert_eq!(host.counters().land_first_retries, 5);
     assert_eq!(host.counters().max_revalidation_retries_exceeded, 0);
+    assert_eq!(host.lander().queue_waits.load(Ordering::SeqCst), 0);
 
     // Retry exhaustion when GPU producer is never cleared fails closed with ReadbackFailed.
     let stuck_host = HostMemory::new(
@@ -4500,6 +4508,8 @@ fn write_physical_bytes_triggers_gpu_producer_land_first_outside_gate() {
         ))
     );
     assert_eq!(stuck_host.counters().max_revalidation_retries_exceeded, 1);
+    // The page came back, so the commands that could take it once more had to end first.
+    assert_ne!(stuck_host.lander().queue_waits.load(Ordering::SeqCst), 0);
 }
 
 /// `#47 [B4]` concurrent registration of `WriterId::CpuCore(0)` and `WriterId::HleService(0)` with

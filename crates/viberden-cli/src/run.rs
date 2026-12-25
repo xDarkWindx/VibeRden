@@ -576,8 +576,13 @@ impl DynamicGpuProducerLander {
 }
 
 impl ProducerLander for DynamicGpuProducerLander {
-    fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
+    fn finish_queued_commands(&self) {
         self.run_puller_drain();
+    }
+
+    /// Does not wait for commands in the queue: the guest cannot have waited for a fence behind them.
+    /// The gate holds it back until those that run now are done.
+    fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
         let cb = self
             .callback
             .lock()
@@ -37403,6 +37408,33 @@ mod tests {
             "drain_pending must drain pending_resume and release its in_flight token"
         );
         let _ = async_backend.resume_queue_full_retries();
+    }
+
+    #[test]
+    fn a_guest_access_does_not_wait_for_the_commands_in_the_queue() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use viberden_host_mem::ProducerLander as _;
+        use viberden_memory_model::DecisionReason;
+        use viberden_types::{GpuFenceSeq, PageIndex, WorkSeq};
+
+        let lander = super::DynamicGpuProducerLander::default();
+        let drains = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&drains);
+        lander.attach_puller_drain(Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }));
+        let request = super::LandRequest {
+            page: PageIndex::new(1),
+            fence_seq: GpuFenceSeq::new(1),
+            work_seq: WorkSeq::new(1),
+            reason: DecisionReason::ActiveGpuProducer,
+        };
+        // Nothing can land without a renderer.
+        assert!(lander.wait_and_land(request).is_err());
+        assert_eq!(drains.load(Ordering::Relaxed), 0);
+        lander.finish_queued_commands();
+        assert_eq!(drains.load(Ordering::Relaxed), 1);
     }
 
     #[test]

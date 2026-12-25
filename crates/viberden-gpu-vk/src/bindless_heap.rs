@@ -738,12 +738,39 @@ impl BindlessHeap {
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
         }
         if let Some(slot) = self.slots.get_mut(self.active) {
+            // Update `view_tics` incrementally via a sorted two-pointer merge instead of clearing
+            // and reinserting every unchanged slot on ring rotations.
+            if slot.images.is_empty() {
+                for s in images {
+                    add_view_tic(&mut slot.view_tics, s.view, s.tic);
+                }
+            } else {
+                let mut cur = slot.images.iter().peekable();
+                let mut new = images.iter().peekable();
+                loop {
+                    match (cur.peek().copied(), new.peek().copied()) {
+                        (Some(c), n) if n.is_none_or(|n| c.tic < n.tic) => {
+                            remove_view_tic(&mut slot.view_tics, c.view, c.tic);
+                            cur.next();
+                        }
+                        (c, Some(n)) if c.is_none_or(|c| n.tic < c.tic) => {
+                            add_view_tic(&mut slot.view_tics, n.view, n.tic);
+                            new.next();
+                        }
+                        (Some(c), Some(n)) => {
+                            if c.view != n.view {
+                                remove_view_tic(&mut slot.view_tics, c.view, c.tic);
+                                add_view_tic(&mut slot.view_tics, n.view, n.tic);
+                            }
+                            cur.next();
+                            new.next();
+                        }
+                        (None, None) | (_, _) => break,
+                    }
+                }
+            }
             slot.images.clear();
             slot.images.extend_from_slice(images);
-            slot.view_tics.clear();
-            for s in images {
-                add_view_tic(&mut slot.view_tics, s.view, s.tic);
-            }
             slot.samplers.clear();
             slot.samplers.extend_from_slice(samplers);
         }

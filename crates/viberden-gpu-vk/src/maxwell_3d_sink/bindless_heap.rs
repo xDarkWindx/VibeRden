@@ -1476,24 +1476,6 @@ impl CachedBindlessHeapState {
         let cur_global = bus.global_write_epoch();
         let cur_armed = bus.armed_invalidation_epoch();
         let all_heap_armed = self.armed_invalidation_epoch.is_some() || cur_armed.is_none();
-        // O(1) ultra-fast path: when mappings, static heap epochs, and surface topology/mirror are
-        // all unchanged and no deferred crop/mip-chain copies are queued, skip allocating all
-        // scratch Vecs and `owed_bindings` work completely.
-        if !mapping_changed
-            && self.unmapped_tic_slots.is_empty()
-            && all_heap_armed
-            && ((self.armed_invalidation_epoch.is_some()
-                && cur_armed == self.armed_invalidation_epoch)
-                || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch))
-            && self.topology_epoch == topology_epoch
-            && self.land_epoch == land_epoch
-            && (!self.follows_mirror || self.mirror_epoch == mirror_epoch)
-            && general_feedback
-            && self.dirty_crop_slots.is_empty()
-            && self.dirty_mip_chain_slots.is_empty()
-        {
-            return HeapCacheOutcome::HitNone;
-        }
         let (cur_raw_gmmu, cur_raw_host) = if self.unmapped_tic_slots.is_empty() {
             (self.raw_gmmu_gen, self.raw_host_epoch)
         } else {
@@ -1501,6 +1483,47 @@ impl CachedBindlessHeapState {
         };
         let raw_map_changed = !self.unmapped_tic_slots.is_empty()
             && (cur_raw_gmmu != self.raw_gmmu_gen || cur_raw_host != self.raw_host_epoch);
+        let static_fast_ok = if all_heap_armed {
+            (self.armed_invalidation_epoch.is_some() && cur_armed == self.armed_invalidation_epoch)
+                || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch)
+        } else {
+            // Even if the TIC or TSC pool is unarmed (e.g. mixed with writable pages), within the
+            // same GPFIFO submit with unchanged `global_write_epoch` and armed watches, nothing
+            // static in the heap can have changed.
+            self.unarmed_watch_indices.is_empty()
+                && (self.watched_ranges.is_empty()
+                    || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch))
+                && (header_pool.address.get() == 0
+                    || (self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
+                    || (self.tic_page_stamps.is_empty()
+                        && submit_seq != 0
+                        && self.tic_checked_submit_seq == submit_seq
+                        && cur_global.is_some()
+                        && cur_global == self.tic_checked_global))
+                && (sampler_pool.address.get() == 0
+                    || (self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
+                    || (self.tsc_page_stamps.is_empty()
+                        && submit_seq != 0
+                        && self.tsc_checked_submit_seq == submit_seq
+                        && cur_global.is_some()
+                        && cur_global == self.tsc_checked_global))
+        };
+        // O(1) ultra-fast path: when mappings, unmapped-slot probe gens, static heap epochs, and
+        // surface topology/mirror are all unchanged and no deferred crop/mip-chain copies are
+        // queued, skip allocating all scratch Vecs and `owed_bindings` work completely.
+        if !mapping_changed
+            && !raw_map_changed
+            && static_fast_ok
+            && self.topology_epoch == topology_epoch
+            && self.land_epoch == land_epoch
+            && (!self.follows_mirror || self.mirror_epoch == mirror_epoch)
+            && general_feedback
+            && self.dirty_crop_slots.is_empty()
+            && self.dirty_mip_chain_slots.is_empty()
+        {
+            self.last_drawn.clear();
+            return HeapCacheOutcome::HitNone;
+        }
         let mut inval_gpu_vas: Vec<(u64, u64)> = Vec::new();
         let mut inval_phys: Vec<(u64, u64)> = Vec::new();
         let incremental_inval = mapping_changed

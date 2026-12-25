@@ -63,6 +63,8 @@ struct Seen {
 pub(super) struct SeenSurfaces {
     by_image: FxHashMap<u64, Seen>,
     round: u64,
+    last_armed_epoch: Option<u64>,
+    last_host_epoch: Option<u64>,
 }
 
 impl SeenSurfaces {
@@ -77,22 +79,38 @@ impl SeenSurfaces {
     fn follow(&mut self, surfaces: &SurfaceList, bus: &dyn GpuMemoryBus) -> Stretches {
         self.round = self.round.wrapping_add(1);
         let round = self.round;
+        // Capture epochs before validating so any concurrent invalidation is caught next call.
+        let cur_armed = bus.armed_invalidation_epoch();
+        let cur_host = bus.host_mapping_epoch();
+        let armed_clean = cur_armed.is_some()
+            && cur_armed == self.last_armed_epoch
+            && cur_host == self.last_host_epoch;
         let mut changed: Vec<Arc<[(u64, u64)]>> = Vec::new();
         for surface in surfaces.iter() {
             let ranges = &surface.key.phys_ranges;
             let drawn = surface.dirty_on_gpu;
-            let usable = drawn
-                || (!surface.page_stamps.is_empty()
-                    && bus.validate_gpu_page_epochs(&surface.page_stamps));
             match self.by_image.entry(surface.image_id) {
                 Entry::Occupied(mut seen) => {
                     let seen = seen.get_mut();
+                    let usable = if drawn {
+                        true
+                    } else if surface.page_stamps.is_empty() {
+                        false
+                    } else if armed_clean && !seen.drawn && seen.usable {
+                        // Already validated with RO stamps at the exact same armed/host epochs.
+                        true
+                    } else {
+                        bus.validate_gpu_page_epochs(&surface.page_stamps)
+                    };
                     if (seen.drawn, seen.usable) != (drawn, usable) {
                         changed.push(Arc::clone(ranges));
                     }
                     (seen.drawn, seen.usable, seen.round) = (drawn, usable, round);
                 }
                 Entry::Vacant(place) => {
+                    let usable = drawn
+                        || (!surface.page_stamps.is_empty()
+                            && bus.validate_gpu_page_epochs(&surface.page_stamps));
                     changed.push(Arc::clone(ranges));
                     place.insert(Seen {
                         ranges: Arc::clone(ranges),
@@ -109,6 +127,8 @@ impl SeenSurfaces {
             }
             seen.round == round
         });
+        self.last_armed_epoch = cur_armed;
+        self.last_host_epoch = cur_host;
         Stretches::new(changed.iter().flat_map(|ranges| ranges.iter()))
     }
 

@@ -114,21 +114,22 @@ impl VkMaxwell3dSink {
         let &[(frame, PAGE_BYTES)] = &*phys else {
             return Ok(false);
         };
-        let page = match report.value {
-            Maxwell3dReportValue::ZPass(_) => self.zpass_reports.page_id((page_va, frame)),
+        let (page, require_existing) = match report.value {
+            Maxwell3dReportValue::ZPass(_) => (self.zpass_reports.page_id((page_va, frame)), false),
             // Only waits when the page does: writing it at once would make this thread wait for the
             // draws that the reports beside it count.
-            Maxwell3dReportValue::Known(_) => self
-                .zpass_reports
-                .known_page_id((page_va, frame))
-                .filter(|&page| self.dirty_ssbos.has_record(page)),
+            Maxwell3dReportValue::Known(_) => {
+                (self.zpass_reports.known_page_id((page_va, frame)), true)
+            }
         };
         let Some(page) = page else {
             return Ok(false);
         };
         // Bytes the GPU wrote there before the report must reach memory first.
         if self.dirty_surfaces.overlaps(&phys)
-            || self.dirty_ssbos.page_has_other_record(page, frame)
+            || !self
+                .dirty_ssbos
+                .check_report_page(page, frame, require_existing)
         {
             return Ok(false);
         }

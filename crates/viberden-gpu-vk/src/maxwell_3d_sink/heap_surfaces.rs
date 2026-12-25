@@ -166,6 +166,9 @@ impl CachedBindlessHeapState {
         bus: &dyn GpuMemoryBus,
     ) -> Result<RematchedSlots, TooManySlots> {
         let changed = self.seen_surfaces.follow(surfaces, bus);
+        if !everything && changed.0.is_empty() {
+            return Ok(self.no_rematched_slots());
+        }
         let touched = |ranges: &[(u64, u64)]| everything || changed.overlap(ranges);
         let there: Vec<&ResidentSurfaceSnapshot> = surfaces
             .iter()

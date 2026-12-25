@@ -2934,13 +2934,11 @@ impl WorkerState {
                             *slot = Some(err.to_string());
                         }
                     }
-                    // Coalesce proactive ZPass report submission to every 4th submit (plus frame
-                    // present) to avoid 30+ extra tiny `vkQueueSubmit`s per frame while still
-                    // landing query pages asynchronously before CPU faults.
-                    if (self.report_submit_tick & 3) == 0 {
-                        let done = session.submit_recorded_reports();
-                        self.note_async_error(done);
-                    }
+                    // Proactively submit recorded ZPass reports at submit end so the GPU finishes
+                    // them asynchronously before guest CPU threads fault on report pages (avoids
+                    // 250us idle-timer flush storms and CPU read-trap stalls).
+                    let done = session.submit_recorded_reports();
+                    self.note_async_error(done);
                     self.sync_resident_batch_flushes();
                 }
                 self.eager_land_armed = true;

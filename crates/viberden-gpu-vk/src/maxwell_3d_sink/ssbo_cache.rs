@@ -1549,11 +1549,15 @@ impl SsboContentCache {
         if !self.dirty_ssbos.has_pending_syncs() {
             return;
         }
-        for (entry_base, content_id) in self.dirty_ssbos.take_host_syncs() {
+        for (entry_base, content_id, landed_regions) in self.dirty_ssbos.take_host_syncs() {
             let owes = self.dirty_ssbos.owes_memory(content_id);
             if let Some(entry) = self.window_of(entry_base, content_id) {
                 entry.gpu_dirty &= owes;
-                entry.region_epochs = ArmedRegionEpochs::NONE;
+                if landed_regions.is_empty() {
+                    entry.region_epochs = ArmedRegionEpochs::NONE;
+                } else {
+                    entry.region_epochs.invalidate_regions(&landed_regions);
+                }
                 entry.armed_invalidation_epoch = None;
                 entry.hot_checked_submit_seq = 0;
             }

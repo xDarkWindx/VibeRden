@@ -56,18 +56,40 @@ impl ArmedRegionEpochs {
         bus: &dyn GpuMemoryBus,
         regions: impl IntoIterator<Item = usize>,
     ) -> Self {
-        let mut regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
+        let mut regs = [0usize; 64];
         let mut len = 0usize;
+        let mut overflow: Vec<usize> = Vec::new();
         for reg in regions {
+            if !overflow.is_empty() {
+                if overflow.last() != Some(&reg) {
+                    overflow.push(reg);
+                }
+                continue;
+            }
             let tracked = regs.get(..len).unwrap_or(&regs);
             if tracked.last() == Some(&reg) || tracked.contains(&reg) {
                 continue;
             }
-            let Some(slot) = regs.get_mut(len) else {
-                return Self::NONE;
-            };
-            *slot = reg;
-            len = len.saturating_add(1);
+            if let Some(slot) = regs.get_mut(len) {
+                *slot = reg;
+                len = len.saturating_add(1);
+            } else {
+                overflow.reserve(128);
+                overflow.extend_from_slice(&regs);
+                overflow.push(reg);
+            }
+        }
+        if !overflow.is_empty() {
+            overflow.sort_unstable();
+            overflow.dedup();
+            let mut pairs = Vec::with_capacity(overflow.len());
+            for reg in overflow {
+                let Some(ep) = read_armed_region_epoch(bus, reg) else {
+                    return Self::NONE;
+                };
+                pairs.push((reg, ep));
+            }
+            return Self(RegionEpochs::Many(pairs.into_boxed_slice()));
         }
         match len {
             0 => Self::NONE,
@@ -90,14 +112,21 @@ impl ArmedRegionEpochs {
         bus: &dyn GpuMemoryBus,
         stamp_slices: &[&[(PageIndex, ContentEpoch)]],
     ) -> Self {
-        let mut regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
+        let mut regs = [0usize; 64];
         let mut len = 0usize;
         let mut is_sorted = true;
+        let mut overflow: Vec<usize> = Vec::new();
         for &stamps in stamp_slices {
             for &(page, _) in stamps {
                 let Ok(reg) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
                     return Self::NONE;
                 };
+                if !overflow.is_empty() {
+                    if overflow.last() != Some(&reg) {
+                        overflow.push(reg);
+                    }
+                    continue;
+                }
                 if len > 0 {
                     let last = regs[len.saturating_sub(1)];
                     if reg == last {
@@ -116,12 +145,27 @@ impl ArmedRegionEpochs {
                         }
                     }
                 }
-                let Some(slot) = regs.get_mut(len) else {
+                if let Some(slot) = regs.get_mut(len) {
+                    *slot = reg;
+                    len = len.saturating_add(1);
+                } else {
+                    overflow.reserve(256);
+                    overflow.extend_from_slice(&regs);
+                    overflow.push(reg);
+                }
+            }
+        }
+        if !overflow.is_empty() {
+            overflow.sort_unstable();
+            overflow.dedup();
+            let mut pairs = Vec::with_capacity(overflow.len());
+            for reg in overflow {
+                let Some(ep) = read_armed_region_epoch(bus, reg) else {
                     return Self::NONE;
                 };
-                *slot = reg;
-                len = len.saturating_add(1);
+                pairs.push((reg, ep));
             }
+            return Self(RegionEpochs::Many(pairs.into_boxed_slice()));
         }
         match len {
             0 => Self::NONE,
@@ -233,6 +277,29 @@ impl ArmedRegionEpochs {
             }
         }
     }
+
+    /// Forces the next region scan to inspect `regions` without discarding tracked epochs for
+    /// all other untouched regions of a large SSBO window.
+    pub(super) fn invalidate_regions(&mut self, regions: &[usize]) {
+        if regions.is_empty() {
+            return;
+        }
+        match &mut self.0 {
+            RegionEpochs::None => {}
+            RegionEpochs::One(reg, ep) => {
+                if regions.contains(reg) {
+                    *ep = u64::MAX;
+                }
+            }
+            RegionEpochs::Many(pairs) => {
+                for (reg, ep) in pairs.iter_mut() {
+                    if regions.contains(reg) {
+                        *ep = u64::MAX;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -247,13 +314,20 @@ impl RegionEpochs {
     pub(super) const MAX_TRACKED_REGIONS: usize = 512;
 
     pub(super) fn capture(bus: &dyn GpuMemoryBus, stamps: &[(PageIndex, ContentEpoch)]) -> Self {
-        let mut regs = [0usize; Self::MAX_TRACKED_REGIONS];
+        let mut regs = [0usize; 64];
         let mut len = 0usize;
         let mut is_sorted = true;
+        let mut overflow: Vec<usize> = Vec::new();
         for &(page, _) in stamps {
             let Ok(reg) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
                 return Self::None;
             };
+            if !overflow.is_empty() {
+                if overflow.last() != Some(&reg) {
+                    overflow.push(reg);
+                }
+                continue;
+            }
             if len > 0 {
                 let last = regs[len.saturating_sub(1)];
                 if reg == last {
@@ -272,11 +346,26 @@ impl RegionEpochs {
                     }
                 }
             }
-            let Some(slot) = regs.get_mut(len) else {
-                return Self::None;
-            };
-            *slot = reg;
-            len = len.saturating_add(1);
+            if let Some(slot) = regs.get_mut(len) {
+                *slot = reg;
+                len = len.saturating_add(1);
+            } else {
+                overflow.reserve(256);
+                overflow.extend_from_slice(&regs);
+                overflow.push(reg);
+            }
+        }
+        if !overflow.is_empty() {
+            overflow.sort_unstable();
+            overflow.dedup();
+            let mut pairs = Vec::with_capacity(overflow.len());
+            for reg in overflow {
+                let Some(ep) = bus.physical_region_write_epoch(reg) else {
+                    return Self::None;
+                };
+                pairs.push((reg, ep));
+            }
+            return Self::Many(pairs.into_boxed_slice());
         }
         match len {
             0 => Self::None,

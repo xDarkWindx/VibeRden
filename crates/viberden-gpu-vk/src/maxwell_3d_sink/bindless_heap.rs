@@ -1487,10 +1487,11 @@ impl CachedBindlessHeapState {
             (self.armed_invalidation_epoch.is_some() && cur_armed == self.armed_invalidation_epoch)
                 || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch)
         } else {
-            // Even if the TIC or TSC pool is unarmed (e.g. mixed with writable pages), within the
-            // same GPFIFO submit with unchanged `global_write_epoch` and armed watches, nothing
-            // static in the heap can have changed.
-            self.unarmed_watch_indices.is_empty()
+            // Even if the TIC/TSC pool or a watched slot is unarmed, when `global_write_epoch`
+            // (and same-submit checks) plus armed watches are unchanged, nothing static changed.
+            let unarmed_watches_ok = self.unarmed_watch_indices.is_empty()
+                || (self.global_write_epoch.is_some() && cur_global == self.global_write_epoch);
+            unarmed_watches_ok
                 && (self.watched_ranges.is_empty()
                     || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch))
                 && (header_pool.address.get() == 0

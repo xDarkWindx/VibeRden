@@ -3195,6 +3195,9 @@ impl MaxwellFrontExecutor {
             }
         }
 
+        if !self.front_qmd_current && sink.back_consumed_seq() >= sink.current_seq() {
+            self.try_retake_front_qmd_scheduler();
+        }
         let mut params = std::mem::take(&mut self.front_compute_macro_params);
         let offset =
             usize::from(macro_method.wrapping_sub(maxwell_compute_reg::MACRO_REGISTERS_START));
@@ -3392,6 +3395,9 @@ impl MaxwellFrontExecutor {
         op_seq: u64,
         sink: &mut dyn BackOpSink,
     ) -> bool {
+        if !self.front_qmd_current && sink.back_consumed_seq() >= sink.current_seq() {
+            self.try_retake_front_qmd_scheduler();
+        }
         if !self.front_qmd_current {
             sink.note_qmd_diag(3);
             return false;

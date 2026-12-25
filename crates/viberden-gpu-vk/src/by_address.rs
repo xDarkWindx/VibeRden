@@ -149,6 +149,14 @@ impl<T: Copy + Ord> ByAddress<T> {
         stretches(ranges).any(|(start, end)| self.between(start, end).next().is_some())
     }
 
+    /// Whether any id other than `exclude` occupies a byte of `ranges` (zero allocation).
+    pub(crate) fn any_other_on(&self, ranges: &Ranges, exclude: T) -> bool {
+        stretches(ranges).any(|(start, end)| {
+            self.between(start, end)
+                .any(|stretch| stretch.there.iter().any(|&id| id != exclude))
+        })
+    }
+
     fn between(&self, start: u64, end: u64) -> impl Iterator<Item = &Stretch<T>> {
         self.0
             .range(..end)

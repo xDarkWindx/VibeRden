@@ -2364,38 +2364,28 @@ impl<T, L> HostMemory<T, L> {
         if work_seq == WorkSeq::ZERO {
             return Err(PageLedgerError::InvalidWritePos.into());
         }
-        let mut intervals: Vec<(u64, u64)> = Vec::new();
-        let mut unique_pages: Vec<PageIndex> = Vec::new();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
         for &(paddr, len) in ranges {
             if len.is_zero() {
                 continue;
             }
             let _ = self.device_memory.validate_physical_range(paddr, len)?;
-            let (start_page, end_page) = page_span_for_range(paddr, len)
+            let _ = page_span_for_range(paddr, len)
                 .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
             let start = paddr.get();
-            let end = start.saturating_add(len.get());
-            intervals.push((start, end));
-            for page_idx in start_page..end_page {
-                unique_pages.push(PageIndex::new(page_idx));
-            }
+            merged.push((start, start.saturating_add(len.get())));
         }
-        if intervals.is_empty() {
+        if merged.is_empty() {
             return Ok(());
         }
-        intervals.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
-        for (start, end) in intervals {
-            if let Some(last) = merged.last_mut()
-                && start <= last.1
-            {
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
+        merged.sort_unstable();
+        merged.dedup_by(|next, last| {
+            let joined = next.0 <= last.1;
+            if joined {
+                last.1 = last.1.max(next.1);
             }
-        }
-        unique_pages.sort_unstable();
-        unique_pages.dedup();
+            joined
+        });
 
         let mut state = self.lock_gate()?;
         let owner = ProducerOwner::Image(image_handle);

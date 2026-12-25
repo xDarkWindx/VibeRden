@@ -584,7 +584,7 @@ fn make_data_harness(
 
 #[test]
 fn verify_base_ordered_load_store_alignment_b1() {
-    // All ordered loads/stores at misaligned X1 = 0x2001 MUST fault Alignment with PC = 0x1000,
+    // All ordered loads/stores across sixteen bytes MUST fault Alignment with PC = 0x1000,
     // X0 = 42 intact, and 0 bytes written.
     let misaligned_cases: [(u32, u64, MemoryAccessKind); 9] = [
         (0xC89F_FC20, 8, MemoryAccessKind::Write), // STLR  X0, [X1]
@@ -604,7 +604,7 @@ fn verify_base_ordered_load_store_alignment_b1() {
             ..CpuContext::default()
         };
         ctx.x[0] = 42;
-        ctx.x[1] = 0x2001;
+        ctx.x[1] = 0x200F;
         let (_mon, mut h) = make_data_harness(&[opcode], &ctx, None);
         let halt = h.step_once().expect("ordered misaligned fault must match");
         assert_eq!(
@@ -612,7 +612,7 @@ fn verify_base_ordered_load_store_alignment_b1() {
             HaltReason::MemoryFault {
                 pc: BASE_PC,
                 fault: CpuMemoryFault {
-                    addr: GuestVAddr::new(0x2001),
+                    addr: GuestVAddr::new(0x200F),
                     size: ByteLen::new(size),
                     access,
                     kind: MemoryFaultKind::Alignment,
@@ -787,7 +787,7 @@ fn verify_base_llsc_cas_and_lse_aligned_d19() {
 }
 
 #[test]
-fn verify_base_misaligned_lse_rmw_b1() {
+fn verify_base_lse_rmw_across_and_within_sixteen_bytes_b1() {
     let cases: [(&str, u32); 3] = [
         ("LDADD X0, X2, [X1]", 0xF820_0022),
         ("SWP X0, X2, [X1]", 0xF820_8022),
@@ -799,19 +799,19 @@ fn verify_base_misaligned_lse_rmw_b1() {
             ..CpuContext::default()
         };
         ctx.x[0] = 42;
-        ctx.x[1] = 0x2001;
+        ctx.x[1] = 0x2009;
         ctx.x[2] = 0xDEAD_BEEF;
 
         let (_mon, mut h) = make_data_harness(&[insn], &ctx, None);
-        let halt = h
-            .step_once()
-            .unwrap_or_else(|e| panic!("{name} misaligned must match between interp and JIT: {e}"));
+        let halt = h.step_once().unwrap_or_else(|e| {
+            panic!("{name} across the block must match between interp and JIT: {e}")
+        });
         assert_eq!(
             halt,
             HaltReason::MemoryFault {
                 pc: BASE_PC,
                 fault: CpuMemoryFault {
-                    addr: GuestVAddr::new(0x2001),
+                    addr: GuestVAddr::new(0x2009),
                     size: ByteLen::new(8),
                     access: MemoryAccessKind::Read,
                     kind: MemoryFaultKind::Alignment,
@@ -829,6 +829,20 @@ fn verify_base_misaligned_lse_rmw_b1() {
         assert_eq!(cand_ctx.x[2], 0xDEAD_BEEF);
         assert!(h.ref_env().memory().written_bytes().is_empty());
         assert!(h.cand_env().memory().written_bytes().is_empty());
+
+        // Not aligned either, but within one block: the same work in both.
+        ctx.x[0] = 0x1100;
+        ctx.x[1] = 0x2001;
+        let data = 0x0011_u64.to_le_bytes();
+        let memory = Some((GuestVAddr::new(0x2002), &data[..]));
+        let (_mon, mut h) = make_data_harness(&[insn], &ctx, memory);
+        let halt = h
+            .step_once()
+            .unwrap_or_else(|e| panic!("{name} within the block must match: {e}"));
+        assert_eq!(halt, HaltReason::StepComplete, "{name}");
+        let written = h.cand_env().memory().written_bytes();
+        assert_eq!(written, h.ref_env().memory().written_bytes(), "{name}");
+        assert!(!written.is_empty(), "{name}");
     }
 }
 
@@ -1854,7 +1868,7 @@ fn verify_base_trap_tick_debit_d64() {
             "align_fault_data_at_pc0",
             BASE_PC,
             &[LDAR_X0_X1],
-            0x2001,
+            0x2009,
             1,
             0,
             0,
@@ -1863,7 +1877,7 @@ fn verify_base_trap_tick_debit_d64() {
             "nop_then_align_fault_data",
             BASE_PC,
             &[NOP, LDAR_X0_X1],
-            0x2001,
+            0x2009,
             2,
             1,
             0, // mid-block MemoryAbort in run()

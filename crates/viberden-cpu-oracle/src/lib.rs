@@ -343,29 +343,29 @@ mod tests {
         mem.map_page(GuestVAddr::new(0x2000), PagePerms::RW);
         let mut env = OracleEnv::new(mem, 100);
 
-        // Misaligned exclusive reads and writes return Alignment fault.
+        // Exclusive reads and writes across sixteen bytes return an Alignment fault.
         assert_eq!(
-            env.read_exclusive_u16(GuestVAddr::new(0x2001)),
+            env.read_exclusive_u16(GuestVAddr::new(0x200F)),
             Err(CpuMemoryFault {
-                addr: GuestVAddr::new(0x2001),
+                addr: GuestVAddr::new(0x200F),
                 size: ByteLen::new(2),
                 access: MemoryAccessKind::Read,
                 kind: MemoryFaultKind::Alignment,
             })
         );
         assert_eq!(
-            env.read_exclusive_u32(GuestVAddr::new(0x2002)),
+            env.read_exclusive_u32(GuestVAddr::new(0x200E)),
             Err(CpuMemoryFault {
-                addr: GuestVAddr::new(0x2002),
+                addr: GuestVAddr::new(0x200E),
                 size: ByteLen::new(4),
                 access: MemoryAccessKind::Read,
                 kind: MemoryFaultKind::Alignment,
             })
         );
         assert_eq!(
-            env.read_exclusive_u64(GuestVAddr::new(0x2004)),
+            env.read_exclusive_u64(GuestVAddr::new(0x200C)),
             Err(CpuMemoryFault {
-                addr: GuestVAddr::new(0x2004),
+                addr: GuestVAddr::new(0x200C),
                 size: ByteLen::new(8),
                 access: MemoryAccessKind::Read,
                 kind: MemoryFaultKind::Alignment,
@@ -381,9 +381,9 @@ mod tests {
             })
         );
         assert_eq!(
-            env.write_exclusive_u32(GuestVAddr::new(0x2002), 1, 0),
+            env.write_exclusive_u32(GuestVAddr::new(0x200E), 1, 0),
             Err(CpuMemoryFault {
-                addr: GuestVAddr::new(0x2002),
+                addr: GuestVAddr::new(0x200E),
                 size: ByteLen::new(4),
                 access: MemoryAccessKind::Write,
                 kind: MemoryFaultKind::Alignment,

@@ -22,7 +22,7 @@ pub use core::{CodeStats, CpuControlError, CpuCore, CpuCoreA32, CpuStateError};
 pub use env::{CpuEnv, DataCacheOp, InstructionCacheOp};
 pub use halt::{
     ActiveInterrupts, CpuMemoryFault, HaltReason, InternalFaultKind, InterruptMask,
-    MemoryAccessKind, MemoryFaultKind,
+    MemoryAccessKind, MemoryFaultKind, is_single_copy_atomic,
 };
 pub use interrupt::{
     CpuInterruptController, CpuInterruptHandle, InterruptControlError, InterruptWake,

@@ -2274,14 +2274,14 @@ fn cpu_adapter_dc_zva_and_read_code() {
     );
 }
 
-/// `[B2]` Unaligned exclusive ops fault with `Alignment` without mutating state or reservations,
-/// while unaligned ordinary accesses remain valid and invalidate both crossed granules.
+/// `[B2]` Exclusive ops across sixteen bytes fault with `Alignment` without mutating state or
+/// reservations, while ordinary accesses there remain valid and invalidate both crossed granules.
 #[expect(
     clippy::too_many_lines,
-    reason = "Covers all unaligned exclusive widths, invalid widths, reservation preservation, and unaligned ordinary cross-granule invalidation."
+    reason = "Covers all exclusive widths, invalid widths, reservation preservation, and ordinary cross-granule invalidation."
 )]
 #[test]
-fn b2_unaligned_exclusive_faults_and_unaligned_ordinary_preserved() {
+fn b2_exclusive_across_sixteen_bytes_faults_and_ordinary_preserved() {
     let host = HostMemory::new(
         small_config(4, 4, 32, 4),
         FlatGuestMap::new(),
@@ -2342,13 +2342,13 @@ fn b2_unaligned_exclusive_faults_and_unaligned_ordinary_preserved() {
         })
     );
 
-    // Unaligned read_exclusive_u16/u32/u64/u128 (including 0x103C crossing 64B granule boundary)
+    // read_exclusive_u16/u32/u64/u128 across 16 bytes (0x103C also crosses a 64B granule)
     // fault with Alignment and never arm a reservation.
     let cross_64 = GuestVAddr::new(0x103C);
     assert_eq!(
-        cpu0.read_exclusive_u16(GuestVAddr::new(0x1001)),
+        cpu0.read_exclusive_u16(GuestVAddr::new(0x100F)),
         Err(CpuMemoryFault {
-            addr: GuestVAddr::new(0x1001),
+            addr: GuestVAddr::new(0x100F),
             size: ByteLen::new(2),
             access: MemoryAccessKind::Read,
             kind: MemoryFaultKind::Alignment,
@@ -2364,9 +2364,9 @@ fn b2_unaligned_exclusive_faults_and_unaligned_ordinary_preserved() {
         })
     );
     assert_eq!(
-        cpu0.read_exclusive_u32(GuestVAddr::new(0x1002)),
+        cpu0.read_exclusive_u32(GuestVAddr::new(0x100E)),
         Err(CpuMemoryFault {
-            addr: GuestVAddr::new(0x1002),
+            addr: GuestVAddr::new(0x100E),
             size: ByteLen::new(4),
             access: MemoryAccessKind::Read,
             kind: MemoryFaultKind::Alignment,
@@ -2400,7 +2400,7 @@ fn b2_unaligned_exclusive_faults_and_unaligned_ordinary_preserved() {
     );
     let _ = drain_entries(&host);
 
-    // Arm a valid reservation on CPU0 at 0x1000, then issue unaligned write_exclusive_u16/u32/u64/u128.
+    // Arm a valid reservation on CPU0 at 0x1000, then issue write_exclusive_u16/u32/u64/u128 across 16 bytes.
     let expected_0 = cpu0.read_exclusive_u64(v_base).unwrap();
     let expected_res = Some(ExclusiveReservation::from_paddr(p_base));
     assert_eq!(host.exclusive_monitor().reservation_of(0), expected_res);
@@ -2408,18 +2408,18 @@ fn b2_unaligned_exclusive_faults_and_unaligned_ordinary_preserved() {
     let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
 
     assert_eq!(
-        cpu0.write_exclusive_u16(GuestVAddr::new(0x1001), 0x1234, 0xA5A5),
+        cpu0.write_exclusive_u16(GuestVAddr::new(0x100F), 0x1234, 0xA5A5),
         Err(CpuMemoryFault {
-            addr: GuestVAddr::new(0x1001),
+            addr: GuestVAddr::new(0x100F),
             size: ByteLen::new(2),
             access: MemoryAccessKind::Write,
             kind: MemoryFaultKind::Alignment,
         })
     );
     assert_eq!(
-        cpu0.write_exclusive_u32(GuestVAddr::new(0x1002), 0x1234_5678, 0xA5A5_A5A5),
+        cpu0.write_exclusive_u32(GuestVAddr::new(0x100E), 0x1234_5678, 0xA5A5_A5A5),
         Err(CpuMemoryFault {
-            addr: GuestVAddr::new(0x1002),
+            addr: GuestVAddr::new(0x100E),
             size: ByteLen::new(4),
             access: MemoryAccessKind::Write,
             kind: MemoryFaultKind::Alignment,
@@ -2486,6 +2486,75 @@ fn b2_unaligned_exclusive_faults_and_unaligned_ordinary_preserved() {
     let wide = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10_u128;
     assert_eq!(cpu0.write_u128(cross_64, wide), Ok(()));
     assert_eq!(cpu0.read_u128(cross_64), Ok(wide));
+}
+
+/// Atomics of the guest work wherever their bytes are in one aligned block of 16, for all cores at
+/// once and without touching what is around them.
+#[test]
+fn exclusives_need_no_alignment_within_sixteen_bytes() {
+    const EACH: u16 = 20_000;
+    let host = HostMemory::new(
+        small_config(4, 4, 32, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let base = 0x1000_u64;
+    let paddr = GuestPAddr::new(base);
+    host.translator()
+        .map_pages(GuestVAddr::new(base), paddr, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    for core in [0, 1] {
+        host.register_writer(WriterId::CpuCore(core)).unwrap();
+    }
+    host.set_write_log_discard(true);
+    for inline in [false, true] {
+        host.set_fastmem_inline_exclusives(inline);
+        host.device_memory()
+            .write_physical(paddr, &[0; 32])
+            .unwrap();
+        // u16 at 1, u32 at 5 and u64 at 23, which every core counts up.
+        std::thread::scope(|scope| {
+            for core in [0_u8, 1] {
+                let host = &host;
+                scope.spawn(move || {
+                    let mut cpu = HostCpuMemoryAdapter::new(host, core, 1000, 19_200_000).unwrap();
+                    let at = |offset: u64| GuestVAddr::new(base + offset);
+                    for _ in 0..EACH {
+                        loop {
+                            let old = cpu.read_exclusive_u16(at(1)).unwrap();
+                            if (cpu.write_exclusive_u16(at(1), old.wrapping_add(1), old)).unwrap() {
+                                break;
+                            }
+                        }
+                        loop {
+                            let old = cpu.read_exclusive_u32(at(5)).unwrap();
+                            if (cpu.write_exclusive_u32(at(5), old + 0x1_0001, old)).unwrap() {
+                                break;
+                            }
+                        }
+                        loop {
+                            let old = cpu.read_exclusive_u64(at(23)).unwrap();
+                            if (cpu.write_exclusive_u64(at(23), old + 0x1_0000_0001, old)).unwrap()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let count = 2 * EACH;
+        let mut expected = [0_u8; 32];
+        expected[1..3].copy_from_slice(&count.to_le_bytes());
+        expected[5..9].copy_from_slice(&(u32::from(count) * 0x1_0001).to_le_bytes());
+        expected[23..31].copy_from_slice(&(u64::from(count) * 0x1_0000_0001).to_le_bytes());
+        assert_eq!(
+            read_phys_vec(host.device_memory(), paddr, 32),
+            expected,
+            "inline {inline}"
+        );
+    }
 }
 
 /// `[D6]` `PhysicalExclusiveMonitor::poison_errors()` starts at 0 and increments on every poisoned lock.

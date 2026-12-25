@@ -511,8 +511,8 @@ impl DeviceMemory {
         }
     }
 
-    /// Atomically compares and exchanges an aligned `1`, `2`, `4`, `8`, or `16`-byte value in
-    /// physical RAM (`SeqCst`), marking the containing guest page dirty on success.
+    /// Atomically compares and exchanges a `1`, `2`, `4`, `8`, or `16`-byte value within an aligned
+    /// block of 16 in physical RAM (`SeqCst`), marking the containing guest page dirty on success.
     ///
     /// Synchronizes coherently with concurrent fastmem guest CPU cores executing hardware
     /// `lock cmpxchg` / `lock cmpxchg16b` over the shared backing section.
@@ -523,24 +523,26 @@ impl DeviceMemory {
         desired: &[u8],
     ) -> Result<bool, HostMemoryError> {
         let len_usize = desired.len();
+        let len = u64::try_from(len_usize).unwrap_or(u64::MAX);
         if expected.len() != len_usize
             || !matches!(len_usize, 1 | 2 | 4 | 8 | 16)
-            || (paddr.get() & u64::try_from(len_usize).unwrap_or(1).saturating_sub(1)) != 0
+            || (paddr.get() & 15).saturating_add(len) > 16
         {
             return Err(HostMemoryError::PhysicalRangeOverflow {
                 paddr,
-                len: ByteLen::new(u64::try_from(len_usize).unwrap_or(u64::MAX)),
+                len: ByteLen::new(len),
             });
         }
-        let (start, end) = self.validate_physical_range(
-            paddr,
-            ByteLen::new(u64::try_from(len_usize).unwrap_or(u64::MAX)),
-        )?;
+        let (start, end) = self.validate_physical_range(paddr, ByteLen::new(len))?;
         let base = self.atomic_slice().as_ptr();
         // SAFETY: `self` owns a page-aligned (`>= 4096` B) live backing allocation covering
-        // `[start, end)`, and `start` is naturally aligned for `len_usize`.
+        // `[start, end)`.
         let cell_ptr = unsafe { base.add(start) };
         let ok = match len_usize {
+            2 | 4 | 8 if !paddr.get().is_multiple_of(len) => {
+                // SAFETY: `[start, end)` is live backing, and within an aligned block of 16.
+                unsafe { compare_exchange_unaligned(cell_ptr, expected, desired) }
+            }
             1 => {
                 let Some((&exp, &des)) = expected.first().zip(desired.first()) else {
                     return Ok(false);
@@ -559,11 +561,11 @@ impl DeviceMemory {
                 };
                 #[expect(
                     clippy::cast_ptr_alignment,
-                    reason = "the address was checked against the access size above, and the backing is page aligned"
+                    reason = "the first arm took the addresses that are not aligned, and the backing is page aligned"
                 )]
                 let typed = cell_ptr.cast::<u16>().cast_mut();
-                // SAFETY: `cell_ptr` is 2-byte aligned and valid for 2 bytes; `DeviceMemory`
-                // never creates `&mut` references over its backing.
+                // SAFETY: `cell_ptr` is 2-byte aligned, as the first arm took the others, and valid
+                // for 2 bytes; `DeviceMemory` never creates `&mut` references over its backing.
                 let atomic = unsafe { AtomicU16::from_ptr(typed) };
                 atomic
                     .compare_exchange(
@@ -582,11 +584,11 @@ impl DeviceMemory {
                 };
                 #[expect(
                     clippy::cast_ptr_alignment,
-                    reason = "the address was checked against the access size above, and the backing is page aligned"
+                    reason = "the first arm took the addresses that are not aligned, and the backing is page aligned"
                 )]
                 let typed = cell_ptr.cast::<u32>().cast_mut();
-                // SAFETY: `cell_ptr` is 4-byte aligned and valid for 4 bytes; `DeviceMemory`
-                // never creates `&mut` references over its backing.
+                // SAFETY: `cell_ptr` is 4-byte aligned, as the first arm took the others, and valid
+                // for 4 bytes; `DeviceMemory` never creates `&mut` references over its backing.
                 let atomic = unsafe { AtomicU32::from_ptr(typed) };
                 atomic
                     .compare_exchange(
@@ -605,11 +607,11 @@ impl DeviceMemory {
                 };
                 #[expect(
                     clippy::cast_ptr_alignment,
-                    reason = "the address was checked against the access size above, and the backing is page aligned"
+                    reason = "the first arm took the addresses that are not aligned, and the backing is page aligned"
                 )]
                 let typed = cell_ptr.cast::<u64>().cast_mut();
-                // SAFETY: `cell_ptr` is 8-byte aligned and valid for 8 bytes; `DeviceMemory`
-                // never creates `&mut` references over its backing.
+                // SAFETY: `cell_ptr` is 8-byte aligned, as the first arm took the others, and valid
+                // for 8 bytes; `DeviceMemory` never creates `&mut` references over its backing.
                 let atomic = unsafe { AtomicU64::from_ptr(typed) };
                 atomic
                     .compare_exchange(
@@ -862,6 +864,64 @@ unsafe fn atomic_bytes_equal_backing(src: *const AtomicU8, exp: *const u8, len: 
             .iter()
             .zip(exp_slice.iter())
             .all(|(s, &e)| s.load(Ordering::Relaxed) == e)
+    }
+}
+
+/// Compares and exchanges 2, 4 or 8 bytes wherever they are, in one step for all cores and for the
+/// generated code: the atomic types of Rust are for aligned addresses only.
+///
+/// # Safety
+///
+/// `cell` must be valid for as many bytes as `desired` has, all of them within an aligned block of
+/// 16, and no `&mut` reference may exist over them. `expected` must have as many bytes.
+unsafe fn compare_exchange_unaligned(
+    cell: *const AtomicU8,
+    expected: &[u8],
+    desired: &[u8],
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        let word = |bytes: &[u8]| {
+            (bytes.iter().rev()).fold(0_u64, |word, &byte| word << 8 | u64::from(byte))
+        };
+        let (old, new) = (word(expected), word(desired));
+        let equal: u8;
+        macro_rules! lock_cmpxchg {
+            ($pointer:literal, $form:literal) => {
+                // SAFETY: the caller promises valid bytes; within an aligned block of 16 they are in
+                // one cache line, where `lock` works without alignment.
+                unsafe {
+                    core::arch::asm!(
+                        concat!("lock cmpxchg ", $pointer, " ptr [{cell}], {new", $form, "}"),
+                        "sete {equal}",
+                        cell = in(reg) cell,
+                        new = in(reg) new,
+                        equal = lateout(reg_byte) equal,
+                        inout("rax") old => _,
+                        options(nostack),
+                    );
+                }
+            };
+        }
+        match desired.len() {
+            2 => lock_cmpxchg!("word", ":x"),
+            4 => lock_cmpxchg!("dword", ":e"),
+            _ => lock_cmpxchg!("qword", ""),
+        }
+        equal != 0
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        // As for 16 bytes: without generated code there is nobody to be in step with.
+        // SAFETY: the caller promises valid bytes.
+        let cells = unsafe { slice::from_raw_parts(cell, desired.len()) };
+        let equal = (cells.iter().zip(expected)).all(|(c, &e)| c.load(Ordering::SeqCst) == e);
+        if equal {
+            for (cell, &byte) in cells.iter().zip(desired) {
+                cell.store(byte, Ordering::SeqCst);
+            }
+        }
+        equal
     }
 }
 
@@ -1231,6 +1291,39 @@ mod tests {
             bytes: ByteLen::new(0),
         })?;
         DeviceMemory::new_aligned(ByteLen::new(dram_bytes_u64), align)
+    }
+
+    /// Nothing but the exchange itself keeps the two in step, as with generated code.
+    #[test]
+    fn an_exchange_is_one_step_wherever_the_bytes_are() {
+        const EACH: u32 = 30_000;
+        let memory = test_device_memory(1).unwrap();
+        for (offset, size) in [(1, 2), (4, 4), (5, 4), (8, 8), (7, 8)] {
+            let at = GuestPAddr::new(64 + offset);
+            memory.write_physical(at, &[0; 8]).unwrap();
+            let count_up = || {
+                for _ in 0..EACH {
+                    loop {
+                        let mut old = [0_u8; 8];
+                        memory.read_physical(at, &mut old[..size]).unwrap();
+                        let new = (u64::from_le_bytes(old) + 1).to_le_bytes();
+                        let swapped =
+                            memory.atomic_compare_exchange_bytes(at, &old[..size], &new[..size]);
+                        if swapped.unwrap() {
+                            break;
+                        }
+                    }
+                }
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(count_up);
+                scope.spawn(count_up);
+            });
+            let mut count = [0_u8; 8];
+            memory.read_physical(at, &mut count).unwrap();
+            let expected = u64::from(2 * EACH);
+            assert_eq!(u64::from_le_bytes(count), expected, "{size} at {offset}");
+        }
     }
 
     /// The guest expects it of every aligned access, whichever engine makes it.

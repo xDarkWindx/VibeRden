@@ -476,15 +476,14 @@ fn some_translated<const N: usize>() -> impl Iterator<Item = [bool; N]> {
 #[test]
 fn an_atomic_ends_the_reservations_of_either_engine() {
     let ram = GuestRam::new(2);
-    let (load, store, other, data) = (
-        ram.code(),
-        ram.code() + 0x100,
-        ram.code() + 0x200,
-        ram.data(),
-    );
+    let (load, store, other) = (ram.code(), ram.code() + 0x100, ram.code() + 0x200);
     ram.write_code(load, &LOAD);
     ram.write_code(store, &STORE);
-    for (name, programs) in EXCHANGES {
+    // Also not aligned, as Ocarina of Time does it.
+    let places = [ram.data(), ram.data() + 3];
+    for ((name, programs), data) in
+        (EXCHANGES.into_iter()).flat_map(|exchange| places.map(|data| (exchange, data)))
+    {
         let parts: Vec<u64> = (other..).step_by(0x40).take(programs.len()).collect();
         for (&at, program) in parts.iter().zip(programs) {
             ram.write_code(at, program);
@@ -493,7 +492,7 @@ fn an_atomic_ends_the_reservations_of_either_engine() {
             some_translated().flat_map(|case| [(case, false), (case, true)])
         {
             let case = format!(
-                "{name}, inline {inline}, translated: load {load_warm}, store {store_warm}, other {other_warm}"
+                "{name} at {data:#x}, inline {inline}, translated: load {load_warm}, store {store_warm}, other {other_warm}"
             );
             let mut cores = Cores::new(&ram, inline);
             let x1 = (1, data);
@@ -560,7 +559,6 @@ fn a_pair_of_any_width_goes_from_one_engine_to_the_other() {
     use viberden_host_mem::VmProtect;
 
     let ram = GuestRam::new(2);
-    let data = ram.data();
     let (ones, clear, call) = (ram.code() + 0x800, ram.code() + 0x840, ram.code() + 0x880);
     ram.write_code(ones, &LOAD);
     ram.write_code(clear, &[0xD503_3F5F, BRK]);
@@ -580,14 +578,17 @@ fn a_pair_of_any_width_goes_from_one_engine_to_the_other() {
         ram.write_code(at, &[load, BRK]);
         ram.write_code(at + 0x40, &[store, STORE[1]]);
     }
-    let x = [
-        (1, data),
-        (2, 0x1111_1111_1111_1111),
-        (5, 0x2222_2222_2222_2222),
-    ];
-    for ([load_warm, store_warm, between_warm], inline) in
-        some_translated().flat_map(|case| [(case, false), (case, true)])
+    for (([load_warm, store_warm, between_warm], inline), offset) in some_translated()
+        .flat_map(|case| [(case, false), (case, true)])
+        .flat_map(|case| [(case, 0), (case, 1)])
     {
+        let page = ram.data();
+        let data = page + offset;
+        let x = [
+            (1, data),
+            (2, 0x1111_1111_1111_1111),
+            (5, 0x2222_2222_2222_2222),
+        ];
         let mut cores = Cores::new(&ram, inline);
         if between_warm {
             cores.warm(0, clear, &[]);
@@ -595,8 +596,11 @@ fn a_pair_of_any_width_goes_from_one_engine_to_the_other() {
         }
         for (at, (_, _, each, registers)) in places() {
             let size = each * registers;
+            if size == 16 && offset != 0 {
+                continue;
+            }
             let case = format!(
-                "{registers} of {each} bytes at {at:#x}, inline {inline}, translated: load {load_warm}, store {store_warm}, between {between_warm}"
+                "{registers} of {each} bytes at {data:#x}, inline {inline}, translated: load {load_warm}, store {store_warm}, between {between_warm}"
             );
             if load_warm {
                 cores.warm(0, at, &x);
@@ -623,10 +627,10 @@ fn a_pair_of_any_width_goes_from_one_engine_to_the_other() {
                     cores.run(0, between, &[]);
                 }
                 // As for a page whose writes the memory model wants to see.
-                ram.arena.protect_range(data, ram.part, protect).unwrap();
+                ram.arena.protect_range(page, ram.part, protect).unwrap();
                 let status = cores.run(0, at + 0x40, &x).x[4];
                 ram.arena
-                    .protect_range(data, ram.part, VmProtect::ReadWrite)
+                    .protect_range(page, ram.part, VmProtect::ReadWrite)
                     .unwrap();
                 assert_eq!(status, u64::from(between.is_some()), "{case}");
                 let after: [u8; 16] = ram.read(data);
@@ -734,9 +738,9 @@ fn faults_are_those_of_the_translation() {
         assert!(matches!(translated.0, HaltReason::MemoryFault { .. }));
         assert_eq!(outcome(cold, pc, DATA), translated, "pc {pc:#x}");
     }
-    // Data without memory and not aligned. Here the translation of the fast mode does not say which
+    // Data without memory and across sixteen bytes. Here the translation of the fast mode does not say which
     // instruction it was, and the interpreter does.
-    for address in [0x9000, DATA + 4] {
+    for address in [0x9000, DATA + 12] {
         let (translated, _) = outcome(0, CODE, address);
         let (halt, ctx) = outcome(cold, CODE, address);
         let (

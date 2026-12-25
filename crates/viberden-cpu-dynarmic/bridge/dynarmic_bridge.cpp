@@ -405,8 +405,13 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
         }
     }
 
+    /// As `is_single_copy_atomic` in viberden-types: all bytes in one aligned block of 16.
+    static constexpr bool IsSingleCopyAtomic(Dynarmic::A64::VAddr vaddr, std::size_t size) noexcept {
+        return size <= 16 - (vaddr & 15);
+    }
+
     std::uint64_t MemoryReadOrdered(Dynarmic::A64::VAddr vaddr, std::size_t size) override {
-        if (size > 1 && (vaddr & (size - 1)) != 0) {
+        if (!IsSingleCopyAtomic(vaddr, size)) {
             ViberdenMemoryFaultOut fault{};
             fault.addr = vaddr;
             fault.size = static_cast<uint64_t>(size);
@@ -419,7 +424,7 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
     }
 
     void MemoryWriteOrdered(Dynarmic::A64::VAddr vaddr, std::uint64_t value, std::size_t size) override {
-        if (size > 1 && (vaddr & (size - 1)) != 0) {
+        if (!IsSingleCopyAtomic(vaddr, size)) {
             ViberdenMemoryFaultOut fault{};
             fault.addr = vaddr;
             fault.size = static_cast<uint64_t>(size);

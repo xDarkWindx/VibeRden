@@ -336,23 +336,6 @@ impl OracleEnv {
         std::mem::take(&mut self.ic_ops)
     }
 
-    fn check_exclusive_alignment(
-        addr: GuestVAddr,
-        size: u64,
-        access: MemoryAccessKind,
-    ) -> Result<(), CpuMemoryFault> {
-        let align_mask = size.saturating_sub(1);
-        if (addr.get() & align_mask) != 0 {
-            return Err(CpuMemoryFault {
-                addr,
-                size: ByteLen::new(size),
-                access,
-                kind: MemoryFaultKind::Alignment,
-            });
-        }
-        Ok(())
-    }
-
     fn invalidate_overlapping_exclusive(&mut self, addr: GuestVAddr, len: u64) {
         let Some(reserved) = self.exclusive_granule else {
             return;
@@ -382,7 +365,7 @@ impl OracleEnv {
         &mut self,
         addr: GuestVAddr,
     ) -> Result<[u8; N], CpuMemoryFault> {
-        Self::check_exclusive_alignment(addr, N as u64, MemoryAccessKind::Read)?;
+        CpuMemoryFault::check_atomic(addr, N as u64, MemoryAccessKind::Read)?;
         let bytes = self
             .memory
             .read_checked::<N>(addr, MemoryAccessKind::Read)?;
@@ -396,7 +379,7 @@ impl OracleEnv {
         value: [u8; N],
         expected: [u8; N],
     ) -> Result<bool, CpuMemoryFault> {
-        Self::check_exclusive_alignment(addr, N as u64, MemoryAccessKind::Write)?;
+        CpuMemoryFault::check_atomic(addr, N as u64, MemoryAccessKind::Write)?;
         let reserved = self.exclusive_granule.take();
         if reserved != Some(addr.get() & GRANULE_MASK) {
             return Ok(false);

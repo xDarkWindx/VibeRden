@@ -2,8 +2,8 @@
 
 use std::sync::atomic::{Ordering, fence};
 
-use viberden_types::addr::{ByteLen, GuestVAddr};
-use viberden_types::cpu::{CpuEnv, CpuMemoryFault, HaltReason, MemoryAccessKind, MemoryFaultKind};
+use viberden_types::addr::GuestVAddr;
+use viberden_types::cpu::{CpuEnv, CpuMemoryFault, HaltReason, MemoryAccessKind};
 
 use crate::core::{BlockOwner, ExclusiveReservation, ExecStep, InterpA64};
 use crate::decode::{DecodeOutcome, DecodedInst, low_u8};
@@ -313,19 +313,8 @@ fn check_align(
     size: u8,
     access: MemoryAccessKind,
 ) -> Result<(), HaltReason> {
-    let mask = u64::from(size).wrapping_sub(1);
-    if (addr.get() & mask) != 0 {
-        return Err(HaltReason::MemoryFault {
-            pc,
-            fault: CpuMemoryFault {
-                addr,
-                size: ByteLen::new(u64::from(size)),
-                access,
-                kind: MemoryFaultKind::Alignment,
-            },
-        });
-    }
-    Ok(())
+    CpuMemoryFault::check_atomic(addr, u64::from(size), access)
+        .map_err(|fault| HaltReason::MemoryFault { pc, fault })
 }
 
 /// Memory as the atomic instructions use it, with the reservation of the core that they run for.
@@ -696,9 +685,10 @@ fn exchange<M: ExclusiveMemory>(
 mod tests {
     use std::collections::HashMap;
 
+    use viberden_types::addr::ByteLen;
     use viberden_types::cpu::{
         ActiveInterrupts, CpuContext, CpuCore, CpuInterruptHandle, DataCacheOp, InstructionCacheOp,
-        InterruptMask,
+        InterruptMask, MemoryFaultKind,
     };
 
     use super::*;
@@ -1217,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_alignment_faults_before_env_and_preserves_reservation() {
+    fn an_access_across_sixteen_bytes_faults_before_env_and_preserves_reservation() {
         let mut core = InterpA64::with_context(CpuContext {
             pc: BASE_PC,
             ..CpuContext::default()
@@ -1236,22 +1226,22 @@ mod tests {
         let reads_before = env.read_excl_calls;
         let writes_before = env.write_excl_calls;
 
-        // Misaligned addresses for 16b (+1), 32b (+2), 64b (+4), 128b (+8).
+        // The last bytes are in the next block of 16.
         for (addr, op, expected_size, expected_access) in [
             (
-                DATA_BASE.wrapping_add(1),
+                DATA_BASE.wrapping_add(15),
                 enc_excl!(1, false, true, false, 31, false, 31, 0, 1),
                 2u64,
                 MemoryAccessKind::Read,
             ),
             (
-                DATA_BASE.wrapping_add(2),
+                DATA_BASE.wrapping_add(13),
                 enc_excl!(2, false, false, false, 2, false, 31, 0, 1),
                 4,
                 MemoryAccessKind::Write,
             ),
             (
-                DATA_BASE.wrapping_add(4),
+                DATA_BASE.wrapping_add(9),
                 enc_excl!(2, false, true, true, 31, false, 2, 0, 1),
                 8,
                 MemoryAccessKind::Read,
@@ -1263,13 +1253,13 @@ mod tests {
                 MemoryAccessKind::Write,
             ),
             (
-                DATA_BASE.wrapping_add(2),
+                DATA_BASE.wrapping_add(13),
                 enc_excl!(2, true, false, false, 31, true, 31, 0, 1), // STLR 32b
                 4,
                 MemoryAccessKind::Write,
             ),
             (
-                DATA_BASE.wrapping_add(4),
+                DATA_BASE.wrapping_add(9),
                 enc_excl!(3, true, true, true, 2, false, 31, 0, 1), // CAS 64b
                 8,
                 MemoryAccessKind::Read,
@@ -1281,13 +1271,13 @@ mod tests {
                 MemoryAccessKind::Read,
             ),
             (
-                DATA_BASE.wrapping_add(4),
+                DATA_BASE.wrapping_add(9),
                 enc_lse!(3, false, false, 1, true, 0, 0, 2), // SWP 64b
                 8,
                 MemoryAccessKind::Read,
             ),
             (
-                DATA_BASE.wrapping_add(2),
+                DATA_BASE.wrapping_add(13),
                 enc_lse!(2, false, false, 1, false, 0, 0, 2), // LDADD 32b
                 4,
                 MemoryAccessKind::Read,
@@ -1316,23 +1306,23 @@ mod tests {
     }
 
     #[test]
-    fn misaligned_ldadd_repro_encoding_faults_as_read_with_zero_writes() {
+    fn an_ldadd_across_sixteen_bytes_faults_as_read_with_zero_writes() {
         let mut core = InterpA64::with_context(CpuContext {
             pc: BASE_PC,
             ..CpuContext::default()
         });
         let mut env = AtomicEnv::new();
         core.ctx_mut().x[0] = 0x55;
-        core.ctx_mut().x[1] = 0x2001;
+        core.ctx_mut().x[1] = 0x2009;
         core.ctx_mut().x[2] = 0xDEAD_BEEF;
-        // Exact repro encoding: LDADD X0, X2, [X1] (0xf820_0022) at unaligned 0x2001.
+        // LDADD X0, X2, [X1] (0xf820_0022) at 0x2009.
         let op_ldadd_repro: u32 = 0xf820_0022;
         assert_eq!(
             step_op(&mut core, &mut env, op_ldadd_repro),
             HaltReason::MemoryFault {
                 pc: BASE_PC,
                 fault: CpuMemoryFault {
-                    addr: GuestVAddr::new(0x2001),
+                    addr: GuestVAddr::new(0x2009),
                     size: ByteLen::new(8),
                     access: MemoryAccessKind::Read,
                     kind: MemoryFaultKind::Alignment,
@@ -1344,6 +1334,49 @@ mod tests {
         assert_eq!(env.read_excl_calls, 0);
         assert_eq!(env.write_excl_calls, 0);
         assert!(env.ram.is_empty());
+    }
+
+    #[test]
+    fn an_access_within_sixteen_bytes_need_not_be_aligned() {
+        let data = DATA_BASE + 3;
+        let old = 0x8877_6655_4433_2211_u64;
+        // The bytes in memory, those left in x2, and those after it.
+        for (name, op, bytes, x2, x6) in [
+            // ldadd w0, w2, [x1]
+            ("ldadd", 0xB820_0022_u32, old + 5, old & 0xFFFF_FFFF, 0),
+            // swp x0, x2, [x1]
+            ("swp", 0xF820_8022, 5, old, 0),
+            // cas x6, x0, [x1]: compares with x6, which is not there
+            ("cas", 0xC8A6_7C20, old, 0, old),
+            // ldar x2, [x1]
+            ("ldar", 0xC8DF_FC22, old, old, 0),
+            // ldaprb w2, [x1]
+            ("ldaprb", 0x38BF_C022, old, old & 0xFF, 0),
+            // stlr w0, [x1]
+            ("stlr", 0x889F_FC20, (old >> 32 << 32) | 5, 0, 0),
+            // ldxr x2, [x1]
+            ("ldxr", 0xC85F_7C22, old, old, 0),
+        ] {
+            let mut core = InterpA64::with_context(CpuContext {
+                pc: BASE_PC,
+                ..CpuContext::default()
+            });
+            let mut env = AtomicEnv::new();
+            env.put_bytes(data, &old.to_le_bytes());
+            core.ctx_mut().x[0] = 5;
+            core.ctx_mut().x[1] = data;
+            let halt = step_op(&mut core, &mut env, op);
+            assert_eq!(halt, HaltReason::StepComplete, "{name}");
+            assert_eq!(env.read_u64(GuestVAddr::new(data)), Ok(bytes), "{name}");
+            assert_eq!((core.ctx().x[2], core.ctx().x[6]), (x2, x6), "{name}");
+            if name == "ldxr" {
+                // stxr w4, x0, [x1]
+                let halt = step_op(&mut core, &mut env, 0xC804_7C20);
+                assert_eq!(halt, HaltReason::StepComplete);
+                assert_eq!(core.ctx().x[4], 0);
+                assert_eq!(env.read_u64(GuestVAddr::new(data)), Ok(5));
+            }
+        }
     }
 
     #[test]

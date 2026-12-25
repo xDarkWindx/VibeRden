@@ -202,6 +202,18 @@ impl fmt::Display for MemoryFaultKind {
     }
 }
 
+/// Whether an atomic, exclusive or ordered access of `size` bytes at `addr` is one that the
+/// processor does in one step. Any other faults.
+///
+/// The address need not be a multiple of the size: with `FEAT_LSE2`, as in the processor of
+/// Switch 2, it is enough that all bytes are in one aligned block of 16, and Ocarina of Time counts
+/// references at such addresses. The older processor of Switch 1 faults there, which no program
+/// that runs on it can depend on.
+#[must_use]
+pub const fn is_single_copy_atomic(addr: GuestVAddr, size: u64) -> bool {
+    (addr.get() & 15).saturating_add(size) <= 16
+}
+
 /// Structured guest memory fault returned without OS signal handlers (`docs/architecture.md` §6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CpuMemoryFault {
@@ -213,6 +225,29 @@ pub struct CpuMemoryFault {
     pub access: MemoryAccessKind,
     /// Fault classification.
     pub kind: MemoryFaultKind,
+}
+
+impl CpuMemoryFault {
+    /// The fault of an atomic, exclusive or ordered access that is not [`is_single_copy_atomic`].
+    ///
+    /// # Errors
+    ///
+    /// With that fault.
+    pub const fn check_atomic(
+        addr: GuestVAddr,
+        size: u64,
+        access: MemoryAccessKind,
+    ) -> Result<(), Self> {
+        if is_single_copy_atomic(addr, size) {
+            return Ok(());
+        }
+        Err(Self {
+            addr,
+            size: ByteLen::new(size),
+            access,
+            kind: MemoryFaultKind::Alignment,
+        })
+    }
 }
 
 impl fmt::Display for CpuMemoryFault {
@@ -416,6 +451,29 @@ mod tests {
             ActiveInterrupts::new(InterruptMask::BREAK_LOOP),
             ActiveInterrupts::from_bits(0x8)
         );
+    }
+
+    #[test]
+    fn an_atomic_access_stays_in_sixteen_bytes() {
+        for size in [1_u64, 2, 4, 8, 16] {
+            for offset in 0..32 {
+                let addr = GuestVAddr::new(0x2000 + offset);
+                let (first, last) = (offset / 16, (offset + size - 1) / 16);
+                let access = MemoryAccessKind::Write;
+                let checked = CpuMemoryFault::check_atomic(addr, size, access);
+                if first == last {
+                    assert_eq!(checked, Ok(()), "{size} bytes at {addr:?}");
+                } else {
+                    let fault = CpuMemoryFault {
+                        addr,
+                        size: ByteLen::new(size),
+                        access,
+                        kind: MemoryFaultKind::Alignment,
+                    };
+                    assert_eq!(checked, Err(fault), "{size} bytes at {addr:?}");
+                }
+            }
+        }
     }
 
     #[test]

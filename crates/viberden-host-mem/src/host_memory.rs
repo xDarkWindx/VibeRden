@@ -16,6 +16,7 @@ use viberden_memory_model::{
     ReadbackTicket, WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with,
     decide_cpu_read, decide_cpu_write,
 };
+use viberden_types::cpu::is_single_copy_atomic;
 use viberden_types::{
     ByteLen, ContentEpoch, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
     GuestVAddr, HostPageIndex, ImageHandle, MappingEpoch, PageIndex, REGION_WRITE_EPOCH_BYTES,
@@ -66,7 +67,7 @@ fn validate_exclusive_access(
             return Err(fault(addr, len, CoherenceFaultKind::Other));
         }
     };
-    if (addr.get() & len_u64.wrapping_sub(1)) != 0 {
+    if !is_single_copy_atomic(addr, len_u64) {
         return Err(GuestAccessError::Alignment {
             addr,
             required_align: len_usize,

@@ -871,7 +871,8 @@ impl GpuMemoryBus for ResidentTestBus {
     }
 
     fn gmmu_mapping_generation(&self) -> Option<u64> {
-        Some(self.mapping_gen)
+        // Mappings that go away count, too.
+        Some(self.mapping_gen + self.moved_mappings)
     }
 
     fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {

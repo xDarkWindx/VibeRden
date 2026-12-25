@@ -5,10 +5,11 @@
 use viberden_gpu_core::maxwell::GpuMemoryBus;
 use viberden_types::{ByteLen, GpuVAddr};
 
-use super::ranges::PhysRangeCache;
+use super::ranges::{PhysRangeCache, all_mapping_epochs, effective_mapping_epochs};
 use crate::spans;
 
-/// How many mappings of the GPU and of the CPU were taken away or replaced so far.
+/// How many mappings of the GPU and of the CPU were taken away or replaced so far. For what lacks
+/// memory, they also count the new ones.
 pub(super) type MappingEpochs = (u64, Option<u64>);
 
 /// Stretches `[start, end)` of memory, at their addresses of the GPU and at the physical ones.
@@ -18,7 +19,7 @@ pub(super) struct MappedMemory {
 }
 
 impl MappedMemory {
-    /// `None` when a part has no memory: that some appears there counts as no change.
+    /// `None` when a part has no memory.
     pub(super) fn find(
         parts: &[(GpuVAddr, ByteLen)],
         cache: &mut PhysRangeCache,
@@ -40,6 +41,33 @@ impl MappedMemory {
             addresses: joined(&addresses),
             physical: joined(&physical),
         })
+    }
+}
+
+/// Both counts of the mappings at one moment.
+#[derive(Clone, Copy)]
+pub(super) struct MappingCounts {
+    replaced: MappingEpochs,
+    all: MappingEpochs,
+}
+
+impl MappingCounts {
+    pub(super) fn now(bus: &dyn GpuMemoryBus) -> Option<Self> {
+        let (replaced, all) = (effective_mapping_epochs(bus), all_mapping_epochs(bus));
+        Some(Self {
+            replaced: (replaced.0?, replaced.1),
+            all: (all.0?, all.1),
+        })
+    }
+
+    /// The count that notices whatever changes what was made of `memory`. Without all of its
+    /// memory, that is also some that appears where there was none.
+    pub(super) const fn that_concern(self, memory: Option<&MappedMemory>) -> MappingEpochs {
+        if memory.is_some() {
+            self.replaced
+        } else {
+            self.all
+        }
     }
 }
 

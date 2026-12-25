@@ -12,7 +12,8 @@ use viberden_types::{
 
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::{
-    PhysRangeList, effective_mapping_epochs, page_stamps_overlap_phys, va_range_overlaps_any,
+    PhysRangeList, all_mapping_epochs, effective_mapping_epochs, page_stamps_overlap_phys,
+    va_range_overlaps_any,
 };
 use super::texture_cache::RegionEpochs;
 use super::tic::{
@@ -21,7 +22,7 @@ use super::tic::{
 };
 use crate::maxwell_3d::MipChainSlice;
 use crate::maxwell_3d_state::{Maxwell3dSamplerConfig, SampleGrid};
-use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey};
+use crate::resident_surfaces::{FxHashMap, FxHashSet, ResidentSurfaceKey};
 
 /// A TIC slot with the region epoch, page stamp and descriptor words that keep it valid.
 type ValidatedTicSlot<'a> = (
@@ -97,8 +98,10 @@ pub(super) struct CachedResidentTexFast {
 }
 
 pub(super) enum CachedTicSlot {
-    /// Names no texture, or did not when there was no memory at its address.
+    /// Names no texture.
     Null { header_words: [u32; 8] },
+    /// Names none that is known, but there was no memory at its address either.
+    Unmapped { header_words: [u32; 8] },
     Decoded {
         header_words: [u32; 8],
         tic: Box<TicDescriptor>,
@@ -132,6 +135,10 @@ pub(super) struct DescriptorPoolCache {
     submit_seq: u64,
     tsc_pages: FxHashMap<u64, CachedTscPage>,
     tic_pages: FxHashMap<u64, CachedTicPage>,
+    /// Page and place in it of each [`CachedTicSlot::Unmapped`], and the mappings when the first of
+    /// them was looked at. The epochs above do not count new mappings.
+    unmapped: FxHashSet<(u64, usize)>,
+    unmapped_at: (Option<u64>, Option<u64>),
 }
 
 impl DescriptorPoolCache {
@@ -146,6 +153,9 @@ impl DescriptorPoolCache {
         let (cur_gmmu_opt, cur_host) = effective_mapping_epochs(bus);
         let cur_gmmu = cur_gmmu_opt?;
         let cur_global = bus.global_write_epoch()?;
+        if !self.unmapped.is_empty() && self.unmapped_at != all_mapping_epochs(bus) {
+            self.look_at_unmapped_again();
+        }
         if self.gmmu_gen != Some(cur_gmmu) || self.host_epoch != cur_host {
             let mut incrementally_retained = false;
             if let Some(prev_gmmu) = self.gmmu_gen
@@ -184,6 +194,18 @@ impl DescriptorPoolCache {
             self.host_epoch = cur_host;
         }
         Some(cur_global)
+    }
+
+    /// Forgets the headers that named nothing for lack of memory, which may have some now.
+    fn look_at_unmapped_again(&mut self) {
+        for (page_va, slot_idx) in self.unmapped.drain() {
+            let page = self.tic_pages.get_mut(&page_va);
+            if let Some(slot) = page.and_then(|page| page.slots.get_mut(slot_idx))
+                && matches!(slot, Some(CachedTicSlot::Unmapped { .. }))
+            {
+                *slot = None;
+            }
+        }
     }
 
     fn arm_desc_page(
@@ -444,10 +466,9 @@ impl DescriptorPoolCache {
             if let Some(existing) = slot.as_ref() {
                 let words = read_descriptor_words(pool, header_id, bus)?;
                 let unchanged = match existing {
-                    CachedTicSlot::Null { header_words } => {
-                        *header_words == words && TicDescriptor::is_null_header(&words)
-                    }
-                    CachedTicSlot::Decoded { header_words, .. } => *header_words == words,
+                    CachedTicSlot::Null { header_words }
+                    | CachedTicSlot::Unmapped { header_words }
+                    | CachedTicSlot::Decoded { header_words, .. } => *header_words == words,
                 };
                 if !unchanged {
                     *slot = None;
@@ -486,26 +507,34 @@ impl DescriptorPoolCache {
                             }
                         }
                     }
-                    Err(e) if tic_raw_address_is_unmapped(&words, bus) => {
-                        let _ = e;
-                        nothing
-                    }
+                    Err(_) if TicDescriptor::raw_address(&words).get() == 0 => nothing,
                     Err(e) => {
-                        if let Some(last_error) = last_vk_error {
-                            *last_error = Some(format!(
-                                "id={header_id} pool=0x{:x} err={e} words=[0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x}]",
-                                pool.address.get(),
-                                words[0],
-                                words[1],
-                                words[2],
-                                words[3],
-                                words[4],
-                                words[5],
-                                words[6],
-                                words[7],
-                            ));
+                        let mappings = all_mapping_epochs(bus);
+                        if tic_raw_address_is_unmapped(&words, bus) {
+                            if self.unmapped.is_empty() {
+                                self.unmapped_at = mappings;
+                            }
+                            let _ = self.unmapped.insert((page_va, slot_idx));
+                            CachedTicSlot::Unmapped {
+                                header_words: words,
+                            }
+                        } else {
+                            if let Some(last_error) = last_vk_error {
+                                *last_error = Some(format!(
+                                    "id={header_id} pool=0x{:x} err={e} words=[0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x}]",
+                                    pool.address.get(),
+                                    words[0],
+                                    words[1],
+                                    words[2],
+                                    words[3],
+                                    words[4],
+                                    words[5],
+                                    words[6],
+                                    words[7],
+                                ));
+                            }
+                            return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_tic"));
                         }
-                        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_tic"));
                     }
                 }
             };
@@ -513,7 +542,9 @@ impl DescriptorPoolCache {
         }
         let words = match slot.as_ref() {
             Some(
-                CachedTicSlot::Null { header_words } | CachedTicSlot::Decoded { header_words, .. },
+                CachedTicSlot::Null { header_words }
+                | CachedTicSlot::Unmapped { header_words }
+                | CachedTicSlot::Decoded { header_words, .. },
             ) => *header_words,
             None => [0u32; 8],
         };

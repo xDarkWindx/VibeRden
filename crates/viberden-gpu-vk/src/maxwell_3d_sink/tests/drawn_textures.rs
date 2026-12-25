@@ -837,6 +837,23 @@ fn a_header_that_may_only_lack_memory_is_looked_at_after_any_change() {
 }
 
 #[test]
+fn a_header_that_names_nothing_is_looked_at_again_when_its_address_gets_memory() {
+    const NOWHERE: u64 = 0x7000_0000;
+    let mut header = make_tic_a8b8g8r8(NOWHERE, SIDE, SIDE, true, 0, 1);
+    header[0] = header[0] & !(7 << 19) | 1 << 19; // No such source of red.
+    let mut scene = scene_with_pools();
+    assert_eq!(scene.sample(header, 0).0, [0; 4]);
+    assert_eq!(show_again(&mut scene), [0; 4]);
+    // Nothing was mapped there, so nothing counts as taken away.
+    scene.bus.inner.write_bytes(NOWHERE, &[0x55; 0x1000]);
+    scene.bus.mapping_gen += 1;
+    let drawn = scene.sink.draw(&scene.show, &mut scene.bus);
+    let invalid = Err(GpuExecError::InvalidSurface("maxwell3d_invalid_tic"));
+    assert_eq!(drawn, invalid);
+    scene.finish();
+}
+
+#[test]
 fn a_texture_that_lacks_memory_is_seen_when_it_gets_some() {
     const NOWHERE: u64 = 0x7000_0000;
     for moves_others in [true, false] {

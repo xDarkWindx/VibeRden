@@ -786,10 +786,8 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                 we.push_page(tic_page_stamp);
                 we.push_desc_words(tic_desc_entry);
                 match &*tic_slot {
-                    // A header may only seem to name no texture, for lack of memory at its address.
-                    CachedTicSlot::Null { header_words }
-                        if TicDescriptor::is_null_header(header_words) => {}
-                    CachedTicSlot::Null { .. } => we.push_memory(None),
+                    CachedTicSlot::Null { .. } => {}
+                    CachedTicSlot::Unmapped { .. } => we.push_memory(None),
                     CachedTicSlot::Decoded { tic, .. } if tic.address.get() == 0 => {}
                     CachedTicSlot::Decoded { tic, footprint, .. } => {
                         we.push_memory(footprint.map(|len| (tic.address, len)));
@@ -797,7 +795,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                 }
             }
             match tic_slot {
-                CachedTicSlot::Null { .. } => {
+                CachedTicSlot::Null { .. } | CachedTicSlot::Unmapped { .. } => {
                     if let Some(c) = null_tex_counter {
                         c.fetch_add(1, Ordering::Relaxed);
                     }

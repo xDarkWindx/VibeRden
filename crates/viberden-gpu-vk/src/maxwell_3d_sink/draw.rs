@@ -42,7 +42,7 @@ use super::shader_code::ShadersWithTables;
 use super::ssbos::{
     FetchedDrawSsbos, for_each_changed_byte_span, trim_greedy_draw_ssbos_against_non_ssbos,
 };
-use super::stage_memory::{MappedMemory, MappingEpochs};
+use super::stage_memory::{MappedMemory, MappingCounts, MappingEpochs};
 use super::state::{first_stage, resolve_draw_rasterizer_and_bias};
 use super::storage_images::{
     ResidentStorageImageAcc, check_cross_class_storage_image_aliases_with_extra_tex,
@@ -366,6 +366,7 @@ impl VkMaxwell3dSink {
                     && ((ctx.stencil_state.front.write_mask & 0xFF) != 0
                         || (ctx.stencil_state.back.write_mask & 0xFF) != 0)));
         let (cur_gmmu_for_memo, cur_host_for_memo) = effective_mapping_epochs(bus);
+        let mapping_counts = MappingCounts::now(bus);
         let cur_mirror_for_memo = if self.cached_mirror_epoch != 0 {
             self.effective_mirror_epoch()
         } else {
@@ -667,10 +668,10 @@ impl VkMaxwell3dSink {
                 None
             };
             let memo_hit = if !is_verify_mode
-                && let (Some(sk), Some(mh), Some(gmmu_gen), Some(cg)) = (
+                && let (Some(sk), Some(mh), Some(mapping_counts), Some(cg)) = (
                     shader_key_opt,
                     stage_memo_hash,
-                    cur_gmmu_for_memo,
+                    mapping_counts,
                     cur_global_tex,
                 )
                 && let Some(m) = bank_memo.get_mut(&mh)
@@ -682,7 +683,7 @@ impl VkMaxwell3dSink {
                     && m.via_header_index == ctx.via_header_index
                     && m.tex_cache_eviction_gen == cur_evict_gen
                     && {
-                        let now = (gmmu_gen, cur_host_for_memo);
+                        let now = mapping_counts.that_concern(m.memory.as_ref());
                         let is_mapped = m.mappings == now
                             || m.memory.as_ref().is_some_and(|memory| {
                                 self.changed_mappings.spare(memory, m.mappings, now, bus)
@@ -1065,8 +1066,8 @@ impl VkMaxwell3dSink {
             if !is_verify_mode
                 && !skipped_now
                 && all_regions_covered
-                && let (Some(sk), Some(gmmu_gen), Some(cg)) =
-                    (shader_key_opt, cur_gmmu_for_memo, cur_global_tex)
+                && let (Some(sk), Some(mapping_counts), Some(cg)) =
+                    (shader_key_opt, mapping_counts, cur_global_tex)
                 && fetched_stage.iter().all(|t| {
                     t.texel_window.is_none() && (t.content_id != 0 || t.pixels.len() <= 24)
                 })
@@ -1353,11 +1354,7 @@ impl VkMaxwell3dSink {
                         .collect();
                     let memory = if watched_epochs.all_memory_ok {
                         watched_epochs.memory.extend_from_slice(&watched_ranges);
-                        MappedMemory::find(
-                            watched_epochs.memory,
-                            res_tex_ctx.phys_range_cache,
-                            bus,
-                        )
+                        MappedMemory::find(watched_epochs.memory, res_tex_ctx.phys_range_cache, bus)
                     } else {
                         None
                     };
@@ -1366,7 +1363,7 @@ impl VkMaxwell3dSink {
                         tic_pool: cmd.tic_pool,
                         tsc_pool: cmd.tsc_pool,
                         via_header_index: ctx.via_header_index,
-                        mappings: (gmmu_gen, cur_host_for_memo),
+                        mappings: mapping_counts.that_concern(memory.as_ref()),
                         memory,
                         all_resident_dirty,
                         res_armed_epoch,

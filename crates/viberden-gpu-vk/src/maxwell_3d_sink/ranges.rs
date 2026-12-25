@@ -19,6 +19,12 @@ pub(super) fn effective_mapping_epochs(bus: &dyn GpuMemoryBus) -> (Option<u64>, 
     }
 }
 
+/// Like [`effective_mapping_epochs`], but these also count memory that appears where there was none.
+#[inline]
+pub(super) fn all_mapping_epochs(bus: &dyn GpuMemoryBus) -> (Option<u64>, Option<u64>) {
+    (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+}
+
 #[inline]
 pub(super) fn va_range_overlaps_any(va: u64, len: u64, ranges: &[(u64, u64)]) -> bool {
     if ranges.is_empty() || len == 0 {
@@ -175,7 +181,7 @@ impl PhysRangeCache {
         if !tic.is_sparse {
             return self.resolve(tic.address, len, bus);
         }
-        let mappings = (bus.gmmu_mapping_generation(), bus.host_mapping_epoch());
+        let mappings = all_mapping_epochs(bus);
         if self.partly_mapped_at != mappings {
             self.partly_mapped.clear();
             self.partly_mapped_at = mappings;

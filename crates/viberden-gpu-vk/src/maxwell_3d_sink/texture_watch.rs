@@ -8,7 +8,7 @@ use std::sync::Arc;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
-use super::ranges::{MappedPart, effective_mapping_epochs, mapped_parts};
+use super::ranges::{MappedPart, all_mapping_epochs, effective_mapping_epochs, mapped_parts};
 use super::texture_cache::RegionEpochs;
 
 type PageStamps = Arc<[(PageIndex, ContentEpoch)]>;
@@ -70,7 +70,7 @@ impl TextureWatch {
         footprint: u64,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<Self>, GpuExecError> {
-        let (gmmu_epoch, host_epoch) = (bus.gmmu_mapping_generation(), bus.host_mapping_epoch());
+        let (gmmu_epoch, host_epoch) = all_mapping_epochs(bus);
         let Some(parts) = mapped_parts(address, footprint, bus) else {
             return Ok(None);
         };
@@ -174,7 +174,7 @@ impl TextureWatch {
         footprint: u64,
         bus: &dyn GpuMemoryBus,
     ) -> Watched {
-        let mapping = (bus.gmmu_mapping_generation(), bus.host_mapping_epoch());
+        let mapping = all_mapping_epochs(bus);
         let is_same_mapping = (self.gmmu_epoch, self.host_epoch) == mapping;
         if mapping.0.is_none()
             || !(is_same_mapping || mapped_parts(address, footprint, bus) == self.parts)

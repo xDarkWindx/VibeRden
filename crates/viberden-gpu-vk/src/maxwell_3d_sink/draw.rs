@@ -3127,6 +3127,9 @@ impl VkMaxwell3dSink {
             for t in &h.textures {
                 if t.content_id != 0 && !t.pixels.is_empty() {
                     uploaded_draw_textures.push((t.content_id, true));
+                } else {
+                    // It is on the card already, and the heap reads it from now on.
+                    self.texture_cache.pin_content_id(t.content_id);
                 }
             }
         }

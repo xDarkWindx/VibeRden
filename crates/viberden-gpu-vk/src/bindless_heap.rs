@@ -383,6 +383,9 @@ impl BindlessHeap {
         dev: &ash::Device,
         views: &HashSet<vk::ImageView>,
     ) {
+        if views.is_empty() {
+            return;
+        }
         let active = self.active;
         let null_views = self.null_views;
         let null_view = |binding: u32| {

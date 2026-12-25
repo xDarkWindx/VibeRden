@@ -677,9 +677,8 @@ impl Maxwell3dVkSession {
                 }
                 self.rollback_pending_coherence();
                 self.active_batch_cb = Some(cb);
-                let mut gone =
-                    std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
-                self.destroy_transient(&mut gone);
+                let gone = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
+                self.retire(gone);
                 self.batch_retained_pipelines.clear();
                 self.reset_transient_draw_pools();
                 self.pending_ops = 0;
@@ -937,6 +936,13 @@ impl Maxwell3dVkSession {
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
         Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
         if res.is_ok() {
+            // `cb` had all that was recorded, unless a batch is open beside it.
+            if self.pending_cb.is_none()
+                && let Some(heap) = self.bindless_heap.as_mut()
+            {
+                heap.on_batch_submitted(next_fence.get());
+                heap.on_fence_completed(next_fence.get());
+            }
             let counted = self.zpass.settle(&dev, next_fence.get());
             self.flush_gpu_prof_timestamps();
             return counted;

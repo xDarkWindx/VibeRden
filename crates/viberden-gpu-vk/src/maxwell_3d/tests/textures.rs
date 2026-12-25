@@ -1398,16 +1398,19 @@ fn a_texture_that_the_cache_let_go_lives_while_the_heap_names_it() {
         astc_gpu_block_dims: None,
         sampler: Maxwell3dSamplerConfig::default(),
     };
-    // Puts the texture `tic` in the heap, and takes those of `cleared` out.
-    let sync = |session: &mut Maxwell3dVkSession, tic: u32, cleared: &[u32], patch: bool| {
-        let content = u64::from(tic);
-        (session.upload_texture_with_content_id(ShaderStage::Fragment, 0, &texture, content))
-            .unwrap();
-        let bound = (session.bound_textures).remove(&(ShaderStage::Fragment.as_u8(), 0));
+    let views = [5, 6, 7, 8].map(|tic: u32| {
+        let slot = (ShaderStage::Fragment, 0);
+        (session.upload_texture_with_content_id(slot.0, slot.1, &texture, u64::from(tic))).unwrap();
+        let bound = (session.bound_textures).remove(&(slot.0.as_u8(), slot.1));
         let bound = bound.unwrap();
         let view = bound.view;
         session.bound_textures.insert((HEAP_BIND_STAGE, tic), bound);
-        let textures = [(tic, texture.clone(), content)];
+        view
+    });
+    let gone = views[0];
+    // Puts the texture `tic` in the heap, and takes those of `cleared` out.
+    let sync = |session: &mut Maxwell3dVkSession, tic: u32, cleared: &[u32], patch: bool| {
+        let textures = [(tic, texture.clone(), u64::from(tic))];
         let input = HeapDrawInput {
             pool_slots: 16,
             places: &[],
@@ -1418,13 +1421,12 @@ fn a_texture_that_the_cache_let_go_lives_while_the_heap_names_it() {
             resident_only: patch,
         };
         session.sync_bindless_heap(Some(&input)).unwrap();
-        view
     };
     let named = |session: &Maxwell3dVkSession, view| {
         let heap = session.bindless_heap.as_ref().unwrap();
         heap.any_slot_contains_view(view)
     };
-    let gone = sync(&mut session, 5, &[], false);
+    sync(&mut session, 5, &[], false);
     let mut retired_textures = Vec::new();
     session.evict_resident_textures_by_content_ids(&[5], &mut retired_textures);
     assert_eq!(retired_textures.len(), 1);
@@ -1447,6 +1449,16 @@ fn a_texture_that_the_cache_let_go_lives_while_the_heap_names_it() {
     assert!(!named(&session, gone));
     assert!(session.heap_images.is_empty());
     sync(&mut session, 8, &[], true);
+
+    // Work that was waited for right after it was handed in uses no set any more.
+    let idle = |session: &Maxwell3dVkSession| {
+        let heap = session.bindless_heap.as_ref().unwrap();
+        heap.active_is_idle()
+    };
+    assert!(!idle(&session));
+    let commands = session.begin_command_buffer().unwrap();
+    session.submit_and_wait(commands).unwrap();
+    assert!(idle(&session));
     let report = session.finish().unwrap();
     assert_eq!(report.error_count, 0, "{:?}", report.messages);
 }

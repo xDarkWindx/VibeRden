@@ -109,10 +109,15 @@ impl Maxwell3dVkSession {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let mut transient = DrawTransient::empty();
         if !req.evict_texture_content_ids.is_empty() {
+            let mut retired_textures = Vec::new();
             self.evict_resident_textures_by_content_ids(
                 &req.evict_texture_content_ids,
-                &mut transient.retired_textures,
+                &mut retired_textures,
             );
+            self.retire(DrawTransient {
+                retired_textures,
+                ..DrawTransient::empty()
+            });
         }
 
         // 1. Apply any pending SSBO uploads/patches/evictions before binding descriptors.
@@ -978,8 +983,8 @@ impl Maxwell3dVkSession {
                     for img in inline_sampled_imgs {
                         img.destroy(ctx);
                     }
-                    transient.destroy(ctx);
                 }
+                self.retire(transient);
                 return Err(e);
             }
         };

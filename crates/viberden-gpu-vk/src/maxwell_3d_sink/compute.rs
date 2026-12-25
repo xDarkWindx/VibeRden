@@ -67,7 +67,7 @@ impl DispatchTextures<'_> {
         match image {
             DrawnTextureImage::Surface(key) => !leaves(key),
             DrawnTextureImage::Assembled(req) => {
-                !req.slices.iter().any(|slice| leaves(&slice.surface))
+                !(req.slices.iter().flat_map(MipChainSlice::surfaces)).any(leaves)
             }
         }
     }
@@ -887,6 +887,7 @@ impl VkMaxwell3dSink {
                     converts_with_gob_swap: self
                         .image_alias_on_gpu
                         .then_some(self.config.turing_gob_swap),
+                    completes_from_memory: true,
                     through_memory: "",
                     out_heap_candidates: Vec::new(),
                     out_heap_mip_candidates: Vec::new(),

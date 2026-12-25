@@ -602,7 +602,7 @@ impl<'a> SampledTexture<'a> {
             let under_surface = ctx.land_handle.overlaps_dirty_phys_ranges(&phys_ranges);
             if under_surface {
                 let mip = self.level_in_view(index);
-                match self.converted_slice(&tic, &phys_ranges, (layer, mip), &chain, ctx) {
+                match self.converted_slice(&tic, &phys_ranges, (layer, mip), &chain, ctx, bus) {
                     Ok(slice) => {
                         chain.converted.push(slice);
                         continue;
@@ -667,6 +667,7 @@ impl<'a> SampledTexture<'a> {
         (layer, mip): (u32, u32),
         chain: &Chain,
         ctx: &ResidentTexLookupCtx<'_>,
+        bus: &dyn GpuMemoryBus,
     ) -> Result<MipChainSlice, &'static str> {
         let level = SampledTexture {
             tic,
@@ -680,7 +681,7 @@ impl<'a> SampledTexture<'a> {
             first_level: 0,
             last_level: 0,
         };
-        let mut slice = level.converted(phys_ranges, LevelTexels::All, ctx)?;
+        let mut slice = level.converted(phys_ranges, LevelTexels::All, ctx, bus)?;
         let beside = chain.slices.first().ok_or("no_level_drawn")?;
         let target = slice.converted.as_ref().map(|level| &level.plan.target);
         let target = target.ok_or("shape")?;
@@ -700,25 +701,24 @@ impl<'a> SampledTexture<'a> {
         Ok(slice)
     }
 
-    /// The texture, which has one level, as a copy of the bytes of the only drawn surface that has
-    /// them.
+    /// The texture, which has one level, as a copy of the bytes of the drawn surfaces that have them.
     fn converted(
         &self,
         phys_ranges: &PhysRangeList,
         texels: LevelTexels,
         ctx: &ResidentTexLookupCtx<'_>,
+        bus: &dyn GpuMemoryBus,
     ) -> Result<MipChainSlice, &'static str> {
         let turing_gob_swap = ctx.converts_with_gob_swap.ok_or("policy")?;
-        let mut drawn = ctx.surfaces.drawn_on(phys_ranges);
-        let surface = drawn.next().ok_or("nothing_drawn")?;
-        if drawn.next().is_some() {
-            return Err("several_surfaces");
-        }
+        let drawn: Vec<_> = ctx.surfaces.drawn_on(phys_ranges).collect();
+        let surface = drawn.first().ok_or("nothing_drawn")?;
         let level = self.as_surface(phys_ranges).ok_or("texture_shape")?;
-        let plan = HandOver::plan(&level, &[&surface.key])?.only_reading();
-        if !plan.from_memory.is_empty() {
+        let sources: Vec<_> = drawn.iter().map(|surface| &surface.key).collect();
+        let plan = HandOver::plan(&level, &sources)?.only_reading();
+        if !plan.from_memory.is_empty() && !ctx.completes_from_memory {
             return Err("partly_in_memory");
         }
+        let from_memory = read_pieces(&plan.from_memory, bus)?;
         Ok(MipChainSlice {
             surface: surface.key.clone(),
             handle: surface.handle,
@@ -728,6 +728,7 @@ impl<'a> SampledTexture<'a> {
             height: self.height(),
             converted: Some(Arc::new(ConvertedLevel {
                 plan,
+                from_memory,
                 texels,
                 turing_gob_swap,
             })),
@@ -899,18 +900,19 @@ impl<'a> SampledTexture<'a> {
         })
     }
 
-    /// Binds a texture whose bytes are in one surface that lays them out in another way or takes
-    /// them for something else, as a copy that the GPU converts. `Err` says why there is none.
+    /// Binds a texture whose bytes are in surfaces that lay them out in another way or take them
+    /// for something else, as a copy that the GPU converts. `Err` says why there is none.
     fn bind_converted(
         &self,
         phys_ranges: &PhysRangeList,
         ctx: &mut ResidentTexLookupCtx<'_>,
+        bus: &dyn GpuMemoryBus,
     ) -> Result<(), &'static str> {
         let reads_stencil = tic_is_stencil_sampling(self.tic);
         let texels = LevelTexels::Read {
             stencil: reads_stencil,
         };
-        let slice = self.converted(phys_ranges, texels, ctx)?;
+        let slice = self.converted(phys_ranges, texels, ctx, bus)?;
         let target = slice.converted.as_ref().map(|level| &level.plan.target);
         let target = target.ok_or("shape")?;
         // Not every device has images of one dimension with depths.
@@ -938,6 +940,31 @@ impl<'a> SampledTexture<'a> {
         self.bind(source, [range], ctx);
         Ok(())
     }
+}
+
+/// The bytes of guest memory in `ranges`, one after the other.
+fn read_pieces(ranges: &[(u64, u64)], bus: &dyn GpuMemoryBus) -> Result<Arc<[u8]>, &'static str> {
+    // They are read and sent each time. A cache keeps the texels of what is mostly in memory.
+    const MOST: u64 = 1 << 20;
+    let len = ranges
+        .iter()
+        .fold(0_u64, |sum, &(_, len)| sum.saturating_add(len));
+    if len > MOST {
+        return Err("mostly_in_memory");
+    }
+    let mut bytes = vec![0; usize::try_from(len).map_err(|_| "mostly_in_memory")?];
+    let mut left = bytes.as_mut_slice();
+    for &(start, len) in ranges {
+        let (piece, others) = usize::try_from(len)
+            .ok()
+            .and_then(|len| left.split_at_mut_checked(len))
+            .ok_or("mostly_in_memory")?;
+        if !bus.read_physical_bytes(start, piece) {
+            return Err("memory_is_owed");
+        }
+        left = others;
+    }
+    Ok(Arc::from(bytes))
 }
 
 /// The depth surface whose texels have the bits of the texture format `format`.
@@ -1054,7 +1081,7 @@ pub(super) fn try_resolve_resident_tex_binding(
         {
             "heap"
         }
-        Some(phys_ranges) => match texture.bind_converted(phys_ranges, ctx) {
+        Some(phys_ranges) => match texture.bind_converted(phys_ranges, ctx, bus) {
             Ok(()) => return Ok((true, None)),
             Err(why) => why,
         },

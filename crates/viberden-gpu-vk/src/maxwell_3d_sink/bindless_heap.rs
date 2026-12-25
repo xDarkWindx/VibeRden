@@ -1289,7 +1289,7 @@ impl CachedBindlessHeapState {
                 self.dirty_mip_chain_slots.push(idx);
             }
             if let Ok(vec_idx) = u32::try_from(idx) {
-                for MipChainSlice { surface: k, .. } in mc.mips.iter() {
+                for k in mc.mips.iter().flat_map(MipChainSlice::surfaces) {
                     for &(s, l) in k.phys_ranges.iter() {
                         if l > 0 {
                             self.crop_mip_intervals.push(CropMipInterval {
@@ -1433,7 +1433,8 @@ impl CachedBindlessHeapState {
             chain.dirty = chain
                 .mips
                 .iter()
-                .any(|level| ranges_overlap(&level.surface.phys_ranges, active_write_ranges));
+                .flat_map(MipChainSlice::surfaces)
+                .any(|surface| ranges_overlap(&surface.phys_ranges, active_write_ranges));
             if chain.dirty {
                 self.dirty_mip_chain_slots.push(at);
             }

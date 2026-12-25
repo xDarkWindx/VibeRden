@@ -319,9 +319,7 @@ impl Maxwell3dVkSession {
                 protected_keys.push(k.clone());
             }
             if let Some(ref asm) = tex.resident_assemble {
-                for MipChainSlice { surface: sk, .. } in asm.slices.iter() {
-                    protected_keys.push(sk.clone());
-                }
+                protected_keys.extend(asm.slices.iter().flat_map(MipChainSlice::surfaces).cloned());
             }
         }
         let mut protected: Vec<ImageHandle> = protected_keys
@@ -1249,7 +1247,7 @@ impl Maxwell3dVkSession {
             let haz_mip = !self.cp_dirty_surfaces.is_empty()
                 && cp_mip_chain_copies
                     .iter()
-                    .filter_map(MipChainCopy::surface)
+                    .flat_map(MipChainCopy::surfaces)
                     .any(|k| self.cp_dirty_surfaces.contains(k));
             let haz_ssbo = !self.cp_dirty_ssbos.is_empty()
                 && (req.ssbos.iter().any(|(_, s, _)| {

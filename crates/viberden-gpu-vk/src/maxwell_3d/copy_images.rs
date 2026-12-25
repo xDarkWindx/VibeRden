@@ -19,6 +19,7 @@ use super::targets::{CachedMipChainImage, CopiedSlices, LevelContent, PooledFeed
 use super::{ConvertedLevel, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::bindless_heap::BindlessHeap;
+use crate::context::VkHeadlessContext;
 use crate::resident_surfaces::{
     FxHashMap, ResidentSurfaceKey, ResidentSurfaceTable, bounds_of_all,
     canonical_resident_color_format,
@@ -134,7 +135,8 @@ pub(super) struct MipChainCopy {
 
 enum MipChainCopySource {
     Surface(ResidentSurfaceKey),
-    Converted(ResidentSurfaceKey, Arc<ConvertedLevel>, BytesRun),
+    /// With the buffer that has the bytes of guest memory, if there are any.
+    Converted(Arc<ConvertedLevel>, BytesRun, Option<vk::Buffer>),
     Buffer(vk::Buffer),
 }
 
@@ -148,12 +150,20 @@ pub(super) fn is_in_heap(heap: Option<&BindlessHeap>, copy: &PooledFeedbackImage
     })
 }
 
+impl MipChainCopySource {
+    fn surfaces(&self) -> impl Iterator<Item = &ResidentSurfaceKey> {
+        let (one, parts) = match self {
+            Self::Surface(key) => (Some(key), &[][..]),
+            Self::Converted(level, ..) => (None, level.plan.sources.as_slice()),
+            Self::Buffer(_) => (None, &[][..]),
+        };
+        one.into_iter().chain(parts.iter().map(|part| &part.key))
+    }
+}
+
 impl MipChainCopy {
-    pub(super) const fn surface(&self) -> Option<&ResidentSurfaceKey> {
-        match &self.source {
-            MipChainCopySource::Surface(key) | MipChainCopySource::Converted(key, ..) => Some(key),
-            MipChainCopySource::Buffer(_) => None,
-        }
+    pub(super) fn surfaces(&self) -> impl Iterator<Item = &ResidentSurfaceKey> {
+        self.source.surfaces()
     }
 }
 
@@ -331,40 +341,46 @@ impl Maxwell3dVkSession {
             .fb
             .get_or_create_view(dev, (req.vk_format, req.aspect, req.swizzle, req.view_type))?;
         let image = cached.fb.image;
+        let surfaces = &self.resident_surfaces;
+        let version_of = |key: &ResidentSurfaceKey, handle| {
+            let entry = (surfaces.find(key, handle)).and_then(|at| surfaces.get_by_handle(at));
+            let entry = entry.ok_or_else(finished_err)?;
+            Ok((entry.image_id, entry.content.producer_gen()))
+        };
         for slice in slices {
-            let handle = self
-                .resident_surfaces
-                .find(&slice.surface, slice.handle)
-                .ok_or_else(finished_err)?;
-            let entry = self
-                .resident_surfaces
-                .get_by_handle(handle)
-                .ok_or_else(finished_err)?;
-            let (image_id, producer_gen) = (entry.image_id, entry.content.producer_gen());
             let content = match &slice.converted {
                 Some(level) => {
+                    let sources = level.plan.sources.iter();
                     let key = &level.plan.target.key;
                     LevelContent::Converted {
-                        image_id,
-                        producer_gen,
+                        sources: sources
+                            .map(|part| version_of(&part.key, None))
+                            .collect::<Res<_>>()?,
+                        from_memory: Arc::clone(&level.from_memory),
                         phys_ranges: Arc::clone(&key.phys_ranges),
                         layout: key.layout,
                     }
                 }
-                None => LevelContent::Surface {
-                    image_id,
-                    producer_gen,
-                },
+                None => {
+                    let (image_id, producer_gen) = version_of(&slice.surface, slice.handle)?;
+                    LevelContent::Surface {
+                        image_id,
+                        producer_gen,
+                    }
+                }
             };
             if !cached.holds(slice.layer, slice.mip, &content) {
                 self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
                 self.perf.wk_mc_copies.fetch_add(1, Ordering::Relaxed);
-                let surface = slice.surface.clone();
                 let source = match (&slice.converted, bytes_run) {
                     (Some(level), Some(run)) => {
-                        MipChainCopySource::Converted(surface, Arc::clone(level), run)
+                        let upload = match &*level.from_memory {
+                            [] => None,
+                            bytes => Some(upload_buffer(ctx, bytes, transient)?),
+                        };
+                        MipChainCopySource::Converted(Arc::clone(level), run, upload)
                     }
-                    _ => MipChainCopySource::Surface(surface),
+                    _ => MipChainCopySource::Surface(slice.surface.clone()),
                 };
                 copies.push(MipChainCopy {
                     source,
@@ -386,7 +402,7 @@ impl Maxwell3dVkSession {
             last => {
                 *last = Some(CopiedSlices {
                     slices: Arc::clone(req.slices),
-                    bounds: bounds_of_all(slices.iter().map(|slice| &slice.surface)),
+                    bounds: bounds_of_all(slices.iter().flat_map(MipChainSlice::surfaces)),
                     seen: written.now(),
                 });
             }
@@ -395,19 +411,7 @@ impl Maxwell3dVkSession {
             let content = LevelContent::Guest(level.content_id);
             if !cached.holds(level.layer, level.mip, &content) {
                 let pixels = level.beside.convert(&level.pixels);
-                let len = u64::try_from(pixels.len())
-                    .map_err(|_| E::RecorderStateViolation("mip_chain_level_size_overflow"))?;
-                let buf = VkBufferEntry::create(
-                    ctx,
-                    len.max(4),
-                    BufUse::TRANSFER_SRC,
-                    Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT),
-                    false,
-                )?;
-                let buffer = buf.buffer;
-                let written = buf.write_host(ctx, &pixels);
-                transient.owned_buffers.push(buf);
-                written?;
+                let buffer = upload_buffer(ctx, &pixels, transient)?;
                 self.perf.wk_mc_copies.fetch_add(1, Ordering::Relaxed);
                 copies.push(MipChainCopy {
                     source: MipChainCopySource::Buffer(buffer),
@@ -427,6 +431,27 @@ impl Maxwell3dVkSession {
     }
 }
 
+/// A buffer with `bytes` to copy from, which goes with `transient`.
+fn upload_buffer(
+    ctx: &VkHeadlessContext,
+    bytes: &[u8],
+    transient: &mut DrawTransient,
+) -> Res<vk::Buffer> {
+    let len = u64::try_from(bytes.len())
+        .map_err(|_| E::RecorderStateViolation("mip_chain_level_size_overflow"))?;
+    let entry = VkBufferEntry::create(
+        ctx,
+        len.max(4),
+        BufUse::TRANSFER_SRC,
+        Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT),
+        false,
+    )?;
+    let buffer = entry.buffer;
+    let written = entry.write_host(ctx, bytes);
+    transient.owned_buffers.push(entry);
+    written.map(|()| buffer)
+}
+
 /// Records `copies`, outside of a render pass. `reads` learns when a source stayed in the general
 /// layout, which later writes to it have to wait for.
 pub(super) fn record_mip_chain_copies(
@@ -436,33 +461,32 @@ pub(super) fn record_mip_chain_copies(
     cb: vk::CommandBuffer,
     copies: &[MipChainCopy],
 ) -> Res<()> {
+    let mut sources: Vec<SourceImage> = Vec::new();
     for copy in copies {
-        let source = match &copy.source {
-            MipChainCopySource::Surface(key) | MipChainCopySource::Converted(key, ..) => {
-                let entry = surfaces.get_mut(key).ok_or_else(finished_err)?;
-                if entry.current_layout == Lay::GENERAL {
-                    // Copies read from the general layout, and earlier writes were already waited
-                    // for. A change of layout here would stall the next write to the surface.
-                    reads.copied_surface = true;
-                } else {
-                    cmd_resident_surface_barrier(
-                        dev,
-                        cb,
-                        entry.image,
-                        entry.aspects(),
-                        entry.current_layout,
-                        Lay::TRANSFER_SRC_OPTIMAL,
-                    );
-                    entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
-                }
-                Ok(SourceImage {
-                    image: entry.image,
-                    layout: entry.current_layout,
-                    format: entry.base_format,
-                })
+        sources.clear();
+        for key in copy.surfaces() {
+            let entry = surfaces.get_mut(key).ok_or_else(finished_err)?;
+            if entry.current_layout == Lay::GENERAL {
+                // Copies read from the general layout, and earlier writes were already waited
+                // for. A change of layout here would stall the next write to the surface.
+                reads.copied_surface = true;
+            } else {
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    entry.image,
+                    entry.aspects(),
+                    entry.current_layout,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                );
+                entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
             }
-            MipChainCopySource::Buffer(buffer) => Err(*buffer),
-        };
+            sources.push(SourceImage {
+                image: entry.image,
+                layout: entry.current_layout,
+                format: entry.base_format,
+            });
+        }
         let barrier = |old_layout, new_layout| {
             cmd_resident_surface_barrier_mip(
                 dev,
@@ -487,14 +511,14 @@ pub(super) fn record_mip_chain_copies(
             height: copy.height,
             depth: 1,
         };
-        match source {
-            Ok(source) if let MipChainCopySource::Converted(_, level, run) = &copy.source => {
+        match &copy.source {
+            MipChainCopySource::Converted(level, run, upload) => {
                 run.record(
                     dev,
                     cb,
                     &level.plan,
-                    None,
-                    &[source],
+                    *upload,
+                    &sources,
                     Conventions {
                         turing_gob_swap: level.turing_gob_swap,
                         host_depth_is_24_bits: copy.format == vk::Format::D24_UNORM_S8_UINT,
@@ -513,7 +537,9 @@ pub(super) fn record_mip_chain_copies(
                     );
                 }
             }
-            Ok(SourceImage { image, layout, .. }) => {
+            MipChainCopySource::Surface(_) => {
+                let &SourceImage { image, layout, .. } =
+                    sources.first().ok_or_else(finished_err)?;
                 let region = [vk::ImageCopy::default()
                     .src_subresource(vk::ImageSubresourceLayers {
                         aspect_mask: copy.copied,
@@ -536,7 +562,7 @@ pub(super) fn record_mip_chain_copies(
                     );
                 }
             }
-            Err(buffer) => {
+            &MipChainCopySource::Buffer(buffer) => {
                 let region = [vk::BufferImageCopy::default()
                     .image_subresource(target)
                     .image_extent(extent)];

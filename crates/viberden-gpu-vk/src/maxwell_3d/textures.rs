@@ -891,7 +891,7 @@ impl Maxwell3dVkSession {
                     .collect(),
                 ResidentTexSource::MipChainAssemble { mips, .. } => mips
                     .iter()
-                    .filter_map(|level| self.resident_surfaces.find(&level.surface, level.handle))
+                    .flat_map(|level| level.images_in(&self.resident_surfaces))
                     .collect(),
             };
             self.resident_surfaces.held.hold(binding.slot, surfaces);

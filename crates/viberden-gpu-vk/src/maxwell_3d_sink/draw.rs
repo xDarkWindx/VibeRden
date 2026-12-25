@@ -593,6 +593,7 @@ impl VkMaxwell3dSink {
             converts_with_gob_swap: self
                 .image_alias_on_gpu
                 .then_some(self.config.turing_gob_swap),
+            completes_from_memory: false,
             through_memory: "",
             out_heap_candidates: Vec::new(),
             out_heap_mip_candidates: Vec::new(),
@@ -753,10 +754,10 @@ impl VkMaxwell3dSink {
                                 true
                             }
                         }),
-                        ResidentTexSource::MipChainAssemble { mips, .. } => mips.iter().all(
-                            |MipChainSlice {
-                                 surface: mip_key, ..
-                             }| {
+                        ResidentTexSource::MipChainAssemble { mips, .. } => mips
+                            .iter()
+                            .flat_map(MipChainSlice::surfaces)
+                            .all(|mip_key| {
                                 surfaces.get(mip_key).is_some_and(|s| {
                                     if s.dirty_on_gpu {
                                         true
@@ -770,8 +771,7 @@ impl VkMaxwell3dSink {
                                         }
                                     }
                                 })
-                            },
-                        ),
+                            }),
                     });
                     // Capture lock-free region epochs BEFORE `validate_gpu_page_epochs` so any
                     // concurrent CPU write either fails validation or bumps the epoch after.

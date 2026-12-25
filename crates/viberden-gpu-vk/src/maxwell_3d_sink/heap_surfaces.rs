@@ -12,7 +12,7 @@ use super::bindless_heap::{
     CachedBindlessHeapState, HEAP_SLOT_BITSET_WORDS, MAX_INCREMENTAL_HEAP_PATCH, mark_slot,
     match_candidate_against_surface,
 };
-use crate::maxwell_3d::{ResidentSurfaceSnapshot, ResidentTexBinding, SurfaceList};
+use crate::maxwell_3d::{MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, SurfaceList};
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey, ranges_overlap};
 
 /// Stretches of memory, `(start, end)`, in ascending order that neither overlap nor touch.
@@ -194,8 +194,7 @@ impl CachedBindlessHeapState {
         let mut place = 0_usize;
         self.mip_chain_slots.retain(|chain| {
             let mut changed = false;
-            let whole = chain.mips.iter().all(|level| {
-                let key = &level.surface;
+            let whole = (chain.mips.iter().flat_map(MipChainSlice::surfaces)).all(|key| {
                 !touched(&key.phys_ranges) || {
                     changed = true;
                     usable.get(key).copied().unwrap_or(false)
@@ -313,7 +312,8 @@ impl CachedBindlessHeapState {
             let drawing = chain
                 .mips
                 .iter()
-                .any(|level| ranges_overlap(&level.surface.phys_ranges, active_write_ranges));
+                .flat_map(MipChainSlice::surfaces)
+                .any(|surface| ranges_overlap(&surface.phys_ranges, active_write_ranges));
             if !drawing || new.chains.binary_search(&at).is_ok() {
                 bindings.push(chain.to_binding());
             }

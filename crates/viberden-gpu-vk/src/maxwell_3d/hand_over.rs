@@ -1,6 +1,8 @@
 //! Moves what a game drew from the images that hold it to the one it draws to or samples next, when
 //! both are on the same guest memory. [`HandOver`] says which bytes go where.
 
+use std::sync::Arc;
+
 use ash::vk;
 use ash::vk::ImageLayout as Lay;
 use ash::vk::MemoryPropertyFlags as Mpf;
@@ -45,11 +47,13 @@ pub(crate) struct HandOverReq {
     pub(crate) turing_gob_swap: bool,
 }
 
-/// A level of a texture that one surface holds with another layout or format.
+/// A level of a texture that surfaces hold with another layout or format.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ConvertedLevel {
-    /// From the surface, its only source, to the level. The surface keeps its bytes.
+    /// From the surfaces to the level. They keep their bytes.
     pub(crate) plan: HandOver,
+    /// The bytes of [`HandOver::from_memory`], one after the other.
+    pub(crate) from_memory: Arc<[u8]>,
     pub(crate) texels: LevelTexels,
     pub(crate) turing_gob_swap: bool,
 }

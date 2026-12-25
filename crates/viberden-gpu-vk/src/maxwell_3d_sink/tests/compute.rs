@@ -19,8 +19,9 @@ use super::super::texel_windows::WrittenBuffers;
 use super::super::worker::WorkerMsg;
 use super::drawn_textures::{
     ARRAY, BLUE, CUBE, GREEN, HEADERS, PLAIN, RED, SAMPLERS, SIDE, SIDES, Scene, TEXTURE,
-    block_surface, bytes_of, faces,
+    block_surface, bytes_of, faces, header_of,
 };
+use super::hand_over::noise;
 use super::written_ssbos::draw_without_targets;
 use super::{PRED_PT, ResidentTestBus, enc_ast, enc_exit, enc_mov32i, make_tic_a8b8g8r8, make_tsc};
 use crate::cache_budget::CacheBudget;
@@ -831,4 +832,50 @@ fn a_view_of_written_texels_starts_where_the_device_can_start_one() {
     let image = make_tic_a8b8g8r8(TEXTURE, 8, 8, false, 32, 1);
     assert_eq!(texels(image, 1), None);
     computer.finish();
+}
+
+/// What is beside the surfaces is only in guest memory, where the guest may write to it.
+#[test]
+fn a_program_reads_a_texture_that_surfaces_and_memory_have_in_pieces() {
+    // In the first surface, in memory, in the second surface and in memory again.
+    const PLACES: [[u32; 2]; 4] = [[3, 9], [40, 18], [70, 40], [70, 50]];
+    let pieces = [
+        block_surface(TEXTURE, 64, 16, 1),
+        block_surface(TEXTURE + 0x3000, 128, 16, 0),
+    ];
+    let header = header_of(TEXTURE, (100, 60), 1, 0x08, 2);
+    let read = ["image_alias=land", "image_alias=gpu"].map(|policy| {
+        let scene = Scene::with_policy(GpuResidencyMode::Resident, policy);
+        let mut computer = Computer::beside(scene);
+        computer.scene.bus.cpu_write(TEXTURE, &noise(5, 0x7000));
+        computer.scene.paint(pieces[0], 0, RED);
+        computer.scene.paint(pieces[1], 0, BLUE);
+        let mut read = Vec::new();
+        for step in 0..3 {
+            match step {
+                1 => (computer.scene.bus).cpu_write(TEXTURE + 0x1000, &noise(6, 0x2000)),
+                2 => computer.scene.paint(pieces[1], 0, GREEN),
+                _ => {}
+            }
+            let before = computer.scene.bus.land_calls;
+            for [x, y] in PLACES {
+                let at = [x as f32 / 100.0, y as f32 / 60.0].map(f32::to_bits);
+                let dispatch = computer.reader(header, PLAIN, &at);
+                read.push(computer.result_beside(&dispatch));
+            }
+            let landings = computer.scene.bus.land_calls - before;
+            assert!(landings == 0 || policy == "image_alias=land", "step {step}");
+        }
+        computer.finish();
+        read
+    });
+    let [through_memory, on_gpu] = read;
+    assert_eq!(on_gpu, through_memory);
+    let steps = on_gpu.as_chunks::<4>().0;
+    for (step, second) in steps.iter().zip([BLUE, BLUE, GREEN]) {
+        assert_eq!((step[0], step[2]), (RED, second));
+        assert_ne!(step[1], step[3], "both pieces of memory are noise");
+    }
+    assert_ne!(steps[0][1], steps[1][1], "the guest wrote there");
+    assert_eq!(steps[0][3], steps[1][3], "and not there");
 }

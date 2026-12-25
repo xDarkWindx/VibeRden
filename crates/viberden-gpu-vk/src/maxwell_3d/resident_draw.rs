@@ -337,9 +337,7 @@ impl Maxwell3dVkSession {
                 }
                 ResidentTexSource::MipChainAssemble { mips, .. } => {
                     for slice in mips.iter() {
-                        if let Some(h) = self.resident_surfaces.find(&slice.surface, slice.handle) {
-                            protected_handles.push(h);
-                        }
+                        protected_handles.extend(slice.images_in(&self.resident_surfaces));
                     }
                 }
             }

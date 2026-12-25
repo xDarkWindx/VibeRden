@@ -178,6 +178,24 @@ pub(crate) struct MipChainSlice {
     pub(crate) converted: Option<Arc<ConvertedLevel>>,
 }
 
+impl MipChainSlice {
+    /// The surfaces that it is read from: `surface`, and the others that have bytes of the level.
+    pub(crate) fn surfaces(&self) -> impl Iterator<Item = &ResidentSurfaceKey> {
+        let sources = (self.converted.as_deref()).map_or(&[][..], |level| &level.plan.sources);
+        let alone = self.converted.is_none().then_some(&self.surface);
+        alone
+            .into_iter()
+            .chain(sources.iter().map(|part| &part.key))
+    }
+
+    /// The images of [`Self::surfaces`] that `table` still has.
+    fn images_in(&self, table: &ResidentSurfaceTable) -> impl Iterator<Item = ImageHandle> {
+        let handle = self.handle.filter(|_| self.converted.is_none());
+        self.surfaces()
+            .filter_map(move |key| table.find(key, handle))
+    }
+}
+
 /// Highest non-restart index of a draw: outer `None` is not scanned, inner `None` is no such index.
 pub(crate) type MaxIndexScan = Option<Option<u32>>;
 

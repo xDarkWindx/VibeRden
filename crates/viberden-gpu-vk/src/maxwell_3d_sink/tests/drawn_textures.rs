@@ -925,7 +925,7 @@ fn the_exact_path_refuses_what_it_cannot_draw() {
 
 /// The header of a texture of `size` in blocks of `1 << block_height_log2` rows of GOBs, whose
 /// components are all of type `component`.
-fn header_of(
+pub(super) fn header_of(
     at: u64,
     (width, height): (u32, u32),
     block_height_log2: u32,
@@ -940,12 +940,13 @@ fn header_of(
     header
 }
 
+/// A color whose bytes are neither the least nor the most of any of the formats.
+const MIDDLE: [f32; 4] = [64.0 / 255.0, 144.0 / 255.0, 128.0 / 255.0, 62.0 / 255.0];
+
 #[test]
 fn a_texture_reads_a_surface_of_another_layout_or_format_without_guest_memory() {
     const UNORMS: u32 = 2;
     const FLOATS: u32 = 7;
-    // A color whose bytes are neither the least nor the most of any of the formats.
-    const MIDDLE: [f32; 4] = [64.0 / 255.0, 144.0 / 255.0, 128.0 / 255.0, 62.0 / 255.0];
     // The texels of the surface are random, but for a few rows that the GPU painted.
     let surface = block_surface(TEXTURE, 100, 60, 1);
     let len = usize::try_from(surface.range.len().get()).unwrap();
@@ -1022,6 +1023,67 @@ fn a_texture_reads_a_surface_of_another_layout_or_format_without_guest_memory() 
         for (step, (expected, got)) in through_memory.iter().zip(&on_gpu).enumerate() {
             assert!(expected == got, "{name}, step {step}");
         }
+    }
+}
+
+/// Memory that a game wrote to again in pieces, each as a surface of its own.
+#[test]
+fn a_texture_reads_the_bytes_of_several_surfaces_without_guest_memory() {
+    const LEN: usize = 0x7000;
+    let pieces = [
+        block_surface(TEXTURE, 64, 16, 1),
+        block_surface(TEXTURE + 0x1000, 128, 48, 0),
+    ];
+    for (format, component) in [(0x08, 2), (0x2F, 7)] {
+        // A draw shows one texel: of the first piece for one size, of the second for the other.
+        let headers =
+            [(100, 60), (60, 100)].map(|size| header_of(TEXTURE, size, 1, format, component));
+        let shown = ["image_alias=land", "image_alias=gpu"].map(|policy| {
+            let mut scene = Scene::with_policy(GpuResidencyMode::Resident, policy);
+            scene.bus.cpu_write(TEXTURE, &noise(5, LEN));
+            scene.paint(pieces[0], 1, RED);
+            scene.paint(pieces[1], 1, BLUE);
+            let mut shown = Vec::new();
+            // The second time nothing changed, and then one surface after the other does.
+            for step in 0..4 {
+                match step {
+                    2 => scene.paint(pieces[1], 1, MIDDLE),
+                    3 => scene.paint(pieces[0], 1, MIDDLE),
+                    _ => {}
+                }
+                shown.push(headers.map(|header| {
+                    let landings = scene.draw_texture(header, 0);
+                    let through_memory = policy == "image_alias=land";
+                    assert!(landings == 0 || through_memory, "{format:#x}, step {step}");
+                    scene.bus.inner.read_bytes(TARGET, 0x400)
+                }));
+            }
+            // They still owe their bytes to guest memory.
+            let range = (scene.bus.phys_offset + TEXTURE, u64::try_from(LEN).unwrap());
+            let handle = scene.sink.land_handle();
+            let landed = handle.land_overlapping_phys_ranges(&[range], &mut scene.bus);
+            if policy == "image_alias=gpu" {
+                assert_eq!(landed.unwrap(), 2);
+            }
+            let memory = scene.bus.inner.read_bytes(TEXTURE, LEN);
+            scene.finish();
+            (shown, memory)
+        });
+        let [(expected, expected_memory), (got, memory)] = shown;
+        for (step, changes) in [[false, false], [false, true], [true, false]]
+            .iter()
+            .enumerate()
+        {
+            for (texture, &changes) in changes.iter().enumerate() {
+                let differs = expected[step][texture] != expected[step + 1][texture];
+                assert_eq!(differs, changes, "{format:#x}, step {step}, {texture}");
+            }
+        }
+        assert!(expected == got, "{format:#x}");
+        assert!(
+            expected_memory == memory,
+            "{format:#x}: guest memory differs"
+        );
     }
 }
 

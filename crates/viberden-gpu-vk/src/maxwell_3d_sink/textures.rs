@@ -90,6 +90,9 @@ pub(super) struct ResidentTexLookupCtx<'a> {
     /// Reads what a surface holds under another layout or format without guest memory
     /// (`image_alias=gpu`): whether the console swaps the halves of GOBs like Turing does.
     pub(super) converts_with_gob_swap: Option<bool>,
+    /// Such a texture may also have bytes that only guest memory has. Nobody watches them, so it has
+    /// to be looked up again each time.
+    pub(super) completes_from_memory: bool,
     /// Why no surface stands for the last texture that was looked up, for the log.
     pub(super) through_memory: &'static str,
     pub(super) out_heap_candidates: Vec<CachedHeapCandidateSlot>,

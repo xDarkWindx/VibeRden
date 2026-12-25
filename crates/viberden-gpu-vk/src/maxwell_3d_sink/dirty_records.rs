@@ -756,6 +756,14 @@ mod tests {
         for page in [5, 10] {
             assert!(index.overlaps_exact_phys(&[(page * LARGE, LARGE)]));
         }
+        // A write that was about to go on the pages that landed must register them again.
+        let written_on = |pages| index.set_write_seq_if_early_landing(7, pages, 2).is_some();
+        assert!(!written_on(part[0]));
+        assert!(!written_on((0, 2 * LARGE)), "one of them is gone");
+        assert!(index.begin_early_land(7, 1, &[(0, LARGE)]).is_some());
+        index.finish_early_land(7, 1, &[(0, LARGE)], false);
+        assert!(written_on((0, LARGE)));
+        assert!(index.begin_early_land(7, 1, &[(0, LARGE)]).is_none());
 
         // Memory that is in the window twice lands as a whole, which an early copy does not have.
         let index = write(&[(0, 9 * LARGE, LARGE), (LARGE, 9 * LARGE, 2 * LARGE)]);

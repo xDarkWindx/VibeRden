@@ -562,6 +562,8 @@ struct ResidentTestBus {
     moved_pages: std::collections::HashMap<u64, u64>,
     pages_moved_from: std::collections::HashMap<u64, u64>,
     producer_ranges: std::collections::HashMap<u64, (Vec<(u64, u64)>, u64)>,
+    /// The bytes that were marked at each position, as places with an end.
+    marked_at: std::collections::HashMap<u64, Vec<(u64, u64)>>,
     mark_calls: u64,
     /// The mark that fails, counted from one.
     failing_mark: Option<u64>,
@@ -595,6 +597,7 @@ impl ResidentTestBus {
             moved_pages: std::collections::HashMap::new(),
             pages_moved_from: std::collections::HashMap::new(),
             producer_ranges: std::collections::HashMap::new(),
+            marked_at: std::collections::HashMap::new(),
             mark_calls: 0,
             failing_mark: None,
             write_before_mark: None,
@@ -755,6 +758,18 @@ impl GpuMemoryBus for ResidentTestBus {
         if self.failing_mark == Some(self.mark_calls) {
             return Err(GpuExecError::InvalidSurface("mark_that_fails"));
         }
+        // Like the real one, which could not tell which of two writes came last.
+        let marked = self.marked_at.entry(work_seq.get()).or_default();
+        let mut marks: Vec<(u64, u64)> = Vec::new();
+        for &(at, len) in phys_ranges.iter().filter(|range| range.1 != 0) {
+            crate::spans::merge(&mut marks, &[(at, at + len)]);
+        }
+        for &(start, end) in &marks {
+            if marked.iter().any(|&(s, e)| s < end && start < e) {
+                return Err(GpuExecError::InvalidSurface("marked_twice_at_one_position"));
+            }
+        }
+        marked.extend(marks);
         let (held, last) = self.producer_ranges.entry(image_id).or_default();
         let new = phys_ranges.iter().filter(|range| !held.contains(range));
         let new: Vec<_> = new.copied().collect();

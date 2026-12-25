@@ -523,6 +523,120 @@ fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
     assert_clean(sink);
 }
 
+fn sink_that_copies_early(copies: bool) -> VkMaxwell3dSink {
+    let mode = if copies { "history" } else { "off" };
+    let policies = PolicySet::resolve(&[], Some(&format!("readback_eager={mode}")));
+    assert!(policies.problems.is_empty(), "{:?}", policies.problems);
+    VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        residency_mode: GpuResidencyMode::Resident,
+        policies: policies.effective,
+        validation: true,
+        ..VkMaxwell3dSinkConfig::default()
+    })
+}
+
+#[test]
+fn a_write_while_an_early_copy_lands_gives_each_byte_its_number_once() {
+    const PAGE: u64 = 0x1000;
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    let (cmd, beside) = two_on_a_page(&mut bus);
+    let mut sink = sink_that_copies_early(true);
+    sink.draw(&cmd, &mut bus).unwrap();
+    let (&entry_base, window) = (sink.ssbo_content_cache.entries.iter().next()).unwrap();
+    let id = window.content_id;
+    let start = COUNTERS_VA - entry_base;
+    let mut at = Vec::new();
+    bus.resolve_gpu_physical_ranges(GpuVAddr::new(COUNTERS_VA), ByteLen::new(2 * PAGE), &mut at)
+        .unwrap();
+    let place = |offset: u64| {
+        let mut before = 0;
+        for &(phys, len) in &at {
+            if offset < before + len {
+                return phys + offset - before;
+            }
+            before += len;
+        }
+        panic!("{offset:#x} is not mapped");
+    };
+    let number = |bus: &ResidentTestBus| bus.producer_ranges[&ssbo_producer_id(id)].1;
+    let marked = |bus: &ResidentTestBus, offset: u64| {
+        let place = place(offset);
+        (bus.marked_at[&number(bus)].iter()).any(|&(at, end)| at <= place && place < end)
+    };
+    let all = [(0, u64::MAX)];
+
+    // Bytes on a page that is registered.
+    sink.flush_pending_async_msgs().unwrap();
+    let first = number(&bus);
+    sink.dirty_ssbos.begin_early_land(id, first, &all).unwrap();
+    sink.draw(&beside, &mut bus).unwrap();
+    let second = number(&bus);
+    assert!(second > first);
+    assert!(marked(&bus, 0) && marked(&bus, 0x800) && !marked(&bus, 0x400));
+    sink.dirty_ssbos.finish_early_land(id, first, &all, true);
+    assert_eq!(sink.dirty_ssbos.begin_early_land(id, first, &all), None);
+
+    // And on a page that is not.
+    sink.flush_pending_async_msgs().unwrap();
+    sink.dirty_ssbos.begin_early_land(id, second, &all).unwrap();
+    let written = [WrittenRange {
+        entry_base,
+        content_id: id,
+        start: start + 0x800,
+        end: start + PAGE + 4,
+    }];
+    sink.register_written_ssbos(&written, &mut Vec::new(), &mut bus)
+        .unwrap();
+    assert!(number(&bus) > second);
+    assert!(marked(&bus, 0) && marked(&bus, 0x800) && marked(&bus, PAGE));
+    sink.dirty_ssbos.finish_early_land(id, second, &all, true);
+    sink.flush_dirty_ssbos(&mut bus).unwrap();
+    assert_eq!(counter(&bus, COUNTERS_VA), VERTICES);
+    assert_eq!(counter(&bus, COUNTERS_VA + 0x800), VERTICES);
+    assert_clean(sink);
+}
+
+#[test]
+fn a_write_that_nobody_copies_early_still_ends_the_copies_of_those_before() {
+    for copies in [true, false] {
+        let mut bus = ResidentTestBus::new(0xF_0000_0000);
+        let (cmd, _) = two_on_a_page(&mut bus);
+        let mut sink = sink_that_copies_early(copies);
+        // Nobody read these bytes, or not for long.
+        sink.draw(&cmd, &mut bus).unwrap();
+        let (&id, &(_, first)) = bus.producer_ranges.iter().next().unwrap();
+        let id = id & 0xFFFF_FFFF;
+        sink.flush_pending_async_msgs().unwrap();
+        sink.draw(&cmd, &mut bus).unwrap();
+        let copy = sink
+            .dirty_ssbos
+            .begin_early_land(id, first, &[(0, u64::MAX)]);
+        assert_eq!(
+            copy.is_none(),
+            copies,
+            "without early copies it costs nothing"
+        );
+        assert_clean(sink);
+    }
+}
+
+#[test]
+fn what_others_change_in_the_index_is_not_taken_for_a_change_from_here() {
+    let mut sink = sink_that_copies_early(false);
+    let mut follow = |known: u64, gens: (u64, u64)| {
+        sink.local_dirty_ssbo_gen = known;
+        sink.local_dirty_ssbo_spans
+            .insert(7, (vec![(0, 4)], vec![(0, 4)]));
+        sink.follow_dirty_ssbo_gen(gens);
+        assert_eq!(sink.local_dirty_ssbo_gen, gens.1);
+        sink.local_dirty_ssbo_spans.remove(&7).is_some()
+    };
+    assert!(follow(5, (5, 5)));
+    assert!(follow(5, (5, 6)));
+    assert!(!follow(5, (6, 6)), "somebody else, and nothing from here");
+    assert!(!follow(5, (6, 7)));
+}
+
 #[test]
 fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
     let policies = PolicySet::resolve(&[], Some("readback_eager=history"));

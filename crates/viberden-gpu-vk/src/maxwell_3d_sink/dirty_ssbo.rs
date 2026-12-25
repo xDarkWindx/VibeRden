@@ -7,6 +7,7 @@ use super::dirty_records::{DirtyRecords, DirtySsboRecord, Segment};
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
 use crate::maxwell_3d::is_report_page_id;
 use crate::resident_surfaces::{FxHashMap, FxHashSet, PhysBlockBitmap, normalize_phys_ranges};
+use crate::spans;
 
 /// Cache entry and physical segments an SSBO is landed into.
 type EarlyLandTarget = (u64, Arc<[Segment]>);
@@ -23,8 +24,10 @@ pub(super) struct AddedSpans {
     pub(super) held: DirtySsboSpanPair,
     /// Where the bytes that it did not hold before are in memory.
     pub(super) new_phys: Arc<[(u64, u64)]>,
-    /// The generation of the index from now on.
-    pub(super) index_gen: u64,
+    /// Where all its bytes are, while an early copy of some of them comes to memory.
+    pub(super) landing: Option<Arc<[(u64, u64)]>>,
+    /// The generation of the index before this and from now on.
+    pub(super) index_gens: (u64, u64),
 }
 
 /// Result of advancing a dirty SSBO record's `write_seq`.
@@ -571,30 +574,44 @@ impl DirtySsboIndex {
         segments: &[Segment],
     ) -> Option<AddedSpans> {
         let grown = records.extend(content_id, spans, exact_spans, segments)?;
-        let held = records.get(content_id)?.held();
-        let index_gen = if grown.any {
+        let record = records.get(content_id)?;
+        let held = record.held();
+        let landing = record
+            .lands_early()
+            .then(|| Arc::clone(record.exact_phys_ranges()));
+        // Whoever changes it holds the lock on the records, as here.
+        let before = self.mutation_gen();
+        let after = if grown.any {
             self.next_mutation_gen()
         } else {
-            self.mutation_gen()
+            before
         };
         self.drop_overlays_of_others(records, content_id, &grown.new_phys);
         Some(AddedSpans {
             held,
             new_phys: grown.new_phys,
-            index_gen,
+            landing,
+            index_gens: (before, after),
         })
     }
 
     /// Advances `rec.write_seq` to at least `write_seq` and returns `EarlyLandingActive(phys)`
     /// only when an asynchronous early landing is actively in flight (`block_overlays == true`),
     /// avoiding redundant `HostMemory` `PageLedger` page walks on repeated compute dispatches.
+    ///
+    /// Returns `None` when `pages`, which the write is on, are not in the record any more: the part
+    /// of it with them landed.
     pub(super) fn set_write_seq_if_early_landing(
         &self,
         content_id: u64,
+        pages: (u64, u64),
         write_seq: u64,
     ) -> Option<EarlyLandWriteSeqStatus> {
         let mut guard = self.records();
         let rec = guard.get_mut(content_id)?;
+        if !spans::covers(rec.dirty_spans(), pages) {
+            return None;
+        }
         rec.written_again(write_seq);
         if rec.lands_early() {
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(Arc::clone(
@@ -697,10 +714,12 @@ impl DirtySsboIndex {
         guard.insert(record);
         self.count.store(guard.len() as u64, Ordering::Release);
         self.drop_overlays_of_others(&mut guard, content_id, &new_phys);
+        let before = self.mutation_gen();
         AddedSpans {
             held,
             new_phys,
-            index_gen: self.next_mutation_gen(),
+            landing: None,
+            index_gens: (before, self.next_mutation_gen()),
         }
     }
 
@@ -1062,7 +1081,7 @@ mod tests {
 
         // Idle case: bumps write_seq without returning phys ranges.
         assert!(matches!(
-            idx.set_write_seq_if_early_landing(42, 2),
+            idx.set_write_seq_if_early_landing(42, PAGE[0], 2),
             Some(EarlyLandWriteSeqStatus::Updated)
         ));
         // Stale early land (expected=1 vs current=2) is rejected in O(1).
@@ -1071,7 +1090,7 @@ mod tests {
         // Matching early land sets `block_overlays = true`.
         assert!(idx.begin_early_land(42, 2, &PAGE).is_some());
         // Concurrent dispatch arriving mid-early-land MUST receive phys ranges to synchronize HostMemory.
-        match idx.set_write_seq_if_early_landing(42, 3) {
+        match idx.set_write_seq_if_early_landing(42, PAGE[0], 3) {
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(ranges)) => {
                 assert_eq!(&*ranges, &[(0x50_0000, 0x100)]);
             }
@@ -1080,7 +1099,7 @@ mod tests {
         // Finishing the stale early land (expected=2 != 3) retains the record and clears block_overlays.
         idx.finish_early_land(42, 2, &PAGE, true);
         assert!(matches!(
-            idx.set_write_seq_if_early_landing(42, 4),
+            idx.set_write_seq_if_early_landing(42, PAGE[0], 4),
             Some(EarlyLandWriteSeqStatus::Updated)
         ));
     }
@@ -1286,11 +1305,12 @@ mod tests {
         // A second compute dispatch writes a disjoint sub-page range [0xE00..0xF00) on the same
         // already-dirty page; `add_exact_dirty_span` must expose it to exact queries immediately.
         let second = idx.add_exact_dirty_span(48, (0xE00, 0xF00)).unwrap();
-        assert!(second.index_gen > first.index_gen);
+        assert_eq!(second.index_gens.0, first.index_gens.1);
+        assert!(second.index_gens.1 > first.index_gens.1);
         assert_eq!(second.held.1, vec![(0, 0x2D0), (0xE00, 0xF00)]);
         assert_eq!(&*second.new_phys, &[(0x50_0E00, 0x100)]);
         let known = idx.add_exact_dirty_span(48, (0xE10, 0xF00)).unwrap();
-        assert_eq!(known.index_gen, second.index_gen);
+        assert_eq!(known.index_gens, (second.index_gens.1, second.index_gens.1));
         assert!(known.new_phys.is_empty());
         assert!(idx.overlaps_exact_phys(&[(0x50_0E30, 4)]));
         assert!(!idx.overlaps_exact_phys(&[(0x50_0F30, 4)]));

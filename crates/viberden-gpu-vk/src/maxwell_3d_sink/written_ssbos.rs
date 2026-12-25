@@ -63,6 +63,18 @@ enum Unregistered {
     Bytes(Arc<[(u64, u64)]>),
 }
 
+/// Those of the bytes at `all` that are not at `new`, both as places in memory with a length.
+fn others(all: &[(u64, u64)], new: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let ends = |ranges: &[(u64, u64)]| -> Vec<(u64, u64)> {
+        let end = |&(at, len): &(u64, u64)| (at, at.saturating_add(len));
+        ranges.iter().map(end).collect()
+    };
+    let left = spans::without(&ends(all), &ends(new));
+    (left.iter())
+        .map(|&(at, end)| (at, end.saturating_sub(at)))
+        .collect()
+}
+
 /// What the worker copies back early of the bytes that a command writes.
 pub(super) struct EarlyPart<'a> {
     pub(super) copies: &'a mut Vec<EarlyCopy>,
@@ -173,8 +185,12 @@ impl VkMaxwell3dSink {
         let missing = match self.unregistered(content_id, pages, exact) {
             Unregistered::Pages(missing) => missing,
             Unregistered::Bytes(phys) => {
-                if (phys.is_empty() && early.is_none())
-                    || self.number_registered_write(content_id, &phys, &mut early, bus)?
+                // A copy of an earlier write may come any time, also of a part that is not usually
+                // read any more: without a number of its own this write would pass for that one.
+                let copies_early =
+                    self.config.policies.readback_eager_mode() == ReadbackEagerMode::History;
+                if (phys.is_empty() && !copies_early)
+                    || self.number_registered_write(content_id, pages, &phys, &mut early, bus)?
                 {
                     (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
                     return Ok(());
@@ -219,7 +235,15 @@ impl VkMaxwell3dSink {
             &added.new_phys,
             write_seq,
         )?;
-        self.follow_dirty_ssbo_gen(added.index_gen);
+        if let Some(all) = &added.landing {
+            // What was there before may be on its way to memory from before this write.
+            bus.advance_gpu_image_producer_work_seq(
+                ssbo_producer_id(content_id),
+                &others(all, &added.new_phys),
+                write_seq,
+            )?;
+        }
+        self.follow_dirty_ssbo_gen(added.index_gens);
         self.local_dirty_ssbo_spans.insert(content_id, added.held);
         if let Some(early) = early {
             self.local_eager_submit_ws
@@ -255,17 +279,18 @@ impl VkMaxwell3dSink {
             // It landed in between.
             return Unregistered::Pages(vec![pages]);
         };
-        self.follow_dirty_ssbo_gen(added.index_gen);
+        self.follow_dirty_ssbo_gen(added.index_gens);
         self.local_dirty_ssbo_spans.insert(content_id, added.held);
         Unregistered::Bytes(added.new_phys)
     }
 
     /// Numbers a write over bytes that are registered, so an early copy of the bytes before it is
-    /// not taken for them. Memory does not know yet of those at `new`. Returns whether the buffer is
-    /// still registered.
+    /// not taken for them. Memory does not know yet of those at `new`. Returns whether `pages`, which
+    /// the write is on, are still registered.
     fn number_registered_write(
         &mut self,
         content_id: u64,
+        pages: (u64, u64),
         new: &[(u64, u64)],
         early: &mut Option<EarlyPart<'_>>,
         bus: &mut dyn GpuMemoryBus,
@@ -294,17 +319,18 @@ impl VkMaxwell3dSink {
             return Ok(true);
         }
         let write_seq = self.next_work_seq();
-        let status = (self.dirty_ssbos).set_write_seq_if_early_landing(content_id, write_seq.get());
+        let status =
+            (self.dirty_ssbos).set_write_seq_if_early_landing(content_id, pages, write_seq.get());
         if status.is_some() {
             mark_new(write_seq, bus)?;
         }
         match status {
             None => return Ok(false),
-            // Every byte of the record, those at `new` too.
+            // Those at `new` have the number by now, and memory takes it once for a byte.
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(phys)) => {
                 bus.advance_gpu_image_producer_work_seq(
                     ssbo_producer_id(content_id),
-                    &phys,
+                    &others(&phys, new),
                     write_seq,
                 )?;
             }
@@ -316,15 +342,13 @@ impl VkMaxwell3dSink {
         Ok(true)
     }
 
-    /// Takes note that the index changed to `index_gen`. If somebody else changed it as well, what
-    /// is known of it here no longer counts.
-    fn follow_dirty_ssbo_gen(&mut self, index_gen: u64) {
-        if self.local_dirty_ssbo_gen == index_gen
-            || self.local_dirty_ssbo_gen.wrapping_add(1) == index_gen
-        {
-            self.local_dirty_ssbo_gen = index_gen;
+    /// Takes note that a change from here took the index from generation `before` to `after`. If
+    /// somebody else changed it as well, what is known of it here no longer counts.
+    pub(super) fn follow_dirty_ssbo_gen(&mut self, (before, after): (u64, u64)) {
+        if self.local_dirty_ssbo_gen == before {
+            self.local_dirty_ssbo_gen = after;
         } else {
-            self.forget_dirty_ssbo_copies(index_gen);
+            self.forget_dirty_ssbo_copies(after);
         }
     }
 

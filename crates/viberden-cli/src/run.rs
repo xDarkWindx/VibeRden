@@ -12695,10 +12695,10 @@ where
         .ok_or_else(|| String::from("internal error: missing A32 initial context"))?;
     let platform_facts = booted.kernel.platform();
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;
-    let perf_timing_enabled = opts.session_log.as_ref().is_some_and(|l| {
-        l.lock()
-            .is_ok_and(|w| w.selection().has_group(viberden_policy::LogGroup::Perf))
-    });
+    let perf_timing_enabled = opts
+        .session_log
+        .as_ref()
+        .is_some_and(|l| l.lock().is_ok_and(|w| w.selection().times_the_work()));
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -12935,10 +12935,10 @@ where
     )?;
     let platform_facts = booted.kernel.platform();
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;
-    let perf_timing_enabled = opts.session_log.as_ref().is_some_and(|l| {
-        l.lock()
-            .is_ok_and(|w| w.selection().has_group(viberden_policy::LogGroup::Perf))
-    });
+    let perf_timing_enabled = opts
+        .session_log
+        .as_ref()
+        .is_some_and(|l| l.lock().is_ok_and(|w| w.selection().times_the_work()));
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -13186,10 +13186,10 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     let platform_facts = booted.kernel.platform();
     let core_count = booted.kernel.scheduler().core_count().max(1);
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;
-    let perf_timing_enabled = opts.session_log.as_ref().is_some_and(|l| {
-        l.lock()
-            .is_ok_and(|w| w.selection().has_group(viberden_policy::LogGroup::Perf))
-    });
+    let perf_timing_enabled = opts
+        .session_log
+        .as_ref()
+        .is_some_and(|l| l.lock().is_ok_and(|w| w.selection().times_the_work()));
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -14620,10 +14620,10 @@ where
     }
     let platform_facts = booted.kernel.platform();
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;
-    let perf_timing_enabled = opts.session_log.as_ref().is_some_and(|l| {
-        l.lock()
-            .is_ok_and(|w| w.selection().has_group(viberden_policy::LogGroup::Perf))
-    });
+    let perf_timing_enabled = opts
+        .session_log
+        .as_ref()
+        .is_some_and(|l| l.lock().is_ok_and(|w| w.selection().times_the_work()));
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host_a), Arc::clone(host_b)],

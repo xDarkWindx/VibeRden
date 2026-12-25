@@ -408,6 +408,14 @@ impl LogSelection {
             && (alarm || level.bit_offset() <= self.level.bit_offset() || self.has_group(group))
     }
 
+    /// Returns whether the work of the GPU threads is timed: at the full level, or at any level with
+    /// the group [`LogGroup::Perf`]. The clock is read many times per draw, so the lower levels only
+    /// count.
+    #[must_use]
+    pub const fn times_the_work(&self) -> bool {
+        self.prints_report_line(LogGroup::Perf, StatsLevel::Full, false)
+    }
+
     /// Precomputes the hot-path probe bitmask (3 bits per [`LogGroup`] across 8 groups = 24 bits,
     /// without alarm) so instrumented probes can test [`Self::probe_bit`] with a single shift+mask.
     #[must_use]
@@ -690,6 +698,21 @@ mod tests {
             .with_window_s(MAX_STATS_WINDOW_S)
             .unwrap();
         assert_eq!(max_sel.window_s(), MAX_STATS_WINDOW_S);
+    }
+
+    #[test]
+    fn work_is_timed_at_the_full_level_or_with_the_perf_group() {
+        for (spec, timed) in [
+            ("off", false),
+            ("basic", false),
+            ("medium", false),
+            ("medium,gpu,shaders", false),
+            ("full", true),
+            ("basic,perf", true),
+        ] {
+            let selection = parse_stats_spec(spec).unwrap();
+            assert_eq!(selection.times_the_work(), timed, "{spec}");
+        }
     }
 
     #[test]

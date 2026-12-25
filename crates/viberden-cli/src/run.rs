@@ -5332,6 +5332,8 @@ struct CliMaxwellGpuBackend {
     next_work_seq: u64,
     /// Whether the last channel that was resumed got past the acquire it was parked on.
     resume_went_on: bool,
+    /// Whether lists that the card wrote reach draws without a wait: the key `list_indirect`.
+    carries_lists: bool,
     perf_timing_enabled: bool,
     bus_scratch: CliBusScratch,
 }
@@ -5622,6 +5624,7 @@ impl CliMaxwellGpuBackend {
             diag,
             live_control,
             trace_recorder,
+            carries_lists: false,
             nvdrv_state_weak: None,
             published_syncpoints: None,
             next_work_seq: 0,
@@ -7045,17 +7048,7 @@ impl AsyncGpuPipelineBackend {
         let front_land_handle = inner.land_handle.clone();
         let front_published_syncpoints = inner.published_syncpoints.clone();
         let perf_timing_enabled = inner.perf_timing_enabled;
-        // Opt-in experimental SL-5 indirect command-list carrying (`VIBERDEN_EXP_LIST_INDIRECT=on`).
-        // Default OFF until the delayed foliage flicker observed under SL-5 (`r13d-clean`) is
-        // resolved and GPUBack E||R split can harvest the GPUFront drain savings (`fland: ~11k->1`).
-        let list_indirect_enabled = matches!(
-            std::env::var("VIBERDEN_EXP_LIST_INDIRECT")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1" | "on" | "ON" | "true" | "TRUE")
-        );
-        let list_slots = list_indirect_enabled.then(|| inner.sink_3d.list_slots());
+        let list_slots = inner.carries_lists.then(|| inner.sink_3d.list_slots());
         let back_list_slots = list_slots.clone();
         let front_list_slots = list_slots;
         inner.writer_id = GPU_PULLER_WRITER_ID;
@@ -7072,7 +7065,6 @@ impl AsyncGpuPipelineBackend {
         let (front_tx, front_rx) =
             std::sync::mpsc::sync_channel::<PullerMsg>(front_queue_capacity.max(1));
         let (back_tx, back_rx) =
-        let told_tx = front_tx.clone();
             std::sync::mpsc::sync_channel::<BackStageMsg>(back_queue_capacity.max(1));
         let (ret_tx, ret_rx) =
             std::sync::mpsc::sync_channel::<BackReturnItem>(Self::DEFAULT_RETURN_QUEUE_CAP);
@@ -7080,6 +7072,7 @@ impl AsyncGpuPipelineBackend {
         // A full queue needs no wake: the front looks for released channels after each message.
         let waiters = AcquireWaiters::default();
         let wake_tx = front_tx.clone();
+        let told_tx = front_tx.clone();
         waiters.wake_with(move || {
             let _ = wake_tx.try_send(PullerMsg::ResumeReleased);
         });
@@ -7299,10 +7292,6 @@ impl AsyncGpuPipelineBackend {
                                         GpuExecError::InvalidSurface(
                                             "missing_back_channel_executor",
                                         ),
-                            // A full queue needs no message: the front looks after each one.
-                            if back_progress.take_told() {
-                                let _ = told_tx.try_send(PullerMsg::ResumeReleased);
-                            }
                                         "back_dispatch",
                                     ));
                                 }
@@ -7310,6 +7299,10 @@ impl AsyncGpuPipelineBackend {
                             ops.clear();
                             let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
                             back_progress.advance_to(end_seq);
+                            // A full queue needs no message: the front looks after each one.
+                            if back_progress.take_told() {
+                                let _ = told_tx.try_send(PullerMsg::ResumeReleased);
+                            }
                         }
                         BackStageMsg::GpuVisibleForRange {
                             by,
@@ -8242,8 +8235,6 @@ impl AsyncGpuPipelineBackend {
                             let is_released = front_executors.get(fd).is_some_and(|exec| {
                                 let consumed = front_progress.consumed_seq();
                                 exec.is_released()
-                                    || (exec.unseen_seq())
-                                        .is_some_and(|seq| front_progress.is_reached_or_tell(seq))
                                     || exec.parked_acquire().is_some_and(|acquire| {
                                         pools.release_meets(
                                             view.address_space(),
@@ -8251,6 +8242,8 @@ impl AsyncGpuPipelineBackend {
                                             consumed,
                                         )
                                     })
+                                    || (exec.unseen_seq())
+                                        .is_some_and(|seq| front_progress.is_reached_or_tell(seq))
                             });
                             if is_released {
                                 released.push((*fd, Arc::clone(view), *time));
@@ -8485,6 +8478,7 @@ fn attach_maxwell_gpu_backend_with_options(
         split_puller && policies.experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK);
     let boxed: Box<dyn NvGpuChannelBackend> = if front_back_split {
         backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
+        backend.carries_lists = policies.experiment_enabled(viberden_policy::EXP_LIST_INDIRECT);
         let async_backend = AsyncGpuPipelineBackend::spawn(backend, syncpoint_notify)?;
         let drain_cb = build_gpu_stage_drain_callback(nvdrv_state);
         for host in &hosts_for_drain {
@@ -15396,6 +15390,14 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
         policies.disable_experiment(
             viberden_policy::EXP_GPU_FRONT_BACK,
             "record_trace requires synchronous exact GPU execution",
+        );
+    }
+    if policies.mode_name(PolicyId::GpuThreading) != "split"
+        || !policies.experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK)
+    {
+        policies.disable_experiment(
+            viberden_policy::EXP_LIST_INDIRECT,
+            "only gpu_threading=split,gpu_front_back=on carries lists",
         );
     }
 
@@ -38339,6 +38341,47 @@ mod tests {
             log.contains("record_trace requires synchronous exact GPU execution"),
             "log={log}"
         );
+    }
+
+    #[test]
+    fn lists_are_carried_only_where_the_front_and_the_back_are_apart() {
+        let run_args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("dummy.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: None,
+            max_frames: None,
+            platform: Some(Platform::Switch1),
+            platform_explicit: false,
+            no_config: false,
+            json: false,
+            log: crate::args::RunLogArgs::default(),
+        };
+        for (chosen, carries) in [
+            (
+                "gpu_threading=split,gpu_front_back=on,list_indirect=on",
+                true,
+            ),
+            ("gpu_threading=split,gpu_front_back=on", false),
+            ("gpu_threading=split,list_indirect=on", false),
+            (
+                "gpu_threading=exact,gpu_front_back=on,list_indirect=on",
+                false,
+            ),
+        ] {
+            let resolved = super::resolve_run_config(&run_args, Ok(Some(String::from(chosen))));
+            let policies = resolved.unwrap().policies;
+            let on = policies.experiment_enabled(viberden_policy::EXP_LIST_INDIRECT);
+            assert_eq!(on, carries, "{chosen}");
+            let log = policies.format_effective_log();
+            let is_told = log.contains("safe_downgrade: exp:list_indirect=off");
+            assert_eq!(
+                is_told,
+                chosen.contains("list_indirect") && !carries,
+                "{log}"
+            );
+        }
     }
 
     /// P16 Contract Test #6: Parked acquire on channel 1 + semaphore release on channel 2 resumes

@@ -10,8 +10,8 @@ pub mod registry;
 pub mod spec;
 
 pub use experiments::{
-    ACTIVE_EXPERIMENTS, CalendarDate, EXP_GPU_FRONT_BACK, ExperimentalKeySpec, RETIRED_KEY_NAMES,
-    is_valid_key_token, validate_experiments,
+    ACTIVE_EXPERIMENTS, CalendarDate, EXP_GPU_FRONT_BACK, EXP_LIST_INDIRECT, ExperimentalKeySpec,
+    RETIRED_KEY_NAMES, is_valid_key_token, validate_experiments,
 };
 pub use gpu_profile::{
     ENV_GPU_PROFILE_LOG_VAR, ENV_GPU_PROFILE_VAR, GpuProfileConfig, GpuProfileMode,

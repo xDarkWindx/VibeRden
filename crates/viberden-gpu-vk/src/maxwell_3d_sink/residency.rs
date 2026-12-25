@@ -634,6 +634,12 @@ pub(super) fn build_fermi2d_resident_key(
 }
 
 impl VkMaxwell3dSink {
+    pub(super) fn keep_draw_preamble(&mut self, cached: Box<LastDrawPreambleCache>) {
+        for unused in self.draw_preambles.keep(cached.state_epoch, cached) {
+            self.recycle_missed_preamble(unused);
+        }
+    }
+
     pub(super) fn recycle_missed_preamble(&mut self, mut cached: Box<LastDrawPreambleCache>) {
         cached.ctx.rts.clear();
         if cached.ctx.rts.capacity() > self.scratch_ctx_rts.capacity() {

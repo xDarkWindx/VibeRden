@@ -612,14 +612,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             && !has_xfb
             && state_epoch != 0
             && self.config.residency_mode == GpuResidencyMode::Resident
-            && let Some(mut cached) = self.last_draw_preamble.take()
+            && let Some(mut cached) = self.draw_preambles.take(state_epoch)
         {
             let cur_demote = self.demote_supported.load(Ordering::Acquire);
             let cur_dual_src_sup = self.dual_src_blend_supported.load(Ordering::Acquire);
             let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
             let hit = cur_gmmu == Some(cached.gmmu_gen)
                 && cur_host == cached.host_epoch
-                && cached.state_epoch == state_epoch
                 && cached.is_ampere == cmd.is_ampere_shader
                 && cached.device_caps_synced == self.device_caps_synced
                 && cached.demote == cur_demote
@@ -725,7 +724,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                                 }
                                 Err(e) => {
                                     self.scratch_blend_states = mapped;
-                                    self.last_draw_preamble = Some(cached);
+                                    self.keep_draw_preamble(cached);
                                     return Err(e);
                                 }
                             }
@@ -739,7 +738,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         if let Some(bo) = blend_override {
                             self.scratch_blend_states = bo;
                         }
-                        self.last_draw_preamble = Some(cached);
+                        self.keep_draw_preamble(cached);
                         return Err(GpuExecError::InvalidSurface("maxwell3d_zero_instances"));
                     }
                     let topology = match draw_topology(cmd) {
@@ -748,7 +747,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             if let Some(bo) = blend_override {
                                 self.scratch_blend_states = bo;
                             }
-                            self.last_draw_preamble = Some(cached);
+                            self.keep_draw_preamble(cached);
                             return Err(e);
                         }
                     };
@@ -784,7 +783,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                                 if let Some(bo) = blend_override {
                                     self.scratch_blend_states = bo;
                                 }
-                                self.last_draw_preamble = Some(cached);
+                                self.keep_draw_preamble(cached);
                                 return Err(e);
                             }
                         }
@@ -819,7 +818,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         if let Some(bo) = blend_override {
                             self.scratch_blend_states = bo;
                         }
-                        self.last_draw_preamble = Some(cached);
+                        self.keep_draw_preamble(cached);
                         return Err(e);
                     }
                     let fetched_ssbos = match self.fetch_draw_ssbos_recorded(
@@ -838,7 +837,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             if let Some(bo) = blend_override {
                                 self.scratch_blend_states = bo;
                             }
-                            self.last_draw_preamble = Some(cached);
+                            self.keep_draw_preamble(cached);
                             return Err(e);
                         }
                     };
@@ -876,7 +875,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         &[],
                         bus,
                     );
-                    self.last_draw_preamble = Some(cached);
+                    self.keep_draw_preamble(cached);
                     return res;
                 }
             }
@@ -1509,7 +1508,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     &[],
                     bus,
                 );
-                self.last_draw_preamble = Some(cached);
+                self.keep_draw_preamble(cached);
                 return res;
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);

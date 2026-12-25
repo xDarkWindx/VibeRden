@@ -12,6 +12,7 @@ use viberden_shader::{
     XfbConfig, translate_to_spirv,
 };
 
+use super::by_draw_state::ByDrawState;
 use super::cbufs::stage_const_buffers;
 use super::exact_draw::{ValidatedDrawContext, build_vertex_input_types_from_attribs};
 use super::mesh_programs::MeshDrawState;
@@ -215,7 +216,7 @@ impl VkMaxwell3dSink {
         self.cbuf_read_cache.zero_past_range = caps.supports_robust_buffer_access2;
         self.device_caps_synced = true;
         self.draw_shaders_cache.clear();
-        self.last_draw_preamble = None;
+        self.draw_preambles = ByDrawState::default();
     }
 
     pub(super) fn try_pull_cached_device_caps(&mut self) {

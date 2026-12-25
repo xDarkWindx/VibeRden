@@ -9,6 +9,7 @@
 
 mod bindless_heap;
 mod blit;
+mod by_draw_state;
 mod captures;
 mod cbufs;
 mod clear;
@@ -90,6 +91,7 @@ use crate::window_presenter::SwapchainPresentStats;
 use crate::{ValidationReport, VkBackendError};
 
 use bindless_heap::CachedBindlessHeapState;
+use by_draw_state::ByDrawState;
 use cbufs::CbufReadCache;
 use cpu_copies::{CpuCopies, DrawnForCpu};
 use descriptor_cache::DescriptorPoolCache;
@@ -389,7 +391,7 @@ pub struct VkMaxwell3dSink {
     rt_zeta_memo: Vec<RtZetaMemo>,
     stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
     draw_shaders_cache: FxHashMap<(u64, u64, u64), LastDrawShadersCache>,
-    last_draw_preamble: Option<Box<LastDrawPreambleCache>>,
+    draw_preambles: ByDrawState<Box<LastDrawPreambleCache>>,
     local_dirty_ssbo_spans: FxHashMap<u64, dirty_ssbo::DirtySsboSpanPair>,
     local_dirty_ssbo_gen: u64,
     local_read_pieces: FxHashSet<u64>,
@@ -646,7 +648,7 @@ impl VkMaxwell3dSink {
             rt_zeta_memo: Vec::new(),
             stage_tex_bank_memo: [FxHashMap::default(), FxHashMap::default()],
             draw_shaders_cache: FxHashMap::default(),
-            last_draw_preamble: None,
+            draw_preambles: ByDrawState::default(),
             local_dirty_ssbo_spans: FxHashMap::default(),
             local_dirty_ssbo_gen: 0,
             local_read_pieces: FxHashSet::default(),
@@ -1111,7 +1113,7 @@ impl VkMaxwell3dSink {
         self.stage_tex_bank_memo[0].clear();
         self.stage_tex_bank_memo[1].clear();
         self.draw_shaders_cache.clear();
-        self.last_draw_preamble = None;
+        self.draw_preambles = ByDrawState::default();
         if let Some(mut verify_sink) = self.verify_blit_sink.take() {
             let _ = verify_sink.finish();
         }
@@ -1613,7 +1615,7 @@ impl VkMaxwell3dSink {
         self.stage_tex_bank_memo[0].clear();
         self.stage_tex_bank_memo[1].clear();
         self.draw_shaders_cache.clear();
-        self.last_draw_preamble = None;
+        self.draw_preambles = ByDrawState::default();
         if let Some(mut verify_sink) = self.verify_blit_sink.take() {
             let _ = verify_sink.finish();
         }

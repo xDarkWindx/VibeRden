@@ -300,7 +300,7 @@ fn phys_span_meta(phys_start: Option<u64>, read_usize: usize) -> (u64, u8, Optio
     (start_pg, page_count, region_idx)
 }
 
-const CBUF_DIRECT_SLOTS: usize = 256;
+const CBUF_DIRECT_SLOTS: usize = 2048;
 /// Largest `robustUniformBufferAccessSizeAlignment` that Vulkan allows.
 const UBO_RANGE_ROUNDING: u64 = 256;
 const CBUF_DIRECT_MASK: usize = CBUF_DIRECT_SLOTS - 1;
@@ -631,8 +631,7 @@ impl CbufReadCache {
                         entry.consecutive_misses = 0;
                         return Ok((entry.bytes.clone(), entry.cbuf_id, false, true, false));
                     }
-                    if entry.consecutive_misses < 4
-                        && read_usize > 0
+                    if read_usize > 0
                         && let (Some(reg_idx), Some(reg_ep)) =
                             (entry.phys_region_idx, entry.region_write_epoch)
                         && bus.physical_region_write_epoch(reg_idx) == Some(reg_ep)
@@ -834,7 +833,7 @@ impl CbufReadCache {
                         false,
                     ));
                 }
-                if entry.consecutive_misses < 4
+                if (entry.consecutive_misses < 4 || entry.phys_region_idx.is_some())
                     && read_usize > 0
                     && let Some(reg_ep) = entry.region_write_epoch
                 {
@@ -929,7 +928,7 @@ impl CbufReadCache {
                 && cur_armed.is_some()
                 && !same_submit
                 && read_usize >= 16
-                && entry.clean_submits >= 120
+                && entry.clean_submits >= 16
                 && entry.consecutive_misses == 0
             {
                 let pre_arm_armed = bus.armed_invalidation_epoch();
@@ -1175,7 +1174,7 @@ impl CbufReadCache {
                     self.next_cbuf_id = 1;
                 }
                 let cid = self.next_cbuf_id;
-                let region_write_epoch = if next_miss >= 4 {
+                let region_write_epoch = if next_miss >= 4 && entry.phys_region_idx.is_none() {
                     None
                 } else if read_usize > 0 {
                     checked_reg_ep.unwrap_or_else(|| {

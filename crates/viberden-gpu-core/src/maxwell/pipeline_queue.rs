@@ -818,11 +818,10 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         }
 
         // Fast path 2: Same-channel pending `SemaphoreRelease` / `SemaphoreReportRelease` /
-        // `DmaQueryReport` writing to `gpu_va` with no intervening memory-writing op. For
-        // monotonic `Gequal`, a latest release of `rel_payload >= payload` guarantees satisfaction
-        // once `GPUBack` executes in stream order.
+        // `DmaQueryReport` writing to `gpu_va` with no intervening memory-writing op. Both
+        // `Gequal` and `Equal` can be resolved directly against the exact queued payload.
         let target_va = gpu_va.get();
-        if op == SemaphoreAcquireOp::Gequal {
+        if matches!(op, SemaphoreAcquireOp::Gequal | SemaphoreAcquireOp::Equal) {
             for &(rel_addr, rel_payload, _) in self
                 .pending_releases
                 .get(..self.pending_releases_len)

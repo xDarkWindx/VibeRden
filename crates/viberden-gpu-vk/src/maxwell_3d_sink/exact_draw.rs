@@ -51,7 +51,7 @@ use super::surface_io::{
     rt_pixel_width_and_format, write_draw_readbacks_to_bus_gob_swap,
 };
 use super::target_layers::DrawnLayers;
-use super::texture_cache::ArmedRegionEpochs;
+use super::texture_cache::{ArmedRegionEpochs, WritesSeen};
 use super::textures::{
     common_sample_grid, compute_integer_tex_masks, compute_sampled_buffer_tex_masks,
     compute_unnormalized_tex_masks, fetch_all_draw_textures_2d,
@@ -1004,6 +1004,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let cur_demote = self.demote_supported.load(Ordering::Acquire);
         let cur_dual_src_sup = self.dual_src_blend_supported.load(Ordering::Acquire);
         let (cur_sh_gmmu, cur_sh_host) = effective_mapping_epochs(bus);
+        let sh_writes_seen = WritesSeen::now(bus);
         let cur_sh_global = bus.global_write_epoch();
         let cur_sh_armed = bus.armed_invalidation_epoch();
         let vertex_input_types = build_vertex_input_types_from_attribs(&cmd.vertex_attribs);
@@ -1223,8 +1224,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         } else {
                             Vec::new()
                         };
-                        let vs_region_epochs = ArmedRegionEpochs::capture(bus, &vs_stamps);
-                        let fs_region_epochs = ArmedRegionEpochs::capture(bus, &fs_stamps);
+                        let vs_region_epochs = ArmedRegionEpochs::capture(bus, &vs_stamps)
+                            .read_since(sh_writes_seen, bus);
+                        let fs_region_epochs = ArmedRegionEpochs::capture(bus, &fs_stamps)
+                            .read_since(sh_writes_seen, bus);
                         let all_sh_armed = !vs_stamps.is_empty()
                             && (!cmd.fragment_program.enabled
                                 || fs_len == 0

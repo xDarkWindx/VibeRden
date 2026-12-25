@@ -435,6 +435,11 @@ impl ResidentSsboBuffers {
     }
 
     #[inline]
+    pub(super) fn has_resident_ubos(&self) -> bool {
+        !self.draw_resident_ubos.is_empty()
+    }
+
+    #[inline]
     pub(super) fn resident_ubo_binding(
         &self,
         stage: ShaderStage,

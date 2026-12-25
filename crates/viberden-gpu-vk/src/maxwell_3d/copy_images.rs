@@ -255,16 +255,17 @@ impl Maxwell3dVkSession {
             vk::ImageViewType::TYPE_1D => CopyImageKind::Line,
             _ => CopyImageKind::flat_or_cube(req.cube_compatible),
         };
-        let (first_image_id, format, aspect_all, bytes_key) = {
+        let (first_phys, format, aspect_all, bytes_key) = {
             let entry = self
                 .resident_surfaces
                 .find(&first.surface, first.handle)
                 .and_then(|handle| self.resident_surfaces.get_by_handle(handle))
                 .ok_or_else(finished_err)?;
+            let first_phys = first.surface.phys_ranges.first().copied().unwrap_or((0, 0));
             if let Some(level) = &first.converted {
                 let key = &level.plan.target.key;
                 (
-                    entry.image_id,
+                    first_phys,
                     canonical_resident_color_format(req.vk_format),
                     req.aspect,
                     Some((
@@ -275,7 +276,7 @@ impl Maxwell3dVkSession {
                 )
             } else {
                 (
-                    entry.image_id,
+                    first_phys,
                     copy_format_for_view(entry.base_format, req.vk_format),
                     entry.aspects(),
                     None,
@@ -283,7 +284,7 @@ impl Maxwell3dVkSession {
             }
         };
         let cache_key = (
-            first_image_id,
+            first_phys,
             width,
             height,
             mip_levels,

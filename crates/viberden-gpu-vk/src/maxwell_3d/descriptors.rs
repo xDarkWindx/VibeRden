@@ -1471,6 +1471,7 @@ pub(super) fn prepare_descriptors(
         }
         Ok(pair)
     };
+    let has_resident_ubos = resident_ssbos.has_resident_ubos();
     let mut resolve_cbuf_desc = |spec: &CbufBindingSpec,
                                  transient: &mut DrawTransient,
                                  resident_ssbos: &mut ResidentSsboBuffers,
@@ -1478,8 +1479,9 @@ pub(super) fn prepare_descriptors(
         &mut Vec<(vk::Buffer, u64, vk::Buffer, u64)>,
     >|
      -> Res<(vk::Buffer, u64, u64)> {
-        if let Some((cid, buf_offset, len)) =
-            resident_ssbos.resident_ubo_binding(spec.stage, spec.slot)
+        if has_resident_ubos
+            && let Some((cid, buf_offset, len)) =
+                resident_ssbos.resident_ubo_binding(spec.stage, spec.slot)
         {
             let (upload_u64, _) =
                 validate_cbuf_upload_range(len, spec.bound_bytes(len), max_uniform_buffer_range)?;

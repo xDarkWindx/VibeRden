@@ -372,8 +372,12 @@ struct LocalPipelineCacheEntry {
 
 /// Source surface, width, height and format of a copy.
 type FeedbackCopyKey = (ImageHandle, u32, u32, vk::Format);
+/// Keyed by the first slice's physical backing span `(start, len)` rather than ephemeral `image_id`
+/// so hand-overs at the same physical texture address reuse the existing `vk::Image`/`vk::ImageView`
+/// (avoiding redundant copies and `BindlessHeap` churn); per-slice `(image_id, producer_gen)` checks
+/// inside `CachedMipChainImage::holds` still guarantee exact invalidation of changed levels.
 type MipChainCacheKey = (
-    u64,
+    (u64, u64),
     u32,
     u32,
     u32,

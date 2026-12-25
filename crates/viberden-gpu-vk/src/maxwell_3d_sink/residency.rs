@@ -278,16 +278,14 @@ impl VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let snaps = self.finish_worker_reply(reply_rx.recv())?;
-        if self.mirror_epoch.load(Ordering::Acquire) == cur_epoch {
-            self.mirror.replace(&snaps);
-            self.cached_mirror_epoch = cur_epoch;
-            self.has_optimistic_snapshots = false;
-            Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
-            return Ok(self.mirror.list());
-        }
+        // Work that was on its way may have moved the counter since it was read above.
+        let (surfaces, epoch) = self.finish_worker_reply(reply_rx.recv())?;
+        self.listed.mirror = epoch.wrapping_add(self.local_mirror_bumps);
+        self.mirror.replace(&surfaces);
+        self.cached_mirror_epoch = epoch;
+        self.has_optimistic_snapshots = false;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
-        Ok(snaps)
+        Ok(self.mirror.list())
     }
 
     /// Applies an optimistic sink-side resident surface table update matching an in-flight async

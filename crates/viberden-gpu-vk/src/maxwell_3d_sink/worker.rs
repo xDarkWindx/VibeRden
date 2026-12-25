@@ -697,8 +697,9 @@ pub(super) enum WorkerMsg {
         reply: SyncSender<WorkerDrawReply>,
     },
     RdcCapture(Arc<RdcCapture>, RdcCaptureStep),
+    /// The surfaces, and the counter of the mirror that goes with them.
     QueryResidentSurfaces {
-        reply: SyncSender<Result<SurfaceList, VkBackendError>>,
+        reply: SyncSender<Result<(SurfaceList, u64), VkBackendError>>,
     },
     ResidentClear {
         target: ActiveSessionKey,
@@ -2418,11 +2419,13 @@ impl WorkerState {
             }
             WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
             WorkerMsg::QueryResidentSurfaces { reply } => {
-                let res = Ok(self.session.as_ref().map_or_else(
+                let surfaces = self.session.as_ref().map_or_else(
                     SurfaceList::default,
                     Maxwell3dVkSession::resident_surface_snapshots,
-                ));
-                let _ = reply.send(res);
+                );
+                // Only this thread moves the counter, so it is that of the list.
+                let epoch = self.mirror_epoch.load(Ordering::Relaxed);
+                let _ = reply.send(Ok((surfaces, epoch)));
             }
             WorkerMsg::ResidentClear {
                 target,

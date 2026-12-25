@@ -22,6 +22,7 @@ cargo xtask check --mutants       # inclui cargo-mutants no diff (código promov
 cargo xtask check --windows-only  # apenas cross-check x86_64-pc-windows-msvc
 cargo xtask build-cli [--release] # compila viberden-cli com wrapper final de confirmação (B3)
 cargo xtask map [<crate>|<texto>] # mapa do código: crate, módulo e o que cada arquivo faz
+cargo xtask stress [--load 40]    # programa do guest com milhares de travas, esperas e threads (§1.2)
 ```
 
 O `map` é gerado dos `//!` a cada execução, então não há índice para manter. O filtro aceita um crate
@@ -49,7 +50,8 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
    em `surface=...` no log) com `VK_LAYER_KHRONOS_validation` + `SYNCHRONIZATION_VALIDATION`
    (`VkValidationFeaturesEXT`) e round-trip `--record-from 2` (exigindo identidade binária
    confirmada, referência pré-WSI declarada, zero erros de validação, igualdade de dimensões e hash
-   `XXH3-128` da saída apresentada normalizada para RGBA8, e > 0 quadros), seguido por
+   `XXH3-128` da saída apresentada normalizada para RGBA8, e > 0 quadros), depois o programa de estresse
+   (§1.2) no mesmo binário, com `ms=100` por teste, seguido por
    `viberden-shader` (`spirv-val` + testes estruturais do emissor + corpus golden).
 6. Verificação dos hashes de referência citados nos documentos (pendente após criação dos estágios).
 
@@ -104,6 +106,27 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
     --re "<regex>" --output E:\Temp\mutants-lote-vk --iterate --jobs 4 --baseline=skip `
     -- --lib rtx_
   ```
+
+### 1.2 Programa de estresse (`cargo xtask stress`)
+
+`tools/guest-stress` é um programa do guest, em Rust sem biblioteca padrão, que o `xtask` compila, liga com o
+`rust-lld` do próprio Rust e roda na CLI. São 26 testes com até 64 threads: travas, filas, semáforos, eventos, prazos,
+cancelamento, nascimento e pausa de threads, troca de núcleo (`moves`: com código mudando ao mesmo tempo), ordem de memória, mensagens entre núcleos, mapeamento,
+serviços e código que nunca rodou (`cold`, `farewell`). Cada um confere o que o console garante e tem limite de tempo: se travar,
+o log diz em que passo cada thread parou.
+
+```sh
+cargo xtask stress                                  # compila a CLI em release e roda tudo
+cargo xtask stress --cli <viberden-cli> --load 40 -- ms=1500 seed=7 only=cold,clock
+```
+
+- `--load <porcento>` roda junto o `cpu_load.rs`, que ocupa essa parte do processador. Falha que aparece uma vez em
+  vinte num PC livre costuma aparecer de primeira assim. Serve também para um jogo: rode o `cpu_load` ao lado dele.
+- `--cpu interp|dynarmic-base|dynarmic-fast` escolhe o motor. O interpretador roda um núcleo por vez, em tempo
+  virtual: use `ms=20`. `lse=1` usa as instruções do Switch 2.
+- `shake.py <pid> <segundos>` para threads ao acaso do processo por tempos ao acaso.
+- `[Stop] cold_code:` do log diz quantas vezes um núcleo parou em código novo, quantos blocos interpretou e quanto
+  as threads do jogo pararam para traduzir (`translated_ms`, `longest_us`; architecture §5.1).
 
 ---
 
@@ -265,6 +288,23 @@ A lista canônica e sempre atualizada de subcomandos e flags é impressa por `vi
 ligados, 12 execuções por segundo de tempo do guest; o resumo final traz a linha `cheats:`. Não rodam
 sob `--cpu verify*`. `--speed-limit <N>` vale também headless e mede acima do limite do jogo.
 
+**Firmware e fontes do console:** alguns jogos leem arquivos do sistema (rostos Mii, fontes, listas de
+palavras). Ponha os `.nca` do firmware do jogador em `<user_root>/sysdata`, ou aponte `--shared-font-dir`
+(na GUI, Configurações → Pastas). O que faltar usa a peça embutida; o log diz a origem de cada uma, e a janela
+avisa uma vez por jogo quando ele procura algo que não existe. Firmware, fontes oficiais e chaves nunca
+entram no git nem na pasta de distribuição: `cargo xtask check` reprova `.nca`, `.tik`, `.keys` e afins.
+
+**Ajustes por jogo:** `profiles/<TITLE_ID>.txt` ao lado do programa traz os que o projeto distribui
+(`dist/profiles/` no repositório); o arquivo de mesmo nome em `<user_root>/config/profiles` toma o lugar dele. Hoje: *Mario Strikers*, com
+`storage_speed=card` (leitura no ritmo de um cartão; o jogo só cabe na memória assim).
+
+**Jogo lento, primeira olhada:** no resumo do log, `[Stop] image_landings:` lista as imagens que voltaram à RAM do
+guest e quem pediu. Dezenas por quadro explicam a lentidão sozinhas. `[Stop] image_hand_overs:` conta as que passaram
+de uma imagem a outra dentro da placa, com `image_alias=gpu` (architecture §7.4.3).
+
+**Desenho ainda não implementado:** índice mandado dentro dos comandos e `DRAW_TEXTURE` não são desenhados e
+aparecem como `maxwell3d_draw_not_implemented: inline_index` ou `: texture` nos erros do resumo.
+
 **Homebrew com recursos internos (`romfs`):** o programa reabre o próprio arquivo pelo caminho em `argv`,
 e o padrão (`homebrew`) não existe no SD. Copie o `.nro` para `<sd-dir>/switch/<nome>/` e passe
 `--argv sdmc:/switch/<nome>/<nome>.nro`; sem isso, `romfsInit` devolve `0x202`. Homebrews recebem a mesma
@@ -272,8 +312,8 @@ memória que os jogos (`memory_layout`).
 
 **Decodificação de vídeo (`viberden-video-dec`):** o crate liga um `FFmpeg` estático (libavcodec com
 libdav1d) apontado por `VIBERDEN_FFMPEG_DIR` (pastas `include/` e `lib/` com `avcodec`, `swresample` e
-`avutil`; hoje a build 9.0.2 `Takoroka/ffmpeg-av1` `9.0.2-av1-1` do cache do Vibeden em
-`.cache/cpm/ffmpeg/9.0.2-av1-1-windows-amd64`). Sem a variável o crate compila sem backend e todo
+`avutil`; hoje a build 9.0.2 `Takoroka/ffmpeg-av1` `9.0.2-av1-1`). Sem a variável, `viberden.ps1` procura
+em `ffmpeg/9.0.2-av1-1-windows-amd64` ao lado do checkout e depois no cache do Vibeden. Sem nenhuma o crate compila sem backend e todo
 `Decoder::open` falha com `BackendUnavailable`. Essa build tem H.264, VP8, VP9 e AV1, mas não HEVC nem
 MPEG-4 Part 2 (`CodecUnavailable`).
 
@@ -418,6 +458,12 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
   (`doctor`, `update`, `check`, `build`, `replay`, `run -Profile ... [-Cpu ...] [-PerfPreset ...]`, `perf` (§8.4), `gate -Gpu amd|nvidia|both`,
   `gui [-Update] [-DebugBuild]`, `runs`) com perfis componíveis (`play`, `base`, `medio`, `medio-perf`, `fast`, `full`,
   `verify`, `resident`, `resident-verify`, `renderdoc`, `guestdbg`, `vkval`).
+  `release [-ReleaseDir <pasta>]` compila GUI e CLI e copia tudo o que precisam (programas, bibliotecas da
+  CPU, temas, `profiles/`, licença), sem dados do jogador.
+- [`tools/tzdb/pack.py`](../tools/tzdb/pack.py): empacota a base de fusos IANA em
+  `crates/viberden-hos/data/tzdb.bin`.
+- [`tools/fonts/complete.py`](../tools/fonts/complete.py): completa uma fonte livre com os símbolos e formas
+  que os jogos procuram sem testar a falta; um código sem desenho derruba alguns.
 - [`tools/debug-server/ctl.py`](../tools/debug-server/ctl.py),
   [`debug_mcp.py`](../tools/debug-server/debug_mcp.py) e
   [`run_route.py`](../tools/debug-server/run_route.py): cliente local (Named Pipe / `AF_UNIX`,

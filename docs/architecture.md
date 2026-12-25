@@ -214,6 +214,15 @@ encerrar), sem acesso irrestrito `&mut PolicySet` em `Runtime` ou `Session` (ape
 seguro para `exact`, bloqueado contra re-promoção silenciosa na mesma sessão) e com `GuestHealth` e
 `VerifyStats` estritamente monotônicos (sem reset público).
 
+### 3.0 Coletâneas: um programa chama outro
+Uma coletânea guarda os jogos como programas do mesmo título, numerados a partir de zero, e abre num menu
+que é um deles. `IApplicationFunctions::ExecuteProgram` anota em `ProgramSwitch` o número do próximo e os
+parâmetros deixados para ele (`UnpopToUserChannel`) e pede o fim da sessão
+(`StopReason::NextProgram`). A CLI (`run_programs`) desmonta tudo e abre outra sessão com o programa pedido,
+no mesmo processo e no mesmo log. Nada mais atravessa. Uma atualização só vale
+para o programa de mesmo número; se não traz nada para o que roda, ele abre sem ela e o log diz. A GUI só vê uma conexão nova na mesma porta e
+reenvia áudio e controles ao vivo. Os saves são do programa zero, seja qual for o que roda.
+
 ### 3.1 Preparação para save states
 
 Cada dono mantém explícito o que altera o próximo passo do guest. Conservar identidades,
@@ -378,6 +387,28 @@ instante:** o jogo guarda dado por núcleo sem trava contando com isso
 (`Longshot/host/hos_thread.c:147-153`); um escalonador de host que rode duas threads "do mesmo
 núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
 
+**Cada thread espera em um núcleo (`placement.rs`).** A regra é a do kernel real
+(`KScheduler::UpdateHighestPriorityThreadsImpl`), e a fila de um núcleo só tem as threads que esperam nele:
+- Um núcleo ocupado não olha as outras filas: thread mais urgente de outro núcleo não toma o lugar de quem
+  roda nele. Só a rotação de 10 ms faz isso, e só sobre as prioridades 59 a 63.
+- Um núcleo sem ninguém puxa a mais urgente das que esperam em outros e podem rodar nele. Se não há nenhuma,
+  ele assume a thread que *está rodando* em outro núcleo, desde que lá haja mais alguém esperando. Essa outra
+  pode estar presa àquele núcleo e segurar algo que o jogo inteiro espera.
+- A thread que dorme ou perde a vez volta a esperar no núcleo em que estava. O núcleo ideal só conta na
+  criação e quando a máscara nova exclui o atual.
+
+Antes, qualquer núcleo permitido trocava de thread por prioridade e ninguém assumia a de outro. No *Dragon
+Quest XI* a saída de som (núcleos 0 a 2) ficava no núcleo 0, ao qual estão presas as threads do vídeo de
+abertura; uma delas segurava a trava do alocador com três núcleos parados, e o jogo fechava. O teste `tied` de
+`cargo xtask stress` repete isso sem o jogo.
+
+**O número do núcleo sobrevive à perda da vez.** Quando o escalonador dá o núcleo a outra thread, o núcleo do
+host ainda roda a antiga por alguns microssegundos, e ela pode chamar `svcGetCurrentProcessorNumber` nesse
+intervalo. A resposta é o último núcleo que ela teve (`KThread::core_number`), como se tivesse perguntado
+antes de perder a vez. O jogo pergunta uma vez, guarda o número na TLS e escolhe por ele dados sem trava
+(leitor de fonte, listas de comandos): responder `0` fazia duas threads de *Tears of the Kingdom* usarem os
+dados do núcleo 0.
+
 **Thread que pede para não perder o núcleo (`preemption.rs`).** O SDK pega as travas de espera ativa
 com `disable_count` levantado na TLS. Se ela perde o núcleo para uma de prioridade maior que quer a
 mesma trava, a segunda gira para sempre no núcleo de que a primeira precisa (medido na abertura do
@@ -392,6 +423,33 @@ valores velhos, e parar o dono de uma trava de espera ativa travava quem a quer.
 registradores é uma escrita pendente de quem pediu (`PendingSvcWriteback::ThreadContext`), feita quando
 ele volta a rodar. Se alguém retomou o alvo nesse meio-tempo, a resposta é `InvalidState`, sem copiar.
 
+**Código novo não faz o jogo esperar (`cpu_cold_code=interpret`).** No console, código que nunca rodou custa o
+mesmo que qualquer outro. Aqui a thread do jogo parava para traduzir, dezenas de microssegundos ou mais, e outra
+chegava antes onde no console sempre chega depois. O *Clubhouse Games* avisa que um arquivo acabou e ainda precisa
+de umas 50 instruções para soltá-lo; a thread avisada o destruía no meio. Agora:
+- **Um bloco roda interpretado até se repetir.** O núcleo sai do código gerado num bloco sem tradução que rodou
+  menos de 8 vezes, o `InterpA64` roda bloco a bloco (`run_blocks`) e devolve o núcleo no primeiro bloco já
+  traduzido ou na nona vez, quando o próprio núcleo o traduz. O que o interpretador não faz (`ISB`, `IC IVAU`,
+  `XPACLRI`, instrução que ele não conhece) é traduzido na hora.
+- **Cada núcleo traduz para si, sem trava.** Um cache comum aos núcleos tem um tradutor por vez, e esperar por ele é
+  o mesmo defeito. Seguir interpretando enquanto ele está ocupado também não serviu: *Dragon Quest XI* com 40% do
+  processador ocupado caiu em 5 de 20 rodadas. Com um cache por núcleo, em 0 de 19.
+- **A contagem é dos bytes.** Uma tabela por núcleo, indexada pelo endereço; mudar o código zera a contagem dele. Dois
+  endereços a `16 MiB` um do outro dividem a mesma contagem, o que só adianta ou atrasa uma tradução.
+- **Os registradores têm um dono por vez**, e a reserva de `LDXR` é do núcleo, não do motor: a carga num motor e a
+  escrita no outro formam um par. Com exclusivos embutidos no código gerado, endereço e valor ficam no monitor
+  global; sem eles, na ponte. `CLREX` e a volta do kernel acabam com ela nos dois. `CAS`, `CASP` e as operações
+  LSE também passam por ela (`ExclusiveMemory`): carregam e gravam como um par, e acabam com a reserva dos outros
+  núcleos no endereço. A gravação é feita com o monitor travado (`BlockOwner::store_exclusive`), como no código
+  gerado. Uma troca de ida e volta (*ABA*) por escritas comuns passa nos dois motores.
+- **Uma leitura ou escrita alinhada de até 8 bytes é uma só** também no interpretador (`device_memory.rs`), e as
+  barreiras de `LDAR`/`STLR` são as do código gerado.
+
+Só vale com vários núcleos, biblioteca rápida e jogo de 64 bits; fora disso o log diz por que o código é traduzido
+direto. `[Stop] cold_code:` conta paradas, blocos interpretados, traduções e a mais longa. O interpretador não guarda
+os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `farewell` de `cargo xtask stress` repete a cena do
+*Clubhouse* sem o jogo e falha com `cpu_cold_code=translate`.
+
 ### 5.2 Matriz de propriedade: quem escreve o quê e como cada dado cruza
 
 | Dado / Estado | Único escritor (dono) | Quem lê | Como cruza threads |
@@ -400,6 +458,7 @@ ele volta a rodar. Se alguém retomou o alvo nesse meio-tempo, a resposta é `In
 | Registradores CPU + contexto AArch64 | Própria Guest CPU Thread | Control Thread (somente pausada/snapshot) | Pause barrier + cópia de `CpuContext` por valor |
 | Objetos de Kernel HOS / Scheduler / Timers | Kernel (sob trava dedicada da tabela de objetos, sem tocar GPU) | Guest CPU Threads, Host Timing | `KernelObjectHandle` / `TimerOwnerHandle` (generational — descarta com contador evento de dono expirado; `xFritchx 34058ce`) |
 | RAM física do guest (`GuestMemory`) | Guest CPU Threads, HLE Services, GPU Reference (readback) | Guest CPU + GPU Reference | Memória compartilhada sob **contrato de coerência** (write-watch + read-trap/wait por `GpuFenceSeq`) |
+| Páginas do host por trás da RAM do guest | `viberden-prepare` (`host-mem/prepare.rs`), política `guest_memory` | — | Recebe `(va, len)` de cada mapeamento de 2 MiB ou mais por canal com teto (o que não cabe fica para o primeiro toque) e só **lê** um byte por página, sem mudar conteúdo nem estado de coerência; faixa já desmapeada é contada em `left` |
 | `CpuWriteLog` (escritas em páginas observadas) | **`WriterId::CpuCore(n)` e `WriterId::HleService(n)` isolados** (1 fila SPSC por escritor — preserva W1; `Vibeden 7d9a21e3`) | GPU Reference Thread (drena na ordem antes de consumir) | Canal SPSC por escritor (`#[repr(align(64))]`) de faixas `(GuestPAddr, len, ContentEpoch)` |
 | `GpuProducerPages` (faixas com dados GPU não devolvidos) | GPU Reference Thread | Guest CPU Thread (via proteção de página / pré-filtro atômico) | Publicação por página (`Release`/`Acquire`) + wait nomeado em `GpuFenceSeq` |
 | Submissões GPFIFO / ioctls `nvdrv` / maps | Guest CPU Threads (via `nvdrv`, validando índices/contagens/syncpoints na entrada; `xLichx 0288882`, `e22a512`) | GPU Reference Thread | Canal MPSC de comandos por valor (`GpuCommandPacket`) com `WorkSeq` |
@@ -436,6 +495,14 @@ ele volta a rodar. Se alguém retomou o alvo nesse meio-tempo, a resposta é `In
     A isenção de dreno no caminho `wait_and_land` usa flag `thread_local!` ativa em todos os
     estágios GPU (`Front` e `Back`), evitando auto-espera quando escritas do `Back` atingem páginas
     de produtor. `--record-trace` força `gpu_threading=exact` e registra o motivo no log.
+  - **Comandos e acessos aos resultados se revezam (`SubmitGate`, `viberden-cli/src/submit_gate.rs`).**
+    Enquanto os comandos de uma submissão ou de um lote do `Back` rodam, os bytes trocam de dono em
+    etapas: a página já nomeia uma imagem que a thread das imagens ainda não conhece, ou uma imagem que
+    já era a dona ganha mais um draw. Um acesso da CPU no meio disso não acharia quem lhe desse os bytes,
+    ou levaria os de antes do draw e deixaria a página aberta para sempre. Por isso ele espera os comandos
+    que estão rodando, e os seguintes esperam os acessos que já pediram a vez. Acessos correm lado a lado,
+    e o da própria thread dos comandos passa. Vale também em `exact`, que não tem dreno. O resumo mostra as
+    esperas em `mem_diag` (`command_waits`, `command_waited_ms`).
   - **Leituras do `GpuFront` por posição:** antes de qualquer leitura que possa depender do stream
     anterior, o `Front` despeja `PendingCbufWrite` como `InlineCbufBatch` e publica o lote parcial,
     espera o `Back` consumir até a posição necessária (última entrada GPFIFO com bit `sync` para
@@ -692,6 +759,15 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
 3. **Callbacks exatos:** leitura/escrita (8/16/32/64/128), leitura de código, escritas exclusivas
    (8/16/32/64/128 via `ExclusiveMonitor` em `viberden-host-mem`), `ISB`, cache ops, `Exception`,
    `CallSVC`, `AddTicks`, `GetTicksRemaining`, `GetCNTPCT`.
+   **Um cache por núcleo:** nenhum outro lê, liga ou remove o que ele traduziu. Cada núcleo recebe os próprios
+   avisos de invalidação. Um `IC *` do guest termina a execução do núcleo que o fez, e os outros são chamados para
+   fora antes de ele seguir: a próxima instrução já pode contar a outro núcleo que o código novo está pronto.
+   Nenhum núcleo entra no guest enquanto outro ainda roda o código antigo (`CoresInGuest`), como no kernel do
+   console, que espera a resposta de todos. Essa espera vem antes de carregar a thread: que thread cada núcleo tem
+   carregada é um fato só (`loaded_threads`), e quem solta a trava com uma thread carregada já a mostra aos outros.
+   As cinco funções do código que ainda não vale traduzir (`ColdBlockVtable`, §5.1) só existem na
+   biblioteca rápida, que é a única que declara `INTERPRET_COLD_BLOCKS`; com contagem de ciclos a opção é recusada.
+   A máscara que desliga otimizações (`cpu_jit_off_mask`) também é de cada núcleo.
 4. **Um decisor único de falta, não um tratador próprio do SO (Fastmem):**
    - **Quem trata a falta dentro de código JIT é o próprio `dynarmic`**, nos dois sistemas: no
      Linux/Android um `sigaction` global que desvia qualquer falta com PC em código JIT para o
@@ -1170,6 +1246,75 @@ e resolução.
   conteúdo indefinido. Aplicar também a subalocações e fatias de staging. A idade em
   quadros serve para seleção de candidatos, nunca como prova de conclusão.
 
+#### 7.4.3 Imagens que usam a mesma memória
+
+Um jogo desenha numa imagem e depois usa os mesmos bytes como outra: lê com outro formato, copia um pedaço, desenha
+por cima com outro tamanho. No console isso não custa nada. Aqui cada imagem tem sua cópia na placa, e passar pela
+RAM do guest custa uma espera pela GPU, a volta dos bytes e, quase sempre, um novo envio. Era a causa da maioria dos
+jogos abaixo de 10 FPS.
+
+- **Quem deve os bytes.** Uma imagem desenhada é dona dos bytes que cobre até devolvê-los. Cada byte tem um dono só.
+- **Peças na ordem da imagem.** `ResidentSurfaceKey::phys_ranges` guarda os pedaços físicos na ordem dos bytes da
+  imagem, que não precisa ser a dos endereços. Só pedaços seguidos se juntam (`join_phys_ranges`). Ordenar por
+  endereço gravaria os bytes no lugar errado ao devolver. Conjuntos de faixas de várias imagens continuam ordenados
+  (`normalize_phys_ranges`).
+- **Primeiro, usar a imagem como está.** Uma textura é lida direto da imagem desenhada quando os texels são os
+  mesmos: um nível, uma camada, um pedaço, um cubo ou outro formato de mesmo tamanho (`resident_textures.rs`). Numa
+  cadeia de níveis, cada um que nenhuma imagem tem como tal vem convertido da imagem que tem os bytes dele ou, se
+  nenhuma tem, do guest, com profundidade ou estêncil conforme o que o shader lê.
+- **Senão, converter na placa** (política `image_alias=gpu`; o modo exato é `land`, pela RAM). `HandOver`
+  (`surface_bytes.rs`) decide sem tocar na GPU: um buffer faz o papel da memória das imagens envolvidas, um shader
+  de compute leva os texels de cada dona para os bytes do guest e outro leva os bytes para a imagem nova. Vale para
+  layouts, formatos, tamanhos e profundidade diferentes. Quando o plano não serve, o caminho é o `land`.
+  - *Imagem nova desenhada:* passa a ser a dona. O que sobra das antigas em volta vira imagens de bytes puros, que
+    continuam devendo. A RAM fica tão velha quanto estava. A troca de dona segue uma ordem só
+    (`maxwell_3d_sink/hand_over.rs`): marcar as novas, ler da RAM o que elas não recebem das antigas, mandar o
+    trabalho e só então liberar as antigas. Assim uma escrita da CPU no meio ou já está na RAM lida ou espera, e um
+    erro deixa tudo com as antigas.
+  - *Textura lida:* recebe uma cópia convertida (`ConvertedLevel`), e a dona continua a mesma.
+- **Contadores do resumo.** `[Stop] image_landings:` diz quem pediu os bytes, que imagens estavam lá e, entre
+  parênteses, por que não deu para ficar na placa;
+  `[Stop] image_hand_overs:` conta as entregas dentro da placa. É por aí que se começa quando um jogo está lento.
+- **Buffers de texturas de buffer** ficam guardados pelo conteúdo entre draws; `[Stop] texel_buffers:` conta os
+  reaproveitados e os enviados.
+- **Alvos em camadas** (`target_layers.rs`): um programa que escolhe a camada de cada primitiva desenha numa imagem com
+  todas as camadas. Os outros draws alcançam só a primeira. A troca de dona vale também entre ela e imagens de uma
+  camada.
+- **Cubos e linhas.** As camadas de uma imagem só são lidas como faces se ela é quadrada, tem amostra única e seis
+  camadas ou mais (`may_be_cubes`); senão a textura vem convertida, nível por nível. O Vulkan não lê uma imagem 2D como
+  1D, então uma textura de uma dimensão também é uma cópia convertida.
+
+#### 7.4.4 O que fica na placa entre um comando e outro
+
+Cada volta à RAM do guest espera a GPU terminar tudo. Estes são os contratos que evitam as voltas sem mudar os bytes:
+
+- **Janelas de buffer** (`ssbo_cache.rs`). Um buffer do guest é ligado como parte de uma janela maior, reaproveitada
+  por outros. Ela acaba na última página antes de uma imagem desenhada. Páginas que uma imagem tomou depois e que
+  nenhuma ligação pediu ficam de fora (`LeftOutPages`) até alguém pedir.
+- **Dona dos bytes, não das páginas.** Uma janela é dona exatamente do que o programa escreveu. O resto da página é
+  da RAM e continua sendo conferido. A memória é avisada de cada byte novo (`mark_gpu_image_producer_ranges`), mesmo
+  numa página que a janela já tinha; `advance_gpu_image_producer_work_seq` só serve para bytes já marcados. O que a
+  CPU escreve por cima vale até outro buffer escrever ali depois.
+- **Janela que perdeu a memória** (mapeamento desfeito, imagem que não voltou) sai do cache na hora, e a próxima
+  ligação cria outra. O buffer antigo espera em `owing` até as escritas dele chegarem à RAM.
+- **Leituras em curso** (`pending_reads.rs`). Um programa que escreve espera, por barreira, quem ainda lê os mesmos
+  bytes, inclusive cópias antecipadas. Quem só depende de escritas de outros programas não espera na CPU.
+- **Texturas e imagens de buffer** (`texel_windows.rs`) e **vértices capturados** (`captures.rs`, *transform
+  feedback*) ficam no buffer da janela: o próximo programa ou draw lê dali.
+- **Ponteiros vindos de tabela** (`pointer_tables.rs`): o programa recebe a memória que a tabela alcança como um só
+  buffer. Distância negativa é recusada. Ponteiro nulo escrito é descartado, como no console.
+- **Texturas esparsas** (`texture_watch.rs`): o que não está mapeado lê zero. Mapear mais memória, e não só tirar,
+  refaz a textura.
+- **Banco de texturas** (`bindless_heap.rs`, `heap_surfaces.rs`): só as posições sobre memória que mudou de dona são
+  procuradas de novo. Uma posição sobre um pedaço de imagem desenhada fica vazia e guardada em `covered`; volta a
+  ser resolvida quando a imagem sai dali ou o mapeamento muda.
+- **Cópias para a CPU** (`cpu_copies.rs`, política `readback_eager`): o que a CPU já leu antes é copiado para a RAM
+  logo depois de escrito, e a leitura espera só essa cópia.
+- **Memória de envio** (`upload_arena.rs`): cresce em pedaços de `8 MiB` conforme o lote pede. Começar em `128 MiB`
+  por lote ocupava 1,1 GB no *Tomodachi Life* desde o primeiro quadro.
+- **Relógio da GPU:** `CNTPCT × 32`, ou seja, `614,4 MHz` no Switch 1 e `1 GHz` no Switch 2. Com a unidade errada,
+  *Tears of the Kingdom* e *Tomodachi Life* mediam quadros mais caros do que eram e se travavam em 20 FPS.
+
 ---
 
 ## 8. Contrato de GPU, Shaders, Desempenho Estrutural e Apresentação
@@ -1372,6 +1517,17 @@ estourar o L2 em `e7713307` → `346935d1`):
   guest ligou. Depois disso lê-se zero, como no Tegra; host sem `robustBufferAccess2` recebe zeros até o
   tamanho declarado, e o que não liga 64 KiB é recusado na abertura. O teto antigo de 16 KiB apagava a cor
   das folhas do Ocarina.
+- **Profundidade e último estágio antes do rasterizador:** a conversão da faixa `-1..1` para `0..1` fica no
+  último programa que escreve a posição (vértice, tesselação ou geometria), nunca sempre no de vértice.
+- **Geometria *pass-through* (`passthrough.rs`):** o cabeçalho manda o hardware copiar os vértices do estágio
+  anterior, menos as palavras da máscara de omissão. O tradutor escreve essa cópia, uma por viewport da
+  máscara. Se algum caminho do programa acaba sem gravar a máscara, vale o viewport 0. Outro tipo de primitiva
+  que não o do draw é recusado.
+- **Programa de geometria que não emite nada:** o pipeline sai sem o programa de fragmento
+  (`nothing_is_emitted`, `ResourceInfo::emits_vertices`). O driver AMD `32.0.32029` compila esse fragmento
+  para nada e reusa o resultado no pipeline seguinte com o mesmo programa, que deixa de desenhar.
+- **Teste de shader em placa real não pode confiar no cache do driver**, que vale por nome de executável e
+  sobrevive à recompilação: o programa do teste muda a cada rodada, ou o cache responde por ele.
 - **Cache de pipelines salvo durante a partida (`pipeline_cache_saver.rs`):** a cada 30 s, numa thread
   própria, se algo novo foi compilado. Salvar só no fim perdia tudo quando a sessão não terminava limpa.
 - **Compilação fora do caminho do quadro:** quando habilitada por política, o `Shader Compile Pool`
@@ -1454,6 +1610,14 @@ storage e extensões de amostragem (Wave 22B/22C).
   resolvíveis por `cbuf`, ativa-se exclusivamente o modelo de tabela de páginas na GPU descrito em
   §8.3 (falta explícita em cruzamento de página de 4 KiB e atualização ordenada da tabela na
   submissão), nunca leitura silenciosa de zero nem BDA bruto.
+- **Ponteiros tirados de uma tabela (`PointerTable`, `lower_ptr_table.rs`, `pointer_tables.rs`; só
+  Maxwell).** Quando o programa carrega o endereço de uma tabela em memória com índice de execução (o caso
+  real é zerar as contagens de desenhos indiretos), o host lê a tabela ao preparar o draw, liga como **um**
+  buffer a memória que vai do menor ao maior ponteiro mapeado e entrega ao programa, num segundo buffer, onde
+  ele começa. O programa compara em 64 bits o endereço que calculou com esse início; fora dali a escrita cai e
+  a leitura dá zero. A tabela tem de estar num buffer com descritor da NVN (o tamanho dela vem dali, teto de
+  64 KiB) e os ponteiros têm de caber em `MAX_SSBO_BIND_RANGE`; senão o draw é recusado com o motivo. A
+  tabela é lida de novo a cada uso, uma vez por estágio, para que as duas ligações falem da mesma memória.
 - **Origem de um ponteiro (`sum_origin`, `lower_ptr_array.rs`, `lower_ptr_select.rs`).** Numa soma com
   vários termos vindos de constantes, o ponteiro é o que outro acesso já usa como endereço; se nenhum ou mais
   de um serve, vale o que não está no banco de constantes do compilador; se ainda há dúvida, a soma fica sem
@@ -1489,9 +1653,10 @@ storage e extensões de amostragem (Wave 22B/22C).
      teto de `16 MiB`** (`maxwell3d_ssbo_exceeds_16mib_cap` + contador observável
      `ssbo_bind_range_cap_hits` / log `[VkSsboCap]` quando memória mapeada continua além de `16 MiB`)
      de OOB real (`UnmappedGpuVa`). Hoje `viberden-gpu-vk` implementa o caminho de sondagem contígua
-     de ponteiro bruto e rejeita de forma fail-closed qualquer par de SSBOs sobrepostos/aliados no
-     mesmo draw em que ao menos um seja gravável (`maxwell3d_ssbo_overlapping_writable_alias`) até o
-     cache de buffers com backing compartilhado; o repasse de pares explícitos `(addr, logical_size)`
+     de ponteiro bruto. Buffers do mesmo comando que se sobrepõem dividem um só buffer do host quando
+     algum é escrito (`SsboRangeOwner::SharedGroup`); a recusa `maxwell3d_ssbo_overlapping_writable_alias`
+     fica para a união maior que `16 MiB` e para o buffer em cima de uma imagem do mesmo programa, com um
+     dos dois escrito. O repasse de pares explícitos `(addr, logical_size)`
      pelo sink fica planejado para quando metadados de descritor/API fornecerem limites explícitos.
      Buffer com ponteiro nulo ou que começa em endereço não mapeado é ligado a zeros e contado
      (`unmapped_ssbo_bindings`): o programa declara todo buffer que alcança, mesmo atrás de desvio não
@@ -1506,6 +1671,12 @@ storage e extensões de amostragem (Wave 22B/22C).
      protegendo tanto o prefixo `[0 .. sub_off)` contra offsets negativos quanto o limite superior em
      acessos decompostos `64`/`128` bits (leitura/atômico OOB retorna `0`; escrita/`RED` OOB é
      descartada integralmente), acompanhado de **`ssbo_conservative_dirty_bytes`** por draw/sessão.
+     **Fim da janela:** quando o descritor declara um tamanho plausível ao lado do ponteiro, a janela
+     acaba nele (`ssbo_size`, regra de `Vibeden storage_buffer_size.h`); até o fim do heap, vizinhos se
+     juntavam numa faixa que cobria uma imagem do mesmo dispatch.
+     **Janela trocada durante a preparação:** se o guest mapeia mais memória ou uma união pede um buffer
+     maior, o buffer solto vive até o próximo comando e o dispatch que o citava é resolvido de novo.
+     Abrir espaço nunca tira do cache uma janela do comando atual.
      **Janelas sobrepostas entre comandos:** quando um shader que escreve pede uma janela ainda não
      guardada, o cache a une às vizinhas que ela cobre, num buffer só de até `64 MiB`
      (`plan_join`, `ssbo_cache.rs`). Sem isso, cada escrita obrigava a ler as outras janelas de volta.
@@ -1577,6 +1748,13 @@ storage e extensões de amostragem (Wave 22B/22C).
   GpuFenceSeq)` ao sucesso do submit e liberando-o ao guest apenas com prova da fence de leitura
   (aborto pré-submit devolve a reserva; erro pós-submit mantém a retenção até conclusão ou
   recuperação explícita).
+- **O quadro só aparece depois de desenhado.** O guest entrega até quatro fences por quadro e todas são
+  esperadas. Se uma não chega, o quadro aparece mesmo assim, com o erro `present_fence_not_reached` dizendo
+  qual syncpoint, o valor pedido e o alcançado.
+- **Quem conta um syncpoint são os comandos.** `INCREMENT_VALUE` em `SUBMIT_GPFIFO` só declara quantos
+  incrementos os comandos farão: sobe o valor prometido (`max`), nunca o alcançado (`min`). Submissão sem
+  comandos entra na fila atrás das anteriores. O driver do Switch 2 é que incrementa por conta própria.
+  Contar duas vezes adiantava todas as esperas e mostrava quadros vazios (*Pokémon Shield*).
 - O mesmo contrato vale para `NVDEC` (quando implementado): memória de bitstream e frames
   decodificados nunca são liberados ao guest enquanto o decodificador ou compositor ainda os lê.
 - **Abstração mínima de destino (`PresentTarget`):**

@@ -4081,6 +4081,9 @@ struct CliPerfTiming {
     gpfifo_i2m_uploads: u64,
     semaphore_acquires: u64,
     macro_reads: u64,
+    render_conditions: u64,
+    render_condition_ns: u64,
+    draws_culled: u64,
     draw_bases: u64,
     draw_deltas: u64,
     core_fetch_ns: u64,
@@ -4165,13 +4168,16 @@ impl std::fmt::Display for GuestSteps {
 impl CliPerfTiming {
     fn format_cli_line(&self) -> String {
         let mut line = format!(
-            "timing_ms: gpfifo={:.1} (calls={} ent={} sync={} acq={} mrd={} db={} dd={} pb_w={} cb_u={} i2m={} s3d={:.1} core=fe:{:.1}/3f:{:.1}/3o:{:.1}/cb:{:.1}/di:{:.1}/2d:{:.1}/cp:{:.1}/af:{:.1}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
+            "timing_ms: gpfifo={:.1} (calls={} ent={} sync={} acq={} mrd={} rc={}/{:.1} cull={} db={} dd={} pb_w={} cb_u={} i2m={} s3d={:.1} core=fe:{:.1}/3f:{:.1}/3o:{:.1}/cb:{:.1}/di:{:.1}/2d:{:.1}/cp:{:.1}/af:{:.1}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
             Millis(self.gpfifo_ns),
             self.gpfifo_calls,
             self.gpfifo_entries,
             self.gpfifo_sync_entries,
             self.semaphore_acquires,
             self.macro_reads,
+            self.render_conditions,
+            Millis(self.render_condition_ns),
+            self.draws_culled,
             self.draw_bases,
             self.draw_deltas,
             self.gpfifo_pb_words,
@@ -4556,6 +4562,18 @@ impl CliGpuExecDiagnostics {
             .perf_timing
             .macro_reads
             .saturating_add(stats.macro_reads);
+        self.perf_timing.render_conditions = self
+            .perf_timing
+            .render_conditions
+            .saturating_add(stats.render_conditions);
+        self.perf_timing.render_condition_ns = self
+            .perf_timing
+            .render_condition_ns
+            .saturating_add(stats.render_condition_ns);
+        self.perf_timing.draws_culled = self
+            .perf_timing
+            .draws_culled
+            .saturating_add(stats.draws_culled);
         self.perf_timing.draw_bases = self.perf_timing.draw_bases.saturating_add(stats.draw_bases);
         self.perf_timing.draw_deltas = self
             .perf_timing
@@ -6426,6 +6444,11 @@ enum BackStageMsg {
         id: u32,
         reply: std::sync::mpsc::SyncSender<Option<u32>>,
     },
+    /// What the back decided about the last render condition of the channel.
+    ReadRenderCondition {
+        channel_fd: i32,
+        reply: std::sync::mpsc::SyncSender<Option<bool>>,
+    },
     SubmitEnd(Box<BackSubmitEnd>),
     ResumeChannelEnd(Box<BackResumeChannelEnd>),
     ResumeBatchCommit {
@@ -6519,6 +6542,21 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
 
     fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
         self.progress.wait_for(target_seq)
+    }
+
+    fn read_render_condition(&mut self) -> Result<bool, GpuExecError> {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.back_tx
+            .send(BackStageMsg::ReadRenderCondition {
+                channel_fd: self.channel_fd,
+                reply,
+            })
+            .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))?;
+        answer
+            .recv()
+            .ok()
+            .flatten()
+            .ok_or(GpuExecError::InvalidSurface("render_condition_unknown"))
     }
 
     fn read_gpu_coherent(
@@ -7047,6 +7085,13 @@ impl AsyncGpuPipelineBackend {
                                 global.wrapping_add(slot.min_val)
                             });
                             let _ = reply.send(val);
+                        }
+                        BackStageMsg::ReadRenderCondition { channel_fd, reply } => {
+                            let paints = back_executors
+                                .get(&channel_fd)
+                                .filter(|_| current_error.is_none())
+                                .map(|exec| exec.render_condition());
+                            let _ = reply.send(paints);
                         }
                         BackStageMsg::SubmitEnd(end) => {
                             if let Ok(mut d) = inner.diag.lock() {

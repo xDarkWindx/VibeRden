@@ -252,6 +252,13 @@ pub trait FrontReadBridge {
         by: FrontRead,
     ) -> Result<(), GpuExecError>;
 
+    /// Asks `GPUBack` what it decided about the last [`BackOp::RenderCondition`] it was sent.
+    fn read_render_condition(&mut self) -> Result<bool, GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "render_condition_read",
+        })
+    }
+
     /// If `gpu_va` targets this address space's Host1x syncpoint shim, returns
     /// `(syncpoint_id, global_published_value)` lock-free without contacting `GPUBack`.
     /// Returns `None` for normal guest memory addresses or when published syncpoints are absent.
@@ -558,6 +565,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
                 self.record_syncpoint_increment(*id);
             }
             BackOp::Barrier3d { .. }
+            | BackOp::RenderCondition { .. }
             | BackOp::SemaphoreReportAcquire { .. }
             | BackOp::ZPassCounter { .. } => {}
             BackOp::SemaphoreRelease {
@@ -591,7 +599,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
                 self.last_unknown_mem_write_seq = op_seq;
                 self.last_unknown_write_origin = UnknownWriteOrigin::Draw3d;
             }
-            BackOp::ClearSurface(_)
+            BackOp::ClearSurface { .. }
             | BackOp::CounterReport { .. }
             | BackOp::I2mUpload { .. }
             | BackOp::DmaCopy { .. }
@@ -750,6 +758,23 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             self.wait_until(target, FrontRead::Macro)?;
         }
         self.bridge.read_gpu_coherent(gpu_va, dst, FrontRead::Macro)
+    }
+
+    fn defers_render_conditions(&self) -> bool {
+        true
+    }
+
+    fn render_condition(&mut self) -> Result<bool, GpuExecError> {
+        self.flush_pending()?;
+        self.diag.macro_read_waits = self.diag.macro_read_waits.saturating_add(1);
+        let t0 = self.timing_enabled.then(std::time::Instant::now);
+        let paints = self.bridge.read_render_condition();
+        if let Some(t) = t0 {
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.diag.wait_ns = self.diag.wait_ns.saturating_add(ns);
+            self.diag.macro_wait_ns = self.diag.macro_wait_ns.saturating_add(ns);
+        }
+        paints
     }
 
     fn read_acquire_u32(
@@ -2007,6 +2032,160 @@ mod tests {
         assert_eq!(sink_3d.observed, vec![0xAAAA_1111, 0xBBBB_2222]);
         assert_eq!(back_stats.draw_bases, 1);
         assert_eq!(back_stats.draw_deltas, 1);
+    }
+
+    /// Draws and clears under a condition paint the same from a front that runs ahead as from the
+    /// synchronous executor, with the reports as they were when the mode was written, and the front
+    /// waits for none of them.
+    #[test]
+    fn render_conditions_are_decided_on_the_back_without_a_wait() {
+        #[derive(Default)]
+        struct PaintSink {
+            painted: Vec<(u32, u32)>,
+        }
+        impl Maxwell3dDrawSink for PaintSink {
+            fn clear(
+                &mut self,
+                _cmd: &Maxwell3dClearSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                self.painted.push((u32::MAX, 0));
+                Ok(())
+            }
+            fn draw(
+                &mut self,
+                cmd: &Maxwell3dDrawSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                self.painted.push((cmd.vertex_first, cmd.topology));
+                Ok(())
+            }
+        }
+
+        let (equal, differ, pb_va) = (0x0070_0000_u64, 0x0070_1000_u64, 0x0071_0000_u64);
+        let mut pb = vec![
+            hdr(0, SubmissionMode::Increasing, puller_method::SET_OBJECT, 1),
+            MaxwellEngineClass::Maxwell3d as u32,
+        ];
+        let reg = |pb: &mut Vec<u32>, method: u16, words: &[u32]| {
+            pb.push(hdr(
+                0,
+                SubmissionMode::Increasing,
+                method,
+                words.len() as u16,
+            ));
+            pb.extend_from_slice(words);
+        };
+        for (i, word) in [0, 0x0010_0000, 16, 4, 0xD5].into_iter().enumerate() {
+            reg(&mut pb, maxwell3d_reg::RT_BASE + i as u16, &[word]);
+        }
+        let condition = |pb: &mut Vec<u32>, at: u64, mode: u32| {
+            reg(
+                pb,
+                maxwell3d_reg::RENDER_ENABLE_ADDRESS_HIGH,
+                &[(at >> 32) as u32, at as u32, mode],
+            );
+        };
+        let paint = |pb: &mut Vec<u32>, first: u32| {
+            reg(pb, maxwell3d_reg::CLEAR_SURFACE, &[0x3C]);
+            reg(pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, &[first, 3]);
+            reg(pb, maxwell3d_reg::DRAW_BEGIN, &[first % 6]);
+            reg(pb, maxwell3d_reg::DRAW_END, &[0]);
+        };
+        paint(&mut pb, 1);
+        condition(&mut pb, equal, 3);
+        paint(&mut pb, 2);
+        condition(&mut pb, equal, 4);
+        // Held back, the first draw of a state and one that follows it.
+        reg(&mut pb, maxwell3d_reg::DEPTH_TEST_ENABLE, &[1]);
+        paint(&mut pb, 3);
+        paint(&mut pb, 4);
+        condition(&mut pb, differ, 4);
+        // The reports change after the mode is written: too late for these.
+        reg(
+            &mut pb,
+            maxwell3d_reg::CONST_BUFFER_SIZE,
+            &[0x100, (differ >> 32) as u32, differ as u32, 0, 9],
+        );
+        paint(&mut pb, 5);
+        condition(&mut pb, differ, 4);
+        paint(&mut pb, 6);
+        condition(&mut pb, equal, 0);
+        paint(&mut pb, 7);
+        condition(&mut pb, equal, 1);
+        // Nobody asks the condition for these, neither the first draw of a state nor the next one.
+        paint(&mut pb, 8);
+        paint(&mut pb, 9);
+
+        let memory = || {
+            let mut ram = SharedTestRam::default();
+            ram.write_words_va(equal, &[5, 6, 0, 0, 5, 6]);
+            ram.write_words_va(differ, &[7, 6, 0, 0, 9, 6]);
+            ram.write_words_va(pb_va, &pb);
+            Arc::new(Mutex::new(ram))
+        };
+        let entries = [gpfifo(pb_va, pb.len(), false)];
+        let limits = GpuExecLimits::default();
+        let channel = ChannelHandle::from_raw_parts(4, 1).unwrap();
+
+        let mut exact = PaintSink::default();
+        MaxwellChannelExecutor::new(channel, limits)
+            .unwrap()
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &entries,
+                &mut SharedRamBus { ram: memory() },
+                &mut exact,
+            )
+            .unwrap();
+        let clear = (u32::MAX, 0);
+        let expected = [(1, 1), (2, 2), (5, 5), (8, 2), (9, 3)].map(|draw| [clear, draw]);
+        let expected = expected.as_flattened();
+        assert_eq!(exact.painted, expected);
+
+        let mut front = MaxwellFrontExecutor::new(channel, limits).unwrap();
+        let back = MaxwellBackExecutor::with_shared_contexts(
+            limits,
+            front.shared_turing_context(),
+            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            true,
+        )
+        .unwrap();
+        let ram = memory();
+        let progress = Arc::new(BackStageProgress::new());
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (ret_tx, ret_rx) = mpsc::sync_channel(16);
+        let back_handle = spawn_back_thread(
+            vec![back],
+            rx,
+            ret_tx,
+            Arc::clone(&progress),
+            Arc::clone(&ram),
+            PaintSink::default(),
+            NoopComputeSink,
+            None,
+            Duration::from_millis(2),
+        );
+        let mut bridge = TestFrontBridge {
+            ch: 0,
+            tx: tx.clone(),
+            ret_rx,
+            progress: Arc::clone(&progress),
+            ram,
+        };
+        let mut pools = FrontRecyclePools::new();
+        let mut seq = 0_u64;
+        let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+        front
+            .submit_gpfifo(WorkSeq::new(1), &entries, &mut sink)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().macro_read_waits, 0);
+        progress.wait_for(seq).unwrap();
+        tx.send(TestBackMsg::Shutdown).unwrap();
+        let (_, queued, _, stats, errors) = back_handle.join().unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(queued.painted, expected);
+        assert_eq!((stats.render_conditions, stats.draws_culled), (4, 6));
     }
 
     /// Contract Test #5: Two channels alternating draws with identical numeric `draw_state_gen`

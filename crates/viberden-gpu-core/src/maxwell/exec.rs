@@ -44,6 +44,7 @@ use super::{
     },
     maxwell_compute_reg,
     puller::{PullerStreamEvent, StreamControl, StreamWordsError},
+    render_condition::RENDER_REPORT_BYTES,
     render_target_format_bpp,
 };
 
@@ -301,6 +302,19 @@ fn dma_write(
 pub trait GpuMemoryReader {
     /// Reads `dst.len()` bytes starting at `gpu_va`.
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError>;
+
+    /// Whether the conditions of `RENDER_ENABLE_MODE` are decided further down the stream, instead
+    /// of by reading their reports here.
+    fn defers_render_conditions(&self) -> bool {
+        false
+    }
+
+    /// What was decided about the last condition that was sent down the stream.
+    fn render_condition(&mut self) -> Result<bool, GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "render_condition_read",
+        })
+    }
 }
 
 /// Synchronous GPU virtual memory and Host1x syncpoint bus used by [`MaxwellChannelExecutor`].
@@ -732,6 +746,11 @@ pub struct SubmitStats {
     pub semaphore_acquires: u64,
     /// Memory reads performed by Maxwell 3D macros (`ConditionalRender` / MME64 DMA).
     pub macro_reads: u64,
+    /// Conditions of `RENDER_ENABLE_MODE` decided by the back, the time that took, and the draws
+    /// and clears they held back.
+    pub render_conditions: u64,
+    pub render_condition_ns: u64,
+    pub draws_culled: u64,
     /// Inline-to-memory uploads executed.
     pub i2m_uploads: u64,
     /// Maxwell DMA copy operations executed.
@@ -808,6 +827,13 @@ impl SubmitStats {
             .semaphore_acquires
             .saturating_add(other.semaphore_acquires);
         self.macro_reads = self.macro_reads.saturating_add(other.macro_reads);
+        self.render_conditions = self
+            .render_conditions
+            .saturating_add(other.render_conditions);
+        self.render_condition_ns = self
+            .render_condition_ns
+            .saturating_add(other.render_condition_ns);
+        self.draws_culled = self.draws_culled.saturating_add(other.draws_culled);
         self.i2m_uploads = self.i2m_uploads.saturating_add(other.i2m_uploads);
         self.dma_copies = self.dma_copies.saturating_add(other.dma_copies);
         self.dma_hole_bytes = self.dma_hole_bytes.saturating_add(other.dma_hole_bytes);
@@ -1072,6 +1098,14 @@ impl<S: BackOpSink> GpuMemoryReader for LazyFlushMacroBus<'_, S> {
         self.ensure_flushed()?;
         self.macro_reads = self.macro_reads.saturating_add(1);
         self.sink.read_macro(gpu_va, dst)
+    }
+
+    fn defers_render_conditions(&self) -> bool {
+        self.sink.defers_render_conditions()
+    }
+
+    fn render_condition(&mut self) -> Result<bool, GpuExecError> {
+        self.sink.render_condition()
     }
 }
 
@@ -2584,12 +2618,22 @@ impl MaxwellFrontExecutor {
                     self.last_op_tag = "3d_barrier";
                     let _ = sink.push_op(BackOp::Barrier3d { method })?;
                 }
-                Front3dOp::ClearSurface(snap) => {
+                Front3dOp::RenderCondition { addr, test } => {
+                    self.last_op_tag = "3d_render_condition";
+                    let _ = sink.push_op(BackOp::RenderCondition { addr, test })?;
+                }
+                Front3dOp::ClearSurface {
+                    clear: snap,
+                    conditional,
+                } => {
                     self.last_op_tag = "3d_clear";
                     // A depth/stencil clear without a bound depth buffer has nothing to write.
                     let clears_color = snap.clear_r || snap.clear_g || snap.clear_b || snap.clear_a;
                     if clears_color || snap.clear_z || snap.clear_s {
-                        let _ = sink.push_op(BackOp::ClearSurface(snap))?;
+                        let _ = sink.push_op(BackOp::ClearSurface {
+                            clear: snap,
+                            conditional,
+                        })?;
                     }
                 }
                 Front3dOp::DrawBase(base) => {
@@ -2869,6 +2913,8 @@ pub struct MaxwellBackExecutor {
     cached_draw_snap: Option<CachedDrawSnap>,
     /// Counter the draws of this channel add to, while the guest has it on.
     zpass_counter: Option<ChannelHandle>,
+    /// What the last [`BackOp::RenderCondition`] said.
+    render_condition: bool,
     waiters: AcquireWaiters,
     last_op_tag: &'static str,
     timing_enabled: bool,
@@ -2908,6 +2954,7 @@ impl MaxwellBackExecutor {
             maxwell_compute,
             cached_draw_snap: None,
             zpass_counter: None,
+            render_condition: true,
             waiters: AcquireWaiters::default(),
             last_op_tag: "init",
             timing_enabled: true,
@@ -2916,6 +2963,12 @@ impl MaxwellBackExecutor {
             free_draw_deltas: Vec::new(),
             free_cbuf_batches: Vec::new(),
         })
+    }
+
+    /// What the last [`BackOp::RenderCondition`] said.
+    #[must_use]
+    pub const fn render_condition(&self) -> bool {
+        self.render_condition
     }
 
     /// Attaches the waits that the releases of this channel may meet.
@@ -3099,7 +3152,10 @@ impl MaxwellBackExecutor {
                             restore_draw_state_scratch(&mut base.state, *old.snap);
                         }
                         self.recycle_draw_state_box(base.state);
-                        let done = if let Some(ref cached) = self.cached_draw_snap {
+                        let done = if base.conditional && !self.render_condition {
+                            stats.draws_culled = stats.draws_culled.saturating_add(1);
+                            return Ok(());
+                        } else if let Some(ref cached) = self.cached_draw_snap {
                             sink_3d
                                 .select_zpass_counter(self.zpass_counter)
                                 .and_then(|()| {
@@ -3221,6 +3277,11 @@ impl MaxwellBackExecutor {
                         );
                     }
                 }
+                if delta.conditional && !self.render_condition {
+                    self.recycle_draw_delta_box(delta);
+                    stats.draws_culled = stats.draws_culled.saturating_add(1);
+                    return Ok(());
+                }
                 let state_epoch = delta.state_epoch;
                 let done = sink_3d
                     .select_zpass_counter(self.zpass_counter)
@@ -3236,10 +3297,31 @@ impl MaxwellBackExecutor {
                 res
             }
 
-            BackOp::ClearSurface(snap) => {
+            BackOp::RenderCondition { addr, test } => {
+                self.last_op_tag = "3d_render_condition";
+                let t_rc = self.timing_enabled.then(std::time::Instant::now);
+                let mut reports = [0_u8; RENDER_REPORT_BYTES];
+                if let Some(read) = reports.get_mut(..test.byte_len()) {
+                    bus.read_gpu(addr, read)?;
+                }
+                self.render_condition = test.paints(&reports);
+                stats.render_conditions = stats.render_conditions.saturating_add(1);
+                if let Some(t) = t_rc {
+                    stats.render_condition_ns = stats
+                        .render_condition_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+                Ok(())
+            }
+
+            BackOp::ClearSurface { clear, conditional } => {
                 self.last_op_tag = "3d_clear";
+                if conditional && !self.render_condition {
+                    stats.draws_culled = stats.draws_culled.saturating_add(1);
+                    return Ok(());
+                }
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
-                let done = sink_3d.clear(&snap, bus);
+                let done = sink_3d.clear(&clear, bus);
                 let res = count_or_skip(done, sink_3d, &mut stats.clears_3d);
                 if let Some(t) = t_3o {
                     stats.m3d_op_ns = stats

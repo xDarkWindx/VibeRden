@@ -501,6 +501,15 @@ impl TuringMmeProgramSnapshot {
             .unwrap_or(NativeMacroHleId::None)
     }
 
+    /// Whether the macro may read a register of its engine.
+    #[inline]
+    pub(crate) fn macro_reads_state(&self, macro_index: usize) -> bool {
+        self.macro_has_state_read
+            .get(macro_index)
+            .copied()
+            .unwrap_or(true)
+    }
+
     fn from_store(store: &TuringMmeProgramStore) -> Self {
         let mut macro_has_state_read = [false; TURING_MME_MACRO_COUNT];
         let mut macro_hle = [NativeMacroHleId::None; TURING_MME_MACRO_COUNT];
@@ -1014,11 +1023,7 @@ impl TuringMmeInterpreter {
                 methods_emitted: outcome.methods_emitted,
             });
         }
-        let track_provisional = snap
-            .macro_has_state_read
-            .get(macro_index)
-            .copied()
-            .unwrap_or(true);
+        let track_provisional = snap.macro_reads_state(macro_index);
         self.execute_at_pc_inner(
             &snap.decoded,
             start_pc,

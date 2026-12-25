@@ -14,7 +14,7 @@ use super::{
     DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError, I2mUploadOp,
     Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dCounter,
     Maxwell3dDrawState, Maxwell3dReport, Maxwell3dVertexStream, Maxwell3dZPassCounterOp,
-    NUM_RENDER_TARGETS, NativeRootTables, SemaphoreAcquireOp, TuringMmeProgramSnapshot,
+    NUM_RENDER_TARGETS, NativeRootTables, RenderTest, SemaphoreAcquireOp, TuringMmeProgramSnapshot,
 };
 
 /// Monotonic draw-state generation tuple captured by `GPUFront` for a 3D draw.
@@ -68,6 +68,8 @@ pub struct BackDrawBase {
     pub state_epoch: u64,
     /// Draw arrays vs indexed invocation parameters.
     pub kind: BackDrawKind,
+    /// Whether the draw paints only if the last [`BackOp::RenderCondition`] held.
+    pub conditional: bool,
     /// Full captured Maxwell/Ampere 3D draw state.
     pub state: Box<Maxwell3dDrawState>,
 }
@@ -93,6 +95,8 @@ pub struct BackDrawDelta {
     pub state_epoch: u64,
     /// Draw arrays vs indexed invocation parameters.
     pub kind: BackDrawKind,
+    /// Whether the draw paints only if the last [`BackOp::RenderCondition`] held.
+    pub conditional: bool,
     /// Active primitive topology.
     pub topology: u32,
     /// Signed base vertex offset (`GLOBAL_BASE_VERTEX_INDEX`).
@@ -139,6 +143,7 @@ impl BackDrawDelta {
                 first_vertex: 0,
                 vertex_count: 0,
             },
+            conditional: false,
             topology: 0,
             base_vertex: 0,
             base_instance: 0,
@@ -198,7 +203,20 @@ pub enum BackOp {
     /// Incremental Maxwell/Ampere 3D draw updating `GPUBack`'s cached base snapshot.
     DrawDelta(Box<BackDrawDelta>),
     /// Maxwell/Ampere 3D `CLEAR_SURFACE` snapshot.
-    ClearSurface(Box<Maxwell3dClearSnapshot>),
+    ClearSurface {
+        /// What is cleared, and with what.
+        clear: Box<Maxwell3dClearSnapshot>,
+        /// Whether it paints only if the last [`Self::RenderCondition`] held.
+        conditional: bool,
+    },
+    /// Decides the draws and clears marked `conditional` until the next one, with the reports as
+    /// they are here in the stream.
+    RenderCondition {
+        /// Address of the pair of reports.
+        addr: GpuVAddr,
+        /// What they must say.
+        test: RenderTest,
+    },
     /// Maxwell/Ampere 3D pipeline barrier (`WAIT_FOR_IDLE` / `INVALIDATE_*` / `BARRIER`).
     Barrier3d {
         /// Hardware 3D method word offset that triggered the barrier.
@@ -331,7 +349,14 @@ pub(crate) enum Front3dOp {
     Barrier {
         method: u16,
     },
-    ClearSurface(Box<Maxwell3dClearSnapshot>),
+    ClearSurface {
+        clear: Box<Maxwell3dClearSnapshot>,
+        conditional: bool,
+    },
+    RenderCondition {
+        addr: GpuVAddr,
+        test: RenderTest,
+    },
     DrawBase(Box<BackDrawBase>),
     DrawDelta(Box<BackDrawDelta>),
 }
@@ -397,6 +422,19 @@ pub trait BackOpSink {
     /// `op 7`). Queued sinks flush all pending ops and wait for `GPUBack` to reach
     /// [`Self::current_seq`] (plus dirty landing) before reading.
     fn read_macro(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError>;
+
+    /// Whether `GPUBack` decides the conditions of `RENDER_ENABLE_MODE`, so the front does not wait
+    /// for the reports.
+    fn defers_render_conditions(&self) -> bool {
+        false
+    }
+
+    /// What `GPUBack` decided about the last [`BackOp::RenderCondition`], after it ran.
+    fn render_condition(&mut self) -> Result<bool, GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "render_condition_read",
+        })
+    }
 
     /// Reads a 32-bit little-endian semaphore word for a Puller `SemaphoreAction::Acquire`.
     /// Queued sinks flush all pending ops and wait for `GPUBack` to reach [`Self::current_seq`]

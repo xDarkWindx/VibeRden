@@ -581,6 +581,20 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         Ok(())
     }
 
+    /// Puts `value` where the register, and its shadow if it was tracked, hold what stood in for it.
+    pub(crate) fn replace_value(&mut self, method: u16, value: u32) {
+        let idx = usize::from(method);
+        let Some(slot) = self.regs.get_mut(idx) else {
+            return;
+        };
+        let stood_in = std::mem::replace(slot, value);
+        if let Some(shadow) = self.shadow.get_mut(idx).filter(|s| **s == stood_in) {
+            *shadow = value;
+        }
+        self.dirty.mark(idx);
+        self.generation = self.generation.saturating_add(1);
+    }
+
     pub(crate) fn write_shadow_direct(&mut self, method: u16, value: u32) {
         if let Some(slot) = self.shadow.get_mut(usize::from(method)) {
             *slot = value;

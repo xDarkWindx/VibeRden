@@ -29,6 +29,7 @@ mod mme_turing_hle;
 pub mod pipeline_queue;
 pub mod puller;
 pub mod reg_file;
+mod render_condition;
 
 pub use acquire_waiters::AcquireWaiters;
 pub use back_op::{
@@ -112,6 +113,7 @@ pub use reg_file::{
     DirtyMask, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL,
     Maxwell3dRegisterTransaction, RegisterBank, ShadowRamControl,
 };
+pub use render_condition::RenderTest;
 
 /// Upper bound of a 13-bit pushbuffer method header word count (`0x1FFF`).
 const MAX_HW_METHOD_WORDS: u16 = 0x1FFF;

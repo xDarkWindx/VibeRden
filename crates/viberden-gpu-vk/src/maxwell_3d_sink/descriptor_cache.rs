@@ -614,6 +614,13 @@ mod tests {
                         found.ok().map(|found| found.unwrap().3.1)
                     }
                 };
+                if bus.roll(8) == 0 {
+                    // Long enough without a write to be trusted.
+                    for _ in 0..10 {
+                        cache.on_submit_boundary();
+                        let _ = look(&mut cache, &mut bus);
+                    }
+                }
                 bus.race();
                 for _ in 0..=bus.roll(2) {
                     let _ = look(&mut cache, &mut bus);

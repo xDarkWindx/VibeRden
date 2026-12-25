@@ -3883,6 +3883,13 @@ mod tests {
                         _ => panic!("{seed} {round}: there is no picture in the heap"),
                     }
                 };
+                if bus.roll(8) == 0 {
+                    // Long enough without a write to be trusted.
+                    for _ in 0..10 {
+                        submit += 1;
+                        look(submit, &mut bus);
+                    }
+                }
                 bus.race();
                 for _ in 0..=bus.roll(2) {
                     look(submit, &mut bus);

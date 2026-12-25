@@ -359,6 +359,7 @@ impl Maxwell3dVkSession {
                         from_memory: Arc::clone(&level.from_memory),
                         phys_ranges: Arc::clone(&key.phys_ranges),
                         layout: key.layout,
+                        zeta_guest_format: key.zeta_guest_format,
                     }
                 }
                 None => {

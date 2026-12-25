@@ -1199,13 +1199,13 @@ fn the_image_of_a_chain_whose_surfaces_are_gone_serves_the_next_one() {
 }
 
 /// Every way to show a texture whose first two levels were drawn as such. The next two are in a
-/// surface with rows of 512 bytes, or only in guest memory.
-fn show_partly_drawn_chain(format: u32, in_rows: bool) {
+/// surface with rows of 512 bytes, or only in guest memory. Each draw is repeated with all `formats`.
+fn show_partly_drawn_chain(formats: &[u32], in_rows: bool) {
     const PAINTED: [f32; 4] = [64.0 / 255.0, 144.0 / 255.0, 128.0 / 255.0, 62.0 / 255.0];
     const PITCH: u32 = 512;
     const LEVELS: u32 = 4;
-    let is_color = format == 0x08;
-    let is_stencil = format == 0x0E;
+    let is_color = formats == [0x08];
+    let is_stencil = formats == [0x0E];
     let (levels, _, _) =
         compute_block_linear_mip_layout_stack(64, 64, 1, 1, 1, 4, 3, 0, 0, false, false, LEVELS)
             .unwrap();
@@ -1218,13 +1218,17 @@ fn show_partly_drawn_chain(format: u32, in_rows: bool) {
         range: GpuVAddrRange::new(GpuVAddr::new(rows_at), ByteLen::new(rows_len)).unwrap(),
         ..block_surface(rows_at, 64, 16, 0)
     };
-    let mut header = header_of(TEXTURE, (64, 64), 3, format, 2);
-    header[3] |= (LEVELS - 1) << 28;
-    header[7] = (LEVELS - 1) << 4;
-    if is_stencil {
-        // Red, which is the stencil, in every channel.
-        header[0] = (header[0] & !(0xFFF << 19)) | (0o2222 << 19);
-    }
+    let headers = formats.iter().map(|&format| {
+        let mut header = header_of(TEXTURE, (64, 64), 3, format, 2);
+        header[3] |= (LEVELS - 1) << 28;
+        header[7] = (LEVELS - 1) << 4;
+        if is_stencil {
+            // Red, which is the stencil, in every channel.
+            header[0] = (header[0] & !(0xFFF << 19)) | (0o2222 << 19);
+        }
+        header
+    });
+    let headers: Vec<_> = headers.collect();
     let paint_level = |scene: &mut Scene, i: usize, value: f32| {
         let l = &levels[i];
         let color = block_surface(TEXTURE + l.offset, l.width, l.height, l.height_log2);
@@ -1272,7 +1276,8 @@ fn show_partly_drawn_chain(format: u32, in_rows: bool) {
                 2 => paint_level(&mut scene, 0, 0.6),
                 _ => {}
             }
-            for level in [2, 0, 3, 1, 2] {
+            let draws = [2, 0, 3, 1, 2].map(|level| headers.iter().map(move |&h| (level, h)));
+            for (level, header) in draws.into_iter().flatten() {
                 let landings = scene.draw_texture(header, level);
                 let may_land = in_rows && policy == "image_alias=land";
                 assert!(
@@ -1286,15 +1291,19 @@ fn show_partly_drawn_chain(format: u32, in_rows: bool) {
         shown
     });
     let [exact, land, gpu] = shown;
-    assert_ne!(exact[0], exact[5], "the bytes did not change");
+    assert_ne!(
+        exact[0],
+        exact[5 * formats.len()],
+        "the bytes did not change"
+    );
     for (i, expected) in exact.iter().enumerate() {
         assert!(
             expected == &land[i],
-            "format {format:#x}, through memory, draw {i}"
+            "formats {formats:x?}, through memory, draw {i}"
         );
         assert!(
             expected == &gpu[i],
-            "format {format:#x}, on the GPU, draw {i}"
+            "formats {formats:x?}, on the GPU, draw {i}"
         );
     }
 }
@@ -1302,15 +1311,20 @@ fn show_partly_drawn_chain(format: u32, in_rows: bool) {
 #[test]
 fn levels_beside_drawn_ones_come_from_a_surface_that_has_their_bytes_in_another_way() {
     for format in [0x08, 0x29, 0x0E] {
-        show_partly_drawn_chain(format, true);
+        show_partly_drawn_chain(&[format], true);
     }
 }
 
 #[test]
 fn the_stencil_of_levels_that_no_pass_drew_comes_from_memory() {
     for format in [0x29, 0x0E] {
-        show_partly_drawn_chain(format, false);
+        show_partly_drawn_chain(&[format], false);
     }
+}
+
+#[test]
+fn a_converted_level_read_as_two_depth_formats_is_converted_for_both() {
+    show_partly_drawn_chain(&[0x29, 0x2B], true);
 }
 
 #[test]

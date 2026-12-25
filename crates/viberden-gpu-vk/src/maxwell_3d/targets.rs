@@ -305,12 +305,13 @@ pub(super) enum LevelContent {
         producer_gen: u64,
     },
     /// The bytes of surfaces, each with its image and generation, and those of guest memory that
-    /// the level has in `phys_ranges`, in this layout.
+    /// the level has in `phys_ranges`, in this layout and depth format.
     Converted {
         sources: Box<[(u64, u64)]>,
         from_memory: Arc<[u8]>,
         phys_ranges: Arc<[(u64, u64)]>,
         layout: ResidentSurfaceLayout,
+        zeta_guest_format: Option<u32>,
     },
     Guest(u64),
 }

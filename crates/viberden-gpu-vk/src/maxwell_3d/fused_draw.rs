@@ -74,7 +74,7 @@ pub(super) struct DrawTransient {
     pub(super) tex_stagings: Vec<VkBufferEntry>,
     pub(super) retired_textures: Vec<ResidentTextureImage>,
     pub(super) pending_textures: Vec<(ResidentTextureKey, ResidentTextureImage)>,
-    transient_textures: Vec<ResidentTextureImage>,
+    pub(super) transient_textures: Vec<ResidentTextureImage>,
     pub(super) feedback_images: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
     pub(super) pooled_feedback_images: Vec<PooledFeedbackImage>,
     pub(super) retired_surfaces: Vec<ResidentSurfaceEntry>,
@@ -85,7 +85,7 @@ pub(super) struct DrawTransient {
     pub(super) desc_pool: vk::DescriptorPool,
     pub(super) extra_desc_pools: Vec<vk::DescriptorPool>,
     /// Query that counts the samples of a draw submitted alone.
-    zpass_query: Option<LoneDrawQuery>,
+    pub(super) zpass_query: Option<LoneDrawQuery>,
 }
 
 impl DrawTransient {
@@ -967,9 +967,7 @@ impl Maxwell3dVkSession {
             emulated_d24 && desc.rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled,
             &mut transient,
         );
-        if let Some(ctx) = self.context.as_ref() {
-            transient.destroy(ctx);
-        }
+        self.destroy_transient(&mut transient);
         draw_res
     }
 
@@ -1254,9 +1252,7 @@ impl Maxwell3dVkSession {
             &mut transient,
         );
         let had_transient_textures = !transient.transient_textures.is_empty();
-        if let Some(ctx) = self.context.as_ref() {
-            transient.destroy(ctx);
-        }
+        self.destroy_transient(&mut transient);
         if res.is_err() || had_transient_textures {
             let live: HashSet<vk::Image> = self
                 .resident_textures

@@ -229,31 +229,30 @@ impl Maxwell3dVkSession {
             entry.last_used = seq;
             return Ok(entry.sampler);
         }
-        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let (_, dev) = dev_handles(ctx)?;
+        let in_heap: HashSet<vk::Sampler> = (self.bindless_heap.as_ref())
+            .filter(|_| self.sampler_cache.len() >= MAX_RESIDENT_SAMPLERS)
+            .map_or_else(HashSet::new, |heap| heap.samplers().collect());
         while self.sampler_cache.len() >= MAX_RESIDENT_SAMPLERS
             && let Some(evict_key) = self
                 .sampler_cache
                 .iter()
                 .filter(|(_, e)| {
                     !self.heap_sampler_pins.contains(&e.sampler)
+                        && !in_heap.contains(&e.sampler)
                         && self.bound_textures.values().all(|b| b.sampler != e.sampler)
                 })
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| *k)
         {
             if let Some(removed) = self.sampler_cache.remove(&evict_key) {
-                if self.pending_cb.is_some() {
-                    self.pending_transient
-                        .retired_samplers
-                        .push(removed.sampler);
-                } else {
-                    // SAFETY: `removed.sampler` is not referenced by any pending command buffer and
-                    // all prior draws have completed via `submit_and_wait`.
-                    unsafe { dev.destroy_sampler(removed.sampler, None) };
-                }
+                self.retire(DrawTransient {
+                    retired_samplers: vec![removed.sampler],
+                    ..DrawTransient::empty()
+                });
             }
         }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
         let mut reduction_info = cfg.reduction_mode_create_info();
         if reduction_info.is_some() && !self.device_limits.sampler_filter_minmax {
             return Err(E::UnsupportedDeviceFeature("sampler_filter_minmax"));
@@ -574,9 +573,7 @@ impl Maxwell3dVkSession {
             let _ = self.flush_pending_batch();
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
-            if let Some(ctx) = self.context.as_ref() {
-                transient.destroy(ctx);
-            }
+            self.destroy_transient(&mut transient);
         }
         Vk3dPerfAtomics::add_ns(&self.perf.wk_tex_ns, t_tex);
         res
@@ -735,12 +732,11 @@ impl Maxwell3dVkSession {
                 fast_hit: None,
             },
         );
-        if !retired.is_empty()
-            && let Some(ctx) = self.context.as_ref()
-        {
-            for old in retired {
-                old.destroy(ctx);
-            }
+        if !retired.is_empty() {
+            self.retire(DrawTransient {
+                retired_textures: retired,
+                ..DrawTransient::empty()
+            });
         }
         Ok(())
     }
@@ -1263,12 +1259,11 @@ impl Maxwell3dVkSession {
                 fast_hit: None,
             },
         );
-        if !retired.is_empty()
-            && let Some(ctx) = self.context.as_ref()
-        {
-            for old in retired {
-                old.destroy(ctx);
-            }
+        if !retired.is_empty() {
+            self.retire(DrawTransient {
+                retired_textures: retired,
+                ..DrawTransient::empty()
+            });
         }
         Ok(())
     }

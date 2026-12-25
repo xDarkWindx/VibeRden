@@ -789,9 +789,7 @@ impl Maxwell3dVkSession {
 
         if let Err(e) = rec_res {
             let _ = self.flush_pending_batch();
-            if let Some(ctx) = self.context.as_ref() {
-                transient.destroy(ctx);
-            }
+            self.destroy_transient(&mut transient);
             return Err(e);
         }
 

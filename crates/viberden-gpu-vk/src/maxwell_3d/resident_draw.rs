@@ -37,7 +37,7 @@ use super::requests::{ResidentDrawOutput, ResidentDrawRequest, ResidentTexSource
 use super::ssbos::is_shared_geometry;
 use super::surface_images::cube_flag;
 use super::target_io::encode_u24_le_to_f32_le;
-use super::targets::{CachedFeedbackImage, reclaim_transient_pools};
+use super::targets::CachedFeedbackImage;
 use super::vertex::{DUMMY_ZERO_VERTEX_INDEX_BYTES, find_vertex_buffer_bytes};
 use super::viewport::{effective_vk_viewport_for_depth_clamp, resolve_draw_viewport_and_scissor};
 use super::xfb::{XfbCapture, cmd_begin_xfb, cmd_end_xfb, cmd_xfb_host_barrier, prepare_xfb};
@@ -153,9 +153,7 @@ impl Maxwell3dVkSession {
             let apply_res = self.upload_resident_ssbos(req.ssbo_updates);
             if let Err(e) = apply_res {
                 let _ = self.flush_pending_batch();
-                if let Some(ctx) = self.context.as_ref() {
-                    transient.destroy_contents(ctx);
-                }
+                self.destroy_transient(&mut transient);
                 self.batch_retained_pipelines.clear();
                 scratch.tex_uploads = tex_uploads;
                 self.resident_draw_scratch = scratch;
@@ -215,9 +213,7 @@ impl Maxwell3dVkSession {
             let _ = self.flush_pending_batch();
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
-            if let Some(ctx) = self.context.as_ref() {
-                transient.destroy_contents(ctx);
-            }
+            self.destroy_transient(&mut transient);
             self.batch_retained_pipelines.clear();
             let t_ret = self.perf.start_timer();
             let live: HashSet<vk::Image> = self
@@ -1983,24 +1979,10 @@ impl Maxwell3dVkSession {
                     Ok((ssbos, imgs, xfb))
                 }
             });
-            reclaim_transient_pools(
-                &mut self.feedback_image_pool,
-                &mut self.depth_to_r32_pool,
-                &mut self.surface_image_pool,
-                &mut self.compute_state,
-                &mut self.pending_transient,
-            );
-            reclaim_transient_pools(
-                &mut self.feedback_image_pool,
-                &mut self.depth_to_r32_pool,
-                &mut self.surface_image_pool,
-                &mut self.compute_state,
-                transient,
-            );
-            if let Some(ctx) = self.context.as_ref() {
-                self.pending_transient.destroy_contents(ctx);
-                transient.destroy_contents(ctx);
-            }
+            let mut prev = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
+            self.recycle_transient(&mut prev);
+            self.pending_transient = prev;
+            self.recycle_transient(transient);
             self.batch_retained_pipelines.clear();
             self.reset_transient_draw_pools();
             self.pending_ops = 0;

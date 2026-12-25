@@ -6,7 +6,9 @@ use ash::vk;
 use viberden_gpu_core::PixelFormat;
 use viberden_shader::{MaxwellHeader, ShaderStage};
 
+use super::super::fused_draw::DrawTransient;
 use super::super::limits::{DepthFormatSupport, Maxwell3dDeviceLimits};
+use super::super::requests::HeapDrawInput;
 use super::super::textures::{MAX_RESIDENT_SAMPLERS, validate_texture_view_geometry};
 use super::super::vertex::Maxwell3dTopology;
 use super::super::viewport::{Maxwell3dScissor, Maxwell3dViewport};
@@ -18,6 +20,7 @@ use super::{
     w22c_make_2d_upload, w22c_open_2x2_rgba_session,
 };
 use crate::VkBackendError;
+use crate::bindless_heap::HEAP_BIND_STAGE;
 use crate::maxwell_3d_state::{
     BlendState, CompareOp, DepthState, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter,
     Maxwell3dMipCopyRegion, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
@@ -1362,4 +1365,88 @@ fn sampler_cache_evicts_lru_beyond_max_resident_samplers() {
         "currently bound sampler must not be evicted"
     );
     session.finish().unwrap();
+}
+
+#[test]
+fn a_texture_that_the_cache_let_go_lives_while_the_heap_names_it() {
+    let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);
+    let texels = [10u8, 20, 30, 255].repeat(4);
+    let texture = Maxwell3dTextureUpload {
+        is_texel_buffer: false,
+        texel_window: None,
+        width: 2,
+        height: 2,
+        depth: 1,
+        array_layers: 1,
+        view_layers: 1,
+        mip_levels: 1,
+        target: viberden_shader::TexTarget::Color2D,
+        is_bc: false,
+        vk_format: vk::Format::R8G8B8A8_UNORM,
+        aspect: vk::ImageAspectFlags::COLOR,
+        swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+        mip_regions: std::sync::Arc::from([Maxwell3dMipCopyRegion {
+            mip_level: 0,
+            width: 2,
+            height: 2,
+            depth: 1,
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+        }]),
+        data: &texels,
+        astc_gpu_block_dims: None,
+        sampler: Maxwell3dSamplerConfig::default(),
+    };
+    // Puts the texture `tic` in the heap, and takes those of `cleared` out.
+    let sync = |session: &mut Maxwell3dVkSession, tic: u32, cleared: &[u32], patch: bool| {
+        let content = u64::from(tic);
+        (session.upload_texture_with_content_id(ShaderStage::Fragment, 0, &texture, content))
+            .unwrap();
+        let bound = (session.bound_textures).remove(&(ShaderStage::Fragment.as_u8(), 0));
+        let bound = bound.unwrap();
+        let view = bound.view;
+        session.bound_textures.insert((HEAP_BIND_STAGE, tic), bound);
+        let textures = [(tic, texture.clone(), content)];
+        let input = HeapDrawInput {
+            pool_slots: 16,
+            places: &[],
+            textures: &textures,
+            resident_bindings: Vec::new(),
+            cleared_tics: cleared,
+            samplers: &[],
+            resident_only: patch,
+        };
+        session.sync_bindless_heap(Some(&input)).unwrap();
+        view
+    };
+    let named = |session: &Maxwell3dVkSession, view| {
+        let heap = session.bindless_heap.as_ref().unwrap();
+        heap.any_slot_contains_view(view)
+    };
+    let gone = sync(&mut session, 5, &[], false);
+    let mut retired_textures = Vec::new();
+    session.evict_resident_textures_by_content_ids(&[5], &mut retired_textures);
+    assert_eq!(retired_textures.len(), 1);
+    session.retire(DrawTransient {
+        retired_textures,
+        ..DrawTransient::empty()
+    });
+    // The set that recorded work uses stays as it is, so another one gets the same views.
+    sync(&mut session, 6, &[], true);
+    assert_eq!(session.validation_report().unwrap().error_count, 0);
+    assert!(named(&session, gone));
+
+    // No draw reads it any more once that work has ended and its slot is empty.
+    let heap = session.bindless_heap.as_mut().unwrap();
+    heap.on_batch_submitted(1);
+    heap.on_fence_completed(1);
+    sync(&mut session, 7, &[5], true);
+    assert!(named(&session, gone));
+    session.recycle_transient(&mut DrawTransient::empty());
+    assert!(!named(&session, gone));
+    assert!(session.heap_images.is_empty());
+    sync(&mut session, 8, &[], true);
+    let report = session.finish().unwrap();
+    assert_eq!(report.error_count, 0, "{:?}", report.messages);
 }

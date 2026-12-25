@@ -29,7 +29,7 @@ use super::surface_pool::SurfaceImageShape;
 use super::target_io::{
     decode_f32_le_to_u24_le, encode_u24_le_to_f32_le, record_depth_fallback_if_emulated,
 };
-use super::{COLOR_LAYERS, FeedbackCopyKey, Maxwell3dVkSession, Res, finished_err};
+use super::{COLOR_LAYERS, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::maxwell_3d_state::{
     DEPTH_LAYERS, MaxwellDepthFormat, STENCIL_LAYERS, resolve_host_depth_vk_format,
@@ -94,28 +94,7 @@ impl Maxwell3dVkSession {
         if !retired.is_empty() {
             let _ = self.flush_pending_batch();
             let _ = self.wait_swapchain_idle();
-            for r in &retired {
-                if let Some(h) = r.handle {
-                    let stale_keys: Vec<FeedbackCopyKey> = self
-                        .feedback_copy_cache
-                        .keys()
-                        .copied()
-                        .filter(|&(fh, ..)| fh == h)
-                        .collect();
-                    for k in stale_keys {
-                        if let Some(old) = self.feedback_copy_cache.remove(&k) {
-                            self.feedback_image_pool.push(old.fb);
-                        }
-                    }
-                }
-            }
-            if let Some(ctx) = self.context.as_ref()
-                && let Ok((_, dev)) = dev_handles(ctx)
-            {
-                for r in retired {
-                    r.destroy(dev);
-                }
-            }
+            let _ = self.retire_resident_surfaces(retired);
         }
         self.resident_surfaces.dirty_count()
     }
@@ -848,9 +827,7 @@ impl Maxwell3dVkSession {
 
         if let Err(e) = rec_res {
             let _ = self.flush_pending_batch();
-            if let Some(ctx) = self.context.as_ref() {
-                transient.destroy(ctx);
-            }
+            self.destroy_transient(&mut transient);
             return Err(e);
         }
 

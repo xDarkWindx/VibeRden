@@ -15,6 +15,7 @@ mod descriptors;
 mod formats;
 mod fused_draw;
 mod hand_over;
+mod heap_images;
 mod limits;
 mod pending_reads;
 mod perf;
@@ -90,6 +91,7 @@ pub use formats::{
 use fused_draw::DrawTransient;
 use hand_over::SurfaceBytesPass;
 pub(crate) use hand_over::{ConvertedLevel, HandOverReq, LevelTexels, TargetFormat};
+use heap_images::HeapImages;
 pub use limits::Maxwell3dDeviceLimits;
 use pending_reads::PendingReads;
 pub(crate) use perf::Vk3dPerfAtomics;
@@ -432,6 +434,7 @@ pub struct Maxwell3dVkSession {
     free_batch_slots: Vec<FreeBatchSlot>,
     feedback_image_pool: Vec<PooledFeedbackImage>,
     surface_image_pool: SurfaceImagePool,
+    heap_images: HeapImages,
     feedback_copy_cache: FxHashMap<FeedbackCopyKey, CachedFeedbackImage>,
     mip_chain_cache: FxHashMap<MipChainCacheKey, CachedMipChainImage>,
     feedback_copy_seq: u64,
@@ -652,6 +655,7 @@ impl Maxwell3dVkSession {
             free_batch_slots: Vec::new(),
             feedback_image_pool: Vec::new(),
             surface_image_pool: SurfaceImagePool::default(),
+            heap_images: HeapImages::default(),
             feedback_copy_cache: FxHashMap::default(),
             mip_chain_cache: FxHashMap::default(),
             feedback_copy_seq: 0,
@@ -1001,6 +1005,7 @@ impl Maxwell3dVkSession {
             fb.destroy(dev);
         }
         self.surface_image_pool.destroy(dev);
+        self.heap_images.destroy(ctx, dev);
         for buf in std::mem::take(&mut self.depth_to_r32_pool) {
             buf.destroy(ctx);
         }

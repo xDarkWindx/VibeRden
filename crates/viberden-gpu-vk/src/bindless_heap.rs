@@ -11,7 +11,7 @@
 //! submissions of work that bound the heap (the caller flushes first), so update-after-bind only
 //! serves to lift the descriptor count limits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ash::vk;
 use viberden_shader::{
@@ -374,6 +374,65 @@ impl BindlessHeap {
         self.slots
             .iter()
             .any(|slot| slot.view_counts.contains_key(&view))
+    }
+
+    /// Empties what names `views` in the sets that no work uses, which are not written before they
+    /// become the active one again.
+    pub(crate) fn forget_in_idle_slots(
+        &mut self,
+        dev: &ash::Device,
+        views: &HashSet<vk::ImageView>,
+    ) {
+        let active = self.active;
+        let null_views = self.null_views;
+        let null_view = |binding: u32| {
+            let at = usize::try_from(binding).unwrap_or(0).checked_sub(1)?;
+            null_views.get(at).copied()
+        };
+        for (_, slot) in self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .filter(|&(at, _)| at != active)
+        {
+            if slot.used_in_pending || slot.last_fence_seq != 0 {
+                continue;
+            }
+            if !views.iter().any(|view| slot.view_counts.contains_key(view)) {
+                continue;
+            }
+            slot.view_counts.retain(|view, _| !views.contains(view));
+            let gone = slot
+                .images
+                .extract_if(.., |image| views.contains(&image.view));
+            let (places, infos): (Vec<_>, Vec<_>) = gone
+                .map(|image| {
+                    let view = null_view(image.binding).unwrap_or(vk::ImageView::null());
+                    let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                    let info = vk::DescriptorImageInfo::default().image_view(view);
+                    ((image.binding, image.tic), info.image_layout(layout))
+                })
+                .unzip();
+            let writes: Vec<_> = (places.iter().zip(&infos))
+                .map(|(&(binding, element), info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(slot.set)
+                        .dst_binding(binding)
+                        .dst_array_element(element)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(info))
+                })
+                .collect();
+            // SAFETY: no recorded or running work bound the set, and the null views live as long as it.
+            unsafe { dev.update_descriptor_sets(&writes, &[]) };
+        }
+    }
+
+    /// The samplers that any set names.
+    pub(crate) fn samplers(&self) -> impl Iterator<Item = vk::Sampler> + '_ {
+        self.slots
+            .iter()
+            .flat_map(|slot| slot.samplers.iter().map(|&(_, sampler)| sampler))
     }
 
     pub(crate) fn mark_pending_used(&mut self) {

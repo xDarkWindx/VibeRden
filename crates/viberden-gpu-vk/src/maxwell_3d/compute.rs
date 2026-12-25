@@ -22,7 +22,6 @@ use super::fused_draw::{DrawTransient, FusedTexUpload};
 use super::requests::{
     ResidentComputeOutput, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
 };
-use super::targets::reclaim_transient_pools;
 use super::texel_buffers::{TexelBufferUse, view_of_texels};
 use super::{DirtySurfaceRanges, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::context_probe::vk_err;
@@ -1771,24 +1770,8 @@ impl Maxwell3dVkSession {
         }
 
         let mut prev = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
-        reclaim_transient_pools(
-            &mut self.feedback_image_pool,
-            &mut self.depth_to_r32_pool,
-            &mut self.surface_image_pool,
-            &mut self.compute_state,
-            &mut prev,
-        );
-        reclaim_transient_pools(
-            &mut self.feedback_image_pool,
-            &mut self.depth_to_r32_pool,
-            &mut self.surface_image_pool,
-            &mut self.compute_state,
-            &mut transient,
-        );
-        if let Some(ctx) = self.context.as_ref() {
-            prev.destroy(ctx);
-            transient.destroy(ctx);
-        }
+        self.recycle_transient(&mut prev);
+        self.recycle_transient(&mut transient);
         self.reset_transient_draw_pools();
         self.pending_ops = 0;
 

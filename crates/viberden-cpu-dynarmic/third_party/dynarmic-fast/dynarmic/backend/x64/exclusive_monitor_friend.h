@@ -9,8 +9,9 @@
 
 namespace Dynarmic {
 
+/// The first of the locks, which follow each other.
 inline volatile int* GetExclusiveMonitorLockPointer(ExclusiveMonitor* monitor) {
-    return &monitor->lock.storage;
+    return &monitor->locks[0].lock.storage;
 }
 
 inline size_t GetExclusiveMonitorProcessorCount(ExclusiveMonitor* monitor) {

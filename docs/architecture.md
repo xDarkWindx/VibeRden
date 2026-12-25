@@ -442,7 +442,8 @@ de umas 50 instruções para soltá-lo; a thread avisada o destruía no meio. Ag
   global; sem eles, na ponte. `CLREX` e a volta do kernel acabam com ela nos dois. `CAS`, `CASP` e as operações
   LSE também passam por ela (`ExclusiveMemory`): carregam e gravam como um par, e acabam com a reserva dos outros
   núcleos no endereço. A gravação é feita com o monitor travado (`BlockOwner::store_exclusive`), como no código
-  gerado. Uma troca de ida e volta (*ABA*) por escritas comuns passa nos dois motores.
+  gerado. O monitor tem 64 travas, escolhidas pelo endereço (`ExclusiveMonitor::LockOf`): só esperam um pelo outro os
+  exclusivos no mesmo endereço. Uma troca de ida e volta (*ABA*) por escritas comuns passa nos dois motores.
 - **Uma leitura ou escrita alinhada de até 8 bytes é uma só** também no interpretador (`device_memory.rs`), e as
   barreiras de `LDAR`/`STLR` são as do código gerado.
 

@@ -22,6 +22,9 @@
   `LinkBlock` termination on cap exit and `enable_cycle_counting` safety on `LinkBlockFast`.
 - Kept `MAX_NUM_CPU_CORES = 256` with 64-byte cache-line-aligned `ExclusiveMonitor::Reservation`
   slots.
+- `ExclusiveMonitor` has a lock for each of 64 groups of addresses instead of one for all of them, in the
+  generated code too (`EmitExclusiveLockPointer`). With one, each `LDXR` and `STXR` of a core waited for
+  those of the others on unrelated addresses.
 - Added `JitOpt::ByteCopy` (`bytecopy`, `TranslateByteCopyLoop`): a byte-by-byte copy loop, which the
   guest's `memmove` falls back to for unaligned moves, copies 16 bytes per turn while the result is the
   same. `LocationDescriptor` gained a `BlockKind` for the blocks that share the loop's PC.

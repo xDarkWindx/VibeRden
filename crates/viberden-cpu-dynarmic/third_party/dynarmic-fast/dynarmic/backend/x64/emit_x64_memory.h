@@ -399,24 +399,38 @@ const void* EmitWriteMemoryMov(BlockOfCode& code, const Xbyak::RegExp& addr, int
     }
 }
 
+/// Puts the address of the lock for `vaddr` in `pointer`, as ExclusiveMonitor::LockOf picks it.
 template<typename UserConfig>
-void EmitExclusiveLock(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64 pointer, Xbyak::Reg32 tmp) {
+void EmitExclusiveLockPointer(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64 vaddr, Xbyak::Reg64 pointer, Xbyak::Reg32 tmp) {
+    constexpr size_t stride = sizeof(ExclusiveMonitor::AddressLock);
+    static_assert(stride == 16 << 2);
+    static_assert(ExclusiveMonitor::LockOf(16) == 1 && ExclusiveMonitor::LockOf(16 * ExclusiveMonitor::ADDRESS_LOCKS) == 0);
+    code.mov(pointer.cvt32(), vaddr.cvt32());
+    code.shl(pointer.cvt32(), 2);
+    code.and_(pointer.cvt32(), u32((ExclusiveMonitor::ADDRESS_LOCKS - 1) * stride));
+    code.mov(tmp.cvt64(), std::bit_cast<u64>(GetExclusiveMonitorLockPointer(conf.global_monitor)));
+    code.add(pointer, tmp.cvt64());
+}
+
+template<typename UserConfig>
+void EmitExclusiveLock(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64 vaddr, Xbyak::Reg64 pointer, Xbyak::Reg32 tmp) {
     if (conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
         return;
     }
 
-    code.mov(pointer, std::bit_cast<u64>(GetExclusiveMonitorLockPointer(conf.global_monitor)));
+    EmitExclusiveLockPointer(code, conf, vaddr, pointer, tmp);
     EmitSpinLockLock(code, pointer, tmp, code.HasHostFeature(HostFeature::WAITPKG));
 }
 
 template<typename UserConfig>
-void EmitExclusiveUnlock(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64 pointer, Xbyak::Reg32 tmp) {
+void EmitExclusiveUnlock(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64 vaddr, Xbyak::Reg64 pointer, Xbyak::Reg32 tmp) {
     if (conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
         return;
     }
 
-    code.mov(pointer, std::bit_cast<u64>(GetExclusiveMonitorLockPointer(conf.global_monitor)));
-    EmitSpinLockUnlock(code, pointer, tmp);
+    EmitExclusiveLockPointer(code, conf, vaddr, pointer, tmp);
+    // Every store of this processor is a release, which is all that letting go of a lock needs.
+    code.mov(code.dword[pointer], 0);
 }
 
 template<typename UserConfig>

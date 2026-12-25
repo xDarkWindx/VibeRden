@@ -43,11 +43,11 @@ public:
         const T value = op();
         std::memcpy(reservations[processor_id].value.data(), &value, sizeof(T));
 #else
-        Lock();
+        Lock(masked_address);
         reservations[processor_id].address = masked_address;
         const T value = op();
         std::memcpy(reservations[processor_id].value.data(), &value, sizeof(T));
-        Unlock();
+        Unlock(masked_address);
 #endif
         return value;
     }
@@ -68,7 +68,7 @@ public:
         const bool result = op(saved_value);
 
 #ifndef ARCHITECTURE_arm64
-        Unlock();
+        Unlock(address & RESERVATION_GRANULE_MASK);
 #endif
         return result;
     }
@@ -81,8 +81,8 @@ public:
 private:
     bool CheckAndClear(size_t processor_id, VAddr address);
 
-    void Lock();
-    void Unlock();
+    void Lock(VAddr address);
+    void Unlock(VAddr address);
 
     friend volatile int* GetExclusiveMonitorLockPointer(ExclusiveMonitor*);
     friend size_t GetExclusiveMonitorProcessorCount(ExclusiveMonitor*);
@@ -100,7 +100,25 @@ private:
         Vector value{};
     };
     boost::container::static_vector<Reservation, MAX_NUM_CPU_CORES> reservations;
-    SpinLock lock;
+
+public:
+    /// Exclusives on one address take turns; those on others need not wait for them. An access may
+    /// fault with the lock taken, and then holds it for as long as the owner of the page needs.
+    ///
+    /// A store clears the reservations of the others on its address, and reads all of them for
+    /// that. One that another core changes meanwhile, under another lock, is not on that address. It
+    /// may be cleared all the same, which the architecture allows at any time.
+    struct alignas(64) AddressLock {
+        SpinLock lock;
+    };
+    static constexpr size_t ADDRESS_LOCKS = 64;
+    /// Neighbours of 16 bytes, the largest exclusive access, have different locks.
+    static constexpr size_t LockOf(VAddr address) {
+        return static_cast<size_t>(address >> 4) % ADDRESS_LOCKS;
+    }
+
+private:
+    std::array<AddressLock, ADDRESS_LOCKS> locks;
 };
 
 }  // namespace Dynarmic

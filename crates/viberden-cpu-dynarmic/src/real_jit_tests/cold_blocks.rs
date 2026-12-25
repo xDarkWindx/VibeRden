@@ -407,6 +407,10 @@ struct Cores<'a>(Vec<(DynarmicA64<RamEnv<'a>>, RamEnv<'a>)>);
 #[cfg(windows)]
 impl<'a> Cores<'a> {
     fn new(ram: &'a GuestRam, inline: bool) -> Self {
+        Self::with_monitor(ram, inline).0
+    }
+
+    fn with_monitor(ram: &'a GuestRam, inline: bool) -> (Self, ExclusiveMonitor) {
         ram.host.set_fastmem_inline_exclusives(inline);
         let mut flags = CONFIG_FLAG_INTERPRET_COLD_BLOCKS;
         if inline {
@@ -419,7 +423,8 @@ impl<'a> Cores<'a> {
             let mode = CoreExecutionMode::Fast;
             (ram.core(&image, &monitor, &config, mode), ram.env(core))
         };
-        Self(vec![core(0), core(1)])
+        let cores = Self(vec![core(0), core(1)]);
+        (cores, monitor)
     }
 
     /// Runs the code at `pc` on `core` with the registers `x`, and as often before as it takes for a
@@ -690,6 +695,83 @@ fn nobody_reserves_anything_while_the_interpreter_stores() {
     assert_eq!(calls, 1);
     assert!(reserved.into_inner());
     drop(cores);
+    ram.close();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_core_that_the_monitor_clears_has_no_reservation() {
+    let ram = GuestRam::new(2);
+    let (load, store) = (ram.code(), ram.code() + 0x40);
+    ram.write_code(load, &LOAD);
+    ram.write_code(store, &STORE);
+    let (mut cores, monitor) = Cores::with_monitor(&ram, true);
+    let x = [(1, ram.data()), (2, 5)];
+    for (cleared, status) in [(Some(1), 0), (Some(0), 1), (None, 1)] {
+        cores.run(0, load, &x);
+        match cleared {
+            Some(core) => monitor.clear_processor(core).unwrap(),
+            None => monitor.clear().unwrap(),
+        }
+        let stored = cores.run(0, store, &x);
+        assert_eq!(stored.x[4], status, "cleared {cleared:?}");
+    }
+    drop(cores);
+    ram.close();
+}
+
+/// The generated code and the interpreter have to pick the same lock for an address.
+#[cfg(windows)]
+#[test]
+fn only_exclusives_on_the_same_bytes_wait_for_a_store() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    let ram = GuestRam::new(2);
+    ram.write_code(ram.code(), &LOAD);
+    let load = ram.code();
+    let mut cores = Cores::new(&ram, true);
+    cores.warm(1, load, &[(1, ram.data())]);
+    let mut other = Cores(vec![cores.0.pop().unwrap()]);
+    let first = cores.0[0].0.wake_state.raw_handle();
+    let functions = load_real_fast_image().vtable().cold_blocks.unwrap();
+    for at in [0, 16, 56, 0x3F0, 0x400, 0x8008] {
+        let address = ram.data() + at;
+        // SAFETY: the core lives until the end of the test, does not run, and this thread owns it.
+        unsafe { (functions.mark_exclusive)(first, address) };
+        // SAFETY: as above.
+        unsafe { (functions.keep_exclusive)(first, 7, 0) };
+        let loads = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let mut other = Some(&mut other);
+            let store = |_| {
+                let other = other.take().unwrap();
+                let loads = &loads;
+                scope.spawn(move || {
+                    for address in [address ^ 16, address] {
+                        other.run(0, load, &[(1, address)]);
+                        loads.fetch_add(1, Ordering::Release);
+                    }
+                });
+                let limit = Instant::now() + Duration::from_secs(5);
+                while loads.load(Ordering::Acquire) == 0 && Instant::now() < limit {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                assert_eq!(loads.load(Ordering::Acquire), 1, "{at:#x}");
+                true
+            };
+            crate::with_store_callback(store, |callback, store| {
+                // SAFETY: as above; `store` lives until the call returns.
+                let stored =
+                    unsafe { (functions.store_exclusive)(first, address, callback, store) };
+                assert_eq!(stored, 1);
+            });
+        });
+        assert_eq!(loads.into_inner(), 2);
+    }
+    assert_eq!(other.translations(), 1);
+    drop((cores, other));
     ram.close();
 }
 

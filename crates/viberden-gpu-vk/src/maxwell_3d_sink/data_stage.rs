@@ -141,21 +141,31 @@ pub(super) struct DataStage {
     pub(super) list_slots: Arc<ListSlotTable>,
 }
 
-/// Pre-allocated `WorkSeq` pair handed from Data phase to Image phase so `ImageStage` never
-/// mutates `work_seq`: `hand_over` orders any surface handover copy before `write`, which orders
-/// the draw/compute/clear/blit write itself.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ImageWorkSeqs {
-    pub(super) hand_over: WorkSeq,
-    pub(super) write: WorkSeq,
+/// Reserved contiguous slice of `WorkSeq` values allocated in the Data phase for one Image-phase
+/// operation (`[next, end)`). Every `try_hand_over`, `mark_written`, and `mark_written_again`
+/// call draws a fresh strictly increasing `WorkSeq` via [`Self::next`], preserving stream order
+/// `op_N.data < op_N.image[0] < op_N.image[1] < ... < op_{N+1}.data` without cross-stage
+/// atomics or multi-writer `WorkSeq` collisions.
+pub(super) const IMAGE_WORK_SEQ_BUDGET: u64 = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct ImageWorkSeqBudget {
+    next: u64,
+    end: u64,
 }
 
-impl Default for ImageWorkSeqs {
-    fn default() -> Self {
-        Self {
-            hand_over: WorkSeq::new(0),
-            write: WorkSeq::new(0),
+impl ImageWorkSeqBudget {
+    /// Draws the next strictly increasing `WorkSeq` from this op's reserved range.
+    /// Fails closed if the reserved range is exhausted (never reuses a `WorkSeq`).
+    pub(super) fn next(&mut self) -> Result<WorkSeq, GpuExecError> {
+        if self.next == 0 || self.next >= self.end {
+            return Err(GpuExecError::InvalidSurface(
+                "image_work_seq_budget_exhausted",
+            ));
         }
+        let seq = WorkSeq::new(self.next);
+        self.next = self.next.saturating_add(1);
+        Ok(seq)
     }
 }
 
@@ -178,7 +188,7 @@ pub(super) struct PreparedDrawGeometry {
     pub(super) host_restart: ListRestart,
     pub(super) tex_handles: PreparedDrawTexHandles,
     pub(super) op_seq: u64,
-    pub(super) work_seqs: ImageWorkSeqs,
+    pub(super) work_seqs: ImageWorkSeqBudget,
     pub(super) zero_draw: bool,
     pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
     pub(super) early_copies: Vec<EarlyCopy>,
@@ -191,7 +201,7 @@ pub(super) struct PreparedDrawGeometry {
 pub(super) struct PreparedComputeData {
     pub(super) target: ActiveSessionKey,
     pub(super) op_seq: u64,
-    pub(super) work_seqs: ImageWorkSeqs,
+    pub(super) work_seqs: ImageWorkSeqBudget,
     pub(super) shader: ResidentComputeShader,
     pub(super) cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) resident_ubos: Vec<(u32, u64, u64, usize, u64)>,
@@ -358,12 +368,20 @@ impl DataStage {
         }
     }
 
-    /// Allocates a strictly ordered `(hand_over, write)` `WorkSeq` pair in the Data phase for an
-    /// upcoming Image-phase operation (`hand_over < write`).
-    pub(super) fn alloc_image_work_seqs(&mut self) -> ImageWorkSeqs {
-        let hand_over = self.next_work_seq();
-        let write = self.next_work_seq();
-        ImageWorkSeqs { hand_over, write }
+    /// Reserves a strictly increasing contiguous range of `WorkSeq` values in the Data phase for
+    /// one Image-phase operation (`op_N.data < [start, end) < op_{N+1}.data`).
+    pub(super) fn alloc_image_work_seqs(&mut self) -> ImageWorkSeqBudget {
+        let cur = self.work_seq.get();
+        // Avoid wrapping across 0; `u64::MAX / 256` is ~7e16 ops.
+        let start = match cur.checked_add(1) {
+            Some(s) if s.checked_add(IMAGE_WORK_SEQ_BUDGET).is_some() => s,
+            _ => 1,
+        };
+        let end = start.saturating_add(IMAGE_WORK_SEQ_BUDGET);
+        // `self.work_seq` records the last reserved sequence number (`end - 1`), so the next
+        // `next_work_seq()` or `alloc_image_work_seqs()` starts at `end`.
+        self.work_seq = WorkSeq::new(end.saturating_sub(1));
+        ImageWorkSeqBudget { next: start, end }
     }
 
     /// Resolves draw kind, index buffer, and vertex buffers in the Data phase (`GeomBufferCache` +
@@ -436,7 +454,7 @@ impl DataStage {
             host_restart,
             tex_handles: PreparedDrawTexHandles::default(),
             op_seq: 0,
-            work_seqs: ImageWorkSeqs::default(),
+            work_seqs: ImageWorkSeqBudget::default(),
             zero_draw: false,
             ssbo_updates: Vec::new(),
             early_copies: Vec::new(),
@@ -1010,5 +1028,49 @@ impl DataStage {
             }
         }
         Ok(PreparedZPassReport::Deferred(report.value, target))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IMAGE_WORK_SEQ_BUDGET, ImageWorkSeqBudget};
+    use crate::maxwell_3d_sink::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
+    use viberden_gpu_core::maxwell::GpuExecError;
+
+    #[test]
+    fn alloc_image_work_seqs_is_strictly_monotonic_across_ops_and_fails_closed_on_exhaustion() {
+        let mut unallocated = ImageWorkSeqBudget::default();
+        assert_eq!(
+            unallocated.next(),
+            Err(GpuExecError::InvalidSurface(
+                "image_work_seq_budget_exhausted"
+            ))
+        );
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        let op1_data = sink.data.next_work_seq();
+        let mut op1_img = sink.data.alloc_image_work_seqs();
+        let op2_data = sink.data.next_work_seq();
+        let mut op2_img = sink.data.alloc_image_work_seqs();
+
+        let mut prev = op1_data.get();
+        for _ in 0..IMAGE_WORK_SEQ_BUDGET {
+            let seq = op1_img.next().expect("within reserved budget").get();
+            assert!(seq > prev, "seq {seq} must exceed prev {prev}");
+            assert!(
+                seq < op2_data.get(),
+                "op1 image seq {seq} must precede op2 data seq {}",
+                op2_data.get()
+            );
+            prev = seq;
+        }
+        assert_eq!(
+            op1_img.next(),
+            Err(GpuExecError::InvalidSurface(
+                "image_work_seq_budget_exhausted"
+            ))
+        );
+        let op2_first = op2_img.next().expect("op2 first seq").get();
+        assert!(op2_first > op2_data.get());
     }
 }

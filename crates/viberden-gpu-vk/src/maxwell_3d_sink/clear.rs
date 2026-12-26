@@ -191,7 +191,7 @@ impl VkMaxwell3dSink {
     pub(super) fn resident_clear(
         &mut self,
         cmd: &Maxwell3dClearSnapshot,
-        work_seqs: super::data_stage::ImageWorkSeqs,
+        work_seqs: super::data_stage::ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t_rclear = self.image.perf.start_timer();
@@ -578,7 +578,7 @@ impl ImageStage {
         is_full_rect: bool,
         target: ActiveSessionKey,
         mut snapshots: SurfaceList,
-        work_seqs: super::data_stage::ImageWorkSeqs,
+        mut work_seqs: super::data_stage::ImageWorkSeqBudget,
         t_rclear: Option<std::time::Instant>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
@@ -713,7 +713,7 @@ impl ImageStage {
                 &target_keys,
                 &mut snapshots,
                 &target,
-                work_seqs.hand_over,
+                &mut work_seqs,
                 bus,
             )?
                 .superseded
@@ -881,7 +881,7 @@ impl ImageStage {
                 .map(|color| &color.key)
                 .chain(zeta_req.iter().map(|zeta| &zeta.key)),
             &snapshots,
-            work_seqs.write,
+            &mut work_seqs,
             bus,
         )?;
         if !force_flush && color_already_dirty && zeta_already_dirty {
@@ -1043,9 +1043,11 @@ impl ImageStage {
                 self.dirty_surfaces
                     .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
             }
-            let work_seq = work_seqs.write;
             for (img_id, phys) in &newly_dirty_producers {
-                if let Err(err) = self.mark_written(*img_id, phys, work_seq, bus) {
+                if let Err(err) = work_seqs
+                    .next()
+                    .and_then(|work_seq| self.mark_written(*img_id, phys, work_seq, bus))
+                {
                     self.dirty_surfaces.cancel_pre_mark(pre_seq);
                     self.cached_mirror_epoch = 0;
                     return Err(err);
@@ -1115,8 +1117,8 @@ impl ImageStage {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.worker_wait_ns, t_rclear_w);
         Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
 
-        let work_seq = work_seqs.write;
         if let (Some((img_id, _, true)), Some(phys)) = (color_id, color_phys) {
+            let work_seq = work_seqs.next()?;
             self.mark_written(img_id, &phys, work_seq, bus)?;
             if is_full_rect {
                 if self.clear_only_surface_ids.len() > 1024 {
@@ -1126,6 +1128,7 @@ impl ImageStage {
             }
         }
         if let (Some((img_id, _, true)), Some(phys)) = (zeta_id, zeta_phys) {
+            let work_seq = work_seqs.next()?;
             self.mark_written(img_id, &phys, work_seq, bus)?;
         }
         for old_id in superseded_image_ids {

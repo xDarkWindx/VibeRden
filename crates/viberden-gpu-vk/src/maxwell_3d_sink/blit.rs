@@ -481,7 +481,7 @@ impl ImageStage {
         dst_footprint: u64,
         target: ActiveSessionKey,
         mut snapshots: crate::maxwell_3d::SurfaceList,
-        work_seqs: super::data_stage::ImageWorkSeqs,
+        mut work_seqs: super::data_stage::ImageWorkSeqBudget,
         t_rblit: Instant,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
@@ -625,7 +625,7 @@ impl ImageStage {
                 &target_keys,
                 &mut snapshots,
                 &target,
-                work_seqs.hand_over,
+                &mut work_seqs,
                 bus,
             )?
             .superseded;
@@ -797,7 +797,7 @@ impl ImageStage {
         });
         let dst_already_dirty = dst_snap.is_some_and(|s| s.dirty_on_gpu);
         let src_already_present = src_snap.is_some();
-        self.mark_written_again([&req.dst_key], &snapshots, work_seqs.write, bus)?;
+        self.mark_written_again([&req.dst_key], &snapshots, &mut work_seqs, bus)?;
         if !is_verify && dst_already_dirty && src_already_present && superseded_image_ids.is_empty()
         {
             if let Some(snap) = dst_snap {
@@ -942,7 +942,10 @@ impl ImageStage {
                     .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
             }
             if dst_newly_dirty {
-                if let Err(err) = self.mark_written(dst_img_id, &dst_phys, work_seqs.write, bus) {
+                if let Err(err) = work_seqs
+                    .next()
+                    .and_then(|work_seq| self.mark_written(dst_img_id, &dst_phys, work_seq, bus))
+                {
                     self.dirty_surfaces.cancel_pre_mark(pre_seq);
                     self.cached_mirror_epoch = 0;
                     return Err(err);
@@ -1016,7 +1019,8 @@ impl ImageStage {
         Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rblit_w);
         Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
         if newly_dirty {
-            self.mark_written(dst_img_id, &dst_phys, work_seqs.write, bus)?;
+            let work_seq = work_seqs.next()?;
+            self.mark_written(dst_img_id, &dst_phys, work_seq, bus)?;
         }
         self.clear_only_surface_ids.remove(&dst_img_id);
         for old_id in superseded_image_ids {

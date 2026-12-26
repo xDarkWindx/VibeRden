@@ -305,7 +305,7 @@ impl ImageStage {
         images: &mut [ComputeStorageImageReq],
         snapshots: &SurfaceList,
         target: &ActiveSessionKey,
-        work_seq: viberden_types::WorkSeq,
+        work_seqs: &mut super::data_stage::ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<(OptimisticSurfaceSync, Vec<u64>)>, GpuExecError> {
         let mut changed: Vec<ResidentSurfaceSnapshot> = Vec::new();
@@ -362,7 +362,10 @@ impl ImageStage {
         self.dirty_surfaces.pre_mark(pre_mark_seq, ranges.collect());
         let owners: Vec<u64> = drawn.iter().map(|&(image_id, _)| image_id).collect();
         for (image_id, ranges) in &drawn {
-            if let Err(err) = self.mark_written(*image_id, ranges, work_seq, bus) {
+            if let Err(err) = work_seqs
+                .next()
+                .and_then(|work_seq| self.mark_written(*image_id, ranges, work_seq, bus))
+            {
                 self.disown_images(&owners, pre_mark_seq, target, bus);
                 return Err(err);
             }
@@ -460,7 +463,7 @@ impl ImageStage {
         let PreparedComputeData {
             target,
             op_seq,
-            work_seqs,
+            mut work_seqs,
             shader: (code, code_hash, isa, tr),
             mut cbufs,
             resident_ubos,
@@ -744,7 +747,7 @@ impl ImageStage {
                     &[],
                     &target,
                     &snapshots,
-                    work_seqs.hand_over,
+                    &mut work_seqs,
                     bus,
                 )? {
                     HandedOver::Done => snapshots = self.mirror.list(),
@@ -1057,7 +1060,7 @@ impl ImageStage {
                 .filter(|img| img.writable)
                 .filter_map(|img| img.resident_surface.as_ref()),
             &snapshots,
-            work_seqs.write,
+            &mut work_seqs,
             bus,
         )?;
         let mut uploaded_cp_textures: Vec<u64> = Vec::new();
@@ -1104,7 +1107,7 @@ impl ImageStage {
                 &mut storage_images,
                 &snapshots,
                 &target,
-                work_seqs.write,
+                &mut work_seqs,
                 bus,
             )?
         } else {
@@ -1171,7 +1174,8 @@ impl ImageStage {
             && !out.newly_dirty_surfaces.is_empty()
         {
             for (img_id, phys) in &out.newly_dirty_surfaces {
-                self.mark_written(*img_id, phys, work_seqs.write, bus)?;
+                let work_seq = work_seqs.next()?;
+                self.mark_written(*img_id, phys, work_seq, bus)?;
             }
         }
 

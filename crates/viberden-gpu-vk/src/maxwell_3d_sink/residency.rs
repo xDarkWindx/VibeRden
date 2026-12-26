@@ -67,7 +67,7 @@ impl ImageStage {
         target_keys: &[NextSurface<'_>],
         snapshots: &mut SurfaceList,
         target: &ActiveSessionKey,
-        hand_over_seq: viberden_types::WorkSeq,
+        work_seqs: &mut super::data_stage::ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreLanded, GpuExecError> {
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
@@ -149,7 +149,7 @@ impl ImageStage {
                         by_others,
                         target,
                         snapshots,
-                        hand_over_seq,
+                        work_seqs,
                         bus,
                     )?
                 } else {

@@ -296,7 +296,7 @@ impl ImageStage {
         &mut self,
         keys: impl IntoIterator<Item = &'k ResidentSurfaceKey>,
         surfaces: &SurfaceList,
-        work_seq: WorkSeq,
+        work_seqs: &mut super::data_stage::ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         if self.drawn_for_cpu.copied.is_empty() {
@@ -310,6 +310,7 @@ impl ImageStage {
             .map(|s| (s.image_id, Arc::clone(&s.key.phys_ranges)))
             .collect();
         for (image_id, phys_ranges) in again {
+            let work_seq = work_seqs.next()?;
             self.mark_written(image_id, &phys_ranges, work_seq, bus)?;
         }
         Ok(())

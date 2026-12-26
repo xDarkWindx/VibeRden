@@ -248,8 +248,10 @@ fn a_new_write_is_told_of_an_image_that_the_mirror_does_not_have_yet() {
     let key = surfaces.iter().next().unwrap().key.clone();
     sink.image.mirror.replace(&SurfaceList::default());
     let marks = bus.mark_calls;
-    let work_seq = sink.data.next_work_seq();
-    sink.image.mark_written_again([&key], &surfaces, work_seq, bus).unwrap();
+    let mut work_seqs = sink.data.alloc_image_work_seqs();
+    sink.image
+        .mark_written_again([&key], &surfaces, &mut work_seqs, bus)
+        .unwrap();
     assert_eq!(bus.mark_calls, marks + 1);
     sink.image.mirror.replace(&surfaces);
     scene.finish();

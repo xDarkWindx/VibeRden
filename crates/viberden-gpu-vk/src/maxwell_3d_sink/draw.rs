@@ -624,7 +624,7 @@ impl ImageStage {
             host_restart,
             tex_handles,
             op_seq,
-            work_seqs,
+            mut work_seqs,
             zero_draw,
             mut cbuf_ids,
             mut resident_ubos,
@@ -839,7 +839,7 @@ impl ImageStage {
                     &target_keys,
                     &mut snapshots,
                     &target,
-                    work_seqs.hand_over,
+                    &mut work_seqs,
                     bus,
                 )?;
             // Nothing after this point names the surfaces that gave their bytes away.
@@ -928,7 +928,7 @@ impl ImageStage {
                 &rsi_targets,
                 &mut snapshots,
                 &target,
-                work_seqs.hand_over,
+                &mut work_seqs,
                 bus,
             )?;
             for rsi in &resident_storage_images {
@@ -4172,7 +4172,7 @@ impl ImageStage {
                     )
                     .chain(remembered_targets.iter().flat_map(|targets| targets.keys())),
                 &snapshots,
-                work_seqs.write,
+                &mut work_seqs,
                 bus,
             )?;
         }
@@ -4288,9 +4288,11 @@ impl ImageStage {
                     let pre_seq = self.next_pre_mark_seq();
                     self.dirty_surfaces
                         .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
-                    let work_seq = work_seqs.write;
                     for (img_id, phys) in &newly_dirty_producers {
-                        if let Err(err) = self.mark_written(*img_id, phys, work_seq, bus) {
+                        if let Err(err) = work_seqs
+                            .next()
+                            .and_then(|work_seq| self.mark_written(*img_id, phys, work_seq, bus))
+                        {
                             self.dirty_surfaces.cancel_pre_mark(pre_seq);
                             self.cached_mirror_epoch = 0;
                             self.scratch_rt_keys = rt_keys;
@@ -4371,20 +4373,22 @@ impl ImageStage {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_ns, t_rdraw);
         let t_post = self.perf.start_timer();
 
-        let work_seq = work_seqs.write;
         for ((img_id, _, newly_dirty), target) in out.rt_ids().iter().zip(rt_keys.iter().flatten())
         {
             if *newly_dirty {
+                let work_seq = work_seqs.next()?;
                 self.mark_written(*img_id, &target.surface.key.phys_ranges, work_seq, bus)?;
             }
         }
         if let (Some((img_id, _, true)), Some((zeta, _))) = (out.zeta_id, zeta_key_info.as_ref()) {
+            let work_seq = work_seqs.next()?;
             self.mark_written(img_id, &zeta.key.phys_ranges, work_seq, bus)?;
         }
         for ((img_id, _, newly_dirty), phys) in
             out.storage_img_ids.iter().zip(writable_rsi_phys.iter())
         {
             if *newly_dirty {
+                let work_seq = work_seqs.next()?;
                 self.mark_written(*img_id, phys, work_seq, bus)?;
             }
         }

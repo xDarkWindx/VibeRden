@@ -105,7 +105,7 @@ impl ImageStage {
         superseded: &[u64],
         target: &ActiveSessionKey,
         snapshots: &SurfaceList,
-        work_seq: WorkSeq,
+        work_seqs: &mut super::data_stage::ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<HandedOver, GpuExecError> {
         if !self.mirror.surfaces(snapshots).are_current() {
@@ -194,6 +194,7 @@ impl ImageStage {
             .flat_map(|snap| snap.key.phys_ranges.iter().copied())
             .collect();
 
+        let work_seq = work_seqs.next()?;
         let pre_mark_seq = self.next_pre_mark_seq();
         self.dirty_surfaces
             .pre_mark(pre_mark_seq, Arc::from(owed.as_slice()));

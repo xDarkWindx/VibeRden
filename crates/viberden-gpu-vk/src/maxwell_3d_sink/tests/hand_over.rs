@@ -502,9 +502,54 @@ fn try_hand_over_refuses_stale_snapshots() {
     // Empty `SurfaceList` with `cached_mirror_epoch == 0` is stale relative to `mirror`.
     sink.image.cached_mirror_epoch = 0;
     let stale = SurfaceList::default();
-    let work_seq = sink.data.next_work_seq();
+    let mut work_seqs = sink.data.alloc_image_work_seqs();
     let res = sink
-        .image.try_hand_over(&next, &[], &[], &target, &stale, work_seq, &mut bus)
+        .image
+        .try_hand_over(&next, &[], &[], &target, &stale, &mut work_seqs, &mut bus)
         .unwrap();
     assert_eq!(res, HandedOver::Refused("old_snapshots"));
+}
+
+#[test]
+fn chained_hand_overs_in_one_op_use_distinct_work_seqs() {
+    use MaxwellRtFormat as F;
+    // One 64x32 block-linear surface spans 0x1000..0x3000. A single combined clear of color
+    // (0x1000..0x2000) and depth (0x2000..0x3000) triggers two chained hand-overs in one op:
+    // the first splits the old surface into color + rest(0x2000..0x3000), and the second hands
+    // rest over to depth. Both must get distinct WorkSeqs or the page ledger rejects the second
+    // write as "two writers at one position".
+    let old = color(0x1000, (64, 32), Rows::Blocks(0), F::A8B8G8R8Unorm);
+    let rt_clear = color(0x1000, (64, 16), Rows::Blocks(0), F::A8B8G8R8Unorm).clear();
+    let z_clear = depth(0x2000, (64, 16), Rows::Blocks(0), MaxwellZetaFormat::Z32Float).clear();
+    let combined = Maxwell3dClearSnapshot {
+        clear_r: true,
+        clear_g: true,
+        clear_b: true,
+        clear_a: true,
+        clear_z: true,
+        clear_s: false,
+        rt: rt_clear.rt,
+        zeta: z_clear.zeta,
+        ..rt_clear
+    };
+    let outcomes = ["land", "gpu"].map(|alias| {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &noise(9, MEMORY_LEN));
+        let mut sink = sink_with(alias);
+        sink.clear(&old.clear(), &mut bus).unwrap();
+        sink.clear(&combined, &mut bus).unwrap();
+        let ways = (
+            sink.image.perf.hand_overs.load(Ordering::Relaxed),
+            bus.land_calls,
+        );
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        (ways, bus.inner.read_bytes(MEMORY, MEMORY_LEN))
+    });
+    let [(through_memory, expected), (on_gpu, got)] = outcomes;
+    assert_eq!((through_memory.0, through_memory.1 > 0), (0, true));
+    assert_eq!(on_gpu, (2, 0));
+    assert!(expected == got, "guest memory differs");
 }

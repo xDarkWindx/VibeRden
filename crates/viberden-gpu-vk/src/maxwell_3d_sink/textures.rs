@@ -1113,7 +1113,16 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                                 .map(crate::by_address::RecentChanges::now),
                                             phys_bounds,
                                             dirty_on_gpu: snap.dirty_on_gpu,
+                                            armed_invalidation_epoch: (!snap.dirty_on_gpu
+                                                && !snap.page_stamps.is_empty())
+                                            .then_some(pre_decode_armed)
+                                            .flatten(),
                                             region_epochs,
+                                            page_stamps: if snap.dirty_on_gpu {
+                                                Arc::from([])
+                                            } else {
+                                                Arc::clone(&snap.page_stamps)
+                                            },
                                             source: CachedResidentTexFastSource::Single {
                                                 handle: *handle,
                                                 image_id: snap.image_id,
@@ -1163,7 +1172,16 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                                 .map(crate::by_address::RecentChanges::now),
                                             phys_bounds,
                                             dirty_on_gpu: snap.dirty_on_gpu,
+                                            armed_invalidation_epoch: (!snap.dirty_on_gpu
+                                                && !snap.page_stamps.is_empty())
+                                            .then_some(pre_decode_armed)
+                                            .flatten(),
                                             region_epochs,
+                                            page_stamps: if snap.dirty_on_gpu {
+                                                Arc::from([])
+                                            } else {
+                                                Arc::clone(&snap.page_stamps)
+                                            },
                                             source: CachedResidentTexFastSource::Single {
                                                 handle: *handle,
                                                 image_id: snap.image_id,
@@ -1231,7 +1249,9 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                                 .map(crate::by_address::RecentChanges::now),
                                             phys_bounds,
                                             dirty_on_gpu: true,
+                                            armed_invalidation_epoch: None,
                                             region_epochs: RegionEpochs::None,
+                                            page_stamps: Arc::from([]),
                                             source: CachedResidentTexFastSource::MipChain {
                                                 mips: Arc::clone(mips),
                                                 mip_image_ids: Arc::from(mip_image_ids),
@@ -1852,8 +1872,23 @@ fn revalidate_fast_resident(
     surfaces: Surfaces<'_, '_>,
     bus: &dyn GpuMemoryBus,
 ) -> bool {
-    if !fr.dirty_on_gpu && !fr.region_epochs.is_valid(bus) {
-        return false;
+    if !fr.dirty_on_gpu {
+        let cur_armed = bus.armed_invalidation_epoch();
+        if fr.armed_invalidation_epoch.is_some() && cur_armed == fr.armed_invalidation_epoch {
+            // Clean pages unchanged since last armed invalidation epoch.
+        } else if fr.region_epochs.is_valid(bus) {
+            if cur_armed.is_some() && !fr.page_stamps.is_empty() {
+                fr.armed_invalidation_epoch = cur_armed;
+            }
+        } else {
+            let writes_seen = WritesSeen::now(bus);
+            if !fr.page_stamps.is_empty() && bus.validate_gpu_page_epochs(&fr.page_stamps) {
+                fr.region_epochs.follow(writes_seen, bus);
+                fr.armed_invalidation_epoch = cur_armed;
+            } else {
+                return false;
+            }
+        }
     }
     if fr.topology_epoch == topology_epoch && (!fr.dirty_on_gpu || fr.land_epoch == land_epoch) {
         return true;
@@ -1978,7 +2013,9 @@ mod fast_resident_tests {
             seen_changes: Some(mirror.changes().now()),
             phys_bounds: phys_ranges_bounds(&tex_snap.key.phys_ranges),
             dirty_on_gpu: true,
+            armed_invalidation_epoch: None,
             region_epochs: RegionEpochs::None,
+            page_stamps: Arc::from([]),
             source: CachedResidentTexFastSource::Single {
                 handle: None,
                 image_id: 1,
@@ -2036,7 +2073,9 @@ mod fast_resident_tests {
             seen_changes: Some(mirror.changes().now()),
             phys_bounds: phys_ranges_bounds(&mip0.key.phys_ranges),
             dirty_on_gpu: true,
+            armed_invalidation_epoch: None,
             region_epochs: RegionEpochs::None,
+            page_stamps: Arc::from([]),
             source: CachedResidentTexFastSource::MipChain {
                 mips: Arc::from([MipChainSlice {
                     surface: mip0.key.clone(),
@@ -2091,5 +2130,132 @@ mod fast_resident_tests {
             mirror2.surfaces(&list_replaced),
             &DummyBus,
         ));
+    }
+
+    #[test]
+    fn fast_resident_clean_surface_survives_unrelated_region_bump_via_page_stamps_and_invalidates_on_page_write()
+     {
+        struct EpochBus {
+            armed: u64,
+            global: u64,
+            region0: u64,
+            page_epoch: ContentEpoch,
+            page_checks: std::sync::atomic::AtomicU64,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for EpochBus {
+            fn read_gpu(&mut self, _va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for EpochBus {
+            fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global)
+            }
+            fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+                (region_idx == 0).then_some(self.region0)
+            }
+            fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+                self.page_checks.fetch_add(1, Ordering::Relaxed);
+                stamps
+                    .iter()
+                    .all(|&(idx, ep)| idx == PageIndex::new(0x10) && ep == self.page_epoch)
+            }
+        }
+
+        let mut mirror = SurfaceMirror::default();
+        let mut tex_snap = make_snap(1, 0x10_000, false);
+        let stamp = (PageIndex::new(0x10), ContentEpoch::new(3));
+        tex_snap.page_stamps = Arc::from([stamp]);
+        mirror.update(vec![tex_snap.clone()], &[]);
+        let list = mirror.list();
+        let bus0 = EpochBus {
+            armed: 10,
+            global: 20,
+            region0: 30,
+            page_epoch: ContentEpoch::new(3),
+            page_checks: std::sync::atomic::AtomicU64::new(0),
+        };
+        let mut fr = CachedResidentTexFast {
+            target: TexTarget::Color2D,
+            topology_epoch: 1,
+            land_epoch: 1,
+            seen_changes: Some(mirror.changes().now()),
+            phys_bounds: phys_ranges_bounds(&tex_snap.key.phys_ranges),
+            dirty_on_gpu: false,
+            armed_invalidation_epoch: Some(10),
+            region_epochs: RegionEpochs::capture(&bus0, &tex_snap.page_stamps),
+            page_stamps: Arc::from([stamp]),
+            source: CachedResidentTexFastSource::Single {
+                handle: None,
+                image_id: 1,
+                surface_key: tex_snap.key.clone(),
+                copy_extent: None,
+            },
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            sample_grid: None,
+            normalized_coords: true,
+            guest_ranges: Arc::from([]),
+        };
+
+        // Unrelated write in same 2 MiB region bumps armed/global/region epochs, but page 0x10
+        // keeps ContentEpoch(3) -> must revalidate via page_stamps and refresh cached epochs.
+        let mut bus = EpochBus {
+            armed: 11,
+            global: 21,
+            region0: 31,
+            page_epoch: ContentEpoch::new(3),
+            page_checks: std::sync::atomic::AtomicU64::new(0),
+        };
+        assert!(revalidate_fast_resident(
+            &mut fr,
+            TexTarget::Color2D,
+            1,
+            1,
+            mirror.surfaces(&list),
+            &bus,
+        ));
+        assert_eq!(bus.page_checks.load(Ordering::Relaxed), 1);
+        assert_eq!(fr.armed_invalidation_epoch, Some(11));
+
+        // Subsequent lookup at the new armed epoch hits O(1) without calling validate_gpu_page_epochs.
+        assert!(revalidate_fast_resident(
+            &mut fr,
+            TexTarget::Color2D,
+            1,
+            1,
+            mirror.surfaces(&list),
+            &bus,
+        ));
+        assert_eq!(bus.page_checks.load(Ordering::Relaxed), 1);
+
+        // Actual write to page 0x10 bumps armed epoch and page ContentEpoch -> must invalidate.
+        bus.armed = 12;
+        bus.global = 22;
+        bus.region0 = 32;
+        bus.page_epoch = ContentEpoch::new(4);
+        assert!(!revalidate_fast_resident(
+            &mut fr,
+            TexTarget::Color2D,
+            1,
+            1,
+            mirror.surfaces(&list),
+            &bus,
+        ));
+        assert_eq!(bus.page_checks.load(Ordering::Relaxed), 2);
     }
 }

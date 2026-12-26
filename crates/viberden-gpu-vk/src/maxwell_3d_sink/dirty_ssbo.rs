@@ -518,6 +518,28 @@ impl DirtySsboIndex {
             .is_some_and(|lease| lease.probe_started_at == 0)
     }
 
+    fn try_coalesce_overlay(overlays: &mut [(u64, Vec<u8>)], rel_off: u64, bytes: &[u8]) -> bool {
+        let end = rel_off.saturating_add(bytes.len() as u64);
+        for (prev_off, prev_bytes) in overlays.iter_mut().rev().take(4) {
+            let prev_end = prev_off.saturating_add(prev_bytes.len() as u64);
+            if *prev_off == rel_off && prev_bytes.len() == bytes.len() {
+                prev_bytes.copy_from_slice(bytes);
+                return true;
+            }
+            if prev_end == rel_off
+                && prev_bytes.len().saturating_add(bytes.len()) <= MAX_COALESCED_SSBO_OVERLAY_BYTES
+            {
+                prev_bytes.extend_from_slice(bytes);
+                return true;
+            }
+            // Stop at any newer overlapping entry so coalescing never reorders writes past it.
+            if *prev_off < end && rel_off < prev_end {
+                return false;
+            }
+        }
+        false
+    }
+
     pub(super) fn try_record_overlays(&self, writes: &[(u64, &[u8])]) -> bool {
         if writes.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -538,24 +560,9 @@ impl DirtySsboIndex {
                     return false;
                 }
                 let content_id = record.content_id;
-                let mut merged = false;
-                if let Some(record) = guard.get_mut(content_id) {
-                    for (prev_off, prev_bytes) in record.pending_overlays.iter_mut().rev().take(4) {
-                        if *prev_off == rel_off && prev_bytes.len() == bytes.len() {
-                            prev_bytes.copy_from_slice(bytes);
-                            merged = true;
-                            break;
-                        }
-                        if prev_off.saturating_add(prev_bytes.len() as u64) == rel_off
-                            && prev_bytes.len().saturating_add(bytes.len())
-                                <= MAX_COALESCED_SSBO_OVERLAY_BYTES
-                        {
-                            prev_bytes.extend_from_slice(bytes);
-                            merged = true;
-                            break;
-                        }
-                    }
-                }
+                let merged = guard
+                    .get_mut(content_id)
+                    .is_some_and(|r| Self::try_coalesce_overlay(&mut r.pending_overlays, rel_off, bytes));
                 if !merged {
                     let total_existing: usize = if self.has_pending_overlays() {
                         guard.iter().map(|r| r.pending_overlays.len()).sum()
@@ -634,24 +641,8 @@ impl DirtySsboIndex {
             };
             let overlays = &mut record.pending_overlays;
             // Coalesce sequential appends or exact-range overwrites against the last 4 entries
-            // so interleaved struct writes do not blow the pending overlay cap.
-            let mut merged = false;
-            for (prev_off, prev_bytes) in overlays.iter_mut().rev().take(4) {
-                if *prev_off == rel_off && prev_bytes.len() == chunk.len() {
-                    prev_bytes.copy_from_slice(chunk);
-                    merged = true;
-                    break;
-                }
-                if prev_off.saturating_add(prev_bytes.len() as u64) == rel_off
-                    && prev_bytes.len().saturating_add(chunk.len())
-                        <= MAX_COALESCED_SSBO_OVERLAY_BYTES
-                {
-                    prev_bytes.extend_from_slice(chunk);
-                    merged = true;
-                    break;
-                }
-            }
-            if !merged {
+            // without crossing a newer overlapping write.
+            if !Self::try_coalesce_overlay(overlays, rel_off, chunk) {
                 overlays.push((rel_off, chunk.to_vec()));
             }
         }
@@ -1794,5 +1785,62 @@ mod tests {
         assert!(idx.is_in_read_history(0x100));
         idx.on_submit_boundary(renew_at + initial * 2);
         assert!(!idx.is_in_read_history(0x100));
+    }
+
+    #[test]
+    fn overlay_coalescing_never_reorders_past_newer_overlapping_write() {
+        const PA_BASE: u64 = 0x90_0000;
+        let idx = DirtySsboIndex::default();
+        idx.insert_dirty_spans(
+            0x2_0000_0000,
+            11,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x0C)],
+            &[(0, PA_BASE, 0x1000)],
+        );
+
+        // Single-write fast path: AA (0x100..0x110), BB (0x100..0x104), CC (0x100..0x110).
+        // CC must NOT coalesce into AA before BB.
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x100, &[0xAA; 16])]));
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x100, &[0xBB; 4])]));
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x100, &[0xCC; 16])]));
+        let mut buf = vec![0u8; 0x200];
+        for (off, data) in idx.take_overlays_for(11) {
+            let start = usize::try_from(off).unwrap();
+            buf.get_mut(start..start + data.len())
+                .unwrap()
+                .copy_from_slice(&data);
+        }
+        assert_eq!(buf.get(0x100..0x110), Some(&[0xCC; 16][..]));
+
+        // Same case via sequential append past a newer overlapping entry.
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x100, &[0xAA; 16])]));
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x10C, &[0xBB; 8])]));
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x110, &[0xCC; 4])]));
+        buf.fill(0);
+        for (off, data) in idx.take_overlays_for(11) {
+            let start = usize::try_from(off).unwrap();
+            buf.get_mut(start..start + data.len())
+                .unwrap()
+                .copy_from_slice(&data);
+        }
+        assert_eq!(buf.get(0x10C..0x110), Some(&[0xBB; 4][..]));
+        assert_eq!(buf.get(0x110..0x114), Some(&[0xCC; 4][..]));
+
+        // General multi-write path must preserve the same ordering guarantee.
+        assert!(idx.try_record_overlays(&[
+            (PA_BASE + 0x100, &[0xAA; 16]),
+            (PA_BASE + 0x100, &[0xBB; 4]),
+            (PA_BASE + 0x100, &[0xCC; 16]),
+        ]));
+        buf.fill(0);
+        for (off, data) in idx.take_overlays_for(11) {
+            let start = usize::try_from(off).unwrap();
+            buf.get_mut(start..start + data.len())
+                .unwrap()
+                .copy_from_slice(&data);
+        }
+        assert_eq!(buf.get(0x100..0x110), Some(&[0xCC; 16][..]));
     }
 }

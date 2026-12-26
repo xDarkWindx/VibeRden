@@ -317,6 +317,10 @@ pub(crate) fn reserve_virtual_range(size: usize) -> Result<NonNull<u8>, OsVmErro
     platform::reserve_virtual_range(size)
 }
 
+pub(crate) fn alloc_committed_zero_range(size: usize) -> Result<NonNull<u8>, OsVmError> {
+    platform::alloc_committed_zero_range(size)
+}
+
 /// # Safety
 /// Same invariants as `platform::commit_virtual_range`.
 pub(crate) unsafe fn commit_virtual_range(

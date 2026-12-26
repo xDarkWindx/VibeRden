@@ -142,6 +142,23 @@ pub(crate) fn reserve_virtual_range(size: usize) -> Result<NonNull<u8>, OsVmErro
     })
 }
 
+pub(crate) fn alloc_committed_zero_range(size: usize) -> Result<NonNull<u8>, OsVmError> {
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    // SAFETY: `mmap` with a null hint and `MAP_PRIVATE | MAP_ANONYMOUS` allocates fresh
+    // demand-zero read/write virtual memory without touching any existing Rust allocation.
+    let raw = unsafe { mmap(ptr::null_mut(), size, PROT_READ | PROT_WRITE, flags, -1, 0) };
+    if raw == map_failed_ptr() {
+        return Err(OsVmError::OsCallFailed {
+            op: "mmap(committed_zero)",
+            code: last_errno(),
+        });
+    }
+    NonNull::new(raw.cast::<u8>()).ok_or(OsVmError::OsCallFailed {
+        op: "mmap(committed_zero)",
+        code: 0,
+    })
+}
+
 /// # Safety
 /// `[ptr, ptr + len)` must lie within a live `mmap` reservation owned by the caller and be
 /// aligned to the host OS page size.

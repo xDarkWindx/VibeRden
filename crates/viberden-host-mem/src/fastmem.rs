@@ -14,7 +14,7 @@ use std::ptr::NonNull;
 use std::slice;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use viberden_types::{HostPageIndex, HostPageSize, PageIndex};
@@ -25,10 +25,10 @@ use crate::os_vm::query_os_protect;
 #[cfg(all(test, windows))]
 use crate::os_vm::resident_pages;
 use crate::os_vm::{
-    OsVmError, PlaceholderOps, SharedMemorySection, VmProtect, commit_virtual_range,
-    probe_allocation_granularity, probe_host_page_size, protect_virtual_range,
-    release_virtual_range, reserve_virtual_range, to_usize, touch_pages, uncommit_virtual_range,
-    validate_address_space_bits, validate_aligned_range, validate_byte_range,
+    OsVmError, PlaceholderOps, SharedMemorySection, VmProtect, alloc_committed_zero_range,
+    commit_virtual_range, probe_allocation_granularity, probe_host_page_size,
+    protect_virtual_range, release_virtual_range, reserve_virtual_range, to_usize, touch_pages,
+    uncommit_virtual_range, validate_address_space_bits, validate_aligned_range, validate_byte_range,
 };
 use crate::run_map::{Replaced, RunMap, RunValue};
 
@@ -72,6 +72,81 @@ pub(crate) struct MappedView {
     pub(crate) paddr_start: u64,
 }
 
+const GUEST_PAGE_SHIFT: u32 = 12;
+const GUEST_PAGE_BYTES: u64 = 1_u64 << GUEST_PAGE_SHIFT;
+const MAX_PAGE_TABLE_ADDRESS_SPACE_BITS: u32 = 39;
+
+struct OwnedPageTable {
+    ptr: NonNull<usize>,
+    entries: usize,
+    byte_len: usize,
+}
+
+// SAFETY: `OwnedPageTable` is exclusively owned inside `FastmemArena::state` and released once on
+// `Drop`; concurrent readers only load individual `usize` slots atomically from the pinned buffer.
+unsafe impl Send for OwnedPageTable {}
+// SAFETY: Slot mutations use `AtomicUsize::store(..., Ordering::Release)` under `state.lock()`.
+unsafe impl Sync for OwnedPageTable {}
+
+impl OwnedPageTable {
+    fn write_entries(&self, start_page: usize, end_page_excl: usize, value: usize) {
+        let clamped_end = end_page_excl.min(self.entries);
+        let clamped_start = start_page.min(clamped_end);
+        if clamped_start >= clamped_end {
+            return;
+        }
+        // SAFETY: `self.ptr` points to `self.entries` committed, aligned `usize` slots owned by
+        // `self`, and `AtomicUsize` has identical size and alignment to `usize`.
+        let table =
+            unsafe { slice::from_raw_parts(self.ptr.as_ptr().cast::<AtomicUsize>(), self.entries) };
+        if let Some(sub) = table.get(clamped_start..clamped_end) {
+            for slot in sub {
+                slot.store(value, Ordering::Release);
+            }
+        }
+    }
+
+    fn write_byte_range(&self, offset: u64, len: u64, value: usize) {
+        if len == 0 {
+            return;
+        }
+        let start_u64 = offset >> GUEST_PAGE_SHIFT;
+        let end_u64 = offset.saturating_add(len).div_ceil(GUEST_PAGE_BYTES);
+        let start = usize::try_from(start_u64).unwrap_or(self.entries);
+        let end = usize::try_from(end_u64).unwrap_or(self.entries);
+        self.write_entries(start, end, value);
+    }
+
+    fn sync_host_protects(
+        &self,
+        va_start: u64,
+        protects: &[VmProtect],
+        base_addr: usize,
+        host_page_size: u64,
+    ) {
+        let mut idx = 0_usize;
+        while let Some(&prot) = protects.get(idx) {
+            let mut run_end = idx.saturating_add(1);
+            while let Some(&next) = protects.get(run_end)
+                && next == prot
+            {
+                run_end = run_end.saturating_add(1);
+            }
+            let idx_u64 = u64::try_from(idx).unwrap_or(u64::MAX);
+            let run_pages = u64::try_from(run_end.saturating_sub(idx)).unwrap_or(0);
+            let run_off = va_start.saturating_add(idx_u64.saturating_mul(host_page_size));
+            let run_len = run_pages.saturating_mul(host_page_size);
+            let entry = if prot == VmProtect::ReadWrite {
+                base_addr
+            } else {
+                0
+            };
+            self.write_byte_range(run_off, run_len, entry);
+            idx = run_end;
+        }
+    }
+}
+
 #[derive(Default)]
 struct ArenaState {
     /// Absent entries are uncommitted / unmapped (`NoAccess`).
@@ -79,6 +154,9 @@ struct ArenaState {
     /// Active shared-physical views keyed by `va_start` (disjoint, aligned to
     /// `view_granularity`). Only populated in [`FastmemBackingMode::SharedPhysicalBacking`].
     mapped_views: BTreeMap<u64, MappedView>,
+    /// Optional demand-zero software page table mirroring `ReadWrite` guest pages (`base_addr`)
+    /// and zeroing `ReadOnly`/`NoAccess`/unmapped pages (`0`).
+    page_table: Option<OwnedPageTable>,
     /// Single-entry cache of the last looked-up `(run_start, run_len, prot)` in `committed_pages`.
     last_prot_run: Option<(u64, u64, VmProtect)>,
     /// Single-entry cache of the last looked-up `(view_va, view)` in `mapped_views`.
@@ -168,6 +246,7 @@ pub struct FastmemArena {
     backing_mode: FastmemBackingMode,
     placeholder_ops: Option<PlaceholderOps>,
     section: Option<Arc<SharedMemorySection>>,
+    page_table_ptr: AtomicPtr<usize>,
     split_count: AtomicU64,
     #[cfg(test)]
     inject_vm_failure: AtomicBool,
@@ -227,6 +306,7 @@ impl FastmemArena {
             backing_mode: FastmemBackingMode::ProtectionMirrorOnly,
             placeholder_ops: None,
             section: None,
+            page_table_ptr: AtomicPtr::new(std::ptr::null_mut()),
             split_count: AtomicU64::new(0),
             #[cfg(test)]
             inject_vm_failure: AtomicBool::new(false),
@@ -266,6 +346,7 @@ impl FastmemArena {
             backing_mode: FastmemBackingMode::SharedPhysicalBacking,
             placeholder_ops: Some(ops),
             section: Some(section),
+            page_table_ptr: AtomicPtr::new(std::ptr::null_mut()),
             split_count: AtomicU64::new(0),
             #[cfg(test)]
             inject_vm_failure: AtomicBool::new(false),
@@ -302,6 +383,57 @@ impl FastmemArena {
     #[must_use]
     pub const fn reservation_base_addr(&self) -> usize {
         self.base_addr
+    }
+
+    /// Allocates and attaches a demand-zero software page table mirroring every `ReadWrite` guest
+    /// 4 KiB page (`base_addr`) while keeping `ReadOnly`, `NoAccess`, and unmapped pages at `0`.
+    ///
+    /// Requires [`FastmemBackingMode::SharedPhysicalBacking`] and `address_space_bits <= 39`.
+    pub fn enable_page_table(&self) -> Result<*mut *mut c_void, OsVmError> {
+        if !self.shares_physical_backing() {
+            return Err(OsVmError::SharedPhysicalBackingRequired);
+        }
+        if self.address_space_bits > MAX_PAGE_TABLE_ADDRESS_SPACE_BITS {
+            return Err(OsVmError::InvalidAddressSpaceBits {
+                bits: self.address_space_bits,
+            });
+        }
+        let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+        if let Some(pt) = state.page_table.as_ref() {
+            return Ok(pt.ptr.as_ptr().cast::<*mut c_void>());
+        }
+        let entry_bits = self.address_space_bits.saturating_sub(GUEST_PAGE_SHIFT);
+        let entries = 1_usize
+            .checked_shl(entry_bits)
+            .ok_or(OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
+        let byte_len = entries
+            .checked_mul(std::mem::size_of::<usize>())
+            .ok_or(OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
+        let raw = alloc_committed_zero_range(byte_len)?;
+        let ptr = raw.cast::<usize>();
+        let pt = OwnedPageTable {
+            ptr,
+            entries,
+            byte_len,
+        };
+        let hp = self.host_page_size.get();
+        for (hp_start, hp_len, &prot) in state.committed_pages.iter() {
+            if prot == VmProtect::ReadWrite {
+                let off = hp_start.saturating_mul(hp);
+                let len = hp_len.saturating_mul(hp);
+                pt.write_byte_range(off, len, self.base_addr);
+            }
+        }
+        self.page_table_ptr.store(ptr.as_ptr(), Ordering::Release);
+        state.page_table = Some(pt);
+        Ok(ptr.as_ptr().cast::<*mut c_void>())
+    }
+
+    /// Returns the attached software page-table pointer, or null if [`Self::enable_page_table`]
+    /// has not been called.
+    #[must_use]
+    pub fn page_table_ptr(&self) -> *mut *mut c_void {
+        self.page_table_ptr.load(Ordering::Acquire).cast::<*mut c_void>()
     }
 
     /// Returns the virtual address-space width in bits (`12..=48`, `[R3]`).
@@ -479,6 +611,12 @@ impl FastmemArena {
             Vec::new()
         };
 
+        // Zero the entire view before unmapping so concurrent page-table readers take the fallback
+        // path instead of faulting against transient placeholder holes during a split.
+        if let Some(pt) = state.page_table.as_ref() {
+            pt.write_byte_range(view_va, view.len, 0);
+        }
+
         let view_ptr = self.subrange_ptr(view_va)?;
         let view_len_usize = to_usize(view.len)?;
         // SAFETY: `view_ptr` is the exact base of a live view mapped via `map_section_view`.
@@ -519,6 +657,9 @@ impl FastmemArena {
             );
             state.last_mapped_view = None;
             self.apply_subpage_protections_in_view(view_va, &left_prots)?;
+            if let Some(pt) = state.page_table.as_ref() {
+                pt.sync_host_protects(view_va, &left_prots, self.base_addr, self.host_page_size.get());
+            }
         }
         if split_right {
             let right_len = view_end.saturating_sub(cut_end);
@@ -547,6 +688,9 @@ impl FastmemArena {
             );
             state.last_mapped_view = None;
             self.apply_subpage_protections_in_view(cut_end, &right_prots)?;
+            if let Some(pt) = state.page_table.as_ref() {
+                pt.sync_host_protects(cut_end, &right_prots, self.base_addr, self.host_page_size.get());
+            }
         }
 
         let coalesce_start = if split_left {
@@ -623,6 +767,9 @@ impl FastmemArena {
             #[cfg(unix)]
             {
                 let _ = (section, view_end);
+                if let Some(pt) = state.page_table.as_ref() {
+                    pt.write_byte_range(cut_start, cut_end.saturating_sub(cut_start), 0);
+                }
                 fastmem_unix::unmap_view_unix(
                     self,
                     ops,
@@ -728,6 +875,9 @@ impl FastmemArena {
             run_start = run_start.saturating_add(run_len.max(1));
         }
         state.last_prot_run = None;
+        if let Some(pt) = state.page_table.as_ref() {
+            pt.sync_host_protects(va_offset, page_protects, self.base_addr, self.host_page_size.get());
+        }
         Ok(())
     }
 
@@ -946,6 +1096,11 @@ impl FastmemArena {
             Some(protect),
         );
         state.last_prot_run = None;
+        if protect == VmProtect::ReadWrite
+            && let Some(pt) = state.page_table.as_ref()
+        {
+            pt.write_byte_range(offset, len, self.base_addr);
+        }
         Ok(())
     }
 
@@ -956,6 +1111,9 @@ impl FastmemArena {
         let len_usize = to_usize(len)?;
         let ptr = self.subrange_ptr(offset)?;
         let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+        if let Some(pt) = state.page_table.as_ref() {
+            pt.write_byte_range(offset, len, 0);
+        }
         // SAFETY: `[ptr, ptr + len_usize)` is host-page-aligned, strictly within `self.base`, and
         // serialized under `state` with no live Rust references.
         unsafe { uncommit_virtual_range(ptr, len_usize) }?;
@@ -991,6 +1149,13 @@ impl FastmemArena {
         {
             return Err(OsVmError::UncommittedRange { offset, len });
         }
+        // Downgrade stores `0` Release BEFORE tightening OS protection so concurrent page-table
+        // readers take the fallback path; upgrades publish `base_addr` AFTER relaxing OS protection.
+        if protect != VmProtect::ReadWrite
+            && let Some(pt) = state.page_table.as_ref()
+        {
+            pt.write_byte_range(offset, len, 0);
+        }
         #[cfg(windows)]
         if self.shares_physical_backing() {
             // Windows `VirtualProtect` cannot cross separate `MapViewOfFile3` view boundaries.
@@ -1021,6 +1186,11 @@ impl FastmemArena {
             .committed_pages
             .assign(start_page, page_count, Some(protect));
         state.last_prot_run = None;
+        if protect == VmProtect::ReadWrite
+            && let Some(pt) = state.page_table.as_ref()
+        {
+            pt.write_byte_range(offset, len, self.base_addr);
+        }
         Ok(())
     }
 
@@ -1105,6 +1275,14 @@ impl Drop for FastmemArena {
                 Ok(s) => s,
                 Err(poisoned) => poisoned.into_inner(),
             };
+            if let Some(pt) = state.page_table.take() {
+                // SAFETY: `pt.ptr` was returned by `alloc_committed_zero_range` and all cores
+                // owning this `Arc<FastmemArena>` have already been destroyed.
+                if unsafe { release_virtual_range(pt.ptr.cast::<u8>(), pt.byte_len) }.is_err() {
+                    ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.page_table_ptr.store(std::ptr::null_mut(), Ordering::Release);
             #[cfg(windows)]
             {
                 let had_views = !state.mapped_views.is_empty();

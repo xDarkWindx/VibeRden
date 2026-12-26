@@ -8179,3 +8179,88 @@ fn drain_write_log_skips_lock_when_empty_and_still_detects_poisoned_gate() {
         Err(HostMemoryError::GatePoisoned)
     ));
 }
+
+#[test]
+fn fastmem_page_table_validation_backfill_protect_and_split_tracking() {
+    let mirror = FastmemArena::new(20).unwrap();
+    assert!(matches!(
+        mirror.enable_page_table(),
+        Err(OsVmError::SharedPhysicalBackingRequired)
+    ));
+    assert!(mirror.page_table_ptr().is_null());
+
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(gran.saturating_mul(4));
+    let (dev_mem_too_wide, arena_too_wide) =
+        DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 40).unwrap();
+    assert!(matches!(
+        arena_too_wide.enable_page_table(),
+        Err(OsVmError::InvalidAddressSpaceBits { bits: 40 })
+    ));
+    drop(arena_too_wide);
+    drop(dev_mem_too_wide);
+
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 20).unwrap();
+    let base_addr = arena.reservation_base_addr();
+    // Map `[gran, 4 * gran)` -> `[0, 3 * gran)` RW, then flip `[2 * gran, 3 * gran)` to RO
+    // BEFORE enabling the page table to verify backfill only marks `ReadWrite` pages.
+    arena
+        .map_physical_range(gran, 0, gran.saturating_mul(3), VmProtect::ReadWrite)
+        .unwrap();
+    arena
+        .protect_range(gran.saturating_mul(2), gran, VmProtect::ReadOnly)
+        .unwrap();
+
+    let pt_ptr = arena.enable_page_table().unwrap();
+    assert_eq!(pt_ptr, arena.page_table_ptr());
+    assert!(!pt_ptr.is_null());
+    let read_slot = |va: u64| -> usize {
+        let idx = usize::try_from(va >> 12).unwrap();
+        // SAFETY: `pt_ptr` points to `1 << (20 - 12)` committed `usize` slots owned by `arena`.
+        unsafe { std::ptr::read_volatile(pt_ptr.add(idx).cast::<usize>()) }
+    };
+
+    // Unmapped `[0, gran)` -> 0; RW `[gran, 2*gran)` -> base_addr; RO `[2*gran, 3*gran)` -> 0;
+    // RW `[3*gran, 4*gran)` -> base_addr.
+    assert_eq!(read_slot(0), 0);
+    assert_eq!(read_slot(gran), base_addr);
+    assert_eq!(read_slot(gran.saturating_mul(2)), 0);
+    assert_eq!(read_slot(gran.saturating_mul(3)), base_addr);
+
+    // Protect transitions: RW -> NoAccess -> RW.
+    arena
+        .protect_range(gran, gran, VmProtect::NoAccess)
+        .unwrap();
+    assert_eq!(read_slot(gran), 0);
+    arena
+        .protect_range(gran, gran, VmProtect::ReadWrite)
+        .unwrap();
+    assert_eq!(read_slot(gran), base_addr);
+
+    // Restore middle to RW and split it out via partial unmap: left/right neighbors keep `base_addr`,
+    // cut middle becomes `0`.
+    arena
+        .protect_range(gran.saturating_mul(2), gran, VmProtect::ReadWrite)
+        .unwrap();
+    arena
+        .protect_range(gran.saturating_mul(3), gran, VmProtect::ReadOnly)
+        .unwrap();
+    arena
+        .unmap_physical_range(gran.saturating_mul(2), gran)
+        .unwrap();
+    assert_eq!(read_slot(gran), base_addr);
+    assert_eq!(read_slot(gran.saturating_mul(2)), 0);
+    assert_eq!(read_slot(gran.saturating_mul(3)), 0);
+
+    // Map fresh RW page at `[0, gran)`.
+    arena
+        .map_physical_range(0, 0, gran, VmProtect::ReadWrite)
+        .unwrap();
+    assert_eq!(read_slot(0), base_addr);
+
+    let failures_before = arena_release_failures();
+    drop(arena);
+    drop(dev_mem);
+    assert_eq!(arena_release_failures(), failures_before);
+}

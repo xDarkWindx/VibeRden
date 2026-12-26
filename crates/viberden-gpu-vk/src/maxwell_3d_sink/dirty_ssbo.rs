@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::dirty_records::{
-    AddedReportPhys, DirtyRecords, DirtySsboRecord, OverlayRuns, Segment, WrittenBufferMeta,
+    AddedReportPhys, DirtyRecords, DirtySsboRecord, MetaBoundsChange, OverlayRuns, Segment,
+    WrittenBufferMeta,
 };
 use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
@@ -271,6 +272,10 @@ pub(super) struct DirtySsboIndex {
     /// and `armed_invalidation_epoch`, both bumped by `HostMemory` whenever any GPU producer
     /// registers new bytes).
     pub(super) inval_gen: AtomicU64,
+    /// Like [`Self::inval_gen`], but bumped ONLY when a non-report SSBO record is removed/landed,
+    /// restored, cleared, or begins an early landing. Keeps `DataStage::local_dirty_ssbo_spans`
+    /// (which tracks only non-report SSBOs) from being wiped by ZPass report early landings.
+    pub(super) non_report_inval_gen: AtomicU64,
     /// Monotonic generation bumped only when SSBO records are landed, removed, cleared, or synced
     /// to host (not on unrelated dirty span or ZPass report insertions).
     pub(super) land_gen: AtomicU64,
@@ -331,6 +336,7 @@ impl Default for DirtySsboIndex {
             count: AtomicU64::new(0),
             mutation_gen: AtomicU64::new(1),
             inval_gen: AtomicU64::new(1),
+            non_report_inval_gen: AtomicU64::new(1),
             land_gen: AtomicU64::new(1),
             whole_page_report_count: AtomicU64::new(0),
             whole_page_min: AtomicU64::new(u64::MAX),
@@ -391,8 +397,18 @@ impl DirtySsboIndex {
 
     /// Tells the checks that take no lock what `records` holds, after some left or came back.
     fn publish(&self, records: &DirtyRecords) {
+        self.publish_inner(records, true);
+    }
+
+    /// Like [`Self::publish`], skipping `non_report_inval_gen` and `entry_va_bounds` rebuilds when
+    /// only ZPass report pages changed (report pages never enter `local_dirty_ssbo_spans` or
+    /// `entry_va_bloom`).
+    fn publish_inner(&self, records: &DirtyRecords, affect_non_report: bool) {
         self.mutation_gen.fetch_add(1, Ordering::Release);
         self.inval_gen.fetch_add(1, Ordering::Release);
+        if affect_non_report {
+            self.non_report_inval_gen.fetch_add(1, Ordering::Release);
+        }
         self.publish_whole_page_bounds(records, false);
         for (index, bloom, first, last) in [
             (
@@ -415,36 +431,56 @@ impl DirtySsboIndex {
             first.store(start, Ordering::Release);
             last.store(end, Ordering::Release);
         }
-        self.publish_entry_va_bounds(records);
+        if affect_non_report {
+            self.publish_entry_va_bounds(records);
+        }
         self.count.store(records.len() as u64, Ordering::Release);
         self.publish_overlays(records);
     }
 
     /// Rebuilds the lock-free entry-VA bbox and bloom covering full `[entry_base, entry_base + entry_len)`
-    /// windows of all non-report records that carry `written_meta`.
+    /// windows of all non-report records that carry `written_meta` without heap allocation.
     fn publish_entry_va_bounds(&self, records: &DirtyRecords) {
         let mut min_va = u64::MAX;
         let mut max_va = 0_u64;
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for rec in records.iter() {
-            if is_report_page_id(rec.content_id) {
-                continue;
-            }
-            let Some(meta) = rec.written_meta.as_ref() else {
-                continue;
-            };
-            if meta.entry_len == 0 {
-                continue;
-            }
-            let start = rec.entry_base;
-            let end = start.saturating_add(meta.entry_len);
-            min_va = min_va.min(start);
-            max_va = max_va.max(end);
-            ranges.push((start, meta.entry_len));
-        }
-        self.entry_va_bloom.rebuild_from_ranges(ranges.into_iter());
+        self.entry_va_bloom
+            .rebuild_from_ranges(records.iter().filter_map(|rec| {
+                if is_report_page_id(rec.content_id) {
+                    return None;
+                }
+                let len = rec.written_meta.as_ref().map_or(0, |m| m.entry_len);
+                if len == 0 {
+                    return None;
+                }
+                let start = rec.entry_base;
+                let end = start.saturating_add(len);
+                min_va = min_va.min(start);
+                max_va = max_va.max(end);
+                Some((start, len))
+            }));
         self.entry_va_bbox_min.store(min_va, Ordering::Release);
         self.entry_va_bbox_max.store(max_va, Ordering::Release);
+    }
+
+    #[inline]
+    fn apply_meta_bounds_change(
+        &self,
+        records: &DirtyRecords,
+        content_id: u64,
+        entry_base: u64,
+        change: MetaBoundsChange,
+    ) {
+        match change {
+            MetaBoundsChange::Unchanged => {}
+            MetaBoundsChange::Widened(new_len) => {
+                if !is_report_page_id(content_id) {
+                    self.widen_entry_va_bounds(entry_base, new_len);
+                }
+            }
+            MetaBoundsChange::Shrunk => {
+                self.publish_entry_va_bounds(records);
+            }
+        }
     }
 
     #[inline]
@@ -935,8 +971,14 @@ impl DirtySsboIndex {
         self.mutation_gen.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(super) fn inval_gen(&self) -> u64 {
         self.inval_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn non_report_inval_gen(&self) -> u64 {
+        self.non_report_inval_gen.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1116,7 +1158,7 @@ impl DirtySsboIndex {
         exact_span: (u64, u64),
         write_bounded: bool,
         op_seq: u64,
-        written_meta: Option<WrittenBufferMeta>,
+        written_meta: Option<Arc<WrittenBufferMeta>>,
     ) -> Option<AddedSpans> {
         let mut guard = self.records();
         let rec = guard.get_mut(content_id)?;
@@ -1124,10 +1166,9 @@ impl DirtySsboIndex {
             return None;
         }
         rec.write_bounded &= write_bounded;
-        let meta_changed = rec.note_write_op(op_seq, &[exact_span], written_meta);
-        if meta_changed {
-            self.publish_entry_va_bounds(&guard);
-        }
+        let entry_base = rec.entry_base;
+        let bounds_change = rec.note_write_op(op_seq, &[exact_span], written_meta);
+        self.apply_meta_bounds_change(&guard, content_id, entry_base, bounds_change);
         self.add_to_record(&mut guard, content_id, &[], &[exact_span], &[])
     }
 
@@ -1175,7 +1216,7 @@ impl DirtySsboIndex {
             new_phys,
             landing: added.landing,
             index_gens,
-            inval_gen: self.inval_gen(),
+            inval_gen: self.non_report_inval_gen(),
             last_op_seq: rec.last_op_seq_handle(),
         })
     }
@@ -1226,7 +1267,7 @@ impl DirtySsboIndex {
         exact_span: (u64, u64),
         write_seq: u64,
         op_seq: u64,
-        written_meta: Option<WrittenBufferMeta>,
+        written_meta: Option<Arc<WrittenBufferMeta>>,
     ) -> Option<EarlyLandWriteSeqStatus> {
         let mut guard = self.records();
         let rec = guard.get_mut(content_id)?;
@@ -1236,10 +1277,9 @@ impl DirtySsboIndex {
         rec.written_again(write_seq);
         let lands_early = rec.lands_early();
         let early_phys = lands_early.then(|| Arc::clone(rec.exact_phys_ranges()));
-        let meta_changed = rec.note_write_op(op_seq, &[exact_span], written_meta);
-        if meta_changed {
-            self.publish_entry_va_bounds(&guard);
-        }
+        let entry_base = rec.entry_base;
+        let bounds_change = rec.note_write_op(op_seq, &[exact_span], written_meta);
+        self.apply_meta_bounds_change(&guard, content_id, entry_base, bounds_change);
         if let Some(phys) = early_phys {
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(phys))
         } else {
@@ -1250,14 +1290,14 @@ impl DirtySsboIndex {
     pub(super) fn update_written_meta(
         &self,
         content_id: u64,
-        meta: WrittenBufferMeta,
+        meta: Arc<WrittenBufferMeta>,
         op_seq: u64,
     ) {
         let mut guard = self.records();
-        if let Some(rec) = guard.get_mut(content_id)
-            && rec.update_written_meta(meta, op_seq)
-        {
-            self.publish_entry_va_bounds(&guard);
+        if let Some(rec) = guard.get_mut(content_id) {
+            let entry_base = rec.entry_base;
+            let bounds_change = rec.update_written_meta(meta, op_seq);
+            self.apply_meta_bounds_change(&guard, content_id, entry_base, bounds_change);
         }
     }
 
@@ -1419,6 +1459,7 @@ impl DirtySsboIndex {
         let mut guard = self.records();
         let mut out = Vec::with_capacity(items.len());
         let mut any_begun = false;
+        let mut any_non_report_begun = false;
         for &(content_id, expected_write_seq, part, copied) in items {
             let target = guard.get(content_id).and_then(|rec| {
                 if rec.write_seq != expected_write_seq
@@ -1439,11 +1480,17 @@ impl DirtySsboIndex {
             if target.is_some() {
                 guard.set_lands_early(content_id, true);
                 any_begun = true;
+                if !is_report_page_id(content_id) {
+                    any_non_report_begun = true;
+                }
             }
             out.push(target);
         }
         if any_begun {
             self.inval_gen.fetch_add(1, Ordering::Release);
+        }
+        if any_non_report_begun {
+            self.non_report_inval_gen.fetch_add(1, Ordering::Release);
         }
         out
     }
@@ -1491,7 +1538,7 @@ impl DirtySsboIndex {
                 self.land_gen.fetch_add(1, Ordering::Release);
             }
             if any_published {
-                self.publish(&guard);
+                self.publish_inner(&guard, landed_non_report);
             }
         }
         // Push host syncs only AFTER `publish` releases the records lock.
@@ -1534,7 +1581,7 @@ impl DirtySsboIndex {
         add_segments: &[(u64, u64, u64)],
         write_bounded: bool,
         op_seq: u64,
-        written_meta: Option<WrittenBufferMeta>,
+        written_meta: Option<Arc<WrittenBufferMeta>>,
     ) -> AddedSpans {
         let mut guard = self.records();
         for &(s, e) in add_spans {
@@ -1560,10 +1607,9 @@ impl DirtySsboIndex {
         if let Some(rec) = guard.get_mut(content_id) {
             rec.written_again(write_seq);
             rec.write_bounded &= write_bounded;
-            let meta_changed = rec.note_write_op(op_seq, add_exact_spans, written_meta.clone());
-            if meta_changed {
-                self.publish_entry_va_bounds(&guard);
-            }
+            let bounds_change =
+                rec.note_write_op(op_seq, add_exact_spans, written_meta.as_ref().map(Arc::clone));
+            self.apply_meta_bounds_change(&guard, content_id, entry_base, bounds_change);
         }
         if let Some(added) = self.add_to_record(
             &mut guard,
@@ -1588,7 +1634,7 @@ impl DirtySsboIndex {
         self.count.store(guard.len() as u64, Ordering::Release);
         self.drop_overlays_of_others(&mut guard, content_id, &new_phys);
         let before = self.mutation_gen();
-        let inval_gen = self.inval_gen();
+        let inval_gen = self.non_report_inval_gen();
         AddedSpans {
             held,
             new_phys,
@@ -1987,6 +2033,7 @@ impl DirtySsboIndex {
         let op_p = current_image_op_seq();
         let mut taken = TakenSsbos::default();
         let mut removed_any = false;
+        let mut removed_non_report = false;
         for id in there {
             if let Some(op_p) = op_p {
                 let Some(rec) = guard.get(id) else {
@@ -2026,6 +2073,9 @@ impl DirtySsboIndex {
                 }
             }
             if let Some((record, pieces)) = guard.take_for(id, phys_ranges) {
+                if !is_report_page_id(id) {
+                    removed_non_report = true;
+                }
                 taken.add(record, pieces, false);
                 removed_any = true;
             }
@@ -2036,7 +2086,7 @@ impl DirtySsboIndex {
         taken.in_flight = Some(self.begin_land(&taken.records));
         self.land_gen.fetch_add(1, Ordering::Release);
         if removed_any {
-            self.publish(&guard);
+            self.publish_inner(&guard, removed_non_report);
         }
         taken
     }
@@ -3587,8 +3637,8 @@ mod tests {
         armed_invalidation_epoch: Option<u64>,
         page_stamps: &[(u64, u64)],
         left_out: super::super::left_out::LeftOutPages,
-    ) -> WrittenBufferMeta {
-        WrittenBufferMeta {
+    ) -> std::sync::Arc<WrittenBufferMeta> {
+        std::sync::Arc::new(WrittenBufferMeta {
             meta_rev: 1,
             entry_len,
             gmmu_gen,
@@ -3601,7 +3651,7 @@ mod tests {
                 .map(|&(p, e)| (viberden_types::PageIndex::new(p), viberden_types::ContentEpoch::new(e)))
                 .collect(),
             left_out,
-        }
+        })
     }
 
     #[test]
@@ -3941,5 +3991,63 @@ mod tests {
                 len: 0x40,
             })
         );
+    }
+
+    #[test]
+    fn report_page_early_land_does_not_bump_non_report_inval_gen_or_clear_entry_va_bounds() {
+        const SSBO_VA: u64 = 0x6_1000_0000;
+        const SSBO_PA: u64 = 0x700_0000;
+        const REP_VA: u64 = 0x8_0000_0000;
+        const REP_PA: u64 = 0x800_0000;
+        let idx = DirtySsboIndex::default();
+        let meta = make_written_meta(
+            0x4000,
+            1,
+            Some(1),
+            Some(1),
+            &[(SSBO_PA >> 12, 1)],
+            super::super::left_out::LeftOutPages::default(),
+        );
+        idx.insert_dirty_spans_with_op(
+            SSBO_VA,
+            101,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x100)],
+            &[(0, SSBO_PA, 0x1000)],
+            true,
+            5,
+            Some(meta),
+        );
+        let rep_id = crate::maxwell_3d::report_page_id(42);
+        assert!(
+            idx.try_insert_report(rep_id, (REP_VA, REP_PA), (0, 16), 2, false)
+                .is_some()
+        );
+        let inval0 = idx.inval_gen();
+        let non_rep0 = idx.non_report_inval_gen();
+        assert!(idx.may_overlap_entry_va_lockfree(SSBO_VA + 0x2000, 0x40));
+
+        // Report-page early land bumps `inval_gen` but leaves `non_report_inval_gen` and `entry_va` intact.
+        assert!(
+            idx.begin_early_land(rep_id, 2, &[(0, 0x1000)], &[(0, 0x1000)])
+                .is_some()
+        );
+        assert_eq!(idx.inval_gen(), inval0 + 1);
+        assert_eq!(idx.non_report_inval_gen(), non_rep0);
+        idx.finish_early_land(rep_id, 2, &[(0, 0x1000)], true);
+        assert_eq!(idx.inval_gen(), inval0 + 2);
+        assert_eq!(idx.non_report_inval_gen(), non_rep0);
+        assert!(idx.may_overlap_entry_va_lockfree(SSBO_VA + 0x2000, 0x40));
+
+        // Non-report SSBO early land DOES bump `non_report_inval_gen` and clears `entry_va` on finish.
+        assert!(
+            idx.begin_early_land(101, 1, &[(0, 0x1000)], &[(0, 0x1000)])
+                .is_some()
+        );
+        assert_eq!(idx.non_report_inval_gen(), non_rep0 + 1);
+        idx.finish_early_land(101, 1, &[(0, 0x1000)], true);
+        assert_eq!(idx.non_report_inval_gen(), non_rep0 + 2);
+        assert!(!idx.may_overlap_entry_va_lockfree(SSBO_VA + 0x2000, 0x40));
     }
 }

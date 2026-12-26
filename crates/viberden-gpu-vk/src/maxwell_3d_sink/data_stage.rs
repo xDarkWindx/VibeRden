@@ -117,6 +117,7 @@ pub(super) struct DataStage {
     pub(super) compute_dummy_target: ActiveSessionKey,
     pub(super) scratch_cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) scratch_compute_cbufs: Vec<(ShaderStage, u32, CbufData)>,
+    pub(super) scratch_compute_resident_ubos: Vec<(u32, u64, u64, usize, u64)>,
     pub(super) scratch_compute_ssbo_acc: StageSsboAcc,
     pub(super) mesh_programs: MeshProgramCache,
     pub(super) scratch_cbuf_ids: Vec<u64>,
@@ -360,6 +361,10 @@ impl DataStage {
             v.clear();
             self.scratch_compute_cbufs = v;
         }
+        if let Some(mut v) = recycled.resident_ubos.take() {
+            v.clear();
+            self.scratch_compute_resident_ubos = v;
+        }
         if let Some(v) = recycled.ssbo_ranges.take() {
             self.scratch_compute_ssbo_acc.ranges = v;
         }
@@ -373,6 +378,10 @@ impl DataStage {
         if let Some(mut v) = recycled.rw_meta.take() {
             v.clear();
             self.scratch_compute_rw_meta = v;
+        }
+        if let Some(mut v) = recycled.early_copies.take() {
+            v.clear();
+            self.scratch_early_copies = v;
         }
     }
 
@@ -477,6 +486,7 @@ impl DataStage {
         clippy::too_many_arguments,
         reason = "pre-trims greedy SSBOs against known RT/ZETA targets, registers writes, and drains buffer updates"
     )]
+    #[inline]
     pub(super) fn finalize_resident_draw_data(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
@@ -487,26 +497,29 @@ impl DataStage {
         geom: &mut PreparedDrawGeometry,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let any_greedy = fetched_ssbos.ranges.iter().enumerate().any(|(i, (r, _))| {
-            fetched_ssbos
-                .range_min_ends
-                .get(i)
-                .copied()
-                .unwrap_or(u64::MAX)
-                < r.gpu_va().get().saturating_add(r.len().get())
-        });
-        if any_greedy {
-            let need_ds = depth_state.test_enable
-                || depth_state.write_enable
-                || depth_state.bounds_test_enable
-                || ctx.stencil_state.enable;
-            let non_ssbo_ranges = &mut self.scratch_non_ssbo_ranges;
-            non_ssbo_ranges.clear();
-            non_ssbo_ranges.extend(ctx.rts.iter().flatten().map(|rt| rt.range));
-            if need_ds && let Some(z) = cmd.zeta {
-                non_ssbo_ranges.push(z.range);
+        let has_writes = !fetched_ssbos.written.is_empty() || !xfb_targets.is_empty();
+        if has_writes {
+            let any_greedy = fetched_ssbos.ranges.iter().enumerate().any(|(i, (r, _))| {
+                fetched_ssbos
+                    .range_min_ends
+                    .get(i)
+                    .copied()
+                    .unwrap_or(u64::MAX)
+                    < r.gpu_va().get().saturating_add(r.len().get())
+            });
+            if any_greedy {
+                let need_ds = depth_state.test_enable
+                    || depth_state.write_enable
+                    || depth_state.bounds_test_enable
+                    || ctx.stencil_state.enable;
+                let non_ssbo_ranges = &mut self.scratch_non_ssbo_ranges;
+                non_ssbo_ranges.clear();
+                non_ssbo_ranges.extend(ctx.rts.iter().flatten().map(|rt| rt.range));
+                if need_ds && let Some(z) = cmd.zeta {
+                    non_ssbo_ranges.push(z.range);
+                }
+                trim_greedy_draw_ssbos_against_non_ssbos(fetched_ssbos, non_ssbo_ranges);
             }
-            trim_greedy_draw_ssbos_against_non_ssbos(fetched_ssbos, non_ssbo_ranges);
         }
 
         let op_seq = self.next_op_seq();
@@ -519,8 +532,7 @@ impl DataStage {
                 } => indirect_slot.is_none() && *vertex_count == 0,
                 WorkerDrawKind::Indexed { index_count, .. } => *index_count == 0,
             };
-        let early_copies = if zero_draw || (fetched_ssbos.written.is_empty() && xfb_targets.is_empty())
-        {
+        let early_copies = if zero_draw || !has_writes {
             Vec::new()
         } else {
             let mut early_copies = std::mem::take(&mut self.scratch_early_copies);
@@ -564,6 +576,11 @@ impl DataStage {
 
     /// Reads vertex/mesh and fragment stage texture handles in the Data phase via `cbuf_read_cache`
     /// so `resident_draw` (`ImageStage`) never touches `CbufReadCache`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "populates pre-allocated PreparedDrawTexHandles in place without extra moves"
+    )]
+    #[inline]
     pub(super) fn prepare_resident_draw_tex_handles(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
@@ -571,8 +588,9 @@ impl DataStage {
         vs_textures: &[Texture2dBinding],
         fs_textures: &[Texture2dBinding],
         cbufs: &[(ShaderStage, u32, CbufData)],
+        out: &mut PreparedDrawTexHandles,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<PreparedDrawTexHandles, GpuExecError> {
+    ) -> Result<(), GpuExecError> {
         let root_tables = cmd.native_root_tables.as_deref();
         let mut vs = std::mem::take(&mut self.scratch_tex_handles_vs);
         let mut fs = std::mem::take(&mut self.scratch_tex_handles_fs);
@@ -614,7 +632,9 @@ impl DataStage {
             self.scratch_tex_handles_fs = fs;
             return Err(err);
         }
-        Ok(PreparedDrawTexHandles { vs, fs })
+        out.vs = vs;
+        out.fs = fs;
+        Ok(())
     }
 
     /// Runs the Data phase of a resident compute dispatch (shader prep, constant buffers, and
@@ -655,7 +675,8 @@ impl DataStage {
                 cpu_read_cbuf_mask |= bit;
             }
         }
-        let mut resident_ubos: Vec<(u32, u64, u64, usize, u64)> = Vec::new();
+        let mut resident_ubos = std::mem::take(&mut self.scratch_compute_resident_ubos);
+        resident_ubos.clear();
         let mut cp_cb_read_bytes = 0u64;
         let mut cp_cb_hits = 0u64;
         let mut cp_cb_misses = 0u64;
@@ -680,6 +701,8 @@ impl DataStage {
         if let Err(err) = cb_res {
             cbufs.clear();
             self.scratch_compute_cbufs = cbufs;
+            resident_ubos.clear();
+            self.scratch_compute_resident_ubos = resident_ubos;
             return Err(err);
         }
         {
@@ -739,6 +762,8 @@ impl DataStage {
             Err(err) => {
                 cbufs.clear();
                 self.scratch_compute_cbufs = cbufs;
+                resident_ubos.clear();
+                self.scratch_compute_resident_ubos = resident_ubos;
                 resident_rw_meta.clear();
                 self.scratch_compute_rw_meta = resident_rw_meta;
                 if matches!(
@@ -858,7 +883,8 @@ impl DataStage {
                 }
             }
         }
-        let mut early_copies = Vec::new();
+        let mut early_copies = std::mem::take(&mut self.scratch_early_copies);
+        early_copies.clear();
         let reg_res = if dirty_rw_targets.is_empty() {
             Ok(())
         } else {
@@ -868,8 +894,12 @@ impl DataStage {
         if let Err(err) = reg_res {
             cbufs.clear();
             self.scratch_compute_cbufs = cbufs;
+            resident_ubos.clear();
+            self.scratch_compute_resident_ubos = resident_ubos;
             resident_rw_meta.clear();
             self.scratch_compute_rw_meta = resident_rw_meta;
+            early_copies.clear();
+            self.scratch_early_copies = early_copies;
             return Err(err);
         }
         let ssbo_updates = self.ssbo_content_cache.take_pending_updates();

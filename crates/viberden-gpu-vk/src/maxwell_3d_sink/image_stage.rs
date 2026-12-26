@@ -73,10 +73,12 @@ pub(super) struct RecycledDrawScratch {
 #[derive(Default)]
 pub(super) struct RecycledComputeScratch {
     pub(super) cbufs: Option<Vec<(ShaderStage, u32, CbufData)>>,
+    pub(super) resident_ubos: Option<Vec<(u32, u64, u64, usize, u64)>>,
     pub(super) ssbo_ranges: Option<Vec<(viberden_gpu_core::GpuVAddrRange, bool)>>,
     pub(super) ssbo_min_ends: Option<Vec<u64>>,
     pub(super) ssbo_writebacks: Option<Vec<super::ssbos::SsboWritebackEntry>>,
     pub(super) rw_meta: Option<Vec<super::compute_ssbos::WrittenWindow>>,
+    pub(super) early_copies: Option<Vec<EarlyCopy>>,
 }
 
 /// Image-phase state of [`super::VkMaxwell3dSink`], isolated from `DataStage` caches and stream

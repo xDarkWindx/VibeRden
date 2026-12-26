@@ -1064,27 +1064,25 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             return Err(e);
                         }
                     };
-                    geom.tex_handles = match self.data.prepare_resident_draw_tex_handles(
+                    if let Err(e) = self.data.prepare_resident_draw_tex_handles(
                         cmd,
                         cached.ctx.via_header_index,
                         &payload_arc.vs_tr.resources.textures_2d,
                         &payload_arc.fs_tr.resources.textures_2d,
                         &cbufs,
+                        &mut geom.tex_handles,
                         bus,
                     ) {
-                        Ok(h) => h,
-                        Err(e) => {
-                            self.data.scratch_vertex_buffers = geom.vertex_buffers;
-                            self.data.scratch_resident_vbs = geom.resident_vbs;
-                            self.data.scratch_cbufs = cbufs;
-                            self.data.recycle_fetched_ssbos(fetched_ssbos);
-                            if let Some(bo) = blend_override {
-                                self.data.scratch_blend_states = bo;
-                            }
-                            self.data.keep_draw_preamble(cached);
-                            return Err(e);
+                        self.data.scratch_vertex_buffers = geom.vertex_buffers;
+                        self.data.scratch_resident_vbs = geom.resident_vbs;
+                        self.data.scratch_cbufs = cbufs;
+                        self.data.recycle_fetched_ssbos(fetched_ssbos);
+                        if let Some(bo) = blend_override {
+                            self.data.scratch_blend_states = bo;
                         }
-                    };
+                        self.data.keep_draw_preamble(cached);
+                        return Err(e);
+                    }
                     if let Err(e) = self.data.finalize_resident_draw_data(
                         cmd,
                         &cached.ctx,
@@ -1813,24 +1811,22 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         return Err(e);
                     }
                 };
-                geom.tex_handles = match self.data.prepare_resident_draw_tex_handles(
+                if let Err(e) = self.data.prepare_resident_draw_tex_handles(
                     cmd,
                     cached.ctx.via_header_index,
                     &payload_for_draw.vs_tr.resources.textures_2d,
                     &payload_for_draw.fs_tr.resources.textures_2d,
                     &cbufs,
+                    &mut geom.tex_handles,
                     bus,
                 ) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        self.data.scratch_vertex_buffers = geom.vertex_buffers;
-                        self.data.scratch_resident_vbs = geom.resident_vbs;
-                        self.data.scratch_cbufs = cbufs;
-                        self.data.recycle_fetched_ssbos(fetched_ssbos);
-                        self.data.keep_draw_preamble(cached);
-                        return Err(e);
-                    }
-                };
+                    self.data.scratch_vertex_buffers = geom.vertex_buffers;
+                    self.data.scratch_resident_vbs = geom.resident_vbs;
+                    self.data.scratch_cbufs = cbufs;
+                    self.data.recycle_fetched_ssbos(fetched_ssbos);
+                    self.data.keep_draw_preamble(cached);
+                    return Err(e);
+                }
                 if let Err(e) = self.data.finalize_resident_draw_data(
                     cmd,
                     &cached.ctx,
@@ -1902,27 +1898,25 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     return Err(e);
                 }
             };
-            geom.tex_handles = match self.data.prepare_resident_draw_tex_handles(
+            if let Err(e) = self.data.prepare_resident_draw_tex_handles(
                 cmd,
                 ctx.via_header_index,
                 &vs_tr.resources.textures_2d,
                 &fs_tr.resources.textures_2d,
                 &cbufs,
+                &mut geom.tex_handles,
                 bus,
             ) {
-                Ok(h) => h,
-                Err(e) => {
-                    self.data.scratch_vertex_buffers = geom.vertex_buffers;
-                    self.data.scratch_resident_vbs = geom.resident_vbs;
-                    self.data.scratch_cbufs = cbufs;
-                    self.data.recycle_fetched_ssbos(fetched_ssbos);
-                    self.data.scratch_vertex_layout = vertex_layout;
-                    self.data.scratch_blend_states = blend_states;
-                    self.data.scratch_ctx_rts = ctx.rts;
-                    self.data.scratch_ctx_formats = ctx.formats;
-                    return Err(e);
-                }
-            };
+                self.data.scratch_vertex_buffers = geom.vertex_buffers;
+                self.data.scratch_resident_vbs = geom.resident_vbs;
+                self.data.scratch_cbufs = cbufs;
+                self.data.recycle_fetched_ssbos(fetched_ssbos);
+                self.data.scratch_vertex_layout = vertex_layout;
+                self.data.scratch_blend_states = blend_states;
+                self.data.scratch_ctx_rts = ctx.rts;
+                self.data.scratch_ctx_formats = ctx.formats;
+                return Err(e);
+            }
             if let Err(e) = self.data.finalize_resident_draw_data(
                 cmd,
                 &ctx,

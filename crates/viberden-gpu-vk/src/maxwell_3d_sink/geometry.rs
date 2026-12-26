@@ -346,6 +346,9 @@ impl GeomBufferCache {
     }
 
     pub(super) fn take_pending_updates(&mut self) -> Vec<ResidentSsboUpdate> {
+        if self.pending_updates.is_empty() {
+            return Vec::new();
+        }
         std::mem::take(&mut self.pending_updates)
     }
 

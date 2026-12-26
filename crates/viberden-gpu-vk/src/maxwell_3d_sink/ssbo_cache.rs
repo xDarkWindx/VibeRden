@@ -368,6 +368,8 @@ pub(super) struct SsboContentEntry {
     meta_rev: u64,
     /// Cached `Arc` view of `page_stamps` for O(1) publishing into `DirtySsboRecord::written_meta`.
     page_stamps_arc: Option<Arc<[(PageIndex, ContentEpoch)]>>,
+    /// Cached `Arc<WrittenBufferMeta>` for O(1) zero-alloc publishing into `DirtySsboRecord`.
+    written_meta_arc: Option<Arc<super::dirty_records::WrittenBufferMeta>>,
     last_used: u64,
 }
 
@@ -376,9 +378,24 @@ impl SsboContentEntry {
     fn bump_meta_rev(&mut self) {
         self.meta_rev = self.meta_rev.wrapping_add(1).max(1);
         self.page_stamps_arc = None;
+        self.written_meta_arc = None;
     }
 
-    fn written_buffer_meta(&mut self) -> super::dirty_records::WrittenBufferMeta {
+    #[inline]
+    fn bump_meta_header_rev(&mut self) {
+        self.meta_rev = self.meta_rev.wrapping_add(1).max(1);
+        self.written_meta_arc = None;
+    }
+
+    fn written_buffer_meta(&mut self) -> Arc<super::dirty_records::WrittenBufferMeta> {
+        let has_hot = !self.hot_pages.is_empty();
+        if let Some(ref arc) = self.written_meta_arc
+            && arc.meta_rev == self.meta_rev
+            && arc.armed_invalidation_epoch == self.armed_invalidation_epoch
+            && arc.has_hot_pages == has_hot
+        {
+            return Arc::clone(arc);
+        }
         let stamps = if let Some(ref arc) = self.page_stamps_arc {
             Arc::clone(arc)
         } else {
@@ -386,17 +403,19 @@ impl SsboContentEntry {
             self.page_stamps_arc = Some(Arc::clone(&arc));
             arc
         };
-        super::dirty_records::WrittenBufferMeta {
+        let arc = Arc::new(super::dirty_records::WrittenBufferMeta {
             meta_rev: self.meta_rev,
             entry_len: u64::try_from(self.byte_len).unwrap_or(0),
             gmmu_gen: self.gmmu_mapping_gen,
             host_epoch: self.host_mapping_epoch,
             cap_hit: self.cap_hit,
             armed_invalidation_epoch: self.armed_invalidation_epoch,
-            has_hot_pages: !self.hot_pages.is_empty(),
+            has_hot_pages: has_hot,
             page_stamps: stamps,
             left_out: self.left_out.clone(),
-        }
+        });
+        self.written_meta_arc = Some(Arc::clone(&arc));
+        arc
     }
     /// Whether nothing can have written the hot pages since this submission looked at them.
     /// `global_write_epoch` and `non_inline_write_epoch` were read before: a write while this
@@ -1270,6 +1289,9 @@ impl SsboContentCache {
 
     pub(crate) fn take_pending_updates(&mut self) -> Vec<ResidentSsboUpdate> {
         self.command_seq = self.seq;
+        if self.pending_updates.is_empty() && self.retired.is_empty() {
+            return Vec::new();
+        }
         let updates = std::mem::take(&mut self.pending_updates);
         self.pending_updates.extend(
             self.retired
@@ -1394,6 +1416,7 @@ impl SsboContentCache {
     }
 
     /// The length of the window at `entry_base`, unless another one has taken its place.
+    #[cfg(test)]
     pub(super) fn window_len(&self, entry_base: u64, content_id: u64) -> Option<u64> {
         let entry = self.entries.get(&entry_base)?;
         (entry.content_id == content_id)
@@ -1401,11 +1424,39 @@ impl SsboContentCache {
             .flatten()
     }
 
-    /// Returns the current metadata revision of the cached window without cloning metadata.
+    /// Single-lookup helper for `register_written_range`: validates the cached window, clamps
+    /// `[start, end)` to `entry_len`, optionally marks `gpu_dirty = true` when already tracked
+    /// locally, and returns a cached `Arc<WrittenBufferMeta>` only when `meta_rev` changed (or
+    /// when `local_published_rev` is `None`).
     #[inline]
-    pub(super) fn meta_rev(&mut self, entry_base: u64, content_id: u64) -> Option<u64> {
-        self.window_of(entry_base, content_id)
-            .map(|entry| entry.meta_rev)
+    pub(super) fn lookup_for_written_register(
+        &mut self,
+        entry_base: u64,
+        content_id: u64,
+        start: u64,
+        end: u64,
+        local_published_rev: Option<u64>,
+        mark_dirty: bool,
+    ) -> Option<(
+        u64,
+        (u64, u64),
+        Option<Arc<super::dirty_records::WrittenBufferMeta>>,
+    )> {
+        let entry = self.window_of(entry_base, content_id)?;
+        let entry_len = u64::try_from(entry.byte_len).ok()?;
+        let exact = (start.min(entry_len), end.min(entry_len));
+        if exact.0 >= exact.1 {
+            return None;
+        }
+        if mark_dirty {
+            entry.gpu_dirty = true;
+        }
+        let need_meta = match local_published_rev {
+            Some(pub_rev) => entry.meta_rev != 0 && entry.meta_rev != pub_rev,
+            None => true,
+        };
+        let meta = need_meta.then(|| entry.written_buffer_meta());
+        Some((entry_len, exact, meta))
     }
 
     /// Publishes a read-only metadata snapshot for `WrittenBuffers` (`DirtySsboRecord::written_meta`).
@@ -1413,7 +1464,7 @@ impl SsboContentCache {
         &mut self,
         entry_base: u64,
         content_id: u64,
-    ) -> Option<super::dirty_records::WrittenBufferMeta> {
+    ) -> Option<Arc<super::dirty_records::WrittenBufferMeta>> {
         self.window_of(entry_base, content_id)
             .map(SsboContentEntry::written_buffer_meta)
     }
@@ -1428,7 +1479,8 @@ impl SsboContentCache {
 
     /// Records whole-page physical ranges that this window itself just marked as GPU-produced
     /// (`pre_armed -> post_armed`), avoiding self-invalidation on the next RO lookup when no
-    /// concurrent armed invalidation intervened.
+    /// concurrent armed invalidation intervened. Returns `true` when `armed_invalidation_epoch`
+    /// changed and `DirtySsboRecord::written_meta` needs refreshing.
     pub(super) fn note_self_producer_marked(
         &mut self,
         entry_base: u64,
@@ -1437,32 +1489,32 @@ impl SsboContentCache {
         pre_armed: u64,
         post_armed: u64,
         bus: &dyn GpuMemoryBus,
-    ) {
+    ) -> bool {
         const MAX_SELF_MARK_PAGES: usize = 4096;
         let Some(entry) = self.window_of(entry_base, content_id) else {
-            return;
+            return false;
         };
         if new_phys.is_empty() {
-            return;
+            return false;
         }
         let mut total_pages = 0_usize;
         for &(pa, len) in new_phys {
             if len == 0 || (pa & 0xFFF) != 0 || (len & 0xFFF) != 0 {
-                return;
+                return false;
             }
             let pages_u64 = len >> 12;
             let Ok(pages) = usize::try_from(pages_u64) else {
-                return;
+                return false;
             };
             total_pages = total_pages.saturating_add(pages);
             if total_pages > MAX_SELF_MARK_PAGES {
-                return;
+                return false;
             }
             let mut cur_pa = pa;
             let end_pa = pa.saturating_add(len);
             while cur_pa < end_pa {
                 if entry.is_hot_page(PageIndex::new(cur_pa >> 12)) {
-                    return;
+                    return false;
                 }
                 cur_pa = cur_pa.saturating_add(0x1000);
             }
@@ -1493,9 +1545,10 @@ impl SsboContentCache {
             }
         }
         if capped {
-            return;
+            return false;
         }
         if entry.armed_invalidation_epoch == Some(pre_armed) {
+            let prev = entry.armed_invalidation_epoch;
             let updated = entry.region_epochs.update_regions(bus, &affected_regs);
             let cur_armed = bus.armed_invalidation_epoch();
             let cur_begun = bus.begun_armed_invalidation_epoch();
@@ -1505,7 +1558,12 @@ impl SsboContentCache {
                 entry.region_epochs.expire_regions(&affected_regs);
                 entry.armed_invalidation_epoch = None;
             }
+            if entry.armed_invalidation_epoch != prev {
+                entry.bump_meta_header_rev();
+                return true;
+            }
         }
+        false
     }
 
     /// The window at `entry_base`, unless another one has taken its place.
@@ -1517,7 +1575,9 @@ impl SsboContentCache {
         if let Some(entry) = self.window_of(entry_base, content_id) {
             entry.gpu_dirty = false;
             entry.region_epochs = ArmedRegionEpochs::NONE;
-            entry.armed_invalidation_epoch = None;
+            if entry.armed_invalidation_epoch.take().is_some() {
+                entry.bump_meta_header_rev();
+            }
         }
         self.release_landed(content_id);
     }
@@ -3252,6 +3312,7 @@ impl SsboContentCache {
                 last_validated_fast: (0, None, None, None, None, 0, 0),
                 meta_rev: 1,
                 page_stamps_arc: None,
+                written_meta_arc: None,
                 last_used: seq,
             },
         );
@@ -3472,6 +3533,7 @@ mod ssbo_fastpath_tests {
             last_validated_fast: (0, None, None, None, None, 0, 0),
             meta_rev: 1,
             page_stamps_arc: None,
+                written_meta_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
@@ -3585,6 +3647,7 @@ mod ssbo_fastpath_tests {
             last_validated_fast: (0, None, None, None, None, 0, 0),
             meta_rev: 1,
             page_stamps_arc: None,
+                written_meta_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(p_pg);
@@ -3721,6 +3784,7 @@ mod ssbo_fastpath_tests {
             last_validated_fast: (0, None, None, None, None, 0, 0),
             meta_rev: 1,
             page_stamps_arc: None,
+                written_meta_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(p_pg);
@@ -3824,6 +3888,7 @@ mod ssbo_fastpath_tests {
             last_validated_fast: (0, None, None, None, None, 0, 0),
             meta_rev: 1,
             page_stamps_arc: None,
+                written_meta_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
@@ -3919,6 +3984,7 @@ mod ssbo_fastpath_tests {
             last_validated_fast: (0, None, None, None, None, 0, 0),
             meta_rev: 1,
             page_stamps_arc: None,
+                written_meta_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
@@ -4041,6 +4107,7 @@ mod ssbo_fastpath_tests {
             last_validated_fast: (0, None, None, None, None, 0, 0),
             meta_rev: 1,
             page_stamps_arc: None,
+                written_meta_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
@@ -6661,6 +6728,7 @@ mod hot_page_tests {
             last_validated_fast: (0, None, None, None, None, 0, 0),
             meta_rev: 1,
             page_stamps_arc: None,
+                written_meta_arc: None,
             last_used: 1,
         };
         cache.entries.insert(base, entry);
@@ -6837,6 +6905,7 @@ mod hot_page_tests {
             last_validated_fast: (0, None, None, None, None, 0, 0),
             meta_rev: 1,
             page_stamps_arc: None,
+                written_meta_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
@@ -6981,5 +7050,110 @@ mod hot_page_tests {
         assert_eq!(prev_fast2.4, Some(bus.non_inline_ep));
         assert_eq!(bus.reads.load(Ordering::Relaxed), reads_before_inval);
         let _ = sb_inval;
+    }
+
+    #[test]
+    fn written_buffer_meta_arc_cached_and_refreshed_on_armed_epoch_change() {
+        struct ArmedMetaBus {
+            armed_ep: u64,
+            region_ep: u64,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for ArmedMetaBus {
+            fn read_gpu(&mut self, _gpu_va: GpuVAddr, out: &mut [u8]) -> Result<(), GpuExecError> {
+                out.fill(0x33);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for ArmedMetaBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _data: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn physical_region_write_epoch(&self, _region_idx: usize) -> Option<u64> {
+                Some(self.region_ep)
+            }
+            fn physical_region_armed_invalidation_epoch(&self, _region_idx: usize) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+        }
+
+        let va = 0x4_0000_0000_u64;
+        let cid = 77_u64;
+        let mut cache = SsboContentCache::default();
+        let mut bus = ArmedMetaBus {
+            armed_ep: 10,
+            region_ep: 1,
+        };
+        let entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
+            cap_hit: false,
+            content_id: cid,
+            host_cached: false,
+            gpu_dirty: true,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::from_region_indices(&bus, [0]),
+            armed_invalidation_epoch: Some(10),
+            page_stamps: vec![
+                (PageIndex::new(0), ContentEpoch::new(1)),
+                (PageIndex::new(1), ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: Vec::new(),
+            hot_page_stamps: Vec::new(),
+            hot_region_epochs: Vec::new(),
+            hot_global_write_epoch: 0,
+            hot_non_inline_write_epoch: 0,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: 0,
+            hot_regions_submit_seq: 0,
+            hot_surfaces_checked_submit_seq: 0,
+            hot_va_min: usize::MAX,
+            hot_va_max: 0,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
+            written_meta_arc: None,
+            last_used: 1,
+        };
+        cache.entries.insert(va, entry);
+
+        let meta1 = cache.written_buffer_meta(va, cid).unwrap();
+        let meta2 = cache.written_buffer_meta(va, cid).unwrap();
+        assert!(Arc::ptr_eq(&meta1, &meta2));
+        assert_eq!(meta1.armed_invalidation_epoch, Some(10));
+
+        // Self producer marking updates `armed_invalidation_epoch` -> invalidates `written_meta_arc`
+        // and bumps `meta_rev` while keeping `page_stamps` Arc shared.
+        bus.armed_ep = 11;
+        let changed = cache.note_self_producer_marked(va, cid, &[(0, 0x1000)], 10, 11, &bus);
+        assert!(changed);
+        let meta3 = cache.written_buffer_meta(va, cid).unwrap();
+        assert!(!Arc::ptr_eq(&meta1, &meta3));
+        assert!(Arc::ptr_eq(&meta1.page_stamps, &meta3.page_stamps));
+        assert_eq!(meta3.armed_invalidation_epoch, Some(11));
+        assert!(meta3.meta_rev > meta1.meta_rev);
+
+        // Calling again with stale `pre_armed` returns false and preserves cached `Arc`.
+        assert!(!cache.note_self_producer_marked(va, cid, &[(0, 0x1000)], 10, 12, &bus));
+        let meta4 = cache.written_buffer_meta(va, cid).unwrap();
+        assert!(Arc::ptr_eq(&meta3, &meta4));
     }
 }

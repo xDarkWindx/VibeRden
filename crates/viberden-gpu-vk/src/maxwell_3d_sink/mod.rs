@@ -398,6 +398,7 @@ impl VkMaxwell3dSink {
             compute_dummy_target,
             scratch_cbufs: Vec::new(),
             scratch_compute_cbufs: Vec::new(),
+            scratch_compute_resident_ubos: Vec::new(),
             scratch_compute_ssbo_acc: StageSsboAcc::default(),
             mesh_programs: MeshProgramCache::default(),
             scratch_cbuf_ids: Vec::new(),

@@ -16,6 +16,14 @@ use crate::by_address::ByAddress;
 use crate::resident_surfaces::{FxHashMap, normalize_phys_ranges};
 use crate::spans;
 
+/// Effect of updating [`DirtySsboRecord::written_meta`] on lock-free `entry_va` bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MetaBoundsChange {
+    Unchanged,
+    Widened(u64),
+    Shrunk,
+}
+
 /// Read-only metadata published by `DataStage` on [`DirtySsboRecord`] so `ImageStage`
 /// (`WrittenBuffers`) can validate 1D buffer texture bindings without touching `SsboContentCache`.
 #[derive(Debug, Clone, Default)]
@@ -298,7 +306,7 @@ pub(super) struct DirtySsboRecord {
     /// that made each sub-span GPU-dirty, for read-only `WrittenBuffers` lookup at position `P`.
     dirty_span_ops: Vec<(u64, u64, u64)>,
     /// Read-only `SsboContentCache` metadata snapshot for `WrittenBuffers` lookup.
-    pub(super) written_meta: Option<WrittenBufferMeta>,
+    pub(super) written_meta: Option<Arc<WrittenBufferMeta>>,
 }
 
 /// The parts of `segments` on `spans` of the window.
@@ -368,11 +376,9 @@ impl DirtySsboRecord {
         if start >= end {
             return true;
         }
+        let first = self.dirty_span_ops.partition_point(|&(_, e, _)| e <= start);
         let mut cur = start;
-        for &(s, e, _) in &self.dirty_span_ops {
-            if e <= cur {
-                continue;
-            }
+        for &(s, e, _) in self.dirty_span_ops.get(first..).unwrap_or_default() {
             if s > cur {
                 return false;
             }
@@ -386,18 +392,52 @@ impl DirtySsboRecord {
 
     /// Stamps `(first_op_seq, last_op_seq)` and records `first_written_op` for any newly covered
     /// bytes in `exact_spans`, preserving earlier `first_written_op` values for existing bytes.
-    /// Returns `true` when `written_meta` was updated (caller must refresh lock-free entry VA bounds).
+    /// Returns how `written_meta.entry_len` changed so the caller can maintain `entry_va` bounds
+    /// without rebuilding on metadata-only refreshes.
     pub(super) fn note_write_op(
         &mut self,
         op_seq: u64,
         exact_spans: &[(u64, u64)],
-        written_meta: Option<WrittenBufferMeta>,
-    ) -> bool {
+        written_meta: Option<Arc<WrittenBufferMeta>>,
+    ) -> MetaBoundsChange {
         if self.first_op_seq == 0 || (op_seq != 0 && op_seq < self.first_op_seq) {
             self.first_op_seq = op_seq;
         }
         self.bump_last_op_seq(op_seq);
-        if !exact_spans.is_empty()
+        if let &[(s, e)] = exact_spans {
+            if s < e && !self.dirty_span_ops_covers(s, e) {
+                if self.dirty_span_ops.last().is_none_or(|&(_, last_e, _)| s >= last_e) {
+                    if let Some(last) = self.dirty_span_ops.last_mut()
+                        && last.2 == op_seq
+                        && s <= last.1
+                    {
+                        last.1 = last.1.max(e);
+                    } else {
+                        self.dirty_span_ops.push((s, e, op_seq));
+                    }
+                } else {
+                    let existing: Vec<(u64, u64)> =
+                        self.dirty_span_ops.iter().map(|&(s, e, _)| (s, e)).collect();
+                    let added = spans::without(exact_spans, &existing);
+                    if !added.is_empty() {
+                        for (as_start, as_end) in added {
+                            if as_start < as_end {
+                                self.dirty_span_ops.push((as_start, as_end, op_seq));
+                            }
+                        }
+                        self.dirty_span_ops.sort_unstable_by_key(|&(s, _, _)| s);
+                        self.dirty_span_ops.dedup_by(|next, last| {
+                            if next.2 == last.2 && next.0 <= last.1 {
+                                last.1 = last.1.max(next.1);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                }
+            }
+        } else if !exact_spans.is_empty()
             && !exact_spans
                 .iter()
                 .all(|&(s, e)| s >= e || self.dirty_span_ops_covers(s, e))
@@ -422,20 +462,33 @@ impl DirtySsboRecord {
                 });
             }
         }
-        written_meta.is_some_and(|meta| self.update_written_meta(meta, op_seq))
+        written_meta.map_or(MetaBoundsChange::Unchanged, |meta| {
+            self.update_written_meta(meta, op_seq)
+        })
     }
 
-    pub(super) fn update_written_meta(&mut self, meta: WrittenBufferMeta, op_seq: u64) -> bool {
+    pub(super) fn update_written_meta(
+        &mut self,
+        meta: Arc<WrittenBufferMeta>,
+        op_seq: u64,
+    ) -> MetaBoundsChange {
         let unchanged = self
             .written_meta
             .as_ref()
-            .is_some_and(|cur| cur.matches_header(&meta));
-        if !unchanged {
-            self.written_meta = Some(meta);
-            self.clean_stamps_op_seq = op_seq;
-            true
+            .is_some_and(|cur| Arc::ptr_eq(cur, &meta) || cur.matches_header(&meta));
+        if unchanged {
+            return MetaBoundsChange::Unchanged;
+        }
+        let old_len = self.written_meta.as_ref().map_or(0, |m| m.entry_len);
+        let new_len = meta.entry_len;
+        self.written_meta = Some(meta);
+        self.clean_stamps_op_seq = op_seq;
+        if new_len == old_len {
+            MetaBoundsChange::Unchanged
+        } else if new_len > old_len {
+            MetaBoundsChange::Widened(new_len)
         } else {
-            false
+            MetaBoundsChange::Shrunk
         }
     }
 
@@ -601,11 +654,30 @@ impl DirtySsboRecord {
         part.first_op_seq = self.first_op_seq;
         part.last_op_seq = Arc::new(AtomicU64::new(self.last_op_seq()));
         part.clean_stamps_op_seq = self.clean_stamps_op_seq;
-        part.written_meta = self.written_meta.clone();
+        part.written_meta = self.written_meta.as_ref().map(Arc::clone);
+        let mut span_idx = 0_usize;
         for &(s, e, op) in &self.dirty_span_ops {
-            for (cs, ce) in spans::within(&[(s, e)], spans) {
-                if cs < ce {
-                    part.dirty_span_ops.push((cs, ce, op));
+            while let Some(&(_, sp_end)) = spans.get(span_idx) {
+                if sp_end <= s {
+                    span_idx = span_idx.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            let mut scan = span_idx;
+            while let Some(&(sp_start, sp_end)) = spans.get(scan) {
+                if sp_start >= e {
+                    break;
+                }
+                let lo = s.max(sp_start);
+                let hi = e.min(sp_end);
+                if lo < hi {
+                    part.dirty_span_ops.push((lo, hi, op));
+                }
+                if sp_end <= e {
+                    scan = scan.saturating_add(1);
+                } else {
+                    break;
                 }
             }
         }

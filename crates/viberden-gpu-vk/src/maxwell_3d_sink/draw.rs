@@ -3790,9 +3790,10 @@ impl ImageStage {
         self.scratch_res_tex_bindings = resident_tex_with_norm;
         self.scratch_res_tex_ranges = resident_tex_ranges;
 
-        let written_ssbos: Vec<(u64, u64, u64)> = if zero_draw {
-            Vec::new()
-        } else {
+        let written_ssbos: Vec<(u64, u64, u64)> =
+            if zero_draw || (fetched_ssbos.written.is_empty() && xfb_targets.is_empty()) {
+                Vec::new()
+            } else {
             let mut written = std::mem::take(&mut self.scratch_written_ranges);
             fetched_ssbos.written_ranges_into(&mut written);
             for target in xfb_targets {
@@ -4488,10 +4489,18 @@ impl ImageStage {
         recycled: &mut RecycledDrawScratch,
     ) {
         if let Some((ssbo_updates, early_copies)) = pending_buffer_updates.take() {
-            req.ssbo_updates = ssbo_updates;
-            let mut prev = std::mem::replace(&mut req.early_copies, early_copies);
-            prev.clear();
-            recycled.early_copies = Some(prev);
+            if ssbo_updates.is_empty() {
+                req.ssbo_updates.clear();
+            } else {
+                req.ssbo_updates = ssbo_updates;
+            }
+            if early_copies.is_empty() && early_copies.capacity() == 0 {
+                req.early_copies.clear();
+            } else {
+                let mut prev = std::mem::replace(&mut req.early_copies, early_copies);
+                prev.clear();
+                recycled.early_copies = Some(prev);
+            }
         } else {
             req.ssbo_updates.clear();
             req.early_copies.clear();

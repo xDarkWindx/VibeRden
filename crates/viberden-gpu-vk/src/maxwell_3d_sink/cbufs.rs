@@ -1507,6 +1507,89 @@ impl CbufReadCache {
     }
 }
 
+/// Returns sorted, coalesced `(offset, len)` byte spans inside compute constant buffer `slot`
+/// that the CPU must read to resolve SSBO pointers, pointer tables, or texture/image handles.
+/// Bytes outside these spans (such as GPU-written indirect dispatch words) are never read back.
+pub(super) fn collect_compute_cbuf_cpu_spans(
+    resources: &viberden_shader::ResourceInfo,
+    bindless_cb_slot: u32,
+    slot: u32,
+    read_len: usize,
+) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut push_clamped = |off: u32, len: u32| {
+        let Ok(start) = usize::try_from(off) else {
+            return;
+        };
+        if start >= read_len {
+            return;
+        }
+        let end = start.saturating_add(usize::try_from(len).unwrap_or(0)).min(read_len);
+        if end > start {
+            spans.push((start, end));
+        }
+    };
+    for ssbo in &resources.ssbos {
+        if ssbo.cbuf_binding != slot {
+            continue;
+        }
+        if let Some((table, _)) = viberden_shader::PointerTable::unpack(ssbo.cbuf_byte_offset) {
+            push_clamped(table.holder, 16);
+        } else {
+            let (ptr_off, entry) = viberden_shader::split_table_entry(ssbo.cbuf_byte_offset);
+            let len = if entry.is_none() && ssbo.size_follows {
+                16
+            } else {
+                8
+            };
+            push_clamped(ptr_off, len);
+        }
+    }
+    for tex in &resources.textures_2d {
+        if tex.cbuf_binding.unwrap_or(bindless_cb_slot) != slot {
+            continue;
+        }
+        let (w0, w1_opt) = viberden_shader::ir::handle_word_offsets(tex.cbuf_byte_offset);
+        push_clamped(w0, 4);
+        if let Some(w1) = w1_opt {
+            push_clamped(w1, 4);
+        }
+    }
+    for img in &resources.storage_images {
+        if img.handle.cbuf_binding.unwrap_or(bindless_cb_slot) != slot {
+            continue;
+        }
+        let (w0, w1_opt) = viberden_shader::ir::handle_word_offsets(img.handle.cbuf_byte_offset);
+        push_clamped(w0, 4);
+        if let Some(w1) = w1_opt {
+            push_clamped(w1, 4);
+        }
+    }
+    if spans.len() > 1 {
+        spans.sort_unstable();
+        let mut w = 0usize;
+        for r in 1..spans.len() {
+            if let (Some(&(s, e)), Some(&(_, cur_end))) = (spans.get(r), spans.get(w)) {
+                if s <= cur_end {
+                    if let Some(cur) = spans.get_mut(w) {
+                        cur.1 = cur_end.max(e);
+                    }
+                } else {
+                    w = w.saturating_add(1);
+                    if let Some(dst) = spans.get_mut(w) {
+                        *dst = (s, e);
+                    }
+                }
+            }
+        }
+        spans.truncate(w.saturating_add(1));
+    }
+    for pair in &mut spans {
+        pair.1 = pair.1.saturating_sub(pair.0);
+    }
+    spans
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "fetches compute constant buffers into reusable scratch Vecs, binding GPU-dirty pure UBOs directly from resident SSBOs"
@@ -1575,34 +1658,81 @@ pub(super) fn fetch_compute_cbufs_cached_into(
         let read_len = usize::try_from(requested)
             .unwrap_or(clamped_len)
             .min(clamped_len);
-        // Pure-UBO fast path: when a compute cbuf is only read by the shader (not parsed on CPU
-        // for SSBO pointers or TIC/TSC handles) and overlaps a live GPU-dirty resident SSBO, bind
-        // that resident `vk::Buffer` directly instead of forcing a synchronous GPU->CPU landing.
+        // Pure-UBO fast path (and pointer-only CPU read for dispatch cbufs): when a compute cbuf
+        // overlaps a live GPU-dirty resident SSBO, bind that resident `vk::Buffer` directly so
+        // GPU-written indirect dispatch words are never landed synchronously. If the CPU also
+        // parses SSBO pointers or TIC/TSC handles from that slot, read ONLY those sparse bytes.
         let is_cpu_read = 1u32
             .checked_shl(slot)
             .is_none_or(|bit| (cpu_read_cbuf_mask & bit) != 0);
         let mut known_overlaps_dirty: Option<bool> = None;
-        if !is_cpu_read && read_len == clamped_len && clamped_len >= 16 {
+        if read_len == clamped_len && clamped_len >= 16 {
             let overlaps = epochs.may_overlap_dirty_ssbo(cb.address.get(), read_len as u64)
                 && cbuf_cache.overlaps_dirty_va(cb.address.get(), read_len as u64);
             known_overlaps_dirty = Some(overlaps);
-            if overlaps
-                && let Some((content_id, buf_offset)) = ssbo_cache.try_get_dirty_resident_ubo_slice(
-                    cb.address.get(),
-                    clamped_len as u64,
-                    dirty_surfaces,
-                    bus,
-                )
-            {
-                *out_hits = out_hits.saturating_add(1);
-                out_resident_ubos.push((
-                    slot,
-                    content_id,
-                    buf_offset,
-                    clamped_len,
-                    cb.address.get(),
-                ));
-                return Ok(());
+            if overlaps {
+                if !is_cpu_read {
+                    if let Some((content_id, buf_offset)) = ssbo_cache
+                        .try_get_dirty_resident_ubo_slice(
+                            cb.address.get(),
+                            clamped_len as u64,
+                            dirty_surfaces,
+                            bus,
+                        )
+                    {
+                        *out_hits = out_hits.saturating_add(1);
+                        out_resident_ubos.push((
+                            slot,
+                            content_id,
+                            buf_offset,
+                            clamped_len,
+                            cb.address.get(),
+                        ));
+                        return Ok(());
+                    }
+                } else {
+                    let spans =
+                        collect_compute_cbuf_cpu_spans(resources, bindless_cb_slot, slot, read_len);
+                    let mut partial = vec![0u8; clamped_len];
+                    let mut spans_mapped = true;
+                    for &(off, len) in &spans {
+                        if let Some(addr) = cb.address.checked_add(ByteLen::new(off as u64))
+                            && let Some(dst) = partial.get_mut(off..off.saturating_add(len))
+                        {
+                            match bus.read_gpu(addr, dst) {
+                                Ok(()) => {}
+                                Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                                    spans_mapped = false;
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        } else {
+                            spans_mapped = false;
+                            break;
+                        }
+                    }
+                    if spans_mapped
+                        && let Some((content_id, buf_offset)) = ssbo_cache
+                            .try_get_dirty_resident_ubo_slice(
+                                cb.address.get(),
+                                clamped_len as u64,
+                                dirty_surfaces,
+                                bus,
+                            )
+                    {
+                        *out_hits = out_hits.saturating_add(1);
+                        out_resident_ubos.push((
+                            slot,
+                            content_id,
+                            buf_offset,
+                            clamped_len,
+                            cb.address.get(),
+                        ));
+                        out.push((ShaderStage::Compute, slot, CbufData::Shared(Arc::from(partial))));
+                        return Ok(());
+                    }
+                }
             }
         }
         let (data, _, zeroed_any, hit, dirty_bypass) = cbuf_cache.read_cached_tracked_with_epochs(
@@ -3305,5 +3435,250 @@ mod inline_coherence_tests {
         cache.on_submit_boundary();
         let _ = cache.read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus).unwrap();
         assert_eq!(bus.looks(), looks_armed, "static cbuf must arm after 3 clean frames");
+    }
+
+    #[test]
+    fn collect_compute_cbuf_cpu_spans_extracts_and_coalesces_all_resource_offsets() {
+        let mut resources = viberden_shader::ResourceInfo::default();
+        resources.ssbos.push(viberden_shader::SsboBinding {
+            binding: 0,
+            cbuf_binding: 2,
+            cbuf_byte_offset: 0x00,
+            min_byte_range: 16,
+            size_follows: true,
+            writable: false,
+            array: None,
+            write_extent: viberden_shader::SsboWriteExtent::default(),
+        });
+        resources.ssbos.push(viberden_shader::SsboBinding {
+            binding: 1,
+            cbuf_binding: 2,
+            cbuf_byte_offset: 0x08, // overlaps [0x00..0x10)
+            min_byte_range: 8,
+            size_follows: false,
+            writable: false,
+            array: None,
+            write_extent: viberden_shader::SsboWriteExtent::default(),
+        });
+        resources
+            .textures_2d
+            .push(viberden_shader::ir::Texture2dBinding {
+                binding: 0,
+                cbuf_binding: Some(2),
+                cbuf_byte_offset: 0x20,
+                target: viberden_shader::TexTarget::Color2D,
+                query_only: false,
+            });
+        resources
+            .storage_images
+            .push(viberden_shader::ir::StorageImageBinding {
+                binding: 0,
+                handle: viberden_shader::ir::StorageImageHandle {
+                    cbuf_binding: Some(2),
+                    cbuf_byte_offset: 0x24, // adjacent to 0x20
+                },
+                dim: viberden_shader::ir::StorageImageDim::Dim2D,
+                format: viberden_shader::ir::StorageImageFormat::Unknown,
+                readable: false,
+                writable: true,
+            });
+        // Indirect dispatch words sit at 0x40..0x4C — must NOT be included!
+        let spans = collect_compute_cbuf_cpu_spans(&resources, 2, 2, 0x60);
+        assert_eq!(spans, vec![(0x00, 0x10), (0x20, 0x08)]);
+    }
+
+    #[test]
+    fn fetch_compute_cbuf_reads_only_cpu_pointer_spans_and_binds_dirty_ssbo_resident() {
+        use std::cell::RefCell;
+
+        struct SparseReadBus {
+            ram: Vec<u8>,
+            reads: RefCell<Vec<(u64, usize)>>,
+        }
+        impl GpuMemoryReader for SparseReadBus {
+            fn read_gpu(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                let base = 0x1_0000_0000_u64;
+                let off = usize::try_from(va.get().saturating_sub(base)).unwrap_or(usize::MAX);
+                self.reads.borrow_mut().push((va.get().saturating_sub(base), dst.len()));
+                let src = self
+                    .ram
+                    .get(off..off.saturating_add(dst.len()))
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va: va,
+                        len: ByteLen::new(dst.len() as u64),
+                    })?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for SparseReadBus {
+            fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let off = gpu_va.get().checked_sub(0x1_0000_0000).ok_or(
+                    GpuExecError::UnmappedGpuVa { gpu_va, len },
+                )?;
+                if off.saturating_add(len.get()) > self.ram.len() as u64 {
+                    return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+                }
+                out.push((off, len.get()));
+                Ok(())
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+            ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+                let first = gpu_va.get().saturating_sub(0x1_0000_0000) >> 12;
+                let last = gpu_va
+                    .get()
+                    .saturating_sub(0x1_0000_0000)
+                    .saturating_add(len.get().saturating_sub(1))
+                    >> 12;
+                Ok(Some(
+                    (first..=last)
+                        .map(|p| (PageIndex::new(p), ContentEpoch::new(1)))
+                        .collect(),
+                ))
+            }
+            fn find_dirty_gpu_pages(
+                &self,
+                _stamps: &[(PageIndex, ContentEpoch)],
+                _out: &mut Vec<PageIndex>,
+            ) -> bool {
+                true
+            }
+        }
+
+        let base_va = 0x1_0000_0000_u64;
+        let mut ram = vec![0u8; 0x2000];
+        // Put an SSBO pointer at 0x00..0x10 and sentinel indirect words at 0x40..0x4C.
+        let ptr = 0x2_0000_1234_u64.to_le_bytes();
+        let sz = 0x80_u64.to_le_bytes();
+        if let Some(d) = ram.get_mut(0..8) {
+            d.copy_from_slice(&ptr);
+        }
+        if let Some(d) = ram.get_mut(8..16) {
+            d.copy_from_slice(&sz);
+        }
+        if let Some(d) = ram.get_mut(0x40..0x4C) {
+            d.fill(0xEE);
+        }
+        let mut bus = SparseReadBus {
+            ram,
+            reads: RefCell::new(Vec::new()),
+        };
+
+        let dirty_ssbos = Arc::new(DirtySsboIndex::default());
+        let mut ssbo_cache = SsboContentCache::default();
+        ssbo_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
+        let mut cbuf_cache = CbufReadCache::default();
+        cbuf_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
+
+        let (bytes, _) = ssbo_cache
+            .get_or_probe_for_access(
+                base_va,
+                crate::maxwell_3d_sink::BindingReach::exactly(0x60),
+                16,
+                true,
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let cid = bytes.content_id;
+        let _ = dirty_ssbos.insert_dirty_spans(
+            base_va,
+            cid,
+            1,
+            &[(0, 0x1000)],
+            &[(0x40, 0x4C)],
+            &[(0, 0, 0x1000)],
+        );
+        ssbo_cache.mark_entry_gpu_dirty(base_va, cid);
+        bus.reads.borrow_mut().clear();
+
+        let mut resources = viberden_shader::ResourceInfo::default();
+        resources.cbufs.push(viberden_shader::CbufBinding {
+            binding: 2,
+            descriptor_binding: 2,
+            max_byte_offset: 0x50,
+        });
+        resources.ssbos.push(viberden_shader::SsboBinding {
+            binding: 0,
+            cbuf_binding: 2,
+            cbuf_byte_offset: 0x00,
+            min_byte_range: 16,
+            size_follows: true,
+            writable: false,
+            array: None,
+            write_extent: viberden_shader::SsboWriteExtent::default(),
+        });
+        let mut qmd_cbufs = [viberden_gpu_core::maxwell::QmdConstBuffer::default(); 8];
+        if let Some(cb) = qmd_cbufs.get_mut(2) {
+            *cb = viberden_gpu_core::maxwell::QmdConstBuffer {
+                valid: true,
+                address: GpuVAddr::new(base_va),
+                size: 0x60,
+            };
+        }
+
+        let mut out_cbufs = Vec::new();
+        let mut out_res_ubos = Vec::new();
+        let (mut rb, mut hits, mut misses, mut dirty) = (0, 0, 0, 0);
+        fetch_compute_cbufs_cached_into(
+            &resources,
+            2,
+            &qmd_cbufs,
+            1 << 2,
+            &mut ssbo_cache,
+            None,
+            &mut bus,
+            &mut cbuf_cache,
+            None,
+            &mut out_cbufs,
+            &mut out_res_ubos,
+            &mut rb,
+            &mut hits,
+            &mut misses,
+            &mut dirty,
+        )
+        .unwrap();
+
+        // Must read ONLY the 16-byte SSBO pointer span [0x00..0x10), never [0x40..0x4C)!
+        assert_eq!(*bus.reads.borrow(), vec![(0x00, 0x10)]);
+        assert_eq!(out_res_ubos.len(), 1);
+        assert_eq!(out_res_ubos.first().map(|r| (r.0, r.1, r.2)), Some((2, cid, 0)));
+        assert_eq!(out_cbufs.len(), 1);
+        let parsed = out_cbufs
+            .first()
+            .and_then(|(_, _, d)| d.as_ref().get(0..16))
+            .unwrap();
+        assert_eq!(parsed.get(0..8), Some(&ptr[..]));
+        assert_eq!(parsed.get(8..16), Some(&sz[..]));
     }
 }

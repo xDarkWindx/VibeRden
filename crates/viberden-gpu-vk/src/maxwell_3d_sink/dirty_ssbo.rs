@@ -1577,8 +1577,10 @@ impl DirtySsboIndex {
         for record in records {
             guard.restore(record);
         }
-        self.land_gen.fetch_add(1, Ordering::Release);
+        // Publish restored bounds/bloom/count before advancing `land_gen` so concurrent readers
+        // observing the new `land_gen` cannot cache a stale clean stamp.
         self.publish(&guard);
+        self.land_gen.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn push_host_sync(&self, entry_base: u64, content_id: u64) {

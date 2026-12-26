@@ -142,3 +142,4 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Cache L1 de cbuf de `256` para `2048` posições | Os erros por conflito são baratos: `Back` em `23,6` contra `23,1 ms/f` |
 | LTO para fechar a distância | Excluído por decisão do usuário: o Vibeden de referência também é sem LTO |
 | `exp:hos_fast_yield` (pulo sem trava de `SleepThread(0/-1)` e `GetCurrentProcessorNumber`) | Perdeu nos dois pares do A/B (`20,75/21,64` vs `19,47/21,12 FPS`, `-0,90 FPS`); pular `1,8M` travas baixou `ent` em `~7,2s`, mas elevou `svc` (`+5,2–6,5s`) e `irq` (`+1,3–1,5s`), mantendo a espera total empatada em `~115s` |
+| Cinco atalhos de cache M11–M13 (`1de6a5ea`, `e4ce802b`, `6f9d1a3f`, `63bb9d9f`, `38ce2d7d`, 639 linhas) | A/B `N=3` + aquecimento neutro no Ocarina (`21,41` com vs `21,61 FPS` sem; `Back` `38,0` vs `38,1 ms/f`, `+0,29%`); revertidos em `b41e1c09` |

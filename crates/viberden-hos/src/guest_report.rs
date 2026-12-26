@@ -559,6 +559,7 @@ pub struct GuestDiagnostics {
     requested: AtomicBool,
     latest: Mutex<Option<GuestSnapshot>>,
     svc_counts_live: Mutex<[u64; 256]>,
+    guest_thread_cpu_live: Mutex<Vec<crate::runner::GuestThreadCpuStat>>,
 }
 
 impl Default for GuestDiagnostics {
@@ -567,6 +568,7 @@ impl Default for GuestDiagnostics {
             requested: AtomicBool::new(false),
             latest: Mutex::new(None),
             svc_counts_live: Mutex::new([0; 256]),
+            guest_thread_cpu_live: Mutex::new(Vec::new()),
         }
     }
 }
@@ -601,6 +603,25 @@ impl GuestDiagnostics {
             .svc_counts_live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Publishes a periodic cumulative snapshot of per-guest-thread `in_guest` CPU time.
+    pub fn publish_guest_thread_cpu(&self, stats: &[crate::runner::GuestThreadCpuStat]) {
+        let mut live = self
+            .guest_thread_cpu_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.clear();
+        live.extend_from_slice(stats);
+    }
+
+    /// Returns the most recently published cumulative per-guest-thread `in_guest` CPU time snapshot.
+    #[must_use]
+    pub fn snapshot_guest_thread_cpu(&self) -> Vec<crate::runner::GuestThreadCpuStat> {
+        self.guest_thread_cpu_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn take_request(&self) -> bool {

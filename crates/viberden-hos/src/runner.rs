@@ -161,6 +161,11 @@ pub struct RunnerConfig {
     /// When `true`, captures compiled JIT block descriptors (`CpuCore::dump_jit_block_map`) at
     /// session stop for offline ETL/WPR hotspot attribution. Default `false`.
     pub capture_jit_block_map: bool,
+    /// When `true`, records per-guest-thread `in_guest` wall-clock time (`RunReport::guest_thread_cpu`
+    /// and periodic `GuestDiagnostics::publish_guest_thread_cpu`). Gated behind full perf timing to
+    /// keep `--stats medium` / clean benchmarks free of extra timestamps and map lookups inside the
+    /// shared kernel lock. Default `false`.
+    pub track_guest_thread_cpu: bool,
 }
 
 impl RunnerConfig {
@@ -208,6 +213,7 @@ impl Default for RunnerConfig {
             single_step: false,
             max_run_overshoot_guard: 0,
             capture_jit_block_map: false,
+            track_guest_thread_cpu: false,
         }
     }
 }

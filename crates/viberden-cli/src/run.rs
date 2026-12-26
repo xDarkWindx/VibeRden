@@ -11457,13 +11457,41 @@ fn format_guest_threads_line(
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                " tid={}(p{},c{},pc={:#x})={:.1}ms",
-                stat.thread_id, stat.priority, stat.last_core, stat.entry_pc, ms
+                " tid={}(p{},c{})={:.1}ms",
+                stat.thread_id, stat.priority, stat.last_core, ms
             ),
         );
         added = added.saturating_add(1);
     }
     (added > 0).then_some(out)
+}
+
+fn format_guest_threads_delta_line(
+    cur: &[viberden_hos::GuestThreadCpuStat],
+    prev: &mut std::collections::BTreeMap<u64, u64>,
+    max_entries: usize,
+) -> Option<String> {
+    if cur.is_empty() || max_entries == 0 {
+        return None;
+    }
+    let mut deltas: Vec<viberden_hos::GuestThreadCpuStat> = Vec::with_capacity(cur.len());
+    for stat in cur {
+        let prev_ns = prev.get(&stat.thread_id).copied().unwrap_or(0);
+        let delta_ns = stat.run_ns.saturating_sub(prev_ns);
+        prev.insert(stat.thread_id, stat.run_ns);
+        if delta_ns > 0 {
+            deltas.push(viberden_hos::GuestThreadCpuStat {
+                run_ns: delta_ns,
+                ..*stat
+            });
+        }
+    }
+    deltas.sort_by(|a, b| {
+        b.run_ns
+            .cmp(&a.run_ns)
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
+    });
+    format_guest_threads_line(&deltas, max_entries)
 }
 
 fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
@@ -14479,6 +14507,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
             quantum_ticks: runner_quantum_ticks_for_policy(policies),
             max_run_overshoot_guard,
             capture_jit_block_map: opts.capture_jit_block_map,
+            track_guest_thread_cpu: perf_timing_enabled,
             ..RunnerConfig::default()
         }
         .with_platform_clock(platform_facts),
@@ -18191,6 +18220,7 @@ struct PeriodicStatsState {
     last_cost: std::time::Duration,
     diagnostics: Option<Arc<viberden_hos::GuestDiagnostics>>,
     prev_svc_counts: [u64; 256],
+    prev_guest_thread_cpu: std::collections::BTreeMap<u64, u64>,
 }
 
 impl PeriodicStatsState {
@@ -18208,6 +18238,7 @@ impl PeriodicStatsState {
             last_cost: std::time::Duration::ZERO,
             diagnostics: None,
             prev_svc_counts: [0; 256],
+            prev_guest_thread_cpu: std::collections::BTreeMap::new(),
         }
     }
 
@@ -18332,6 +18363,18 @@ impl PeriodicStatsState {
                         viberden_policy::StatsLevel::Full,
                         false,
                         &svc_line,
+                    )
+                {
+                    writer.record_deferred_error(err);
+                }
+                let gt_cur = guest_diag.snapshot_guest_thread_cpu();
+                if let Some(gt_line) =
+                    format_guest_threads_delta_line(&gt_cur, &mut self.prev_guest_thread_cpu, 8)
+                    && let Err(err) = writer.emit_stats_line(
+                        viberden_policy::LogGroup::Perf,
+                        viberden_policy::StatsLevel::Full,
+                        false,
+                        &gt_line,
                     )
                 {
                     writer.record_deferred_error(err);
@@ -34313,7 +34356,32 @@ mod tests {
         ];
         assert_eq!(
             super::format_guest_threads_line(&gthreads, 8).unwrap(),
-            "guest_threads: tid=7(p44,c0,pc=0x8001000)=12.5ms"
+            "guest_threads: tid=7(p44,c0)=12.5ms"
+        );
+        let mut prev_gt = std::collections::BTreeMap::new();
+        assert_eq!(
+            super::format_guest_threads_delta_line(&gthreads, &mut prev_gt, 8).unwrap(),
+            "guest_threads: tid=7(p44,c0)=12.5ms"
+        );
+        let gthreads_w2 = [
+            viberden_hos::GuestThreadCpuStat {
+                thread_id: 7,
+                priority: 44,
+                last_core: 0,
+                entry_pc: 0x800_1000,
+                run_ns: 15_000_000,
+            },
+            viberden_hos::GuestThreadCpuStat {
+                thread_id: 9,
+                priority: 55,
+                last_core: 5,
+                entry_pc: 0x811_038c,
+                run_ns: 6_000_000,
+            },
+        ];
+        assert_eq!(
+            super::format_guest_threads_delta_line(&gthreads_w2, &mut prev_gt, 8).unwrap(),
+            "guest_threads: tid=9(p55,c5)=6.0ms tid=7(p44,c0)=2.5ms"
         );
     }
 

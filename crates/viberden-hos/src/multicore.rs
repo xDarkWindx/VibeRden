@@ -919,11 +919,13 @@ where
         );
         let shared = Mutex::new(self.shared);
         let lock_metrics = SharedLockMetrics::default();
-        let capture_jit_block_map = shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .config
-            .capture_jit_block_map;
+        let (capture_jit_block_map, track_guest_thread_cpu) = {
+            let st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                st.config.capture_jit_block_map,
+                st.config.track_guest_thread_cpu,
+            )
+        };
         let wakes = CoreWakes::new(self.cores.len());
         let timer_cv = Arc::new(Condvar::new());
         if let Ok(mut st) = shared.lock() {
@@ -957,6 +959,7 @@ where
                         timer_cv_ref,
                         &clock_ref,
                         &interrupts_ref,
+                        track_guest_thread_cpu,
                     );
                     let mut core_blocks = Vec::new();
                     if capture_jit_block_map {
@@ -1049,6 +1052,11 @@ where
                     last_svc_publish = now;
                     if let Some(diag) = st.diagnostics.as_ref() {
                         diag.publish_svc_counts(st.kernel.svc_counts());
+                        if track_guest_thread_cpu && !st.thread_run_ns.is_empty() {
+                            let snapshot: Vec<GuestThreadCpuStat> =
+                                st.thread_run_ns.values().copied().collect();
+                            diag.publish_guest_thread_cpu(&snapshot);
+                        }
                     }
                 }
                 if now.saturating_duration_since(last_observer_poll) >= tick_interval {
@@ -1147,6 +1155,7 @@ fn run_core_worker<C, E, P, I, H>(
     timer_cv: &Condvar,
     clock: &SharedGuestClock,
     interrupts: &[CpuInterruptHandle],
+    track_guest_thread_cpu: bool,
 ) where
     C: CpuCore<E>,
     E: MultiCoreCpuEnv,
@@ -1373,13 +1382,14 @@ fn run_core_worker<C, E, P, I, H>(
         };
 
         // Execute guest code outside the kernel lock (true parallel execution across all cores).
-        let t_guest_enter = Instant::now();
+        let t_guest_enter = track_guest_thread_cpu.then(Instant::now);
         env.set_ticks_remaining(budget);
         env.set_cntpct_el0(tick_now);
         let halt = core.run(&mut env);
         let executed = env.ticks_executed();
         let local_icache = env.drain_icache_invalidation();
-        let guest_elapsed_ns = u64::try_from(t_guest_enter.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let guest_elapsed_ns = t_guest_enter
+            .map(|t0| u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
 
         if let Err(err) = apply_icache_to_core(core, &local_icache) {
             let mut st = lock_shared_measured(shared, &lock_metrics.other);
@@ -1401,7 +1411,7 @@ fn run_core_worker<C, E, P, I, H>(
             wakes.wake(&mut st);
         }
         st.total_steps = st.total_steps.saturating_add(executed);
-        {
+        if let Some(elapsed_ns) = guest_elapsed_ns {
             let thread_meta = st
                 .kernel
                 .objects()
@@ -1422,7 +1432,7 @@ fn run_core_worker<C, E, P, I, H>(
                     });
                 stat.priority = priority;
                 stat.last_core = core_id;
-                stat.run_ns = stat.run_ns.saturating_add(guest_elapsed_ns);
+                stat.run_ns = stat.run_ns.saturating_add(elapsed_ns);
             }
         }
         (st.in_guest).code_changed(&local_icache, core_idx, interrupts);

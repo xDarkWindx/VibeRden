@@ -66,13 +66,14 @@ pub use engine_3d::{
     Undrawn, maxwell3d_reg, validate_indirect_draw_range,
 };
 pub use engine_compute::{
-    AMPERE_COMPUTE_REG_COUNT, ComputeDescriptorPool, FailClosedComputeSink,
+    AMPERE_COMPUTE_REG_COUNT, ComputeDescriptorPool, FailClosedComputeSink, FrontComputeSnapshot,
     KeplerComputeDispatchSnapshot, KeplerComputeEngine, KeplerComputeSink,
     MAXWELL_COMPUTE_DIRTY_WORDS, MAXWELL_COMPUTE_REG_COUNT, MaxwellComputeEngine,
     NATIVE_QMD_DEFAULT_MAX_STATES, NUM_COMPUTE_CONST_BUFFERS, NativeQmdDiagnosticState,
     NativeQmdScheduler, NativeQmdSignalOutcome, QMD_BYTE_SIZE, QMD_WORDS, QMD3_RELEASE_WORDS,
     QmdConstBuffer, QmdDecodeError, QmdDescriptor, QmdProgramLocation, QmdSamplerIndex, QmdVersion,
-    decode_qmd, decode_qmd_bytes, maxwell_compute_reg, should_dispatch_compute,
+    SharedFrontComputeState, decode_qmd, decode_qmd_bytes, maxwell_compute_reg,
+    should_dispatch_compute,
 };
 pub use exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,

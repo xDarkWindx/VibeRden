@@ -989,6 +989,51 @@ pub const fn should_dispatch_compute(method: u16, argument: u32) -> bool {
         && (argument & maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE) != 0
 }
 
+/// Snapshot of `GPUBack` compute registers and MME64 Data RAM for `GPUFront` resynchronization.
+#[derive(Debug, Clone)]
+pub struct FrontComputeSnapshot {
+    pub native_regs: Box<[u32]>,
+    pub data_ram: Box<[u32]>,
+    pub pending_macro: Option<u16>,
+    pub macro_params: Vec<u32>,
+}
+
+/// Per-channel synchronization cell allowing `GPUFront` to recover `front_compute_state_valid`
+/// from `GPUBack` once `Back` catches up, with a single relaxed load on the steady-state path.
+#[derive(Debug, Default)]
+pub struct SharedFrontComputeState {
+    needs_resync: std::sync::atomic::AtomicBool,
+    snapshot: Mutex<Option<FrontComputeSnapshot>>,
+}
+
+impl SharedFrontComputeState {
+    /// Marks that `GPUFront` compute state diverged and asks `GPUBack` to publish snapshots.
+    pub fn request_resync(&self) {
+        self.needs_resync.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` while `GPUFront` is waiting for a fresh compute state snapshot from `Back`.
+    #[must_use]
+    pub fn needs_resync(&self) -> bool {
+        self.needs_resync.load(Ordering::Acquire)
+    }
+
+    /// Stores the latest `GPUBack` compute snapshot.
+    pub fn publish(&self, snap: FrontComputeSnapshot) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            *guard = Some(snap);
+        }
+    }
+
+    /// Consumes the latest `GPUBack` snapshot and clears the resync request.
+    #[must_use]
+    pub fn take_snapshot(&self) -> Option<FrontComputeSnapshot> {
+        let snap = self.snapshot.lock().ok().and_then(|mut g| g.take())?;
+        self.needs_resync.store(false, Ordering::Release);
+        Some(snap)
+    }
+}
+
 /// Pure Kepler/Maxwell Compute (`0xB1C0`) and Ampere Compute (`0xC7C0`) engine.
 #[derive(Debug, Clone)]
 pub struct MaxwellComputeEngine {
@@ -1124,6 +1169,17 @@ impl MaxwellComputeEngine {
     #[must_use]
     pub const fn turing_mme(&self) -> &TuringMmeInterpreter {
         &self.turing_mme
+    }
+
+    /// Captures the compute front-end shadow state so `GPUFront` can resync after an invalidation.
+    #[must_use]
+    pub fn front_compute_snapshot(&self) -> FrontComputeSnapshot {
+        FrontComputeSnapshot {
+            native_regs: self.native_regs.clone(),
+            data_ram: self.turing_mme.data_ram().to_vec().into_boxed_slice(),
+            pending_macro: self.pending_macro,
+            macro_params: self.macro_params.clone(),
+        }
     }
 
     /// Feeds the inline-to-memory block this class shares with the 3D and I2M classes.

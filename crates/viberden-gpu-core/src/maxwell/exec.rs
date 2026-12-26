@@ -40,7 +40,7 @@ use super::{
     engine_3d::{DEFAULT_MAX_INLINE_UPLOAD_BYTES, Undrawn},
     engine_compute::{
         AMPERE_COMPUTE_REG_COUNT, ComputeNativeRegOverlay, ComputeOverlayScratch,
-        MAX_COMPUTE_MACRO_PARAMS, QMD_BYTE_SIZE, QMD_WORDS,
+        MAX_COMPUTE_MACRO_PARAMS, QMD_BYTE_SIZE, QMD_WORDS, SharedFrontComputeState,
     },
     exec_3d::{
         build_draw_arrays_snapshot_into, build_draw_indexed_snapshot_into,
@@ -1931,6 +1931,7 @@ pub struct MaxwellFrontExecutor {
     front_qmd_overlays: Vec<(u64, [u32; QMD_WORDS], u64)>,
     front_qmd_overlay_head: usize,
     back_qmd_sched: Option<Arc<Mutex<NativeQmdScheduler>>>,
+    back_compute_state: Option<Arc<SharedFrontComputeState>>,
     front_qmd_sched: NativeQmdScheduler,
     front_qmd_current: bool,
     /// `false` once front compute state (`front_compute_regs` / `front_compute_turing_mme` Data
@@ -2012,6 +2013,7 @@ impl MaxwellFrontExecutor {
             front_qmd_overlays: Vec::new(),
             front_qmd_overlay_head: 0,
             back_qmd_sched: None,
+            back_compute_state: None,
             front_qmd_sched: NativeQmdScheduler::default(),
             front_qmd_current: true,
             front_compute_state_valid: true,
@@ -2055,6 +2057,22 @@ impl MaxwellFrontExecutor {
     pub fn set_back_qmd_scheduler(&mut self, sched: Arc<Mutex<NativeQmdScheduler>>) {
         self.back_qmd_sched = Some(sched);
         self.front_qmd_current = false;
+    }
+
+    /// Attaches the per-channel `SharedFrontComputeState` so `GPUFront` can resync compute
+    /// registers and MME64 Data RAM from `GPUBack` after a divergence invalidation.
+    pub fn set_back_compute_state(&mut self, state: Arc<SharedFrontComputeState>) {
+        self.back_compute_state = Some(state);
+    }
+
+    fn invalidate_front_compute_state(&mut self, sink: &mut dyn BackOpSink) {
+        if self.front_compute_state_valid {
+            self.front_compute_state_valid = false;
+            sink.note_qmd_diag(5);
+        }
+        if let Some(back) = &self.back_compute_state {
+            back.request_resync();
+        }
     }
 
     /// Decides an acquire by the word that is there now, or by a release that met it since the
@@ -3431,7 +3449,7 @@ impl MaxwellFrontExecutor {
                                     )
                                 } else {
                                     self.front_qmd_current = false;
-                                    self.front_compute_state_valid = false;
+                                    self.invalidate_front_compute_state(sink);
                                     sink.note_qmd_diag(1);
                                     false
                                 };
@@ -3501,6 +3519,21 @@ impl MaxwellFrontExecutor {
         {
             self.front_qmd_sched = guard.clone();
             self.front_qmd_current = true;
+        }
+        if !self.front_compute_state_valid
+            && let Some(back) = &self.back_compute_state
+            && let Some(snap) = back.take_snapshot()
+        {
+            if self.front_compute_regs.len() == snap.native_regs.len() {
+                self.front_compute_regs.copy_from_slice(&snap.native_regs);
+            }
+            let dram = self.front_compute_turing_mme.data_ram_mut();
+            if dram.len() == snap.data_ram.len() {
+                dram.copy_from_slice(&snap.data_ram);
+            }
+            self.front_compute_pending_macro = snap.pending_macro;
+            self.front_compute_macro_params = snap.macro_params;
+            self.front_compute_state_valid = true;
         }
     }
 
@@ -3654,7 +3687,7 @@ impl MaxwellFrontExecutor {
             emitted.clear();
             self.front_compute_macro_emitted = emitted;
             self.front_qmd_current = false;
-            self.front_compute_state_valid = false;
+            self.invalidate_front_compute_state(sink);
             sink.note_qmd_diag(1);
             return false;
         }
@@ -3663,7 +3696,7 @@ impl MaxwellFrontExecutor {
         for &item in &emitted {
             if item.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
                 self.front_qmd_current = false;
-                self.front_compute_state_valid = false;
+                self.invalidate_front_compute_state(sink);
                 sink.note_qmd_diag(4);
                 all_ok = false;
                 break;
@@ -3971,6 +4004,7 @@ pub struct MaxwellBackExecutor {
     timing_enabled: bool,
     queued_mode: bool,
     list_slots: Option<Arc<ListSlotTable>>,
+    back_compute_state: Option<Arc<SharedFrontComputeState>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled untagged boxes keep allocated Vec capacities across channels"
@@ -4012,10 +4046,25 @@ impl MaxwellBackExecutor {
             timing_enabled: true,
             queued_mode,
             list_slots: None,
+            back_compute_state: None,
             free_draw_states: Vec::new(),
             free_draw_deltas: Vec::new(),
             free_cbuf_batches: Vec::new(),
         })
+    }
+
+    /// Attaches the per-channel `SharedFrontComputeState` used to resync `GPUFront` after an
+    /// invalidation.
+    pub fn set_back_compute_state(&mut self, state: Arc<SharedFrontComputeState>) {
+        self.back_compute_state = Some(state);
+    }
+
+    fn publish_compute_state_if_needed(&self) {
+        if let Some(shared) = &self.back_compute_state
+            && shared.needs_resync()
+        {
+            shared.publish(self.maxwell_compute.front_compute_snapshot());
+        }
     }
 
     /// What the last [`BackOp::RenderCondition`] said.
@@ -4682,6 +4731,7 @@ impl MaxwellBackExecutor {
                                     );
                                 }
                             }
+                            self.publish_compute_state_if_needed();
                             Ok(())
                         }
                         Err(err) => {
@@ -4695,12 +4745,16 @@ impl MaxwellBackExecutor {
                                     .queued_compute_macro_mme_upload_errors
                                     .saturating_add(1);
                             }
+                            self.publish_compute_state_if_needed();
                             Err(err)
                         }
                     }
                 } else {
-                    self.maxwell_compute
-                        .call_method_with_front_upload(dispatch, front_applied_mme_upload)
+                    let res = self
+                        .maxwell_compute
+                        .call_method_with_front_upload(dispatch, front_applied_mme_upload);
+                    self.publish_compute_state_if_needed();
+                    res
                 }
             }
 
@@ -4738,6 +4792,7 @@ impl MaxwellBackExecutor {
             BackOp::PatchComputeListState(patches) => {
                 self.last_op_tag = "list_patch_compute";
                 self.maxwell_compute.patch_list_state(&patches);
+                self.publish_compute_state_if_needed();
                 Ok(())
             }
         }
@@ -13086,6 +13141,126 @@ mod tests {
                 (0x3000, 9, 0, 1),
                 (0x3008, 9, 1, 1),
             ]
+        );
+    }
+
+    #[test]
+    fn front_compute_state_invalidation_counts_and_resyncs_from_back() {
+        use std::sync::{Arc, Mutex};
+        use super::{
+            BackOp, BackOpSink, ComputeListPatches, FailClosed3dSink, FailClosedFermi2dSink,
+            MaxwellBackExecutor, MaxwellFrontExecutor, NativeQmdScheduler,
+            SharedFrontComputeState, TuringMmeSharedContext,
+        };
+
+        #[derive(Default)]
+        struct CountingDiagSink {
+            notes: Vec<u8>,
+        }
+        impl BackOpSink for CountingDiagSink {
+            fn push_op(&mut self, _op: BackOp) -> Result<u64, GpuExecError> {
+                Ok(1)
+            }
+            fn current_seq(&self) -> u64 {
+                1
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                1
+            }
+            fn read_pushbuffer(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _wait_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_macro(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_acquire_u32(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _watch: &dyn Fn(),
+            ) -> Result<u32, GpuExecError> {
+                Ok(0)
+            }
+            fn note_qmd_diag(&mut self, kind: u8) {
+                self.notes.push(kind);
+            }
+        }
+
+        let shared = Arc::new(SharedFrontComputeState::default());
+        let turing_ctx = TuringMmeSharedContext::new_shared();
+        let sched = Arc::new(Mutex::new(NativeQmdScheduler::default()));
+
+        let mut front = MaxwellFrontExecutor::with_shared_turing_context(
+            test_channel(),
+            GpuExecLimits::default(),
+            Arc::clone(&turing_ctx),
+        )
+        .unwrap();
+        front.set_back_qmd_scheduler(Arc::clone(&sched));
+        front.set_back_compute_state(Arc::clone(&shared));
+
+        let mut back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            turing_ctx,
+            sched,
+            true,
+        )
+        .unwrap();
+        back.set_back_compute_state(Arc::clone(&shared));
+
+        let mut sink = CountingDiagSink::default();
+        assert!(front.front_compute_state_valid);
+
+        // Two consecutive invalidations only increment the transition counter once.
+        front.invalidate_front_compute_state(&mut sink);
+        front.invalidate_front_compute_state(&mut sink);
+        assert!(!front.front_compute_state_valid);
+        assert!(shared.needs_resync());
+        assert_eq!(sink.notes, vec![5]);
+
+        // Dirty Front shadow state so we prove resync actually overwrites regs and Data RAM.
+        if let Some(reg) = front.front_compute_regs.get_mut(0x20) {
+            *reg = 0xDEAD_BEEF;
+        }
+        if let Some(word) = front.front_compute_turing_mme.data_ram_mut().get_mut(3) {
+            *word = 0xBAD0_CAFE;
+        }
+
+        // Back executes a compute patch while `needs_resync` is active -> publishes snapshot.
+        let mut bus = MockGpuBus::new(0x1000);
+        let mut stats = SubmitStats::default();
+        back.execute_op(
+            BackOp::PatchComputeListState(Box::new(ComputeListPatches {
+                clear_pending_macro: true,
+                macro_params_prefix: Vec::new(),
+                regs: vec![(0x20, 0x1234_5678)],
+                dram: vec![(3, 0x8765_4321)],
+            })),
+            &mut bus,
+            &mut FailClosed3dSink,
+            None,
+            Some(&mut FailClosedFermi2dSink),
+            &mut stats,
+        )
+        .unwrap();
+
+        front.try_retake_front_qmd_scheduler();
+        assert!(front.front_compute_state_valid);
+        assert!(!shared.needs_resync());
+        assert_eq!(front.front_compute_regs.get(0x20).copied(), Some(0x1234_5678));
+        assert_eq!(
+            front.front_compute_turing_mme.data_ram().get(3).copied(),
+            Some(0x8765_4321)
         );
     }
 }

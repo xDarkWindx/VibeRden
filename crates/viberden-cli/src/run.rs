@@ -30,6 +30,7 @@ use viberden_gpu_core::maxwell::{
     GpuMemoryBus, GpuMemoryReader, KeplerComputeDispatchSnapshot, KeplerComputeSink,
     Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
     MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler,
+    SharedFrontComputeState,
     ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag, SubmitStats, TuringMmeSharedContext,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
@@ -4246,6 +4247,7 @@ struct CliPerfTiming {
     front_qmd_miss_read: u64,
     front_qmd_miss_sched: u64,
     front_qmd_miss_other: u64,
+    front_qmd_state_invalidated: u64,
     /// Acquires passed after their value was already replaced (`SubmitStats::acquires_met_late`).
     acquires_met_late: u64,
     front_land_requests: u64,
@@ -4334,7 +4336,7 @@ impl CliPerfTiming {
         if self.front_batches > 0 {
             let _ = write!(
                 line,
-                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={}/{:.1} acqw={}/{:.1}(other={}/unknown={}) acqm=(queue={}/memory={}) acqp={} qmd=(ok={}/mac={}/rd={}/sch={}/oth={}) acql={} fland={})",
+                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={}/{:.1} acqw={}/{:.1}(other={}/unknown={}) acqm=(queue={}/memory={}) acqp={} qmd=(ok={}/mac={}/rd={}/sch={}/oth={}/inv={}) acql={} fland={})",
                 Millis(self.front_ns),
                 Millis(self.front_wait_ns),
                 self.front_batches,
@@ -4353,6 +4355,7 @@ impl CliPerfTiming {
                 self.front_qmd_miss_read,
                 self.front_qmd_miss_sched,
                 self.front_qmd_miss_other,
+                self.front_qmd_state_invalidated,
                 self.acquires_met_late,
                 self.front_land_requests,
             );
@@ -4882,6 +4885,10 @@ impl CliGpuExecDiagnostics {
             .perf_timing
             .front_qmd_miss_other
             .saturating_add(diag.qmd_miss_other);
+        self.perf_timing.front_qmd_state_invalidated = self
+            .perf_timing
+            .front_qmd_state_invalidated
+            .saturating_add(diag.qmd_state_invalidated);
         self.perf_timing.front_land_requests = self
             .perf_timing
             .front_land_requests
@@ -6667,6 +6674,7 @@ enum BackStageMsg {
         channel_fd: i32,
         turing_ctx: Arc<Mutex<TuringMmeSharedContext>>,
         qmd_sched: Arc<Mutex<NativeQmdScheduler>>,
+        compute_state: Arc<SharedFrontComputeState>,
         waiters: AcquireWaiters,
     },
     OpBatch {
@@ -7224,6 +7232,7 @@ impl AsyncGpuPipelineBackend {
                             channel_fd,
                             turing_ctx,
                             qmd_sched,
+                            compute_state,
                             waiters,
                         } => {
                             if let Ok(mut exec) = MaxwellBackExecutor::with_shared_contexts(
@@ -7234,6 +7243,7 @@ impl AsyncGpuPipelineBackend {
                             ) {
                                 exec.set_timing_enabled(inner.perf_timing_enabled);
                                 exec.set_acquire_waiters(waiters);
+                                exec.set_back_compute_state(compute_state);
                                 if let Some(ref table) = back_list_slots {
                                     exec.set_list_slots(Arc::clone(table));
                                 }
@@ -8006,6 +8016,9 @@ impl AsyncGpuPipelineBackend {
                                         let waiters = waiters.in_space(job.as_view.address_space());
                                         exec.set_acquire_waiters(waiters.clone());
                                         exec.set_back_qmd_scheduler(Arc::clone(&qmd_sched));
+                                        let compute_state =
+                                            Arc::new(SharedFrontComputeState::default());
+                                        exec.set_back_compute_state(Arc::clone(&compute_state));
                                         if let Some(ref table) = front_list_slots {
                                             exec.set_list_slots(Arc::clone(table));
                                         }
@@ -8015,6 +8028,7 @@ impl AsyncGpuPipelineBackend {
                                                 channel_fd: job.channel_fd,
                                                 turing_ctx,
                                                 qmd_sched: Arc::clone(&qmd_sched),
+                                                compute_state,
                                                 waiters,
                                             })
                                             .is_ok()

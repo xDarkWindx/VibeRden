@@ -68,6 +68,7 @@ pub struct QueuedFrontDiag {
     pub qmd_miss_read: u64,
     pub qmd_miss_sched: u64,
     pub qmd_miss_other: u64,
+    pub qmd_state_invalidated: u64,
 }
 
 impl QueuedFrontDiag {
@@ -101,6 +102,9 @@ impl QueuedFrontDiag {
         self.qmd_miss_read = self.qmd_miss_read.saturating_add(other.qmd_miss_read);
         self.qmd_miss_sched = self.qmd_miss_sched.saturating_add(other.qmd_miss_sched);
         self.qmd_miss_other = self.qmd_miss_other.saturating_add(other.qmd_miss_other);
+        self.qmd_state_invalidated = self
+            .qmd_state_invalidated
+            .saturating_add(other.qmd_state_invalidated);
     }
 }
 
@@ -1086,6 +1090,9 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             1 => self.diag.qmd_miss_macro = self.diag.qmd_miss_macro.saturating_add(1),
             2 => self.diag.qmd_miss_read = self.diag.qmd_miss_read.saturating_add(1),
             3 => self.diag.qmd_miss_sched = self.diag.qmd_miss_sched.saturating_add(1),
+            5 => {
+                self.diag.qmd_state_invalidated = self.diag.qmd_state_invalidated.saturating_add(1);
+            }
             _ => self.diag.qmd_miss_other = self.diag.qmd_miss_other.saturating_add(1),
         }
     }

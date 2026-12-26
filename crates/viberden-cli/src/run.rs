@@ -4889,11 +4889,11 @@ impl CliPerfTiming {
             Millis(self.core_dma_i2m_ns),
             Millis(self.core_2d_ns),
             Millis(self.core_comp_ns),
+            Millis(self.async_flush_ns),
             Millis(self.back_rep_ns),
             Millis(self.back_list_ns),
             Millis(self.back_sem_ns),
             Millis(self.back_dapp_ns),
-            Millis(self.async_flush_ns),
             Millis(self.compute_ns),
             Millis(self.compute_land_ns),
             Millis(self.blit2d_ns),
@@ -27306,6 +27306,19 @@ mod tests {
         assert!(line.contains("gpfifo=1.2 (calls=0"), "{line}");
         assert!(line.contains("s3d=- core=fe:-/3f:-"), "{line}");
         assert!(line.contains("b_other=(rep=- lst=- sem=- dapp=-)"), "{line}");
+        let nonzero_line = super::CliPerfTiming {
+            async_flush_ns: 1_100_000,
+            back_rep_ns: 2_100_000,
+            back_list_ns: 3_100_000,
+            back_sem_ns: 4_100_000,
+            back_dapp_ns: 5_100_000,
+            ..Default::default()
+        }
+        .format_cli_line();
+        assert!(
+            nonzero_line.contains("/af:1.1) b_other=(rep=2.1 lst=3.1 sem=4.1 dapp=5.1)"),
+            "{nonzero_line}"
+        );
         let vk_line = super::CliPerfTiming::format_vk3d_line(&viberden_gpu_vk::Vk3dPerfSnapshot {
             wk_clear_ns: 1_500_000,
             wk_sub_ns: 2_250_000,

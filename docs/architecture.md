@@ -672,8 +672,14 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
      recusa o pouso antecipado (contado em `early_land_blocked_in_flight_overlay`) e pousos
      síncronos consideram ambos. Num pouso na posição `P` (por `Imagens`, falha de página da CPU,
      `Dados` ou pouso antecipado no `VulkanWorker`), para cada byte devolvido pela GPU:
-     1. coberto por run de *overlay* com `start_op <= P`: **descarta** — a RAM já contém o valor
-        mais novo gravado pela CPU;
+     1. coberto por run de *overlay* com `start_op <= P` **cujo `Patch` ainda não havia sido
+        aplicado no buffer quando o `VulkanWorker` fez a leitura** (`patch_seq >
+        applied_overlay_patch_seq` ou ainda em `pending_overlays`): **descarta** — a RAM já contém o
+        valor mais novo gravado pela CPU. Se o `Patch` já estava aplicado no buffer antes da leitura
+        (`patch_seq <= applied_overlay_patch_seq`), o byte devolvido pela GPU já incorpora o
+        *overlay* e qualquer escrita posterior da GPU sobre ele, seguindo então a regra normal (vai
+        para a RAM ou, se coberto por *overlay* mais novo `start_op > P`, corrige a entrada
+        correspondente no `UndoJournal`);
      2. coberto apenas por runs de *overlay* com `start_op > P`: grava nos `"bytes anteriores"` da
         **primeira** entrada do `UndoJournal` para aquele byte com `op_seq > P` (e **não** na RAM,
         que já tem o valor de `> P`) — assim `Imagens` em `P` vê o byte da GPU pelo diário sem
@@ -707,8 +713,9 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
    espera porque `Dados` seguiu em frente, **não** persiga o novo valor (evita inanição da CPU):
    pouse na posição já alcançada (`images_seq`) e mantenha a página como produtora, como na regra 4.
    **Mesma regra do diário para qualquer pouso:** os três casos da regra 3 (descartar GPU sob
-   `start_op <= P`, gravar GPU sob `start_op > P` na primeira entrada `> P` do `UndoJournal` sem
-   tocar a RAM, gravar GPU sem run na RAM) valem para todo pouso (`Imagens`, falha de página da CPU,
+   `start_op <= P` apenas quando o `Patch` ainda não estava aplicado na leitura do `VulkanWorker`,
+   gravar GPU sob `start_op > P` na primeira entrada `> P` do `UndoJournal` sem tocar a RAM, gravar
+   GPU sem run não aplicado na RAM) valem para todo pouso (`Imagens`, falha de página da CPU,
    `Dados` e pouso antecipado no `VulkanWorker`), sem criar entradas novas no diário e mantendo
    leituras futuras de `Imagens` em `P < start_op` corretas. `Drain` atravessa os dois estágios. Desde o primeiro dia,
    contadores dedicados registram: (a) em cada pouso pedido por `Dados`, a distância

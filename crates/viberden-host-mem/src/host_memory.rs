@@ -1466,6 +1466,11 @@ impl<T, L> HostMemory<T, L> {
             .store(enabled, Ordering::Release);
     }
 
+    #[must_use]
+    pub fn producer_cpu_write_overlay(&self) -> bool {
+        self.producer_cpu_write_overlay.load(Ordering::Acquire)
+    }
+
     /// Returns `(read_lands, write_lands, overlay_hits, overlay_fallbacks)`.
     #[must_use]
     pub fn producer_access_diag(&self) -> (u64, u64, u64, u64) {

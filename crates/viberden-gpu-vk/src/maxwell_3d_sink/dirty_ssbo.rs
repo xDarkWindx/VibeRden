@@ -475,6 +475,57 @@ impl DirtySsboIndex {
             return false;
         }
         let mut guard = self.records();
+        if let &[(pa, bytes)] = writes {
+            if bytes.is_empty() {
+                return true;
+            }
+            let Some((record, rel_off, available)) = guard.sole_at(pa) else {
+                self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+            if (bytes.len() as u64) <= available {
+                if record.lands_early() {
+                    self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                let content_id = record.content_id;
+                let mut merged = false;
+                if let Some(record) = guard.get_mut(content_id) {
+                    for (prev_off, prev_bytes) in record.pending_overlays.iter_mut().rev().take(4) {
+                        if *prev_off == rel_off && prev_bytes.len() == bytes.len() {
+                            prev_bytes.copy_from_slice(bytes);
+                            merged = true;
+                            break;
+                        }
+                        if prev_off.saturating_add(prev_bytes.len() as u64) == rel_off
+                            && prev_bytes.len().saturating_add(bytes.len())
+                                <= MAX_COALESCED_SSBO_OVERLAY_BYTES
+                        {
+                            prev_bytes.extend_from_slice(bytes);
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
+                if !merged {
+                    let total_existing: usize = if self.has_pending_overlays() {
+                        guard.iter().map(|r| r.pending_overlays.len()).sum()
+                    } else {
+                        0
+                    };
+                    if total_existing.saturating_add(1) > MAX_PENDING_SSBO_OVERLAYS {
+                        self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    if let Some(record) = guard.get_mut(content_id) {
+                        record.pending_overlays.push((rel_off, bytes.to_vec()));
+                    }
+                }
+                self.has_pending_overlays.store(true, Ordering::Release);
+                self.overlay_hits.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
         let mut total_existing: usize = if self.has_pending_overlays() {
             guard.iter().map(|r| r.pending_overlays.len()).sum()
         } else {
@@ -1579,5 +1630,65 @@ mod tests {
         assert!(idx.is_in_read_history(0x1000_0000));
         idx.on_submit_boundary(204);
         assert!(!idx.is_in_read_history(0x1000_0000));
+    }
+
+    #[test]
+    fn single_write_overlay_fast_path_coalesces_and_enforces_limits() {
+        const PA_BASE: u64 = 0x80_0000;
+        let idx = DirtySsboIndex::default();
+        // Dirty record holds 2 contiguous pages with 12-byte exact dirty span at offset 0.
+        idx.insert_dirty_spans(
+            0x2_0000_0000,
+            7,
+            1,
+            &[(0, 0x2000)],
+            &[(0, 0x0C)],
+            &[(0, PA_BASE, 0x1000), (0x1000, PA_BASE + 0x1000, 0x1000)],
+        );
+
+        // 1) Disjoint same-page write overlays cleanly via single-write fast path.
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x100, &[0xAA; 16])]));
+        // 2) Exact-range overwrite coalesces in place without growing entry count.
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x100, &[0xBB; 16])]));
+        // 3) Sequential append coalesces onto the previous entry.
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x110, &[0xCC; 8])]));
+        // 4) Unowned address fails cleanly.
+        assert!(!idx.try_record_overlays(&[(PA_BASE + 0x9000, &[0x11; 4])]));
+        // 5) Write across the page boundary inside the single record (merges via fast path).
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0xFF0, &[0xDD; 0x20])]));
+        // 6) Multi-write slice goes through the general loop.
+        assert!(idx.try_record_overlays(&[
+            (PA_BASE + 0x300, &[0x12; 4]),
+            (PA_BASE + 0x1300, &[0x34; 4])
+        ]));
+        assert_eq!(idx.records().get(7).unwrap().pending_overlays.len(), 4);
+        // 7) Verify coalesced contents.
+        let taken = idx.take_overlays_for(7);
+        assert_eq!(taken.len(), 4);
+        assert_eq!(taken[0].0, 0x100);
+        let mut expected = vec![0xBB; 16];
+        expected.extend_from_slice(&[0xCC; 8]);
+        assert_eq!(taken[0].1, expected);
+        assert_eq!(taken[1], (0xFF0, vec![0xDD; 0x20]));
+        assert_eq!(taken[2], (0x300, vec![0x12; 4]));
+        assert_eq!(taken[3], (0x1300, vec![0x34; 4]));
+
+        // 7) `lands_early` rejects single-write overlays.
+        assert!(idx.begin_early_land(7, 1, &[(0, 0x1000)], &[]).is_some());
+        assert!(!idx.try_record_overlays(&[(PA_BASE + 0x200, &[0xEE; 4])]));
+        idx.finish_early_land(7, 1, &[(0, 0x1000)], false);
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x200, &[0xEE; 4])]));
+        let _ = idx.take_overlays_for(7);
+
+        // 8) Cap enforcement (`MAX_PENDING_SSBO_OVERLAYS`).
+        for i in 0..super::MAX_PENDING_SSBO_OVERLAYS {
+            let off = ((i as u64) * 2) % 0x0FF0;
+            // Disjoint 1-byte writes spaced by 2 bytes won't coalesce after 4 distinct entries.
+            assert!(
+                idx.try_record_overlays(&[(PA_BASE + off, &[i as u8])]),
+                "overlay {i} should succeed"
+            );
+        }
+        assert!(!idx.try_record_overlays(&[(PA_BASE + 0x0FF8, &[0xFF])]));
     }
 }

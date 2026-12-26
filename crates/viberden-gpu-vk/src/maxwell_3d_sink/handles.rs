@@ -392,6 +392,18 @@ impl VkMaxwell3dLandHandle {
         if writes.is_empty() || self.dirty_ssbos.count() == 0 {
             return false;
         }
+        if let &[(pa, bytes)] = writes {
+            if bytes.is_empty() {
+                return false;
+            }
+            if self.dirty_surfaces.overlaps(&[(pa, bytes.len() as u64)]) {
+                self.dirty_ssbos
+                    .overlay_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            return self.dirty_ssbos.try_record_overlays(writes);
+        }
         let mut phys_ranges: Vec<(u64, u64)> = Vec::with_capacity(writes.len());
         for &(pa, bytes) in writes {
             if !bytes.is_empty() {

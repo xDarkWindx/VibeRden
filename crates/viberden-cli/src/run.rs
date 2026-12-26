@@ -2456,6 +2456,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         gpu_va: GpuVAddr,
         len: usize,
         is_write: bool,
+        write_src: Option<&[u8]>,
     ) -> Result<(), GpuExecError> {
         let has_dirty = self
             .land_handle
@@ -2507,6 +2508,40 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         if let (Some((phys_ranges, land_surfaces, land_ssbos)), Some(handle)) =
             (to_land, self.land_handle)
         {
+            if is_write && !land_surfaces && land_ssbos {
+                if self.guards.len() == 1
+                    && self
+                        .guards
+                        .first()
+                        .is_some_and(|g| g.host().producer_cpu_write_overlay())
+                {
+                    // Delegate to `write_bytes_draining_full_log` -> `prepare_write_phase1`,
+                    // which overlays once under `SessionCoherenceGate` or lands on fallback.
+                    return Ok(());
+                }
+                if self.guards.is_empty()
+                    && let Some(src) = write_src
+                {
+                    let mut writes: Vec<(u64, &[u8])> = Vec::with_capacity(phys_ranges.len());
+                    let mut rem = src;
+                    let mut exact_fit = true;
+                    for &(pa, seg_len) in &phys_ranges {
+                        let Ok(seg_usize) = usize::try_from(seg_len) else {
+                            exact_fit = false;
+                            break;
+                        };
+                        let Some((head, tail)) = rem.split_at_checked(seg_usize) else {
+                            exact_fit = false;
+                            break;
+                        };
+                        writes.push((pa, head));
+                        rem = tail;
+                    }
+                    if exact_fit && rem.is_empty() && handle.try_overlay_cpu_writes(&writes) {
+                        return Ok(());
+                    }
+                }
+            }
             let by = if is_write { "gpu write" } else { "gpu read" };
             if self.guards.is_empty() {
                 if land_surfaces {
@@ -2812,7 +2847,7 @@ impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
                             && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
                 });
                 if needs_land {
-                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false)?;
+                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false, None)?;
                 }
                 if let Some(primary) = self.guards.first()
                     && primary
@@ -2824,7 +2859,7 @@ impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
                 }
             }
         }
-        self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false)?;
+        self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false, None)?;
         let total_len = ByteLen::new(u64::try_from(dst.len()).unwrap_or(u64::MAX));
         let Some(primary) = self.guards.first_mut() else {
             return Err(GpuExecError::UnmappedGpuVa {
@@ -2928,7 +2963,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                             && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
                 });
                 if needs_land {
-                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false)?;
+                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false, None)?;
                 }
                 if let Some(primary) = self.guards.first()
                     && primary
@@ -3122,6 +3157,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 return self.increment_syncpoint(id_u32);
             }
         }
+        let mut skip_inline_write = false;
         if self.guards.len() == 1
             && let Ok(len_u64) = u64::try_from(src.len())
             && len_u64 > 0
@@ -3137,15 +3173,37 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 )
             };
             if let Some((phys_start, _, true, host_inval)) = span_hit {
-                let needs_land = self.land_handle.as_ref().is_some_and(|h| {
-                    let single = [(phys_start, len_u64)];
-                    (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
-                        || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
-                });
-                if needs_land {
-                    self.flush_overlapping_resident_surfaces(gpu_va, src.len(), true)?;
+                let (land_surfaces, land_ssbos) =
+                    self.land_handle.as_ref().map_or((false, false), |h| {
+                        let single = [(phys_start, len_u64)];
+                        (
+                            h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single),
+                            h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single),
+                        )
+                    });
+                if land_surfaces || land_ssbos {
+                    if !land_surfaces
+                        && land_ssbos
+                        && self
+                            .guards
+                            .first()
+                            .is_some_and(|g| g.host().producer_cpu_write_overlay())
+                    {
+                        // Do not call `try_write_physical_gpu_inline`: its `skip_if_equal`
+                        // returns before checking producer pages. Let `write_bytes_draining_full_log`
+                        // overlay or land atomically under `SessionCoherenceGate`.
+                        skip_inline_write = true;
+                    } else {
+                        self.flush_overlapping_resident_surfaces(
+                            gpu_va,
+                            src.len(),
+                            true,
+                            Some(src),
+                        )?;
+                    }
                 }
-                if let Some(primary) = self.guards.first()
+                if !skip_inline_write
+                    && let Some(primary) = self.guards.first()
                     && let Ok(true) = primary.try_write_physical_gpu_inline(
                         GuestPAddr::new(phys_start),
                         src,
@@ -3157,7 +3215,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 }
             }
         }
-        self.flush_overlapping_resident_surfaces(gpu_va, src.len(), true)?;
+        if !skip_inline_write {
+            self.flush_overlapping_resident_surfaces(gpu_va, src.len(), true, Some(src))?;
+        }
         let total_len = ByteLen::new(u64::try_from(src.len()).unwrap_or(u64::MAX));
         if self.guards.is_empty() {
             return Err(GpuExecError::UnmappedGpuVa {

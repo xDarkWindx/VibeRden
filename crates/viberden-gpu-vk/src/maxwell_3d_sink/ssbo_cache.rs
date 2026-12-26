@@ -112,6 +112,7 @@ struct SsboHotPage {
     len: usize,
     shadow: Box<[u8]>,
     clean_submits: u16,
+    last_clean_submit_seq: u64,
     /// `SsboContentCache::submit_seq` at which this hot page was last verified against
     /// `hot_region_epochs` captured on `entry.hot_regions_submit_seq`.
     checked_submit_seq: u64,
@@ -1068,7 +1069,8 @@ impl SsboContentCache {
                         hot.checked_submit_seq = cur_submit_seq;
                     } else {
                         hot.checked_submit_seq = cur_submit_seq;
-                        if is_new_submit {
+                        if is_new_submit && hot.last_clean_submit_seq != cur_submit_seq {
+                            hot.last_clean_submit_seq = cur_submit_seq;
                             hot.clean_submits = hot.clean_submits.saturating_add(1);
                             if hot.clean_submits >= SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS {
                                 cooled.push((idx, vec![(start, end)]));
@@ -1748,6 +1750,7 @@ impl SsboContentCache {
                             len: len_u,
                             shadow: buf.into_boxed_slice(),
                             clean_submits: 0,
+                            last_clean_submit_seq: 0,
                             checked_submit_seq: 0,
                         },
                     );
@@ -2791,6 +2794,7 @@ impl SsboContentCache {
                                                     len: len_u,
                                                     shadow: buf.into_boxed_slice(),
                                                     clean_submits: 0,
+                                                    last_clean_submit_seq: 0,
                                                     checked_submit_seq: 0,
                                                 },
                                             );
@@ -3354,6 +3358,7 @@ mod ssbo_fastpath_tests {
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
                 clean_submits: 0,
+                last_clean_submit_seq: 0,
                 checked_submit_seq: cache.submit_seq,
             }],
             hot_page_stamps: vec![(hot_pg, ContentEpoch::new(1))],
@@ -3464,6 +3469,7 @@ mod ssbo_fastpath_tests {
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
                 clean_submits: 0,
+                last_clean_submit_seq: 0,
                 checked_submit_seq: 0,
             }],
             hot_page_stamps: vec![(p_pg, ContentEpoch::new(1))],
@@ -3507,6 +3513,7 @@ mod ssbo_fastpath_tests {
                     len: 4096,
                     shadow: vec![0x33u8; 4096].into_boxed_slice(),
                     clean_submits: 0,
+                    last_clean_submit_seq: 0,
                     checked_submit_seq: 0,
                 },
             );
@@ -3528,6 +3535,22 @@ mod ssbo_fastpath_tests {
         );
         let host = cache.entries.get(&base).unwrap().bytes.as_ref().unwrap();
         assert_eq!(&host[0x20..0x30], &[0xAB; 16]);
+
+        // Unchanged mid-submit recapture on Q in the same submit S must NOT increment clean_submits twice.
+        if let Some(e) = cache.entries.get_mut(&base) {
+            e.forget_hot_page_regions();
+        }
+        cache.refresh_hot_pages_if_needed(base, &(4096..8192), None, &mut bus);
+        let q_clean = cache
+            .entries
+            .get(&base)
+            .unwrap()
+            .hot_pages
+            .iter()
+            .find(|h| h.page == q_pg)
+            .unwrap()
+            .clean_submits;
+        assert_eq!(q_clean, 1, "clean_submits must count at most once per submit");
     }
 
     #[test]
@@ -3569,6 +3592,7 @@ mod ssbo_fastpath_tests {
                     len: 4096,
                     shadow: vec![0x33u8; 4096].into_boxed_slice(),
                     clean_submits: 0,
+                    last_clean_submit_seq: 0,
                     checked_submit_seq: 0,
                 },
                 SsboHotPage {
@@ -3578,6 +3602,7 @@ mod ssbo_fastpath_tests {
                     len: 4096,
                     shadow: vec![0x33u8; 4096].into_boxed_slice(),
                     clean_submits: 0,
+                    last_clean_submit_seq: 0,
                     checked_submit_seq: 0,
                 },
             ],
@@ -3679,6 +3704,7 @@ mod ssbo_fastpath_tests {
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
                 clean_submits: 0,
+                last_clean_submit_seq: 0,
                 checked_submit_seq: cache.submit_seq,
             }],
             hot_page_stamps: vec![(hot_pg, ContentEpoch::new(1))],
@@ -3771,6 +3797,7 @@ mod ssbo_fastpath_tests {
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
                 clean_submits: 0,
+                last_clean_submit_seq: 0,
                 checked_submit_seq: cache.submit_seq,
             }],
             hot_page_stamps: vec![(hot_pg, ContentEpoch::new(1))],
@@ -6561,6 +6588,7 @@ mod hot_page_tests {
                 len: 0x1000,
                 shadow: vec![0x11u8; 0x1000].into_boxed_slice(),
                 clean_submits: 0,
+                last_clean_submit_seq: 0,
                 checked_submit_seq: cache.submit_seq,
             }],
             hot_page_stamps: vec![(hot_pg, ContentEpoch::new(1))],

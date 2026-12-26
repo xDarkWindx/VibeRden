@@ -4161,7 +4161,6 @@ impl PageLedger {
         slot.latest_fence_seq = slot.latest_fence_seq.max(added.latest_fence_seq);
         rec.producers_in_ram = false;
         rec.visibility = VisibilityState::DeviceDirty;
-        self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
         Some(stayed_noaccess)
     }
 
@@ -4199,7 +4198,6 @@ impl PageLedger {
         rec.reset_volatile_streaks();
         rec.producers_in_ram = false;
         rec.visibility = VisibilityState::DeviceDirty;
-        self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
         Some(stayed_noaccess)
     }
 
@@ -9952,5 +9950,56 @@ mod tests {
         ledger.flush_dirty_page_stamps(|pg, _| d2.push(pg.get()));
         assert_eq!(d2, vec![0]);
         assert!(ledger.packed_page_stamp(PageIndex::new(0)) > 0);
+    }
+
+    #[test]
+    fn producer_fast_paths_skip_redundant_stamp_mirror_dirty_marks() {
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let mut ledger = PageLedger::new(16, hp, PageRewatchConfig::Always).unwrap();
+        let p = PageIndex::new(3);
+        let pa = GuestPAddr::new(3 * GUEST_PAGE_SIZE);
+        let owner_a = ProducerOwner::Image(ImageHandle::from_raw_parts(1, 1).unwrap());
+        let owner_b = ProducerOwner::Image(ImageHandle::from_raw_parts(2, 1).unwrap());
+
+        // Non-Producer -> Producer MUST dirty the stamp mirror range.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                pa,
+                ByteLen::new(GUEST_PAGE_SIZE),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        assert!(ledger.has_dirty_stamp_ranges());
+        let stamp_before = ledger.packed_page_stamp(p);
+        ledger.flush_dirty_page_stamps(|_, _| {});
+        assert!(!ledger.has_dirty_stamp_ranges());
+
+        // Adding owner_b onto an already-Producer page takes `apply_added_owner_producer_page`.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_b,
+                pa,
+                ByteLen::new(GUEST_PAGE_SIZE),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        assert_eq!(ledger.packed_page_stamp(p), stamp_before);
+        assert!(!ledger.has_dirty_stamp_ranges());
+
+        // Updating owner_a on an already-Producer page takes `apply_existing_owner_producer_page`.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                pa,
+                ByteLen::new(GUEST_PAGE_SIZE),
+                WorkSeq::new(3),
+                GpuFenceSeq::new(3),
+            )
+            .unwrap();
+        assert_eq!(ledger.packed_page_stamp(p), stamp_before);
+        assert!(!ledger.has_dirty_stamp_ranges());
     }
 }

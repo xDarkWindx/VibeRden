@@ -8037,3 +8037,41 @@ fn a_batch_of_more_constants_than_there_is_room_for_is_left_to_the_caller() {
     assert_eq!((done, dirty), (Some(3), [0, 1, 2]));
     assert_eq!((bytes[0], bytes[8], bytes[16]), (1, 2, 3));
 }
+
+#[test]
+fn inline_batch_bumps_each_region_epoch_once_after_writes() {
+    let config = small_config(8, 4, 16, 2);
+    let host = HostMemory::new(config, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let writer = WriterId::HleService(1);
+    host.register_writer(writer).unwrap();
+    let before_reg0 = host.physical_region_write_epoch(0).unwrap();
+    let before_begun = host.begun_write_epoch();
+    let b1 = [0x11_u8; 4];
+    let b2 = [0x22_u8; 4];
+    let b3 = [0x33_u8; 4];
+    let batch = [
+        (GuestPAddr::new(PAGE), &b1[..]),
+        (GuestPAddr::new(PAGE + 0x100), &b2[..]),
+        (GuestPAddr::new(PAGE + 0x1000), &b3[..]),
+    ];
+    let mut dirty = [usize::MAX; 4];
+    let done = host
+        .try_write_physical_gpu_inline_cbuf_batch(&batch, writer, true, &mut dirty, || true)
+        .unwrap();
+    assert_eq!(done, Some(3));
+    assert_eq!(&dirty[..3], &[0, 1, 2]);
+    assert_eq!(host.physical_region_write_epoch(0).unwrap(), before_reg0 + 1);
+    assert_eq!(host.begun_write_epoch(), before_begun + 1);
+    assert_eq!(
+        read_phys_vec(host.device_memory(), GuestPAddr::new(PAGE), 4),
+        b1
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), GuestPAddr::new(PAGE + 0x100), 4),
+        b2
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), GuestPAddr::new(PAGE + 0x1000), 4),
+        b3
+    );
+}

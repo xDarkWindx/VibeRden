@@ -4014,8 +4014,9 @@ impl<T, L> HostMemory<T, L> {
         let write_kind = emulator_write_kind_for_writer(origin);
         let frame_id = state.current_frame_id;
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
-        let mut changed_pages: Vec<PageIndex> = Vec::new();
-        let mut last_single_reg: Option<usize> = None;
+        let mut changed_stack = [PageIndex::new(0); 16];
+        let mut changed_len = 0usize;
+        let mut changed_overflow: Vec<PageIndex> = Vec::new();
         for (dirty_pos, &(paddr, len, start_page, end_page, idx)) in dirty_slice.iter().enumerate()
         {
             let Some(&(_, src)) = writes.get(idx) else {
@@ -4044,32 +4045,24 @@ impl<T, L> HostMemory<T, L> {
                     let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
                     let count = tr.host_page_count.saturating_mul(guest_per_host);
                     for p in p0..p0.saturating_add(count) {
-                        changed_pages.push(PageIndex::new(p));
+                        let pg = PageIndex::new(p);
+                        if changed_overflow.is_empty()
+                            && let Some(slot) = changed_stack.get_mut(changed_len)
+                        {
+                            *slot = pg;
+                            changed_len = changed_len.saturating_add(1);
+                        } else {
+                            if changed_overflow.is_empty() {
+                                changed_overflow
+                                    .extend_from_slice(changed_stack.get(..changed_len).unwrap_or(&[]));
+                            }
+                            changed_overflow.push(pg);
+                        }
                     }
                 }
             }
             if !cleared_pages.is_empty() {
                 self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
-            }
-            let r_start = usize::try_from(paddr.get() >> REGION_WRITE_EPOCH_SHIFT).ok();
-            let r_end = usize::try_from(
-                paddr
-                    .get()
-                    .saturating_add(len.get())
-                    .saturating_sub(1)
-                    >> REGION_WRITE_EPOCH_SHIFT,
-            )
-            .ok();
-            if let (Some(rs), Some(re)) = (r_start, r_end)
-                && rs == re
-            {
-                if last_single_reg != Some(rs) {
-                    self.bump_region_write_epochs(&mut state.ledger, paddr, len);
-                    last_single_reg = Some(rs);
-                }
-            } else {
-                self.bump_region_write_epochs(&mut state.ledger, paddr, len);
-                last_single_reg = None;
             }
             if !discard_log {
                 let _ = state
@@ -4082,22 +4075,101 @@ impl<T, L> HostMemory<T, L> {
                 *slot = idx;
             }
         }
-        if !changed_pages.is_empty()
+        if (changed_len > 0 || !changed_overflow.is_empty())
             && let Some(binding) = &self.fastmem
         {
             sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
-            changed_pages.sort_unstable();
-            changed_pages.dedup();
             let reserved_pages = self.trapped_reservation_pages();
+            let changed_slice = if !changed_overflow.is_empty() {
+                changed_overflow.sort_unstable();
+                changed_overflow.dedup();
+                changed_overflow.as_slice()
+            } else {
+                let s = changed_stack.get_mut(..changed_len).unwrap_or(&mut []);
+                s.sort_unstable();
+                let mut write = 0usize;
+                for read in 0..s.len() {
+                    if write == 0 || s.get(read) != s.get(write.saturating_sub(1)) {
+                        if let Some(&val) = s.get(read)
+                            && let Some(dst) = s.get_mut(write)
+                        {
+                            *dst = val;
+                        }
+                        write = write.saturating_add(1);
+                    }
+                }
+                s.get(..write).unwrap_or(&[])
+            };
             let _ = sync_shared_fastmem_for_physical_pages(
                 binding,
                 &self.device_memory,
                 &state.ledger,
                 &reserved_pages,
-                &changed_pages,
+                changed_slice,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
             );
+        }
+        // Bump each unique touched region ONCE strictly after every write, ledger update, and
+        // fastmem sync in the batch has settled (`settled_write_epoch` contract).
+        sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
+        if !self.region_write_epochs.is_empty() {
+            let max_idx = self.region_write_epochs.len().saturating_sub(1);
+            let mut reg_stack = [0usize; 16];
+            let mut reg_len = 0usize;
+            let mut reg_overflow: Vec<usize> = Vec::new();
+            let mut record_reg = |reg: usize| {
+                let present = if reg_overflow.is_empty() {
+                    reg_stack.get(..reg_len).unwrap_or(&[]).contains(&reg)
+                } else {
+                    reg_overflow.contains(&reg)
+                };
+                if present {
+                    return;
+                }
+                if reg_overflow.is_empty()
+                    && let Some(slot) = reg_stack.get_mut(reg_len)
+                {
+                    *slot = reg;
+                    reg_len = reg_len.saturating_add(1);
+                } else {
+                    if reg_overflow.is_empty() {
+                        reg_overflow.extend_from_slice(reg_stack.get(..reg_len).unwrap_or(&[]));
+                    }
+                    reg_overflow.push(reg);
+                }
+            };
+            for &(paddr, len, ..) in dirty_slice {
+                if len.get() == 0 {
+                    continue;
+                }
+                let start = paddr.get();
+                let end = start.saturating_add(len.get()).saturating_sub(1);
+                let start_region =
+                    usize::try_from(start >> REGION_WRITE_EPOCH_SHIFT).unwrap_or(usize::MAX);
+                if start_region > max_idx {
+                    continue;
+                }
+                let end_region = usize::try_from(end >> REGION_WRITE_EPOCH_SHIFT)
+                    .unwrap_or(max_idx)
+                    .min(max_idx);
+                for reg in start_region..=end_region {
+                    record_reg(reg);
+                }
+            }
+            let regs = if reg_overflow.is_empty() {
+                reg_stack.get(..reg_len).unwrap_or(&[])
+            } else {
+                reg_overflow.as_slice()
+            };
+            if !regs.is_empty() {
+                self.begun_write_epoch.fetch_add(1, Ordering::Release);
+                for &idx in regs {
+                    if let Some(slot) = self.region_write_epochs.get(idx) {
+                        slot.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
         }
         self.sync_armed_invalidation_epoch(&mut state.ledger);
         if bump_non_inline {

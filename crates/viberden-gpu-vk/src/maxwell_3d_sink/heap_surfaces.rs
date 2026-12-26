@@ -178,6 +178,7 @@ impl CachedBindlessHeapState {
         if !everything && changed.0.is_empty() {
             return Ok(self.no_rematched_slots());
         }
+        self.last_hit_fast_stamp = None;
         self.deferred_dirty_writes.clear();
         let touched = |ranges: &[(u64, u64)]| everything || changed.overlap(ranges);
         let there: Vec<&ResidentSurfaceSnapshot> = surfaces
@@ -286,6 +287,7 @@ impl CachedBindlessHeapState {
     }
 
     pub(super) fn refresh_followed_clean_keys(&mut self, surfaces: &SurfaceList) {
+        self.last_hit_fast_stamp = None;
         self.followed_clean_keys.clear();
         let mut follows = false;
         let mut overflow_keys = false;
@@ -325,6 +327,7 @@ impl CachedBindlessHeapState {
         new: &RematchedSlots,
         active_write_ranges: &[(u64, u64)],
     ) -> Vec<ResidentTexBinding> {
+        self.last_hit_fast_stamp = None;
         let mut bindings = Vec::new();
         self.last_drawn.clear();
         for at in std::mem::take(&mut self.dirty_crop_slots) {

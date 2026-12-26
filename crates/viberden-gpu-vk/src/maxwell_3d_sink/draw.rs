@@ -2956,6 +2956,7 @@ impl VkMaxwell3dSink {
                                 raw_host_epoch: pre_raw_host,
                                 last_raw_gmmu: pre_raw_gmmu,
                                 last_raw_host: pre_raw_host,
+                                last_hit_fast_stamp: None,
                                 mirror_epoch: listed.mirror,
                                 topology_epoch: listed.topology,
                                 land_epoch: listed.land,

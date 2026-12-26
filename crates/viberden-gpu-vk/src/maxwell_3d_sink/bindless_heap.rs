@@ -1331,6 +1331,23 @@ pub(super) struct CropMipInterval {
     pub(super) vec_idx: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BindlessHeapFastStamp {
+    header_pool: Maxwell3dDescriptorPool,
+    sampler_pool: Maxwell3dDescriptorPool,
+    via_header_index: bool,
+    mirror_epoch: u64,
+    topology_epoch: u64,
+    land_epoch: u64,
+    submit_seq: u64,
+    gmmu_raw: Option<u64>,
+    host_raw: Option<u64>,
+    armed: Option<u64>,
+    global: Option<u64>,
+    non_inline: Option<u64>,
+    inline_seq: u64,
+}
+
 pub(super) struct CachedBindlessHeapState {
     pub(super) header_pool: Maxwell3dDescriptorPool,
     pub(super) sampler_pool: Maxwell3dDescriptorPool,
@@ -1353,6 +1370,8 @@ pub(super) struct CachedBindlessHeapState {
     /// Last raw mapping epochs observed so `effective_mapping_epochs` is skipped on unchanged draws.
     pub(super) last_raw_gmmu: Option<u64>,
     pub(super) last_raw_host: Option<u64>,
+    /// O(1) stamp of the last `HitNone` outcome when no crop/mip-chain slots are dirty.
+    pub(super) last_hit_fast_stamp: Option<BindlessHeapFastStamp>,
     pub(super) mirror_epoch: u64,
     pub(super) topology_epoch: u64,
     pub(super) land_epoch: u64,
@@ -1544,6 +1563,7 @@ pub(super) struct CoveredTexture {
 impl CachedBindlessHeapState {
     #[inline]
     pub(super) fn refresh_has_crop_slots(&mut self) {
+        self.last_hit_fast_stamp = None;
         self.last_drawn.clear();
         self.deferred_dirty_writes.clear();
         self.crop_slot_indices.clear();
@@ -1607,6 +1627,7 @@ impl CachedBindlessHeapState {
         seen: WritesSeen,
         bus: &dyn GpuMemoryBus,
     ) {
+        self.last_hit_fast_stamp = None;
         let slot = texture.0;
         let stamps = Arc::clone(&texture.4);
         // After a write since then nobody knows whether the texture has it. Its pages tell.
@@ -1658,6 +1679,7 @@ impl CachedBindlessHeapState {
     }
 
     pub(super) fn unwatch(&mut self, slot: u32) {
+        self.last_hit_fast_stamp = None;
         if let Some(&at) = self.watch_of_slot.get(&slot) {
             if let Some(watched) = self.watched_ranges.get_mut(at) {
                 watched.0 = u32::MAX;
@@ -1677,6 +1699,7 @@ impl CachedBindlessHeapState {
         seen: WritesSeen,
         bus: &dyn GpuMemoryBus,
     ) {
+        self.last_hit_fast_stamp = None;
         self.unarmed_watch_regions_dirty = false;
         if self.unarmed_watch_indices.is_empty() {
             self.unarmed_watch_regions = RegionEpochs::None;
@@ -1746,6 +1769,7 @@ impl CachedBindlessHeapState {
             });
         }
         if marked_any {
+            self.last_hit_fast_stamp = None;
             self.deferred_dirty_writes.clear();
         }
     }
@@ -1817,6 +1841,7 @@ impl CachedBindlessHeapState {
             && self.followed_clean_keys.iter().all(is_still_clean)
         {
             self.mirror_epoch = mirror_epoch;
+            self.last_hit_fast_stamp = None;
         }
     }
 
@@ -1880,9 +1905,36 @@ impl CachedBindlessHeapState {
             || self.sampler_pool != sampler_pool
             || self.via_header_index != via_header_index
         {
+            self.last_hit_fast_stamp = None;
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         }
         let ep_snap = bus.bus_epoch_snapshot(false);
+        let cur_inline_seq = inline_epochs.map_or(0, InlinePageEpochTable::seq);
+        let fast_stamp_key = (general_feedback
+            && self.dirty_crop_slots.is_empty()
+            && self.dirty_mip_chain_slots.is_empty()
+            && submit_seq != 0
+            && ep_snap.gmmu_raw.is_some()
+            && ep_snap.global.is_some())
+        .then_some(BindlessHeapFastStamp {
+            header_pool,
+            sampler_pool,
+            via_header_index,
+            mirror_epoch: if self.follows_mirror { mirror_epoch } else { 0 },
+            topology_epoch,
+            land_epoch,
+            submit_seq,
+            gmmu_raw: ep_snap.gmmu_raw,
+            host_raw: ep_snap.host_raw,
+            armed: ep_snap.armed,
+            global: ep_snap.global,
+            non_inline: ep_snap.non_inline,
+            inline_seq: cur_inline_seq,
+        });
+        if fast_stamp_key.is_some() && self.last_hit_fast_stamp == fast_stamp_key {
+            self.last_drawn.clear();
+            return HeapCacheOutcome::HitNone;
+        }
         let cur_raw_gmmu = ep_snap.gmmu_raw;
         let cur_raw_host = ep_snap.host_raw;
         let (mapping_changed, raw_map_changed, cur_gmmu_val, cur_host) =
@@ -1891,6 +1943,7 @@ impl CachedBindlessHeapState {
             } else {
                 let (cur_gmmu_opt, cur_host) = effective_mapping_epochs(bus);
                 let Some(cur_gmmu_val) = cur_gmmu_opt else {
+                    self.last_hit_fast_stamp = None;
                     return HeapCacheOutcome::Miss(HeapMissReason::Other);
                 };
                 let mc = cur_gmmu_val != self.gmmu_gen || cur_host != self.host_epoch;
@@ -1904,7 +1957,6 @@ impl CachedBindlessHeapState {
             };
         let cur_global = ep_snap.global;
         let cur_non_inline = ep_snap.non_inline;
-        let cur_inline_seq = inline_epochs.map_or(0, InlinePageEpochTable::seq);
         let cur_armed = ep_snap.armed;
         let all_heap_armed = self.tic_unarmed_pages.is_empty()
             && self.tsc_unarmed_pages.is_empty()
@@ -2114,9 +2166,11 @@ impl CachedBindlessHeapState {
             && general_feedback
             && dirty_deferred_ok
         {
+            self.last_hit_fast_stamp = fast_stamp_key;
             self.last_drawn.clear();
             return HeapCacheOutcome::HitNone;
         }
+        self.last_hit_fast_stamp = None;
         let writes_seen = WritesSeen::now(bus);
         let mut inval_gpu_vas: Vec<(u64, u64)> = Vec::new();
         let mut inval_phys: Vec<(u64, u64)> = Vec::new();
@@ -3080,10 +3134,12 @@ impl CachedBindlessHeapState {
     }
 
     pub(super) fn patch_tic_slots_in_place(&mut self, slots: &[(u32, [u32; 8])]) {
+        self.last_hit_fast_stamp = None;
         change_pool_words(slots, &mut self.tic_words, &mut self.tic_raw_bytes);
     }
 
     pub(super) fn patch_tsc_slots_in_place(&mut self, slots: &[(u32, [u32; 8])]) {
+        self.last_hit_fast_stamp = None;
         change_pool_words(slots, &mut self.tsc_words, &mut self.tsc_raw_bytes);
     }
 
@@ -3403,6 +3459,7 @@ mod tests {
             raw_host_epoch: Some(1),
             last_raw_gmmu: Some(1),
             last_raw_host: Some(1),
+            last_hit_fast_stamp: None,
             mirror_epoch: 1,
             topology_epoch: 1,
             land_epoch: 1,
@@ -5259,5 +5316,207 @@ mod tests {
             }
             _ => panic!("expected IncrementalPatch after write to unarmed page 1"),
         }
+    }
+
+    #[test]
+    fn fast_stamp_hits_in_o1_and_invalidates_on_epoch_crop_or_submit_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBus {
+            gmmu_gen: u64,
+            armed_ep: u64,
+            global_ep: u64,
+            non_inline_ep: u64,
+            region_checks: AtomicUsize,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for CountingBus {
+            fn read_gpu(&mut self, _va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for CountingBus {
+            fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(self.gmmu_gen)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+                Some((self.gmmu_gen, 1))
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn non_inline_write_epoch(&self) -> Option<u64> {
+                Some(self.non_inline_ep)
+            }
+            fn physical_region_armed_invalidation_epoch(&self, _region_idx: usize) -> Option<u64> {
+                self.region_checks.fetch_add(1, Ordering::Relaxed);
+                Some(1)
+            }
+            fn physical_region_write_epoch(&self, _region_idx: usize) -> Option<u64> {
+                self.region_checks.fetch_add(1, Ordering::Relaxed);
+                Some(1)
+            }
+        }
+
+        let pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(0x1000),
+            limit: 15,
+        };
+        let empty = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(0),
+            limit: 0,
+        };
+        let mut bus = CountingBus {
+            gmmu_gen: 1,
+            armed_ep: 1,
+            global_ep: 1,
+            non_inline_ep: 1,
+            region_checks: AtomicUsize::new(0),
+        };
+        let crop_slot = CachedHeapResidentSlot {
+            slot: 3,
+            handle: None,
+            surface_key: dummy_surface_key(&[(0x5000_0000, 0x1000)]),
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            sampler: Maxwell3dSamplerConfig::default(),
+            copy_extent: Some((64, 64)),
+            crop_dirty: false,
+        };
+        let mut heap = make_test_heap(vec![crop_slot], Vec::new());
+        heap.header_pool = pool;
+        heap.sampler_pool = empty;
+        heap.tic_words = vec![[0u32; 8]; 16];
+        heap.places = HeapPlaces::new(&heap.tic_words);
+        heap.tic_page_stamps = Arc::from([(PageIndex::new(0), ContentEpoch::new(1))]);
+        heap.tic_armed_epoch = Some(1);
+        heap.armed_invalidation_epoch = Some(1);
+        heap.global_write_epoch = Some(1);
+        heap.non_inline_write_epoch = Some(1);
+        heap.refresh_has_crop_slots();
+
+        // First call populates `last_hit_fast_stamp`.
+        let out1 = heap.check_cache(
+            pool,
+            empty,
+            false,
+            1,
+            1,
+            1,
+            &SurfaceList::default(),
+            &[],
+            true,
+            10,
+            &mut bus,
+        );
+        assert!(matches!(out1, HeapCacheOutcome::HitNone));
+        assert!(heap.last_hit_fast_stamp.is_some());
+
+        // Second identical call short-circuits in O(1) without touching region epochs.
+        let before = bus.region_checks.load(Ordering::Relaxed);
+        let out2 = heap.check_cache(
+            pool,
+            empty,
+            false,
+            1,
+            1,
+            1,
+            &SurfaceList::default(),
+            &[],
+            true,
+            10,
+            &mut bus,
+        );
+        assert!(matches!(out2, HeapCacheOutcome::HitNone));
+        assert_eq!(bus.region_checks.load(Ordering::Relaxed), before);
+
+        // Marking crop dirty invalidates `last_hit_fast_stamp` and returns `HitResidentOnly`.
+        heap.mark_crop_dirty_for_ranges(&[(0x5000_0000, 0x1000)]);
+        assert!(heap.last_hit_fast_stamp.is_none());
+        let out3 = heap.check_cache(
+            pool,
+            empty,
+            false,
+            1,
+            1,
+            1,
+            &SurfaceList::default(),
+            &[],
+            true,
+            10,
+            &mut bus,
+        );
+        assert!(matches!(out3, HeapCacheOutcome::HitResidentOnly(_)));
+
+        // Re-populate fast stamp, then change submit_seq: must miss fast stamp and re-populate.
+        let out4 = heap.check_cache(
+            pool,
+            empty,
+            false,
+            1,
+            1,
+            1,
+            &SurfaceList::default(),
+            &[],
+            true,
+            10,
+            &mut bus,
+        );
+        assert!(matches!(out4, HeapCacheOutcome::HitNone));
+        let stamp_sub10 = heap.last_hit_fast_stamp;
+        let out5 = heap.check_cache(
+            pool,
+            empty,
+            false,
+            1,
+            1,
+            1,
+            &SurfaceList::default(),
+            &[],
+            true,
+            11,
+            &mut bus,
+        );
+        assert!(matches!(out5, HeapCacheOutcome::HitNone));
+        assert_ne!(heap.last_hit_fast_stamp, stamp_sub10);
+
+        // Changing global/armed epoch misses fast stamp.
+        bus.global_ep = 2;
+        bus.non_inline_ep = 2;
+        bus.armed_ep = 2;
+        heap.tic_region_epochs = ArmedRegionEpochs::from_region_indices(&bus, [0]);
+        let before_ep = bus.region_checks.load(Ordering::Relaxed);
+        let out6 = heap.check_cache(
+            pool,
+            empty,
+            false,
+            1,
+            1,
+            1,
+            &SurfaceList::default(),
+            &[],
+            true,
+            11,
+            &mut bus,
+        );
+        assert!(matches!(out6, HeapCacheOutcome::HitNone));
+        assert!(bus.region_checks.load(Ordering::Relaxed) > before_ep);
     }
 }

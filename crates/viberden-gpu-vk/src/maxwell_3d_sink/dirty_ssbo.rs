@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::dirty_records::{AddedReportPhys, DirtyRecords, DirtySsboRecord, Segment};
+use super::dirty_records::{AddedReportPhys, DirtyRecords, DirtySsboRecord, OverlayRuns, Segment};
 use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
 use crate::maxwell_3d::{SsboPart, is_report_page_id};
@@ -102,24 +102,8 @@ pub(super) fn clip_segments_to_spans(
 }
 
 /// Takes the bytes from `start` to `end` out of `overlays`.
-fn cut_overlays(overlays: &mut Vec<(u64, Vec<u8>)>, (start, end): (u64, u64)) {
-    let mut kept = Vec::with_capacity(overlays.len());
-    for (off, mut bytes) in std::mem::take(overlays) {
-        let overlay_end = off.saturating_add(bytes.len() as u64);
-        if overlay_end <= start || off >= end {
-            kept.push((off, bytes));
-            continue;
-        }
-        if overlay_end > end {
-            let from = usize::try_from(end.saturating_sub(off)).unwrap_or(usize::MAX);
-            kept.push((end, bytes.get(from..).unwrap_or(&[]).to_vec()));
-        }
-        if off < start {
-            bytes.truncate(usize::try_from(start.saturating_sub(off)).unwrap_or(0));
-            kept.push((off, bytes));
-        }
-    }
-    *overlays = kept;
+fn cut_overlays(overlays: &mut OverlayRuns, (start, end): (u64, u64)) {
+    overlays.cut((start, end));
 }
 
 /// Guest pages are tracked in this size.
@@ -130,17 +114,17 @@ const MAX_COALESCED_SSBO_OVERLAY_BYTES: usize = 65_536;
 
 pub(super) fn merge_pending_overlays(
     mut spans: Vec<(usize, Vec<u8>)>,
-    overlays: &[(u64, Vec<u8>)],
+    overlays: &OverlayRuns,
 ) -> Vec<(usize, Vec<u8>)> {
     if overlays.is_empty() {
         return spans;
     }
     spans.reserve(overlays.len());
-    for (off, bytes) in overlays {
+    for (off, bytes) in overlays.iter() {
         if !bytes.is_empty()
-            && let Ok(off_usize) = usize::try_from(*off)
+            && let Ok(off_usize) = usize::try_from(off)
         {
-            spans.push((off_usize, bytes.clone()));
+            spans.push((off_usize, bytes.to_vec()));
         }
     }
     spans
@@ -584,26 +568,8 @@ impl DirtySsboIndex {
             .is_some_and(|lease| lease.probe_started_at == 0)
     }
 
-    fn try_coalesce_overlay(overlays: &mut [(u64, Vec<u8>)], rel_off: u64, bytes: &[u8]) -> bool {
-        let end = rel_off.saturating_add(bytes.len() as u64);
-        for (prev_off, prev_bytes) in overlays.iter_mut().rev().take(4) {
-            let prev_end = prev_off.saturating_add(prev_bytes.len() as u64);
-            if *prev_off == rel_off && prev_bytes.len() == bytes.len() {
-                prev_bytes.copy_from_slice(bytes);
-                return true;
-            }
-            if prev_end == rel_off
-                && prev_bytes.len().saturating_add(bytes.len()) <= MAX_COALESCED_SSBO_OVERLAY_BYTES
-            {
-                prev_bytes.extend_from_slice(bytes);
-                return true;
-            }
-            // Stop at any newer overlapping entry so coalescing never reorders writes past it.
-            if *prev_off < end && rel_off < prev_end {
-                return false;
-            }
-        }
-        false
+    pub(super) fn top_overlay_targets(&self, max: usize) -> Vec<((u64, bool), u64)> {
+        self.records().top_overlay_targets(max)
     }
 
     pub(super) fn try_record_overlays(&self, writes: &[(u64, &[u8])]) -> bool {
@@ -616,19 +582,38 @@ impl DirtySsboIndex {
             if bytes.is_empty() {
                 return true;
             }
-            let Some((record, rel_off, available)) = guard.sole_at(pa) else {
-                self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
-                return false;
-            };
-            if (bytes.len() as u64) <= available {
+            let cached = guard.check_overlay_cache(pa, bytes.len());
+            let single_target = if let Some((cid, rel)) = cached {
+                Some((cid, rel))
+            } else {
+                let Some((record, rel_off, available, cacheable)) = guard.sole_at_with_seg(pa)
+                else {
+                    self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                };
                 if record.lands_early() {
                     self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
                     return false;
                 }
-                let content_id = record.content_id;
-                let merged = guard
-                    .get_mut(content_id)
-                    .is_some_and(|r| Self::try_coalesce_overlay(&mut r.pending_overlays, rel_off, bytes));
+                if (bytes.len() as u64) <= available {
+                    let cid = record.content_id;
+                    let shape = (record.written_bytes(), record.write_bounded);
+                    if let Some((seg_start, seg_end, seg_off)) = cacheable {
+                        guard.record_overlay_miss_and_cache(seg_start, seg_end, cid, seg_off, shape);
+                    } else {
+                        guard.invalidate_overlay_cache();
+                    }
+                    Some((cid, rel_off))
+                } else {
+                    // Spans multiple physical segments; fall through to the general loop.
+                    None
+                }
+            };
+            if let Some((content_id, rel_off)) = single_target {
+                let merged = guard.get_mut(content_id).is_some_and(|r| {
+                    r.pending_overlays
+                        .try_coalesce(rel_off, bytes, MAX_COALESCED_SSBO_OVERLAY_BYTES)
+                });
                 if !merged {
                     let total_existing: usize = if self.has_pending_overlays() {
                         guard.iter().map(|r| r.pending_overlays.len()).sum()
@@ -639,8 +624,12 @@ impl DirtySsboIndex {
                         self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
                         return false;
                     }
-                    if let Some(record) = guard.get_mut(content_id) {
-                        record.pending_overlays.push((rel_off, bytes.to_vec()));
+                    let pushed = guard
+                        .get_mut(content_id)
+                        .is_some_and(|record| record.pending_overlays.push(rel_off, bytes));
+                    if !pushed {
+                        self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+                        return false;
                     }
                 }
                 self.pending_overlay_cid_mask
@@ -678,10 +667,9 @@ impl DirtySsboIndex {
                     self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
                     return false;
                 };
-                let tail = tails.entry(record.content_id).or_insert_with(|| {
-                    let last = record.pending_overlays.last();
-                    last.map(|(offset, bytes)| (*offset, bytes.len()))
-                });
+                let tail = tails
+                    .entry(record.content_id)
+                    .or_insert_with(|| record.pending_overlays.last_meta());
                 if let Some((last_off, last_len)) = *tail
                     && last_off.saturating_add(last_len as u64) == rel_off
                     && last_len.saturating_add(take) <= MAX_COALESCED_SSBO_OVERLAY_BYTES
@@ -712,8 +700,11 @@ impl DirtySsboIndex {
             let overlays = &mut record.pending_overlays;
             // Coalesce sequential appends or exact-range overwrites against the last 4 entries
             // without crossing a newer overlapping write.
-            if !Self::try_coalesce_overlay(overlays, rel_off, chunk) {
-                overlays.push((rel_off, chunk.to_vec()));
+            if !overlays.try_coalesce(rel_off, chunk, MAX_COALESCED_SSBO_OVERLAY_BYTES)
+                && !overlays.push(rel_off, chunk)
+            {
+                self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+                return false;
             }
         }
         self.pending_overlay_cid_mask
@@ -730,9 +721,11 @@ impl DirtySsboIndex {
         let mut guard = self.records();
         let taken = guard
             .get_mut(content_id)
-            .map_or_else(Vec::new, |rec| std::mem::take(&mut rec.pending_overlays));
+            .map_or_else(OverlayRuns::default, |rec| {
+                std::mem::take(&mut rec.pending_overlays)
+            });
         self.publish_overlays(&guard);
-        taken
+        taken.into_owned_pairs()
     }
 
     pub(super) fn mutation_gen(&self) -> u64 {
@@ -2476,5 +2469,65 @@ mod tests {
         assert!(!idx.lands_early(3));
         assert_eq!(idx.mutation_gen(), gen_before.wrapping_add(1));
         assert_eq!(idx.count(), 2);
+    }
+
+    #[test]
+    fn overlay_runs_coalesce_cut_and_invalidate_segment_cache() {
+        const PA_BASE: u64 = 0xD0_0000;
+        let mut runs = super::OverlayRuns::default();
+        assert!(runs.push(0x10, &[1, 2, 3, 4]));
+        // Sequential append grows tail run in place.
+        assert!(runs.try_coalesce(0x14, &[5, 6], super::MAX_COALESCED_SSBO_OVERLAY_BYTES));
+        assert_eq!(runs.len(), 1);
+        // Exact overwrite within last 4 runs updates in place.
+        assert!(runs.try_coalesce(0x10, &[9, 8, 7, 6, 5, 6], super::MAX_COALESCED_SSBO_OVERLAY_BYTES));
+        assert_eq!(runs.len(), 1);
+        // Non-tail overlapping run prevents reordering past newer write.
+        assert!(runs.push(0x12, &[0xAA, 0xBB]));
+        assert!(!runs.try_coalesce(0x10, &[0xCC; 6], super::MAX_COALESCED_SSBO_OVERLAY_BYTES));
+        assert!(runs.push(0x10, &[0xCC; 6]));
+        // Cut middle `[0x12, 0x14)` keeps left and right remainders.
+        runs.cut((0x12, 0x14));
+        let mut buf = [0_u8; 0x20];
+        for (off, bytes) in runs.iter() {
+            let start = usize::try_from(off).unwrap();
+            buf.get_mut(start..start + bytes.len())
+                .unwrap()
+                .copy_from_slice(bytes);
+        }
+        assert_eq!(&buf[0x10..0x12], &[0xCC, 0xCC]);
+        assert_eq!(&buf[0x12..0x14], &[0, 0]);
+        assert_eq!(&buf[0x14..0x16], &[0xCC, 0xCC]);
+
+        // Segment cache hit, diag shape counting, and invalidation on overlapping insert/remove.
+        let idx = DirtySsboIndex::default();
+        idx.insert_dirty_spans(
+            0x4_0000_0000,
+            50,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x40)],
+            &[(0, PA_BASE, 0x1000)],
+        );
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x100, &[1, 2, 3, 4])]));
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x104, &[5, 6, 7, 8])]));
+        let targets = idx.top_overlay_targets(4);
+        assert_eq!(targets, vec![((0x40, true), 2)]);
+
+        // Inserting a second overlapping record must invalidate `last_overlay_hit` so the next
+        // overlay rejects instead of silently targeting record 50!
+        idx.insert_dirty_spans(
+            0x4_0001_0000,
+            51,
+            2,
+            &[(0, 0x1000)],
+            &[(0, 0x40)],
+            &[(0, PA_BASE, 0x1000)],
+        );
+        assert!(!idx.try_record_overlays(&[(PA_BASE + 0x108, &[9, 10, 11, 12])]));
+
+        // Removing record 51 restores sole ownership of PA_BASE to record 50.
+        let _ = idx.take_overlapping_phys(&[(PA_BASE, 0x1000)]);
+        assert!(!idx.try_record_overlays(&[(PA_BASE + 0x108, &[9, 10, 11, 12])]));
     }
 }

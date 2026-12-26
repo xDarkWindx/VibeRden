@@ -927,6 +927,12 @@ impl VkMaxwell3dSink {
         self.perf.top_ssbo_ptr_overlaps(count)
     }
 
+    /// Top `(written_bytes, write_bounded)` SSBO shapes receiving CPU write overlays.
+    #[must_use]
+    pub fn overlay_targets(&self, count: usize) -> Vec<((u64, bool), u64)> {
+        self.dirty_ssbos.top_overlay_targets(count)
+    }
+
     /// The most frequent reasons to send drawn images through guest memory: what asked for it, the
     /// surfaces that were there and how often it happened.
     #[must_use]

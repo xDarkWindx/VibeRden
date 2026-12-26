@@ -4944,7 +4944,11 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             if use_overlay && let Some(src) = overlay_bytes {
                 // Collect only slices residing on live `Producer` pages; reject if any
                 // overlapping page transitioned to `Landing` or the lander cannot overlay.
-                let mut producer_slices: Vec<(GuestPAddr, &[u8])> = Vec::new();
+                // Stack-stage up to 4 producer pages to avoid a heap allocation per faulted store.
+                let mut inline_slices: [(GuestPAddr, &[u8]); 4] =
+                    [(GuestPAddr::new(0), &[]); 4];
+                let mut inline_len = 0_usize;
+                let mut overflow_slices: Vec<(GuestPAddr, &[u8])> = Vec::new();
                 let mut offset = 0_usize;
                 let mut reject_overlay = false;
                 for &seg in segments.iter() {
@@ -4970,7 +4974,19 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                                 if let Some(slice) =
                                     seg_bytes.get(seg_off..seg_off.saturating_add(chunk_len))
                                 {
-                                    producer_slices.push((GuestPAddr::new(cur_pa), slice));
+                                    let item = (GuestPAddr::new(cur_pa), slice);
+                                    if !overflow_slices.is_empty() {
+                                        overflow_slices.push(item);
+                                    } else if let Some(slot) = inline_slices.get_mut(inline_len) {
+                                        *slot = item;
+                                        inline_len = inline_len.saturating_add(1);
+                                    } else {
+                                        overflow_slices.reserve(inline_len.saturating_add(4));
+                                        overflow_slices.extend_from_slice(
+                                            inline_slices.get(..inline_len).unwrap_or(&[]),
+                                        );
+                                        overflow_slices.push(item);
+                                    }
                                 }
                             }
                             PageProtectionState::Landing(_) => {
@@ -4986,11 +5002,16 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                         break;
                     }
                 }
+                let producer_slices: &[(GuestPAddr, &[u8])] = if !overflow_slices.is_empty() {
+                    &overflow_slices
+                } else {
+                    inline_slices.get(..inline_len).unwrap_or(&[])
+                };
                 let overlaid = !reject_overlay
                     && !producer_slices.is_empty()
                     && self
                         .lander
-                        .try_overlay_cpu_writes(&producer_slices)
+                        .try_overlay_cpu_writes(producer_slices)
                         .map_err(|kind| fault(addr, len, kind))?;
                 if overlaid {
                     self.producer_overlay_hits.fetch_add(1, Ordering::Relaxed);

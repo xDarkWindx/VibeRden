@@ -20,6 +20,159 @@ pub(super) const PIECE_BYTES: u64 = 0x1_0000;
 /// The largest step of a landing is this power of two of pieces.
 const MAX_PIECES_LOG2: u32 = 16;
 
+/// Flat arena storing pending CPU write overlays for one dirty SSBO record without per-write
+/// heap allocations.
+#[derive(Debug, Default, Clone)]
+pub(super) struct OverlayRuns {
+    data: Vec<u8>,
+    /// `(rel_off, data_off, len)` in chronological write order.
+    runs: Vec<(u64, u32, u32)>,
+}
+
+impl OverlayRuns {
+    #[inline]
+    pub(super) const fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    #[inline]
+    pub(super) const fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    #[inline]
+    pub(super) fn last_meta(&self) -> Option<(u64, usize)> {
+        self.runs.last().map(|&(off, _, len)| (off, len as usize))
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        self.runs.iter().filter_map(|&(off, d_off, len)| {
+            let start = d_off as usize;
+            let end = start.saturating_add(len as usize);
+            self.data.get(start..end).map(|bytes| (off, bytes))
+        })
+    }
+
+    /// Coalesces a sequential tail append or exact-range overwrite within the last 4 runs
+    /// (stopping at any newer overlapping run so write order is never reordered).
+    /// Returns `true` if `bytes` was absorbed into an existing run.
+    pub(super) fn try_coalesce(&mut self, rel_off: u64, bytes: &[u8], max_coalesced: usize) -> bool {
+        let len_u32 = match u32::try_from(bytes.len()) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let end = rel_off.saturating_add(bytes.len() as u64);
+        let run_count = self.runs.len();
+        let data_len = self.data.len();
+        for (rev_idx, &(prev_off, prev_data_off, prev_len)) in
+            self.runs.iter().enumerate().rev().take(4)
+        {
+            let prev_len_usize = prev_len as usize;
+            let prev_data_start = prev_data_off as usize;
+            let prev_data_end = prev_data_start.saturating_add(prev_len_usize);
+            let prev_end = prev_off.saturating_add(u64::from(prev_len));
+            if prev_off == rel_off && prev_len == len_u32 {
+                if let Some(dst) = self.data.get_mut(prev_data_start..prev_data_end) {
+                    dst.copy_from_slice(bytes);
+                    return true;
+                }
+                return false;
+            }
+            if rev_idx == run_count.saturating_sub(1)
+                && prev_end == rel_off
+                && prev_data_end == data_len
+                && prev_len_usize.saturating_add(bytes.len()) <= max_coalesced
+                && prev_len.checked_add(len_u32).is_some()
+            {
+                self.data.extend_from_slice(bytes);
+                if let Some(last) = self.runs.last_mut() {
+                    last.2 = last.2.saturating_add(len_u32);
+                }
+                return true;
+            }
+            // Stop at any newer overlapping entry so coalescing never reorders writes past it.
+            if prev_off < end && rel_off < prev_end {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Appends a new run without coalescing. Returns `false` if offsets/lengths exceed `u32`.
+    pub(super) fn push(&mut self, rel_off: u64, bytes: &[u8]) -> bool {
+        let Ok(d_off) = u32::try_from(self.data.len()) else {
+            return false;
+        };
+        let Ok(len) = u32::try_from(bytes.len()) else {
+            return false;
+        };
+        self.data.extend_from_slice(bytes);
+        self.runs.push((rel_off, d_off, len));
+        true
+    }
+
+    /// Removes `[start, end)` from all stored runs, preserving left/right remainders in order.
+    pub(super) fn cut(&mut self, (start, end): (u64, u64)) {
+        if self.runs.is_empty() || start >= end {
+            return;
+        }
+        let mut kept = Self {
+            data: Vec::with_capacity(self.data.len()),
+            runs: Vec::with_capacity(self.runs.len()),
+        };
+        for (off, bytes) in self.iter() {
+            let overlay_end = off.saturating_add(bytes.len() as u64);
+            if overlay_end <= start || off >= end {
+                let _ = kept.push(off, bytes);
+                continue;
+            }
+            if overlay_end > end {
+                let from = usize::try_from(end.saturating_sub(off)).unwrap_or(usize::MAX);
+                if let Some(tail) = bytes.get(from..) {
+                    let _ = kept.push(end, tail);
+                }
+            }
+            if off < start {
+                let to = usize::try_from(start.saturating_sub(off)).unwrap_or(0);
+                if let Some(head) = bytes.get(..to) {
+                    let _ = kept.push(off, head);
+                }
+            }
+        }
+        *self = kept;
+    }
+
+    /// Appends all runs from `other` into `self` and clears `other`.
+    pub(super) fn append(&mut self, other: &mut Self) {
+        if other.runs.is_empty() {
+            return;
+        }
+        let base = self.data.len();
+        self.data.extend_from_slice(&other.data);
+        self.runs.reserve(other.runs.len());
+        for &(off, d_off, len) in &other.runs {
+            if let Ok(new_d_off) = u32::try_from(base.saturating_add(d_off as usize)) {
+                self.runs.push((off, new_d_off, len));
+            }
+        }
+        other.data.clear();
+        other.runs.clear();
+    }
+
+    /// Converts all runs into owned `(rel_off, Vec<u8>)` pairs for worker patch delivery.
+    pub(super) fn into_owned_pairs(self) -> Vec<(u64, Vec<u8>)> {
+        self.runs
+            .into_iter()
+            .filter_map(|(off, d_off, len)| {
+                let start = d_off as usize;
+                let end = start.saturating_add(len as usize);
+                self.data.get(start..end).map(|s| (off, s.to_vec()))
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct DirtySsboRecord {
     pub(super) entry_base: u64,
@@ -44,7 +197,7 @@ pub(super) struct DirtySsboRecord {
     /// `exact_dirty_spans` for sub-page exact read overlap checks. Made when somebody asks, as a
     /// record may grow hundreds of times before that.
     exact_phys_ranges: OnceCell<Arc<[(u64, u64)]>>,
-    pub(super) pending_overlays: Vec<(u64, Vec<u8>)>,
+    pub(super) pending_overlays: OverlayRuns,
     /// Landings that took a part of it since the last write.
     parts_taken: u32,
     /// `true` while `HostMemory` tracks the full 4 KiB page for this ZPass report owner.
@@ -84,7 +237,7 @@ impl DirtySsboRecord {
             phys_segments: Arc::from([]),
             phys_ranges: Arc::from([]),
             exact_phys_ranges: OnceCell::new(),
-            pending_overlays: Vec::new(),
+            pending_overlays: OverlayRuns::default(),
             parts_taken: 0,
             whole_page_registered: false,
             write_bounded: true,
@@ -104,17 +257,21 @@ impl DirtySsboRecord {
         part.block_overlays = self.block_overlays;
         part.parts_taken = self.parts_taken;
         part.write_bounded = self.write_bounded;
-        part.pending_overlays = (self.pending_overlays.iter())
-            .flat_map(|(offset, bytes)| {
-                let end = offset.saturating_add(bytes.len() as u64);
-                let there = spans::within(&[(*offset, end)], spans);
-                there.into_iter().filter_map(|(start, end)| {
-                    let from = usize::try_from(start.saturating_sub(*offset)).ok()?;
-                    let to = usize::try_from(end.saturating_sub(*offset)).ok()?;
-                    Some((start, bytes.get(from..to)?.to_vec()))
-                })
-            })
-            .collect();
+        let mut kept_overlays = OverlayRuns::default();
+        for (offset, bytes) in self.pending_overlays.iter() {
+            let end = offset.saturating_add(bytes.len() as u64);
+            let there = spans::within(&[(offset, end)], spans);
+            for (start, end) in there {
+                if let (Ok(from), Ok(to)) = (
+                    usize::try_from(start.saturating_sub(offset)),
+                    usize::try_from(end.saturating_sub(offset)),
+                ) && let Some(slice) = bytes.get(from..to)
+                {
+                    let _ = kept_overlays.push(start, slice);
+                }
+            }
+        }
+        part.pending_overlays = kept_overlays;
         part
     }
 
@@ -370,9 +527,68 @@ pub(super) struct DirtyRecords {
     exact_report_pages: FxHashMap<u64, u64>,
     /// Number of live records with `whole_page_registered == true`.
     whole_page_reports: u64,
+    /// 1-slot cache for consecutive single-slice CPU write overlays hitting the same sole
+    /// physical segment: `(seg_pa_start, seg_pa_end, content_id, seg_rel_base)`.
+    /// Invalidated on every mutation of `DirtyRecords`.
+    last_overlay_hit: Option<(u64, u64, u64, u64)>,
+    /// Pending un-flushed hits for `last_overlay_shape` to keep hot-path overlay tracking O(1).
+    last_overlay_shape: (u64, bool),
+    last_overlay_pending_hits: u64,
+    /// Histogram of `(written_bytes, write_bounded) -> overlay_hits` (updated on cache misses).
+    overlay_targets: FxHashMap<(u64, bool), u64>,
 }
 
 impl DirtyRecords {
+    #[inline]
+    pub(super) fn flush_overlay_diag(&mut self) {
+        if self.last_overlay_pending_hits > 0 {
+            let count = std::mem::take(&mut self.last_overlay_pending_hits);
+            *self
+                .overlay_targets
+                .entry(self.last_overlay_shape)
+                .or_insert(0) += count;
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_overlay_cache(&mut self) {
+        self.flush_overlay_diag();
+        self.last_overlay_hit = None;
+    }
+
+    pub(super) fn top_overlay_targets(&mut self, max: usize) -> Vec<((u64, bool), u64)> {
+        self.flush_overlay_diag();
+        let mut out: Vec<((u64, bool), u64)> =
+            self.overlay_targets.iter().map(|(&k, &v)| (k, v)).collect();
+        out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(max);
+        out
+    }
+
+    pub(super) fn check_overlay_cache(&mut self, pa: u64, len: usize) -> Option<(u64, u64)> {
+        let (seg_start, seg_end, cid, seg_rel_base) = self.last_overlay_hit?;
+        let end = pa.checked_add(len as u64)?;
+        if pa >= seg_start && end <= seg_end {
+            self.last_overlay_pending_hits = self.last_overlay_pending_hits.saturating_add(1);
+            return Some((cid, seg_rel_base.saturating_add(pa.saturating_sub(seg_start))));
+        }
+        None
+    }
+
+    pub(super) fn record_overlay_miss_and_cache(
+        &mut self,
+        seg_start: u64,
+        seg_end: u64,
+        cid: u64,
+        seg_rel_base: u64,
+        shape: (u64, bool),
+    ) {
+        self.flush_overlay_diag();
+        self.last_overlay_hit = Some((seg_start, seg_end, cid, seg_rel_base));
+        self.last_overlay_shape = shape;
+        self.last_overlay_pending_hits = 1;
+    }
+
     pub(super) fn iter(&self) -> std::slice::Iter<'_, DirtySsboRecord> {
         self.list.iter()
     }
@@ -415,12 +631,14 @@ impl DirtyRecords {
         } else {
             self.whole_page_reports = self.whole_page_reports.saturating_sub(1);
         }
+        self.invalidate_overlay_cache();
         true
     }
 
     pub(super) fn set_lands_early(&mut self, content_id: u64, lands: bool) {
         if let Some(record) = self.get_mut(content_id) {
             record.block_overlays = lands;
+            self.invalidate_overlay_cache();
         }
     }
 
@@ -439,6 +657,7 @@ impl DirtyRecords {
 
     /// Puts a record in whose buffer has none.
     pub(super) fn insert(&mut self, record: DirtySsboRecord) {
+        self.invalidate_overlay_cache();
         let id = record.content_id;
         if record.whole_page_registered {
             self.whole_page_reports = self.whole_page_reports.saturating_add(1);
@@ -450,6 +669,7 @@ impl DirtyRecords {
     }
 
     pub(super) fn remove(&mut self, content_id: u64) -> Option<DirtySsboRecord> {
+        self.invalidate_overlay_cache();
         let place = self.places.remove(&content_id)?;
         let record = self.list.swap_remove(place);
         if record.whole_page_registered {
@@ -505,6 +725,7 @@ impl DirtyRecords {
         }
         *record = record.on(&stay);
         record.parts_taken = record.parts_taken.saturating_add(1);
+        self.invalidate_overlay_cache();
         self.pages.remove(content_id, &taken.phys_ranges);
         self.pages_va
             .remove(content_id, &taken.placed(&taken.dirty_spans));
@@ -512,14 +733,20 @@ impl DirtyRecords {
     }
 
     pub(super) fn take(&mut self) -> Vec<DirtySsboRecord> {
+        self.invalidate_overlay_cache();
         let exact_report_pages = std::mem::take(&mut self.exact_report_pages);
+        let overlay_targets = std::mem::take(&mut self.overlay_targets);
+        let last_overlay_shape = self.last_overlay_shape;
         let list = std::mem::take(self).list;
         self.exact_report_pages = exact_report_pages;
+        self.overlay_targets = overlay_targets;
+        self.last_overlay_shape = last_overlay_shape;
         list
     }
 
     /// Puts back what a landing took and could not write to memory.
     pub(super) fn restore(&mut self, mut record: DirtySsboRecord) {
+        self.invalidate_overlay_cache();
         let id = record.content_id;
         let (pages, bytes) = (&record.dirty_spans, &record.exact_dirty_spans);
         if self
@@ -565,6 +792,9 @@ impl DirtyRecords {
         if new_bytes.is_empty() && new_pages.is_empty() && new_segments.is_empty() {
             return Some(Growth::default());
         }
+        self.invalidate_overlay_cache();
+        let place = self.place_of(content_id)?;
+        let record = self.list.get_mut(place)?;
         record.extend(&new_pages, &new_bytes, &new_segments);
         let mut new_phys = clip_segments_to_spans(&record.phys_segments, &new_bytes);
         if !new_segments.is_empty() {
@@ -609,6 +839,7 @@ impl DirtyRecords {
             record.exact_phys_ranges = OnceCell::new();
             let len = span.1.saturating_sub(span.0);
             let new_phys = (frame.saturating_add(span.0), len);
+            self.invalidate_overlay_cache();
             return Some(AddedReportPhys::Single(new_phys));
         }
         let new_bytes = spans::without(&[span], &record.exact_dirty_spans);
@@ -618,6 +849,7 @@ impl DirtyRecords {
         spans::merge(&mut record.exact_dirty_spans, &new_bytes);
         record.exact_phys_ranges = OnceCell::new();
         let new_phys = clip_segments_to_spans(&record.phys_segments, &new_bytes);
+        self.invalidate_overlay_cache();
         Some(AddedReportPhys::Multi(new_phys))
     }
 
@@ -643,6 +875,7 @@ impl DirtyRecords {
                 record.exact_dirty_spans.push(span);
             }
             record.exact_phys_ranges = OnceCell::new();
+            self.invalidate_overlay_cache();
             return Some(true);
         }
         let new_bytes = spans::without(&[span], &record.exact_dirty_spans);
@@ -651,6 +884,7 @@ impl DirtyRecords {
         }
         spans::merge(&mut record.exact_dirty_spans, &new_bytes);
         record.exact_phys_ranges = OnceCell::new();
+        self.invalidate_overlay_cache();
         Some(true)
     }
 
@@ -672,6 +906,37 @@ impl DirtyRecords {
                     len.saturating_sub(within),
                 ))
             })
+    }
+
+    /// Like [`Self::sole_at`], also returning the full `(seg_pa_start, seg_pa_end, seg_rel_base)`
+    /// of the matched segment so single-slice callers can cache it.
+    /// Wait: if another record shares a different page inside the same segment, we must only
+    /// cache the contiguous sub-range that is actually sole — so we only cache when
+    /// `self.pages.on(&[(seg_start, seg_len)]).len() == 1`.
+    pub(super) fn sole_at_with_seg(
+        &self,
+        address: u64,
+    ) -> Option<(&DirtySsboRecord, u64, u64, Option<(u64, u64, u64)>)> {
+        let &[id] = self.pages.on(&[(address, 1)]).as_slice() else {
+            return None;
+        };
+        let record = self.get(id)?;
+        let (rel_off, avail, seg_start, seg_len, seg_off) = record
+            .phys_segments
+            .iter()
+            .find_map(|&(offset, start, len)| {
+                let within = address.checked_sub(start).filter(|&within| within < len)?;
+                Some((
+                    offset.saturating_add(within),
+                    len.saturating_sub(within),
+                    start,
+                    len,
+                    offset,
+                ))
+            })?;
+        let cacheable = (self.pages.on(&[(seg_start, seg_len)]).as_slice() == [id])
+            .then(|| (seg_start, seg_start.saturating_add(seg_len), seg_off));
+        Some((record, rel_off, avail, cacheable))
     }
 
     /// The physical memory of all records, by whole pages.
@@ -902,7 +1167,7 @@ mod tests {
                     let place = [(offset + page, offset + page + LARGE)];
                     let bytes = spans::within(&record.exact_dirty_spans, &place);
                     let overlays = (record.pending_overlays.iter())
-                        .flat_map(|(at, bytes)| (*at..).zip(bytes.iter().copied()))
+                        .flat_map(|(at, bytes)| (at..).zip(bytes.iter().copied()))
                         .filter(|(at, _)| (place[0].0..place[0].1).contains(at));
                     let page = (
                         address + page,

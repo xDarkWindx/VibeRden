@@ -2130,6 +2130,9 @@ impl WorkerState {
         let mut shot = None;
         let shot_out = (!self.waiting_captures.is_empty()).then_some(&mut shot);
         let res = session.try_present_resident(phys_ranges, width, height, crop, flip_v, shot_out);
+        if matches!(res, Ok(true)) {
+            self.dirty_ssbos.on_frame_presented();
+        }
         self.sync_resident_batch_flushes();
         self.sync_swapchain_stats();
         self.answer_waiting_capture(shot);
@@ -2162,6 +2165,9 @@ impl WorkerState {
         let mut shot = None;
         let shot_out = (!self.waiting_captures.is_empty()).then_some(&mut shot);
         let res = session.present_rgba8_fallback(src_rgba, src_w, src_h, flip_v, shot_out);
+        if res.is_ok() {
+            self.dirty_ssbos.on_frame_presented();
+        }
         self.sync_swapchain_stats();
         self.answer_waiting_capture(shot);
         res
@@ -2970,6 +2976,9 @@ impl WorkerState {
                             force_opaque_alpha,
                         );
                         self.sync_resident_batch_flushes();
+                        if matches!(out, Ok(Some(_))) {
+                            self.dirty_ssbos.on_frame_presented();
+                        }
                         out
                     }
                     None => Ok(None),

@@ -214,6 +214,8 @@ pub(super) struct DirtySsboIndex {
     has_read_history: AtomicBool,
     read_history_gen: AtomicU64,
     current_submit_seq: AtomicU64,
+    last_present_submit_seq: AtomicU64,
+    observed_submits_per_frame: AtomicU64,
     next_probe_submit: AtomicU64,
     overlay_hits: AtomicU64,
     pub(super) overlay_fallbacks: AtomicU64,
@@ -245,6 +247,8 @@ impl Default for DirtySsboIndex {
             has_read_history: AtomicBool::new(false),
             read_history_gen: AtomicU64::new(1),
             current_submit_seq: AtomicU64::new(0),
+            last_present_submit_seq: AtomicU64::new(0),
+            observed_submits_per_frame: AtomicU64::new(8),
             next_probe_submit: AtomicU64::new(u64::MAX),
             overlay_hits: AtomicU64::new(0),
             overlay_fallbacks: AtomicU64::new(0),
@@ -346,7 +350,52 @@ impl DirtySsboIndex {
         self.read_history_gen.load(Ordering::Acquire)
     }
 
+    pub(super) fn on_frame_presented(&self) {
+        let cur = self.current_submit_seq.load(Ordering::Relaxed);
+        let prev = self.last_present_submit_seq.swap(cur, Ordering::Relaxed);
+        if prev > 0 && cur > prev {
+            let delta = cur.saturating_sub(prev);
+            let _ = self.observed_submits_per_frame.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |old| {
+                    let next = if delta > old {
+                        old.saturating_add(delta) / 2
+                    } else {
+                        old.saturating_mul(3).saturating_add(delta) / 4
+                    };
+                    Some(next.clamp(8, 4096))
+                },
+            );
+        }
+    }
+
+    fn initial_lease_submits(&self) -> u64 {
+        self.observed_submits_per_frame
+            .load(Ordering::Relaxed)
+            .saturating_mul(8)
+            .max(READ_HISTORY_INITIAL_LEASE_SUBMITS)
+    }
+
+    fn max_lease_submits(&self) -> u64 {
+        self.observed_submits_per_frame
+            .load(Ordering::Relaxed)
+            .saturating_mul(128)
+            .max(READ_HISTORY_MAX_LEASE_SUBMITS)
+    }
+
+    fn probe_window_submits(&self) -> u64 {
+        if self.last_present_submit_seq.load(Ordering::Relaxed) == 0 {
+            return READ_HISTORY_PROBE_WINDOW_SUBMITS;
+        }
+        self.observed_submits_per_frame
+            .load(Ordering::Relaxed)
+            .saturating_mul(3)
+            .max(READ_HISTORY_PROBE_WINDOW_SUBMITS)
+    }
+
     fn recompute_read_history_probe_deadline(&self, leases: &FxHashMap<u64, ReadHistoryLease>) {
+        let probe_window = self.probe_window_submits();
         let mut next = u64::MAX;
         let mut any_active = false;
         for lease in leases.values() {
@@ -354,11 +403,7 @@ impl DirtySsboIndex {
                 any_active = true;
                 next = next.min(lease.probe_at_submit);
             } else {
-                next = next.min(
-                    lease
-                        .probe_started_at
-                        .saturating_add(READ_HISTORY_PROBE_WINDOW_SUBMITS),
-                );
+                next = next.min(lease.probe_started_at.saturating_add(probe_window));
             }
         }
         self.next_probe_submit.store(next, Ordering::Release);
@@ -368,14 +413,16 @@ impl DirtySsboIndex {
     /// Advances decaying eager-readback leases at each GPFIFO submit boundary.
     ///
     /// Fast path is lock-free (`submit_seq < next_probe_submit`). When a lease reaches its probe
-    /// deadline, eager early-landing pauses for `16` submits (`~2+` frames): active CPU-read
-    /// SSBOs trigger one synchronous land that immediately doubles their lease (up to `512`
-    /// submits), while one-shot boot/load SSBOs expire cleanly out of `read_history`.
+    /// deadline, eager early-landing pauses for one probe window (adapted to observed submits per
+    /// frame, minimum `16` submits): active CPU-read SSBOs trigger one synchronous land that
+    /// immediately doubles their lease (up to `max_lease_submits`), while one-shot boot/load SSBOs
+    /// expire cleanly out of `read_history`.
     pub(super) fn on_submit_boundary(&self, submit_seq: u64) {
         self.current_submit_seq.store(submit_seq, Ordering::Relaxed);
         if submit_seq < self.next_probe_submit.load(Ordering::Acquire) {
             return;
         }
+        let probe_window = self.probe_window_submits();
         let mut leases = self
             .read_history_leases
             .lock()
@@ -388,11 +435,7 @@ impl DirtySsboIndex {
                     changed = true;
                 }
                 true
-            } else if submit_seq
-                >= lease
-                    .probe_started_at
-                    .saturating_add(READ_HISTORY_PROBE_WINDOW_SUBMITS)
-            {
+            } else if submit_seq >= lease.probe_started_at.saturating_add(probe_window) {
                 changed = true;
                 false
             } else {
@@ -408,16 +451,18 @@ impl DirtySsboIndex {
     /// Somebody read a piece of a buffer that only the GPU had.
     pub(super) fn record_read_history(&self, piece: u64) {
         let cur_sub = self.current_submit_seq.load(Ordering::Relaxed);
+        let initial = self.initial_lease_submits();
+        let max_lease = self.max_lease_submits();
         let mut leases = self
             .read_history_leases
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let active_changed = if let Some(lease) = leases.get_mut(&piece) {
             let was_probing = lease.probe_started_at != 0;
-            lease.lease_submits = lease.lease_submits.saturating_mul(2).clamp(
-                READ_HISTORY_INITIAL_LEASE_SUBMITS,
-                READ_HISTORY_MAX_LEASE_SUBMITS,
-            );
+            lease.lease_submits = lease
+                .lease_submits
+                .saturating_mul(2)
+                .clamp(initial, max_lease);
             lease.probe_at_submit = cur_sub.saturating_add(lease.lease_submits);
             lease.probe_started_at = 0;
             was_probing
@@ -425,8 +470,8 @@ impl DirtySsboIndex {
             leases.insert(
                 piece,
                 ReadHistoryLease {
-                    lease_submits: READ_HISTORY_INITIAL_LEASE_SUBMITS,
-                    probe_at_submit: cur_sub.saturating_add(READ_HISTORY_INITIAL_LEASE_SUBMITS),
+                    lease_submits: initial,
+                    probe_at_submit: cur_sub.saturating_add(initial),
                     probe_started_at: 0,
                 },
             );
@@ -1690,5 +1735,60 @@ mod tests {
             );
         }
         assert!(!idx.try_record_overlays(&[(PA_BASE + 0x0FF8, &[0xFF])]));
+    }
+
+    #[test]
+    fn read_history_lease_adapts_to_high_submit_rate_frames() {
+        let idx = DirtySsboIndex::default();
+        let mut seq = 0_u64;
+        // Simulate 4 warm-up frames at 200 submits/frame so EWMA settles near ~200.
+        for _ in 0..4 {
+            seq += 200;
+            idx.on_submit_boundary(seq);
+            idx.on_frame_presented();
+        }
+        let spf = idx.observed_submits_per_frame.load(Ordering::Relaxed);
+        assert!(spf >= 100, "expected adapted spf >= 100, got {spf}");
+        let initial = idx.initial_lease_submits();
+        let probe_win = idx.probe_window_submits();
+        assert_eq!(initial, spf * 8);
+        assert_eq!(probe_win, spf * 3);
+
+        // Two pieces read once at `seq`: piece A re-read during probe, piece B unread.
+        idx.record_read_history(0x100);
+        idx.record_read_history(0x200);
+
+        // After 1 full frame (200 submits) — much more than the old fixed 64 — both stay active!
+        seq += 200;
+        idx.on_submit_boundary(seq);
+        assert!(idx.is_in_read_history(0x100));
+        assert!(idx.is_in_read_history(0x200));
+
+        // Advance right up to probe deadline: still active.
+        let probe_start = seq - 200 + initial;
+        idx.on_submit_boundary(probe_start - 1);
+        assert!(idx.is_in_read_history(0x100));
+        assert!(idx.is_in_read_history(0x200));
+
+        // Enter probe window: both pause eager early-landing.
+        idx.on_submit_boundary(probe_start);
+        assert!(!idx.is_in_read_history(0x100));
+        assert!(!idx.is_in_read_history(0x200));
+
+        // Re-read piece A within the 3-frame probe window -> reactivated with doubled lease.
+        let renew_at = probe_start + 200;
+        idx.on_submit_boundary(renew_at);
+        idx.record_read_history(0x100);
+        assert!(idx.is_in_read_history(0x100));
+        assert!(!idx.is_in_read_history(0x200));
+
+        // After probe window ends, piece B expires while piece A survives up to `renew_at + 2*initial`.
+        idx.on_submit_boundary(probe_start + probe_win);
+        assert!(idx.is_in_read_history(0x100));
+        assert!(!idx.is_in_read_history(0x200));
+        idx.on_submit_boundary(renew_at + initial * 2 - 1);
+        assert!(idx.is_in_read_history(0x100));
+        idx.on_submit_boundary(renew_at + initial * 2);
+        assert!(!idx.is_in_read_history(0x100));
     }
 }

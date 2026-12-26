@@ -1203,6 +1203,7 @@ static uint32_t CreateA64Core(
         uc.code_cache_size = config->code_cache_size;
         uc.page_table_address_space_bits = config->address_space_bits;
         uc.enable_cycle_counting = config->enable_cycle_counting != 0;
+        uc.wall_clock_cntpct = !uc.enable_cycle_counting;
         uc.check_halt_on_memory_access = config->check_halt_on_memory_access != 0;
         uc.detect_misaligned_access_via_page_table = config->detect_misaligned_vaddr != 0 ? 128u : 0u;
         if (page_table != nullptr) {

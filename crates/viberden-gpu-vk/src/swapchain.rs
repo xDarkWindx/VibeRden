@@ -143,7 +143,9 @@ fn select_srgb_surface_format(
 }
 
 fn select_min_image_count(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
-    let mut min_image_count = caps.min_image_count.max(2);
+    // Request 3 images when caps permit so `vkAcquireNextImageKHR` does not stall behind a
+    // single in-flight/displayed frame in `IMMEDIATE`/`MAILBOX` presentation.
+    let mut min_image_count = caps.min_image_count.max(3);
     if caps.max_image_count > 0 {
         min_image_count = min_image_count
             .min(caps.max_image_count)
@@ -1225,7 +1227,7 @@ mod tests {
             SwapchainSurfaceParams {
                 format: vk::Format::R8G8B8A8_UNORM,
                 color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
-                min_image_count: 2,
+                min_image_count: 3,
                 extent: vk::Extent2D {
                     width: 64,
                     height: 32,
@@ -1462,6 +1464,21 @@ mod tests {
         clamped.min_image_count = 1;
         clamped.max_image_count = 1;
         assert_eq!(sel(&clamped, &fifo, 32, 32).unwrap().min_image_count, 1);
+
+        let mut clamped_two = caps;
+        clamped_two.min_image_count = 1;
+        clamped_two.max_image_count = 2;
+        assert_eq!(sel(&clamped_two, &fifo, 32, 32).unwrap().min_image_count, 2);
+
+        let mut triple = caps;
+        triple.min_image_count = 1;
+        triple.max_image_count = 0;
+        assert_eq!(sel(&triple, &fifo, 32, 32).unwrap().min_image_count, 3);
+
+        let mut four = caps;
+        four.min_image_count = 4;
+        four.max_image_count = 0;
+        assert_eq!(sel(&four, &fifo, 32, 32).unwrap().min_image_count, 4);
 
         // Single-bit supported `current_transform` preferred; multi-bit or empty falls back to IDENTITY ([D1]).
         let mut rot_xform = caps;

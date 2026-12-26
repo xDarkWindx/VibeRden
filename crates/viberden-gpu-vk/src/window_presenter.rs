@@ -63,6 +63,7 @@ pub struct SwapchainPresentStats {
     pub present_mode_actual: VSyncMode,
     pub present_mode_fell_back: bool,
     pub swapchain_format: &'static str,
+    pub image_count: u32,
     pub last_extent: (u32, u32),
     pub last_error: Option<String>,
 }
@@ -82,6 +83,7 @@ impl SwapchainPresentStats {
             present_mode_actual: vsync,
             present_mode_fell_back: false,
             swapchain_format: "UNINITIALIZED",
+            image_count: 0,
             last_extent: (0, 0),
             last_error: None,
         }
@@ -736,6 +738,7 @@ impl WindowSwapchainCore {
         self.stats.present_mode_actual = sc.present_mode_selection.actual;
         self.stats.present_mode_fell_back = sc.present_mode_selection.fell_back;
         self.stats.swapchain_format = vk_format_name(sc.vk_format);
+        self.stats.image_count = u32::try_from(sc.images.len()).unwrap_or(u32::MAX);
         self.stats.last_extent = (sc.width, sc.height);
     }
 

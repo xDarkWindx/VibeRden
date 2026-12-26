@@ -11144,7 +11144,7 @@ fn format_swapchain_present_summary_line(
     frames_dropped: u64,
 ) -> String {
     let mut line = format!(
-        "swapchain_present: frames_presented={} vram_presents={} fallback_presents={} frames_dropped={} out_of_date_recreates={} suboptimal={} zero_extent_skips={} present_errors={} mode_req={} mode_actual={} mode_fallback={} format={} extent={}x{}\n",
+        "swapchain_present: frames_presented={} vram_presents={} fallback_presents={} frames_dropped={} out_of_date_recreates={} suboptimal={} zero_extent_skips={} present_errors={} mode_req={} mode_actual={} mode_fallback={} format={} images={} extent={}x{}\n",
         stats.frames_presented,
         stats.resident_vram_presents,
         stats.fallback_cpu_presents,
@@ -11157,6 +11157,7 @@ fn format_swapchain_present_summary_line(
         stats.present_mode_actual,
         stats.present_mode_fell_back,
         stats.swapchain_format,
+        stats.image_count,
         stats.last_extent.0,
         stats.last_extent.1,
     );
@@ -38011,13 +38012,14 @@ mod tests {
             present_mode_actual: viberden_session::VSyncMode::Fifo,
             present_mode_fell_back: true,
             swapchain_format: "B8G8R8A8_UNORM",
+            image_count: 3,
             last_extent: (1920, 1080),
             last_error: Some(String::from("stale_should_be_omitted")),
         };
         let line_ok = super::format_swapchain_present_summary_line(&stats_ok, 4);
         assert_eq!(
             line_ok,
-            "swapchain_present: frames_presented=120 vram_presents=100 fallback_presents=20 frames_dropped=4 out_of_date_recreates=2 suboptimal=1 zero_extent_skips=3 present_errors=0 mode_req=mailbox mode_actual=fifo mode_fallback=true format=B8G8R8A8_UNORM extent=1920x1080\n"
+            "swapchain_present: frames_presented=120 vram_presents=100 fallback_presents=20 frames_dropped=4 out_of_date_recreates=2 suboptimal=1 zero_extent_skips=3 present_errors=0 mode_req=mailbox mode_actual=fifo mode_fallback=true format=B8G8R8A8_UNORM images=3 extent=1920x1080\n"
         );
 
         let stats_err = viberden_gpu_vk::SwapchainPresentStats {
@@ -38099,6 +38101,7 @@ mod tests {
             present_mode_actual: viberden_session::VSyncMode::Immediate,
             present_mode_fell_back: false,
             swapchain_format: "B8G8R8A8_UNORM",
+            image_count: 3,
             last_extent: (1280, 720),
             last_error: None,
         };

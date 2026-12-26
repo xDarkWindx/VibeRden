@@ -7,7 +7,7 @@ use super::dirty_records::{AddedReportPhys, DirtyRecords, DirtySsboRecord, Segme
 use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
 use crate::maxwell_3d::{SsboPart, is_report_page_id};
-use crate::resident_surfaces::{ChunkBloom, FxHashMap, normalize_phys_ranges, ranges_overlap};
+use crate::resident_surfaces::{ChunkBloom, FxHashMap, normalize_phys_ranges};
 use crate::spans;
 
 /// Cache entry and physical segments an SSBO is landed into.
@@ -214,7 +214,8 @@ pub(super) struct DirtySsboIndex {
     /// Bumped ONLY on removals/landings (`publish`), early-land start (`begin_early_land`),
     /// restores, or clears — never on monotonic span/report additions (`insert_dirty_spans`,
     /// `grow`, `try_insert_report`). Safe for `local_dirty_ssbo_spans` (monotonic subset) and
-    /// `SsboContentCache::last_validated_fast` (which independently includes `global_write_epoch`
+    /// `SsboContentCache::last_validated_fast` (which independently includes
+    /// `non_inline_write_epoch` — or `global_write_epoch` when `non_inline` is unavailable —
     /// and `armed_invalidation_epoch`, both bumped by `HostMemory` whenever any GPU producer
     /// registers new bytes).
     pub(super) inval_gen: AtomicU64,
@@ -794,7 +795,26 @@ impl DirtySsboIndex {
     pub(super) fn set_whole_page_report(&self, content_id: u64, enabled: bool) {
         let mut guard = self.records();
         if guard.set_whole_page_registered(content_id, enabled) {
-            self.publish_whole_page_bounds(&guard, enabled);
+            if enabled {
+                if let Some(rec) = guard.get(content_id) {
+                    let mut lo = u64::MAX;
+                    let mut hi = 0_u64;
+                    for &(_, pa, len) in rec.phys_segments().iter() {
+                        if len > 0 {
+                            lo = lo.min(pa);
+                            hi = hi.max(pa.saturating_add(len));
+                        }
+                    }
+                    if lo < hi {
+                        self.whole_page_min.fetch_min(lo, Ordering::AcqRel);
+                        self.whole_page_max.fetch_max(hi, Ordering::AcqRel);
+                    }
+                }
+                self.whole_page_report_count
+                    .store(guard.whole_page_reports(), Ordering::Release);
+            } else {
+                self.publish_whole_page_bounds(&guard, false);
+            }
         }
     }
 
@@ -828,7 +848,7 @@ impl DirtySsboIndex {
             if !rec.whole_page_registered {
                 continue;
             }
-            if only_for_sibling_bytes && ranges_overlap(phys_ranges, rec.exact_phys_ranges()) {
+            if only_for_sibling_bytes && rec.exact_phys_overlaps(phys_ranges) {
                 continue;
             }
             let frame = rec.phys_segments().first().map_or(0, |&(_, pa, _)| pa);

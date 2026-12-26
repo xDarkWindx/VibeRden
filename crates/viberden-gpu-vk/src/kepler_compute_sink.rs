@@ -4738,6 +4738,8 @@ pub struct VkKeplerComputeSink {
     dispatches_executed: u64,
     ssbo_alias_rejects: u64,
     ssbo_probed_bytes: u64,
+    /// Does not receive `on_inline_cbuf_writes`; stays sound because `KeplerComputeSink` queries
+    /// it with `epochs = None` and keeps no hot pages.
     ssbo_content_cache: SsboContentCache,
     shader_bytecode_cache: ShaderBytecodeCache,
     null_texture_bindings: u64,

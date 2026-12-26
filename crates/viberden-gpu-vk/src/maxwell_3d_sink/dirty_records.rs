@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::dirty_ssbo::{DirtySsboSpanList, DirtySsboSpanPair, clip_segments_to_spans};
 use crate::by_address::ByAddress;
-use crate::resident_surfaces::{FxHashMap, FxHashSet, normalize_phys_ranges, ranges_overlap};
+use crate::resident_surfaces::{FxHashMap, FxHashSet, normalize_phys_ranges};
 use crate::spans;
 
 /// Offset in the window, physical address and length.
@@ -247,6 +247,36 @@ impl DirtySsboRecord {
             .get_or_init(|| clip_segments_to_spans(&self.phys_segments, &self.exact_dirty_spans))
     }
 
+    /// Returns `true` when any `(paddr, len)` in `phys_ranges` overlaps this record's exact
+    /// GPU-written bytes. Fast zero-alloc path for single-segment records; `O(M log N)` binary
+    /// search against `exact_phys_ranges` otherwise.
+    pub(super) fn exact_phys_overlaps(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        if phys_ranges.is_empty() || self.exact_dirty_spans.is_empty() {
+            return false;
+        }
+        if let &[(seg_off, seg_pa, seg_len)] = self.phys_segments.as_ref() {
+            if seg_len == 0 {
+                return false;
+            }
+            let seg_pa_end = seg_pa.saturating_add(seg_len);
+            return phys_ranges.iter().any(|&(q_start, q_len)| {
+                if q_len == 0 {
+                    return false;
+                }
+                let q_end = q_start.saturating_add(q_len);
+                let lo = q_start.max(seg_pa);
+                let hi = q_end.min(seg_pa_end);
+                if lo >= hi {
+                    return false;
+                }
+                let rel_start = seg_off.saturating_add(lo.saturating_sub(seg_pa));
+                let rel_end = seg_off.saturating_add(hi.saturating_sub(seg_pa));
+                sorted_spans_overlap_range(&self.exact_dirty_spans, rel_start, rel_end)
+            });
+        }
+        sorted_phys_ranges_overlap(phys_ranges, self.exact_phys_ranges())
+    }
+
     /// `spans` of the window as `(virtual address, length)`.
     fn placed(&self, spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
         spans
@@ -302,6 +332,24 @@ fn sorted_spans_overlap_range(spans: &[(u64, u64)], start: u64, end: u64) -> boo
     spans
         .get(idx)
         .is_some_and(|&(s_start, s_end)| s_start < end && start < s_end)
+}
+
+/// Returns `true` when any `(paddr, len)` in `queried` overlaps a sorted disjoint `(paddr, len)`
+/// slice in `O(M log N)`.
+fn sorted_phys_ranges_overlap(queried: &[(u64, u64)], sorted_disjoint: &[(u64, u64)]) -> bool {
+    if queried.is_empty() || sorted_disjoint.is_empty() {
+        return false;
+    }
+    queried.iter().any(|&(q_start, q_len)| {
+        if q_len == 0 {
+            return false;
+        }
+        let q_end = q_start.saturating_add(q_len);
+        let idx = sorted_disjoint.partition_point(|&(s, l)| s.saturating_add(l) <= q_start);
+        sorted_disjoint.get(idx).is_some_and(|&(s_start, s_len)| {
+            s_len > 0 && s_start < q_end && q_start < s_start.saturating_add(s_len)
+        })
+    })
 }
 
 /// All records, with one per buffer.
@@ -596,32 +644,25 @@ impl DirtyRecords {
             return false;
         }
         let va_end = va.saturating_add(len);
-        for id in self.pages_va.on(&[(va, len)]) {
+        self.pages_va.any_id_on(&[(va, len)], |id| {
             let Some(rec) = self.get(id) else {
-                continue;
+                return false;
             };
             if va_end <= rec.entry_base {
-                continue;
+                return false;
             }
             let rel_start = va.saturating_sub(rec.entry_base);
             let rel_end = va_end.saturating_sub(rec.entry_base);
-            if sorted_spans_overlap_range(&rec.exact_dirty_spans, rel_start, rel_end) {
-                return true;
-            }
-        }
-        false
+            sorted_spans_overlap_range(&rec.exact_dirty_spans, rel_start, rel_end)
+        })
     }
 
     /// Returns `true` if any record's exact GPU-written physical spans overlap `phys_ranges`.
     pub(super) fn any_exact_phys_on(&self, phys_ranges: &[(u64, u64)]) -> bool {
-        for id in self.pages.on(phys_ranges) {
-            if let Some(rec) = self.get(id)
-                && ranges_overlap(phys_ranges, rec.exact_phys_ranges())
-            {
-                return true;
-            }
-        }
-        false
+        self.pages.any_id_on(phys_ranges, |id| {
+            self.get(id)
+                .is_some_and(|rec| rec.exact_phys_overlaps(phys_ranges))
+        })
     }
 
     /// Returns record IDs whose exact GPU-written physical spans overlap `phys_ranges`.
@@ -631,7 +672,7 @@ impl DirtyRecords {
             .into_iter()
             .filter(|&id| {
                 self.get(id)
-                    .is_some_and(|rec| ranges_overlap(phys_ranges, rec.exact_phys_ranges()))
+                    .is_some_and(|rec| rec.exact_phys_overlaps(phys_ranges))
             })
             .collect()
     }
@@ -1031,5 +1072,55 @@ mod tests {
             assert_eq!(taken.records[0].dirty_spans, [(0, PIECE_BYTES)]);
             write(seq);
         }
+    }
+
+    #[test]
+    fn exact_phys_overlaps_matches_bruteforce_and_avoids_single_seg_alloc() {
+        let single = DirtySsboRecord::new(
+            (0x2000, 1, 1),
+            &[(0, 0x1000)],
+            &[(0x10, 0x20), (0x100, 0x108)],
+            &[(0, 0x5000, 0x1000)],
+        );
+        for query in [
+            vec![(0x5000, 0x10)],
+            vec![(0x5010, 1)],
+            vec![(0x501f, 0x20)],
+            vec![(0x5020, 0xe0)],
+            vec![(0x50ff, 2)],
+            vec![(0x5108, 0x100)],
+            vec![(0x4ff0, 0x10), (0x5104, 1)],
+        ] {
+            let expected = single
+                .exact_dirty_spans
+                .iter()
+                .any(|&(s, e)| query.iter().any(|&(qs, ql)| qs < 0x5000 + e && 0x5000 + s < qs + ql));
+            assert_eq!(single.exact_phys_overlaps(&query), expected, "single query={query:?}");
+        }
+        assert!(
+            single.exact_phys_ranges.get().is_none(),
+            "single-segment overlap check must not materialize exact_phys_ranges"
+        );
+
+        let multi = DirtySsboRecord::new(
+            (0x2000, 2, 1),
+            &[(0, 0x2000)],
+            &[(0x10, 0x20), (0x1040, 0x1080)],
+            &[(0, 0x8000, 0x1000), (0x1000, 0x3000, 0x1000)],
+        );
+        let expected_spans = [(0x8010u64, 0x8020u64), (0x3040u64, 0x3080u64)];
+        for query in [
+            vec![(0x3000, 0x40)],
+            vec![(0x303f, 2)],
+            vec![(0x3080, 0x10)],
+            vec![(0x8015, 2)],
+            vec![(0x8020, 0x10), (0x307f, 1)],
+        ] {
+            let expected = expected_spans
+                .iter()
+                .any(|&(s, e)| query.iter().any(|&(qs, ql)| qs < e && s < qs + ql));
+            assert_eq!(multi.exact_phys_overlaps(&query), expected, "multi query={query:?}");
+        }
+        assert!(multi.exact_phys_ranges.get().is_some());
     }
 }

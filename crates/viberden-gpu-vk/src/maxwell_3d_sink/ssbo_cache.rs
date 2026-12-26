@@ -3243,6 +3243,159 @@ mod ssbo_fastpath_tests {
         assert_eq!(stamped.4, Some(bus.non_inline_ep));
         assert_eq!(stamped.5, dirty.inval_gen());
     }
+
+    #[test]
+    fn fast_stamp_invalidates_on_inline_cbuf_write_to_hot_page() {
+        let mut bus = HotInlineBus::new();
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            hot_page_cooldown_enabled: true,
+            ..SsboContentCache::default()
+        };
+        let base = bus.va_base;
+        let hot_pg = PageIndex::new(0);
+        let mut entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
+            cap_hit: false,
+            content_id: 42,
+            host_cached: false,
+            gpu_dirty: false,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::NONE,
+            armed_invalidation_epoch: Some(1),
+            page_stamps: vec![
+                (PageIndex::new(0), ContentEpoch::new(1)),
+                (PageIndex::new(1), ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: vec![SsboHotPage {
+                page: hot_pg,
+                phys_addr: 0,
+                va_off: 0,
+                len: 4096,
+                shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                clean_submits: 0,
+            }],
+            hot_page_stamps: vec![(hot_pg, ContentEpoch::new(1))],
+            hot_region_epochs: vec![(0, 1)],
+            hot_global_write_epoch: 1,
+            hot_non_inline_write_epoch: 1,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: cache.submit_seq,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            last_used: 1,
+        };
+        cache.record_hot_page_bloom(hot_pg);
+        entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
+        cache.entries.insert(base, entry);
+        cache.record_lookup(base, base, 0x2000, false);
+
+        // Initial lookup populates `last_validated_fast`.
+        let snap0 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let _ = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap0),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let initial_gen = cache.hot_inline_hit_gen;
+        assert_eq!(
+            cache.entries.get(&base).unwrap().last_validated_fast.6,
+            initial_gen
+        );
+
+        // 1. Unrelated inline cbuf write on PA 0x2100 hits `fast_stamp`.
+        bus.global_ep = 2;
+        bus.region_ep_0 = 2;
+        cache.on_inline_cbuf_writes(&[(0x2100, &[0xAA; 16])]);
+        let snap1 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let _ = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap1),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            cache.entries.get(&base).unwrap().last_validated_fast.6,
+            initial_gen
+        );
+
+        // 2. Inline cbuf write ON hot page 0 misses `fast_stamp`, refreshes, and emits Patch.
+        bus.ram[0x40..0x50].fill(0xEF);
+        bus.page_epochs[0] = 2;
+        bus.global_ep = 3;
+        bus.region_ep_0 = 3;
+        cache.on_inline_cbuf_writes(&[(0x40, &[0xEF; 16])]);
+        assert_ne!(cache.hot_inline_hit_gen, initial_gen);
+        let snap2 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let (sb2, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap2),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert!(bus.refresh_calls.load(Ordering::Relaxed) >= 1);
+        assert_eq!(&sb2[0x40..0x50], &[0xEF; 16]);
+        assert!(!cache.take_pending_updates().is_empty());
+        assert_eq!(
+            cache.entries.get(&base).unwrap().last_validated_fast.6,
+            cache.hot_inline_hit_gen
+        );
+
+        // 3. Non-inline write misses `fast_stamp`, emits Patch, and advances `last_validated_fast.4`.
+        bus.ram[0x40..0x50].fill(0xCD);
+        bus.page_epochs[0] = 3;
+        bus.non_inline_ep = 2;
+        bus.global_ep = 4;
+        bus.region_ep_0 = 4;
+        let snap3 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let (sb3, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap3),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(&sb3[0x40..0x50], &[0xCD; 16]);
+        assert!(!cache.take_pending_updates().is_empty());
+        assert_eq!(
+            cache.entries.get(&base).unwrap().last_validated_fast.4,
+            Some(2)
+        );
+    }
 }
 
 #[cfg(test)]

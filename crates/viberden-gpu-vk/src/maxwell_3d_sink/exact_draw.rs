@@ -696,16 +696,29 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         {
             let cur_demote = self.demote_supported.load(Ordering::Acquire);
             let cur_dual_src_sup = self.dual_src_blend_supported.load(Ordering::Acquire);
-            let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
-            let hit = cur_gmmu == Some(cached.gmmu_gen)
-                && cur_host == cached.host_epoch
+            let ep = bus.bus_epoch_snapshot(false);
+            let mapping_ok = if ep.gmmu_raw.is_some()
+                && ep.gmmu_raw == cached.last_raw_gmmu
+                && ep.host_raw == cached.last_raw_host
+            {
+                true
+            } else {
+                let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
+                let ok = cur_gmmu == Some(cached.gmmu_gen) && cur_host == cached.host_epoch;
+                if ok {
+                    cached.last_raw_gmmu = ep.gmmu_raw;
+                    cached.last_raw_host = ep.host_raw;
+                }
+                ok
+            };
+            let hit = mapping_ok
                 && cached.is_ampere == cmd.is_ampere_shader
                 && cached.device_caps_synced == self.device_caps_synced
                 && cached.demote == cur_demote
                 && cached.dual_src_supported == cur_dual_src_sup;
             let mem_ok = if hit {
-                let cur_global = bus.global_write_epoch();
-                let cur_armed = bus.armed_invalidation_epoch();
+                let cur_global = ep.global;
+                let cur_armed = ep.armed;
                 let shaders_armed =
                     cached.armed_invalidation_epoch.is_some() || cur_armed.is_none();
                 if !shaders_armed {
@@ -1571,6 +1584,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     is_ampere: cmd.is_ampere_shader,
                     gmmu_gen: sh_gmmu_gen,
                     host_epoch: sh_host_epoch,
+                    last_raw_gmmu: None,
+                    last_raw_host: None,
                     global_write_epoch: sh_global_write_epoch,
                     armed_invalidation_epoch: sh_armed_invalidation_epoch,
                     vs_va: sh_vs_va,

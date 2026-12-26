@@ -585,6 +585,8 @@ pub(super) struct LastDrawPreambleCache {
     pub(super) is_ampere: bool,
     pub(super) gmmu_gen: u64,
     pub(super) host_epoch: Option<u64>,
+    pub(super) last_raw_gmmu: Option<u64>,
+    pub(super) last_raw_host: Option<u64>,
     pub(super) global_write_epoch: Option<u64>,
     pub(super) armed_invalidation_epoch: Option<u64>,
     pub(super) vs_va: u64,

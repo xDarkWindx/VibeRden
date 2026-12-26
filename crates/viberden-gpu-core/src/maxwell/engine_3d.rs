@@ -1853,19 +1853,55 @@ struct LastFrontDrawState {
     root_table_gens: [u64; NativeRootTables::COUNT],
 }
 
+/// Fast non-cryptographic hasher for 128-bit Zobrist-hashed draw state keys.
+#[derive(Debug, Default, Clone, Copy)]
+struct U128FoldHasher(u64);
+
+impl std::hash::Hasher for U128FoldHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.rotate_left(5) ^ u64::from(b);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u128(&mut self, v: u128) {
+        let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = v.to_le_bytes();
+        let lo64 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        let hi64 = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+        self.0 = lo64 ^ hi64.rotate_left(32);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Numbers draw states by what is in them, so that whoever prepared one knows it when it comes back.
 /// No number is used again for another state.
 #[derive(Debug, Clone, Default)]
 struct DrawStateNumbers {
-    known: HashMap<u128, u64>,
+    known: HashMap<u128, u64, std::hash::BuildHasherDefault<U128FoldHasher>>,
+    last_hit: Option<(u128, u64)>,
     last: u64,
 }
 
 impl DrawStateNumbers {
     const MAX_KNOWN: usize = 4096;
 
+    #[inline]
     fn of(&mut self, state: u128) -> u64 {
+        if let Some((prev_state, prev_number)) = self.last_hit
+            && prev_state == state
+        {
+            return prev_number;
+        }
         if let Some(&number) = self.known.get(&state) {
+            self.last_hit = Some((state, number));
             return number;
         }
         if self.known.len() >= Self::MAX_KNOWN {
@@ -1873,6 +1909,7 @@ impl DrawStateNumbers {
         }
         self.last = self.last.saturating_add(1);
         self.known.insert(state, self.last);
+        self.last_hit = Some((state, self.last));
         self.last
     }
 }
@@ -2548,6 +2585,7 @@ pub struct Maxwell3dEngine {
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
     macro_emitted_scratch: Vec<MmeEmittedMethod>,
+    macro_carried_releases_scratch: Vec<u16>,
     macro_reg_undo_scratch: Vec<super::reg_file::RegUndoEntry>,
     macro_cb_undo_scratch: Vec<(usize, usize, Option<Maxwell3dConstBufferBinding>)>,
     macro_rt_undo_scratch: Vec<(usize, usize, u32, u64)>,
@@ -2702,6 +2740,7 @@ impl Maxwell3dEngine {
             pending_macro: None,
             macro_params: Vec::new(),
             macro_emitted_scratch: Vec::new(),
+            macro_carried_releases_scratch: Vec::new(),
             macro_reg_undo_scratch: Vec::new(),
             macro_cb_undo_scratch: Vec::new(),
             macro_rt_undo_scratch: Vec::new(),
@@ -3685,7 +3724,8 @@ impl Maxwell3dEngine {
             Arc<ListSlotTable>,
             super::list_indirect::DrawListHoldersSnapshot,
         )> = None;
-        let mut carried_releases: Vec<u16> = Vec::new();
+        let mut carried_releases = std::mem::take(&mut self.macro_carried_releases_scratch);
+        carried_releases.clear();
         let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
         emitted.clear();
         if self.ampere_mode {
@@ -3753,6 +3793,7 @@ impl Maxwell3dEngine {
                         self.settle_list_draw_regs(bus.as_deref_mut(), &mut patched_params, out)
                     {
                         self.macro_emitted_scratch = emitted;
+                        self.macro_carried_releases_scratch = carried_releases;
                         return Err(err);
                     }
                     concrete_params = Some(patched_params);
@@ -3776,6 +3817,7 @@ impl Maxwell3dEngine {
                         self.prune_list_draw_front(out);
                     }
                     self.macro_emitted_scratch = emitted;
+                    self.macro_carried_releases_scratch = carried_releases;
                     return Ok(());
                 }
             }
@@ -3786,6 +3828,7 @@ impl Maxwell3dEngine {
             && let Err(err) = self.settle_render_mode(bus.as_deref_mut())
         {
             self.macro_emitted_scratch = emitted;
+            self.macro_carried_releases_scratch = carried_releases;
             return Err(err);
         }
 
@@ -3822,6 +3865,7 @@ impl Maxwell3dEngine {
         };
         if let Err(err) = exec_res {
             self.macro_emitted_scratch = emitted;
+            self.macro_carried_releases_scratch = carried_releases;
             return Err(err);
         }
 
@@ -3830,10 +3874,11 @@ impl Maxwell3dEngine {
                 self.list_draw_front
                     .discard_snapshot(snap, &table, &mut carried_releases);
             }
-            for slot in carried_releases {
+            for slot in carried_releases.drain(..) {
                 out.push_release_list_slot(slot);
             }
             self.macro_emitted_scratch = emitted;
+            self.macro_carried_releases_scratch = carried_releases;
             return Ok(());
         }
 
@@ -3853,10 +3898,11 @@ impl Maxwell3dEngine {
                 self.list_draw_front
                     .discard_snapshot(snap, &table, &mut carried_releases);
             }
-            for slot in carried_releases {
+            for slot in carried_releases.drain(..) {
                 out.push_release_list_slot(slot);
             }
             self.macro_emitted_scratch = emitted;
+            self.macro_carried_releases_scratch = carried_releases;
             return Ok(());
         }
 
@@ -3996,13 +4042,14 @@ impl Maxwell3dEngine {
                 if let Some((table, snap)) = saved_draw_holders.take() {
                     self.list_draw_front
                         .restore_snapshot(snap, &table, &mut carried_releases);
-                    for slot in carried_releases {
+                    for slot in carried_releases.drain(..) {
                         out.push_release_list_slot(slot);
                     }
                 } else if self.list_draw_front.busy() {
                     self.prune_list_draw_front(out);
                 }
                 self.macro_emitted_scratch = emitted;
+                self.macro_carried_releases_scratch = carried_releases;
                 self.macro_reg_undo_scratch = reg_undo;
                 self.macro_cb_undo_scratch = cb_undo;
                 self.macro_rt_undo_scratch = rt_undo;
@@ -4027,9 +4074,10 @@ impl Maxwell3dEngine {
             self.list_draw_front
                 .discard_snapshot(snap, &table, &mut carried_releases);
         }
-        for slot in carried_releases {
+        for slot in carried_releases.drain(..) {
             out.push_release_list_slot(slot);
         }
+        self.macro_carried_releases_scratch = carried_releases;
         Ok(())
     }
 

@@ -1150,13 +1150,10 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     ] {
         let err = sink.fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
-            None,
-            None,
             &[],
             &ssbo_pair(w0, w1),
             None,
             &make_cbuf(a, b),
-            &[],
             None,
             true,
             &mut bus,
@@ -1179,13 +1176,10 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     let coalesced_rw = sink
         .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
-            None,
-            None,
             &[],
             &ssbo_pair(true, true),
             None,
             &make_cbuf(0x1_0000, 0x1_0000),
-            &[],
             None,
             true,
             &mut bus,
@@ -1200,13 +1194,10 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     let coalesced_rw_ro = sink
         .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
-            None,
-            None,
             &[],
             &ssbo_pair(true, false),
             None,
             &make_cbuf(0x1_0000, 0x1_0004),
-            &[],
             None,
             true,
             &mut bus,
@@ -1221,13 +1212,10 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     let ro_fetched = sink
         .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
-            None,
-            None,
             &[],
             &ssbo_pair(false, false),
             None,
             &make_cbuf(0x1_0000, 0x5_0000),
-            &[],
             None,
             true,
             &mut bus,
@@ -1243,13 +1231,10 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     let disjoint_fetched = sink
         .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
-            None,
-            None,
             &[],
             &both_writable,
             None,
             &make_cbuf(0x1_0000, 0x2_0000),
-            &[],
             None,
             true,
             &mut bus,

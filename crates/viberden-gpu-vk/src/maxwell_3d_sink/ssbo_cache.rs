@@ -232,8 +232,6 @@ pub(crate) struct SsboContentCache {
     pub(super) owing: Vec<(u64, u64)>,
     /// [`Self::seq`] when the command being prepared began.
     pub(super) command_seq: u64,
-    /// Monotonic counter bumped on insert, retire, or host-sync mutation (used by `DrawSsboMemo`).
-    pub(super) mutation_gen: u64,
 }
 
 /// Window that replaces every cached window it overlaps.
@@ -491,80 +489,11 @@ impl Default for SsboContentCache {
             retired: Vec::new(),
             owing: Vec::new(),
             command_seq: 0,
-            mutation_gen: 1,
         }
     }
 }
 
 impl SsboContentCache {
-    #[inline]
-    pub(crate) const fn mutation_gen(&self) -> u64 {
-        self.mutation_gen
-    }
-
-    /// Returns `true` when the cached RO window `(entry_base, content_id)` is still resident,
-    /// clean (not `gpu_dirty`), has no pending CPU overlays, and matches current epochs.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "checks all epoch stamps for DrawSsboMemo O(1) revalidation"
-    )]
-    pub(crate) fn validate_ro_entry_unchanged(
-        &mut self,
-        entry_base: u64,
-        content_id: u64,
-        cur_gmmu: Option<u64>,
-        cur_host: Option<u64>,
-        cur_armed: Option<u64>,
-        cur_global: Option<u64>,
-        cur_dirty_ssbo_gen: u64,
-        bus: &dyn GpuMemoryBus,
-    ) -> bool {
-        if self.dirty_ssbos.has_pending_overlays_for(content_id) {
-            return false;
-        }
-        let Some(entry) = self.entries.get_mut(&entry_base) else {
-            return false;
-        };
-        if entry.content_id != content_id
-            || entry.gpu_dirty
-            || !entry.hot_pages.is_empty()
-            || !entry.left_out.is_empty()
-        {
-            return false;
-        }
-        let can_use_fast_stamp = cur_gmmu.is_some()
-            && cur_global.is_some()
-            && (!entry.page_stamps.is_empty() || cur_armed.is_none());
-        let fast_stamp = (
-            self.submit_seq,
-            cur_gmmu,
-            cur_host,
-            cur_armed,
-            cur_global,
-            cur_dirty_ssbo_gen,
-        );
-        if can_use_fast_stamp && entry.last_validated_fast == fast_stamp {
-            return true;
-        }
-        if cur_gmmu != Some(entry.gmmu_mapping_gen) || cur_host != entry.host_mapping_epoch {
-            return false;
-        }
-        let armed_clean = entry.armed_invalidation_epoch.is_some()
-            && cur_armed == entry.armed_invalidation_epoch;
-        let valid = armed_clean
-            || (!entry.region_epochs.is_empty() && entry.region_epochs.is_valid(bus));
-        if valid {
-            if !armed_clean && cur_armed.is_some() && !entry.page_stamps.is_empty() {
-                entry.armed_invalidation_epoch = cur_armed;
-            }
-            if can_use_fast_stamp {
-                entry.last_validated_fast = fast_stamp;
-            }
-            entry.last_used = self.seq;
-        }
-        valid
-    }
-
     pub(crate) fn on_submit_boundary(&mut self) {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
     }
@@ -1121,7 +1050,6 @@ impl SsboContentCache {
         let Some(old) = self.entries.remove(&base) else {
             return false;
         };
-        self.mutation_gen = self.mutation_gen.wrapping_add(1).max(1);
         self.invalidate_mru_base(base);
         let len = u64::try_from(old.byte_len).unwrap_or(u64::MAX);
         if old.gpu_dirty {
@@ -1672,7 +1600,6 @@ impl SsboContentCache {
                     entry.hot_checked_submit_seq = 0;
                 }
             }
-            self.mutation_gen = self.mutation_gen.wrapping_add(1).max(1);
             self.release_landed(content_id);
         }
     }
@@ -2762,7 +2689,6 @@ impl SsboContentCache {
                 last_used: seq,
             },
         );
-        self.mutation_gen = self.mutation_gen.wrapping_add(1).max(1);
         self.promote_mru(probe_base, len_u64, cap_hit);
         Ok((out_sb, cap_hit))
     }
@@ -4807,32 +4733,13 @@ mod hot_page_tests {
         }
         assert_eq!(window.hot_pages(), 0, "GPU-landed pages must not become hot_pages");
 
-        // Repeated clean lookups in the same submit with unchanged epochs hit `last_validated_fast`.
+        // Repeated clean lookups in the same submit with unchanged epochs populate `last_validated_fast`.
         window.draw();
-        let cid_now = window.cache.entries.get(&VA).unwrap().content_id;
-        let dirty_gen = window.cache.dirty_ssbos.mutation_gen();
-        assert!(window.cache.validate_ro_entry_unchanged(
-            VA,
-            cid_now,
-            window.bus.gmmu_mapping_generation(),
-            window.bus.host_mapping_epoch(),
-            window.bus.armed_invalidation_epoch(),
-            window.bus.global_write_epoch(),
-            dirty_gen,
-            &window.bus,
-        ));
-
-        // A CPU write bumps write/page epochs and MUST invalidate `validate_ro_entry_unchanged`.
+        let stamp_before = window.cache.entries.get(&VA).unwrap().last_validated_fast;
+        assert_eq!(stamp_before.0, window.cache.submit_seq);
+        assert_eq!(stamp_before.4, window.bus.global_write_epoch());
+        // A CPU write bumps write/page epochs so the cached stamp no longer matches.
         window.bus.cpu_write(3, 0xFE);
-        assert!(!window.cache.validate_ro_entry_unchanged(
-            VA,
-            cid_now,
-            window.bus.gmmu_mapping_generation(),
-            window.bus.host_mapping_epoch(),
-            window.bus.armed_invalidation_epoch(),
-            window.bus.global_write_epoch(),
-            dirty_gen,
-            &window.bus,
-        ));
+        assert_ne!(stamp_before.4, window.bus.global_write_epoch());
     }
 }

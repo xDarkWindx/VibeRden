@@ -206,6 +206,67 @@ struct StageTexBank {
     clippy::struct_excessive_bools,
     reason = "each flag is a separate validity condition"
 )]
+/// Outcome of attempting to re-arm TIC/TSC descriptor pages after a 4 KiB page write.
+enum DescRearmOutcome {
+    Rearmed {
+        armed_epoch: Option<u64>,
+        writes_seen: WritesSeen,
+        watched_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
+    },
+    /// A concurrent write modified descriptor bytes while re-arming; treat as a cache miss.
+    Raced,
+    /// Arming failed, was declined, or hit the strike cap; latch `desc_pages_volatile = true`.
+    FallbackVolatile,
+}
+
+fn try_rearm_desc_pages(
+    desc_words: &[WatchedDescWord],
+    tex_page_stamps: &[(PageIndex, ContentEpoch)],
+    all_static_tex_armed: bool,
+    cur_armed: Option<u64>,
+    desc_arm_blocked: &mut bool,
+    desc_volatile_strikes: &mut u8,
+    bus: &mut dyn GpuMemoryBus,
+) -> DescRearmOutcome {
+    if cur_armed.is_none() || *desc_arm_blocked || *desc_volatile_strikes >= 4 {
+        return DescRearmOutcome::FallbackVolatile;
+    }
+    *desc_volatile_strikes = desc_volatile_strikes.saturating_add(1);
+    let pre_rearm_writes = WritesSeen::now(bus);
+    let pre_rearm_armed = bus.armed_invalidation_epoch();
+    let mut desc_pages: Vec<u64> = Vec::with_capacity(desc_words.len());
+    for &(va, _, _) in desc_words {
+        let page_va = va.get() & !0xFFF;
+        if !desc_pages.contains(&page_va) {
+            desc_pages.push(page_va);
+        }
+    }
+    let mut fresh_stamps: Vec<(PageIndex, ContentEpoch)> =
+        Vec::with_capacity(tex_page_stamps.len().saturating_add(desc_pages.len()));
+    fresh_stamps.extend_from_slice(tex_page_stamps);
+    for page_va in desc_pages {
+        match bus.arm_ro_gpu_range(GpuVAddr::new(page_va), ByteLen::new(0x1000)) {
+            Ok(Some(stamps)) if !stamps.is_empty() => {
+                fresh_stamps.extend(stamps);
+            }
+            _ => {
+                *desc_arm_blocked = true;
+                return DescRearmOutcome::FallbackVolatile;
+            }
+        }
+    }
+    if !validate_desc_words(desc_words, bus) {
+        return DescRearmOutcome::Raced;
+    }
+    fresh_stamps.sort_unstable_by_key(|&(page, _)| page);
+    fresh_stamps.dedup_by_key(|(page, _)| *page);
+    DescRearmOutcome::Rearmed {
+        armed_epoch: all_static_tex_armed.then_some(pre_rearm_armed).flatten(),
+        writes_seen: pre_rearm_writes,
+        watched_page_stamps: Box::from(fresh_stamps),
+    }
+}
+
 pub(super) struct StageTexBankMemo {
     shader_key: ShaderCacheKey,
     tic_pool: Maxwell3dDescriptorPool,
@@ -266,6 +327,10 @@ pub(super) struct StageTexBankMemo {
     /// Latched true once a TIC/TSC descriptor page proves to share a 4 KiB page with hot writes,
     /// skipping the guaranteed-to-fail `watched_page_stamps` check on subsequent draws.
     desc_pages_volatile: bool,
+    /// Number of descriptor-page re-arm attempts after unrelated writes on the same 4 KiB page.
+    desc_volatile_strikes: u8,
+    /// Latched true when `arm_ro_gpu_range` fails or declines to arm a descriptor page.
+    desc_arm_blocked: bool,
     /// `(gpu_va, len)` spans for dirty-SSBO overlap checks.
     watched_ranges: Vec<(GpuVAddr, ByteLen)>,
     /// Inclusive bounding box `[watched_va_min, watched_va_max)` across `watched_ranges`.
@@ -893,10 +958,10 @@ impl VkMaxwell3dSink {
                     });
                     // Capture lock-free region epochs BEFORE validating clean surfaces so any
                     // concurrent CPU write either fails validation or bumps the epoch after.
-                    let writes_seen = WritesSeen::now(bus);
                     let mut rbs_still_valid = rbs_lookup_ok;
                     let mut any_slow_validated = false;
-                    if rbs_still_valid && !clean_res_ids.is_empty() {
+                    let writes_seen = if rbs_still_valid && !clean_res_ids.is_empty() {
+                        let ws = WritesSeen::now(bus);
                         if let Some(armed) = pre_res_armed {
                             if self.validated_clean_surfaces.len() > 1024 {
                                 self.validated_clean_surfaces.clear();
@@ -932,8 +997,14 @@ impl VkMaxwell3dSink {
                                 .iter()
                                 .all(|stamps| bus.validate_gpu_page_epochs(stamps));
                         }
-                    }
-                    let pre_res_regions = if rbs_still_valid && !clean_res_stamps.is_empty() {
+                        Some(ws)
+                    } else {
+                        None
+                    };
+                    let pre_res_regions = if rbs_still_valid
+                        && !clean_res_stamps.is_empty()
+                        && let Some(writes_seen) = writes_seen
+                    {
                         if are_same_surfaces
                             && !any_slow_validated
                             && !m.res_region_epochs.is_empty()
@@ -1159,14 +1230,45 @@ impl VkMaxwell3dSink {
                             }
                             true
                         } else if validate_desc_words(&m.desc_words, bus) {
-                            m.desc_region_epochs.follow(writes_seen, bus);
-                            m.desc_pages_volatile = true;
-                            m.armed_invalidation_epoch = None;
-                            m.global_write_epoch = cg;
-                            m.non_inline_write_epoch = cur_non_inline_tex;
-                            m.inline_page_seq = cur_inline_seq_tex;
-                            m.submit_seq = self.submit_seq;
-                            true
+                            let ok = match try_rearm_desc_pages(
+                                &m.desc_words,
+                                &m.tex_page_stamps,
+                                m.all_static_tex_armed,
+                                cur_armed_tex,
+                                &mut m.desc_arm_blocked,
+                                &mut m.desc_volatile_strikes,
+                                bus,
+                            ) {
+                                DescRearmOutcome::Rearmed {
+                                    armed_epoch,
+                                    writes_seen: rearm_writes,
+                                    watched_page_stamps,
+                                } => {
+                                    m.watched_page_stamps = watched_page_stamps;
+                                    m.watched_armed_region_epochs =
+                                        ArmedRegionEpochs::capture(bus, &m.watched_page_stamps)
+                                            .read_since(rearm_writes, bus);
+                                    m.watched_region_epochs.follow(rearm_writes, bus);
+                                    m.desc_region_epochs.follow(rearm_writes, bus);
+                                    m.armed_invalidation_epoch = armed_epoch;
+                                    m.desc_pages_volatile = false;
+                                    true
+                                }
+                                DescRearmOutcome::Raced => false,
+                                DescRearmOutcome::FallbackVolatile => {
+                                    m.desc_region_epochs.follow(writes_seen, bus);
+                                    m.desc_pages_volatile = true;
+                                    m.armed_invalidation_epoch = None;
+                                    true
+                                }
+                            };
+                            if ok {
+                                m.global_write_epoch = cg;
+                                m.non_inline_write_epoch = cur_non_inline_tex;
+                                m.inline_page_seq = cur_inline_seq_tex;
+                                m.submit_seq = self.submit_seq;
+                            }
+                            ok
                         } else {
                             false
                         }
@@ -1677,6 +1779,8 @@ impl VkMaxwell3dSink {
                         desc_words,
                         desc_words_valid,
                         desc_pages_volatile: false,
+                        desc_volatile_strikes: 0,
+                        desc_arm_blocked: false,
                         watched_ranges,
                         watched_va_min,
                         watched_va_max,
@@ -2586,6 +2690,8 @@ impl VkMaxwell3dSink {
                                 host_epoch: pre_inval_host,
                                 raw_gmmu_gen: pre_raw_gmmu,
                                 raw_host_epoch: pre_raw_host,
+                                last_raw_gmmu: pre_raw_gmmu,
+                                last_raw_host: pre_raw_host,
                                 mirror_epoch: listed.mirror,
                                 topology_epoch: listed.topology,
                                 land_epoch: listed.land,
@@ -4111,5 +4217,124 @@ impl VkMaxwell3dSink {
             });
         }
         Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod desc_rearm_tests {
+    use super::*;
+
+    struct MockRearmBus {
+        bytes: [u8; 32],
+        armed_epoch: Option<u64>,
+        arm_result: Option<Vec<(PageIndex, ContentEpoch)>>,
+        mutate_on_arm: bool,
+        arm_calls: usize,
+    }
+
+    impl viberden_gpu_core::maxwell::GpuMemoryReader for MockRearmBus {
+        fn read_gpu(&mut self, _gpu_va: GpuVAddr, out: &mut [u8]) -> Result<(), GpuExecError> {
+            out.copy_from_slice(&self.bytes);
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for MockRearmBus {
+        fn write_gpu(&mut self, _gpu_va: GpuVAddr, _data: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+
+        fn gpu_ticks(&self) -> u64 {
+            0
+        }
+
+        fn armed_invalidation_epoch(&self) -> Option<u64> {
+            self.armed_epoch
+        }
+
+        fn arm_ro_gpu_range(
+            &mut self,
+            _gpu_va: GpuVAddr,
+            _len: ByteLen,
+        ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+            self.arm_calls = self.arm_calls.saturating_add(1);
+            if self.mutate_on_arm {
+                self.bytes[0] ^= 0xFF;
+            }
+            Ok(self.arm_result.clone())
+        }
+    }
+
+    #[test]
+    fn try_rearm_desc_pages_handles_rearm_race_strike_cap_and_decline() {
+        let va = GpuVAddr::new(0x10_1020);
+        let desc = [(va, None, [0x11u8; 32])];
+        let tex_stamps = [(PageIndex::new(5), ContentEpoch::new(2))];
+        let desc_stamp = (PageIndex::new(16), ContentEpoch::new(7));
+
+        // 1. Successful re-arm merges tex + desc stamps and keeps memo non-volatile.
+        let mut bus = MockRearmBus {
+            bytes: [0x11u8; 32],
+            armed_epoch: Some(42),
+            arm_result: Some(vec![desc_stamp]),
+            mutate_on_arm: false,
+            arm_calls: 0,
+        };
+        let mut blocked = false;
+        let mut strikes = 0u8;
+        match try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus) {
+            DescRearmOutcome::Rearmed {
+                armed_epoch,
+                watched_page_stamps,
+                ..
+            } => {
+                assert_eq!(armed_epoch, Some(42));
+                assert_eq!(watched_page_stamps.as_ref(), &[tex_stamps[0], desc_stamp]);
+            }
+            _ => panic!("expected Rearmed"),
+        }
+        assert!(!blocked);
+        assert_eq!(strikes, 1);
+        assert_eq!(bus.arm_calls, 1);
+
+        // 2. Concurrent write during arming returns Raced (miss) without blocking.
+        bus.mutate_on_arm = true;
+        assert!(matches!(
+            try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus),
+            DescRearmOutcome::Raced
+        ));
+        assert!(!blocked);
+        assert_eq!(strikes, 2);
+
+        // 3. Reaches 4-strike cap and falls back to volatile.
+        bus.bytes = [0x11u8; 32];
+        bus.mutate_on_arm = false;
+        assert!(matches!(
+            try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus),
+            DescRearmOutcome::Rearmed { .. }
+        ));
+        assert!(matches!(
+            try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus),
+            DescRearmOutcome::Rearmed { .. }
+        ));
+        assert_eq!(strikes, 4);
+        assert!(matches!(
+            try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus),
+            DescRearmOutcome::FallbackVolatile
+        ));
+
+        // 4. Declined arm (`Ok(None)`) latches `desc_arm_blocked`.
+        let mut strikes2 = 0u8;
+        let mut blocked2 = false;
+        bus.arm_result = None;
+        assert!(matches!(
+            try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked2, &mut strikes2, &mut bus),
+            DescRearmOutcome::FallbackVolatile
+        ));
+        assert!(blocked2);
     }
 }

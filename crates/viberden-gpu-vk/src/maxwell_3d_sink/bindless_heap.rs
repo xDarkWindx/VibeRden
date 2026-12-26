@@ -1285,6 +1285,9 @@ pub(super) struct CachedBindlessHeapState {
     pub(super) raw_gmmu_gen: Option<u64>,
     /// Full host mapping epoch (`host_mapping_epoch`) paired with `raw_gmmu_gen`.
     pub(super) raw_host_epoch: Option<u64>,
+    /// Last raw mapping epochs observed so `effective_mapping_epochs` is skipped on unchanged draws.
+    pub(super) last_raw_gmmu: Option<u64>,
+    pub(super) last_raw_host: Option<u64>,
     pub(super) mirror_epoch: u64,
     pub(super) topology_epoch: u64,
     pub(super) land_epoch: u64,
@@ -1804,25 +1807,31 @@ impl CachedBindlessHeapState {
         {
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         }
-        let (cur_gmmu_opt, cur_host) = effective_mapping_epochs(bus);
-        let Some(cur_gmmu_val) = cur_gmmu_opt else {
-            return HeapCacheOutcome::Miss(HeapMissReason::Other);
-        };
-        let mapping_changed = cur_gmmu_val != self.gmmu_gen || cur_host != self.host_epoch;
-        let writes_seen = WritesSeen::now(bus);
+        let cur_raw_gmmu = bus.gmmu_mapping_generation();
+        let cur_raw_host = bus.host_mapping_epoch();
+        let (mapping_changed, raw_map_changed, cur_gmmu_val, cur_host) =
+            if cur_raw_gmmu == self.last_raw_gmmu && cur_raw_host == self.last_raw_host {
+                (false, false, self.gmmu_gen, self.host_epoch)
+            } else {
+                let (cur_gmmu_opt, cur_host) = effective_mapping_epochs(bus);
+                let Some(cur_gmmu_val) = cur_gmmu_opt else {
+                    return HeapCacheOutcome::Miss(HeapMissReason::Other);
+                };
+                let mc = cur_gmmu_val != self.gmmu_gen || cur_host != self.host_epoch;
+                let rmc = !self.unmapped_tic_slots.is_empty()
+                    && (cur_raw_gmmu != self.raw_gmmu_gen || cur_raw_host != self.raw_host_epoch);
+                if !mc && !rmc {
+                    self.last_raw_gmmu = cur_raw_gmmu;
+                    self.last_raw_host = cur_raw_host;
+                }
+                (mc, rmc, cur_gmmu_val, cur_host)
+            };
         let cur_global = bus.global_write_epoch();
         let cur_non_inline = bus.non_inline_write_epoch();
         let cur_inline_seq = inline_epochs.map_or(0, InlinePageEpochTable::seq);
         let cur_armed = bus.armed_invalidation_epoch();
         let all_heap_armed = self.armed_invalidation_epoch.is_some() || cur_armed.is_none();
         let is_unarmed_known = cur_armed.is_none() || self.unarmed_checked_submit == submit_seq;
-        let (cur_raw_gmmu, cur_raw_host) = if self.unmapped_tic_slots.is_empty() {
-            (self.raw_gmmu_gen, self.raw_host_epoch)
-        } else {
-            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
-        };
-        let raw_map_changed = !self.unmapped_tic_slots.is_empty()
-            && (cur_raw_gmmu != self.raw_gmmu_gen || cur_raw_host != self.raw_host_epoch);
         let pool_unarmed_fast_ok = |checked_submit: u64,
                                     checked_global: Option<u64>,
                                     checked_non_inline: Option<u64>,
@@ -1922,6 +1931,7 @@ impl CachedBindlessHeapState {
             self.last_drawn.clear();
             return HeapCacheOutcome::HitNone;
         }
+        let writes_seen = WritesSeen::now(bus);
         let mut inval_gpu_vas: Vec<(u64, u64)> = Vec::new();
         let mut inval_phys: Vec<(u64, u64)> = Vec::new();
         let incremental_inval = mapping_changed
@@ -2612,6 +2622,8 @@ impl CachedBindlessHeapState {
             self.unmapped_tic_slots = keep_unmapped;
             self.raw_gmmu_gen = cur_raw_gmmu;
             self.raw_host_epoch = cur_raw_host;
+            self.last_raw_gmmu = cur_raw_gmmu;
+            self.last_raw_host = cur_raw_host;
         }
         let mut any_cand_changed = false;
         let mut covered_moved = false;
@@ -2660,6 +2672,8 @@ impl CachedBindlessHeapState {
             }
             self.gmmu_gen = cur_gmmu_val;
             self.host_epoch = cur_host;
+            self.last_raw_gmmu = cur_raw_gmmu;
+            self.last_raw_host = cur_raw_host;
         }
         let mut rematched = self.no_rematched_slots();
         let surfaces_changed = any_cand_changed
@@ -3044,6 +3058,8 @@ mod tests {
             host_epoch: Some(1),
             raw_gmmu_gen: Some(1),
             raw_host_epoch: Some(1),
+            last_raw_gmmu: Some(1),
+            last_raw_host: Some(1),
             mirror_epoch: 1,
             topology_epoch: 1,
             land_epoch: 1,

@@ -3207,20 +3207,24 @@ mod inline_coherence_tests {
             array: None,
             size_follows: false,
         });
-        resources.textures_2d.push(viberden_shader::Texture2dBinding {
-            binding: 0,
-            cbuf_binding: Some(3),
-            cbuf_byte_offset: 0,
-            target: viberden_shader::TexTarget::Color2D,
-            query_only: false,
-        });
-        resources.textures_2d.push(viberden_shader::Texture2dBinding {
-            binding: 1,
-            cbuf_binding: None,
-            cbuf_byte_offset: 4,
-            target: viberden_shader::TexTarget::Color2D,
-            query_only: false,
-        });
+        resources
+            .textures_2d
+            .push(viberden_shader::Texture2dBinding {
+                binding: 0,
+                cbuf_binding: Some(3),
+                cbuf_byte_offset: 0,
+                target: viberden_shader::TexTarget::Color2D,
+                query_only: false,
+            });
+        resources
+            .textures_2d
+            .push(viberden_shader::Texture2dBinding {
+                binding: 1,
+                cbuf_binding: None,
+                cbuf_byte_offset: 4,
+                target: viberden_shader::TexTarget::Color2D,
+                query_only: false,
+            });
         resources
             .storage_images
             .push(viberden_shader::ir::StorageImageBinding {

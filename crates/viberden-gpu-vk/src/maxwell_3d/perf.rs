@@ -204,7 +204,9 @@ impl Vk3dPerfAtomics {
             vk_submit_wait_ns: self.vk_submit_wait_ns.load(Ordering::Relaxed),
             vk_submits: self.vk_submits.load(Ordering::Relaxed),
             vk_submits_by_cause: std::array::from_fn(|i| {
-                self.vk_submits_by_cause[i].load(Ordering::Relaxed)
+                self.vk_submits_by_cause
+                    .get(i)
+                    .map_or(0, |c| c.load(Ordering::Relaxed))
             }),
             vk_batch_flushes: self.vk_batch_flushes.load(Ordering::Relaxed),
             vk_defer_reject_cap: self.vk_defer_reject_cap.load(Ordering::Relaxed),
@@ -374,7 +376,7 @@ impl Vk3dPerfSnapshot {
     pub fn format_vk_submits_by_cause(&self) -> String {
         let mut out = String::new();
         for (idx, label) in SubmitCause::LABELS.iter().enumerate() {
-            let n = self.vk_submits_by_cause[idx];
+            let n = self.vk_submits_by_cause.get(idx).copied().unwrap_or(0);
             if n != 0 {
                 if !out.is_empty() {
                     out.push(' ');
@@ -400,7 +402,10 @@ mod tests {
         atomics.vk_submits_by_cause[SubmitCause::QuietRep as usize].fetch_add(2, Ordering::Relaxed);
         atomics.vk_submits_by_cause[SubmitCause::Present as usize].fetch_add(2, Ordering::Relaxed);
         let snap = atomics.snapshot();
-        assert_eq!(snap.vk_submits_by_cause.iter().sum::<u64>(), snap.vk_submits);
+        assert_eq!(
+            snap.vk_submits_by_cause.iter().sum::<u64>(),
+            snap.vk_submits
+        );
         assert_eq!(
             snap.format_vk_submits_by_cause(),
             "eager_phase=3 quiet_rep=2 present=2"

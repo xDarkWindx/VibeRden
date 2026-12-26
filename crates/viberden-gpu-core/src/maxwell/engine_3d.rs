@@ -2843,6 +2843,19 @@ impl Maxwell3dEngine {
             table,
             &mut self.list_releases_scratch,
         );
+        if regs.shadow_control() == ShadowRamControl::Replay {
+            for m in [
+                maxwell3d_reg::VERTEX_BUFFER_FIRST,
+                maxwell3d_reg::VERTEX_BUFFER_COUNT,
+            ] {
+                let val = regs.read(m);
+                if table.stands_in(&[val]) && !self.list_draw_front.holds(m, val) {
+                    table
+                        .replay_unheld_placeholders
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         for &slot in &self.list_releases_scratch {
             out.push_release_list_slot(slot);
         }

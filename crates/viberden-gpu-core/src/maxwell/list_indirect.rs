@@ -197,6 +197,7 @@ pub struct ListSlotStatsSnapshot {
     pub indirect_dispatches: u64,
     pub indirect_draws: u64,
     pub owed_words_landed: u64,
+    pub replay_unheld_placeholders: u64,
 }
 
 /// Shared lock-free slot allocator and lifecycle table coordinating `GPUFront` and `GPUBack`.
@@ -233,6 +234,7 @@ pub struct ListSlotTable {
     pub indirect_dispatches: AtomicU64,
     pub indirect_draws: AtomicU64,
     pub owed_words_landed: AtomicU64,
+    pub replay_unheld_placeholders: AtomicU64,
 }
 
 impl Default for ListSlotTable {
@@ -269,6 +271,7 @@ impl ListSlotTable {
             indirect_dispatches: AtomicU64::new(0),
             indirect_draws: AtomicU64::new(0),
             owed_words_landed: AtomicU64::new(0),
+            replay_unheld_placeholders: AtomicU64::new(0),
         }
     }
 
@@ -430,6 +433,7 @@ impl ListSlotTable {
             indirect_dispatches: self.indirect_dispatches.load(Ordering::Relaxed),
             indirect_draws: self.indirect_draws.load(Ordering::Relaxed),
             owed_words_landed: self.owed_words_landed.load(Ordering::Relaxed),
+            replay_unheld_placeholders: self.replay_unheld_placeholders.load(Ordering::Relaxed),
         }
     }
 }
@@ -1932,7 +1936,13 @@ mod tests {
         let slot = table.acquire().unwrap();
         let mut front = DrawListFront::default();
         let mut releases = Vec::new();
-        seed_draw_commit(&mut front, slot, ShadowRamControl::Track, &table, &mut releases);
+        seed_draw_commit(
+            &mut front,
+            slot,
+            ShadowRamControl::Track,
+            &table,
+            &mut releases,
+        );
         assert!(releases.is_empty());
         assert!(front.holds(DRAW_COUNT_REGISTER, placeholder(slot, 0)));
         assert!(front.holds_shadow(DRAW_COUNT_REGISTER, placeholder(slot, 0)));
@@ -1956,20 +1966,38 @@ mod tests {
 
     #[test]
     fn draw_list_front_track_then_passthrough_keeps_shadow_alive_and_replay_promotes_without_readback()
-    {
+     {
         let table = ListSlotTable::new();
         let slot_a = table.acquire().unwrap();
         let mut front = DrawListFront::default();
         let mut releases = Vec::new();
-        seed_draw_commit(&mut front, slot_a, ShadowRamControl::Track, &table, &mut releases);
+        seed_draw_commit(
+            &mut front,
+            slot_a,
+            ShadowRamControl::Track,
+            &table,
+            &mut releases,
+        );
         assert!(releases.is_empty());
 
         // Untagged Passthrough write overwrites regs, while shadow retains slot_a.
         let mut regs_val = (100_u32, 200_u32);
         let shadow_val = (placeholder(slot_a, 0), placeholder(slot_a, 1));
         front.prune(
-            |m| if m == DRAW_COUNT_REGISTER { regs_val.0 } else { regs_val.1 },
-            |m| if m == DRAW_COUNT_REGISTER { shadow_val.0 } else { shadow_val.1 },
+            |m| {
+                if m == DRAW_COUNT_REGISTER {
+                    regs_val.0
+                } else {
+                    regs_val.1
+                }
+            },
+            |m| {
+                if m == DRAW_COUNT_REGISTER {
+                    shadow_val.0
+                } else {
+                    shadow_val.1
+                }
+            },
             &table,
             &mut releases,
         );
@@ -1981,8 +2009,20 @@ mod tests {
         // Replay copies shadow back into regs; prune promotes slot_a into registers with 0 readbacks.
         regs_val = shadow_val;
         front.prune(
-            |m| if m == DRAW_COUNT_REGISTER { regs_val.0 } else { regs_val.1 },
-            |m| if m == DRAW_COUNT_REGISTER { shadow_val.0 } else { shadow_val.1 },
+            |m| {
+                if m == DRAW_COUNT_REGISTER {
+                    regs_val.0
+                } else {
+                    regs_val.1
+                }
+            },
+            |m| {
+                if m == DRAW_COUNT_REGISTER {
+                    shadow_val.0
+                } else {
+                    shadow_val.1
+                }
+            },
             &table,
             &mut releases,
         );
@@ -1999,7 +2039,13 @@ mod tests {
         let slot_b = table.acquire().unwrap();
         let mut front = DrawListFront::default();
         let mut releases = Vec::new();
-        seed_draw_commit(&mut front, slot_a, ShadowRamControl::Track, &table, &mut releases);
+        seed_draw_commit(
+            &mut front,
+            slot_a,
+            ShadowRamControl::Track,
+            &table,
+            &mut releases,
+        );
         seed_draw_commit(
             &mut front,
             slot_b,
@@ -2043,7 +2089,13 @@ mod tests {
         let slot_a = table.acquire().unwrap();
         let mut front = DrawListFront::default();
         let mut releases = Vec::new();
-        seed_draw_commit(&mut front, slot_a, ShadowRamControl::Track, &table, &mut releases);
+        seed_draw_commit(
+            &mut front,
+            slot_a,
+            ShadowRamControl::Track,
+            &table,
+            &mut releases,
+        );
 
         // Passthrough overwrite: shadow still holds slot_a.
         front.prune(

@@ -421,8 +421,13 @@ impl VkMaxwell3dLandHandle {
         let start = Instant::now();
         let taken = self.dirty_ssbos.take_overlapping_phys(phys_ranges);
         let written = taken.written();
+        let label = if by == "gpu write" && !taken.records.is_empty() {
+            classify_gpu_write_overlap(&taken.records, phys_ranges)
+        } else {
+            by
+        };
         let landed = self.readback_dirty_ssbo_records(taken, from_host);
-        self.count_buffer_landing(by, phys_ranges, written, start);
+        self.count_buffer_landing(label, phys_ranges, written, start);
         landed
     }
 
@@ -861,5 +866,79 @@ impl VkMaxwell3dLandHandle {
             }
         }
         Ok(landed)
+    }
+}
+
+fn classify_gpu_write_overlap(
+    records: &[super::dirty_records::DirtySsboRecord],
+    phys_ranges: &[(u64, u64)],
+) -> &'static str {
+    let mut any_exact = false;
+    let mut any_overlap = false;
+    let mut all_covered = true;
+    for rec in records {
+        for &(e_start, e_len) in rec.exact_phys_ranges().iter() {
+            if e_len == 0 {
+                continue;
+            }
+            any_exact = true;
+            let e_end = e_start.saturating_add(e_len);
+            let mut covered_to = e_start;
+            for &(w_start, w_len) in phys_ranges {
+                if w_len == 0 {
+                    continue;
+                }
+                let w_end = w_start.saturating_add(w_len);
+                if w_start < e_end && e_start < w_end {
+                    any_overlap = true;
+                }
+                if w_start <= covered_to && w_end > covered_to {
+                    covered_to = w_end.min(e_end);
+                }
+            }
+            if covered_to < e_end {
+                all_covered = false;
+            }
+        }
+    }
+    if !any_exact || !any_overlap {
+        "gpu write (same_page)"
+    } else if all_covered {
+        "gpu write (covers)"
+    } else {
+        "gpu write (partial)"
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::super::dirty_ssbo::DirtySsboIndex;
+    use super::classify_gpu_write_overlap;
+
+    #[test]
+    fn classify_gpu_write_overlap_distinguishes_same_page_covers_and_partial() {
+        let index = DirtySsboIndex::default();
+        // 4 KiB page at paddr 0x10000 with exact dirty bytes [0x10030..0x1003C) (12 bytes).
+        index.insert_dirty_spans(
+            0x1_0000,
+            1,
+            1,
+            &[(0, 0x1000)],
+            &[(0x30, 0x3C)],
+            &[(0, 0x1_0000, 0x1000)],
+        );
+        let taken = index.look_at_phys(&[(0x1_0000, 0x1000)]);
+        assert_eq!(
+            classify_gpu_write_overlap(&taken.records, &[(0x1_0100, 0x100)]),
+            "gpu write (same_page)"
+        );
+        assert_eq!(
+            classify_gpu_write_overlap(&taken.records, &[(0x1_0000, 0x100)]),
+            "gpu write (covers)"
+        );
+        assert_eq!(
+            classify_gpu_write_overlap(&taken.records, &[(0x1_0034, 0x10)]),
+            "gpu write (partial)"
+        );
     }
 }

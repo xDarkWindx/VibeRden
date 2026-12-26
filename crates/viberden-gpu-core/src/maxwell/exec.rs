@@ -3680,9 +3680,6 @@ impl MaxwellFrontExecutor {
             .unwrap_or(0)
     }
 
-    /// Mirrors one non-macro Ampere Compute (`0xC7C0`) method on `GPUFront` (register file, I2M
-    /// overlay, inline QMD, and QMD v3.0 semaphore release tracking). Returns `true` when every
-    /// memory/semaphore write of this method is accounted for in `sink`.
     fn flush_pending_compute_owed_lands(
         &mut self,
         sink: &mut dyn BackOpSink,
@@ -3720,6 +3717,9 @@ impl MaxwellFrontExecutor {
         }
     }
 
+    /// Mirrors one non-macro Ampere Compute (`0xC7C0`) method on `GPUFront` (register file, I2M
+    /// overlay, inline QMD, and QMD v3.0 semaphore release tracking). Returns `true` when every
+    /// memory/semaphore write of this method is accounted for in `sink`.
     fn apply_front_ampere_method(
         &mut self,
         method: u16,
@@ -12541,6 +12541,7 @@ mod tests {
     fn carried_compute_macro_keeps_emitting_after_front_qmd_miss() {
         use std::sync::{Arc, Mutex};
 
+        use super::WritePos;
         use super::{
             BackOp, BackOpSink, MaxwellFrontExecutor, MaxwellOp, MaxwellOpKind, PendingCbufWrite,
             SubmitStats,
@@ -12549,7 +12550,6 @@ mod tests {
         use crate::maxwell::list_indirect::{INLINE_QMD_GRID_FIRST, ListSlotTable, placeholder};
         use crate::maxwell::mme_turing::TuringMmeSharedContext;
         use crate::maxwell_compute_reg;
-        use super::WritePos;
         use viberden_hw_spec::maxwell::ampere_compute_reg;
 
         struct RecordingSink {
@@ -12579,7 +12579,11 @@ mod tests {
                 dst.fill(0);
                 Ok(())
             }
-            fn read_macro(&mut self, _gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            fn read_macro(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), GpuExecError> {
                 dst.fill(0);
                 Ok(())
             }
@@ -12590,11 +12594,7 @@ mod tests {
             ) -> Result<u32, GpuExecError> {
                 Ok(0)
             }
-            fn finish_compute_release_tracking(
-                &mut self,
-                op_seq: u64,
-                all_releases_noted: bool,
-            ) {
+            fn finish_compute_release_tracking(&mut self, op_seq: u64, all_releases_noted: bool) {
                 self.release_tracking.push((op_seq, all_releases_noted));
             }
         }
@@ -12605,40 +12605,43 @@ mod tests {
         //   2: end_next nop
         // Instruction layout (3 x u32): see `decode_turing_mme_inst`.
         let mut ctx = TuringMmeSharedContext::default();
-        let encode_inst = |end_next: bool,
-                           imm0: u16,
-                           imm1: u16,
-                           out_mthd: u8,
-                           out_emit: u8|
-         -> [u32; 3] {
-            let mut bits = [0_u32; 3];
-            let mut put = |low: u32, count: u32, val: u32| {
-                let mask = 1_u64.wrapping_shl(count).wrapping_sub(1);
-                let v = (u64::from(val) & mask).wrapping_shl(low % 32);
-                let word_idx = (low / 32) as usize;
-                let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
-                bits[word_idx] |= u32::from_le_bytes([b0, b1, b2, b3]);
-                if word_idx < 2 {
-                    bits[word_idx.wrapping_add(1)] |= u32::from_le_bytes([b4, b5, b6, b7]);
+        let encode_inst =
+            |end_next: bool, imm0: u16, imm1: u16, out_mthd: u8, out_emit: u8| -> [u32; 3] {
+                let mut bits = [0_u32; 3];
+                let mut put = |low: u32, count: u32, val: u32| {
+                    let mask = 1_u64.wrapping_shl(count).wrapping_sub(1);
+                    let v = (u64::from(val) & mask).wrapping_shl(low % 32);
+                    let word_idx = (low / 32) as usize;
+                    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+                    bits[word_idx] |= u32::from_le_bytes([b0, b1, b2, b3]);
+                    if word_idx < 2 {
+                        bits[word_idx.wrapping_add(1)] |= u32::from_le_bytes([b4, b5, b6, b7]);
+                    }
+                };
+                put(0, 1, u32::from(end_next));
+                // dst/src_a/src_b = 24 (Zero) on both lanes.
+                for lane in 0..2_u32 {
+                    let base = lane.wrapping_mul(36);
+                    put(15_u32.wrapping_add(base), 5, 24);
+                    put(20_u32.wrapping_add(base), 5, 24);
+                    put(25_u32.wrapping_add(base), 5, 24);
                 }
+                put(30, 16, u32::from(imm0));
+                put(66, 16, u32::from(imm1));
+                put(82, 3, u32::from(out_mthd));
+                put(85, 4, u32::from(out_emit));
+                [bits[2], bits[1], bits[0]]
             };
-            put(0, 1, u32::from(end_next));
-            // dst/src_a/src_b = 24 (Zero) on both lanes.
-            for lane in 0..2_u32 {
-                let base = lane.wrapping_mul(36);
-                put(15_u32.wrapping_add(base), 5, 24);
-                put(20_u32.wrapping_add(base), 5, 24);
-                put(25_u32.wrapping_add(base), 5, 24);
-            }
-            put(30, 16, u32::from(imm0));
-            put(66, 16, u32::from(imm1));
-            put(82, 3, u32::from(out_mthd));
-            put(85, 4, u32::from(out_emit));
-            [bits[2], bits[1], bits[0]]
-        };
         // out_mthd=5 (imm0), out_emit=6 (imm1) for PCAS; out_mthd=5 (imm0), out_emit=3 (load0) for grid.
-        let pcas_sched = u16::try_from(maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE).unwrap();
-        let i0 = encode_inst(false, maxwell_compute_reg::SEND_SIGNALING_PCAS_B, pcas_sched, 5, 6);
+        let pcas_sched =
+            u16::try_from(maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE).unwrap();
+        let i0 = encode_inst(
+            false,
+            maxwell_compute_reg::SEND_SIGNALING_PCAS_B,
+            pcas_sched,
+            5,
+            6,
+        );
         let i1 = encode_inst(true, INLINE_QMD_GRID_FIRST, 0, 5, 3);
         let i2 = encode_inst(false, 0, 0, 0, 0);
         ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER, 0)

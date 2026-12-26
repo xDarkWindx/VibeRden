@@ -849,7 +849,9 @@ impl Maxwell3dVkSession {
         self.fence_seq = next_fence;
         self.seal_zpass_of_submission(cb, next_fence);
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
-        self.perf.vk_submits_by_cause[cause as usize].fetch_add(1, Ordering::Relaxed);
+        if let Some(counter) = self.perf.vk_submits_by_cause.get(cause as usize) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(next_fence)
     }
 

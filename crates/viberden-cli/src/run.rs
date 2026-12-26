@@ -4333,7 +4333,7 @@ impl CliPerfTiming {
 
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
-            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1}",
+            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} sub_by=[{}]",
             Millis(p.draw_ns),
             Millis(p.draw_pre_ns),
             Millis(p.draw_sh_ns),
@@ -4421,6 +4421,7 @@ impl CliPerfTiming {
             Millis(p.wk_blit_ns),
             Millis(p.wk_pres_ns),
             Millis(p.wk_retire_ns),
+            p.format_vk_submits_by_cause(),
         )
     }
 }
@@ -18517,8 +18518,14 @@ fn log_host_memory_stop(session_log: Option<&Arc<Mutex<SessionLogWriter>>>, host
         command_waits,
         viberden_alloc::bytes_from_system(),
     );
+    let (rl, wl, oh, of) = host.producer_access_diag();
     if let Err(err) = writer
         .write_config_line(&format!("[Stop] {line}"))
+        .and_then(|()| {
+            writer.write_config_line(&format!(
+                "[Stop] producer_access_diag: read_lands={rl} write_lands={wl} overlay_hits={oh} overlay_fallbacks={of}"
+            ))
+        })
         .and_then(|()| writer.flush())
     {
         writer.record_deferred_error(err);
@@ -18761,7 +18768,7 @@ fn finish_run_session_artifacts(
             || li.refused_no_slot != 0
         {
             writer.write_config_line(&format!(
-                "[Stop] list_indirect: compute={} draw={} snap_gpu={} snap_cpu={} ind_disp={} ind_draw={} owed={} rb_f={} rb_b={} ref_dry={} ref_slot={}",
+                "[Stop] list_indirect: compute={} draw={} snap_gpu={} snap_cpu={} ind_disp={} ind_draw={} owed={} rb_f={} rb_b={} ref_dry={} ref_slot={} unheld_replay={}",
                 li.carried_compute,
                 li.carried_draw,
                 li.snapshots_gpu,
@@ -18773,6 +18780,7 @@ fn finish_run_session_artifacts(
                 li.readbacks_back,
                 li.refused_dry_run,
                 li.refused_no_slot,
+                li.replay_unheld_placeholders,
             ))?;
         }
         let vk_perf = summary.gpu_exec_diag.vk3d_perf;

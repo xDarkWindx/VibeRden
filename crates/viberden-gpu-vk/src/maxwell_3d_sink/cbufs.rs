@@ -1156,9 +1156,32 @@ impl CbufReadCache {
                 && entry.phys_len > 0
                 && let Some(phys) = entry.phys_addr
                 && let Some(cached_head) = entry.bytes.as_slice().get(..entry.phys_len)
-                && let Some(eq) = bus.bytes_equal_physical(phys, cached_head)
             {
-                if eq {
+                let mut direct_eq: Option<bool> = None;
+                // Dynamic cbufs that changed last lookup skip `bytes_equal_physical` so we read
+                // physical DRAM once into `read_scratch` and compare in L1 instead of reading twice.
+                if entry.consecutive_misses >= 1 {
+                    if self.read_scratch.len() < len_usize {
+                        self.read_scratch.resize(len_usize, 0);
+                    }
+                    if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
+                        let (data_part, tail_part) = buf.split_at_mut(entry.phys_len.min(len_usize));
+                        tail_part.fill(0);
+                        if bus.read_physical_bytes(phys, data_part) {
+                            if data_part == cached_head {
+                                direct_eq = Some(true);
+                            } else {
+                                direct_phys_changed = true;
+                                direct_phys_zeroed = entry.zeroed_any;
+                                direct_eq = Some(false);
+                            }
+                        }
+                    }
+                }
+                if direct_eq.is_none() {
+                    direct_eq = bus.bytes_equal_physical(phys, cached_head);
+                }
+                if direct_eq == Some(true) {
                     Self::record_clean_observation(entry, same_submit, cur_frame);
                     if let Some((stamps, pre_arm_armed, pre_arm_reg_armed)) = newly_armed {
                         entry.page_stamps = Some(stamps);
@@ -1185,15 +1208,17 @@ impl CbufReadCache {
                         false,
                     ));
                 }
-                if self.read_scratch.len() < len_usize {
-                    self.read_scratch.resize(len_usize, 0);
-                }
-                if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
-                    let (data_part, tail_part) = buf.split_at_mut(entry.phys_len.min(len_usize));
-                    tail_part.fill(0);
-                    if bus.read_physical_bytes(phys, data_part) {
-                        direct_phys_changed = true;
-                        direct_phys_zeroed = entry.zeroed_any;
+                if direct_eq == Some(false) && !direct_phys_changed {
+                    if self.read_scratch.len() < len_usize {
+                        self.read_scratch.resize(len_usize, 0);
+                    }
+                    if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
+                        let (data_part, tail_part) = buf.split_at_mut(entry.phys_len.min(len_usize));
+                        tail_part.fill(0);
+                        if bus.read_physical_bytes(phys, data_part) {
+                            direct_phys_changed = true;
+                            direct_phys_zeroed = entry.zeroed_any;
+                        }
                     }
                 }
             }
@@ -1693,23 +1718,29 @@ pub(super) fn fetch_compute_cbufs_cached_into(
                 } else {
                     let spans =
                         collect_compute_cbuf_cpu_spans(resources, bindless_cb_slot, slot, read_len);
-                    let mut partial = vec![0u8; clamped_len];
-                    let mut spans_mapped = true;
-                    for &(off, len) in &spans {
-                        if let Some(addr) = cb.address.checked_add(ByteLen::new(off as u64))
-                            && let Some(dst) = partial.get_mut(off..off.saturating_add(len))
-                        {
-                            match bus.read_gpu(addr, dst) {
-                                Ok(()) => {}
-                                Err(GpuExecError::UnmappedGpuVa { .. }) => {
-                                    spans_mapped = false;
-                                    break;
+                    if cbuf_cache.read_scratch.len() < clamped_len {
+                        cbuf_cache.read_scratch.resize(clamped_len, 0);
+                    }
+                    let mut spans_mapped = false;
+                    if let Some(partial) = cbuf_cache.read_scratch.get_mut(..clamped_len) {
+                        partial.fill(0);
+                        spans_mapped = true;
+                        for &(off, len) in &spans {
+                            if let Some(addr) = cb.address.checked_add(ByteLen::new(off as u64))
+                                && let Some(dst) = partial.get_mut(off..off.saturating_add(len))
+                            {
+                                match bus.read_gpu(addr, dst) {
+                                    Ok(()) => {}
+                                    Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                                        spans_mapped = false;
+                                        break;
+                                    }
+                                    Err(err) => return Err(err),
                                 }
-                                Err(err) => return Err(err),
+                            } else {
+                                spans_mapped = false;
+                                break;
                             }
-                        } else {
-                            spans_mapped = false;
-                            break;
                         }
                     }
                     if spans_mapped
@@ -1721,6 +1752,13 @@ pub(super) fn fetch_compute_cbufs_cached_into(
                                 bus,
                             )
                     {
+                        let data = if clamped_len <= INLINE_CBUF_CAP {
+                            CbufData::from_slice(
+                                cbuf_cache.read_scratch.get(..clamped_len).unwrap_or(&[]),
+                            )
+                        } else {
+                            cbuf_cache.alloc_shared_scratch_from_pool(clamped_len)
+                        };
                         *out_hits = out_hits.saturating_add(1);
                         out_resident_ubos.push((
                             slot,
@@ -1729,7 +1767,7 @@ pub(super) fn fetch_compute_cbufs_cached_into(
                             clamped_len,
                             cb.address.get(),
                         ));
-                        out.push((ShaderStage::Compute, slot, CbufData::Shared(Arc::from(partial))));
+                        out.push((ShaderStage::Compute, slot, data));
                         return Ok(());
                     }
                 }

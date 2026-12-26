@@ -2314,14 +2314,23 @@ impl SsboContentCache {
                 && !entry.left_out.overlaps(&asked)
                 && (!need_host_cached || entry.host_cached)
                 && !self.dirty_ssbos.has_pending_syncs()
-                && (!maybe_overlays || !self.dirty_ssbos.has_pending_overlays_for(entry.content_id))
             {
+                let cid = entry.content_id;
+                let cap = entry.cap_hit;
                 entry.last_used = seq;
                 self.hits = self.hits.saturating_add(1);
                 if let Some(p) = perf {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                if maybe_overlays && self.dirty_ssbos.has_pending_overlays_for(cid) {
+                    self.flush_pending_cpu_overlays_for(entry_base, cid);
+                    let entry = self
+                        .entries
+                        .get(&entry_base)
+                        .ok_or(GpuExecError::InvalidSurface("ssbo_gpu_dirty_missing"))?;
+                    return Ok((entry.to_ssbo_bytes(rel_off, avail_len), cap));
+                }
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), cap));
             }
             let hot_checked_this_submit =
                 entry.hot_pages.is_empty() || entry.hot_checked_submit_seq == self.submit_seq;
@@ -2342,14 +2351,23 @@ impl SsboContentCache {
                 && entry.last_validated_fast == fast_stamp
                 && !entry.left_out.overlaps(&asked)
                 && (!need_host_cached || entry.host_cached)
-                && (!maybe_overlays || !self.dirty_ssbos.has_pending_overlays_for(entry.content_id))
             {
+                let cid = entry.content_id;
+                let cap = entry.cap_hit;
                 entry.last_used = seq;
                 self.hits = self.hits.saturating_add(1);
                 if let Some(p) = perf {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                if maybe_overlays && self.dirty_ssbos.has_pending_overlays_for(cid) {
+                    self.flush_pending_cpu_overlays_for(entry_base, cid);
+                    let entry = self
+                        .entries
+                        .get(&entry_base)
+                        .ok_or(GpuExecError::InvalidSurface("ssbo_gpu_dirty_missing"))?;
+                    return Ok((entry.to_ssbo_bytes(rel_off, avail_len), cap));
+                }
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), cap));
             }
             let mut same_gmmu = cur_gmmu_opt == Some(entry.gmmu_mapping_gen);
             let mut same_host = cur_host == entry.host_mapping_epoch;
@@ -4138,6 +4156,151 @@ mod ssbo_fastpath_tests {
             cache.entries.get(&base).unwrap().last_validated_fast.4,
             Some(2)
         );
+    }
+
+    #[test]
+    fn overlays_flush_inline_on_o1_ro_armed_and_fast_stamp_paths() {
+        let mut bus = HotInlineBus::new();
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            hot_page_cooldown_enabled: true,
+            ..SsboContentCache::default()
+        };
+        let base = bus.va_base;
+        let cid = 55u64;
+        dirty.insert_dirty_spans(
+            base,
+            cid,
+            1,
+            &[(0, 0x2000)],
+            &[(0, 0x2000)],
+            &[(0, 0, 0x2000)],
+        );
+
+        // Case 1: RO-armed zero-hot-page O(1) fast path flushes CPU overlay without refresh_calls.
+        let entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x11u8; 0x2000])),
+            cap_hit: false,
+            content_id: cid,
+            host_cached: false,
+            gpu_dirty: true,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::NONE,
+            armed_invalidation_epoch: Some(1),
+            page_stamps: vec![
+                (PageIndex::new(0), ContentEpoch::new(1)),
+                (PageIndex::new(1), ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: Vec::new(),
+            hot_page_stamps: Vec::new(),
+            hot_region_epochs: Vec::new(),
+            hot_global_write_epoch: 1,
+            hot_non_inline_write_epoch: 1,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: cache.submit_seq,
+            hot_regions_submit_seq: cache.submit_seq,
+            hot_surfaces_checked_dirty_gen: u64::MAX,
+            hot_pages_gen: 0,
+            hot_surfaces_checked_hot_gen: 0,
+            hot_va_min: 0,
+            hot_va_max: 0,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            last_used: 1,
+        };
+        cache.entries.insert(base, entry);
+        cache.record_lookup(base, base, 0x2000, false);
+
+        assert!(dirty.try_record_overlays(&[(0x20, &[0xAB; 8])]));
+        let snap1 = SsboEpochSnapshot::capture(&bus, &dirty);
+        assert!(snap1.has_pending_overlays);
+        let (sb1, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap1),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(&sb1[0x20..0x28], &[0xAB; 8]);
+        assert!(!dirty.has_pending_overlays_for(cid));
+        let updates1 = cache.take_pending_updates();
+        assert!(matches!(
+            updates1.as_slice(),
+            [ResidentSsboUpdate::Patch {
+                content_id,
+                patches,
+            }] if *content_id == cid && patches.as_slice() == [(0x20, vec![0xAB; 8])]
+        ));
+
+        // Case 2: `last_validated_fast` O(1) fast path (with hot page present) flushes CPU
+        // overlay inline with 0 `refresh_calls` and emits `ResidentSsboUpdate::Patch`.
+        let hot_pg = PageIndex::new(0);
+        let snap2 = SsboEpochSnapshot::capture(&bus, &dirty);
+        {
+            let e = cache.entries.get_mut(&base).unwrap();
+            e.hot_pages.push(SsboHotPage {
+                page: hot_pg,
+                phys_addr: 0,
+                va_off: 0,
+                len: 4096,
+                shadow: vec![0x11u8; 4096].into_boxed_slice(),
+                clean_submits: 0,
+                last_clean_submit_seq: 0,
+                checked_submit_seq: cache.submit_seq,
+            });
+            e.hot_va_min = 0;
+            e.hot_va_max = 4096;
+            e.hot_checked_submit_seq = cache.submit_seq;
+            e.last_validated_fast = (
+                cache.submit_seq,
+                snap2.gmmu_raw,
+                snap2.host_raw,
+                snap2.armed,
+                snap2.non_inline.or(snap2.global),
+                snap2.dirty_ssbo_land_gen,
+                cache.hot_inline_hit_gen,
+            );
+        }
+        assert!(dirty.try_record_overlays(&[(0x1040, &[0xCD; 4])]));
+        let snap3 = SsboEpochSnapshot::capture(&bus, &dirty);
+        assert!(snap3.has_pending_overlays);
+        let (sb2, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap3),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(&sb2[0x1040..0x1044], &[0xCD; 4]);
+        assert!(!dirty.has_pending_overlays_for(cid));
+        let updates2 = cache.take_pending_updates();
+        assert!(matches!(
+            updates2.as_slice(),
+            [ResidentSsboUpdate::Patch {
+                content_id,
+                patches,
+            }] if *content_id == cid && patches.as_slice() == [(0x1040, vec![0xCD; 4])]
+        ));
     }
 }
 

@@ -4620,19 +4620,35 @@ impl CliGpuExecDiagnostics {
         }
     }
 
-    fn sync_sink_diag(&mut self, sink_3d: &VkMaxwell3dSink, sink_compute: &VkKeplerComputeSink) {
+    /// Per-submit lightweight sync: reads atomic counters without sorting landing histograms or
+    /// cloning unchanged error strings (`image_landings` and `buffer_landings` are only printed at
+    /// `[Stop]`, synced by [`Self::sync_sink_diag`]).
+    fn sync_sink_diag_hot(
+        &mut self,
+        sink_3d: &VkMaxwell3dSink,
+        sink_compute: &VkKeplerComputeSink,
+    ) {
         self.pipelines_evicted = sink_3d.pipelines_evicted();
         self.pipeline_cache_loaded = sink_3d.pipeline_cache_loaded();
         self.pipeline_cache_rebuilt = sink_3d.pipeline_cache_rebuilt();
         self.pipeline_cache_saved = sink_3d.pipeline_cache_saved();
-        self.pipeline_cache_save_errors = sink_3d.pipeline_cache_save_errors();
-        self.last_pipeline_cache_save_error = sink_3d.last_pipeline_cache_save_error();
-        self.shader_watchdog_reports = sink_3d.shader_watchdog_reports();
+        let save_errors = sink_3d.pipeline_cache_save_errors();
+        if save_errors != self.pipeline_cache_save_errors || self.last_pipeline_cache_save_error.is_none() && save_errors > 0 {
+            self.last_pipeline_cache_save_error = sink_3d.last_pipeline_cache_save_error();
+        }
+        self.pipeline_cache_save_errors = save_errors;
+        let watchdog_reports = sink_3d.shader_watchdog_reports();
+        if watchdog_reports != self.shader_watchdog_reports || self.last_shader_watchdog.is_none() && watchdog_reports > 0 {
+            self.last_shader_watchdog = sink_3d.last_shader_watchdog().map(str::to_owned);
+        }
+        self.shader_watchdog_reports = watchdog_reports;
         self.shaders_ignoring_shading_rate = sink_3d.shaders_ignoring_shading_rate();
-        self.last_shader_watchdog = sink_3d.last_shader_watchdog().map(str::to_owned);
-        self.failed_shader_dump_errors = sink_3d.failed_shader_dump_errors();
-        self.last_failed_shader_dump_error =
-            sink_3d.last_failed_shader_dump_error().map(str::to_owned);
+        let dump_errors = sink_3d.failed_shader_dump_errors();
+        if dump_errors != self.failed_shader_dump_errors || self.last_failed_shader_dump_error.is_none() && dump_errors > 0 {
+            self.last_failed_shader_dump_error =
+                sink_3d.last_failed_shader_dump_error().map(str::to_owned);
+        }
+        self.failed_shader_dump_errors = dump_errors;
         self.ssbo_probed_bytes = sink_3d
             .ssbo_probed_bytes()
             .saturating_add(sink_compute.ssbo_probed_bytes());
@@ -4664,13 +4680,21 @@ impl CliGpuExecDiagnostics {
         self.resident_2d_blits = sink_3d.resident_2d_blits();
         self.rt_verify_mismatches = sink_3d.rt_verify_mismatches();
         self.rt_verify_skipped = sink_3d.rt_verify_skipped();
-        self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
-        self.buffer_landings = sink_3d.buffer_landings(MAX_IMAGE_LANDINGS_IN_LOG);
         self.cpu_copies = sink_3d.cpu_copy_counts();
         self.texel_buffers = sink_3d.texel_buffer_counts();
         self.list_indirect = sink_3d.list_slots().stats();
         self.vk3d_perf = sink_3d.perf_snapshot();
         self.compute_perf = sink_compute.perf_snapshot();
+    }
+
+    fn sync_sink_diag(&mut self, sink_3d: &VkMaxwell3dSink, sink_compute: &VkKeplerComputeSink) {
+        self.sync_sink_diag_hot(sink_3d, sink_compute);
+        self.last_pipeline_cache_save_error = sink_3d.last_pipeline_cache_save_error();
+        self.last_shader_watchdog = sink_3d.last_shader_watchdog().map(str::to_owned);
+        self.last_failed_shader_dump_error =
+            sink_3d.last_failed_shader_dump_error().map(str::to_owned);
+        self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
+        self.buffer_landings = sink_3d.buffer_landings(MAX_IMAGE_LANDINGS_IN_LOG);
     }
 
     fn record_ok(&mut self, stats: &SubmitStats) {
@@ -5974,7 +5998,7 @@ impl CliMaxwellGpuBackend {
                     d.perf_timing.async_flush_ns =
                         d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
                     d.record_ok(&stats);
-                    d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
+                    d.sync_sink_diag_hot(&self.sink_3d, &self.sink_compute);
                 }
                 Ok(completed)
             }
@@ -7593,7 +7617,7 @@ impl AsyncGpuPipelineBackend {
                                         end.front_diag,
                                         end.front_land_requests,
                                     );
-                                    d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
+                                    d.sync_sink_diag_hot(&inner.sink_3d, &inner.sink_compute);
                                 }
                                 if let Ok(mut st) = end.nvdrv_state.lock() {
                                     st.record_async_submit_outcome(
@@ -7725,7 +7749,7 @@ impl AsyncGpuPipelineBackend {
                                             end.front_diag,
                                             end.front_land_requests,
                                         );
-                                        d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
+                                        d.sync_sink_diag_hot(&inner.sink_3d, &inner.sink_compute);
                                     }
                                     Ok(done)
                                 }

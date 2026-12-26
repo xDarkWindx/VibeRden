@@ -432,6 +432,11 @@ pub struct Maxwell3dVkSession {
     resident_textures: FxHashMap<ResidentTextureKey, ResidentTextureEntry>,
     pub(crate) resident_ssbos: ResidentSsboBuffers,
     cpu_copies: cpu_copies::CpuCopiesInFlight,
+    ready_rest_copies: FxHashMap<u64, hand_over::ReadyRestCopy>,
+    ready_rest_staging_pool: Vec<VkBufferEntry>,
+    hand_over_rest_history: FxHashMap<u64, u64>,
+    hand_over_seq: u64,
+    hand_over_created_batch: FxHashMap<u64, u64>,
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
     resident_texture_evict_gen: u64,
@@ -655,6 +660,11 @@ impl Maxwell3dVkSession {
             resident_textures: FxHashMap::default(),
             resident_ssbos: ResidentSsboBuffers::default(),
             cpu_copies: cpu_copies::CpuCopiesInFlight::default(),
+            ready_rest_copies: FxHashMap::default(),
+            ready_rest_staging_pool: Vec::new(),
+            hand_over_rest_history: FxHashMap::default(),
+            hand_over_seq: 0,
+            hand_over_created_batch: FxHashMap::default(),
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
             resident_texture_evict_gen: 0,
@@ -1037,6 +1047,14 @@ impl Maxwell3dVkSession {
         self.resident_ssbos.destroy(ctx);
         self.list_slots.destroy(ctx);
         self.cpu_copies.destroy(ctx);
+        for (_, ready) in std::mem::take(&mut self.ready_rest_copies) {
+            ready.staging.destroy(ctx);
+        }
+        for buf in std::mem::take(&mut self.ready_rest_staging_pool) {
+            buf.destroy(ctx);
+        }
+        self.hand_over_rest_history.clear();
+        self.hand_over_created_batch.clear();
         self.texel_buffers.destroy(ctx);
         self.compute_state.destroy(ctx, dev);
         for cached in self.feedback_copy_cache.remove_all(|_| true) {

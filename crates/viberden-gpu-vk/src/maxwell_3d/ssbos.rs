@@ -1355,7 +1355,7 @@ impl Maxwell3dVkSession {
         barrier(Stg::TRANSFER, Acc::TRANSFER_WRITE, user_stages, user_access);
     }
 
-    fn wait_for_early_copies(&self, fence: u64) -> Res<()> {
+    pub(super) fn wait_for_early_copies(&self, fence: u64) -> Res<()> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.

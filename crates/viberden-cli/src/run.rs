@@ -19261,6 +19261,26 @@ fn finish_run_session_artifacts(
                 vk_perf.ssbo_ro_miss_set_aside,
             ))?;
         }
+        let rc_total = vk_perf
+            .rest_copy_staged
+            .saturating_add(vk_perf.rest_copy_hit_done)
+            .saturating_add(vk_perf.rest_copy_hit_wait)
+            .saturating_add(vk_perf.rest_copy_hit_pending)
+            .saturating_add(vk_perf.rest_copy_miss)
+            .saturating_add(vk_perf.rest_land_same_batch)
+            .saturating_add(vk_perf.rest_land_diff_batch);
+        if rc_total != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] rest_copy_diag: staged={} hit_done={} hit_wait={} hit_pend={} miss={} same_batch={} diff_batch={}",
+                vk_perf.rest_copy_staged,
+                vk_perf.rest_copy_hit_done,
+                vk_perf.rest_copy_hit_wait,
+                vk_perf.rest_copy_hit_pending,
+                vk_perf.rest_copy_miss,
+                vk_perf.rest_land_same_batch,
+                vk_perf.rest_land_diff_batch,
+            ))?;
+        }
         let lc_total = vk_perf
             .linear_clear_fill_ok
             .saturating_add(vk_perf.linear_clear_reject_partial_ds)

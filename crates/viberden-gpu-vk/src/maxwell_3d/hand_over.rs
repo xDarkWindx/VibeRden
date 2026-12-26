@@ -7,7 +7,7 @@ use ash::vk;
 use ash::vk::ImageLayout as Lay;
 use ash::vk::MemoryPropertyFlags as Mpf;
 
-use super::barriers::cmd_resident_surface_barrier;
+use super::barriers::{cmd_resident_surface_barrier, make_readback_host_barrier};
 use super::{DrawTransient, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::astc_gpu::create_compute_pipeline;
@@ -15,7 +15,7 @@ use crate::context::VkHeadlessContext;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::MaxwellDepthFormat;
 use crate::resident_surfaces::{
-    ResidentSurfaceEntry, ResidentSurfaceKey, ResidentSurfacePackingMeta,
+    FxHashMap, ResidentSurfaceEntry, ResidentSurfaceKey, ResidentSurfacePackingMeta,
 };
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::surface_bytes::{Conventions, HandOver, Job, Part};
@@ -25,6 +25,56 @@ const PUSH_BYTES: u32 = 52;
 const _: () = assert!(PUSH_BYTES as usize == Job::WORDS * 4);
 /// Smallest buffer; it grows with the surfaces.
 const MIN_BUFFER_BYTES: u64 = 4 << 20;
+pub(super) const MAX_READY_REST_STAGING_POOL: usize = 6;
+const MAX_READY_REST_COPY_BYTES: u64 = 16 << 20;
+const READY_REST_LEASE_HAND_OVERS: u64 = 512;
+const MAX_READY_REST_HISTORY: usize = 256;
+
+/// Asynchronous readback copy of a `HandOver::rest` plain surface kept alive until landing or
+/// overwrite. The image remains the sole owner under `submit_gate`.
+pub(super) struct ReadyRestCopy {
+    pub(super) producer_gen: u64,
+    pub(super) byte_len: usize,
+    pub(super) staging: VkBufferEntry,
+    pub(super) fence: Option<u64>,
+}
+
+pub(super) fn should_stage_ready_rest_copy(
+    history: &FxHashMap<u64, u64>,
+    hand_over_seq: u64,
+    key: &ResidentSurfaceKey,
+) -> Option<(u64, u64)> {
+    if key.is_depth_stencil || key.array_layers > 1 || key.depth > 1 {
+        return None;
+    }
+    let &[(first_phys, first_len)] = key.phys_ranges.as_ref() else {
+        return None;
+    };
+    let expected = u64::from(key.width)
+        .checked_mul(u64::from(key.height))?
+        .checked_mul(u64::from(key.bpp_bytes))?;
+    if first_len == 0 || first_len > MAX_READY_REST_COPY_BYTES || first_len != expected {
+        return None;
+    }
+    let &until = history.get(&first_phys)?;
+    (hand_over_seq <= until).then_some((first_phys, first_len))
+}
+
+pub(super) fn renew_rest_history(
+    history: &mut FxHashMap<u64, u64>,
+    hand_over_seq: u64,
+    first_phys: u64,
+) {
+    if history.len() >= MAX_READY_REST_HISTORY {
+        history.retain(|_, &mut until| hand_over_seq <= until);
+    }
+    if history.len() < MAX_READY_REST_HISTORY || history.contains_key(&first_phys) {
+        history.insert(
+            first_phys,
+            hand_over_seq.saturating_add(READY_REST_LEASE_HAND_OVERS),
+        );
+    }
+}
 
 /// What the image of the new surface is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,7 +571,7 @@ impl Maxwell3dVkSession {
         let res = self.record_hand_over(req, &mut sources, &mut transient);
         self.pending_transient.merge_from(&mut transient);
         self.retire_resident_surfaces(sources)?;
-        res?;
+        let staged_rest = res?;
 
         let made = std::iter::once((&req.plan.target.key, req.image_id))
             .chain(req.plan.rest.iter().zip(req.rest.iter().map(|&(_, id)| id)));
@@ -530,6 +580,24 @@ impl Maxwell3dVkSession {
                 .handle_for_key(key)
                 .and_then(|handle| self.resident_surfaces.note_drawn(handle))
                 .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?;
+        }
+        for (rest_id, byte_len, staging) in staged_rest {
+            if let Some(entry) = self.resident_surfaces.find_by_image_id(rest_id) {
+                let copy = ReadyRestCopy {
+                    producer_gen: entry.content.producer_gen(),
+                    byte_len,
+                    staging,
+                    fence: None,
+                };
+                if let Some(old) = self.ready_rest_copies.insert(rest_id, copy) {
+                    self.pending_transient.owned_buffers.push(old.staging);
+                }
+                self.perf
+                    .rest_copy_staged
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.pending_transient.owned_buffers.push(staging);
+            }
         }
 
         let can_defer = self.can_defer_current_op(false, false, vk::DescriptorPool::null());
@@ -601,11 +669,12 @@ impl Maxwell3dVkSession {
         req: &HandOverReq,
         sources: &mut [ResidentSurfaceEntry],
         transient: &mut DrawTransient,
-    ) -> Res<()> {
+    ) -> Res<Vec<(u64, usize, VkBufferEntry)>> {
         let plan = &req.plan;
+        self.hand_over_seq = self.hand_over_seq.saturating_add(1);
         self.make_hand_over_images(req)?;
         if req.skip_target_fill && plan.rest.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let cb = self.acquire_batched_command_buffer()?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -681,7 +750,73 @@ impl Maxwell3dVkSession {
         for (key, copies) in target.chain(rest) {
             self.fill_hand_over_image(&dev, cb, run.buffer, key, &copies)?;
         }
-        Ok(())
+        let mut staged_rest: Vec<(u64, usize, VkBufferEntry)> = Vec::new();
+        for (key, &(_, rest_id)) in plan.rest.iter().zip(&req.rest) {
+            if self.hand_over_created_batch.len() >= 512 {
+                self.hand_over_created_batch.clear();
+            }
+            self.hand_over_created_batch
+                .insert(rest_id, self.resident_batch_flushes);
+            let Some((first_phys, first_len)) =
+                should_stage_ready_rest_copy(&self.hand_over_rest_history, self.hand_over_seq, key)
+            else {
+                continue;
+            };
+            let Ok(byte_len) = usize::try_from(first_len) else {
+                continue;
+            };
+            let ctx = match self.context.as_ref() {
+                Some(c) => c,
+                None => {
+                    transient
+                        .owned_buffers
+                        .extend(staged_rest.into_iter().map(|(_, _, b)| b));
+                    return Err(finished_err());
+                }
+            };
+            let pool_idx = self
+                .ready_rest_staging_pool
+                .iter()
+                .position(|b| b.size_bytes >= first_len);
+            let staging = if let Some(idx) = pool_idx {
+                self.ready_rest_staging_pool.swap_remove(idx)
+            } else {
+                match VkBufferEntry::create_readback(
+                    ctx,
+                    first_len.next_power_of_two().max(4096),
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                ) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                }
+            };
+            let region = vk::BufferCopy {
+                src_offset: plan.at(first_phys),
+                dst_offset: 0,
+                size: first_len,
+            };
+            // SAFETY: `run.buffer` holds unpacked guest bytes for `first_phys..first_phys+first_len`
+            // (synchronized to `COPY_READ` at end of `record_inner`), `staging` is `TRANSFER_DST`
+            // with capacity `>= first_len`, and `cb` is recording outside a render pass.
+            unsafe {
+                dev.cmd_copy_buffer(cb, run.buffer, staging.buffer, &[region]);
+            }
+            let host_bar = make_readback_host_barrier(staging.buffer, first_len);
+            // SAFETY: Makes the preceding `cmd_copy_buffer` transfer write visible to host reads.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[host_bar],
+                    &[],
+                );
+            }
+            staged_rest.push((rest_id, byte_len, staging));
+        }
+        Ok(staged_rest)
     }
 
     fn fill_hand_over_image(
@@ -710,5 +845,55 @@ impl Maxwell3dVkSession {
             entry.current_layout = Lay::GENERAL;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ready_rest_tests {
+    use super::*;
+    use crate::maxwell_3d_state::Maxwell3dSampleCount;
+    use crate::resident_surfaces::ResidentSurfaceLayout;
+
+    fn linear_key(phys: u64, width: u32, height: u32) -> ResidentSurfaceKey {
+        let len = u64::from(width) * u64::from(height) * 4;
+        ResidentSurfaceKey {
+            phys_ranges: Arc::from([(phys, len)]),
+            width,
+            height,
+            depth: 1,
+            is_3d: false,
+            array_layers: 1,
+            bpp_bytes: 4,
+            layout: ResidentSurfaceLayout::Linear {
+                pitch_bytes: width * 4,
+            },
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil: false,
+            canonical_format: vk::Format::R32_UINT,
+            zeta_guest_format: None,
+        }
+    }
+
+    #[test]
+    fn ready_rest_history_lease_gates_staging_and_expires() {
+        let mut history = FxHashMap::default();
+        let key = linear_key(0x50_0000, 64, 8);
+        assert_eq!(should_stage_ready_rest_copy(&history, 1, &key), None);
+        renew_rest_history(&mut history, 10, 0x50_0000);
+        assert_eq!(
+            should_stage_ready_rest_copy(&history, 10, &key),
+            Some((0x50_0000, 64 * 8 * 4))
+        );
+        assert_eq!(
+            should_stage_ready_rest_copy(&history, 10 + READY_REST_LEASE_HAND_OVERS, &key),
+            Some((0x50_0000, 64 * 8 * 4))
+        );
+        assert_eq!(
+            should_stage_ready_rest_copy(&history, 10 + READY_REST_LEASE_HAND_OVERS + 1, &key),
+            None
+        );
+        let mut depth_key = linear_key(0x50_0000, 64, 8);
+        depth_key.is_depth_stencil = true;
+        assert_eq!(should_stage_ready_rest_copy(&history, 10, &depth_key), None);
     }
 }

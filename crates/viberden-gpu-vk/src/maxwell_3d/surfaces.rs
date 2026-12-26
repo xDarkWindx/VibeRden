@@ -893,21 +893,86 @@ impl Maxwell3dVkSession {
         &mut self,
         key: &ResidentSurfaceKey,
     ) -> Res<Option<ResidentSurfaceReadbackBytes>> {
-        let Some((image, old_layout, base_format, packing_meta, width, height, bpp)) =
-            self.resident_surfaces.get(key).map(|e| {
-                (
-                    e.image,
-                    e.current_layout,
-                    e.base_format,
-                    e.packing_meta.clone(),
-                    e.key.width,
-                    e.key.height,
-                    e.key.bpp_bytes,
-                )
-            })
+        let Some((
+            image,
+            old_layout,
+            base_format,
+            packing_meta,
+            width,
+            height,
+            bpp,
+            image_id,
+            producer_gen,
+            origin,
+        )) = self.resident_surfaces.get(key).map(|e| {
+            (
+                e.image,
+                e.current_layout,
+                e.base_format,
+                e.packing_meta.clone(),
+                e.key.width,
+                e.key.height,
+                e.key.bpp_bytes,
+                e.image_id,
+                e.content.producer_gen(),
+                e.origin,
+            )
+        })
         else {
             return Ok(None);
         };
+        if !key.is_depth_stencil {
+            if let Some(ready) = self.ready_rest_copies.remove(&image_id) {
+                if ready.producer_gen == producer_gen {
+                    match ready.fence {
+                        None => {
+                            self.perf
+                                .rest_copy_hit_pending
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(f) = self.submit_pending_batch_async_inner(
+                                super::ssbos::EagerSkip::None,
+                                super::perf::SubmitCause::SurfRb,
+                            )? {
+                                self.wait_for_early_copies(f.get())?;
+                            }
+                        }
+                        Some(f) => {
+                            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                            let (h, dev) = dev_handles(ctx)?;
+                            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+                            let completed = unsafe {
+                                dev.get_semaphore_counter_value(h.timeline_semaphore)
+                            }
+                            .unwrap_or(0);
+                            if completed >= f {
+                                self.perf
+                                    .rest_copy_hit_done
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                self.perf
+                                    .rest_copy_hit_wait
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                self.wait_for_early_copies(f)?;
+                            }
+                        }
+                    }
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let bytes = ready.staging.read_host(ctx, ready.byte_len)?;
+                    if self.ready_rest_staging_pool.len() < super::hand_over::MAX_READY_REST_STAGING_POOL {
+                        self.ready_rest_staging_pool.push(ready.staging);
+                    } else {
+                        ready.staging.destroy(ctx);
+                    }
+                    return Ok(Some((bytes, None)));
+                }
+                // Stale producer_gen: defer destruction safely behind the next batch fence.
+                self.pending_transient.owned_buffers.push(ready.staging);
+            } else if origin == crate::resident_surfaces::SurfaceOrigin::HandOver {
+                self.perf
+                    .rest_copy_miss
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
 
         let (primary, stencil) = if key.is_depth_stencil {
             let has_stencil = base_format != vk::Format::D32_SFLOAT;
@@ -1159,6 +1224,26 @@ impl Maxwell3dVkSession {
             else {
                 continue;
             };
+            if origin == crate::resident_surfaces::SurfaceOrigin::HandOver {
+                if let Some(&(first_phys, _)) = key.phys_ranges.first() {
+                    super::hand_over::renew_rest_history(
+                        &mut self.hand_over_rest_history,
+                        self.hand_over_seq,
+                        first_phys,
+                    );
+                }
+                if let Some(created_batch) = self.hand_over_created_batch.remove(&image_id) {
+                    if created_batch == self.resident_batch_flushes {
+                        self.perf
+                            .rest_land_same_batch
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        self.perf
+                            .rest_land_diff_batch
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
             if let Some((color_or_depth_bytes, stencil_bytes)) =
                 self.readback_resident_surface_by_key(&key)?
             {

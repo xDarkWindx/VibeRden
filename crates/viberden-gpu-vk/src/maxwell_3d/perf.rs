@@ -204,6 +204,13 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) zpass_exact_watched: AtomicU64,
     pub(crate) zpass_sub_whole: AtomicU64,
     pub(crate) zpass_sub_exact: AtomicU64,
+    pub(crate) rest_copy_staged: AtomicU64,
+    pub(crate) rest_copy_hit_done: AtomicU64,
+    pub(crate) rest_copy_hit_wait: AtomicU64,
+    pub(crate) rest_copy_hit_pending: AtomicU64,
+    pub(crate) rest_copy_miss: AtomicU64,
+    pub(crate) rest_land_same_batch: AtomicU64,
+    pub(crate) rest_land_diff_batch: AtomicU64,
 }
 
 impl Vk3dPerfAtomics {
@@ -415,6 +422,13 @@ impl Vk3dPerfAtomics {
             ssbo_ro_miss_arm_fail: self.ssbo_ro_miss_arm_fail.load(Ordering::Relaxed),
             ssbo_ro_miss_unarmed: self.ssbo_ro_miss_unarmed.load(Ordering::Relaxed),
             ssbo_ro_miss_set_aside: self.ssbo_ro_miss_set_aside.load(Ordering::Relaxed),
+            rest_copy_staged: self.rest_copy_staged.load(Ordering::Relaxed),
+            rest_copy_hit_done: self.rest_copy_hit_done.load(Ordering::Relaxed),
+            rest_copy_hit_wait: self.rest_copy_hit_wait.load(Ordering::Relaxed),
+            rest_copy_hit_pending: self.rest_copy_hit_pending.load(Ordering::Relaxed),
+            rest_copy_miss: self.rest_copy_miss.load(Ordering::Relaxed),
+            rest_land_same_batch: self.rest_land_same_batch.load(Ordering::Relaxed),
+            rest_land_diff_batch: self.rest_land_diff_batch.load(Ordering::Relaxed),
         }
     }
 }
@@ -558,6 +572,13 @@ pub struct Vk3dPerfSnapshot {
     pub zpass_exact_watched: u64,
     pub zpass_sub_whole: u64,
     pub zpass_sub_exact: u64,
+    pub rest_copy_staged: u64,
+    pub rest_copy_hit_done: u64,
+    pub rest_copy_hit_wait: u64,
+    pub rest_copy_hit_pending: u64,
+    pub rest_copy_miss: u64,
+    pub rest_land_same_batch: u64,
+    pub rest_land_diff_batch: u64,
 }
 
 impl Vk3dPerfSnapshot {

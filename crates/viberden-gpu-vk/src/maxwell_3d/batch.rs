@@ -323,6 +323,44 @@ impl Maxwell3dVkSession {
         let (_, dev) = dev_handles(ctx)?;
         let counted = self.zpass.settle(dev, completed);
         self.recycle_stale_eager_readbacks(completed);
+        let stale_rest_ids: Vec<u64> = self
+            .ready_rest_copies
+            .iter()
+            .filter_map(|(&id, copy)| {
+                let done = copy.fence.is_some_and(|f| f <= completed);
+                let live = self
+                    .resident_surfaces
+                    .find_by_image_id(id)
+                    .is_some_and(|e| {
+                        e.content.is_drawn() && e.content.producer_gen() == copy.producer_gen
+                    });
+                (done && !live).then_some(id)
+            })
+            .collect();
+        if !stale_rest_ids.is_empty()
+            && let Some(ctx) = self.context.as_ref()
+        {
+            for id in stale_rest_ids {
+                if let Some(copy) = self.ready_rest_copies.remove(&id) {
+                    if self.ready_rest_staging_pool.len()
+                        < super::hand_over::MAX_READY_REST_STAGING_POOL
+                    {
+                        self.ready_rest_staging_pool.push(copy.staging);
+                    } else {
+                        copy.staging.destroy(ctx);
+                    }
+                }
+            }
+        }
+        let dead_ids: Vec<u64> = self
+            .hand_over_created_batch
+            .keys()
+            .copied()
+            .filter(|&id| self.resident_surfaces.find_by_image_id(id).is_none())
+            .collect();
+        for id in dead_ids {
+            self.hand_over_created_batch.remove(&id);
+        }
         counted
     }
 
@@ -611,6 +649,11 @@ impl Maxwell3dVkSession {
                     early.fence = f.get();
                     if let Some(old) = self.resident_ssbos.eager_readbacks.insert(cid, early) {
                         self.pending_transient.owned_buffers.push(old.staging);
+                    }
+                }
+                for copy in self.ready_rest_copies.values_mut() {
+                    if copy.fence.is_none() {
+                        copy.fence = Some(f.get());
                     }
                 }
                 f

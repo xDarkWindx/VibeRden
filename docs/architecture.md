@@ -619,47 +619,66 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
 | --- | --- | --- |
 | `CbufReadCache`, `SsboContentCache`, `GeomBufferCache`, `ShaderBytecodeCache`, tradução inicial, `MaxwellComputeEngine`, `NativeQmdScheduler` | `Dados` | Resultado por valor ou `Arc` imutável dentro do `ImageOp` |
 | `TextureDecodeCache`, heap bindless, `StageTexBankMemo`, snapshots de superfícies residentes, `Fermi2dEngine`, retradução por tipo de textura, envio ao `VulkanWorker` | `Imagens` | `Dados` não lê; consulta só as publicações abaixo |
-| `WorkSeq` de toda escrita da GPU | `Dados`, na ordem do guest | Viaja no `ImageOp`; `Imagens` nunca cria posição própria |
-| `DirtySsboIndex` | `Dados` insere (SSBOs e páginas de relatório de query); o pouso retira | Registro com a **primeira** e a **última** posição de escrita, e cada *overlay* pendente leva sua própria posição (`WorkSeq`) |
+| `Posição de comando (op_seq)` | `Dados`, monotônica em todo `BackOp` | Régua única de *overlays*, diário de desfazimento, `ImageWritesInFlight`, `images_seq` (último `op_seq` consumido por `Imagens`) e `P` (`op_seq` do comando atual em `Imagens`) |
+| `WorkSeq` de escrita da GPU | `Dados`, só em escritas da GPU | Continua exclusivamente como identificador do produtor em `HostMemory`/`DirtySsboIndex`/`DirtySurfaceIndex`. Cada registro em `DirtySsboIndex` guarda também `(first_op_seq, last_op_seq)` das escritas da GPU que o alimentam, ligando as duas réguas |
+| `DirtySsboIndex` | `Dados` insere (SSBOs e páginas de relatório de query); o pouso retira | Registro com `(first_op_seq, last_op_seq)` e `WorkSeq` da GPU; cada *overlay* pendente leva seu intervalo de validade `[start_op, end_op)` |
 | `DirtySurfaceIndex` | `Imagens` marca; o pouso retira | `Dados` consulta depois de verificar `ImageWritesInFlight` |
-| `ImageWritesInFlight` (faixas físicas de alvos, clears, blits e imagens de compute já enviados) | `Dados` | Privado de `Dados`; item sai quando `images_seq` passa da posição |
-| Relatório de query (`ZPassReports`) | `Dados` (registro) e `Imagens` (envio) | `Dados` cria a posição (`WorkSeq`), insere no `DirtySsboIndex` e marca a página em `HostMemory`; `Imagens` só envia `ZPassMsg::Report` ao `VulkanWorker` e executa o caminho síncrono imediato quando não diferido |
+| `ImageWritesInFlight` (faixas físicas de alvos, clears, blits, imagens de compute, `DmaCopy`/`DmaClear` e relatórios síncronos já enviados) | `Dados` | Privado de `Dados`, indexado por `op_seq`; item sai quando `images_seq` passa do `op_seq` do escritor |
+| Relatório de query (`ZPassReports`) | `Dados` (decisão e registro) e `Imagens` (envio) | `Dados` decide se adia (depende de `DirtySurfaceIndex` via regra 2): se adia, cria o `WorkSeq`, insere no `DirtySsboIndex` com `op_seq` e marca a página em `HostMemory`, e `Imagens` só envia `ZPassMsg::Report` ao `VulkanWorker`; se síncrono, `Dados` registra a faixa em `ImageWritesInFlight` (como `DmaCopy`) e `Imagens` escreve na RAM na ordem |
 | Syncpoint, semáforo e fim de submit | `Imagens` | Só publica depois que os **dois** estágios consumiram tudo o que vem antes |
 
 **Regras:**
 1. **Espera só para jusante.** `Front` espera `Dados` ou `Imagens`; `Dados` espera `Imagens`;
    `Imagens` espera o `VulkanWorker`. Nunca o contrário, senão há ciclo. Toda espera nomeia a posição
-   (`data_seq` ou `images_seq`) e publica antes o lote parcial, como já faz `QueuedBackOpSink`.
-2. **`Dados` lê memória que uma imagem em voo escreve:** se a faixa cruza `ImageWritesInFlight`, espera
-   `images_seq` chegar à posição do escritor e só então consulta `DirtySurfaceIndex` e pousa.
+   (`data_seq` ou `images_seq`, ambos em `op_seq`) e publica antes o lote parcial, como já faz
+   `QueuedBackOpSink`.
+2. **`Dados` lê ou escreve (`InlineCbufBatch`, `I2mUpload`) memória que uma imagem em voo escreve:**
+   se a faixa cruza `ImageWritesInFlight`, espera `images_seq` chegar ao `op_seq` do escritor e só
+   então consulta `DirtySurfaceIndex` e pousa antes de ler ou escrever (evitando que o pouso de uma
+   imagem ainda em voo sobrescreva uma escrita já aplicada em RAM por `Dados`).
 3. **`Dados` está adiantado, então uma escrita dele não pode mudar o que `Imagens` ainda vai ler.**
    - Escrita pequena em RAM (`InlineCbufBatch`, `I2mUpload`): `Dados` registra `(faixa, bytes
-     anteriores, posição)` em um diário limitado, publica o registro e só depois escreve. `Imagens`
-     lê a RAM e **em seguida** o diário, e repõe os bytes de toda escrita posterior à sua posição.
-     Só o caminho de falha de cache consulta o diário; o item sai quando `images_seq` passa da
-     posição.
-   - *Overlay* em SSBO sujo (`pending_overlays`): escrita inline que cai em registro sujo não toca a
-     RAM nem grava no diário na hora (a RAM ainda tem bytes velhos enquanto a GPU é a dona). Cada
-     run de *overlay* leva sua própria posição `WorkSeq`, e `OverlayRuns::try_coalesce` não funde
-     runs de posições diferentes que `Imagens` ainda possa separar. Num pouso pedido por `Imagens`
-     na posição `P`: aplicam-se aos bytes da GPU os *overlays* com `seq <= P`; os posteriores
-     (`seq > P`) também vão para a RAM, **e** o próprio pouso cria no diário uma entrada por run
-     `seq > P` usando como "bytes anteriores" os bytes da GPU mesclados até `P` (nunca os bytes
-     velhos da RAM). Num pouso pedido por `Dados` ou falha de página da CPU (após esperar
-     `images_seq`), aplicam-se todos os *overlays* como hoje.
-   - Escrita grande ou guiada por imagem (`DmaCopy`, `DmaClear`, blit no caminho da CPU): quem executa é
-     `Imagens`, na ordem. `Dados` guarda a faixa como pendente e espera se for lê-la.
+     anteriores, op_seq)` em um diário limitado, publica o registro e só depois escreve. `Imagens`,
+     no comando `P`, lê a RAM e **em seguida** o diário, e repõe os bytes de toda escrita com
+     `op_seq > P`. Só o caminho de falha de cache consulta o diário; o item sai quando `images_seq`
+     passa do `op_seq`.
+   - **Leitura corrigida pelo diário não entra em cache com vigia válida:** se o diário repôs ao
+     menos um byte numa leitura em `P`, o resultado vale apenas para o comando `P` e **não** pode ser
+     armazenado em `TextureDecodeCache`, `DescriptorPoolCache`, `StageTexBankMemo` ou
+     `CachedBindlessHeapState` com vigia de página/região armada (vale também para TIC e TSC) — uma
+     vigia armada depois da escrita adiantada veria época limpa no comando seguinte e devolveria
+     bytes antigos para sempre.
+   - *Overlay* em SSBO sujo (`pending_overlays`): escrita inline em `op_seq = S` que cai em registro
+     sujo não toca a RAM nem grava no diário na hora (a RAM ainda tem bytes velhos enquanto a GPU é
+     a dona). Cada run de *overlay* carrega o intervalo de validade `[start_op, end_op)` (nascendo
+     com `start_op = S`, `end_op = u64::MAX`). Quando um draw/compute posterior em `T` leva o
+     *overlay* (`take_overlays_for`) ou uma escrita posterior da GPU em `T` o cobre (`cut_overlays`),
+     o run **não é apagado**: apenas fecha `end_op = T` (se ainda aberto), e só é removido quando
+     `images_seq >= end_op`. `OverlayRuns::try_coalesce` não funde runs com `start_op` ou `end_op`
+     distintos enquanto `Imagens` ainda puder separá-los. Num pouso pedido por `Imagens` na posição
+     `P`: aplicam-se aos bytes da GPU os *overlays* com `start_op <= P < end_op`; os runs ainda vivos
+     com `start_op > P` também vão para a RAM, **e** o próprio pouso cria no diário uma entrada por
+     run com `op_seq = start_op` usando como "bytes anteriores" os bytes da GPU mesclados até `P`
+     (nunca os bytes velhos da RAM). Acompanhar `overlay_fallbacks` (teto 16.384; base ~32 por
+     rodada) para detectar pressão pelo tempo de vida maior.
+   - Escrita grande ou guiada por imagem (`DmaCopy`, `DmaClear`, blit no caminho da CPU, relatório de
+     query síncrono): quem executa é `Imagens`, na ordem. `Dados` guarda a faixa como pendente em
+     `ImageWritesInFlight` e espera se for lê-la ou escrevê-la.
    - Diário cheio é espera nomeada com contador, nunca descarte.
-4. **`Imagens` lê memória que um compute escreve:** produtor cuja **primeira** posição é posterior à de
-   `Imagens` é ignorado, porque a RAM ainda tem os bytes corretos. Esperar por ele travaria. Se a
-   primeira posição é anterior, pousa pelo `VulkanWorker`; quando a última é posterior, grava os bytes
-   mas mantém a página como produtor.
+4. **`Imagens` lê memória que um compute escreve:** produtor cuja `first_op_seq` é posterior a `P` é
+   ignorado, porque a RAM ainda tem os bytes corretos. Esperar por ele travaria. Se `first_op_seq < P`,
+   pousa pelo `VulkanWorker` na posição `P`; quando `last_op_seq > P`, grava os bytes mas mantém a
+   página como produtor.
 5. **Pouso pedido por falha de página da CPU, ou por `Dados` (como leituras `ssbo_ptr` de compute):**
-   antes de falar com o `VulkanWorker`, espera `images_seq` alcançar a última posição do registro.
+   antes de falar com o `VulkanWorker`, espera `images_seq` alcançar `last_op_seq` do registro.
    `Dados` marca a página antes de o comando chegar ao `VulkanWorker`; sem essa espera, o pouso
-   devolveria conteúdo antigo como se fosse novo. `Drain` atravessa os dois estágios. Desde o
-   primeiro dia, contadores dedicados registram: (a) em cada pouso pedido por `Dados`, a distância
-   `current_seq - last_write_seq` (mostrando quando `Imagens` já passou do escritor e a espera
+   devolveria conteúdo antigo como se fosse novo. **Mesma regra do diário para qualquer pouso:** os
+   *overlays* aplicados à RAM com `start_op > images_seq` (escritos por `Dados` à frente de
+   `Imagens`) também criam entradas no diário de desfazimento usando os bytes pré-*overlay* (GPU +
+   *overlays* `<= images_seq`) como "bytes anteriores", para que leituras futuras de `Imagens` em
+   `P < start_op` não vejam o futuro. `Drain` atravessa os dois estágios. Desde o primeiro dia,
+   contadores dedicados registram: (a) em cada pouso pedido por `Dados`, a distância
+   `current_op_seq - last_op_seq` (mostrando quando `Imagens` já passou do escritor e a espera
    some); (b) em falhas de página do guest, contagem e tempo acumulados especificamente da espera em
    `images_seq`.
 6. **Mapeamento:** `as_view` e gerações de GMMU viajam com o lote; cada estágio usa os do comando que
@@ -671,9 +690,13 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
    `VulkanWorker`.
 
 **Testes de contrato na Camada 1**, com atraso semeado em cada estágio e comparação contra `exact`:
-cbuf inline sobre textura ainda não lida; compute escreve SSBO, cbuf inline escreve *overlay* por
-cima em `seq2 > seq1` e textura lê em `seq1` entre os dois (vendo os bytes da GPU em `seq1`, enquanto
-a RAM e leituras posteriores a `seq2` veem o *overlay*); compute que escreve textura lida antes e
+cbuf inline sobre textura ainda não lida; textura lida antes **e depois** de escrita inline (a
+segunda leitura vê o byte novo, sem cache envenenado por vigia); compute escreve SSBO, cbuf inline
+escreve *overlay* por cima em `op2 > op1` e textura lê em `op1` entre os dois (vendo os bytes da GPU
+em `op1`, enquanto a RAM e leituras posteriores a `op2` veem o *overlay*); inline cria *overlay*,
+draw posterior leva o *overlay* (`take_overlays_for`) e textura lê entre os dois; falha de página da
+CPU pousa SSBO com *overlay* adiantado e textura lê depois em posição anterior ao *overlay*; inline
+sobre alvo de draw ainda em voo (regra 2 na escrita); compute que escreve textura lida antes e
 depois; draw em alvo lido como cbuf; semáforo publicado só depois de `Imagens`; falha de página entre
 a marcação e o envio; diário cheio; canal de capacidade 1; erro em `Dados`; encerramento com espera
 pendente. Depois, o mesmo `.vrtrace` em `exact` e dividido, sob Validation Layers.

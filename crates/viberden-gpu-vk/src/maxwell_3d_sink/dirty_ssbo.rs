@@ -211,6 +211,7 @@ pub(super) struct DirtySsboIndex {
     pub(super) host_lands: AtomicU64,
     pub(super) has_pending_syncs: AtomicBool,
     pub(super) has_pending_overlays: AtomicBool,
+    pending_overlay_cid_mask: AtomicU64,
     has_read_history: AtomicBool,
     read_history_gen: AtomicU64,
     current_submit_seq: AtomicU64,
@@ -245,6 +246,7 @@ impl Default for DirtySsboIndex {
             host_lands: AtomicU64::new(0),
             has_pending_syncs: AtomicBool::new(false),
             has_pending_overlays: AtomicBool::new(false),
+            pending_overlay_cid_mask: AtomicU64::new(0),
             has_read_history: AtomicBool::new(false),
             read_history_gen: AtomicU64::new(1),
             current_submit_seq: AtomicU64::new(0),
@@ -305,11 +307,23 @@ impl DirtySsboIndex {
         self.publish_overlays(records);
     }
 
-    /// After overlays were taken. Those that are added set the flag on their own.
+    #[inline]
+    const fn overlay_cid_bit(content_id: u64) -> u64 {
+        1_u64 << (content_id & 63)
+    }
+
+    /// After overlays were taken. Those that are added set the flag and bit on their own.
     fn publish_overlays(&self, records: &DirtyRecords) {
-        let any = self.has_pending_overlays.load(Ordering::Acquire)
-            && records.iter().any(|r| !r.pending_overlays.is_empty());
-        self.has_pending_overlays.store(any, Ordering::Release);
+        let mut mask = 0_u64;
+        if self.has_pending_overlays.load(Ordering::Acquire) {
+            for r in records.iter() {
+                if !r.pending_overlays.is_empty() {
+                    mask |= Self::overlay_cid_bit(r.content_id);
+                }
+            }
+        }
+        self.pending_overlay_cid_mask.store(mask, Ordering::Release);
+        self.has_pending_overlays.store(mask != 0, Ordering::Release);
     }
 
     fn widen_va_bbox(&self, va: u64, len: u64) {
@@ -346,6 +360,14 @@ impl DirtySsboIndex {
 
     pub(super) fn has_pending_overlays(&self) -> bool {
         self.has_pending_overlays.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn has_pending_overlays_for(&self, content_id: u64) -> bool {
+        self.has_pending_overlays.load(Ordering::Acquire)
+            && (self.pending_overlay_cid_mask.load(Ordering::Acquire)
+                & Self::overlay_cid_bit(content_id))
+                != 0
     }
 
     pub(super) fn read_history_gen(&self) -> u64 {
@@ -581,6 +603,8 @@ impl DirtySsboIndex {
                         record.pending_overlays.push((rel_off, bytes.to_vec()));
                     }
                 }
+                self.pending_overlay_cid_mask
+                    .fetch_or(Self::overlay_cid_bit(content_id), Ordering::Release);
                 self.has_pending_overlays.store(true, Ordering::Release);
                 self.overlay_hits.fetch_add(1, Ordering::Relaxed);
                 return true;
@@ -639,10 +663,12 @@ impl DirtySsboIndex {
         if staged.is_empty() {
             return true;
         }
+        let mut added_mask = 0_u64;
         for (content_id, rel_off, chunk) in staged {
             let Some(record) = guard.get_mut(content_id) else {
                 continue;
             };
+            added_mask |= Self::overlay_cid_bit(content_id);
             let overlays = &mut record.pending_overlays;
             // Coalesce sequential appends or exact-range overwrites against the last 4 entries
             // without crossing a newer overlapping write.
@@ -650,6 +676,8 @@ impl DirtySsboIndex {
                 overlays.push((rel_off, chunk.to_vec()));
             }
         }
+        self.pending_overlay_cid_mask
+            .fetch_or(added_mask, Ordering::Release);
         self.has_pending_overlays.store(true, Ordering::Release);
         self.overlay_hits.fetch_add(1, Ordering::Relaxed);
         true
@@ -956,7 +984,7 @@ impl DirtySsboIndex {
 
     /// Forgets what the CPU wrote under `span`, because the GPU writes there after it.
     fn drop_overlays_under(&self, content_id: u64, (start, end): (u64, u64)) {
-        if !self.has_pending_overlays.load(Ordering::Acquire) {
+        if !self.has_pending_overlays_for(content_id) {
             return;
         }
         let mut guard = self.records();
@@ -964,6 +992,9 @@ impl DirtySsboIndex {
             return;
         };
         cut_overlays(&mut rec.pending_overlays, (start, end));
+        if rec.pending_overlays.is_empty() {
+            self.publish_overlays(&guard);
+        }
     }
 
     /// Forgets what the CPU wrote at `written`, in memory, for the other buffers: `content_id` is
@@ -1846,5 +1877,38 @@ mod tests {
                 .copy_from_slice(&data);
         }
         assert_eq!(buf.get(0x100..0x110), Some(&[0xCC; 16][..]));
+    }
+
+    #[test]
+    fn pending_overlay_cid_mask_filters_unrelated_records_and_clears_on_drain() {
+        const PA_BASE: u64 = 0xA0_0000;
+        let idx = DirtySsboIndex::default();
+        idx.insert_dirty_spans(
+            0x2_0000_0000,
+            10,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x04)],
+            &[(0, PA_BASE, 0x1000)],
+        );
+        idx.insert_dirty_spans(
+            0x2_0001_0000,
+            11,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x04)],
+            &[(0, PA_BASE + 0x1000, 0x1000)],
+        );
+        assert!(!idx.has_pending_overlays_for(10));
+        assert!(!idx.has_pending_overlays_for(11));
+
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x100, &[0x42; 4])]));
+        assert!(idx.has_pending_overlays_for(10));
+        assert!(!idx.has_pending_overlays_for(11));
+
+        // Draining record 10 clears both the mask bit and the global flag.
+        assert_eq!(idx.take_overlays_for(10).len(), 1);
+        assert!(!idx.has_pending_overlays_for(10));
+        assert!(!idx.has_pending_overlays());
     }
 }

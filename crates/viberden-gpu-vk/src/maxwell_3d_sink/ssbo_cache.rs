@@ -991,7 +991,7 @@ impl SsboContentCache {
     /// Hands the CPU writes over a dirty window to its GPU buffer and to the host copy that the
     /// window at `entry_base` may keep.
     fn flush_pending_cpu_overlays_for(&mut self, entry_base: u64, content_id: u64) {
-        if !self.dirty_ssbos.has_pending_overlays() {
+        if !self.dirty_ssbos.has_pending_overlays_for(content_id) {
             return;
         }
         let patches = self.dirty_ssbos.take_overlays_for(content_id);
@@ -1879,15 +1879,23 @@ impl SsboContentCache {
                                 bus,
                             )
                     };
-                    if hot_ok && !self.dirty_ssbos.has_pending_overlays() {
+                    if hot_ok {
+                        let cid = entry.content_id;
                         entry.last_used = seq;
-                        let sb = entry.to_ssbo_bytes(rel_off, avail_len);
                         let cap = entry.cap_hit;
                         self.hits = self.hits.saturating_add(1);
                         if let Some(p) = perf {
                             p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                         }
-                        return Ok((sb, cap));
+                        if !self.dirty_ssbos.has_pending_overlays_for(cid) {
+                            return Ok((entry.to_ssbo_bytes(rel_off, avail_len), cap));
+                        }
+                        self.flush_pending_cpu_overlays_for(entry_base, cid);
+                        let entry = self
+                            .entries
+                            .get(&entry_base)
+                            .ok_or(GpuExecError::InvalidSurface("ssbo_gpu_dirty_missing"))?;
+                        return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
                     }
                 }
                 // Latest GPU-written bytes live on the GPU from a deferred compute write:

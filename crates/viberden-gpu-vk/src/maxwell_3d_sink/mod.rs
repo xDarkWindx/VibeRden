@@ -926,6 +926,12 @@ impl VkMaxwell3dSink {
         self.perf.image_landings.most_frequent(count)
     }
 
+    /// Number of times a whole-page ZPass report was narrowed to exact-byte tracking.
+    #[must_use]
+    pub fn zpass_narrowed(&self) -> u64 {
+        self.dirty_ssbos.zpass_narrowed()
+    }
+
     /// The waits for buffers that programs wrote which took longest together: who read them, how
     /// often, and the time.
     #[must_use]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::dirty_ssbo::{DirtySsboSpanList, DirtySsboSpanPair, clip_segments_to_spans};
 use crate::by_address::ByAddress;
-use crate::resident_surfaces::{FxHashMap, FxHashSet, normalize_phys_ranges};
+use crate::resident_surfaces::{FxHashMap, FxHashSet, normalize_phys_ranges, ranges_overlap};
 use crate::spans;
 
 /// Offset in the window, physical address and length.
@@ -293,6 +293,17 @@ impl AddedReportPhys {
     }
 }
 
+/// Returns `true` when any sorted disjoint `[from, to)` span overlaps `[start, end)`.
+fn sorted_spans_overlap_range(spans: &[(u64, u64)], start: u64, end: u64) -> bool {
+    if start >= end || spans.is_empty() {
+        return false;
+    }
+    let idx = spans.partition_point(|&(_, s_end)| s_end <= start);
+    spans
+        .get(idx)
+        .is_some_and(|&(s_start, s_end)| s_start < end && start < s_end)
+}
+
 /// All records, with one per buffer.
 #[derive(Default)]
 pub(super) struct DirtyRecords {
@@ -301,10 +312,7 @@ pub(super) struct DirtyRecords {
     places: FxHashMap<u64, usize>,
     /// The buffers with a record on each stretch of physical memory, by whole pages.
     pages: ByAddress<u64>,
-    /// The same by the bytes that the GPU wrote.
-    bytes: ByAddress<u64>,
     pages_va: ByAddress<u64>,
-    bytes_va: ByAddress<u64>,
     /// Report page frames that were narrowed due to sibling watch/access and must stay exact.
     exact_report_pages: FxHashSet<u64>,
     /// Number of live records with `whole_page_registered == true`.
@@ -376,10 +384,7 @@ impl DirtyRecords {
             self.whole_page_reports = self.whole_page_reports.saturating_add(1);
         }
         self.pages.add(id, &record.phys_ranges);
-        self.bytes.add(id, record.exact_phys_ranges());
         self.pages_va.add(id, &record.placed(&record.dirty_spans));
-        self.bytes_va
-            .add(id, &record.placed(&record.exact_dirty_spans));
         self.places.insert(id, self.list.len());
         self.list.push(record);
     }
@@ -394,11 +399,8 @@ impl DirtyRecords {
             self.places.insert(moved.content_id, place);
         }
         self.pages.remove(content_id, &record.phys_ranges);
-        self.bytes.remove(content_id, record.exact_phys_ranges());
         self.pages_va
             .remove(content_id, &record.placed(&record.dirty_spans));
-        self.bytes_va
-            .remove(content_id, &record.placed(&record.exact_dirty_spans));
         Some(record)
     }
 
@@ -444,11 +446,8 @@ impl DirtyRecords {
         *record = record.on(&stay);
         record.parts_taken = record.parts_taken.saturating_add(1);
         self.pages.remove(content_id, &taken.phys_ranges);
-        self.bytes.remove(content_id, taken.exact_phys_ranges());
         self.pages_va
             .remove(content_id, &taken.placed(&taken.dirty_spans));
-        self.bytes_va
-            .remove(content_id, &taken.placed(&taken.exact_dirty_spans));
         Some(taken)
     }
 
@@ -517,9 +516,7 @@ impl DirtyRecords {
         }
         let ranges: Vec<_> = new_segments.iter().map(|&(_, pa, len)| (pa, len)).collect();
         self.pages.add(content_id, &ranges);
-        self.bytes.add(content_id, &new_phys);
         self.pages_va.add(content_id, &record.placed(&new_pages));
-        self.bytes_va.add(content_id, &record.placed(&new_bytes));
         Some(Growth {
             any: true,
             new_phys,
@@ -552,9 +549,6 @@ impl DirtyRecords {
             record.exact_phys_ranges = OnceCell::new();
             let len = span.1.saturating_sub(span.0);
             let new_phys = (frame.saturating_add(span.0), len);
-            self.bytes.add(content_id, &[new_phys]);
-            self.bytes_va
-                .add(content_id, &[(record.entry_base.saturating_add(span.0), len)]);
             return Some(AddedReportPhys::Single(new_phys));
         }
         let new_bytes = spans::without(&[span], &record.exact_dirty_spans);
@@ -564,9 +558,6 @@ impl DirtyRecords {
         spans::merge(&mut record.exact_dirty_spans, &new_bytes);
         record.exact_phys_ranges = OnceCell::new();
         let new_phys = clip_segments_to_spans(&record.phys_segments, &new_bytes);
-        let placed_bytes = record.placed(&new_bytes);
-        self.bytes.add(content_id, &new_phys);
-        self.bytes_va.add(content_id, &placed_bytes);
         Some(AddedReportPhys::Multi(new_phys))
     }
 
@@ -595,17 +586,54 @@ impl DirtyRecords {
         &self.pages
     }
 
-    /// The physical memory that the GPU wrote.
-    pub(super) const fn bytes(&self) -> &ByAddress<u64> {
-        &self.bytes
-    }
-
     pub(super) const fn pages_va(&self) -> &ByAddress<u64> {
         &self.pages_va
     }
 
-    pub(super) const fn bytes_va(&self) -> &ByAddress<u64> {
-        &self.bytes_va
+    /// Returns `true` if any record's exact GPU-written VA spans overlap `[va, va + len)`.
+    pub(super) fn any_exact_va_on(&self, va: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let va_end = va.saturating_add(len);
+        for id in self.pages_va.on(&[(va, len)]) {
+            let Some(rec) = self.get(id) else {
+                continue;
+            };
+            if va_end <= rec.entry_base {
+                continue;
+            }
+            let rel_start = va.saturating_sub(rec.entry_base);
+            let rel_end = va_end.saturating_sub(rec.entry_base);
+            if sorted_spans_overlap_range(&rec.exact_dirty_spans, rel_start, rel_end) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any record's exact GPU-written physical spans overlap `phys_ranges`.
+    pub(super) fn any_exact_phys_on(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        for id in self.pages.on(phys_ranges) {
+            if let Some(rec) = self.get(id)
+                && ranges_overlap(phys_ranges, rec.exact_phys_ranges())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns record IDs whose exact GPU-written physical spans overlap `phys_ranges`.
+    pub(super) fn ids_exact_phys_on(&self, phys_ranges: &[(u64, u64)]) -> Vec<u64> {
+        self.pages
+            .on(phys_ranges)
+            .into_iter()
+            .filter(|&id| {
+                self.get(id)
+                    .is_some_and(|rec| ranges_overlap(phys_ranges, rec.exact_phys_ranges()))
+            })
+            .collect()
     }
 
     /// Those of `ids` in the order of the records, which is the one in which they land.

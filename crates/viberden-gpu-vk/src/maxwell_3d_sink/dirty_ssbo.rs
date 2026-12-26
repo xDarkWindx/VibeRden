@@ -7,7 +7,7 @@ use super::dirty_records::{AddedReportPhys, DirtyRecords, DirtySsboRecord, Segme
 use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
 use crate::maxwell_3d::{SsboPart, is_report_page_id};
-use crate::resident_surfaces::{ChunkBloom, FxHashMap, normalize_phys_ranges};
+use crate::resident_surfaces::{ChunkBloom, FxHashMap, normalize_phys_ranges, ranges_overlap};
 use crate::spans;
 
 /// Cache entry and physical segments an SSBO is landed into.
@@ -241,6 +241,7 @@ pub(super) struct DirtySsboIndex {
     next_probe_submit: AtomicU64,
     overlay_hits: AtomicU64,
     pub(super) overlay_fallbacks: AtomicU64,
+    pub(super) zpass_narrowed: AtomicU64,
     records: Mutex<DirtyRecords>,
     /// Records taken by a landing that has not written guest RAM yet.
     in_flight: Arc<LandsInFlight>,
@@ -280,6 +281,7 @@ impl Default for DirtySsboIndex {
             next_probe_submit: AtomicU64::new(u64::MAX),
             overlay_hits: AtomicU64::new(0),
             overlay_fallbacks: AtomicU64::new(0),
+            zpass_narrowed: AtomicU64::new(0),
             records: Mutex::default(),
             in_flight: Arc::default(),
             pending_host_syncs: Mutex::new(Vec::new()),
@@ -798,9 +800,14 @@ impl DirtySsboIndex {
 
     /// Transitions any whole-page ZPass report records overlapping `phys_ranges` to exact-byte
     /// tracking and returns `(producer_id, page_paddr, exact_phys_ranges)` to narrow in `HostMemory`.
+    ///
+    /// When `only_for_sibling_bytes` is `true`, accesses that overlap the report's own exact bytes
+    /// are skipped so normal report reads/landings do not permanently ban the page from whole-page
+    /// mode.
     pub(super) fn take_whole_page_reports_to_narrow(
         &self,
         phys_ranges: &[(u64, u64)],
+        only_for_sibling_bytes: bool,
     ) -> Vec<(u64, u64, Arc<[(u64, u64)]>)> {
         if !self.may_overlap_whole_page_report_phys(phys_ranges) {
             return Vec::new();
@@ -821,16 +828,24 @@ impl DirtySsboIndex {
             if !rec.whole_page_registered {
                 continue;
             }
+            if only_for_sibling_bytes && ranges_overlap(phys_ranges, rec.exact_phys_ranges()) {
+                continue;
+            }
             let frame = rec.phys_segments().first().map_or(0, |&(_, pa, _)| pa);
             let exact = Arc::clone(rec.exact_phys_ranges());
             guard.set_whole_page_registered(id, false);
             guard.mark_exact_report_page(frame);
+            self.zpass_narrowed.fetch_add(1, Ordering::Relaxed);
             out.push((ssbo_producer_id(id), frame, exact));
         }
         if !out.is_empty() {
             self.publish_whole_page_bounds(&guard, false);
         }
         out
+    }
+
+    pub(super) fn zpass_narrowed(&self) -> u64 {
+        self.zpass_narrowed.load(Ordering::Relaxed)
     }
 
     pub(super) fn clone_dirty_and_exact_spans(&self, content_id: u64) -> DirtySsboSpanPair {
@@ -1186,7 +1201,7 @@ impl DirtySsboIndex {
 
     /// Whether the GPU wrote bytes of this range. Others on their pages do not count.
     pub(super) fn overlaps_exact_va(&self, va: u64, len: u64) -> bool {
-        self.may_overlap_va_lockfree(va, len) && self.records().bytes_va().any_on(&[(va, len)])
+        self.may_overlap_va_lockfree(va, len) && self.records().any_exact_va_on(va, len)
     }
 
     /// Start and buffer of the only record on the pages of this range, and whether the GPU wrote all
@@ -1243,7 +1258,7 @@ impl DirtySsboIndex {
     }
 
     fn overlaps_record_bytes(&self, phys_ranges: &[(u64, u64)]) -> bool {
-        self.may_overlap_phys(phys_ranges) && self.records().bytes().any_on(phys_ranges)
+        self.may_overlap_phys(phys_ranges) && self.records().any_exact_phys_on(phys_ranges)
     }
 
     /// Returns `true` iff every non-empty range in `phys_ranges` is fully covered by active
@@ -1258,7 +1273,7 @@ impl DirtySsboIndex {
         if self.in_flight.overlaps_other_thread(phys_ranges, false) {
             return false;
         }
-        if guard.bytes().any_on(phys_ranges) {
+        if guard.any_exact_phys_on(phys_ranges) {
             return false;
         }
         let read = |&&(_, len): &&(u64, u64)| len > 0;
@@ -1326,8 +1341,12 @@ impl DirtySsboIndex {
             drop(guard);
             self.in_flight.wait_for_other_threads(phys_ranges, exact);
         };
-        let index = if exact { guard.bytes() } else { guard.pages() };
-        let there = guard.in_order(index.on(phys_ranges));
+        let ids = if exact {
+            guard.ids_exact_phys_on(phys_ranges)
+        } else {
+            guard.pages().on(phys_ranges)
+        };
+        let there = guard.in_order(ids);
         if there.is_empty() {
             return TakenSsbos::default();
         }
@@ -2199,9 +2218,54 @@ mod tests {
         assert!(!idx.may_overlap_whole_page_report_phys(&[(0x2000_0000, 0x1000)]));
         assert!(idx.may_overlap_whole_page_report_phys(&[(0x3000_0000, 0x1000)]));
 
-        let narrowed = idx.take_whole_page_reports_to_narrow(&[(0x3000_0000, 0x1000)]);
+        let narrowed = idx.take_whole_page_reports_to_narrow(&[(0x3000_0000, 0x1000)], false);
         assert_eq!(narrowed.len(), 1);
         assert!(!idx.has_whole_page_reports());
         assert!(!idx.may_overlap_whole_page_report_phys(&[(0x3000_0000, 0x1000)]));
+    }
+
+    #[test]
+    fn whole_page_report_skips_narrow_on_self_bytes_and_narrows_on_sibling_bytes() {
+        let idx = DirtySsboIndex::default();
+        let report_id = crate::maxwell_3d::report_page_id(9);
+        let page = 0x4000_0000_u64;
+        let rep = idx
+            .try_insert_report(report_id, (page, page), (0x10, 0x20), 1, false)
+            .unwrap();
+        assert!(rep.allow_whole_page);
+        idx.set_whole_page_report(report_id, true);
+
+        // Self-overlapping access must NOT narrow or permanently poison the page.
+        assert!(
+            idx.take_whole_page_reports_to_narrow(&[(page + 0x10, 0x10)], true)
+                .is_empty()
+        );
+        assert!(idx.has_whole_page_reports());
+        assert_eq!(idx.zpass_narrowed(), 0);
+        // Simulate landing the whole page and inserting a new report on the same frame.
+        let taken = idx.take_overlapping_phys(&[(page, 0x1000)]);
+        assert_eq!(taken.records.len(), 1);
+        let rep2 = idx
+            .try_insert_report(report_id, (page, page), (0x10, 0x20), 2, false)
+            .unwrap();
+        assert!(rep2.allow_whole_page);
+        idx.set_whole_page_report(report_id, true);
+
+        // Exact helpers distinguish report bytes from disjoint sibling bytes on the same page.
+        assert!(idx.overlaps_exact_va(page + 0x10, 0x10));
+        assert!(!idx.overlaps_exact_va(page + 0x100, 0x10));
+        assert!(idx.overlaps_exact_phys(&[(page + 0x10, 0x10)]));
+        assert!(!idx.overlaps_exact_phys(&[(page + 0x100, 0x10)]));
+
+        // Disjoint sibling byte access narrows and marks the page exact for future reports.
+        let narrowed = idx.take_whole_page_reports_to_narrow(&[(page + 0x100, 0x10)], true);
+        assert_eq!(narrowed.len(), 1);
+        assert!(!idx.has_whole_page_reports());
+        assert_eq!(idx.zpass_narrowed(), 1);
+        let _ = idx.take_overlapping_phys(&[(page, 0x1000)]);
+        let rep3 = idx
+            .try_insert_report(report_id, (page, page), (0x10, 0x20), 3, false)
+            .unwrap();
+        assert!(!rep3.allow_whole_page);
     }
 }

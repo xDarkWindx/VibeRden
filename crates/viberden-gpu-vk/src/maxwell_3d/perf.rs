@@ -194,6 +194,10 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) rblit_linear_ssbo_reject_probe: AtomicU64,
     pub(crate) rblit_image_path: AtomicU64,
     pub(crate) rblit_shapes: Mutex<FxHashMap<String, u64>>,
+    pub(crate) zpass_whole_reg: AtomicU64,
+    pub(crate) zpass_exact_reg: AtomicU64,
+    pub(crate) zpass_sub_whole: AtomicU64,
+    pub(crate) zpass_sub_exact: AtomicU64,
 }
 
 impl Vk3dPerfAtomics {
@@ -395,6 +399,10 @@ impl Vk3dPerfAtomics {
                 .rblit_linear_ssbo_reject_probe
                 .load(Ordering::Relaxed),
             rblit_image_path: self.rblit_image_path.load(Ordering::Relaxed),
+            zpass_whole_reg: self.zpass_whole_reg.load(Ordering::Relaxed),
+            zpass_exact_reg: self.zpass_exact_reg.load(Ordering::Relaxed),
+            zpass_sub_whole: self.zpass_sub_whole.load(Ordering::Relaxed),
+            zpass_sub_exact: self.zpass_sub_exact.load(Ordering::Relaxed),
         }
     }
 }
@@ -528,6 +536,10 @@ pub struct Vk3dPerfSnapshot {
     pub rblit_linear_ssbo_reject_overlap: u64,
     pub rblit_linear_ssbo_reject_probe: u64,
     pub rblit_image_path: u64,
+    pub zpass_whole_reg: u64,
+    pub zpass_exact_reg: u64,
+    pub zpass_sub_whole: u64,
+    pub zpass_sub_exact: u64,
 }
 
 impl Vk3dPerfSnapshot {

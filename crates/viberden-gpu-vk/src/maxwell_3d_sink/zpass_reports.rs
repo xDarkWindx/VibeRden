@@ -178,10 +178,20 @@ impl VkMaxwell3dSink {
                 let whole = bus.mark_report_page_or_exact(producer, frame, exact, work_seq)?;
                 if whole {
                     self.dirty_ssbos.set_whole_page_report(page, true);
+                    self.perf
+                        .zpass_whole_reg
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.perf
+                        .zpass_exact_reg
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             } else {
                 // Sibling reads/watches previously shared this 4 KiB page; keep bytes exact.
                 bus.mark_gpu_image_producer_ranges(producer, added.new_phys.as_slice(), work_seq)?;
+                self.perf
+                    .zpass_exact_reg
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let _ = self.zpass_reports.should_advance_work_seq(
                 page,
@@ -190,6 +200,15 @@ impl VkMaxwell3dSink {
                 self.dirty_ssbo_surface_overlap_gen,
             );
         } else {
+            if added.whole_page_registered {
+                self.perf
+                    .zpass_sub_whole
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.perf
+                    .zpass_sub_exact
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if !added.whole_page_registered && !added.new_phys.is_empty() {
                 // Newly written exact sub-report bytes must be marked as producer-owned so
                 // HostMemory and sibling watches track them before work_seq advances.

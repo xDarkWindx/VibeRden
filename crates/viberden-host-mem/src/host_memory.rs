@@ -1303,14 +1303,7 @@ fn sync_page_stamp_mirror_slice(ledger: &mut PageLedger, mirror: &[AtomicU64]) {
     if !ledger.has_dirty_stamp_ranges() {
         return;
     }
-    ledger.flush_dirty_page_stamps(|page, packed| {
-        if let Ok(idx) = usize::try_from(page.get())
-            && let Some(slot) = mirror.get(idx)
-        {
-            slot.store(packed, Ordering::Release);
-            debug_assert_eq!(slot.load(Ordering::Relaxed), packed);
-        }
-    });
+    ledger.flush_dirty_page_stamps_into_mirror(mirror);
 }
 
 impl<T, L> HostMemory<T, L> {

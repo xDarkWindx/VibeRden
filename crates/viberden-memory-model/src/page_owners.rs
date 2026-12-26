@@ -40,37 +40,70 @@ impl PageOwners {
     }
 
     /// Inserts `owner` if absent, returning `true` when it was newly added.
+    #[inline]
     fn add(&mut self, owner: ProducerOwner) -> bool {
-        let Err(place) = self.as_slice().binary_search(&owner) else {
-            return false;
-        };
         match self {
-            Self::None => *self = Self::One(owner),
+            Self::None => {
+                *self = Self::One(owner);
+                true
+            }
             Self::One(other) => {
-                let mut both = [*other, owner];
-                both.sort_unstable();
+                if *other == owner {
+                    return false;
+                }
+                let both = if *other < owner {
+                    [*other, owner]
+                } else {
+                    [owner, *other]
+                };
                 *self = Self::Two(both);
+                true
             }
-            Self::Two(owners) => {
-                let mut all = owners.to_vec();
-                all.insert(place, owner);
-                *self = Self::Many(all);
-            }
-            Self::Many(owners) => owners.insert(place, owner),
-        }
-        true
-    }
-
-    fn remove(&mut self, owner: ProducerOwner) {
-        let Ok(place) = self.as_slice().binary_search(&owner) else {
-            return;
-        };
-        match self {
-            Self::None | Self::One(_) => *self = Self::None,
             Self::Two([first, second]) => {
-                *self = Self::One(if place == 0 { *second } else { *first });
+                if *first == owner || *second == owner {
+                    return false;
+                }
+                let mut all = Vec::with_capacity(3);
+                if owner < *first {
+                    all.extend_from_slice(&[owner, *first, *second]);
+                } else if owner < *second {
+                    all.extend_from_slice(&[*first, owner, *second]);
+                } else {
+                    all.extend_from_slice(&[*first, *second, owner]);
+                }
+                *self = Self::Many(all);
+                true
             }
             Self::Many(owners) => {
+                let Err(place) = owners.binary_search(&owner) else {
+                    return false;
+                };
+                owners.insert(place, owner);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, owner: ProducerOwner) {
+        match self {
+            Self::None => {}
+            Self::One(only) => {
+                if *only == owner {
+                    *self = Self::None;
+                }
+            }
+            Self::Two([first, second]) => {
+                if *first == owner {
+                    *self = Self::One(*second);
+                } else if *second == owner {
+                    *self = Self::One(*first);
+                }
+            }
+            Self::Many(owners) => {
+                let Ok(place) = owners.binary_search(&owner) else {
+                    return;
+                };
                 let _ = owners.remove(place);
                 if let &[first, second] = owners.as_slice() {
                     *self = Self::Two([first, second]);
@@ -143,6 +176,63 @@ impl OwnersByPage {
         }
         let added_new = owners.add(owner);
         (owners.as_slice() == [owner], added_new)
+    }
+
+    /// Adds `owner` to a contiguous run starting at `start_page` within a single chunk (capped by
+    /// chunk boundary and `out.len()`), writing status codes into `out`:
+    /// `0` = already present (not sole), `1` = already present (sole),
+    /// `2` = newly added (not sole), `3` = newly added (sole).
+    /// Returns the number of pages updated.
+    pub(crate) fn add_chunk_statuses(
+        &mut self,
+        start_page: u64,
+        end_page: u64,
+        owner: ProducerOwner,
+        out: &mut [u8],
+    ) -> usize {
+        if start_page >= end_page || out.is_empty() {
+            return 0;
+        }
+        let Ok(page_usize) = usize::try_from(start_page) else {
+            return 0;
+        };
+        let chunk_idx = page_usize / PAGE_LEDGER_CHUNK_PAGES;
+        let in_chunk = page_usize % PAGE_LEDGER_CHUNK_PAGES;
+        let rem_in_chunk = PAGE_LEDGER_CHUNK_PAGES.saturating_sub(in_chunk);
+        let rem_in_range = usize::try_from(end_page.saturating_sub(start_page)).unwrap_or(usize::MAX);
+        let count = rem_in_chunk.min(rem_in_range).min(out.len());
+        if count == 0 {
+            return 0;
+        }
+        if self.chunks.len() <= chunk_idx {
+            self.chunks.resize_with(chunk_idx.saturating_add(1), || None);
+        }
+        let Some(slot) = self.chunks.get_mut(chunk_idx) else {
+            return 0;
+        };
+        let chunk = slot
+            .get_or_insert_with(|| vec![PageOwners::None; PAGE_LEDGER_CHUNK_PAGES].into());
+        let Some(slice) = chunk.get_mut(in_chunk..in_chunk.saturating_add(count)) else {
+            return 0;
+        };
+        let Some(out_slice) = out.get_mut(..count) else {
+            return 0;
+        };
+        let mut newly_owned = 0_usize;
+        for (owners, status) in slice.iter_mut().zip(out_slice.iter_mut()) {
+            let was_none = matches!(owners, PageOwners::None);
+            if was_none {
+                newly_owned = newly_owned.saturating_add(1);
+                *owners = PageOwners::One(owner);
+                *status = 3;
+                continue;
+            }
+            let added_new = owners.add(owner);
+            let is_sole = matches!(*owners, PageOwners::One(only) if only == owner);
+            *status = u8::from(is_sole) | (u8::from(added_new) << 1);
+        }
+        self.owned_pages = self.owned_pages.saturating_add(newly_owned);
+        count
     }
 
     /// Takes `owner` from `page`. Returns whether nobody is left there.

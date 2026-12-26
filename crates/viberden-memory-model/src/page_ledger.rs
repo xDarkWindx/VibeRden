@@ -1238,19 +1238,164 @@ impl PageLedger {
     }
 
     /// Invokes `f(page, packed_stamp)` for every page whose packed stamp changed since the last
-    /// flush, retaining internal scratch capacity with zero heap allocations.
+    /// flush, iterating chunk-by-chunk to avoid per-page div/mod and `stamped_beside` lookups.
     pub fn flush_dirty_page_stamps(&mut self, mut f: impl FnMut(PageIndex, u64)) {
         if self.dirty_stamp_ranges.is_empty() {
             return;
         }
+        let has_beside = !self.stamped_beside_producer.is_empty();
+        let (bmin, bmax) = (self.stamped_beside_min, self.stamped_beside_max);
         for i in 0..self.dirty_stamp_ranges.len() {
             let Some(&(start_page, end_page)) = self.dirty_stamp_ranges.get(i) else {
                 break;
             };
-            for p in start_page..end_page {
-                let page = PageIndex::new(p);
-                f(page, self.packed_page_stamp(page));
+            let mut cur = start_page;
+            while cur < end_page {
+                let raw_chunk_idx = cur / CHUNK_PAGES_U64;
+                let Ok(chunk_idx) = usize::try_from(raw_chunk_idx) else {
+                    break;
+                };
+                let in_chunk_u64 = cur % CHUNK_PAGES_U64;
+                let chunk_end = raw_chunk_idx
+                    .saturating_add(1)
+                    .saturating_mul(CHUNK_PAGES_U64)
+                    .min(end_page);
+                let count_u64 = chunk_end.saturating_sub(cur);
+                let (Ok(lo), Ok(count)) =
+                    (usize::try_from(in_chunk_u64), usize::try_from(count_u64))
+                else {
+                    break;
+                };
+                let hi = lo.saturating_add(count);
+                if let Some(chunk) = self.chunks.get(chunk_idx).and_then(Option::as_deref)
+                    && let Some(recs) = chunk.get(lo..hi)
+                {
+                    let overlap_beside = has_beside && chunk_end > bmin && cur <= bmax;
+                    if overlap_beside {
+                        for (rel, rec) in recs.iter().enumerate() {
+                            let p = cur.saturating_add(rel as u64);
+                            let page = PageIndex::new(p);
+                            let ep = rec.content_epoch.get() & PAGE_STAMP_EPOCH_MASK;
+                            let packed = if rec.is_gpu_dirty()
+                                && !(p >= bmin
+                                    && p <= bmax
+                                    && self.stamped_beside_producer.contains(&page))
+                            {
+                                ep | PAGE_STAMP_GPU_DIRTY_BIT
+                            } else {
+                                ep
+                            };
+                            f(page, packed);
+                        }
+                    } else {
+                        for (rel, rec) in recs.iter().enumerate() {
+                            let p = cur.saturating_add(rel as u64);
+                            let ep = rec.content_epoch.get() & PAGE_STAMP_EPOCH_MASK;
+                            let packed = if rec.is_gpu_dirty() {
+                                ep | PAGE_STAMP_GPU_DIRTY_BIT
+                            } else {
+                                ep
+                            };
+                            f(PageIndex::new(p), packed);
+                        }
+                    }
+                } else {
+                    for p in cur..chunk_end {
+                        f(PageIndex::new(p), 0);
+                    }
+                }
+                cur = chunk_end;
             }
+        }
+        self.dirty_stamp_ranges.clear();
+    }
+
+    /// Flushes dirty packed page stamps directly into `mirror` chunk-by-chunk using relaxed stores
+    /// followed by a single `Release` fence when any range was dirty.
+    pub fn flush_dirty_page_stamps_into_mirror(&mut self, mirror: &[AtomicU64]) {
+        if self.dirty_stamp_ranges.is_empty() {
+            return;
+        }
+        let has_beside = !self.stamped_beside_producer.is_empty();
+        let (bmin, bmax) = (self.stamped_beside_min, self.stamped_beside_max);
+        let mut wrote_any = false;
+        for i in 0..self.dirty_stamp_ranges.len() {
+            let Some(&(start_page, end_page)) = self.dirty_stamp_ranges.get(i) else {
+                break;
+            };
+            let mut cur = start_page;
+            while cur < end_page {
+                let raw_chunk_idx = cur / CHUNK_PAGES_U64;
+                let Ok(chunk_idx) = usize::try_from(raw_chunk_idx) else {
+                    break;
+                };
+                let in_chunk_u64 = cur % CHUNK_PAGES_U64;
+                let chunk_end = raw_chunk_idx
+                    .saturating_add(1)
+                    .saturating_mul(CHUNK_PAGES_U64)
+                    .min(end_page);
+                let count_u64 = chunk_end.saturating_sub(cur);
+                let (Ok(cur_usize), Ok(lo), Ok(count)) = (
+                    usize::try_from(cur),
+                    usize::try_from(in_chunk_u64),
+                    usize::try_from(count_u64),
+                ) else {
+                    break;
+                };
+                let hi = lo.saturating_add(count);
+                let m_end = cur_usize.saturating_add(count);
+                if let Some(m_slice) = mirror.get(cur_usize..m_end) {
+                    if let Some(chunk) = self.chunks.get(chunk_idx).and_then(Option::as_deref)
+                        && let Some(recs) = chunk.get(lo..hi)
+                    {
+                        let overlap_beside = has_beside && chunk_end > bmin && cur <= bmax;
+                        if overlap_beside {
+                            for (rel, (rec, slot)) in recs.iter().zip(m_slice.iter()).enumerate() {
+                                let p = cur.saturating_add(rel as u64);
+                                let ep = rec.content_epoch.get() & PAGE_STAMP_EPOCH_MASK;
+                                let packed = if rec.is_gpu_dirty()
+                                    && !(p >= bmin
+                                        && p <= bmax
+                                        && self.stamped_beside_producer.contains(&PageIndex::new(p)))
+                                {
+                                    ep | PAGE_STAMP_GPU_DIRTY_BIT
+                                } else {
+                                    ep
+                                };
+                                slot.store(packed, Ordering::Relaxed);
+                            }
+                        } else {
+                            for (rec, slot) in recs.iter().zip(m_slice.iter()) {
+                                let ep = rec.content_epoch.get() & PAGE_STAMP_EPOCH_MASK;
+                                let packed = if rec.is_gpu_dirty() {
+                                    ep | PAGE_STAMP_GPU_DIRTY_BIT
+                                } else {
+                                    ep
+                                };
+                                slot.store(packed, Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        for slot in m_slice {
+                            slot.store(0, Ordering::Relaxed);
+                        }
+                    }
+                    wrote_any = true;
+                } else {
+                    for p in cur..chunk_end {
+                        if let Ok(idx) = usize::try_from(p)
+                            && let Some(slot) = mirror.get(idx)
+                        {
+                            slot.store(self.packed_page_stamp(PageIndex::new(p)), Ordering::Relaxed);
+                            wrote_any = true;
+                        }
+                    }
+                }
+                cur = chunk_end;
+            }
+        }
+        if wrote_any {
+            std::sync::atomic::fence(Ordering::Release);
         }
         self.dirty_stamp_ranges.clear();
     }
@@ -2440,25 +2585,38 @@ impl PageLedger {
         let mut slots = None;
         let mut any_prot_change = self.host_page_size.get() != GUEST_PAGE_SIZE;
         let domain = owner.domain();
-        for idx in start_page.get()..end_page.get() {
-            let page = PageIndex::new(idx);
-            let (sole_owner, added_new) = self.page_producers.add_with_status(page, owner);
-            let stayed_noaccess = if sole_owner && single_extent && range_no_landings {
-                self.apply_single_owner_producer_page(page, domain, fast_slot, true)
-            } else if added_new && single_extent && range_no_landings {
-                match self.apply_added_owner_producer_page(page, domain, fast_slot) {
-                    Some(stayed) => stayed,
-                    None => self.sync_page_after_opt(page, &mut slots, false, true),
-                }
-            } else if !added_new && range_no_landings {
-                match self.apply_existing_owner_producer_page(page, domain, fast_slot) {
-                    Some(stayed) => stayed,
-                    None => self.sync_page_after_opt(page, &mut slots, false, true),
-                }
-            } else {
-                self.sync_page_after_opt(page, &mut slots, !range_no_landings, true)
-            };
-            any_prot_change |= !stayed_noaccess;
+        let mut statuses = [0_u8; 64];
+        let mut cur_idx = start_page.get();
+        let end_idx = end_page.get();
+        while cur_idx < end_idx {
+            let n = self
+                .page_producers
+                .add_chunk_statuses(cur_idx, end_idx, owner, &mut statuses);
+            if n == 0 {
+                break;
+            }
+            for (rel, &status) in statuses.get(..n).unwrap_or(&[]).iter().enumerate() {
+                let page = PageIndex::new(cur_idx.saturating_add(rel as u64));
+                let sole_owner = (status & 1) != 0;
+                let added_new = (status & 2) != 0;
+                let stayed_noaccess = if sole_owner && single_extent && range_no_landings {
+                    self.apply_single_owner_producer_page(page, domain, fast_slot, true)
+                } else if added_new && single_extent && range_no_landings {
+                    match self.apply_added_owner_producer_page(page, domain, fast_slot) {
+                        Some(stayed) => stayed,
+                        None => self.sync_page_after_opt(page, &mut slots, false, true),
+                    }
+                } else if !added_new && range_no_landings {
+                    match self.apply_existing_owner_producer_page(page, domain, fast_slot) {
+                        Some(stayed) => stayed,
+                        None => self.sync_page_after_opt(page, &mut slots, false, true),
+                    }
+                } else {
+                    self.sync_page_after_opt(page, &mut slots, !range_no_landings, true)
+                };
+                any_prot_change |= !stayed_noaccess;
+            }
+            cur_idx = cur_idx.saturating_add(n as u64);
         }
 
         if !any_prot_change {
@@ -3250,7 +3408,7 @@ impl PageLedger {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        for ext in extents {
+        for ext in extents_on(extents, range_start, range_end) {
             if ext.write_pos > max_write_pos {
                 continue;
             }
@@ -10069,5 +10227,86 @@ mod tests {
             .unwrap();
         assert_eq!(ledger.packed_page_stamp(p), stamp_before);
         assert!(!ledger.has_dirty_stamp_ranges());
+    }
+
+    #[test]
+    fn flush_dirty_page_stamps_into_mirror_matches_packed_page_stamp_across_chunks() {
+        use super::{AtomicU64, CHUNK_PAGES_U64, Ordering, PAGE_STAMP_GPU_DIRTY_BIT};
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let total_pages = CHUNK_PAGES_U64 * 3 + 16;
+        let mut ledger = PageLedger::new(total_pages, hp, PageRewatchConfig::Always).unwrap();
+        let mirror: Vec<AtomicU64> = (0..total_pages as usize)
+            .map(|_| AtomicU64::new(0xDEAD_BEEF))
+            .collect();
+        let owner_img = ProducerOwner::Image(ImageHandle::from_raw_parts(7, 1).unwrap());
+
+        // Mark a multi-chunk range dirty (crossing chunk 0 -> 1, leaving chunk 2 unallocated).
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new((CHUNK_PAGES_U64 - 2) * GUEST_PAGE_SIZE),
+                ByteLen::new(6 * GUEST_PAGE_SIZE),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_img,
+                GuestPAddr::new((CHUNK_PAGES_U64 + 1) * GUEST_PAGE_SIZE),
+                ByteLen::new(2 * GUEST_PAGE_SIZE),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        // Exempt one producer page via `stamped_beside_producer`.
+        ledger.insert_stamped_beside(PageIndex::new(CHUNK_PAGES_U64 + 1));
+
+        let mut via_cb = vec![0xDEAD_BEEF_u64; total_pages as usize];
+        ledger.dirty_stamp_ranges.clear();
+        ledger
+            .dirty_stamp_ranges
+            .push((CHUNK_PAGES_U64 - 2, CHUNK_PAGES_U64 + 4));
+        ledger
+            .dirty_stamp_ranges
+            .push((CHUNK_PAGES_U64 * 2 - 2, CHUNK_PAGES_U64 * 2 + 4));
+        ledger.flush_dirty_page_stamps(|pg, packed| {
+            via_cb[pg.get() as usize] = packed;
+        });
+
+        // Re-dirty the exact same ranges and flush via `flush_dirty_page_stamps_into_mirror`.
+        ledger.mark_stamp_mirror_dirty_range(CHUNK_PAGES_U64 - 2, CHUNK_PAGES_U64 + 4);
+        ledger.mark_stamp_mirror_dirty_range(CHUNK_PAGES_U64 * 2 - 2, CHUNK_PAGES_U64 * 2 + 4);
+        ledger.flush_dirty_page_stamps_into_mirror(&mirror);
+        assert!(!ledger.has_dirty_stamp_ranges());
+
+        for pg in (CHUNK_PAGES_U64 - 2)..(CHUNK_PAGES_U64 + 4) {
+            let expected = ledger.packed_page_stamp(PageIndex::new(pg));
+            assert_eq!(via_cb[pg as usize], expected, "cb mismatch at page {pg}");
+            assert_eq!(
+                mirror[pg as usize].load(Ordering::Relaxed),
+                expected,
+                "mirror mismatch at page {pg}"
+            );
+        }
+        // Exempted page must NOT carry the GPU-dirty bit; non-exempted sibling MUST.
+        assert_eq!(
+            mirror[(CHUNK_PAGES_U64 + 1) as usize].load(Ordering::Relaxed)
+                & PAGE_STAMP_GPU_DIRTY_BIT,
+            0
+        );
+        assert_ne!(
+            mirror[(CHUNK_PAGES_U64 + 2) as usize].load(Ordering::Relaxed)
+                & PAGE_STAMP_GPU_DIRTY_BIT,
+            0
+        );
+        for pg in (CHUNK_PAGES_U64 * 2 - 2)..(CHUNK_PAGES_U64 * 2 + 4) {
+            let expected = ledger.packed_page_stamp(PageIndex::new(pg));
+            assert_eq!(via_cb[pg as usize], expected, "cb mismatch at page {pg}");
+            assert_eq!(
+                mirror[pg as usize].load(Ordering::Relaxed),
+                expected,
+                "mirror mismatch at page {pg}"
+            );
+        }
     }
 }

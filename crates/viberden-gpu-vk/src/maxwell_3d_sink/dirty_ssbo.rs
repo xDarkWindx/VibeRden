@@ -1588,6 +1588,7 @@ impl DirtySsboIndex {
         for record in records {
             guard.restore(record);
         }
+        self.land_gen.fetch_add(1, Ordering::Release);
         self.publish(&guard);
     }
 
@@ -1607,8 +1608,10 @@ impl DirtySsboIndex {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard.push((entry_base, content_id, regions, pages));
-        self.land_gen.fetch_add(1, Ordering::Release);
+        // Publish `has_pending_syncs` before advancing `land_gen` so any concurrent reader
+        // observing the new `land_gen` cannot cache a clean stamp while missing this sync.
         self.has_pending_syncs.store(true, Ordering::Release);
+        self.land_gen.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn take_host_syncs(
@@ -2710,5 +2713,37 @@ mod tests {
         let again = idx.begin_early_land_batch(&[(101, 11, &part, &[(0, 64)])]);
         assert_eq!(again, vec![None]);
         assert_eq!(idx.inval_gen(), inval0 + 1);
+    }
+
+    #[test]
+    fn restore_records_and_push_host_sync_regions_bump_land_gen() {
+        let idx = DirtySsboIndex::default();
+        let part = [(0, 0x1000)];
+        idx.insert_dirty_spans(
+            0x4_0000_0000,
+            201,
+            1,
+            &part,
+            &[(0, 64)],
+            &[(0, 0x50_0000, 0x1000)],
+        );
+        let taken = idx.take_overlapping_phys(&[(0x50_0000, 0x1000)]);
+        assert_eq!(taken.records.len(), 1);
+        let gen_after_take = idx.land_gen();
+
+        idx.restore_records(taken.records);
+        let gen_after_restore = idx.land_gen();
+        assert!(
+            gen_after_restore > gen_after_take,
+            "restore_records must advance land_gen to invalidate cached fast stamps"
+        );
+
+        assert!(!idx.has_pending_syncs());
+        idx.push_host_sync_regions(0x4_0000_0000, 201, vec![0], Vec::new());
+        assert!(idx.has_pending_syncs());
+        assert!(
+            idx.land_gen() > gen_after_restore,
+            "push_host_sync_regions must advance land_gen after setting has_pending_syncs"
+        );
     }
 }

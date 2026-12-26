@@ -155,10 +155,6 @@ pub const EXP_GPU_FRONT_BACK: &str = "gpu_front_back";
 /// indirect arguments, without waiting for the card. Needs `gpu_front_back=on`.
 pub const EXP_LIST_INDIRECT: &str = "list_indirect";
 
-/// Experimental key enabling lock-free repeated no-op `svcSleepThread(0/-1)` and lock-free
-/// `svcGetCurrentProcessorNumber` in the multi-core HOS runner.
-pub const EXP_HOS_FAST_YIELD: &str = "hos_fast_yield";
-
 /// Active temporary experiments on this branch. Must stay empty on `dev`/`main` except for
 /// explicitly dated, short-lived experiments.
 pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[
@@ -181,16 +177,6 @@ pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[
             day: 1,
         },
         reason: "Ocarina's front waits for lists that the card wrote; plants flicker after 10 to 20 s with it",
-    },
-    ExperimentalKeySpec {
-        name: EXP_HOS_FAST_YIELD,
-        owner_branch: "perf/ocarina-60fps",
-        expires_on: CalendarDate {
-            year: 2027,
-            month: 2,
-            day: 1,
-        },
-        reason: "skip shared kernel mutex on repeated no-op SleepThread(0/-1) and lock-free GetCurrentProcessorNumber in multicore",
     },
 ];
 

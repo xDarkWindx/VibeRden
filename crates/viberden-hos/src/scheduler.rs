@@ -112,11 +112,6 @@ pub struct KernelScheduler {
     core_loans: u64,
     /// Longest observed core loan duration in guest CNTPCT ticks.
     core_loan_max_ticks: u64,
-    /// Bitmask of cores whose runnable/priority/affinity/pin/pause/stop-wait state changed since
-    /// the last flush into the multi-core yield-generation table.
-    dirty_yield_cores: u64,
-    /// Set to `true` only when the most recent `sleep_thread` call was a no-op yield (`0` or `-1`).
-    last_yield_was_noop: bool,
 }
 
 impl KernelScheduler {
@@ -149,8 +144,6 @@ impl KernelScheduler {
             last_tick: 0,
             core_loans: 0,
             core_loan_max_ticks: 0,
-            dirty_yield_cores: u64::MAX,
-            last_yield_was_noop: false,
         }
     }
 
@@ -178,45 +171,6 @@ impl KernelScheduler {
         self.core_loan_max_ticks
     }
 
-    /// Returns the earliest guest tick at which an active IPC core loan expires (`u64::MAX` when
-    /// no core loan is currently active).
-    #[must_use]
-    pub(crate) fn earliest_loan_expiry_tick(&self) -> u64 {
-        if self.active_loans == 0 {
-            return u64::MAX;
-        }
-        let mut earliest = u64::MAX;
-        for started in self.loan_started_tick.iter().flatten() {
-            earliest = earliest.min(started.saturating_add(self.core_loan_max_duration_ticks));
-        }
-        earliest
-    }
-
-    /// Drains and returns the bitmask of cores whose scheduling state changed since the last drain.
-    pub(crate) fn take_dirty_yield_cores(&mut self) -> u64 {
-        std::mem::replace(&mut self.dirty_yield_cores, 0)
-    }
-
-    /// Returns `true` iff the most recent [`Self::sleep_thread`] call was a no-op `0`/`-1` yield.
-    #[must_use]
-    pub(crate) const fn last_yield_was_noop(&self) -> bool {
-        self.last_yield_was_noop
-    }
-
-    #[inline]
-    fn mark_yield_dirty_mask(&mut self, mask: u64) {
-        self.dirty_yield_cores |= mask;
-    }
-
-    fn mark_yield_dirty_for_handle(
-        &mut self,
-        objects: &KernelObjectStore,
-        handle: KernelObjectHandle,
-    ) {
-        let mask = get_thread(objects, handle).map_or(u64::MAX, thread_yield_mask);
-        self.dirty_yield_cores |= mask;
-    }
-
     fn close_all_loans(&mut self, now_tick: u64) {
         if self.active_loans == 0 {
             return;
@@ -228,7 +182,6 @@ impl KernelScheduler {
             }
         }
         self.active_loans = 0;
-        self.dirty_yield_cores = u64::MAX;
     }
 
     #[inline]
@@ -336,7 +289,6 @@ impl KernelScheduler {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
         thread.state = ThreadState::Runnable;
-        self.mark_yield_dirty_for_handle(objects, handle);
         if !self.is_held_back(handle) {
             self.ready_queue.push_back(handle);
             self.reschedule(objects);
@@ -368,7 +320,6 @@ impl KernelScheduler {
         target: KernelObjectHandle,
     ) {
         self.stop_waits.insert(caller, target);
-        self.mark_yield_dirty_mask(u64::MAX);
         if self.is_pinned(target) {
             self.give_up_core_to_stop(objects, caller);
             self.reschedule(objects);
@@ -382,22 +333,16 @@ impl KernelScheduler {
 
     /// Ends [`Self::wait_for_stop`].
     pub(crate) fn end_stop_wait(&mut self, caller: KernelObjectHandle) {
-        if self.stop_waits.remove(&caller).is_some() {
-            self.mark_yield_dirty_mask(u64::MAX);
-        }
+        self.stop_waits.remove(&caller);
     }
 
     /// Ends every wait for a thread that is not pinned: with all cores on one host thread, it stopped
     /// when it lost its core.
     pub(crate) fn end_settled_stop_waits(&mut self) {
-        let before = self.stop_waits.len();
         let Self {
             stop_waits, pinned, ..
         } = self;
         stop_waits.retain(|_, target| pinned.contains(&Some(*target)));
-        if self.stop_waits.len() != before {
-            self.mark_yield_dirty_mask(u64::MAX);
-        }
     }
 
     fn waits_for_pinned(&self, handle: KernelObjectHandle) -> bool {
@@ -442,11 +387,8 @@ impl KernelScheduler {
             return false;
         };
         *slot = Some(handle);
-        self.mark_yield_dirty_mask(core_bit(core));
-        self.mark_yield_dirty_for_handle(objects, handle);
         self.detach_from_running_and_ready(objects, handle);
         if let Some(other) = self.running_thread(core) {
-            self.mark_yield_dirty_for_handle(objects, other);
             self.back_to_ready(objects, other);
             self.ready_queue.push_front(other);
         }
@@ -469,19 +411,10 @@ impl KernelScheduler {
         objects: &mut KernelObjectStore,
         handle: KernelObjectHandle,
     ) {
-        let Some((idx, slot)) = self
-            .pinned
-            .iter_mut()
-            .enumerate()
-            .find(|(_, slot)| **slot == Some(handle))
-        else {
+        let Some(slot) = self.pinned.iter_mut().find(|slot| **slot == Some(handle)) else {
             return;
         };
         *slot = None;
-        if let Ok(core) = u8::try_from(idx) {
-            self.mark_yield_dirty_mask(core_bit(core));
-        }
-        self.mark_yield_dirty_for_handle(objects, handle);
         let paused = self.paused_threads.contains(&handle);
         // It may have been paused meanwhile, and its core mask may have changed.
         if let Ok(t) = get_thread_mut(objects, handle)
@@ -516,7 +449,6 @@ impl KernelScheduler {
         if !self.paused_threads.insert(handle) {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
-        self.mark_yield_dirty_for_handle(objects, handle);
         if self.is_pinned(handle) {
             return Ok(());
         }
@@ -543,7 +475,6 @@ impl KernelScheduler {
         if !self.paused_threads.remove(&handle) {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
-        self.mark_yield_dirty_for_handle(objects, handle);
         if state == ThreadState::Runnable {
             if !self.ready_queue.contains(&handle) {
                 self.ready_queue.push_back(handle);
@@ -564,7 +495,6 @@ impl KernelScheduler {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
         let prev_owner = thread.waiting_mutex_owner.take();
-        let exit_mask = thread_yield_mask(thread);
         thread.state = ThreadState::Terminated;
         thread.signaled = true;
         thread.current_core = None;
@@ -572,7 +502,6 @@ impl KernelScheduler {
         thread.wait_objects.clear();
         thread.waiting_mutex_addr = None;
         thread.waiting_condvar_addr = None;
-        self.mark_yield_dirty_mask(exit_mask);
 
         self.detach_from_all_queues(objects, handle);
         for &waiter_h in &self.mutex_waiters {
@@ -600,7 +529,6 @@ impl KernelScheduler {
         now_tick: u64,
         platform: PlatformFacts,
     ) -> Result<(), ResultCode> {
-        self.last_yield_was_noop = false;
         let state = get_thread(objects, handle)?.state;
         if matches!(state, ThreadState::Created | ThreadState::Terminated) {
             return Err(ResultCode::KERNEL_INVALID_STATE);
@@ -627,7 +555,6 @@ impl KernelScheduler {
         handle: KernelObjectHandle,
         wake_tick: u64,
     ) -> Result<(), ResultCode> {
-        self.mark_yield_dirty_for_handle(objects, handle);
         self.detach_from_running_and_ready(objects, handle);
         let thread = get_thread_mut(objects, handle)?;
         thread.state = ThreadState::Sleeping;
@@ -673,7 +600,6 @@ impl KernelScheduler {
             self.next_wake_tick = next_min;
 
             for handle in expired {
-                let mut woke_this = false;
                 if let Ok(thread) = get_thread_mut(objects, handle) {
                     match thread.state {
                         ThreadState::Sleeping => {
@@ -684,7 +610,6 @@ impl KernelScheduler {
                                 self.ready_queue.push_back(handle);
                             }
                             woken = woken.saturating_add(1);
-                            woke_this = true;
                         }
                         ThreadState::WaitingSync => {
                             thread.state = ThreadState::Runnable;
@@ -697,7 +622,6 @@ impl KernelScheduler {
                                 self.ready_queue.push_back(handle);
                             }
                             woken = woken.saturating_add(1);
-                            woke_this = true;
                         }
                         ThreadState::WaitingCondVar => {
                             thread.state = ThreadState::Runnable;
@@ -711,20 +635,13 @@ impl KernelScheduler {
                                 self.ready_queue.push_back(handle);
                             }
                             woken = woken.saturating_add(1);
-                            woke_this = true;
                         }
                         _ => {}
                     }
                 }
-                if woke_this {
-                    self.mark_yield_dirty_for_handle(objects, handle);
-                }
             }
         }
 
-        if loan_expired {
-            self.mark_yield_dirty_mask(u64::MAX);
-        }
         if woken > 0 || loan_expired {
             self.reschedule(objects);
         }
@@ -779,7 +696,6 @@ impl KernelScheduler {
             Some(compute_wake_tick(now_tick, timeout_ns, platform)?)
         };
 
-        self.mark_yield_dirty_for_handle(objects, caller);
         self.detach_from_running_and_ready(objects, caller);
         let caller_mut = get_thread_mut(objects, caller)?;
         caller_mut.state = ThreadState::WaitingSync;
@@ -888,7 +804,6 @@ impl KernelScheduler {
             if !self.is_held_back(target) {
                 self.ready_queue.push_back(target);
             }
-            self.mark_yield_dirty_for_handle(objects, target);
             self.reschedule(objects);
         } else {
             thread.cancel_sync = true;
@@ -907,7 +822,6 @@ impl KernelScheduler {
         let valid = validate_thread_priority(priority)?;
         let thread = get_thread_mut(objects, target)?;
         thread.base_priority = valid;
-        self.mark_yield_dirty_for_handle(objects, target);
         self.propagate_priority_inheritance(objects, target);
         self.reschedule(objects);
         Ok(())
@@ -922,9 +836,9 @@ impl KernelScheduler {
         ideal_core: i32,
         affinity_mask: u64,
     ) -> Result<(), ResultCode> {
-        let (cur_ideal, cur_core, old_yield_mask) = {
+        let (cur_ideal, cur_core) = {
             let thread = get_thread(objects, target)?;
-            (thread.ideal_core, thread.current_core, thread_yield_mask(thread))
+            (thread.ideal_core, thread.current_core)
         };
         let (new_ideal, new_mask) = if ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
             (Some(self.process_core), 1u64 << self.process_core)
@@ -941,8 +855,6 @@ impl KernelScheduler {
         {
             thread.active_core = new_ideal.or_else(|| highest_core(new_mask));
         }
-        let new_yield_mask = thread_yield_mask(thread);
-        self.mark_yield_dirty_mask(old_yield_mask | new_yield_mask);
 
         if let Some(core) = cur_core
             && (new_mask & (1u64 << core)) == 0
@@ -970,7 +882,6 @@ impl KernelScheduler {
         owner_thread: Option<KernelObjectHandle>,
     ) -> Result<(), ResultCode> {
         let effective_owner = owner_thread.filter(|&o| o != thread);
-        self.mark_yield_dirty_for_handle(objects, thread);
         self.detach_from_running_and_ready(objects, thread);
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingMutex;
@@ -999,7 +910,6 @@ impl KernelScheduler {
         guest_handle: u32,
         wake_tick: Option<u64>,
     ) -> Result<(), ResultCode> {
-        self.mark_yield_dirty_for_handle(objects, thread);
         self.detach_from_running_and_ready(objects, thread);
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingCondVar;
@@ -1085,7 +995,7 @@ impl KernelScheduler {
     /// `waiting_mutex_owner` chain, bounded by `mutex_waiters.len() + 1` to guarantee termination
     /// even under adversarial/cyclic guest lock graphs.
     pub(crate) fn propagate_priority_inheritance(
-        &mut self,
+        &self,
         objects: &mut KernelObjectStore,
         start: KernelObjectHandle,
     ) {
@@ -1111,7 +1021,6 @@ impl KernelScheduler {
             if let Ok(t) = get_thread_mut(objects, cur) {
                 t.priority = effective;
             }
-            self.mark_yield_dirty_for_handle(objects, cur);
             let Some(next) = next_owner else {
                 break;
             };
@@ -1176,7 +1085,6 @@ impl KernelScheduler {
         if !self.is_held_back(thread) {
             self.ready_queue.push_back(thread);
         }
-        self.mark_yield_dirty_for_handle(objects, thread);
         Ok(())
     }
 
@@ -1200,7 +1108,6 @@ impl KernelScheduler {
         addr: GuestVAddr,
         wake_tick: Option<u64>,
     ) -> Result<(), ResultCode> {
-        self.mark_yield_dirty_for_handle(objects, thread);
         self.detach_from_running_and_ready(objects, thread);
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingCondVar;
@@ -1340,10 +1247,6 @@ impl KernelScheduler {
             let Some(before) = slot.take() else {
                 continue;
             };
-            if let Ok(core) = u8::try_from(index) {
-                self.mark_yield_dirty_mask(core_bit(core));
-            }
-            self.mark_yield_dirty_for_handle(objects, before);
             self.back_to_ready(objects, before);
             // It goes on ahead of the threads that already waited, here or at its new core.
             self.ready_queue.push_front(before);
@@ -1352,8 +1255,6 @@ impl KernelScheduler {
             if let Some(next) = chosen(top)
                 && self.running_thread(core) != Some(next)
             {
-                self.mark_yield_dirty_mask(core_bit(core));
-                self.mark_yield_dirty_for_handle(objects, next);
                 self.ready_queue.retain(|&h| h != next);
                 self.assign_running(objects, core, next);
             }
@@ -1477,9 +1378,6 @@ impl KernelScheduler {
             return false;
         };
         self.ready_queue.retain(|&h| h != next);
-        self.mark_yield_dirty_mask(core_bit(core));
-        self.mark_yield_dirty_for_handle(objects, handle);
-        self.mark_yield_dirty_for_handle(objects, next);
         self.back_to_ready(objects, handle);
         self.ready_queue.push_front(handle);
         self.assign_running(objects, core, next);
@@ -1505,12 +1403,8 @@ impl KernelScheduler {
             .first_ready_at(objects, core, |t| t.priority <= priority)
             .is_some()
         {
-            self.mark_yield_dirty_mask(core_bit(core));
-            self.mark_yield_dirty_for_handle(objects, handle);
             self.send_to_back(objects, handle);
             self.reschedule(objects);
-        } else {
-            self.last_yield_was_noop = true;
         }
     }
 
@@ -1531,11 +1425,8 @@ impl KernelScheduler {
                 !as_urgent || next.is_none_or(|next| !waited_longer(objects, next, other))
             });
         if next.is_none() && other.is_none() {
-            self.last_yield_was_noop = true;
             return;
         }
-        self.mark_yield_dirty_mask(core_bit(core));
-        self.mark_yield_dirty_for_handle(objects, handle);
         self.send_to_back(objects, handle);
         if let Some(other) = other {
             self.bring_to_core(objects, core, other);
@@ -1550,7 +1441,6 @@ impl KernelScheduler {
         let Some((core, _)) = turn_of(objects, handle) else {
             return;
         };
-        self.mark_yield_dirty_mask(u64::MAX);
         self.send_to_back(objects, handle);
         if let Ok(thread) = get_thread_mut(objects, handle) {
             thread.active_core = None;
@@ -1567,7 +1457,6 @@ impl KernelScheduler {
     }
 
     fn send_to_back(&mut self, objects: &mut KernelObjectStore, handle: KernelObjectHandle) {
-        self.mark_yield_dirty_for_handle(objects, handle);
         self.detach_from_running_and_ready(objects, handle);
         if let Ok(thread) = get_thread_mut(objects, handle) {
             thread.state = ThreadState::Runnable;
@@ -1583,8 +1472,6 @@ impl KernelScheduler {
         core: u8,
         handle: KernelObjectHandle,
     ) {
-        self.mark_yield_dirty_mask(core_bit(core));
-        self.mark_yield_dirty_for_handle(objects, handle);
         self.ready_queue.retain(|&h| h != handle);
         self.ready_queue.push_front(handle);
         if let Ok(thread) = get_thread_mut(objects, handle) {
@@ -1705,7 +1592,6 @@ impl KernelScheduler {
                     self.ready_queue.push_back(waiter);
                 }
             }
-            self.mark_yield_dirty_for_handle(objects, waiter);
         }
     }
 
@@ -1751,39 +1637,12 @@ impl KernelScheduler {
     }
 
     fn forget_pin(&mut self, handle: KernelObjectHandle) {
-        let mut cleared_mask = 0u64;
-        for (idx, slot) in self.pinned.iter_mut().enumerate() {
+        for slot in &mut self.pinned {
             if *slot == Some(handle) {
                 *slot = None;
-                if let Ok(core) = u8::try_from(idx) {
-                    cleared_mask |= core_bit(core);
-                }
             }
         }
-        if cleared_mask != 0 {
-            self.mark_yield_dirty_mask(cleared_mask);
-        }
     }
-}
-
-#[inline]
-const fn core_bit(core: u8) -> u64 {
-    match 1u64.checked_shl(core as u32) {
-        Some(bit) => bit,
-        None => 0,
-    }
-}
-
-#[inline]
-const fn thread_yield_mask(thread: &KThread) -> u64 {
-    let mut mask = thread.affinity_mask;
-    if let Some(c) = thread.active_core {
-        mask |= core_bit(c);
-    }
-    if let Some(c) = thread.current_core {
-        mask |= core_bit(c);
-    }
-    mask
 }
 
 /// Core and priority of a thread that runs.
@@ -3497,50 +3356,5 @@ mod tests {
         assert_eq!(sched.advance_tick(&mut objects, loan_start + 19_200), 0);
         assert_eq!(sched.running_thread(0), Some(sender));
         assert_eq!(sched.core_loan_max_ticks(), 19_200);
-    }
-
-    #[test]
-    fn yield_dirty_mask_stays_clear_on_noop_and_marks_affected_cores_on_wake_and_priority_change() {
-        let mut objects: KernelObjectStore =
-            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
-        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH2);
-
-        let t_core5 = sched
-            .create_thread(&mut objects, make_params(44, 5, 1 << 5))
-            .unwrap();
-        let t_core1 = sched
-            .create_thread(&mut objects, make_params(44, 1, 1 << 1))
-            .unwrap();
-        let t_shared = sched
-            .create_thread(&mut objects, make_params(50, 1, (1 << 1) | (1 << 5)))
-            .unwrap();
-        sched.start_thread(&mut objects, t_core5).unwrap();
-        sched.start_thread(&mut objects, t_core1).unwrap();
-        let _ = sched.take_dirty_yield_cores();
-
-        // No-op SleepThread(0) on core 5 sets last_yield_was_noop and leaves dirty mask zero.
-        sched
-            .sleep_thread(&mut objects, t_core5, 0, 0, PlatformFacts::SWITCH2)
-            .unwrap();
-        assert!(sched.last_yield_was_noop());
-        assert_eq!(sched.take_dirty_yield_cores(), 0);
-
-        // Blocking and waking a thread pinned exclusively to core 1 marks core 1, not core 5.
-        sched.sleep_thread_until(&mut objects, t_core1, 100).unwrap();
-        let mask_sleep = sched.take_dirty_yield_cores();
-        assert_ne!(mask_sleep & (1 << 1), 0);
-        assert_eq!(mask_sleep & (1 << 5), 0);
-
-        assert_eq!(sched.advance_tick(&mut objects, 100), 1);
-        let mask_wake = sched.take_dirty_yield_cores();
-        assert_ne!(mask_wake & (1 << 1), 0);
-        assert_eq!(mask_wake & (1 << 5), 0);
-
-        // Starting and raising priority of a thread whose affinity includes core 5 marks core 5.
-        sched.start_thread(&mut objects, t_shared).unwrap();
-        let _ = sched.take_dirty_yield_cores();
-        sched.set_thread_priority(&mut objects, t_shared, 44).unwrap();
-        let mask_prio = sched.take_dirty_yield_cores();
-        assert_ne!(mask_prio & (1 << 5), 0);
     }
 }

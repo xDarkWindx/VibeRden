@@ -11375,7 +11375,7 @@ fn format_hos_lock_stats_line(stats: &viberden_hos::MultiCoreLockStats) -> Optio
     (stats.total_acquires() > 0).then(|| {
         let ms = |ns: u64| ns as f64 / 1_000_000.0;
         format!(
-            "hos_lock: q={}/{}/{:.1}ms svc={}/{}/{:.1}ms irq={}/{}/{:.1}ms ent={}/{}/{:.1}ms tmr={}/{}/{:.1}ms oth={}/{}/{:.1}ms q_safety={} q_tick_sw={} loans={} max_loan_ticks={} fast_yield={} fast_cpunum={}",
+            "hos_lock: q={}/{}/{:.1}ms svc={}/{}/{:.1}ms irq={}/{}/{:.1}ms ent={}/{}/{:.1}ms tmr={}/{}/{:.1}ms oth={}/{}/{:.1}ms q_safety={} q_tick_sw={} loans={} max_loan_ticks={}",
             stats.quantum.acquires,
             stats.quantum.contended,
             ms(stats.quantum.wait_ns),
@@ -11398,8 +11398,6 @@ fn format_hos_lock_stats_line(stats: &viberden_hos::MultiCoreLockStats) -> Optio
             stats.quantum_tick_switches,
             stats.core_loans,
             stats.core_loan_max_ticks,
-            stats.fast_yield_skips,
-            stats.fast_cpunum_hits,
         )
     })
 }
@@ -14481,7 +14479,6 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
             quantum_ticks: runner_quantum_ticks_for_policy(policies),
             max_run_overshoot_guard,
             capture_jit_block_map: opts.capture_jit_block_map,
-            fast_svc_enabled: policies.experiment_enabled(viberden_policy::EXP_HOS_FAST_YIELD),
             ..RunnerConfig::default()
         }
         .with_platform_clock(platform_facts),
@@ -16330,22 +16327,6 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
         policies.disable_experiment(
             viberden_policy::EXP_LIST_INDIRECT,
             "only gpu_threading=split,gpu_front_back=on carries lists",
-        );
-    }
-
-    if args.log.record_trace.is_some()
-        || args.max_steps.is_some()
-        || policies.cpu_threading_mode() != CpuThreadingMode::Multicore
-        || policies.cpu_accuracy_mode() == CpuAccuracyMode::Exact
-        || policies.mode_name(PolicyId::GpuResidency) == "exact"
-        || matches!(
-            policies.mode_name(PolicyId::CpuBackend),
-            "interp" | "verify-base" | "verify-fast"
-        )
-    {
-        policies.disable_experiment(
-            viberden_policy::EXP_HOS_FAST_YIELD,
-            "hos_fast_yield requires multicore non-exact dynarmic without record_trace or max_steps",
         );
     }
 
@@ -34302,7 +34283,7 @@ mod tests {
         };
         assert_eq!(
             super::format_hos_lock_stats_line(&lock_stats).unwrap(),
-            "hos_lock: q=100/10/2.5ms svc=50/5/1.2ms irq=0/0/0.0ms ent=0/0/0.0ms tmr=0/0/0.0ms oth=0/0/0.0ms q_safety=0 q_tick_sw=3 loans=0 max_loan_ticks=0 fast_yield=0 fast_cpunum=0"
+            "hos_lock: q=100/10/2.5ms svc=50/5/1.2ms irq=0/0/0.0ms ent=0/0/0.0ms tmr=0/0/0.0ms oth=0/0/0.0ms q_safety=0 q_tick_sw=3 loans=0 max_loan_ticks=0"
         );
         let mut svc_counts = [0u64; 256];
         svc_counts[0x34] = 60;
@@ -39906,71 +39887,6 @@ mod tests {
                 "{log}"
             );
         }
-    }
-
-    #[test]
-    #[cfg(feature = "dynarmic")]
-    fn hos_fast_yield_is_disabled_in_exact_single_core_and_record_trace() {
-        let base_args = RunArgs {
-            target: RunTarget::Nro(PathBuf::from("dummy.nro")),
-            cpu: Some(CpuBackend::DynarmicFast),
-            sd_dir: None,
-            argv: None,
-            max_steps: None,
-            max_frames: None,
-            platform: Some(Platform::Switch2),
-            platform_explicit: false,
-            no_config: false,
-            json: false,
-            log: crate::args::RunLogArgs::default(),
-        };
-        for (chosen, expected_on) in [
-            (
-                "cpu_threading=multicore,cpu_accuracy=fast,gpu_residency=resident,hos_fast_yield=on",
-                true,
-            ),
-            (
-                "cpu_threading=exact,cpu_accuracy=fast,gpu_residency=resident,hos_fast_yield=on",
-                false,
-            ),
-            (
-                "cpu_threading=multicore,cpu_accuracy=exact,gpu_residency=resident,hos_fast_yield=on",
-                false,
-            ),
-            (
-                "cpu_threading=multicore,cpu_accuracy=fast,gpu_residency=exact,hos_fast_yield=on",
-                false,
-            ),
-            (
-                "cpu_threading=multicore,cpu_accuracy=fast,gpu_residency=resident",
-                false,
-            ),
-        ] {
-            let resolved = super::resolve_run_config(&base_args, Ok(Some(String::from(chosen))));
-            let policies = resolved.unwrap().policies;
-            let on = policies.experiment_enabled(viberden_policy::EXP_HOS_FAST_YIELD);
-            assert_eq!(on, expected_on, "{chosen}");
-            let log = policies.format_effective_log();
-            let is_told = log.contains("safe_downgrade: exp:hos_fast_yield=off");
-            assert_eq!(
-                is_told,
-                chosen.contains("hos_fast_yield") && !expected_on,
-                "{log}"
-            );
-        }
-        let mut trace_args = base_args;
-        trace_args.log.record_trace = Some(crate::args::RecordArgs {
-            out_trace: PathBuf::from("dummy.vrtrace"),
-            from_frame: NonZeroU64::new(1).unwrap(),
-        });
-        let resolved = super::resolve_run_config(
-            &trace_args,
-            Ok(Some(String::from(
-                "cpu_threading=multicore,cpu_accuracy=fast,gpu_residency=resident,hos_fast_yield=on",
-            ))),
-        );
-        let policies = resolved.unwrap().policies;
-        assert!(!policies.experiment_enabled(viberden_policy::EXP_HOS_FAST_YIELD));
     }
 
     /// P16 Contract Test #6: Parked acquire on channel 1 + semaphore release on channel 2 resumes

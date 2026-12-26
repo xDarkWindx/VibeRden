@@ -14,7 +14,6 @@
 //! via `loaded_threads` handoff before cross-core thread migration.
 
 use std::collections::BTreeMap;
-use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
@@ -308,119 +307,6 @@ impl CoreWaits {
     }
 }
 
-/// Cache-line-padded atomic generation counter used by the lock-free fast-yield path.
-#[repr(align(64))]
-#[derive(Debug)]
-struct AlignedAtomicU64(AtomicU64);
-
-/// Per-core and global scheduling generation counters published on every `shared.lock()` release.
-///
-/// Repeated `svcSleepThread(0)` calls skip `shared.lock()` while `cores[core_idx]` is unchanged;
-/// repeated `svcSleepThread(-1)` calls skip `shared.lock()` while `any` is unchanged.
-#[derive(Debug)]
-struct YieldGenTable {
-    cores: [AlignedAtomicU64; 16],
-    any: AlignedAtomicU64,
-    next_tick_event: AlignedAtomicU64,
-}
-
-impl YieldGenTable {
-    fn new() -> Self {
-        Self {
-            cores: std::array::from_fn(|_| AlignedAtomicU64(AtomicU64::new(1))),
-            any: AlignedAtomicU64(AtomicU64::new(1)),
-            next_tick_event: AlignedAtomicU64(AtomicU64::new(0)),
-        }
-    }
-
-    fn bump_mask(&self, mut mask: u64) {
-        if mask == 0 {
-            return;
-        }
-        let prev_any = self.any.0.load(Ordering::Relaxed);
-        self.any
-            .0
-            .store(prev_any.wrapping_add(1), Ordering::Release);
-        while mask != 0 {
-            let core = usize::try_from(mask.trailing_zeros()).unwrap_or(usize::MAX);
-            mask &= mask.wrapping_sub(1);
-            if let Some(slot) = self.cores.get(core) {
-                let prev = slot.0.load(Ordering::Relaxed);
-                slot.0.store(prev.wrapping_add(1), Ordering::Release);
-            }
-        }
-    }
-
-    #[inline]
-    fn set_next_tick_event(&self, tick: u64) {
-        self.next_tick_event.0.store(tick, Ordering::Release);
-    }
-
-    #[inline]
-    fn next_tick_event(&self) -> u64 {
-        self.next_tick_event.0.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn core_gen(&self, core_idx: usize) -> u64 {
-        self.cores
-            .get(core_idx)
-            .map_or(0, |slot| slot.0.load(Ordering::Acquire))
-    }
-
-    #[inline]
-    fn any_gen(&self) -> u64 {
-        self.any.0.load(Ordering::Acquire)
-    }
-}
-
-/// RAII wrapper around `MutexGuard<SharedMultiCoreState>` that flushes any pending
-/// `dirty_yield_cores` into [`YieldGenTable`] before releasing the shared kernel mutex.
-struct LockedShared<'a, P, I, H> {
-    guard: Option<MutexGuard<'a, SharedMultiCoreState<P, I, H>>>,
-}
-
-impl<'a, P, I, H> LockedShared<'a, P, I, H> {
-    fn new(guard: MutexGuard<'a, SharedMultiCoreState<P, I, H>>) -> Self {
-        Self { guard: Some(guard) }
-    }
-
-    fn into_inner_flushed(mut self) -> MutexGuard<'a, SharedMultiCoreState<P, I, H>> {
-        let mut guard = self
-            .guard
-            .take()
-            .unwrap_or_else(|| unreachable!("LockedShared guard always present until consumed"));
-        guard.flush_yield_gens();
-        guard
-    }
-}
-
-impl<P, I, H> Deref for LockedShared<'_, P, I, H> {
-    type Target = SharedMultiCoreState<P, I, H>;
-
-    fn deref(&self) -> &Self::Target {
-        self.guard
-            .as_deref()
-            .unwrap_or_else(|| unreachable!("LockedShared guard always present while borrowed"))
-    }
-}
-
-impl<P, I, H> DerefMut for LockedShared<'_, P, I, H> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.guard
-            .as_deref_mut()
-            .unwrap_or_else(|| unreachable!("LockedShared guard always present while borrowed"))
-    }
-}
-
-impl<P, I, H> Drop for LockedShared<'_, P, I, H> {
-    fn drop(&mut self) {
-        if let Some(mut guard) = self.guard.take() {
-            guard.flush_yield_gens();
-        }
-    }
-}
-
 /// Has a condition for each core. With one for all of them every call of the guest woke every idle
 /// core, and the cores at work stood in line for the state behind those that found nothing to do.
 struct CoreWakes(Vec<Condvar>);
@@ -433,19 +319,18 @@ impl CoreWakes {
     /// Has `core` wait for `wait`, but not longer than `limit`.
     fn wait<'a, P, I, H>(
         &self,
-        mut st: LockedShared<'a, P, I, H>,
+        mut st: MutexGuard<'a, SharedMultiCoreState<P, I, H>>,
         core: usize,
         wait: CoreWait,
         limit: Duration,
-    ) -> LockedShared<'a, P, I, H> {
+    ) -> MutexGuard<'a, SharedMultiCoreState<P, I, H>> {
         let Some(woken) = self.0.get(core) else {
             return st;
         };
         st.waits.set(core, Some(wait));
-        let raw = st.into_inner_flushed();
-        let (mut raw, _) = (woken.wait_timeout(raw, limit)).unwrap_or_else(PoisonError::into_inner);
-        raw.waits.set(core, None);
-        LockedShared::new(raw)
+        let (mut st, _) = (woken.wait_timeout(st, limit)).unwrap_or_else(PoisonError::into_inner);
+        st.waits.set(core, None);
+        st
     }
 
     /// Wakes whoever may go on after a change of `st`.
@@ -489,8 +374,6 @@ struct SharedLockMetrics {
     other: LockBucketAtomics,
     quantum_safety_catches: AtomicU64,
     quantum_tick_switches: AtomicU64,
-    fast_yield_skips: AtomicU64,
-    fast_cpunum_hits: AtomicU64,
 }
 
 impl SharedLockMetrics {
@@ -506,8 +389,6 @@ impl SharedLockMetrics {
             quantum_tick_switches: self.quantum_tick_switches.load(Ordering::Relaxed),
             core_loans: 0,
             core_loan_max_ticks: 0,
-            fast_yield_skips: self.fast_yield_skips.load(Ordering::Relaxed),
-            fast_cpunum_hits: self.fast_cpunum_hits.load(Ordering::Relaxed),
         }
     }
 }
@@ -539,13 +420,6 @@ fn lock_shared_measured<'a, T>(
     }
 }
 
-fn lock_state_measured<'a, P, I, H>(
-    shared: &'a Mutex<SharedMultiCoreState<P, I, H>>,
-    bucket: &LockBucketAtomics,
-) -> LockedShared<'a, P, I, H> {
-    LockedShared::new(lock_shared_measured(shared, bucket))
-}
-
 struct SharedMultiCoreState<P, I, H> {
     kernel: KernelState,
     publisher: P,
@@ -574,21 +448,8 @@ struct SharedMultiCoreState<P, I, H> {
     /// Compiled JIT blocks captured from each core at teardown when `config.capture_jit_block_map`
     /// is enabled.
     jit_blocks: Vec<JitBlockMapEntry>,
-    /// Lock-free scheduling generation table mirrored from `kernel.scheduler().take_dirty_yield_cores()`.
-    yield_gens: Arc<YieldGenTable>,
     /// Cumulative `in_guest` wall-clock nanoseconds executed per guest `KThread`.
     thread_run_ns: BTreeMap<KernelObjectHandle, GuestThreadCpuStat>,
-}
-
-impl<P, I, H> SharedMultiCoreState<P, I, H> {
-    fn flush_yield_gens(&mut self) {
-        let mask = self.kernel.scheduler_mut().take_dirty_yield_cores();
-        if mask != 0 {
-            self.yield_gens.bump_mask(mask);
-        }
-        self.yield_gens
-            .set_next_tick_event(self.kernel.next_tick_event());
-    }
 }
 
 impl<P, I, H> SharedMultiCoreState<P, I, H>
@@ -782,16 +643,6 @@ where
             {
                 svc_histogram.insert(imm, count);
             }
-        }
-        if lock_stats.fast_yield_skips > 0 {
-            let entry = svc_histogram.entry(SvcId::SleepThread.as_u8()).or_insert(0);
-            *entry = entry.saturating_add(lock_stats.fast_yield_skips);
-        }
-        if lock_stats.fast_cpunum_hits > 0 {
-            let entry = svc_histogram
-                .entry(SvcId::GetCurrentProcessorNumber.as_u8())
-                .or_insert(0);
-            *entry = entry.saturating_add(lock_stats.fast_cpunum_hits);
         }
         let mut guest_thread_cpu: Vec<GuestThreadCpuStat> =
             self.thread_run_ns.values().copied().collect();
@@ -1008,7 +859,6 @@ where
                 max_steps: None,
                 code_stats: CodeStats::default(),
                 jit_blocks: Vec::new(),
-                yield_gens: Arc::new(YieldGenTable::new()),
                 thread_run_ns: BTreeMap::new(),
             },
         })
@@ -1069,16 +919,11 @@ where
         );
         let shared = Mutex::new(self.shared);
         let lock_metrics = SharedLockMetrics::default();
-        let (capture_jit_block_map, fast_svc_enabled, has_max_steps, yield_gens) = {
-            let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            st.flush_yield_gens();
-            (
-                st.config.capture_jit_block_map,
-                st.config.fast_svc_enabled,
-                st.max_steps.is_some(),
-                Arc::clone(&st.yield_gens),
-            )
-        };
+        let capture_jit_block_map = shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .config
+            .capture_jit_block_map;
         let wakes = CoreWakes::new(self.cores.len());
         let timer_cv = Arc::new(Condvar::new());
         if let Ok(mut st) = shared.lock() {
@@ -1100,7 +945,6 @@ where
                 let timer_cv_ref = &timer_cv;
                 let clock_ref = Arc::clone(&clock);
                 let interrupts_ref = Arc::clone(&interrupts);
-                let yield_gens_ref = Arc::clone(&yield_gens);
                 let builder = thread::Builder::new().name(format!("viberden-cpu-{core_id}"));
                 let spawn_res = builder.spawn_scoped(scope, move || {
                     run_core_worker(
@@ -1113,9 +957,6 @@ where
                         timer_cv_ref,
                         &clock_ref,
                         &interrupts_ref,
-                        &yield_gens_ref,
-                        fast_svc_enabled,
-                        has_max_steps,
                     );
                     let mut core_blocks = Vec::new();
                     if capture_jit_block_map {
@@ -1124,7 +965,7 @@ where
                             entry.core_id = core_id;
                         }
                     }
-                    let mut st = lock_state_measured(shared_ref, &lock_metrics_ref.other);
+                    let mut st = lock_shared_measured(shared_ref, &lock_metrics_ref.other);
                     st.code_stats.add(&core.code_stats());
                     if !core_blocks.is_empty() {
                         st.jit_blocks.extend(core_blocks);
@@ -1133,7 +974,7 @@ where
                 if let Ok(h) = spawn_res {
                     handles.push(h);
                 } else {
-                    let mut st = lock_state_measured(&shared, &lock_metrics.other);
+                    let mut st = lock_shared_measured(&shared, &lock_metrics.other);
                     st.set_fatal(
                         RunnerError::InvalidConfig("failed to spawn guest CPU worker thread"),
                         &interrupts,
@@ -1155,7 +996,7 @@ where
                 .unwrap_or_else(Instant::now);
             let mut last_svc_publish = last_observer_poll;
             let mut coalesced_gpu_polls = 0u32;
-            let mut st = lock_state_measured(&shared, &lock_metrics.timer);
+            let mut st = lock_shared_measured(&shared, &lock_metrics.timer);
             loop {
                 if st.stop_reason.is_some() || st.fatal_error.is_some() {
                     break;
@@ -1186,13 +1027,12 @@ where
                         h.request(InterruptMask::BREAK_LOOP);
                     }
                     // Give active cores a brief moment to save live registers if needed.
-                    let raw = st.into_inner_flushed();
-                    let (mut st2_raw, _) = timer_cv
-                        .wait_timeout(raw, Duration::from_millis(2))
+                    let (mut st2, _) = timer_cv
+                        .wait_timeout(st, Duration::from_millis(2))
                         .unwrap_or_else(PoisonError::into_inner);
-                    st2_raw.snapshot_request = false;
-                    st2_raw.publish_snapshot();
-                    st = LockedShared::new(st2_raw);
+                    st2.snapshot_request = false;
+                    st2.publish_snapshot();
+                    st = st2;
                     coalesced_gpu_polls = 0;
                 }
 
@@ -1208,22 +1048,7 @@ where
                 if now.saturating_duration_since(last_svc_publish) >= SVC_PUBLISH_INTERVAL {
                     last_svc_publish = now;
                     if let Some(diag) = st.diagnostics.as_ref() {
-                        let mut counts = *st.kernel.svc_counts();
-                        let fast_y = lock_metrics.fast_yield_skips.load(Ordering::Relaxed);
-                        if fast_y > 0
-                            && let Some(slot) =
-                                counts.get_mut(usize::from(SvcId::SleepThread.as_u8()))
-                        {
-                            *slot = slot.saturating_add(fast_y);
-                        }
-                        let fast_c = lock_metrics.fast_cpunum_hits.load(Ordering::Relaxed);
-                        if fast_c > 0
-                            && let Some(slot) = counts
-                                .get_mut(usize::from(SvcId::GetCurrentProcessorNumber.as_u8()))
-                        {
-                            *slot = slot.saturating_add(fast_c);
-                        }
-                        diag.publish_svc_counts(&counts);
+                        diag.publish_svc_counts(st.kernel.svc_counts());
                     }
                 }
                 if now.saturating_duration_since(last_observer_poll) >= tick_interval {
@@ -1239,21 +1064,21 @@ where
 
                     if let Err(err) = on_drain_write_log() {
                         drain_error = Some(err);
-                        let mut st_stop = lock_state_measured(&shared, &lock_metrics.timer);
+                        let mut st_stop = lock_shared_measured(&shared, &lock_metrics.timer);
                         st_stop.set_stop(StopReason::QuitRequested, &interrupts);
                         wakes.wake(&mut st_stop);
                         st = st_stop;
                         break;
                     }
                     if on_observer(progress) {
-                        let mut st_stop = lock_state_measured(&shared, &lock_metrics.timer);
+                        let mut st_stop = lock_shared_measured(&shared, &lock_metrics.timer);
                         st_stop.set_stop(StopReason::QuitRequested, &interrupts);
                         wakes.wake(&mut st_stop);
                         st = st_stop;
                         break;
                     }
 
-                    st = lock_state_measured(&shared, &lock_metrics.timer);
+                    st = lock_shared_measured(&shared, &lock_metrics.timer);
                     if st.stop_reason.is_some() || st.fatal_error.is_some() {
                         break;
                     }
@@ -1267,17 +1092,16 @@ where
                     coalesced_gpu_polls = 0;
                     drop(st);
                     thread::yield_now();
-                    st = lock_state_measured(&shared, &lock_metrics.timer);
+                    st = lock_shared_measured(&shared, &lock_metrics.timer);
                     continue;
                 }
                 let wait_dur = tick_interval
                     .saturating_sub(last_observer_poll.elapsed())
                     .max(Duration::from_micros(50));
-                let raw = st.into_inner_flushed();
                 let (guard, _) = timer_cv
-                    .wait_timeout(raw, wait_dur)
+                    .wait_timeout(st, wait_dur)
                     .unwrap_or_else(PoisonError::into_inner);
-                st = LockedShared::new(guard);
+                st = guard;
                 coalesced_gpu_polls = 0;
             }
 
@@ -1323,9 +1147,6 @@ fn run_core_worker<C, E, P, I, H>(
     timer_cv: &Condvar,
     clock: &SharedGuestClock,
     interrupts: &[CpuInterruptHandle],
-    yield_gens: &YieldGenTable,
-    fast_svc_enabled: bool,
-    has_max_steps: bool,
 ) where
     C: CpuCore<E>,
     E: MultiCoreCpuEnv,
@@ -1333,49 +1154,20 @@ fn run_core_worker<C, E, P, I, H>(
     I: IpcBridge,
     H: GuestMemoryAccess,
 {
-    const FAST_SVC_FLUSH_STRIDE: u64 = 256;
-    const SVC_SLEEP_IMM: u16 = SvcId::SleepThread.as_u8() as u16;
-    const SVC_CPUNUM_IMM: u16 = SvcId::GetCurrentProcessorNumber.as_u8() as u16;
-    const SVC_SEND_SYNC_IMM: u16 = SvcId::SendSyncRequest.as_u8() as u16;
-    const SVC_SEND_SYNC_USER_IMM: u16 = SvcId::SendSyncRequestWithUserBuffer.as_u8() as u16;
-
     env.on_worker_thread_start(core_id);
     let core_idx = usize::from(core_id);
-    let own_interrupt = interrupts.get(core_idx);
     // This core runs a thread that only borrows it while the owner's IPC request is served.
     let mut core_is_lent = false;
-    // Per-worker cache for lock-free repeated no-op `svcSleepThread(0/-1)` (`exp:hos_fast_yield`).
-    let mut cached_yield_thread: Option<KernelObjectHandle> = None;
-    let mut cached_yield_kind: u8 = 0;
-    let mut cached_yield_core_gen: u64 = 0;
-    let mut cached_yield_any_gen: u64 = 0;
-    let mut local_fast_yield: u64 = 0;
-    let mut local_fast_cpunum: u64 = 0;
     // The lock goes from the end of a call straight into going back to the guest. Letting go of it in
     // between lets the thread this call woke get ahead of the one that made the call, by as long as
     // the host takes to hand the lock back; on the console the caller is back in the guest at once.
-    let mut held: Option<LockedShared<'_, P, I, H>> = None;
-
-    let flush_fast_counts = |local_y: &mut u64, local_c: &mut u64| {
-        if *local_y > 0 {
-            lock_metrics
-                .fast_yield_skips
-                .fetch_add(*local_y, Ordering::Relaxed);
-            *local_y = 0;
-        }
-        if *local_c > 0 {
-            lock_metrics
-                .fast_cpunum_hits
-                .fetch_add(*local_c, Ordering::Relaxed);
-            *local_c = 0;
-        }
-    };
+    let mut held = None;
 
     loop {
         let (run_handle, budget, tick_now) = {
             let mut st = held
                 .take()
-                .unwrap_or_else(|| lock_state_measured(shared, &lock_metrics.entry));
+                .unwrap_or_else(|| lock_shared_measured(shared, &lock_metrics.entry));
             loop {
                 if st.stop_reason.is_some() || st.fatal_error.is_some() {
                     if let Some(prev) = st.unload(core_idx) {
@@ -1386,7 +1178,6 @@ fn run_core_worker<C, E, P, I, H>(
                         }
                         let _ = core.clear_exclusive_state(&mut env);
                     }
-                    flush_fast_counts(&mut local_fast_yield, &mut local_fast_cpunum);
                     wakes.wake(&mut st);
                     return;
                 }
@@ -1567,10 +1358,6 @@ fn run_core_worker<C, E, P, I, H>(
                     st.load(core_idx, next_handle);
                 }
 
-                if switching || core_is_lent {
-                    cached_yield_thread = None;
-                    cached_yield_kind = 0;
-                }
                 st.in_guest.enter(core_idx);
                 // Consume any stale BREAK_LOOP raised before this lock acquisition — every
                 // scheduler/icache/checkpoint condition that raised it was handled above.
@@ -1586,100 +1373,16 @@ fn run_core_worker<C, E, P, I, H>(
         };
 
         // Execute guest code outside the kernel lock (true parallel execution across all cores).
-        // When `exp:hos_fast_yield` is active (`fast_svc_enabled`), serve lock-free
-        // `GetCurrentProcessorNumber` (0x10) and repeated no-op `SleepThread(0/-1)` (0x0b)
-        // without taking `shared.lock()`, never consuming `BREAK_LOOP` outside the lock.
         let t_guest_enter = Instant::now();
-        let mut fast_executed = 0u64;
-        let mut cur_tick = tick_now;
-        let (halt, executed, local_icache) = loop {
-            env.set_ticks_remaining(budget.saturating_sub(fast_executed));
-            env.set_cntpct_el0(cur_tick);
-            let halt = core.run(&mut env);
-            let executed = env.ticks_executed();
-            let local_icache = env.drain_icache_invalidation();
-
-            let total_exec = fast_executed.saturating_add(executed);
-            if fast_svc_enabled
-                && !has_max_steps
-                && !core_is_lent
-                && matches!(local_icache, IcacheDrain::None)
-                && total_exec < budget
-                && own_interrupt.is_some_and(|ih| ih.pending().is_empty())
-            {
-                match halt {
-                    HaltReason::Svc { imm } if imm == SVC_CPUNUM_IMM => {
-                        let post_exec_tick = clock.now_ticks();
-                        if post_exec_tick < yield_gens.next_tick_event()
-                            && core.clear_exclusive_state(&mut env).is_ok()
-                            && let Ok(mut ctx) = core.context()
-                        {
-                            let _ = ctx.set_gpr(0, u64::from(core_id));
-                            if core.set_context(&ctx).is_ok() {
-                                fast_executed = total_exec;
-                                local_fast_cpunum = local_fast_cpunum.saturating_add(1);
-                                if local_fast_cpunum >= FAST_SVC_FLUSH_STRIDE {
-                                    flush_fast_counts(
-                                        &mut local_fast_yield,
-                                        &mut local_fast_cpunum,
-                                    );
-                                }
-                                cur_tick = post_exec_tick;
-                                continue;
-                            }
-                        }
-                    }
-                    HaltReason::Svc { imm }
-                        if imm == SVC_SLEEP_IMM
-                            && cached_yield_thread == Some(run_handle)
-                            && cached_yield_kind > 0 =>
-                    {
-                        let post_exec_tick = clock.now_ticks();
-                        if post_exec_tick < yield_gens.next_tick_event()
-                            && let Ok(ctx) = core.context()
-                        {
-                            #[expect(
-                                clippy::cast_possible_wrap,
-                                reason = "the SVC ABI passes svcSleepThread timeout as signed s64"
-                            )]
-                            let timeout_ns = ctx.gpr(0).unwrap_or(0) as i64;
-                            let req_kind = match timeout_ns {
-                                0 => 1u8,
-                                -1 => 2u8,
-                                _ => 0u8,
-                            };
-                            let still_noop = req_kind != 0
-                                && cached_yield_kind >= req_kind
-                                && if req_kind == 1 {
-                                    yield_gens.core_gen(core_idx) == cached_yield_core_gen
-                                } else {
-                                    yield_gens.any_gen() == cached_yield_any_gen
-                                };
-                            if still_noop && core.clear_exclusive_state(&mut env).is_ok() {
-                                fast_executed = total_exec;
-                                local_fast_yield = local_fast_yield.saturating_add(1);
-                                if local_fast_yield >= FAST_SVC_FLUSH_STRIDE {
-                                    flush_fast_counts(
-                                        &mut local_fast_yield,
-                                        &mut local_fast_cpunum,
-                                    );
-                                }
-                                thread::yield_now();
-                                cur_tick = post_exec_tick;
-                                continue;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            break (halt, total_exec, local_icache);
-        };
+        env.set_ticks_remaining(budget);
+        env.set_cntpct_el0(tick_now);
+        let halt = core.run(&mut env);
+        let executed = env.ticks_executed();
+        let local_icache = env.drain_icache_invalidation();
         let guest_elapsed_ns = u64::try_from(t_guest_enter.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        flush_fast_counts(&mut local_fast_yield, &mut local_fast_cpunum);
 
         if let Err(err) = apply_icache_to_core(core, &local_icache) {
-            let mut st = lock_state_measured(shared, &lock_metrics.other);
+            let mut st = lock_shared_measured(shared, &lock_metrics.other);
             st.in_guest.leave(core_idx);
             st.set_fatal(err, interrupts);
             wakes.wake(&mut st);
@@ -1693,7 +1396,7 @@ fn run_core_worker<C, E, P, I, H>(
             HaltReason::Interrupt(_) => &lock_metrics.interrupt,
             _ => &lock_metrics.other,
         };
-        let mut st = lock_state_measured(shared, lock_bucket);
+        let mut st = lock_shared_measured(shared, lock_bucket);
         if st.in_guest.leave(core_idx) {
             wakes.wake(&mut st);
         }
@@ -1814,8 +1517,8 @@ fn run_core_worker<C, E, P, I, H>(
                     clippy::cast_possible_wrap,
                     reason = "the SVC ABI passes svcSleepThread timeout as signed s64"
                 )]
-                let sleep_timeout_ns = (imm == SVC_SLEEP_IMM).then(|| ctx.gpr(0).unwrap_or(0) as i64);
-                let is_yield = sleep_timeout_ns.is_some_and(|t| t <= 0);
+                let is_yield = imm == u16::from(SvcId::SleepThread.as_u8())
+                    && (ctx.gpr(0).unwrap_or(0)) as i64 <= 0;
                 if let Some(ts) = st.threads.get_mut(&run_handle) {
                     ts.ctx = ctx.clone();
                 }
@@ -1931,7 +1634,9 @@ fn run_core_worker<C, E, P, I, H>(
 
                 if std::mem::take(&mut core_is_lent) {
                     st.kernel.end_core_loan();
-                } else if imm == SVC_SEND_SYNC_IMM || imm == SVC_SEND_SYNC_USER_IMM {
+                } else if imm == u16::from(SvcId::SendSyncRequest.as_u8())
+                    || imm == u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8())
+                {
                     let post_svc_tick = clock.now_ticks();
                     core_is_lent = st
                         .kernel
@@ -1966,32 +1671,6 @@ fn run_core_worker<C, E, P, I, H>(
                         };
                     }
                     wakes.wake(&mut st);
-                }
-
-                if let Some(timeout_ns) = sleep_timeout_ns {
-                    let req_kind = match timeout_ns {
-                        0 => 1u8,
-                        -1 => 2u8,
-                        _ => 0u8,
-                    };
-                    if fast_svc_enabled
-                        && still_on_this_core
-                        && !core_is_lent
-                        && req_kind != 0
-                        && st.kernel.scheduler().last_yield_was_noop()
-                    {
-                        st.flush_yield_gens();
-                        cached_yield_thread = Some(run_handle);
-                        cached_yield_kind = req_kind;
-                        cached_yield_core_gen = yield_gens.core_gen(core_idx);
-                        cached_yield_any_gen = yield_gens.any_gen();
-                    } else {
-                        cached_yield_thread = None;
-                        cached_yield_kind = 0;
-                    }
-                } else if !still_on_this_core || core_is_lent {
-                    cached_yield_thread = None;
-                    cached_yield_kind = 0;
                 }
 
                 if st.notify_changed_cores(&before_svc, Some(core_idx), interrupts) {

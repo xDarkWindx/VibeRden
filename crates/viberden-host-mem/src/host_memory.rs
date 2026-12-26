@@ -2410,35 +2410,52 @@ impl<T, L> HostMemory<T, L> {
         if work_seq == WorkSeq::ZERO {
             return Err(PageLedgerError::InvalidWritePos.into());
         }
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        for &(paddr, len) in ranges {
+        let mut single_buf = [(0_u64, 0_u64); 1];
+        let mut multi_buf: Vec<(u64, u64)> = Vec::new();
+        let merged: &[(u64, u64)] = if let &[(paddr, len)] = ranges {
             if len.is_zero() {
-                continue;
+                return Ok(());
             }
             let _ = self.device_memory.validate_physical_range(paddr, len)?;
             let _ = page_span_for_range(paddr, len)
                 .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
             let start = paddr.get();
-            merged.push((start, start.saturating_add(len.get())));
-        }
-        if merged.is_empty() {
-            return Ok(());
-        }
-        merged.sort_unstable();
-        merged.dedup_by(|next, last| {
-            let joined = next.0 <= last.1;
-            if joined {
-                last.1 = last.1.max(next.1);
+            if let Some(slot) = single_buf.first_mut() {
+                *slot = (start, start.saturating_add(len.get()));
             }
-            joined
-        });
+            &single_buf
+        } else {
+            multi_buf.reserve(ranges.len());
+            for &(paddr, len) in ranges {
+                if len.is_zero() {
+                    continue;
+                }
+                let _ = self.device_memory.validate_physical_range(paddr, len)?;
+                let _ = page_span_for_range(paddr, len)
+                    .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
+                let start = paddr.get();
+                multi_buf.push((start, start.saturating_add(len.get())));
+            }
+            if multi_buf.is_empty() {
+                return Ok(());
+            }
+            multi_buf.sort_unstable();
+            multi_buf.dedup_by(|next, last| {
+                let joined = next.0 <= last.1;
+                if joined {
+                    last.1 = last.1.max(next.1);
+                }
+                joined
+            });
+            &multi_buf
+        };
 
         let mut state = self.lock_gate()?;
         let owner = ProducerOwner::Image(image_handle);
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
         let stamps_before = state.ledger.armed_invalidation_epoch();
         let mut changed_pages: Vec<PageIndex> = Vec::new();
-        for &(start, end) in &merged {
+        for &(start, end) in merged {
             let batch = state.ledger.mark_gpu_producer_batch_only(
                 owner,
                 GuestPAddr::new(start),
@@ -2473,7 +2490,7 @@ impl<T, L> HostMemory<T, L> {
         // A page that stays `NoAccess` can still gain bytes that someone else had stamped.
         let stamps_ended = state.ledger.armed_invalidation_epoch() != stamps_before;
         if bump_epochs_if_unchanged || stamps_ended || !changed_pages.is_empty() {
-            for &(start, end) in &merged {
+            for &(start, end) in merged {
                 self.bump_region_write_epochs(
                     GuestPAddr::new(start),
                     ByteLen::new(end.saturating_sub(start)),

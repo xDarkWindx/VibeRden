@@ -949,17 +949,21 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                     {
                         let cur_armed_fs = bus.armed_invalidation_epoch();
                         let writes_seen = WritesSeen::now(bus);
-                        let epochs_ok = fs.eviction_gen == cur_evict_gen
-                            && ((fs.armed_invalidation_epoch.is_some()
-                                && cur_armed_fs == fs.armed_invalidation_epoch)
-                                || fs.region_epochs.is_valid(bus)
-                                || (!fs.page_stamps.is_empty()
-                                    && bus.validate_gpu_page_epochs(&fs.page_stamps)
-                                    && {
-                                        fs.region_epochs.follow(writes_seen, bus);
-                                        fs.armed_invalidation_epoch = cur_armed_fs;
-                                        true
-                                    }));
+                        let epochs_ok = fast_static_evict_ok(
+                            &mut fs.eviction_gen,
+                            cur_evict_gen,
+                            fs.template.content_id,
+                            cache.as_deref(),
+                        ) && ((fs.armed_invalidation_epoch.is_some()
+                            && cur_armed_fs == fs.armed_invalidation_epoch)
+                            || fs.region_epochs.is_valid(bus)
+                            || (!fs.page_stamps.is_empty()
+                                && bus.validate_gpu_page_epochs(&fs.page_stamps)
+                                && {
+                                    fs.region_epochs.follow(writes_seen, bus);
+                                    fs.armed_invalidation_epoch = cur_armed_fs;
+                                    true
+                                }));
                         if !epochs_ok {
                             if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
                                 p.fast_stat_miss_epochs.fetch_add(1, Ordering::Relaxed);
@@ -1888,6 +1892,23 @@ fn phys_ranges_bounds(ranges: &[(u64, u64)]) -> (u64, u64) {
     }
 }
 
+#[inline]
+fn fast_static_evict_ok(
+    fs_evict_gen: &mut u64,
+    cur_evict_gen: u64,
+    content_id: u64,
+    cache: Option<&TextureDecodeCache>,
+) -> bool {
+    if *fs_evict_gen == cur_evict_gen {
+        return true;
+    }
+    if content_id == 0 || cache.is_some_and(|c| c.is_uploaded(content_id)) {
+        *fs_evict_gen = cur_evict_gen;
+        return true;
+    }
+    false
+}
+
 fn revalidate_fast_resident(
     fr: &mut CachedResidentTexFast,
     target: TexTarget,
@@ -2281,5 +2302,52 @@ mod fast_resident_tests {
             &bus,
         ));
         assert_eq!(bus.page_checks.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn fast_static_survives_unrelated_texture_eviction_and_invalidates_on_own_eviction() {
+        let mut cache = TextureDecodeCache::with_residency_and_gob_swap(
+            viberden_policy::GpuResidencyMode::Resident,
+            false,
+        );
+        let k1 = crate::maxwell_3d_sink::texture_cache::TextureDecodeCacheKey::from_raw(
+            0x1000,
+            [1; 8],
+        );
+        let k2 = crate::maxwell_3d_sink::texture_cache::TextureDecodeCacheKey::from_raw(
+            0x2000,
+            [2; 8],
+        );
+        let mut d1 = crate::maxwell_3d_sink::tic::TicDecodedData::solid_rgba_for_test(4, 4);
+        let mut d2 = crate::maxwell_3d_sink::tic::TicDecodedData::solid_rgba_for_test(4, 4);
+        cache.insert_for_test(k1, &mut d1);
+        cache.mark_uploaded(d1.content_id);
+        let mut fs_gen = cache.eviction_gen;
+
+        // Replace an unrelated texture `k2` twice to bump `cache.eviction_gen`.
+        cache.insert_for_test(k2, &mut d2);
+        let mut d2b = crate::maxwell_3d_sink::tic::TicDecodedData::solid_rgba_for_test(4, 4);
+        cache.insert_for_test(k2, &mut d2b);
+        assert_ne!(cache.eviction_gen, fs_gen);
+
+        // `d1.content_id` is still uploaded: `fast_static_evict_ok` keeps it and advances `fs_gen`.
+        assert!(fast_static_evict_ok(
+            &mut fs_gen,
+            cache.eviction_gen,
+            d1.content_id,
+            Some(&cache)
+        ));
+        assert_eq!(fs_gen, cache.eviction_gen);
+
+        // Replacing `k1` evicts `d1.content_id`: `fast_static_evict_ok` MUST return `false`.
+        let mut d1b = crate::maxwell_3d_sink::tic::TicDecodedData::solid_rgba_for_test(4, 4);
+        cache.insert_for_test(k1, &mut d1b);
+        assert_ne!(cache.eviction_gen, fs_gen);
+        assert!(!fast_static_evict_ok(
+            &mut fs_gen,
+            cache.eviction_gen,
+            d1.content_id,
+            Some(&cache)
+        ));
     }
 }

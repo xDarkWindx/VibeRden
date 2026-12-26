@@ -767,7 +767,13 @@ impl VkMaxwell3dSink {
                     && m.tic_pool == cmd.tic_pool
                     && m.tsc_pool == cmd.tsc_pool
                     && m.via_header_index == ctx.via_header_index
-                    && m.tex_cache_eviction_gen == cur_evict_gen
+                    && (m.tex_cache_eviction_gen == cur_evict_gen
+                        || (m.normal_textures.iter().all(|t| {
+                            t.content_id == 0 || self.texture_cache.is_uploaded(t.content_id)
+                        }) && {
+                            m.tex_cache_eviction_gen = cur_evict_gen;
+                            true
+                        }))
                     && {
                         let now = mapping_counts.that_concern(m.memory.as_ref());
                         let is_mapped = m.mappings == now
@@ -1266,7 +1272,7 @@ impl VkMaxwell3dSink {
                     true
                 } else {
                     let tag = mh.max(1);
-                    let idx = usize::try_from(mh & 1023).unwrap_or(0);
+                    let idx = usize::try_from(mh & 16_383).unwrap_or(0);
                     if let Some(slot) = bank_seen.get_mut(idx) {
                         if *slot == tag {
                             true

@@ -668,6 +668,31 @@ pub(crate) struct TicDecodedData {
 }
 
 impl TicDecodedData {
+    #[cfg(test)]
+    pub(super) fn solid_rgba_for_test(width: u32, height: u32) -> Self {
+        let len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        Self {
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            is_bc: false,
+            is_texel_buffer: false,
+            aspect: vk::ImageAspectFlags::COLOR,
+            target: TexTarget::Color2D,
+            width,
+            height,
+            depth: 1,
+            array_layers: 1,
+            view_layers: 1,
+            mip_levels: 1,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            mip_regions: Arc::from([]),
+            guest_footprint: len as u64,
+            guest_ranges: Arc::from([]),
+            content_id: 0,
+            pixels: Arc::from(vec![0u8; len]),
+            astc_gpu_block_dims: None,
+        }
+    }
+
     /// Estimates the GPU-resident image byte footprint so `TextureDecodeCache` budgets match
     /// actual `DEVICE_LOCAL` VRAM consumption (notably when `astc_decode=gpu` stores compact ASTC
     /// blocks in `pixels` while the GPU allocates 1 B/px `BC3` images).

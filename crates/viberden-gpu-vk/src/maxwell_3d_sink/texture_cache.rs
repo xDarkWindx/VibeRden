@@ -29,6 +29,16 @@ pub(super) struct TextureDecodeCacheKey {
     raw_header: [u32; 8],
 }
 
+impl TextureDecodeCacheKey {
+    #[cfg(test)]
+    pub(super) const fn from_raw(guest_va: u64, raw_header: [u32; 8]) -> Self {
+        Self {
+            guest_va,
+            raw_header,
+        }
+    }
+}
+
 pub(super) const TEXTURE_VOLATILE_PROMOTION_THRESHOLD: u32 = 4;
 pub(super) const TEXTURE_VOLATILE_COOLDOWN_HITS: u32 = 64;
 
@@ -1107,6 +1117,26 @@ impl TextureDecodeCache {
     }
 
     /// Keeps `decoded`, the texture of the bytes that `read` tells of.
+    #[cfg(test)]
+    pub(super) fn insert_for_test(
+        &mut self,
+        key: TextureDecodeCacheKey,
+        decoded: &mut TicDecodedData,
+    ) {
+        self.seq = self.seq.wrapping_add(1);
+        self.insert_entry(
+            TextureRead {
+                key,
+                seq: self.seq,
+                footprint: decoded.guest_footprint,
+                content_hash: (0, 0),
+                watch: None,
+                written: None,
+            },
+            decoded,
+        );
+    }
+
     fn insert_entry(&mut self, read: TextureRead, decoded: &mut TicDecodedData) {
         let TextureRead {
             key,

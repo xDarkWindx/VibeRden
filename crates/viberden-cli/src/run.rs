@@ -37629,19 +37629,21 @@ mod tests {
         report.total_steps = 0;
         super::log_run_stop(Some(&log), "quit_requested", Some(&report));
         super::log_run_stop(Some(&log), "verify_diverged", None);
-        // `log` is still alive and unfinished: all 5 lines (3 `[Stop] reason=...` + 2 `[Stop] ipc_diag: ...`)
-        // must already be readable on disk.
+        // `log` is still alive and unfinished: all 7 lines (3 `[Stop] reason=...` + 2 `[Stop] ipc_diag: ...`
+        // + 2 `[Stop] svc_top: ...`) must already be readable on disk.
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 7, "lines={lines:?}");
         assert!(lines[0].starts_with("[Stop] reason=quit_requested steps=4200 "));
         assert!(lines[0].ends_with("frames_queued=3 frames_displayed=2"));
         assert!(lines[1].starts_with("[Stop] ipc_diag: "));
+        assert!(lines[2].starts_with("[Stop] svc_top: "));
         // The clock ran, so zero steps means that this backend does not count them.
-        assert!(lines[2].starts_with("[Stop] reason=quit_requested steps=- "));
-        assert!(lines[2].ends_with("note=\"guest never presented a frame\""));
-        assert!(lines[3].starts_with("[Stop] ipc_diag: "));
-        assert_eq!(lines[4], "[Stop] reason=verify_diverged");
+        assert!(lines[3].starts_with("[Stop] reason=quit_requested steps=- "));
+        assert!(lines[3].ends_with("note=\"guest never presented a frame\""));
+        assert!(lines[4].starts_with("[Stop] ipc_diag: "));
+        assert!(lines[5].starts_with("[Stop] svc_top: "));
+        assert_eq!(lines[6], "[Stop] reason=verify_diverged");
         drop(log);
         let _ = std::fs::remove_dir_all(&dir);
     }

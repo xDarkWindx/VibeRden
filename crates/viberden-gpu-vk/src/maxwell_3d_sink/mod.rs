@@ -413,6 +413,7 @@ pub struct VkMaxwell3dSink {
     scratch_res_tex_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     scratch_ssbo_acc: StageSsboAcc,
     scratch_ssbo_owners: Vec<SsboRangeOwner>,
+    draw_ssbo_memo: ssbos::DrawSsboMemoTable,
     last_rt_zeta: Option<(u64, RtZetaMemo)>,
     rt_zeta_memo: FxHashMap<u64, RtZetaMemo>,
     draw_seq: u64,
@@ -680,6 +681,7 @@ impl VkMaxwell3dSink {
             scratch_res_tex_ranges: Vec::new(),
             scratch_ssbo_acc: StageSsboAcc::default(),
             scratch_ssbo_owners: Vec::new(),
+            draw_ssbo_memo: ssbos::DrawSsboMemoTable::default(),
             last_rt_zeta: None,
             rt_zeta_memo: FxHashMap::default(),
             draw_seq: 0,
@@ -1504,10 +1506,13 @@ impl VkMaxwell3dSink {
     fn fetch_draw_ssbos_recorded<C: AsRef<[u8]>>(
         &mut self,
         first_stage: ShaderStage,
+        vs_key: Option<viberden_shader::ShaderCacheKey>,
+        fs_key: Option<viberden_shader::ShaderCacheKey>,
         vs_ssbos: &[SsboBinding],
         fs_ssbos: &[SsboBinding],
         opt_stages: Option<&OptionalDrawStages>,
         cbufs: &[(ShaderStage, u32, C)],
+        cbuf_ids: &[u64],
         native_root_tables: Option<&NativeRootTables>,
         use_cache: bool,
         bus: &mut dyn GpuMemoryBus,
@@ -1529,6 +1534,55 @@ impl VkMaxwell3dSink {
             use_cache && self.config.residency_mode == GpuResidencyMode::Resident;
         let mut owners = std::mem::take(&mut self.scratch_ssbo_owners);
         owners.clear();
+        let memo_key = if acc.keep_writes_on_gpu
+            && opt_stages.is_none()
+            && let (Some(vk), Some(fk)) = (vs_key, fs_key)
+            && ssbos::draw_ssbos_memo_eligible(vs_ssbos, fs_ssbos)
+            && let Some(h) = ssbos::hash_draw_ssbo_memo_for(
+                vk,
+                fk,
+                first_stage,
+                vs_ssbos,
+                fs_ssbos,
+                cbufs,
+                cbuf_ids,
+                native_root_tables,
+            )
+        {
+            match self.draw_ssbo_memo.try_get_into(
+                h,
+                vk,
+                fk,
+                first_stage,
+                cbufs,
+                cbuf_ids,
+                native_root_tables,
+                &mut self.ssbo_content_cache,
+                &self.dirty_ssbos,
+                bus,
+                acc,
+                owners,
+            ) {
+                Ok(hit) => {
+                    self.perf
+                        .draw_ssbo_memo_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    Vk3dPerfAtomics::add_ns_opt(&self.perf.ssbo_fetch_ns, t_ssbo);
+                    return Ok(hit);
+                }
+                Err((returned_acc, returned_owners)) => {
+                    acc = returned_acc;
+                    owners = returned_owners;
+                }
+            }
+            self.perf
+                .draw_ssbo_memo_misses
+                .fetch_add(1, Ordering::Relaxed);
+            Some((h, vk, fk))
+        } else {
+            None
+        };
+        let unmapped_before = self.perf.unmapped_ssbos.load(Ordering::Relaxed);
         let res = fetch_all_draw_ssbos_recorded_into(
             first_stage,
             vs_ssbos,
@@ -1547,6 +1601,25 @@ impl VkMaxwell3dSink {
             acc,
             owners,
         );
+        if let Ok(ref fetched) = res
+            && let Some((h, vk, fk)) = memo_key
+            && self.perf.unmapped_ssbos.load(Ordering::Relaxed) == unmapped_before
+        {
+            self.draw_ssbo_memo.store_from(
+                h,
+                vk,
+                fk,
+                first_stage,
+                vs_ssbos,
+                fs_ssbos,
+                cbufs,
+                cbuf_ids,
+                native_root_tables,
+                &self.ssbo_content_cache,
+                bus,
+                fetched,
+            );
+        }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.ssbo_fetch_ns, t_ssbo);
         res
     }

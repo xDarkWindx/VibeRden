@@ -892,11 +892,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         &mut cbufs,
                         &mut cbuf_ids,
                     );
-                    self.scratch_cbuf_ids = cbuf_ids;
                     self.scratch_resident_ubos = resident_ubos;
                     Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
                     if let Err(e) = cbuf_res {
                         self.scratch_cbufs = cbufs;
+                        self.scratch_cbuf_ids = cbuf_ids;
                         if let Some(bo) = blend_override {
                             self.scratch_blend_states = bo;
                         }
@@ -905,17 +905,24 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     }
                     let fetched_ssbos = match self.fetch_draw_ssbos_recorded(
                         payload_arc.vs_tr.stage,
+                        payload_arc.vs_key,
+                        payload_arc.fs_key,
                         &payload_arc.vs_tr.resources.ssbos,
                         &payload_arc.fs_tr.resources.ssbos,
                         None,
                         &cbufs,
+                        &cbuf_ids,
                         cmd.native_root_tables.as_deref(),
                         true,
                         bus,
                     ) {
-                        Ok(s) => s,
+                        Ok(s) => {
+                            self.scratch_cbuf_ids = cbuf_ids;
+                            s
+                        }
                         Err(e) => {
                             self.scratch_cbufs = cbufs;
+                            self.scratch_cbuf_ids = cbuf_ids;
                             if let Some(bo) = blend_override {
                                 self.scratch_blend_states = bo;
                             }
@@ -1447,23 +1454,30 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &mut cbufs,
             &mut cbuf_ids,
         );
-        self.scratch_cbuf_ids = cbuf_ids;
         self.scratch_resident_ubos = resident_ubos;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
-        cbuf_res?;
+        if let Err(e) = cbuf_res {
+            self.scratch_cbuf_ids = cbuf_ids;
+            return Err(e);
+        }
         if allow_res_ubos {
             self.keep_captures(&mut xfb_targets, bus);
         }
-        let mut fetched_ssbos = self.fetch_draw_ssbos_recorded(
+        let fetched_ssbos_res = self.fetch_draw_ssbos_recorded(
             vs_tr.stage,
+            vs_key,
+            fs_key,
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,
             opt_stages.as_ref(),
             &cbufs,
+            &cbuf_ids,
             cmd.native_root_tables.as_deref(),
             !scattered,
             bus,
-        )?;
+        );
+        self.scratch_cbuf_ids = cbuf_ids;
+        let mut fetched_ssbos = fetched_ssbos_res?;
         self.check_captures(&mut xfb_targets);
         if self.config.residency_mode == GpuResidencyMode::Exact {
             // Every draw of this mode carries its bytes, so no buffer of the worker waits for these.

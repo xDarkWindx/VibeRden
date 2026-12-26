@@ -413,6 +413,7 @@ struct PoolWatch {
     /// `(byte_offset, phys_addr, byte_len)` slices for 4 KiB pages that could not be RO-armed
     /// (e.g., `Volatile`) in a partially armed pool.
     unarmed_pages: Vec<(usize, u64, usize)>,
+    unarmed_regions: RegionEpochs,
     regions: ArmedRegionEpochs,
     armed: Option<u64>,
 }
@@ -487,12 +488,18 @@ impl PoolWatch {
                 }
                 let regions =
                     ArmedRegionEpochs::capture(bus, &partial_stamps).read_since(writes_seen, bus);
+                let unarmed_regions = RegionEpochs::capture_from_phys_spans(
+                    bus,
+                    unarmed_pages.iter().map(|&(_, pa, len)| (pa, len as u64)),
+                )
+                .read_since(writes_seen, bus);
                 if bus.bytes_equal_physical(base_pa, held) != Some(true) {
                     return WatchBegun::Written;
                 }
                 return WatchBegun::Watched(Self {
                     stamps: Arc::from(partial_stamps),
                     unarmed_pages,
+                    unarmed_regions,
                     regions,
                     armed,
                 });
@@ -512,6 +519,7 @@ impl PoolWatch {
         WatchBegun::Watched(Self {
             stamps: Arc::from(stamps),
             unarmed_pages: Vec::new(),
+            unarmed_regions: RegionEpochs::None,
             regions,
             armed,
         })
@@ -1366,6 +1374,7 @@ pub(super) struct CachedBindlessHeapState {
     /// Unarmed 4 KiB `(byte_offset, phys_addr, byte_len)` slices when the TIC pool is partially
     /// armed (e.g., 1 `Volatile` page alongside RO-armed pages).
     pub(super) tic_unarmed_pages: Vec<(usize, u64, usize)>,
+    pub(super) tic_unarmed_region_epochs: RegionEpochs,
     /// Independent `armed_invalidation_epoch` snapshot for `tic_page_stamps` so an unarmed
     /// texture or TSC pool never forces per-draw TIC validation.
     pub(super) tic_armed_epoch: Option<u64>,
@@ -1388,6 +1397,7 @@ pub(super) struct CachedBindlessHeapState {
     /// Unarmed 4 KiB `(byte_offset, phys_addr, byte_len)` slices when the TSC pool is partially
     /// armed.
     pub(super) tsc_unarmed_pages: Vec<(usize, u64, usize)>,
+    pub(super) tsc_unarmed_region_epochs: RegionEpochs,
     /// Independent `armed_invalidation_epoch` snapshot for `tsc_page_stamps`.
     pub(super) tsc_armed_epoch: Option<u64>,
     /// Submit sequence and write epochs at which an unarmed TSC pool was last validated.
@@ -1971,38 +1981,122 @@ impl CachedBindlessHeapState {
                                 .inline_clean_since(t, self.inline_page_seq)
                         }))
                         || self.unarmed_watch_regions.is_valid(bus)));
-            unarmed_watches_ok
-                && (self.watched_ranges.is_empty()
-                    || (self.watched_armed_epoch.is_some()
-                        && cur_armed == self.watched_armed_epoch))
-                && (header_pool.address.get() == 0
-                    || (self.tic_unarmed_pages.is_empty()
-                        && self.tic_armed_epoch.is_some()
-                        && cur_armed == self.tic_armed_epoch)
-                    || (self.tic_page_stamps.is_empty()
-                        && pool_unarmed_fast_ok(
-                            self.tic_checked_submit_seq,
-                            self.tic_checked_global,
-                            self.tic_checked_non_inline,
-                            self.tic_checked_inline_seq,
-                            self.tic_phys_span,
-                            &self.tic_phys_region_epochs,
-                            bus,
-                        )))
-                && (sampler_pool.address.get() == 0
-                    || (self.tsc_unarmed_pages.is_empty()
-                        && self.tsc_armed_epoch.is_some()
-                        && cur_armed == self.tsc_armed_epoch)
-                    || (self.tsc_page_stamps.is_empty()
-                        && pool_unarmed_fast_ok(
-                            self.tsc_checked_submit_seq,
-                            self.tsc_checked_global,
-                            self.tsc_checked_non_inline,
-                            self.tsc_checked_inline_seq,
-                            self.tsc_phys_span,
-                            &self.tsc_phys_region_epochs,
-                            bus,
-                        )))
+            let watched_ok = self.watched_ranges.is_empty()
+                || (self.watched_armed_epoch.is_some()
+                    && cur_armed == self.watched_armed_epoch)
+                || (!mapping_changed
+                    && !self.watched_region_epochs.is_empty()
+                    && bus.all_physical_region_armed_epochs_match(&self.watched_region_epochs)
+                        == Some(true)
+                    && {
+                        if cur_armed.is_some() {
+                            self.watched_armed_epoch = cur_armed;
+                        }
+                        true
+                    });
+            let tic_ok = if header_pool.address.get() == 0 {
+                true
+            } else if !self.tic_page_stamps.is_empty() && self.tic_unarmed_pages.is_empty() {
+                (self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
+                    || (!mapping_changed
+                        && self.tic_region_epochs.is_valid(bus)
+                        && {
+                            if cur_armed.is_some() {
+                                self.tic_armed_epoch = cur_armed;
+                            }
+                            true
+                        })
+            } else if !self.tic_page_stamps.is_empty() {
+                let armed_ok = (self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
+                    || (!mapping_changed
+                        && self.tic_region_epochs.is_valid(bus)
+                        && {
+                            if cur_armed.is_some() {
+                                self.tic_armed_epoch = cur_armed;
+                            }
+                            true
+                        });
+                armed_ok
+                    && pool_unarmed_fast_ok(
+                        self.tic_checked_submit_seq,
+                        self.tic_checked_global,
+                        self.tic_checked_non_inline,
+                        self.tic_checked_inline_seq,
+                        None,
+                        &self.tic_unarmed_region_epochs,
+                        bus,
+                    )
+                    && {
+                        if self.tic_checked_global != cur_global {
+                            self.tic_checked_global = cur_global;
+                            self.tic_checked_non_inline = cur_non_inline;
+                        }
+                        self.tic_checked_inline_seq = cur_inline_seq;
+                        true
+                    }
+            } else {
+                pool_unarmed_fast_ok(
+                    self.tic_checked_submit_seq,
+                    self.tic_checked_global,
+                    self.tic_checked_non_inline,
+                    self.tic_checked_inline_seq,
+                    self.tic_phys_span,
+                    &self.tic_phys_region_epochs,
+                    bus,
+                )
+            };
+            let tsc_ok = if sampler_pool.address.get() == 0 {
+                true
+            } else if !self.tsc_page_stamps.is_empty() && self.tsc_unarmed_pages.is_empty() {
+                (self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
+                    || (!mapping_changed
+                        && self.tsc_region_epochs.is_valid(bus)
+                        && {
+                            if cur_armed.is_some() {
+                                self.tsc_armed_epoch = cur_armed;
+                            }
+                            true
+                        })
+            } else if !self.tsc_page_stamps.is_empty() {
+                let armed_ok = (self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
+                    || (!mapping_changed
+                        && self.tsc_region_epochs.is_valid(bus)
+                        && {
+                            if cur_armed.is_some() {
+                                self.tsc_armed_epoch = cur_armed;
+                            }
+                            true
+                        });
+                armed_ok
+                    && pool_unarmed_fast_ok(
+                        self.tsc_checked_submit_seq,
+                        self.tsc_checked_global,
+                        self.tsc_checked_non_inline,
+                        self.tsc_checked_inline_seq,
+                        None,
+                        &self.tsc_unarmed_region_epochs,
+                        bus,
+                    )
+                    && {
+                        if self.tsc_checked_global != cur_global {
+                            self.tsc_checked_global = cur_global;
+                            self.tsc_checked_non_inline = cur_non_inline;
+                        }
+                        self.tsc_checked_inline_seq = cur_inline_seq;
+                        true
+                    }
+            } else {
+                pool_unarmed_fast_ok(
+                    self.tsc_checked_submit_seq,
+                    self.tsc_checked_global,
+                    self.tsc_checked_non_inline,
+                    self.tsc_checked_inline_seq,
+                    self.tsc_phys_span,
+                    &self.tsc_phys_region_epochs,
+                    bus,
+                )
+            };
+            unarmed_watches_ok && watched_ok && tic_ok && tsc_ok
         };
         let dirty_deferred_ok = (self.dirty_crop_slots.is_empty()
             && self.dirty_mip_chain_slots.is_empty())
@@ -2070,6 +2164,7 @@ impl CachedBindlessHeapState {
                     self.tic_phys_span = None;
                     self.tic_phys_region_epochs = RegionEpochs::None;
                     self.tic_unarmed_pages.clear();
+                    self.tic_unarmed_region_epochs = RegionEpochs::None;
                 }
                 let tic_same_submit = submit_seq != 0 && self.tic_checked_submit_seq == submit_seq;
                 if !tic_mapping_changed
@@ -2102,8 +2197,8 @@ impl CachedBindlessHeapState {
                                     self.tic_checked_global,
                                     self.tic_checked_non_inline,
                                     self.tic_checked_inline_seq,
-                                    self.tic_phys_span,
-                                    &self.tic_phys_region_epochs,
+                                    None,
+                                    &self.tic_unarmed_region_epochs,
                                     bus,
                                 ))
                                 || unarmed_pages_equal(
@@ -2120,6 +2215,17 @@ impl CachedBindlessHeapState {
                     self.tic_checked_global = cur_global;
                     self.tic_checked_non_inline = cur_non_inline;
                     self.tic_checked_inline_seq = cur_inline_seq;
+                    if self.tic_unarmed_region_epochs.is_empty() {
+                        self.tic_unarmed_region_epochs = RegionEpochs::capture_from_phys_spans(
+                            bus,
+                            self.tic_unarmed_pages
+                                .iter()
+                                .map(|&(_, pa, len)| (pa, len as u64)),
+                        )
+                        .read_since(writes_seen, bus);
+                    } else {
+                        self.tic_unarmed_region_epochs.follow(writes_seen, bus);
+                    }
                     self.tic_phys_region_epochs.follow(writes_seen, bus);
                 } else if !tic_mapping_changed
                     && !tic_armed
@@ -2308,6 +2414,7 @@ impl CachedBindlessHeapState {
                     self.tsc_phys_span = None;
                     self.tsc_phys_region_epochs = RegionEpochs::None;
                     self.tsc_unarmed_pages.clear();
+                    self.tsc_unarmed_region_epochs = RegionEpochs::None;
                 }
                 let tsc_same_submit = submit_seq != 0 && self.tsc_checked_submit_seq == submit_seq;
                 if !tsc_mapping_changed
@@ -2340,8 +2447,8 @@ impl CachedBindlessHeapState {
                                     self.tsc_checked_global,
                                     self.tsc_checked_non_inline,
                                     self.tsc_checked_inline_seq,
-                                    self.tsc_phys_span,
-                                    &self.tsc_phys_region_epochs,
+                                    None,
+                                    &self.tsc_unarmed_region_epochs,
                                     bus,
                                 ))
                                 || unarmed_pages_equal(
@@ -2358,6 +2465,17 @@ impl CachedBindlessHeapState {
                     self.tsc_checked_global = cur_global;
                     self.tsc_checked_non_inline = cur_non_inline;
                     self.tsc_checked_inline_seq = cur_inline_seq;
+                    if self.tsc_unarmed_region_epochs.is_empty() {
+                        self.tsc_unarmed_region_epochs = RegionEpochs::capture_from_phys_spans(
+                            bus,
+                            self.tsc_unarmed_pages
+                                .iter()
+                                .map(|&(_, pa, len)| (pa, len as u64)),
+                        )
+                        .read_since(writes_seen, bus);
+                    } else {
+                        self.tsc_unarmed_region_epochs.follow(writes_seen, bus);
+                    }
                     self.tsc_phys_region_epochs.follow(writes_seen, bus);
                 } else if !tsc_mapping_changed
                     && !tsc_armed
@@ -2750,6 +2868,8 @@ impl CachedBindlessHeapState {
                 self.inline_page_seq = cur_inline_seq;
                 let all_now_armed = cur_armed.is_some()
                     && self.unarmed_watch_indices.is_empty()
+                    && self.tic_unarmed_pages.is_empty()
+                    && self.tsc_unarmed_pages.is_empty()
                     && (header_pool.address.get() == 0 || !self.tic_page_stamps.is_empty())
                     && (sampler_pool.address.get() == 0 || !self.tsc_page_stamps.is_empty());
                 if all_now_armed {
@@ -3083,6 +3203,7 @@ impl CachedBindlessHeapState {
         };
         self.tic_page_stamps = watch.stamps;
         self.tic_unarmed_pages = watch.unarmed_pages;
+        self.tic_unarmed_region_epochs = watch.unarmed_regions;
         self.tic_region_epochs = watch.regions;
         self.tic_armed_epoch = watch.armed;
     }
@@ -3122,6 +3243,7 @@ impl CachedBindlessHeapState {
         };
         self.tsc_page_stamps = watch.stamps;
         self.tsc_unarmed_pages = watch.unarmed_pages;
+        self.tsc_unarmed_region_epochs = watch.unarmed_regions;
         self.tsc_region_epochs = watch.regions;
         self.tsc_armed_epoch = watch.armed;
     }
@@ -3281,6 +3403,7 @@ mod tests {
             tic_region_epochs: ArmedRegionEpochs::default(),
             tic_page_stamps: Arc::from([]),
             tic_unarmed_pages: Vec::new(),
+            tic_unarmed_region_epochs: RegionEpochs::None,
             tic_armed_epoch: None,
             tic_checked_submit_seq: 0,
             tic_checked_global: None,
@@ -3295,6 +3418,7 @@ mod tests {
             tsc_region_epochs: ArmedRegionEpochs::default(),
             tsc_page_stamps: Arc::from([]),
             tsc_unarmed_pages: Vec::new(),
+            tsc_unarmed_region_epochs: RegionEpochs::None,
             tsc_armed_epoch: None,
             tsc_checked_submit_seq: 0,
             tsc_checked_global: None,
@@ -4701,5 +4825,213 @@ mod tests {
         );
         assert!(matches!(out2, HeapCacheOutcome::HitNone));
         assert!(bus.read_gpu_calls.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn partially_armed_tic_pool_takes_o1_fast_path_within_submit_and_catches_cross_submit_writes() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PartialFastBus {
+            ram: Vec<u8>,
+            volatile_page: u64,
+            armed_ep: u64,
+            armed_reg0: u64,
+            global_ep: u64,
+            non_inline_ep: u64,
+            bytes_eq_calls: AtomicUsize,
+            read_calls: AtomicUsize,
+            tic_page_epoch: u64,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for PartialFastBus {
+            fn read_gpu(&mut self, addr: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_calls.fetch_add(1, Ordering::Relaxed);
+                let off = usize::try_from(addr.get().saturating_sub(0x20_0000)).unwrap();
+                dst.copy_from_slice(&self.ram[off..off + dst.len()]);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for PartialFastBus {
+            fn write_gpu(&mut self, _addr: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn non_inline_write_epoch(&self) -> Option<u64> {
+                Some(self.non_inline_ep)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn physical_region_armed_invalidation_epoch(&self, region: usize) -> Option<u64> {
+                Some(if region == 0 { self.armed_reg0 } else { 1 })
+            }
+            fn physical_region_write_epoch(&self, region: usize) -> Option<u64> {
+                Some(if region == 0 { self.global_ep } else { 1 })
+            }
+            fn region_write_epoch_for_gpu_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {
+                Some(gpu_va.get().saturating_sub(0x20_0000))
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                out.push((gpu_va.get().saturating_sub(0x20_0000), len.get()));
+                Ok(())
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+            ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+                let start = gpu_va.get().saturating_sub(0x20_0000);
+                let end = start.saturating_add(len.get());
+                let vol_start = self.volatile_page * 0x1000;
+                let vol_end = vol_start + 0x1000;
+                if start < vol_end && end > vol_start {
+                    return Ok(None);
+                }
+                let mut stamps = Vec::new();
+                for p in (start >> 12)..end.div_ceil(0x1000) {
+                    stamps.push((PageIndex::new(p), ContentEpoch::new(self.tic_page_epoch)));
+                }
+                Ok(Some(stamps))
+            }
+            fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+                stamps
+                    .iter()
+                    .all(|(_, ep)| ep.get() == self.tic_page_epoch)
+            }
+            fn validate_gpu_page_epochs_for_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+                stamps: &[(PageIndex, ContentEpoch)],
+            ) -> bool {
+                self.validate_gpu_page_epochs(stamps)
+            }
+            fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+                self.bytes_eq_calls.fetch_add(1, Ordering::Relaxed);
+                let off = usize::try_from(phys).ok()?;
+                Some(self.ram.get(off..off + expected.len())? == expected)
+            }
+            fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+                self.read_calls.fetch_add(1, Ordering::Relaxed);
+                let Some(off) = usize::try_from(phys).ok() else {
+                    return false;
+                };
+                if let Some(src) = self.ram.get(off..off + dst.len()) {
+                    dst.copy_from_slice(src);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        let mut bus = PartialFastBus {
+            ram: vec![0u8; 0x4000],
+            volatile_page: 2,
+            armed_ep: 1,
+            armed_reg0: 1,
+            global_ep: 1,
+            non_inline_ep: 1,
+            bytes_eq_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+            tic_page_epoch: 1,
+        };
+        let pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(0x20_0000),
+            limit: 511,
+        };
+        let empty = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(0),
+            limit: 0,
+        };
+        let mut heap = make_test_heap(Vec::new(), Vec::new());
+        heap.header_pool = pool;
+        heap.sampler_pool = empty;
+        heap.tic_words = vec![[0u32; 8]; 512];
+        heap.places = HeapPlaces::new(&heap.tic_words);
+        heap.tic_phys_addr = Some(0);
+        heap.armed_invalidation_epoch = None;
+        heap.tic_checked_submit_seq = 1;
+        heap.tic_checked_global = Some(1);
+        heap.tic_checked_non_inline = Some(1);
+        heap.tic_checked_inline_seq = 0;
+        heap.arm_tic_pool(pool, 1, &mut bus);
+        assert_eq!(heap.tic_page_stamps.len(), 3);
+        assert_eq!(heap.tic_unarmed_pages.len(), 1);
+        assert!(!heap.tic_unarmed_region_epochs.is_empty());
+
+        // 1) Same submit, unrelated armed page + unrelated inline cbuf write: O(1) HitNone with
+        // zero `bytes_equal_physical` and zero `read_gpu` calls!
+        bus.bytes_eq_calls.store(0, Ordering::Relaxed);
+        bus.read_calls.store(0, Ordering::Relaxed);
+        bus.armed_ep = 2; // unrelated armed region bumped
+        bus.global_ep = 2; // unrelated inline cbuf bumped
+        let mut inline_tbl = InlinePageEpochTable::default();
+        inline_tbl.record_writes(&[(0x50_0000, &[1u8; 16])]);
+        let out = heap.check_cache_with_inline(
+            pool,
+            empty,
+            false,
+            1,
+            1,
+            1,
+            &SurfaceList::default(),
+            &[],
+            true,
+            1,
+            Some(&inline_tbl),
+            &mut bus,
+        );
+        assert!(matches!(out, HeapCacheOutcome::HitNone));
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.read_calls.load(Ordering::Relaxed), 0);
+
+        // 2) Cross-submit write to the Volatile page MUST be detected and reported in patch.
+        bus.ram[0x2000] = 0xAA;
+        let out2 = heap.check_cache_with_inline(
+            pool,
+            empty,
+            false,
+            1,
+            1,
+            1,
+            &SurfaceList::default(),
+            &[],
+            true,
+            2,
+            Some(&inline_tbl),
+            &mut bus,
+        );
+        match out2 {
+            HeapCacheOutcome::IncrementalPatch(p) => {
+                assert!(!p.patched_tic_slots.is_empty());
+            }
+            _ => panic!("expected IncrementalPatch for modified volatile TIC slot"),
+        }
     }
 }

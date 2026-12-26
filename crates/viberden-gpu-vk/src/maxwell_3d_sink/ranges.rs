@@ -144,6 +144,7 @@ pub(super) struct PhysRangeCache {
     host_epoch: Option<u64>,
     entries: FxHashMap<(u64, u64), PhysRangeList>,
     mru: [Option<((u64, u64), PhysRangeList)>; PHYS_RANGE_MRU_SLOTS],
+    untracked_scratch: PhysRangeList,
     scratch_inval_vas: Vec<(u64, u64)>,
     scratch_inval_phys: Vec<(u64, u64)>,
     /// Those of addresses that lack memory for a part, as of these mappings. The epochs of the
@@ -348,17 +349,24 @@ impl PhysRangeCache {
                 self.mru = [const { None }; PHYS_RANGE_MRU_SLOTS];
             }
             self.entries.insert(key, Arc::clone(&arc));
+            self.insert_mru(key, arc);
+            if let Some(perf) = &self.perf {
+                perf.phys_range_misses.fetch_add(1, Ordering::Relaxed);
+                Vk3dPerfAtomics::add_ns_opt(&perf.phys_range_ns, t0);
+            }
+            Ok(self
+                .mru
+                .first()
+                .and_then(Option::as_ref)
+                .map_or(&[], |(_, a)| a.as_ref()))
+        } else {
+            self.untracked_scratch = arc;
+            if let Some(perf) = &self.perf {
+                perf.phys_range_misses.fetch_add(1, Ordering::Relaxed);
+                Vk3dPerfAtomics::add_ns_opt(&perf.phys_range_ns, t0);
+            }
+            Ok(self.untracked_scratch.as_ref())
         }
-        self.insert_mru(key, arc);
-        if let Some(perf) = &self.perf {
-            perf.phys_range_misses.fetch_add(1, Ordering::Relaxed);
-            Vk3dPerfAtomics::add_ns_opt(&perf.phys_range_ns, t0);
-        }
-        Ok(self
-            .mru
-            .first()
-            .and_then(Option::as_ref)
-            .map_or(&[], |(_, a)| a.as_ref()))
     }
 
     pub(super) fn resolve(
@@ -654,5 +662,60 @@ mod tests {
             .expect("post-inval miss");
         assert_eq!(&*r1, r4);
         assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn resolve_slice_does_not_cache_untracked_mappings_in_mru() {
+        struct UntrackedBus {
+            base: std::cell::Cell<u64>,
+            resolve_calls: AtomicUsize,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for UntrackedBus {
+            fn read_gpu(&mut self, _va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for UntrackedBus {
+            fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                self.resolve_calls.fetch_add(1, Ordering::Relaxed);
+                out.push((self.base.get().saturating_add(gpu_va.get()), len.get()));
+                Ok(())
+            }
+        }
+
+        let mut cache = PhysRangeCache::default();
+        let bus = UntrackedBus {
+            base: std::cell::Cell::new(0x10_0000),
+            resolve_calls: AtomicUsize::new(0),
+        };
+        let va = GpuVAddr::new(0x2000);
+        let len = ByteLen::new(0x1000);
+
+        let r1 = cache.resolve_slice(va, len, &bus).expect("slice 1");
+        assert_eq!(r1, &[(0x10_2000, 0x1000)]);
+        assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 1);
+
+        bus.base.set(0x20_0000);
+        let r2 = cache.resolve_slice(va, len, &bus).expect("slice 2");
+        assert_eq!(r2, &[(0x20_2000, 0x1000)]);
+        assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 2);
+
+        let r3 = cache.resolve(va, len, &bus).expect("resolve after slice");
+        assert_eq!(&*r3, &[(0x20_2000, 0x1000)]);
+        assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 3);
     }
 }

@@ -1330,6 +1330,13 @@ impl TextureDecodeCache {
             {
                 p.d2i_img_on_dirty_ssbo_tex
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self
+                    .dirty_ssbos
+                    .overlaps_va_with_pending_overlays(key.guest_va, entry.footprint)
+                {
+                    p.d2i_img_on_dirty_ssbo_tex_ovl
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             return None;
         }
@@ -1379,6 +1386,13 @@ impl TextureDecodeCache {
             {
                 p.d2i_img_on_dirty_ssbo_tex
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self
+                    .dirty_ssbos
+                    .overlaps_va_with_pending_overlays(key.guest_va, footprint)
+                {
+                    p.d2i_img_on_dirty_ssbo_tex_ovl
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             return Ok(None);
         }

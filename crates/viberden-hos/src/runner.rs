@@ -457,6 +457,21 @@ impl MultiCoreLockStats {
     }
 }
 
+/// Cumulative guest-mode execution time attributed to a single Horizon `KThread`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuestThreadCpuStat {
+    /// Kernel thread ID (`KThread::thread_id`).
+    pub thread_id: u64,
+    /// Most recent Horizon thread priority (`0..=63`).
+    pub priority: u8,
+    /// Most recent virtual core that executed this thread.
+    pub last_core: u8,
+    /// Guest entry point PC (`KThread::entry`).
+    pub entry_pc: u64,
+    /// Cumulative wall-clock nanoseconds spent in guest execution (`in_guest`).
+    pub run_ns: u64,
+}
+
 /// Structured execution summary returned by [`GuestMachine::run_until_stop`].
 #[derive(Debug, Clone)]
 pub struct RunReport {
@@ -485,6 +500,9 @@ pub struct RunReport {
     /// Compiled JIT block descriptors captured at stop when `RunnerConfig::capture_jit_block_map`
     /// is enabled; empty otherwise.
     pub jit_blocks: Vec<JitBlockMapEntry>,
+    /// Per-guest-thread cumulative `in_guest` CPU time (sorted descending by `run_ns`; empty in
+    /// single-core runners).
+    pub guest_thread_cpu: Vec<GuestThreadCpuStat>,
 }
 
 /// Per-thread architectural execution state tracked by [`GuestMachine`].
@@ -1470,6 +1488,7 @@ where
             code: self.core.code_stats(),
             lock_stats: MultiCoreLockStats::default(),
             jit_blocks,
+            guest_thread_cpu: Vec::new(),
         }
     }
 }
@@ -5117,6 +5136,10 @@ mod tests {
             fast_rep.lock_stats.svc.acquires < 10,
             "fast svc.acquires={}",
             fast_rep.lock_stats.svc.acquires
+        );
+        assert!(
+            !fast_rep.guest_thread_cpu.is_empty(),
+            "guest_thread_cpu should record main thread"
         );
     }
 

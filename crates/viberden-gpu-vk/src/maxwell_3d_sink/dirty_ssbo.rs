@@ -1366,6 +1366,20 @@ impl DirtySsboIndex {
         self.may_overlap_va_lockfree(va, len) && self.records().pages_va().any_on(&[(va, len)])
     }
 
+    /// Whether any GPU-dirty SSBO record overlapping `[va, va + len)` currently carries pending
+    /// CPU/inline overlays (diagnostic for M15 Stage 3 overlay ordering).
+    pub(super) fn overlaps_va_with_pending_overlays(&self, va: u64, len: u64) -> bool {
+        if !self.may_overlap_va_lockfree(va, len) {
+            return false;
+        }
+        let guard = self.records();
+        guard
+            .pages_va()
+            .on(&[(va, len)])
+            .iter()
+            .any(|&id| guard.get(id).is_some_and(|rec| !rec.pending_overlays.is_empty()))
+    }
+
     /// Whether the GPU wrote bytes of this range. Others on their pages do not count.
     pub(super) fn overlaps_exact_va(&self, va: u64, len: u64) -> bool {
         self.may_overlap_va_lockfree(va, len) && self.records().any_exact_va_on(va, len)
@@ -2736,5 +2750,25 @@ mod tests {
             idx.land_gen() > gen_after_restore,
             "push_host_sync_regions must advance land_gen after setting has_pending_syncs"
         );
+    }
+
+    #[test]
+    fn overlaps_va_with_pending_overlays_distinguishes_clean_and_overlaid_records() {
+        let idx = DirtySsboIndex::default();
+        let part = [(0, 0x1000)];
+        idx.insert_dirty_spans(
+            0x4_0000_0000,
+            205,
+            1,
+            &part,
+            &[(0, 64)],
+            &[(0, 0x55_0000, 0x1000)],
+        );
+        assert!(idx.overlaps_va(0x4_0000_0000, 0x1000));
+        assert!(!idx.overlaps_va_with_pending_overlays(0x4_0000_0000, 0x1000));
+
+        assert!(idx.try_record_overlays(&[(0x55_0010, &[1, 2, 3, 4])]));
+        assert!(idx.overlaps_va_with_pending_overlays(0x4_0000_0000, 0x1000));
+        assert!(!idx.overlaps_va_with_pending_overlays(0x4_0001_0000, 0x1000));
     }
 }

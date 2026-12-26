@@ -195,6 +195,7 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) d2i_data_on_dirty_surf: AtomicU64,
     pub(crate) d2i_any_bus_on_dirty_surf: AtomicU64,
     pub(crate) d2i_img_on_dirty_ssbo_tex: AtomicU64,
+    pub(crate) d2i_img_on_dirty_ssbo_tex_ovl: AtomicU64,
     pub(crate) d2i_img_on_dirty_ssbo_desc: AtomicU64,
     pub(crate) d2i_img_on_dirty_ssbo_rt: AtomicU64,
     pub(crate) d2i_inline_writes: AtomicU64,
@@ -523,6 +524,9 @@ impl Vk3dPerfAtomics {
             d2i_data_on_dirty_surf: self.d2i_data_on_dirty_surf.load(Ordering::Relaxed),
             d2i_any_bus_on_dirty_surf: self.d2i_any_bus_on_dirty_surf.load(Ordering::Relaxed),
             d2i_img_on_dirty_ssbo_tex: self.d2i_img_on_dirty_ssbo_tex.load(Ordering::Relaxed),
+            d2i_img_on_dirty_ssbo_tex_ovl: self
+                .d2i_img_on_dirty_ssbo_tex_ovl
+                .load(Ordering::Relaxed),
             d2i_img_on_dirty_ssbo_desc: self.d2i_img_on_dirty_ssbo_desc.load(Ordering::Relaxed),
             d2i_img_on_dirty_ssbo_rt: self.d2i_img_on_dirty_ssbo_rt.load(Ordering::Relaxed),
             d2i_inline_writes: self.d2i_inline_writes.load(Ordering::Relaxed),
@@ -705,6 +709,7 @@ pub struct Vk3dPerfSnapshot {
     pub d2i_data_on_dirty_surf: u64,
     pub d2i_any_bus_on_dirty_surf: u64,
     pub d2i_img_on_dirty_ssbo_tex: u64,
+    pub d2i_img_on_dirty_ssbo_tex_ovl: u64,
     pub d2i_img_on_dirty_ssbo_desc: u64,
     pub d2i_img_on_dirty_ssbo_rt: u64,
     pub d2i_inline_writes: u64,

@@ -1012,6 +1012,7 @@ where
             code: CodeStats::default(),
             lock_stats: crate::runner::MultiCoreLockStats::default(),
             jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         }
     }
 }

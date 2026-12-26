@@ -36,9 +36,9 @@ use crate::preemption::pin_if_asked;
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
 use crate::runner::{
-    IcacheDrain, LockBucketStats, MappingPublisher, MultiCoreLockStats, PendingSvcWriteback,
-    RunReport, RunnerConfig, RunnerError, RunnerQuantumProgress, StopReason, ThreadExecState,
-    build_live_a64_thread_context,
+    GuestThreadCpuStat, IcacheDrain, LockBucketStats, MappingPublisher, MultiCoreLockStats,
+    PendingSvcWriteback, RunReport, RunnerConfig, RunnerError, RunnerQuantumProgress, StopReason,
+    ThreadExecState, build_live_a64_thread_context,
 };
 use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::KernelState;
@@ -576,6 +576,8 @@ struct SharedMultiCoreState<P, I, H> {
     jit_blocks: Vec<JitBlockMapEntry>,
     /// Lock-free scheduling generation table mirrored from `kernel.scheduler().take_dirty_yield_cores()`.
     yield_gens: Arc<YieldGenTable>,
+    /// Cumulative `in_guest` wall-clock nanoseconds executed per guest `KThread`.
+    thread_run_ns: BTreeMap<KernelObjectHandle, GuestThreadCpuStat>,
 }
 
 impl<P, I, H> SharedMultiCoreState<P, I, H> {
@@ -791,6 +793,13 @@ where
                 .or_insert(0);
             *entry = entry.saturating_add(lock_stats.fast_cpunum_hits);
         }
+        let mut guest_thread_cpu: Vec<GuestThreadCpuStat> =
+            self.thread_run_ns.values().copied().collect();
+        guest_thread_cpu.sort_by(|a, b| {
+            b.run_ns
+                .cmp(&a.run_ns)
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
         RunReport {
             stop_reason,
             total_steps: self.total_steps,
@@ -804,6 +813,7 @@ where
             code: self.code_stats,
             lock_stats,
             jit_blocks: std::mem::take(&mut self.jit_blocks),
+            guest_thread_cpu,
         }
     }
 }
@@ -999,6 +1009,7 @@ where
                 code_stats: CodeStats::default(),
                 jit_blocks: Vec::new(),
                 yield_gens: Arc::new(YieldGenTable::new()),
+                thread_run_ns: BTreeMap::new(),
             },
         })
     }
@@ -1578,6 +1589,7 @@ fn run_core_worker<C, E, P, I, H>(
         // When `exp:hos_fast_yield` is active (`fast_svc_enabled`), serve lock-free
         // `GetCurrentProcessorNumber` (0x10) and repeated no-op `SleepThread(0/-1)` (0x0b)
         // without taking `shared.lock()`, never consuming `BREAK_LOOP` outside the lock.
+        let t_guest_enter = Instant::now();
         let mut fast_executed = 0u64;
         let mut cur_tick = tick_now;
         let (halt, executed, local_icache) = loop {
@@ -1663,6 +1675,7 @@ fn run_core_worker<C, E, P, I, H>(
             }
             break (halt, total_exec, local_icache);
         };
+        let guest_elapsed_ns = u64::try_from(t_guest_enter.elapsed().as_nanos()).unwrap_or(u64::MAX);
         flush_fast_counts(&mut local_fast_yield, &mut local_fast_cpunum);
 
         if let Err(err) = apply_icache_to_core(core, &local_icache) {
@@ -1685,6 +1698,30 @@ fn run_core_worker<C, E, P, I, H>(
             wakes.wake(&mut st);
         }
         st.total_steps = st.total_steps.saturating_add(executed);
+        {
+            let thread_meta = st
+                .kernel
+                .objects()
+                .get(run_handle)
+                .ok()
+                .and_then(KObject::as_thread)
+                .map(|t| (t.thread_id, t.priority, t.entry.get()));
+            if let Some((thread_id, priority, entry_pc)) = thread_meta {
+                let stat = st
+                    .thread_run_ns
+                    .entry(run_handle)
+                    .or_insert(GuestThreadCpuStat {
+                        thread_id,
+                        priority,
+                        last_core: core_id,
+                        entry_pc,
+                        run_ns: 0,
+                    });
+                stat.priority = priority;
+                stat.last_core = core_id;
+                stat.run_ns = stat.run_ns.saturating_add(guest_elapsed_ns);
+            }
+        }
         (st.in_guest).code_changed(&local_icache, core_idx, interrupts);
 
         let is_quantum_halt = matches!(halt, HaltReason::TicksExhausted | HaltReason::StepComplete);

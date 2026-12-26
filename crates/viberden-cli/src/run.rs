@@ -4973,7 +4973,7 @@ impl CliPerfTiming {
 
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
-            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) img_dep=({}/{}) d2i=(ds:{} bs:{} is:{}/{}/{} inl:{}/{}/{}({}B/{}B) i2m:{}/{}/{}({}B/{}B)) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} wk_other=(clr={:.1} cp={:.1} ho={:.1} zp={:.1} lst={:.1} sub={:.1}) sub_by=[{}]",
+            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) img_dep=({}/{}) d2i=(ds:{} bs:{} is:{}(ovl:{})/{}/{} inl:{}/{}/{}({}B/{}B) i2m:{}/{}/{}({}B/{}B)) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} wk_other=(clr={:.1} cp={:.1} ho={:.1} zp={:.1} lst={:.1} sub={:.1}) sub_by=[{}]",
             Millis(p.draw_ns),
             Millis(p.draw_pre_ns),
             Millis(p.draw_sh_ns),
@@ -5038,6 +5038,7 @@ impl CliPerfTiming {
             p.d2i_data_on_dirty_surf,
             p.d2i_any_bus_on_dirty_surf,
             p.d2i_img_on_dirty_ssbo_tex,
+            p.d2i_img_on_dirty_ssbo_tex_ovl,
             p.d2i_img_on_dirty_ssbo_desc,
             p.d2i_img_on_dirty_ssbo_rt,
             p.d2i_inline_on_tex,
@@ -11441,6 +11442,32 @@ fn format_svc_top_from_map(
     format_svc_top_line(&counts, max_entries)
 }
 
+fn format_guest_threads_line(
+    stats: &[viberden_hos::GuestThreadCpuStat],
+    max_entries: usize,
+) -> Option<String> {
+    if stats.is_empty() || max_entries == 0 {
+        return None;
+    }
+    let mut out = String::from("guest_threads:");
+    let mut added = 0usize;
+    for stat in stats.iter().take(max_entries) {
+        if stat.run_ns == 0 {
+            continue;
+        }
+        let ms = stat.run_ns as f64 / 1_000_000.0;
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                " tid={}(p{},c{},pc={:#x})={:.1}ms",
+                stat.thread_id, stat.priority, stat.last_core, stat.entry_pc, ms
+            ),
+        );
+        added = added.saturating_add(1);
+    }
+    (added > 0).then_some(out)
+}
+
 fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
     format!(
         "ipc_diag: copy_limit_rejects={} b_trunc={} c_trunc={} max_b={} max_storage_read={} max_storage_write={} stream_reads={} stream_read_bytes={} stream_writes={} stream_write_bytes={} partial_write_faults={} video_resume_failures={}\n",
@@ -15115,6 +15142,7 @@ fn build_run_report(
         code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
     }
 }
 
@@ -19409,6 +19437,11 @@ fn log_run_stop_with_swapchain(
             && let Some(svc_top) = format_svc_top_from_map(&report.svc_histogram, 10)
         {
             write_res = writer.write_config_line(&format!("[Stop] {svc_top}"));
+        }
+        if write_res.is_ok()
+            && let Some(gthreads) = format_guest_threads_line(&report.guest_thread_cpu, 8)
+        {
+            write_res = writer.write_config_line(&format!("[Stop] {gthreads}"));
         }
     }
     if write_res.is_ok()
@@ -23856,6 +23889,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         let json = super::format_run_report_json(
             &resolved,
@@ -24023,6 +24057,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         let mut zero_gpu = super::CliGpuExecDiagnostics::new(false);
         zero_gpu.pipelines_evicted = 9;
@@ -27571,6 +27606,7 @@ mod tests {
             d2i_data_on_dirty_surf: 1,
             d2i_any_bus_on_dirty_surf: 2,
             d2i_img_on_dirty_ssbo_tex: 4,
+            d2i_img_on_dirty_ssbo_tex_ovl: 3,
             d2i_img_on_dirty_ssbo_desc: 9,
             d2i_img_on_dirty_ssbo_rt: 5,
             d2i_inline_on_tex: 6,
@@ -27591,7 +27627,9 @@ mod tests {
         );
         assert!(vk_line.contains("img_dep=(3/7)"), "{vk_line}");
         assert!(
-            vk_line.contains("d2i=(ds:1 bs:2 is:4/9/5 inl:6/7/10(256B/64B) i2m:1/2/3(512B/128B))"),
+            vk_line.contains(
+                "d2i=(ds:1 bs:2 is:4(ovl:3)/9/5 inl:6/7/10(256B/64B) i2m:1/2/3(512B/128B))"
+            ),
             "{vk_line}"
         );
         assert_eq!(super::Millis(40_000).to_string(), "0.0");
@@ -29065,6 +29103,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let vk_val_diag = super::CliGpuExecDiagnostics::new(true);
@@ -29243,6 +29282,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let mut dump_err_diag = clean_diag.clone();
@@ -31729,6 +31769,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let summary = super::RunArtifactSummary {
@@ -34272,6 +34313,27 @@ mod tests {
             super::format_svc_top_line(&svc_counts, 2).unwrap(),
             "svc_top: total=100 0x34(WaitForAddress)=60(60.0%) 0x0b(SleepThread)=30(30.0%)"
         );
+        assert_eq!(super::format_guest_threads_line(&[], 8), None);
+        let gthreads = [
+            viberden_hos::GuestThreadCpuStat {
+                thread_id: 7,
+                priority: 44,
+                last_core: 0,
+                entry_pc: 0x800_1000,
+                run_ns: 12_500_000,
+            },
+            viberden_hos::GuestThreadCpuStat {
+                thread_id: 9,
+                priority: 55,
+                last_core: 5,
+                entry_pc: 0x811_038c,
+                run_ns: 0,
+            },
+        ];
+        assert_eq!(
+            super::format_guest_threads_line(&gthreads, 8).unwrap(),
+            "guest_threads: tid=7(p44,c0,pc=0x8001000)=12.5ms"
+        );
     }
 
     #[test]
@@ -36735,6 +36797,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         report.svc_histogram.insert(0x21, 7);
         report.svc_histogram.insert(0x26, 1);
@@ -36974,6 +37037,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         finish_run_session_artifacts(
             &empty_args,
@@ -37022,6 +37086,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         finish_run_session_artifacts(
             &clean_args,
@@ -38193,6 +38258,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         let mut text = String::new();
         super::append_text_gpu_exec_diag(&mut text, &report, Some(&gpu_diag));
@@ -38610,6 +38676,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         super::log_run_stop_with_swapchain(
             log_arc.as_ref(),
@@ -39124,6 +39191,7 @@ mod tests {
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
         jit_blocks: Vec::new(),
+        guest_thread_cpu: Vec::new(),
         };
         finish_run_session_artifacts(
             &args,

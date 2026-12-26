@@ -621,6 +621,39 @@ impl DirtyRecords {
         Some(AddedReportPhys::Multi(new_phys))
     }
 
+    /// Updates exact dirty spans for a whole-page-registered report without computing or
+    /// allocating physical byte deltas; returns `Some(true)` only when the exact span grew.
+    pub(super) fn extend_report_exact_span_no_phys(
+        &mut self,
+        content_id: u64,
+        span: (u64, u64),
+    ) -> Option<bool> {
+        let place = self.place_of(content_id)?;
+        let record = self.list.get_mut(place)?;
+        if span.0 >= span.1 || spans::covers(&record.exact_dirty_spans, span) {
+            return Some(false);
+        }
+        if let &[(0, _frame, 0x1000)] = record.phys_segments.as_ref()
+            && let Some(last) = record.exact_dirty_spans.last_mut()
+            && span.0 >= last.1
+        {
+            if span.0 == last.1 {
+                last.1 = span.1;
+            } else {
+                record.exact_dirty_spans.push(span);
+            }
+            record.exact_phys_ranges = OnceCell::new();
+            return Some(true);
+        }
+        let new_bytes = spans::without(&[span], &record.exact_dirty_spans);
+        if new_bytes.is_empty() {
+            return Some(false);
+        }
+        spans::merge(&mut record.exact_dirty_spans, &new_bytes);
+        record.exact_phys_ranges = OnceCell::new();
+        Some(true)
+    }
+
     /// The only record with the byte at `address` on its pages, with the offset of that byte in its
     /// window and how many follow in one piece.
     pub(super) fn sole_at(&self, address: u64) -> Option<(&DirtySsboRecord, u64, u64)> {

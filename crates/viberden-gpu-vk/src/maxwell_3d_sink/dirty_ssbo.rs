@@ -1215,10 +1215,19 @@ impl DirtySsboIndex {
             if cleared_overlay {
                 self.publish_overlays(&guard);
             }
-            let new_phys = guard.extend_report_exact_span(content_id, span)?;
-            if !new_phys.is_empty() {
-                let _ = self.next_mutation_gen();
-            }
+            let new_phys = if whole_page_registered {
+                let grew = guard.extend_report_exact_span_no_phys(content_id, span)?;
+                if grew {
+                    let _ = self.next_mutation_gen();
+                }
+                AddedReportPhys::Empty
+            } else {
+                let new_phys = guard.extend_report_exact_span(content_id, span)?;
+                if !new_phys.is_empty() {
+                    let _ = self.next_mutation_gen();
+                }
+                new_phys
+            };
             let landing = early_landing.then(|| {
                 if whole_page_registered {
                     Arc::from([(frame, REPORT_PAGE_BYTES)])
@@ -2274,6 +2283,24 @@ mod tests {
         assert!(!dup.is_new_record);
         assert!(dup.new_phys.is_empty());
         assert_eq!(idx.mutation_gen(), gen_before_dup);
+
+        // Whole-page-registered record skips building `new_phys`, still bumps `mutation_gen` only
+        // when the exact span grows, and preserves exact overlap tracking.
+        idx.set_whole_page_report(20, true);
+        let gen_before_whole = idx.mutation_gen();
+        let whole_grow = idx
+            .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x80, 0x90), 5, true)
+            .expect("whole-page report should grow in place");
+        assert!(whole_grow.whole_page_registered);
+        assert!(whole_grow.new_phys.is_empty());
+        assert!(idx.mutation_gen() > gen_before_whole);
+        assert!(idx.overlaps_exact_va(VA_PAGE + 0x80, 0x10));
+        let gen_before_whole_dup = idx.mutation_gen();
+        let whole_dup = idx
+            .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x80, 0x90), 6, true)
+            .expect("duplicate whole-page span should succeed");
+        assert!(whole_dup.new_phys.is_empty());
+        assert_eq!(idx.mutation_gen(), gen_before_whole_dup);
     }
 
     #[test]

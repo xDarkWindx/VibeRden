@@ -1741,6 +1741,10 @@ impl WorkerState {
         let tex_2: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 2];
         let tex_3: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 3];
         let tex_4: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 4];
+        let tex_5: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 5];
+        let tex_6: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 6];
+        let tex_7: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 7];
+        let tex_8: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 8];
         let tex_heap: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)>;
         let textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)] = match total_norm_tex
         {
@@ -1784,9 +1788,117 @@ impl WorkerState {
                     &[]
                 }
             }
+            5 => {
+                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                ) {
+                    tex_5 = [
+                        make_tex(t0),
+                        make_tex(t1),
+                        make_tex(t2),
+                        make_tex(t3),
+                        make_tex(t4),
+                    ];
+                    &tex_5
+                } else {
+                    &[]
+                }
+            }
+            6 => {
+                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) = (
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                ) {
+                    tex_6 = [
+                        make_tex(t0),
+                        make_tex(t1),
+                        make_tex(t2),
+                        make_tex(t3),
+                        make_tex(t4),
+                        make_tex(t5),
+                    ];
+                    &tex_6
+                } else {
+                    &[]
+                }
+            }
+            7 => {
+                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5), Some(t6)) = (
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                ) {
+                    tex_7 = [
+                        make_tex(t0),
+                        make_tex(t1),
+                        make_tex(t2),
+                        make_tex(t3),
+                        make_tex(t4),
+                        make_tex(t5),
+                        make_tex(t6),
+                    ];
+                    &tex_7
+                } else {
+                    &[]
+                }
+            }
+            8 => {
+                if let (
+                    Some(t0),
+                    Some(t1),
+                    Some(t2),
+                    Some(t3),
+                    Some(t4),
+                    Some(t5),
+                    Some(t6),
+                    Some(t7),
+                ) = (
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                ) {
+                    tex_8 = [
+                        make_tex(t0),
+                        make_tex(t1),
+                        make_tex(t2),
+                        make_tex(t3),
+                        make_tex(t4),
+                        make_tex(t5),
+                        make_tex(t6),
+                        make_tex(t7),
+                    ];
+                    &tex_8
+                } else {
+                    &[]
+                }
+            }
             _ => {
                 let mut v = Vec::with_capacity(total_norm_tex);
-                v.extend(tex_iter.map(make_tex));
+                for bank in req.normal_tex_banks.iter().flatten() {
+                    for t in bank.iter() {
+                        v.push(make_tex(t));
+                    }
+                }
+                for t in &req.normal_textures {
+                    v.push(make_tex(t));
+                }
                 tex_heap = v;
                 &tex_heap
             }

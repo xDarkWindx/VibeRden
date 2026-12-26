@@ -364,9 +364,10 @@ pub struct VkMaxwell3dSink {
     has_optimistic_snapshots: bool,
     mirror: SurfaceMirror,
     cached_mirror_epoch: u64,
-    last_pre_land_mirror_epoch: u64,
+    last_pre_land_topology_epoch: u64,
+    last_pre_land_land_epoch: u64,
     pre_land_under_budget: bool,
-    pre_land_clean_keys: FxHashSet<ResidentSurfaceKey>,
+    pre_land_clean_keys: FxHashMap<ResidentSurfaceKey, (u64, (u64, u64))>,
     /// By image: its pages, which are as the surface left them, and how far the writes to watched
     /// pages were when that was found. Many draws of a frame sample the same few surfaces.
     validated_clean_surfaces: FxHashMap<u64, ValidatedSurface>,
@@ -638,9 +639,10 @@ impl VkMaxwell3dSink {
             has_optimistic_snapshots: false,
             mirror: SurfaceMirror::default(),
             cached_mirror_epoch: 0,
-            last_pre_land_mirror_epoch: 0,
+            last_pre_land_topology_epoch: 0,
+            last_pre_land_land_epoch: 0,
             pre_land_under_budget: false,
-            pre_land_clean_keys: FxHashSet::default(),
+            pre_land_clean_keys: FxHashMap::default(),
             validated_clean_surfaces: FxHashMap::default(),
             swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
             queued_frames: Arc::default(),
@@ -1398,6 +1400,10 @@ impl VkMaxwell3dSink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.cached_mirror_epoch = 0;
+        self.last_pre_land_topology_epoch = 0;
+        self.last_pre_land_land_epoch = 0;
+        self.pre_land_under_budget = false;
+        self.pre_land_clean_keys.clear();
         self.has_optimistic_snapshots = false;
         self.mirror = SurfaceMirror::default();
         self.cached_bindless_heap = None;
@@ -1901,6 +1907,10 @@ impl VkMaxwell3dSink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.cached_mirror_epoch = 0;
+        self.last_pre_land_topology_epoch = 0;
+        self.last_pre_land_land_epoch = 0;
+        self.pre_land_under_budget = false;
+        self.pre_land_clean_keys.clear();
         self.has_optimistic_snapshots = false;
         self.mirror = SurfaceMirror::default();
         self.cached_bindless_heap = None;

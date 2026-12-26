@@ -580,6 +580,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             }
         }
         self.cbuf_read_cache.on_inline_cbuf_writes(writes);
+        self.image_inline_page_epochs.record_writes(writes);
         self.ssbo_content_cache.on_inline_cbuf_writes(writes);
     }
 
@@ -1013,7 +1014,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         .storage_image_extended_formats_supported
                         .load(Ordering::Acquire);
                     Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
-                    let geom = match self.prepare_resident_draw_geometry(
+                    let mut geom = match self.prepare_resident_draw_geometry(
                         cmd,
                         &payload_arc.vertex_layout,
                         Some(&payload_arc.stream_attr_ends),
@@ -1022,6 +1023,27 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     ) {
                         Ok(g) => g,
                         Err(e) => {
+                            self.scratch_cbufs = cbufs;
+                            self.recycle_fetched_ssbos(fetched_ssbos);
+                            if let Some(bo) = blend_override {
+                                self.scratch_blend_states = bo;
+                            }
+                            self.keep_draw_preamble(cached);
+                            return Err(e);
+                        }
+                    };
+                    geom.tex_handles = match self.prepare_resident_draw_tex_handles(
+                        cmd,
+                        cached.ctx.via_header_index,
+                        &payload_arc.vs_tr.resources.textures_2d,
+                        &payload_arc.fs_tr.resources.textures_2d,
+                        &cbufs,
+                        bus,
+                    ) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            self.scratch_vertex_buffers = geom.vertex_buffers;
+                            self.scratch_resident_vbs = geom.resident_vbs;
                             self.scratch_cbufs = cbufs;
                             self.recycle_fetched_ssbos(fetched_ssbos);
                             if let Some(bo) = blend_override {
@@ -1701,7 +1723,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     Box::new(new_cache)
                 };
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
-                let geom = match self.prepare_resident_draw_geometry(
+                let mut geom = match self.prepare_resident_draw_geometry(
                     cmd,
                     &payload_for_draw.vertex_layout,
                     Some(&payload_for_draw.stream_attr_ends),
@@ -1710,6 +1732,24 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 ) {
                     Ok(g) => g,
                     Err(e) => {
+                        self.scratch_cbufs = cbufs;
+                        self.recycle_fetched_ssbos(fetched_ssbos);
+                        self.keep_draw_preamble(cached);
+                        return Err(e);
+                    }
+                };
+                geom.tex_handles = match self.prepare_resident_draw_tex_handles(
+                    cmd,
+                    cached.ctx.via_header_index,
+                    &payload_for_draw.vs_tr.resources.textures_2d,
+                    &payload_for_draw.fs_tr.resources.textures_2d,
+                    &cbufs,
+                    bus,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.scratch_vertex_buffers = geom.vertex_buffers;
+                        self.scratch_resident_vbs = geom.resident_vbs;
                         self.scratch_cbufs = cbufs;
                         self.recycle_fetched_ssbos(fetched_ssbos);
                         self.keep_draw_preamble(cached);
@@ -1745,7 +1785,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 return res;
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
-            let geom = match self.prepare_resident_draw_geometry(
+            let mut geom = match self.prepare_resident_draw_geometry(
                 cmd,
                 &vertex_layout,
                 None,
@@ -1754,6 +1794,27 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             ) {
                 Ok(g) => g,
                 Err(e) => {
+                    self.scratch_cbufs = cbufs;
+                    self.recycle_fetched_ssbos(fetched_ssbos);
+                    self.scratch_vertex_layout = vertex_layout;
+                    self.scratch_blend_states = blend_states;
+                    self.scratch_ctx_rts = ctx.rts;
+                    self.scratch_ctx_formats = ctx.formats;
+                    return Err(e);
+                }
+            };
+            geom.tex_handles = match self.prepare_resident_draw_tex_handles(
+                cmd,
+                ctx.via_header_index,
+                &vs_tr.resources.textures_2d,
+                &fs_tr.resources.textures_2d,
+                &cbufs,
+                bus,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.scratch_vertex_buffers = geom.vertex_buffers;
+                    self.scratch_resident_vbs = geom.resident_vbs;
                     self.scratch_cbufs = cbufs;
                     self.recycle_fetched_ssbos(fetched_ssbos);
                     self.scratch_vertex_layout = vertex_layout;

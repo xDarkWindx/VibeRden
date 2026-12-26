@@ -12,10 +12,10 @@ use std::time::Instant;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot};
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite};
 use viberden_policy::GpuResidencyMode;
-use viberden_shader::ShaderStage;
+use viberden_shader::{ShaderStage, Texture2dBinding};
 use viberden_types::{ByteLen, GpuVAddr};
 
-use super::VkMaxwell3dSink;
+use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
 use super::cbufs::fetch_compute_cbufs_cached_into;
 use super::compute_ssbos::{DispatchSsbos, SsboLookup, WrittenWindow};
 use super::dirty_ssbo::ssbo_producer_id;
@@ -23,7 +23,9 @@ use super::geometry::{
     GeomEpochSnapshot, fetch_draw_vertex_buffers_cached_into, resolve_worker_draw_kind_cached,
 };
 use super::ssbos::StageSsboAcc;
+use super::state::first_stage;
 use super::texel_windows::{buffer_images, kept_bindings};
+use super::textures::read_stage_tex_handles;
 use super::worker::{ActiveSessionKey, CbufData, WorkerDrawKind};
 use super::written_ssbos::others;
 use super::zpass_reports::PAGE_BYTES;
@@ -35,8 +37,16 @@ use crate::maxwell_3d::{
 };
 use crate::maxwell_3d_state::ListRestart;
 
-/// Pre-resolved vertex and index geometry handed from the Data phase to the Image phase for a
-/// resident 3D draw.
+/// Pre-resolved stage texture handles (`(tic_index, tsc_index)`) read in the Data phase using
+/// `CbufReadCache` so `ImageStage` never touches `cbuf_read_cache`.
+#[derive(Default)]
+pub(super) struct PreparedDrawTexHandles {
+    pub(super) vs: Vec<(u32, u32)>,
+    pub(super) fs: Vec<(u32, u32)>,
+}
+
+/// Pre-resolved vertex and index geometry (plus stage texture handles) handed from the Data phase
+/// to the Image phase for a resident 3D draw.
 pub(super) struct PreparedDrawGeometry {
     pub(super) kind: WorkerDrawKind,
     pub(super) resident_ib: Option<(u64, u64, u64)>,
@@ -44,6 +54,7 @@ pub(super) struct PreparedDrawGeometry {
     pub(super) vertex_buffers: Vec<(u32, Vec<u8>)>,
     pub(super) resident_vbs: Vec<(u32, u64, u64, u64)>,
     pub(super) host_restart: ListRestart,
+    pub(super) tex_handles: PreparedDrawTexHandles,
 }
 
 /// Pre-resolved shader, constant-buffer, and SSBO state handed from the Data phase to the Image
@@ -138,7 +149,63 @@ impl VkMaxwell3dSink {
             vertex_buffers,
             resident_vbs,
             host_restart,
+            tex_handles: PreparedDrawTexHandles::default(),
         })
+    }
+
+    /// Reads vertex/mesh and fragment stage texture handles in the Data phase via `cbuf_read_cache`
+    /// so `resident_draw` (`ImageStage`) never touches `CbufReadCache`.
+    pub(super) fn prepare_resident_draw_tex_handles(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        via_header_index: bool,
+        vs_textures: &[Texture2dBinding],
+        fs_textures: &[Texture2dBinding],
+        cbufs: &[(ShaderStage, u32, CbufData)],
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<PreparedDrawTexHandles, GpuExecError> {
+        let root_tables = cmd.native_root_tables.as_deref();
+        let mut vs = std::mem::take(&mut self.scratch_tex_handles_vs);
+        let mut fs = std::mem::take(&mut self.scratch_tex_handles_fs);
+        vs.clear();
+        fs.clear();
+        if !vs_textures.is_empty()
+            && let Err(err) = read_stage_tex_handles(
+                first_stage(cmd),
+                vs_textures,
+                &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
+                cbufs,
+                root_tables,
+                cmd.bindless_texture_cb_slot,
+                via_header_index,
+                Some(&mut self.cbuf_read_cache),
+                bus,
+                &mut vs,
+            )
+        {
+            self.scratch_tex_handles_vs = vs;
+            self.scratch_tex_handles_fs = fs;
+            return Err(err);
+        }
+        if !fs_textures.is_empty()
+            && let Err(err) = read_stage_tex_handles(
+                ShaderStage::Fragment,
+                fs_textures,
+                &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
+                cbufs,
+                root_tables,
+                cmd.bindless_texture_cb_slot,
+                via_header_index,
+                Some(&mut self.cbuf_read_cache),
+                bus,
+                &mut fs,
+            )
+        {
+            self.scratch_tex_handles_vs = vs;
+            self.scratch_tex_handles_fs = fs;
+            return Err(err);
+        }
+        Ok(PreparedDrawTexHandles { vs, fs })
     }
 
     /// Runs the Data phase of a resident compute dispatch (shader prep, constant buffers, and

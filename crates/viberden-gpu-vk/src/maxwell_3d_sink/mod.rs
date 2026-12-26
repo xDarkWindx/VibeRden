@@ -302,6 +302,9 @@ pub struct VkMaxwell3dSink {
     ssbo_content_cache: SsboContentCache,
     geom_buffer_cache: GeomBufferCache,
     cbuf_read_cache: CbufReadCache,
+    /// Image-phase mirror of inline cbuf page epochs so `ImageStage` validates texture/descriptor
+    /// memoization without touching `cbuf_read_cache` (M15 Stage 2).
+    image_inline_page_epochs: cbufs::InlinePageEpochTable,
     scratch_buffers: DrawScratchBuffers,
     shader_bytecode_cache: ShaderBytecodeCache,
     shader_translation_cache: FxHashMap<ShaderCacheKey, CachedShaderTranslation>,
@@ -451,7 +454,8 @@ pub struct VkMaxwell3dSink {
     submit_seq: u64,
     /// True when any submit-dependent cache was read or updated since the last submit/sync boundary.
     caches_used_since_sync: bool,
-    scratch_tex_handles: Vec<(u32, u32)>,
+    scratch_tex_handles_vs: Vec<(u32, u32)>,
+    scratch_tex_handles_fs: Vec<(u32, u32)>,
     resident_write_seq: u64,
     cached_bindless_heap: Option<CachedBindlessHeapState>,
     /// What `cached_bindless_heap` says of the card's heap is on the way to it. Still set when the
@@ -589,6 +593,7 @@ impl VkMaxwell3dSink {
             ssbo_content_cache,
             geom_buffer_cache,
             cbuf_read_cache,
+            image_inline_page_epochs: cbufs::InlinePageEpochTable::default(),
             texture_cache,
             scratch_buffers: DrawScratchBuffers::default(),
             shader_bytecode_cache: ShaderBytecodeCache::default(),
@@ -734,7 +739,8 @@ impl VkMaxwell3dSink {
             descriptor_pool_cache,
             submit_seq: 0,
             caches_used_since_sync: false,
-            scratch_tex_handles: Vec::new(),
+            scratch_tex_handles_vs: Vec::new(),
+            scratch_tex_handles_fs: Vec::new(),
             resident_write_seq: 0,
             cached_bindless_heap: None,
             heap_unsent: false,

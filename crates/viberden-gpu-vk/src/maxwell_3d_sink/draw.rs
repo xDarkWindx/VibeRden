@@ -51,7 +51,7 @@ use super::textures::{
     ResidentTexLookupCtx, StageWatchedEpochs, WatchedDescWord, common_sample_grid,
     compute_integer_tex_masks, compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
     fetch_maxwell_textures_2d_inner_diag, is_sint_vk_format, is_uint_vk_format,
-    read_stage_tex_handles, resolve_tic_texture, tic_dirty_overlap_phys_ranges,
+    resolve_tic_texture, tic_dirty_overlap_phys_ranges,
     validate_desc_words,
 };
 use super::tic::{
@@ -547,6 +547,7 @@ impl VkMaxwell3dSink {
             mut vertex_buffers,
             mut resident_vbs,
             host_restart,
+            tex_handles,
         } = geom;
         let (
             vs_key_ref,
@@ -900,7 +901,7 @@ impl VkMaxwell3dSink {
         let root_tables = cmd.native_root_tables.as_deref();
         let cur_global_tex = bus.global_write_epoch();
         let cur_non_inline_tex = bus.non_inline_write_epoch();
-        let cur_inline_seq_tex = self.cbuf_read_cache.inline_page_epochs.seq();
+        let cur_inline_seq_tex = self.image_inline_page_epochs.seq();
         let cur_armed_tex = bus.armed_invalidation_epoch();
         let cur_evict_gen = self.texture_cache.eviction_gen;
         self.draw_seq = self.draw_seq.wrapping_add(1);
@@ -911,7 +912,6 @@ impl VkMaxwell3dSink {
         let [vs_bank_memo, fs_bank_memo] = &mut self.stage_tex_bank_memo;
         let [vs_bank_seen, fs_bank_seen] = &mut self.stage_tex_bank_seen;
         let allow_bank_arc = !is_verify_mode && storage_img_ranges.is_empty();
-        let mut stage_handles = std::mem::take(&mut self.scratch_tex_handles);
         let mut raw_watched = std::mem::take(&mut self.scratch_raw_watched);
         let mut raw_watched_regs = std::mem::take(&mut self.scratch_raw_watched_regions);
         let mut raw_watched_pages = std::mem::take(&mut self.scratch_raw_watched_pages);
@@ -925,7 +925,16 @@ impl VkMaxwell3dSink {
             0
         };
         let use_snap_map_tex = self.cached_mirror_epoch != 0 && surfaces.are_current();
-        for (bank, bank_memo, bank_seen, stage, bindings, shader_key_opt, stage_cbufs) in [
+        for (
+            bank,
+            bank_memo,
+            bank_seen,
+            stage,
+            bindings,
+            shader_key_opt,
+            stage_cbufs,
+            stage_handles,
+        ) in [
             (
                 &mut vs_bank,
                 vs_bank_memo,
@@ -934,6 +943,7 @@ impl VkMaxwell3dSink {
                 &vs_tr_ref.resources.textures_2d,
                 vs_key_ref,
                 &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
+                tex_handles.vs.as_slice(),
             ),
             (
                 &mut fs_bank,
@@ -943,23 +953,12 @@ impl VkMaxwell3dSink {
                 &fs_tr_ref.resources.textures_2d,
                 fs_key_ref,
                 &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
+                tex_handles.fs.as_slice(),
             ),
         ] {
             if bindings.is_empty() {
                 continue;
             }
-            read_stage_tex_handles(
-                stage,
-                bindings,
-                stage_cbufs,
-                &cbufs,
-                root_tables,
-                cmd.bindless_texture_cb_slot,
-                ctx.via_header_index,
-                Some(&mut self.cbuf_read_cache),
-                bus,
-                &mut stage_handles,
-            )?;
             let stage_memo_hash = if !is_verify_mode && let Some(sk) = shader_key_opt {
                 use std::hash::{Hash, Hasher};
                 let mut h = crate::resident_surfaces::FxHasher::default();
@@ -979,7 +978,7 @@ impl VkMaxwell3dSink {
                 && let Some(m) = bank_memo.get_mut(&mh)
             {
                 let base_key_ok = m.shader_key == *sk
-                    && m.handles.as_ref() == stage_handles.as_slice()
+                    && m.handles.as_ref() == stage_handles
                     && m.tic_pool == cmd.tic_pool
                     && m.tsc_pool == cmd.tsc_pool
                     && m.via_header_index == ctx.via_header_index
@@ -1263,7 +1262,7 @@ impl VkMaxwell3dSink {
                                 m.watched_va_max.saturating_sub(m.watched_va_min),
                             ))
                         || !m.watched_ranges.iter().any(|(va, len)| {
-                            self.cbuf_read_cache.overlaps_dirty_va(va.get(), len.get())
+                            self.dirty_ssbos.overlaps_exact_va(va.get(), len.get())
                         }));
                 if ssbo_clean && has_dirty_ssbos {
                     m.clean_dirty_ssbo_gen = cur_dirty_ssbo_gen;
@@ -1343,7 +1342,7 @@ impl VkMaxwell3dSink {
                             && non_inline_same
                             && (cur_inline_seq_tex == m.inline_page_seq
                                 || m.watched_region_epochs.inline_clean_since(
-                                    &self.cbuf_read_cache.inline_page_epochs,
+                                    &self.image_inline_page_epochs,
                                     m.inline_page_seq,
                                 )))
                     {
@@ -1368,7 +1367,7 @@ impl VkMaxwell3dSink {
                             && !m.desc_region_epochs.is_empty()
                             && tex_armed_clean
                             && m.desc_region_epochs.inline_clean_since(
-                                &self.cbuf_read_cache.inline_page_epochs,
+                                &self.image_inline_page_epochs,
                                 m.inline_page_seq,
                             )
                         {
@@ -1385,7 +1384,7 @@ impl VkMaxwell3dSink {
                                 && !m.desc_region_epochs.is_empty()
                                 && ((non_inline_same
                                     && m.desc_region_epochs.inline_clean_since(
-                                        &self.cbuf_read_cache.inline_page_epochs,
+                                        &self.image_inline_page_epochs,
                                         m.inline_page_seq,
                                     ))
                                     || m.desc_region_epochs.is_valid(bus)))
@@ -1680,9 +1679,9 @@ impl VkMaxwell3dSink {
                 Some(&mut self.last_vk_error),
                 capture_memo.then_some(&mut raw_watched),
                 capture_memo.then_some(&mut watched_epochs),
-                Some(&stage_handles),
+                Some(stage_handles),
                 (!is_verify_mode).then_some(&mut self.descriptor_pool_cache),
-                Some(&self.cbuf_read_cache.inline_page_epochs),
+                Some(&self.image_inline_page_epochs),
                 is_verify_mode,
             )?;
             let skipped_now = res_tex_ctx.skipped_stale_resident;
@@ -1831,7 +1830,7 @@ impl VkMaxwell3dSink {
                     && (watched_ranges.is_empty() || !watched_region_epochs.is_empty())
                     && (!has_dirty_ssbos
                         || !watched_ranges.iter().any(|(va, len)| {
-                            self.cbuf_read_cache.overlaps_dirty_va(va.get(), len.get())
+                            self.dirty_ssbos.overlaps_exact_va(va.get(), len.get())
                         }))
                 {
                     let all_uploaded = fetched_stage.iter().all(|t| {
@@ -2036,7 +2035,7 @@ impl VkMaxwell3dSink {
                         tex_cache_eviction_gen: self.texture_cache.eviction_gen,
                         all_uploaded,
                         active_write_ranges: saved_write_ranges,
-                        handles: Box::from(stage_handles.as_slice()),
+                        handles: Box::from(stage_handles),
                         armed_invalidation_epoch,
                         tex_armed_invalidation_epoch,
                         all_static_tex_armed,
@@ -2136,7 +2135,8 @@ impl VkMaxwell3dSink {
                 Ok(())
             })?;
         }
-        self.scratch_tex_handles = stage_handles;
+        self.scratch_tex_handles_vs = tex_handles.vs;
+        self.scratch_tex_handles_fs = tex_handles.fs;
         self.scratch_raw_watched = raw_watched;
         self.scratch_raw_watched_regions = raw_watched_regs;
         self.scratch_raw_watched_pages = raw_watched_pages;
@@ -2178,7 +2178,7 @@ impl VkMaxwell3dSink {
                         &active_write_ranges,
                         general_feedback,
                         self.submit_seq,
-                        Some(&self.cbuf_read_cache.inline_page_epochs),
+                        Some(&self.image_inline_page_epochs),
                         bus,
                     )
                 }
@@ -2664,7 +2664,7 @@ impl VkMaxwell3dSink {
                             &patch,
                             (cmd.tic_pool, cmd.tsc_pool),
                             self.submit_seq,
-                            self.cbuf_read_cache.inline_page_epochs.seq(),
+                            self.image_inline_page_epochs.seq(),
                             bus,
                         );
                         if res_tex_ctx.any_clean_resident_hit || res_tex_ctx.skipped_stale_resident
@@ -2783,7 +2783,7 @@ impl VkMaxwell3dSink {
                     let pre_writes = WritesSeen::now(bus);
                     let pre_global = bus.global_write_epoch();
                     let pre_non_inline = bus.non_inline_write_epoch();
-                    let pre_inline_seq = self.cbuf_read_cache.inline_page_epochs.seq();
+                    let pre_inline_seq = self.image_inline_page_epochs.seq();
                     let pre_armed = bus.armed_invalidation_epoch();
                     let (pre_tic_ep, tic_page_stamps) = if cmd.tic_pool.address.get() != 0 {
                         let ep = bus.region_write_epoch_for_gpu_range(

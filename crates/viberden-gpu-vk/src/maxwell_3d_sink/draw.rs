@@ -1348,6 +1348,25 @@ impl VkMaxwell3dSink {
                         m.submit_seq = self.submit_seq;
                         true
                     } else if m.desc_pages_volatile {
+                        let tex_armed_clean = (m.tex_region_epochs.is_empty()
+                            && m.tex_armed_region_epochs.is_empty()
+                            && m.tex_page_stamps.is_empty())
+                            || (m.tex_armed_invalidation_epoch.is_some()
+                                && cur_armed_tex == m.tex_armed_invalidation_epoch);
+                        if same_submit
+                            && m.desc_words_valid
+                            && non_inline_same
+                            && !m.desc_region_epochs.is_empty()
+                            && tex_armed_clean
+                            && m.desc_region_epochs.inline_clean_since(
+                                &self.cbuf_read_cache.inline_page_epochs,
+                                m.inline_page_seq,
+                            )
+                        {
+                            m.global_write_epoch = cg;
+                            m.inline_page_seq = cur_inline_seq_tex;
+                            true
+                        } else {
                         self.perf
                             .tex_memo_slow_coherent
                             .fetch_add(1, Ordering::Relaxed);
@@ -1416,6 +1435,7 @@ impl VkMaxwell3dSink {
                             recovered_ok
                         } else {
                             false
+                        }
                         }
                     } else if (m.armed_invalidation_epoch.is_some()
                         && !m.watched_armed_region_epochs.is_empty()
@@ -1653,6 +1673,7 @@ impl VkMaxwell3dSink {
                 capture_memo.then_some(&mut watched_epochs),
                 Some(&stage_handles),
                 (!is_verify_mode).then_some(&mut self.descriptor_pool_cache),
+                Some(&self.cbuf_read_cache.inline_page_epochs),
                 is_verify_mode,
             )?;
             let skipped_now = res_tex_ctx.skipped_stale_resident;
@@ -2095,6 +2116,7 @@ impl VkMaxwell3dSink {
                     Some(&mut self.scratch_buffers),
                     Some(&mut res_tex_ctx),
                     Some(&mut self.last_vk_error),
+                    None,
                     None,
                     None,
                     None,

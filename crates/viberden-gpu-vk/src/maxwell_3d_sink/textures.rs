@@ -18,11 +18,12 @@ use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::bindless_heap::{CachedHeapCandidateSlot, CachedHeapMipChainCandidate, CoveredTexture};
 use super::cbufs::{
-    CbufReadCache, read_cbuf_word, read_native_root_table_word, stage_const_buffers,
+    CbufReadCache, InlinePageEpochTable, read_cbuf_word, read_native_root_table_word,
+    stage_const_buffers,
 };
 use super::descriptor_cache::{
     CachedResidentTexFast, CachedResidentTexFastSource, CachedStaticTexFast, CachedTicSlot,
-    DescriptorPoolCache, tic_raw_address_is_unmapped,
+    DescPoolEpochs, DescriptorPoolCache, tic_raw_address_is_unmapped,
 };
 use super::handles::VkMaxwell3dLandHandle;
 use super::ranges::PhysRangeCache;
@@ -446,6 +447,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner(
         None,
         None,
         None,
+        None,
         true,
     )
 }
@@ -688,6 +690,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
     mut out_watched_epochs: Option<&mut StageWatchedEpochs<'_>>,
     pre_read_handles: Option<&[(u32, u32)]>,
     mut desc_pool_cache: Option<&mut DescriptorPoolCache>,
+    inline_epochs: Option<&InlinePageEpochTable>,
     is_verify_mode: bool,
 ) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
     if bindings.is_empty() {
@@ -699,6 +702,12 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
         .as_deref_mut()
         .and_then(|pc| pc.sync_mapping(bus));
     let dirty_ssbos_arc = cache.as_deref().map(|c| Arc::clone(&c.dirty_ssbos));
+    let mut pool_epochs = match (pool_cache_global, dirty_ssbos_arc.as_deref()) {
+        (Some(g), Some(ds)) => Some(DescPoolEpochs::capture(g, bus, ds, inline_epochs)),
+        _ => None,
+    };
+    let mut cur_armed_fs = bus.armed_invalidation_epoch();
+    let mut stage_writes_seen = WritesSeen::now(bus);
 
     for (bind_idx, tex) in bindings.iter().enumerate() {
         let cb_slot = tex.cbuf_binding.unwrap_or(tex_cb_index);
@@ -768,15 +777,16 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
             }
             let mut effective_sampler_pool = sampler_pool;
             effective_sampler_pool.limit = effective_sampler_limit;
-            let cached_sampler = if let (Some(pc), Some(cur_g), Some(c)) = (
+            let cached_sampler = if let (Some(pc), Some(ep), Some(c)) = (
                 desc_pool_cache.as_deref_mut(),
-                pool_cache_global,
+                pool_epochs,
                 cache.as_deref(),
             ) {
                 pc.get_sampler(
                     effective_sampler_pool,
                     sampler_id,
-                    cur_g,
+                    ep,
+                    inline_epochs,
                     &c.dirty_ssbos,
                     bus,
                 )?
@@ -816,16 +826,17 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
 
         if header_pool.address.get() != 0
             && header_id <= header_pool.limit
-            && let (Some(pc), Some(cur_g), Some(dirty_ssbos_ref)) = (
+            && let (Some(pc), Some(ep), Some(dirty_ssbos_ref)) = (
                 desc_pool_cache.as_deref_mut(),
-                pool_cache_global,
+                pool_epochs,
                 dirty_ssbos_arc.as_deref(),
             )
             && let Some((tic_slot, tic_reg_info, tic_page_stamp, tic_desc_entry)) = pc
                 .get_tic_slot_mut(
                     header_pool,
                     header_id,
-                    cur_g,
+                    ep,
+                    inline_epochs,
                     dirty_ssbos_ref,
                     bus,
                     last_vk_error.as_deref_mut(),
@@ -972,8 +983,6 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                         && let Some(cur_evict_gen) = cache.as_deref().map(|c| c.eviction_gen)
                         && let Some(fs) = fast_static.as_mut()
                     {
-                        let cur_armed_fs = bus.armed_invalidation_epoch();
-                        let writes_seen = WritesSeen::now(bus);
                         let epochs_ok = fast_static_evict_ok(
                             &mut fs.eviction_gen,
                             cur_evict_gen,
@@ -983,11 +992,17 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                             && cur_armed_fs == fs.armed_invalidation_epoch)
                             || fs.region_epochs.is_valid(bus)
                             || (!fs.page_stamps.is_empty()
-                                && bus.validate_gpu_page_epochs(&fs.page_stamps)
                                 && {
-                                    fs.region_epochs.follow(writes_seen, bus);
-                                    fs.armed_invalidation_epoch = cur_armed_fs;
-                                    true
+                                    let ws = WritesSeen::now(bus);
+                                    let fresh_armed = bus.armed_invalidation_epoch();
+                                    let valid = bus.validate_gpu_page_epochs(&fs.page_stamps);
+                                    if valid {
+                                        fs.region_epochs.follow(ws, bus);
+                                        fs.armed_invalidation_epoch = fresh_armed;
+                                        cur_armed_fs = fresh_armed;
+                                        stage_writes_seen = ws;
+                                    }
+                                    valid
                                 }));
                         if !epochs_ok {
                             if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
@@ -995,37 +1010,28 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                             }
                             *fast_static = None;
                         } else if fs.target == tex.target
-                            && !dirty_ssbos_ref
-                                .overlaps_va(tic.address.get(), footprint.unwrap_or(0))
+                            && !(ep.may_overlap_dirty_va(
+                                tic.address.get(),
+                                footprint.unwrap_or(0),
+                            ) && dirty_ssbos_ref
+                                .overlaps_va(tic.address.get(), footprint.unwrap_or(0)))
                         {
-                            let fp_ok = match resident_ctx.as_deref() {
-                                Some(rctx) if !rctx.surfaces.list().is_empty() => first_phys
-                                    .is_some_and(|fp| {
-                                        rctx.surfaces.starting_at(fp).next().is_none()
-                                    }),
-                                _ => true,
-                            };
-                            let dirty_ok = if fp_ok {
-                                if let Some(rctx) = resident_ctx.as_deref() {
-                                    let cur_dirty_gen = rctx.land_handle.dirty_surface_generation();
-                                    if fs.verified_no_dirty_gen == cur_dirty_gen {
-                                        true
-                                    } else if rctx.land_handle.dirty_surface_count() == 0 {
-                                        fs.verified_no_dirty_gen = cur_dirty_gen;
-                                        true
-                                    } else if let Some(ref pr) = *phys_ranges
-                                        && !rctx.land_handle.overlaps_dirty_phys_ranges(pr)
-                                    {
-                                        fs.verified_no_dirty_gen = cur_dirty_gen;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    true
-                                }
+                            let (fp_ok, dirty_ok) = if let Some(rctx) = resident_ctx.as_deref() {
+                                let cur_dirty_gen = rctx.land_handle.dirty_surface_generation();
+                                let dirty_count = rctx.land_handle.dirty_surface_count();
+                                fast_static_fp_dirty_ok(
+                                    fs,
+                                    *first_phys,
+                                    phys_ranges.as_deref(),
+                                    rctx.topology_epoch,
+                                    rctx.surfaces.list().is_empty(),
+                                    |fp| rctx.surfaces.starting_at(fp).next().is_none(),
+                                    cur_dirty_gen,
+                                    dirty_count,
+                                    |pr| rctx.land_handle.overlaps_dirty_phys_ranges(pr),
+                                )
                             } else {
-                                false
+                                (true, true)
                             };
                             if fp_ok && dirty_ok {
                                 if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
@@ -1057,8 +1063,8 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                         }
                     }
                     let pre_words = *header_words;
-                    let pre_decode_armed = bus.armed_invalidation_epoch();
-                    let pre_decode_writes = WritesSeen::now(bus);
+                    let pre_decode_armed = cur_armed_fs;
+                    let pre_decode_writes = stage_writes_seen;
                     let pre_res_bind_len =
                         resident_ctx.as_deref().map_or(0, |r| r.out_bindings.len());
                     let pre_res_range_len = resident_ctx
@@ -1118,6 +1124,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                     target: tex.target,
                                     eviction_gen: c.eviction_gen,
                                     verified_no_dirty_gen,
+                                    verified_no_surface_topo_epoch: 0,
                                     armed_invalidation_epoch: (!page_stamps.is_empty())
                                         .then_some(pre_decode_armed)
                                         .flatten(),
@@ -1325,6 +1332,15 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 }
                             }
                         }
+                    }
+                    // Refresh cached epochs after a slow decode/resident resolve so subsequent
+                    // bindings in this loop see any armed/write epoch advances.
+                    cur_armed_fs = bus.armed_invalidation_epoch();
+                    stage_writes_seen = WritesSeen::now(bus);
+                    if let Some(ds) = dirty_ssbos_arc.as_deref()
+                        && let Some(g) = pool_cache_global
+                    {
+                        pool_epochs = Some(DescPoolEpochs::capture(g, bus, ds, inline_epochs));
                     }
                     continue;
                 }
@@ -1713,6 +1729,7 @@ pub(super) fn fetch_all_draw_textures_2d(
         None,
         None,
         None,
+        None,
         true,
     )?;
     if let Some(opt) = opt_stages {
@@ -1733,6 +1750,7 @@ pub(super) fn fetch_all_draw_textures_2d(
                 Some(scratch),
                 None,
                 last_vk_error.as_deref_mut(),
+                None,
                 None,
                 None,
                 None,
@@ -1759,6 +1777,7 @@ pub(super) fn fetch_all_draw_textures_2d(
         Some(scratch),
         None,
         last_vk_error,
+        None,
         None,
         None,
         None,
@@ -1918,6 +1937,54 @@ fn phys_ranges_bounds(ranges: &[(u64, u64)]) -> (u64, u64) {
 }
 
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks topology-epoch surface absence and dirty-surface overlap separately"
+)]
+fn fast_static_fp_dirty_ok(
+    fs: &mut CachedStaticTexFast,
+    first_phys: Option<u64>,
+    phys_ranges: Option<&[(u64, u64)]>,
+    topology_epoch: u64,
+    surfaces_empty: bool,
+    no_surface_starting_at: impl FnOnce(u64) -> bool,
+    cur_dirty_gen: u64,
+    dirty_count: u64,
+    overlaps_dirty: impl FnOnce(&[(u64, u64)]) -> bool,
+) -> (bool, bool) {
+    let fp_ok = if !surfaces_empty {
+        if topology_epoch != 0 && fs.verified_no_surface_topo_epoch == topology_epoch {
+            true
+        } else {
+            let none = first_phys.is_some_and(no_surface_starting_at);
+            if none && topology_epoch != 0 {
+                fs.verified_no_surface_topo_epoch = topology_epoch;
+            }
+            none
+        }
+    } else {
+        true
+    };
+    let dirty_ok = if fp_ok {
+        if fs.verified_no_dirty_gen == cur_dirty_gen {
+            true
+        } else if dirty_count == 0 {
+            fs.verified_no_dirty_gen = cur_dirty_gen;
+            true
+        } else if let Some(pr) = phys_ranges
+            && !overlaps_dirty(pr)
+        {
+            fs.verified_no_dirty_gen = cur_dirty_gen;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    (fp_ok, dirty_ok)
+}
+
 fn fast_static_evict_ok(
     fs_evict_gen: &mut u64,
     cur_evict_gen: u64,
@@ -2374,5 +2441,94 @@ mod fast_resident_tests {
             d1.content_id,
             Some(&cache)
         ));
+    }
+
+    #[test]
+    fn fast_static_rechecks_dirty_surfaces_when_only_dirty_gen_advances() {
+        use std::sync::Arc;
+
+        use super::{
+            CachedStaticTexFast, DecodedTexture2d, PixelFormat, RegionEpochs, ShaderStage,
+            TexTarget,
+        };
+        use crate::resident_surfaces::DirtySurfaceIndex;
+
+        let tex = DecodedTexture2d {
+            stage: ShaderStage::Fragment,
+            slot: 0,
+            width: 4,
+            height: 4,
+            depth: 1,
+            array_layers: 1,
+            view_layers: 1,
+            mip_levels: 1,
+            target: TexTarget::Color2D,
+            format: PixelFormat::Rgba8Unorm,
+            vk_format: ash::vk::Format::R8G8B8A8_UNORM,
+            is_bc: false,
+            is_texel_buffer: false,
+            texel_window: None,
+            aspect: ash::vk::ImageAspectFlags::COLOR,
+            swizzle: [ash::vk::ComponentSwizzle::IDENTITY; 4],
+            mip_regions: Arc::from([]),
+            normalized_coords: true,
+            sample_grid: None,
+            guest_range: None,
+            guest_ranges: Arc::from([]),
+            content_id: 1,
+            pixels: Arc::from([]),
+            astc_gpu_block_dims: None,
+            sampler: Default::default(),
+        };
+        let mut fs = CachedStaticTexFast {
+            template: tex,
+            target: TexTarget::Color2D,
+            eviction_gen: 0,
+            verified_no_dirty_gen: 0,
+            verified_no_surface_topo_epoch: 0,
+            armed_invalidation_epoch: None,
+            region_epochs: RegionEpochs::None,
+            page_stamps: Arc::from([]),
+        };
+        let dirty = DirtySurfaceIndex::default();
+        let phys_ranges = [(0x10_0000_u64, 0x1000_u64)];
+
+        // Initial check at topology_epoch = 7 caches `verified_no_surface_topo_epoch = 7`
+        // and `verified_no_dirty_gen = dirty.generation()`.
+        let (fp0, dirty0) = fast_static_fp_dirty_ok(
+            &mut fs,
+            Some(0x10_0000),
+            Some(&phys_ranges),
+            7,
+            false,
+            |_| true,
+            dirty.generation(),
+            dirty.count(),
+            |pr| dirty.overlaps(pr),
+        );
+        assert!(fp0 && dirty0);
+        assert_eq!(fs.verified_no_surface_topo_epoch, 7);
+
+        // Draw into an already-existing resident surface overlapping `0x10_0000..0x10_1000`:
+        // `topology_epoch` stays 7, while `dirty.generation()` advances.
+        dirty.pre_mark(1, Arc::from(phys_ranges));
+        let mut topo_called = false;
+        let (fp1, dirty1) = fast_static_fp_dirty_ok(
+            &mut fs,
+            Some(0x10_0000),
+            Some(&phys_ranges),
+            7,
+            false,
+            |_| {
+                topo_called = true;
+                true
+            },
+            dirty.generation(),
+            dirty.count(),
+            |pr| dirty.overlaps(pr),
+        );
+        assert!(!topo_called, "fp_ok must stay memoized on unchanged topology_epoch");
+        assert!(fp1);
+        assert!(!dirty1, "dirty_ok must reject when dirty_surface_generation advances over overlap");
     }
 }

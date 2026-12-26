@@ -10,6 +10,7 @@ use viberden_types::{
     ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
 };
 
+use super::cbufs::InlinePageEpochTable;
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::{
     PhysRangeList, all_mapping_epochs, effective_mapping_epochs, page_stamps_overlap_phys,
@@ -45,9 +46,85 @@ type CachedSampler = (Maxwell3dSamplerConfig, [u32; 8]);
 
 const DESCRIPTOR_PAGE_SHARED_INVAL_THRESHOLD: u8 = 4;
 
+/// Snapshot of write/dirty-SSBO epochs captured once per stage to avoid redundant atomic loads and
+/// `DirtySsboIndex` checks per descriptor binding.
+#[derive(Clone, Copy)]
+pub(super) struct DescPoolEpochs {
+    pub(super) global: u64,
+    pub(super) non_inline: Option<u64>,
+    pub(super) armed: Option<u64>,
+    pub(super) inline_seq: u64,
+    pub(super) has_dirty_ssbos: bool,
+    pub(super) dirty_va_min: u64,
+    pub(super) dirty_va_max: u64,
+}
+
+impl DescPoolEpochs {
+    #[inline]
+    pub(super) fn capture(
+        global: u64,
+        bus: &dyn GpuMemoryBus,
+        dirty_ssbos: &DirtySsboIndex,
+        inline_epochs: Option<&InlinePageEpochTable>,
+    ) -> Self {
+        let ep = bus.bus_epoch_snapshot(false);
+        let has_dirty_ssbos = dirty_ssbos.count.load(std::sync::atomic::Ordering::Acquire) != 0;
+        let (dirty_va_min, dirty_va_max) = if has_dirty_ssbos {
+            let lo = dirty_ssbos
+                .va_bbox_min
+                .load(std::sync::atomic::Ordering::Acquire);
+            let hi = dirty_ssbos
+                .va_bbox_max
+                .load(std::sync::atomic::Ordering::Acquire);
+            if lo < hi { (lo, hi) } else { (u64::MAX, 0) }
+        } else {
+            (u64::MAX, 0)
+        };
+        Self {
+            global: ep.global.unwrap_or(global),
+            non_inline: ep.non_inline,
+            armed: ep.armed,
+            inline_seq: inline_epochs.map_or(0, InlinePageEpochTable::seq),
+            has_dirty_ssbos,
+            dirty_va_min,
+            dirty_va_max,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn may_overlap_dirty_va(self, va: u64, len: u64) -> bool {
+        self.has_dirty_ssbos
+            && len > 0
+            && va < self.dirty_va_max
+            && va.saturating_add(len) > self.dirty_va_min
+    }
+}
+
+struct ArmedDescPage {
+    reg_idx: usize,
+    reg_ep: u64,
+    armed_ep: Option<u64>,
+    armed_reg_ep: Option<u64>,
+    stamp: (PageIndex, ContentEpoch),
+    phys_base: u64,
+}
+
+fn words_to_bytes_32(words: [u32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (dst, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *dst = w.to_le_bytes();
+    }
+    out
+}
+
 struct CachedTscPage {
     region_idx: usize,
     region_epoch: u64,
+    armed_epoch: Option<u64>,
+    armed_region_epoch: Option<u64>,
+    non_inline_epoch: Option<u64>,
+    inline_page_seq: u64,
+    phys_base: u64,
     page_stamp: (PageIndex, ContentEpoch),
     validated_at_global: u64,
     validated_at_submit: u64,
@@ -61,6 +138,7 @@ pub(super) struct CachedStaticTexFast {
     pub(super) target: TexTarget,
     pub(super) eviction_gen: u64,
     pub(super) verified_no_dirty_gen: u64,
+    pub(super) verified_no_surface_topo_epoch: u64,
     pub(super) armed_invalidation_epoch: Option<u64>,
     pub(super) region_epochs: RegionEpochs,
     pub(super) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
@@ -122,6 +200,11 @@ pub(super) enum CachedTicSlot {
 struct CachedTicPage {
     region_idx: usize,
     region_epoch: u64,
+    armed_epoch: Option<u64>,
+    armed_region_epoch: Option<u64>,
+    non_inline_epoch: Option<u64>,
+    inline_page_seq: u64,
+    phys_base: u64,
     page_stamp: (PageIndex, ContentEpoch),
     validated_at_global: u64,
     validated_at_submit: u64,
@@ -216,13 +299,15 @@ impl DescriptorPoolCache {
 
     fn arm_desc_page(
         page_va: u64,
+        epochs: DescPoolEpochs,
         dirty_ssbos: &DirtySsboIndex,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Option<(usize, u64, (PageIndex, ContentEpoch))> {
-        if dirty_ssbos.overlaps_va(page_va, 4096) {
+    ) -> Option<ArmedDescPage> {
+        if epochs.may_overlap_dirty_va(page_va, 4096) && dirty_ssbos.overlaps_va(page_va, 4096) {
             return None;
         }
         let writes_seen = WritesSeen::now(bus);
+        let armed_ep = bus.armed_invalidation_epoch();
         let stamps = bus
             .arm_ro_gpu_range(GpuVAddr::new(page_va), ByteLen::new(4096))
             .ok()??;
@@ -231,18 +316,32 @@ impl DescriptorPoolCache {
         };
         let reg_idx = usize::try_from(stamp.0.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT).ok()?;
         let mut reg_ep = bus.physical_region_write_epoch(reg_idx)?;
+        let mut armed_reg_ep = bus.physical_region_armed_invalidation_epoch(reg_idx);
+        let mut eff_armed_ep = armed_ep;
         if !writes_seen.nobody_wrote(bus) {
             // It may count a write to the page since that is watched: the next check looks at it.
             reg_ep = u64::MAX;
         }
-        Some((reg_idx, reg_ep, stamp))
+        if !writes_seen.nobody_wrote_watched_pages(bus) {
+            armed_reg_ep = None;
+            eff_armed_ep = None;
+        }
+        Some(ArmedDescPage {
+            reg_idx,
+            reg_ep,
+            armed_ep: eff_armed_ep,
+            armed_reg_ep,
+            stamp,
+            phys_base: stamp.0.get() << 12,
+        })
     }
 
     pub(super) fn get_sampler(
         &mut self,
         pool: Maxwell3dDescriptorPool,
         sampler_id: u32,
-        cur_global: u64,
+        epochs: DescPoolEpochs,
+        inline_epochs: Option<&InlinePageEpochTable>,
         dirty_ssbos: &DirtySsboIndex,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<ValidatedSampler>, GpuExecError> {
@@ -252,47 +351,108 @@ impl DescriptorPoolCache {
         let Some(desc_va) = pool.address.get().checked_add(byte_off) else {
             return Ok(None);
         };
-        if (desc_va & 0x1F) != 0 || dirty_ssbos.overlaps_va(desc_va & !0xFFF, 4096) {
+        let page_va = desc_va & !0xFFF;
+        if (desc_va & 0x1F) != 0
+            || (epochs.may_overlap_dirty_va(page_va, 4096)
+                && dirty_ssbos.overlaps_va(page_va, 4096))
+        {
             return Ok(None);
         }
-        let page_va = desc_va & !0xFFF;
         let slot_idx = ((desc_va & 0xFFF) >> 5) as usize;
         let slot_bit = 1u128 << slot_idx;
         if let Some(page) = self.tsc_pages.get_mut(&page_va) {
-            let need_recheck = page.validated_at_global != cur_global
-                || (page.shared_write_page && page.validated_at_submit != self.submit_seq);
-            if need_recheck {
-                // Read before the page is looked at: a write from then on moves it again.
-                let region_epoch = bus.physical_region_write_epoch(page.region_idx);
-                if page.shared_write_page {
-                    page.dirty_mask = u128::MAX;
-                    page.validated_at_global = cur_global;
+            let is_shared = page.shared_write_page;
+            let fast_clean = if is_shared {
+                page.validated_at_submit == self.submit_seq
+                    && (page.validated_at_global == epochs.global
+                        || (epochs.non_inline.is_some()
+                            && page.non_inline_epoch == epochs.non_inline
+                            && inline_epochs.is_some_and(|tbl| {
+                                tbl.span_clean(page.phys_base >> 12, 1, page.inline_page_seq)
+                            })))
+            } else {
+                page.validated_at_global == epochs.global
+                    || (epochs.armed.is_some() && page.armed_epoch == epochs.armed)
+            };
+            if fast_clean {
+                page.validated_at_global = epochs.global;
+                if is_shared {
+                    page.inline_page_seq = epochs.inline_seq;
+                } else {
                     page.validated_at_submit = self.submit_seq;
+                }
+            } else if !is_shared
+                && page.armed_region_epoch.is_some()
+                && bus.physical_region_armed_invalidation_epoch(page.region_idx)
+                    == page.armed_region_epoch
+            {
+                page.armed_epoch = epochs.armed;
+                page.validated_at_global = epochs.global;
+                page.validated_at_submit = self.submit_seq;
+            } else {
+                // Read before the page is looked at: a write from then on moves it again.
+                let writes_seen = WritesSeen::now(bus);
+                let region_epoch = bus.physical_region_write_epoch(page.region_idx);
+                let armed_reg_ep = bus.physical_region_armed_invalidation_epoch(page.region_idx);
+                if is_shared {
+                    if page.validated_at_submit == self.submit_seq
+                        && region_epoch == Some(page.region_epoch)
+                    {
+                        page.validated_at_global = epochs.global;
+                        page.non_inline_epoch = epochs.non_inline;
+                        page.inline_page_seq = epochs.inline_seq;
+                    } else {
+                        page.dirty_mask = u128::MAX;
+                        page.region_epoch = region_epoch.unwrap_or(u64::MAX);
+                        page.validated_at_global = epochs.global;
+                        page.non_inline_epoch = epochs.non_inline;
+                        page.inline_page_seq = epochs.inline_seq;
+                        page.validated_at_submit = self.submit_seq;
+                    }
                 } else if region_epoch == Some(page.region_epoch) {
-                    page.validated_at_global = cur_global;
+                    page.validated_at_global = epochs.global;
+                    page.non_inline_epoch = epochs.non_inline;
+                    page.inline_page_seq = epochs.inline_seq;
                     page.validated_at_submit = self.submit_seq;
                 } else if bus.validate_gpu_page_epochs(&[page.page_stamp]) {
                     if let Some(ep) = region_epoch {
                         page.region_epoch = ep;
                     }
-                    page.validated_at_global = cur_global;
+                    if writes_seen.nobody_wrote_watched_pages(bus) {
+                        page.armed_epoch = epochs.armed;
+                        page.armed_region_epoch = armed_reg_ep;
+                    } else {
+                        page.armed_epoch = None;
+                        page.armed_region_epoch = None;
+                    }
+                    page.validated_at_global = epochs.global;
+                    page.non_inline_epoch = epochs.non_inline;
+                    page.inline_page_seq = epochs.inline_seq;
                     page.validated_at_submit = self.submit_seq;
                 } else {
                     page.dirty_mask = u128::MAX;
                     page.inval_count = page.inval_count.saturating_add(1);
                     if page.inval_count >= DESCRIPTOR_PAGE_SHARED_INVAL_THRESHOLD {
                         page.shared_write_page = true;
-                    } else if let Some((reg_idx, reg_ep, stamp)) =
-                        Self::arm_desc_page(page_va, dirty_ssbos, bus)
+                        page.armed_epoch = None;
+                        page.armed_region_epoch = None;
+                        page.region_epoch = region_epoch.unwrap_or(u64::MAX);
+                    } else if let Some(armed) =
+                        Self::arm_desc_page(page_va, epochs, dirty_ssbos, bus)
                     {
-                        page.region_idx = reg_idx;
-                        page.region_epoch = reg_ep;
-                        page.page_stamp = stamp;
+                        page.region_idx = armed.reg_idx;
+                        page.region_epoch = armed.reg_ep;
+                        page.armed_epoch = armed.armed_ep;
+                        page.armed_region_epoch = armed.armed_reg_ep;
+                        page.page_stamp = armed.stamp;
+                        page.phys_base = armed.phys_base;
                     } else {
                         self.tsc_pages.remove(&page_va);
                         return Ok(None);
                     }
-                    page.validated_at_global = cur_global;
+                    page.validated_at_global = epochs.global;
+                    page.non_inline_epoch = epochs.non_inline;
+                    page.inline_page_seq = epochs.inline_seq;
                     page.validated_at_submit = self.submit_seq;
                 }
             }
@@ -307,6 +467,21 @@ impl DescriptorPoolCache {
                     (page.region_idx, page.region_epoch),
                     page.page_stamp,
                     (GpuVAddr::new(desc_va), words),
+                )));
+            }
+            if is_shared
+                && let Some((cfg, prev_words)) = *sampler
+                && bus.bytes_equal_physical(
+                    page.phys_base.saturating_add((slot_idx as u64) << 5),
+                    &words_to_bytes_32(prev_words),
+                ) == Some(true)
+            {
+                page.dirty_mask &= !slot_bit;
+                return Ok(Some((
+                    cfg,
+                    (page.region_idx, page.region_epoch),
+                    page.page_stamp,
+                    (GpuVAddr::new(desc_va), prev_words),
                 )));
             }
             let words = read_descriptor_words(pool, sampler_id, bus)?;
@@ -338,7 +513,7 @@ impl DescriptorPoolCache {
                 (GpuVAddr::new(desc_va), words),
             )));
         }
-        let Some((reg_idx, reg_ep, stamp)) = Self::arm_desc_page(page_va, dirty_ssbos, bus) else {
+        let Some(armed) = Self::arm_desc_page(page_va, epochs, dirty_ssbos, bus) else {
             return Ok(None);
         };
         let words = read_descriptor_words(pool, sampler_id, bus)?;
@@ -356,13 +531,19 @@ impl DescriptorPoolCache {
         if let Some(sampler) = samplers.get_mut(slot_idx) {
             *sampler = Some((cfg, words));
         }
+        let (reg_idx, reg_ep, stamp) = (armed.reg_idx, armed.reg_ep, armed.stamp);
         self.tsc_pages.insert(
             page_va,
             CachedTscPage {
                 region_idx: reg_idx,
                 region_epoch: reg_ep,
+                armed_epoch: armed.armed_ep,
+                armed_region_epoch: armed.armed_reg_ep,
+                non_inline_epoch: epochs.non_inline,
+                inline_page_seq: epochs.inline_seq,
+                phys_base: armed.phys_base,
                 page_stamp: stamp,
-                validated_at_global: cur_global,
+                validated_at_global: epochs.global,
                 validated_at_submit: self.submit_seq,
                 dirty_mask: 0,
                 inval_count: 0,
@@ -386,7 +567,8 @@ impl DescriptorPoolCache {
         &mut self,
         pool: Maxwell3dDescriptorPool,
         header_id: u32,
-        cur_global: u64,
+        epochs: DescPoolEpochs,
+        inline_epochs: Option<&InlinePageEpochTable>,
         dirty_ssbos: &DirtySsboIndex,
         bus: &mut dyn GpuMemoryBus,
         last_vk_error: Option<&mut Option<String>>,
@@ -397,79 +579,147 @@ impl DescriptorPoolCache {
         let Some(desc_va) = pool.address.get().checked_add(byte_off) else {
             return Ok(None);
         };
-        if (desc_va & 0x1F) != 0 || dirty_ssbos.overlaps_va(desc_va & !0xFFF, 4096) {
+        let page_va = desc_va & !0xFFF;
+        if (desc_va & 0x1F) != 0
+            || (epochs.may_overlap_dirty_va(page_va, 4096)
+                && dirty_ssbos.overlaps_va(page_va, 4096))
+        {
             return Ok(None);
         }
-        let page_va = desc_va & !0xFFF;
         let slot_idx = ((desc_va & 0xFFF) >> 5) as usize;
         let slot_bit = 1u128 << slot_idx;
-        if !self.tic_pages.contains_key(&page_va) {
-            let Some((reg_idx, reg_ep, stamp)) = Self::arm_desc_page(page_va, dirty_ssbos, bus)
-            else {
-                return Ok(None);
-            };
-            if self.tic_pages.len() >= Self::MAX_TIC_PAGES {
-                self.tic_pages.clear();
-            }
-            let slots: Box<[Option<CachedTicSlot>]> = (0..128)
-                .map(|_| None)
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            self.tic_pages.insert(
-                page_va,
-                CachedTicPage {
-                    region_idx: reg_idx,
-                    region_epoch: reg_ep,
-                    page_stamp: stamp,
-                    validated_at_global: cur_global,
+        if self.tic_pages.len() >= Self::MAX_TIC_PAGES && !self.tic_pages.contains_key(&page_va) {
+            self.tic_pages.clear();
+        }
+        let page = match self.tic_pages.entry(page_va) {
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let Some(armed) = Self::arm_desc_page(page_va, epochs, dirty_ssbos, bus) else {
+                    return Ok(None);
+                };
+                let slots: Box<[Option<CachedTicSlot>]> = (0..128)
+                    .map(|_| None)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                vac.insert(CachedTicPage {
+                    region_idx: armed.reg_idx,
+                    region_epoch: armed.reg_ep,
+                    armed_epoch: armed.armed_ep,
+                    armed_region_epoch: armed.armed_reg_ep,
+                    non_inline_epoch: epochs.non_inline,
+                    inline_page_seq: epochs.inline_seq,
+                    phys_base: armed.phys_base,
+                    page_stamp: armed.stamp,
+                    validated_at_global: epochs.global,
                     validated_at_submit: self.submit_seq,
                     dirty_mask: 0,
                     inval_count: 0,
                     shared_write_page: false,
                     slots,
-                },
-            );
-        } else if let Some(page) = self.tic_pages.get_mut(&page_va)
-            && (page.validated_at_global != cur_global
-                || (page.shared_write_page && page.validated_at_submit != self.submit_seq))
-        {
-            // Read before the page is looked at, like for the samplers.
-            let region_epoch = bus.physical_region_write_epoch(page.region_idx);
-            if page.shared_write_page {
-                page.dirty_mask = u128::MAX;
-                page.validated_at_global = cur_global;
-                page.validated_at_submit = self.submit_seq;
-            } else if region_epoch == Some(page.region_epoch) {
-                page.validated_at_global = cur_global;
-                page.validated_at_submit = self.submit_seq;
-            } else if bus.validate_gpu_page_epochs(&[page.page_stamp]) {
-                if let Some(ep) = region_epoch {
-                    page.region_epoch = ep;
-                }
-                page.validated_at_global = cur_global;
-                page.validated_at_submit = self.submit_seq;
-            } else {
-                page.dirty_mask = u128::MAX;
-                page.inval_count = page.inval_count.saturating_add(1);
-                if page.inval_count >= DESCRIPTOR_PAGE_SHARED_INVAL_THRESHOLD {
-                    page.shared_write_page = true;
-                } else if let Some((reg_idx, reg_ep, stamp)) =
-                    Self::arm_desc_page(page_va, dirty_ssbos, bus)
-                {
-                    page.region_idx = reg_idx;
-                    page.region_epoch = reg_ep;
-                    page.page_stamp = stamp;
-                } else {
-                    self.tic_pages.remove(&page_va);
-                    return Ok(None);
-                }
-                page.validated_at_global = cur_global;
-                page.validated_at_submit = self.submit_seq;
+                })
             }
-        }
-        let Some(page) = self.tic_pages.get_mut(&page_va) else {
-            return Ok(None);
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let page = occ.get_mut();
+                let is_shared = page.shared_write_page;
+                let fast_clean = if is_shared {
+                    page.validated_at_submit == self.submit_seq
+                        && (page.validated_at_global == epochs.global
+                            || (epochs.non_inline.is_some()
+                                && page.non_inline_epoch == epochs.non_inline
+                                && inline_epochs.is_some_and(|tbl| {
+                                    tbl.span_clean(page.phys_base >> 12, 1, page.inline_page_seq)
+                                })))
+                } else {
+                    page.validated_at_global == epochs.global
+                        || (epochs.armed.is_some() && page.armed_epoch == epochs.armed)
+                };
+                if fast_clean {
+                    page.validated_at_global = epochs.global;
+                    if is_shared {
+                        page.inline_page_seq = epochs.inline_seq;
+                    } else {
+                        page.validated_at_submit = self.submit_seq;
+                    }
+                } else if !is_shared
+                    && page.armed_region_epoch.is_some()
+                    && bus.physical_region_armed_invalidation_epoch(page.region_idx)
+                        == page.armed_region_epoch
+                {
+                    page.armed_epoch = epochs.armed;
+                    page.validated_at_global = epochs.global;
+                    page.validated_at_submit = self.submit_seq;
+                } else {
+                    // Read before the page is looked at, like for the samplers.
+                    let writes_seen = WritesSeen::now(bus);
+                    let region_epoch = bus.physical_region_write_epoch(page.region_idx);
+                    let armed_reg_ep =
+                        bus.physical_region_armed_invalidation_epoch(page.region_idx);
+                    if is_shared {
+                        if page.validated_at_submit == self.submit_seq
+                            && region_epoch == Some(page.region_epoch)
+                        {
+                            page.validated_at_global = epochs.global;
+                            page.non_inline_epoch = epochs.non_inline;
+                            page.inline_page_seq = epochs.inline_seq;
+                        } else {
+                            page.dirty_mask = u128::MAX;
+                            page.region_epoch = region_epoch.unwrap_or(u64::MAX);
+                            page.validated_at_global = epochs.global;
+                            page.non_inline_epoch = epochs.non_inline;
+                            page.inline_page_seq = epochs.inline_seq;
+                            page.validated_at_submit = self.submit_seq;
+                        }
+                    } else if region_epoch == Some(page.region_epoch) {
+                        page.validated_at_global = epochs.global;
+                        page.non_inline_epoch = epochs.non_inline;
+                        page.inline_page_seq = epochs.inline_seq;
+                        page.validated_at_submit = self.submit_seq;
+                    } else if bus.validate_gpu_page_epochs(&[page.page_stamp]) {
+                        if let Some(ep) = region_epoch {
+                            page.region_epoch = ep;
+                        }
+                        if writes_seen.nobody_wrote_watched_pages(bus) {
+                            page.armed_epoch = epochs.armed;
+                            page.armed_region_epoch = armed_reg_ep;
+                        } else {
+                            page.armed_epoch = None;
+                            page.armed_region_epoch = None;
+                        }
+                        page.validated_at_global = epochs.global;
+                        page.non_inline_epoch = epochs.non_inline;
+                        page.inline_page_seq = epochs.inline_seq;
+                        page.validated_at_submit = self.submit_seq;
+                    } else {
+                        page.dirty_mask = u128::MAX;
+                        page.inval_count = page.inval_count.saturating_add(1);
+                        if page.inval_count >= DESCRIPTOR_PAGE_SHARED_INVAL_THRESHOLD {
+                            page.shared_write_page = true;
+                            page.armed_epoch = None;
+                            page.armed_region_epoch = None;
+                            page.region_epoch = region_epoch.unwrap_or(u64::MAX);
+                        } else if let Some(armed) =
+                            Self::arm_desc_page(page_va, epochs, dirty_ssbos, bus)
+                        {
+                            page.region_idx = armed.reg_idx;
+                            page.region_epoch = armed.reg_ep;
+                            page.armed_epoch = armed.armed_ep;
+                            page.armed_region_epoch = armed.armed_reg_ep;
+                            page.page_stamp = armed.stamp;
+                            page.phys_base = armed.phys_base;
+                        } else {
+                            let _ = occ.remove();
+                            return Ok(None);
+                        }
+                        page.validated_at_global = epochs.global;
+                        page.non_inline_epoch = epochs.non_inline;
+                        page.inline_page_seq = epochs.inline_seq;
+                        page.validated_at_submit = self.submit_seq;
+                    }
+                }
+                occ.into_mut()
+            }
         };
+        let is_shared = page.shared_write_page;
+        let phys_base = page.phys_base;
         let reg_info = (page.region_idx, page.region_epoch);
         let page_stamp = page.page_stamp;
         let Some(slot) = page.slots.get_mut(slot_idx) else {
@@ -478,15 +728,24 @@ impl DescriptorPoolCache {
         let mut fresh_words: Option<[u32; 8]> = None;
         if (page.dirty_mask & slot_bit) != 0 {
             if let Some(existing) = slot.as_ref() {
-                let words = read_descriptor_words(pool, header_id, bus)?;
-                let unchanged = match existing {
+                let prev_words = match existing {
                     CachedTicSlot::Null { header_words }
                     | CachedTicSlot::Unmapped { header_words }
-                    | CachedTicSlot::Decoded { header_words, .. } => *header_words == words,
+                    | CachedTicSlot::Decoded { header_words, .. } => *header_words,
                 };
-                if !unchanged {
-                    *slot = None;
-                    fresh_words = Some(words);
+                if is_shared
+                    && bus.bytes_equal_physical(
+                        phys_base.saturating_add((slot_idx as u64) << 5),
+                        &words_to_bytes_32(prev_words),
+                    ) == Some(true)
+                {
+                    // Unchanged in guest DRAM without a GMMU walk.
+                } else {
+                    let words = read_descriptor_words(pool, header_id, bus)?;
+                    if prev_words != words {
+                        *slot = None;
+                        fresh_words = Some(words);
+                    }
                 }
             }
             page.dirty_mask &= !slot_bit;
@@ -615,12 +874,14 @@ mod tests {
                 // `None` for one that makes no sampler.
                 let look = |cache: &mut DescriptorPoolCache, bus: &mut RacingBus| {
                     let global = bus.global_write_epoch().unwrap();
+                    let epochs = DescPoolEpochs::capture(global, bus, &nothing, None);
                     let slot = u32::try_from(slot).unwrap();
                     if is_sampler {
-                        let found = cache.get_sampler(pool, slot, global, &nothing, bus);
+                        let found = cache.get_sampler(pool, slot, epochs, None, &nothing, bus);
                         found.ok().map(|found| found.unwrap().3.1)
                     } else {
-                        let found = cache.get_tic_slot_mut(pool, slot, global, &nothing, bus, None);
+                        let found =
+                            cache.get_tic_slot_mut(pool, slot, epochs, None, &nothing, bus, None);
                         found.ok().map(|found| found.unwrap().3.1)
                     }
                 };

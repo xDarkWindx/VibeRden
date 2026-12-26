@@ -63,7 +63,8 @@ use super::worker::{
     OptimisticSurfaceSync, OptionalDrawStages, ResidentDrawInputs, WorkerDrawKind, WorkerDrawReq,
     WorkerMsg, WorkerResidentDrawReq, WorkerSsboSlice, empty_bytes_arc, empty_page_stamps,
 };
-use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
+use super::image_stage::{ImageStage, RecycledDrawScratch};
+use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
 use crate::maxwell_3d::{
     EarlyCopy, MAX_COLOR_ATTACHMENTS, Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexLayout,
     Maxwell3dViewport, MipChainSlice, ResidentRtAttachmentReq, ResidentSurfaceSnapshot,
@@ -508,10 +509,9 @@ pub(super) struct StageTexBankMemo {
     last_used_draw: u64,
 }
 
-impl VkMaxwell3dSink {
+impl ImageStage {
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "resident draw path orchestrates RT/ZETA residency, RT-as-texture, feedback copy, and Verify oracle"
     )]
     #[expect(
@@ -537,6 +537,7 @@ impl VkMaxwell3dSink {
         ext_si_formats: bool,
         xfb_config: Option<Arc<XfbConfig>>,
         xfb_targets: &[CaptureTarget],
+        recycled: &mut RecycledDrawScratch,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let op_seq = geom.op_seq;
@@ -566,6 +567,7 @@ impl VkMaxwell3dSink {
                 xfb_config,
                 xfb_targets,
                 &mut pending_buffer_updates,
+                recycled,
                 bus,
             )
         };
@@ -609,6 +611,7 @@ impl VkMaxwell3dSink {
             Vec<crate::maxwell_3d::ResidentSsboUpdate>,
             Vec<EarlyCopy>,
         )>,
+        recycled: &mut RecycledDrawScratch,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t_rdraw = self.perf.start_timer();
@@ -623,6 +626,8 @@ impl VkMaxwell3dSink {
             op_seq,
             work_seqs,
             zero_draw,
+            mut cbuf_ids,
+            mut resident_ubos,
             ..
         } = geom;
         let (
@@ -2224,8 +2229,8 @@ impl VkMaxwell3dSink {
                 Ok(())
             })?;
         }
-        self.scratch_tex_handles_vs = tex_handles.vs;
-        self.scratch_tex_handles_fs = tex_handles.fs;
+        recycled.tex_handles_vs = Some(tex_handles.vs);
+        recycled.tex_handles_fs = Some(tex_handles.fs);
         self.scratch_raw_watched = raw_watched;
         self.scratch_raw_watched_regions = raw_watched_regs;
         self.scratch_raw_watched_pages = raw_watched_pages;
@@ -3238,7 +3243,8 @@ impl VkMaxwell3dSink {
         }
 
         if !storage_img_ranges.is_empty() {
-            check_cross_class_storage_image_aliases_with_extra_tex(
+            let mut alias_rejects = 0u64;
+            let alias_res = check_cross_class_storage_image_aliases_with_extra_tex(
                 &storage_img_ranges,
                 &fetched_ssbos.ranges,
                 &normal_textures,
@@ -3246,9 +3252,14 @@ impl VkMaxwell3dSink {
                 &ctx.rts,
                 active_zeta_target,
                 bus,
-                &mut self.ssbo_alias_rejects,
+                &mut alias_rejects,
                 Some(&mut self.last_vk_error),
-            )?;
+            );
+            if alias_rejects != 0 {
+                self.ssbo_alias_rejects
+                    .fetch_add(alias_rejects, Ordering::Relaxed);
+            }
+            alias_res?;
         }
 
         let (mut rasterizer_state, depth_bias) = match &inputs {
@@ -3901,7 +3912,7 @@ impl VkMaxwell3dSink {
                     req.gs_digest = None;
                     if let Some(mut bo) = blend_override {
                         std::mem::swap(&mut req.blend_states, &mut bo);
-                        self.scratch_blend_states = bo;
+                        recycled.blend_states = Some(bo);
                     } else {
                         req.blend_states.clear();
                     }
@@ -3933,26 +3944,24 @@ impl VkMaxwell3dSink {
                     req.vs_pretranslated = vs_key.map(|k| (k, vs_tr));
                     req.fs_pretranslated = fs_key.map(|k| (k, fs_tr));
                     std::mem::swap(&mut req.vertex_layout, &mut vertex_layout);
-                    self.scratch_vertex_layout = vertex_layout;
+                    recycled.vertex_layout = Some(vertex_layout);
                     std::mem::swap(&mut req.blend_states, &mut blend_states);
-                    self.scratch_blend_states = blend_states;
+                    recycled.blend_states = Some(blend_states);
                 }
             }
             req.topology = topology;
             std::mem::swap(&mut req.vertex_buffers, &mut vertex_buffers);
-            self.scratch_vertex_buffers = vertex_buffers;
+            recycled.vertex_buffers = Some(vertex_buffers);
             std::mem::swap(&mut req.resident_vbs, &mut resident_vbs);
-            self.scratch_resident_vbs = resident_vbs;
+            recycled.resident_vbs = Some(resident_vbs);
             req.resident_ib = resident_ib;
             req.cached_max_index = cached_max_index;
             std::mem::swap(&mut req.cbufs, &mut cbufs);
-            self.scratch_cbufs = cbufs;
-            let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
+            recycled.cbufs = Some(cbufs);
             std::mem::swap(&mut req.cbuf_ids, &mut cbuf_ids);
-            self.scratch_cbuf_ids = cbuf_ids;
-            let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
+            recycled.cbuf_ids = Some(cbuf_ids);
             std::mem::swap(&mut req.resident_ubos, &mut resident_ubos);
-            self.scratch_resident_ubos = resident_ubos;
+            recycled.resident_ubos = Some(resident_ubos);
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
             self.scratch_worker_ssbos = worker_ssbos;
             req.written_ssbos = written_ssbos;
@@ -4075,8 +4084,8 @@ impl VkMaxwell3dSink {
                 resident_ib,
                 cached_max_index,
                 cbufs,
-                cbuf_ids: std::mem::take(&mut self.scratch_cbuf_ids),
-                resident_ubos: std::mem::take(&mut self.scratch_resident_ubos),
+                cbuf_ids,
+                resident_ubos,
                 ssbos: worker_ssbos,
                 ssbo_updates: Vec::new(),
                 written_ssbos,
@@ -4187,11 +4196,11 @@ impl VkMaxwell3dSink {
             && all_simgs_already_dirty
         {
             self.scratch_rt_keys = rt_keys;
-            self.recycle_fetched_ssbos(fetched_ssbos);
+            recycled.fetched_ssbos = Some(fetched_ssbos);
             let t_send = self.perf.start_timer();
             // Send `req` (carrying drained SSBO/geom updates and texture evictions) before
             // surfacing any prior async worker error so Puller/Worker resident caches never desync.
-            self.load_cache_updates(&mut req, pending_buffer_updates);
+            self.load_cache_updates(&mut req, pending_buffer_updates, recycled);
             self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync {
                 req,
                 optimistic_sync: None,
@@ -4285,7 +4294,7 @@ impl VkMaxwell3dSink {
                             self.dirty_surfaces.cancel_pre_mark(pre_seq);
                             self.cached_mirror_epoch = 0;
                             self.scratch_rt_keys = rt_keys;
-                            self.recycle_fetched_ssbos(fetched_ssbos);
+                            recycled.fetched_ssbos = Some(fetched_ssbos);
                             return Err(err);
                         }
                     }
@@ -4298,9 +4307,9 @@ impl VkMaxwell3dSink {
                     })
                 };
                 self.scratch_rt_keys = rt_keys;
-                self.recycle_fetched_ssbos(fetched_ssbos);
+                recycled.fetched_ssbos = Some(fetched_ssbos);
                 let t_send = self.perf.start_timer();
-                self.load_cache_updates(&mut req, pending_buffer_updates);
+                self.load_cache_updates(&mut req, pending_buffer_updates, recycled);
                 if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync {
                     req,
                     optimistic_sync,
@@ -4329,7 +4338,7 @@ impl VkMaxwell3dSink {
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.ensure_worker_flushed()?;
-        self.load_cache_updates(&mut req, pending_buffer_updates);
+        self.load_cache_updates(&mut req, pending_buffer_updates, recycled);
         let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentDraw {
             req,
             force_flush: is_verify,
@@ -4458,7 +4467,7 @@ impl VkMaxwell3dSink {
         }
 
         self.scratch_rt_keys = rt_keys;
-        self.recycle_fetched_ssbos(fetched_ssbos);
+        recycled.fetched_ssbos = Some(fetched_ssbos);
         Ok(())
     }
 
@@ -4471,12 +4480,13 @@ impl VkMaxwell3dSink {
             Vec<crate::maxwell_3d::ResidentSsboUpdate>,
             Vec<EarlyCopy>,
         )>,
+        recycled: &mut RecycledDrawScratch,
     ) {
         if let Some((ssbo_updates, early_copies)) = pending_buffer_updates.take() {
             req.ssbo_updates = ssbo_updates;
             let mut prev = std::mem::replace(&mut req.early_copies, early_copies);
             prev.clear();
-            self.scratch_early_copies = prev;
+            recycled.early_copies = Some(prev);
         } else {
             req.ssbo_updates.clear();
             req.early_copies.clear();

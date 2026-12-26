@@ -566,7 +566,7 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
     // [B1] DeviceCaps propagation: effective_align = 32 -> guest_va 0x10010 aligns to 0x10000
     // (sub_offset = 16) and supports_buffer_f32_atomic_add = true propagates to translate_config.
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
-    assert!(!sink.device_caps_synced);
+    assert!(!sink.data.device_caps_synced);
     let custom_caps = viberden_shader::DeviceCaps {
         min_storage_buffer_offset_align: 32,
         supports_buffer_f32_atomic_add: true,
@@ -574,15 +574,15 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
         ..viberden_shader::DeviceCaps::default()
     };
     sink.apply_device_caps(custom_caps);
-    assert!(sink.device_caps_synced);
+    assert!(sink.data.device_caps_synced);
     assert_eq!(
-        sink.translate_config
+        sink.data.translate_config
             .device_caps
             .effective_ssbo_offset_align(),
         32
     );
     assert!(
-        sink.translate_config
+        sink.data.translate_config
             .device_caps
             .supports_buffer_f32_atomic_add
     );
@@ -604,7 +604,7 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
         &[],
         &[ssbo],
         &[(ShaderStage::Fragment, 0, cbuf32)],
-        sink.translate_config
+        sink.data.translate_config
             .device_caps
             .effective_ssbo_offset_align(),
         &mut bus32,
@@ -732,19 +732,19 @@ fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
     assert_eq!(sink.ssbo_cap_logs(), &[] as &[String]);
     record_ssbo_bind_range_cap_hit(
         false,
-        &mut sink.ssbo_bind_range_cap_hits,
-        &mut sink.ssbo_cap_logs,
+        &mut sink.data.ssbo_bind_range_cap_hits,
+        &mut sink.data.ssbo_cap_logs,
     );
     assert_eq!(sink.ssbo_bind_range_cap_hits(), 0);
     record_ssbo_bind_range_cap_hit(
         true,
-        &mut sink.ssbo_bind_range_cap_hits,
-        &mut sink.ssbo_cap_logs,
+        &mut sink.data.ssbo_bind_range_cap_hits,
+        &mut sink.data.ssbo_cap_logs,
     );
     record_ssbo_bind_range_cap_hit(
         true,
-        &mut sink.ssbo_bind_range_cap_hits,
-        &mut sink.ssbo_cap_logs,
+        &mut sink.data.ssbo_bind_range_cap_hits,
+        &mut sink.data.ssbo_cap_logs,
     );
     assert_eq!(sink.ssbo_bind_range_cap_hits(), 2);
     assert_eq!(
@@ -1148,7 +1148,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
         (1u64, 128u64, 0x1_0000u64, 0x5_0000u64, true, true), // Cross-VA RW+RW
         (2, 256, 0x1_0000, 0x5_0000, true, false),            // Cross-VA RW+RO
     ] {
-        let err = sink.fetch_draw_ssbos_recorded(
+        let err = sink.data.fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
             &ssbo_pair(w0, w1),
@@ -1174,7 +1174,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     // 1b) Same/overlapping GPU VA RW+RW and RW+RO coalesce into ONE shared-backing group
     //     (#286(a)) without incrementing ssbo_alias_rejects.
     let coalesced_rw = sink
-        .fetch_draw_ssbos_recorded(
+        .data.fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
             &ssbo_pair(true, true),
@@ -1192,7 +1192,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     assert_eq!(sink.ssbo_alias_rejects(), 2);
 
     let coalesced_rw_ro = sink
-        .fetch_draw_ssbos_recorded(
+        .data.fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
             &ssbo_pair(true, false),
@@ -1210,7 +1210,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
 
     // 2) Physically aliased RO+RO succeeds without incrementing ssbo_alias_rejects.
     let ro_fetched = sink
-        .fetch_draw_ssbos_recorded(
+        .data.fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
             &ssbo_pair(false, false),
@@ -1229,7 +1229,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     // 3) Disjoint RW+RW (64 B + 32 B) succeeds and streams changed spans cleanly to guest RAM.
     let both_writable = ssbo_pair(true, true);
     let disjoint_fetched = sink
-        .fetch_draw_ssbos_recorded(
+        .data.fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
             &both_writable,
@@ -1869,22 +1869,22 @@ fn land_list_words_marks_caches_used_since_sync() {
         residency_mode: viberden_policy::GpuResidencyMode::Resident,
         ..VkMaxwell3dSinkConfig::default()
     });
-    sink.caches_used_since_sync = false;
-    let seq_before = sink.submit_seq;
+    sink.data.caches_used_since_sync = false;
+    let seq_before = sink.data.submit_seq;
 
     // Without cache use, sync is a no-op.
     sink.on_cpu_memory_sync();
-    assert_eq!(sink.submit_seq, seq_before);
+    assert_eq!(sink.data.submit_seq, seq_before);
 
     // land_list_words probes ssbo_content_cache with current submit_seq; it must mark the flag
     // so the next CPU memory sync advances submit_seq before any subsequent draw reuses stale bytes.
     sink.land_list_words(GpuVAddr::new(dst_va), 0, 0, 1, &mut bus)
         .unwrap();
-    assert!(sink.caches_used_since_sync);
+    assert!(sink.data.caches_used_since_sync);
 
     sink.on_cpu_memory_sync();
-    assert_ne!(sink.submit_seq, seq_before);
-    assert!(!sink.caches_used_since_sync);
+    assert_ne!(sink.data.submit_seq, seq_before);
+    assert!(!sink.data.caches_used_since_sync);
 
     let _ = sink.finish();
 }

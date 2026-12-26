@@ -13,7 +13,9 @@ use viberden_policy::GpuResidencyMode;
 use viberden_shader::ShaderStage;
 use viberden_types::ByteLen;
 
+use super::data_stage::DataStage;
 use super::hand_over::{HandedOver, NextSurface};
+use super::image_stage::ImageStage;
 use super::ranges::PhysRangeCache;
 use super::shader_code::ShadersWithTables;
 use super::surface_io::{rt_pixel_width_and_format, validate_zeta_surface};
@@ -22,7 +24,7 @@ use super::worker::{
     ActiveSessionKey, CachedDrawPreamblePayload, LastDrawPreambleCache, MAX_RECYCLED_PREAMBLE_ARCS,
     WorkerMsg, empty_bytes_arc,
 };
-use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
+use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
 use crate::by_address::bounds_of;
 use crate::cache_budget::CacheBudget;
 use crate::fermi_2d_sink::map_fermi2d_format_to_vk;
@@ -55,7 +57,7 @@ pub(super) struct SurfaceEpochs {
     pub(super) land: u64,
 }
 
-impl VkMaxwell3dSink {
+impl ImageStage {
     #[expect(
         clippy::too_many_lines,
         reason = "selects, orders and lands the surfaces under one budget"
@@ -304,7 +306,7 @@ impl VkMaxwell3dSink {
             .res_query_roundtrips
             .fetch_add(1, Ordering::Relaxed);
         // Ensure worker is alive before querying.
-        let _ = self.sync_device_caps(target);
+        let _ = self.sync_image_caps(target);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self
             .ensure_worker_flushed()?
@@ -671,7 +673,7 @@ pub(super) fn build_fermi2d_resident_key(
     ))
 }
 
-impl VkMaxwell3dSink {
+impl DataStage {
     pub(super) fn keep_draw_preamble(&mut self, cached: Box<LastDrawPreambleCache>) {
         for unused in self.draw_preambles.keep(cached.state_epoch, cached) {
             self.recycle_missed_preamble(unused);
@@ -763,8 +765,8 @@ impl VkMaxwell3dSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maxwell_3d_sink::VkMaxwell3dSinkConfig;
     use crate::maxwell_3d_sink::surface_mirror::tests::surface;
+    use crate::maxwell_3d_sink::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 
     #[test]
     fn pre_land_clean_keys_survive_disjoint_dirty_and_invalidate_on_overlap_or_topology() {
@@ -772,41 +774,46 @@ mod tests {
         let surf_a = surface(1, &[(0x10_0000, 0x1000)], false);
         let surf_b = surface(2, &[(0x20_0000, 0x1000)], false);
         let surf_c = surface(3, &[(0x10_0800, 0x1000)], false);
-        sink.mirror
+        sink.image
+            .mirror
             .update(vec![surf_a.clone(), surf_b.clone(), surf_c.clone()], &[]);
-        sink.cached_mirror_epoch = 1;
-        sink.listed = SurfaceEpochs {
+        sink.image.cached_mirror_epoch = 1;
+        sink.image.listed = SurfaceEpochs {
             mirror: 1,
             topology: 1,
             land: 1,
         };
-        sink.last_pre_land_topology_epoch = 1;
-        sink.last_pre_land_land_epoch = 1;
-        sink.pre_land_under_budget = true;
+        sink.image.last_pre_land_topology_epoch = 1;
+        sink.image.last_pre_land_land_epoch = 1;
+        sink.image.pre_land_under_budget = true;
 
-        let now = sink.mirror.changes().now();
-        sink.pre_land_clean_keys
+        let now = sink.image.mirror.changes().now();
+        sink.image
+            .pre_land_clean_keys
             .insert(surf_a.key.clone(), (now, bounds_of(&surf_a.key.phys_ranges)));
 
         // Non-topology dirty update on disjoint surface B keeps A's cached entry valid.
         let mut dirty_b = surf_b.clone();
         dirty_b.dirty_on_gpu = true;
-        sink.apply_optimistic_surface_updates(vec![dirty_b], &[], false);
-        assert_eq!(sink.last_pre_land_topology_epoch, 1);
-        let &(seen_a, bounds_a) = sink.pre_land_clean_keys.get(&surf_a.key).unwrap();
-        assert!(!sink.mirror.changes().any_since(seen_a, bounds_a));
+        sink.image
+            .apply_optimistic_surface_updates(vec![dirty_b], &[], false);
+        assert_eq!(sink.image.last_pre_land_topology_epoch, 1);
+        let &(seen_a, bounds_a) = sink.image.pre_land_clean_keys.get(&surf_a.key).unwrap();
+        assert!(!sink.image.mirror.changes().any_since(seen_a, bounds_a));
 
         // Non-topology dirty update on overlapping surface C invalidates A via change bounds.
         let mut dirty_c = surf_c.clone();
         dirty_c.dirty_on_gpu = true;
-        sink.apply_optimistic_surface_updates(vec![dirty_c], &[], false);
-        assert!(sink.mirror.changes().any_since(seen_a, bounds_a));
+        sink.image
+            .apply_optimistic_surface_updates(vec![dirty_c], &[], false);
+        assert!(sink.image.mirror.changes().any_since(seen_a, bounds_a));
 
         // Topology change (new surface D) clears pre_land_clean_keys and resets topology epoch.
         let surf_d = surface(4, &[(0x30_0000, 0x1000)], true);
-        sink.apply_optimistic_surface_updates(vec![surf_d], &[], false);
-        assert_eq!(sink.last_pre_land_topology_epoch, 0);
-        assert!(!sink.pre_land_under_budget);
-        assert!(sink.pre_land_clean_keys.is_empty());
+        sink.image
+            .apply_optimistic_surface_updates(vec![surf_d], &[], false);
+        assert_eq!(sink.image.last_pre_land_topology_epoch, 0);
+        assert!(!sink.image.pre_land_under_budget);
+        assert!(sink.image.pre_land_clean_keys.is_empty());
     }
 }

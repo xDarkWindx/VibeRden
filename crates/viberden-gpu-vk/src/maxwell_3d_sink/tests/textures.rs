@@ -673,8 +673,8 @@ fn w26a1_astc_4k_budget_and_texture_decode_cache_coherency() {
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
     assert_eq!(sink.texture_cache_hits(), 0);
     assert_eq!(sink.texture_cache_misses(), 0);
-    sink.texture_cache.hits = 7;
-    sink.texture_cache.misses = 3;
+    sink.image.texture_cache.hits = 7;
+    sink.image.texture_cache.misses = 3;
     assert_eq!(sink.texture_cache_hits(), 7);
     assert_eq!(sink.texture_cache_misses(), 3);
 }

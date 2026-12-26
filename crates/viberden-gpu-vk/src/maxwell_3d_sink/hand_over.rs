@@ -8,7 +8,7 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_types::{GpuVAddr, WorkSeq};
 
-use super::VkMaxwell3dSink;
+use super::image_stage::ImageStage;
 use super::residency::TargetSurface;
 use super::worker::{ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg};
 use crate::maxwell_3d::{
@@ -91,7 +91,7 @@ pub(super) fn drawn_snapshot(
     }
 }
 
-impl VkMaxwell3dSink {
+impl ImageStage {
     /// Makes the image of `next` with what the surfaces under it hold. The bytes that they had
     /// around it go to surfaces of plain bytes, so guest memory is as old as before and each byte
     /// still has one image that owes it.

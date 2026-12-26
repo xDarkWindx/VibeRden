@@ -843,7 +843,7 @@ fn is_kept(scene: &mut Scene, change: impl FnOnce(&mut ResidentTestBus)) -> bool
     // What a draw finds is kept from the second time on.
     show_again(scene);
     show_again(scene);
-    let found = &mut scene.sink.stage_tex_bank_memo[1];
+    let found = &mut scene.sink.image.stage_tex_bank_memo[1];
     assert!(!found.is_empty());
     for textures in found.values_mut() {
         textures.as_tex_hits = MARK;
@@ -851,7 +851,7 @@ fn is_kept(scene: &mut Scene, change: impl FnOnce(&mut ResidentTestBus)) -> bool
     scene.bus.moved_mappings += 1;
     (scene.bus.moved, scene.bus.moved_physical) = (None, None);
     change(&mut scene.bus);
-    let hits = |scene: &Scene| scene.sink.resident_rt_as_tex_hits.load(Ordering::Relaxed);
+    let hits = |scene: &Scene| scene.sink.image.resident_rt_as_tex_hits.load(Ordering::Relaxed);
     let before = hits(scene);
     show_again(scene);
     hits(scene) - before >= MARK
@@ -1374,7 +1374,7 @@ fn the_image_of_a_chain_serves_the_next_surfaces_on_the_same_memory() {
         show(&mut scene, TEXTURE, colors);
         show(&mut scene, stays, [GREEN, BLUE]);
     }
-    let perf = &scene.sink.perf;
+    let perf = &scene.sink.image.perf;
     assert_eq!(perf.wk_copy_images_made.load(Ordering::Relaxed), 2);
     // One for each texture, whatever the surfaces under it are.
     assert_eq!(perf.wk_mc_misses.load(Ordering::Relaxed), 2);
@@ -1663,7 +1663,7 @@ fn volatile_stage_tex_bank_memo_hits_via_desc_region_epochs_within_same_submit()
         assert_eq!(show_again(&mut scene), bytes_of(RED));
     }
     assert!(
-        scene.sink.stage_tex_bank_memo[1]
+        scene.sink.image.stage_tex_bank_memo[1]
             .values()
             .any(|m| m.desc_pages_volatile),
         "sibling descriptor-page write should latch desc_pages_volatile"

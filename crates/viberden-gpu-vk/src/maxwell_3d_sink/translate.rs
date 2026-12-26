@@ -35,7 +35,7 @@ impl VkMaxwell3dSink {
         err_tag: &'static str,
         err_msg: &str,
     ) -> Result<(), String> {
-        let Some(dir) = self.shader_dump.as_ref().map(|t| &t.dir) else {
+        let Some(dir) = self.data.shader_dump.as_ref().map(|t| &t.dir) else {
             return Ok(());
         };
         let stage = if err_tag.contains("vs") { "vs" } else { "fs" };
@@ -71,7 +71,7 @@ impl VkMaxwell3dSink {
 
     /// Writes the guest bytecode (`.bin`) and its SPIR-V (`.spv`) once per distinct shader.
     fn dump_translated_shader(&self, bytecode: &[u8], res: &TranslateResult) -> Result<(), String> {
-        let Some(target) = self.shader_dump.as_ref().filter(|t| t.all) else {
+        let Some(target) = self.data.shader_dump.as_ref().filter(|t| t.all) else {
             return Ok(());
         };
         let stage = match res.stage {
@@ -130,11 +130,11 @@ impl VkMaxwell3dSink {
         });
         let cache_key = digest.map(|d| ShaderCacheKey::compute_from_digest(d, config));
         if let Some(key) = cache_key
-            && let Some(cached) = self.shader_translation_cache.get(&key)
+            && let Some(cached) = self.data.shader_translation_cache.get(&key)
             && (bytecode_arc.is_some_and(|arc| Arc::ptr_eq(&cached.bytecode, arc))
                 || cached.bytecode.as_ref() == bytecode)
         {
-            self.perf.shader_tr_hits.fetch_add(1, Ordering::Relaxed);
+            self.data.perf.shader_tr_hits.fetch_add(1, Ordering::Relaxed);
             return Ok((
                 Some(key),
                 Arc::clone(&cached.result),
@@ -142,32 +142,35 @@ impl VkMaxwell3dSink {
                 digest,
             ));
         }
-        let t_tr = self.perf.start_timer();
-        self.perf.shader_tr_misses.fetch_add(1, Ordering::Relaxed);
+        let t_tr = self.data.perf.start_timer();
+        self.data.perf.shader_tr_misses.fetch_add(1, Ordering::Relaxed);
         let res = translate_to_spirv(bytecode, config).map_err(|err| {
             let err_msg = err.to_string();
+            self.image.last_vk_error = None;
             match self.dump_failed_shader(bytecode, config, err_tag, &err_msg) {
                 Ok(()) => {
-                    self.last_vk_error = Some(err_msg);
+                    self.data.last_vk_error = Some(err_msg);
                 }
                 Err(dump_err) => {
-                    self.failed_shader_dump_errors =
-                        self.failed_shader_dump_errors.saturating_add(1);
-                    self.last_vk_error = Some(format!(
+                    self.data.failed_shader_dump_errors =
+                        self.data.failed_shader_dump_errors.saturating_add(1);
+                    self.data.last_vk_error = Some(format!(
                         "{err_msg} (failed shader dump I/O error: {dump_err})"
                     ));
-                    self.last_failed_shader_dump_error = Some(dump_err);
+                    self.data.last_failed_shader_dump_error = Some(dump_err);
                 }
             }
             GpuExecError::InvalidSurface(err_tag)
         })?;
-        self.shaders_ignoring_shading_rate = self
+        self.data.shaders_ignoring_shading_rate = self
+            .data
             .shaders_ignoring_shading_rate
             .saturating_add(u64::from(res.resources.ignores_shading_rate));
         for alert in &res.stats.watchdog_alerts {
-            self.shader_watchdog_reports = self.shader_watchdog_reports.saturating_add(1);
+            self.data.shader_watchdog_reports =
+                self.data.shader_watchdog_reports.saturating_add(1);
             let h = alert.shader_hash.0;
-            self.last_shader_watchdog = Some(format!(
+            self.data.last_shader_watchdog = Some(format!(
                 "pass={} elapsed_ms={} ir_nodes={} hash={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
                 alert.pass_name,
                 alert.elapsed_ms,
@@ -183,24 +186,25 @@ impl VkMaxwell3dSink {
             ));
         }
         if let Err(dump_err) = self.dump_translated_shader(bytecode, &res) {
-            self.failed_shader_dump_errors = self.failed_shader_dump_errors.saturating_add(1);
-            self.last_failed_shader_dump_error = Some(dump_err);
+            self.data.failed_shader_dump_errors =
+                self.data.failed_shader_dump_errors.saturating_add(1);
+            self.data.last_failed_shader_dump_error = Some(dump_err);
         }
         let arc_res = Arc::new(res);
-        Vk3dPerfAtomics::add_ns_opt(&self.perf.shader_tr_ns, t_tr);
+        Vk3dPerfAtomics::add_ns_opt(&self.data.perf.shader_tr_ns, t_tr);
         let arc_bytecode: Arc<[u8]> = bytecode_arc.map_or_else(|| Arc::from(bytecode), Arc::clone);
         if let Some(key) = cache_key {
-            if !self.shader_translation_cache.contains_key(&key) {
-                while self.shader_translation_cache.len() >= 16_384 {
-                    let Some(oldest) = self.shader_translation_fifo.pop_front() else {
+            if !self.data.shader_translation_cache.contains_key(&key) {
+                while self.data.shader_translation_cache.len() >= 16_384 {
+                    let Some(oldest) = self.data.shader_translation_fifo.pop_front() else {
                         break;
                     };
-                    self.shader_translation_cache.remove(&oldest);
-                    self.perf.shader_tr_evicts.fetch_add(1, Ordering::Relaxed);
+                    self.data.shader_translation_cache.remove(&oldest);
+                    self.data.perf.shader_tr_evicts.fetch_add(1, Ordering::Relaxed);
                 }
-                self.shader_translation_fifo.push_back(key);
+                self.data.shader_translation_fifo.push_back(key);
             }
-            self.shader_translation_cache.insert(
+            self.data.shader_translation_cache.insert(
                 key,
                 CachedShaderTranslation {
                     bytecode: Arc::clone(&arc_bytecode),
@@ -212,18 +216,20 @@ impl VkMaxwell3dSink {
     }
 
     pub(super) fn apply_device_caps(&mut self, caps: ShaderDeviceCaps) {
-        self.translate_config.device_caps = caps;
-        self.cbuf_read_cache.zero_past_range = caps.supports_robust_buffer_access2;
-        self.device_caps_synced = true;
-        self.draw_shaders_cache.clear();
-        self.draw_preambles = ByDrawState::default();
+        self.data.translate_config.device_caps = caps;
+        self.data.cbuf_read_cache.zero_past_range = caps.supports_robust_buffer_access2;
+        self.data.device_caps_synced = true;
+        self.image.device_caps_synced = true;
+        self.data.draw_shaders_cache.clear();
+        self.data.draw_preambles = ByDrawState::default();
     }
 
     pub(super) fn try_pull_cached_device_caps(&mut self) {
-        if self.device_caps_synced {
+        if self.data.device_caps_synced {
             return;
         }
         let cached = *self
+            .image
             .synced_device_caps
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -237,21 +243,22 @@ impl VkMaxwell3dSink {
         target: &ActiveSessionKey,
     ) -> Result<(), GpuExecError> {
         self.try_pull_cached_device_caps();
-        if self.device_caps_synced {
+        if self.data.device_caps_synced {
             return Ok(());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self
+            .image
             .ensure_worker_flushed()?
             .send(WorkerMsg::QueryDeviceCaps {
                 target: *target,
                 reply: reply_tx,
             });
         if send_res.is_err() {
-            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let caps = self.finish_worker_reply(reply_rx.recv())?;
+        let caps = self.image.finish_worker_reply(reply_rx.recv())?;
         self.apply_device_caps(caps);
         Ok(())
     }
@@ -267,17 +274,18 @@ impl VkMaxwell3dSink {
     where
         F: Fn(&TranslateConfig) -> TranslateConfig,
     {
+        let cfg = build_cfg(&self.data.translate_config);
         match self.translate_stage_shader_with_digest(
             bytecode,
             Some(bytecode),
             digest,
-            &build_cfg(&self.translate_config),
+            &cfg,
             err_tag,
         ) {
             Ok(tr) => Ok(tr),
             Err(_)
-                if !self.device_caps_synced
-                    && self.last_vk_error.as_deref().is_some_and(|m| {
+                if !self.data.device_caps_synced
+                    && self.data.last_vk_error.as_deref().is_some_and(|m| {
                         m.contains("shaderBufferFloat32AtomicAdd")
                             || m.contains("unsupported shader feature")
                             || m.contains("DeviceCaps::")
@@ -291,11 +299,12 @@ impl VkMaxwell3dSink {
                     Maxwell3dSampleCount::S1,
                 );
                 self.sync_device_caps(&target_key)?;
+                let cfg = build_cfg(&self.data.translate_config);
                 self.translate_stage_shader_with_digest(
                     bytecode,
                     Some(bytecode),
                     digest,
-                    &build_cfg(&self.translate_config),
+                    &cfg,
                     err_tag,
                 )
             }
@@ -327,14 +336,15 @@ impl VkMaxwell3dSink {
         } else {
             ShaderIsa::Maxwell
         };
-        if !self.device_caps_synced {
+        if !self.data.device_caps_synced {
             self.try_pull_cached_device_caps();
         }
         let vertex_input_types = build_vertex_input_types_from_attribs(&cmd.vertex_attribs);
-        let demote = self.demote_supported.load(Ordering::Acquire);
+        let demote = self.image.demote_supported.load(Ordering::Acquire);
         // Heap samplers are indexed by the TIC index when the sampler pool is linked.
         let linked_tsc = ctx.via_header_index;
-        let dual_src = dual_source_blend && self.dual_src_blend_supported.load(Ordering::Acquire);
+        let dual_src =
+            dual_source_blend && self.image.dual_src_blend_supported.load(Ordering::Acquire);
         let vs_is_last_geo = !cmd.tes_program.enabled && !cmd.gs_program.enabled;
         let vs_tr = self.translate_stage_with_device_caps_sync(
             vs_bytecode,
@@ -381,7 +391,7 @@ impl VkMaxwell3dSink {
             },
         )?;
         if (!vs_tr.1.resources.ssbos.is_empty() || !fs_tr.1.resources.ssbos.is_empty())
-            && !self.device_caps_synced
+            && !self.data.device_caps_synced
         {
             let target_key = ActiveSessionKey::from_slice(
                 ctx.pixel_width,
@@ -434,18 +444,18 @@ impl VkMaxwell3dSink {
             if !prog.enabled {
                 return Ok(None);
             }
-            let (bc, dig) = self.shader_bytecode_cache.fetch_graphics_with_jump_tables(
+            let (bc, dig) = self.data.shader_bytecode_cache.fetch_graphics_with_jump_tables(
                 prog.gpu_va,
                 stage,
                 cmd.is_ampere_shader,
                 stage_const_buffers(cmd, bg_stage),
                 cmd.native_root_tables.as_deref(),
-                &self.dirty_ssbos,
+                &self.data.dirty_ssbos,
                 bus,
             )?;
             let (stage, bc, dig) = match mesh {
                 Some(state) => {
-                    let (bc, dig) = self.mesh_programs.attach(
+                    let (bc, dig) = self.data.mesh_programs.attach(
                         prog.gpu_va.get(),
                         &bc,
                         ShaderStage::Mesh,
@@ -525,7 +535,7 @@ impl VkMaxwell3dSink {
                 passthrough,
             }
         };
-        if out.has_ssbos() && !self.device_caps_synced {
+        if out.has_ssbos() && !self.data.device_caps_synced {
             let target_key = ActiveSessionKey::from_slice(
                 ctx.pixel_width,
                 ctx.height,

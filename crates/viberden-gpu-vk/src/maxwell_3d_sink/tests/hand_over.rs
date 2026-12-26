@@ -200,7 +200,7 @@ fn draw_all_on(
         sink.clear(&surface.clear(), &mut bus).unwrap();
     }
     let landings = bus.land_calls;
-    let hand_overs = sink.perf.hand_overs.load(Ordering::Relaxed);
+    let hand_overs = sink.image.perf.hand_overs.load(Ordering::Relaxed);
     sink.land_handle()
         .land_all_dirty_surfaces(&mut bus)
         .unwrap();
@@ -321,7 +321,7 @@ fn bytes_that_the_guest_wrote_later_come_from_memory() {
         sink.clear(&old.clear(), &mut bus).unwrap();
         bus.cpu_write(MEMORY + 0x3000, &noise(77, 0x1000));
         sink.clear(&new.clear(), &mut bus).unwrap();
-        let hand_overs = sink.perf.hand_overs.load(Ordering::Relaxed);
+        let hand_overs = sink.image.perf.hand_overs.load(Ordering::Relaxed);
         assert_eq!(hand_overs, u64::from(alias == "gpu"));
         sink.land_handle()
             .land_all_dirty_surfaces(&mut bus)
@@ -383,7 +383,7 @@ fn a_surface_that_is_written_whole_still_keeps_what_was_around_it() {
             ..new.clear()
         };
         sink.clear(&whole, &mut bus).unwrap();
-        let ways = (sink.perf.hand_overs.load(Ordering::Relaxed), bus.land_calls);
+        let ways = (sink.image.perf.hand_overs.load(Ordering::Relaxed), bus.land_calls);
         sink.land_handle()
             .land_all_dirty_surfaces(&mut bus)
             .unwrap();
@@ -417,7 +417,7 @@ fn a_write_of_the_guest_at_the_last_moment_is_not_lost() {
     sink.clear(&old.clear(), &mut bus).unwrap();
     bus.write_before_mark = Some((MEMORY + 0x4F00, written.clone()));
     sink.clear(&new.clear(), &mut bus).unwrap();
-    assert_eq!(sink.perf.hand_overs.load(Ordering::Relaxed), 1);
+    assert_eq!(sink.image.perf.hand_overs.load(Ordering::Relaxed), 1);
     sink.land_handle()
         .land_all_dirty_surfaces(&mut bus)
         .unwrap();
@@ -467,7 +467,7 @@ fn try_hand_over_refuses_stale_snapshots() {
 
     let mut bus = ResidentTestBus::new(0x6_0000_0000);
     let mut sink = sink_with("gpu");
-    let target = sink.compute_dummy_target;
+    let target = sink.image.compute_dummy_target;
     let key = ResidentSurfaceKey {
         phys_ranges: Arc::from([(MEMORY + 0x1000, 0x1000)]),
         width: 64,
@@ -500,11 +500,11 @@ fn try_hand_over_refuses_stale_snapshots() {
         image: Some((TargetFormat::Color(ash::vk::Format::R8G8B8A8_UNORM), &packing)),
     };
     // Empty `SurfaceList` with `cached_mirror_epoch == 0` is stale relative to `mirror`.
-    sink.cached_mirror_epoch = 0;
+    sink.image.cached_mirror_epoch = 0;
     let stale = SurfaceList::default();
-    let work_seq = sink.next_work_seq();
+    let work_seq = sink.data.next_work_seq();
     let res = sink
-        .try_hand_over(&next, &[], &[], &target, &stale, work_seq, &mut bus)
+        .image.try_hand_over(&next, &[], &[], &target, &stale, work_seq, &mut bus)
         .unwrap();
     assert_eq!(res, HandedOver::Refused("old_snapshots"));
 }

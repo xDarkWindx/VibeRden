@@ -15,6 +15,7 @@ use viberden_types::{ByteLen, GpuVAddr};
 
 use super::VkMaxwell3dSink;
 use super::hand_over::NextSurface;
+use super::image_stage::ImageStage;
 use super::residency::build_fermi2d_resident_key;
 use super::ssbo_cache::BindingReach;
 use super::texture_watch::watch_before_read;
@@ -110,45 +111,37 @@ fn linear_2d_buffer_copy_spec(
 impl VkMaxwell3dSink {
     /// Executes `op` GPU-to-GPU over [`ResidentSurfaceTable`] when eligible, returning `Ok(true)`,
     /// or `Ok(false)` to fall back to the standalone 2D path.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "orchestrates resident 2D blit with alias pre-landing, RO arming, and Verify oracle"
-    )]
     pub fn try_resident_blit_2d(
         &mut self,
         op: &Maxwell2dBlitOp,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         let t_rblit = Instant::now();
-        self.step_rdc_capture();
+        self.image.step_rdc_capture();
         if !self.can_execute_resident_2d_blit(op) {
             return Ok(false);
         }
-        self.caches_used_since_sync = true;
-        let work_seqs = self.alloc_image_work_seqs();
+        self.data.caches_used_since_sync = true;
+        let work_seqs = self.data.alloc_image_work_seqs();
         let Some((src_offsets, dst_offsets)) = compute_fermi2d_blit_regions(op)? else {
             return Ok(true);
         };
-        let (mut src_vk_format, src_bpp) = map_fermi2d_format_to_vk(op.src.format)?;
-        let (mut dst_vk_format, dst_bpp) = map_fermi2d_format_to_vk(op.dst.format)?;
-        let (mut src_key, src_footprint) = build_fermi2d_resident_key(
+        let (src_vk_format, src_bpp) = map_fermi2d_format_to_vk(op.src.format)?;
+        let (dst_vk_format, dst_bpp) = map_fermi2d_format_to_vk(op.dst.format)?;
+        let (src_key, src_footprint) = build_fermi2d_resident_key(
             &op.src,
             src_vk_format,
             src_bpp,
-            &mut self.phys_range_cache,
+            &mut self.image.phys_range_cache,
             bus,
         )?;
-        let (mut dst_key, dst_footprint) = build_fermi2d_resident_key(
+        let (dst_key, dst_footprint) = build_fermi2d_resident_key(
             &op.dst,
             dst_vk_format,
             dst_bpp,
-            &mut self.phys_range_cache,
+            &mut self.image.phys_range_cache,
             bus,
         )?;
-
-        // Two formats of one texel size still make the engine convert, e.g. a linear
-        // `R11G11B10_FLOAT` picture written to an sRGB screen buffer.
-        let same_guest_format = src_vk_format == dst_vk_format;
         let target = ActiveSessionKey::single(
             dst_key.width.max(1),
             dst_key.height.max(1),
@@ -156,9 +149,9 @@ impl VkMaxwell3dSink {
             None,
             Maxwell3dSampleCount::S1,
         );
-        let mut snapshots = self.query_resident_surfaces(&target)?;
-        let is_verify_blit = self.config.residency_mode == GpuResidencyMode::Verify;
-        self.perf.record_rblit_shape(|| {
+        let snapshots = self.image.query_resident_surfaces(&target)?;
+        let is_verify_blit = self.image.config.residency_mode == GpuResidencyMode::Verify;
+        self.image.perf.record_rblit_shape(|| {
             let fmt_layout = |l: Fermi2dSurfaceLayout| match l {
                 Fermi2dSurfaceLayout::Linear { pitch } => format!("lin({pitch})"),
                 Fermi2dSurfaceLayout::BlockLinear {
@@ -208,6 +201,292 @@ impl VkMaxwell3dSink {
         {
             return Ok(true);
         }
+        let res = self.image.try_resident_blit_2d_surfaces(
+            op,
+            src_offsets,
+            dst_offsets,
+            src_vk_format,
+            src_bpp,
+            src_key,
+            src_footprint,
+            dst_vk_format,
+            dst_bpp,
+            dst_key,
+            dst_footprint,
+            target,
+            snapshots,
+            work_seqs,
+            t_rblit,
+            bus,
+        );
+        if res.is_ok() && self.image.last_vk_error.is_none() {
+            self.data.last_vk_error = None;
+        }
+        res
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "linear 2D buffer copy via resident SSBO vkCmdCopyBuffer"
+    )]
+    fn try_resident_linear_buffer_copy_2d(
+        &mut self,
+        src_va: GpuVAddr,
+        dst_va: GpuVAddr,
+        copy_bytes: u64,
+        snapshots: &crate::maxwell_3d::SurfaceList,
+        target: &ActiveSessionKey,
+        t_rblit: Instant,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        let src_phys = self
+            .image
+            .phys_range_cache
+            .resolve(src_va, ByteLen::new(copy_bytes), bus)?;
+        let dst_phys = self
+            .image
+            .phys_range_cache
+            .resolve(dst_va, ByteLen::new(copy_bytes), bus)?;
+        if ranges_overlap(&src_phys, &dst_phys) {
+            self.image
+                .perf
+                .rblit_linear_ssbo_reject_overlap
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let mut discard_ids: Vec<u64> = Vec::new();
+        let mut discard_surfaces: Vec<ResidentSurfaceKey> = Vec::new();
+        {
+            let surfaces = self.image.mirror.surfaces(snapshots);
+            if surfaces.drawn_on(&src_phys).next().is_some() {
+                self.image
+                    .perf
+                    .rblit_linear_ssbo_reject_surf
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            for snap in surfaces.on(&dst_phys) {
+                if !ranges_cover(&dst_phys, &snap.key.phys_ranges) {
+                    self.image
+                        .perf
+                        .rblit_linear_ssbo_reject_surf
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(false);
+                }
+                if snap.dirty_on_gpu && !discard_ids.contains(&snap.image_id) {
+                    discard_ids.push(snap.image_id);
+                }
+                if !discard_surfaces.contains(&snap.key) {
+                    discard_surfaces.push(snap.key.clone());
+                }
+            }
+        }
+        if !self.data.device_caps_synced {
+            self.sync_device_caps(target)?;
+        }
+        let align = u64::from(
+            self.data
+                .translate_config
+                .device_caps
+                .effective_ssbo_offset_align()
+                .max(16),
+        );
+        let align_mask = align.saturating_sub(1);
+        let src_aligned = src_va.get() & !align_mask;
+        let src_needed = src_va
+            .get()
+            .saturating_sub(src_aligned)
+            .saturating_add(copy_bytes);
+        let dst_aligned = dst_va.get() & !align_mask;
+        let dst_needed = dst_va
+            .get()
+            .saturating_sub(dst_aligned)
+            .saturating_add(copy_bytes);
+        if src_needed > viberden_shader::MAX_SSBO_BIND_RANGE
+            || dst_needed > viberden_shader::MAX_SSBO_BIND_RANGE
+        {
+            self.image
+                .perf
+                .rblit_linear_ssbo_reject_probe
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        self.data.ssbo_content_cache.sync_landed_ssbos(bus);
+        let src_probed = self.data.ssbo_content_cache.get_or_probe_for_access(
+            src_aligned,
+            BindingReach::exactly(src_needed),
+            align,
+            true,
+            Some(&self.data.dirty_surfaces),
+            Some(&self.data.perf),
+            bus,
+        );
+        let (src_bytes, _) = match src_probed {
+            Ok(v) => v,
+            Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                self.image
+                    .perf
+                    .rblit_linear_ssbo_reject_probe
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        let src_needed_u = usize::try_from(src_needed).unwrap_or(usize::MAX);
+        if src_bytes.content_id == 0 || src_bytes.len() < src_needed_u {
+            self.image
+                .perf
+                .rblit_linear_ssbo_reject_probe
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let src_entry_base = src_aligned.saturating_sub(src_bytes.offset as u64);
+        let src_rel_off = src_va.get().saturating_sub(src_entry_base);
+        let src_cid = src_bytes.content_id;
+
+        // Discard 100%-covered surfaces on `dst` BEFORE probing so `arm_ro_gpu_range` never forces
+        // a landing of bytes this full copy is about to overwrite completely.
+        for img_id in &discard_ids {
+            bus.discard_gpu_image_producer(*img_id)?;
+            self.image.clear_only_surface_ids.remove(img_id);
+        }
+        if !discard_surfaces.is_empty() {
+            self.image.cached_mirror_epoch = 0;
+        }
+        let dst_probed = self.data.ssbo_content_cache.get_or_probe_for_access(
+            dst_aligned,
+            BindingReach::exactly(dst_needed),
+            align,
+            true,
+            Some(&self.data.dirty_surfaces),
+            Some(&self.data.perf),
+            bus,
+        );
+        let (dst_bytes, _) = match dst_probed {
+            Ok(v) => v,
+            Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                self.image
+                    .perf
+                    .rblit_linear_ssbo_reject_probe
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        let dst_needed_u = usize::try_from(dst_needed).unwrap_or(usize::MAX);
+        if dst_bytes.content_id == 0 || dst_bytes.len() < dst_needed_u {
+            self.image
+                .perf
+                .rblit_linear_ssbo_reject_probe
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let dst_entry_base = dst_aligned.saturating_sub(dst_bytes.offset as u64);
+        let dst_rel_off = dst_va.get().saturating_sub(dst_entry_base);
+        let dst_cid = dst_bytes.content_id;
+
+        if !self
+            .data
+            .ssbo_content_cache
+            .contains_content_id(src_entry_base, src_cid)
+        {
+            self.image
+                .perf
+                .rblit_linear_ssbo_reject_probe
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        if src_cid == dst_cid
+            && src_rel_off < dst_rel_off.saturating_add(copy_bytes)
+            && dst_rel_off < src_rel_off.saturating_add(copy_bytes)
+        {
+            self.image
+                .perf
+                .rblit_linear_ssbo_reject_overlap
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        self.data
+            .ssbo_content_cache
+            .flush_pending_cpu_overlays_for(src_entry_base, src_cid);
+        if dst_cid != src_cid {
+            self.data
+                .ssbo_content_cache
+                .flush_pending_cpu_overlays_for(dst_entry_base, dst_cid);
+        }
+        let mut early_copies = Vec::new();
+        let op_seq = self.data.next_op_seq();
+        self.data.register_written_ssbos(
+            &[WrittenRange {
+                entry_base: dst_entry_base,
+                content_id: dst_cid,
+                start: dst_rel_off,
+                end: dst_rel_off.saturating_add(copy_bytes),
+                write_bounded: true,
+            }],
+            &mut early_copies,
+            op_seq,
+            bus,
+        )?;
+        let ssbo_updates = self.data.ssbo_content_cache.take_pending_updates();
+        if early_copies.iter().any(crate::maxwell_3d::EarlyCopy::has_bytes) {
+            self.data
+                .eager_ssbo_written_in_submit
+                .store(true, Ordering::Release);
+        }
+        self.image.check_async_error()?;
+        self.image.send_async_worker_msg(WorkerMsg::CopyResidentSsbo {
+            target: *target,
+            src_content_id: src_cid,
+            src_offset: src_rel_off,
+            dst_content_id: dst_cid,
+            dst_offset: dst_rel_off,
+            len: copy_bytes,
+            ssbo_updates,
+            early_copies,
+            discard_surfaces,
+        })?;
+        self.image.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
+        self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
+        self.image
+            .perf
+            .rblit_linear_ssbo_ok
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(ref mut heap) = self.image.cached_bindless_heap {
+            heap.mark_crop_dirty_for_ranges(&dst_phys);
+        }
+        Vk3dPerfAtomics::add_ns(&self.image.perf.rblit_ns, t_rblit);
+        Ok(true)
+    }
+}
+
+impl ImageStage {
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "orchestrates resident 2D blit with alias pre-landing, RO arming, and Verify oracle"
+    )]
+    pub(super) fn try_resident_blit_2d_surfaces(
+        &mut self,
+        op: &Maxwell2dBlitOp,
+        src_offsets: [vk::Offset3D; 2],
+        dst_offsets: [vk::Offset3D; 2],
+        mut src_vk_format: vk::Format,
+        src_bpp: u32,
+        mut src_key: ResidentSurfaceKey,
+        src_footprint: u64,
+        mut dst_vk_format: vk::Format,
+        dst_bpp: u32,
+        mut dst_key: ResidentSurfaceKey,
+        dst_footprint: u64,
+        target: ActiveSessionKey,
+        mut snapshots: crate::maxwell_3d::SurfaceList,
+        work_seqs: super::data_stage::ImageWorkSeqs,
+        t_rblit: Instant,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        let same_guest_format = src_vk_format == dst_vk_format;
+        let is_verify_blit = self.config.residency_mode == GpuResidencyMode::Verify;
         self.perf.rblit_image_path.fetch_add(1, Ordering::Relaxed);
         let dst_full_overwrite = dst_offsets[0].x == 0
             && dst_offsets[0].y == 0
@@ -315,7 +594,7 @@ impl VkMaxwell3dSink {
             overlap_phys.extend_from_slice(&dst_key.phys_ranges);
             normalize_phys_ranges(&mut overlap_phys);
             let landed = self
-                .land_handle()
+                .cached_land_handle
                 .land_overlapping_phys_ranges(&overlap_phys, bus)?;
             if landed > 0 {
                 self.perf.land_rblit_calls.fetch_add(1, Ordering::Relaxed);
@@ -722,7 +1001,7 @@ impl VkMaxwell3dSink {
             overlap_phys.extend_from_slice(&dst_phys);
             normalize_phys_ranges(&mut overlap_phys);
             let landed = self
-                .land_handle()
+                .cached_land_handle
                 .land_overlapping_phys_ranges(&overlap_phys, bus)?;
             if landed > 0 {
                 self.perf.land_rblit_calls.fetch_add(1, Ordering::Relaxed);
@@ -828,215 +1107,6 @@ impl VkMaxwell3dSink {
                 self.rt_verify_skipped.fetch_add(1, Ordering::Relaxed);
             }
         }
-        Ok(true)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "linear 2D buffer copy via resident SSBO vkCmdCopyBuffer"
-    )]
-    fn try_resident_linear_buffer_copy_2d(
-        &mut self,
-        src_va: GpuVAddr,
-        dst_va: GpuVAddr,
-        copy_bytes: u64,
-        snapshots: &crate::maxwell_3d::SurfaceList,
-        target: &ActiveSessionKey,
-        t_rblit: Instant,
-        bus: &mut dyn GpuMemoryBus,
-    ) -> Result<bool, GpuExecError> {
-        let src_phys = self
-            .phys_range_cache
-            .resolve(src_va, ByteLen::new(copy_bytes), bus)?;
-        let dst_phys = self
-            .phys_range_cache
-            .resolve(dst_va, ByteLen::new(copy_bytes), bus)?;
-        if ranges_overlap(&src_phys, &dst_phys) {
-            self.perf
-                .rblit_linear_ssbo_reject_overlap
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
-        }
-        let mut discard_ids: Vec<u64> = Vec::new();
-        let mut discard_surfaces: Vec<ResidentSurfaceKey> = Vec::new();
-        {
-            let surfaces = self.mirror.surfaces(snapshots);
-            if surfaces.drawn_on(&src_phys).next().is_some() {
-                self.perf
-                    .rblit_linear_ssbo_reject_surf
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(false);
-            }
-            for snap in surfaces.on(&dst_phys) {
-                if !ranges_cover(&dst_phys, &snap.key.phys_ranges) {
-                    self.perf
-                        .rblit_linear_ssbo_reject_surf
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Ok(false);
-                }
-                if snap.dirty_on_gpu && !discard_ids.contains(&snap.image_id) {
-                    discard_ids.push(snap.image_id);
-                }
-                if !discard_surfaces.contains(&snap.key) {
-                    discard_surfaces.push(snap.key.clone());
-                }
-            }
-        }
-        if !self.device_caps_synced {
-            self.sync_device_caps(target)?;
-        }
-        let align = u64::from(
-            self.translate_config
-                .device_caps
-                .effective_ssbo_offset_align()
-                .max(16),
-        );
-        let align_mask = align.saturating_sub(1);
-        let src_aligned = src_va.get() & !align_mask;
-        let src_needed = src_va.get().saturating_sub(src_aligned).saturating_add(copy_bytes);
-        let dst_aligned = dst_va.get() & !align_mask;
-        let dst_needed = dst_va.get().saturating_sub(dst_aligned).saturating_add(copy_bytes);
-        if src_needed > viberden_shader::MAX_SSBO_BIND_RANGE
-            || dst_needed > viberden_shader::MAX_SSBO_BIND_RANGE
-        {
-            self.perf
-                .rblit_linear_ssbo_reject_probe
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
-        }
-        self.ssbo_content_cache.sync_landed_ssbos(bus);
-        let src_probed = self.ssbo_content_cache.get_or_probe_for_access(
-            src_aligned,
-            BindingReach::exactly(src_needed),
-            align,
-            true,
-            Some(&self.dirty_surfaces),
-            Some(&self.perf),
-            bus,
-        );
-        let (src_bytes, _) = match src_probed {
-            Ok(v) => v,
-            Err(GpuExecError::UnmappedGpuVa { .. }) => {
-                self.perf
-                    .rblit_linear_ssbo_reject_probe
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
-        };
-        let src_needed_u = usize::try_from(src_needed).unwrap_or(usize::MAX);
-        if src_bytes.content_id == 0 || src_bytes.len() < src_needed_u {
-            self.perf
-                .rblit_linear_ssbo_reject_probe
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
-        }
-        let src_entry_base = src_aligned.saturating_sub(src_bytes.offset as u64);
-        let src_rel_off = src_va.get().saturating_sub(src_entry_base);
-        let src_cid = src_bytes.content_id;
-
-        // Discard 100%-covered surfaces on `dst` BEFORE probing so `arm_ro_gpu_range` never forces
-        // a landing of bytes this full copy is about to overwrite completely.
-        for img_id in &discard_ids {
-            bus.discard_gpu_image_producer(*img_id)?;
-            self.clear_only_surface_ids.remove(img_id);
-        }
-        if !discard_surfaces.is_empty() {
-            self.cached_mirror_epoch = 0;
-        }
-        let dst_probed = self.ssbo_content_cache.get_or_probe_for_access(
-            dst_aligned,
-            BindingReach::exactly(dst_needed),
-            align,
-            true,
-            Some(&self.dirty_surfaces),
-            Some(&self.perf),
-            bus,
-        );
-        let (dst_bytes, _) = match dst_probed {
-            Ok(v) => v,
-            Err(GpuExecError::UnmappedGpuVa { .. }) => {
-                self.perf
-                    .rblit_linear_ssbo_reject_probe
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
-        };
-        let dst_needed_u = usize::try_from(dst_needed).unwrap_or(usize::MAX);
-        if dst_bytes.content_id == 0 || dst_bytes.len() < dst_needed_u {
-            self.perf
-                .rblit_linear_ssbo_reject_probe
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
-        }
-        let dst_entry_base = dst_aligned.saturating_sub(dst_bytes.offset as u64);
-        let dst_rel_off = dst_va.get().saturating_sub(dst_entry_base);
-        let dst_cid = dst_bytes.content_id;
-
-        if !self
-            .ssbo_content_cache
-            .contains_content_id(src_entry_base, src_cid)
-        {
-            self.perf
-                .rblit_linear_ssbo_reject_probe
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
-        }
-        if src_cid == dst_cid
-            && src_rel_off < dst_rel_off.saturating_add(copy_bytes)
-            && dst_rel_off < src_rel_off.saturating_add(copy_bytes)
-        {
-            self.perf
-                .rblit_linear_ssbo_reject_overlap
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
-        }
-        self.ssbo_content_cache
-            .flush_pending_cpu_overlays_for(src_entry_base, src_cid);
-        if dst_cid != src_cid {
-            self.ssbo_content_cache
-                .flush_pending_cpu_overlays_for(dst_entry_base, dst_cid);
-        }
-        let mut early_copies = Vec::new();
-        let op_seq = self.next_op_seq();
-        self.register_written_ssbos(
-            &[WrittenRange {
-                entry_base: dst_entry_base,
-                content_id: dst_cid,
-                start: dst_rel_off,
-                end: dst_rel_off.saturating_add(copy_bytes),
-                write_bounded: true,
-            }],
-            &mut early_copies,
-            op_seq,
-            bus,
-        )?;
-        let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
-        if early_copies.iter().any(crate::maxwell_3d::EarlyCopy::has_bytes) {
-            self.eager_ssbo_written_in_submit = true;
-        }
-        self.check_async_error()?;
-        self.send_async_worker_msg(WorkerMsg::CopyResidentSsbo {
-            target: *target,
-            src_content_id: src_cid,
-            src_offset: src_rel_off,
-            dst_content_id: dst_cid,
-            dst_offset: dst_rel_off,
-            len: copy_bytes,
-            ssbo_updates,
-            early_copies,
-            discard_surfaces,
-        })?;
-        self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
-        self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
-        self.perf
-            .rblit_linear_ssbo_ok
-            .fetch_add(1, Ordering::Relaxed);
-        if let Some(ref mut heap) = self.cached_bindless_heap {
-            heap.mark_crop_dirty_for_ranges(&dst_phys);
-        }
-        Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
         Ok(true)
     }
 }

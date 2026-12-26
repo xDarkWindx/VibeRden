@@ -9,10 +9,10 @@ use std::sync::mpsc;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_gpu_core::{Maxwell3dReportValue, Maxwell3dReportWrite};
-use viberden_types::ChannelHandle;
 
 use super::VkMaxwell3dSink;
 use super::data_stage::PreparedZPassReport;
+use super::image_stage::ImageStage;
 use super::worker::{WorkerMsg, ZPassMsg};
 use crate::maxwell_3d::report_page_id;
 use crate::resident_surfaces::FxHashMap;
@@ -30,10 +30,9 @@ struct CachedReportPage {
     verified_no_dirty_surface_gen: u64,
 }
 
-/// Counter the worker was told to add to, and the ids of the pages that got reports.
+/// Counter page IDs and mapping/overlap caches owned by `DataStage`.
 #[derive(Default)]
 pub(super) struct ZPassReports {
-    selected: Option<ChannelHandle>,
     page_ids: FxHashMap<(u64, u64), u64>,
     page_overlap_gens: FxHashMap<u64, u64>,
     last_cached: Option<(u64, CachedReportPage)>,
@@ -43,7 +42,6 @@ pub(super) struct ZPassReports {
 impl ZPassReports {
     /// A new worker counts for nobody.
     pub(super) fn on_worker_reset(&mut self) {
-        self.selected = None;
         self.page_overlap_gens.clear();
         self.last_cached = None;
         self.page_cache.clear();
@@ -159,34 +157,21 @@ impl ZPassReports {
 }
 
 impl VkMaxwell3dSink {
-    pub(super) const fn selected_zpass_counter(&self) -> Option<ChannelHandle> {
-        self.zpass_reports.selected
-    }
-
-    pub(super) fn send_zpass_selection(
-        &mut self,
-        counter: Option<ChannelHandle>,
-    ) -> Result<(), GpuExecError> {
-        if self.zpass_reports.selected != counter {
-            self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Select(counter)))?;
-            self.zpass_reports.selected = counter;
-        }
-        Ok(())
-    }
-
     pub(super) fn write_report_in_order(
         &mut self,
         report: &Maxwell3dReportWrite,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let prepared = self.prepare_zpass_report(report, bus)?;
-        self.finish_zpass_report(prepared, report, bus)
+        let prepared = self.data.prepare_zpass_report(report, bus)?;
+        self.image.finish_zpass_report(prepared, report, bus)
     }
+}
 
+impl ImageStage {
     /// Runs the Image phase of a Maxwell 3D query/counter report: dispatches deferred reports to
     /// `VulkanWorker` or executes immediate synchronous writes without mutating `DirtySsboIndex`
     /// or `work_seq`.
-    fn finish_zpass_report(
+    pub(super) fn finish_zpass_report(
         &mut self,
         prepared: PreparedZPassReport,
         report: &Maxwell3dReportWrite,
@@ -215,6 +200,7 @@ impl VkMaxwell3dSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use viberden_types::ChannelHandle;
 
     #[test]
     fn prepare_zpass_report_separates_deferred_and_immediate_without_worker() {
@@ -279,14 +265,14 @@ mod tests {
         };
 
         // First ZPass report registers in DirtySsboIndex and returns Deferred without spawning a worker.
-        let prepared = sink.prepare_zpass_report(&zpass_report, &mut bus).unwrap();
+        let prepared = sink.data.prepare_zpass_report(&zpass_report, &mut bus).unwrap();
         assert!(matches!(
             prepared,
             PreparedZPassReport::Deferred(Maxwell3dReportValue::ZPass(c), t)
                 if c == chan && t.offset == 0 && t.byte_len == 16 && t.write_seq > 0
         ));
-        assert!(sink.worker.is_none());
-        assert_eq!(sink.dirty_ssbos.count(), 1);
+        assert!(sink.image.worker.is_none());
+        assert_eq!(sink.data.dirty_ssbos.count(), 1);
 
         // A Known report on an untracked page falls back to Immediate.
         let known_other = Maxwell3dReportWrite {
@@ -295,19 +281,20 @@ mod tests {
             value: Maxwell3dReportValue::Known(42),
         };
         assert_eq!(
-            sink.prepare_zpass_report(&known_other, &mut bus).unwrap(),
+            sink.data.prepare_zpass_report(&known_other, &mut bus).unwrap(),
             PreparedZPassReport::Immediate
         );
 
         // Overlapping a dirty surface forces Immediate even on a new page.
-        sink.dirty_surfaces.pre_mark(1, Arc::from([(0x8000, 0x1000)]));
+        sink.data.dirty_surfaces.pre_mark(1, Arc::from([(0x8000, 0x1000)]));
         let zpass_dirty_surf = Maxwell3dReportWrite {
             addr: GpuVAddr::new(0x8000),
             byte_len: 16,
             value: Maxwell3dReportValue::ZPass(chan),
         };
         assert_eq!(
-            sink.prepare_zpass_report(&zpass_dirty_surf, &mut bus)
+            sink.data
+                .prepare_zpass_report(&zpass_dirty_surf, &mut bus)
                 .unwrap(),
             PreparedZPassReport::Immediate
         );

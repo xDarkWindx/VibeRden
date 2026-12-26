@@ -6,7 +6,7 @@
 use viberden_gpu_core::maxwell::GpuMemoryBus;
 use viberden_types::GpuVAddr;
 
-use super::VkMaxwell3dSink;
+use super::data_stage::DataStage;
 use super::ssbo_cache::BindingReach;
 use super::written_ssbos::{WrittenRange, add_written_range};
 use crate::maxwell_3d::XfbBufferTarget;
@@ -65,7 +65,7 @@ impl CaptureTarget {
     }
 }
 
-impl VkMaxwell3dSink {
+impl DataStage {
     /// Finds `targets` in the buffers that the GPU keeps, all of them or none.
     pub(super) fn keep_captures(
         &mut self,

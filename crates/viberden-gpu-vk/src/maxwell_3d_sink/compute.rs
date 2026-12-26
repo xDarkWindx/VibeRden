@@ -14,6 +14,7 @@ use viberden_shader::{ShaderStage, TexTarget};
 use super::VkMaxwell3dSink;
 use super::data_stage::PreparedComputeData;
 use super::hand_over::{HandedOver, NextSurface, drawn_snapshot};
+use super::image_stage::{ImageStage, RecycledComputeScratch};
 use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_resident_tex_binding};
 use super::ssbos::find_overlapping_writable_alias_pair_with_scratch;
 use super::texel_windows::WrittenBuffers;
@@ -229,6 +230,61 @@ fn drawn_texture(binding: ResidentTexBinding, ranges: Vec<GpuVAddrRange>) -> Opt
 }
 
 impl VkMaxwell3dSink {
+    /// Executes a compute dispatch directly on the 3D Vulkan device and queue so resident Color
+    /// RTs (read/written as storage images) and cached SSBOs stay in VRAM with sparse diff readbacks.
+    pub fn try_resident_compute_dispatch(
+        &mut self,
+        snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
+        compute_sink: &mut crate::kepler_compute_sink::VkKeplerComputeSink,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        if matches!(
+            self.data.config.residency_mode,
+            GpuResidencyMode::Exact | GpuResidencyMode::Verify
+        ) {
+            return Ok(false);
+        }
+        self.data.caches_used_since_sync = true;
+        if !self.data.device_caps_synced {
+            let sync_target = self.data.compute_dummy_target;
+            self.sync_device_caps(&sync_target)?;
+        }
+        let synced_cl = if let Some(cl) = self.image.cached_compute_limits {
+            cl
+        } else {
+            let cl_opt = *self
+                .image
+                .synced_compute_limits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cl) = cl_opt {
+                self.image.cached_compute_limits = Some(cl);
+                cl
+            } else {
+                crate::kepler_compute_sink::ComputeDeviceLimits::default()
+            }
+        };
+        compute_sink.sync_caps_from_3d(self.data.translate_config.device_caps, synced_cl);
+        let prepared = self
+            .data
+            .prepare_resident_compute_data(snapshot, compute_sink, bus)?;
+        let mut recycled = RecycledComputeScratch::default();
+        let res = self.image.finish_resident_compute_images(
+            prepared,
+            snapshot,
+            compute_sink,
+            &mut recycled,
+            bus,
+        );
+        self.data.recycle_compute_scratch(recycled);
+        if res.is_ok() && self.image.last_vk_error.is_none() {
+            self.data.last_vk_error = None;
+        }
+        res
+    }
+}
+
+impl ImageStage {
     /// Whether the mirror can tell what a dispatch does to its `images` before the worker runs it.
     fn can_own_images(&self, images: &[ComputeStorageImageReq], snapshots: &SurfaceList) -> bool {
         let made = images.iter().filter_map(|image| image.promote.as_ref());
@@ -342,51 +398,14 @@ impl VkMaxwell3dSink {
         }
     }
 
-    /// Executes a compute dispatch directly on the 3D Vulkan device and queue so resident Color
-    /// RTs (read/written as storage images) and cached SSBOs stay in VRAM with sparse diff readbacks.
-    pub fn try_resident_compute_dispatch(
-        &mut self,
-        snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
-        compute_sink: &mut crate::kepler_compute_sink::VkKeplerComputeSink,
-        bus: &mut dyn GpuMemoryBus,
-    ) -> Result<bool, GpuExecError> {
-        if matches!(
-            self.config.residency_mode,
-            GpuResidencyMode::Exact | GpuResidencyMode::Verify
-        ) {
-            return Ok(false);
-        }
-        self.caches_used_since_sync = true;
-        if !self.device_caps_synced {
-            let sync_target = self.compute_dummy_target;
-            self.sync_device_caps(&sync_target)?;
-        }
-        let synced_cl = if let Some(cl) = self.cached_compute_limits {
-            cl
-        } else {
-            let cl_opt = *self
-                .synced_compute_limits
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(cl) = cl_opt {
-                self.cached_compute_limits = Some(cl);
-                cl
-            } else {
-                crate::kepler_compute_sink::ComputeDeviceLimits::default()
-            }
-        };
-        compute_sink.sync_caps_from_3d(self.translate_config.device_caps, synced_cl);
-        let prepared = self.prepare_resident_compute_data(snapshot, compute_sink, bus)?;
-        self.finish_resident_compute_images(prepared, snapshot, compute_sink, bus)
-    }
-
     /// Runs the Image phase of a resident compute dispatch (storage images, sampled textures,
     /// texture-trait retranslation, alias validation, and `VulkanWorker` dispatch).
-    fn finish_resident_compute_images(
+    pub(super) fn finish_resident_compute_images(
         &mut self,
         mut prepared: PreparedComputeData,
         snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
         compute_sink: &mut crate::kepler_compute_sink::VkKeplerComputeSink,
+        recycled: &mut RecycledComputeScratch,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         let op_seq = prepared.op_seq;
@@ -402,6 +421,7 @@ impl VkMaxwell3dSink {
                 snapshot,
                 compute_sink,
                 &mut pending_buffer_updates,
+                recycled,
                 bus,
             )
         };
@@ -430,6 +450,7 @@ impl VkMaxwell3dSink {
             Vec<crate::maxwell_3d::ResidentSsboUpdate>,
             Vec<EarlyCopy>,
         )>,
+        recycled: &mut RecycledComputeScratch,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         use crate::kepler_compute_sink::{
@@ -1050,7 +1071,8 @@ impl VkMaxwell3dSink {
                 .as_ref()
                 .is_some_and(|(_, ec)| ec.iter().any(EarlyCopy::has_bytes))
         {
-            self.eager_ssbo_written_in_submit = true;
+            self.eager_ssbo_written_in_submit
+                .store(true, Ordering::Release);
         }
         req.spirv = tr.spirv;
         req.spirv_hash = tr.spirv_hash;
@@ -1197,12 +1219,11 @@ impl VkMaxwell3dSink {
         }
         resident_rw_meta.clear();
         cbufs.clear();
-        self.scratch_compute_cbufs = cbufs;
-        self.scratch_compute_ssbo_acc.ranges = fetched_ssbos.ranges;
-        self.scratch_compute_ssbo_acc.min_ends = fetched_ssbos.range_min_ends;
-        self.scratch_compute_ssbo_acc.writebacks = fetched_ssbos.writebacks;
-        self.scratch_compute_ssbo_acc.clear();
-        self.scratch_compute_rw_meta = resident_rw_meta;
+        recycled.cbufs = Some(cbufs);
+        recycled.ssbo_ranges = Some(fetched_ssbos.ranges);
+        recycled.ssbo_min_ends = Some(fetched_ssbos.range_min_ends);
+        recycled.ssbo_writebacks = Some(fetched_ssbos.writebacks);
+        recycled.rw_meta = Some(resident_rw_meta);
         compute_sink.record_resident_dispatch_ok(probed_bytes);
         Ok(true)
     }

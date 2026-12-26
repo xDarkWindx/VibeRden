@@ -12,7 +12,7 @@ use std::time::Duration;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_types::WorkSeq;
 
-use super::VkMaxwell3dSink;
+use super::image_stage::ImageStage;
 use super::target_layers::PackedSurface;
 use super::worker::{WorkerMsg, WorkerState};
 use crate::maxwell_3d::{DirtySurfaceReadback, SurfaceList};
@@ -244,7 +244,7 @@ pub(super) struct DrawnForCpu {
     pub(super) copied: Vec<u64>,
 }
 
-impl VkMaxwell3dSink {
+impl ImageStage {
     /// Tells the ledger that the GPU has written `image_id` at `key`.
     pub(super) fn mark_written(
         &mut self,
@@ -260,8 +260,8 @@ impl VkMaxwell3dSink {
                     .d2i_img_on_dirty_ssbo_rt
                     .fetch_add(1, Ordering::Relaxed);
             }
-            self.dirty_ssbo_surface_overlap_gen =
-                self.dirty_ssbo_surface_overlap_gen.wrapping_add(1);
+            self.dirty_ssbo_surface_overlap_gen
+                .fetch_add(1, Ordering::Release);
         }
         self.note_written(image_id, phys_ranges, work_seq);
         Ok(())

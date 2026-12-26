@@ -10,7 +10,7 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_policy::ReadbackEagerMode;
 use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
 
-use super::VkMaxwell3dSink;
+use super::data_stage::DataStage;
 use super::dirty_records::PIECE_BYTES;
 use super::dirty_ssbo::{EarlyLandWriteSeqStatus, ssbo_producer_id};
 use crate::maxwell_3d::{EarlyCopy, SsboPart, Vk3dPerfAtomics};
@@ -113,7 +113,7 @@ impl EarlyPart<'_> {
     }
 }
 
-impl VkMaxwell3dSink {
+impl DataStage {
     /// Registers `ranges` as bytes that only the GPU has. Lists in `early_copies` the pieces of them
     /// that are usually read, which the worker copies back without being asked.
     ///

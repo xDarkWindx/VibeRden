@@ -6,31 +6,54 @@
 //! `VulkanWorker` submission phase (`TextureDecodeCache`, `SurfaceMirror`, `DirtySurfaceIndex`)
 //! while still running sequentially on the same thread.
 
-use std::sync::atomic::Ordering;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot};
+use viberden_gpu_core::maxwell::list_indirect::ListSlotTable;
+use viberden_gpu_core::maxwell::{
+    GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, NativeRootTables,
+};
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite};
+use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
-use viberden_shader::{ShaderStage, Texture2dBinding};
+use viberden_shader::{
+    ShaderCacheKey, ShaderStage, SsboBinding, Texture2dBinding, TranslateConfig,
+};
 use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
 
-use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
+use super::by_draw_state::ByDrawState;
 use super::captures::CaptureTarget;
-use super::cbufs::fetch_compute_cbufs_cached_into;
+use super::cbufs::{CbufReadCache, fetch_compute_cbufs_cached_into};
 use super::compute_ssbos::{DispatchSsbos, SsboLookup, WrittenWindow};
-use super::dirty_ssbo::ssbo_producer_id;
-use super::geometry::{
-    GeomEpochSnapshot, fetch_draw_vertex_buffers_cached_into, resolve_worker_draw_kind_cached,
-};
+use super::dirty_ssbo::{DirtySsboIndex, DirtySsboSpanPair, ssbo_producer_id};
+use super::draw::LastDrawShadersCache;
 use super::exact_draw::ValidatedDrawContext;
-use super::ssbos::{FetchedDrawSsbos, StageSsboAcc, trim_greedy_draw_ssbos_against_non_ssbos};
+use super::geometry::{
+    GeomBufferCache, GeomEpochSnapshot, fetch_draw_vertex_buffers_cached_into,
+    resolve_worker_draw_kind_cached,
+};
+use super::image_stage::{RecycledComputeScratch, RecycledDrawScratch};
+use super::mesh_programs::MeshProgramCache;
+use super::ranges::PhysRangeCache;
+use super::shader_code::ShaderBytecodeCache;
+use super::ssbo_cache::SsboContentCache;
+use super::ssbos::{
+    FetchedDrawSsbos, SsboRangeOwner, StageSsboAcc, fetch_all_draw_ssbos_recorded_into,
+    trim_greedy_draw_ssbos_against_non_ssbos,
+};
 use super::state::first_stage;
 use super::texel_windows::{buffer_images, kept_bindings};
 use super::textures::read_stage_tex_handles;
-use super::worker::{ActiveSessionKey, CbufData, WorkerDrawKind};
-use super::written_ssbos::{add_written_range_bounded, others};
-use super::zpass_reports::PAGE_BYTES;
+use super::translate::ShaderDumpTarget;
+use super::worker::{
+    ActiveSessionKey, CachedDrawPreamblePayload, CachedShaderTranslation, CbufData,
+    LastDrawPreambleCache, OptionalDrawStages, PreambleArcPool, WorkerDrawKind,
+};
+use super::written_ssbos::{WrittenRange, add_written_range_bounded, others};
+use super::zpass_reports::{PAGE_BYTES, ZPassReports};
+use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSinkConfig};
 use crate::kepler_compute_sink::{
     FetchedComputeSsbos, ResidentComputeShader, VkKeplerComputeSink,
 };
@@ -38,7 +61,85 @@ use crate::maxwell_3d::{
     EarlyCopy, MaxIndexScan, Maxwell3dVertexLayout, ResidentSsboUpdate, SCRATCH_SSBO_CONTENT_ID,
     Vk3dPerfAtomics, ZPassReportTarget,
 };
-use crate::maxwell_3d_state::{DepthState, ListRestart};
+use crate::maxwell_3d_state::{BlendState, DepthState, ListRestart};
+use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
+
+/// Data-phase state of [`super::VkMaxwell3dSink`], isolated from `ImageStage` (`TextureDecodeCache`,
+/// `SurfaceMirror`, `DescriptorPoolCache`, `WorkerHandle`) at compile time.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent data-stage capability or cache-sync flag"
+)]
+pub(super) struct DataStage {
+    pub(super) config: VkMaxwell3dSinkConfig,
+    pub(super) translate_config: TranslateConfig,
+    pub(super) device_caps_synced: bool,
+    /// Route exact full-rect 4-bpp linear clears overlapping cached SSBOs to `vkCmdFillBuffer`.
+    pub(super) linear_clear_fill_enabled: bool,
+    pub(super) ssbo_probed_bytes: u64,
+    pub(super) ssbo_alias_rejects: Arc<AtomicU64>,
+    pub(super) ssbo_bind_range_cap_hits: u64,
+    pub(super) ssbo_cap_logs: Vec<String>,
+    pub(super) ssbo_content_cache: SsboContentCache,
+    pub(super) geom_buffer_cache: GeomBufferCache,
+    pub(super) cbuf_read_cache: CbufReadCache,
+    pub(super) shader_bytecode_cache: ShaderBytecodeCache,
+    pub(super) shader_translation_cache: FxHashMap<ShaderCacheKey, CachedShaderTranslation>,
+    pub(super) shader_translation_fifo: VecDeque<ShaderCacheKey>,
+    pub(super) zero_cbuf_bindings: Arc<AtomicU64>,
+    pub(super) last_vk_error: Option<String>,
+    pub(super) shader_watchdog_reports: u64,
+    pub(super) shaders_ignoring_shading_rate: u64,
+    pub(super) last_shader_watchdog: Option<String>,
+    pub(super) shader_dump: Option<ShaderDumpTarget>,
+    pub(super) failed_shader_dump_errors: u64,
+    pub(super) last_failed_shader_dump_error: Option<String>,
+    pub(super) op_seq: u64,
+    pub(super) work_seq: WorkSeq,
+    pub(super) dirty_surfaces: Arc<DirtySurfaceIndex>,
+    pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
+    pub(super) eager_ssbo_written_in_submit: Arc<AtomicBool>,
+    /// Bumped by `ImageStage` whenever a surface `mark_written` overlaps an active dirty SSBO/report page.
+    pub(super) dirty_ssbo_surface_overlap_gen: Arc<AtomicU64>,
+    pub(super) phys_range_cache: PhysRangeCache,
+    pub(super) perf: Arc<Vk3dPerfAtomics>,
+    pub(super) preamble_arc_pool: PreambleArcPool,
+    pub(super) local_preamble_arc_pool: Vec<Arc<CachedDrawPreamblePayload>>,
+    pub(super) recycled_preamble_box: Option<Box<LastDrawPreambleCache>>,
+    pub(super) compute_dummy_target: ActiveSessionKey,
+    pub(super) scratch_cbufs: Vec<(ShaderStage, u32, CbufData)>,
+    pub(super) scratch_compute_cbufs: Vec<(ShaderStage, u32, CbufData)>,
+    pub(super) scratch_compute_ssbo_acc: StageSsboAcc,
+    pub(super) mesh_programs: MeshProgramCache,
+    pub(super) scratch_cbuf_ids: Vec<u64>,
+    pub(super) scratch_resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
+    pub(super) scratch_blend_states: Vec<BlendState>,
+    pub(super) scratch_vertex_layout: Maxwell3dVertexLayout,
+    pub(super) scratch_vertex_buffers: Vec<(u32, Vec<u8>)>,
+    pub(super) scratch_resident_vbs: Vec<(u32, u64, u64, u64)>,
+    pub(super) scratch_non_ssbo_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
+    pub(super) scratch_compute_rw_meta: Vec<WrittenWindow>,
+    pub(super) scratch_written_ranges: Vec<WrittenRange>,
+    pub(super) scratch_early_copies: Vec<EarlyCopy>,
+    pub(super) scratch_ctx_rts: Vec<Option<Maxwell3dRenderTarget>>,
+    pub(super) scratch_ctx_formats: Vec<MaxwellRtFormat>,
+    pub(super) scratch_ssbo_acc: StageSsboAcc,
+    pub(super) scratch_ssbo_owners: Vec<SsboRangeOwner>,
+    pub(super) draw_shaders_cache: FxHashMap<(u64, u64, u64), LastDrawShadersCache>,
+    pub(super) draw_preambles: ByDrawState<Box<LastDrawPreambleCache>>,
+    pub(super) local_dirty_ssbo_spans: FxHashMap<u64, DirtySsboSpanPair>,
+    pub(super) local_dirty_ssbo_gen: u64,
+    /// Sorted.
+    pub(super) local_read_pieces: Vec<u64>,
+    pub(super) local_read_history_gen: u64,
+    pub(super) submit_seq: u64,
+    /// True when any submit-dependent cache was read or updated since the last submit/sync boundary.
+    pub(super) caches_used_since_sync: bool,
+    pub(super) scratch_tex_handles_vs: Vec<(u32, u32)>,
+    pub(super) scratch_tex_handles_fs: Vec<(u32, u32)>,
+    pub(super) zpass_reports: ZPassReports,
+    pub(super) list_slots: Arc<ListSlotTable>,
+}
 
 /// Pre-allocated `WorkSeq` pair handed from Data phase to Image phase so `ImageStage` never
 /// mutates `work_seq`: `hand_over` orders any surface handover copy before `write`, which orders
@@ -81,6 +182,8 @@ pub(super) struct PreparedDrawGeometry {
     pub(super) zero_draw: bool,
     pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
     pub(super) early_copies: Vec<EarlyCopy>,
+    pub(super) cbuf_ids: Vec<u64>,
+    pub(super) resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
 }
 
 /// Pre-resolved shader, constant-buffer, and SSBO state handed from the Data phase to the Image
@@ -110,7 +213,151 @@ pub(super) enum PreparedZPassReport {
     Immediate,
 }
 
-impl VkMaxwell3dSink {
+impl DataStage {
+    pub(super) fn next_op_seq(&mut self) -> u64 {
+        self.op_seq = self.op_seq.wrapping_add(1).max(1);
+        self.op_seq
+    }
+
+    pub(super) fn next_work_seq(&mut self) -> WorkSeq {
+        let next = self.work_seq.get().wrapping_add(1).max(1);
+        self.work_seq = WorkSeq::new(next);
+        self.work_seq
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input of the draw"
+    )]
+    pub(super) fn fetch_draw_ssbos_recorded<C: AsRef<[u8]>>(
+        &mut self,
+        first_stage: ShaderStage,
+        vs_ssbos: &[SsboBinding],
+        fs_ssbos: &[SsboBinding],
+        opt_stages: Option<&OptionalDrawStages>,
+        cbufs: &[(ShaderStage, u32, C)],
+        native_root_tables: Option<&NativeRootTables>,
+        use_cache: bool,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<FetchedDrawSsbos, GpuExecError> {
+        if vs_ssbos.is_empty()
+            && fs_ssbos.is_empty()
+            && !opt_stages.is_some_and(OptionalDrawStages::has_ssbos)
+        {
+            return Ok(FetchedDrawSsbos::default());
+        }
+        let align = self
+            .translate_config
+            .device_caps
+            .effective_ssbo_offset_align();
+        let t_ssbo = self.perf.start_timer();
+        let mut acc = std::mem::take(&mut self.scratch_ssbo_acc);
+        acc.clear();
+        acc.keep_writes_on_gpu =
+            use_cache && self.config.residency_mode == GpuResidencyMode::Resident;
+        let mut owners = std::mem::take(&mut self.scratch_ssbo_owners);
+        owners.clear();
+        let mut alias_rejects = 0u64;
+        let res = fetch_all_draw_ssbos_recorded_into(
+            first_stage,
+            vs_ssbos,
+            fs_ssbos,
+            opt_stages,
+            cbufs,
+            native_root_tables,
+            align,
+            bus,
+            &mut self.ssbo_probed_bytes,
+            &mut alias_rejects,
+            Some(&mut self.last_vk_error),
+            use_cache.then_some(&mut self.ssbo_content_cache),
+            Some(&self.dirty_surfaces),
+            Some(&self.perf),
+            acc,
+            owners,
+        );
+        if alias_rejects != 0 {
+            self.ssbo_alias_rejects
+                .fetch_add(alias_rejects, Ordering::Relaxed);
+        }
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.ssbo_fetch_ns, t_ssbo);
+        res
+    }
+
+    #[inline]
+    pub(super) fn recycle_fetched_ssbos(&mut self, mut fetched: FetchedDrawSsbos) {
+        fetched.slices.clear();
+        fetched.ranges.clear();
+        fetched.range_min_ends.clear();
+        fetched.writebacks.clear();
+        fetched.range_owners.clear();
+        fetched.written.clear();
+        self.scratch_ssbo_acc.slices = fetched.slices;
+        self.scratch_ssbo_acc.ranges = fetched.ranges;
+        self.scratch_ssbo_acc.min_ends = fetched.range_min_ends;
+        self.scratch_ssbo_acc.writebacks = fetched.writebacks;
+        self.scratch_ssbo_owners = fetched.range_owners;
+    }
+
+    #[inline]
+    pub(super) fn recycle_draw_scratch(&mut self, recycled: RecycledDrawScratch) {
+        if let Some(v) = recycled.cbufs {
+            self.scratch_cbufs = v;
+        }
+        if let Some(v) = recycled.cbuf_ids {
+            self.scratch_cbuf_ids = v;
+        }
+        if let Some(v) = recycled.resident_ubos {
+            self.scratch_resident_ubos = v;
+        }
+        if let Some(v) = recycled.vertex_buffers {
+            self.scratch_vertex_buffers = v;
+        }
+        if let Some(v) = recycled.resident_vbs {
+            self.scratch_resident_vbs = v;
+        }
+        if let Some(v) = recycled.tex_handles_vs {
+            self.scratch_tex_handles_vs = v;
+        }
+        if let Some(v) = recycled.tex_handles_fs {
+            self.scratch_tex_handles_fs = v;
+        }
+        if let Some(v) = recycled.blend_states {
+            self.scratch_blend_states = v;
+        }
+        if let Some(v) = recycled.vertex_layout {
+            self.scratch_vertex_layout = v;
+        }
+        if let Some(v) = recycled.fetched_ssbos {
+            self.recycle_fetched_ssbos(v);
+        }
+        if let Some(v) = recycled.early_copies {
+            self.scratch_early_copies = v;
+        }
+    }
+
+    #[inline]
+    pub(super) fn recycle_compute_scratch(&mut self, recycled: RecycledComputeScratch) {
+        if let Some(mut v) = recycled.cbufs {
+            v.clear();
+            self.scratch_compute_cbufs = v;
+        }
+        if let Some(v) = recycled.ssbo_ranges {
+            self.scratch_compute_ssbo_acc.ranges = v;
+        }
+        if let Some(v) = recycled.ssbo_min_ends {
+            self.scratch_compute_ssbo_acc.min_ends = v;
+        }
+        if let Some(v) = recycled.ssbo_writebacks {
+            self.scratch_compute_ssbo_acc.writebacks = v;
+        }
+        self.scratch_compute_ssbo_acc.clear();
+        if let Some(mut v) = recycled.rw_meta {
+            v.clear();
+            self.scratch_compute_rw_meta = v;
+        }
+    }
+
     /// Allocates a strictly ordered `(hand_over, write)` `WorkSeq` pair in the Data phase for an
     /// upcoming Image-phase operation (`hand_over < write`).
     pub(super) fn alloc_image_work_seqs(&mut self) -> ImageWorkSeqs {
@@ -193,6 +440,8 @@ impl VkMaxwell3dSink {
             zero_draw: false,
             ssbo_updates: Vec::new(),
             early_copies: Vec::new(),
+            cbuf_ids: Vec::new(),
+            resident_ubos: Vec::new(),
         })
     }
 
@@ -262,7 +511,10 @@ impl VkMaxwell3dSink {
                 self.scratch_early_copies = early_copies;
                 return Err(err);
             }
-            self.eager_ssbo_written_in_submit |= early_copies.iter().any(EarlyCopy::has_bytes);
+            if early_copies.iter().any(EarlyCopy::has_bytes) {
+                self.eager_ssbo_written_in_submit
+                    .store(true, Ordering::Release);
+            }
         }
         let mut ssbo_updates = self.ssbo_content_cache.take_pending_updates();
         ssbo_updates.extend(self.geom_buffer_cache.take_pending_updates());
@@ -272,6 +524,8 @@ impl VkMaxwell3dSink {
         geom.zero_draw = zero_draw;
         geom.ssbo_updates = ssbo_updates;
         geom.early_copies = early_copies;
+        geom.cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
+        geom.resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
         Ok(())
     }
 
@@ -718,7 +972,7 @@ impl VkMaxwell3dSink {
                 page,
                 true,
                 false,
-                self.dirty_ssbo_surface_overlap_gen,
+                self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire),
             );
         } else {
             if added.whole_page_registered {
@@ -735,7 +989,7 @@ impl VkMaxwell3dSink {
                 page,
                 false,
                 added.landing.is_some(),
-                self.dirty_ssbo_surface_overlap_gen,
+                self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire),
             ) {
                 if added.whole_page_registered {
                     let whole = [(frame, PAGE_BYTES)];

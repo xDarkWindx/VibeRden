@@ -1467,7 +1467,7 @@ fn edge_cases_cover_draw_base_vertex_instance_rt_and_finish() {
     let (dead_tx, dead_rx) = std::sync::mpsc::sync_channel(1);
     drop(dead_rx);
     let mut dead_sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
-    dead_sink.worker = Some(WorkerHandle {
+    dead_sink.image.worker = Some(WorkerHandle {
         tx: dead_tx,
         alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         depth_reconfigures: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1980,7 +1980,7 @@ fn validation_enabled_and_last_vk_error_track_worker_errors_and_clear_on_success
     {
         let (tx, rx) = mpsc::sync_channel(1);
         drop(rx);
-        sink.worker = Some(WorkerHandle {
+        sink.image.worker = Some(WorkerHandle {
             tx,
             alive: Arc::new(AtomicBool::new(false)),
             depth_reconfigures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2010,7 +2010,7 @@ fn validation_enabled_and_last_vk_error_track_worker_errors_and_clear_on_success
                 drop(reply);
             }
         });
-        sink.worker = Some(WorkerHandle {
+        sink.image.worker = Some(WorkerHandle {
             tx,
             alive: Arc::new(AtomicBool::new(true)),
             depth_reconfigures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2056,13 +2056,13 @@ fn validation_enabled_and_last_vk_error_track_worker_errors_and_clear_on_success
 
         let (tx, rx) = mpsc::sync_channel(1);
         drop(rx);
-        sink.worker = Some(WorkerHandle {
+        sink.image.worker = Some(WorkerHandle {
             tx,
             alive: Arc::new(AtomicBool::new(false)),
             depth_reconfigures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             join: None,
         });
-        sink.last_vk_error = None;
+        sink.image.last_vk_error = None; sink.data.last_vk_error = None;
         assert_eq!(
             sink.draw(&draw_cmd, &mut bus),
             Err(GpuExecError::InvalidSurface("vk_worker_disconnected"))
@@ -2184,7 +2184,7 @@ fn shader_translate_errors_record_last_vk_error_and_rt_zeta_overlap_fails_closed
     assert!(sink.last_vk_error().is_some_and(|msg| !msg.is_empty()));
 
     // Invalid FS -> maxwell3d_fs_translate_failed + non-empty last_vk_error.
-    sink.last_vk_error = None;
+    sink.image.last_vk_error = None; sink.data.last_vk_error = None;
     bus.write_bytes(0x0002_0000, &ok_vertex);
     bus.write_bytes(0x0002_0400, &err_frag);
     assert_eq!(
@@ -3276,7 +3276,7 @@ fn rtx_w27f_sink_disk_pipeline_cache_cold_save_warm_reload_and_corrupt_rebuild()
     assert_eq!(sink2.pipeline_cache_loaded(), 1);
     assert_eq!(sink2.pipeline_cache_rebuilt(), 0);
     assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 255, 0, 255]);
-    let saved2 = std::sync::Arc::clone(&sink2.pipeline_cache_saved);
+    let saved2 = std::sync::Arc::clone(&sink2.image.pipeline_cache_saved);
     drop(sink2);
     assert_eq!(saved2.load(Ordering::Relaxed), 1);
 
@@ -3302,7 +3302,7 @@ fn rtx_w27f_sink_disk_pipeline_cache_cold_save_warm_reload_and_corrupt_rebuild()
         .unwrap();
     assert_eq!(sink3.pipeline_cache_loaded(), 0);
     assert_eq!(sink3.pipeline_cache_rebuilt(), 1);
-    let saved3 = std::sync::Arc::clone(&sink3.pipeline_cache_saved);
+    let saved3 = std::sync::Arc::clone(&sink3.image.pipeline_cache_saved);
     assert_eq!(sink3.finish().unwrap().error_count, 0);
     assert_eq!(saved3.load(Ordering::Relaxed), 1);
 

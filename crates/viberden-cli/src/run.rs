@@ -3578,6 +3578,29 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .ok()
     }
 
+    fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
+        let primary = self.guards.first()?;
+        let whole_handle = self.land_handle.filter(|h| h.has_whole_page_reports());
+        for (pa, expected) in words {
+            let single = [(*pa, 32_u64)];
+            if let Some(h) = whole_handle
+                && h.overlaps_dirty_ssbo_phys_ranges(&single)
+            {
+                narrow_whole_page_reports_on_guards(self.guards, h, &single);
+            }
+            if self.owes_physical_range(*pa, 32) {
+                return None;
+            }
+            if !primary
+                .bytes_equal_physical(GuestPAddr::new(*pa), expected)
+                .ok()?
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
         let Ok(len_u64) = u64::try_from(dst.len()) else {
             return false;
@@ -4247,6 +4270,10 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
         self.inner.bytes_equal_physical(phys, expected)
+    }
+
+    fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
+        self.inner.all_physical_desc_words_equal(words)
     }
 
     fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {

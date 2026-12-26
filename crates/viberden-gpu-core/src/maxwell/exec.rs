@@ -529,6 +529,18 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         None
     }
 
+    /// Checks whether every `(phys_addr, expected_32b)` descriptor word matches guest RAM in a
+    /// single vtable call. Returns `None` if physical comparison is unsupported or any address
+    /// owes unlanded GPU writes (caller falls back to `read_gpu`).
+    fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
+        for (pa, expected) in words {
+            if !self.bytes_equal_physical(*pa, expected)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// Direct physical read of `[phys, phys + dst.len())` bypassing GMMU lookup when the caller
     /// has validated mapping stability and no unlanded GPU producer overlaps the range. Returns
     /// `false` when unsupported, overlapping a dirty GPU producer, or out of bounds.

@@ -615,6 +615,22 @@ pub(super) fn validate_desc_words(
     desc_words: &[WatchedDescWord],
     bus: &mut dyn GpuMemoryBus,
 ) -> bool {
+    if desc_words.len() > 1
+        && desc_words.len() <= 32
+        && desc_words.iter().all(|w| w.1.is_some())
+    {
+        let mut pairs = [(0_u64, [0_u8; 32]); 32];
+        for (idx, &(_, phys_opt, expected_bytes)) in desc_words.iter().enumerate() {
+            if let (Some(slot), Some(pa)) = (pairs.get_mut(idx), phys_opt) {
+                *slot = (pa, expected_bytes);
+            }
+        }
+        if let Some(slice) = pairs.get(..desc_words.len())
+            && let Some(eq) = bus.all_physical_desc_words_equal(slice)
+        {
+            return eq;
+        }
+    }
     let mut raw = [0u8; 32];
     for &(va, phys_opt, expected_bytes) in desc_words {
         if let Some(pa) = phys_opt

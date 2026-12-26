@@ -428,6 +428,10 @@ pub struct MultiCoreLockStats {
     pub quantum_safety_catches: u64,
     /// `TicksExhausted` halts where `set_system_tick` caused this core's scheduled thread to change.
     pub quantum_tick_switches: u64,
+    /// Cumulative number of IPC core loans granted by the scheduler.
+    pub core_loans: u64,
+    /// Longest observed IPC core loan duration in guest CNTPCT ticks.
+    pub core_loan_max_ticks: u64,
 }
 
 impl MultiCoreLockStats {

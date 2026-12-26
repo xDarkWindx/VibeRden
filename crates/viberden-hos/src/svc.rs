@@ -1199,9 +1199,11 @@ impl KernelState {
     ) -> bool {
         const REQUESTS: [SvcId; 2] = [SvcId::SendSyncRequest, SvcId::SendSyncRequestWithUserBuffer];
         REQUESTS.iter().any(|id| u16::from(id.as_u8()) == imm)
-            && self
-                .scheduler
-                .lend_core_during_request(&mut self.objects, caller)
+            && self.scheduler.lend_core_during_request_at(
+                &mut self.objects,
+                caller,
+                self.system_tick,
+            )
     }
 
     /// Keeps `thread` on `core` until it calls `svcSynchronizePreemptionState`.

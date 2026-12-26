@@ -387,6 +387,8 @@ impl SharedLockMetrics {
             other: self.other.snapshot(),
             quantum_safety_catches: self.quantum_safety_catches.load(Ordering::Relaxed),
             quantum_tick_switches: self.quantum_tick_switches.load(Ordering::Relaxed),
+            core_loans: 0,
+            core_loan_max_ticks: 0,
         }
     }
 }
@@ -627,9 +629,11 @@ where
     fn build_report(
         &mut self,
         stop_reason: StopReason,
-        lock_stats: MultiCoreLockStats,
+        mut lock_stats: MultiCoreLockStats,
     ) -> RunReport {
         self.publish_snapshot();
+        lock_stats.core_loans = self.kernel.scheduler().core_loans();
+        lock_stats.core_loan_max_ticks = self.kernel.scheduler().core_loan_max_ticks();
         let mut svc_histogram = BTreeMap::new();
         for (imm_idx, &count) in self.kernel.svc_counts().iter().enumerate() {
             if count > 0
@@ -1403,6 +1407,11 @@ fn run_core_worker<C, E, P, I, H>(
         }
         if st.notify_changed_cores(&before_tick, Some(core_idx), interrupts) {
             wakes.wake(&mut st);
+        }
+        // If the timer or `set_system_tick` already ended the core loan and restored another
+        // thread on this core, clear `core_is_lent` so the next thread does not inherit a stale flag.
+        if core_is_lent && st.kernel.scheduler().running_thread(core_id) != Some(run_handle) {
+            core_is_lent = false;
         }
 
         match halt {

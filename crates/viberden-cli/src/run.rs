@@ -11374,7 +11374,7 @@ fn format_hos_lock_stats_line(stats: &viberden_hos::MultiCoreLockStats) -> Optio
     (stats.total_acquires() > 0).then(|| {
         let ms = |ns: u64| ns as f64 / 1_000_000.0;
         format!(
-            "hos_lock: q={}/{}/{:.1}ms svc={}/{}/{:.1}ms irq={}/{}/{:.1}ms ent={}/{}/{:.1}ms tmr={}/{}/{:.1}ms oth={}/{}/{:.1}ms q_safety={} q_tick_sw={}",
+            "hos_lock: q={}/{}/{:.1}ms svc={}/{}/{:.1}ms irq={}/{}/{:.1}ms ent={}/{}/{:.1}ms tmr={}/{}/{:.1}ms oth={}/{}/{:.1}ms q_safety={} q_tick_sw={} loans={} max_loan_ticks={}",
             stats.quantum.acquires,
             stats.quantum.contended,
             ms(stats.quantum.wait_ns),
@@ -11395,6 +11395,8 @@ fn format_hos_lock_stats_line(stats: &viberden_hos::MultiCoreLockStats) -> Optio
             ms(stats.other.wait_ns),
             stats.quantum_safety_catches,
             stats.quantum_tick_switches,
+            stats.core_loans,
+            stats.core_loan_max_ticks,
         )
     })
 }
@@ -34161,7 +34163,7 @@ mod tests {
         };
         assert_eq!(
             super::format_hos_lock_stats_line(&lock_stats).unwrap(),
-            "hos_lock: q=100/10/2.5ms svc=50/5/1.2ms irq=0/0/0.0ms ent=0/0/0.0ms tmr=0/0/0.0ms oth=0/0/0.0ms q_safety=0 q_tick_sw=3"
+            "hos_lock: q=100/10/2.5ms svc=50/5/1.2ms irq=0/0/0.0ms ent=0/0/0.0ms tmr=0/0/0.0ms oth=0/0/0.0ms q_safety=0 q_tick_sw=3 loans=0 max_loan_ticks=0"
         );
     }
 

@@ -219,13 +219,21 @@ enum DescRearmOutcome {
     FallbackVolatile,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DescPageStrikeState {
+    pub(super) strikes: u8,
+    pub(super) last_epoch: ContentEpoch,
+    pub(super) last_frame: u64,
+}
+
 fn try_rearm_desc_pages(
     desc_words: &[WatchedDescWord],
     tex_page_stamps: &[(PageIndex, ContentEpoch)],
     all_static_tex_armed: bool,
     cur_armed: Option<u64>,
+    cur_frame: u64,
     desc_arm_blocked: &mut bool,
-    desc_page_strikes: &mut FxHashMap<u64, u8>,
+    desc_page_strikes: &mut FxHashMap<u64, DescPageStrikeState>,
     bus: &mut dyn GpuMemoryBus,
 ) -> DescRearmOutcome {
     if cur_armed.is_none() || *desc_arm_blocked {
@@ -239,16 +247,23 @@ fn try_rearm_desc_pages(
         }
     }
     for &page_va in &desc_pages {
-        if desc_page_strikes.get(&page_va).copied().unwrap_or(0) >= 4 {
-            return DescRearmOutcome::FallbackVolatile;
+        if let Some(state) = desc_page_strikes.get_mut(&page_va) {
+            if state.strikes == u8::MAX {
+                return DescRearmOutcome::FallbackVolatile;
+            }
+            if state.strikes >= 4 {
+                if cur_frame.saturating_sub(state.last_frame) >= 60 {
+                    state.strikes = 0;
+                } else {
+                    return DescRearmOutcome::FallbackVolatile;
+                }
+            }
         }
     }
     if desc_page_strikes.len() > 8192 {
-        desc_page_strikes.retain(|_, v| *v >= 4);
-    }
-    for &page_va in &desc_pages {
-        let slot = desc_page_strikes.entry(page_va).or_insert(0);
-        *slot = slot.saturating_add(1);
+        desc_page_strikes.retain(|_, s| {
+            s.strikes == u8::MAX || (s.strikes >= 4 && cur_frame.saturating_sub(s.last_frame) < 60)
+        });
     }
     let pre_rearm_writes = WritesSeen::now(bus);
     let pre_rearm_armed = bus.armed_invalidation_epoch();
@@ -258,16 +273,47 @@ fn try_rearm_desc_pages(
     for page_va in desc_pages {
         match bus.arm_ro_gpu_range(GpuVAddr::new(page_va), ByteLen::new(0x1000)) {
             Ok(Some(stamps)) if !stamps.is_empty() => {
+                let page_ep = stamps
+                    .iter()
+                    .map(|&(_, ep)| ep)
+                    .max()
+                    .unwrap_or(ContentEpoch::ZERO);
+                if let Some(state) = desc_page_strikes.get_mut(&page_va) {
+                    if state.last_epoch != page_ep {
+                        state.strikes = state.strikes.saturating_add(1).min(u8::MAX.saturating_sub(1));
+                        state.last_epoch = page_ep;
+                        state.last_frame = cur_frame;
+                    }
+                } else {
+                    desc_page_strikes.insert(
+                        page_va,
+                        DescPageStrikeState {
+                            strikes: 1,
+                            last_epoch: page_ep,
+                            last_frame: cur_frame,
+                        },
+                    );
+                }
                 fresh_stamps.extend(stamps);
             }
             _ => {
-                *desc_page_strikes.entry(page_va).or_insert(0) = u8::MAX;
+                desc_page_strikes.insert(
+                    page_va,
+                    DescPageStrikeState {
+                        strikes: u8::MAX,
+                        last_epoch: ContentEpoch::ZERO,
+                        last_frame: cur_frame,
+                    },
+                );
                 *desc_arm_blocked = true;
                 return DescRearmOutcome::FallbackVolatile;
             }
         }
     }
     if !validate_desc_words(desc_words, bus) {
+        return DescRearmOutcome::Raced;
+    }
+    if !tex_page_stamps.is_empty() && !bus.validate_gpu_page_epochs(tex_page_stamps) {
         return DescRearmOutcome::Raced;
     }
     fresh_stamps.sort_unstable_by_key(|&(page, _)| page);
@@ -1240,11 +1286,13 @@ impl VkMaxwell3dSink {
                             }
                             true
                         } else if validate_desc_words(&m.desc_words, bus) {
+                            let cur_frame = self.dirty_ssbos.frame_seq();
                             let ok = match try_rearm_desc_pages(
                                 &m.desc_words,
                                 &m.tex_page_stamps,
                                 m.all_static_tex_armed,
                                 cur_armed_tex,
+                                cur_frame,
                                 &mut m.desc_arm_blocked,
                                 &mut self.desc_page_strikes,
                                 bus,
@@ -4238,6 +4286,8 @@ mod desc_rearm_tests {
         armed_epoch: Option<u64>,
         arm_result: Option<Vec<(PageIndex, ContentEpoch)>>,
         mutate_on_arm: bool,
+        mutate_tex_on_arm: bool,
+        tex_epochs: FxHashMap<PageIndex, ContentEpoch>,
         arm_calls: usize,
     }
 
@@ -4265,6 +4315,12 @@ mod desc_rearm_tests {
             self.armed_epoch
         }
 
+        fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+            stamps
+                .iter()
+                .all(|&(pg, ep)| self.tex_epochs.get(&pg).copied() == Some(ep))
+        }
+
         fn arm_ro_gpu_range(
             &mut self,
             _gpu_va: GpuVAddr,
@@ -4274,6 +4330,11 @@ mod desc_rearm_tests {
             if self.mutate_on_arm {
                 self.bytes[0] ^= 0xFF;
             }
+            if self.mutate_tex_on_arm {
+                for ep in self.tex_epochs.values_mut() {
+                    *ep = ContentEpoch::new(ep.get().saturating_add(1));
+                }
+            }
             Ok(self.arm_result.clone())
         }
     }
@@ -4282,7 +4343,10 @@ mod desc_rearm_tests {
     fn try_rearm_desc_pages_handles_rearm_race_strike_cap_and_decline() {
         let va = GpuVAddr::new(0x10_1020);
         let desc = [(va, None, [0x11u8; 32])];
-        let tex_stamps = [(PageIndex::new(5), ContentEpoch::new(2))];
+        let tex_pg = PageIndex::new(5);
+        let tex_stamps = [(tex_pg, ContentEpoch::new(2))];
+        let mut tex_epochs = FxHashMap::default();
+        tex_epochs.insert(tex_pg, ContentEpoch::new(2));
         let desc_stamp = (PageIndex::new(16), ContentEpoch::new(7));
 
         // 1. Successful re-arm merges tex + desc stamps and keeps memo non-volatile.
@@ -4291,12 +4355,23 @@ mod desc_rearm_tests {
             armed_epoch: Some(42),
             arm_result: Some(vec![desc_stamp]),
             mutate_on_arm: false,
+            mutate_tex_on_arm: false,
+            tex_epochs,
             arm_calls: 0,
         };
         let mut blocked = false;
-        let mut strikes: FxHashMap<u64, u8> = FxHashMap::default();
+        let mut strikes: FxHashMap<u64, DescPageStrikeState> = FxHashMap::default();
         let page_va = va.get() & !0xFFF;
-        match try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus) {
+        match try_rearm_desc_pages(
+            &desc,
+            &tex_stamps,
+            true,
+            Some(42),
+            10,
+            &mut blocked,
+            &mut strikes,
+            &mut bus,
+        ) {
             DescRearmOutcome::Rearmed {
                 armed_epoch,
                 watched_page_stamps,
@@ -4308,64 +4383,153 @@ mod desc_rearm_tests {
             _ => panic!("expected Rearmed"),
         }
         assert!(!blocked);
-        assert_eq!(strikes.get(&page_va).copied(), Some(1));
+        assert_eq!(strikes.get(&page_va).map(|s| s.strikes), Some(1));
         assert_eq!(bus.arm_calls, 1);
 
-        // 2. Concurrent write during arming returns Raced (miss) without blocking.
+        // 2. [B2] Five other memos sharing the same 4 KiB page and SAME ContentEpoch only consume 1 strike.
+        for off in [0x100u64, 0x200, 0x300, 0x400, 0x500] {
+            let other = [(GpuVAddr::new(page_va + off), None, [0x11u8; 32])];
+            let mut b = false;
+            assert!(matches!(
+                try_rearm_desc_pages(
+                    &other,
+                    &tex_stamps,
+                    true,
+                    Some(42),
+                    10,
+                    &mut b,
+                    &mut strikes,
+                    &mut bus,
+                ),
+                DescRearmOutcome::Rearmed { .. }
+            ));
+        }
+        assert_eq!(strikes.get(&page_va).map(|s| s.strikes), Some(1));
+
+        // 3. Concurrent descriptor byte write during arming returns Raced (miss) without blocking.
         bus.mutate_on_arm = true;
+        bus.arm_result = Some(vec![(PageIndex::new(16), ContentEpoch::new(8))]);
         assert!(matches!(
-            try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus),
+            try_rearm_desc_pages(
+                &desc,
+                &tex_stamps,
+                true,
+                Some(42),
+                11,
+                &mut blocked,
+                &mut strikes,
+                &mut bus,
+            ),
             DescRearmOutcome::Raced
         ));
         assert!(!blocked);
-        assert_eq!(strikes.get(&page_va).copied(), Some(2));
+        assert_eq!(strikes.get(&page_va).map(|s| s.strikes), Some(2));
 
-        // 3. Reaches 4-strike cap shared across ANOTHER memo referencing the same 4 KiB page.
+        // 4. [B1] Concurrent texture page write during arming returns Raced even with unchanged descriptor bytes.
         bus.bytes = [0x11u8; 32];
         bus.mutate_on_arm = false;
-        let desc_other_memo = [(GpuVAddr::new(page_va + 0x200), None, [0x11u8; 32])];
-        let mut blocked_other = false;
+        bus.mutate_tex_on_arm = true;
+        bus.arm_result = Some(vec![(PageIndex::new(16), ContentEpoch::new(9))]);
         assert!(matches!(
             try_rearm_desc_pages(
-                &desc_other_memo,
+                &desc,
                 &tex_stamps,
                 true,
                 Some(42),
-                &mut blocked_other,
+                12,
+                &mut blocked,
                 &mut strikes,
-                &mut bus
+                &mut bus,
             ),
-            DescRearmOutcome::Rearmed { .. }
+            DescRearmOutcome::Raced
         ));
+        assert_eq!(strikes.get(&page_va).map(|s| s.strikes), Some(3));
+        bus.mutate_tex_on_arm = false;
+        bus.tex_epochs.insert(tex_pg, ContentEpoch::new(2));
+
+        // 5. Fourth distinct epoch hits 4-strike cap and blocks further arming for 60 frames.
+        bus.arm_result = Some(vec![(PageIndex::new(16), ContentEpoch::new(10))]);
         assert!(matches!(
             try_rearm_desc_pages(
-                &desc_other_memo,
+                &desc,
                 &tex_stamps,
                 true,
                 Some(42),
-                &mut blocked_other,
+                13,
+                &mut blocked,
                 &mut strikes,
-                &mut bus
+                &mut bus,
             ),
             DescRearmOutcome::Rearmed { .. }
         ));
-        assert_eq!(strikes.get(&page_va).copied(), Some(4));
+        assert_eq!(strikes.get(&page_va).map(|s| s.strikes), Some(4));
         let arm_calls_at_cap = bus.arm_calls;
         assert!(matches!(
-            try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus),
+            try_rearm_desc_pages(
+                &desc,
+                &tex_stamps,
+                true,
+                Some(42),
+                72,
+                &mut blocked,
+                &mut strikes,
+                &mut bus,
+            ),
             DescRearmOutcome::FallbackVolatile
         ));
         assert_eq!(bus.arm_calls, arm_calls_at_cap);
 
-        // 4. Declined arm (`Ok(None)`) latches `desc_arm_blocked` and `u8::MAX` on the page.
-        let mut strikes2: FxHashMap<u64, u8> = FxHashMap::default();
+        // 6. Advancing >= 60 frames resets strike cooldown and allows re-arming again.
+        bus.arm_result = Some(vec![(PageIndex::new(16), ContentEpoch::new(11))]);
+        assert!(matches!(
+            try_rearm_desc_pages(
+                &desc,
+                &tex_stamps,
+                true,
+                Some(42),
+                73,
+                &mut blocked,
+                &mut strikes,
+                &mut bus,
+            ),
+            DescRearmOutcome::Rearmed { .. }
+        ));
+        assert_eq!(strikes.get(&page_va).map(|s| s.strikes), Some(1));
+
+        // 7. Declined arm (`Ok(None)`) latches `desc_arm_blocked` and `u8::MAX` permanently even after 60+ frames.
+        let mut strikes2: FxHashMap<u64, DescPageStrikeState> = FxHashMap::default();
         let mut blocked2 = false;
         bus.arm_result = None;
         assert!(matches!(
-            try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked2, &mut strikes2, &mut bus),
+            try_rearm_desc_pages(
+                &desc,
+                &tex_stamps,
+                true,
+                Some(42),
+                10,
+                &mut blocked2,
+                &mut strikes2,
+                &mut bus,
+            ),
             DescRearmOutcome::FallbackVolatile
         ));
         assert!(blocked2);
-        assert_eq!(strikes2.get(&page_va).copied(), Some(u8::MAX));
+        assert_eq!(strikes2.get(&page_va).map(|s| s.strikes), Some(u8::MAX));
+        let mut blocked3 = false;
+        let arm_calls_declined = bus.arm_calls;
+        assert!(matches!(
+            try_rearm_desc_pages(
+                &desc,
+                &tex_stamps,
+                true,
+                Some(42),
+                200,
+                &mut blocked3,
+                &mut strikes2,
+                &mut bus,
+            ),
+            DescRearmOutcome::FallbackVolatile
+        ));
+        assert_eq!(bus.arm_calls, arm_calls_declined);
     }
 }

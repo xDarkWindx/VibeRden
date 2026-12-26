@@ -1639,3 +1639,65 @@ fn a_texture_of_one_dimension_shows_the_first_row_of_what_was_drawn() {
     let gpu = shown(GpuResidencyMode::Resident, "image_alias=gpu");
     assert_eq!(gpu, colors.map(|color| (color, 0)));
 }
+
+#[test]
+fn volatile_stage_tex_bank_memo_hits_via_desc_region_epochs_within_same_submit() {
+    const OTHER_REGION: u64 = 0x0100_0000;
+    const TEXTURE_B: u64 = TEXTURE + 0x2_0000;
+    let mut scene = scene_with_pools();
+    scene.bus.is_watched = true;
+    scene.bus.inner.map_zero(OTHER_REGION, 0x1000);
+    scene.bus.inner.map_zero(TEXTURE_B, 0x1_0000);
+    scene.paint(block_surface(TEXTURE, SIDE, SIDE, 0), 0, RED);
+    scene.paint(block_surface(TEXTURE_B, SIDE, SIDE, 0), 0, BLUE);
+    let header_red = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 0, 1);
+    let header_blue = make_tic_a8b8g8r8(TEXTURE_B, SIDE, SIDE, true, 0, 1);
+    assert_eq!(scene.sample(header_red, 0).0, bytes_of(RED));
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+
+    // Repeated sibling writes on the descriptor page hit the re-arm strike cap and latch
+    // `desc_pages_volatile` without modifying TIC 0.
+    for i in 1u8..=6 {
+        scene.bus.cpu_write(HEADERS + 0x800, &[i; 4]);
+        assert_eq!(show_again(&mut scene), bytes_of(RED));
+    }
+    assert!(
+        scene.sink.stage_tex_bank_memo[1]
+            .values()
+            .any(|m| m.desc_pages_volatile),
+        "sibling descriptor-page write should latch desc_pages_volatile"
+    );
+
+    // First draw re-dirties `TARGET` (which shares region 129 with `HEADERS`); second draw
+    // refreshes `desc_region_epochs` cleanly with `TARGET` already dirty, so writing an unrelated
+    // 2 MiB region (`OTHER_REGION`) keeps `desc_region_epochs` valid on the same-submit fast path.
+    scene.sink.draw(&scene.show, &mut scene.bus).unwrap();
+    scene.sink.draw(&scene.show, &mut scene.bus).unwrap();
+    let slow_before = scene
+        .sink
+        .perf
+        .tex_memo_slow_coherent
+        .load(Ordering::Relaxed);
+    scene.bus.cpu_write(OTHER_REGION, &[0xAB; 16]);
+    scene.sink.draw(&scene.show, &mut scene.bus).unwrap();
+    assert_eq!(
+        scene
+            .sink
+            .perf
+            .tex_memo_slow_coherent
+            .load(Ordering::Relaxed),
+        slow_before,
+        "unrelated region write must stay on the same-submit desc_region_epochs fast path"
+    );
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+
+    // Overwriting TIC 0 in the descriptor region invalidates `desc_region_epochs` and loads BLUE.
+    let mut raw_blue = [0u8; 32];
+    for (dst, word) in raw_blue.chunks_exact_mut(4).zip(header_blue) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    scene.bus.cpu_write(HEADERS, &raw_blue);
+    assert_eq!(show_again(&mut scene), bytes_of(BLUE));
+    scene.finish();
+}

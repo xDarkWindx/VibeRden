@@ -469,7 +469,7 @@ pub(super) struct StageTexBankMemo {
     desc_words_valid: bool,
     /// Latched true once a TIC/TSC descriptor page proves to share a 4 KiB page with hot writes,
     /// skipping the guaranteed-to-fail `watched_page_stamps` check on subsequent draws.
-    desc_pages_volatile: bool,
+    pub(super) desc_pages_volatile: bool,
     /// Latched true when `arm_ro_gpu_range` fails or declines to arm a descriptor page.
     desc_arm_blocked: bool,
     /// Earliest frame sequence number at which a volatile memo retries `desc_pages_cooled_down`.

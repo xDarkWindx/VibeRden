@@ -278,11 +278,26 @@ impl VkMaxwell3dSink {
         (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
         // Only these bytes: something else that is on the same page may be read and watched as if
         // the GPU had not written there.
-        bus.mark_gpu_image_producer_ranges(
+        let armed_pair = bus.mark_gpu_image_producer_ranges_with_armed_epochs(
             ssbo_producer_id(content_id),
             &added.new_phys,
             write_seq,
         )?;
+        if let Some((pre_armed, post_armed)) = armed_pair
+            && added
+                .new_phys
+                .iter()
+                .all(|&(pa, len)| len > 0 && (pa & 0xFFF) == 0 && (len & 0xFFF) == 0)
+        {
+            self.ssbo_content_cache.note_self_producer_marked(
+                entry_base,
+                content_id,
+                &added.new_phys,
+                pre_armed,
+                post_armed,
+                bus,
+            );
+        }
         if let Some(all) = &added.landing {
             // What was there before may be on its way to memory from before this write.
             bus.advance_gpu_image_producer_work_seq(

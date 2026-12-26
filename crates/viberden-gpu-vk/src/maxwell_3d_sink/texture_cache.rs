@@ -285,6 +285,54 @@ impl ArmedRegionEpochs {
         }
     }
 
+    pub(super) fn update_regions(&mut self, bus: &dyn GpuMemoryBus, regions: &[usize]) -> bool {
+        match &mut self.0 {
+            RegionEpochs::None => false,
+            RegionEpochs::One(reg, ep) => {
+                if regions.contains(reg) {
+                    if let Some(cur) = read_armed_region_epoch(bus, *reg) {
+                        *ep = cur;
+                    } else {
+                        *ep = u64::MAX;
+                        return false;
+                    }
+                }
+                true
+            }
+            RegionEpochs::Many(pairs) => {
+                for &target in regions {
+                    if let Some((_, ep)) = pairs.iter_mut().find(|(r, _)| *r == target) {
+                        if let Some(cur) = read_armed_region_epoch(bus, target) {
+                            *ep = cur;
+                        } else {
+                            *ep = u64::MAX;
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub(super) fn expire_regions(&mut self, regions: &[usize]) {
+        match &mut self.0 {
+            RegionEpochs::None => {}
+            RegionEpochs::One(reg, ep) => {
+                if regions.contains(reg) {
+                    *ep = u64::MAX;
+                }
+            }
+            RegionEpochs::Many(pairs) => {
+                for (reg, ep) in pairs.iter_mut() {
+                    if regions.contains(reg) {
+                        *ep = u64::MAX;
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn collect_dirty_regions_with_updates(
         &self,
         bus: &dyn GpuMemoryBus,

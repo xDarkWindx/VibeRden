@@ -1248,6 +1248,88 @@ impl SsboContentCache {
         }
     }
 
+    /// Records whole-page physical ranges that this window itself just marked as GPU-produced
+    /// (`pre_armed -> post_armed`), avoiding self-invalidation on the next RO lookup when no
+    /// concurrent armed invalidation intervened.
+    pub(super) fn note_self_producer_marked(
+        &mut self,
+        entry_base: u64,
+        content_id: u64,
+        new_phys: &[(u64, u64)],
+        pre_armed: u64,
+        post_armed: u64,
+        bus: &dyn GpuMemoryBus,
+    ) {
+        const MAX_SELF_MARK_PAGES: usize = 4096;
+        let Some(entry) = self.window_of(entry_base, content_id) else {
+            return;
+        };
+        if new_phys.is_empty() {
+            return;
+        }
+        let mut total_pages = 0_usize;
+        for &(pa, len) in new_phys {
+            if len == 0 || (pa & 0xFFF) != 0 || (len & 0xFFF) != 0 {
+                return;
+            }
+            let pages_u64 = len >> 12;
+            let Ok(pages) = usize::try_from(pages_u64) else {
+                return;
+            };
+            total_pages = total_pages.saturating_add(pages);
+            if total_pages > MAX_SELF_MARK_PAGES {
+                return;
+            }
+            let mut cur_pa = pa;
+            let end_pa = pa.saturating_add(len);
+            while cur_pa < end_pa {
+                if entry.is_hot_page(PageIndex::new(cur_pa >> 12)) {
+                    return;
+                }
+                cur_pa = cur_pa.saturating_add(0x1000);
+            }
+        }
+        let mut capped = false;
+        let mut affected_regs: Vec<usize> = Vec::new();
+        for &(pa, len) in new_phys {
+            let mut cur_pa = pa;
+            let end_pa = pa.saturating_add(len);
+            while cur_pa < end_pa {
+                let pg = PageIndex::new(cur_pa >> 12);
+                if !entry.gpu_written_pages.contains(&pg) {
+                    if entry.gpu_written_pages.len() >= MAX_SELF_MARK_PAGES {
+                        capped = true;
+                        break;
+                    }
+                    entry.gpu_written_pages.insert(pg);
+                }
+                if let Ok(reg) = usize::try_from(cur_pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT)
+                    && !affected_regs.contains(&reg)
+                {
+                    affected_regs.push(reg);
+                }
+                cur_pa = cur_pa.saturating_add(0x1000);
+            }
+            if capped {
+                break;
+            }
+        }
+        if capped {
+            return;
+        }
+        if entry.armed_invalidation_epoch == Some(pre_armed) {
+            let updated = entry.region_epochs.update_regions(bus, &affected_regs);
+            let cur_armed = bus.armed_invalidation_epoch();
+            let cur_begun = bus.begun_armed_invalidation_epoch();
+            if updated && cur_armed == Some(post_armed) && cur_begun == Some(post_armed) {
+                entry.armed_invalidation_epoch = Some(post_armed);
+            } else {
+                entry.region_epochs.expire_regions(&affected_regs);
+                entry.armed_invalidation_epoch = None;
+            }
+        }
+    }
+
     /// The window at `entry_base`, unless another one has taken its place.
     fn window_of(&mut self, entry_base: u64, content_id: u64) -> Option<&mut SsboContentEntry> {
         (self.entries.get_mut(&entry_base)).filter(|entry| entry.content_id == content_id)
@@ -5856,5 +5938,103 @@ mod hot_page_tests {
                 .gpu_written_pages
                 .contains(&PageIndex::new(0))
         );
+    }
+
+    #[test]
+    fn note_self_producer_marked_advances_armed_epoch_only_without_concurrent_invalidation() {
+        struct SelfMarkBus {
+            armed: u64,
+            begun_armed: u64,
+            reg_armed: u64,
+        }
+        impl GpuMemoryReader for SelfMarkBus {
+            fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for SelfMarkBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed)
+            }
+            fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.begun_armed)
+            }
+            fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+                (region_idx == 0).then_some(self.reg_armed)
+            }
+        }
+
+        let base = 0x10_0000_u64;
+        let cid = 99_u64;
+        let mut bus = SelfMarkBus {
+            armed: 5,
+            begun_armed: 5,
+            reg_armed: 2,
+        };
+        let mut cache = SsboContentCache::default();
+        let entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0u8; 0x2000])),
+            cap_hit: false,
+            content_id: cid,
+            host_cached: false,
+            gpu_dirty: true,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::from_region_indices(&bus, [0]),
+            armed_invalidation_epoch: Some(5),
+            page_stamps: vec![
+                (PageIndex::new(0), ContentEpoch::new(1)),
+                (PageIndex::new(1), ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: Vec::new(),
+            hot_page_stamps: Vec::new(),
+            hot_region_epochs: Vec::new(),
+            hot_global_write_epoch: 0,
+            hot_non_inline_write_epoch: 0,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: 0,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            last_used: 1,
+        };
+        cache.entries.insert(base, entry);
+
+        // Matching own bump (5 -> 6): advances `armed_invalidation_epoch` and updates region epoch.
+        bus.armed = 6;
+        bus.begun_armed = 6;
+        bus.reg_armed = 3;
+        cache.note_self_producer_marked(base, cid, &[(0, 0x1000)], 5, 6, &bus);
+        let e = cache.entries.get(&base).unwrap();
+        assert_eq!(e.armed_invalidation_epoch, Some(6));
+        assert!(e.gpu_written_pages.contains(&PageIndex::new(0)));
+        assert!(e.region_epochs.is_valid(&bus));
+
+        // Concurrent unrelated armed bump (7 != post_armed 6): must NOT advance; clears epoch and expires region.
+        bus.armed = 7;
+        bus.begun_armed = 7;
+        bus.reg_armed = 4;
+        cache.note_self_producer_marked(base, cid, &[(0x1000, 0x1000)], 6, 7, &bus);
+        bus.armed = 8;
+        bus.begun_armed = 8;
+        cache.entries.get_mut(&base).unwrap().armed_invalidation_epoch = Some(6);
+        cache.note_self_producer_marked(base, cid, &[(0x1000, 0x1000)], 6, 7, &bus);
+        let e2 = cache.entries.get(&base).unwrap();
+        assert_eq!(e2.armed_invalidation_epoch, None);
+        assert!(!e2.region_epochs.is_valid(&bus));
     }
 }

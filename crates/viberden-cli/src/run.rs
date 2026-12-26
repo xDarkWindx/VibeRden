@@ -2794,9 +2794,9 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
         advance_only: bool,
-    ) -> Result<(), GpuExecError> {
+    ) -> Result<Option<(u64, u64)>, GpuExecError> {
         if phys_ranges.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         if !advance_only
             && let Some(h) = self.land_handle
@@ -2813,6 +2813,8 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         let handle = image_handle_from_id(image_id)
             .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
         let fence_seq = GpuFenceSeq::new(work_seq.get());
+        let single_guard = self.guards.len() == 1;
+        let mut armed_pair = None;
         if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
             let epoch_ranges = &mut scratch.epoch_ranges;
             epoch_ranges.clear();
@@ -2822,42 +2824,51 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len))),
             );
             for guard in self.guards.iter() {
-                let res = if advance_only {
-                    guard.host().advance_image_producer_work_seq(
-                        handle,
-                        epoch_ranges,
-                        fence_seq,
-                        work_seq,
-                    )
+                if advance_only {
+                    guard
+                        .host()
+                        .advance_image_producer_work_seq(handle, epoch_ranges, fence_seq, work_seq)
+                        .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
                 } else {
-                    guard.host().mark_image_producer_physical_ranges(
-                        handle,
-                        epoch_ranges,
-                        fence_seq,
-                        work_seq,
-                    )
-                };
-                res.map_err(|err| write_not_registered(&err, image_id, work_seq))?;
+                    let pair = guard
+                        .host()
+                        .mark_image_producer_physical_ranges_with_armed_epochs(
+                            handle,
+                            epoch_ranges,
+                            fence_seq,
+                            work_seq,
+                        )
+                        .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
+                    if single_guard {
+                        armed_pair = Some(pair);
+                    }
+                }
             }
-            return Ok(());
+            return Ok(armed_pair);
         }
         let ranges: Vec<(GuestPAddr, ByteLen)> = phys_ranges
             .iter()
             .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len)))
             .collect();
         for guard in self.guards.iter() {
-            let res = if advance_only {
+            if advance_only {
                 guard
                     .host()
                     .advance_image_producer_work_seq(handle, &ranges, fence_seq, work_seq)
+                    .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
             } else {
-                guard
+                let pair = guard
                     .host()
-                    .mark_image_producer_physical_ranges(handle, &ranges, fence_seq, work_seq)
-            };
-            res.map_err(|err| write_not_registered(&err, image_id, work_seq))?;
+                    .mark_image_producer_physical_ranges_with_armed_epochs(
+                        handle, &ranges, fence_seq, work_seq,
+                    )
+                    .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
+                if single_guard {
+                    armed_pair = Some(pair);
+                }
+            }
         }
-        Ok(())
+        Ok(armed_pair)
     }
 }
 
@@ -4026,6 +4037,16 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
     ) -> Result<(), GpuExecError> {
+        let _ = self.mark_gpu_image_producer_ranges_inner(image_id, phys_ranges, work_seq, false)?;
+        Ok(())
+    }
+
+    fn mark_gpu_image_producer_ranges_with_armed_epochs(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<Option<(u64, u64)>, GpuExecError> {
         self.mark_gpu_image_producer_ranges_inner(image_id, phys_ranges, work_seq, false)
     }
 
@@ -4035,7 +4056,8 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
     ) -> Result<(), GpuExecError> {
-        self.mark_gpu_image_producer_ranges_inner(image_id, phys_ranges, work_seq, true)
+        let _ = self.mark_gpu_image_producer_ranges_inner(image_id, phys_ranges, work_seq, true)?;
+        Ok(())
     }
 
     fn mark_report_page_or_exact(
@@ -4566,6 +4588,16 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
     ) -> Result<(), GpuExecError> {
         self.inner
             .mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)
+    }
+
+    fn mark_gpu_image_producer_ranges_with_armed_epochs(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<Option<(u64, u64)>, GpuExecError> {
+        self.inner
+            .mark_gpu_image_producer_ranges_with_armed_epochs(image_id, phys_ranges, work_seq)
     }
 
     fn advance_gpu_image_producer_work_seq(

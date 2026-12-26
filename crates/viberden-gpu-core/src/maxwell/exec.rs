@@ -751,6 +751,19 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         Ok(())
     }
 
+    /// Like [`Self::mark_gpu_image_producer_ranges`], optionally returning `(pre_armed, post_armed)`
+    /// captured inside the coherence gate lock on single-host backends so the caller can recognize
+    /// its own armed invalidation bump.
+    fn mark_gpu_image_producer_ranges_with_armed_epochs(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<Option<(u64, u64)>, GpuExecError> {
+        self.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)?;
+        Ok(None)
+    }
+
     /// Advances `work_seq` on an already-marked GPU producer without bumping global/region write
     /// epochs when no page protection transitions occur (re-arms normally if concurrently landed).
     ///

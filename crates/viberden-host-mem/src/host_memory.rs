@@ -2518,6 +2518,26 @@ impl<T, L> HostMemory<T, L> {
         fence_seq: GpuFenceSeq,
         work_seq: WorkSeq,
     ) -> Result<(), HostMemoryError> {
+        let _ = self.mark_image_producer_physical_ranges_inner(
+            image_handle,
+            ranges,
+            fence_seq,
+            work_seq,
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Like [`Self::mark_image_producer_physical_ranges`], returning `(pre_armed, post_armed)`
+    /// captured while holding `SessionCoherenceGate` so callers can distinguish their own armed
+    /// invalidation bump from concurrent writes by other windows.
+    pub fn mark_image_producer_physical_ranges_with_armed_epochs(
+        &self,
+        image_handle: ImageHandle,
+        ranges: &[(GuestPAddr, ByteLen)],
+        fence_seq: GpuFenceSeq,
+        work_seq: WorkSeq,
+    ) -> Result<(u64, u64), HostMemoryError> {
         self.mark_image_producer_physical_ranges_inner(
             image_handle,
             ranges,
@@ -2537,13 +2557,14 @@ impl<T, L> HostMemory<T, L> {
         fence_seq: GpuFenceSeq,
         work_seq: WorkSeq,
     ) -> Result<(), HostMemoryError> {
-        self.mark_image_producer_physical_ranges_inner(
+        let _ = self.mark_image_producer_physical_ranges_inner(
             image_handle,
             ranges,
             fence_seq,
             work_seq,
             false,
-        )
+        )?;
+        Ok(())
     }
 
     fn mark_image_producer_physical_ranges_inner(
@@ -2553,7 +2574,7 @@ impl<T, L> HostMemory<T, L> {
         fence_seq: GpuFenceSeq,
         work_seq: WorkSeq,
         bump_epochs_if_unchanged: bool,
-    ) -> Result<(), HostMemoryError> {
+    ) -> Result<(u64, u64), HostMemoryError> {
         let Some(_admission) = self.admission.try_enter() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::SessionClosing);
@@ -2565,7 +2586,8 @@ impl<T, L> HostMemory<T, L> {
         let mut multi_buf: Vec<(u64, u64)> = Vec::new();
         let merged: &[(u64, u64)] = if let &[(paddr, len)] = ranges {
             if len.is_zero() {
-                return Ok(());
+                let cur = self.armed_invalidation_epoch.load(Ordering::Acquire);
+                return Ok((cur, cur));
             }
             let _ = self.device_memory.validate_physical_range(paddr, len)?;
             let _ = page_span_for_range(paddr, len)
@@ -2588,7 +2610,8 @@ impl<T, L> HostMemory<T, L> {
                 multi_buf.push((start, start.saturating_add(len.get())));
             }
             if multi_buf.is_empty() {
-                return Ok(());
+                let cur = self.armed_invalidation_epoch.load(Ordering::Acquire);
+                return Ok((cur, cur));
             }
             multi_buf.sort_unstable();
             multi_buf.dedup_by(|next, last| {
@@ -2602,6 +2625,7 @@ impl<T, L> HostMemory<T, L> {
         };
 
         let mut state = self.lock_gate()?;
+        let pre_armed = self.armed_invalidation_epoch.load(Ordering::Acquire);
         let owner = ProducerOwner::Image(image_handle);
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
         let stamps_before = state.ledger.armed_invalidation_epoch();
@@ -2652,7 +2676,8 @@ impl<T, L> HostMemory<T, L> {
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             self.bump_all_write_epochs();
         }
-        Ok(())
+        let post_armed = self.armed_invalidation_epoch.load(Ordering::Acquire);
+        Ok((pre_armed, post_armed))
     }
 
     /// Marks multiple GPU image producers under one coherence gate lock, syncing shared fastmem
@@ -6658,6 +6683,53 @@ mod tests {
         assert_eq!(host.global_write_epoch(), ep1.wrapping_add(1));
 
         host.discard_image_producers_batch(&[h0, h1]).unwrap();
+    }
+
+    #[test]
+    fn mark_image_producer_physical_ranges_with_armed_epochs_reports_bump() {
+        let hp = viberden_types::HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let dram = ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(4));
+        let cfg = HostMemoryConfig {
+            dram_bytes: dram,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::default(),
+            write_log_max_writers: 2,
+            write_log_capacity_per_writer: 8,
+            max_land_revalidation_retries: 2,
+        };
+        let dev_mem = DeviceMemory::new_aligned(dram, hp).unwrap();
+        let host =
+            HostMemory::with_device_memory(dev_mem, cfg, FlatGuestMap::new(), NoopProducerLander)
+                .unwrap();
+        let p0 = GuestPAddr::new(0);
+        let len = ByteLen::new(GUEST_PAGE_SIZE);
+        let _ = host
+            .with_ledger_mut(|ledger| ledger.arm_ro_and_snapshot_pages(&[PageIndex::new(0)], &[(p0, len)]))
+            .unwrap()
+            .unwrap();
+        let h = ImageHandle::from_raw_parts(42, 1).unwrap();
+        let (pre, post) = host
+            .mark_image_producer_physical_ranges_with_armed_epochs(
+                h,
+                &[(p0, len)],
+                GpuFenceSeq::new(1),
+                WorkSeq::new(1),
+            )
+            .unwrap();
+        assert_eq!(post, pre.wrapping_add(1));
+        assert_eq!(host.armed_invalidation_epoch(), post);
+        // Re-marking the already-producer page does not bump armed epoch again.
+        let (pre2, post2) = host
+            .mark_image_producer_physical_ranges_with_armed_epochs(
+                h,
+                &[(p0, len)],
+                GpuFenceSeq::new(2),
+                WorkSeq::new(2),
+            )
+            .unwrap();
+        assert_eq!(pre2, post);
+        assert_eq!(post2, post);
     }
 
     #[test]

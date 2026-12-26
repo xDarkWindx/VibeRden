@@ -269,6 +269,7 @@ pub struct EarlySsboLandItem<'a> {
     pub phys_segments: &'a [(u64, u64, u64)],
     pub spans: EarlySsboLandSpans<'a>,
     pub max_work_seq: u64,
+    pub keep_producer: bool,
 }
 
 /// Callback invoked by `VulkanWorker` on timeline fence retirement to asynchronously land
@@ -282,8 +283,17 @@ pub type EarlySsboLandCallback = dyn Fn(u64, &[(u64, u64, u64)], &[(usize, Vec<u
 pub type EarlySsboBatchLandCallback =
     dyn Fn(&[EarlySsboLandItem<'_>]) -> Result<Vec<bool>, GpuExecError> + Send + Sync;
 
-/// Producer id, cache entry base, backing `(va_offset, paddr, len)` segments and changed spans.
-pub type LandedSsbo = (u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>);
+/// Producer id, cache entry base, backing `(va_offset, paddr, len)` segments, changed spans, and
+/// whether the host must keep the `HostMemory` producer extent armed (`docs/architecture.md` §5.4
+/// Rule 4: landing `< P` bytes while command `P` or later still owns the buffer as a GPU writer).
+#[derive(Debug)]
+pub struct LandedSsbo {
+    pub producer_id: u64,
+    pub entry_base: u64,
+    pub phys_segments: Arc<[(u64, u64, u64)]>,
+    pub spans: Vec<(usize, Vec<u8>)>,
+    pub keep_producer: bool,
+}
 
 /// GPU-written storage buffers read back, whose bytes [`Self::commit`] writes to guest RAM. Until
 /// then other threads stay off these bytes.
@@ -308,11 +318,14 @@ impl LandedSsbos {
         self.entries.iter().try_for_each(write)?;
         // The cache keeps a buffer for as long as a landing has it, so this one ends first.
         drop(self.in_flight);
-        for &(producer_id, entry_base, ..) in &self.entries {
-            let content_id = producer_id & 0xFFFF_FFFF;
+        for entry in &self.entries {
+            if entry.keep_producer {
+                continue;
+            }
+            let content_id = entry.producer_id & 0xFFFF_FFFF;
             // A page of reports has no storage buffer of its own, only maybe one at the same address.
             if !is_report_page_id(content_id) {
-                self.dirty_ssbos.push_host_sync(entry_base, content_id);
+                self.dirty_ssbos.push_host_sync(entry.entry_base, content_id);
             }
         }
         Ok(())
@@ -674,6 +687,7 @@ impl VkMaxwell3dLandHandle {
         // On every early return the landing ends after its records are back in the index.
         let TakenSsbos {
             records: matched,
+            keep_producer,
             asked,
             in_flight,
         } = taken;
@@ -690,7 +704,7 @@ impl VkMaxwell3dLandHandle {
             self.dirty_ssbos.bus_lands.fetch_add(1, Ordering::Relaxed);
         }
         if let Err(err) = self.pending_async.flush_with_shared_tx(&self.worker_tx) {
-            self.dirty_ssbos.restore_records(matched);
+            self.dirty_ssbos.restore_taken_records(matched, &keep_producer);
             return Err(err);
         }
         let tx = {
@@ -701,7 +715,7 @@ impl VkMaxwell3dLandHandle {
             guard.clone()
         };
         let Some(tx) = tx else {
-            self.dirty_ssbos.restore_records(matched);
+            self.dirty_ssbos.restore_taken_records(matched, &keep_producer);
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -712,7 +726,7 @@ impl VkMaxwell3dLandHandle {
             })
             .is_err()
         {
-            self.dirty_ssbos.restore_records(matched);
+            self.dirty_ssbos.restore_taken_records(matched, &keep_producer);
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
         let super::worker::DirtySsbosReadback {
@@ -721,28 +735,29 @@ impl VkMaxwell3dLandHandle {
         } = match reply_rx.recv() {
             Ok(Ok(reply)) => reply,
             Ok(Err(err)) => {
-                self.dirty_ssbos.restore_records(matched);
+                self.dirty_ssbos.restore_taken_records(matched, &keep_producer);
                 return Err(vk_err_to_exec_err(&err));
             }
             Err(_) => {
-                self.dirty_ssbos.restore_records(matched);
+                self.dirty_ssbos.restore_taken_records(matched, &keep_producer);
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
             }
         };
         self.note_reads(&asked);
         let mut out = Vec::with_capacity(matched.len());
-        for rec in &matched {
+        for (idx, rec) in matched.iter().enumerate() {
             let gpu_spans = diffs
                 .iter()
                 .find(|(cid, _)| *cid == rec.content_id)
                 .map_or_else(Vec::new, |(_, s)| s.clone());
             let spans = merge_record_overlays(gpu_spans, rec, applied_overlay_patch_seq);
-            out.push((
-                ssbo_producer_id(rec.content_id),
-                rec.entry_base,
-                Arc::clone(rec.phys_segments()),
+            out.push(LandedSsbo {
+                producer_id: ssbo_producer_id(rec.content_id),
+                entry_base: rec.entry_base,
+                phys_segments: Arc::clone(rec.phys_segments()),
                 spans,
-            ));
+                keep_producer: keep_producer.get(idx).copied().unwrap_or(false),
+            });
         }
         Ok(LandedSsbos {
             entries: out,

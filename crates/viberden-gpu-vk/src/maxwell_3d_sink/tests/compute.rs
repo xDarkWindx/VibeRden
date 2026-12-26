@@ -949,9 +949,9 @@ fn inline_zero_overlay_then_compute_increment_lands_gpu_value_on_bus_read() {
             .readback_overlapping_dirty_ssbos_exact("test", &[(pa, 4)])
             .unwrap();
         assert_eq!(landed.entries.len(), 1);
-        for (_, entry_base, _, spans) in &landed.entries {
-            for (offset, bytes) in spans {
-                bus.cpu_write(entry_base.saturating_add(*offset as u64), bytes);
+        for entry in &landed.entries {
+            for (offset, bytes) in &entry.spans {
+                bus.cpu_write(entry.entry_base.saturating_add(*offset as u64), bytes);
             }
         }
         drop(landed);
@@ -1002,6 +1002,86 @@ fn inline_zero_overlay_then_compute_increment_lands_gpu_value_on_bus_read() {
             u32::from_le_bytes(out),
             1,
             "flush_dirty_ssbos must keep GPU increment (1) instead of overwriting with old zero overlay"
+        );
+    }
+
+    computer.finish();
+}
+
+#[test]
+fn rejected_compute_still_flushes_pending_ssbo_updates_and_overlay_patch_rule7() {
+    use viberden_gpu_core::maxwell::GpuMemoryBus as _;
+    use viberden_types::ByteLen;
+
+    let write_42 = [LOAD_R8, enc_mov32i(0, 42), store_at_r8(0), enc_exit()];
+    // Writes BOTH to RESULT via SSBO (binding 0 -> takes overlay Patch in Data phase) AND to a
+    // 2D storage image aliased onto RESULT (rejected in ImageStage alias check -> Rule 7).
+    let aliased_store = [
+        LOAD_R8,
+        enc_mov32i(0, 777),
+        store_at_r8(0),
+        enc_mov32i(4, 0),
+        enc_mov32i(5, 0),
+        store_color(4),
+        enc_exit(),
+    ];
+    let dummy_header = buffer_of_texels(TEXTURE, 4);
+    let aliased_img_header = header_of(RESULT, (64, 16), 1, 0x08, 2);
+
+    let mut computer = Computer::new();
+    let mut phys_ranges = Vec::new();
+    computer
+        .scene
+        .bus
+        .resolve_gpu_physical_ranges(GpuVAddr::new(RESULT), ByteLen::new(4), &mut phys_ranges)
+        .unwrap();
+    let &[(pa, 4)] = phys_ranges.as_slice() else {
+        panic!("expected single 4-byte physical range, got {phys_ranges:?}");
+    };
+
+    // 1) Make RESULT GPU-dirty with value 42.
+    let seed = computer.program(&write_42, dummy_header);
+    {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        assert_eq!(
+            sink.try_resident_compute_dispatch(&seed, &mut computer.dispatches, bus),
+            Ok(true),
+            "{:?}",
+            sink.last_vk_error
+        );
+        // 2) Record an inline overlay writing 99 to RESULT.
+        assert!(
+            sink.land_handle()
+                .try_overlay_cpu_writes(&[(pa, &99_u32.to_le_bytes())]),
+            "inline overlay must record on GPU-dirty RESULT"
+        );
+        bus.cpu_write(RESULT, &99_u32.to_le_bytes());
+    }
+
+    // 3) Dispatch aliased compute: Data phase takes overlay 99 into `ssbo_updates` (Patch), then
+    //    ImageStage rejects due to writable SSBO/storage-image alias -> Rule 7 must still send
+    //    `ApplyBufferUpdates` so the worker applies and acknowledges Patch(99).
+    let bad = computer.program(&aliased_store, aliased_img_header);
+    {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        let res = sink.try_resident_compute_dispatch(&bad, &mut computer.dispatches, bus);
+        assert!(
+            res.is_err(),
+            "aliased SSBO + writable storage image must fail in ImageStage, got {res:?}"
+        );
+        // Flush and read back: RAM must observe 99 (from the delivered Patch), NOT stale 42 or 777.
+        sink.flush_dirty_ssbos(bus).unwrap();
+        let mut out = [0_u8; 4];
+        bus.read_gpu(GpuVAddr::new(RESULT), &mut out).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(out),
+            99,
+            "Rule 7 ApplyBufferUpdates must deliver overlay Patch (99) even when ImageStage rejects"
+        );
+        assert_eq!(
+            sink.early_land_blocked_in_flight_overlay(),
+            0,
+            "overlay Patch must be acknowledged by ApplyBufferUpdates"
         );
     }
 

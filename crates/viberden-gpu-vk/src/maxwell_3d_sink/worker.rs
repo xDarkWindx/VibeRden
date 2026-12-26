@@ -853,6 +853,13 @@ pub(super) enum WorkerMsg {
         phys_ranges: Option<Vec<(u64, u64)>>,
         reply: SyncSender<Result<Vec<DirtySurfaceReadback>, VkBackendError>>,
     },
+    /// Delivers Data-phase SSBO/geometry buffer updates and early-copy plans in stream order when
+    /// `ImageStage` rejects a draw or compute dispatch before submitting it (Rule 7).
+    ApplyBufferUpdates {
+        target: ActiveSessionKey,
+        ssbo_updates: Vec<ResidentSsboUpdate>,
+        early_copies: Vec<EarlyCopy>,
+    },
     ReadbackDirtySsbos {
         /// All that the GPU wrote if there are none.
         parts: Option<Vec<SsboPart>>,
@@ -2758,6 +2765,7 @@ impl WorkerState {
                     phys_segments: b.phys_segments.as_ref(),
                     spans,
                     max_work_seq: b.write_seq,
+                    keep_producer: false,
                 });
             }
             let mut batch_err: Option<String> = None;
@@ -3343,6 +3351,19 @@ impl WorkerState {
             WorkerMsg::ReadbackDirtySurfaces { phys_ranges, reply } => {
                 let _ = reply.send(self.handle_readback_dirty_surfaces(phys_ranges.as_deref()));
             }
+            WorkerMsg::ApplyBufferUpdates {
+                target,
+                ssbo_updates,
+                early_copies,
+            } => {
+                if !ssbo_updates.is_empty() || !early_copies.is_empty() {
+                    let res = self
+                        .ensure_session_resident(&target)
+                        .and_then(|session| session.apply_buffer_updates(&ssbo_updates, &early_copies));
+                    self.ack_applied_overlay_patches();
+                    self.note_async_error(res);
+                }
+            }
             WorkerMsg::ReadbackDirtySsbos { parts, reply } => {
                 let _ = reply.send(self.handle_readback_dirty_ssbos(parts));
             }
@@ -3808,24 +3829,28 @@ mod eager_end_tests {
                 phys_segments: &[],
                 spans: EarlySsboLandSpans::Owned(&s0),
                 max_work_seq: 1,
+                keep_producer: false,
             },
             EarlySsboLandItem {
                 producer_id: 11,
                 phys_segments: &[],
                 spans: EarlySsboLandSpans::Owned(&s1),
                 max_work_seq: 2,
+                keep_producer: false,
             },
             EarlySsboLandItem {
                 producer_id: 12,
                 phys_segments: &[],
                 spans: EarlySsboLandSpans::Owned(&s2),
                 max_work_seq: 3,
+                keep_producer: false,
             },
             EarlySsboLandItem {
                 producer_id: 13,
                 phys_segments: &[],
                 spans: EarlySsboLandSpans::Owned(&s3),
                 max_work_seq: 4,
+                keep_producer: false,
             },
         ];
         let mut chunks: Vec<Vec<u64>> = Vec::new();

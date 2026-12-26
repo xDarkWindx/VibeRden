@@ -3509,9 +3509,9 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
                 .unwrap();
             assert_eq!(landed.entries.len(), 1);
             landed
-                .commit(|(_, page_va, _, spans)| {
-                    for (offset, bytes) in spans {
-                        bus.inner.write_bytes(page_va + *offset as u64, bytes);
+                .commit(|entry| {
+                    for (offset, bytes) in &entry.spans {
+                        bus.inner.write_bytes(entry.entry_base + *offset as u64, bytes);
                     }
                     Ok::<_, std::convert::Infallible>(())
                 })

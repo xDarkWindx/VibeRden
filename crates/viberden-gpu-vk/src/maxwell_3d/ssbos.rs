@@ -1313,6 +1313,22 @@ impl Maxwell3dVkSession {
         self.resident_ssbos.last_applied_overlay_patch_seq
     }
 
+    /// Applies pending resident SSBO/geometry buffer updates and registers any eager-copy plans
+    /// without executing a draw or compute dispatch (Rule 7 when `ImageStage` rejects a command).
+    pub(crate) fn apply_buffer_updates(
+        &mut self,
+        ssbo_updates: &[ResidentSsboUpdate],
+        early_copies: &[EarlyCopy],
+    ) -> Res<()> {
+        if !ssbo_updates.is_empty() {
+            self.upload_resident_ssbos(ssbo_updates)?;
+        }
+        if !early_copies.is_empty() {
+            self.resident_ssbos.ask_early_copies(early_copies);
+        }
+        Ok(())
+    }
+
     /// Stages updates of resident buffers and records their copies in the same step.
     ///
     /// The staged bytes live in the upload arena of the batch being recorded, and that starts

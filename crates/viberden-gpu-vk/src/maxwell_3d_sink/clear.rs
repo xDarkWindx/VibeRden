@@ -372,13 +372,14 @@ impl VkMaxwell3dSink {
                     let items: Vec<super::handles::EarlySsboLandItem<'_>> = landed
                         .entries
                         .iter()
-                        .map(|(producer_id, _, phys_segments, spans)| {
-                            super::handles::EarlySsboLandItem {
-                                producer_id: *producer_id,
-                                phys_segments: phys_segments.as_ref(),
-                                spans: super::handles::EarlySsboLandSpans::Owned(spans.as_slice()),
-                                max_work_seq: u64::MAX,
-                            }
+                        .map(|entry| super::handles::EarlySsboLandItem {
+                            producer_id: entry.producer_id,
+                            phys_segments: entry.phys_segments.as_ref(),
+                            spans: super::handles::EarlySsboLandSpans::Owned(
+                                entry.spans.as_slice(),
+                            ),
+                            max_work_seq: u64::MAX,
+                            keep_producer: entry.keep_producer,
                         })
                         .collect();
                     // `commit_ssbo_producer_landing_batch` legitimately returns `false` when an
@@ -387,15 +388,16 @@ impl VkMaxwell3dSink {
                 }
                 landed.commit::<GpuExecError>(|_| Ok(()))?;
             } else {
-                landed.commit(|(producer_id, _, phys_segments, spans)| {
-                    let mut paddr_writes: Vec<(u64, &[u8])> = Vec::with_capacity(spans.len());
-                    for (span_off, data) in spans {
+                landed.commit(|entry| {
+                    let mut paddr_writes: Vec<(u64, &[u8])> =
+                        Vec::with_capacity(entry.spans.len());
+                    for (span_off, data) in &entry.spans {
                         if data.is_empty() {
                             continue;
                         }
                         let mut cur_off = *span_off as u64;
                         let mut rem: &[u8] = data.as_slice();
-                        for &(seg_start, seg_paddr, seg_len) in phys_segments.iter() {
+                        for &(seg_start, seg_paddr, seg_len) in entry.phys_segments.iter() {
                             let seg_end = seg_start.saturating_add(seg_len);
                             if cur_off >= seg_start && cur_off < seg_end && !rem.is_empty() {
                                 let in_seg = cur_off.saturating_sub(seg_start);
@@ -413,7 +415,11 @@ impl VkMaxwell3dSink {
                             }
                         }
                     }
-                    let _ = bus.land_gpu_image_producer_ranges(*producer_id, &paddr_writes, true)?;
+                    let _ = bus.land_gpu_image_producer_ranges(
+                        entry.producer_id,
+                        &paddr_writes,
+                        !entry.keep_producer,
+                    )?;
                     Ok::<(), GpuExecError>(())
                 })?;
             }

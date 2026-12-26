@@ -418,8 +418,134 @@ impl DirtySsboRecord {
         covered >= end
     }
 
+    /// Returns exact byte spans written strictly before `op_seq` (`first_written_op < op_seq`).
+    /// Falls back to `exact_dirty_spans` when `dirty_span_ops` is empty and `first_op_seq < op_seq`.
+    pub(super) fn exact_spans_before(&self, op_seq: u64) -> Vec<(u64, u64)> {
+        if self.first_op_seq >= op_seq {
+            return Vec::new();
+        }
+        if self.dirty_span_ops.is_empty() {
+            return self.exact_dirty_spans.clone();
+        }
+        let mut out = Vec::new();
+        for &(s, e, op) in &self.dirty_span_ops {
+            if op < op_seq && s < e {
+                out.push((s, e));
+            }
+        }
+        if out.len() > 1 {
+            let mut merged = Vec::new();
+            spans::merge(&mut merged, &out);
+            merged
+        } else {
+            out
+        }
+    }
+
+    /// Returns `true` when any exact GPU-written byte span from `op < op_seq` overlaps `phys_ranges`.
+    pub(super) fn exact_phys_overlaps_before(&self, phys_ranges: &[(u64, u64)], op_seq: u64) -> bool {
+        if self.first_op_seq >= op_seq {
+            return false;
+        }
+        if self.last_op_seq < op_seq {
+            return self.exact_phys_overlaps(phys_ranges);
+        }
+        let pre = self.exact_spans_before(op_seq);
+        if pre.is_empty() {
+            return false;
+        }
+        let clipped = clip_segments_to_spans(&self.phys_segments, &pre);
+        phys_ranges.iter().any(|&(start, len)| {
+            let end = start.saturating_add(len);
+            clipped
+                .iter()
+                .any(|&(s, l)| start < s.saturating_add(l) && s < end)
+        })
+    }
+
+    /// Advances `dirty_span_ops` entries inside `part` with `op < op_seq` up to `op_seq` and
+    /// recomputes `first_op_seq`, so a second read during the same `ImageStage` command `op_seq`
+    /// does not re-land already-landed pre-`op_seq` spans.
+    pub(super) fn clamp_ops_before_on(&mut self, part: &[(u64, u64)], op_seq: u64) {
+        if self.dirty_span_ops.is_empty() {
+            if self.first_op_seq < op_seq {
+                self.first_op_seq = op_seq;
+            }
+            return;
+        }
+        let mut next: Vec<(u64, u64, u64)> = Vec::with_capacity(self.dirty_span_ops.len());
+        for &(s, e, op) in &self.dirty_span_ops {
+            if op >= op_seq {
+                next.push((s, e, op));
+                continue;
+            }
+            for (cs, ce) in spans::within(&[(s, e)], part) {
+                if cs < ce {
+                    next.push((cs, ce, op_seq));
+                }
+            }
+            for (ls, le) in spans::without(&[(s, e)], part) {
+                if ls < le {
+                    next.push((ls, le, op));
+                }
+            }
+        }
+        next.sort_unstable_by_key(|&(s, _, _)| s);
+        next.dedup_by(|n, last| {
+            if n.2 == last.2 && n.0 <= last.1 {
+                last.1 = last.1.max(n.1);
+                true
+            } else {
+                false
+            }
+        });
+        self.first_op_seq = next.iter().map(|&(_, _, op)| op).min().unwrap_or(op_seq);
+        self.dirty_span_ops = next;
+    }
+
+    /// Reverts `clamp_ops_before_on` when a `keep_producer` readback fails before committing.
+    pub(super) fn restore_ops_from(&mut self, partial: &Self) {
+        if partial.first_op_seq < self.first_op_seq {
+            self.first_op_seq = partial.first_op_seq;
+        }
+        if partial.dirty_span_ops.is_empty() {
+            return;
+        }
+        let mut merged: Vec<(u64, u64, u64)> = Vec::new();
+        for &(ps, pe, pop) in &partial.dirty_span_ops {
+            merged.push((ps, pe, pop));
+        }
+        let partial_spans: Vec<(u64, u64)> = partial
+            .dirty_span_ops
+            .iter()
+            .map(|&(s, e, _)| (s, e))
+            .collect();
+        for &(s, e, op) in &self.dirty_span_ops {
+            for (ls, le) in spans::without(&[(s, e)], &partial_spans) {
+                if ls < le {
+                    merged.push((ls, le, op));
+                }
+            }
+        }
+        merged.sort_unstable_by_key(|&(s, _, _)| s);
+        merged.dedup_by(|n, last| {
+            if n.2 == last.2 && n.0 <= last.1 {
+                last.1 = last.1.max(n.1);
+                true
+            } else {
+                false
+            }
+        });
+        self.first_op_seq = merged
+            .iter()
+            .map(|&(_, _, op)| op)
+            .min()
+            .unwrap_or(self.first_op_seq);
+        self.dirty_span_ops = merged;
+    }
+
     /// What it holds on `spans` of the window.
-    fn on(&self, spans: &[(u64, u64)]) -> Self {
+    pub(super) fn on(&self, spans: &[(u64, u64)]) -> Self {
         let mut part = Self::new(
             (self.entry_base, self.content_id, self.write_seq),
             &spans::within(&self.dirty_spans, spans),
@@ -546,7 +672,7 @@ impl DirtySsboRecord {
     ///
     /// Every further landing of the same writes takes twice as much, so reading a whole buffer
     /// piece by piece needs few of them.
-    fn part_for(&self, ranges: &[(u64, u64)]) -> (Vec<(u64, u64)>, Vec<u64>) {
+    pub(super) fn part_for(&self, ranges: &[(u64, u64)]) -> (Vec<(u64, u64)>, Vec<u64>) {
         let asked = self.spans_at(ranges);
         let mut pieces = Vec::new();
         for &(start, end) in &asked {
@@ -1197,6 +1323,31 @@ impl DirtyRecords {
             let rel_start = va.saturating_sub(rec.entry_base);
             let rel_end = va_end.saturating_sub(rec.entry_base);
             sorted_spans_overlap_range(&rec.exact_dirty_spans, rel_start, rel_end)
+        })
+    }
+
+    /// Returns `true` if any record has an exact GPU-written VA span from `op < op_seq`
+    /// overlapping `[va, va + len)`.
+    pub(super) fn any_exact_va_before(&self, va: u64, len: u64, op_seq: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let va_end = va.saturating_add(len);
+        self.pages_va.any_id_on(&[(va, len)], |id| {
+            let Some(rec) = self.get(id) else {
+                return false;
+            };
+            if rec.first_op_seq >= op_seq || va_end <= rec.entry_base {
+                return false;
+            }
+            let rel_start = va.saturating_sub(rec.entry_base);
+            let rel_end = va_end.saturating_sub(rec.entry_base);
+            if rec.last_op_seq < op_seq || rec.dirty_span_ops.is_empty() {
+                return sorted_spans_overlap_range(&rec.exact_dirty_spans, rel_start, rel_end);
+            }
+            rec.dirty_span_ops
+                .iter()
+                .any(|&(s, e, op)| op < op_seq && s < rel_end && rel_start < e)
         })
     }
 

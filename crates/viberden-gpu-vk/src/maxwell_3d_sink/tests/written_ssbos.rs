@@ -328,10 +328,10 @@ fn a_draw_after_a_landing_registers_what_it_writes_again() {
             .unwrap();
         assert_eq!(landed.entries.len(), 1);
         landed
-            .commit(|(producer, base, _, spans)| {
-                bus.producer_ranges.remove(producer);
-                for (offset, bytes) in spans {
-                    bus.inner.write_bytes(base + *offset as u64, bytes);
+            .commit(|entry| {
+                bus.producer_ranges.remove(&entry.producer_id);
+                for (offset, bytes) in &entry.spans {
+                    bus.inner.write_bytes(entry.entry_base + *offset as u64, bytes);
                 }
                 Ok::<_, std::convert::Infallible>(())
             })
@@ -410,10 +410,10 @@ fn a_buffer_whose_window_is_gone_stays_until_every_landing_has_read_it() {
     assert_eq!(held(&sink), (1, vec![]));
 
     landed
-        .commit(|(producer, base, _, spans)| {
-            bus.producer_ranges.remove(producer);
-            for (offset, bytes) in spans {
-                bus.inner.write_bytes(base + *offset as u64, bytes);
+        .commit(|entry| {
+            bus.producer_ranges.remove(&entry.producer_id);
+            for (offset, bytes) in &entry.spans {
+                bus.inner.write_bytes(entry.entry_base + *offset as u64, bytes);
             }
             Ok::<_, std::convert::Infallible>(())
         })
@@ -799,16 +799,16 @@ fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
         .readback_overlapping_dirty_ssbos_exact("test", &near)
         .unwrap();
     landed
-        .commit(|(producer, base, segments, spans)| {
-            let gone: Vec<_> = (segments.iter())
+        .commit(|entry| {
+            let gone: Vec<_> = (entry.phys_segments.iter())
                 .map(|&(_, address, len)| (address, address + len))
                 .collect();
-            let owed = &mut bus.producer_ranges.get_mut(producer).unwrap().0;
+            let owed = &mut bus.producer_ranges.get_mut(&entry.producer_id).unwrap().0;
             let before: Vec<_> = owed.iter().map(|&(at, len)| (at, at + len)).collect();
             let left = crate::spans::without(&before, &gone);
             *owed = left.iter().map(|&(at, end)| (at, end - at)).collect();
-            for (offset, bytes) in spans {
-                bus.inner.write_bytes(base + *offset as u64, bytes);
+            for (offset, bytes) in &entry.spans {
+                bus.inner.write_bytes(entry.entry_base + *offset as u64, bytes);
             }
             Ok::<_, std::convert::Infallible>(())
         })

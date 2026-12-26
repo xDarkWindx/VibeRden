@@ -2066,6 +2066,24 @@ impl VkMaxwell3dSink {
         self.work_seq = WorkSeq::new(next);
         self.work_seq
     }
+
+    /// Flushes Data-phase SSBO/geometry updates and early-copy plans in stream order when
+    /// `ImageStage` rejects a command before submitting its draw or compute message (Rule 7).
+    fn flush_buffer_updates(
+        &mut self,
+        target: worker::ActiveSessionKey,
+        ssbo_updates: Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+        early_copies: Vec<crate::maxwell_3d::EarlyCopy>,
+    ) -> Result<(), GpuExecError> {
+        if ssbo_updates.is_empty() && early_copies.is_empty() {
+            return Ok(());
+        }
+        self.send_async_worker_msg(WorkerMsg::ApplyBufferUpdates {
+            target,
+            ssbo_updates,
+            early_copies,
+        })
+    }
 }
 
 #[cfg(test)]

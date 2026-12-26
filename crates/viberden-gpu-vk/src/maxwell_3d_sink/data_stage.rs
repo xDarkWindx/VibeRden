@@ -16,26 +16,29 @@ use viberden_shader::{ShaderStage, Texture2dBinding};
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
+use super::captures::CaptureTarget;
 use super::cbufs::fetch_compute_cbufs_cached_into;
 use super::compute_ssbos::{DispatchSsbos, SsboLookup, WrittenWindow};
 use super::dirty_ssbo::ssbo_producer_id;
 use super::geometry::{
     GeomEpochSnapshot, fetch_draw_vertex_buffers_cached_into, resolve_worker_draw_kind_cached,
 };
-use super::ssbos::StageSsboAcc;
+use super::exact_draw::ValidatedDrawContext;
+use super::ssbos::{FetchedDrawSsbos, StageSsboAcc, trim_greedy_draw_ssbos_against_non_ssbos};
 use super::state::first_stage;
 use super::texel_windows::{buffer_images, kept_bindings};
 use super::textures::read_stage_tex_handles;
 use super::worker::{ActiveSessionKey, CbufData, WorkerDrawKind};
-use super::written_ssbos::others;
+use super::written_ssbos::{add_written_range_bounded, others};
 use super::zpass_reports::PAGE_BYTES;
 use crate::kepler_compute_sink::{
     FetchedComputeSsbos, ResidentComputeShader, VkKeplerComputeSink,
 };
 use crate::maxwell_3d::{
-    MaxIndexScan, Maxwell3dVertexLayout, Vk3dPerfAtomics, ZPassReportTarget,
+    EarlyCopy, MaxIndexScan, Maxwell3dVertexLayout, ResidentSsboUpdate, SCRATCH_SSBO_CONTENT_ID,
+    Vk3dPerfAtomics, ZPassReportTarget,
 };
-use crate::maxwell_3d_state::ListRestart;
+use crate::maxwell_3d_state::{DepthState, ListRestart};
 
 /// Pre-resolved stage texture handles (`(tic_index, tsc_index)`) read in the Data phase using
 /// `CbufReadCache` so `ImageStage` never touches `cbuf_read_cache`.
@@ -45,8 +48,8 @@ pub(super) struct PreparedDrawTexHandles {
     pub(super) fs: Vec<(u32, u32)>,
 }
 
-/// Pre-resolved vertex and index geometry (plus stage texture handles) handed from the Data phase
-/// to the Image phase for a resident 3D draw.
+/// Pre-resolved vertex and index geometry (plus stage texture handles, `op_seq`, and pending
+/// buffer updates) handed from the Data phase to the Image phase for a resident 3D draw.
 pub(super) struct PreparedDrawGeometry {
     pub(super) kind: WorkerDrawKind,
     pub(super) resident_ib: Option<(u64, u64, u64)>,
@@ -55,18 +58,25 @@ pub(super) struct PreparedDrawGeometry {
     pub(super) resident_vbs: Vec<(u32, u64, u64, u64)>,
     pub(super) host_restart: ListRestart,
     pub(super) tex_handles: PreparedDrawTexHandles,
+    pub(super) op_seq: u64,
+    pub(super) zero_draw: bool,
+    pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
+    pub(super) early_copies: Vec<EarlyCopy>,
 }
 
 /// Pre-resolved shader, constant-buffer, and SSBO state handed from the Data phase to the Image
 /// phase for a resident compute dispatch.
 pub(super) struct PreparedComputeData {
     pub(super) target: ActiveSessionKey,
+    pub(super) op_seq: u64,
     pub(super) shader: ResidentComputeShader,
     pub(super) cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) resident_ubos: Vec<(u32, u64, u64, usize, u64)>,
     pub(super) fetched_ssbos: FetchedComputeSsbos,
     pub(super) resident_rw_meta: Vec<WrittenWindow>,
     pub(super) in_buffers: Vec<u32>,
+    pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
+    pub(super) early_copies: Vec<EarlyCopy>,
     pub(super) probed_bytes: u64,
     pub(super) timers_enabled: bool,
 }
@@ -150,7 +160,88 @@ impl VkMaxwell3dSink {
             resident_vbs,
             host_restart,
             tex_handles: PreparedDrawTexHandles::default(),
+            op_seq: 0,
+            zero_draw: false,
+            ssbo_updates: Vec::new(),
+            early_copies: Vec::new(),
         })
+    }
+
+    /// Completes Data-phase SSBO registration and drains pending SSBO/geometry buffer updates for
+    /// a resident 3D draw before handing off to `resident_draw` (`ImageStage`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pre-trims greedy SSBOs against known RT/ZETA targets, registers writes, and drains buffer updates"
+    )]
+    pub(super) fn finalize_resident_draw_data(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        ctx: &ValidatedDrawContext,
+        depth_state: DepthState,
+        fetched_ssbos: &mut FetchedDrawSsbos,
+        xfb_targets: &[CaptureTarget],
+        geom: &mut PreparedDrawGeometry,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let any_greedy = fetched_ssbos.ranges.iter().enumerate().any(|(i, (r, _))| {
+            fetched_ssbos
+                .range_min_ends
+                .get(i)
+                .copied()
+                .unwrap_or(u64::MAX)
+                < r.gpu_va().get().saturating_add(r.len().get())
+        });
+        if any_greedy {
+            let need_ds = depth_state.test_enable
+                || depth_state.write_enable
+                || depth_state.bounds_test_enable
+                || ctx.stencil_state.enable;
+            let non_ssbo_ranges = &mut self.scratch_non_ssbo_ranges;
+            non_ssbo_ranges.clear();
+            non_ssbo_ranges.extend(ctx.rts.iter().flatten().map(|rt| rt.range));
+            if need_ds && let Some(z) = cmd.zeta {
+                non_ssbo_ranges.push(z.range);
+            }
+            trim_greedy_draw_ssbos_against_non_ssbos(fetched_ssbos, non_ssbo_ranges);
+        }
+
+        let op_seq = self.next_op_seq();
+        let zero_draw = cmd.instance_count == 0
+            || match &geom.kind {
+                WorkerDrawKind::Arrays {
+                    vertex_count,
+                    indirect_slot,
+                    ..
+                } => indirect_slot.is_none() && *vertex_count == 0,
+                WorkerDrawKind::Indexed { index_count, .. } => *index_count == 0,
+            };
+        let mut early_copies = std::mem::take(&mut self.scratch_early_copies);
+        early_copies.clear();
+        if !zero_draw {
+            let mut written = std::mem::take(&mut self.scratch_written_ranges);
+            fetched_ssbos.written_ranges_into(&mut written);
+            for target in xfb_targets {
+                target.add_written(&mut written);
+            }
+            let reg_res = if written.is_empty() {
+                Ok(())
+            } else {
+                self.register_written_ssbos(&written, &mut early_copies, op_seq, bus)
+            };
+            self.scratch_written_ranges = written;
+            if let Err(err) = reg_res {
+                self.scratch_early_copies = early_copies;
+                return Err(err);
+            }
+            self.eager_ssbo_written_in_submit |= early_copies.iter().any(EarlyCopy::has_bytes);
+        }
+        let mut ssbo_updates = self.ssbo_content_cache.take_pending_updates();
+        ssbo_updates.extend(self.geom_buffer_cache.take_pending_updates());
+        geom.op_seq = op_seq;
+        geom.zero_draw = zero_draw;
+        geom.ssbo_updates = ssbo_updates;
+        geom.early_copies = early_copies;
+        Ok(())
     }
 
     /// Reads vertex/mesh and fragment stage texture handles in the Data phase via `cbuf_read_cache`
@@ -396,14 +487,85 @@ impl VkMaxwell3dSink {
                     .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
             }
         }
+        // Register exact writable SSBO subranges and drain pending SSBO updates in the Data phase.
+        let op_seq = self.next_op_seq();
+        let mut dirty_rw_targets = std::mem::take(&mut self.scratch_written_ranges);
+        dirty_rw_targets.clear();
+        for &(binding, ref sb, writable) in &fetched_ssbos.ssbos {
+            if writable
+                && sb.content_id != 0
+                && sb.content_id != SCRATCH_SSBO_CONTENT_ID
+                && let Some(&(_, entry_base, _, sub_offset, meta_dirty_len, write_bounded)) =
+                    resident_rw_meta.iter().find(|m| m.0 == binding)
+            {
+                let dirty_len = meta_dirty_len.min(sb.len().saturating_sub(sub_offset));
+                add_written_range_bounded(
+                    &mut dirty_rw_targets,
+                    entry_base,
+                    sb.content_id,
+                    (sb.offset as u64).saturating_add(sub_offset as u64),
+                    dirty_len as u64,
+                    write_bounded,
+                );
+            }
+        }
+        for g in &fetched_ssbos.shared_groups {
+            if g.writable
+                && let Some(meta) = g.resident
+            {
+                if g.dirty_spans.is_empty() {
+                    let sub = u64::try_from(meta.sub_offset).unwrap_or(0);
+                    let wr_off = meta.buf_offset.saturating_add(sub);
+                    let wr_len = (meta.span_len as u64).saturating_sub(sub);
+                    add_written_range_bounded(
+                        &mut dirty_rw_targets,
+                        meta.entry_base,
+                        meta.content_id,
+                        wr_off,
+                        wr_len,
+                        false,
+                    );
+                } else {
+                    for &(rel_off, span_len) in &g.dirty_spans {
+                        let wr_off = meta.buf_offset.saturating_add(rel_off as u64);
+                        add_written_range_bounded(
+                            &mut dirty_rw_targets,
+                            meta.entry_base,
+                            meta.content_id,
+                            wr_off,
+                            span_len as u64,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        let mut early_copies = Vec::new();
+        let reg_res = if dirty_rw_targets.is_empty() {
+            Ok(())
+        } else {
+            self.register_written_ssbos(&dirty_rw_targets, &mut early_copies, op_seq, bus)
+        };
+        self.scratch_written_ranges = dirty_rw_targets;
+        if let Err(err) = reg_res {
+            cbufs.clear();
+            self.scratch_compute_cbufs = cbufs;
+            resident_rw_meta.clear();
+            self.scratch_compute_rw_meta = resident_rw_meta;
+            return Err(err);
+        }
+        let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
         Ok(PreparedComputeData {
             target,
+            op_seq,
             shader,
             cbufs,
             resident_ubos,
             fetched_ssbos,
             resident_rw_meta,
             in_buffers,
+            ssbo_updates,
+            early_copies,
             probed_bytes,
             timers_enabled,
         })

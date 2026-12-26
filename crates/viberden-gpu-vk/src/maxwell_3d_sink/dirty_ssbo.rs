@@ -1,5 +1,6 @@
 //! Storage buffers the GPU wrote and the guest has not received yet.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -168,23 +169,58 @@ struct ReadHistoryLease {
     probe_started_at: u64,
 }
 
+thread_local! {
+    /// Active `ImageStage` command `op_seq` (`P`) on the current thread (`docs/architecture.md`
+    /// §5.4 Rule 4). While set, overlapping SSBO landings skip records with `first_op_seq >= P`
+    /// and keep the `HostMemory` producer armed when `first_op_seq < P && last_op_seq >= P`.
+    static CURRENT_IMAGE_OP_SEQ: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// RAII guard binding the current thread's `ImageStage` command `op_seq` (`P`) for Rule 4
+/// self-landing prevention.
+pub(super) struct ImageOpSeqGuard {
+    prev: Option<u64>,
+}
+
+impl ImageOpSeqGuard {
+    pub(super) fn enter(op_seq: u64) -> Self {
+        let prev = CURRENT_IMAGE_OP_SEQ.with(|c| c.replace(Some(op_seq)));
+        Self { prev }
+    }
+}
+
+impl Drop for ImageOpSeqGuard {
+    fn drop(&mut self) {
+        CURRENT_IMAGE_OP_SEQ.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+fn current_image_op_seq() -> Option<u64> {
+    CURRENT_IMAGE_OP_SEQ.with(Cell::get)
+}
+
 /// Records taken out of the index, plus the landing that keeps other threads off their bytes.
 /// Keep `in_flight` until the bytes are in guest RAM or the records are restored.
 #[derive(Default)]
 pub(super) struct TakenSsbos {
     pub(super) records: Vec<DirtySsboRecord>,
+    /// Parallel to `records`: `true` when the record stayed in `DirtySsboIndex` for `op >= P`
+    /// and the caller must write pre-`P` bytes without disarming the `HostMemory` producer.
+    pub(super) keep_producer: Vec<bool>,
     /// The numbers of the pieces that somebody asked for, which are fewer than those taken.
     pub(super) asked: Vec<u64>,
     pub(super) in_flight: Option<InFlightLand>,
 }
 
 impl TakenSsbos {
-    fn add(&mut self, record: DirtySsboRecord, pieces: Vec<u64>) {
+    fn add(&mut self, record: DirtySsboRecord, pieces: Vec<u64>, keep_producer: bool) {
         // Pages of reports come back early without anybody having asked for them.
         if !is_report_page_id(record.content_id) {
             self.asked.extend(pieces);
         }
         self.records.push(record);
+        self.keep_producer.push(keep_producer);
     }
 
     /// What the worker brings for them.
@@ -1706,6 +1742,12 @@ impl DirtySsboIndex {
         self.may_overlap_va_lockfree(va, len) && self.records().any_exact_va_on(va, len)
     }
 
+    /// Whether the GPU wrote bytes of this range strictly before command `op_seq`.
+    pub(super) fn overlaps_exact_va_before(&self, va: u64, len: u64, op_seq: u64) -> bool {
+        self.may_overlap_va_lockfree(va, len)
+            && self.records().any_exact_va_before(va, len, op_seq)
+    }
+
     /// Start and buffer of the only record on the pages of this range, and whether the GPU wrote all
     /// of it.
     pub(super) fn sole_overlapping_record(&self, va: u64, len: u64) -> Option<(u64, u64, bool)> {
@@ -1748,7 +1790,17 @@ impl DirtySsboIndex {
     }
 
     pub(super) fn overlaps_record_pages(&self, phys_ranges: &[(u64, u64)]) -> bool {
-        self.may_overlap_phys(phys_ranges) && self.records().pages().any_on(phys_ranges)
+        if !self.may_overlap_phys(phys_ranges) {
+            return false;
+        }
+        let guard = self.records();
+        if let Some(op_p) = current_image_op_seq() {
+            guard.pages().any_id_on(phys_ranges, |id| {
+                guard.get(id).is_some_and(|rec| rec.first_op_seq < op_p)
+            })
+        } else {
+            guard.pages().any_on(phys_ranges)
+        }
     }
 
     /// Returns `true` if `phys_ranges` overlaps the exact compute-written byte spans of any
@@ -1760,7 +1812,19 @@ impl DirtySsboIndex {
     }
 
     fn overlaps_record_bytes(&self, phys_ranges: &[(u64, u64)]) -> bool {
-        self.may_overlap_phys(phys_ranges) && self.records().any_exact_phys_on(phys_ranges)
+        if !self.may_overlap_phys(phys_ranges) {
+            return false;
+        }
+        let guard = self.records();
+        if let Some(op_p) = current_image_op_seq() {
+            guard.pages().any_id_on(phys_ranges, |id| {
+                guard
+                    .get(id)
+                    .is_some_and(|rec| rec.exact_phys_overlaps_before(phys_ranges, op_p))
+            })
+        } else {
+            guard.any_exact_phys_on(phys_ranges)
+        }
     }
 
     /// Returns `true` iff every non-empty range in `phys_ranges` is fully covered by active
@@ -1813,7 +1877,7 @@ impl DirtySsboIndex {
             let guard = self.records();
             for id in guard.in_order(guard.pages().on(phys_ranges)) {
                 if let Some((record, pieces)) = guard.look_for(id, phys_ranges) {
-                    there.add(record, pieces);
+                    there.add(record, pieces, false);
                 }
             }
         }
@@ -1852,15 +1916,60 @@ impl DirtySsboIndex {
         if there.is_empty() {
             return TakenSsbos::default();
         }
+        let op_p = current_image_op_seq();
         let mut taken = TakenSsbos::default();
+        let mut removed_any = false;
         for id in there {
-            if let Some((record, pieces)) = guard.take_for(id, phys_ranges) {
-                taken.add(record, pieces);
+            if let Some(op_p) = op_p {
+                let Some(rec) = guard.get(id) else {
+                    continue;
+                };
+                if rec.first_op_seq >= op_p {
+                    continue;
+                }
+                if rec.last_op_seq >= op_p {
+                    let pre_exact = rec.exact_spans_before(op_p);
+                    if pre_exact.is_empty() {
+                        continue;
+                    }
+                    let (part, pieces) = rec.part_for(phys_ranges);
+                    let pre_in_part = spans::within(&pre_exact, &part);
+                    if pre_in_part.is_empty() {
+                        continue;
+                    }
+                    if exact {
+                        let pre_phys = clip_segments_to_spans(rec.phys_segments(), &pre_in_part);
+                        let overlaps = phys_ranges.iter().any(|&(start, len)| {
+                            let end = start.saturating_add(len);
+                            pre_phys
+                                .iter()
+                                .any(|&(s, l)| start < s.saturating_add(l) && s < end)
+                        });
+                        if !overlaps {
+                            continue;
+                        }
+                    }
+                    let partial = rec.on(&part);
+                    if let Some(live) = guard.get_mut(id) {
+                        live.clamp_ops_before_on(&part, op_p);
+                    }
+                    taken.add(partial, pieces, true);
+                    continue;
+                }
             }
+            if let Some((record, pieces)) = guard.take_for(id, phys_ranges) {
+                taken.add(record, pieces, false);
+                removed_any = true;
+            }
+        }
+        if taken.records.is_empty() {
+            return taken;
         }
         taken.in_flight = Some(self.begin_land(&taken.records));
         self.land_gen.fetch_add(1, Ordering::Release);
-        self.publish(&guard);
+        if removed_any {
+            self.publish(&guard);
+        }
         taken
     }
 
@@ -1879,14 +1988,11 @@ impl DirtySsboIndex {
 
     pub(super) fn take_all(&self) -> TakenSsbos {
         if self.count.load(Ordering::Acquire) == 0 {
-            return TakenSsbos {
-                records: Vec::new(),
-                asked: Vec::new(),
-                in_flight: None,
-            };
+            return TakenSsbos::default();
         }
         let mut guard = self.records();
         let records = guard.take();
+        let keep_producer = vec![false; records.len()];
         let in_flight = (!records.is_empty()).then(|| self.begin_land(&records));
         if !records.is_empty() {
             self.land_gen.fetch_add(1, Ordering::Release);
@@ -1894,8 +2000,43 @@ impl DirtySsboIndex {
         self.publish(&guard);
         TakenSsbos {
             records,
+            keep_producer,
             asked: Vec::new(),
             in_flight,
+        }
+    }
+
+    /// Restores records taken by `take_overlapping_phys*`, handling both removed records
+    /// (`keep_producer == false`) and partial pre-`P` snapshots (`keep_producer == true`, which
+    /// stayed in the index and only need their pre-`P` `dirty_span_ops` / `first_op_seq` reverted).
+    pub(super) fn restore_taken_records(
+        &self,
+        records: Vec<DirtySsboRecord>,
+        keep_producer: &[bool],
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let mut to_restore = Vec::new();
+        let mut partials = Vec::new();
+        for (idx, rec) in records.into_iter().enumerate() {
+            if keep_producer.get(idx).copied().unwrap_or(false) {
+                partials.push(rec);
+            } else {
+                to_restore.push(rec);
+            }
+        }
+        if !partials.is_empty() {
+            let mut guard = self.records();
+            for partial in &partials {
+                if let Some(live) = guard.get_mut(partial.content_id) {
+                    live.restore_ops_from(partial);
+                }
+            }
+            self.land_gen.fetch_add(1, Ordering::Release);
+        }
+        if !to_restore.is_empty() {
+            self.restore_records(to_restore);
         }
     }
 
@@ -3599,5 +3740,79 @@ mod tests {
                 len: 0x40,
             })
         );
+    }
+
+    #[test]
+    fn image_op_seq_guard_skips_current_and_keeps_producer_for_mixed_pre_and_cur_ops() {
+        const VA_A: u64 = 0x5_0000_0000;
+        const PA_A: u64 = 0x500_0000;
+        const VA_B: u64 = 0x5_0001_0000;
+        const PA_B: u64 = 0x501_0000;
+        let idx = DirtySsboIndex::default();
+
+        // Record A was dirtied only at op_seq = 5 (current ImageStage command).
+        idx.insert_dirty_spans_with_op(
+            VA_A,
+            91,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x40)],
+            &[(0, PA_A, 0x1000)],
+            true,
+            5,
+            None,
+        );
+        // Record B was dirtied at op_seq = 1 ([0..0x40)) and again at op_seq = 5 ([0x40..0x80)).
+        idx.insert_dirty_spans_with_op(
+            VA_B,
+            92,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x40)],
+            &[(0, PA_B, 0x1000)],
+            true,
+            1,
+            None,
+        );
+        assert!(
+            idx.add_exact_dirty_span_with_op(92, (0, 0x1000), (0x40, 0x80), true, 5, None)
+                .is_some()
+        );
+
+        {
+            let _guard = super::ImageOpSeqGuard::enter(5);
+            // A (first_op_seq == 5) must be invisible to op 5.
+            assert!(!idx.overlaps_exact_va_before(VA_A, 0x40, 5));
+            assert!(!idx.overlaps_exact_phys(&[(PA_A, 0x40)]));
+            assert!(idx.take_overlapping_exact_phys(&[(PA_A, 0x40)]).records.is_empty());
+
+            // B's [0..0x40) span (op 1 < 5) must land with keep_producer == true, while B stays
+            // in the index with first_op_seq advanced to 5 so a second read at op 5 skips it.
+            assert!(idx.overlaps_exact_va_before(VA_B, 0x40, 5));
+            assert!(!idx.overlaps_exact_va_before(VA_B + 0x40, 0x40, 5));
+            assert!(idx.overlaps_exact_phys(&[(PA_B, 0x40)]));
+            assert!(!idx.overlaps_exact_phys(&[(PA_B + 0x40, 0x40)]));
+
+            let taken_b = idx.take_overlapping_exact_phys(&[(PA_B, 0x40)]);
+            assert_eq!(taken_b.records.len(), 1);
+            assert_eq!(taken_b.keep_producer, vec![true]);
+            drop(taken_b);
+
+            assert_eq!(idx.count(), 2, "record B must remain in DirtySsboIndex for op 5");
+            assert_eq!(idx.records().get(92).unwrap().first_op_seq, 5);
+            assert!(
+                idx.take_overlapping_exact_phys(&[(PA_B, 0x40)])
+                    .records
+                    .is_empty(),
+                "second read at op 5 must not re-land already-landed pre-5 span"
+            );
+        }
+
+        // After ImageOpSeqGuard drops, both A and B land normally with keep_producer == false.
+        let taken_after = idx.take_overlapping_exact_phys(&[(PA_A, 0x40), (PA_B + 0x40, 0x40)]);
+        assert_eq!(taken_after.records.len(), 2);
+        assert_eq!(taken_after.keep_producer, vec![false, false]);
+        drop(taken_after);
+        assert_eq!(idx.count(), 0);
     }
 }

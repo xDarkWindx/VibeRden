@@ -531,12 +531,84 @@ impl VkMaxwell3dSink {
         fixed_point_size_bits: Option<u32>,
         invert_point_coord_y: bool,
         alpha_test: Option<viberden_shader::AlphaTestConfig>,
+        cbufs: Vec<(ShaderStage, u32, CbufData)>,
+        fetched_ssbos: FetchedDrawSsbos,
+        mut geom: super::data_stage::PreparedDrawGeometry,
+        ext_si_formats: bool,
+        xfb_config: Option<Arc<XfbConfig>>,
+        xfb_targets: &[CaptureTarget],
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let op_seq = geom.op_seq;
+        let fallback_target = self.compute_dummy_target;
+        let mut pending_buffer_updates = Some((
+            std::mem::take(&mut geom.ssbo_updates),
+            std::mem::take(&mut geom.early_copies),
+        ));
+        let res = {
+            let _op_guard = super::dirty_ssbo::ImageOpSeqGuard::enter(op_seq);
+            self.resident_draw_inner(
+                cmd,
+                ctx,
+                topology,
+                viewport,
+                scissor,
+                depth_state,
+                inputs,
+                lower_left_frag_coord_height_bits,
+                fixed_point_size_bits,
+                invert_point_coord_y,
+                alpha_test,
+                cbufs,
+                fetched_ssbos,
+                geom,
+                ext_si_formats,
+                xfb_config,
+                xfb_targets,
+                &mut pending_buffer_updates,
+                bus,
+            )
+        };
+        if let Some((ssbo_updates, early_copies)) = pending_buffer_updates
+            && (!ssbo_updates.is_empty() || !early_copies.is_empty())
+        {
+            let _ = self.flush_buffer_updates(fallback_target, ssbo_updates, early_copies);
+        }
+        res
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "resident draw path orchestrates RT/ZETA residency, RT-as-texture, feedback copy, and Verify oracle"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "stage prefixes vs, tcs, tes, gs and fs are the names used across the backend; tic and tsc are the hardware names of the two descriptor pools"
+    )]
+    fn resident_draw_inner(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        ctx: &ValidatedDrawContext,
+        topology: Maxwell3dTopology,
+        viewport: Maxwell3dViewport,
+        scissor: Maxwell3dScissor,
+        depth_state: DepthState,
+        inputs: ResidentDrawInputs,
+        lower_left_frag_coord_height_bits: Option<u32>,
+        fixed_point_size_bits: Option<u32>,
+        invert_point_coord_y: bool,
+        alpha_test: Option<viberden_shader::AlphaTestConfig>,
         mut cbufs: Vec<(ShaderStage, u32, CbufData)>,
         mut fetched_ssbos: FetchedDrawSsbos,
         geom: super::data_stage::PreparedDrawGeometry,
         ext_si_formats: bool,
         xfb_config: Option<Arc<XfbConfig>>,
         xfb_targets: &[CaptureTarget],
+        pending_buffer_updates: &mut Option<(
+            Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+            Vec<EarlyCopy>,
+        )>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t_rdraw = self.perf.start_timer();
@@ -548,6 +620,9 @@ impl VkMaxwell3dSink {
             mut resident_vbs,
             host_restart,
             tex_handles,
+            op_seq,
+            zero_draw,
+            ..
         } = geom;
         let (
             vs_key_ref,
@@ -856,7 +931,6 @@ impl VkMaxwell3dSink {
         if can_preload_heap && self.worker.is_none() {
             let _ = self.ensure_worker();
         }
-        let op_seq = self.next_op_seq();
         let land_handle = &self.cached_land_handle;
         let surfaces = self.mirror.surfaces(&snapshots);
         let mut res_tex_ctx = ResidentTexLookupCtx {
@@ -1262,7 +1336,8 @@ impl VkMaxwell3dSink {
                                 m.watched_va_max.saturating_sub(m.watched_va_min),
                             ))
                         || !m.watched_ranges.iter().any(|(va, len)| {
-                            self.dirty_ssbos.overlaps_exact_va(va.get(), len.get())
+                            self.dirty_ssbos
+                                .overlaps_exact_va_before(va.get(), len.get(), op_seq)
                         }));
                 if ssbo_clean && has_dirty_ssbos {
                     m.clean_dirty_ssbo_gen = cur_dirty_ssbo_gen;
@@ -1830,7 +1905,8 @@ impl VkMaxwell3dSink {
                     && (watched_ranges.is_empty() || !watched_region_epochs.is_empty())
                     && (!has_dirty_ssbos
                         || !watched_ranges.iter().any(|(va, len)| {
-                            self.dirty_ssbos.overlaps_exact_va(va.get(), len.get())
+                            self.dirty_ssbos
+                                .overlaps_exact_va_before(va.get(), len.get(), op_seq)
                         }))
                 {
                     let all_uploaded = fetched_stage.iter().all(|t| {
@@ -3689,11 +3765,21 @@ impl VkMaxwell3dSink {
         self.scratch_res_tex_bindings = resident_tex_with_norm;
         self.scratch_res_tex_ranges = resident_tex_ranges;
 
-        let mut written = std::mem::take(&mut self.scratch_written_ranges);
-        fetched_ssbos.written_ranges_into(&mut written);
-        for target in xfb_targets {
-            target.add_written(&mut written);
-        }
+        let written_ssbos: Vec<(u64, u64, u64)> = if zero_draw {
+            Vec::new()
+        } else {
+            let mut written = std::mem::take(&mut self.scratch_written_ranges);
+            fetched_ssbos.written_ranges_into(&mut written);
+            for target in xfb_targets {
+                target.add_written(&mut written);
+            }
+            let out = written
+                .iter()
+                .map(|r| (r.content_id, r.start, r.end))
+                .collect();
+            self.scratch_written_ranges = written;
+            out
+        };
         let is_indirect_draw = matches!(
             &kind,
             WorkerDrawKind::Arrays {
@@ -3706,31 +3792,6 @@ impl VkMaxwell3dSink {
                 .indirect_draws
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let zero_draw = cmd.instance_count == 0
-            || match &kind {
-                WorkerDrawKind::Arrays {
-                    vertex_count,
-                    indirect_slot,
-                    ..
-                } => indirect_slot.is_none() && *vertex_count == 0,
-                WorkerDrawKind::Indexed { index_count, .. } => *index_count == 0,
-            };
-        if zero_draw {
-            written.clear();
-        }
-        let mut early_copies = std::mem::take(&mut self.scratch_early_copies);
-        early_copies.clear();
-        let written_ssbos: Vec<(u64, u64, u64)> = if written.is_empty() {
-            Vec::new()
-        } else {
-            self.register_written_ssbos(&written, &mut early_copies, op_seq, bus)?;
-            self.eager_ssbo_written_in_submit |= early_copies.iter().any(EarlyCopy::has_bytes);
-            written
-                .iter()
-                .map(|r| (r.content_id, r.start, r.end))
-                .collect()
-        };
-        self.scratch_written_ranges = written;
 
         let mut worker_ssbos = std::mem::take(&mut self.scratch_worker_ssbos);
         worker_ssbos.clear();
@@ -3882,8 +3943,7 @@ impl VkMaxwell3dSink {
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
             self.scratch_worker_ssbos = worker_ssbos;
             req.written_ssbos = written_ssbos;
-            std::mem::swap(&mut req.early_copies, &mut early_copies);
-            self.scratch_early_copies = early_copies;
+            req.early_copies.clear();
             req.shared_ssbo_groups = std::mem::take(&mut fetched_ssbos.shared_groups);
             req.storage_images = storage_images;
             req.resident_storage_images = resident_storage_images;
@@ -4007,7 +4067,7 @@ impl VkMaxwell3dSink {
                 ssbos: worker_ssbos,
                 ssbo_updates: Vec::new(),
                 written_ssbos,
-                early_copies,
+                early_copies: Vec::new(),
                 shared_ssbo_groups: std::mem::take(&mut fetched_ssbos.shared_groups),
                 storage_images,
                 resident_storage_images,
@@ -4117,7 +4177,7 @@ impl VkMaxwell3dSink {
             let t_send = self.perf.start_timer();
             // Send `req` (carrying drained SSBO/geom updates and texture evictions) before
             // surfacing any prior async worker error so Puller/Worker resident caches never desync.
-            self.load_cache_updates(&mut req);
+            self.load_cache_updates(&mut req, pending_buffer_updates);
             self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync {
                 req,
                 optimistic_sync: None,
@@ -4226,7 +4286,7 @@ impl VkMaxwell3dSink {
                 self.scratch_rt_keys = rt_keys;
                 self.recycle_fetched_ssbos(fetched_ssbos);
                 let t_send = self.perf.start_timer();
-                self.load_cache_updates(&mut req);
+                self.load_cache_updates(&mut req, pending_buffer_updates);
                 if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync {
                     req,
                     optimistic_sync,
@@ -4255,7 +4315,7 @@ impl VkMaxwell3dSink {
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.ensure_worker_flushed()?;
-        self.load_cache_updates(&mut req);
+        self.load_cache_updates(&mut req, pending_buffer_updates);
         let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentDraw {
             req,
             force_flush: is_verify,
@@ -4388,12 +4448,25 @@ impl VkMaxwell3dSink {
         Ok(())
     }
 
-    /// Puts in `req` what changed in the caches that the worker follows. They tell it only once, so
-    /// nothing may fail between this and sending the message.
-    fn load_cache_updates(&mut self, req: &mut WorkerResidentDrawReq) {
-        req.ssbo_updates = self.ssbo_content_cache.take_pending_updates();
-        req.ssbo_updates
-            .extend(self.geom_buffer_cache.take_pending_updates());
+    /// Moves pre-drained Data-phase SSBO/geometry updates and early copies into `req` alongside
+    /// texture evictions right before sending `req` to the worker.
+    fn load_cache_updates(
+        &mut self,
+        req: &mut WorkerResidentDrawReq,
+        pending_buffer_updates: &mut Option<(
+            Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+            Vec<EarlyCopy>,
+        )>,
+    ) {
+        if let Some((ssbo_updates, early_copies)) = pending_buffer_updates.take() {
+            req.ssbo_updates = ssbo_updates;
+            let mut prev = std::mem::replace(&mut req.early_copies, early_copies);
+            prev.clear();
+            self.scratch_early_copies = prev;
+        } else {
+            req.ssbo_updates.clear();
+            req.early_copies.clear();
+        }
         req.evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
     }
 

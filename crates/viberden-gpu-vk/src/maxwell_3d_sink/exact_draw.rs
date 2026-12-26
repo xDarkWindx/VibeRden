@@ -985,7 +985,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         self.keep_draw_preamble(cached);
                         return Err(e);
                     }
-                    let fetched_ssbos = match self.fetch_draw_ssbos_recorded(
+                    let mut fetched_ssbos = match self.fetch_draw_ssbos_recorded(
                         payload_arc.vs_tr.stage,
                         &payload_arc.vs_tr.resources.ssbos,
                         &payload_arc.fs_tr.resources.ssbos,
@@ -1053,6 +1053,27 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             return Err(e);
                         }
                     };
+                    if let Err(e) = self.finalize_resident_draw_data(
+                        cmd,
+                        &cached.ctx,
+                        cached.depth_state,
+                        &mut fetched_ssbos,
+                        &[],
+                        &mut geom,
+                        bus,
+                    ) {
+                        self.scratch_tex_handles_vs = geom.tex_handles.vs;
+                        self.scratch_tex_handles_fs = geom.tex_handles.fs;
+                        self.scratch_vertex_buffers = geom.vertex_buffers;
+                        self.scratch_resident_vbs = geom.resident_vbs;
+                        self.scratch_cbufs = cbufs;
+                        self.recycle_fetched_ssbos(fetched_ssbos);
+                        if let Some(bo) = blend_override {
+                            self.scratch_blend_states = bo;
+                        }
+                        self.keep_draw_preamble(cached);
+                        return Err(e);
+                    }
                     let res = self.resident_draw(
                         cmd,
                         &cached.ctx,
@@ -1756,6 +1777,24 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         return Err(e);
                     }
                 };
+                if let Err(e) = self.finalize_resident_draw_data(
+                    cmd,
+                    &cached.ctx,
+                    cached.depth_state,
+                    &mut fetched_ssbos,
+                    &[],
+                    &mut geom,
+                    bus,
+                ) {
+                    self.scratch_tex_handles_vs = geom.tex_handles.vs;
+                    self.scratch_tex_handles_fs = geom.tex_handles.fs;
+                    self.scratch_vertex_buffers = geom.vertex_buffers;
+                    self.scratch_resident_vbs = geom.resident_vbs;
+                    self.scratch_cbufs = cbufs;
+                    self.recycle_fetched_ssbos(fetched_ssbos);
+                    self.keep_draw_preamble(cached);
+                    return Err(e);
+                }
                 let res = self.resident_draw(
                     cmd,
                     &cached.ctx,
@@ -1824,6 +1863,27 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     return Err(e);
                 }
             };
+            if let Err(e) = self.finalize_resident_draw_data(
+                cmd,
+                &ctx,
+                depth_state,
+                &mut fetched_ssbos,
+                &xfb_targets,
+                &mut geom,
+                bus,
+            ) {
+                self.scratch_tex_handles_vs = geom.tex_handles.vs;
+                self.scratch_tex_handles_fs = geom.tex_handles.fs;
+                self.scratch_vertex_buffers = geom.vertex_buffers;
+                self.scratch_resident_vbs = geom.resident_vbs;
+                self.scratch_cbufs = cbufs;
+                self.recycle_fetched_ssbos(fetched_ssbos);
+                self.scratch_vertex_layout = vertex_layout;
+                self.scratch_blend_states = blend_states;
+                self.scratch_ctx_rts = ctx.rts;
+                self.scratch_ctx_formats = ctx.formats;
+                return Err(e);
+            }
             let res = self.resident_draw(
                 cmd,
                 &ctx,

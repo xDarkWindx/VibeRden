@@ -354,13 +354,18 @@ fn commit_ssbo_landing_to_host_if_work_seq(
     phys_segments: &[(u64, u64, u64)],
     spans: &[(usize, Vec<u8>)],
     max_work_seq: Option<WorkSeq>,
+    keep_producer: bool,
 ) -> Result<bool, GpuExecError> {
     let handle = image_handle_from_id(producer_id)
         .ok_or(GpuExecError::InvalidSurface("invalid_ssbo_producer_handle"))?;
-    let full: Vec<(GuestPAddr, ByteLen)> = phys_segments
-        .iter()
-        .map(|&(_, paddr, len)| (GuestPAddr::new(paddr), ByteLen::new(len)))
-        .collect();
+    let full: Vec<(GuestPAddr, ByteLen)> = if keep_producer {
+        Vec::new()
+    } else {
+        phys_segments
+            .iter()
+            .map(|&(_, paddr, len)| (GuestPAddr::new(paddr), ByteLen::new(len)))
+            .collect()
+    };
     let mut paddr_writes: Vec<(GuestPAddr, &[u8])> = Vec::with_capacity(spans.len());
     for (span_off, data) in spans {
         if data.is_empty() {
@@ -424,12 +429,15 @@ fn commit_ssbo_landings_batch_to_host<'a>(
         let Some(handle) = image_handle_from_id(item.producer_id) else {
             return Err(GpuExecError::InvalidSurface("invalid_ssbo_producer_handle"));
         };
-        let full: Vec<(GuestPAddr, ByteLen)> = item
-            .phys_segments
-            .iter()
-            .filter(|&&(_, _, len)| len > 0)
-            .map(|&(_, pa, len)| (GuestPAddr::new(pa), ByteLen::new(len)))
-            .collect();
+        let full: Vec<(GuestPAddr, ByteLen)> = if item.keep_producer {
+            Vec::new()
+        } else {
+            item.phys_segments
+                .iter()
+                .filter(|&&(_, _, len)| len > 0)
+                .map(|&(_, pa, len)| (GuestPAddr::new(pa), ByteLen::new(len)))
+                .collect()
+        };
         let mut writes: Vec<(GuestPAddr, &'a [u8])> = Vec::new();
         item.spans.for_each(|off, data| {
             if data.is_empty() {
@@ -486,8 +494,16 @@ fn commit_ssbo_landing_to_host(
     producer_id: u64,
     phys_segments: &[(u64, u64, u64)],
     spans: &[(usize, Vec<u8>)],
+    keep_producer: bool,
 ) -> Result<(), GpuExecError> {
-    let _ = commit_ssbo_landing_to_host_if_work_seq(host, producer_id, phys_segments, spans, None)?;
+    let _ = commit_ssbo_landing_to_host_if_work_seq(
+        host,
+        producer_id,
+        phys_segments,
+        spans,
+        None,
+        keep_producer,
+    )?;
     Ok(())
 }
 
@@ -564,8 +580,14 @@ impl DynamicGpuProducerLander {
                         .readback_overlapping_dirty_ssbos("guest", &page_range, true)
                         .map_err(|err| fail("ssbo readback", &err))?;
                     landed_ssbos
-                        .commit(|(producer_id, _, phys_segments, spans)| {
-                            commit_ssbo_landing_to_host(&host, *producer_id, phys_segments, spans)
+                        .commit(|entry| {
+                            commit_ssbo_landing_to_host(
+                                &host,
+                                entry.producer_id,
+                                &entry.phys_segments,
+                                &entry.spans,
+                                entry.keep_producer,
+                            )
                         })
                         .map_err(|err| fail("ssbo commit", &err))?;
                 }
@@ -2549,9 +2571,15 @@ fn land_phys_ranges_with_guards(
         } else {
             handle.readback_overlapping_dirty_ssbos(by, phys_ranges, false)?
         };
-        landed_ssbos.commit(|(producer_id, _, phys_segments, spans)| {
+        landed_ssbos.commit(|entry| {
             guards.iter().try_for_each(|guard| {
-                commit_ssbo_landing_to_host(guard.host(), *producer_id, phys_segments, spans)
+                commit_ssbo_landing_to_host(
+                    guard.host(),
+                    entry.producer_id,
+                    &entry.phys_segments,
+                    &entry.spans,
+                    entry.keep_producer,
+                )
             })
         })?;
     }
@@ -2702,12 +2730,13 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     } else {
                         handle.readback_overlapping_dirty_ssbos_exact(by, &phys_ranges)?
                     };
-                    landed_ssbos.commit(|(_, entry_base, _, spans)| {
-                        spans
+                    landed_ssbos.commit(|entry| {
+                        entry
+                            .spans
                             .iter()
                             .filter(|(_, data)| !data.is_empty())
                             .try_for_each(|(off, data)| {
-                                let va = GpuVAddr::new(entry_base.saturating_add(*off as u64));
+                                let va = GpuVAddr::new(entry.entry_base.saturating_add(*off as u64));
                                 self.write_gpu(va, data)
                             })
                     })?;
@@ -40854,6 +40883,7 @@ mod tests {
             phys_segments: &segs,
             spans: viberden_gpu_vk::EarlySsboLandSpans::Owned(&spans),
             max_work_seq: 1,
+            keep_producer: false,
         }];
         let outcomes = super::commit_ssbo_landings_batch_to_host(&host, &items).unwrap();
         assert_eq!(outcomes, vec![false]);

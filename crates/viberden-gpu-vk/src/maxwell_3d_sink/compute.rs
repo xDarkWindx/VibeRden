@@ -22,7 +22,6 @@ use super::texture_watch::watch_before_read;
 use super::textures::{ResidentTexLookupCtx, tic_dirty_overlap_phys_ranges};
 use super::tic::TicDecodedData;
 use super::worker::{ActiveSessionKey, COMPUTE_REQ_BATCH_XFER, OptimisticSurfaceSync, WorkerMsg};
-use super::written_ssbos::add_written_range_bounded;
 use crate::kepler_compute_sink::{
     ComputeMipAssembleReq, ComputeStorageImageReq, ComputeTextureSource, DrawnTexture,
     DrawnTextureImage,
@@ -383,6 +382,37 @@ impl VkMaxwell3dSink {
 
     /// Runs the Image phase of a resident compute dispatch (storage images, sampled textures,
     /// texture-trait retranslation, alias validation, and `VulkanWorker` dispatch).
+    fn finish_resident_compute_images(
+        &mut self,
+        mut prepared: PreparedComputeData,
+        snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
+        compute_sink: &mut crate::kepler_compute_sink::VkKeplerComputeSink,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        let op_seq = prepared.op_seq;
+        let target = prepared.target;
+        let mut pending_buffer_updates = Some((
+            std::mem::take(&mut prepared.ssbo_updates),
+            std::mem::take(&mut prepared.early_copies),
+        ));
+        let res = {
+            let _op_guard = super::dirty_ssbo::ImageOpSeqGuard::enter(op_seq);
+            self.finish_resident_compute_images_inner(
+                prepared,
+                snapshot,
+                compute_sink,
+                &mut pending_buffer_updates,
+                bus,
+            )
+        };
+        if let Some((ssbo_updates, early_copies)) = pending_buffer_updates
+            && (!ssbo_updates.is_empty() || !early_copies.is_empty())
+        {
+            let _ = self.flush_buffer_updates(target, ssbo_updates, early_copies);
+        }
+        res
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "orchestrates resident compute image binding, alias validation, and sparse GPU writeback"
@@ -391,11 +421,15 @@ impl VkMaxwell3dSink {
         clippy::similar_names,
         reason = "t_ prefixes name the timer of each phase"
     )]
-    fn finish_resident_compute_images(
+    fn finish_resident_compute_images_inner(
         &mut self,
         prepared: PreparedComputeData,
         snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
         compute_sink: &mut crate::kepler_compute_sink::VkKeplerComputeSink,
+        pending_buffer_updates: &mut Option<(
+            Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+            Vec<EarlyCopy>,
+        )>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         use crate::kepler_compute_sink::{
@@ -404,6 +438,7 @@ impl VkMaxwell3dSink {
         };
         let PreparedComputeData {
             target,
+            op_seq,
             shader: (code, code_hash, isa, tr),
             mut cbufs,
             resident_ubos,
@@ -412,6 +447,7 @@ impl VkMaxwell3dSink {
             in_buffers,
             probed_bytes,
             timers_enabled,
+            ..
         } = prepared;
 
         // 2. Fetch storage images, binding live resident VRAM surfaces directly or promoting
@@ -706,7 +742,6 @@ impl VkMaxwell3dSink {
             (Vec::new(), Vec::new(), Vec::new())
         };
 
-        let op_seq = self.next_op_seq();
         // 3. Fetch sampled textures (matching live resident VRAM surfaces directly when possible)
         //    and retranslate if integer texture masks are non-zero.
         let (sampled_textures, sampled_tex_ranges) = if need_tex {
@@ -958,64 +993,6 @@ impl VkMaxwell3dSink {
             }
         }
 
-        // Collect exact writable subranges `(entry_base, content_id, dirty_off, dirty_end)` so
-        // fastmem only arms `PAGE_NOACCESS` on the actually writable bytes (bounded by proven
-        // shader write extents when available) and never bridges clean gaps between disjoint writes.
-        let mut dirty_rw_targets = std::mem::take(&mut self.scratch_written_ranges);
-        dirty_rw_targets.clear();
-        for &(binding, ref slice, writable) in &req.ssbos {
-            if writable
-                && let ResidentComputeSsboSlice::Resident {
-                    content_id,
-                    buf_offset,
-                    sub_offset,
-                    dirty_len,
-                    ..
-                } = *slice
-                && let Some(&(_, entry_base, _, _, _, write_bounded)) =
-                    resident_rw_meta.iter().find(|m| m.0 == binding)
-            {
-                add_written_range_bounded(
-                    &mut dirty_rw_targets,
-                    entry_base,
-                    content_id,
-                    buf_offset.saturating_add(sub_offset as u64),
-                    dirty_len as u64,
-                    write_bounded,
-                );
-            }
-        }
-        for g in &fetched_ssbos.shared_groups {
-            if g.writable
-                && let Some(meta) = g.resident
-            {
-                if g.dirty_spans.is_empty() {
-                    let sub = u64::try_from(meta.sub_offset).unwrap_or(0);
-                    let wr_off = meta.buf_offset.saturating_add(sub);
-                    let wr_len = (meta.span_len as u64).saturating_sub(sub);
-                    add_written_range_bounded(
-                        &mut dirty_rw_targets,
-                        meta.entry_base,
-                        meta.content_id,
-                        wr_off,
-                        wr_len,
-                        false,
-                    );
-                } else {
-                    for &(rel_off, span_len) in &g.dirty_spans {
-                        let wr_off = meta.buf_offset.saturating_add(rel_off as u64);
-                        add_written_range_bounded(
-                            &mut dirty_rw_targets,
-                            meta.entry_base,
-                            meta.content_id,
-                            wr_off,
-                            span_len as u64,
-                            true,
-                        );
-                    }
-                }
-            }
-        }
         let any_resident_write = storage_images
             .iter()
             .any(|img| img.writable && img.resident_surface.is_some());
@@ -1058,16 +1035,12 @@ impl VkMaxwell3dSink {
                 uploaded_cp_textures.push(t.content_id);
             }
         }
-        let t_wb_pre = (can_async && timers_enabled).then(Instant::now);
-        self.register_written_ssbos(&dirty_rw_targets, &mut req.early_copies, op_seq, bus)?;
-        if can_async && req.early_copies.iter().any(EarlyCopy::has_bytes) {
+        if can_async
+            && pending_buffer_updates
+                .as_ref()
+                .is_some_and(|(_, ec)| ec.iter().any(EarlyCopy::has_bytes))
+        {
             self.eager_ssbo_written_in_submit = true;
-        }
-        if let Some(t) = t_wb_pre {
-            let cp = compute_sink.perf_mut();
-            cp.wb_ns = cp
-                .wb_ns
-                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
         req.spirv = tr.spirv;
         req.spirv_hash = tr.spirv_hash;
@@ -1106,7 +1079,7 @@ impl VkMaxwell3dSink {
         let out_opt = if can_async {
             // Send the prepared message (carrying drained SSBO updates and texture evictions)
             // before surfacing any prior async worker error so Puller/Worker caches stay in sync.
-            self.load_dispatch_updates(&mut req);
+            self.load_dispatch_updates(&mut req, pending_buffer_updates);
             let sent = self.send_async_worker_msg(WorkerMsg::ResidentComputeAsync {
                 target,
                 req,
@@ -1126,7 +1099,7 @@ impl VkMaxwell3dSink {
         } else {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             self.ensure_worker_flushed()?;
-            self.load_dispatch_updates(&mut req);
+            self.load_dispatch_updates(&mut req, pending_buffer_updates);
             let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentCompute {
                 target,
                 req,
@@ -1214,16 +1187,28 @@ impl VkMaxwell3dSink {
         self.scratch_compute_ssbo_acc.min_ends = fetched_ssbos.range_min_ends;
         self.scratch_compute_ssbo_acc.writebacks = fetched_ssbos.writebacks;
         self.scratch_compute_ssbo_acc.clear();
-        self.scratch_written_ranges = dirty_rw_targets;
         self.scratch_compute_rw_meta = resident_rw_meta;
         compute_sink.record_resident_dispatch_ok(probed_bytes);
         Ok(true)
     }
 
-    /// Puts in `req` what changed in the caches that the worker follows. They tell it only once, so
-    /// nothing may fail between this and sending the message.
-    fn load_dispatch_updates(&mut self, req: &mut ResidentComputeReq) {
-        req.ssbo_updates = self.ssbo_content_cache.take_pending_updates();
+    /// Moves pre-drained Data-phase SSBO updates and early copies into `req` alongside texture
+    /// evictions right before sending `req` to the worker.
+    fn load_dispatch_updates(
+        &mut self,
+        req: &mut ResidentComputeReq,
+        pending_buffer_updates: &mut Option<(
+            Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+            Vec<EarlyCopy>,
+        )>,
+    ) {
+        if let Some((ssbo_updates, early_copies)) = pending_buffer_updates.take() {
+            req.ssbo_updates = ssbo_updates;
+            req.early_copies = early_copies;
+        } else {
+            req.ssbo_updates.clear();
+            req.early_copies.clear();
+        }
         req.evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
     }
 }

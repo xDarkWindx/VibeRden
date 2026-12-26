@@ -1945,7 +1945,10 @@ pub(super) fn fetch_compute_cbufs_cached_into(
                             if let Some(addr) = cb.address.checked_add(ByteLen::new(off as u64))
                                 && let Some(dst) = partial.get_mut(off..off.saturating_add(len))
                             {
-                                match bus.read_gpu(addr, dst) {
+                                bus.note_exec_op_tag("compute_cb_ptr");
+                                let read_res = bus.read_gpu(addr, dst);
+                                bus.note_exec_op_tag("compute");
+                                match read_res {
                                     Ok(()) => {}
                                     Err(GpuExecError::UnmappedGpuVa { .. }) => {
                                         spans_mapped = false;

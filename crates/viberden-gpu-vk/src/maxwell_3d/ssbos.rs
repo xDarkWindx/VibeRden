@@ -1401,12 +1401,31 @@ impl Maxwell3dVkSession {
             return Ok(Vec::new());
         }
         if let Some(fence) = self.resident_ssbos.early_copies_of(&jobs) {
+            if let Some(ctx) = self.context.as_ref()
+                && let Ok((h, dev)) = dev_handles(ctx)
+            {
+                // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+                let completed =
+                    unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0);
+                if completed >= fence {
+                    self.perf
+                        .ssbo_rb_early_ready
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.perf
+                        .ssbo_rb_early_inflight
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             // Every asked byte is on its way: neither a submission nor another copy is needed.
             self.wait_for_early_copies(fence)?;
             let changed = self.resident_ssbos.diff_dirty_from_early_copies(&jobs)?;
             self.resident_ssbos.landed(parts);
             return Ok(changed);
         }
+        self.perf
+            .ssbo_rb_early_absent
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // An early copy that a later write made worthless is not waited for.
         for &(cid, ..) in &jobs {
             let ssbos = &mut self.resident_ssbos;

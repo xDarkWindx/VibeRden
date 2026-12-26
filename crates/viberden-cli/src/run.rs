@@ -2658,6 +2658,8 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     "rc" => "gpu read(rc)",
                     "draw" => "gpu read(draw)",
                     "compute" => "gpu read(compute)",
+                    "ssbo_ptr" => "gpu read(ssbo_ptr)",
+                    "compute_cb_ptr" => "gpu read(compute_cb_ptr)",
                     "dma" => "gpu read(dma)",
                     "2d" => "gpu read(2d)",
                     "clear" => "gpu read(clear)",
@@ -2668,6 +2670,21 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     "list" => "gpu read(list)",
                     _ => "gpu read",
                 }
+            };
+            let ptr8_probe = if !is_write
+                && len == 8
+                && land_ssbos
+                && matches!(op_tag, "ssbo_ptr" | "compute_cb_ptr")
+                && let Some(&(pa, 8)) = phys_ranges.first()
+                && let Some(primary) = self.guards.first()
+            {
+                let mut before = [0u8; 8];
+                primary
+                    .read_physical_bytes(GuestPAddr::new(pa), &mut before)
+                    .ok()
+                    .map(|()| (pa, before))
+            } else {
+                None
             };
             if self.guards.is_empty() {
                 if land_surfaces {
@@ -2702,6 +2719,17 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     land_ssbos,
                     !is_write,
                 )?;
+            }
+            if let Some((pa, before)) = ptr8_probe
+                && let Some(primary) = self.guards.first()
+            {
+                let mut after = [0u8; 8];
+                if primary
+                    .read_physical_bytes(GuestPAddr::new(pa), &mut after)
+                    .is_ok()
+                {
+                    handle.record_compute_ptr8_diff(before == after);
+                }
             }
         }
         Ok(())
@@ -19279,6 +19307,26 @@ fn finish_run_session_artifacts(
                 vk_perf.rest_copy_miss,
                 vk_perf.rest_land_same_batch,
                 vk_perf.rest_land_diff_batch,
+            ))?;
+        }
+        let r8_total = vk_perf
+            .compute_ptr8_same
+            .saturating_add(vk_perf.compute_ptr8_diff)
+            .saturating_add(vk_perf.ssbo_rb_early_ready)
+            .saturating_add(vk_perf.ssbo_rb_early_inflight)
+            .saturating_add(vk_perf.ssbo_rb_early_absent)
+            .saturating_add(vk_perf.first_pa_4096x113)
+            .saturating_add(vk_perf.first_pa_draw_fd200);
+        if r8_total != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] compute_read8_diag: same={} diff={} ssbo_rb_early=(ready={} inflight={} absent={}) pa_4096x113={:#x} pa_draw_fd200={:#x}",
+                vk_perf.compute_ptr8_same,
+                vk_perf.compute_ptr8_diff,
+                vk_perf.ssbo_rb_early_ready,
+                vk_perf.ssbo_rb_early_inflight,
+                vk_perf.ssbo_rb_early_absent,
+                vk_perf.first_pa_4096x113,
+                vk_perf.first_pa_draw_fd200,
             ))?;
         }
         let lc_total = vk_perf

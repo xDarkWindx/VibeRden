@@ -539,6 +539,15 @@ impl VkMaxwell3dLandHandle {
         }
     }
 
+    /// Records whether an 8-byte compute pointer read landed identical bytes from GPU.
+    pub fn record_compute_ptr8_diff(&self, same: bool) {
+        if same {
+            self.perf.compute_ptr8_same.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.perf.compute_ptr8_diff.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn count_buffer_landing(
         &self,
         by: &'static str,
@@ -547,6 +556,17 @@ impl VkMaxwell3dLandHandle {
         start: Instant,
     ) {
         if let Some(written) = written {
+            if by == "gpu read(draw)"
+                && (0xfd000..=0xfe000).contains(&written.bytes)
+                && let Some(&(pa, _)) = phys_ranges.first()
+            {
+                let _ = self.perf.first_pa_draw_fd200.compare_exchange(
+                    0,
+                    pa,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
             let landings = &self.perf.buffer_landings;
             landings.record(by, phys_ranges, written, start.elapsed());
         }
@@ -880,6 +900,20 @@ impl VkMaxwell3dLandHandle {
             .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
             .map_err(|e| vk_err_to_exec_err(&e))?;
         if let Some(ranges) = guest_access.filter(|_| !readbacks.is_empty()) {
+            for rb in &readbacks {
+                if rb.origin == crate::resident_surfaces::SurfaceOrigin::HandOver
+                    && rb.key.width == 4096
+                    && rb.key.height == 113
+                    && let Some(&(pa, _)) = rb.key.phys_ranges.first()
+                {
+                    let _ = self.perf.first_pa_4096x113.compare_exchange(
+                        0,
+                        pa,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
+            }
             self.perf.image_landings.record_access(
                 by,
                 readbacks.iter().map(|rb| (&rb.key, rb.origin)),

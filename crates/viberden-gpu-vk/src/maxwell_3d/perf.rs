@@ -211,6 +211,13 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) rest_copy_miss: AtomicU64,
     pub(crate) rest_land_same_batch: AtomicU64,
     pub(crate) rest_land_diff_batch: AtomicU64,
+    pub(crate) ssbo_rb_early_ready: AtomicU64,
+    pub(crate) ssbo_rb_early_inflight: AtomicU64,
+    pub(crate) ssbo_rb_early_absent: AtomicU64,
+    pub(crate) compute_ptr8_same: AtomicU64,
+    pub(crate) compute_ptr8_diff: AtomicU64,
+    pub(crate) first_pa_4096x113: AtomicU64,
+    pub(crate) first_pa_draw_fd200: AtomicU64,
 }
 
 impl Vk3dPerfAtomics {
@@ -429,6 +436,13 @@ impl Vk3dPerfAtomics {
             rest_copy_miss: self.rest_copy_miss.load(Ordering::Relaxed),
             rest_land_same_batch: self.rest_land_same_batch.load(Ordering::Relaxed),
             rest_land_diff_batch: self.rest_land_diff_batch.load(Ordering::Relaxed),
+            ssbo_rb_early_ready: self.ssbo_rb_early_ready.load(Ordering::Relaxed),
+            ssbo_rb_early_inflight: self.ssbo_rb_early_inflight.load(Ordering::Relaxed),
+            ssbo_rb_early_absent: self.ssbo_rb_early_absent.load(Ordering::Relaxed),
+            compute_ptr8_same: self.compute_ptr8_same.load(Ordering::Relaxed),
+            compute_ptr8_diff: self.compute_ptr8_diff.load(Ordering::Relaxed),
+            first_pa_4096x113: self.first_pa_4096x113.load(Ordering::Relaxed),
+            first_pa_draw_fd200: self.first_pa_draw_fd200.load(Ordering::Relaxed),
         }
     }
 }
@@ -579,6 +593,13 @@ pub struct Vk3dPerfSnapshot {
     pub rest_copy_miss: u64,
     pub rest_land_same_batch: u64,
     pub rest_land_diff_batch: u64,
+    pub ssbo_rb_early_ready: u64,
+    pub ssbo_rb_early_inflight: u64,
+    pub ssbo_rb_early_absent: u64,
+    pub compute_ptr8_same: u64,
+    pub compute_ptr8_diff: u64,
+    pub first_pa_4096x113: u64,
+    pub first_pa_draw_fd200: u64,
 }
 
 impl Vk3dPerfSnapshot {

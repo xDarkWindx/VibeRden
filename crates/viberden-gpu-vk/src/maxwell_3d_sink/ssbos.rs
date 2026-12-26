@@ -634,7 +634,10 @@ pub(super) fn ssbo_guest_address(
         return Ok(0);
     };
     let mut raw = [0u8; 8];
-    match bus.read_gpu(GpuVAddr::new(entry_va), &mut raw) {
+    bus.note_exec_op_tag("ssbo_ptr");
+    let read_res = bus.read_gpu(GpuVAddr::new(entry_va), &mut raw);
+    bus.note_exec_op_tag("");
+    match read_res {
         Ok(()) => Ok(u64::from_le_bytes(raw)),
         Err(GpuExecError::UnmappedGpuVa { .. }) => Ok(0),
         Err(e) => Err(e),

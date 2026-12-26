@@ -476,6 +476,8 @@ pub(super) struct CbufCacheEntry {
     submit_seq: u64,
     consecutive_misses: u8,
     clean_submits: u16,
+    last_clean_frame: u64,
+    clean_frames: u8,
     arm_blocked: bool,
 }
 
@@ -612,12 +614,36 @@ impl CbufReadCache {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
     }
 
-    /// Adaptive RO-arming threshold matching >= 8 full frames (minimum 120 submits) so dynamic
-    /// per-frame CBs in high-submit games never arm inside Frame 1 and thrash `armed_invalidation_epoch`.
+    /// Arms RO page tracking once a CB stays unchanged across >= 3 distinct frames (never inside
+    /// Frame 1 even under high submit rates). Before the first present (`cur_frame == 0`), falls
+    /// back to 8 unchanged submits.
     #[inline]
-    fn ro_arm_submit_threshold(&self) -> u16 {
-        let spf = self.dirty_ssbos.observed_submits_per_frame();
-        u16::try_from(spf.saturating_mul(8).clamp(120, 2048)).unwrap_or(2048)
+    fn should_arm_ro(clean_submits: u16, clean_frames: u8, cur_frame: u64) -> bool {
+        if cur_frame > 0 {
+            clean_frames >= 3
+        } else {
+            clean_submits >= 8
+        }
+    }
+
+    #[inline]
+    fn record_clean_observation(entry: &mut CbufCacheEntry, same_submit: bool, cur_frame: u64) {
+        if !same_submit {
+            entry.clean_submits = entry.clean_submits.saturating_add(1);
+        }
+        if cur_frame > 0 && cur_frame != entry.last_clean_frame {
+            if entry.last_clean_frame != 0 {
+                entry.clean_frames = entry.clean_frames.saturating_add(1);
+            }
+            entry.last_clean_frame = cur_frame;
+        }
+    }
+
+    #[inline]
+    fn reset_clean_observations(entry: &mut CbufCacheEntry) {
+        entry.clean_submits = 0;
+        entry.clean_frames = 0;
+        entry.last_clean_frame = 0;
     }
 
     /// Records tracked `BackOp::InlineCbufBatch` physical page writes in the L1-resident
@@ -916,7 +942,7 @@ impl CbufReadCache {
         } else {
             None
         };
-        let arm_threshold = self.ro_arm_submit_threshold();
+        let cur_frame = self.dirty_ssbos.frame_seq();
         if let (Some(inval_gmmu), Some(global_ep), Some(slot_idx)) =
             (cur_gmmu, cur_global, existing_slot)
             && let Some(entry) = self.slab.get_mut(slot_idx)
@@ -1091,7 +1117,7 @@ impl CbufReadCache {
                 && cur_armed.is_some()
                 && !same_submit
                 && read_usize >= 16
-                && entry.clean_submits >= arm_threshold
+                && Self::should_arm_ro(entry.clean_submits, entry.clean_frames, cur_frame)
                 && entry.consecutive_misses == 0
             {
                 // A write that comes once the page is watched may move this number before the page
@@ -1133,9 +1159,7 @@ impl CbufReadCache {
                 && let Some(eq) = bus.bytes_equal_physical(phys, cached_head)
             {
                 if eq {
-                    if !same_submit {
-                        entry.clean_submits = entry.clean_submits.saturating_add(1);
-                    }
+                    Self::record_clean_observation(entry, same_submit, cur_frame);
                     if let Some((stamps, pre_arm_armed, pre_arm_reg_armed)) = newly_armed {
                         entry.page_stamps = Some(stamps);
                         entry.armed_invalidation_epoch = pre_arm_armed;
@@ -1144,7 +1168,7 @@ impl CbufReadCache {
                         entry.page_stamps = None;
                         entry.armed_invalidation_epoch = None;
                         entry.armed_region_epoch = None;
-                        entry.clean_submits = 0;
+                        Self::reset_clean_observations(entry);
                         entry.arm_blocked = true;
                     }
                     entry.global_write_epoch = global_ep;
@@ -1220,9 +1244,7 @@ impl CbufReadCache {
                     && entry.zeroed_any == zeroed_any
                     && entry.bytes.as_slice() == fresh_slice
                 {
-                    if !same_submit {
-                        entry.clean_submits = entry.clean_submits.saturating_add(1);
-                    }
+                    Self::record_clean_observation(entry, same_submit, cur_frame);
                     if let Some((stamps, pre_arm_armed, pre_arm_reg_armed)) = newly_armed
                         && !zeroed_any
                     {
@@ -1235,7 +1257,7 @@ impl CbufReadCache {
                         entry.page_stamps = None;
                         entry.armed_invalidation_epoch = None;
                         entry.armed_region_epoch = None;
-                        entry.clean_submits = 0;
+                        Self::reset_clean_observations(entry);
                         entry.arm_blocked = true;
                     }
                     entry.global_write_epoch = global_ep;
@@ -1298,7 +1320,7 @@ impl CbufReadCache {
                 entry.host_mapping_epoch = store_host;
                 entry.submit_seq = cur_submit_seq;
                 entry.consecutive_misses = next_miss;
-                entry.clean_submits = 0;
+                Self::reset_clean_observations(entry);
                 if is_armed {
                     entry.arm_blocked = true;
                 }
@@ -1372,6 +1394,8 @@ impl CbufReadCache {
                 submit_seq: cur_submit_seq,
                 consecutive_misses: 0,
                 clean_submits: 0,
+                last_clean_frame: cur_frame,
+                clean_frames: 0,
                 arm_blocked: false,
             };
             let stored_idx = if let Some(&existing_idx) = self.key_to_slot.get(&key) {
@@ -2273,7 +2297,7 @@ mod inline_coherence_tests {
                 let address = GpuVAddr::new(VA);
                 cache.read_cached_span_fast(address, 64, bus).unwrap()
             };
-            for _ in 0..122 {
+            for _ in 0..12 {
                 let _ = next_submission(&mut cache, &mut bus);
             }
             let looks = bus.looks();
@@ -3253,19 +3277,33 @@ mod inline_coherence_tests {
     }
 
     #[test]
-    fn ro_arm_submit_threshold_adapts_to_observed_submits_per_frame() {
-        let cache = CbufReadCache::default();
-        assert_eq!(cache.ro_arm_submit_threshold(), 120);
-
-        for frame in 1u64..=16 {
-            cache.dirty_ssbos.on_submit_boundary(frame.saturating_mul(180));
-            cache.dirty_ssbos.on_frame_presented();
+    fn ro_arm_counts_clean_frames_not_submits_inside_one_frame() {
+        use crate::maxwell_3d_sink::racing_bus::{RacingBus, VA};
+        let mut bus = RacingBus::new(0);
+        let mut cache = CbufReadCache::default();
+        // Start in frame 1 and stay clean for 200 submits: must NOT arm inside a single frame.
+        cache.dirty_ssbos.on_frame_presented();
+        for _ in 0..200 {
+            cache.on_submit_boundary();
+            let _ = cache.read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus).unwrap();
         }
-        let spf = cache.dirty_ssbos.observed_submits_per_frame();
-        assert!(spf >= 170, "expected adapted spf >= 170, got {spf}");
-        assert_eq!(
-            cache.ro_arm_submit_threshold(),
-            u16::try_from(spf.saturating_mul(8).clamp(120, 2048)).unwrap_or(2048)
+        let looks_frame1 = bus.looks();
+        cache.on_submit_boundary();
+        let _ = cache.read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus).unwrap();
+        assert!(
+            bus.looks() > looks_frame1,
+            "cbuf must not arm within frame 1 regardless of submit count"
         );
+
+        // Advance across 3 more distinct frames with only 1 submit per frame -> MUST arm.
+        for _ in 0..4 {
+            cache.dirty_ssbos.on_frame_presented();
+            cache.on_submit_boundary();
+            let _ = cache.read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus).unwrap();
+        }
+        let looks_armed = bus.looks();
+        cache.on_submit_boundary();
+        let _ = cache.read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus).unwrap();
+        assert_eq!(bus.looks(), looks_armed, "static cbuf must arm after 3 clean frames");
     }
 }

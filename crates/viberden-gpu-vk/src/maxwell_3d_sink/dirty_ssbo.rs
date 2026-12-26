@@ -216,6 +216,7 @@ pub(super) struct DirtySsboIndex {
     current_submit_seq: AtomicU64,
     last_present_submit_seq: AtomicU64,
     observed_submits_per_frame: AtomicU64,
+    frame_seq: AtomicU64,
     next_probe_submit: AtomicU64,
     overlay_hits: AtomicU64,
     pub(super) overlay_fallbacks: AtomicU64,
@@ -249,6 +250,7 @@ impl Default for DirtySsboIndex {
             current_submit_seq: AtomicU64::new(0),
             last_present_submit_seq: AtomicU64::new(0),
             observed_submits_per_frame: AtomicU64::new(8),
+            frame_seq: AtomicU64::new(0),
             next_probe_submit: AtomicU64::new(u64::MAX),
             overlay_hits: AtomicU64::new(0),
             overlay_fallbacks: AtomicU64::new(0),
@@ -351,6 +353,7 @@ impl DirtySsboIndex {
     }
 
     pub(super) fn on_frame_presented(&self) {
+        self.frame_seq.fetch_add(1, Ordering::Relaxed);
         let cur = self.current_submit_seq.load(Ordering::Relaxed);
         let prev = self.last_present_submit_seq.swap(cur, Ordering::Relaxed);
         if prev > 0 && cur > prev {
@@ -370,8 +373,9 @@ impl DirtySsboIndex {
         }
     }
 
-    pub(super) fn observed_submits_per_frame(&self) -> u64 {
-        self.observed_submits_per_frame.load(Ordering::Relaxed)
+    #[inline]
+    pub(super) fn frame_seq(&self) -> u64 {
+        self.frame_seq.load(Ordering::Relaxed)
     }
 
     fn initial_lease_submits(&self) -> u64 {

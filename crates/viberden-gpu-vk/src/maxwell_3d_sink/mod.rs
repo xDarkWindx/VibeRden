@@ -110,8 +110,9 @@ pub(crate) use exact_draw::span_to_gpu_range;
 use geometry::GeomBufferCache;
 use handles::QueuedFrames;
 pub use handles::{
-    CPU_READ, EarlySsboLandCallback, LandedSsbo, LandedSsbos, QueuedFrame, ResidentLandCommitFn,
-    ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
+    CPU_READ, EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem, LandedSsbo,
+    LandedSsbos, QueuedFrame, ResidentLandCommitFn, ResidentRearmFn, VkMaxwell3dLandHandle,
+    VkMaxwell3dPresentHandle,
 };
 pub(crate) use landings::{BufferLandings, ImageLandings};
 use mesh_programs::MeshProgramCache;
@@ -327,7 +328,7 @@ pub struct VkMaxwell3dSink {
     pending_async: Arc<PendingAsyncMsgs>,
     dirty_surfaces: Arc<DirtySurfaceIndex>,
     dirty_ssbos: Arc<DirtySsboIndex>,
-    early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
+    early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboBatchLandCallback>>>>,
     has_early_ssbo_lander: Arc<AtomicBool>,
     eager_ssbo_written_in_submit: bool,
     resident_rt_hits: Arc<AtomicU64>,
@@ -512,7 +513,7 @@ impl VkMaxwell3dSink {
         let worker_tx_shared = Arc::new(Mutex::new(None));
         let pending_async = Arc::new(PendingAsyncMsgs::default());
         let dirty_surfaces = Arc::new(DirtySurfaceIndex::default());
-        let early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>> =
+        let early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboBatchLandCallback>>>> =
             Arc::new(Mutex::new(None));
         let has_early_ssbo_lander = Arc::new(AtomicBool::new(false));
         let resident_rt_landings = Arc::new(AtomicU64::new(0));

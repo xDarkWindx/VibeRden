@@ -23,7 +23,7 @@ use super::bindless_heap::{BindlessHeapFetch, heap_texture_uploads};
 use super::cpu_copies::CpuCopies;
 use super::dirty_ssbo::{DirtySsboIndex, REPORT_PAGE_BYTES, ssbo_producer_id};
 use super::exact_draw::ValidatedDrawContext;
-use super::handles::{EarlySsboLandCallback, QueuedFrames};
+use super::handles::{EarlySsboBatchLandCallback, EarlySsboLandItem, QueuedFrames};
 use super::residency::SurfaceEpochs;
 use super::shader_code::ShadersWithTables;
 use super::ssbos::{SsboBytes, merge_depth_fallback_logs};
@@ -1104,7 +1104,7 @@ pub(super) struct WorkerState {
     pub(super) shared_next_image_id: Arc<AtomicU64>,
     pub(super) dirty_surfaces: Arc<DirtySurfaceIndex>,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
-    pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
+    pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboBatchLandCallback>>>>,
     pub(super) has_early_ssbo_lander: Arc<AtomicBool>,
     pub(super) cpu_copies: Arc<CpuCopies>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
@@ -2410,8 +2410,7 @@ impl WorkerState {
     }
 
     fn finish_copies(&mut self) {
-        self.drain_completed_eager_ssbos();
-        self.land_known_reports();
+        self.land_ready_early_copies_batched();
         self.finish_cpu_copies();
     }
 
@@ -2434,53 +2433,14 @@ impl WorkerState {
 
     /// Brings the reports that the GPU finished to memory: whoever reads them there, the guest or a
     /// condition of the stream, does not come here for them.
-    fn land_known_reports(&mut self) {
-        if !self.has_early_ssbo_lander.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        if !session.has_zpass_work_to_land() {
-            return;
-        }
-        let lander = self
-            .early_ssbo_lander
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Some(lander) = lander else {
-            return;
-        };
-        let dirty_ssbos = Arc::clone(&self.dirty_ssbos);
-        let perf = Arc::clone(&self.perf);
-        let done = session.land_known_reports(|id, number, runs| {
-            let written: Vec<(u64, u64)> = runs
-                .iter()
-                .map(|(at, bytes)| (*at as u64, at.saturating_add(bytes.len()) as u64))
-                .collect();
-            let page = [(0, REPORT_PAGE_BYTES)];
-            let is_there = dirty_ssbos
-                .begin_early_land(id, number, &page, &written)
-                .is_some_and(|(_, segments)| {
-                    let is_there =
-                        lander(ssbo_producer_id(id), &segments, runs, number).unwrap_or(false);
-                    dirty_ssbos.finish_early_land(id, number, &page, is_there);
-                    is_there
-                });
-            let count = if is_there {
-                &perf.report_pages_landed_early
-            } else {
-                &perf.report_pages_left
-            };
-            count.fetch_add(1, Ordering::Relaxed);
-            is_there
-        });
-        self.note_async_error(done);
-    }
-
-    fn drain_completed_eager_ssbos(&mut self) {
-        if !self.has_unlanded_eager_ssbos() {
+    fn land_ready_early_copies_batched(&mut self) {
+        let want_ssbos = self.has_unlanded_eager_ssbos();
+        let want_reports = self.has_early_ssbo_lander.load(Ordering::Relaxed)
+            && self
+                .session
+                .as_ref()
+                .is_some_and(Maxwell3dVkSession::has_zpass_work_to_land);
+        if !want_ssbos && !want_reports {
             return;
         }
         let cb = self
@@ -2492,23 +2452,174 @@ impl WorkerState {
             return;
         };
         let dirty_ssbos = Arc::clone(&self.dirty_ssbos);
-        if let Some(session) = self.session.as_mut() {
-            let _ = session.drain_completed_eager_ssbo_readbacks(|copy| {
-                let (id, number, part) = (copy.content_id, copy.write_seq, copy.part);
-                let Some((_entry_base, phys_segments)) =
-                    dirty_ssbos.begin_early_land(id, number, part, copy.copied)
-                else {
-                    return false;
+        let perf = Arc::clone(&self.perf);
+
+        let ready_ssbos = if want_ssbos {
+            match self
+                .session
+                .as_mut()
+                .map(Maxwell3dVkSession::collect_completed_eager_ssbo_readbacks)
+            {
+                Some(Ok(v)) => v,
+                Some(Err(err)) => {
+                    self.note_async_error(Err(err));
+                    Vec::new()
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let ready_reports = if want_reports {
+            match self
+                .session
+                .as_mut()
+                .map(Maxwell3dVkSession::collect_known_reports)
+            {
+                Some(Ok(v)) => v,
+                Some(Err(err)) => {
+                    self.note_async_error(Err(err));
+                    Vec::new()
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        enum BegunKind {
+            Ssbo { idx: usize },
+            Report { idx: usize },
+        }
+        struct BegunEntry {
+            kind: BegunKind,
+            content_id: u64,
+            write_seq: u64,
+            part: Vec<(u64, u64)>,
+            phys_segments: Arc<[(u64, u64, u64)]>,
+        }
+        let report_page_span: [(u64, u64); 1] = [(0, REPORT_PAGE_BYTES)];
+        let mut ssbo_ok = vec![false; ready_ssbos.len()];
+        let mut report_ok = vec![false; ready_reports.len()];
+        let mut begun: Vec<BegunEntry> =
+            Vec::with_capacity(ready_ssbos.len().saturating_add(ready_reports.len()));
+
+        for (idx, copy) in ready_ssbos.iter().enumerate() {
+            if let Some((_entry_base, phys_segments)) =
+                dirty_ssbos.begin_early_land(copy.content_id, copy.write_seq, &copy.part, &copy.copied)
+            {
+                begun.push(BegunEntry {
+                    kind: BegunKind::Ssbo { idx },
+                    content_id: copy.content_id,
+                    write_seq: copy.write_seq,
+                    part: copy.part.clone(),
+                    phys_segments,
+                });
+            }
+        }
+        for (idx, (id, write_seq, runs)) in ready_reports.iter().enumerate() {
+            let written: Vec<(u64, u64)> = runs
+                .iter()
+                .map(|(at, bytes)| (*at as u64, at.saturating_add(bytes.len()) as u64))
+                .collect();
+            if let Some((_entry_base, phys_segments)) =
+                dirty_ssbos.begin_early_land(*id, *write_seq, &report_page_span, &written)
+            {
+                begun.push(BegunEntry {
+                    kind: BegunKind::Report { idx },
+                    content_id: *id,
+                    write_seq: *write_seq,
+                    part: report_page_span.to_vec(),
+                    phys_segments,
+                });
+            }
+        }
+
+        if !begun.is_empty() {
+            let mut items: Vec<EarlySsboLandItem<'_>> = Vec::with_capacity(begun.len());
+            for b in &begun {
+                let spans: &[(usize, Vec<u8>)] = match b.kind {
+                    BegunKind::Ssbo { idx } => ready_ssbos
+                        .get(idx)
+                        .map_or(&[], |c| c.changes.as_slice()),
+                    BegunKind::Report { idx } => ready_reports
+                        .get(idx)
+                        .map_or(&[], |(_, _, runs)| runs.as_slice()),
                 };
-                let ok =
-                    cb(ssbo_producer_id(id), &phys_segments, copy.changes, number).unwrap_or(false);
-                dirty_ssbos.finish_early_land(id, number, part, ok);
-                ok
-            });
+                items.push(EarlySsboLandItem {
+                    producer_id: ssbo_producer_id(b.content_id),
+                    phys_segments: b.phys_segments.as_ref(),
+                    spans,
+                    max_work_seq: b.write_seq,
+                });
+            }
+            perf.early_land_batches.fetch_add(1, Ordering::Relaxed);
+            perf.early_land_items
+                .fetch_add(items.len() as u64, Ordering::Relaxed);
+            let outcomes = cb(&items).unwrap_or_default();
+            // ALWAYS call `finish_early_land` for every begun entry, even on error or short vec.
+            for (pos, b) in begun.into_iter().enumerate() {
+                let ok = outcomes.get(pos).copied().unwrap_or(false);
+                dirty_ssbos.finish_early_land(b.content_id, b.write_seq, &b.part, ok);
+                match b.kind {
+                    BegunKind::Ssbo { idx } => {
+                        if let Some(slot) = ssbo_ok.get_mut(idx) {
+                            *slot = ok;
+                        }
+                    }
+                    BegunKind::Report { idx } => {
+                        if let Some(slot) = report_ok.get_mut(idx) {
+                            *slot = ok;
+                        }
+                    }
+                }
+            }
+        }
+
+        for &ok in &report_ok {
+            let count = if ok {
+                &perf.report_pages_landed_early
+            } else {
+                &perf.report_pages_left
+            };
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if let Some(session) = self.session.as_mut() {
+            if !ready_ssbos.is_empty() {
+                let finalized = ready_ssbos
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        let ok = ssbo_ok.get(idx).copied().unwrap_or(false);
+                        (item, ok)
+                    })
+                    .collect();
+                session.finalize_completed_eager_ssbo_readbacks(finalized);
+            }
+            if !ready_reports.is_empty() {
+                let finalized: Vec<(u64, bool)> = ready_reports
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (id, _, _))| {
+                        let ok = report_ok.get(idx).copied().unwrap_or(false);
+                        (id, ok)
+                    })
+                    .collect();
+                session.finalize_known_reports(&finalized);
+            }
             if !session.has_pending_eager_readbacks() {
                 self.eager_land_armed = false;
             }
         }
+    }
+
+    fn land_known_reports(&mut self) {
+        self.land_ready_early_copies_batched();
+    }
+
+    fn drain_completed_eager_ssbos(&mut self) {
+        self.land_ready_early_copies_batched();
     }
 
     fn flush_idle_before_sleep(&mut self) {

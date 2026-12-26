@@ -29,6 +29,16 @@ use crate::{VkBackendError as E, VkHeadlessContext};
 /// An eager SSBO readback once its staging buffer exists.
 pub(super) type StagedEagerReadback = (u64, PendingEagerSsboReadback);
 
+/// Completed eager SSBO readback awaiting batched landing into `HostMemory`.
+pub(crate) struct PreparedEarlySsboCopy {
+    pub(crate) content_id: u64,
+    pub(crate) write_seq: u64,
+    pub(crate) part: Vec<(u64, u64)>,
+    pub(crate) copied: Vec<(u64, u64)>,
+    pub(crate) changes: Vec<(usize, Vec<u8>)>,
+    eager: PendingEagerSsboReadback,
+}
+
 /// Content id, source buffer, `(start, end, staging offset)` copies and sizes of an eager SSBO readback.
 pub(super) type EagerReadbackJob = (u64, vk::Buffer, EarlyCopyPlan);
 
@@ -228,6 +238,7 @@ impl GeomBufDirectCache {
 }
 
 /// An early copy that the GPU finished and that no later write made stale.
+#[cfg(test)]
 pub(crate) struct FinishedEarlyCopy<'a> {
     pub(crate) content_id: u64,
     /// Number of the last write that it has.
@@ -957,10 +968,136 @@ impl Maxwell3dVkSession {
         copies.any(|early| !early.refused)
     }
 
+    /// Completed eager SSBO readback prepared for batched landing into `HostMemory`.
+    pub(crate) fn collect_completed_eager_ssbo_readbacks(
+        &mut self,
+    ) -> Res<Vec<PreparedEarlySsboCopy>> {
+        if !self.has_pending_eager_readbacks() {
+            return Ok(Vec::new());
+        }
+        let completed = {
+            let Some(ctx) = self.context.as_ref() else {
+                return Ok(Vec::new());
+            };
+            let (h, dev) = dev_handles(ctx)?;
+            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+            unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0)
+        };
+        let ready_cids: Vec<u64> = self
+            .resident_ssbos
+            .eager_readbacks
+            .iter()
+            .filter(|(_, eager)| eager.fence <= completed && !eager.refused)
+            .map(|(&cid, _)| cid)
+            .collect();
+        if ready_cids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared = Vec::with_capacity(ready_cids.len());
+        for cid in ready_cids {
+            let Some(mut eager) = self.resident_ssbos.eager_readbacks.remove(&cid) else {
+                continue;
+            };
+            let is_fresh = self.resident_ssbos.buffers.get(&cid).is_some_and(|buf| {
+                eager.is_current(buf)
+                    && buf.shadow.is_some()
+                    && !buf.dirty_on(&eager.plan.part).is_empty()
+            });
+            if !is_fresh {
+                eager.refused = true;
+                let _ = self.resident_ssbos.eager_readbacks.insert(cid, eager);
+                continue;
+            }
+            if eager.plan.puller_write_seq > 0
+                && let Ok(total_usize) = usize::try_from(eager.plan.total_bytes)
+                && let Ok(live_all) = eager.staging.mapped_slice(total_usize)
+                && let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid)
+                && let due = buf.dirty_on(&eager.plan.part)
+                && let Some(ref mut shadow) = buf.shadow
+            {
+                if let Some(&(_, max_end)) = due.last()
+                    && shadow.len() < max_end
+                {
+                    shadow.resize(max_end, 0);
+                }
+                let mut shifted: Vec<(usize, Vec<u8>)> = Vec::new();
+                let mut spans_ok = true;
+                for &(start, end) in &due {
+                    let live = eager.place_of(start, end).and_then(|at| live_all.get(at));
+                    let (Some(live), Some(shadow_slice)) = (live, shadow.get(start..end)) else {
+                        spans_ok = false;
+                        break;
+                    };
+                    let diffs = diff_against_shadow(shadow_slice, live);
+                    shifted.reserve(diffs.len());
+                    for (rel, bytes) in diffs {
+                        shifted.push((start.saturating_add(rel), bytes));
+                    }
+                }
+                if spans_ok {
+                    let place = |&(start, end): &(usize, usize)| (start as u64, end as u64);
+                    let part = eager.plan.part.clone();
+                    let copied = due.iter().map(place).collect();
+                    let write_seq = eager.plan.puller_write_seq;
+                    prepared.push(PreparedEarlySsboCopy {
+                        content_id: cid,
+                        write_seq,
+                        part,
+                        copied,
+                        changes: shifted,
+                        eager,
+                    });
+                    continue;
+                }
+            }
+            eager.refused = true;
+            let _ = self.resident_ssbos.eager_readbacks.insert(cid, eager);
+        }
+        Ok(prepared)
+    }
+
+    /// Applies the landing results for every item returned by [`Self::collect_completed_eager_ssbo_readbacks`].
+    pub(crate) fn finalize_completed_eager_ssbo_readbacks(
+        &mut self,
+        items: Vec<(PreparedEarlySsboCopy, bool)>,
+    ) {
+        for (item, landed) in items {
+            let PreparedEarlySsboCopy {
+                content_id: cid,
+                part,
+                changes,
+                mut eager,
+                ..
+            } = item;
+            if landed
+                && let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid)
+                && let Some(ref mut shadow) = buf.shadow
+            {
+                for (abs_off, bytes) in &changes {
+                    if let Some(dst) =
+                        shadow.get_mut(*abs_off..abs_off.saturating_add(bytes.len()))
+                    {
+                        dst.copy_from_slice(bytes);
+                    }
+                }
+                buf.landed(&part);
+                if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
+                    self.resident_ssbos.eager_staging_pool.push(eager.staging);
+                } else if let Some(ctx) = self.context.as_ref() {
+                    eager.staging.destroy(ctx);
+                }
+            } else {
+                eager.refused = true;
+                let _ = self.resident_ssbos.eager_readbacks.insert(cid, eager);
+            }
+        }
+    }
+
     /// Polls the timeline semaphore (non-blocking) and invokes `try_land` for any completed fresh
     /// eager SSBO readback so guest CPU reads find the bytes already landed in `HostMemory` without
     /// faulting or draining the Puller. Offers each copy once: one that is refused stays, and
     /// serves [`Self::readback_dirty_resident_ssbos`] until somebody writes to the buffer again.
+    #[cfg(test)]
     pub(crate) fn drain_completed_eager_ssbo_readbacks<F>(&mut self, mut try_land: F) -> Res<()>
     where
         F: FnMut(&FinishedEarlyCopy<'_>) -> bool,

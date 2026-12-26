@@ -326,6 +326,41 @@ impl ZPassLedger {
 
     /// Offers each page whose reports are all known to `try_land`, once: its id, the number of its
     /// last report and its bytes. Forgets those that it takes.
+    fn collect_known_pages(&mut self) -> Vec<(u64, u64, Vec<ReportRun>)> {
+        if !std::mem::take(&mut self.has_news) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut news = std::mem::take(&mut self.news_pages);
+        for id in news.drain(..) {
+            let mut empty_remove = false;
+            if let Some(page) = self.pages.get_mut(&id) {
+                if std::mem::take(&mut page.is_news) && page.waiting == 0 {
+                    let runs = page.written_runs();
+                    if runs.is_empty() {
+                        empty_remove = true;
+                    } else {
+                        out.push((id, page.write_seq, runs));
+                    }
+                }
+            }
+            if empty_remove {
+                let _ = self.pages.remove(&id);
+            }
+        }
+        self.news_pages = news;
+        out
+    }
+
+    fn finalize_known_pages(&mut self, landed: &[(u64, bool)]) {
+        for &(id, ok) in landed {
+            if ok {
+                let _ = self.pages.remove(&id);
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn land_known_pages(&mut self, mut try_land: impl FnMut(u64, u64, &[ReportRun]) -> bool) {
         if !std::mem::take(&mut self.has_news) {
             return;
@@ -623,11 +658,8 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
-    /// Offers the pages whose reports are all known to `try_land`, without a wait for the others.
-    pub(crate) fn land_known_reports(
-        &mut self,
-        try_land: impl FnMut(u64, u64, &[ReportRun]) -> bool,
-    ) -> Res<()> {
+    /// Settles completed timeline fences and returns all known report pages ready to land.
+    pub(crate) fn collect_known_reports(&mut self) -> Res<Vec<(u64, u64, Vec<ReportRun>)>> {
         if let Some(&(fence, _)) = self.zpass.ledger.submitted.front() {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (h, dev) = dev_handles(ctx)?;
@@ -638,8 +670,12 @@ impl Maxwell3dVkSession {
                 self.zpass.settle(dev, completed)?;
             }
         }
-        self.zpass.ledger.land_known_pages(try_land);
-        Ok(())
+        Ok(self.zpass.ledger.collect_known_pages())
+    }
+
+    /// Removes report pages whose batched landing succeeded.
+    pub(crate) fn finalize_known_reports(&mut self, landed: &[(u64, bool)]) {
+        self.zpass.ledger.finalize_known_pages(landed);
     }
 
     fn wait_and_settle_zpass(&mut self, fence: u64) -> Res<()> {

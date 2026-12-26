@@ -74,7 +74,8 @@ pub use maxwell_3d_pool::{
     ShaderBuildSnapshot,
 };
 pub use maxwell_3d_sink::{
-    CPU_READ, EarlySsboLandCallback, LandedSsbo, LandedSsbos, MAX_ASTC_DECODED_SURFACE_BYTES,
+    CPU_READ, EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem, LandedSsbo,
+    LandedSsbos, MAX_ASTC_DECODED_SURFACE_BYTES,
     MAX_SHADER_CODE_BYTES, QueuedFrame, ShaderDumpTarget, VkMaxwell3dLandHandle,
     VkMaxwell3dPresentHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
     VkMaxwell3dWindowPresentConfig, fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d,

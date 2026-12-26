@@ -211,11 +211,25 @@ impl VkMaxwell3dPresentHandle {
 }
 
 /// Thread-safe handle for on-demand landing of dirty resident GPU surfaces (`Lote 3C-1`).
+/// One early SSBO or ZPass report landing offered in a single batch to [`EarlySsboBatchLandCallback`].
+#[derive(Debug)]
+pub struct EarlySsboLandItem<'a> {
+    pub producer_id: u64,
+    pub phys_segments: &'a [(u64, u64, u64)],
+    pub spans: &'a [(usize, Vec<u8>)],
+    pub max_work_seq: u64,
+}
+
 /// Callback invoked by `VulkanWorker` on timeline fence retirement to asynchronously land
 /// completed history-predicted eager SSBO readbacks into `HostMemory` iff `work_seq <= max_work_seq`.
 pub type EarlySsboLandCallback = dyn Fn(u64, &[(u64, u64, u64)], &[(usize, Vec<u8>)], u64) -> Result<bool, GpuExecError>
     + Send
     + Sync;
+
+/// Batched callback invoked by `VulkanWorker` to commit multiple ready eager SSBO / report
+/// landings under one coherence gate lock and one epoch bump.
+pub type EarlySsboBatchLandCallback =
+    dyn Fn(&[EarlySsboLandItem<'_>]) -> Result<Vec<bool>, GpuExecError> + Send + Sync;
 
 /// Producer id, cache entry base, backing `(va_offset, paddr, len)` segments and changed spans.
 pub type LandedSsbo = (u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>);
@@ -260,7 +274,7 @@ pub struct VkMaxwell3dLandHandle {
     pub(super) pending_async: Arc<PendingAsyncMsgs>,
     pub(super) dirty_surfaces: Arc<DirtySurfaceIndex>,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
-    pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
+    pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboBatchLandCallback>>>>,
     pub(super) has_early_ssbo_lander: Arc<AtomicBool>,
     pub(super) resident_rt_landings: Arc<AtomicU64>,
     pub(super) turing_gob_swap: bool,
@@ -290,14 +304,31 @@ pub type ResidentRearmFn<'a> =
     dyn FnMut(&[(u64, u64)]) -> (Vec<(PageIndex, ContentEpoch)>, Option<u64>) + 'a;
 
 impl VkMaxwell3dLandHandle {
-    /// Attaches an asynchronous early-landing callback invoked by `VulkanWorker` when a
-    /// history-predicted eager SSBO readback fence retires.
-    pub fn attach_early_ssbo_lander(&self, cb: Arc<EarlySsboLandCallback>) {
+    /// Attaches an asynchronous batched early-landing callback invoked by `VulkanWorker` when
+    /// eager SSBO readbacks or ZPass reports retire.
+    pub fn attach_early_ssbo_batch_lander(&self, cb: Arc<EarlySsboBatchLandCallback>) {
         *self
             .early_ssbo_lander
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(cb);
         self.has_early_ssbo_lander.store(true, Ordering::Release);
+    }
+
+    /// Attaches an asynchronous early-landing callback invoked by `VulkanWorker` when a
+    /// history-predicted eager SSBO readback fence retires.
+    pub fn attach_early_ssbo_lander(&self, cb: Arc<EarlySsboLandCallback>) {
+        self.attach_early_ssbo_batch_lander(Arc::new(move |items| {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(cb(
+                    item.producer_id,
+                    item.phys_segments,
+                    item.spans,
+                    item.max_work_seq,
+                )?);
+            }
+            Ok(out)
+        }));
     }
 
     /// Detaches the asynchronous early-landing callback (called on session teardown).

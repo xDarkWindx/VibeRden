@@ -376,6 +376,76 @@ fn commit_ssbo_landing_to_host_if_work_seq(
     }
 }
 
+fn commit_ssbo_landings_batch_to_host(
+    host: &CliHostMemory,
+    items: &[viberden_gpu_vk::EarlySsboLandItem<'_>],
+) -> Result<Vec<bool>, GpuExecError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    struct Prepared<'a> {
+        handle: ImageHandle,
+        full: Vec<(GuestPAddr, ByteLen)>,
+        writes: Vec<(GuestPAddr, &'a [u8])>,
+        max_ws: WorkSeq,
+    }
+    let mut prepared = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(handle) = image_handle_from_id(item.producer_id) else {
+            return Err(GpuExecError::InvalidSurface("invalid_ssbo_producer_handle"));
+        };
+        let full: Vec<(GuestPAddr, ByteLen)> = item
+            .phys_segments
+            .iter()
+            .filter(|&&(_, _, len)| len > 0)
+            .map(|&(_, pa, len)| (GuestPAddr::new(pa), ByteLen::new(len)))
+            .collect();
+        let mut writes: Vec<(GuestPAddr, &[u8])> = Vec::new();
+        for (off, data) in item.spans {
+            if data.is_empty() {
+                continue;
+            }
+            let mut cur_off = *off as u64;
+            let mut rem: &[u8] = data.as_slice();
+            for &(seg_start, seg_paddr, seg_len) in item.phys_segments {
+                let seg_end = seg_start.saturating_add(seg_len);
+                if cur_off >= seg_start && cur_off < seg_end && !rem.is_empty() {
+                    let in_seg = cur_off.saturating_sub(seg_start);
+                    let avail =
+                        usize::try_from(seg_len.saturating_sub(in_seg)).unwrap_or(usize::MAX);
+                    let (head, tail) = rem.split_at(avail.min(rem.len()));
+                    if !head.is_empty() {
+                        writes.push((GuestPAddr::new(seg_paddr.saturating_add(in_seg)), head));
+                        cur_off = cur_off.saturating_add(head.len() as u64);
+                        rem = tail;
+                    }
+                }
+                if rem.is_empty() {
+                    break;
+                }
+            }
+        }
+        prepared.push(Prepared {
+            handle,
+            full,
+            writes,
+            max_ws: WorkSeq::new(item.max_work_seq),
+        });
+    }
+    let batch: Vec<viberden_host_mem::SsboProducerLandingBatchItem<'_>> = prepared
+        .iter()
+        .map(|p| viberden_host_mem::SsboProducerLandingBatchItem {
+            image_handle: p.handle,
+            full_phys_ranges: &p.full,
+            changed_writes: &p.writes,
+            fence_seq: GpuFenceSeq::new(u64::MAX),
+            max_work_seq: Some(p.max_ws),
+        })
+        .collect();
+    host.commit_ssbo_producer_landing_batch(&batch)
+        .map_err(|_| GpuExecError::InvalidSurface("commit_ssbo_producer_landing_batch_failed"))
+}
+
 fn commit_ssbo_landing_to_host(
     host: &CliHostMemory,
     producer_id: u64,
@@ -5701,20 +5771,12 @@ impl CliMaxwellGpuBackend {
                 && let Some(primary) = hosts.first()
             {
                 let host_weak = Arc::downgrade(primary);
-                handle.attach_early_ssbo_lander(Arc::new(
-                    move |producer_id, phys_segments, spans, max_ws| {
-                        let Some(host) = host_weak.upgrade() else {
-                            return Ok(false);
-                        };
-                        commit_ssbo_landing_to_host_if_work_seq(
-                            &host,
-                            producer_id,
-                            phys_segments,
-                            spans,
-                            Some(WorkSeq::new(max_ws)),
-                        )
-                    },
-                ));
+                handle.attach_early_ssbo_batch_lander(Arc::new(move |items| {
+                    let Some(host) = host_weak.upgrade() else {
+                        return Ok(vec![false; items.len()]);
+                    };
+                    commit_ssbo_landings_batch_to_host(&host, items)
+                }));
             }
         }
         let mut sink_compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {

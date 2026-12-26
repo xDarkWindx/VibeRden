@@ -61,6 +61,13 @@ use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContex
 /// Width, height and RGBA8 pixels read back for a present.
 pub(super) type PresentPixels = (u32, u32, Vec<u8>);
 
+/// Bytecode digests of the TCS, TES and GS stages in use.
+type OptionalStageDigests = (
+    Option<ShaderBytecodeDigest>,
+    Option<ShaderBytecodeDigest>,
+    Option<ShaderBytecodeDigest>,
+);
+
 /// Bytecode of the TCS, TES and GS stages in use.
 type OptionalStageBytecodes = (Option<Arc<[u8]>>, Option<Arc<[u8]>>, Option<Arc<[u8]>>);
 
@@ -483,13 +490,13 @@ const fn geometry_slot_bind_group(stage: ShaderStage) -> usize {
 
 impl OptionalDrawStages {
     fn for_each_stage(&self, mut f: impl FnMut(ShaderStage, usize, &TranslateResult)) {
-        if let Some((_, ref tr)) = self.tcs {
+        if let Some((_, ref tr, _)) = self.tcs {
             f(ShaderStage::TessControl, BIND_GROUP_STAGE_TESS_CONTROL, tr);
         }
-        if let Some((_, ref tr)) = self.tes {
+        if let Some((_, ref tr, _)) = self.tes {
             f(ShaderStage::TessEval, BIND_GROUP_STAGE_TESS_EVAL, tr);
         }
-        if let Some((_, ref tr)) = self.gs {
+        if let Some((_, ref tr, _)) = self.gs {
             f(tr.stage, geometry_slot_bind_group(tr.stage), tr);
         }
     }
@@ -498,13 +505,13 @@ impl OptionalDrawStages {
         &self,
         mut f: impl FnMut(ShaderStage, usize, &TranslateResult) -> Result<(), GpuExecError>,
     ) -> Result<(), GpuExecError> {
-        if let Some((_, ref tr)) = self.tcs {
+        if let Some((_, ref tr, _)) = self.tcs {
             f(ShaderStage::TessControl, BIND_GROUP_STAGE_TESS_CONTROL, tr)?;
         }
-        if let Some((_, ref tr)) = self.tes {
+        if let Some((_, ref tr, _)) = self.tes {
             f(ShaderStage::TessEval, BIND_GROUP_STAGE_TESS_EVAL, tr)?;
         }
-        if let Some((_, ref tr)) = self.gs {
+        if let Some((_, ref tr, _)) = self.gs {
             f(tr.stage, geometry_slot_bind_group(tr.stage), tr)?;
         }
         Ok(())
@@ -530,9 +537,17 @@ impl OptionalDrawStages {
 
     pub(super) fn bytecodes(&self) -> OptionalStageBytecodes {
         (
-            self.tcs.as_ref().map(|(bc, _)| Arc::clone(bc)),
-            self.tes.as_ref().map(|(bc, _)| Arc::clone(bc)),
-            self.gs.as_ref().map(|(bc, _)| Arc::clone(bc)),
+            self.tcs.as_ref().map(|(bc, _, _)| Arc::clone(bc)),
+            self.tes.as_ref().map(|(bc, _, _)| Arc::clone(bc)),
+            self.gs.as_ref().map(|(bc, _, _)| Arc::clone(bc)),
+        )
+    }
+
+    pub(super) fn digests(&self) -> OptionalStageDigests {
+        (
+            self.tcs.as_ref().and_then(|(_, _, d)| *d),
+            self.tes.as_ref().and_then(|(_, _, d)| *d),
+            self.gs.as_ref().and_then(|(_, _, d)| *d),
         )
     }
 }
@@ -631,6 +646,9 @@ pub(super) struct WorkerResidentDrawReq {
     pub(super) gs_bytecode: Option<Arc<[u8]>>,
     pub(super) fs_bytecode: Arc<[u8]>,
     pub(super) vs_digest: Option<ShaderBytecodeDigest>,
+    pub(super) tcs_digest: Option<ShaderBytecodeDigest>,
+    pub(super) tes_digest: Option<ShaderBytecodeDigest>,
+    pub(super) gs_digest: Option<ShaderBytecodeDigest>,
     pub(super) fs_digest: Option<ShaderBytecodeDigest>,
     pub(super) vs_pretranslated: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
     pub(super) fs_pretranslated: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
@@ -998,6 +1016,9 @@ fn reset_draw_req_for_pool(
     req.tcs_bytecode = None;
     req.tes_bytecode = None;
     req.gs_bytecode = None;
+    req.tcs_digest = None;
+    req.tes_digest = None;
+    req.gs_digest = None;
     req.vs_pretranslated = None;
     req.fs_pretranslated = None;
     req.vertex_layout.streams.clear();
@@ -1938,6 +1959,9 @@ impl WorkerState {
                 desc: &desc,
                 cbuf_ids: &req.cbuf_ids,
                 vs_digest: vs_digest_val,
+                tcs_digest: req.tcs_digest,
+                tes_digest: req.tes_digest,
+                gs_digest: req.gs_digest,
                 fs_digest: fs_digest_val,
                 vs_pretranslated: vs_pre,
                 fs_pretranslated: fs_pre,

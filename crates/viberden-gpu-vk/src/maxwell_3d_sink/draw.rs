@@ -3458,6 +3458,9 @@ impl VkMaxwell3dSink {
                     req.tcs_bytecode = None;
                     req.tes_bytecode = None;
                     req.gs_bytecode = None;
+                    req.tcs_digest = None;
+                    req.tes_digest = None;
+                    req.gs_digest = None;
                     if let Some(mut bo) = blend_override {
                         std::mem::swap(&mut req.blend_states, &mut bo);
                         self.scratch_blend_states = bo;
@@ -3475,6 +3478,9 @@ impl VkMaxwell3dSink {
                     let (tcs_bc, tes_bc, gs_bc) = opt_stages
                         .as_ref()
                         .map_or((None, None, None), OptionalDrawStages::bytecodes);
+                    let (tcs_dig, tes_dig, gs_dig) = opt_stages
+                        .as_ref()
+                        .map_or((None, None, None), OptionalDrawStages::digests);
                     req.cached_preamble = None;
                     req.vs_bytecode = vs_bytecode;
                     req.tcs_bytecode = tcs_bc;
@@ -3482,6 +3488,9 @@ impl VkMaxwell3dSink {
                     req.gs_bytecode = gs_bc;
                     req.fs_bytecode = fs_bytecode;
                     req.vs_digest = vs_digest;
+                    req.tcs_digest = tcs_dig;
+                    req.tes_digest = tes_dig;
+                    req.gs_digest = gs_dig;
                     req.fs_digest = fs_digest;
                     req.vs_pretranslated = vs_key.map(|k| (k, vs_tr));
                     req.fs_pretranslated = fs_key.map(|k| (k, fs_tr));
@@ -3537,6 +3546,9 @@ impl VkMaxwell3dSink {
                 gs_bytecode,
                 fs_bytecode,
                 vs_digest,
+                tcs_digest,
+                tes_digest,
+                gs_digest,
                 fs_digest,
                 vs_pretranslated,
                 fs_pretranslated,
@@ -3558,6 +3570,9 @@ impl VkMaxwell3dSink {
                     None,
                     None,
                     None,
+                    None,
+                    None,
+                    None,
                     Maxwell3dVertexLayout::default(),
                     blend_override.unwrap_or_default(),
                 ),
@@ -3571,6 +3586,9 @@ impl VkMaxwell3dSink {
                     let (tcs_bc, tes_bc, gs_bc) = opt_stages
                         .as_ref()
                         .map_or((None, None, None), OptionalDrawStages::bytecodes);
+                    let (tcs_dig, tes_dig, gs_dig) = opt_stages
+                        .as_ref()
+                        .map_or((None, None, None), OptionalDrawStages::digests);
                     (
                         None,
                         vs_bytecode,
@@ -3579,6 +3597,9 @@ impl VkMaxwell3dSink {
                         gs_bc,
                         fs_bytecode,
                         vs_digest,
+                        tcs_dig,
+                        tes_dig,
+                        gs_dig,
                         fs_digest,
                         vs_key.map(|k| (k, vs_tr)),
                         fs_key.map(|k| (k, fs_tr)),
@@ -3604,6 +3625,9 @@ impl VkMaxwell3dSink {
                 gs_bytecode,
                 fs_bytecode,
                 vs_digest,
+                tcs_digest,
+                tes_digest,
+                gs_digest,
                 fs_digest,
                 vs_pretranslated,
                 fs_pretranslated,

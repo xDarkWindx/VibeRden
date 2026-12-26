@@ -457,7 +457,7 @@ impl VkMaxwell3dSink {
             };
             let passthrough = passthrough_words(&bc, written, cmd.attribute_skip_mask);
             let is_last_geo = stage == last_geo;
-            let (_, tr, bc_out, _) =
+            let (_, tr, bc_out, dig_out) =
                 self.translate_stage_with_device_caps_sync(&bc, dig, ctx, err_op, |base| {
                     let mut c = base.clone();
                     c.isa = shader_isa;
@@ -479,7 +479,7 @@ impl VkMaxwell3dSink {
                     }
                     c
                 })?;
-            Ok(Some((bc_out, tr)))
+            Ok(Some((bc_out, tr, dig_out)))
         };
         let tcs = fetch_one(
             cmd.tcs_program,
@@ -495,7 +495,7 @@ impl VkMaxwell3dSink {
             &[],
             "maxwell3d_tes_translate_failed",
         )?;
-        let written = tes.as_ref().map_or(vertex_outputs, |(_, tr)| {
+        let written = tes.as_ref().map_or(vertex_outputs, |(_, tr, _)| {
             tr.resources.output_attrs.as_slice()
         });
         let gs = fetch_one(
@@ -507,7 +507,7 @@ impl VkMaxwell3dSink {
         )?;
         let passthrough = gs
             .as_ref()
-            .map_or_default(|(bc, _)| passthrough_words(bc, written, cmd.attribute_skip_mask));
+            .map_or_default(|(bc, _, _)| passthrough_words(bc, written, cmd.attribute_skip_mask));
         // Task and mesh are the first and last stages of a mesh pipeline, so the mesh program goes
         // where a geometry program would.
         let out = if mesh.is_some() {

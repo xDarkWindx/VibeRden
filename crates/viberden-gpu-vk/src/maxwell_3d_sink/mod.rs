@@ -170,8 +170,12 @@ use worker::{
 };
 use zpass_reports::ZPassReports;
 
-/// Bytecode of a stage and its translation.
-type TranslatedStage = (Arc<[u8]>, Arc<TranslateResult>);
+/// Bytecode of a stage, its translation, and its precomputed bytecode digest.
+type TranslatedStage = (
+    Arc<[u8]>,
+    Arc<TranslateResult>,
+    Option<viberden_shader::ShaderBytecodeDigest>,
+);
 
 /// The pages are held so that no others can get their address, by which they are told apart.
 type ValidatedSurface = (

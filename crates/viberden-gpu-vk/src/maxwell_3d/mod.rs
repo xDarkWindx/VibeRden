@@ -360,6 +360,9 @@ const fn finished_err() -> E {
 
 struct LocalPipelineCacheEntry {
     vs_digest: ShaderBytecodeDigest,
+    tcs_digest: Option<ShaderBytecodeDigest>,
+    tes_digest: Option<ShaderBytecodeDigest>,
+    gs_digest: Option<ShaderBytecodeDigest>,
     fs_digest: ShaderBytecodeDigest,
     target_formats: [Option<MaxwellRtFormat>; MAX_COLOR_ATTACHMENTS],
     target_format_len: u8,
@@ -372,6 +375,7 @@ struct LocalPipelineCacheEntry {
     blend_states: [BlendState; MAX_COLOR_ATTACHMENTS],
     blend_state_len: u8,
     rasterizer_state: RasterizerState,
+    xfb: Option<Arc<viberden_shader::XfbConfig>>,
     pipe: Arc<Maxwell3dVkPipeline>,
 }
 

@@ -45,7 +45,7 @@ impl DrawnLayers {
         let (last, passed_on) = match optional {
             Some(stages) => {
                 let last = stages.gs.as_ref().or(stages.tes.as_ref());
-                (last.map_or(vertex, |(_, tr)| tr), stages.passthrough)
+                (last.map_or(vertex, |(_, tr, _)| tr), stages.passthrough)
             }
             None => (vertex, AttributeWords::default()),
         };

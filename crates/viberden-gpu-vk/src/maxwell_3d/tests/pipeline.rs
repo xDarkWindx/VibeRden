@@ -2199,3 +2199,90 @@ fn only_a_geometry_program_that_writes_no_vertex_leaves_the_fragment_program_out
     let mesh = Maxwell3dTopology::MeshGroups { task: false };
     assert!(!nothing_is_emitted(mesh, Some(&silent)));
 }
+
+#[test]
+fn pipeline_key_with_optional_stage_digests_matches_bytecode_parsed_key() {
+    use super::super::pipeline::compute_pipeline_key_with_depth_policy_and_digests;
+    use viberden_shader::{
+        MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest, TranslateConfig,
+    };
+
+    let vs = vs_passthrough_pos();
+    let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+    let mut gs = vs.clone();
+    // Rewrite SPH shader type field to Geometry (stage 4 in bits 10..12 of word 0: 4 << 10).
+    let w0_slice = gs.get_mut(..4).expect("gs header word 0");
+    let w0 = u32::from_le_bytes([w0_slice[0], w0_slice[1], w0_slice[2], w0_slice[3]]);
+    let new_w0 = (w0 & !(0x7 << 10)) | (4 << 10);
+    w0_slice.copy_from_slice(&new_w0.to_le_bytes());
+
+    let digest_of = |bc: &[u8]| {
+        let hdr = MaxwellHeader::parse(bc).expect("parse header");
+        let code = bc.get(MAXWELL_HEADER_BYTES..).expect("shader code");
+        ShaderBytecodeDigest::compute(code, hdr.stage, &hdr.raw)
+    };
+    let vs_d = digest_of(&vs);
+    let gs_d = digest_of(&gs);
+    let fs_d = digest_of(&fs);
+    let fmts = [Some(MaxwellRtFormat::A8B8G8R8Unorm)];
+    let layout = pos_only_layout();
+    let blends = [BlendState::default()];
+    let rast = RasterizerState::default();
+    let limits = test_device_limits();
+    let tc = TranslateConfig::default();
+
+    let key_parsed = compute_pipeline_key_with_depth_policy_and_digests(
+        &vs,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&gs),
+        None,
+        &fs,
+        None,
+        &fmts,
+        MaxwellDepthFormat::D32SfloatS8Uint,
+        Maxwell3dTopology::TriangleList,
+        &layout,
+        DepthState::default(),
+        StencilState::default(),
+        &blends,
+        &rast,
+        &limits,
+        &tc,
+        viberden_policy::DepthD24EarlyZMode::EarlyZPreserved,
+        crate::Maxwell3dSampleCount::S1,
+        None,
+    )
+    .expect("parsed key");
+    let key_digest = compute_pipeline_key_with_depth_policy_and_digests(
+        &vs,
+        Some(vs_d),
+        None,
+        None,
+        None,
+        None,
+        Some(&gs),
+        Some(gs_d),
+        &fs,
+        Some(fs_d),
+        &fmts,
+        MaxwellDepthFormat::D32SfloatS8Uint,
+        Maxwell3dTopology::TriangleList,
+        &layout,
+        DepthState::default(),
+        StencilState::default(),
+        &blends,
+        &rast,
+        &limits,
+        &tc,
+        viberden_policy::DepthD24EarlyZMode::EarlyZPreserved,
+        crate::Maxwell3dSampleCount::S1,
+        None,
+    )
+    .expect("digest key");
+    assert_eq!(key_parsed, key_digest);
+    assert!(key_digest.gs_cache_key.is_some());
+}

@@ -1368,7 +1368,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let last_geo_outputs = opt_stages
             .as_ref()
             .and_then(|o| o.gs.as_ref().or(o.tes.as_ref()))
-            .map_or(vs_tr.resources.output_attrs.as_slice(), |(_, tr)| {
+            .map_or(vs_tr.resources.output_attrs.as_slice(), |(_, tr, _)| {
                 tr.resources.output_attrs.as_slice()
             });
         let fixed_point_size_bits = resolve_fixed_point_size_bits(topology, cmd, last_geo_outputs);

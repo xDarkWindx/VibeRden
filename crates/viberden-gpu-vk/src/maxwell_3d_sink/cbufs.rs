@@ -412,13 +412,14 @@ pub(crate) struct CbufReadCache {
     pub(super) inline_page_epochs: InlinePageEpochTable,
     pub(super) zero_cbufs: FxHashMap<usize, (Arc<[u8]>, u64)>,
     pub(super) zero_inline_ids: FxHashMap<usize, u64>,
-    pub(super) native_root_cache: Vec<(
-        u32,
-        usize,
-        [u32; NativeRootTables::WORDS_PER_TABLE],
-        CbufData,
-        u64,
-    )>,
+    pub(super) native_root_cache: Box<
+        [Option<(
+            usize,
+            [u32; NativeRootTables::WORDS_PER_TABLE],
+            CbufData,
+            u64,
+        )>; NativeRootTables::COUNT],
+    >,
     pub(super) read_scratch: Vec<u8>,
     pub(super) next_cbuf_id: u64,
     pub(super) zero_cbuf_16_id: u64,
@@ -440,7 +441,7 @@ impl Default for CbufReadCache {
             inline_page_epochs: InlinePageEpochTable::default(),
             zero_cbufs: FxHashMap::default(),
             zero_inline_ids: FxHashMap::default(),
-            native_root_cache: Vec::new(),
+            native_root_cache: Box::new(std::array::from_fn(|_| None)),
             read_scratch: Vec::new(),
             next_cbuf_id: 0,
             zero_cbuf_16_id: 0,
@@ -1080,29 +1081,29 @@ impl CbufReadCache {
                         ));
                     }
                 }
-                let region_write_epoch = checked_reg_ep
-                    .unwrap_or_else(|| entry.region_write_epoch_now(address, read_usize, bus));
-                checked_reg_ep = Some(region_write_epoch);
-                if let Some(stamps) = entry.page_stamps.as_deref()
-                    && bus.validate_gpu_page_epochs(stamps)
-                {
-                    entry.global_write_epoch = global_ep;
-                    if let Some(ni) = cur_non_inline {
-                        entry.non_inline_write_epoch = ni;
+                if let Some(stamps) = entry.page_stamps.as_deref() {
+                    let region_write_epoch = checked_reg_ep
+                        .unwrap_or_else(|| entry.region_write_epoch_now(address, read_usize, bus));
+                    checked_reg_ep = Some(region_write_epoch);
+                    if bus.validate_gpu_page_epochs(stamps) {
+                        entry.global_write_epoch = global_ep;
+                        if let Some(ni) = cur_non_inline {
+                            entry.non_inline_write_epoch = ni;
+                        }
+                        entry.inline_page_seq = cur_inline_seq;
+                        entry.armed_invalidation_epoch = cur_armed;
+                        entry.armed_region_epoch = armed_region_epoch;
+                        entry.submit_seq = cur_submit_seq;
+                        entry.region_write_epoch = region_write_epoch;
+                        entry.consecutive_misses = 0;
+                        return Ok((
+                            entry.bytes.clone(),
+                            entry.cbuf_id,
+                            entry.zeroed_any,
+                            true,
+                            false,
+                        ));
                     }
-                    entry.inline_page_seq = cur_inline_seq;
-                    entry.armed_invalidation_epoch = cur_armed;
-                    entry.armed_region_epoch = armed_region_epoch;
-                    entry.submit_seq = cur_submit_seq;
-                    entry.region_write_epoch = region_write_epoch;
-                    entry.consecutive_misses = 0;
-                    return Ok((
-                        entry.bytes.clone(),
-                        entry.cbuf_id,
-                        entry.zeroed_any,
-                        true,
-                        false,
-                    ));
                 }
             }
             // Promote truly static >= 16-byte constant buffers (unchanged across >= 120 submits,
@@ -1142,8 +1143,16 @@ impl CbufReadCache {
             // before the pages are watched: a store is told of and ends the watch before it is
             // done, so that the bytes that are read here may lack it.
             let cur_non_inline = cur_non_inline.unwrap_or(global_ep);
-            let mut region_write_epoch = checked_reg_ep
-                .unwrap_or_else(|| entry.region_write_epoch_now(address, read_usize, bus));
+            let mut region_write_epoch = if let Some(ep) = checked_reg_ep {
+                ep
+            } else if !can_trust_epochs
+                && entry.phys_region_idx.is_none()
+                && entry.consecutive_misses >= 2
+            {
+                None
+            } else {
+                entry.region_write_epoch_now(address, read_usize, bus)
+            };
             // Zero-copy physical fast path when the entry's single-span mapping (full range or
             // mapped prefix + unmapped zero tail) is still valid: compares directly against
             // physical guest DRAM via `bytes_equal_physical` (skipping GMMU walks and
@@ -1853,11 +1862,18 @@ fn fetch_stage_cbufs_cached(
             })?;
             let len = min_usize.max(NativeRootTables::SIZE_BYTES);
             let words_opt = native_root_tables.and_then(|rt| rt.data(cbuf.binding));
+            let rt_slot_idx = usize::try_from(
+                cbuf.binding.saturating_sub(NativeRootTables::FIRST_BANK),
+            )
+            .ok();
             if let Some(words) = words_opt
-                && let Some((_, _, _, cached, cid)) = cbuf_cache
+                && let Some(slot_idx) = rt_slot_idx
+                && let Some((l, w, cached, cid)) = cbuf_cache
                     .native_root_cache
-                    .iter()
-                    .find(|(b, l, w, _, _)| *b == cbuf.binding && *l == len && w == words)
+                    .get(slot_idx)
+                    .and_then(Option::as_ref)
+                && *l == len
+                && w == words
             {
                 out.push((stage, cbuf.binding, cached.clone()));
                 out_ids.push(*cid);
@@ -1884,30 +1900,15 @@ fn fetch_stage_cbufs_cached(
             } else {
                 cbuf_cache.alloc_shared_scratch_from_pool(len)
             };
-            let cid = if let Some(words) = words_opt {
+            let cid = if let Some(words) = words_opt
+                && let Some(slot_idx) = rt_slot_idx
+                && slot_idx < cbuf_cache.native_root_cache.len()
+            {
                 let id = cbuf_cache.alloc_id();
-                if let Some(slot) = cbuf_cache
-                    .native_root_cache
-                    .iter_mut()
-                    .find(|(b, _, _, _, _)| *b == cbuf.binding)
-                {
-                    slot.1 = len;
-                    slot.2 = *words;
-                    slot.3 = data.clone();
-                    slot.4 = id;
-                    id
-                } else if cbuf_cache.native_root_cache.len() < NativeRootTables::COUNT {
-                    cbuf_cache.native_root_cache.push((
-                        cbuf.binding,
-                        len,
-                        *words,
-                        data.clone(),
-                        id,
-                    ));
-                    id
-                } else {
-                    0
+                if let Some(slot) = cbuf_cache.native_root_cache.get_mut(slot_idx) {
+                    *slot = Some((len, *words, data.clone(), id));
                 }
+                id
             } else {
                 0
             };

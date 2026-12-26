@@ -2869,7 +2869,6 @@ impl<T, L> HostMemory<T, L> {
         let mut state = self.lock_gate()?;
         let owner = ProducerOwner::Image(image_handle);
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
-        let stamps_before = state.ledger.armed_invalidation_epoch();
         let (whole_page, batch) = state.ledger.mark_gpu_producer_whole_page_if_unwatched(
             owner,
             page_paddr,
@@ -2878,32 +2877,63 @@ impl<T, L> HostMemory<T, L> {
             work_seq,
             fence_seq,
         )?;
-        let mut changed_pages: Vec<PageIndex> = Vec::new();
+        let mut changed_stack = [PageIndex::new(0); 8];
+        let mut changed_len = 0usize;
+        let mut changed_overflow: Vec<PageIndex> = Vec::new();
         for tr in batch.transitions() {
             let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
             let count = tr.host_page_count.saturating_mul(guest_per_host);
             for idx in p0..p0.saturating_add(count) {
-                changed_pages.push(PageIndex::new(idx));
+                let pg = PageIndex::new(idx);
+                if changed_overflow.is_empty()
+                    && let Some(slot) = changed_stack.get_mut(changed_len)
+                {
+                    *slot = pg;
+                    changed_len = changed_len.saturating_add(1);
+                } else {
+                    if changed_overflow.is_empty() {
+                        changed_overflow
+                            .extend_from_slice(changed_stack.get(..changed_len).unwrap_or(&[]));
+                    }
+                    changed_overflow.push(pg);
+                }
             }
         }
-        if !changed_pages.is_empty()
+        if (changed_len > 0 || !changed_overflow.is_empty())
             && let Some(binding) = &self.fastmem
         {
             sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
-            changed_pages.sort_unstable();
-            changed_pages.dedup();
             let reserved_pages = self.trapped_reservation_pages();
+            let changed_slice = if !changed_overflow.is_empty() {
+                changed_overflow.sort_unstable();
+                changed_overflow.dedup();
+                changed_overflow.as_slice()
+            } else {
+                let s = changed_stack.get_mut(..changed_len).unwrap_or(&mut []);
+                s.sort_unstable();
+                let mut write = 0usize;
+                for read in 0..s.len() {
+                    if write == 0 || s.get(read) != s.get(write.saturating_sub(1)) {
+                        if let Some(&val) = s.get(read)
+                            && let Some(dst) = s.get_mut(write)
+                        {
+                            *dst = val;
+                        }
+                        write = write.saturating_add(1);
+                    }
+                }
+                s.get(..write).unwrap_or(&[])
+            };
             sync_shared_fastmem_for_physical_pages(
                 binding,
                 &self.device_memory,
                 &state.ledger,
                 &reserved_pages,
-                &changed_pages,
+                changed_slice,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
             )?;
         }
-        let _ = stamps_before;
         if whole_page {
             self.bump_region_write_epochs(
                 &mut state.ledger,

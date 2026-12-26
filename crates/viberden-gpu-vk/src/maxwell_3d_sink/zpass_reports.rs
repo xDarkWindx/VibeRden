@@ -23,12 +23,23 @@ const PAGE_BYTES: u64 = 0x1000;
 /// Pages with an id of their own. Reports on any further page are written at once.
 const MAX_REPORT_PAGES: usize = 1 << 16;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedReportPage {
+    frame: u64,
+    page_id: u64,
+    gmmu_gen: u64,
+    host_epoch: u64,
+    report_gen: (u64, u64),
+}
+
 /// Counter the worker was told to add to, and the ids of the pages that got reports.
 #[derive(Default)]
 pub(super) struct ZPassReports {
     selected: Option<ChannelHandle>,
     page_ids: FxHashMap<(u64, u64), u64>,
     page_overlap_gens: FxHashMap<u64, u64>,
+    last_cached: Option<(u64, CachedReportPage)>,
+    page_cache: FxHashMap<u64, CachedReportPage>,
 }
 
 impl ZPassReports {
@@ -36,6 +47,65 @@ impl ZPassReports {
     pub(super) fn on_worker_reset(&mut self) {
         self.selected = None;
         self.page_overlap_gens.clear();
+        self.last_cached = None;
+        self.page_cache.clear();
+    }
+
+    #[inline]
+    fn lookup_cached_page(
+        &mut self,
+        page_va: u64,
+        gmmu_gen: Option<u64>,
+        host_epoch: Option<u64>,
+        report_gen: (u64, u64),
+    ) -> Option<(u64, u64)> {
+        let (Some(gmmu_gen), Some(host_epoch)) = (gmmu_gen, host_epoch) else {
+            return None;
+        };
+        if let Some((cached_va, entry)) = self.last_cached
+            && cached_va == page_va
+            && entry.gmmu_gen == gmmu_gen
+            && entry.host_epoch == host_epoch
+            && entry.report_gen == report_gen
+        {
+            return Some((entry.frame, entry.page_id));
+        }
+        let &entry = self.page_cache.get(&page_va)?;
+        if entry.gmmu_gen == gmmu_gen
+            && entry.host_epoch == host_epoch
+            && entry.report_gen == report_gen
+        {
+            self.last_cached = Some((page_va, entry));
+            return Some((entry.frame, entry.page_id));
+        }
+        None
+    }
+
+    #[inline]
+    fn store_cached_page(
+        &mut self,
+        page_va: u64,
+        frame: u64,
+        page_id: u64,
+        gmmu_gen: Option<u64>,
+        host_epoch: Option<u64>,
+        report_gen: (u64, u64),
+    ) {
+        let (Some(gmmu_gen), Some(host_epoch)) = (gmmu_gen, host_epoch) else {
+            return;
+        };
+        let entry = CachedReportPage {
+            frame,
+            page_id,
+            gmmu_gen,
+            host_epoch,
+            report_gen,
+        };
+        if self.page_cache.len() >= 1024 && !self.page_cache.contains_key(&page_va) {
+            self.page_cache.clear();
+        }
+        self.page_cache.insert(page_va, entry);
+        self.last_cached = Some((page_va, entry));
     }
 
     fn should_advance_work_seq(
@@ -128,27 +198,41 @@ impl VkMaxwell3dSink {
         if end > PAGE_BYTES {
             return Ok(false);
         }
-        let phys = self.phys_range_cache.resolve_slice(
-            GpuVAddr::new(page_va),
-            ByteLen::new(PAGE_BYTES),
-            &*bus,
-        )?;
-        let &[(frame, PAGE_BYTES)] = phys else {
-            return Ok(false);
+        let gmmu_gen = bus.gmmu_mapping_generation();
+        let host_epoch = bus.host_mapping_epoch();
+        let report_gen = self.dirty_ssbos.report_state_gen();
+        let (frame, page) = if let Some((cached_frame, cached_page)) = self
+            .zpass_reports
+            .lookup_cached_page(page_va, gmmu_gen, host_epoch, report_gen)
+        {
+            (cached_frame, cached_page)
+        } else {
+            let phys = self.phys_range_cache.resolve_slice(
+                GpuVAddr::new(page_va),
+                ByteLen::new(PAGE_BYTES),
+                &*bus,
+            )?;
+            let &[(frame, PAGE_BYTES)] = phys else {
+                return Ok(false);
+            };
+            let page = match report.value {
+                Maxwell3dReportValue::ZPass(_) => self.zpass_reports.page_id((page_va, frame)),
+                // Only waits when the page does: writing it at once would make this thread wait for
+                // the draws that the reports beside it count.
+                Maxwell3dReportValue::Known(_) => {
+                    self.zpass_reports.known_page_id((page_va, frame))
+                }
+            };
+            let Some(page) = page else {
+                return Ok(false);
+            };
+            self.zpass_reports
+                .store_cached_page(page_va, frame, page, gmmu_gen, host_epoch, report_gen);
+            (frame, page)
         };
-        let (page, must_be_there) = match report.value {
-            Maxwell3dReportValue::ZPass(_) => (self.zpass_reports.page_id((page_va, frame)), false),
-            // Only waits when the page does: writing it at once would make this thread wait for the
-            // draws that the reports beside it count.
-            Maxwell3dReportValue::Known(_) => {
-                (self.zpass_reports.known_page_id((page_va, frame)), true)
-            }
-        };
-        let Some(page) = page else {
-            return Ok(false);
-        };
+        let must_be_there = matches!(report.value, Maxwell3dReportValue::Known(_));
         // Bytes the GPU wrote there before the report must reach memory first.
-        if self.dirty_surfaces.overlaps(&phys) {
+        if self.dirty_surfaces.overlaps(&[(frame, PAGE_BYTES)]) {
             return Ok(false);
         }
         let Ok(offset) = u16::try_from(start) else {
@@ -266,5 +350,48 @@ mod tests {
         // Worker reset clears tracked overlap gens.
         reports.on_worker_reset();
         assert!(reports.should_advance_work_seq(page, false, false, 4));
+    }
+
+    #[test]
+    fn zpass_report_page_cache_validates_mapping_and_report_state_gens() {
+        let mut reports = ZPassReports::default();
+        let va = 0x10_0000;
+        let frame = 0x20_0000;
+        let page = reports.page_id((va, frame)).unwrap();
+        let rgen = (1, 1);
+
+        // Cache hit succeeds with matching mapping and report-state generations.
+        reports.store_cached_page(va, frame, page, Some(10), Some(20), rgen);
+        assert_eq!(
+            reports.lookup_cached_page(va, Some(10), Some(20), rgen),
+            Some((frame, page))
+        );
+        // Unknown mapping epochs never hit cache.
+        assert_eq!(reports.lookup_cached_page(va, None, Some(20), rgen), None);
+        assert_eq!(reports.lookup_cached_page(va, Some(10), None, rgen), None);
+        // Remap (`gmmu_gen` or `host_epoch` bump) invalidates cache.
+        assert_eq!(
+            reports.lookup_cached_page(va, Some(11), Some(20), rgen),
+            None
+        );
+        assert_eq!(
+            reports.lookup_cached_page(va, Some(10), Some(21), rgen),
+            None
+        );
+        // Landing/replacement (`inval_gen`) or narrowing (`report_narrow_gen`) invalidates cache.
+        assert_eq!(
+            reports.lookup_cached_page(va, Some(10), Some(20), (2, 1)),
+            None
+        );
+        assert_eq!(
+            reports.lookup_cached_page(va, Some(10), Some(20), (1, 2)),
+            None
+        );
+        // Worker reset clears cache completely.
+        reports.on_worker_reset();
+        assert_eq!(
+            reports.lookup_cached_page(va, Some(10), Some(20), rgen),
+            None
+        );
     }
 }

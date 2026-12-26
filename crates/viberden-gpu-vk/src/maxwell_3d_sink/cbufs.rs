@@ -479,7 +479,8 @@ pub(super) struct CbufCacheEntry {
     clean_submits: u16,
     last_clean_frame: u64,
     clean_frames: u8,
-    arm_blocked: bool,
+    arm_strikes: u8,
+    last_arm_inval_frame: u64,
 }
 
 impl CbufCacheEntry {
@@ -1106,14 +1107,20 @@ impl CbufReadCache {
                     }
                 }
             }
-            // Promote truly static >= 16-byte constant buffers (unchanged across >= 120 submits,
-            // i.e. ~20+ frames) to RO-armed tracking BEFORE reading RAM. Never arm dynamic or
-            // per-frame CBs (which can stay clean for 5+ submits within a single multi-submit
-            // frame), and permanently block re-arming once an armed CB's page is written by the CPU
-            // so `armed_invalidation_epoch` never thrashes under fastmem.
+            // Promote truly static >= 16-byte constant buffers to RO-armed tracking BEFORE reading
+            // RAM. Never arm dynamic or per-frame CBs. When an armed CB is invalidated by a write
+            // (possibly false sharing on a neighboring slot), use a 3-strike cooldown (60 frames)
+            // instead of permanently disabling RO tracking on the first hit; declined arms
+            // (`Ok(None)`) stay permanently blocked (`u8::MAX`).
+            if entry.arm_strikes >= 3
+                && entry.arm_strikes < u8::MAX
+                && cur_frame.saturating_sub(entry.last_arm_inval_frame) >= 60
+            {
+                entry.arm_strikes = 0;
+            }
             let mut newly_armed: Option<ArmedPages> = None;
             if !is_armed
-                && !entry.arm_blocked
+                && entry.arm_strikes < 3
                 && !entry.zeroed_any
                 && cur_armed.is_some()
                 && !same_submit
@@ -1134,7 +1141,8 @@ impl CbufReadCache {
                         newly_armed = Some((Arc::from(stamps), pre_arm_armed, pre_arm_reg_armed));
                     }
                     Ok(_) => {
-                        entry.arm_blocked = true;
+                        entry.arm_strikes = u8::MAX;
+                        entry.last_arm_inval_frame = cur_frame;
                     }
                     Err(_) => {}
                 }
@@ -1201,7 +1209,10 @@ impl CbufReadCache {
                         entry.armed_invalidation_epoch = None;
                         entry.armed_region_epoch = None;
                         Self::reset_clean_observations(entry);
-                        entry.arm_blocked = true;
+                        if entry.arm_strikes < 3 {
+                            entry.arm_strikes = entry.arm_strikes.saturating_add(1).min(3);
+                        }
+                        entry.last_arm_inval_frame = cur_frame;
                     }
                     entry.global_write_epoch = global_ep;
                     entry.non_inline_write_epoch = cur_non_inline;
@@ -1287,12 +1298,15 @@ impl CbufReadCache {
                         entry.armed_region_epoch = pre_arm_reg_armed;
                     } else if is_armed {
                         // Armed pages were invalidated/disarmed even though bytes ended up equal:
-                        // this page shares writes with CPU data, so stop re-arming it.
+                        // count a strike toward the 3-strike cooldown instead of permanent block.
                         entry.page_stamps = None;
                         entry.armed_invalidation_epoch = None;
                         entry.armed_region_epoch = None;
                         Self::reset_clean_observations(entry);
-                        entry.arm_blocked = true;
+                        if entry.arm_strikes < 3 {
+                            entry.arm_strikes = entry.arm_strikes.saturating_add(1).min(3);
+                        }
+                        entry.last_arm_inval_frame = cur_frame;
                     }
                     entry.global_write_epoch = global_ep;
                     entry.non_inline_write_epoch = cur_non_inline;
@@ -1356,7 +1370,10 @@ impl CbufReadCache {
                 entry.consecutive_misses = next_miss;
                 Self::reset_clean_observations(entry);
                 if is_armed {
-                    entry.arm_blocked = true;
+                    if entry.arm_strikes < 3 {
+                        entry.arm_strikes = entry.arm_strikes.saturating_add(1).min(3);
+                    }
+                    entry.last_arm_inval_frame = cur_frame;
                 }
                 return Ok((data, cid, zeroed_any, false, false));
             }
@@ -1430,7 +1447,8 @@ impl CbufReadCache {
                 clean_submits: 0,
                 last_clean_frame: cur_frame,
                 clean_frames: 0,
-                arm_blocked: false,
+                arm_strikes: 0,
+                last_arm_inval_frame: 0,
             };
             let stored_idx = if let Some(&existing_idx) = self.key_to_slot.get(&key) {
                 if let Some(slot) = self.slab.get_mut(existing_idx) {
@@ -3231,27 +3249,50 @@ mod inline_coherence_tests {
             .expect("armed cross-submit hit");
         assert!(armed_hit && id_armed_hit == id1);
 
-        // CPU write invalidates the armed page -> sets `arm_blocked = true`; 125 subsequent clean
-        // submits must NOT re-arm it.
-        bus.ram[..64].fill(0x33);
-        bus.global_ep = 2;
-        bus.non_inline_ep = 2;
-        bus.armed_ep = 2;
-        bus.region_ep_0 = 2;
-        bus.page_epoch = 2;
-        cache.on_submit_boundary();
-        let ep2 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
-        let (_, id2, _, _, _) = cache
-            .read_cached_tracked_with_epochs(va, 64, 64, ep2, Some(false), &mut bus)
-            .expect("armed invalidated");
-        assert_ne!(id2, id1);
-        for _ in 0..125 {
+        // CPU write invalidates the armed page -> strike 1/3 (still recovers after clean
+        // observations); two more invalidations reach the 3-strike cap and block re-arming until
+        // >= 60 frames elapse.
+        for strike in 1..=3u64 {
+            bus.ram[..64].fill(0x30u8.saturating_add(strike as u8));
+            bus.global_ep = 1u64.saturating_add(strike);
+            bus.non_inline_ep = 1u64.saturating_add(strike);
+            bus.armed_ep = 1u64.saturating_add(strike);
+            bus.region_ep_0 = 1u64.saturating_add(strike);
+            bus.page_epoch = 1u64.saturating_add(strike);
+            cache.on_submit_boundary();
+            let ep_s = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+            let _ = cache
+                .read_cached_tracked_with_epochs(va, 64, 64, ep_s, Some(false), &mut bus)
+                .expect("armed invalidated");
+            for _ in 0..125 {
+                cache.on_submit_boundary();
+                let _ = cache
+                    .read_cached_tracked_with_epochs(va, 64, 64, ep_s, Some(false), &mut bus)
+                    .expect("post-invalidation clean submit");
+            }
+            if strike < 3 {
+                assert_eq!(
+                    bus.arm_calls.load(Ordering::Relaxed),
+                    usize::try_from(strike.saturating_add(1)).unwrap()
+                );
+            } else {
+                // At 3 strikes, stays blocked while < 60 frames have elapsed.
+                assert_eq!(bus.arm_calls.load(Ordering::Relaxed), 3);
+            }
+        }
+        // Advancing >= 60 frames clears the 3-strike cooldown; after >= 3 clean frames it re-arms.
+        for _ in 0..60 {
+            cache.dirty_ssbos.on_frame_presented();
+        }
+        let ep_cool = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        for _ in 0..5 {
+            cache.dirty_ssbos.on_frame_presented();
             cache.on_submit_boundary();
             let _ = cache
-                .read_cached_tracked_with_epochs(va, 64, 64, ep2, Some(false), &mut bus)
-                .expect("post-block clean submit");
+                .read_cached_tracked_with_epochs(va, 64, 64, ep_cool, Some(false), &mut bus)
+                .expect("cooldown re-arm");
         }
-        assert_eq!(bus.arm_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.arm_calls.load(Ordering::Relaxed), 4);
     }
 
     #[test]

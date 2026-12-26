@@ -303,16 +303,17 @@ pub struct StorageImageBinding {
     pub writable: bool,
 }
 
-/// Proven upper bound on bytes written relative to an SSBO's guest base pointer.
+/// Proven upper and lower bounds on bytes written relative to an SSBO's guest base pointer.
 ///
 /// When `bounded` is `true`, every store or atomic to this SSBO across all invocations of a
 /// compute dispatch writes strictly within
-/// `[0, const_end + sum(local_stride[i] * (block[i] - 1)) + sum(group_stride[i] * (grid[i] - 1)))`.
+/// `[const_start, const_end + sum(local_stride[i] * (block[i] - 1)) + sum(group_stride[i] * (grid[i] - 1)))`.
 /// When `bounded` is `false`, the write reach is unproven and callers must treat the full bound
 /// range as conservatively dirty.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SsboWriteExtent {
     pub bounded: bool,
+    pub const_start: u32,
     pub const_end: u32,
     pub local_stride: [u32; 3],
     pub group_stride: [u32; 3],
@@ -352,6 +353,19 @@ impl SsboWriteExtent {
         Some(total)
     }
 
+    /// Resolves the proven `[start, end)` byte span above the guest base pointer for a dispatch.
+    /// When `end` exceeds `u32::MAX`, `start` falls back to `0` to guard against `u32` wrap.
+    #[must_use]
+    pub fn resolve_span(self, block: [u32; 3], grid: Option<[u32; 3]>) -> Option<(u64, u64)> {
+        let end = self.resolve_bytes(block, grid)?;
+        let start = if end > u64::from(u32::MAX) {
+            0
+        } else {
+            u64::from(self.const_start).min(end)
+        };
+        Some((start, end))
+    }
+
     /// The bytes above the guest base pointer that every invocation of a draw stays within. `None`
     /// when what the program writes depends on which invocation it is: a draw has no `block` or
     /// `grid` to resolve that with.
@@ -361,13 +375,14 @@ impl SsboWriteExtent {
         (self.bounded && same).then_some(u64::from(self.const_end))
     }
 
-    /// Combines two write extents for the same SSBO by taking the component-wise maximum;
-    /// if either side is unproven, the result is unproven.
+    /// Combines two write extents for the same SSBO by taking the minimum start and component-wise
+    /// maximum end/strides; if either side is unproven, the result is unproven.
     #[must_use]
     pub const fn merge(self, other: Self) -> Self {
         if !self.bounded || !other.bounded {
             return Self {
                 bounded: false,
+                const_start: 0,
                 const_end: 0,
                 local_stride: [0; 3],
                 group_stride: [0; 3],
@@ -375,6 +390,11 @@ impl SsboWriteExtent {
         }
         Self {
             bounded: true,
+            const_start: if self.const_start <= other.const_start {
+                self.const_start
+            } else {
+                other.const_start
+            },
             const_end: if self.const_end >= other.const_end {
                 self.const_end
             } else {

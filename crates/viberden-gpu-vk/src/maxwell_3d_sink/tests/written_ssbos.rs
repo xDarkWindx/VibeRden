@@ -17,7 +17,7 @@ use super::super::dirty_records::PIECE_BYTES;
 use super::super::dirty_ssbo::ssbo_producer_id;
 use super::super::ssbo_cache::SsboContentCache;
 use super::super::ssbos::{
-    FetchedDrawSsbos, SsboBytes, SsboRangeOwner, StageSsboAcc, WrittenSlice,
+    FetchedDrawSsbos, SsboBytes, SsboRangeOwner, StageDirtySpan, StageSsboAcc, WrittenSlice,
     coalesce_overlapping_va_ssbos, fetch_all_draw_ssbos_recorded_into,
     fetch_stage_ssbos_with_root_tables, trim_greedy_draw_ssbos_against_non_ssbos,
 };
@@ -941,7 +941,10 @@ fn what_each_invocation_writes_of_its_own_counts_as_the_whole_buffer() {
             None,
         )
         .unwrap();
-        acc.dirty_spans[0].1 - acc.dirty_spans[0].0
+        match acc.dirty_spans[0] {
+            StageDirtySpan::Range(s, e) => e - s,
+            other => panic!("expected Range, got {other:?}"),
+        }
     };
     let same = SsboWriteExtent {
         bounded: true,
@@ -1014,7 +1017,10 @@ fn two_of_one_window(contents: [u64; 2]) -> FetchedDrawSsbos {
             (range(0x1300, 0x1000), true),
         ],
         min_ends: vec![0x1180, 0x1380],
-        dirty_spans: vec![(0, 0), (0x1340, 0x2300)],
+        dirty_spans: vec![
+            StageDirtySpan::Fallback,
+            StageDirtySpan::Range(0x1340, 0x2300),
+        ],
         keep_writes_on_gpu: true,
         ..StageSsboAcc::default()
     };

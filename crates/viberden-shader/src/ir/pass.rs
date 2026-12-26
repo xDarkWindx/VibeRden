@@ -784,6 +784,7 @@ struct WriteExtentTerm {
     pointer: i64,
     exact: bool,
     exact_const: u32,
+    min_const: u32,
     max_extra: u64,
     local: [u64; 3],
     group: [u64; 3],
@@ -795,6 +796,7 @@ impl WriteExtentTerm {
             pointer: 0,
             exact: true,
             exact_const: c,
+            min_const: if c.cast_signed() >= 0 { c } else { 0 },
             max_extra: 0,
             local: [0; 3],
             group: [0; 3],
@@ -806,6 +808,7 @@ impl WriteExtentTerm {
             pointer: 0,
             exact: false,
             exact_const: 0,
+            min_const: 0,
             max_extra: max_val,
             local: [0; 3],
             group: [0; 3],
@@ -828,6 +831,7 @@ impl WriteExtentTerm {
             pointer: 0,
             exact: false,
             exact_const: 0,
+            min_const: 0,
             max_extra,
             local: self.local,
             group: self.group,
@@ -867,10 +871,12 @@ impl WriteExtentTerm {
             *dst = g;
         }
         if self.is_exact_affine() && rhs.is_exact_affine() {
+            let sum = self.exact_const.wrapping_add(rhs.exact_const);
             return Some(Self {
                 pointer,
                 exact: true,
-                exact_const: self.exact_const.wrapping_add(rhs.exact_const),
+                exact_const: sum,
+                min_const: if sum.cast_signed() >= 0 { sum } else { 0 },
                 max_extra: 0,
                 local,
                 group,
@@ -890,6 +896,7 @@ impl WriteExtentTerm {
             pointer,
             exact: false,
             exact_const: 0,
+            min_const: self.min_const.checked_add(rhs.min_const).unwrap_or(0),
             max_extra: total_const,
             local,
             group,
@@ -905,10 +912,12 @@ impl WriteExtentTerm {
             return None;
         }
         if self.is_exact_affine() {
+            let diff = self.exact_const.wrapping_sub(rhs.exact_const);
             return Some(Self {
                 pointer,
                 exact: true,
-                exact_const: self.exact_const.wrapping_sub(rhs.exact_const),
+                exact_const: diff,
+                min_const: if diff.cast_signed() >= 0 { diff } else { 0 },
                 max_extra: 0,
                 local: self.local,
                 group: self.group,
@@ -926,6 +935,9 @@ impl WriteExtentTerm {
                 pointer,
                 exact: false,
                 exact_const: self.exact_const.wrapping_sub(rhs.exact_const),
+                // Reset lower bound when subtracting a constant from a non-exact term so an
+                // intermediate `u32` wrap cannot hide behind a positive lower bound.
+                min_const: 0,
                 ..self
             });
         }
@@ -933,6 +945,9 @@ impl WriteExtentTerm {
     }
 
     fn mul_const(self, factor: u32) -> Option<Self> {
+        if factor == 0 {
+            return Some(Self::constant(0));
+        }
         if self.pointer != 0 || factor.cast_signed() < 0 {
             return None;
         }
@@ -955,10 +970,12 @@ impl WriteExtentTerm {
             *dst = g;
         }
         if self.is_exact_affine() {
+            let prod = self.exact_const.wrapping_mul(factor);
             return Some(Self {
                 pointer: 0,
                 exact: true,
-                exact_const: self.exact_const.wrapping_mul(factor),
+                exact_const: prod,
+                min_const: if prod.cast_signed() >= 0 { prod } else { 0 },
                 max_extra: 0,
                 local,
                 group,
@@ -977,6 +994,7 @@ impl WriteExtentTerm {
             pointer: 0,
             exact: false,
             exact_const: 0,
+            min_const: self.min_const.checked_mul(factor).unwrap_or(0),
             max_extra: total,
             local,
             group,
@@ -1001,6 +1019,7 @@ impl WriteExtentTerm {
             pointer: 0,
             exact: false,
             exact_const: 0,
+            min_const: 0,
             max_extra: c_sum >> shift,
             local,
             group,
@@ -1033,6 +1052,7 @@ impl WriteExtentTerm {
             pointer: self.pointer,
             exact: false,
             exact_const: 0,
+            min_const: self.min_const.min(rhs.min_const),
             max_extra: joined_const,
             local: [
                 self.local[0].max(rhs.local[0]),
@@ -1325,6 +1345,7 @@ impl WriteExtentEval<'_> {
                         pointer: 1,
                         exact: true,
                         exact_const: 0,
+                        min_const: 0,
                         max_extra: 0,
                         local: [0; 3],
                         group: [0; 3],
@@ -1589,8 +1610,14 @@ fn prove_ssbo_write_extents(
                 merged = Some(SsboWriteExtent::default());
                 break;
             };
+            let const_start = if term.is_exact_affine() {
+                term.exact_const
+            } else {
+                term.min_const
+            };
             let ext = SsboWriteExtent {
                 bounded: true,
+                const_start: const_start.min(const_end),
                 const_end,
                 local_stride: [l0, l1, l2],
                 group_stride: [g0, g1, g2],
@@ -2994,6 +3021,161 @@ mod tests {
         collect_resources(&mut p_const, &mut budget).unwrap();
         let ext = p_const.resources.ssbos[0].write_extent;
         assert!(ext.bounded);
+        assert_eq!(ext.const_start, 0x14);
         assert_eq!(ext.const_end, 0x18);
+    }
+
+    #[test]
+    fn write_extent_const_start_exact_and_non_exact_add() {
+        let mut budget = IrPassBudget::new(1024);
+        let mut p = IrProgram::new(ShaderStage::Compute);
+        let blk = p.new_block();
+        let c_base = p.emit(blk, Some(IrType::U32), Inst::ConstU32(0xc0));
+        let unk = p.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 1,
+                byte_offset: 0,
+            },
+        );
+        let c_mask = p.emit(blk, Some(IrType::U32), Inst::ConstU32(0x3f));
+        let bounded = p.emit(blk, Some(IrType::U32), Inst::BitAnd(unk, c_mask));
+        let off = p.emit(blk, Some(IrType::U32), Inst::IAdd(c_base, bounded));
+        let val = p.emit(blk, Some(IrType::U32), Inst::ConstU32(1));
+        p.emit(
+            blk,
+            None,
+            Inst::StoreGlobalU32 {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                byte_offset: off,
+                value: val,
+            },
+        );
+        p.emit(blk, None, Inst::Return);
+        collect_resources(&mut p, &mut budget).unwrap();
+        let ext = p.resources.ssbos[0].write_extent;
+        assert!(ext.bounded);
+        assert_eq!(ext.const_start, 0xc0);
+        assert_eq!(ext.const_end, 0x103);
+    }
+
+    #[test]
+    fn write_extent_const_start_join_and_merge_take_min() {
+        let mut budget = IrPassBudget::new(1024);
+        let mut p = IrProgram::new(ShaderStage::Compute);
+        let blk = p.new_block();
+        let cond = p.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 1,
+                byte_offset: 0,
+            },
+        );
+        let c_a = p.emit(blk, Some(IrType::U32), Inst::ConstU32(0xc0));
+        let c_b = p.emit(blk, Some(IrType::U32), Inst::ConstU32(0x100));
+        let sel = p.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::Select {
+                cond,
+                if_true: c_a,
+                if_false: c_b,
+                ty: IrType::U32,
+            },
+        );
+        let val = p.emit(blk, Some(IrType::U32), Inst::ConstU32(1));
+        p.emit(
+            blk,
+            None,
+            Inst::StoreGlobalU32 {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                byte_offset: sel,
+                value: val,
+            },
+        );
+        p.emit(blk, None, Inst::Return);
+        collect_resources(&mut p, &mut budget).unwrap();
+        let ext = p.resources.ssbos[0].write_extent;
+        assert!(ext.bounded);
+        assert_eq!(ext.const_start, 0xc0);
+        assert_eq!(ext.const_end, 0x104);
+
+        let other = SsboWriteExtent {
+            bounded: true,
+            const_start: 0x40,
+            const_end: 0x80,
+            local_stride: [0; 3],
+            group_stride: [0; 3],
+        };
+        let merged = ext.merge(other);
+        assert!(merged.bounded);
+        assert_eq!(merged.const_start, 0x40);
+        assert_eq!(merged.const_end, 0x104);
+    }
+
+    #[test]
+    fn write_extent_const_start_sub_non_exact_resets_to_zero() {
+        let mut budget = IrPassBudget::new(1024);
+        let mut p = IrProgram::new(ShaderStage::Compute);
+        let blk = p.new_block();
+        let c200 = p.emit(blk, Some(IrType::U32), Inst::ConstU32(0x200));
+        let unk = p.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 1,
+                byte_offset: 0,
+            },
+        );
+        let cmask = p.emit(blk, Some(IrType::U32), Inst::ConstU32(0x1f));
+        let b = p.emit(blk, Some(IrType::U32), Inst::BitAnd(unk, cmask));
+        let s = p.emit(blk, Some(IrType::U32), Inst::IAdd(c200, b));
+        let c40 = p.emit(blk, Some(IrType::U32), Inst::ConstU32(0x40));
+        let off = p.emit(blk, Some(IrType::U32), Inst::ISub(s, c40));
+        let val = p.emit(blk, Some(IrType::U32), Inst::ConstU32(1));
+        p.emit(
+            blk,
+            None,
+            Inst::StoreGlobalU32 {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                byte_offset: off,
+                value: val,
+            },
+        );
+        p.emit(blk, None, Inst::Return);
+        collect_resources(&mut p, &mut budget).unwrap();
+        let ext = p.resources.ssbos[0].write_extent;
+        // `s` is non-exact (`exact_const == 0 < 0x40`), so `sub` returns `None` -> unbounded.
+        assert!(!ext.bounded);
+        // Check `WriteExtentTerm::sub` directly when `exact_const >= rhs.exact_const`.
+        let t = WriteExtentTerm {
+            pointer: 0,
+            exact: false,
+            exact_const: 0x100,
+            min_const: 0x80,
+            max_extra: 0x10,
+            local: [0; 3],
+            group: [0; 3],
+        };
+        let subbed = t.sub(WriteExtentTerm::constant(0x40)).unwrap();
+        assert_eq!(subbed.min_const, 0);
+    }
+
+    #[test]
+    fn write_extent_resolve_span_u32_overflow_clamps_start_to_zero() {
+        let ext = SsboWriteExtent {
+            bounded: true,
+            const_start: 0xc0,
+            const_end: u32::MAX,
+            local_stride: [4, 0, 0],
+            group_stride: [0; 3],
+        };
+        assert_eq!(ext.resolve_span([2, 1, 1], None), Some((0, u64::from(u32::MAX) + 4)));
+        assert_eq!(ext.resolve_span([1, 1, 1], None), Some((0xc0, u64::from(u32::MAX))));
     }
 }

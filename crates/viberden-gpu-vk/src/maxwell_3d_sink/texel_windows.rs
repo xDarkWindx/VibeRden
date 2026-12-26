@@ -151,6 +151,7 @@ mod tests {
             bytes: Vec::new(),
             resident,
             dirty_spans: Vec::new(),
+            dirty_spans_known: false,
             members: vec![(ShaderStage::Compute, 3, 0, 64)],
         };
         let mut fetched = FetchedComputeSsbos {

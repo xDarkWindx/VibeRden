@@ -40,6 +40,7 @@ mod resident_textures;
 mod shader_code;
 mod ssbo_cache;
 mod ssbos;
+pub(crate) use self::ssbos::StageDirtySpan;
 mod stage_memory;
 mod state;
 mod storage_images;

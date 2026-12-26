@@ -20,7 +20,9 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 use super::VkMaxwell3dSink;
 use super::bindless_heap::fetch_bindless_heap;
 use super::captures::CaptureTarget;
-use super::cbufs::fetch_all_draw_cbufs_cached;
+use super::cbufs::{
+    fetch_all_draw_cbufs_cached, resolve_cpu_read_cbuf_mask, split_draw_stage_cpu_read_cbuf_mask,
+};
 use super::clear::{
     clear_color_mask, clear_without_missing_aspects, slice_rt_for_clear_layer,
     slice_zeta_for_clear_layer,
@@ -858,11 +860,27 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     let mut cbufs = std::mem::take(&mut self.scratch_cbufs);
                     let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
                     let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
+                    let vs_cpu_mask = resolve_cpu_read_cbuf_mask(
+                        payload_arc.vs_cpu_read_cbuf_fixed,
+                        payload_arc.vs_cpu_read_uses_bindless,
+                        cmd.bindless_texture_cb_slot,
+                    );
+                    let fs_cpu_mask = resolve_cpu_read_cbuf_mask(
+                        payload_arc.fs_cpu_read_cbuf_fixed,
+                        payload_arc.fs_cpu_read_uses_bindless,
+                        cmd.bindless_texture_cb_slot,
+                    );
+                    let allow_cbuf_memo = self.config.residency_mode != GpuResidencyMode::Verify;
                     let cbuf_res = fetch_all_draw_cbufs_cached(
                         &payload_arc.vs_tr,
                         &payload_arc.fs_tr,
                         None,
                         cmd,
+                        vs_cpu_mask,
+                        fs_cpu_mask,
+                        allow_cbuf_memo.then_some(payload_arc.vs_key).flatten(),
+                        allow_cbuf_memo.then_some(payload_arc.fs_key).flatten(),
+                        Some(&self.perf),
                         bus,
                         &mut self.cbuf_read_cache,
                         Some((
@@ -1392,11 +1410,32 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
         let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
         resident_ubos.clear();
+        let (vs_cpu_read_cbuf_fixed, vs_cpu_read_uses_bindless) =
+            split_draw_stage_cpu_read_cbuf_mask(&vs_tr.resources);
+        let (fs_cpu_read_cbuf_fixed, fs_cpu_read_uses_bindless) =
+            split_draw_stage_cpu_read_cbuf_mask(&fs_tr.resources);
+        let vs_cpu_mask = resolve_cpu_read_cbuf_mask(
+            vs_cpu_read_cbuf_fixed,
+            vs_cpu_read_uses_bindless,
+            cmd.bindless_texture_cb_slot,
+        );
+        let fs_cpu_mask = resolve_cpu_read_cbuf_mask(
+            fs_cpu_read_cbuf_fixed,
+            fs_cpu_read_uses_bindless,
+            cmd.bindless_texture_cb_slot,
+        );
+        let allow_cbuf_memo =
+            self.config.residency_mode != GpuResidencyMode::Verify && opt_stages.is_none();
         let cbuf_res = fetch_all_draw_cbufs_cached(
             &vs_tr,
             &fs_tr,
             opt_stages.as_ref(),
             cmd,
+            vs_cpu_mask,
+            fs_cpu_mask,
+            allow_cbuf_memo.then_some(vs_key).flatten(),
+            allow_cbuf_memo.then_some(fs_key).flatten(),
+            Some(&self.perf),
             bus,
             &mut self.cbuf_read_cache,
             allow_res_ubos.then_some((
@@ -1490,6 +1529,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     p.fs_bytecode = fs_bytecode;
                     p.fs_digest = fs_digest;
                     p.stream_attr_ends = stream_attr_ends;
+                    p.vs_cpu_read_cbuf_fixed = vs_cpu_read_cbuf_fixed;
+                    p.vs_cpu_read_uses_bindless = vs_cpu_read_uses_bindless;
+                    p.fs_cpu_read_cbuf_fixed = fs_cpu_read_cbuf_fixed;
+                    p.fs_cpu_read_uses_bindless = fs_cpu_read_uses_bindless;
                     std::mem::swap(&mut p.vertex_layout, &mut vertex_layout);
                     self.scratch_vertex_layout = vertex_layout;
                     std::mem::swap(&mut p.blend_states, &mut blend_states);
@@ -1507,6 +1550,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         fs_digest,
                         vertex_layout,
                         stream_attr_ends,
+                        vs_cpu_read_cbuf_fixed,
+                        vs_cpu_read_uses_bindless,
+                        fs_cpu_read_cbuf_fixed,
+                        fs_cpu_read_uses_bindless,
                         blend_states,
                     })
                 };

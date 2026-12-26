@@ -7,18 +7,20 @@ use viberden_gpu_core::maxwell::{
     DEFAULT_MAX_SURFACE_BYTES, GpuExecError, GpuMemoryBus, Maxwell3dConstBufferBinding,
     Maxwell3dDrawSnapshot, NativeRootTables,
 };
-use viberden_shader::{CbufBinding, ShaderStage};
+use viberden_shader::{CbufBinding, ShaderCacheKey, ShaderStage};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::effective_mapping_epochs;
 use super::ssbo_cache::SsboContentCache;
+use super::texture_cache::{ArmedRegionEpochs, RegionEpochs};
 use super::tic::check_surface_limit;
 use super::worker::{
     CbufArcPool, CbufData, INLINE_CBUF_CAP, MAX_LOCAL_CBUF_ARCS_PER_LEN, MAX_LOCAL_CBUF_ARCS_TOTAL,
     MAX_RECYCLED_CBUF_LEN, OptionalDrawStages,
 };
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
+use crate::maxwell_3d::Vk3dPerfAtomics;
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
 
 /// Pages just armed, with the global and the per-region armed epochs read before arming.
@@ -402,6 +404,184 @@ fn cbuf_direct_index(va: u64, read_usize: usize) -> usize {
     usize::try_from(h & (CBUF_DIRECT_MASK as u64)).unwrap_or(0)
 }
 
+const STAGE_CBUF_MEMO_CAP: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct StageCbufInlineSpan {
+    start_line: u64,
+    line_count: u8,
+    start_pg: u64,
+    page_count: u8,
+    use_line: bool,
+}
+
+struct StageCbufMemoEntry {
+    shader_key: ShaderCacheKey,
+    stage: ShaderStage,
+    bound_slots: Box<[(u32, u64, u32)]>,
+    root_banks: Box<[(u32, Option<[u32; NativeRootTables::WORDS_PER_TABLE]>)]>,
+    clear_gen: u32,
+    gmmu_gen: u64,
+    host_epoch: Option<u64>,
+    any_zeroed_unmapped: bool,
+    va_min: u64,
+    va_max: u64,
+    guest_spans: Box<[(u64, u64)]>,
+    all_armed: bool,
+    inline_trackable: bool,
+    inline_spans: Box<[StageCbufInlineSpan]>,
+    submit_seq: u64,
+    global_write_epoch: u64,
+    non_inline_write_epoch: Option<u64>,
+    inline_page_seq: u64,
+    armed_invalidation_epoch: Option<u64>,
+    armed_regions: ArmedRegionEpochs,
+    region_epochs: RegionEpochs,
+    entries: Box<[(ShaderStage, u32, CbufData, u64)]>,
+    zero_cbuf_increments: u64,
+}
+
+impl StageCbufMemoEntry {
+    #[inline]
+    fn inline_spans_clean(&self, inline: &InlinePageEpochTable) -> bool {
+        if !self.inline_trackable {
+            return false;
+        }
+        if inline.seq() == self.inline_page_seq {
+            return true;
+        }
+        for span in &self.inline_spans {
+            if span.use_line && span.line_count > 0 {
+                if !inline.line_span_clean(span.start_line, span.line_count, self.inline_page_seq) {
+                    return false;
+                }
+            } else if span.page_count > 0 {
+                if !inline.span_clean(span.start_pg, span.page_count, self.inline_page_seq) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn matches_identity(
+        &self,
+        shader_key: ShaderCacheKey,
+        stage: ShaderStage,
+        bindings: &[CbufBinding],
+        stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+        native_root_tables: Option<&NativeRootTables>,
+    ) -> bool {
+        if self.shader_key != shader_key || self.stage != stage {
+            return false;
+        }
+        let mut bound_idx = 0usize;
+        let mut root_idx = 0usize;
+        for cbuf in bindings {
+            if NativeRootTables::is_bank(cbuf.binding) {
+                let Some((bank, saved_words)) = self.root_banks.get(root_idx) else {
+                    return false;
+                };
+                if *bank != cbuf.binding {
+                    return false;
+                }
+                let cur_words = native_root_tables.and_then(|rt| rt.data(cbuf.binding));
+                if saved_words.as_ref() != cur_words {
+                    return false;
+                }
+                root_idx = root_idx.saturating_add(1);
+            } else {
+                let Some(&(slot, saved_va, saved_size)) = self.bound_slots.get(bound_idx) else {
+                    return false;
+                };
+                let bound = usize::try_from(cbuf.binding)
+                    .ok()
+                    .and_then(|idx| stage_cbufs.get(idx).copied().flatten())
+                    .filter(|b| b.address.get() != 0 && b.size > 0);
+                let (cur_va, cur_size) = bound.map_or((0, 0), |b| (b.address.get(), b.size));
+                if slot != cbuf.binding || saved_va != cur_va || saved_size != cur_size {
+                    return false;
+                }
+                bound_idx = bound_idx.saturating_add(1);
+            }
+        }
+        bound_idx == self.bound_slots.len() && root_idx == self.root_banks.len()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct StageCbufMemoTable {
+    last: Option<(u64, StageCbufMemoEntry)>,
+    map: FxHashMap<u64, StageCbufMemoEntry>,
+}
+
+impl StageCbufMemoTable {
+    fn clear(&mut self) {
+        self.last = None;
+        self.map.clear();
+    }
+
+    fn get_mut(&mut self, hash: u64) -> Option<&mut StageCbufMemoEntry> {
+        if self.last.as_ref().is_some_and(|(h, _)| *h == hash) {
+            return self.last.as_mut().map(|(_, e)| e);
+        }
+        if let Some(entry) = self.map.remove(&hash) {
+            if let Some((old_hash, old_entry)) = self.last.replace((hash, entry)) {
+                if self.map.len() >= STAGE_CBUF_MEMO_CAP {
+                    self.map.clear();
+                }
+                self.map.insert(old_hash, old_entry);
+            }
+            return self.last.as_mut().map(|(_, e)| e);
+        }
+        None
+    }
+
+    fn insert(&mut self, hash: u64, entry: StageCbufMemoEntry) {
+        if let Some((old_hash, old_entry)) = self.last.replace((hash, entry))
+            && old_hash != hash
+        {
+            if self.map.len() >= STAGE_CBUF_MEMO_CAP {
+                self.map.clear();
+            }
+            self.map.insert(old_hash, old_entry);
+        }
+    }
+}
+
+fn hash_stage_cbuf_memo_key(
+    shader_key: ShaderCacheKey,
+    stage: ShaderStage,
+    bindings: &[CbufBinding],
+    stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+    native_root_tables: Option<&NativeRootTables>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::resident_surfaces::FxHasher::default();
+    shader_key.hash(&mut h);
+    stage.hash(&mut h);
+    bindings.len().hash(&mut h);
+    for cbuf in bindings {
+        cbuf.binding.hash(&mut h);
+        if NativeRootTables::is_bank(cbuf.binding) {
+            native_root_tables
+                .and_then(|rt| rt.data(cbuf.binding))
+                .hash(&mut h);
+        } else {
+            let bound = usize::try_from(cbuf.binding)
+                .ok()
+                .and_then(|idx| stage_cbufs.get(idx).copied().flatten())
+                .filter(|b| b.address.get() != 0 && b.size > 0);
+            let (va, size) = bound.map_or((0u64, 0u32), |b| (b.address.get(), b.size));
+            va.hash(&mut h);
+            size.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 pub(crate) struct CbufReadCache {
     /// Reads past the range of a uniform descriptor give zero (`robustBufferAccess2`).
     pub(super) zero_past_range: bool,
@@ -419,6 +599,7 @@ pub(crate) struct CbufReadCache {
         CbufData,
         u64,
     )>,
+    pub(super) stage_cbuf_memo: [StageCbufMemoTable; 2],
     pub(super) read_scratch: Vec<u8>,
     pub(super) next_cbuf_id: u64,
     pub(super) zero_cbuf_16_id: u64,
@@ -441,6 +622,7 @@ impl Default for CbufReadCache {
             zero_cbufs: FxHashMap::default(),
             zero_inline_ids: FxHashMap::default(),
             native_root_cache: Vec::new(),
+            stage_cbuf_memo: [StageCbufMemoTable::default(), StageCbufMemoTable::default()],
             read_scratch: Vec::new(),
             next_cbuf_id: 0,
             zero_cbuf_16_id: 0,
@@ -1415,6 +1597,9 @@ impl CbufReadCache {
                             self.recycle_local_arc(arc);
                         }
                     }
+                    for memo in &mut self.stage_cbuf_memo {
+                        memo.clear();
+                    }
                     self.clear_gen = self.clear_gen.wrapping_add(1);
                     if self.clear_gen == 0 {
                         self.direct_cache.fill(CbufDirectSlot::default());
@@ -1771,6 +1956,370 @@ pub(super) fn fetch_compute_cbufs_cached_into(
     Ok(())
 }
 
+impl CbufReadCache {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validates per-stage draw cbuf memo entry against identity, epochs, and dirty SSBOs"
+    )]
+    fn try_get_stage_cbuf_memo(
+        &mut self,
+        memo_idx: usize,
+        shader_key: ShaderCacheKey,
+        hash: u64,
+        stage: ShaderStage,
+        bindings: &[CbufBinding],
+        stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+        native_root_tables: Option<&NativeRootTables>,
+        epochs: CbufEpochSnapshot,
+        bus: &dyn GpuMemoryBus,
+        out: &mut Vec<(ShaderStage, u32, CbufData)>,
+        out_ids: &mut Vec<u64>,
+        zero_cbuf_counter: Option<&AtomicU64>,
+    ) -> bool {
+        let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global) else {
+            return false;
+        };
+        let cur_submit_seq = self.submit_seq;
+        let cur_inline_seq = self.inline_page_epochs.seq();
+        let clear_gen = self.clear_gen;
+        let has_dirty_overlap = |va_min: u64, va_max: u64, spans: &[(u64, u64)]| -> bool {
+            if spans.is_empty()
+                || !epochs.may_overlap_dirty_ssbo(va_min, va_max.saturating_sub(va_min))
+            {
+                return false;
+            }
+            spans
+                .iter()
+                .any(|&(va, len)| self.dirty_ssbos.overlaps_exact_va(va, len))
+        };
+        let Some(table) = self.stage_cbuf_memo.get_mut(memo_idx) else {
+            return false;
+        };
+        let Some(m) = table.get_mut(hash) else {
+            return false;
+        };
+        if m.clear_gen != clear_gen
+            || m.gmmu_gen != cur_gmmu
+            || m.host_epoch != epochs.host
+            || !m.matches_identity(shader_key, stage, bindings, stage_cbufs, native_root_tables)
+        {
+            return false;
+        }
+        if m.any_zeroed_unmapped
+            && (bus.gmmu_mapping_generation() != Some(m.gmmu_gen)
+                || bus.host_mapping_epoch() != m.host_epoch)
+        {
+            return false;
+        }
+        if has_dirty_overlap(m.va_min, m.va_max, &m.guest_spans) {
+            return false;
+        }
+        let valid = if m.guest_spans.is_empty() {
+            true
+        } else if epochs.armed.is_some() && !m.all_armed && m.submit_seq != cur_submit_seq {
+            false
+        } else if m.global_write_epoch == cur_global {
+            m.inline_page_seq = cur_inline_seq;
+            m.submit_seq = cur_submit_seq;
+            true
+        } else if m.all_armed
+            && m.armed_invalidation_epoch.is_some()
+            && m.armed_invalidation_epoch == epochs.armed
+        {
+            m.global_write_epoch = cur_global;
+            if let Some(ni) = epochs.non_inline {
+                m.non_inline_write_epoch = Some(ni);
+            }
+            m.inline_page_seq = cur_inline_seq;
+            m.submit_seq = cur_submit_seq;
+            true
+        } else if epochs.non_inline.is_some()
+            && epochs.non_inline == m.non_inline_write_epoch
+            && m.inline_spans_clean(&self.inline_page_epochs)
+        {
+            if !m
+                .region_epochs
+                .inline_clean_since(&self.inline_page_epochs, m.inline_page_seq)
+            {
+                match &mut m.region_epochs {
+                    RegionEpochs::None => {}
+                    RegionEpochs::One(reg, ep) => {
+                        if let Some(new_ep) = epochs.region_that_they_tell_of(*reg, bus) {
+                            *ep = new_ep;
+                        } else {
+                            m.region_epochs = RegionEpochs::None;
+                        }
+                    }
+                    RegionEpochs::Many(pairs) => {
+                        let mut ok = true;
+                        for (reg, ep) in pairs.iter_mut() {
+                            if self
+                                .inline_page_epochs
+                                .region_touched_since(*reg, m.inline_page_seq)
+                            {
+                                if let Some(new_ep) = epochs.region_that_they_tell_of(*reg, bus) {
+                                    *ep = new_ep;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            m.region_epochs = RegionEpochs::None;
+                        }
+                    }
+                }
+            }
+            m.global_write_epoch = cur_global;
+            m.inline_page_seq = cur_inline_seq;
+            m.submit_seq = cur_submit_seq;
+            true
+        } else if m.all_armed && !m.armed_regions.is_empty() && m.armed_regions.is_valid(bus) {
+            m.global_write_epoch = cur_global;
+            if let Some(ni) = epochs.non_inline {
+                m.non_inline_write_epoch = Some(ni);
+            }
+            m.inline_page_seq = cur_inline_seq;
+            m.armed_invalidation_epoch = epochs.armed;
+            m.submit_seq = cur_submit_seq;
+            true
+        } else if !m.region_epochs.is_empty() {
+            // Capture armed region epochs BEFORE reading region write epochs (write epochs move first).
+            let pre_armed = if m.all_armed {
+                let mut refreshed = m.armed_regions.clone();
+                if refreshed.refresh_in_place(bus) {
+                    Some(refreshed)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if m.region_epochs.is_valid(bus) {
+                m.global_write_epoch = cur_global;
+                if let Some(ni) = epochs.non_inline {
+                    m.non_inline_write_epoch = Some(ni);
+                }
+                m.inline_page_seq = cur_inline_seq;
+                m.submit_seq = cur_submit_seq;
+                if m.all_armed {
+                    m.armed_invalidation_epoch = epochs.armed;
+                    if let Some(ar) = pre_armed {
+                        m.armed_regions = ar;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !valid {
+            return false;
+        }
+        for (st, slot, data, cid) in &m.entries {
+            out.push((*st, *slot, data.clone()));
+            out_ids.push(*cid);
+        }
+        if m.zero_cbuf_increments != 0
+            && let Some(c) = zero_cbuf_counter
+        {
+            c.fetch_add(m.zero_cbuf_increments, Ordering::Relaxed);
+        }
+        true
+    }
+
+    #[inline]
+    fn slab_idx_for_binding(&self, va: u64, read_usize: usize, len_usize: usize) -> Option<usize> {
+        let ds = self.direct_cache.get(cbuf_direct_index(va, read_usize))?;
+        (ds.clear_gen == self.clear_gen
+            && ds.va == va
+            && ds.read_usize == read_usize
+            && ds.len_usize == len_usize
+            && ds.slab_idx != u32::MAX)
+            .then_some(ds.slab_idx as usize)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stores validated per-stage draw cbuf memo entry from resolved bindings and slab metadata"
+    )]
+    fn store_stage_cbuf_memo(
+        &mut self,
+        memo_idx: usize,
+        shader_key: ShaderCacheKey,
+        hash: u64,
+        stage: ShaderStage,
+        bindings: &[CbufBinding],
+        stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+        native_root_tables: Option<&NativeRootTables>,
+        epochs: CbufEpochSnapshot,
+        slab_slots: &[(u64, u64, usize)],
+        out_entries: &[(ShaderStage, u32, CbufData)],
+        out_ids: &[u64],
+        zero_cbuf_increments: u64,
+    ) {
+        let (Some(gmmu_gen), Some(global_ep)) = (epochs.gmmu, epochs.global) else {
+            return;
+        };
+        if out_entries.len() != out_ids.len() {
+            return;
+        }
+        let mut bound_slots = Vec::with_capacity(bindings.len());
+        let mut root_banks = Vec::new();
+        for cbuf in bindings {
+            if NativeRootTables::is_bank(cbuf.binding) {
+                let words = native_root_tables
+                    .and_then(|rt| rt.data(cbuf.binding))
+                    .copied();
+                root_banks.push((cbuf.binding, words));
+            } else {
+                let bound = usize::try_from(cbuf.binding)
+                    .ok()
+                    .and_then(|idx| stage_cbufs.get(idx).copied().flatten())
+                    .filter(|b| b.address.get() != 0 && b.size > 0);
+                bound_slots.push(bound.map_or((cbuf.binding, 0, 0), |b| {
+                    (cbuf.binding, b.address.get(), b.size)
+                }));
+            }
+        }
+        let mut guest_spans = Vec::with_capacity(slab_slots.len());
+        let mut inline_spans = Vec::with_capacity(slab_slots.len());
+        let mut va_min = u64::MAX;
+        let mut va_max = 0u64;
+        let mut any_zeroed_unmapped = false;
+        let mut all_armed = !slab_slots.is_empty();
+        let mut inline_trackable = true;
+        let mut all_global_match = true;
+        let mut all_non_inline_match = epochs.non_inline.is_some();
+        let mut all_armed_epoch_match = epochs.armed.is_some();
+        let mut all_regions_present = !slab_slots.is_empty();
+        let mut all_armed_regions_present = !slab_slots.is_empty();
+        let mut reg_pairs: Vec<(usize, u64)> = Vec::new();
+        let mut armed_reg_pairs: Vec<(usize, u64)> = Vec::new();
+        for &(va, read_len, slot_idx) in slab_slots {
+            let Some(entry) = self.slab.get(slot_idx) else {
+                return;
+            };
+            if entry.gmmu_mapping_gen != gmmu_gen || entry.host_mapping_epoch != epochs.host {
+                return;
+            }
+            guest_spans.push((va, read_len));
+            va_min = va_min.min(va);
+            va_max = va_max.max(va.saturating_add(read_len));
+            any_zeroed_unmapped |= entry.zeroed_any;
+            let entry_armed = entry.page_stamps.is_some();
+            if !entry_armed {
+                all_armed = false;
+                all_armed_epoch_match = false;
+                all_armed_regions_present = false;
+            } else if entry.armed_invalidation_epoch != epochs.armed {
+                all_armed_epoch_match = false;
+            }
+            if entry.global_write_epoch != global_ep {
+                all_global_match = false;
+            }
+            if epochs.non_inline != Some(entry.non_inline_write_epoch)
+                || entry.inline_page_seq != self.inline_page_epochs.seq()
+            {
+                all_non_inline_match = false;
+            }
+            let use_line = entry.phys_line_count > 0 && !entry_armed;
+            if (use_line && entry.phys_line_count > 0) || entry.phys_page_count > 0 {
+                inline_spans.push(StageCbufInlineSpan {
+                    start_line: entry.phys_start_line,
+                    line_count: entry.phys_line_count,
+                    start_pg: entry.phys_start_pg,
+                    page_count: entry.phys_page_count,
+                    use_line,
+                });
+            } else if !entry.zeroed_any {
+                inline_trackable = false;
+            }
+            if let (Some(reg_idx), Some(reg_ep)) = (entry.phys_region_idx, entry.region_write_epoch)
+                && read_len > 0
+            {
+                if let Some((_, existing)) = reg_pairs.iter_mut().find(|(r, _)| *r == reg_idx) {
+                    if *existing != reg_ep {
+                        all_regions_present = false;
+                    }
+                } else {
+                    reg_pairs.push((reg_idx, reg_ep));
+                }
+            } else {
+                all_regions_present = false;
+            }
+            if entry_armed
+                && let (Some(reg_idx), Some(armed_ep)) =
+                    (entry.phys_region_idx, entry.armed_region_epoch)
+            {
+                if let Some((_, existing)) =
+                    armed_reg_pairs.iter_mut().find(|(r, _)| *r == reg_idx)
+                {
+                    if *existing != armed_ep {
+                        all_armed_regions_present = false;
+                    }
+                } else {
+                    armed_reg_pairs.push((reg_idx, armed_ep));
+                }
+            } else {
+                all_armed_regions_present = false;
+            }
+        }
+        let entries: Vec<(ShaderStage, u32, CbufData, u64)> = out_entries
+            .iter()
+            .zip(out_ids.iter())
+            .map(|((st, slot, data), &cid)| (*st, *slot, data.clone(), cid))
+            .collect();
+        let memo = StageCbufMemoEntry {
+            shader_key,
+            stage,
+            bound_slots: bound_slots.into_boxed_slice(),
+            root_banks: root_banks.into_boxed_slice(),
+            clear_gen: self.clear_gen,
+            gmmu_gen,
+            host_epoch: epochs.host,
+            any_zeroed_unmapped,
+            va_min,
+            va_max,
+            guest_spans: guest_spans.into_boxed_slice(),
+            all_armed,
+            inline_trackable: inline_trackable && all_non_inline_match,
+            inline_spans: inline_spans.into_boxed_slice(),
+            submit_seq: self.submit_seq,
+            global_write_epoch: if all_global_match {
+                global_ep
+            } else {
+                u64::MAX
+            },
+            non_inline_write_epoch: all_non_inline_match.then_some(epochs.non_inline).flatten(),
+            inline_page_seq: self.inline_page_epochs.seq(),
+            armed_invalidation_epoch: if all_armed && all_armed_epoch_match {
+                epochs.armed
+            } else {
+                None
+            },
+            armed_regions: if all_armed && all_armed_regions_present {
+                ArmedRegionEpochs::from_pairs(&armed_reg_pairs)
+            } else {
+                ArmedRegionEpochs::NONE
+            },
+            region_epochs: if all_regions_present {
+                RegionEpochs::from_pairs(&reg_pairs)
+            } else {
+                RegionEpochs::None
+            },
+            entries: entries.into_boxed_slice(),
+            zero_cbuf_increments,
+        };
+        if let Some(table) = self.stage_cbuf_memo.get_mut(memo_idx) {
+            table.insert(hash, memo);
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "fetches stage constant buffers from guest RAM, NativeRootTables, or GPU-dirty resident SSBOs"
@@ -1787,6 +2336,8 @@ fn fetch_stage_cbufs_cached(
     stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
     native_root_tables: Option<&NativeRootTables>,
     epochs: CbufEpochSnapshot,
+    stage_memo: Option<(usize, ShaderCacheKey)>,
+    perf: Option<&Vk3dPerfAtomics>,
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
     mut resident_ubo_ctx: Option<ResidentUboCtx<'_>>,
@@ -1794,6 +2345,45 @@ fn fetch_stage_cbufs_cached(
     out_ids: &mut Vec<u64>,
     zero_cbuf_counter: Option<&AtomicU64>,
 ) -> Result<(), GpuExecError> {
+    let memo_hash = if !bindings.is_empty()
+        && let Some((memo_idx, sk)) = stage_memo
+    {
+        let h = hash_stage_cbuf_memo_key(sk, stage, bindings, stage_cbufs, native_root_tables);
+        if cbuf_cache.try_get_stage_cbuf_memo(
+            memo_idx,
+            sk,
+            h,
+            stage,
+            bindings,
+            stage_cbufs,
+            native_root_tables,
+            epochs,
+            bus,
+            out,
+            out_ids,
+            zero_cbuf_counter,
+        ) {
+            if let Some(p) = perf {
+                p.cbuf_memo_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+        if let Some(p) = perf {
+            p.cbuf_memo_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        Some((memo_idx, sk, h))
+    } else {
+        None
+    };
+    let out_start = out.len();
+    let ids_start = out_ids.len();
+    let mut memo_eligible = memo_hash.is_some() && epochs.gmmu.is_some() && epochs.global.is_some();
+    let mut memo_slab_slots: Vec<(u64, u64, usize)> = if memo_eligible {
+        Vec::with_capacity(bindings.len())
+    } else {
+        Vec::new()
+    };
+    let mut memo_zero_increments = 0u64;
     for cbuf in bindings {
         let min_bytes = u64::from(cbuf.max_byte_offset / 16)
             .saturating_add(1)
@@ -1885,6 +2475,7 @@ fn fetch_stage_cbufs_cached(
             if let Some(c) = zero_cbuf_counter {
                 c.fetch_add(1, Ordering::Relaxed);
             }
+            memo_zero_increments = memo_zero_increments.saturating_add(1);
             let len = if is_dynamic {
                 cbuf_cache.whole_cbuf_len(0, min_bytes)
             } else {
@@ -1939,6 +2530,7 @@ fn fetch_stage_cbufs_cached(
                 )
             {
                 out_res_ubos.push((stage, cbuf.binding, content_id, buf_offset, len_usize));
+                memo_eligible = false;
                 continue;
             }
         }
@@ -1950,11 +2542,47 @@ fn fetch_stage_cbufs_cached(
             known_overlaps_dirty,
             bus,
         )?;
-        if zeroed_any && let Some(c) = zero_cbuf_counter {
-            c.fetch_add(1, Ordering::Relaxed);
+        if zeroed_any {
+            if let Some(c) = zero_cbuf_counter {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+            memo_zero_increments = memo_zero_increments.saturating_add(1);
+        }
+        if memo_eligible {
+            let overlaps = known_overlaps_dirty.unwrap_or_else(|| {
+                epochs.may_overlap_dirty_ssbo(bound.address.get(), read_usize as u64)
+                    && cbuf_cache.overlaps_dirty_va(bound.address.get(), read_usize as u64)
+            });
+            if overlaps {
+                memo_eligible = false;
+            } else if let Some(slot_idx) =
+                cbuf_cache.slab_idx_for_binding(bound.address.get(), read_usize, len_usize)
+            {
+                memo_slab_slots.push((bound.address.get(), read_usize as u64, slot_idx));
+            } else {
+                memo_eligible = false;
+            }
         }
         out.push((stage, cbuf.binding, data));
         out_ids.push(cid);
+    }
+    if memo_eligible
+        && let Some((memo_idx, sk, h)) = memo_hash
+    {
+        cbuf_cache.store_stage_cbuf_memo(
+            memo_idx,
+            sk,
+            h,
+            stage,
+            bindings,
+            stage_cbufs,
+            native_root_tables,
+            epochs,
+            &memo_slab_slots,
+            out.get(out_start..).unwrap_or(&[]),
+            out_ids.get(ids_start..).unwrap_or(&[]),
+            memo_zero_increments,
+        );
     }
     Ok(())
 }
@@ -2084,40 +2712,75 @@ pub(super) fn read_cbuf_word(
     Ok(u32::from_le_bytes(word))
 }
 
-fn draw_stage_cpu_read_cbuf_mask(
+pub(super) fn split_draw_stage_cpu_read_cbuf_mask(
     resources: &viberden_shader::ResourceInfo,
-    bindless_cb_slot: u32,
-) -> u32 {
+) -> (u32, bool) {
     let mut mask = 0u32;
+    let mut uses_bindless = false;
     for ssbo in &resources.ssbos {
         if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
             mask |= bit;
         }
     }
     for tex in &resources.textures_2d {
-        let slot = tex.cbuf_binding.unwrap_or(bindless_cb_slot);
-        if let Some(bit) = 1u32.checked_shl(slot) {
-            mask |= bit;
+        match tex.cbuf_binding {
+            Some(slot) => {
+                if let Some(bit) = 1u32.checked_shl(slot) {
+                    mask |= bit;
+                }
+            }
+            None => uses_bindless = true,
         }
     }
     for img in &resources.storage_images {
-        let slot = img.handle.cbuf_binding.unwrap_or(bindless_cb_slot);
-        if let Some(bit) = 1u32.checked_shl(slot) {
-            mask |= bit;
+        match img.handle.cbuf_binding {
+            Some(slot) => {
+                if let Some(bit) = 1u32.checked_shl(slot) {
+                    mask |= bit;
+                }
+            }
+            None => uses_bindless = true,
         }
     }
-    mask
+    (mask, uses_bindless)
+}
+
+#[inline]
+pub(super) fn resolve_cpu_read_cbuf_mask(
+    fixed: u32,
+    uses_bindless: bool,
+    bindless_slot: u32,
+) -> u32 {
+    if uses_bindless {
+        fixed | 1u32.checked_shl(bindless_slot).unwrap_or(0)
+    } else {
+        fixed
+    }
+}
+
+#[cfg(test)]
+fn draw_stage_cpu_read_cbuf_mask(
+    resources: &viberden_shader::ResourceInfo,
+    bindless_cb_slot: u32,
+) -> u32 {
+    let (fixed, uses_bindless) = split_draw_stage_cpu_read_cbuf_mask(resources);
+    resolve_cpu_read_cbuf_mask(fixed, uses_bindless, bindless_cb_slot)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "fetches VS and FS constant buffers with optional zero-readback resident SSBO UBO binding"
+    reason = "fetches VS and FS constant buffers with optional zero-readback resident SSBO UBO binding and stage memo"
 )]
 pub(super) fn fetch_all_draw_cbufs_cached(
     vs_tr: &viberden_shader::TranslateResult,
     fs_tr: &viberden_shader::TranslateResult,
     opt_stages: Option<&OptionalDrawStages>,
     cmd: &Maxwell3dDrawSnapshot,
+    vs_cpu_read_mask: u32,
+    fs_cpu_read_mask: u32,
+    vs_memo_key: Option<ShaderCacheKey>,
+    fs_memo_key: Option<ShaderCacheKey>,
+    perf: Option<&Vk3dPerfAtomics>,
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
     mut resident_ubo_ctx: Option<ResidentUboCtx<'_>>,
@@ -2130,10 +2793,6 @@ pub(super) fn fetch_all_draw_cbufs_cached(
     if let Some((_, _, out_res_ubos)) = resident_ubo_ctx.as_mut() {
         out_res_ubos.clear();
     }
-    let vs_cpu_read_mask =
-        draw_stage_cpu_read_cbuf_mask(&vs_tr.resources, cmd.bindless_texture_cb_slot);
-    let fs_cpu_read_mask =
-        draw_stage_cpu_read_cbuf_mask(&fs_tr.resources, cmd.bindless_texture_cb_slot);
     let root_tables = cmd.native_root_tables.as_deref();
     let epochs = CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos);
     fetch_stage_cbufs_cached(
@@ -2144,6 +2803,8 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
         root_tables,
         epochs,
+        vs_memo_key.map(|k| (0, k)),
+        perf,
         bus,
         cbuf_cache,
         resident_ubo_ctx
@@ -2155,8 +2816,9 @@ pub(super) fn fetch_all_draw_cbufs_cached(
     )?;
     if let Some(opt) = opt_stages {
         opt.try_for_each_stage(|stage, bg_stage, tr| {
+            let (fixed, uses_bindless) = split_draw_stage_cpu_read_cbuf_mask(&tr.resources);
             let stage_cpu_mask =
-                draw_stage_cpu_read_cbuf_mask(&tr.resources, cmd.bindless_texture_cb_slot);
+                resolve_cpu_read_cbuf_mask(fixed, uses_bindless, cmd.bindless_texture_cb_slot);
             fetch_stage_cbufs_cached(
                 stage,
                 &tr.resources.cbufs,
@@ -2165,6 +2827,8 @@ pub(super) fn fetch_all_draw_cbufs_cached(
                 stage_const_buffers(cmd, bg_stage),
                 root_tables,
                 epochs,
+                None,
+                None,
                 bus,
                 cbuf_cache,
                 resident_ubo_ctx
@@ -2184,6 +2848,8 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
         root_tables,
         epochs,
+        fs_memo_key.map(|k| (1, k)),
+        perf,
         bus,
         cbuf_cache,
         resident_ubo_ctx,
@@ -3680,5 +4346,214 @@ mod inline_coherence_tests {
             .unwrap();
         assert_eq!(parsed.get(0..8), Some(&ptr[..]));
         assert_eq!(parsed.get(8..16), Some(&sz[..]));
+    }
+
+    #[test]
+    fn draw_cbuf_memo_hits_invalidates_on_overlap_and_survives_disjoint_inline_writes() {
+        let mut bus = AliasedInlineBus::new();
+        let mut cache = CbufReadCache::default();
+        let perf = Vk3dPerfAtomics::default();
+        let zero_ctr = AtomicU64::new(0);
+        let sk = ShaderCacheKey([7u8; 32]);
+        let bindings = vec![
+            CbufBinding {
+                binding: 0,
+                descriptor_binding: 0,
+                max_byte_offset: 0x30,
+            },
+            CbufBinding {
+                binding: NativeRootTables::FIRST_BANK,
+                descriptor_binding: NativeRootTables::FIRST_BANK,
+                max_byte_offset: 0x0C,
+            },
+        ];
+        let mut stage_cbufs: Vec<Option<Maxwell3dConstBufferBinding>> = vec![None; 4];
+        if let Some(slot) = stage_cbufs.get_mut(0) {
+            *slot = Some(Maxwell3dConstBufferBinding {
+                address: GpuVAddr::new(bus.va_a),
+                size: 0x40,
+            });
+        }
+        let mut rt = NativeRootTables::new();
+        rt.select(0);
+        let _ = rt.load(0xCAFE_BABE);
+
+        let mut out = Vec::new();
+        let mut out_ids = Vec::new();
+
+        // 1. Cold miss populates the memo (including NativeRootTables bank 24).
+        let epochs = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        fetch_stage_cbufs_cached(
+            ShaderStage::Vertex,
+            &bindings,
+            0,
+            0,
+            &stage_cbufs,
+            Some(&rt),
+            epochs,
+            Some((0, sk)),
+            Some(&perf),
+            &mut bus,
+            &mut cache,
+            None,
+            &mut out,
+            &mut out_ids,
+            Some(&zero_ctr),
+        )
+        .unwrap();
+        assert_eq!(perf.cbuf_memo_misses.load(Ordering::Relaxed), 1);
+        assert_eq!(perf.cbuf_memo_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.first().and_then(|(_, _, d)| d.as_ref().first()), Some(&0x11));
+
+        // 2. Repeated draw hits the stage memo directly.
+        out.clear();
+        out_ids.clear();
+        fetch_stage_cbufs_cached(
+            ShaderStage::Vertex,
+            &bindings,
+            0,
+            0,
+            &stage_cbufs,
+            Some(&rt),
+            epochs,
+            Some((0, sk)),
+            Some(&perf),
+            &mut bus,
+            &mut cache,
+            None,
+            &mut out,
+            &mut out_ids,
+            Some(&zero_ctr),
+        )
+        .unwrap();
+        assert_eq!(perf.cbuf_memo_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.reads, 1);
+
+        // 3. Disjoint inline write on page 1 (same 2 MiB region) MUST still hit memo.
+        let disjoint_payload = [0x99u8; 16];
+        cache
+            .inline_page_epochs
+            .record_writes(&[(0x1200, &disjoint_payload)]);
+        bus.global_ep = bus.global_ep.saturating_add(1);
+        bus.region_ep_0 = bus.region_ep_0.saturating_add(1);
+        let epochs = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        out.clear();
+        out_ids.clear();
+        fetch_stage_cbufs_cached(
+            ShaderStage::Vertex,
+            &bindings,
+            0,
+            0,
+            &stage_cbufs,
+            Some(&rt),
+            epochs,
+            Some((0, sk)),
+            Some(&perf),
+            &mut bus,
+            &mut cache,
+            None,
+            &mut out,
+            &mut out_ids,
+            Some(&zero_ctr),
+        )
+        .unwrap();
+        assert_eq!(perf.cbuf_memo_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(bus.reads, 1);
+
+        // 4. Overlapping inline write at PA 0x100 MUST miss and observe new byte 0x55.
+        bus.ram[0x100..0x110].fill(0x55);
+        let overlap_payload = [0x55u8; 16];
+        cache
+            .inline_page_epochs
+            .record_writes(&[(0x100, &overlap_payload)]);
+        bus.global_ep = bus.global_ep.saturating_add(1);
+        bus.region_ep_0 = bus.region_ep_0.saturating_add(1);
+        let epochs = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        out.clear();
+        out_ids.clear();
+        fetch_stage_cbufs_cached(
+            ShaderStage::Vertex,
+            &bindings,
+            0,
+            0,
+            &stage_cbufs,
+            Some(&rt),
+            epochs,
+            Some((0, sk)),
+            Some(&perf),
+            &mut bus,
+            &mut cache,
+            None,
+            &mut out,
+            &mut out_ids,
+            Some(&zero_ctr),
+        )
+        .unwrap();
+        assert_eq!(perf.cbuf_memo_misses.load(Ordering::Relaxed), 2);
+        assert_eq!(out.first().and_then(|(_, _, d)| d.as_ref().first()), Some(&0x55));
+
+        // 5. NativeRootTables bank 24 change MUST miss and observe new word.
+        rt.select(0);
+        let _ = rt.load(0xDEAD_BEEF);
+        out.clear();
+        out_ids.clear();
+        fetch_stage_cbufs_cached(
+            ShaderStage::Vertex,
+            &bindings,
+            0,
+            0,
+            &stage_cbufs,
+            Some(&rt),
+            epochs,
+            Some((0, sk)),
+            Some(&perf),
+            &mut bus,
+            &mut cache,
+            None,
+            &mut out,
+            &mut out_ids,
+            Some(&zero_ctr),
+        )
+        .unwrap();
+        assert_eq!(perf.cbuf_memo_misses.load(Ordering::Relaxed), 3);
+        let bank_word = out
+            .get(1)
+            .and_then(|(_, _, d)| d.as_ref().get(0..4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes);
+        assert_eq!(bank_word, Some(0xDEAD_BEEF));
+
+        // 6. Overlapping dirty SSBO MUST miss memo.
+        let _ = cache.dirty_ssbos.insert_dirty_spans(
+            bus.va_a,
+            9001,
+            1,
+            &[(0, 0x40)],
+            &[(0, 0x40)],
+            &[(0, 0x100, 0x40)],
+        );
+        let epochs = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        out.clear();
+        out_ids.clear();
+        fetch_stage_cbufs_cached(
+            ShaderStage::Vertex,
+            &bindings,
+            0,
+            0,
+            &stage_cbufs,
+            Some(&rt),
+            epochs,
+            Some((0, sk)),
+            Some(&perf),
+            &mut bus,
+            &mut cache,
+            None,
+            &mut out,
+            &mut out_ids,
+            Some(&zero_ctr),
+        )
+        .unwrap();
+        assert_eq!(perf.cbuf_memo_misses.load(Ordering::Relaxed), 4);
     }
 }

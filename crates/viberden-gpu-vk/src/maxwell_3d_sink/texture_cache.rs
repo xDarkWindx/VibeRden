@@ -94,6 +94,10 @@ impl ArmedRegionEpochs {
 
     pub(super) const NONE: Self = Self(RegionEpochs::None);
 
+    pub(super) fn from_pairs(pairs: &[(usize, u64)]) -> Self {
+        Self(RegionEpochs::from_pairs(pairs))
+    }
+
     pub(super) fn capture(bus: &dyn GpuMemoryBus, stamps: &[(PageIndex, ContentEpoch)]) -> Self {
         Self::capture_from_slices(bus, &[stamps])
     }

@@ -449,6 +449,10 @@ pub(super) struct CachedDrawPreamblePayload {
     pub(super) fs_digest: Option<ShaderBytecodeDigest>,
     pub(super) vertex_layout: Maxwell3dVertexLayout,
     pub(super) stream_attr_ends: [u64; 32],
+    pub(super) vs_cpu_read_cbuf_fixed: u32,
+    pub(super) vs_cpu_read_uses_bindless: bool,
+    pub(super) fs_cpu_read_cbuf_fixed: u32,
+    pub(super) fs_cpu_read_uses_bindless: bool,
     pub(super) blend_states: Vec<BlendState>,
 }
 

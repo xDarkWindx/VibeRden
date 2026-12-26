@@ -589,6 +589,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         count: u8,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        self.caches_used_since_sync = true;
         self.land_list_words_inner(dst_va, slot, first_word, count, bus)
     }
 

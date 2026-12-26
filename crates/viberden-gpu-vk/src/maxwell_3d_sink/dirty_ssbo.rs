@@ -209,7 +209,14 @@ impl TakenSsbos {
 
 pub(super) struct DirtySsboIndex {
     pub(super) count: AtomicU64,
+    /// Bumped on every insertion, span growth, report addition, removal/landing, restore, or clear.
     pub(super) mutation_gen: AtomicU64,
+    /// Bumped ONLY on removals/landings (`publish`), early-land start (`begin_early_land`),
+    /// restores, or clears — never on monotonic span/report additions (`insert_dirty_spans`,
+    /// `grow`, `try_insert_report`). Safe for `local_dirty_ssbo_spans` (monotonic subset) and
+    /// `SsboContentCache::last_validated_fast` (which independently includes `global_write_epoch`
+    /// and `armed_invalidation_epoch`, both bumped by `HostMemory` whenever any GPU producer
+    /// registers new bytes).
     pub(super) inval_gen: AtomicU64,
     whole_page_report_count: AtomicU64,
     phys_bbox_min: AtomicU64,

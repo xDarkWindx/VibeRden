@@ -7563,6 +7563,115 @@ fn whole_page_report_producer_narrows_so_sibling_watch_succeeds_without_landing(
 }
 
 #[test]
+fn whole_page_report_narrows_for_sibling_gpu_producer_on_same_page() {
+    let hp = probe_host_page_size().unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * GUEST_PAGE_SIZE),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let page_pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let exact_pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let exact_len = ByteLen::new(16);
+    let h1 = make_image_handle(19);
+    let h2 = make_image_handle(20);
+
+    let whole = host
+        .try_mark_image_producer_whole_page_if_unwatched(
+            h1,
+            page_pa,
+            exact_pa,
+            exact_len,
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+    assert!(whole);
+
+    // Narrow the whole-page report producer to its exact 16 bytes before a sibling GPU producer
+    // marks a disjoint slice of the same 4 KiB page.
+    assert!(
+        host.narrow_image_producer_page_extents(h1, page_pa, &[(exact_pa, exact_len)])
+            .unwrap()
+    );
+    let sibling_pa = GuestPAddr::new(GUEST_PAGE_SIZE + 256);
+    let sibling_len = ByteLen::new(256);
+    host.mark_image_producer_physical_ranges(
+        h2,
+        &[(sibling_pa, sibling_len)],
+        GpuFenceSeq::new(2),
+        WorkSeq::new(2),
+    )
+    .unwrap();
+
+    // Neither producer's exact bytes can be armed RO, while disjoint bytes remain armable.
+    assert!(
+        host.try_arm_ro_and_snapshot_physical_pages(&[(exact_pa, exact_len)])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        host.try_arm_ro_and_snapshot_physical_pages(&[(sibling_pa, sibling_len)])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        host.try_arm_ro_and_snapshot_physical_pages(&[(
+            GuestPAddr::new(GUEST_PAGE_SIZE + 1024),
+            ByteLen::new(64)
+        )])
+        .unwrap()
+        .is_some()
+    );
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn mark_image_producer_bumps_armed_invalidation_epoch_on_ro_page() {
+    let hp = probe_host_page_size().unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * GUEST_PAGE_SIZE),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let len = ByteLen::new(GUEST_PAGE_SIZE);
+
+    let stamps = host
+        .try_arm_ro_and_snapshot_physical_pages(&[(pa, len)])
+        .unwrap()
+        .expect("fresh page should arm read-only");
+    assert!(host.validate_physical_page_epochs(&stamps));
+
+    let armed_before = host.armed_invalidation_epoch();
+    let img = make_image_handle(21);
+    host.mark_image_producer_physical_ranges(
+        img,
+        &[(pa, len)],
+        GpuFenceSeq::new(3),
+        WorkSeq::new(1),
+    )
+    .unwrap();
+
+    assert!(host.armed_invalidation_epoch() > armed_before);
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
 fn all_region_armed_epochs_match_checks_all_pairs_and_oob() {
     let hp = probe_host_page_size().unwrap();
     let cfg = HostMemoryConfig {

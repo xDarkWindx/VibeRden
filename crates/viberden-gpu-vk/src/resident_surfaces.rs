@@ -443,7 +443,7 @@ impl ChunkBloom {
     const BIT_MASK: u64 = Self::BITS - 1;
     const SHIFT: u32 = 16;
     const MAX_INSERT_CHUNKS: u64 = 1024;
-    const MAX_QUERY_CHUNKS: u64 = 64;
+    const MAX_QUERY_CHUNKS: u64 = 256;
 
     #[inline]
     const fn chunk_hash_pair(chunk: u64) -> (usize, u64, usize, u64) {
@@ -2169,6 +2169,10 @@ pub(crate) mod tests {
         bloom.rebuild_from_ranges([(0x10_0000_0000_u64, 0x1_0000_u64)].into_iter());
         assert!(!bloom.may_overlap_range(0x01_0000_0000, 0x1000));
         assert!(bloom.may_overlap_range(0x10_0000_0000, 0x1000));
+
+        // Disjoint 16 MiB (256 x 64 KiB chunks) query stays exact; >16 MiB falls back to `true`.
+        assert!(!bloom.may_overlap_range(0x04_0000_0000, 256 * 0x1_0000));
+        assert!(bloom.may_overlap_range(0x04_0000_0000, 257 * 0x1_0000));
 
         // Range > 1024 chunks (64 MiB) saturates conservatively.
         bloom.insert_range(0x20_0000_0000, 1025 * 0x1_0000);

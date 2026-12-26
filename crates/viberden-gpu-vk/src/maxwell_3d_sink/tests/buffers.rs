@@ -1858,3 +1858,33 @@ fn table_entry_ssbo_address_is_read_through_the_table() {
         Err(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))
     );
 }
+
+#[test]
+fn land_list_words_marks_caches_used_since_sync() {
+    let mut bus = SparseBus::default();
+    let dst_va = 0x10_0000_u64;
+    bus.write_bytes(dst_va, &0_u32.to_le_bytes());
+
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        residency_mode: viberden_policy::GpuResidencyMode::Resident,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    sink.caches_used_since_sync = false;
+    let seq_before = sink.submit_seq;
+
+    // Without cache use, sync is a no-op.
+    sink.on_cpu_memory_sync();
+    assert_eq!(sink.submit_seq, seq_before);
+
+    // land_list_words probes ssbo_content_cache with current submit_seq; it must mark the flag
+    // so the next CPU memory sync advances submit_seq before any subsequent draw reuses stale bytes.
+    sink.land_list_words(GpuVAddr::new(dst_va), 0, 0, 1, &mut bus)
+        .unwrap();
+    assert!(sink.caches_used_since_sync);
+
+    sink.on_cpu_memory_sync();
+    assert_ne!(sink.submit_seq, seq_before);
+    assert!(!sink.caches_used_since_sync);
+
+    let _ = sink.finish();
+}

@@ -1023,6 +1023,7 @@ impl VkMaxwell3dSink {
         count: u8,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        self.caches_used_since_sync = true;
         if count == 0 || u32::from(first_word).saturating_add(u32::from(count)) > SLOT_WORDS {
             return Err(GpuExecError::InvalidSurface("invalid_list_slot_word_index"));
         }

@@ -2771,6 +2771,13 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         if phys_ranges.is_empty() {
             return Ok(());
         }
+        if !advance_only
+            && let Some(h) = self.land_handle
+            && h.has_whole_page_reports()
+            && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges)
+        {
+            narrow_whole_page_reports_on_guards(self.guards, h, phys_ranges);
+        }
         let handle = image_handle_from_id(image_id)
             .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
         let fence_seq = GpuFenceSeq::new(work_seq.get());

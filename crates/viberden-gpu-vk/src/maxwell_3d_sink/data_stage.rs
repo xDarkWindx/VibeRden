@@ -64,6 +64,14 @@ use crate::maxwell_3d::{
 use crate::maxwell_3d_state::{BlendState, DepthState, ListRestart};
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
 
+/// Data-phase local mirror for a registered GPU-dirty SSBO entry so repeated writes advance
+/// `last_op_seq` lock-free and only re-publish `WrittenBufferMeta` when `meta_rev` changes.
+pub(super) struct LocalDirtySsboState {
+    pub(super) held: DirtySsboSpanPair,
+    pub(super) last_op_seq: Arc<AtomicU64>,
+    pub(super) published_meta_rev: u64,
+}
+
 /// Data-phase state of [`super::VkMaxwell3dSink`], isolated from `ImageStage` (`TextureDecodeCache`,
 /// `SurfaceMirror`, `DescriptorPoolCache`, `WorkerHandle`) at compile time.
 #[expect(
@@ -127,7 +135,7 @@ pub(super) struct DataStage {
     pub(super) scratch_ssbo_owners: Vec<SsboRangeOwner>,
     pub(super) draw_shaders_cache: FxHashMap<(u64, u64, u64), LastDrawShadersCache>,
     pub(super) draw_preambles: ByDrawState<Box<LastDrawPreambleCache>>,
-    pub(super) local_dirty_ssbo_spans: FxHashMap<u64, DirtySsboSpanPair>,
+    pub(super) local_dirty_ssbo_spans: FxHashMap<u64, LocalDirtySsboState>,
     pub(super) local_dirty_ssbo_gen: u64,
     /// Sorted.
     pub(super) local_read_pieces: Vec<u64>,
@@ -309,60 +317,60 @@ impl DataStage {
         self.scratch_ssbo_owners = fetched.range_owners;
     }
 
-    #[inline]
-    pub(super) fn recycle_draw_scratch(&mut self, recycled: RecycledDrawScratch) {
-        if let Some(v) = recycled.cbufs {
+    #[inline(always)]
+    pub(super) fn recycle_draw_scratch(&mut self, recycled: &mut RecycledDrawScratch) {
+        if let Some(v) = recycled.cbufs.take() {
             self.scratch_cbufs = v;
         }
-        if let Some(v) = recycled.cbuf_ids {
+        if let Some(v) = recycled.cbuf_ids.take() {
             self.scratch_cbuf_ids = v;
         }
-        if let Some(v) = recycled.resident_ubos {
+        if let Some(v) = recycled.resident_ubos.take() {
             self.scratch_resident_ubos = v;
         }
-        if let Some(v) = recycled.vertex_buffers {
+        if let Some(v) = recycled.vertex_buffers.take() {
             self.scratch_vertex_buffers = v;
         }
-        if let Some(v) = recycled.resident_vbs {
+        if let Some(v) = recycled.resident_vbs.take() {
             self.scratch_resident_vbs = v;
         }
-        if let Some(v) = recycled.tex_handles_vs {
+        if let Some(v) = recycled.tex_handles_vs.take() {
             self.scratch_tex_handles_vs = v;
         }
-        if let Some(v) = recycled.tex_handles_fs {
+        if let Some(v) = recycled.tex_handles_fs.take() {
             self.scratch_tex_handles_fs = v;
         }
-        if let Some(v) = recycled.blend_states {
+        if let Some(v) = recycled.blend_states.take() {
             self.scratch_blend_states = v;
         }
-        if let Some(v) = recycled.vertex_layout {
+        if let Some(v) = recycled.vertex_layout.take() {
             self.scratch_vertex_layout = v;
         }
-        if let Some(v) = recycled.fetched_ssbos {
+        if let Some(v) = recycled.fetched_ssbos.take() {
             self.recycle_fetched_ssbos(v);
         }
-        if let Some(v) = recycled.early_copies {
+        if let Some(v) = recycled.early_copies.take() {
             self.scratch_early_copies = v;
         }
     }
 
-    #[inline]
-    pub(super) fn recycle_compute_scratch(&mut self, recycled: RecycledComputeScratch) {
-        if let Some(mut v) = recycled.cbufs {
+    #[inline(always)]
+    pub(super) fn recycle_compute_scratch(&mut self, recycled: &mut RecycledComputeScratch) {
+        if let Some(mut v) = recycled.cbufs.take() {
             v.clear();
             self.scratch_compute_cbufs = v;
         }
-        if let Some(v) = recycled.ssbo_ranges {
+        if let Some(v) = recycled.ssbo_ranges.take() {
             self.scratch_compute_ssbo_acc.ranges = v;
         }
-        if let Some(v) = recycled.ssbo_min_ends {
+        if let Some(v) = recycled.ssbo_min_ends.take() {
             self.scratch_compute_ssbo_acc.min_ends = v;
         }
-        if let Some(v) = recycled.ssbo_writebacks {
+        if let Some(v) = recycled.ssbo_writebacks.take() {
             self.scratch_compute_ssbo_acc.writebacks = v;
         }
         self.scratch_compute_ssbo_acc.clear();
-        if let Some(mut v) = recycled.rw_meta {
+        if let Some(mut v) = recycled.rw_meta.take() {
             v.clear();
             self.scratch_compute_rw_meta = v;
         }
@@ -511,9 +519,12 @@ impl DataStage {
                 } => indirect_slot.is_none() && *vertex_count == 0,
                 WorkerDrawKind::Indexed { index_count, .. } => *index_count == 0,
             };
-        let mut early_copies = std::mem::take(&mut self.scratch_early_copies);
-        early_copies.clear();
-        if !zero_draw {
+        let early_copies = if zero_draw || (fetched_ssbos.written.is_empty() && xfb_targets.is_empty())
+        {
+            Vec::new()
+        } else {
+            let mut early_copies = std::mem::take(&mut self.scratch_early_copies);
+            early_copies.clear();
             let mut written = std::mem::take(&mut self.scratch_written_ranges);
             fetched_ssbos.written_ranges_into(&mut written);
             for target in xfb_targets {
@@ -533,9 +544,13 @@ impl DataStage {
                 self.eager_ssbo_written_in_submit
                     .store(true, Ordering::Release);
             }
-        }
+            early_copies
+        };
         let mut ssbo_updates = self.ssbo_content_cache.take_pending_updates();
-        ssbo_updates.extend(self.geom_buffer_cache.take_pending_updates());
+        let geom_updates = self.geom_buffer_cache.take_pending_updates();
+        if !geom_updates.is_empty() {
+            ssbo_updates.extend(geom_updates);
+        }
         let work_seqs = self.alloc_image_work_seqs();
         geom.op_seq = op_seq;
         geom.work_seqs = work_seqs;

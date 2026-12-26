@@ -38,6 +38,8 @@ pub(super) struct AddedSpans {
     pub(super) index_gens: (u64, u64),
     /// Invalidation generation (only bumped on removals/clears/early-land start, not span additions).
     pub(super) inval_gen: u64,
+    /// Shared atomic `last_op_seq` handle for lock-free Data-phase advancement on repeated writes.
+    pub(super) last_op_seq: Arc<AtomicU64>,
 }
 
 /// What a report added to the record of its page.
@@ -170,26 +172,29 @@ struct ReadHistoryLease {
 }
 
 thread_local! {
-    /// Active `ImageStage` command `op_seq` (`P`) on the current thread (`docs/architecture.md`
-    /// §5.4 Rule 4). While set, overlapping SSBO landings skip records with `first_op_seq >= P`
-    /// and keep the `HostMemory` producer armed when `first_op_seq < P && last_op_seq >= P`.
-    static CURRENT_IMAGE_OP_SEQ: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Active `ImageStage` command `op_seq` (`P`, `0` = inactive) on the current thread
+    /// (`docs/architecture.md` §5.4 Rule 4). While non-zero, overlapping SSBO landings skip
+    /// records with `first_op_seq >= P` and keep the `HostMemory` producer armed when
+    /// `first_op_seq < P && last_op_seq >= P`.
+    static CURRENT_IMAGE_OP_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
 /// RAII guard binding the current thread's `ImageStage` command `op_seq` (`P`) for Rule 4
 /// self-landing prevention.
 pub(super) struct ImageOpSeqGuard {
-    prev: Option<u64>,
+    prev: u64,
 }
 
 impl ImageOpSeqGuard {
+    #[inline]
     pub(super) fn enter(op_seq: u64) -> Self {
-        let prev = CURRENT_IMAGE_OP_SEQ.with(|c| c.replace(Some(op_seq)));
+        let prev = CURRENT_IMAGE_OP_SEQ.with(|c| c.replace(op_seq));
         Self { prev }
     }
 }
 
 impl Drop for ImageOpSeqGuard {
+    #[inline]
     fn drop(&mut self) {
         CURRENT_IMAGE_OP_SEQ.with(|c| c.set(self.prev));
     }
@@ -197,7 +202,8 @@ impl Drop for ImageOpSeqGuard {
 
 #[inline]
 fn current_image_op_seq() -> Option<u64> {
-    CURRENT_IMAGE_OP_SEQ.with(Cell::get)
+    let op = CURRENT_IMAGE_OP_SEQ.with(Cell::get);
+    (op != 0).then_some(op)
 }
 
 /// Records taken out of the index, plus the landing that keeps other threads off their bytes.
@@ -277,6 +283,11 @@ pub(super) struct DirtySsboIndex {
     pub(super) va_bbox_max: AtomicU64,
     pa_bloom: ChunkBloom,
     pub(super) va_bloom: ChunkBloom,
+    /// Lock-free filter covering full `[entry_base, entry_base + written_meta.entry_len)` windows
+    /// for non-report records, enabling O(1) fast-reject in `lookup_written_buffer_window`.
+    entry_va_bbox_min: AtomicU64,
+    entry_va_bbox_max: AtomicU64,
+    entry_va_bloom: ChunkBloom,
     pub(super) bus_lands: AtomicU64,
     pub(super) host_lands: AtomicU64,
     pub(super) has_pending_syncs: AtomicBool,
@@ -330,6 +341,9 @@ impl Default for DirtySsboIndex {
             va_bbox_max: AtomicU64::new(0),
             pa_bloom: ChunkBloom::default(),
             va_bloom: ChunkBloom::default(),
+            entry_va_bbox_min: AtomicU64::new(u64::MAX),
+            entry_va_bbox_max: AtomicU64::new(0),
+            entry_va_bloom: ChunkBloom::default(),
             bus_lands: AtomicU64::new(0),
             host_lands: AtomicU64::new(0),
             has_pending_syncs: AtomicBool::new(false),
@@ -401,8 +415,56 @@ impl DirtySsboIndex {
             first.store(start, Ordering::Release);
             last.store(end, Ordering::Release);
         }
+        self.publish_entry_va_bounds(records);
         self.count.store(records.len() as u64, Ordering::Release);
         self.publish_overlays(records);
+    }
+
+    /// Rebuilds the lock-free entry-VA bbox and bloom covering full `[entry_base, entry_base + entry_len)`
+    /// windows of all non-report records that carry `written_meta`.
+    fn publish_entry_va_bounds(&self, records: &DirtyRecords) {
+        let mut min_va = u64::MAX;
+        let mut max_va = 0_u64;
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for rec in records.iter() {
+            if is_report_page_id(rec.content_id) {
+                continue;
+            }
+            let Some(meta) = rec.written_meta.as_ref() else {
+                continue;
+            };
+            if meta.entry_len == 0 {
+                continue;
+            }
+            let start = rec.entry_base;
+            let end = start.saturating_add(meta.entry_len);
+            min_va = min_va.min(start);
+            max_va = max_va.max(end);
+            ranges.push((start, meta.entry_len));
+        }
+        self.entry_va_bloom.rebuild_from_ranges(ranges.into_iter());
+        self.entry_va_bbox_min.store(min_va, Ordering::Release);
+        self.entry_va_bbox_max.store(max_va, Ordering::Release);
+    }
+
+    #[inline]
+    fn widen_entry_va_bounds(&self, entry_base: u64, entry_len: u64) {
+        if entry_len > 0 {
+            self.entry_va_bloom.insert_range(entry_base, entry_len);
+            self.entry_va_bbox_min
+                .fetch_min(entry_base, Ordering::AcqRel);
+            self.entry_va_bbox_max
+                .fetch_max(entry_base.saturating_add(entry_len), Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    fn may_overlap_entry_va_lockfree(&self, va: u64, len: u64) -> bool {
+        len > 0
+            && self.count.load(Ordering::Acquire) != 0
+            && va < self.entry_va_bbox_max.load(Ordering::Acquire)
+            && self.entry_va_bbox_min.load(Ordering::Acquire) < va.saturating_add(len)
+            && self.entry_va_bloom.may_overlap_range(va, len)
     }
 
     #[inline]
@@ -1062,7 +1124,10 @@ impl DirtySsboIndex {
             return None;
         }
         rec.write_bounded &= write_bounded;
-        rec.note_write_op(op_seq, &[exact_span], written_meta);
+        let meta_changed = rec.note_write_op(op_seq, &[exact_span], written_meta);
+        if meta_changed {
+            self.publish_entry_va_bounds(&guard);
+        }
         self.add_to_record(&mut guard, content_id, &[], &[exact_span], &[])
     }
 
@@ -1104,12 +1169,14 @@ impl DirtySsboIndex {
             AddedReportPhys::Single(pair) => Arc::from([pair]),
             AddedReportPhys::Empty => Arc::from([]),
         };
+        let rec = records.get(content_id)?;
         Some(AddedSpans {
-            held: records.get(content_id)?.held(),
+            held: rec.held(),
             new_phys,
             landing: added.landing,
             index_gens,
             inval_gen: self.inval_gen(),
+            last_op_seq: rec.last_op_seq_handle(),
         })
     }
 
@@ -1167,29 +1234,16 @@ impl DirtySsboIndex {
             return None;
         }
         rec.written_again(write_seq);
-        rec.note_write_op(op_seq, &[exact_span], written_meta);
-        if rec.lands_early() {
-            Some(EarlyLandWriteSeqStatus::EarlyLandingActive(Arc::clone(
-                rec.exact_phys_ranges(),
-            )))
+        let lands_early = rec.lands_early();
+        let early_phys = lands_early.then(|| Arc::clone(rec.exact_phys_ranges()));
+        let meta_changed = rec.note_write_op(op_seq, &[exact_span], written_meta);
+        if meta_changed {
+            self.publish_entry_va_bounds(&guard);
+        }
+        if let Some(phys) = early_phys {
+            Some(EarlyLandWriteSeqStatus::EarlyLandingActive(phys))
         } else {
             Some(EarlyLandWriteSeqStatus::Updated)
-        }
-    }
-
-    pub(super) fn note_already_registered_write_op(
-        &self,
-        content_id: u64,
-        exact_span: (u64, u64),
-        op_seq: u64,
-        written_meta: Option<WrittenBufferMeta>,
-    ) {
-        if op_seq == 0 && written_meta.is_none() {
-            return;
-        }
-        let mut guard = self.records();
-        if let Some(rec) = guard.get_mut(content_id) {
-            rec.note_write_op(op_seq, &[exact_span], written_meta);
         }
     }
 
@@ -1200,8 +1254,10 @@ impl DirtySsboIndex {
         op_seq: u64,
     ) {
         let mut guard = self.records();
-        if let Some(rec) = guard.get_mut(content_id) {
-            rec.update_written_meta(meta, op_seq);
+        if let Some(rec) = guard.get_mut(content_id)
+            && rec.update_written_meta(meta, op_seq)
+        {
+            self.publish_entry_va_bounds(&guard);
         }
     }
 
@@ -1217,7 +1273,7 @@ impl DirtySsboIndex {
         dirty_surfaces: &DirtySurfaceIndex,
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<TexelWindow> {
-        if len == 0 || self.count.load(Ordering::Acquire) == 0 {
+        if !self.may_overlap_entry_va_lockfree(address, len) {
             return None;
         }
         let end_va = address.checked_add(len)?;
@@ -1497,10 +1553,17 @@ impl DirtySsboIndex {
                     .fetch_max(pa.saturating_add(len), Ordering::AcqRel);
             }
         }
+        let mut entry_va_len = 0_u64;
+        if let Some(ref meta) = written_meta {
+            entry_va_len = meta.entry_len;
+        }
         if let Some(rec) = guard.get_mut(content_id) {
             rec.written_again(write_seq);
             rec.write_bounded &= write_bounded;
-            rec.note_write_op(op_seq, add_exact_spans, written_meta.clone());
+            let meta_changed = rec.note_write_op(op_seq, add_exact_spans, written_meta.clone());
+            if meta_changed {
+                self.publish_entry_va_bounds(&guard);
+            }
         }
         if let Some(added) = self.add_to_record(
             &mut guard,
@@ -1514,10 +1577,14 @@ impl DirtySsboIndex {
         let buffer = (entry_base, content_id, write_seq);
         let mut record = DirtySsboRecord::new(buffer, add_spans, add_exact_spans, add_segments);
         record.write_bounded = write_bounded;
-        record.note_write_op(op_seq, add_exact_spans, written_meta);
+        let _ = record.note_write_op(op_seq, add_exact_spans, written_meta);
         let held = record.held();
         let new_phys = Arc::clone(record.exact_phys_ranges());
+        let last_op_seq = record.last_op_seq_handle();
         guard.insert(record);
+        if !is_report_page_id(content_id) && entry_va_len > 0 {
+            self.widen_entry_va_bounds(entry_base, entry_va_len);
+        }
         self.count.store(guard.len() as u64, Ordering::Release);
         self.drop_overlays_of_others(&mut guard, content_id, &new_phys);
         let before = self.mutation_gen();
@@ -1528,6 +1595,7 @@ impl DirtySsboIndex {
             landing: None,
             index_gens: (before, self.next_mutation_gen()),
             inval_gen,
+            last_op_seq,
         }
     }
 
@@ -1927,7 +1995,7 @@ impl DirtySsboIndex {
                 if rec.first_op_seq >= op_p {
                     continue;
                 }
-                if rec.last_op_seq >= op_p {
+                if rec.last_op_seq() >= op_p {
                     let pre_exact = rec.exact_spans_before(op_p);
                     if pre_exact.is_empty() {
                         continue;
@@ -3814,5 +3882,64 @@ mod tests {
         assert_eq!(taken_after.keep_producer, vec![false, false]);
         drop(taken_after);
         assert_eq!(idx.count(), 0);
+    }
+
+    #[test]
+    fn lookup_written_buffer_window_uses_entry_va_filter_and_finds_clean_subrange_outside_dirty_spans()
+    {
+        const VA: u64 = 0x6_0000_0000;
+        const PA: u64 = 0x600_0000;
+        let idx = DirtySsboIndex::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let mut bus = StubWrittenBus {
+            gmmu_gen: 2,
+            host_epoch: Some(9),
+            armed_epoch: Some(50),
+            page_epochs: FxHashMap::default(),
+            pa_base: PA,
+            va_base: VA,
+        };
+        bus.page_epochs.insert(
+            viberden_types::PageIndex::new((PA >> 12) + 2),
+            viberden_types::ContentEpoch::new(4),
+        );
+        let meta = make_written_meta(
+            0x4000,
+            2,
+            Some(9),
+            Some(50),
+            &[(PA >> 12, 4), ((PA >> 12) + 2, 4)],
+            super::super::left_out::LeftOutPages::default(),
+        );
+        // Dirty span is only on page 0 ([0..0x40)), while window covers [VA..VA+0x4000).
+        idx.insert_dirty_spans_with_op(
+            VA,
+            99,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x40)],
+            &[(0, PA, 0x1000)],
+            true,
+            10,
+            Some(meta),
+        );
+
+        // Far-away VA is rejected lock-free without scanning records.
+        assert!(!idx.may_overlap_entry_va_lockfree(VA + 0x10_0000, 0x40));
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x10_0000, 0x40, 16, 11, &surfaces, &mut bus),
+            None
+        );
+        // Clean subrange on page 2 ([0x2000..0x2040)) is OUTSIDE dirty_spans ([0..0x1000)) yet
+        // INSIDE entry_va bounds ([0..0x4000)) and must still bind.
+        assert!(idx.may_overlap_entry_va_lockfree(VA + 0x2000, 0x40));
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x2000, 0x40, 16, 11, &surfaces, &mut bus),
+            Some(TexelWindow {
+                content_id: 99,
+                offset: 0x2000,
+                len: 0x40,
+            })
+        );
     }
 }

@@ -763,8 +763,14 @@ fn what_others_change_in_the_index_is_not_taken_for_a_change_from_here() {
     let mut sink = sink_that_copies_early(false);
     let mut follow = |known: u64, gens: (u64, u64)| {
         sink.data.local_dirty_ssbo_gen = known;
-        sink.data.local_dirty_ssbo_spans
-            .insert(7, (vec![(0, 4)], vec![(0, 4)]));
+        sink.data.local_dirty_ssbo_spans.insert(
+            7,
+            super::super::data_stage::LocalDirtySsboState {
+                held: (vec![(0, 4)], vec![(0, 4)]),
+                last_op_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                published_meta_rev: 1,
+            },
+        );
         sink.data.follow_dirty_ssbo_gen(gens);
         assert_eq!(sink.data.local_dirty_ssbo_gen, gens.1);
         sink.data.local_dirty_ssbo_spans.remove(&7).is_some()
@@ -1103,4 +1109,57 @@ fn written_ranges_of_one_window_join_where_they_touch() {
             written(6, 0x210, 0x220)
         ]
     );
+}
+
+#[test]
+fn repeated_registered_write_advances_last_op_seq_and_publishes_meta_rev_changes() {
+    use super::super::written_ssbos::WrittenRange;
+
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    let (cmd, _) = two_on_a_page(&mut bus);
+    let mut sink = sink_that_copies_early(false);
+    // First draw populates SsboContentCache and registers the dirty SSBO record.
+    sink.draw(&cmd, &mut bus).unwrap();
+    let (&entry_base, window) = sink.data.ssbo_content_cache.entries.iter().next().unwrap();
+    let content_id = window.content_id;
+    let first_op = sink.data.dirty_ssbos.records().get(content_id).unwrap().first_op_seq;
+    assert!(first_op > 0);
+    assert_eq!(
+        sink.data.dirty_ssbos.records().get(content_id).unwrap().last_op_seq(),
+        first_op
+    );
+
+    // Repeated write on the already-registered span takes the lock-free fast path and advances
+    // `last_op_seq` atomically without changing `first_op_seq`.
+    let wr = WrittenRange {
+        entry_base,
+        content_id,
+        start: 0,
+        end: 4,
+        write_bounded: true,
+    };
+    let next_op = first_op.saturating_add(15);
+    let mut early = Vec::new();
+    sink.data
+        .register_written_ssbos(&[wr], &mut early, next_op, &mut bus)
+        .expect("second register");
+    assert_eq!(
+        sink.data.dirty_ssbos.records().get(content_id).unwrap().last_op_seq(),
+        next_op
+    );
+    assert_eq!(
+        sink.data.dirty_ssbos.records().get(content_id).unwrap().first_op_seq,
+        first_op
+    );
+    assert!(
+        sink.data
+            .dirty_ssbos
+            .records()
+            .get(content_id)
+            .unwrap()
+            .written_meta
+            .is_some()
+    );
+    sink.flush_dirty_ssbos(&mut bus).unwrap();
+    assert_clean(sink);
 }

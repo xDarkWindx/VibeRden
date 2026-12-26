@@ -6,6 +6,7 @@
 use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_types::{ContentEpoch, PageIndex};
 
@@ -289,7 +290,8 @@ pub(super) struct DirtySsboRecord {
     /// Earliest command stream position (`op_seq`) that registered a GPU write on this record.
     pub(super) first_op_seq: u64,
     /// Latest command stream position (`op_seq`) that registered a GPU write on this record.
-    pub(super) last_op_seq: u64,
+    /// Stored atomically so `DataStage` can advance it lock-free on the already-registered path.
+    last_op_seq: Arc<AtomicU64>,
     /// Stream position (`op_seq`) at which `written_meta.page_stamps` was last published.
     pub(super) clean_stamps_op_seq: u64,
     /// Sorted disjoint `(start, end, first_written_op)` intervals recording the earliest `op_seq`
@@ -336,7 +338,7 @@ impl DirtySsboRecord {
             whole_page_registered: false,
             write_bounded: true,
             first_op_seq: 0,
-            last_op_seq: 0,
+            last_op_seq: Arc::new(AtomicU64::new(0)),
             clean_stamps_op_seq: 0,
             dirty_span_ops: Vec::new(),
             written_meta: None,
@@ -345,21 +347,61 @@ impl DirtySsboRecord {
         record
     }
 
+    #[inline]
+    pub(super) fn last_op_seq(&self) -> u64 {
+        self.last_op_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn last_op_seq_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.last_op_seq)
+    }
+
+    #[inline]
+    pub(super) fn bump_last_op_seq(&self, op_seq: u64) {
+        if op_seq > self.last_op_seq.load(Ordering::Relaxed) {
+            self.last_op_seq.store(op_seq, Ordering::Release);
+        }
+    }
+
+    fn dirty_span_ops_covers(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        let mut cur = start;
+        for &(s, e, _) in &self.dirty_span_ops {
+            if e <= cur {
+                continue;
+            }
+            if s > cur {
+                return false;
+            }
+            cur = e.min(end);
+            if cur >= end {
+                return true;
+            }
+        }
+        cur >= end
+    }
+
     /// Stamps `(first_op_seq, last_op_seq)` and records `first_written_op` for any newly covered
     /// bytes in `exact_spans`, preserving earlier `first_written_op` values for existing bytes.
+    /// Returns `true` when `written_meta` was updated (caller must refresh lock-free entry VA bounds).
     pub(super) fn note_write_op(
         &mut self,
         op_seq: u64,
         exact_spans: &[(u64, u64)],
         written_meta: Option<WrittenBufferMeta>,
-    ) {
+    ) -> bool {
         if self.first_op_seq == 0 || (op_seq != 0 && op_seq < self.first_op_seq) {
             self.first_op_seq = op_seq;
         }
-        if op_seq > self.last_op_seq {
-            self.last_op_seq = op_seq;
-        }
-        if !exact_spans.is_empty() {
+        self.bump_last_op_seq(op_seq);
+        if !exact_spans.is_empty()
+            && !exact_spans
+                .iter()
+                .all(|&(s, e)| s >= e || self.dirty_span_ops_covers(s, e))
+        {
             let existing: Vec<(u64, u64)> =
                 self.dirty_span_ops.iter().map(|&(s, e, _)| (s, e)).collect();
             let added = spans::without(exact_spans, &existing);
@@ -380,12 +422,10 @@ impl DirtySsboRecord {
                 });
             }
         }
-        if let Some(meta) = written_meta {
-            self.update_written_meta(meta, op_seq);
-        }
+        written_meta.is_some_and(|meta| self.update_written_meta(meta, op_seq))
     }
 
-    pub(super) fn update_written_meta(&mut self, meta: WrittenBufferMeta, op_seq: u64) {
+    pub(super) fn update_written_meta(&mut self, meta: WrittenBufferMeta, op_seq: u64) -> bool {
         let unchanged = self
             .written_meta
             .as_ref()
@@ -393,6 +433,9 @@ impl DirtySsboRecord {
         if !unchanged {
             self.written_meta = Some(meta);
             self.clean_stamps_op_seq = op_seq;
+            true
+        } else {
+            false
         }
     }
 
@@ -447,7 +490,7 @@ impl DirtySsboRecord {
         if self.first_op_seq >= op_seq {
             return false;
         }
-        if self.last_op_seq < op_seq {
+        if self.last_op_seq() < op_seq {
             return self.exact_phys_overlaps(phys_ranges);
         }
         let pre = self.exact_spans_before(op_seq);
@@ -556,7 +599,7 @@ impl DirtySsboRecord {
         part.parts_taken = self.parts_taken;
         part.write_bounded = self.write_bounded;
         part.first_op_seq = self.first_op_seq;
-        part.last_op_seq = self.last_op_seq;
+        part.last_op_seq = Arc::new(AtomicU64::new(self.last_op_seq()));
         part.clean_stamps_op_seq = self.clean_stamps_op_seq;
         part.written_meta = self.written_meta.clone();
         for &(s, e, op) in &self.dirty_span_ops {
@@ -1342,7 +1385,7 @@ impl DirtyRecords {
             }
             let rel_start = va.saturating_sub(rec.entry_base);
             let rel_end = va_end.saturating_sub(rec.entry_base);
-            if rec.last_op_seq < op_seq || rec.dirty_span_ops.is_empty() {
+            if rec.last_op_seq() < op_seq || rec.dirty_span_ops.is_empty() {
                 return sorted_spans_overlap_range(&rec.exact_dirty_spans, rel_start, rel_end);
             }
             rec.dirty_span_ops

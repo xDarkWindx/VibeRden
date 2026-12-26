@@ -1133,7 +1133,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         &mut recycled,
                         bus,
                     );
-                    self.data.recycle_draw_scratch(recycled);
+                    self.data.recycle_draw_scratch(&mut recycled);
                     self.data.keep_draw_preamble(cached);
                     if res.is_ok() && self.image.last_vk_error.is_none() {
                         self.data.last_vk_error = None;
@@ -1876,7 +1876,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     &mut recycled,
                     bus,
                 );
-                self.data.recycle_draw_scratch(recycled);
+                self.data.recycle_draw_scratch(&mut recycled);
                 self.data.keep_draw_preamble(cached);
                 if res.is_ok() && self.image.last_vk_error.is_none() {
                     self.data.last_vk_error = None;
@@ -1972,7 +1972,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 &mut recycled,
                 bus,
             );
-            self.data.recycle_draw_scratch(recycled);
+            self.data.recycle_draw_scratch(&mut recycled);
             self.data.scratch_ctx_rts = ctx.rts;
             self.data.scratch_ctx_formats = ctx.formats;
             if res.is_ok() && self.image.last_vk_error.is_none() {

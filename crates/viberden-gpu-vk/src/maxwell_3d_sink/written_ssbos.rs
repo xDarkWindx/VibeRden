@@ -10,7 +10,7 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_policy::ReadbackEagerMode;
 use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
 
-use super::data_stage::DataStage;
+use super::data_stage::{DataStage, LocalDirtySsboState};
 use super::dirty_records::PIECE_BYTES;
 use super::dirty_ssbo::{EarlyLandWriteSeqStatus, ssbo_producer_id};
 use crate::maxwell_3d::{EarlyCopy, SsboPart, Vk3dPerfAtomics};
@@ -207,10 +207,89 @@ impl DataStage {
             first.saturating_sub(entry_base),
             last.saturating_sub(entry_base).min(entry_len),
         );
+        if self.local_dirty_ssbo_gen != self.dirty_ssbos.inval_gen() {
+            self.forget_dirty_ssbo_copies(self.dirty_ssbos.inval_gen());
+        }
+        if let Some(local) = self.local_dirty_ssbo_spans.get_mut(&content_id)
+            && spans::covers(&local.held.0, pages)
+            && spans::covers(&local.held.1, exact)
+        {
+            let cur_rev = self
+                .ssbo_content_cache
+                .meta_rev(entry_base, content_id)
+                .unwrap_or(0);
+            let meta_changed = cur_rev != 0 && cur_rev != local.published_meta_rev;
+            if early.is_none() {
+                if op_seq > local.last_op_seq.load(Ordering::Relaxed) {
+                    local.last_op_seq.store(op_seq, Ordering::Release);
+                }
+                if meta_changed
+                    && let Some(meta) = self
+                        .ssbo_content_cache
+                        .written_buffer_meta(entry_base, content_id)
+                {
+                    local.published_meta_rev = meta.meta_rev;
+                    self.dirty_ssbos
+                        .update_written_meta(content_id, meta, op_seq);
+                }
+                (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
+                return Ok(());
+            }
+            let written_meta = meta_changed
+                .then(|| {
+                    self.ssbo_content_cache
+                        .written_buffer_meta(entry_base, content_id)
+                })
+                .flatten();
+            let new_rev = written_meta.as_ref().map(|m| m.meta_rev);
+            let is_empty_early = early.as_ref().is_some_and(|e| e.spans.is_empty());
+            let t_empty_early = if is_empty_early {
+                self.perf
+                    .written_ssbo_empty_early_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                self.perf.start_timer()
+            } else {
+                None
+            };
+            let number = self.number_registered_write(
+                content_id,
+                pages,
+                exact,
+                &[],
+                op_seq,
+                written_meta,
+                bus,
+            )?;
+            if let Some(number) = number {
+                if let Some(rev) = new_rev
+                    && let Some(local) = self.local_dirty_ssbo_spans.get_mut(&content_id)
+                {
+                    local.published_meta_rev = rev;
+                }
+                if let Some(early) = early {
+                    early.ask(content_id, number.get());
+                }
+                if is_empty_early {
+                    Vk3dPerfAtomics::add_ns_opt(
+                        &self.perf.written_ssbo_empty_early_ns,
+                        t_empty_early,
+                    );
+                }
+                (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
+                return Ok(());
+            }
+            if is_empty_early {
+                Vk3dPerfAtomics::add_ns_opt(
+                    &self.perf.written_ssbo_empty_early_ns,
+                    t_empty_early,
+                );
+            }
+        }
         let written_meta = self
             .ssbo_content_cache
             .written_buffer_meta(entry_base, content_id);
-        let missing = match self.unregistered(
+        let published_meta_rev = written_meta.as_ref().map_or(0, |m| m.meta_rev);
+        let missing = match self.unregistered_uncached(
             content_id,
             pages,
             exact,
@@ -221,12 +300,6 @@ impl DataStage {
             Unregistered::Pages(missing) => missing,
             Unregistered::Bytes(phys) => {
                 if phys.is_empty() && early.is_none() {
-                    self.dirty_ssbos.note_already_registered_write_op(
-                        content_id,
-                        exact,
-                        op_seq,
-                        written_meta,
-                    );
                     (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
                     return Ok(());
                 }
@@ -246,7 +319,7 @@ impl DataStage {
                     exact,
                     &phys,
                     op_seq,
-                    written_meta.clone(),
+                    None,
                     bus,
                 )?;
                 if let Some(number) = number {
@@ -311,6 +384,7 @@ impl DataStage {
             &added.new_phys,
             write_seq,
         )?;
+        let mut final_meta_rev = published_meta_rev;
         if let Some((pre_armed, post_armed)) = armed_pair
             && added
                 .new_phys
@@ -329,6 +403,7 @@ impl DataStage {
                 .ssbo_content_cache
                 .written_buffer_meta(entry_base, content_id)
             {
+                final_meta_rev = updated_meta.meta_rev;
                 self.dirty_ssbos
                     .update_written_meta(content_id, updated_meta, op_seq);
             }
@@ -342,14 +417,21 @@ impl DataStage {
             )?;
         }
         self.follow_dirty_ssbo_gen((added.inval_gen, added.inval_gen));
-        self.local_dirty_ssbo_spans.insert(content_id, added.held);
+        self.local_dirty_ssbo_spans.insert(
+            content_id,
+            LocalDirtySsboState {
+                held: added.held,
+                last_op_seq: added.last_op_seq,
+                published_meta_rev: final_meta_rev,
+            },
+        );
         if let Some(early) = early {
             early.ask(content_id, write_seq.get());
         }
         Ok(())
     }
 
-    fn unregistered(
+    fn unregistered_uncached(
         &mut self,
         content_id: u64,
         pages: (u64, u64),
@@ -358,17 +440,7 @@ impl DataStage {
         op_seq: u64,
         written_meta: Option<super::dirty_records::WrittenBufferMeta>,
     ) -> Unregistered {
-        if self.local_dirty_ssbo_gen != self.dirty_ssbos.inval_gen() {
-            self.forget_dirty_ssbo_copies(self.dirty_ssbos.inval_gen());
-        }
-        let known = self.local_dirty_ssbo_spans.get(&content_id).is_some_and(
-            |(known_pages, known_exact)| {
-                spans::covers(known_pages, pages) && spans::covers(known_exact, exact)
-            },
-        );
-        if known {
-            return Unregistered::Bytes(Arc::from([]));
-        }
+        let published_meta_rev = written_meta.as_ref().map_or(0, |m| m.meta_rev);
         let (live, _) = self.dirty_ssbos.clone_dirty_and_exact_spans(content_id);
         let missing = spans::without(&[pages], &live);
         if !missing.is_empty() {
@@ -387,7 +459,14 @@ impl DataStage {
             return Unregistered::Pages(vec![pages]);
         };
         self.follow_dirty_ssbo_gen((added.inval_gen, added.inval_gen));
-        self.local_dirty_ssbo_spans.insert(content_id, added.held);
+        self.local_dirty_ssbo_spans.insert(
+            content_id,
+            LocalDirtySsboState {
+                held: added.held,
+                last_op_seq: added.last_op_seq,
+                published_meta_rev,
+            },
+        );
         Unregistered::Bytes(added.new_phys)
     }
 

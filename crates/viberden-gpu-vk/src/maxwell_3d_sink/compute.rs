@@ -276,7 +276,7 @@ impl VkMaxwell3dSink {
             &mut recycled,
             bus,
         );
-        self.data.recycle_compute_scratch(recycled);
+        self.data.recycle_compute_scratch(&mut recycled);
         if res.is_ok() && self.image.last_vk_error.is_none() {
             self.data.last_vk_error = None;
         }
@@ -444,6 +444,7 @@ impl ImageStage {
         clippy::similar_names,
         reason = "t_ prefixes name the timer of each phase"
     )]
+    #[inline(always)]
     fn finish_resident_compute_images_inner(
         &mut self,
         prepared: PreparedComputeData,

@@ -588,6 +588,7 @@ impl ImageStage {
         clippy::similar_names,
         reason = "stage prefixes vs, tcs, tes, gs and fs are the names used across the backend; tic and tsc are the hardware names of the two descriptor pools"
     )]
+    #[inline(always)]
     fn resident_draw_inner(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,

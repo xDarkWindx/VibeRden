@@ -203,6 +203,18 @@ impl Default for InlinePageEpochTable {
 }
 
 impl InlinePageEpochTable {
+    /// Page- and region-only variant without the 32 KiB 256-byte `line_slots` table, for
+    /// `ImageStage` (`bindless_heap`, `descriptor_cache`, `draw`) which only checks 4 KiB pages
+    /// and 2 MiB regions (`span_clean`, `span_clean_wide`, `region_touched_since`).
+    pub(crate) fn page_only() -> Self {
+        Self {
+            seq: 0,
+            line_slots: Box::new([]),
+            slots: vec![0; INLINE_PAGE_EPOCH_SLOTS].into_boxed_slice(),
+            region_slots: vec![0; INLINE_REGION_EPOCH_SLOTS].into_boxed_slice(),
+        }
+    }
+
     #[inline]
     pub(crate) const fn seq(&self) -> u64 {
         self.seq
@@ -235,11 +247,13 @@ impl InlinePageEpochTable {
                 continue;
             }
             let end_incl = pa.saturating_add(slice.len() as u64).saturating_sub(1);
-            let start_line = pa >> 8;
-            let end_line = end_incl >> 8;
-            for line in start_line..=end_line {
-                if let Some(lslot) = self.line_slots.get_mut(Self::line_slot_index(line)) {
-                    *lslot = next;
+            if !self.line_slots.is_empty() {
+                let start_line = pa >> 8;
+                let end_line = end_incl >> 8;
+                for line in start_line..=end_line {
+                    if let Some(lslot) = self.line_slots.get_mut(Self::line_slot_index(line)) {
+                        *lslot = next;
+                    }
                 }
             }
             let start_pg = pa >> 12;
@@ -262,7 +276,7 @@ impl InlinePageEpochTable {
 
     #[inline]
     pub(crate) fn line_span_clean(&self, start_line: u64, line_count: u8, since_seq: u64) -> bool {
-        if line_count == 0 {
+        if line_count == 0 || self.line_slots.is_empty() {
             return false;
         }
         if self.seq == since_seq {
@@ -5442,4 +5456,20 @@ mod inline_coherence_tests {
         );
     }
 
+    #[test]
+    fn page_only_inline_epoch_table_tracks_pages_and_regions_without_line_slots() {
+        let mut tbl = InlinePageEpochTable::page_only();
+        assert!(tbl.line_slots.is_empty());
+        let s0 = tbl.seq();
+        // Touch page 0 in region 0 (PA 0x0000_0100).
+        tbl.record_writes(&[(0x0000_0100, &[0xAA; 16])]);
+        assert!(!tbl.span_clean(0, 1, s0));
+        assert!(tbl.span_clean(1, 1, s0));
+        assert!(tbl.region_touched_since(0, s0));
+        assert!(!tbl.region_touched_since(1, s0));
+        assert!(tbl.span_clean_wide(512, 16, s0));
+        assert!(!tbl.span_clean_wide(0, 16, s0));
+        // `line_span_clean` fails closed when `line_slots` is absent.
+        assert!(!tbl.line_span_clean(1, 1, s0));
+    }
 }

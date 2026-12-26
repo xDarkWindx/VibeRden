@@ -452,7 +452,7 @@ impl VkMaxwell3dSink {
             oob_vertex_index_draws: Arc::new(AtomicU64::new(0)),
             ssbo_alias_rejects,
             texture_cache,
-            image_inline_page_epochs: cbufs::InlinePageEpochTable::default(),
+            image_inline_page_epochs: cbufs::InlinePageEpochTable::page_only(),
             scratch_buffers: DrawScratchBuffers::default(),
             null_texture_bindings: Arc::new(AtomicU64::new(0)),
             bindless_heap_null_slots: Arc::new(AtomicU64::new(0)),

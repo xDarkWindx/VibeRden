@@ -1401,6 +1401,13 @@ impl SsboContentCache {
             .flatten()
     }
 
+    /// Returns the current metadata revision of the cached window without cloning metadata.
+    #[inline]
+    pub(super) fn meta_rev(&mut self, entry_base: u64, content_id: u64) -> Option<u64> {
+        self.window_of(entry_base, content_id)
+            .map(|entry| entry.meta_rev)
+    }
+
     /// Publishes a read-only metadata snapshot for `WrittenBuffers` (`DirtySsboRecord::written_meta`).
     pub(super) fn written_buffer_meta(
         &mut self,

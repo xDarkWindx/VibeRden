@@ -232,6 +232,16 @@ fn scan_read_producers(
     Ok((None, shadow_verify))
 }
 
+/// One SSBO / report producer landing inside [`HostMemory::commit_ssbo_producer_landing_batch`].
+#[derive(Debug)]
+pub struct SsboProducerLandingBatchItem<'a> {
+    pub image_handle: ImageHandle,
+    pub full_phys_ranges: &'a [(GuestPAddr, ByteLen)],
+    pub changed_writes: &'a [(GuestPAddr, &'a [u8])],
+    pub fence_seq: GpuFenceSeq,
+    pub max_work_seq: Option<WorkSeq>,
+}
+
 /// Whether guest RAM got the bytes that the GPU holds from copies of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FromCopies {
@@ -2693,6 +2703,215 @@ impl<T, L> HostMemory<T, L> {
             None,
         )?;
         Ok(())
+    }
+
+    /// Commits a batch of sparse GPU-modified SSBO / report producer landings under ONE
+    /// `AdmissionGate` guard, ONE `SessionCoherenceGate` lock, ONE coalesced shared-fastmem
+    /// protection update, and ONE `armed_invalidation_epoch` + `write_epoch` publication.
+    ///
+    /// Stale items (where `max_work_seq` has been superseded or no active extent remains) and
+    /// empty items record `false` in the returned vector without aborting the rest of the batch.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single ordered batch landing sharing one gate, fastmem sync, and epoch bump"
+    )]
+    pub fn commit_ssbo_producer_landing_batch(
+        &self,
+        items: &[SsboProducerLandingBatchItem<'_>],
+    ) -> Result<Vec<bool>, HostMemoryError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(_admission) = self.admission.try_enter_landing() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let mut state = self.lock_gate()?;
+        let frame_id = state.current_frame_id;
+        let max_write_pos = WritePos::submit_end(WorkSeq::new(u64::MAX));
+        let mut results = Vec::with_capacity(items.len());
+        let mut affected_pages: Vec<PageIndex> = Vec::new();
+        let mut cleared_pages: Vec<PageIndex> = Vec::new();
+        let mut any_landed = false;
+        let mut any_bytes_written = false;
+
+        for item in items {
+            let mut validated_writes: Vec<(GuestPAddr, ByteLen, &[u8])> =
+                Vec::with_capacity(item.changed_writes.len());
+            let mut item_pages: Vec<PageIndex> = Vec::new();
+            for &(paddr, bytes) in item.changed_writes {
+                let raw_len = u64::try_from(bytes.len()).map_err(|_| {
+                    HostMemoryError::PhysicalRangeOverflow {
+                        paddr,
+                        len: ByteLen::new(u64::MAX),
+                    }
+                })?;
+                let byte_len = ByteLen::new(raw_len);
+                if byte_len.is_zero() {
+                    continue;
+                }
+                let _ = self
+                    .device_memory
+                    .validate_physical_range(paddr, byte_len)?;
+                validated_writes.push((paddr, byte_len, bytes));
+            }
+            let mut validated_full: Vec<(GuestPAddr, ByteLen)> =
+                Vec::with_capacity(item.full_phys_ranges.len());
+            for &(paddr, byte_len) in item.full_phys_ranges {
+                if byte_len.is_zero() {
+                    continue;
+                }
+                let _ = self
+                    .device_memory
+                    .validate_physical_range(paddr, byte_len)?;
+                let (start_page, end_page) = page_span_for_range(paddr, byte_len).ok_or(
+                    HostMemoryError::PhysicalRangeOverflow {
+                        paddr,
+                        len: byte_len,
+                    },
+                )?;
+                for page_idx in start_page..end_page {
+                    item_pages.push(PageIndex::new(page_idx));
+                }
+                validated_full.push((paddr, byte_len));
+            }
+            if validated_writes.is_empty() && validated_full.is_empty() {
+                results.push(item.max_work_seq.is_none());
+                continue;
+            }
+            let non_empty_u64 = u64::try_from(validated_writes.len()).unwrap_or(u64::MAX);
+            if non_empty_u64 > 0
+                && !has_content_epoch_headroom(state.ledger.current_content_epoch(), non_empty_u64)
+            {
+                return Err(HostMemoryError::CoherenceFault(
+                    CoherenceFaultKind::LedgerError,
+                ));
+            }
+            let owner = ProducerOwner::Image(item.image_handle);
+            if let Some(limit_ws) = item.max_work_seq {
+                let limit_pos = WritePos::submit_end(limit_ws);
+                let mut any_extent = false;
+                let mut superseded = false;
+                for &(paddr, byte_len) in &validated_full {
+                    let extents = state.ledger.owner_extents_in_range_at(
+                        owner,
+                        paddr,
+                        byte_len,
+                        max_write_pos,
+                    )?;
+                    for ext in extents {
+                        any_extent = true;
+                        if ext.write_pos > limit_pos {
+                            superseded = true;
+                            break;
+                        }
+                    }
+                    if superseded {
+                        break;
+                    }
+                }
+                if !any_extent || superseded {
+                    results.push(false);
+                    continue;
+                }
+            }
+            affected_pages.extend(item_pages);
+            let mut written: Vec<(GuestPAddr, ByteLen)> = Vec::new();
+            for (paddr, byte_len, bytes) in validated_writes {
+                self.device_memory.write_physical(paddr, bytes)?;
+                match written.last_mut() {
+                    Some((start, len)) if continues_in_page(*start, *len, paddr) => {
+                        let end = paddr.get().saturating_add(byte_len.get());
+                        *len = ByteLen::new(len.get().max(end.saturating_sub(start.get())));
+                    }
+                    _ => written.push((paddr, byte_len)),
+                }
+            }
+            if !written.is_empty() {
+                any_bytes_written = true;
+            }
+            for (paddr, byte_len) in written {
+                let (start_page, end_page) = page_span_for_range(paddr, byte_len).ok_or(
+                    HostMemoryError::PhysicalRangeOverflow {
+                        paddr,
+                        len: byte_len,
+                    },
+                )?;
+                affected_pages.extend((start_page..end_page).map(PageIndex::new));
+                self.bump_region_write_epochs(paddr, byte_len);
+                let invalidated = self
+                    .exclusive_monitor
+                    .invalidate_physical_range_returning_cleared(paddr, byte_len);
+                for page in invalidated {
+                    if !cleared_pages.contains(&page) {
+                        cleared_pages.push(page);
+                    }
+                }
+                let _ = state.ledger.record_guest_ram_write(
+                    paddr,
+                    byte_len,
+                    EmulatorWriteKind::ReadbackLanding,
+                    frame_id,
+                )?;
+            }
+            for (paddr, byte_len) in validated_full {
+                let extents = state.ledger.owner_extents_in_range_at(
+                    owner,
+                    paddr,
+                    byte_len,
+                    max_write_pos,
+                )?;
+                for ext in extents {
+                    state
+                        .ledger
+                        .record_landed_write_pos(ext.paddr, ext.len, ext.write_pos)?;
+                    if matches!(
+                        state.ledger.disarm_gpu_producer_extent_at(
+                            owner,
+                            ext.paddr,
+                            ext.len,
+                            ext.arm_gen,
+                            ext.write_pos,
+                            ext.fence_seq,
+                            ext.write_pos,
+                            item.fence_seq,
+                        )?,
+                        DisarmOutcome::StaleSuperseded { .. }
+                    ) {
+                        return Err(HostMemoryError::CoherenceFault(
+                            CoherenceFaultKind::LedgerError,
+                        ));
+                    }
+                }
+            }
+            any_landed = true;
+            results.push(true);
+        }
+
+        if any_landed {
+            affected_pages.extend(cleared_pages);
+            affected_pages.sort_unstable();
+            affected_pages.dedup();
+            if !affected_pages.is_empty()
+                && let Some(binding) = &self.fastmem
+            {
+                let reserved_pages = self.trapped_reservation_pages();
+                sync_shared_fastmem_for_physical_pages(
+                    binding,
+                    &self.device_memory,
+                    &state.ledger,
+                    &reserved_pages,
+                    &affected_pages,
+                    &self.fastmem_vm_failures,
+                    &self.fastmem_protection_updates,
+                )?;
+            }
+            self.sync_armed_invalidation_epoch(&mut state.ledger);
+            if any_bytes_written {
+                self.bump_all_write_epochs();
+            }
+        }
+        Ok(results)
     }
 
     /// Conditionally commits sparse GPU-modified SSBO bytes and disarms `image_handle` ONLY IF
@@ -5698,5 +5917,95 @@ mod tests {
         // Dirty offset [0x100..0x104) MUST NOT bypass and MUST invoke wait_and_land.
         assert!(guard.read_bytes(GuestVAddr::new(0x100), &mut raw).is_err());
         assert_eq!(host.lander().land_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn commit_ssbo_producer_landing_batch_coalesces_locks_epochs_and_skips_stale() {
+        let dram = ByteLen::new(GUEST_PAGE_SIZE * 4);
+        let hp = probe_host_page_size().unwrap();
+        let cfg = HostMemoryConfig {
+            dram_bytes: dram,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::default(),
+            write_log_max_writers: 2,
+            write_log_capacity_per_writer: 8,
+            max_land_revalidation_retries: 2,
+        };
+        let dev_mem = DeviceMemory::new_aligned(dram, hp).unwrap();
+        let host =
+            HostMemory::with_device_memory(dev_mem, cfg, FlatGuestMap::new(), NoopProducerLander)
+                .unwrap();
+
+        let h0 = ImageHandle::from_raw_parts(1, 1).unwrap();
+        let h1 = ImageHandle::from_raw_parts(2, 1).unwrap();
+        let h2 = ImageHandle::from_raw_parts(3, 1).unwrap();
+        let h3 = ImageHandle::from_raw_parts(4, 1).unwrap();
+        let p0 = GuestPAddr::new(0);
+        let p1 = GuestPAddr::new(GUEST_PAGE_SIZE);
+        let p2 = GuestPAddr::new(GUEST_PAGE_SIZE * 2);
+        let len = ByteLen::new(GUEST_PAGE_SIZE);
+
+        host.mark_image_producer_physical_ranges(h0, &[(p0, len)], GpuFenceSeq::new(1), WorkSeq::new(1)).unwrap();
+        host.mark_image_producer_physical_ranges(h1, &[(p1, len)], GpuFenceSeq::new(2), WorkSeq::new(2)).unwrap();
+        host.mark_image_producer_physical_ranges(h2, &[(p2, len)], GpuFenceSeq::new(5), WorkSeq::new(5)).unwrap();
+        // Arm a separate RO page so `armed_invalidation_epoch` is tracked.
+        let ep_before = host.global_write_epoch();
+        let armed_before = host.armed_invalidation_epoch();
+
+        let b0 = [0xAA_u8; 4];
+        let b1 = [0xBB_u8; 4];
+        let b2 = [0xCC_u8; 4];
+        let r0 = [(p0, len)];
+        let r1 = [(p1, len)];
+        let r2 = [(p2, len)];
+        let w0 = [(p0, &b0[..])];
+        let w1 = [(p1, &b1[..])];
+        let w2 = [(p2, &b2[..])];
+        let items = [
+            SsboProducerLandingBatchItem {
+                image_handle: h0,
+                full_phys_ranges: &r0,
+                changed_writes: &w0,
+                fence_seq: GpuFenceSeq::new(10),
+                max_work_seq: Some(WorkSeq::new(2)),
+            },
+            SsboProducerLandingBatchItem {
+                image_handle: h1,
+                full_phys_ranges: &r1,
+                changed_writes: &w1,
+                fence_seq: GpuFenceSeq::new(10),
+                max_work_seq: Some(WorkSeq::new(2)),
+            },
+            SsboProducerLandingBatchItem {
+                image_handle: h2,
+                full_phys_ranges: &r2,
+                changed_writes: &w2,
+                fence_seq: GpuFenceSeq::new(10),
+                max_work_seq: Some(WorkSeq::new(2)),
+            },
+            SsboProducerLandingBatchItem {
+                image_handle: h3,
+                full_phys_ranges: &[],
+                changed_writes: &[],
+                fence_seq: GpuFenceSeq::new(10),
+                max_work_seq: Some(WorkSeq::new(2)),
+            },
+        ];
+
+        let out = host.commit_ssbo_producer_landing_batch(&items).unwrap();
+        assert_eq!(out, vec![true, true, false, false]);
+
+        let mut check = [0u8; 4];
+        host.read_physical_bytes(p0, &mut check).unwrap();
+        assert_eq!(check, b0);
+        host.read_physical_bytes(p1, &mut check).unwrap();
+        assert_eq!(check, b1);
+        host.read_physical_bytes(p2, &mut check).unwrap();
+        assert_eq!(check, [0u8; 4], "superseded item must not touch DRAM");
+
+        // Global write epoch MUST bump ONCE for the entire batch (not twice!).
+        assert_eq!(host.global_write_epoch(), ep_before.wrapping_add(1));
+        assert_eq!(host.armed_invalidation_epoch(), armed_before);
     }
 }

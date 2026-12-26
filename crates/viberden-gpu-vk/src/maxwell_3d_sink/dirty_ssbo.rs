@@ -943,14 +943,15 @@ impl DirtySsboIndex {
             if cleared_overlay {
                 self.publish_overlays(&guard);
             }
-            let grew = guard.extend_report_exact_span(content_id, span)?;
-            if grew {
+            let new_phys = guard.extend_report_exact_span(content_id, span)?;
+            if !new_phys.is_empty() {
                 let _ = self.next_mutation_gen();
             }
-            let landing = early_landing.then(|| Arc::from([(frame, REPORT_PAGE_BYTES)]));
+            let landing =
+                early_landing.then(|| Arc::clone(guard.get(content_id).map_or(&new_phys, DirtySsboRecord::exact_phys_ranges)));
             return Some(AddedReport {
                 is_new_record: false,
-                new_phys: Arc::from([]),
+                new_phys,
                 landing,
             });
         }
@@ -971,7 +972,7 @@ impl DirtySsboIndex {
         );
         Some(AddedReport {
             is_new_record: true,
-            new_phys: Arc::from([(frame, REPORT_PAGE_BYTES)]),
+            new_phys: added.new_phys,
             landing: added.landing,
         })
     }
@@ -1347,10 +1348,7 @@ mod tests {
         let during = report((0x10, 0x14), 3);
         assert!(!during.is_new_record);
         assert!(during.new_phys.is_empty(), "{:?}", during.new_phys);
-        assert_eq!(
-            during.landing.as_deref(),
-            Some(&[(FRAME, REPORT_PAGE_BYTES)][..])
-        );
+        assert_eq!(during.landing.as_deref(), Some(&[(FRAME + 0x10, 0x10)][..]));
         index.finish_early_land(id, 2, &whole, true);
         assert!(
             index.records().get(id).is_some(),
@@ -1952,7 +1950,7 @@ mod tests {
             .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x10, 0x20), 1, false)
             .expect("new report page should insert");
         assert!(first.is_new_record);
-        assert_eq!(first.new_phys.as_ref(), &[(PA_PAGE, REPORT_PAGE_BYTES)]);
+        assert_eq!(first.new_phys.as_ref(), &[(PA_PAGE + 0x10, 0x10)]);
         let gen_after_first = idx.mutation_gen();
 
         // Another content_id owning the same physical page is rejected.
@@ -1969,7 +1967,7 @@ mod tests {
             .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x40, 0x48), 3, true)
             .expect("existing report page should grow");
         assert!(!second.is_new_record);
-        assert!(second.new_phys.is_empty());
+        assert_eq!(second.new_phys.as_ref(), &[(PA_PAGE + 0x40, 0x08)]);
         assert!(idx.mutation_gen() > gen_after_first);
         assert!(idx.overlaps_exact_va(VA_PAGE + 0x40, 8));
         assert!(idx.overlaps_exact_phys(&[(PA_PAGE + 0x40, 8)]));

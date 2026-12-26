@@ -15,6 +15,7 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 use super::VkMaxwell3dSink;
 use super::dirty_ssbo::ssbo_producer_id;
 use super::worker::{WorkerMsg, ZPassMsg};
+use super::written_ssbos::others;
 use crate::maxwell_3d::{ZPassReportTarget, report_page_id};
 use crate::resident_surfaces::FxHashMap;
 
@@ -172,8 +173,8 @@ impl VkMaxwell3dSink {
         };
         let producer = ssbo_producer_id(page);
         if added.is_new_record {
-            // Register the full 4 KiB report page once in `HostMemory`; subsequent sub-reports
-            // on the same page stay lock-free unless early landing or surface overlap occurred.
+            // Register only the exact report bytes in `HostMemory` so sibling reads/watches on
+            // the same 4 KiB page remain unblocked (`producer_holds_page_bytes`).
             bus.mark_gpu_image_producer_ranges(producer, &added.new_phys, work_seq)?;
             let _ = self.zpass_reports.should_advance_work_seq(
                 page,
@@ -181,15 +182,25 @@ impl VkMaxwell3dSink {
                 false,
                 self.dirty_ssbo_surface_overlap_gen,
             );
-        } else if self.zpass_reports.should_advance_work_seq(
-            page,
-            false,
-            added.landing.is_some(),
-            self.dirty_ssbo_surface_overlap_gen,
-        ) {
-            let fallback = [(frame, PAGE_BYTES)];
-            let ranges = added.landing.as_deref().unwrap_or(&fallback);
-            bus.advance_gpu_image_producer_work_seq(producer, ranges, work_seq)?;
+        } else {
+            if !added.new_phys.is_empty() {
+                // Extends the existing owner with exact sub-report bytes without bumping global
+                // write epochs when no RO stamp is invalidated.
+                bus.advance_gpu_image_producer_work_seq(producer, &added.new_phys, work_seq)?;
+            }
+            if self.zpass_reports.should_advance_work_seq(
+                page,
+                false,
+                added.landing.is_some(),
+                self.dirty_ssbo_surface_overlap_gen,
+            ) {
+                let fallback = [(frame, PAGE_BYTES)];
+                let all = added.landing.as_deref().unwrap_or(&fallback);
+                let rest = others(all, &added.new_phys);
+                if !rest.is_empty() {
+                    bus.advance_gpu_image_producer_work_seq(producer, &rest, work_seq)?;
+                }
+            }
         }
         // The worker may bring it to memory at once, which must know by then whose bytes these are.
         // Whoever finds the page and asks for it waits until these commands are over.

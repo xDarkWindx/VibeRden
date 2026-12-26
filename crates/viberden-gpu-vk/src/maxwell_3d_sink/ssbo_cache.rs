@@ -524,6 +524,7 @@ impl SsboContentEntry {
     /// writes nobody has looked at in this submit, and marking the entry as checked would hide them.
     fn forget_hot_page_regions(&mut self) {
         self.hot_region_epochs.clear();
+        self.hot_checked_submit_seq = 0;
         self.hot_regions_submit_seq = 0;
         self.hot_surfaces_checked_submit_seq = 0;
         self.recompute_hot_va_bounds();
@@ -818,6 +819,13 @@ impl SsboContentCache {
                         &mut entry.hot_page_stamps,
                         &mut dirty_indices,
                     );
+                    if refreshed_ok {
+                        for &hot_idx in &dirty_indices {
+                            if let Some(hp) = entry.hot_pages.get_mut(hot_idx) {
+                                hp.checked_submit_seq = 0;
+                            }
+                        }
+                    }
                 } else {
                     let mut sub_dirty = std::mem::take(&mut self.scratch_hot_sub_dirty);
                     for (reg, ep) in &mut entry.hot_region_epochs {
@@ -885,13 +893,21 @@ impl SsboContentCache {
                     }
                     (false, entry.content_id, Some(dirty_indices))
                 } else {
+                    for hp in &mut entry.hot_pages {
+                        hp.checked_submit_seq = 0;
+                    }
                     self.scratch_hot_dirty = dirty_indices;
                     (false, entry.content_id, None)
                 }
             } else {
-                // New GPFIFO submit: snapshot region epochs BEFORE reading guest memory (`[D3]`).
-                // Skip eager per-page stamp refresh: stale stamps only over-report dirty pages,
-                // which are byte-compared anyway.
+                // New GPFIFO submit or mid-submit region recapture: snapshot region epochs BEFORE
+                // reading guest memory (`[D3]`). Clear every hot page's `checked_submit_seq` so
+                // pages checked before a mid-submit recapture are re-verified against the new
+                // baseline rather than skipped on `checked_submit_seq == cur_submit_seq`.
+                for hp in &mut entry.hot_pages {
+                    hp.checked_submit_seq = 0;
+                }
+                entry.hot_checked_submit_seq = 0;
                 let _ = capture_hot_page_region_epochs(
                     &entry.hot_pages,
                     bus,
@@ -1892,9 +1908,7 @@ impl SsboContentCache {
                     entry.hot_regions_submit_seq = 0;
                     entry.hot_surfaces_checked_submit_seq = 0;
                     for h in &mut entry.hot_pages {
-                        if landed_pages.is_empty() || landed_pages.contains(&h.page) {
-                            h.checked_submit_seq = 0;
-                        }
+                        h.checked_submit_seq = 0;
                     }
                 }
             }
@@ -3410,6 +3424,222 @@ mod ssbo_fastpath_tests {
         assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 2);
         assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
         assert!(cache.take_pending_updates().is_empty());
+    }
+
+    #[test]
+    fn hot_page_mid_submit_write_not_missed_after_other_page_becomes_hot() {
+        let mut bus = HotInlineBus::new();
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            hot_page_cooldown_enabled: true,
+            ..SsboContentCache::default()
+        };
+        let base = bus.va_base;
+        let p_pg = PageIndex::new(0);
+        let q_pg = PageIndex::new(1);
+        let mut entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
+            cap_hit: false,
+            content_id: 77,
+            host_cached: false,
+            gpu_dirty: false,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::NONE,
+            armed_invalidation_epoch: Some(1),
+            page_stamps: vec![
+                (p_pg, ContentEpoch::new(1)),
+                (q_pg, ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: vec![SsboHotPage {
+                page: p_pg,
+                phys_addr: 0,
+                va_off: 0,
+                len: 4096,
+                shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                clean_submits: 0,
+                checked_submit_seq: 0,
+            }],
+            hot_page_stamps: vec![(p_pg, ContentEpoch::new(1))],
+            hot_region_epochs: Vec::new(),
+            hot_global_write_epoch: 0,
+            hot_non_inline_write_epoch: 0,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: 0,
+            hot_regions_submit_seq: 0,
+            hot_surfaces_checked_submit_seq: 0,
+            hot_va_min: 0,
+            hot_va_max: 4096,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            last_used: 1,
+        };
+        cache.record_hot_page_bloom(p_pg);
+        entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
+        cache.entries.insert(base, entry);
+
+        // Step 1: submit S checks hot page P, marking P.checked_submit_seq = S and capturing region epochs.
+        cache.refresh_hot_pages_if_needed(base, &(0..4096), None, &mut bus);
+        assert!(cache.take_pending_updates().is_empty());
+
+        // Step 2: mid-submit write modifies P (bumping page/region/global epochs).
+        bus.ram[0x20..0x30].fill(0xAB);
+        bus.page_epochs[0] = 2;
+        bus.global_ep = 2;
+        bus.region_ep_0 = 2;
+
+        // Step 3: another page Q in the same window becomes hot and calls `forget_hot_page_regions`.
+        if let Some(e) = cache.entries.get_mut(&base) {
+            SsboContentEntry::insert_hot_page_sorted(
+                &mut e.hot_pages,
+                &mut e.hot_page_stamps,
+                SsboHotPage {
+                    page: q_pg,
+                    phys_addr: 0x1000,
+                    va_off: 4096,
+                    len: 4096,
+                    shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                    clean_submits: 0,
+                    checked_submit_seq: 0,
+                },
+            );
+            e.forget_hot_page_regions();
+        }
+        cache.record_hot_page_bloom(q_pg);
+
+        // Step 4: lookup for Q (disjoint from P) recaptures region epochs WITH P's write already inside.
+        cache.refresh_hot_pages_if_needed(base, &(4096..8192), None, &mut bus);
+        assert!(cache.take_pending_updates().is_empty());
+
+        // Step 5: lookup for P in the same submit S MUST observe P's modified bytes and emit a patch.
+        cache.refresh_hot_pages_if_needed(base, &(0..4096), None, &mut bus);
+        let updates = cache.take_pending_updates();
+        assert_eq!(
+            updates.len(),
+            1,
+            "mid-submit write to P was hidden after Q became hot and recaptured region epochs"
+        );
+        let host = cache.entries.get(&base).unwrap().bytes.as_ref().unwrap();
+        assert_eq!(&host[0x20..0x30], &[0xAB; 16]);
+    }
+
+    #[test]
+    fn hot_page_mid_submit_write_not_missed_after_partial_landing() {
+        let mut bus = HotInlineBus::new();
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            hot_page_cooldown_enabled: true,
+            ..SsboContentCache::default()
+        };
+        let base = bus.va_base;
+        let p_pg = PageIndex::new(0);
+        let q_pg = PageIndex::new(1);
+        let mut entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
+            cap_hit: false,
+            content_id: 78,
+            host_cached: false,
+            gpu_dirty: true,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::NONE,
+            armed_invalidation_epoch: Some(1),
+            page_stamps: vec![
+                (p_pg, ContentEpoch::new(1)),
+                (q_pg, ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: vec![
+                SsboHotPage {
+                    page: p_pg,
+                    phys_addr: 0,
+                    va_off: 0,
+                    len: 4096,
+                    shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                    clean_submits: 0,
+                    checked_submit_seq: 0,
+                },
+                SsboHotPage {
+                    page: q_pg,
+                    phys_addr: 0x1000,
+                    va_off: 4096,
+                    len: 4096,
+                    shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                    clean_submits: 0,
+                    checked_submit_seq: 0,
+                },
+            ],
+            hot_page_stamps: vec![(p_pg, ContentEpoch::new(1)), (q_pg, ContentEpoch::new(1))],
+            hot_region_epochs: Vec::new(),
+            hot_global_write_epoch: 0,
+            hot_non_inline_write_epoch: 0,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: 0,
+            hot_regions_submit_seq: 0,
+            hot_surfaces_checked_submit_seq: 0,
+            hot_va_min: 0,
+            hot_va_max: 8192,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            last_used: 1,
+        };
+        cache.record_hot_page_bloom(p_pg);
+        cache.record_hot_page_bloom(q_pg);
+        entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
+        cache.entries.insert(base, entry);
+
+        // Step 1: submit S checks hot page P (marks P.checked_submit_seq = S, captures region epochs).
+        cache.refresh_hot_pages_if_needed(base, &(0..4096), None, &mut bus);
+        assert!(cache.take_pending_updates().is_empty());
+
+        // Step 2: mid-submit write modifies P (bumping page/region/global epochs).
+        bus.ram[0x40..0x50].fill(0xCD);
+        bus.page_epochs[0] = 2;
+        bus.global_ep = 2;
+        bus.region_ep_0 = 2;
+
+        // Step 3: partial landing on Q only via `take_host_syncs` resets `hot_regions_submit_seq = 0`.
+        dirty.insert_dirty_spans(
+            base,
+            78,
+            1,
+            &[(4096, 8192)],
+            &[(4096, 8192)],
+            &[(4096, 0x1000, 4096)],
+        );
+        let taken = dirty.take_overlapping_phys(&[(0x1000, 4096)]);
+        assert_eq!(taken.records.len(), 1);
+        drop(taken);
+        dirty.push_host_sync_regions(base, 78, vec![0], vec![q_pg]);
+        cache.sync_landed_ssbos(&mut bus);
+
+        // Step 4: lookup for Q recaptures region epochs WITH P's write already inside.
+        cache.refresh_hot_pages_if_needed(base, &(4096..8192), None, &mut bus);
+        assert!(cache.take_pending_updates().is_empty());
+
+        // Step 5: lookup for P in the same submit S MUST observe P's modified bytes and emit a patch.
+        cache.refresh_hot_pages_if_needed(base, &(0..4096), None, &mut bus);
+        let updates = cache.take_pending_updates();
+        assert_eq!(
+            updates.len(),
+            1,
+            "mid-submit write to P was hidden after partial landing on Q recaptured region epochs"
+        );
+        let host = cache.entries.get(&base).unwrap().bytes.as_ref().unwrap();
+        assert_eq!(&host[0x40..0x50], &[0xCD; 16]);
     }
 
     #[test]

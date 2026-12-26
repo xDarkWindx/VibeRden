@@ -2773,8 +2773,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         }
         if !advance_only
             && let Some(h) = self.land_handle
-            && h.has_whole_page_reports()
-            && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges)
+            && h.may_overlap_whole_page_report_phys(phys_ranges)
         {
             narrow_whole_page_reports_on_guards(self.guards, h, phys_ranges);
         }
@@ -2976,8 +2975,7 @@ impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
             if let Some((phys_start, true, _, host_inval)) = span_hit {
                 let single = [(phys_start, len_u64)];
                 if let Some(h) = self.land_handle
-                    && h.has_whole_page_reports()
-                    && h.overlaps_dirty_ssbo_phys_ranges(&single)
+                    && h.may_overlap_whole_page_report_phys(&single)
                 {
                     narrow_whole_page_reports_on_guards(self.guards, h, &single);
                 }
@@ -3098,8 +3096,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             if let Some((phys_start, true, _, host_inval)) = span_hit {
                 let single = [(phys_start, len_u64)];
                 if let Some(h) = self.land_handle
-                    && h.has_whole_page_reports()
-                    && h.overlaps_dirty_ssbo_phys_ranges(&single)
+                    && h.may_overlap_whole_page_report_phys(&single)
                 {
                     narrow_whole_page_reports_on_guards(self.guards, h, &single);
                 }
@@ -3321,8 +3318,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             if let Some((phys_start, _, true, host_inval)) = span_hit {
                 let single = [(phys_start, len_u64)];
                 if let Some(h) = self.land_handle
-                    && h.has_whole_page_reports()
-                    && h.overlaps_dirty_ssbo_phys_ranges(&single)
+                    && h.may_overlap_whole_page_report_phys(&single)
                 {
                     narrow_whole_page_reports_on_guards(self.guards, h, &single);
                 }
@@ -3564,8 +3560,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         }
         let single = [(phys, len_u64)];
         if let Some(h) = self.land_handle
-            && h.has_whole_page_reports()
-            && h.overlaps_dirty_ssbo_phys_ranges(&single)
+            && h.may_overlap_whole_page_report_phys(&single)
         {
             narrow_whole_page_reports_on_guards(self.guards, h, &single);
         }
@@ -3584,7 +3579,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         for (pa, expected) in words {
             let single = [(*pa, 32_u64)];
             if let Some(h) = whole_handle
-                && h.overlaps_dirty_ssbo_phys_ranges(&single)
+                && h.may_overlap_whole_page_report_phys(&single)
             {
                 narrow_whole_page_reports_on_guards(self.guards, h, &single);
             }
@@ -3610,8 +3605,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         }
         let single = [(phys, len_u64)];
         if let Some(h) = self.land_handle
-            && h.has_whole_page_reports()
-            && h.overlaps_dirty_ssbo_phys_ranges(&single)
+            && h.may_overlap_whole_page_report_phys(&single)
         {
             narrow_whole_page_reports_on_guards(self.guards, h, &single);
         }
@@ -3679,8 +3673,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
         };
         if let Some(h) = self.land_handle
-            && h.has_whole_page_reports()
-            && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges)
+            && h.may_overlap_whole_page_report_phys(phys_ranges)
         {
             narrow_whole_page_reports_on_guards(self.guards, h, phys_ranges);
         }

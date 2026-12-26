@@ -219,6 +219,8 @@ pub(super) struct DirtySsboIndex {
     /// registers new bytes).
     pub(super) inval_gen: AtomicU64,
     whole_page_report_count: AtomicU64,
+    whole_page_min: AtomicU64,
+    whole_page_max: AtomicU64,
     phys_bbox_min: AtomicU64,
     phys_bbox_max: AtomicU64,
     pub(super) va_bbox_min: AtomicU64,
@@ -256,6 +258,8 @@ impl Default for DirtySsboIndex {
             mutation_gen: AtomicU64::new(1),
             inval_gen: AtomicU64::new(1),
             whole_page_report_count: AtomicU64::new(0),
+            whole_page_min: AtomicU64::new(u64::MAX),
+            whole_page_max: AtomicU64::new(0),
             phys_bbox_min: AtomicU64::new(u64::MAX),
             phys_bbox_max: AtomicU64::new(0),
             va_bbox_min: AtomicU64::new(u64::MAX),
@@ -300,8 +304,7 @@ impl DirtySsboIndex {
     fn publish(&self, records: &DirtyRecords) {
         self.mutation_gen.fetch_add(1, Ordering::Release);
         self.inval_gen.fetch_add(1, Ordering::Release);
-        self.whole_page_report_count
-            .store(records.whole_page_reports(), Ordering::Release);
+        self.publish_whole_page_bounds(records, false);
         for (index, bloom, first, last) in [
             (
                 records.pages(),
@@ -728,6 +731,58 @@ impl DirtySsboIndex {
         self.whole_page_report_count.load(Ordering::Acquire) != 0
     }
 
+    #[inline]
+    pub(super) fn may_overlap_whole_page_report_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        if self.whole_page_report_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let lo = self.whole_page_min.load(Ordering::Acquire);
+        let hi = self.whole_page_max.load(Ordering::Acquire);
+        phys_ranges
+            .iter()
+            .any(|&(start, len)| len > 0 && start < hi && lo < start.saturating_add(len))
+    }
+
+    fn publish_whole_page_bounds(&self, records: &DirtyRecords, growing: bool) {
+        let mut count = 0_u64;
+        let mut lo = u64::MAX;
+        let mut hi = 0_u64;
+        for r in records.iter() {
+            if r.whole_page_registered {
+                count = count.saturating_add(1);
+                for &(_, pa, len) in r.phys_segments().iter() {
+                    if len > 0 {
+                        lo = lo.min(pa);
+                        hi = hi.max(pa.saturating_add(len));
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            self.whole_page_report_count.store(0, Ordering::Release);
+            if self.whole_page_min.load(Ordering::Relaxed) != u64::MAX {
+                self.whole_page_min.store(u64::MAX, Ordering::Release);
+            }
+            if self.whole_page_max.load(Ordering::Relaxed) != 0 {
+                self.whole_page_max.store(0, Ordering::Release);
+            }
+            return;
+        }
+        if growing {
+            self.whole_page_min.fetch_min(lo, Ordering::AcqRel);
+            self.whole_page_max.fetch_max(hi, Ordering::AcqRel);
+            self.whole_page_report_count.store(count, Ordering::Release);
+        } else {
+            if self.whole_page_min.load(Ordering::Relaxed) != lo {
+                self.whole_page_min.store(lo, Ordering::Release);
+            }
+            if self.whole_page_max.load(Ordering::Relaxed) != hi {
+                self.whole_page_max.store(hi, Ordering::Release);
+            }
+            self.whole_page_report_count.store(count, Ordering::Release);
+        }
+    }
+
     pub(super) fn exact_phys_ranges_of(&self, content_id: u64) -> Option<Arc<[(u64, u64)]>> {
         self.records()
             .get(content_id)
@@ -737,8 +792,7 @@ impl DirtySsboIndex {
     pub(super) fn set_whole_page_report(&self, content_id: u64, enabled: bool) {
         let mut guard = self.records();
         if guard.set_whole_page_registered(content_id, enabled) {
-            self.whole_page_report_count
-                .store(guard.whole_page_reports(), Ordering::Release);
+            self.publish_whole_page_bounds(&guard, enabled);
         }
     }
 
@@ -748,10 +802,7 @@ impl DirtySsboIndex {
         &self,
         phys_ranges: &[(u64, u64)],
     ) -> Vec<(u64, u64, Arc<[(u64, u64)]>)> {
-        if !self.has_whole_page_reports() || phys_ranges.is_empty() {
-            return Vec::new();
-        }
-        if !self.may_overlap_phys(phys_ranges) {
+        if !self.may_overlap_whole_page_report_phys(phys_ranges) {
             return Vec::new();
         }
         let mut guard = self.records();
@@ -777,8 +828,7 @@ impl DirtySsboIndex {
             out.push((ssbo_producer_id(id), frame, exact));
         }
         if !out.is_empty() {
-            self.whole_page_report_count
-                .store(guard.whole_page_reports(), Ordering::Release);
+            self.publish_whole_page_bounds(&guard, false);
         }
         out
     }
@@ -2124,5 +2174,34 @@ mod tests {
         assert!(!idx.may_overlap_va_lockfree(0x01_0000_0000, 0x1000));
         assert!(!idx.overlaps_phys(&[(0x01_0000_0000, 0x1000)]));
         assert!(idx.overlaps_phys(&[(0x10_2000_0000, 0x1000)]));
+    }
+
+    #[test]
+    fn whole_page_report_bbox_filters_disjoint_dirty_ssbos_and_clears_on_narrow() {
+        let idx = DirtySsboIndex::default();
+        // Unrelated dirty SSBOs around a separate whole-page report page must not trigger overlap.
+        idx.insert_dirty_spans(
+            0x2000_0000,
+            200,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x100)],
+            &[(0, 0x2000_0000, 0x1000)],
+        );
+        let report_id = crate::maxwell_3d::report_page_id(7);
+        let rep = idx
+            .try_insert_report(report_id, (0x3000_0000, 0x3000_0000), (0, 16), 2, false)
+            .unwrap();
+        assert!(rep.allow_whole_page);
+        idx.set_whole_page_report(report_id, true);
+
+        assert!(idx.has_whole_page_reports());
+        assert!(!idx.may_overlap_whole_page_report_phys(&[(0x2000_0000, 0x1000)]));
+        assert!(idx.may_overlap_whole_page_report_phys(&[(0x3000_0000, 0x1000)]));
+
+        let narrowed = idx.take_whole_page_reports_to_narrow(&[(0x3000_0000, 0x1000)]);
+        assert_eq!(narrowed.len(), 1);
+        assert!(!idx.has_whole_page_reports());
+        assert!(!idx.may_overlap_whole_page_report_phys(&[(0x3000_0000, 0x1000)]));
     }
 }

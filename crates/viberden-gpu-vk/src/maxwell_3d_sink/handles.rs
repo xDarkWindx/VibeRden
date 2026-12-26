@@ -370,6 +370,14 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.has_whole_page_reports()
     }
 
+    /// Lock-free bounding-box check against active whole-page ZPass report pages only.
+    #[inline]
+    #[must_use]
+    pub fn may_overlap_whole_page_report_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.dirty_ssbos
+            .may_overlap_whole_page_report_phys(phys_ranges)
+    }
+
     /// Transitions any whole-page ZPass report records overlapping `phys_ranges` to exact-byte
     /// tracking and returns `(producer_id, page_paddr, exact_phys_ranges)` to narrow in `HostMemory`.
     #[must_use]

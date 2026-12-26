@@ -76,6 +76,7 @@ pub(super) enum CachedResidentTexFastSource {
     },
     MipChain {
         mips: Arc<[MipChainSlice]>,
+        mip_image_ids: Arc<[u64]>,
         mip_levels: u32,
         array_layers: u32,
         cube_compatible: bool,

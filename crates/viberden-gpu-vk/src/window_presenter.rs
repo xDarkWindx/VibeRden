@@ -1082,14 +1082,22 @@ impl WindowSwapchainCore {
                         self.needs_recreate = true;
                     }
                     let successor_reacquired = sc.on_image_acquired(img_idx);
-                    sc.wait_and_reset_present_fence(dev, idx)?;
-                    let completed_seq = GpuFenceSeq::new(self.completed_fence_raw);
-                    let _ = reap_retired_swapchains(
-                        dev,
-                        &mut self.retired_swapchains,
-                        successor_reacquired,
-                        completed_seq,
-                    )?;
+                    let post_acquire_res = sc
+                        .wait_and_reset_present_fence(dev, idx)
+                        .and_then(|()| {
+                            let completed_seq = GpuFenceSeq::new(self.completed_fence_raw);
+                            reap_retired_swapchains(
+                                dev,
+                                &mut self.retired_swapchains,
+                                successor_reacquired,
+                                completed_seq,
+                            )
+                            .map(|_| ())
+                        });
+                    if let Err(err) = post_acquire_res {
+                        let _ = self.recreate_slot_acquire_semaphore(ctx, slot_idx);
+                        return Err(err);
+                    }
                     return Ok(Some((img_idx, idx)));
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -2296,7 +2304,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(core.references_in_flight_image(src.image) || core.stats().frames_presented == 6);
+        assert!(core.references_in_flight_image(src.image));
         core.wait_previous_submit(&ctx).unwrap();
         assert!(!core.references_in_flight_image(src.image));
 

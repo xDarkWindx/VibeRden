@@ -10931,6 +10931,7 @@ fn create_dynarmic_core_opt_fastmem<E: CpuEnv>(
         0
     };
     if let Some(arena) = &fastmem_arena
+        && fast_mode
         && fault_mode != FastmemFaultSiteMode::Keep as u8
     {
         arena
@@ -11087,6 +11088,7 @@ fn create_dynarmic_multicore_set<E: CpuEnv>(
         };
     let mut cores = Vec::with_capacity(usize::from(core_count.max(1)));
     if let Some(arena) = fastmem_arena
+        && fast_mode
         && fault_mode != FastmemFaultSiteMode::Keep as u8
     {
         arena
@@ -19991,6 +19993,17 @@ fn open_run_session_log(
         writer.write_config_line(&format!("[Log] title_profile=\"{}\"", path.display()))?;
     }
     writer.write_config_line(&format!("[Log] present_path={}", resolved.present_path))?;
+    let fastmem_page_table_on = resolved.policies.cpu_accuracy_mode()
+        != viberden_policy::CpuAccuracyMode::Exact
+        && matches!(
+            resolved.policies.fastmem_fault_site_mode(),
+            viberden_policy::FastmemFaultSiteMode::ByCause
+                | viberden_policy::FastmemFaultSiteMode::Recompile
+        );
+    writer.write_config_line(&format!(
+        "[Log] fastmem_page_table={}",
+        if fastmem_page_table_on { "on" } else { "off" }
+    ))?;
     if args.log.frame_tcp.is_some() {
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Gpu,

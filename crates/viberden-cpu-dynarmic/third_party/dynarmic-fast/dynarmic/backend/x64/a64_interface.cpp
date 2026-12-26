@@ -808,7 +808,8 @@ public:
     std::vector<Jit::JitBlockMapEntry> GetBlockMap() const {
         std::vector<Jit::JitBlockMapEntry> out;
         out.reserve(emitter.block_descriptors.size());
-        const uintptr_t code_begin = reinterpret_cast<uintptr_t>(block_of_code.GetCodeBegin());
+        // AddFastmemPatch records `rip` offsets relative to `code.getCode()`, not `GetCodeBegin()`.
+        const uintptr_t code_begin = reinterpret_cast<uintptr_t>(block_of_code.getCode());
         const auto& patches = emitter.fastmem_patch_info;
         for (const auto& [loc, desc] : emitter.block_descriptors) {
             const u64 host_addr = static_cast<u64>(reinterpret_cast<uintptr_t>(desc.entrypoint));

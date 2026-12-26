@@ -910,17 +910,60 @@ fn only_the_fast_image_without_cycle_counting_leaves_blocks_out() {
 
 #[test]
 fn fast_image_dumps_compiled_jit_block_map_entries() {
-    let mut m = Machine::new(1, 0).with(CODE, &BUMP);
-    let _ = m.run(0, CODE);
+    use super::guest_ram::GuestRam;
+
+    let ram = GuestRam::new(1);
+    let alu_pc = ram.code();
+    let mem_pc = ram.code() + 0x100;
+    // Pure ALU block: add x0, x0, #1; svc #0 -> 0 fastmem sites, 0 page-table sites.
+    ram.write_code(alu_pc, &[0x9100_0400, 0xD400_0001]);
+    // 3 known 64-bit loads: ldr x2, [x1]; ldr x3, [x1, #8]; ldr x4, [x1, #16]; svc #0 -> 3 fastmem sites.
+    ram.write_code(
+        mem_pc,
+        &[0xF940_0022, 0xF940_0423, 0xF940_0824, 0xD400_0001],
+    );
+    let image = load_real_fast_image();
+    let monitor = ExclusiveMonitor::new(image.clone(), 1).unwrap();
+    let config = base_config(&monitor, 0);
+    let mut core = ram.core(&image, &monitor, &config, CoreExecutionMode::Fast);
+    let mut env = ram.env(0);
+
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(alu_pc),
+        ..CpuContext::default()
+    };
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0 });
+
+    ctx.pc = GuestVAddr::new(mem_pc);
+    ctx.x[1] = ram.data();
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0 });
+
     let mut blocks = Vec::new();
-    m.cores[0].dump_jit_block_map(&mut blocks);
-    assert!(
-        !blocks.is_empty(),
-        "dynarmic-fast should export at least one compiled block after execution"
+    core.dump_jit_block_map(&mut blocks);
+    let alu_hit = blocks
+        .iter()
+        .find(|b| b.guest_pc == alu_pc)
+        .expect("compiled ALU block missing from JIT map");
+    assert!(alu_hit.host_addr != 0 && alu_hit.host_size > 0);
+    assert_eq!(
+        (alu_hit.fastmem_sites, alu_hit.page_table_sites),
+        (0, 0),
+        "pure ALU block must report 0 fastmem and 0 page-table sites: {alu_hit:?}"
     );
-    let hit = blocks.iter().find(|b| b.guest_pc == CODE);
-    assert!(
-        hit.is_some_and(|b| b.host_addr != 0 && b.host_size > 0),
-        "expected compiled block for CODE ({CODE:#x}) with non-zero host address and size, got {blocks:?}"
+
+    let mem_hit = blocks
+        .iter()
+        .find(|b| b.guest_pc == mem_pc)
+        .expect("compiled load block missing from JIT map");
+    assert!(mem_hit.host_addr != 0 && mem_hit.host_size > 0);
+    assert_eq!(
+        (mem_hit.fastmem_sites, mem_hit.page_table_sites),
+        (3, 0),
+        "3-load fastmem block must report exact fastmem_sites=3, page_table_sites=0: {mem_hit:?}"
     );
+
+    drop((env, core));
+    ram.close();
 }

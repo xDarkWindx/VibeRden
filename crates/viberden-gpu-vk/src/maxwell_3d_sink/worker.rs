@@ -1156,6 +1156,8 @@ pub(super) struct WorkerState {
     /// Armed at `EndSubmitEagerLand` so completed eager SSBO copies early-land at submit end
     /// rather than ping-ponging `HostMemory` protections mid-submit.
     pub(super) eager_land_armed: bool,
+    /// Consecutive `EAGER_RETIRE_POLL` timeouts observed without an incoming worker message.
+    pub(super) quiet_ticks: u8,
 }
 
 pub(super) fn session_needs_recreate_for_samples(
@@ -1203,9 +1205,18 @@ fn make_tex(tex: &DecodedTexture2d) -> (ShaderStage, u32, Maxwell3dTextureUpload
 
 const EAGER_END_SUBMIT_MIN_OPS: u32 = 256;
 
+/// Consecutive `EAGER_RETIRE_POLL` (250 us) timeouts (~2 ms of continuous channel silence)
+/// required before flushing unsubmitted eager SSBO readbacks or recorded ZPass reports.
+const QUIET_SUBMIT_TICKS: u8 = 8;
+
 #[inline]
 const fn should_submit_eager_end(pending_ops: u32) -> bool {
     pending_ops >= EAGER_END_SUBMIT_MIN_OPS
+}
+
+#[inline]
+const fn should_submit_quiet_work(quiet_ticks: u8) -> bool {
+    quiet_ticks >= QUIET_SUBMIT_TICKS
 }
 
 impl WorkerState {
@@ -2545,9 +2556,20 @@ impl WorkerState {
                 .is_some_and(Maxwell3dVkSession::has_pending_eager_readbacks)
     }
 
+    fn has_unsubmitted_eager_ssbos(&self) -> bool {
+        self.has_early_ssbo_lander.load(Ordering::Relaxed)
+            && self
+                .session
+                .as_ref()
+                .is_some_and(Maxwell3dVkSession::has_pending_eager_ssbo_readbacks)
+    }
+
     /// Whether the GPU is making copies that somebody waits for.
     fn has_copies_coming(&self) -> bool {
-        self.has_unlanded_eager_ssbos() || self.has_reports_coming() || self.has_cpu_copies_coming()
+        self.has_unlanded_eager_ssbos()
+            || self.has_unsubmitted_eager_ssbos()
+            || self.has_reports_coming()
+            || self.has_cpu_copies_coming()
     }
 
     fn finish_copies(&mut self) {
@@ -2557,12 +2579,33 @@ impl WorkerState {
 
     /// Nothing came for a while, so that no later work carries the recorded one to the GPU.
     fn finish_copies_in_quiet(&mut self) {
-        if self.has_reports_coming()
-            && let Some(session) = self.session.as_mut()
-        {
-            let done = session.submit_recorded_reports();
-            self.note_async_error(done);
-            self.sync_resident_batch_flushes();
+        self.quiet_ticks = self.quiet_ticks.saturating_add(1);
+        if should_submit_quiet_work(self.quiet_ticks) {
+            self.quiet_ticks = 0;
+            let early_lander = self.has_early_ssbo_lander.load(Ordering::Relaxed);
+            let mut err_eager: Result<(), VkBackendError> = Ok(());
+            let mut err_reports: Result<(), VkBackendError> = Ok(());
+            let mut submitted = false;
+            let mut armed_eager = false;
+            if let Some(session) = self.session.as_mut() {
+                if early_lander && session.has_pending_eager_ssbo_readbacks() {
+                    err_eager = session.maybe_submit_idle_eager_batch();
+                    submitted = true;
+                    armed_eager = err_eager.is_ok();
+                }
+                if early_lander && session.has_zpass_reports_coming() {
+                    err_reports = session.submit_recorded_reports();
+                    submitted = true;
+                }
+            }
+            if armed_eager {
+                self.eager_land_armed = true;
+            }
+            self.note_async_error(err_eager);
+            self.note_async_error(err_reports);
+            if submitted {
+                self.sync_resident_batch_flushes();
+            }
         }
         self.finish_copies();
     }
@@ -3466,6 +3509,7 @@ impl WorkerState {
                 };
                 match rx.recv_timeout(wait) {
                     Ok(mut msg) => loop {
+                        self.quiet_ticks = 0;
                         if !self.handle_msg(msg) {
                             break 'win_loop;
                         }
@@ -3508,6 +3552,7 @@ impl WorkerState {
                     m
                 };
                 loop {
+                    self.quiet_ticks = 0;
                     if !self.handle_msg(msg) {
                         break 'hl_loop;
                     }
@@ -3723,6 +3768,18 @@ mod eager_end_tests {
         assert!(!should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS - 1));
         assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS));
         assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS + 100));
+    }
+
+    #[test]
+    fn quiet_submit_requires_sustained_silence() {
+        for ticks in 0..QUIET_SUBMIT_TICKS {
+            assert!(
+                !should_submit_quiet_work(ticks),
+                "ticks={ticks} must not flush before sustained quiet"
+            );
+        }
+        assert!(should_submit_quiet_work(QUIET_SUBMIT_TICKS));
+        assert!(should_submit_quiet_work(u8::MAX));
     }
 
     #[test]

@@ -1897,6 +1897,7 @@ impl VkMaxwell3dSink {
                         local_recycled_preambles: Vec::with_capacity(16),
                         pending_async: worker_pending_async,
                         eager_land_armed: false,
+                        quiet_ticks: 0,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);

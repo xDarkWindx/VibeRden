@@ -45,8 +45,16 @@ pub(super) fn pack_linear_4bpp_clear_word(
     match fmt {
         MaxwellRtFormat::R32Uint | MaxwellRtFormat::R32Sint => cmd.clear_color_bits.first().copied(),
         MaxwellRtFormat::R32Float => cmd.clear_color.first().copied().map(f32::to_bits),
-        MaxwellRtFormat::A8B8G8R8Unorm | MaxwellRtFormat::X8B8G8R8Unorm => {
-            (cmd.clear_color == [0.0; 4]).then_some(0)
+        MaxwellRtFormat::A8B8G8R8Unorm
+        | MaxwellRtFormat::A8B8G8R8Srgb
+        | MaxwellRtFormat::X8B8G8R8Unorm
+        | MaxwellRtFormat::X8B8G8R8Srgb
+        | MaxwellRtFormat::A8R8G8B8Unorm
+        | MaxwellRtFormat::A8R8G8B8Srgb
+        | MaxwellRtFormat::X8R8G8B8Unorm
+        | MaxwellRtFormat::X8R8G8B8Srgb => (cmd.clear_color == [0.0; 4]).then_some(0),
+        MaxwellRtFormat::A8B8G8R8Uint | MaxwellRtFormat::A8B8G8R8Sint => {
+            (cmd.clear_color_bits == [0; 4]).then_some(0)
         }
         _ => None,
     }
@@ -1206,9 +1214,31 @@ mod linear_buffer_clear_tests {
             pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Unorm, &cmd),
             Some(0)
         );
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Srgb, &cmd),
+            Some(0)
+        );
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8R8G8B8Srgb, &cmd),
+            Some(0)
+        );
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Uint, &cmd),
+            None
+        );
+        cmd.clear_color_bits = [0; 4];
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Uint, &cmd),
+            Some(0)
+        );
+        cmd.clear_color_bits = [0xDEAD_BEEF, 0, 0, 0];
         cmd.clear_color = [0.5, 0.0, 0.0, 1.0];
         assert_eq!(
             pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Unorm, &cmd),
+            None
+        );
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Srgb, &cmd),
             None
         );
         assert_eq!(

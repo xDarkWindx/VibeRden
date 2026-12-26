@@ -4112,33 +4112,93 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             }
             let _ = image_id;
         }
-        let mut prepared: Vec<(ImageHandle, Vec<(GuestPAddr, ByteLen)>, bool)> =
-            Vec::with_capacity(items.len());
+        let total_ranges = items.iter().fold(0usize, |acc, item| acc.saturating_add(item.1.len()));
+        if total_ranges == 0 {
+            return Ok(());
+        }
+        let mut stack_ranges = [(GuestPAddr::new(0), ByteLen::new(0)); 16];
+        let mut heap_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
+        let mut stack_meta: [(Option<ImageHandle>, usize, usize, bool); 8] = [(None, 0, 0, false); 8];
+        let mut heap_meta: Vec<(ImageHandle, usize, usize, bool)> = Vec::new();
+        let use_heap_ranges = total_ranges > stack_ranges.len();
+        if use_heap_ranges {
+            heap_ranges.reserve(total_ranges);
+        }
+        let use_heap_meta = items.len() > stack_meta.len();
+        if use_heap_meta {
+            heap_meta.reserve(items.len());
+        }
+        let mut range_cursor = 0usize;
+        let mut meta_count = 0usize;
+        let mut first_handle: Option<ImageHandle> = None;
         for &(image_id, phys_ranges, bump_if_unchanged) in items {
             if phys_ranges.is_empty() {
                 continue;
             }
             let handle = image_handle_from_id(image_id)
                 .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
-            let ranges = phys_ranges
-                .iter()
-                .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len)))
-                .collect();
-            prepared.push((handle, ranges, bump_if_unchanged));
+            if first_handle.is_none() {
+                first_handle = Some(handle);
+            }
+            let start = range_cursor;
+            if use_heap_ranges {
+                heap_ranges.extend(
+                    phys_ranges
+                        .iter()
+                        .map(|&(s, l)| (GuestPAddr::new(s), ByteLen::new(l))),
+                );
+                range_cursor = range_cursor.saturating_add(phys_ranges.len());
+            } else {
+                for &(s, l) in phys_ranges {
+                    if let Some(slot) = stack_ranges.get_mut(range_cursor) {
+                        *slot = (GuestPAddr::new(s), ByteLen::new(l));
+                        range_cursor = range_cursor.saturating_add(1);
+                    }
+                }
+            }
+            let end = range_cursor;
+            if use_heap_meta {
+                heap_meta.push((handle, start, end, bump_if_unchanged));
+            } else if let Some(slot) = stack_meta.get_mut(meta_count) {
+                *slot = (Some(handle), start, end, bump_if_unchanged);
+            }
+            meta_count = meta_count.saturating_add(1);
         }
-        if prepared.is_empty() {
+        let Some(anchor_handle) = first_handle else {
             return Ok(());
-        }
+        };
+        let all_ranges: &[(GuestPAddr, ByteLen)] = if use_heap_ranges {
+            heap_ranges.as_slice()
+        } else {
+            stack_ranges.get(..range_cursor).unwrap_or(&[])
+        };
         let first_id = items.first().map_or(0, |x| x.0);
         let fence_seq = GpuFenceSeq::new(work_seq.get());
-        let batch_refs: Vec<(ImageHandle, &[(GuestPAddr, ByteLen)], bool)> = prepared
-            .iter()
-            .map(|(h, r, b)| (*h, r.as_slice(), *b))
-            .collect();
+        let mut stack_refs: [(ImageHandle, &[(GuestPAddr, ByteLen)], bool); 8] =
+            [(anchor_handle, &[][..], false); 8];
+        let mut heap_refs: Vec<(ImageHandle, &[(GuestPAddr, ByteLen)], bool)> = Vec::new();
+        let batch_refs: &[(ImageHandle, &[(GuestPAddr, ByteLen)], bool)] = if use_heap_meta {
+            heap_refs.reserve(meta_count);
+            for &(h, start, end, b) in &heap_meta {
+                let slice = all_ranges.get(start..end).unwrap_or(&[]);
+                heap_refs.push((h, slice, b));
+            }
+            heap_refs.as_slice()
+        } else {
+            for (dst, &(h_opt, start, end, b)) in
+                stack_refs.iter_mut().zip(stack_meta.iter().take(meta_count))
+            {
+                if let Some(h) = h_opt {
+                    let slice = all_ranges.get(start..end).unwrap_or(&[]);
+                    *dst = (h, slice, b);
+                }
+            }
+            stack_refs.get(..meta_count).unwrap_or(&[])
+        };
         for guard in self.guards.iter() {
             guard
                 .host()
-                .mark_image_producers_batch(&batch_refs, fence_seq, work_seq)
+                .mark_image_producers_batch(batch_refs, fence_seq, work_seq)
                 .map_err(|err| write_not_registered(&err, first_id, work_seq))?;
         }
         Ok(())
@@ -4159,20 +4219,34 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
     }
 
     fn discard_gpu_image_producers_batch(&mut self, image_ids: &[u64]) -> Result<(), GpuExecError> {
-        if image_ids.is_empty() {
+        let Some((&first_id, rest_ids)) = image_ids.split_first() else {
             return Ok(());
-        }
-        let mut handles: Vec<ImageHandle> = Vec::with_capacity(image_ids.len());
-        for &image_id in image_ids {
-            handles.push(
-                image_handle_from_id(image_id)
-                    .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?,
-            );
-        }
+        };
+        let first_handle = image_handle_from_id(first_id)
+            .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+        let mut stack_handles = [first_handle; 8];
+        let mut heap_handles: Vec<ImageHandle> = Vec::new();
+        let handles: &[ImageHandle] = if image_ids.len() <= stack_handles.len() {
+            for (slot, &id) in stack_handles.iter_mut().skip(1).zip(rest_ids.iter()) {
+                *slot = image_handle_from_id(id)
+                    .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+            }
+            stack_handles.get(..image_ids.len()).unwrap_or(&[])
+        } else {
+            heap_handles.reserve(image_ids.len());
+            heap_handles.push(first_handle);
+            for &id in rest_ids {
+                heap_handles.push(
+                    image_handle_from_id(id)
+                        .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?,
+                );
+            }
+            heap_handles.as_slice()
+        };
         for guard in self.guards.iter() {
             guard
                 .host()
-                .discard_image_producers_batch(&handles)
+                .discard_image_producers_batch(handles)
                 .map_err(|_| {
                     GpuExecError::InvalidSurface("discard_image_producer_for_overwrite_failed")
                 })?;

@@ -2918,22 +2918,43 @@ impl PageLedger {
             return ProducerDiscardOutcome::default();
         };
         let mut discarded_bytes = 0_u64;
-        let mut page_intervals: Vec<(u64, u64)> = Vec::with_capacity(extents.len());
-        for ext in extents {
-            discarded_bytes = discarded_bytes.saturating_add(ext.len.get());
-            let start = PageIndex::from_paddr(ext.paddr).get();
-            let end = ext.end_paddr().div_ceil(GUEST_PAGE_SIZE);
-            if start < end {
-                page_intervals.push((start, end));
+        let mut stack_intervals = [(0_u64, 0_u64); 8];
+        let mut heap_intervals: Vec<(u64, u64)> = Vec::new();
+        let merged_intervals: &[(u64, u64)] = if extents.len() <= stack_intervals.len() {
+            let mut count = 0usize;
+            for ext in extents {
+                discarded_bytes = discarded_bytes.saturating_add(ext.len.get());
+                let start = PageIndex::from_paddr(ext.paddr).get();
+                let end = ext.end_paddr().div_ceil(GUEST_PAGE_SIZE);
+                if start < end
+                    && let Some(slot) = stack_intervals.get_mut(count)
+                {
+                    *slot = (start, end);
+                    count = count.saturating_add(1);
+                }
             }
-        }
-        merge_u64_intervals(&mut page_intervals);
+            let used = stack_intervals.get_mut(..count).unwrap_or(&mut []);
+            let merged_len = merge_u64_intervals_in_place(used);
+            stack_intervals.get(..merged_len).unwrap_or(&[])
+        } else {
+            heap_intervals.reserve(extents.len());
+            for ext in extents {
+                discarded_bytes = discarded_bytes.saturating_add(ext.len.get());
+                let start = PageIndex::from_paddr(ext.paddr).get();
+                let end = ext.end_paddr().div_ceil(GUEST_PAGE_SIZE);
+                if start < end {
+                    heap_intervals.push((start, end));
+                }
+            }
+            merge_u64_intervals(&mut heap_intervals);
+            heap_intervals.as_slice()
+        };
         let no_landings_global = self.page_landings.is_empty();
         let mut slots = None;
         let mut last_sole: Option<(ProducerOwner, Option<ProducerSlotSnapshot>)> = None;
         let mut any_prot_change = self.host_page_size.get() != GUEST_PAGE_SIZE;
         let mut total_pages = 0_u64;
-        for &(start, end) in &page_intervals {
+        for &(start, end) in merged_intervals {
             total_pages = total_pages.saturating_add(end.saturating_sub(start));
             let range_no_landings = no_landings_global
                 || self
@@ -3012,11 +3033,23 @@ impl PageLedger {
             });
         }
         let protection_batch = if any_prot_change {
-            let page_ranges: Vec<(PageIndex, PageIndex)> = page_intervals
-                .iter()
-                .map(|&(s, e)| (PageIndex::new(s), PageIndex::new(e)))
-                .collect();
-            self.recompute_host_page_ranges(&page_ranges)
+            let mut stack_ranges = [(PageIndex::new(0), PageIndex::new(0)); 8];
+            let mut heap_ranges: Vec<(PageIndex, PageIndex)> = Vec::new();
+            let page_ranges: &[(PageIndex, PageIndex)] =
+                if merged_intervals.len() <= stack_ranges.len() {
+                    for (slot, &(s, e)) in stack_ranges.iter_mut().zip(merged_intervals.iter()) {
+                        *slot = (PageIndex::new(s), PageIndex::new(e));
+                    }
+                    stack_ranges.get(..merged_intervals.len()).unwrap_or(&[])
+                } else {
+                    heap_ranges.extend(
+                        merged_intervals
+                            .iter()
+                            .map(|&(s, e)| (PageIndex::new(s), PageIndex::new(e))),
+                    );
+                    heap_ranges.as_slice()
+                };
+            self.recompute_host_page_ranges(page_ranges)
         } else {
             self.counters.noop_protection_skips = self
                 .counters
@@ -3960,18 +3993,39 @@ impl PageLedger {
     }
 
     fn recompute_host_page_ranges(&mut self, ranges: &[(PageIndex, PageIndex)]) -> ProtectionBatch {
-        let mut hp_intervals: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        for &(start_page, end_page) in ranges {
-            let first_hp = self.host_page_size.host_page_of(start_page).get();
-            let last_hp = self
-                .host_page_size
-                .host_page_of(PageIndex::new(end_page.get().saturating_sub(1)))
-                .get();
-            hp_intervals.push((first_hp, last_hp.saturating_add(1)));
-        }
-        merge_u64_intervals(&mut hp_intervals);
+        let mut stack_hp = [(0_u64, 0_u64); 8];
+        let mut heap_hp: Vec<(u64, u64)> = Vec::new();
+        let hp_intervals: &[(u64, u64)] = if ranges.len() <= stack_hp.len() {
+            let mut count = 0usize;
+            for &(start_page, end_page) in ranges {
+                let first_hp = self.host_page_size.host_page_of(start_page).get();
+                let last_hp = self
+                    .host_page_size
+                    .host_page_of(PageIndex::new(end_page.get().saturating_sub(1)))
+                    .get();
+                if let Some(slot) = stack_hp.get_mut(count) {
+                    *slot = (first_hp, last_hp.saturating_add(1));
+                    count = count.saturating_add(1);
+                }
+            }
+            let used = stack_hp.get_mut(..count).unwrap_or(&mut []);
+            let merged_len = merge_u64_intervals_in_place(used);
+            stack_hp.get(..merged_len).unwrap_or(&[])
+        } else {
+            heap_hp.reserve(ranges.len());
+            for &(start_page, end_page) in ranges {
+                let first_hp = self.host_page_size.host_page_of(start_page).get();
+                let last_hp = self
+                    .host_page_size
+                    .host_page_of(PageIndex::new(end_page.get().saturating_sub(1)))
+                    .get();
+                heap_hp.push((first_hp, last_hp.saturating_add(1)));
+            }
+            merge_u64_intervals(&mut heap_hp);
+            heap_hp.as_slice()
+        };
         let mut batch = ProtectionBatch::default();
-        for (hp_start, hp_end) in hp_intervals {
+        for &(hp_start, hp_end) in hp_intervals {
             if self.host_page_size.get() == GUEST_PAGE_SIZE {
                 self.recompute_guest_sized_pages(hp_start, hp_end, &mut batch);
                 continue;
@@ -4613,22 +4667,36 @@ fn build_coalesced_landed_pieces(
     pieces
 }
 
-fn merge_u64_intervals(intervals: &mut Vec<(u64, u64)>) {
+fn merge_u64_intervals_in_place(intervals: &mut [(u64, u64)]) -> usize {
     intervals.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
-    for (start, end) in intervals.drain(..) {
+    let mut write = 0usize;
+    for read in 0..intervals.len() {
+        let Some(&(start, end)) = intervals.get(read) else {
+            break;
+        };
         if start >= end {
             continue;
         }
-        if let Some(last) = merged.last_mut()
+        if let Some(prev_idx) = write.checked_sub(1)
+            && let Some(last) = intervals.get_mut(prev_idx)
             && start <= last.1
         {
             last.1 = last.1.max(end);
         } else {
-            merged.push((start, end));
+            if write != read
+                && let Some(dst) = intervals.get_mut(write)
+            {
+                *dst = (start, end);
+            }
+            write = write.saturating_add(1);
         }
     }
-    *intervals = merged;
+    write
+}
+
+fn merge_u64_intervals(intervals: &mut Vec<(u64, u64)>) {
+    let len = merge_u64_intervals_in_place(intervals.as_mut_slice());
+    intervals.truncate(len);
 }
 
 fn intervals_cover_range(sorted_merged: &[(u64, u64)], start: u64, end: u64) -> bool {

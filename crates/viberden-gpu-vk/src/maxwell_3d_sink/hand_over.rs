@@ -197,12 +197,22 @@ impl VkMaxwell3dSink {
         self.dirty_surfaces
             .pre_mark(pre_mark_seq, Arc::from(owed.as_slice()));
         let work_seq = self.next_work_seq();
-        let new_ids: Vec<u64> = added.iter().map(|snap| snap.image_id).collect();
+        let mut stack_new_ids = [0_u64; 8];
+        let mut heap_new_ids: Vec<u64> = Vec::new();
+        let new_ids: &[u64] = if added.len() <= stack_new_ids.len() {
+            for (slot, snap) in stack_new_ids.iter_mut().zip(added.iter()) {
+                *slot = snap.image_id;
+            }
+            stack_new_ids.get(..added.len()).unwrap_or(&[])
+        } else {
+            heap_new_ids.extend(added.iter().map(|snap| snap.image_id));
+            heap_new_ids.as_slice()
+        };
         let taken = take_memory(&added, takes_from_memory, &plan.from_memory, work_seq, bus);
         let from_memory = match taken {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.give_up_hand_over(&new_ids, pre_mark_seq, bus);
+                self.give_up_hand_over(new_ids, pre_mark_seq, bus);
                 return Err(err);
             }
         };
@@ -230,20 +240,30 @@ impl VkMaxwell3dSink {
             },
         });
         if let Err(err) = sent {
-            self.give_up_hand_over(&new_ids, pre_mark_seq, bus);
+            self.give_up_hand_over(new_ids, pre_mark_seq, bus);
             return Err(err);
         }
         // Only now do the old ones owe nothing: an access of the guest that lands in between finds
         // either them or the new ones at the worker.
-        let drawn_ids: Vec<u64> = drawn.iter().map(|&(image_id, ..)| image_id).collect();
-        if let Err(err) = bus.discard_gpu_image_producers_batch(&drawn_ids) {
+        let mut stack_drawn_ids = [0_u64; 8];
+        let mut heap_drawn_ids: Vec<u64> = Vec::new();
+        let drawn_ids: &[u64] = if drawn.len() <= stack_drawn_ids.len() {
+            for (slot, &(image_id, ..)) in stack_drawn_ids.iter_mut().zip(drawn.iter()) {
+                *slot = image_id;
+            }
+            stack_drawn_ids.get(..drawn.len()).unwrap_or(&[])
+        } else {
+            heap_drawn_ids.extend(drawn.iter().map(|&(image_id, ..)| image_id));
+            heap_drawn_ids.as_slice()
+        };
+        if let Err(err) = bus.discard_gpu_image_producers_batch(drawn_ids) {
             self.cached_mirror_epoch = 0;
             return Err(err);
         }
-        for &image_id in &drawn_ids {
+        for &image_id in drawn_ids {
             self.clear_only_surface_ids.remove(&image_id);
         }
-        for &id in &new_ids {
+        for &id in new_ids {
             self.clear_only_surface_ids.remove(&id);
         }
         self.perf.hand_overs.fetch_add(1, Ordering::Relaxed);
@@ -282,14 +302,25 @@ fn take_memory(
     work_seq: WorkSeq,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<u8>, GpuExecError> {
-    let mut batch_items: Vec<(u64, &[(u64, u64)], bool)> = Vec::with_capacity(added.len());
-    for (idx, snap) in added.iter().enumerate() {
-        // Only `next` (index 0) bumps unchanged epochs when it takes bytes from guest memory;
-        // `plan.rest` always moves already-GPU-owned pixels and must not bump unchanged epochs.
-        let bump_if_unchanged = idx == 0 && takes_from_memory;
-        batch_items.push((snap.image_id, &snap.key.phys_ranges, bump_if_unchanged));
-    }
-    bus.mark_gpu_image_producers_batch(&batch_items, work_seq)?;
+    let mut stack_items: [(u64, &[(u64, u64)], bool); 8] = [(0, &[][..], false); 8];
+    let mut heap_items: Vec<(u64, &[(u64, u64)], bool)> = Vec::new();
+    let batch_items: &[(u64, &[(u64, u64)], bool)] = if added.len() <= stack_items.len() {
+        for (idx, (slot, snap)) in stack_items.iter_mut().zip(added.iter()).enumerate() {
+            // Only `next` (index 0) bumps unchanged epochs when it takes bytes from guest memory;
+            // `plan.rest` always moves already-GPU-owned pixels and must not bump unchanged epochs.
+            let bump_if_unchanged = idx == 0 && takes_from_memory;
+            *slot = (snap.image_id, &snap.key.phys_ranges, bump_if_unchanged);
+        }
+        stack_items.get(..added.len()).unwrap_or(&[])
+    } else {
+        heap_items.reserve(added.len());
+        for (idx, snap) in added.iter().enumerate() {
+            let bump_if_unchanged = idx == 0 && takes_from_memory;
+            heap_items.push((snap.image_id, &snap.key.phys_ranges, bump_if_unchanged));
+        }
+        heap_items.as_slice()
+    };
+    bus.mark_gpu_image_producers_batch(batch_items, work_seq)?;
     let len = ranges
         .iter()
         .fold(0_u64, |sum, &(_, len)| sum.saturating_add(len));
